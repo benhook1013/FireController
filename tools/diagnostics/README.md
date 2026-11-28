@@ -1,4 +1,22 @@
-# Offline SQLite storage inventory
+# FireController diagnostics
+
+## Authenticated browser health
+
+Run this check from a host that can reach the Controller independently:
+
+```sh
+python3 tools/diagnostics/browser_health.py \
+  --origin https://controller.example.net \
+  --instance-id "$CONTROLLER_INSTANCE_ID" \
+  --project-id "$CONTROLLER_PROJECT_ID" \
+  --token-file /absolute/path/to/project-read.token
+```
+
+Use an existing dedicated project read credential in an owner-only regular file. The probe checks process health and readiness, gets up to 20 active PRs, reads their progress with the browser's query options, and waits for a complete project-event frame followed by a heartbeat. An empty queue skips round progress and still checks event delivery.
+
+The command prints compact JSON stage results and exits nonzero on failure. Finite requests have a five-second limit and the stream has a 25-second limit. Scheduled monitoring should alert after consecutive failures and close the alert after recovery. The bearer probe covers the authenticated API and event transport. Browser JavaScript and cookie renewal need a browser check.
+
+## Offline SQLite storage inventory
 
 `python3 tools/diagnostics/sqlite_storage.py --offline-snapshot /absolute/path/snapshot.sqlite` reports per-table/index page allocation, payload and unused bytes, plus database page/freelist totals. Use only an existing quiescent offline snapshot. This command does not create a backup or copy the database; do not point it at the live service database. No production inventory is established by the synthetic tests.
 
@@ -8,7 +26,7 @@ Inspection has a five-second default SQLite progress deadline, at most thirty se
 
 Run `python3 -m unittest discover -s tools/diagnostics` for synthetic accounting, read-only conservation, sidecar refusal, deadline, object-budget and changed-source tests.
 
-## Table and index attribution
+### Table and index attribution
 
 The offline SQLite report includes each object's owning table and type, plus `tables` ranked by total allocated table-and-index bytes. Explicit and SQLite-generated indexes are charged to their actual schema owner, rather than guessed from their names. Table pages and index pages stay separate; free pages are not assigned to tables. `unattributed_bytes` reports any dbstat objects without a recognized table/index mapping. Trigger definitions, SQL and row values are never returned. Names remain private operator metadata.
 
