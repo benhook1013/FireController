@@ -491,13 +491,38 @@ func (e *Engine) unusedCLISettlementCommitted(ctx context.Context, original Oper
 		return false
 	}
 	o, err := readOperation(ctx, tx, captured.ProjectID, captured.OperationID)
-	if err != nil || o.State != "queued" || o.AttemptID != "" || o.Reason != "automatic_scheduling_unavailable" || !sameCLIWait(original.Wait, o.Wait) {
+	if err != nil || !sameCLIWait(original.Wait, o.Wait) {
+		return false
+	}
+	expectedRevision := original.Revision + 2
+	switch {
+	case o.State == "queued" && o.AttemptID == "" && o.Reason == "automatic_scheduling_unavailable":
+		// The original settlement is still the current operation revision.
+	case o.State == "preparing" && o.AttemptID != "" && o.AttemptID != a.ID && o.Reason == "":
+		// An ordinary immediate successor can claim after the transaction
+		// commits. Prove that claim without treating it as a new permit.
+		successor, err := readAttempt(ctx, tx, o.ProjectID, o.AttemptID)
+		if err != nil || successor.OperationID != o.ID || successor.State != "preparing" ||
+			successor.Revision != 1 || successor.Anchor != nil || successor.Intent != "" ||
+			successor.ExternalID != "" || successor.Provider != a.Provider || successor.Account != a.Account {
+			return false
+		}
+		var repositoryID int64
+		if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, o.ProjectID).Scan(&repositoryID); err != nil {
+			return false
+		}
+		unused, err := untouchedCLIReservation(ctx, tx, o, successor, repositoryID)
+		if err != nil || !unused {
+			return false
+		}
+		expectedRevision++
+	default:
 		return false
 	}
 	// Compare the same immutable claim fields as the settlement writer.
 	claimed := o
 	claimed.State, claimed.AttemptID = "preparing", captured.ID
-	if !sameCLIClaim(original, claimed, captured, original.Revision+2) {
+	if !sameCLIClaim(original, claimed, captured, expectedRevision) {
 		return false
 	}
 	var exact bool

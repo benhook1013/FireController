@@ -246,8 +246,20 @@ func readAutomaticPullSchedulingRevisionsBound(ctx context.Context, tx *sql.Tx, 
 func readAutomaticGrantRevisions(ctx context.Context, tx *sql.Tx, project, channel string, pulls []int64) ([]int64, error) {
 	revisions := make([]int64, 0, len(pulls))
 	for _, pull := range pulls {
+		// Keep a position for a provably paused pull, without consulting
+		// its grant. The caller separately compares the full pause basis.
+		pause, err := readPullScheduling(ctx, tx, project, pull)
+		if err != nil {
+			var local *pullSchedulingStateError
+			if !errors.As(err, &local) || local.project != project || local.pull != pull {
+				return nil, err
+			}
+		} else if pause.Paused {
+			revisions = append(revisions, -2)
+			continue
+		}
 		var native any
-		err := tx.QueryRowContext(ctx, `SELECT grant_revision FROM review_round_controls WHERE project_id=? AND channel=? AND pull_number=?`, project, channel, pull).Scan(&native)
+		err = tx.QueryRowContext(ctx, `SELECT grant_revision FROM review_round_controls WHERE project_id=? AND channel=? AND pull_number=?`, project, channel, pull).Scan(&native)
 		if errors.Is(err, sql.ErrNoRows) {
 			revisions = append(revisions, -1)
 			continue
@@ -844,7 +856,9 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 							}
 						}
 					}
-					if settle {
+					// A source hold did not evaluate the live workspace facts
+					// that settlement would hash. Keep its accepted basis.
+					if settle && !(pull == 0 && choice.sourceReason != "") {
 						resultErr = e.settleAutomaticBasis(ctx, tx, r, pull, pull == 0 && reason == "repository_changed")
 					}
 				}

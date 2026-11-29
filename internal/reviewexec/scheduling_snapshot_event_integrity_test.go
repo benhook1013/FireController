@@ -2,6 +2,7 @@ package reviewexec
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 )
 
@@ -173,4 +174,41 @@ func TestOrphanResumeRejectsBlobResourceInSnapshotAndRestore(t *testing.T) {
 	if err := tx.QueryRowContext(t.Context(), `SELECT count(*) FROM review_pull_scheduling`).Scan(&rows); err != nil || rows != 0 {
 		t.Fatalf("invalid resource produced a projection: %d %v", rows, err)
 	}
+}
+
+// Independent ordinary project journals can be interleaved in global event order.
+func TestSchedulingSnapshotProjectJournalOrderIsPerProject(t *testing.T) {
+	tx := schedulingEventSnapshotFixture(t)
+	for _, statement := range []string{
+		`INSERT INTO review_scheduling VALUES ('test-project',2,0,0,'test-actor','','',?),('other-project',1,0,0,'other-actor','','',?)`,
+		`INSERT INTO events(project_id,resource_id,event_type,revision,actor_id,payload_json,created_at) VALUES
+		 ('test-project','test-project','review.scheduling_updated',1,'test-actor','{"automatic_hosted":false}',?),
+		 ('other-project','other-project','review.scheduling_updated',1,'other-actor','{"automatic_hosted":false}',?),
+		 ('test-project','test-project','review.scheduling_updated',2,'test-actor','{"automatic_hosted":false}',?)`,
+	} {
+		args := make([]any, strings.Count(statement, "?"))
+		for i := range args {
+			args[i] = stamp()
+		}
+		if _, err := tx.ExecContext(t.Context(), statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ValidateSchedulingSnapshot(t.Context(), tx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An ordinary isolated affinity sample never creates a scheduling event.
+func TestOrphanResumeReadsRevisionWithSQLiteIntegerAffinity(t *testing.T) {
+	tx := schedulingEventSnapshotFixture(t)
+	if _, err := tx.ExecContext(t.Context(), `CREATE TABLE revision_sample(rev INTEGER NOT NULL);
+		INSERT INTO revision_sample VALUES (2.0), (2.5)`); err != nil {
+		t.Fatal(err)
+	}
+	query := `SELECT 'test-project', '2', rev, '{"pull_number":2,"paused":false}', 1, 'test-actor', ? FROM revision_sample WHERE rowid=?`
+	if err := validateOrphanPullSchedulingEvent(tx.QueryRowContext(t.Context(), query, stamp(), 1)); err != nil {
+		t.Fatal(err)
+	}
+	attemptCode(t, validateOrphanPullSchedulingEvent(tx.QueryRowContext(t.Context(), query, stamp(), 2)), "storage_unavailable")
 }
