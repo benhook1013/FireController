@@ -2,7 +2,6 @@
 // Source: the Go structs listed in tools/browsertypes/config.go.
 
 import type { JobStatus, NoteKind, NoteStatus, ProjectMapKind, ReviewAttemptState, ReviewChannel, ReviewOutcome } from '../api-enums';
-import type { ReviewSize } from '../review-size';
 
 export interface Project {
   id: string;
@@ -789,10 +788,350 @@ export interface ReviewPolicyAssessment {
   channels: ReviewPolicyAssessmentChannel[];
 }
 
+export interface ReviewSize {
+  pull_number: number;
+  suggested_max_pr_files?: number;
+  max_review_files?: number;
+  files?: number;
+  remaining_files?: number;
+  excess_files?: number;
+  completed_reviews?: number;
+  retained_reviews?: number;
+  above_suggested?: boolean;
+  unavailable?: boolean;
+  message: string;
+}
+
+export interface BackupHealthRow {
+  label?: string;
+  state: import('../backup-health-model').BackupState;
+  last_success_at?: string;
+  last_attempt_at?: string;
+  reason?: string;
+}
+
+export interface BackupHealth {
+  version: number;
+  checked_at: string;
+  local: BackupHealthRow;
+  offsite: BackupHealthRow[];
+}
+
+export interface WorkerContact {
+  worker_id: string;
+  attached: boolean;
+  last_seen_at: string | null;
+}
+
+export interface WorkerPresence {
+  project_id: string;
+  evaluated_at: string;
+  observed_since: string;
+  complete: boolean;
+  items: WorkerContact[];
+}
+
+export interface ReviewFronts {
+  project_id: string;
+  configured: boolean;
+  repository_id: number;
+  configuration_revision: number;
+  policy_revision: number;
+  snapshot_id?: string;
+  queue: number[];
+  channels: ReviewFrontChannel[];
+}
+
+export interface ReviewFrontSourceProgress {
+  verified_pull_count: number;
+  queue_pull_count: number;
+  next_unverified_pull_number?: number;
+}
+
+export interface ReviewQueuePriority {
+  pull_number: number;
+  head_sha: string;
+  base_sha: string;
+  base_ref: string;
+}
+
+export interface ReviewFrontChannel {
+  queued_priority?: ReviewQueuePriority;
+  source_progress?: ReviewFrontSourceProgress;
+  review_size?: ReviewSize;
+  channel: string;
+  state: string;
+  reason?: string;
+  pull_number?: number;
+  head_sha?: string;
+  base_sha?: string;
+  base_ref?: string;
+  source_observed_at?: string;
+  checked_at?: string;
+}
+
+export interface ReviewSourceReviewState {
+  state: string;
+  reason: string;
+  observed_at: string;
+  pull_state: string;
+  draft: boolean;
+  mergeable: string;
+  merge_state_status: string;
+  review_decision: string | null;
+  total_threads: number;
+  unresolved_current: number;
+  unresolved_outdated: number;
+}
+
+export interface ReviewSourceReadiness {
+  unassigned_routes_pending?: number;
+  source_obligations_pending?: number;
+  project_id: string;
+  refresh_id: string;
+  source: string;
+  configuration_revision: number;
+  policy_revision: number;
+  source_observed_at: string;
+  evaluated_at: string;
+  target: ReviewSourceObservation;
+  state: string;
+  reasons: string[];
+  channels: ReviewPolicyAssessmentChannel[];
+  ci: ReviewSourceCISummary;
+  review_state: ReviewSourceReviewState;
+  incoming_routes_pending?: number;
+  incoming_routes_capacity?: boolean;
+}
+
+export interface ReviewQueuedPosition {
+  ahead?: number[];
+  holding?: number[];
+  more?: boolean;
+}
+
+export interface HostedLaneHold {
+  pull_number: number;
+  attempt: ReviewAttemptSummary;
+}
+
+export interface ReviewRoundProgress {
+  submission_evidence?: ReviewSubmissionEvidence;
+  activity_evidence?: ReviewActivityEvidence;
+  cancelled_wait?: ReviewCancelledWait;
+  wait?: ReviewOperationWait;
+  queue?: ReviewQueuedPosition;
+  source_retry?: ReviewSourceRetry;
+  channel: string;
+  configured: boolean;
+  revision: number;
+  epoch: number;
+  closed: boolean;
+  minimum: number;
+  maximum: number;
+  maximum_unbounded?: boolean;
+  taper: number;
+  used: number;
+  dry: number;
+  tapered: boolean;
+  pending: number;
+  pending_execution?: number;
+  retained_adjudication_pending?: boolean;
+  fixes_pending?: boolean;
+  pending_adjudication?: number;
+}
+
+export interface ReviewCancelledWait {
+  baseline_attempt_id: string;
+  head_sha: string;
+  cancelled_at: string;
+}
+
+export interface ReviewProgressItem {
+  pull_number: number;
+  channels: ReviewRoundProgress[];
+  incoming_routes_pending?: number;
+}
+
+export interface ReviewProgress {
+  hosted_lane_hold?: HostedLaneHold;
+  project_id: string;
+  evaluated_at: string;
+  items: ReviewProgressItem[];
+}
+
+export interface ReviewActivityEvidence {
+  attempt_id: string;
+  head_sha: string;
+  kind: string;
+  observed_at: string;
+  process_started_at?: string;
+  comment_updated_at?: string;
+  source_comment_id?: number;
+  provider_run_id?: string;
+  trigger_id?: string;
+}
+
+export interface ReviewSubmissionEvidence {
+  attempt_id: string;
+  head_sha: string;
+  trigger_id: string;
+  submitted_at: string;
+}
+
+export interface ReviewSourceRetry {
+  attempt_id: string;
+  observed_at: string;
+  retry_not_before: string;
+  sequence: number;
+  timing_state?: string;
+}
+
+export interface PublicLink {
+  key: string;
+  label: string;
+  url: string;
+}
+
+export interface PublicCard {
+  key: string;
+  title: string;
+  description: string;
+  phase: string;
+  status: string;
+  links: PublicLink[];
+}
+
+export interface PublicLane {
+  key: string;
+  label: string;
+  headline: string;
+  status: string;
+  milestones: string[];
+}
+
+export interface PublicRound {
+  key: string;
+  found: number;
+  accepted: number;
+  routed: number;
+  complete: boolean;
+  observed_at: string;
+  duration_milliseconds: number | null;
+}
+
+export interface PublicReview {
+  number: number;
+  title: string;
+  url: string;
+  lifecycle: string;
+  cli: PublicRound[];
+  hosted: PublicRound[];
+  cli_has_more?: boolean;
+  hosted_has_more?: boolean;
+}
+
+export interface PublicContent {
+  slug: string;
+  presentation: PresentationModelConfig;
+  description: string;
+  links: PublicLink[];
+  project_map: PublicCard[];
+  progress: PublicCard[];
+  worker_lanes: PublicLane[];
+  reviews: PublicReview[];
+}
+
+export interface PublicSnapshot {
+  slug: string;
+  generation: string;
+  revision: number;
+  published_at: string;
+  cursor: string;
+  content: PublicContent;
+}
+
+export interface PublicChange {
+  revision: number;
+  published_at: string;
+  cursor: string;
+}
+
+export interface PublicHistoryItem {
+  revision: number;
+  published_at: string;
+}
+
+export interface PublicHistory {
+  slug: string;
+  generation: string;
+  items: PublicHistoryItem[];
+  cursor?: string;
+  has_more: boolean;
+}
+
+export interface ReviewSourceObservation {
+  repository_id: number;
+  repository_name: string;
+  pull_number: number;
+  head_sha: string;
+  base_sha: string;
+  base_ref: string;
+  parent_pull_number: number;
+  parent_sha: string;
+  observed_at: string;
+}
+
+export interface ReviewSourceCISummary {
+  state: string;
+  reason: string;
+  selection: string;
+  selected_commit_sha: string;
+  merge_state: string;
+  observed_at: string;
+  required: number;
+  satisfied: number;
+  failed: number;
+  pending: number;
+  unproven: number;
+}
+
+export interface ReviewOperationWait {
+  queue_ahead_pull_number?: number;
+  source_retry?: ReviewSourceRetry;
+  cli_allowance?: ReviewAllowanceObservation;
+  baseline_attempt_id?: string;
+  retry_not_before?: string;
+  paused: boolean;
+}
+
+export interface PresentationModelConfig {
+  name: string;
+  brand_name: string;
+  tagline: string;
+  headings: Record<string, string>;
+  theme: Record<string, string>;
+  review_groups?: ReviewGroup[];
+  suggested_max_pr_files?: number;
+  worker_order?: string[];
+}
+
+export interface ReviewAllowanceObservation {
+  kind: string;
+  observed_at: string;
+  remaining?: number;
+  limit?: number;
+  full_capacity_in_ms?: number;
+  rolling_window_ms?: number;
+  retry_not_before?: string;
+}
+
 // Runtime shape checks: required fields and JSON types only. Unknown fields
 // are accepted. Field codes: ? optional, ~ nullable, s string, i safe integer,
 // n number, b boolean, u any value, @Name nested shape, []X array, {}X object map.
 export const apiShapes = {
+  BackupHealth: { version: 'i', checked_at: 's', local: '@BackupHealthRow', offsite: '[]@BackupHealthRow' },
+  BackupHealthRow: { label: '?s', state: 's', last_success_at: '?s', last_attempt_at: '?s', reason: '?s' },
   ChecklistHistoryEntry: { revision: 'i', job_revision: 'i', actor_id: 's', worker_id: 's', items: '[]@ChecklistItem', created_at: 's' },
   ChecklistItem: { id: 's', text: 's', done: 'b' },
   Checkpoint: { id: 's', project_id: 's', job_id: 's', job_revision: 'i', sequence: 'i', actor_id: 's', worker_id: 's', done: 's', next: 's', blocker: 's', evidence: '[]s', created_at: 's' },
@@ -804,6 +1143,7 @@ export const apiShapes = {
   DeliveryProgress: { summary: 's', next: 's', blocker: 's', summary_truncated: 'b', next_truncated: 'b', blocker_truncated: 'b' },
   DeliverySnapshot: { workers: '@DeliveryPage<DeliveryWorker>', jobs: '@DeliveryPage<DeliveryJob>' },
   DeliveryWorker: { id: 's', project_id: 's', name: 's', primary_job_id: 's', paused: 'b', pause_reason: 's', pause_reason_truncated: 'b' },
+  HostedLaneHold: { pull_number: 'i', attempt: '@ReviewAttemptSummary' },
   InboxItem: { origin_kind: '?s', id: 's', conversation_id: 's', sender_worker_id: 's', recipient_worker_id: 's', preview: 's', preview_truncated: 'b', seen: 'b', acknowledged: 'b', created_at: 's' },
   InboxPage: { items: '[]@InboxItem', cursor: '?s', has_more: 'b' },
   InboxSnapshot: { inbox: '@InboxPage', event_cursor: 's' },
@@ -827,6 +1167,7 @@ export const apiShapes = {
   NoteRevision: { id: 's', project_id: 's', worker_id: 's', job_id: 's', phase: 's', kind: 's', body: 's', status: 's', status_reason: 's', revision: 'i', created_at: 's', updated_at: 's', actor_id: 's', actor_worker_id: 's', recorded_at: 's' },
   NoteSummary: { id: 's', project_id: 's', revision: 'i', worker_id: 's', job_id: 's', phase: 's', kind: 's', status: 's', created_at: 's', updated_at: 's', body_preview: 's', body_truncated: 'b' },
   Presentation: { project_id: 's', revision: 'i', name: 's', brand_name: 's', tagline: 's', headings: '{}s', theme: '{}s', review_groups: '?[]@ReviewGroup', suggested_max_pr_files: '?i', worker_order: '?[]s', updated_at: 's' },
+  PresentationModelConfig: { name: 's', brand_name: 's', tagline: 's', headings: '{}s', theme: '{}s', review_groups: '?[]@ReviewGroup', suggested_max_pr_files: '?i', worker_order: '?[]s' },
   PresentationRevision: { revision: 'i', actor_id: 's', created_at: 's', state: '@Presentation' },
   PresentationSnapshot: { presentation: '@Presentation', event_cursor: 's' },
   Project: { id: 's', handle: '?s', name: 's', github_repository_id: 'i', repository: 's' },
@@ -838,35 +1179,66 @@ export const apiShapes = {
   ProjectMapSummary: { id: 's', kind: 's', title: 's', state: 's', archived: 'b', revision: 'i' },
   ProjectMetadataEvent: { event_type: 's', resource_id: 's', revision: 'i', event_cursor: 's' },
   ProjectMetadataPage: { items: '[]@ProjectMetadataEvent', event_cursor: 's', has_more: 'b' },
+  PublicCard: { key: 's', title: 's', description: 's', phase: 's', status: 's', links: '[]@PublicLink' },
+  PublicChange: { revision: 'i', published_at: 's', cursor: 's' },
+  PublicContent: { slug: 's', presentation: '@PresentationModelConfig', description: 's', links: '[]@PublicLink', project_map: '[]@PublicCard', progress: '[]@PublicCard', worker_lanes: '[]@PublicLane', reviews: '[]@PublicReview' },
+  PublicHistory: { slug: 's', generation: 's', items: '[]@PublicHistoryItem', cursor: '?s', has_more: 'b' },
+  PublicHistoryItem: { revision: 'i', published_at: 's' },
+  PublicLane: { key: 's', label: 's', headline: 's', status: 's', milestones: '[]s' },
+  PublicLink: { key: 's', label: 's', url: 's' },
+  PublicReview: { number: 'i', title: 's', url: 's', lifecycle: 's', cli: '[]@PublicRound', hosted: '[]@PublicRound', cli_has_more: '?b', hosted_has_more: '?b' },
+  PublicRound: { key: 's', found: 'i', accepted: 'i', routed: 'i', complete: 'b', observed_at: 's', duration_milliseconds: '~i' },
+  PublicSnapshot: { slug: 's', generation: 's', revision: 'i', published_at: 's', cursor: 's', content: '@PublicContent' },
   PullScheduling: { project_id: 's', pull_number: 'i', revision: 'i', paused: 'b', reason: 's', actor_id: '?s', updated_at: '?s' },
   ReviewAcceptedSeverity: { critical: 'i', major: 'i', minor: 'i', trivial: 'i', unknown: 'i', complete: 'b' },
+  ReviewActivityEvidence: { attempt_id: 's', head_sha: 's', kind: 's', observed_at: 's', process_started_at: '?s', comment_updated_at: '?s', source_comment_id: '?i', provider_run_id: '?s', trigger_id: '?s' },
+  ReviewAllowanceObservation: { kind: 's', observed_at: 's', remaining: '?i', limit: '?i', full_capacity_in_ms: '?i', rolling_window_ms: '?i', retry_not_before: '?s' },
   ReviewAnchor: { repository_id: 'i', repository: 's', pull_number: 'i', candidate_sha: 's', base_sha: 's', parent_sha: 's', parent_pull_number: 'i', base_ref: 's', merge_base_sha: 's', patch_sha256: 's', observed_at: 's' },
   ReviewAttemptItem: { source_attempt_id: 's', channel: 's', head_sha: 's', state: 's', started_at: 's', finished_at: 's', duration_seconds: '~i', source_run_id: 's', trigger_id: 's', provider_review_id: 's', reason: '?s', source: 's' },
   ReviewAttemptSummary: { source_attempt_id: 's', channel: 's', head_sha: 's', state: 's', started_at: 's', finished_at: 's', duration_seconds: '~i', source_run_id: 's', trigger_id: 's', provider_review_id: 's', reason: '?s' },
   ReviewAttempts: { project_id: 's', revision: 'i', snapshot_id: 's', source: 's', observed_at: 's', recorded_at: 's', items: '[]@ReviewAttemptItem', cursor: '?s', has_more: 'b' },
+  ReviewCancelledWait: { baseline_attempt_id: 's', head_sha: 's', cancelled_at: 's' },
   ReviewFinding: { operational_proof: '?@ReviewOperationalProof', route: '?@ReviewFindingRoute', source_finding_id: 's', title: 's', detail: 's', severity: 's', disposition: 's', decision_reason: 's', actor: 's', decided_at: 's', fix_sha: 's', proof_note: 's', resolved_at: 's', display_severity: '?s' },
   ReviewFindingRoute: { id: 's', target_pull_number: 'i', revision: 'i', state: 's', disposition: 's', reason: 's', actor: 's', decided_at: 's', fix_sha: 's', proof_note: 's', fixed_at: 's' },
+  ReviewFrontChannel: { queued_priority: '?@ReviewQueuePriority', source_progress: '?@ReviewFrontSourceProgress', review_size: '?@ReviewSize', channel: 's', state: 's', reason: '?s', pull_number: '?i', head_sha: '?s', base_sha: '?s', base_ref: '?s', source_observed_at: '?s', checked_at: '?s' },
+  ReviewFrontSourceProgress: { verified_pull_count: 'i', queue_pull_count: 'i', next_unverified_pull_number: '?i' },
+  ReviewFronts: { project_id: 's', configured: 'b', repository_id: 'i', configuration_revision: 'i', policy_revision: 'i', snapshot_id: '?s', queue: '[]i', channels: '[]@ReviewFrontChannel' },
   ReviewGroup: { title: 's', pull_numbers: '[]i' },
   ReviewMergeStatus: { state: 's', reason: 's' },
   ReviewObserverHealth: { state: 's', started_at: '?s' },
+  ReviewOperationWait: { queue_ahead_pull_number: '?i', source_retry: '?@ReviewSourceRetry', cli_allowance: '?@ReviewAllowanceObservation', baseline_attempt_id: '?s', retry_not_before: '?s', paused: 'b' },
   ReviewOperationalProof: { digest: 's', note: 's', actor_id: 's', recorded_at: 's' },
   ReviewPolicyAssessment: { source_obligations_pending: '?i', reason: '?s', incoming_routes_pending: '?i', incoming_routes_capacity: '?b', project_id: 's', evidence_id: 's', anchor: '@ReviewAnchor', source: 's', policy_revision: 'i', evaluated_at: 's', state: 's', channels: '[]@ReviewPolicyAssessmentChannel' },
   ReviewPolicyAssessmentChannel: { channel: 's', covered: 'b', pending: 'b', rounds_configured: '?b', rounds_complete: '?b' },
+  ReviewProgress: { hosted_lane_hold: '?@HostedLaneHold', project_id: 's', evaluated_at: 's', items: '[]@ReviewProgressItem' },
+  ReviewProgressItem: { pull_number: 'i', channels: '[]@ReviewRoundProgress', incoming_routes_pending: '?i' },
   ReviewPull: { project_id: 's', revision: 'i', snapshot_id: 's', source: 's', observed_at: 's', recorded_at: 's', pull: '@ReviewPullSummary' },
   ReviewPullDiff: { files: 'i', additions: 'i', deletions: 'i' },
   ReviewPullObservationHealth: { state: 's', checked_at: '?s', last_success_at: '?s', next_check_at: '?s', error: '?s', ci_checked_at: '?s', ci_gate_state: '?s', ci_gate_ref: '?s', ci_error: '?s', hosted_checked_at: '?s', hosted_error: '?s' },
-  ReviewPullSummary: { priority: '?b', parent_pull_number: '?i', parent_base_moved: '?b', review_size: '?u', merge_status: '?@ReviewMergeStatus', observation: '?@ReviewPullObservationHealth', queue_position: '?i', diff: '?@ReviewPullDiff', is_draft: '?b', merged_at: '?s', number: 'i', title: 's', state: 's', head_sha: 's', base_ref: 's', base_sha: 's', ci_state: 's', mergeability: 's', complete: 'b', run_count: 'i', run_counts: '@ReviewRunCounts', attempt_count: 'i', recent_runs: '[]@ReviewRunSummary', latest_attempts: '[]@ReviewAttemptSummary' },
+  ReviewPullSummary: { priority: '?b', parent_pull_number: '?i', parent_base_moved: '?b', review_size: '?@ReviewSize', merge_status: '?@ReviewMergeStatus', observation: '?@ReviewPullObservationHealth', queue_position: '?i', diff: '?@ReviewPullDiff', is_draft: '?b', merged_at: '?s', number: 'i', title: 's', state: 's', head_sha: 's', base_ref: 's', base_sha: 's', ci_state: 's', mergeability: 's', complete: 'b', run_count: 'i', run_counts: '@ReviewRunCounts', attempt_count: 'i', recent_runs: '[]@ReviewRunSummary', latest_attempts: '[]@ReviewAttemptSummary' },
   ReviewQueue: { observer: '?@ReviewObserverHealth', head_position: '?i', project_id: 's', configured: 'b', revision: 'i', snapshot_id: 's', source: 's', observed_at: 's', recorded_at: 's', items: '[]@ReviewPullSummary', cursor: '?s', has_more: 'b' },
+  ReviewQueuePriority: { pull_number: 'i', head_sha: 's', base_sha: 's', base_ref: 's' },
   ReviewQueuePrioritySettings: { project_id: 's', revision: 'i', priority_pulls: '[]i' },
+  ReviewQueuedPosition: { ahead: '?[]i', holding: '?[]i', more: '?b' },
+  ReviewRoundProgress: { submission_evidence: '?@ReviewSubmissionEvidence', activity_evidence: '?@ReviewActivityEvidence', cancelled_wait: '?@ReviewCancelledWait', wait: '?@ReviewOperationWait', queue: '?@ReviewQueuedPosition', source_retry: '?@ReviewSourceRetry', channel: 's', configured: 'b', revision: 'i', epoch: 'i', closed: 'b', minimum: 'i', maximum: 'i', maximum_unbounded: '?b', taper: 'i', used: 'i', dry: 'i', tapered: 'b', pending: 'i', pending_execution: '?i', retained_adjudication_pending: '?b', fixes_pending: '?b', pending_adjudication: '?i' },
   ReviewRunCounts: { hosted: 'i', cli: 'i', subagent: 'i', manual: 'i' },
   ReviewRunDetail: { project_id: 's', revision: 'i', snapshot_id: 's', source: 's', observed_at: 's', recorded_at: 's', pull_number: 'i', run: '@ReviewRunSummary', findings: '[]@ReviewFinding' },
   ReviewRunSummary: { current_accepted: '?i', current_pending_fixes: '?i', display_start_at: '?s', display_request_at: '?s', retained_undecided: '?i', accepted_severity: '?@ReviewAcceptedSeverity', source: 's', id: 's', pull_number: 'i', source_run_id: 's', channel: 's', head_sha: 's', reviewer: 's', scope: 's', outcome: 's', attributable: 'b', complete: 'b', started_at: 's', finished_at: 's', found: 'i', accepted: 'i', routed: 'i', finalized: 'b', fixed: 'i', coverage_limits: '[]s' },
   ReviewRuns: { project_id: 's', revision: 'i', snapshot_id: 's', source: 's', observed_at: 's', recorded_at: 's', items: '[]@ReviewRunSummary', cursor: '?s', has_more: 'b' },
   ReviewScheduling: { paused_pulls: '[]@PullScheduling', project_id: 's', revision: 'i', automatic_cli: '?b', automatic_hosted: 'b', authorizing_worker_id: '?s', updated_at: '?s', reason: '?s' },
+  ReviewSize: { pull_number: 'i', suggested_max_pr_files: '?i', max_review_files: '?i', files: '?i', remaining_files: '?i', excess_files: '?i', completed_reviews: '?i', retained_reviews: '?i', above_suggested: '?b', unavailable: '?b', message: 's' },
   ReviewSnapshot: { project_id: 's', revision: 'i', snapshot_id: 's', source: 's', observed_at: 's', recorded_at: 's' },
+  ReviewSourceCISummary: { state: 's', reason: 's', selection: 's', selected_commit_sha: 's', merge_state: 's', observed_at: 's', required: 'i', satisfied: 'i', failed: 'i', pending: 'i', unproven: 'i' },
+  ReviewSourceObservation: { repository_id: 'i', repository_name: 's', pull_number: 'i', head_sha: 's', base_sha: 's', base_ref: 's', parent_pull_number: 'i', parent_sha: 's', observed_at: 's' },
+  ReviewSourceReadiness: { unassigned_routes_pending: '?i', source_obligations_pending: '?i', project_id: 's', refresh_id: 's', source: 's', configuration_revision: 'i', policy_revision: 'i', source_observed_at: 's', evaluated_at: 's', target: '@ReviewSourceObservation', state: 's', reasons: '[]s', channels: '[]@ReviewPolicyAssessmentChannel', ci: '@ReviewSourceCISummary', review_state: '@ReviewSourceReviewState', incoming_routes_pending: '?i', incoming_routes_capacity: '?b' },
+  ReviewSourceRetry: { attempt_id: 's', observed_at: 's', retry_not_before: 's', sequence: 'i', timing_state: '?s' },
+  ReviewSourceReviewState: { state: 's', reason: 's', observed_at: 's', pull_state: 's', draft: 'b', mergeable: 's', merge_state_status: 's', review_decision: '~s', total_threads: 'i', unresolved_current: 'i', unresolved_outdated: 'i' },
+  ReviewSubmissionEvidence: { attempt_id: 's', head_sha: 's', trigger_id: 's', submitted_at: 's' },
   Worker: { id: 's', project_id: 's', name: 's', retired: '?b' },
+  WorkerContact: { worker_id: 's', attached: 'b', last_seen_at: '~s' },
   WorkerPause: { worker_id: 's', revision: 'i', paused: 'b', reason: 's' },
   WorkerPauseHistoryEntry: { worker_id: 's', revision: 'i', paused: 'b', reason: 's', actor_id: 's', actor_worker_id: 's', created_at: 's' },
+  WorkerPresence: { project_id: 's', evaluated_at: 's', observed_since: 's', complete: 'b', items: '[]@WorkerContact' },
   WorkerPrimary: { worker_id: 's', revision: 'i', job_id: 's' },
   WorkerPrimaryHistoryEntry: { worker_id: 's', revision: 'i', job_id: 's', actor_id: 's', actor_worker_id: 's', reason: 's', created_at: 's' },
   WorkerRetirement: { worker_id: 's', retired: 'b', can_retire: 'b', blockers: '@WorkerRetirementBlockerGroups' },
@@ -875,6 +1247,8 @@ export const apiShapes = {
 } as const;
 
 export interface ApiShapeTypes {
+  BackupHealth: BackupHealth;
+  BackupHealthRow: BackupHealthRow;
   ChecklistHistoryEntry: ChecklistHistoryEntry;
   ChecklistItem: ChecklistItem;
   Checkpoint: Checkpoint;
@@ -886,6 +1260,7 @@ export interface ApiShapeTypes {
   DeliveryProgress: DeliveryProgress;
   DeliverySnapshot: DeliverySnapshot;
   DeliveryWorker: DeliveryWorker;
+  HostedLaneHold: HostedLaneHold;
   InboxItem: InboxItem;
   InboxPage: InboxPage;
   InboxSnapshot: InboxSnapshot;
@@ -909,6 +1284,7 @@ export interface ApiShapeTypes {
   NoteRevision: NoteRevision;
   NoteSummary: NoteSummary;
   Presentation: Presentation;
+  PresentationModelConfig: PresentationModelConfig;
   PresentationRevision: PresentationRevision;
   PresentationSnapshot: PresentationSnapshot;
   Project: Project;
@@ -920,35 +1296,66 @@ export interface ApiShapeTypes {
   ProjectMapSummary: ProjectMapSummary;
   ProjectMetadataEvent: ProjectMetadataEvent;
   ProjectMetadataPage: ProjectMetadataPage;
+  PublicCard: PublicCard;
+  PublicChange: PublicChange;
+  PublicContent: PublicContent;
+  PublicHistory: PublicHistory;
+  PublicHistoryItem: PublicHistoryItem;
+  PublicLane: PublicLane;
+  PublicLink: PublicLink;
+  PublicReview: PublicReview;
+  PublicRound: PublicRound;
+  PublicSnapshot: PublicSnapshot;
   PullScheduling: PullScheduling;
   ReviewAcceptedSeverity: ReviewAcceptedSeverity;
+  ReviewActivityEvidence: ReviewActivityEvidence;
+  ReviewAllowanceObservation: ReviewAllowanceObservation;
   ReviewAnchor: ReviewAnchor;
   ReviewAttemptItem: ReviewAttemptItem;
   ReviewAttemptSummary: ReviewAttemptSummary;
   ReviewAttempts: ReviewAttempts;
+  ReviewCancelledWait: ReviewCancelledWait;
   ReviewFinding: ReviewFinding;
   ReviewFindingRoute: ReviewFindingRoute;
+  ReviewFrontChannel: ReviewFrontChannel;
+  ReviewFrontSourceProgress: ReviewFrontSourceProgress;
+  ReviewFronts: ReviewFronts;
   ReviewGroup: ReviewGroup;
   ReviewMergeStatus: ReviewMergeStatus;
   ReviewObserverHealth: ReviewObserverHealth;
+  ReviewOperationWait: ReviewOperationWait;
   ReviewOperationalProof: ReviewOperationalProof;
   ReviewPolicyAssessment: ReviewPolicyAssessment;
   ReviewPolicyAssessmentChannel: ReviewPolicyAssessmentChannel;
+  ReviewProgress: ReviewProgress;
+  ReviewProgressItem: ReviewProgressItem;
   ReviewPull: ReviewPull;
   ReviewPullDiff: ReviewPullDiff;
   ReviewPullObservationHealth: ReviewPullObservationHealth;
   ReviewPullSummary: ReviewPullSummary;
   ReviewQueue: ReviewQueue;
+  ReviewQueuePriority: ReviewQueuePriority;
   ReviewQueuePrioritySettings: ReviewQueuePrioritySettings;
+  ReviewQueuedPosition: ReviewQueuedPosition;
+  ReviewRoundProgress: ReviewRoundProgress;
   ReviewRunCounts: ReviewRunCounts;
   ReviewRunDetail: ReviewRunDetail;
   ReviewRunSummary: ReviewRunSummary;
   ReviewRuns: ReviewRuns;
   ReviewScheduling: ReviewScheduling;
+  ReviewSize: ReviewSize;
   ReviewSnapshot: ReviewSnapshot;
+  ReviewSourceCISummary: ReviewSourceCISummary;
+  ReviewSourceObservation: ReviewSourceObservation;
+  ReviewSourceReadiness: ReviewSourceReadiness;
+  ReviewSourceRetry: ReviewSourceRetry;
+  ReviewSourceReviewState: ReviewSourceReviewState;
+  ReviewSubmissionEvidence: ReviewSubmissionEvidence;
   Worker: Worker;
+  WorkerContact: WorkerContact;
   WorkerPause: WorkerPause;
   WorkerPauseHistoryEntry: WorkerPauseHistoryEntry;
+  WorkerPresence: WorkerPresence;
   WorkerPrimary: WorkerPrimary;
   WorkerPrimaryHistoryEntry: WorkerPrimaryHistoryEntry;
   WorkerRetirement: WorkerRetirement;

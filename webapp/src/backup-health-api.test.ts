@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { Api } from './api';
 afterEach(() => vi.unstubAllGlobals());
-it('uses one bounded scoped GET for backup status and rejects unexpected private fields', async () => {
+it('uses one bounded scoped GET for backup status and ignores fields a newer service adds', async () => {
   vi.stubGlobal('location', { origin: 'https://service.example' });
   const project = { id: 'project_one', name: 'One', github_repository_id: 1, repository: 'owner/repo' };
   let value: unknown = { version: 1, checked_at: '2026-10-23T10:00:00Z', local: { state: 'healthy' }, offsite: [] };
@@ -37,9 +37,11 @@ it('uses one bounded scoped GET for backup status and rejects unexpected private
     value = {
       version: 1,
       checked_at: '2026-10-23T10:00:00Z',
-      local: { state: 'healthy', destination: '/private/storage' },
+      local: { state: 'healthy', added_later: true },
       offsite: [],
     };
+    expect((await api.backupHealth()).local.state).toBe('healthy');
+    value = { version: 1, checked_at: '2026-10-23T10:00:00Z', local: { state: 'healthy' } };
     await expect(api.backupHealth()).rejects.toMatchObject({ code: 'invalid_response' });
   } finally {
     api.close();

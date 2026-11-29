@@ -1,17 +1,8 @@
 import { sessionExpiry } from './browser-session';
+import { conforms } from './shape';
+import type { WorkerPresence } from './generated/api-types';
 
-export interface WorkerContact {
-  worker_id: string;
-  attached: boolean;
-  last_seen_at: string | null;
-}
-export interface WorkerPresence {
-  project_id: string;
-  evaluated_at: string;
-  observed_since: string;
-  complete: boolean;
-  items: WorkerContact[];
-}
+export type { WorkerContact, WorkerPresence } from './generated/api-types';
 export function presenceWorkers(value: unknown): value is string[] {
   return (
     Array.isArray(value) &&
@@ -25,31 +16,18 @@ export function presenceWorkers(value: unknown): value is string[] {
 export function presenceSelection(workers: string[]): string[] {
   return [...workers].sort().slice(0, 100);
 }
-function object(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-// Required fields only; fields added by a newer service are accepted.
-function fields(value: Record<string, unknown>, names: string[]) {
-  return names.every((name) => Object.hasOwn(value, name));
-}
 export function validWorkerPresence(value: unknown, project: string, workers: string[]): value is WorkerPresence {
   if (
-    !object(value) ||
-    !fields(value, ['project_id', 'evaluated_at', 'observed_since', 'complete', 'items']) ||
+    !conforms(value, 'WorkerPresence') ||
     value.project_id !== project ||
     !sessionExpiry(value.evaluated_at) ||
     !sessionExpiry(value.observed_since) ||
-    typeof value.complete !== 'boolean' ||
-    !Array.isArray(value.items) ||
     value.items.length !== workers.length
   )
     return false;
   return value.items.every(
     (item, index) =>
-      object(item) &&
-      fields(item, ['worker_id', 'attached', 'last_seen_at']) &&
       item.worker_id === workers[index] &&
-      typeof item.attached === 'boolean' &&
       (item.last_seen_at === null ? !item.attached : !!sessionExpiry(item.last_seen_at)),
   );
 }

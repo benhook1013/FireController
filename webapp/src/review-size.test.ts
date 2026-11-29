@@ -48,6 +48,9 @@ describe('optional PR size context', () => {
     expect(
       validReviewSize({ pull_number: 7, unavailable: true, message: 'PR size information is unavailable.' }, 7),
     ).toBe(true);
-    expect(validReviewSize({ pull_number: 7, unavailable: true, held: true, message: 'Unavailable.' }, 7)).toBe(false);
+    expect(validReviewSize({ pull_number: 7, unavailable: true, added_later: true, message: 'Unavailable.' }, 7)).toBe(
+      true,
+    );
+    expect(validReviewSize({ pull_number: 8, unavailable: true, message: 'Unavailable.' }, 7)).toBe(false);
   });
 });

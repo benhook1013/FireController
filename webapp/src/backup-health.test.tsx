@@ -33,16 +33,16 @@ describe('private recorded backup status', () => {
     expect(html).not.toContain('OneDrive');
     expect(html).toContain('could not be checked');
   });
-  it('rejects unexpected private payloads, invalid states and unbounded reports', () => {
+  it('rejects invalid states, labels and timestamps but accepts added fields', () => {
     for (const bad of [
-      { ...health, path: '/private' },
-      { ...health, local: { state: 'healthy', destination: '/private' } },
       { ...health, offsite: [{ label: 'x', state: 'success' }] },
       { ...health, offsite: [{ label: 'x\nsecret', state: 'healthy' }] },
-      { ...health, offsite: Array(9).fill(health.offsite[0]) },
+      { ...health, offsite: [{ state: 'healthy' }] },
       { ...health, checked_at: 'bad' },
+      { ...health, version: 2 },
     ])
       expect(validBackupHealth(bad)).toBe(false);
+    expect(validBackupHealth({ ...health, added_later: 1, local: { ...health.local, added_later: 1 } })).toBe(true);
   });
   it('dismisses outside interaction and Escape without closing on inside clicks', () => {
     class TestNode {}

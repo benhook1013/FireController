@@ -25,9 +25,7 @@ const enumsModule = "../api-enums"
 
 var enumNames = []string{"JobStatus", "NoteKind", "NoteStatus", "ProjectMapKind", "ReviewAttemptState", "ReviewChannel", "ReviewOutcome"}
 
-var externals = map[string]external{
-	"internal/reviewsize.Assessment": {TS: "ReviewSize", From: "../review-size"},
-}
+var externals = map[string]external{}
 
 const (
 	reviewState   = "'open'|'merged'|'closed'|'unknown'"
@@ -146,4 +144,40 @@ var roots = []root{
 	{TS: "ReviewAnchor", Pkg: "internal/reviewexec", Go: "Anchor"},
 	{TS: "ReviewPolicyAssessmentChannel", Pkg: "internal/reviewexec", Go: "PolicyAssessmentChannel", Fields: map[string]string{"channel": "'cli'|'hosted'"}},
 	{TS: "ReviewPolicyAssessment", Pkg: "internal/reviewexec", Go: "PolicyAssessment", Fields: map[string]string{"source": "'captured_comparison'", "state": "'sufficient'|'held'|'unconfigured'"}},
+	// Module-owned views.
+	{TS: "ReviewSize", Pkg: "internal/reviewsize", Go: "Assessment"},
+	{TS: "BackupHealthRow", Pkg: "internal/backuphealth", Go: "Row", Fields: map[string]string{"state": "import('../backup-health-model').BackupState"}},
+	{TS: "BackupHealth", Pkg: "internal/backuphealth", Go: "Snapshot"},
+	{TS: "WorkerContact", Pkg: "internal/core", Go: "WorkerPresenceItem"},
+	{TS: "WorkerPresence", Pkg: "internal/core", Go: "WorkerPresence"},
+	{TS: "ReviewFronts", Pkg: "internal/reviewexec", Go: "FrontSnapshot"},
+	{TS: "ReviewFrontSourceProgress", Pkg: "internal/reviewexec", Go: "FrontSourceProgress"},
+	{TS: "ReviewQueuePriority", Pkg: "internal/reviewexec", Go: "FrontQueuePriority"},
+	{TS: "ReviewFrontChannel", Pkg: "internal/reviewexec", Go: "FrontChannel"},
+	{TS: "ReviewSourceReviewState", Pkg: "internal/reviewexec", Go: "SourceReviewStateSummary"},
+	{TS: "ReviewSourceReadiness", Pkg: "internal/reviewexec", Go: "SourceReadinessAssessment"},
+	{TS: "ReviewQueuedPosition", Pkg: "internal/reviewexec", Go: "QueuedReviewPosition"},
+	{TS: "HostedLaneHold", Pkg: "internal/reviewexec", Go: "HostedLaneHold"},
+	{TS: "ReviewRoundProgress", Pkg: "internal/reviewexec", Go: "RoundProgressChannel"},
+	{TS: "ReviewCancelledWait", Pkg: "internal/reviewexec", Go: "CancelledWait"},
+	{TS: "ReviewProgressItem", Pkg: "internal/reviewexec", Go: "RoundProgressItem"},
+	{TS: "ReviewProgress", Pkg: "internal/reviewexec", Go: "RoundProgress"},
+	{TS: "ReviewActivityEvidence", Pkg: "internal/reviewexec", Go: "ActivityEvidence"},
+	{TS: "ReviewSubmissionEvidence", Pkg: "internal/reviewexec", Go: "SubmissionEvidence"},
+	{TS: "ReviewSourceRetry", Pkg: "internal/reviewexec", Go: "SourceRetry"},
+	{TS: "PublicLink", Pkg: "internal/publicsitemodel", Go: "Link"},
+	{TS: "PublicCard", Pkg: "internal/publicsitemodel", Go: "Card"},
+	{TS: "PublicLane", Pkg: "internal/publicsitemodel", Go: "WorkerLane"},
+	{TS: "PublicRound", Pkg: "internal/publicsitemodel", Go: "PublicRound"},
+	{TS: "PublicReview", Pkg: "internal/publicsitemodel", Go: "PublicReview"},
+	{TS: "PublicContent", Pkg: "internal/publicsitemodel", Go: "Content"},
+	{TS: "PublicSnapshot", Pkg: "internal/publicsite", Go: "Snapshot"},
+	{TS: "PublicChange", Pkg: "internal/publicsite", Go: "PublicEvent"},
+	{TS: "PublicHistoryItem", Pkg: "internal/publicsite", Go: "HistoryItem"},
+	{TS: "PublicHistory", Pkg: "internal/publicsite", Go: "History"},
+	{TS: "ReviewSourceObservation", Pkg: "internal/reviewexec", Go: "SourceObservation"},
+	{TS: "ReviewSourceCISummary", Pkg: "internal/reviewexec", Go: "SourceCISummary"},
+	{TS: "ReviewOperationWait", Pkg: "internal/reviewexec", Go: "OperationWait"},
+	{TS: "PresentationModelConfig", Pkg: "internal/presentationmodel", Go: "Config"},
+	{TS: "ReviewAllowanceObservation", Pkg: "internal/reviewexec", Go: "AllowanceObservation"},
 }

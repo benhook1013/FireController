@@ -1,14 +1,9 @@
 export type BackupState = 'healthy' | 'running' | 'failed' | 'overdue' | 'unconfigured' | 'unknown';
-export interface BackupHealthRow {
-  state: BackupState;
-  last_success_at?: string;
-  last_attempt_at?: string;
-  reason?: string;
-}
-export interface BackupHealth {
-  version: 1;
-  checked_at: string;
-  local: BackupHealthRow;
+import { conforms } from './shape';
+import type { BackupHealth as BackupHealthWire, BackupHealthRow } from './generated/api-types';
+
+export type { BackupHealthRow };
+export interface BackupHealth extends BackupHealthWire {
   offsite: Array<BackupHealthRow & { label: string }>;
 }
 
@@ -23,37 +18,30 @@ function stamp(value: unknown): value is string {
   );
 }
 const states = new Set(['healthy', 'running', 'failed', 'overdue', 'unconfigured', 'unknown']);
-function row(value: unknown, offsite = false): boolean {
+function row(value: BackupHealthRow, offsite = false): boolean {
   return (
-    object(value) &&
-    typeof value.state === 'string' &&
     states.has(value.state) &&
-    Object.keys(value).every((key) =>
-      ['state', 'last_success_at', 'last_attempt_at', 'reason', ...(offsite ? ['label'] : [])].includes(key),
-    ) &&
     (value.last_success_at === undefined || stamp(value.last_success_at)) &&
     (value.last_attempt_at === undefined || stamp(value.last_attempt_at)) &&
-    (value.reason === undefined || (typeof value.reason === 'string' && /^[a-z][a-z0-9_]{0,79}$/.test(value.reason))) &&
+    (value.reason === undefined || /^[a-z][a-z0-9_]{0,79}$/.test(value.reason)) &&
     (!offsite ||
-      (typeof value.label === 'string' &&
+      (value.label !== undefined &&
         value.label.trim() === value.label &&
         value.label.length > 0 &&
-        new TextEncoder().encode(value.label).length <= 80 &&
         !/[\p{C}]/u.test(value.label)))
   );
 }
+// Version 1 is the only layout this view reads; added fields are accepted.
 export function validBackupHealth(value: unknown): value is BackupHealth {
   return (
-    object(value) &&
-    Object.keys(value).length === 4 &&
+    conforms(value, 'BackupHealth') &&
     value.version === 1 &&
     stamp(value.checked_at) &&
     row(value.local) &&
-    Array.isArray(value.offsite) &&
-    value.offsite.length <= 8 &&
     value.offsite.every((item) => row(item, true))
   );
 }
+
 export function backupHeadline(
   health: BackupHealth | undefined,
   unavailable: boolean,
