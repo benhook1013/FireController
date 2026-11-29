@@ -965,8 +965,7 @@ try {
   const cliSourceLane = sourceRow.getByRole('region',{name:'CLI CodeRabbit',exact:true});
   await expect(hostedSourceLane.getByText('Queued',{exact:true})).toBeVisible();
   await expect(hostedSourceLane).not.toContainText('GitHub rate limit');
-  await expect(cliSourceLane.getByText('Check attempt',{exact:true})).toHaveAttribute('title', /GitHub rate limit. The review did not start./u);
-  await expect(cliSourceLane).not.toContainText('GitHub rate limit');
+  await expect(cliSourceLane.getByText('Last stop · GitHub rate limit',{exact:true})).toHaveAttribute('title', /GitHub rate limit. The review did not start./u);
   const queuedLane = page.locator('#review-pr-32').getByRole('region',{name:'Hosted CodeRabbit',exact:true});
   const queuedBadge = queuedLane.getByRole('button',{name:'hosted execution: Queued',exact:true});
   const queuedDetails = queuedLane.getByRole('tooltip');
@@ -1119,10 +1118,10 @@ try {
   checkpoint = 'result-completed-count';
   await expect(resultCLI.locator('.review-lane-heading')).toContainText('0 runs');
   checkpoint = 'result-no-legacy-label';
-  await expect(resultCLI).not.toContainText(/Previous attempt|Capture retained/u);
+  await expect(resultCLI).not.toContainText(/Previous attempt/u);
   // Process attention is separate from the captured partial result's adjudication.
   checkpoint = 'result-process-attention';
-  await expect(resultCLI.getByLabel('cli current review state', {exact:true}).locator('.review-attempt-state')).toHaveText('Check attempt');
+  await expect(resultCLI.getByLabel('cli current review state', {exact:true}).locator('.review-attempt-state')).toHaveText('Last stop · Capture retained');
   const partialLink = resultCLI.getByRole('link',{name:/^Open cli run live-cli-partial: 3\/\?\/\? .*Partial review/});
   checkpoint = 'result-partial-link';
   await expect(partialLink).toHaveCount(1);
