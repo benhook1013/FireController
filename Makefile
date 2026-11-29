@@ -12,7 +12,7 @@ ORDINARY_BUDGET_TESTS := $(REVIEW_TRANSFER_BUDGET_TEST)|$(ADOPTION_OBLIGATIONS_B
 COHORT_INTEGRATION_TESTS := TestLifecycleBatchedCohortDoesNotCreditLateWatch|TestLifecycleBatchedCohortStopsPartnerAfterProviderLimit|TestLifecycleCohortRealProviderPublication|TestLifecycleMetadataPairActualProviderPublication|TestLifecycleMetadataQualificationActualProvider|TestLifecycleRequiredCIBatchActualPublication|TestLifecycleSuiteQualificationLimitPreservesCooldownAndEvidence|TestLifecycleSuiteQualificationUsesActualCredentialAndReservation
 ACTIONLINT ?= $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-.PHONY: check workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-check browser-build smoke browser-smoke legacyimport migration-smoke source-converter-check offsite-smoke
+.PHONY: check workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke legacyimport migration-smoke source-converter-check offsite-smoke
 
 check: workflow-check ci-selection-check browser-check fmt-check test docs-check source-converter-check
 
@@ -78,7 +78,13 @@ migration-smoke:
 docs-check:
 	npm run docs:check
 
+# Regenerate webapp/src/generated/api-types.ts from the Go response structs.
+# go test ./tools/browsertypes fails while the committed output is stale.
+browser-types:
+	$(GO) run ./tools/browsertypes
+
 browser-check:
+	$(GO) test -count=1 ./tools/browsertypes
 	npm --prefix webapp run check
 
 browser-build:
