@@ -149,9 +149,16 @@ func TestContinuityValidatesCurrentBasisAndNativeProjectActor(t *testing.T) {
 				t.Fatal(err)
 			}
 			current := schedulingRecord{Scheduling: Scheduling{ProjectID: "test-project", Revision: 2, AutomaticHosted: true}, actor: "test-actor"}
-			ok, err := automaticChannelContinuous(t.Context(), tx, Run{ProjectID: "test-project", Channel: "hosted"}, 1, "test-actor", current)
+			ok, err := automaticChannelContinuous(t.Context(), tx, Run{ProjectID: "test-project", Channel: "hosted", State: "selected", OperationID: "review_operation_legacy"}, 1, "test-actor", current)
 			if ok != tc.valid || tc.valid != (err == nil) {
 				t.Fatalf("continuity: got %v %v; expected valid=%v", ok, err, tc.valid)
+			}
+			if tc.name == "legacy-hosted" {
+				queued := Run{ProjectID: "test-project", Channel: "hosted", State: "queued"}
+				allowed, err := automaticChannelContinuous(t.Context(), tx, queued, 1, "test-actor", current)
+				if allowed || err != nil {
+					t.Fatalf("unselected legacy history must not grant continuity: %v %v", allowed, err)
+				}
 			}
 		})
 	}
