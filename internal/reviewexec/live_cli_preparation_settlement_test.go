@@ -165,4 +165,17 @@ func TestUnusedCLIPreparationConfirmsExactCommittedSettlement(t *testing.T) {
 	if !f.e.unusedCLISettlementCommitted(t.Context(), original, a, proposed) {
 		t.Fatal("exact committed settlement could not be confirmed")
 	}
+	queued := roundOperation(t, f, request.ID)
+	successor, err := f.e.startAttempt(t.Context(), queued.ProjectID, queued.ID, 0, queued.Revision)
+	if err != nil || successor.ID == "" || successor.ID == a.ID {
+		t.Fatal("ordinary queued work did not receive its own claim", err)
+	}
+	if !f.e.unusedCLISettlementCommitted(t.Context(), original, a, proposed) {
+		t.Fatal("exact committed settlement could not be confirmed after the next normal claim")
+	}
+	current := roundOperation(t, f, request.ID)
+	if current.State != "preparing" || current.AttemptID != successor.ID || current.Revision != queued.Revision+1 {
+		t.Fatal("read-only proof changed the successor claim", current)
+	}
+
 }

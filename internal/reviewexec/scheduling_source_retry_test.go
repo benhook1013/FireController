@@ -479,23 +479,37 @@ func TestAutomaticSourceRetryIgnoresEarlierAcceptanceWithFutureTimestamp(t *test
 	}
 }
 
-func TestAutomaticInitialReadCanResumeAfterCancelledInterveningIntent(t *testing.T) {
-	f := schedulingFixtureWithQueue(t, []int64{2})
-	schedulingEnable(t, f, 0, true)
-	schedulingGenerate(t, f, true)
-	original := schedulingLatest(t, f)
-	recovery0030Claim(t, f, original.ID)
-	intervening := f.enqueue(t, attemptProject, "intervening-operation", "hosted", 2, 1)
-	scope := selectionScope(t, f, attemptProject, f.writer, "write")
-	if _, err := f.e.ControlOperation(t.Context(), scope, "cancel-intervening-operation", intervening.ID, OperationControl{ExpectedRevision: 1, Action: "cancel"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.e.RecoverReviewRuns(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	selectionNext(t, f, &refreshTestReader{})
-	got := selectionRead(t, f, original.ID)
-	if got.State != "selected" || got.OperationID == "" || got.OperationID == intervening.ID {
-		t.Fatalf("proven unfinished initial read did not resume: %+v", got)
+func TestAutomaticInitialReadHonorsInterveningIntent(t *testing.T) {
+	for _, withIntervening := range []bool{false, true} {
+		name := "no-intervening"
+		if withIntervening {
+			name = "cancelled-intervening"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := schedulingFixtureWithQueue(t, []int64{2})
+			schedulingEnable(t, f, 0, true)
+			schedulingGenerate(t, f, true)
+			original := schedulingLatest(t, f)
+			recovery0030Claim(t, f, original.ID)
+			if withIntervening {
+				intervening := f.enqueue(t, attemptProject, "intervening-operation", "hosted", 2, 1)
+				scope := selectionScope(t, f, attemptProject, f.writer, "write")
+				if _, err := f.e.ControlOperation(t.Context(), scope, "cancel-intervening-operation", intervening.ID, OperationControl{ExpectedRevision: 1, Action: "cancel"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.e.RecoverReviewRuns(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			selectionNext(t, f, &refreshTestReader{})
+			got := selectionRead(t, f, original.ID)
+			if withIntervening {
+				if got.State != "held" || got.Reason != "selection_superseded" || got.OperationID != "" {
+					t.Fatalf("later cancelled intent did not fence recovery: %+v", got)
+				}
+			} else if got.State != "selected" || got.OperationID == "" {
+				t.Fatalf("proven unfinished initial read did not resume: %+v", got)
+			}
+		})
 	}
 }

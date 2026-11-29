@@ -63,13 +63,19 @@ func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
 		return closeErr
 	}
 	// A genuine project scheduling event must have a projection at least
-	// as new. Only projects with no retained history default to revision zero.
+	// as new. Its revision must also increase in each project's journal
+	// order, independently of other projects and event families.
 	var ahead bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events e
+	err = tx.QueryRowContext(ctx, `WITH scheduling_journal AS (
+		SELECT e.*, lag(e.revision) OVER (PARTITION BY e.project_id ORDER BY e.sequence) AS previous_revision
+		FROM events e
+		WHERE e.event_type='review.scheduling_updated' OR
+			(typeof(e.event_type)='blob' AND CAST(e.event_type AS TEXT)='review.scheduling_updated')
+	) SELECT EXISTS(SELECT 1 FROM scheduling_journal e
 		LEFT JOIN review_scheduling s ON s.project_id=e.project_id
-		WHERE (e.event_type='review.scheduling_updated' OR
-			(typeof(e.event_type)='blob' AND CAST(e.event_type AS TEXT)='review.scheduling_updated'))
-		AND (typeof(e.event_type)<>'text' OR typeof(e.resource_id)<>'text' OR typeof(e.revision)<>'integer' OR e.resource_id<>e.project_id OR s.project_id IS NULL OR e.revision>s.revision))`).Scan(&ahead)
+		WHERE typeof(e.event_type)<>'text' OR typeof(e.resource_id)<>'text'
+			OR typeof(e.revision)<>'integer' OR e.revision<1 OR e.resource_id<>e.project_id
+			OR s.project_id IS NULL OR e.revision>s.revision OR e.revision<=e.previous_revision)`).Scan(&ahead)
 	if err != nil {
 		return err
 	}
