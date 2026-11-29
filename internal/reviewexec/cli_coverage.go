@@ -7,6 +7,12 @@ import (
 	"time"
 )
 
+// Dirty comparison proof is a typed pre-dispatch refusal, distinct from
+// a query or storage failure whose outcome cannot be classified.
+type dirtyComparisonProofError struct{ error }
+
+func (e *dirtyComparisonProofError) Unwrap() error { return e.error }
+
 func validCoverageSource(current SourcePlan) bool {
 	observed, err := time.Parse(time.RFC3339Nano, current.ObservedAt)
 	return err == nil && !observed.IsZero() && current.SourceReason == "" && current.Repository.ID > 0 && repository.MatchString(current.Repository.FullName) && current.Repository.DefaultBranch != "" && safeText(current.Repository.DefaultBranch, 256) &&
@@ -83,7 +89,7 @@ func channelProgress(ctx context.Context, tx *sql.Tx, project string, repository
 		return ComparisonState{}, err
 	}
 	if dirty {
-		return ComparisonState{}, &automaticProjectStateError{adjudicationStorageError()}
+		return ComparisonState{}, &dirtyComparisonProofError{&automaticProjectStateError{adjudicationStorageError()}}
 	}
 	c, err := readRoundControl(ctx, tx, project, number, channel)
 	if err != nil {
