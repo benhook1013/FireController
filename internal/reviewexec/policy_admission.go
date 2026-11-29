@@ -49,12 +49,15 @@ func (e *Engine) currentExecutionContext(ctx context.Context, tx *sql.Tx, operat
 	return e.executionContext(ctx, tx, operation, false)
 }
 
-// A cooldown is retained negative evidence, not admission. Project pause may
-// delay its retry without discarding it; all other authority checks still apply.
+// A cooldown is retained negative evidence, not admission. Project or pull
+// pause may delay its retry without discarding it; other authority checks still apply.
 func (e *Engine) executionContext(ctx context.Context, tx *sql.Tx, operation Operation, retainCooldown bool) (ExecutionContext, error) {
 	result := ExecutionContext{Operation: operation}
 	if err := requirePullScheduling(ctx, tx, operation.ProjectID, operation.PullNumber); err != nil {
-		return ExecutionContext{}, err
+		var pause *core.Error
+		if !retainCooldown || operation.Channel != "hosted" || !errors.As(err, &pause) || pause.Code != "pull_scheduling_paused" {
+			return ExecutionContext{}, err
+		}
 	}
 	if err := e.requireAutomaticOperation(ctx, tx, operation); err != nil {
 		return ExecutionContext{}, err

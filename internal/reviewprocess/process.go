@@ -193,6 +193,12 @@ func (r *Runner) RetireUsagePermit(workspace reviewworkspace.Workspace, usage Us
 // A returned capture is raw evidence for a caller-owned private journal; this
 // package does not classify success from exit status or inspect provider data.
 func (r *Runner) Review(ctx context.Context, workspace reviewworkspace.Workspace) (Capture, error) {
+	return r.ReviewWithStartGuard(ctx, workspace, nil)
+}
+
+// ReviewWithStartGuard runs the caller's last authorization check after
+// workspace verification and before handing off to the local process runner.
+func (r *Runner) ReviewWithStartGuard(ctx context.Context, workspace reviewworkspace.Workspace, guard func(context.Context) error) (Capture, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return Capture{}, processError("process_failed", false)
 	}
@@ -216,6 +222,11 @@ func (r *Runner) Review(ctx context.Context, workspace reviewworkspace.Workspace
 	defer cancel()
 	if commandCtx.Err() != nil {
 		return Capture{}, processError("process_failed", false)
+	}
+	if guard != nil {
+		if err := guard(commandCtx); err != nil {
+			return Capture{}, err
+		}
 	}
 	result := r.run(commandCtx, workspace.Directory, []string{"review", "--agent", "--committed", "--base", workspace.ComparisonRef}, maxReviewOutput, maxErrorOutput)
 	if err := r.manager.Verify(ctx, workspace); err != nil {

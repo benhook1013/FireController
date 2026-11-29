@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -207,11 +208,11 @@ func (e *Engine) probeCLIPauseSettlement(ctx context.Context, w *cliPauseNoStart
 
 func validateCLIPauseNoStartRecord(ctx context.Context, q EvidenceQuery, o Operation, a Attempt) error {
 	var body sql.NullString
-	var actor, revision, eventType any
+	var actor, revision, eventType, sequence any
 	var count int64
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END,
-		actor_id,revision,event_type,count(*) OVER() FROM events WHERE project_id=? AND resource_id=? AND
-		(event_type=? OR (typeof(event_type)='blob' AND CAST(event_type AS TEXT)=?))`, o.ProjectID, a.ID, cliPauseNoStartEvent, cliPauseNoStartEvent).Scan(&body, &actor, &revision, &eventType, &count)
+		actor_id,revision,event_type,sequence,count(*) OVER() FROM events WHERE project_id=? AND resource_id=? AND
+		(event_type=? OR (typeof(event_type)='blob' AND CAST(event_type AS TEXT)=?))`, o.ProjectID, a.ID, cliPauseNoStartEvent, cliPauseNoStartEvent).Scan(&body, &actor, &revision, &eventType, &sequence, &count)
 	if errors.Is(err, sql.ErrNoRows) {
 		return waitUnavailable()
 	}
@@ -222,6 +223,35 @@ func validateCLIPauseNoStartRecord(ctx context.Context, q EvidenceQuery, o Opera
 	if count != 1 || actor != o.ActorID || revision != a.Revision || eventType != cliPauseNoStartEvent || !body.Valid ||
 		json.Unmarshal([]byte(body.String), &proof) != nil || encoded(proof) != body.String ||
 		proof.OperationID != o.ID || proof.PauseRevision < 1 {
+		return waitUnavailable()
+	}
+	witness, ok := sequence.(int64)
+	if !ok || witness < 1 {
+		return waitUnavailable()
+	}
+	pull := strconv.FormatInt(o.PullNumber, 10)
+	pauseRev := strconv.FormatInt(proof.PauseRevision, 10)
+	var kind, resource, pauseRevision, pauseActor, pauseSequence any
+	var pauseBody sql.NullString
+	var pauseCount int64
+	err = q.QueryRowContext(ctx, `SELECT event_type,resource_id,revision,actor_id,sequence,
+		CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END,count(*) OVER()
+		FROM events WHERE project_id=?
+		AND event_type IN ('review.pull_scheduling_updated',CAST('review.pull_scheduling_updated' AS BLOB))
+		AND resource_id IN (?,CAST(? AS BLOB))
+		AND (revision=? OR (typeof(revision)='blob' AND CAST(revision AS TEXT)=?))`,
+		o.ProjectID, pull, pull, proof.PauseRevision, pauseRev).Scan(&kind, &resource, &pauseRevision, &pauseActor, &pauseSequence, &pauseBody, &pauseCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return waitUnavailable()
+	}
+	if err != nil {
+		return err
+	}
+	at, seqOK := pauseSequence.(int64)
+	pa, actorOK := pauseActor.(string)
+	if pauseCount != 1 || kind != "review.pull_scheduling_updated" || resource != pull ||
+		pauseRevision != proof.PauseRevision || !seqOK || at < 1 || at >= witness ||
+		!actorOK || !identifier.MatchString(pa) || !validPullSchedulingPayload(pauseBody, o.PullNumber, true) {
 		return waitUnavailable()
 	}
 	return nil

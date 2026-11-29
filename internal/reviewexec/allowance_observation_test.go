@@ -37,6 +37,27 @@ func cooldownObservationFixture(t *testing.T) (*attemptFixture, Attempt, HostedA
 	return f, a, in
 }
 
+func TestHostedPauseRetainsExactNegativeCooldownWithoutAdmission(t *testing.T) {
+	f, attempt, input := cooldownObservationFixture(t)
+	zero, paused := int64(0), true
+	if _, err := f.e.ConfigurePullScheduling(t.Context(), f.scope(t, attemptProject, f.writer, false), "pause-live-cooldown", input.Anchor.PullNumber, PullSchedulingRequest{ExpectedRevision: &zero, Paused: &paused}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.RecordHostedCooldown(t.Context(), attemptProject, attempt.ID, attempt.Revision, input); err != nil {
+		t.Fatal("retaining the original negative observation while paused:", err)
+	}
+	if _, err := f.e.ExecutionContext(t.Context(), attemptProject, attempt.OperationID); err == nil {
+		t.Fatal("retention removed the ordinary pause check")
+	}
+	if _, err := f.e.ScheduleHostedCooldown(t.Context(), attemptProject, attempt.ID, attempt.Revision); err != nil {
+		t.Fatal("scheduling the retained cooldown:", err)
+	}
+	got, err := f.e.ReadOperation(t.Context(), f.scope(t, attemptProject, f.writer, false), attempt.OperationID)
+	if err != nil || got.State != "queued" || got.Wait == nil {
+		t.Fatal("original request did not keep its cooldown", got, err)
+	}
+}
+
 func TestHeldAllowanceSQLReadHTTPReplayAndValidation(t *testing.T) {
 	for _, channel := range []string{"cli", "hosted"} {
 		t.Run(channel, func(t *testing.T) {

@@ -133,6 +133,31 @@ func usageJSON(repository, organization string, remaining, limit, full, rolling 
 	return fmt.Sprintf(`{"type":"status","phase":"usage","status":"complete","organization":%q,"includedReviews":{"state":"available","repository":%q,"remaining":%d,"limit":%d,"fullCapacityInMs":%d,"rollingWindowMs":%d},"billingPeriod":{"state":"available","usageBillingStatus":"inactive"}}`, organization, repository, remaining, limit, full, rolling)
 }
 
+func TestReviewStartGuardRefusesBeforeProcess(t *testing.T) {
+	f := newProcessFixture(t)
+	log := filepath.Join(f.dir, "started.log")
+	script := fmt.Sprintf(`if [ "$1" = usage ]; then printf '%%s' %q; else echo started > %q; fi`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), log)
+	r := f.runner(t, script)
+	if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	refused := fmt.Errorf("start refused by final check")
+	checks := 0
+	capture, err := r.ReviewWithStartGuard(t.Context(), f.workspace, func(context.Context) error {
+		checks++
+		return refused
+	})
+	if err != refused || capture.Started || checks != 1 {
+		t.Fatalf("final check did not refuse before start: checks=%d started=%t err=%v", checks, capture.Started, err)
+	}
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Fatalf("unexpected process marker: %v", err)
+	}
+	if _, err := r.Review(t.Context(), f.workspace); !errorCode(err, "permit_required") {
+		t.Fatalf("refused launch reused its permit: %v", err)
+	}
+}
+
 func TestUsageAndReviewUseExactCommandsAndClosedEnvironment(t *testing.T) {
 	f := newProcessFixture(t)
 	log := filepath.Join(f.dir, "invocations.log")
