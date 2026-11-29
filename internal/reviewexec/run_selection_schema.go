@@ -79,7 +79,11 @@ func requireUnquarantinedSelectionLink(ctx context.Context, q EvidenceQuery, pro
 		  SELECT 1 FROM review_selections s
 		  WHERE s.project_id=? AND s.reason='linked_selection_quarantined'
 		  AND NOT EXISTS (SELECT 1 FROM review_selection_quarantine d
-		    WHERE d.project_id=s.project_id AND d.selection_id=s.id))`, project).Scan(&unproved); err != nil {
+		    WHERE d.project_id=s.project_id AND d.selection_id=s.id
+            AND typeof(d.original_operation_id)='text'
+            AND length(CAST(d.original_operation_id AS BLOB)) BETWEEN 1 AND 128
+            AND length(CAST(d.original_operation_id AS BLOB))=length(d.original_operation_id)
+            AND d.original_operation_id NOT GLOB '*[^A-Za-z0-9_-]*'))`, project).Scan(&unproved); err != nil {
 			return err
 		}
 		if unproved {

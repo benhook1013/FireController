@@ -54,12 +54,13 @@ func TestAutomaticSourceHoldRetainsOnlyItsBoundPullSchedulingBasis(t *testing.T)
 			if got.State != "held" || got.Reason != "source_fetch_timeout" || got.OperationID != "" || reader.calls.Load() != 1 {
 				t.Fatalf("source hold changed: %+v; reads=%d", got, reader.calls.Load())
 			}
-			var accepted, settled string
-			if err := f.store.DB().QueryRow(`SELECT basis_sha256,settled_basis_sha256 FROM review_automatic_selections WHERE selection_id=?`, receipt.ID).Scan(&accepted, &settled); err != nil {
+			var accepted, settled, pullBasis string
+			var pull int64
+			if err := f.store.DB().QueryRow(`SELECT basis_sha256,settled_basis_sha256,pull_number,pull_basis_sha256 FROM review_automatic_selections WHERE selection_id=?`, receipt.ID).Scan(&accepted, &settled, &pull, &pullBasis); err != nil {
 				t.Fatal(err)
 			}
-			if accepted != strings.Repeat("a", 64) || settled != "" {
-				t.Fatalf("unverified source hold did not retain only accepted basis: edited=%v accepted=%q settled=%q", edited, accepted, settled)
+			if accepted != strings.Repeat("a", 64) || settled != "" || pull != 0 || pullBasis != "" {
+				t.Fatalf("unverified source hold did not retain only accepted basis: edited=%v accepted=%q settled=%q pull=%d pullBasis=%q", edited, accepted, settled, pull, pullBasis)
 			}
 		})
 	}

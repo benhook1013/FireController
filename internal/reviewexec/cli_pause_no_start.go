@@ -111,29 +111,99 @@ func (e *Engine) settleCLIPauseNoStart(ctx context.Context, original Operation, 
 	if w.engine != e || !sameCLIPauseAttempt(admitted, w.attempt) || !w.consumed.CompareAndSwap(false, true) {
 		return conflict()
 	}
-	local, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
-	err := e.store.BackgroundWrite(local, func(ctx context.Context, tx *sql.Tx) error {
-		a, o, err := readCLIPauseNoStart(ctx, tx, admitted.ProjectID, admitted.ID)
-		if err != nil {
-			return err
+	var receipt int64
+	err := settleOwnedCLIWithinWindows(ctx, func(local context.Context) error {
+		if receipt != 0 {
+			committed, err := e.readCLIPauseSettlement(local, w, receipt)
+			if err != nil || committed {
+				return err
+			}
+			receipt = 0
 		}
-		claim := o
-		claim.State = "preparing"
-		if !sameCLIPauseAttempt(a, w.attempt) || !sameCLIClaim(original, claim, a, original.Revision+2) ||
-			!sameCLIClaim(w.operation, claim, a, w.operation.Revision) || !sameCLIWait(original.Wait, o.Wait) || !sameCLIWait(w.operation.Wait, o.Wait) {
-			return conflict()
-		}
-		if err = core.AppendEvent(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, cliPauseNoStartEvent, a.ID, a.Revision+1, cliPauseNoStartRecord{OperationID: o.ID, PauseRevision: w.pauseRevision}); err != nil {
-			return err
-		}
-		_, err = e.advanceAttemptWithCLIPause(ctx, tx, o, a, "failed", cliPauseNoStartReason, "", true)
-		return err
+		return e.store.BackgroundWrite(local, func(ctx context.Context, tx *sql.Tx) error {
+			a, o, err := readCLIPauseNoStart(ctx, tx, admitted.ProjectID, admitted.ID)
+			if err != nil {
+				return err
+			}
+			claim := o
+			claim.State = "preparing"
+			if !sameCLIPauseAttempt(a, w.attempt) || !sameCLIClaim(original, claim, a, original.Revision+2) ||
+				!sameCLIClaim(w.operation, claim, a, w.operation.Revision) || !sameCLIWait(original.Wait, o.Wait) || !sameCLIWait(w.operation.Wait, o.Wait) {
+				return conflict()
+			}
+			if err = core.AppendEvent(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID},
+				cliPauseNoStartEvent, a.ID, a.Revision+1, cliPauseNoStartRecord{OperationID: o.ID, PauseRevision: w.pauseRevision}); err != nil {
+				return err
+			}
+			var sequence int64
+			if err := tx.QueryRowContext(ctx, "SELECT last_insert_rowid()").Scan(&sequence); err != nil {
+				return err
+			}
+			if sequence <= 0 {
+				return conflict()
+			}
+			if _, err := e.advanceAttemptWithCLIPause(ctx, tx, o, a, "failed", cliPauseNoStartReason, "", true); err != nil {
+				return err
+			}
+			receipt = sequence
+			return nil
+		})
 	})
+	if err != nil && receipt != 0 {
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		if committed, _ := e.readCLIPauseSettlement(readCtx, w, receipt); committed {
+			err = nil
+		}
+	}
 	if err == nil {
 		e.notifyOperation(admitted.OperationID)
 	}
 	return err
+}
+
+// Acknowledgement is read-only and belongs to the one-use live witness.
+// A live successor cannot substitute for proof of the original settlement.
+func (e *Engine) readCLIPauseSettlement(ctx context.Context, w *cliPauseNoStart, sequence int64) (bool, error) {
+	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	o := w.operation
+	var exact bool
+	var recorded any
+	err = tx.QueryRowContext(ctx, `SELECT project_id=? AND event_type=? AND resource_id=? AND actor_id=? AND typeof(revision)='integer' AND revision=? AND payload_json=?,created_at
+  FROM events WHERE sequence=?`, o.ProjectID, cliPauseNoStartEvent, w.attempt.ID, o.ActorID, w.attempt.Revision+1,
+		encoded(cliPauseNoStartRecord{OperationID: o.ID, PauseRevision: w.pauseRevision}), sequence).Scan(&exact, &recorded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	stamp, ok := recorded.(string)
+	if !exact || !ok || !roundTime(stamp) {
+		return false, conflict()
+	}
+	a, err := readAttempt(ctx, tx, o.ProjectID, w.attempt.ID)
+	if err != nil {
+		return false, err
+	}
+	expected := w.attempt
+	expected.State, expected.Revision = "failed", expected.Revision+1
+	if !sameCLIPauseAttempt(a, expected) {
+		return false, conflict()
+	}
+	o.AttemptID = ""
+	_, proved, err := historicalCLIPauseBeforeStart(ctx, tx, o, a)
+	if err != nil {
+		return false, err
+	}
+	if !proved {
+		return false, conflict()
+	}
+	return true, nil
 }
 
 func validateCLIPauseNoStartRecord(ctx context.Context, q EvidenceQuery, o Operation, a Attempt) error {
