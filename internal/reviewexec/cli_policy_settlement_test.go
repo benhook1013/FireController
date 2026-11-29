@@ -94,15 +94,23 @@ func TestPreparedCLISettlementDoesNotAdmitAfterPolicyRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := roundOperation(t, f, a.OperationID)
-	before := cliAllowanceState(t, f, a)
 	refused := newStoredUnavailable(storedPolicyHistory, "Policy history was not available before retry.")
 	pending := &preparedCLISettlement{operation: o, attempt: a, anchor: input.Anchor, refusal: refused, kind: preparedCLIRefusalPolicy}
-	if _, err := f.e.retryPreparedCLISettlement(t.Context(), pending); !errors.Is(err, refused) {
-		t.Fatalf("healthy policy was not left to a fresh admission: %v", err)
+	held, err := f.e.retryPreparedCLISettlement(t.Context(), pending)
+	if err != nil || held.ID != a.ID || held.State != "held" || held.Revision != a.Revision+1 {
+		t.Fatalf("repaired policy did not retire the exact unused preparation: %+v %v", held, err)
 	}
-	if after := cliAllowanceState(t, f, a); after != before {
-		t.Fatal("resolving the original refusal changed the retained preparation")
+	queued := roundOperation(t, f, a.OperationID)
+	if queued.ID != o.ID || queued.State != "queued" || queued.AttemptID != "" || queued.Revision != o.Revision+1 {
+		t.Fatal("retry re-admitted or replaced the original request", queued)
 	}
+	if attemptCount(t, f.store, "SELECT count(*) FROM review_execution_reservations") != 0 {
+		t.Fatal("repaired policy left the unused preparation reserved")
+	}
+	if committed, err := f.e.readPreparedCLISettlement(t.Context(), pending); err != nil || !committed {
+		t.Fatal("the repaired-policy settlement has no exact acknowledgement", err)
+	}
+	assertCLIWaitSnapshot(t, f)
 }
 
 func TestCLIPauseSettlementReadsOnlyOriginalReceipt(t *testing.T) {
@@ -143,6 +151,9 @@ func TestCLIPauseSettlementReadsOnlyOriginalReceipt(t *testing.T) {
 	before := roundOperation(t, f, request.ID)
 	if committed, err := f.e.readCLIPauseSettlement(t.Context(), refusal.cliPause, sequence); err != nil || !committed {
 		t.Fatalf("original acknowledgement not confirmed: %v", err)
+	}
+	if committed, err := f.e.readCLIPauseSettlement(t.Context(), refusal.cliPause, sequence+1); err != nil || committed {
+		t.Fatalf("a different sequence acknowledged the original settlement: %v", err)
 	}
 	if err = f.e.settleCLIPauseNoStart(t.Context(), original, admitted, refusal.cliPause); err == nil {
 		t.Fatal("separate invocation reused consumed witness")

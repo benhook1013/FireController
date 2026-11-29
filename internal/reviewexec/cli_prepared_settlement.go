@@ -89,6 +89,9 @@ func (e *Engine) retryPreparedCLISettlement(ctx context.Context, p *preparedCLIS
 			if a != p.attempt || !sameCLIClaim(p.operation, o, a, p.operation.Revision) || !sameCLIWait(p.operation.Wait, o.Wait) {
 				return conflict()
 			}
+			if err := requireUnquarantinedSelectionLink(ctx, tx, o.ProjectID, o.ID); err != nil {
+				return err
+			}
 			switch p.kind {
 			case preparedCLIRefusalScheduling:
 				var history *schedulingHistoryUnavailable

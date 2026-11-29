@@ -83,6 +83,9 @@ func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
 	if ahead {
 		return schedulingUnavailable()
 	}
+	if err = validateRetainedSchedulingSettingsPayloads(ctx, tx); err != nil {
+		return err
+	}
 	if err = validateSchedulingAuthoritySnapshot(ctx, tx); err != nil {
 		return err
 	}
@@ -164,7 +167,7 @@ func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
 		if err = scanSchedulingSnapshot(rows, &selection, &project, &revision, &basis, &settled, &pull, &pullBasis, &actor, &worker, &credential); err != nil {
 			return err
 		}
-		if !validRunID(selection) || !identifier.MatchString(project) || revision < 1 || !hash.MatchString(basis) || settled != "" && !hash.MatchString(settled) || pull < 0 || pull > 2147483647 || pull > 0 && !hash.MatchString(pullBasis) || !identifier.MatchString(actor) || !identifier.MatchString(worker) || !identifier.MatchString(credential) {
+		if !validRunID(selection) || !identifier.MatchString(project) || revision < 1 || !hash.MatchString(basis) || settled != "" && !hash.MatchString(settled) || pull < 0 || pull > 2147483647 || pull > 0 && (!hash.MatchString(pullBasis) || settled == "") || !identifier.MatchString(actor) || !identifier.MatchString(worker) || !identifier.MatchString(credential) {
 			return core.Fail("storage_unavailable", "Stored automatic review attribution is unavailable.", 503)
 		}
 	}
@@ -172,6 +175,33 @@ func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	return rows.Close()
+}
+
+// Witnesses are optional for legacy settings, but every retained body must
+// be decodable under its own native revision.
+func validateRetainedSchedulingSettingsPayloads(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT revision,CASE WHEN typeof(payload_json)='text'
+  AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END FROM events
+  WHERE event_type='review.scheduling_updated'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw any
+		var body sql.NullString
+		if err := rows.Scan(&raw, &body); err != nil {
+			return err
+		}
+		revision, ok := raw.(int64)
+		if !ok || revision < 1 {
+			return schedulingUnavailable()
+		}
+		if _, _, _, valid := readSchedulingEventPayload(body, revision); !valid {
+			return schedulingUnavailable()
+		}
+	}
+	return rows.Err()
 }
 
 // Preserve SQLite storage types before checking control and attribution values.
@@ -252,7 +282,7 @@ const orphanPullSchedulingSelectSQL = `
 // Materializing a control must not hide earlier unreadable event timestamps.
 func validateOrphanPullSchedulingHistory(ctx context.Context, tx *sql.Tx, scopeClause string, args ...any) error {
 	rows, err := tx.QueryContext(ctx, orphanPullSchedulingSQL+scopeClause+`)
-		SELECT o.resource_id,o.payload,CASE WHEN typeof(e.created_at)='text' AND length(CAST(e.created_at AS BLOB))<=64 THEN e.created_at END
+		SELECT o.resource_id,e.actor_id,o.payload,CASE WHEN typeof(e.created_at)='text' AND length(CAST(e.created_at AS BLOB))<=64 THEN e.created_at END
 		FROM orphan_history o JOIN events e ON e.sequence=o.sequence`, args...)
 	if err != nil {
 		return err
@@ -260,12 +290,15 @@ func validateOrphanPullSchedulingHistory(ctx context.Context, tx *sql.Tx, scopeC
 	defer rows.Close()
 	for rows.Next() {
 		var at, payload sql.NullString
-		var raw any
-		if err := rows.Scan(&raw, &payload, &at); err != nil {
+		var raw, rawActor any
+		if err := rows.Scan(&raw, &rawActor, &payload, &at); err != nil {
 			return err
 		}
 		id, native := raw.(string)
 		pull, parseErr := strconv.ParseInt(id, 10, 32)
+		if _, textActor := rawActor.(string); !textActor {
+			return schedulingUnavailable()
+		}
 		if !native || parseErr != nil || pull < 1 || strconv.FormatInt(pull, 10) != id || !at.Valid || !roundTime(at.String) || !pullSchedulingPayloadMatchesPull(payload, pull) {
 			return schedulingUnavailable()
 		}
@@ -322,16 +355,27 @@ func scanOrphanPullResume(row interface{ Scan(...any) error }) (PullScheduling, 
 	return PullScheduling{ProjectID: project.String, PullNumber: pull, Revision: nativeRevision, ActorID: actor.String, UpdatedAt: createdAt.String}, nil
 }
 
-// Read/mutate controls must honor the retained CAS position even where an
-// older runtime discarded an unpaused projection. Ordinary admission reads
-// the current pause bit only and need not re-scan historical events.
+// Read/mutate controls must honor retained CAS even where an older runtime
+// discarded an unpaused projection. Admission uses the same legacy proof.
 func editablePullScheduling(ctx context.Context, tx *sql.Tx, project string, pull int64) (PullScheduling, error) {
-	current, err := readPullScheduling(ctx, tx, project, pull)
+	current, err := readPullSchedulingProjection(ctx, tx, project, pull)
 	if err != nil || current.Revision != 0 {
 		return current, err
 	}
+	return retainedOrphanPullScheduling(ctx, tx, current)
+}
+
+func retainedOrphanPullScheduling(ctx context.Context, tx *sql.Tx, current PullScheduling) (PullScheduling, error) {
+	project, pull := current.ProjectID, current.PullNumber
 	const scopeClause = ` AND e.project_id=? AND e.resource_id IN (?,CAST(? AS BLOB))`
 	pullID := strconv.FormatInt(pull, 10)
+	// The ordinary no-control/no-history path is a single indexed lookup.
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events e
+		WHERE e.event_type IN ('review.pull_scheduling_updated',CAST('review.pull_scheduling_updated' AS BLOB))`+scopeClause+`)`,
+		project, pullID, pullID).Scan(&exists); err != nil || !exists {
+		return current, err
+	}
 	if err := validateOrphanPullSchedulingHistory(ctx, tx, scopeClause, project, pullID, pullID); err != nil {
 		return current, err
 	}
@@ -454,14 +498,14 @@ func validatePullSchedulingEvents(ctx context.Context, tx *sql.Tx, controls int)
 			return err
 		}
 		revision, integer := nativeRevision.(int64)
-		if !integer || !createdAt.Valid || !roundTime(createdAt.String) || !pullSchedulingPayloadMatchesPull(payload, pull) {
+		eventActor, textActor := nativeEventActor.(string)
+		if !textActor || !integer || !createdAt.Valid || !roundTime(createdAt.String) || !pullSchedulingPayloadMatchesPull(payload, pull) {
 			return schedulingUnavailable()
 		}
 		if revision < controlRevision {
 			continue
 		}
-		eventActor, textActor := nativeEventActor.(string)
-		if (project == lastProject && pull == lastPull) || !textActor || revision != controlRevision || eventActor != actor || !validPullSchedulingPayload(payload, pull, paused == 1) {
+		if (project == lastProject && pull == lastPull) || revision != controlRevision || eventActor != actor || !validPullSchedulingPayload(payload, pull, paused == 1) {
 			return schedulingUnavailable()
 		}
 		count++
