@@ -208,6 +208,18 @@ func hasDirectOperationReceipt(ctx context.Context, q EvidenceQuery, o Operation
 	return direct, err
 }
 
+func directOperationConflictsWithSelectionCustody(ctx context.Context, q EvidenceQuery, project, operation string) (bool, error) {
+	o, err := readOperationIdentity(ctx, q, project, operation)
+	if err != nil {
+		var known *core.Error
+		if errors.As(err, &known) && known.Code == "not_found" {
+			return false, nil
+		}
+		return false, err
+	}
+	return hasDirectOperationReceipt(ctx, q, o)
+}
+
 func selectionLocalHoldReason(ctx context.Context, q EvidenceQuery, r Run) (string, error) {
 	event, err := readSelectionRequestedEvent(ctx, q, r)
 	if err != nil && !automaticProjectRefused(err) {
@@ -230,9 +242,9 @@ func selectionPredatesAutomation(ctx context.Context, tx *sql.Tx, r Run, accepte
 	if err != nil || projected.Revision > 10000 {
 		return false, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT sequence,revision,
+	rows, err := tx.QueryContext(ctx, `SELECT sequence,revision,typeof(event_type),
 	  CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END
-	  FROM events WHERE project_id=? AND resource_id=? AND event_type='review.scheduling_updated'
+	  FROM events WHERE project_id=? AND resource_id=? AND (event_type='review.scheduling_updated' OR (typeof(event_type)='blob' AND CAST(event_type AS TEXT)='review.scheduling_updated'))
 	  ORDER BY sequence LIMIT 10001`, r.ProjectID, r.ProjectID)
 	if err != nil {
 		return false, err
@@ -242,12 +254,13 @@ func selectionPredatesAutomation(ctx context.Context, tx *sql.Tx, r Run, accepte
 	for rows.Next() {
 		var sequence int64
 		var revision any
+		var eventType string
 		var body sql.NullString
-		if err := rows.Scan(&sequence, &revision, &body); err != nil {
+		if err := rows.Scan(&sequence, &revision, &eventType, &body); err != nil {
 			return false, err
 		}
 		control, _, _, valid := readSchedulingEventPayload(body, expected)
-		if revision != expected || !valid {
+		if revision != expected || eventType != "text" || !valid {
 			return false, nil
 		}
 		enabled := control.Hosted

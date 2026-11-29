@@ -280,6 +280,14 @@ func validateSelectionQuarantine(ctx context.Context, q EvidenceQuery) error {
 			state != "held" || reason != "linked_selection_quarantined" || currentLink != nil || project != reportedProject {
 			return runUnavailable()
 		}
+		direct, err := directOperationConflictsWithSelectionCustody(ctx, q, reportedProject, link)
+		if err != nil {
+			return err
+		}
+		if direct {
+			return runUnavailable()
+		}
+
 	}
 	return rows.Err()
 }

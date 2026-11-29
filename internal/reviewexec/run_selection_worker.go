@@ -660,12 +660,16 @@ func (e *Engine) runNextCandidate(ctx context.Context, readers map[string]Target
 		// A rolled-back claim cannot retain a selected pointer or notification.
 		selected, changed = nil, ""
 		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			if expected == 0 {
+				// An exhausted native revision cannot be advanced. Keep the
+				// exact row isolated rather than stopping both selection workers.
+				var err error
+				quarantined, err = quarantineNativeSelection(ctx, tx, project, id, "queued", expected)
+				return err
+			}
 			r, err := readRun(ctx, tx, project, id)
 			if err != nil {
 				return err
-			}
-			if r.State == "queued" && expected == 0 {
-				return runUnavailable()
 			}
 			if r.State != "queued" || r.Revision != expected {
 				return nil
@@ -821,7 +825,8 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 					}
 					// An incomplete local front read never evaluated this
 					// basis, even if grant identity matches. Do not mark it served.
-					settle := !zeroPrefixHold && state != "queued" && reason != "selection_changed" && reason != "local_read_unavailable"
+					settle := !zeroPrefixHold && state != "queued" && reason != "selection_changed" && reason != "local_read_unavailable" &&
+						!(state == "held" && globalFrontHold(reason))
 					if settle && choice.automaticQueueLimit != nil && choice.automaticBasisRevision != 0 {
 						var currentBasis int64
 						currentBasis, resultErr = automaticChannelBasisRevision(ctx, tx, r.ProjectID, r.Channel)
@@ -923,6 +928,17 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 					return updateRun(ctx, tx, current, "held", "selection_changed", "")
 				}
 				boundPrefix = c.Queue[:limit]
+				if choice.state == "selected" && choice.automaticBasisRevision != 0 {
+					routeSequence, err := automaticRouteSequence(ctx, tx, r.ProjectID)
+					if err != nil {
+						return err
+					}
+					if routeSequence != choice.automaticRouteSequence {
+						// Do not commit a child whose freshly evaluated basis
+						// cannot be attributed after a concurrent route edit.
+						return updateRun(ctx, tx, current, "held", "selection_changed", "")
+					}
+				}
 				if current.Channel == "hosted" && current.Revision >= 4 && choice.state == "selected" {
 					initial, err := automaticSourceInitialRead(ctx, tx, current)
 					if err != nil {
