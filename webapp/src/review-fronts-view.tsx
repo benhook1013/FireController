@@ -5,7 +5,14 @@ import './review-fronts.css';
 
 export function useReviewFronts(enabled: boolean) {
   const { session, key, fail } = useWorkspace();
-  const query = useQuery({queryKey:[...key,'reviews','current','fronts'],queryFn:({signal})=>session.api.reviewFronts(signalFor(session,signal)),enabled,staleTime:Infinity});
-  useEffect(()=>{if(query.error) fail(query.error);},[query.error,fail]);
+  const query = useQuery({
+    queryKey: [...key, 'reviews', 'current', 'fronts'],
+    queryFn: ({ signal }) => session.api.reviewFronts(signalFor(session, signal)),
+    enabled,
+    staleTime: Infinity,
+  });
+  useEffect(() => {
+    if (query.error) fail(query.error);
+  }, [query.error, fail]);
   return query;
 }

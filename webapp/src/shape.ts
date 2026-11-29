@@ -13,7 +13,12 @@ export function conforms<N extends ApiShape>(value: unknown, name: N): value is 
 }
 
 function plain(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.getPrototypeOf(value) === Object.prototype
+  );
 }
 
 function object(value: unknown, name: string, depth: number): boolean {
@@ -36,14 +41,20 @@ function kind(value: unknown, code: string, depth: number): boolean {
     code = code.slice(1);
   }
   switch (code) {
-    case 's': return typeof value === 'string';
-    case 'i': return Number.isSafeInteger(value);
-    case 'n': return typeof value === 'number' && Number.isFinite(value);
-    case 'b': return typeof value === 'boolean';
-    case 'u': return true;
+    case 's':
+      return typeof value === 'string';
+    case 'i':
+      return Number.isSafeInteger(value);
+    case 'n':
+      return typeof value === 'number' && Number.isFinite(value);
+    case 'b':
+      return typeof value === 'boolean';
+    case 'u':
+      return true;
   }
   if (code.startsWith('@')) return object(value, code.slice(1), depth + 1);
-  if (code.startsWith('[]')) return Array.isArray(value) && value.every(item => kind(item, code.slice(2), depth + 1));
-  if (code.startsWith('{}')) return plain(value) && Object.values(value).every(item => kind(item, code.slice(2), depth + 1));
+  if (code.startsWith('[]')) return Array.isArray(value) && value.every((item) => kind(item, code.slice(2), depth + 1));
+  if (code.startsWith('{}'))
+    return plain(value) && Object.values(value).every((item) => kind(item, code.slice(2), depth + 1));
   return false;
 }

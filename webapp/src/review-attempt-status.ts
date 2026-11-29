@@ -1,5 +1,10 @@
 import type { ReviewAttemptSummary } from './types';
-import { validActivityEvidence, validCancelledWait, type ReviewActivityEvidence, type ReviewRoundProgress } from './review-progress';
+import {
+  validActivityEvidence,
+  validCancelledWait,
+  type ReviewActivityEvidence,
+  type ReviewRoundProgress,
+} from './review-progress';
 import { formatReviewReason, reviewFixesPending, type ReviewChannelPosition } from './review-fronts';
 
 export interface ReviewAttemptStatus {
@@ -16,25 +21,41 @@ export interface ReviewAttemptStatus {
 function activeAttemptStatus(attempt: ReviewAttemptSummary, progress?: ReviewRoundProgress): ReviewAttemptStatus {
   const startedAt = attempt.started_at && Number.isFinite(Date.parse(attempt.started_at)) ? attempt.started_at : '';
   const candidate = progress?.activity_evidence;
-  const evidence = ['active', 'uncertain'].includes(attempt.state) && progress?.channel === attempt.channel && validActivityEvidence(candidate, attempt.channel) && candidate.attempt_id === attempt.source_attempt_id && candidate.head_sha === attempt.head_sha && (!startedAt || Date.parse(candidate.observed_at) >= Date.parse(startedAt)) && (candidate.kind !== 'hosted_processing_observed' || candidate.trigger_id === attempt.trigger_id) ? candidate : undefined;
-  const explanation = evidence?.kind === 'cli_process_spawned'
-    ? 'Waiting for the CLI result.'
-    : evidence?.kind === 'hosted_processing_observed'
-      ? 'Waiting for the Hosted result.'
-      : attempt.state === 'active'
-        ? attempt.channel === 'hosted' && attempt.trigger_id
-          ? 'Review requested. Waiting for CodeRabbit to report progress.'
-          : 'Waiting for confirmation that the review started.'
-        : attempt.state === 'posting'
-          ? 'Sending the review request to CodeRabbit.'
-          : 'Preparing the review.';
-  return { text: attempt.state === 'active' ? 'Reviewing' : 'Preparing', activity: { startedAt, explanation, ...(evidence ? { evidence } : {}) } };
+  const evidence =
+    ['active', 'uncertain'].includes(attempt.state) &&
+    progress?.channel === attempt.channel &&
+    validActivityEvidence(candidate, attempt.channel) &&
+    candidate.attempt_id === attempt.source_attempt_id &&
+    candidate.head_sha === attempt.head_sha &&
+    (!startedAt || Date.parse(candidate.observed_at) >= Date.parse(startedAt)) &&
+    (candidate.kind !== 'hosted_processing_observed' || candidate.trigger_id === attempt.trigger_id)
+      ? candidate
+      : undefined;
+  const explanation =
+    evidence?.kind === 'cli_process_spawned'
+      ? 'Waiting for the CLI result.'
+      : evidence?.kind === 'hosted_processing_observed'
+        ? 'Waiting for the Hosted result.'
+        : attempt.state === 'active'
+          ? attempt.channel === 'hosted' && attempt.trigger_id
+            ? 'Review requested. Waiting for CodeRabbit to report progress.'
+            : 'Waiting for confirmation that the review started.'
+          : attempt.state === 'posting'
+            ? 'Sending the review request to CodeRabbit.'
+            : 'Preparing the review.';
+  return {
+    text: attempt.state === 'active' ? 'Reviewing' : 'Preparing',
+    activity: { startedAt, explanation, ...(evidence ? { evidence } : {}) },
+  };
 }
 
 const githubRateLimit = 'GitHub rate limit. The review did not start.';
 const sourceRateLimitWait = 'source_rate_limit_wait';
 function isGitHubPreparationHold(reason?: string): boolean {
-  return reason === 'preparation_source_resolution_provider_rate_limited' || reason === 'preparation_source_refresh_provider_rate_limited';
+  return (
+    reason === 'preparation_source_resolution_provider_rate_limited' ||
+    reason === 'preparation_source_refresh_provider_rate_limited'
+  );
 }
 
 // Use human-readable reasons in tooltips and Attempts.
@@ -49,7 +70,8 @@ export function reviewAttemptCause(attempt: ReviewAttemptSummary): string {
     execution_binding_changed: 'The execution binding changed before start',
     preparation_missing: 'The prepared review is no longer available',
     hosted_finished_inventory_unproven: 'CodeRabbit finished. FireController could not verify all findings.',
-    hosted_finished_incomplete: 'CodeRabbit finished. FireController could not verify all findings. The Hosted slot was released.',
+    hosted_finished_incomplete:
+      'CodeRabbit finished. FireController could not verify all findings. The Hosted slot was released.',
     hosted_allowance_cooldown: 'Hosted allowance stopped this attempt',
     allowance_exhausted: 'Included CLI quota was exhausted',
     allowance_unavailable: 'CLI quota could not be checked',
@@ -73,35 +95,71 @@ export function reviewAttemptCause(attempt: ReviewAttemptSummary): string {
 }
 
 export function hostedImportIncomplete(attempt?: ReviewAttemptSummary): boolean {
-  return attempt?.channel === 'hosted' && (attempt.state === 'uncertain' && attempt.reason === 'hosted_finished_inventory_unproven' ||
-    attempt.state === 'failed' && attempt.reason === 'hosted_finished_incomplete');
+  return (
+    attempt?.channel === 'hosted' &&
+    ((attempt.state === 'uncertain' && attempt.reason === 'hosted_finished_inventory_unproven') ||
+      (attempt.state === 'failed' && attempt.reason === 'hosted_finished_incomplete'))
+  );
 }
 
 // An attempt is an execution record, not a verdict on the PR. Only retained
 // pending work establishes recovery; queue eligibility alone never does.
-export function reviewAttemptStatus(attempt?: ReviewAttemptSummary, progress?: ReviewRoundProgress, position?: ReviewChannelPosition, historical = false): ReviewAttemptStatus | undefined {
-  const diagnostic = attempt ? `Retained attempt: ${attempt.state}${attempt.reason ? ` (${attempt.reason})` : ''}. See Attempts in review details.` : '';
+export function reviewAttemptStatus(
+  attempt?: ReviewAttemptSummary,
+  progress?: ReviewRoundProgress,
+  position?: ReviewChannelPosition,
+  historical = false,
+): ReviewAttemptStatus | undefined {
+  const diagnostic = attempt
+    ? `Retained attempt: ${attempt.state}${attempt.reason ? ` (${attempt.reason})` : ''}. See Attempts in review details.`
+    : '';
   const stopped = attempt && ['failed', 'held', 'rate_limited'].includes(attempt.state);
   const settled = attempt?.state === 'failed' && attempt.reason === 'cli_partial_settled';
   if (historical) {
     if (!attempt || attempt.state === 'completed' || settled) return undefined;
-    return { text: 'Past attempt', kind: 'history', cause: stopped || ['uncertain', 'unknown'].includes(attempt.state) ? reviewAttemptCause(attempt) : undefined, description: `${diagnostic} ${attempt.state === 'uncertain' ? 'The provider outcome remains unconfirmed; PR closure does not reconcile it. ' : ''}Historical record, not current activity.` };
+    return {
+      text: 'Past attempt',
+      kind: 'history',
+      cause: stopped || ['uncertain', 'unknown'].includes(attempt.state) ? reviewAttemptCause(attempt) : undefined,
+      description: `${diagnostic} ${attempt.state === 'uncertain' ? 'The provider outcome remains unconfirmed; PR closure does not reconcile it. ' : ''}Historical record, not current activity.`,
+    };
   }
   if (attempt?.state === 'uncertain') {
     const activity = activeAttemptStatus(attempt, progress).activity;
     // A verified Hosted trigger can wait for the scheduled observer before
     // CodeRabbit reports activity. That handoff requires no operator action.
-    if (attempt.channel === 'hosted' && attempt.reason === 'hosted_observation_pending' &&
-        !attempt.finished_at && /^review_attempt_[a-f0-9]{32}$/u.test(attempt.source_attempt_id) &&
-        /^[1-9][0-9]{0,18}$/u.test(attempt.trigger_id) && activity) {
+    if (
+      attempt.channel === 'hosted' &&
+      attempt.reason === 'hosted_observation_pending' &&
+      !attempt.finished_at &&
+      /^review_attempt_[a-f0-9]{32}$/u.test(attempt.source_attempt_id) &&
+      /^[1-9][0-9]{0,18}$/u.test(attempt.trigger_id) &&
+      activity
+    ) {
       return activity.evidence
         ? { text: 'Reviewing', activity }
-        : { text: 'Requested', activity: { ...activity, explanation: 'Review requested. Waiting for CodeRabbit to report progress.' } };
+        : {
+            text: 'Requested',
+            activity: { ...activity, explanation: 'Review requested. Waiting for CodeRabbit to report progress.' },
+          };
     }
     // Other uncertain outcomes require reconciliation even after closure.
-    return { ...(activity?.evidence ? { activity } : {}), text: hostedImportIncomplete(attempt) ? 'Import incomplete' : 'Needs agent attention', kind: 'attention', cause: reviewAttemptCause(attempt), description: `${hostedImportIncomplete(attempt) ? "Reconcile the attempt before retrying." : "The provider outcome is unconfirmed. Reconcile it before retrying."} ${diagnostic}` };
+    return {
+      ...(activity?.evidence ? { activity } : {}),
+      text: hostedImportIncomplete(attempt) ? 'Import incomplete' : 'Needs agent attention',
+      kind: 'attention',
+      cause: reviewAttemptCause(attempt),
+      description: `${hostedImportIncomplete(attempt) ? 'Reconcile the attempt before retrying.' : 'The provider outcome is unconfirmed. Reconcile it before retrying.'} ${diagnostic}`,
+    };
   }
-  if (progress?.retained_adjudication_pending && !(attempt && !attempt.finished_at && ['preparing', 'prepared', 'posting', 'active'].includes(attempt.state))) return { text: 'Needs adjudication', description: 'Retained partial findings need decisions. No completed review round is claimed.' };
+  if (
+    progress?.retained_adjudication_pending &&
+    !(attempt && !attempt.finished_at && ['preparing', 'prepared', 'posting', 'active'].includes(attempt.state))
+  )
+    return {
+      text: 'Needs adjudication',
+      description: 'Retained partial findings need decisions. No completed review round is claimed.',
+    };
   if (progress?.wait && !progress.closed && (!progress.source_retry || progress.wait.paused)) return undefined; // Render the actual retained wait badge.
   if (attempt && !attempt.finished_at && ['preparing', 'prepared', 'posting', 'active'].includes(attempt.state)) {
     return activeAttemptStatus(attempt, progress);
@@ -115,53 +173,147 @@ export function reviewAttemptStatus(attempt?: ReviewAttemptSummary, progress?: R
   const githubHold = stopped && isGitHubPreparationHold(attempt.reason);
   const priorSourceWait = stopped && attempt.reason === sourceRateLimitWait;
   if ((githubHold || priorSourceWait) && (progress?.pending_execution ?? 0) > 0) return { text: 'Queued' };
-  if ((progress?.pending_execution ?? 0) > 0) return {
-    text: 'Queued',
-    cause: undefined,
-    description: stopped && !settled ? `A review request is pending after the stopped attempt. This does not establish that a provider review has started. ${diagnostic}` : undefined,
-  };
+  if ((progress?.pending_execution ?? 0) > 0)
+    return {
+      text: 'Queued',
+      cause: undefined,
+      description:
+        stopped && !settled
+          ? `A review request is pending after the stopped attempt. This does not establish that a provider review has started. ${diagnostic}`
+          : undefined,
+    };
   if ((progress?.pending_adjudication ?? 0) > 0) return { text: 'Needs adjudication' };
   if (progress?.fixes_pending) return reviewFixesPending;
   // Older servers expose only a combined pending count. It cannot prove a
   // retry, a running provider, or that the previous failure was resolved.
-  if ((progress?.pending ?? 0) > 0) return { text: 'Pending', description: `Pending work is recorded, but its stage is unavailable.${settled ? '' : ` ${diagnostic}`}` };
+  if ((progress?.pending ?? 0) > 0)
+    return {
+      text: 'Pending',
+      description: `Pending work is recorded, but its stage is unavailable.${settled ? '' : ` ${diagnostic}`}`,
+    };
   const cancelled = progress?.cancelled_wait;
-  if (attempt?.state === 'held' && progress?.channel === attempt.channel && progress.pending_execution === 0 && progress.pending_adjudication === 0 && validCancelledWait(cancelled) && cancelled.baseline_attempt_id === attempt.source_attempt_id && cancelled.head_sha === attempt.head_sha && attempt.reason === (attempt.channel === 'hosted' ? 'hosted_allowance_cooldown' : 'allowance_exhausted') && !attempt.source_run_id && !attempt.trigger_id && !attempt.provider_review_id && attempt.finished_at && Number.isFinite(Date.parse(attempt.finished_at)) && Date.parse(attempt.finished_at) <= Date.parse(cancelled.cancelled_at)) {
+  if (
+    attempt?.state === 'held' &&
+    progress?.channel === attempt.channel &&
+    progress.pending_execution === 0 &&
+    progress.pending_adjudication === 0 &&
+    validCancelledWait(cancelled) &&
+    cancelled.baseline_attempt_id === attempt.source_attempt_id &&
+    cancelled.head_sha === attempt.head_sha &&
+    attempt.reason === (attempt.channel === 'hosted' ? 'hosted_allowance_cooldown' : 'allowance_exhausted') &&
+    !attempt.source_run_id &&
+    !attempt.trigger_id &&
+    !attempt.provider_review_id &&
+    attempt.finished_at &&
+    Number.isFinite(Date.parse(attempt.finished_at)) &&
+    Date.parse(attempt.finished_at) <= Date.parse(cancelled.cancelled_at)
+  ) {
     return undefined; // The request is gone; its unused baseline stays in history.
   }
-  if (!progress && attempt?.state === 'held' && attempt.finished_at &&
-      !attempt.source_run_id && !attempt.trigger_id && !attempt.provider_review_id &&
-      attempt.reason === (attempt.channel === 'hosted' ? 'hosted_allowance_cooldown' : 'allowance_exhausted')) {
+  if (
+    !progress &&
+    attempt?.state === 'held' &&
+    attempt.finished_at &&
+    !attempt.source_run_id &&
+    !attempt.trigger_id &&
+    !attempt.provider_review_id &&
+    attempt.reason === (attempt.channel === 'hosted' ? 'hosted_allowance_cooldown' : 'allowance_exhausted')
+  ) {
     return {
       text: 'Status unavailable',
-      description: attempt.channel === 'hosted'
-        ? 'Last check found a Hosted cooldown. Current status could not be loaded.'
-        : 'Last check found the CLI quota exhausted. Current status could not be loaded.',
+      description:
+        attempt.channel === 'hosted'
+          ? 'Last check found a Hosted cooldown. Current status could not be loaded.'
+          : 'Last check found the CLI quota exhausted. Current status could not be loaded.',
     };
   }
   if (stopped && !settled && !priorSourceWait) {
     const noProviderResult = !attempt.source_run_id && !attempt.trigger_id && !attempt.provider_review_id;
     // Only a newer check of this exact current comparison can explain what
     // happens next. A saved queue position can't resolve an old stop.
-    if (attempt.state === 'held' && noProviderResult && position?.checkedAt && Date.parse(position.checkedAt) > Date.parse(attempt.finished_at)) {
-      return { ...position, description: [position.description, `Last attempt stopped. ${reviewAttemptCause(attempt)}.`].filter(Boolean).join(' ') };
+    if (
+      attempt.state === 'held' &&
+      noProviderResult &&
+      position?.checkedAt &&
+      Date.parse(position.checkedAt) > Date.parse(attempt.finished_at)
+    ) {
+      return {
+        ...position,
+        description: [position.description, `Last attempt stopped. ${reviewAttemptCause(attempt)}.`]
+          .filter(Boolean)
+          .join(' '),
+      };
     }
-    if (githubHold) return { text: 'Last stop · GitHub rate limit', kind: 'history', cause: githubRateLimit, description: 'See Attempts in review history.' };
+    if (githubHold)
+      return {
+        text: 'Last stop · GitHub rate limit',
+        kind: 'history',
+        cause: githubRateLimit,
+        description: 'See Attempts in review history.',
+      };
     // A known admission hold is more useful than a generic process alert.
-    if (attempt.state === 'held' && attempt.reason === 'predecessor_unfinished') return { text: 'Last stop · Dependency hold', kind: 'history', cause: reviewAttemptCause(attempt), description: `Predecessor work held this attempt. No retry is confirmed. ${diagnostic}` };
-    if (hostedImportIncomplete(attempt)) return { text: 'Import incomplete', kind: 'attention', cause: reviewAttemptCause(attempt), description: diagnostic };
-    if (attempt.channel === 'hosted' && attempt.state === 'held' && !attempt.trigger_id && !attempt.provider_review_id && !attempt.source_run_id) {
-      if (attempt.reason === 'hosted_allowance_reply_pending') return { text: 'Allowance reply missing', kind: 'attention', description: 'The allowance check ended without a confirmed reply. The review did not start.' };
-      if (attempt.reason === 'hosted_allowance_unproven') return { text: 'Allowance unverified', kind: 'attention', description: 'FireController could not verify CodeRabbit’s allowance reply. The review did not start.' };
+    if (attempt.state === 'held' && attempt.reason === 'predecessor_unfinished')
+      return {
+        text: 'Last stop · Dependency hold',
+        kind: 'history',
+        cause: reviewAttemptCause(attempt),
+        description: `Predecessor work held this attempt. No retry is confirmed. ${diagnostic}`,
+      };
+    if (hostedImportIncomplete(attempt))
+      return {
+        text: 'Import incomplete',
+        kind: 'attention',
+        cause: reviewAttemptCause(attempt),
+        description: diagnostic,
+      };
+    if (
+      attempt.channel === 'hosted' &&
+      attempt.state === 'held' &&
+      !attempt.trigger_id &&
+      !attempt.provider_review_id &&
+      !attempt.source_run_id
+    ) {
+      if (attempt.reason === 'hosted_allowance_reply_pending')
+        return {
+          text: 'Allowance reply missing',
+          kind: 'attention',
+          description: 'The allowance check ended without a confirmed reply. The review did not start.',
+        };
+      if (attempt.reason === 'hosted_allowance_unproven')
+        return {
+          text: 'Allowance unverified',
+          kind: 'attention',
+          description: 'FireController could not verify CodeRabbit’s allowance reply. The review did not start.',
+        };
     }
-    const label = attempt.reason === 'predecessor_parent_moved' ? 'Stale ancestor base'
-      : attempt.reason === 'routed_findings_pending' ? 'Incoming findings pending'
-      : attempt.reason ? formatReviewReason(attempt.reason) : '';
-    return { text: label ? `Last stop · ${label}` : 'Needs agent attention', kind: label ? 'history' : 'attention', cause: reviewAttemptCause(attempt), description: `The review attempt stopped. ${progress ? 'No pending recovery is recorded.' : 'Current recovery status is unavailable.'} ${diagnostic}` };
+    const label =
+      attempt.reason === 'predecessor_parent_moved'
+        ? 'Stale ancestor base'
+        : attempt.reason === 'routed_findings_pending'
+          ? 'Incoming findings pending'
+          : attempt.reason
+            ? formatReviewReason(attempt.reason)
+            : '';
+    return {
+      text: label ? `Last stop · ${label}` : 'Needs agent attention',
+      kind: label ? 'history' : 'attention',
+      cause: reviewAttemptCause(attempt),
+      description: `The review attempt stopped. ${progress ? 'No pending recovery is recorded.' : 'Current recovery status is unavailable.'} ${diagnostic}`,
+    };
   }
-  if (attempt?.state === 'unknown') return { text: 'Status unknown', kind: 'attention', cause: reviewAttemptCause(attempt), description: diagnostic };
-  if (progress?.configured && !progress.maximum_unbounded && progress.used >= progress.maximum) return { text: 'Cap reached', description: 'The configured round cap is reached; this channel cannot start another review under the current grant.' };
-  if (progress?.configured && progress.tapered) return { text: 'Closed', description: 'The configured dry-round taper is satisfied; no further review is selected under this grant.' };
+  if (attempt?.state === 'unknown')
+    return { text: 'Status unknown', kind: 'attention', cause: reviewAttemptCause(attempt), description: diagnostic };
+  if (progress?.configured && !progress.maximum_unbounded && progress.used >= progress.maximum)
+    return {
+      text: 'Cap reached',
+      description:
+        'The configured round cap is reached; this channel cannot start another review under the current grant.',
+    };
+  if (progress?.configured && progress.tapered)
+    return {
+      text: 'Closed',
+      description: 'The configured dry-round taper is satisfied; no further review is selected under this grant.',
+    };
   if (position) return position;
   if (attempt?.state === 'cancelled') return { text: 'Attempt cancelled', kind: 'history', description: diagnostic };
   return undefined;

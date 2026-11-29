@@ -1,7 +1,12 @@
 import { useLayoutEffect, useRef } from 'react';
 
-export function retainedRead<T>(scope: string, current: T | undefined, previous?: { scope: string; value: T }, enabled = true): T | undefined {
-  return enabled ? current ?? (previous?.scope === scope ? previous.value : undefined) : undefined;
+export function retainedRead<T>(
+  scope: string,
+  current: T | undefined,
+  previous?: { scope: string; value: T },
+  enabled = true,
+): T | undefined {
+  return enabled ? (current ?? (previous?.scope === scope ? previous.value : undefined)) : undefined;
 }
 
 // Keep verified content on screen while its next version loads. The caller's

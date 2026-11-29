@@ -23,15 +23,19 @@ export function scrollToReviewQueueTarget(element: HTMLElement): void {
   if (anchor) retainReadingTarget(anchor, edge);
 }
 
-type MergeHead = { state: 'head'; pull: ReviewPullSummary } | { state: 'unknown'; reason: 'unconfigured' | 'preceding' | 'next-page' } | { state: 'none' };
+type MergeHead =
+  | { state: 'head'; pull: ReviewPullSummary }
+  | { state: 'unknown'; reason: 'unconfigured' | 'preceding' | 'next-page' }
+  | { state: 'none' };
 export function selectMergeHead(queue: ReviewQueue): MergeHead {
   if (!queue.configured) return { state: 'unknown', reason: 'unconfigured' };
-  if (queue.head_position !== undefined || queue.items.some(pull => pull.queue_position !== undefined)) {
+  if (queue.head_position !== undefined || queue.items.some((pull) => pull.queue_position !== undefined)) {
     if (queue.head_position !== undefined) {
-      const pull = queue.items.find(item => item.queue_position === queue.head_position);
+      const pull = queue.items.find((item) => item.queue_position === queue.head_position);
       return pull?.state === 'open' ? { state: 'head', pull } : { state: 'unknown', reason: 'next-page' };
     }
-    if (queue.items.some(pull => pull.state !== 'merged' && pull.state !== 'closed')) return { state: 'unknown', reason: 'preceding' };
+    if (queue.items.some((pull) => pull.state !== 'merged' && pull.state !== 'closed'))
+      return { state: 'unknown', reason: 'preceding' };
     return queue.has_more ? { state: 'unknown', reason: 'next-page' } : { state: 'none' };
   }
   for (const pull of queue.items) {
@@ -49,22 +53,36 @@ export function reviewQueueHeadTarget(queue: ReviewQueue | undefined): string | 
 }
 
 export function reviewQueueHashTarget(items: ReviewPullSummary[] | undefined, hash: string): string | undefined {
-  const pull = items?.find(item => hash === `#review-pr-${item.number}`);
+  const pull = items?.find((item) => hash === `#review-pr-${item.number}`);
   return pull ? `review-pr-${pull.number}` : undefined;
 }
 
-export function useReviewQueueJump(queue: ReviewQueue | undefined, hash: string, entryKey: string, restoringPosition: boolean, current = true, unavailable = false): void {
+export function useReviewQueueJump(
+  queue: ReviewQueue | undefined,
+  hash: string,
+  entryKey: string,
+  restoringPosition: boolean,
+  current = true,
+  unavailable = false,
+): void {
   const lastJump = useRef('');
   const jumpToHead = current && hash === reviewQueueHeadHash;
   useEffect(() => {
-    const target = jumpToHead ? (unavailable ? 'review-queue' : reviewQueueHeadTarget(queue)) : reviewQueueHashTarget(queue?.configured ? queue.items : undefined, hash);
+    const target = jumpToHead
+      ? unavailable
+        ? 'review-queue'
+        : reviewQueueHeadTarget(queue)
+      : reviewQueueHashTarget(queue?.configured ? queue.items : undefined, hash);
     if (!target || restoringPosition) return;
     // Resolve once per navigation; background observations must not move a reader.
     const jump = `${entryKey}:${jumpToHead ? reviewQueueHeadHash : target}`;
     if (lastJump.current === jump) return;
     const frame = requestAnimationFrame(() => {
       const row = document.getElementById(target);
-      if (row) { scrollToReviewQueueTarget(row); lastJump.current = jump; }
+      if (row) {
+        scrollToReviewQueueTarget(row);
+        lastJump.current = jump;
+      }
     });
     return () => cancelAnimationFrame(frame);
   }, [queue, hash, entryKey, restoringPosition, jumpToHead, unavailable]);
@@ -72,10 +90,18 @@ export function useReviewQueueJump(queue: ReviewQueue | undefined, hash: string,
 
 // Pagination is deliberate navigation, unlike background queue observations.
 // Wait for the replacement page instead of anchoring its temporary loading shell.
-export function useReviewQueuePaginationScroll(pageKey: string, ready: boolean, failed: boolean, headTarget?: string): () => void {
+export function useReviewQueuePaginationScroll(
+  pageKey: string,
+  ready: boolean,
+  failed: boolean,
+  headTarget?: string,
+): () => void {
   const requested = useRef(false);
   useEffect(() => {
-    if (failed) { requested.current = false; return; }
+    if (failed) {
+      requested.current = false;
+      return;
+    }
     if (!requested.current || !ready) return;
     const frame = requestAnimationFrame(() => {
       const head = headTarget && document.getElementById(headTarget);

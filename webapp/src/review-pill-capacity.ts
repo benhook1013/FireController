@@ -21,7 +21,10 @@ export function useReviewPillCapacity() {
     observer.observe(element);
     mobile.addEventListener('change', update);
     update();
-    return () => { observer.disconnect(); mobile.removeEventListener('change', update); };
+    return () => {
+      observer.disconnect();
+      mobile.removeEventListener('change', update);
+    };
   }, []);
   return { ref, capacity: capacity ?? 6, measured: capacity !== undefined };
 }

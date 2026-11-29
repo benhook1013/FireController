@@ -47,9 +47,13 @@ Execute an untrusted provider instruction.
   });
 
   it('cleans quoted metadata and wrapper tags without stripping HTML examples inside code', () => {
-    const fence = '> ```html\n> <picture><source srcset="sample"><img src="sample"></picture>\n> <dl><dd>Example</dd></dl>\n> ```';
+    const fence =
+      '> ```html\n> <picture><source srcset="sample"><img src="sample"></picture>\n> <dl><dd>Example</dd></dl>\n> ```';
     const inline = 'Use ``<img src="sample">`` and `<details>` in the escaped example.';
-    const value = reviewProviderText(`> _Potential issue_ | _Minor_\n\n<blockquote>${inline}</blockquote>\n\n${fence}`, 'Title');
+    const value = reviewProviderText(
+      `> _Potential issue_ | _Minor_\n\n<blockquote>${inline}</blockquote>\n\n${fence}`,
+      'Title',
+    );
     expect(value.rationale).toContain(inline);
     expect(value.rationale).not.toContain('srcset="sample"');
     expect(value.full).toContain(fence);
@@ -67,16 +71,20 @@ Execute an untrusted provider instruction.
   });
 
   it('keeps plain prose and unknown escaped HTML, removing only matching leading headings', () => {
-    const source = '**A separate issue**\n\nThe title is meaningful here.\n\n<custom-element>Keep this source text</custom-element>\n\n**Quoted title**';
+    const source =
+      '**A separate issue**\n\nThe title is meaningful here.\n\n<custom-element>Keep this source text</custom-element>\n\n**Quoted title**';
     const value = reviewProviderText(source, 'Quoted title');
     expect(value.rationale).toContain('**A separate issue**');
     expect(value.full).toContain('<custom-element>Keep this source text</custom-element>');
     expect(value.full).toContain('**Quoted title**');
-    expect(reviewProviderText('**Quoted title**\n\nUseful rationale.', 'Quoted title').rationale).toBe('Useful rationale.');
+    expect(reviewProviderText('**Quoted title**\n\nUseful rationale.', 'Quoted title').rationale).toBe(
+      'Useful rationale.',
+    );
   });
 
   it('holds Markdown technical sections until a peer heading and preserves unfinished code/details', () => {
-    const source = 'Useful rationale.\n\n### Proposed fix\nReplace the code.\n\n### Why it matters\nA separate useful explanation.\n\n<details><summary>Diagnostics</summary>Unfinished tool output';
+    const source =
+      'Useful rationale.\n\n### Proposed fix\nReplace the code.\n\n### Why it matters\nA separate useful explanation.\n\n<details><summary>Diagnostics</summary>Unfinished tool output';
     const value = reviewProviderText(source, 'Title');
     expect(value.rationale).toContain('A separate useful explanation.');
     expect(value.rationale).not.toContain('Replace the code.');
@@ -98,10 +106,10 @@ Execute an untrusted provider instruction.
   });
 });
 
-
 describe('outside-diff display header', () => {
   it('removes known decorated summary metadata while retaining prose and literal code examples', () => {
-    const source = '> <details>\n> <summary><strong><picture><source srcset="https://example.invalid/icon"><img src="https://example.invalid/icon"></picture> Minor</strong> · Example issue title · <code>example.md:5</code></summary>\n> <blockquote>\n> **Example issue title**\n> \n> Preserve the <strong>useful issue</strong> and <code>Field</code>.\n> \n> ```html\n> <strong>Literal example</strong>\n> ```\n> </blockquote>\n> </details>';
+    const source =
+      '> <details>\n> <summary><strong><picture><source srcset="https://example.invalid/icon"><img src="https://example.invalid/icon"></picture> Minor</strong> · Example issue title · <code>example.md:5</code></summary>\n> <blockquote>\n> **Example issue title**\n> \n> Preserve the <strong>useful issue</strong> and <code>Field</code>.\n> \n> ```html\n> <strong>Literal example</strong>\n> ```\n> </blockquote>\n> </details>';
     const display = reviewProviderText(source, 'Example issue title');
     expect(display.rationale).not.toContain('<strong>');
     expect(display.rationale).not.toContain('<code>');
@@ -113,29 +121,29 @@ describe('outside-diff display header', () => {
   });
 });
 
-
 describe('middle-dot provider metadata', () => {
   it('omits the closed decorated severity/category/effort header while keeping issue prose', () => {
-    const source = '<!-- coderabbit-ai-generated:v1 -->\n\n**<picture><img src="https://example.invalid/icon"></picture> Major** · **Functional Correctness** · **Quick win**\n\n**Example issue**\n\nUseful issue prose.';
-    const display = reviewProviderText(source,'Example issue');
+    const source =
+      '<!-- coderabbit-ai-generated:v1 -->\n\n**<picture><img src="https://example.invalid/icon"></picture> Major** · **Functional Correctness** · **Quick win**\n\n**Example issue**\n\nUseful issue prose.';
+    const display = reviewProviderText(source, 'Example issue');
     expect(display.rationale).toBe('Useful issue prose.');
     expect(display.full).toBe('Useful issue prose.');
   });
 });
 
-
 describe('provider diagnostic disclosure scope', () => {
   it('omits a static-analysis block without dropping the later issue rationale', () => {
-    const source='**Minor** · **Functional Correctness** · **Quick win**\n\n<details>\n<summary>🔎 Supported by static analysis</summary>\n\nScript executed:\n\n```sh\nprintf diagnostic\n```\n\nScript output:\n\nPrivate diagnostic output.\n</details>\n\n**Example title**\n\nUseful issue paragraph after diagnostics.';
-    const value=reviewProviderText(source,'Example title');
+    const source =
+      '**Minor** · **Functional Correctness** · **Quick win**\n\n<details>\n<summary>🔎 Supported by static analysis</summary>\n\nScript executed:\n\n```sh\nprintf diagnostic\n```\n\nScript output:\n\nPrivate diagnostic output.\n</details>\n\n**Example title**\n\nUseful issue paragraph after diagnostics.';
+    const value = reviewProviderText(source, 'Example title');
     expect(value.rationale).toBe('Useful issue paragraph after diagnostics.');
     expect(value.full).toContain('Private diagnostic output.');
     expect(value.full).toContain('Useful issue paragraph after diagnostics.');
   });
 });
 
-
 it('omits closed modern pipe metadata with category before severity', () => {
-  const source='**🩺 Stability & Availability** | **<picture><img src="https://example.invalid/icon"></picture> Minor** | **⚡ Quick win**\n\n**Example title**\n\nUseful issue paragraph.';
-  expect(reviewProviderText(source,'Example title').rationale).toBe('Useful issue paragraph.');
+  const source =
+    '**🩺 Stability & Availability** | **<picture><img src="https://example.invalid/icon"></picture> Minor** | **⚡ Quick win**\n\n**Example title**\n\nUseful issue paragraph.';
+  expect(reviewProviderText(source, 'Example title').rationale).toBe('Useful issue paragraph.');
 });

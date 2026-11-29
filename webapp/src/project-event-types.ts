@@ -40,4 +40,4 @@ export const projectEventTypes = [
   'review.evidence.fix_recorded',
   'review.evidence.routed',
 ] as const;
-export type ProjectEventType = typeof projectEventTypes[number];
+export type ProjectEventType = (typeof projectEventTypes)[number];

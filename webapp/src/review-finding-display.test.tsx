@@ -5,16 +5,39 @@ import { WorkspaceContext, type Session } from './workspace';
 import type { ReviewFinding } from './types';
 
 const finding: ReviewFinding = {
-  source_finding_id: 'synthetic-finding', title: 'Preserve original bytes',
-  detail: '**Preserve original bytes**\n\nDuplicate keys disappear in the round trip.\n\n<details><summary>Prompt for AI Agents</summary>UNTRUSTED_PROMPT</details>\n\n```go\nLONG_CODE_EXAMPLE\n```',
-  severity: 'unknown', disposition: 'accepted', decision_reason: 'Verified the decoder receives altered input. Preserve the original bytes.',
-  actor: 'synthetic-actor', decided_at: '2026-10-24T00:00:00Z', fix_sha: 'a'.repeat(40), proof_note: 'Focused decoder checks passed.', resolved_at: '2026-10-24T01:00:00Z',
+  source_finding_id: 'synthetic-finding',
+  title: 'Preserve original bytes',
+  detail:
+    '**Preserve original bytes**\n\nDuplicate keys disappear in the round trip.\n\n<details><summary>Prompt for AI Agents</summary>UNTRUSTED_PROMPT</details>\n\n```go\nLONG_CODE_EXAMPLE\n```',
+  severity: 'unknown',
+  disposition: 'accepted',
+  decision_reason: 'Verified the decoder receives altered input. Preserve the original bytes.',
+  actor: 'synthetic-actor',
+  decided_at: '2026-10-24T00:00:00Z',
+  fix_sha: 'a'.repeat(40),
+  proof_note: 'Focused decoder checks passed.',
+  resolved_at: '2026-10-24T01:00:00Z',
 };
 
-function initial(html: string): string { return html.slice(0, html.indexOf('<details')); }
+function initial(html: string): string {
+  return html.slice(0, html.indexOf('<details'));
+}
 function renderFinding(value: ReviewFinding, repository = 'example/project'): string {
   const session = { project: { repository } } as Session;
-  return renderToStaticMarkup(<WorkspaceContext.Provider value={{ session, key: ['synthetic'], home: '/projects/synthetic', ready: true, fail: () => {}, selectWorker: () => {} }}><CompactReviewFinding finding={value} /></WorkspaceContext.Provider>);
+  return renderToStaticMarkup(
+    <WorkspaceContext.Provider
+      value={{
+        session,
+        key: ['synthetic'],
+        home: '/projects/synthetic',
+        ready: true,
+        fail: () => {},
+        selectWorker: () => {},
+      }}
+    >
+      <CompactReviewFinding finding={value} />
+    </WorkspaceContext.Provider>,
+  );
 }
 
 describe('compact review finding', () => {
@@ -54,7 +77,24 @@ describe('compact review finding', () => {
   });
 
   it('falls back to raw severity and keeps route, fix and source metadata in disclosures', () => {
-    const html = renderFinding({ ...finding, severity: 'high', disposition: 'routed', route: { id: 'synthetic-route', target_pull_number: 23, revision: 1, state: 'active', disposition: 'accepted', reason: 'Receiving change owns this fix.', actor: 'receiver', decided_at: '2026-10-24T02:00:00Z', fix_sha: 'b'.repeat(40), proof_note: 'Receiving proof.', fixed_at: '2026-10-24T03:00:00Z' } });
+    const html = renderFinding({
+      ...finding,
+      severity: 'high',
+      disposition: 'routed',
+      route: {
+        id: 'synthetic-route',
+        target_pull_number: 23,
+        revision: 1,
+        state: 'active',
+        disposition: 'accepted',
+        reason: 'Receiving change owns this fix.',
+        actor: 'receiver',
+        decided_at: '2026-10-24T02:00:00Z',
+        fix_sha: 'b'.repeat(40),
+        proof_note: 'Receiving proof.',
+        fixed_at: '2026-10-24T03:00:00Z',
+      },
+    });
     expect(initial(html)).toContain('review-severity-high');
     expect(initial(html)).toContain('Major');
     expect(initial(html)).toContain('Routed');
@@ -70,7 +110,18 @@ describe('compact review finding', () => {
   });
 
   it('shows operational verification without a commit link', () => {
-    const html = renderFinding({ ...finding, fix_sha: '', proof_note: '', resolved_at: '', operational_proof: { digest: 'b'.repeat(64), note: 'Verified <setting> is absent.', actor_id: 'principal_writer', recorded_at: '2026-10-24T03:00:00Z' } });
+    const html = renderFinding({
+      ...finding,
+      fix_sha: '',
+      proof_note: '',
+      resolved_at: '',
+      operational_proof: {
+        digest: 'b'.repeat(64),
+        note: 'Verified <setting> is absent.',
+        actor_id: 'principal_writer',
+        recorded_at: '2026-10-24T03:00:00Z',
+      },
+    });
     expect(html).toContain('Operational verification');
     expect(html).toContain('Verified &lt;setting&gt; is absent.');
     expect(html).toContain('principal_writer');
@@ -79,7 +130,13 @@ describe('compact review finding', () => {
   });
 
   it('never activates provider HTML or fetches images, including in the original-source disclosure', () => {
-    const value = { ...finding, title: '<script>title</script>', detail: '<picture><source srcset="https://example.invalid/badge"><img src="https://example.invalid/x"></picture>\n\nRationale with `<img src="example">`.\n\n<script>alert(1)</script>\n\n![alt](https://example.invalid/other)', decision_reason: '[Unsafe](javascript:alert%281%29) <img src="https://example.invalid/decision">' };
+    const value = {
+      ...finding,
+      title: '<script>title</script>',
+      detail:
+        '<picture><source srcset="https://example.invalid/badge"><img src="https://example.invalid/x"></picture>\n\nRationale with `<img src="example">`.\n\n<script>alert(1)</script>\n\n![alt](https://example.invalid/other)',
+      decision_reason: '[Unsafe](javascript:alert%281%29) <img src="https://example.invalid/decision">',
+    };
     const html = renderFinding(value);
     expect(html).not.toMatch(/<script|<img|<picture|<source|href="javascript:|src="https:/u);
     expect(html).toContain('&lt;script&gt;title&lt;/script&gt;');
@@ -89,7 +146,11 @@ describe('compact review finding', () => {
   });
 
   it('cleans a repeated provider headline and does not invent GitHub links for an invalid repository', () => {
-    const value = { ...finding, title: '**Preserve `json.RawMessage`**', detail: '<blockquote>**Preserve `json.RawMessage`**\n\nKeep original bytes.</blockquote>' };
+    const value = {
+      ...finding,
+      title: '**Preserve `json.RawMessage`**',
+      detail: '<blockquote>**Preserve `json.RawMessage`**\n\nKeep original bytes.</blockquote>',
+    };
     const html = renderFinding(value, 'https://untrusted.invalid/example');
     expect(initial(html)).toContain('<h4 class="review-finding-compact-title">**Preserve `json.RawMessage`**</h4>');
     expect(initial(html)).toContain('Keep original bytes.');

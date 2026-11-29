@@ -7,29 +7,52 @@ import { Api } from './api';
 import { browserSessionKey, browserRecoveryKey, type BrowserSessionBinding } from './browser-session';
 
 const binding: BrowserSessionBinding = {
-  version: 1, projectID: 'project_one', instanceID: 'instance_one', sessionID: 'a'.repeat(32),
-  expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(), selectedworkerID: 'worker_one',
+  version: 1,
+  projectID: 'project_one',
+  instanceID: 'instance_one',
+  sessionID: 'a'.repeat(32),
+  expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+  selectedworkerID: 'worker_one',
 };
 function storage(value: string | null) {
-  const getItem = vi.fn((key: string) => key === browserSessionKey ? value : null);
-  const setItem = vi.fn(), removeItem = vi.fn();
+  const getItem = vi.fn((key: string) => (key === browserSessionKey ? value : null));
+  const setItem = vi.fn(),
+    removeItem = vi.fn();
   vi.stubGlobal('sessionStorage', { getItem, setItem, removeItem });
   return { getItem, setItem, removeItem };
 }
 function firstPaint(path = '/projects/project_one/jobs/job_one') {
   const queries = new QueryClient();
-  queries.setQueryData(['fc', 'prior_connection', 'instance_one', 'project_one', 'worker_one', 'jobs'], { items: [{ title: 'CACHED_PRIVATE_JOB' }] });
+  queries.setQueryData(['fc', 'prior_connection', 'instance_one', 'project_one', 'worker_one', 'jobs'], {
+    items: [{ title: 'CACHED_PRIVATE_JOB' }],
+  });
   const router = createMemoryRouter([{ path: '*', element: <App /> }], { initialEntries: [path] });
-  try { return renderToStaticMarkup(<QueryClientProvider client={queries}><RouterProvider router={router} /></QueryClientProvider>); }
-  finally { router.dispose(); queries.clear(); }
+  try {
+    return renderToStaticMarkup(
+      <QueryClientProvider client={queries}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>,
+    );
+  } finally {
+    router.dispose();
+    queries.clear();
+  }
 }
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 describe('private connection first paint', () => {
   it('shows the restoring shell for a recreated tab with only durable project metadata', () => {
     storage(null);
-    const setItem = vi.fn(), removeItem = vi.fn();
-    vi.stubGlobal('localStorage', {getItem: (key: string) => key === browserRecoveryKey ? JSON.stringify([binding]) : null, setItem, removeItem});
+    const setItem = vi.fn(),
+      removeItem = vi.fn();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => (key === browserRecoveryKey ? JSON.stringify([binding]) : null),
+      setItem,
+      removeItem,
+    });
     expect(firstPaint()).toContain('workspace-skeleton');
     expect(firstPaint()).not.toContain('Project credential');
     expect(firstPaint('/projects/project_other/jobs')).toContain('Project credential');
@@ -84,11 +107,22 @@ describe('private connection first paint', () => {
     expect(html).not.toContain('CACHED_PRIVATE_JOB');
   });
   it('keeps fresh login available if browser storage cannot be inspected', () => {
-    vi.stubGlobal('sessionStorage', { getItem: () => { throw new Error('storage denied'); } });
+    vi.stubGlobal('sessionStorage', {
+      getItem: () => {
+        throw new Error('storage denied');
+      },
+    });
     expect(firstPaint('/')).toContain('Connect to a project');
   });
   it('keeps transient resume failure separate from credential login', () => {
-    const html = renderToStaticMarkup(<OpeningProject busy={false} notice="The service could not be reached in time. Try again when the connection is available." retry={() => {}} cancel={() => {}} />);
+    const html = renderToStaticMarkup(
+      <OpeningProject
+        busy={false}
+        notice="The service could not be reached in time. Try again when the connection is available."
+        retry={() => {}}
+        cancel={() => {}}
+      />,
+    );
     expect(html).toContain('Project connection unavailable');
     expect(html).toContain('role="alert"');
     expect(html).toContain('The service could not be reached in time. Try again when the connection is available.');

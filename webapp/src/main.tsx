@@ -6,6 +6,14 @@ import App from './App';
 import './styles.css';
 import './review-states.css';
 
-const queryClient = new QueryClient({defaultOptions: {queries: {retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false}}});
-const router = createBrowserRouter([{path: '*', element: <App />}]);
-ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><QueryClientProvider client={queryClient}><RouterProvider router={router} /></QueryClientProvider></React.StrictMode>);
+const queryClient = new QueryClient({
+  defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false } },
+});
+const router = createBrowserRouter([{ path: '*', element: <App /> }]);
+ReactDOM.createRoot(document.getElementById('root')!).render(
+  <React.StrictMode>
+    <QueryClientProvider client={queryClient}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>
+  </React.StrictMode>,
+);

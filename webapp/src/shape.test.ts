@@ -1,11 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import { conforms } from './shape';
 
-const attempt = { source_attempt_id: 'a1', channel: 'cli', head_sha: '', state: 'completed', started_at: '', finished_at: '', duration_seconds: null, source_run_id: '', trigger_id: '', provider_review_id: '' };
+const attempt = {
+  source_attempt_id: 'a1',
+  channel: 'cli',
+  head_sha: '',
+  state: 'completed',
+  started_at: '',
+  finished_at: '',
+  duration_seconds: null,
+  source_run_id: '',
+  trigger_id: '',
+  provider_review_id: '',
+};
 
 describe('generated response shapes', () => {
   it('accepts fields a newer service adds and values outside the narrowed unions', () => {
-    expect(conforms({ ...attempt, added_later: { nested: true }, channel: 'future_channel' }, 'ReviewAttemptSummary')).toBe(true);
+    expect(
+      conforms({ ...attempt, added_later: { nested: true }, channel: 'future_channel' }, 'ReviewAttemptSummary'),
+    ).toBe(true);
   });
   it('requires non-omitempty fields and accepts omitted optional ones', () => {
     const { trigger_id: _trigger, ...missing } = attempt;

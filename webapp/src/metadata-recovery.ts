@@ -1,5 +1,11 @@
 import type { Api } from './api';
-import type { Presentation, PresentationSnapshot, ProjectMetadataEvent, ProjectMetadataPage, LiveStatus } from './types';
+import type {
+  Presentation,
+  PresentationSnapshot,
+  ProjectMetadataEvent,
+  ProjectMetadataPage,
+  LiveStatus,
+} from './types';
 import { CoalescedRefresh } from './live-refresh';
 
 type MetadataSource = Pick<Api, 'presentation' | 'watchProjectMetadata'>;
@@ -36,20 +42,36 @@ function pendingFor(page: ProjectMetadataPage | undefined): PendingRefresh {
 // session watermark. Worker/inbox changes do not create metadata attempts.
 // Stored-view refreshes and presentation rereads run beside the stream: their
 // failures belong to the affected view and never close or replay the feed.
-export function startMetadataAttempt(source: MetadataSource, initial: PresentationSnapshot, owner: MetadataOwner): { cancel(): void; done: Promise<void>; idle(): Promise<void> } {
+export function startMetadataAttempt(
+  source: MetadataSource,
+  initial: PresentationSnapshot,
+  owner: MetadataOwner,
+): { cancel(): void; done: Promise<void>; idle(): Promise<void> } {
   const controller = new AbortController();
   const signal = AbortSignal.any([owner.lifetime, controller.signal]);
   const current = () => !signal.aborted && owner.current();
-  const report = (error: unknown) => { if (current()) owner.failure(error); };
-  const refreshes = new CoalescedRefresh<PendingRefresh>(mergeRefresh, async (value, selected) => {
-    if (!current()) return;
-    await owner.refresh(value.all ? undefined : { items: [...value.items.values()], event_cursor: '', has_more: false }, selected);
-  }, report, signal);
+  const report = (error: unknown) => {
+    if (current()) owner.failure(error);
+  };
+  const refreshes = new CoalescedRefresh<PendingRefresh>(
+    mergeRefresh,
+    async (value, selected) => {
+      if (!current()) return;
+      await owner.refresh(
+        value.all ? undefined : { items: [...value.items.values()], event_cursor: '', has_more: false },
+        selected,
+      );
+    },
+    report,
+    signal,
+  );
   // Presentation rereads may overlap; only the newest started read is applied.
   let presentationRead = 0;
   const rereadPresentation = () => {
     const sequence = ++presentationRead;
-    source.presentation(signal).then(value => { if (current() && sequence === presentationRead) owner.appearance(value.presentation); }, report);
+    source.presentation(signal).then((value) => {
+      if (current() && sequence === presentationRead) owner.appearance(value.presentation);
+    }, report);
   };
   const done = (async () => {
     if (!current()) return;
@@ -57,24 +79,30 @@ export function startMetadataAttempt(source: MetadataSource, initial: Presentati
     const snapshot = owner.retry ? await source.presentation(signal) : initial;
     if (!current()) return;
     let firstSnapshot = true;
-    await source.watchProjectMetadata(snapshot, {
-      snapshot: value => {
-        if (!current()) return;
-        // The connect snapshot preceded content reads. A retry or retention
-        // resnapshot must refresh those reads after its watermark.
-        if (owner.retry || !firstSnapshot) refreshes.request(pendingFor(undefined));
-        firstSnapshot = false;
-        presentationRead++;
-        owner.appearance(value.presentation);
+    await source.watchProjectMetadata(
+      snapshot,
+      {
+        snapshot: (value) => {
+          if (!current()) return;
+          // The connect snapshot preceded content reads. A retry or retention
+          // resnapshot must refresh those reads after its watermark.
+          if (owner.retry || !firstSnapshot) refreshes.request(pendingFor(undefined));
+          firstSnapshot = false;
+          presentationRead++;
+          owner.appearance(value.presentation);
+        },
+        events: (page) => {
+          if (!current() || page.items.length === 0) return;
+          if (page.items.some((item) => item.event_type === 'project.presentation_changed')) rereadPresentation();
+          refreshes.request(pendingFor(page));
+        },
+        status: (value) => {
+          if (current()) owner.status(value);
+        },
       },
-      events: page => {
-        if (!current() || page.items.length === 0) return;
-        if (page.items.some(item => item.event_type === 'project.presentation_changed')) rereadPresentation();
-        refreshes.request(pendingFor(page));
-      },
-      status: value => { if (current()) owner.status(value); },
-    }, signal);
-  })().catch(error => {
+      signal,
+    );
+  })().catch((error) => {
     if (!current()) return;
     owner.status('closed');
     owner.failure(error);

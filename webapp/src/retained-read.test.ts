@@ -11,7 +11,12 @@ describe('retained scoped reads', () => {
   });
   it('does not borrow another connection, project, PR, channel or disabled history', () => {
     const previous = { scope: 'connection/project/pr/channel', value: { private: 'old' } };
-    for (const scope of ['other/project/pr/channel', 'connection/other/pr/channel', 'connection/project/other/channel', 'connection/project/pr/other']) {
+    for (const scope of [
+      'other/project/pr/channel',
+      'connection/other/pr/channel',
+      'connection/project/other/channel',
+      'connection/project/pr/other',
+    ]) {
       expect(retainedRead(scope, undefined, previous)).toBeUndefined();
     }
     expect(retainedRead(previous.scope, previous.value, previous, false)).toBeUndefined();

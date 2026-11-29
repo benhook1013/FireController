@@ -10,11 +10,18 @@ export function relativeAge(value: string, now = Date.now()): string {
   if (minutes < 1) return 'just now';
   if (minutes < 60) return `${minutes}m ago`;
   if (minutes < 1440) return `${Math.floor(minutes / 60)}h ${minutes % 60}m ago`;
-  return `${Math.floor(minutes / 1440)}d ${Math.floor(minutes % 1440 / 60)}h ago`;
+  return `${Math.floor(minutes / 1440)}d ${Math.floor((minutes % 1440) / 60)}h ago`;
 }
 
 export function RelativeTime({ value, label }: { value: string; label?: string }) {
   const [, refresh] = useState(0);
-  useEffect(() => { const timer = setInterval(() => refresh(tick => tick + 1), 60000); return () => clearInterval(timer); }, []);
-  return <time dateTime={value} title={`${label ? `${label}: ` : ''}${new Date(value).toLocaleString()}`}>{relativeAge(value)}</time>;
+  useEffect(() => {
+    const timer = setInterval(() => refresh((tick) => tick + 1), 60000);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <time dateTime={value} title={`${label ? `${label}: ` : ''}${new Date(value).toLocaleString()}`}>
+      {relativeAge(value)}
+    </time>
+  );
 }

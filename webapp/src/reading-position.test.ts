@@ -1,22 +1,45 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { captureReadingPoint, notifyReadingNavigation, readingCorrection, retainReadingTarget, saveReadingPosition, useReadingPosition } from './reading-position';
+import {
+  captureReadingPoint,
+  notifyReadingNavigation,
+  readingCorrection,
+  retainReadingTarget,
+  saveReadingPosition,
+  useReadingPosition,
+} from './reading-position';
 
 const hooks = vi.hoisted(() => ({ effect: undefined as (() => void | (() => void)) | undefined }));
-vi.mock('react', async importOriginal => ({
-  ...await importOriginal<typeof import('react')>(),
+vi.mock('react', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('react')>()),
   useMemo: (factory: () => unknown) => factory(),
-  useLayoutEffect: (effect: () => void | (() => void)) => { hooks.effect = effect; },
+  useLayoutEffect: (effect: () => void | (() => void)) => {
+    hooks.effect = effect;
+  },
 }));
 
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); hooks.effect = undefined; });
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  hooks.effect = undefined;
+});
 
-const rows = [{ id: 'previous', top: -300, bottom: -50 }, { id: 'reading', top: -50, bottom: 450 }, { id: 'next', top: 450, bottom: 900 }];
+const rows = [
+  { id: 'previous', top: -300, bottom: -50 },
+  { id: 'reading', top: -50, bottom: 450 },
+  { id: 'next', top: 450, bottom: 900 },
+];
 describe('reading position across layout changes', () => {
   it('keeps the same visible item and offset after insertion, removal or resizing above it', () => {
     const point = captureReadingPoint(rows, 80, 800, 1000)!;
     expect(point.anchor).toBe('reading');
     for (const change of [0, 300, -250]) {
-      expect(readingCorrection(point, rows.map(row => ({ ...row, top: row.top + change, bottom: row.bottom + change })), 80)).toBe(change);
+      expect(
+        readingCorrection(
+          point,
+          rows.map((row) => ({ ...row, top: row.top + change, bottom: row.bottom + change })),
+          80,
+        ),
+      ).toBe(change);
     }
   });
   it('uses the nearest surviving next item if the item being read is removed', () => {
@@ -33,27 +56,61 @@ describe('reading position across layout changes', () => {
   });
 
   it('lets explicit section navigation supersede a pending resize correction', () => {
-    const events = new EventTarget(), frames = new Map<number, FrameRequestCallback>();
-    let nextFrame = 0, top = -50, resize = () => {};
+    const events = new EventTarget(),
+      frames = new Map<number, FrameRequestCallback>();
+    let nextFrame = 0,
+      top = -50,
+      resize = () => {};
     const scrollBy = vi.fn();
     vi.stubGlobal('window', Object.assign(events, { innerHeight: 800, scrollY: 1000, scrollBy }));
     vi.stubGlobal('history', { scrollRestoration: 'auto' });
     vi.stubGlobal('sessionStorage', { getItem: () => null, setItem: vi.fn() });
-    vi.stubGlobal('document', { documentElement: { style: { overflowAnchor: '' } }, querySelector: () => ({ getBoundingClientRect: () => ({ bottom: 80 }) }) });
-    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frames.set(++nextFrame, callback); return nextFrame; });
+    vi.stubGlobal('document', {
+      documentElement: { style: { overflowAnchor: '' } },
+      querySelector: () => ({ getBoundingClientRect: () => ({ bottom: 80 }) }),
+    });
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      frames.set(++nextFrame, callback);
+      return nextFrame;
+    });
     vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
-    vi.stubGlobal('MutationObserver', class { observe() {} disconnect() {} });
-    vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { resize = callback; } observe() {} disconnect() {} });
+    vi.stubGlobal(
+      'MutationObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: () => void) {
+          resize = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
     vi.spyOn(performance, 'now').mockReturnValue(1000);
-    const row = { dataset: { readingAnchor: 'review-reading' }, getBoundingClientRect: () => ({ top, bottom: top + 500, height: 500 }) };
+    const row = {
+      dataset: { readingAnchor: 'review-reading' },
+      getBoundingClientRect: () => ({ top, bottom: top + 500, height: 500 }),
+    };
     const root = { querySelector: () => row, querySelectorAll: () => [row] } as unknown as HTMLElement;
-    const flush = () => { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback(1000)); };
+    const flush = () => {
+      const pending = [...frames.values()];
+      frames.clear();
+      pending.forEach((callback) => callback(1000));
+    };
     useReadingPosition({ current: root }, 'project-section-regression', false);
     const cleanup = hooks.effect!();
     try {
       flush(); // Capture the ordinary review reading point.
       saveReadingPosition(); // Deployment saves synchronously, before navigating.
-      expect(sessionStorage.setItem).toHaveBeenCalledWith('firecontroller.reading-position.v1', expect.stringContaining('review-reading'));
+      expect(sessionStorage.setItem).toHaveBeenCalledWith(
+        'firecontroller.reading-position.v1',
+        expect.stringContaining('review-reading'),
+      );
       const saved = JSON.parse(vi.mocked(sessionStorage.setItem).mock.calls.at(-1)![1]);
       expect(saved[0].point).toMatchObject({ anchor: 'review-reading', offset: -50, y: 1000 });
       top += 300;
@@ -68,15 +125,21 @@ describe('reading position across layout changes', () => {
       top = 1200; // Native navigation has moved away from the old review landmark.
       flush();
       expect(scrollBy).not.toHaveBeenCalled();
-    } finally { if (typeof cleanup === 'function') cleanup(); }
+    } finally {
+      if (typeof cleanup === 'function') cleanup();
+    }
   });
 
   it('keeps the requested queue offset when the first jump hits the bottom of the loading page', () => {
     const events = new EventTarget();
-    let nextFrame = 0, top = 438, maxScrollY = 1000, resize = () => {};
+    let nextFrame = 0,
+      top = 438,
+      maxScrollY = 1000,
+      resize = () => {};
     const frames = new Map<number, FrameRequestCallback>();
     const browser = Object.assign(events, {
-      innerHeight: 800, scrollY: 1000,
+      innerHeight: 800,
+      scrollY: 1000,
       scrollBy: ({ top: delta }: ScrollToOptions) => {
         const before = browser.scrollY;
         browser.scrollY = Math.min(maxScrollY, before + (delta ?? 0));
@@ -86,13 +149,38 @@ describe('reading position across layout changes', () => {
     vi.stubGlobal('window', browser);
     vi.stubGlobal('history', { scrollRestoration: 'auto' });
     vi.stubGlobal('document', { documentElement: { style: { overflowAnchor: '' } }, querySelector: () => null });
-    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { frames.set(++nextFrame, callback); return nextFrame; });
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      frames.set(++nextFrame, callback);
+      return nextFrame;
+    });
     vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id));
-    vi.stubGlobal('MutationObserver', class { observe() {} disconnect() {} });
-    vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { resize = callback; } observe() {} disconnect() {} });
-    const row = { dataset: { readingAnchor: 'review-pr-32' }, getBoundingClientRect: () => ({ top, bottom: top + 400, height: 400 }) };
+    vi.stubGlobal(
+      'MutationObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: () => void) {
+          resize = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const row = {
+      dataset: { readingAnchor: 'review-pr-32' },
+      getBoundingClientRect: () => ({ top, bottom: top + 400, height: 400 }),
+    };
     const root = { querySelector: () => row, querySelectorAll: () => [row] } as unknown as HTMLElement;
-    const flush = () => { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback(1000)); };
+    const flush = () => {
+      const pending = [...frames.values()];
+      frames.clear();
+      pending.forEach((callback) => callback(1000));
+    };
 
     useReadingPosition({ current: root }, 'clamped-queue-jump', false);
     const cleanup = hooks.effect!();
@@ -107,7 +195,8 @@ describe('reading position across layout changes', () => {
       resize();
       flush();
       expect(top).toBe(160);
-    } finally { if (typeof cleanup === 'function') cleanup(); }
+    } finally {
+      if (typeof cleanup === 'function') cleanup();
+    }
   });
-
 });

@@ -17,35 +17,63 @@ export class CoalescedRefresh<T> {
     private readonly signal: AbortSignal,
     private readonly delay = 50,
   ) {
-    signal.addEventListener('abort', () => { if (this.timer !== undefined) clearTimeout(this.timer); this.timer = undefined; this.pending = undefined; this.done(); }, { once: true });
+    signal.addEventListener(
+      'abort',
+      () => {
+        if (this.timer !== undefined) clearTimeout(this.timer);
+        this.timer = undefined;
+        this.pending = undefined;
+        this.done();
+      },
+      { once: true },
+    );
   }
 
   request(value: T): void {
     if (this.signal.aborted) return;
     this.pending = this.merge(this.pending, value);
-    if (!this.finish) this.settled = new Promise(resolve => { this.finish = resolve; });
+    if (!this.finish)
+      this.settled = new Promise((resolve) => {
+        this.finish = resolve;
+      });
     this.schedule();
   }
 
   // Resolves once every accepted request has been applied (or abandoned).
-  idle(): Promise<void> { return this.settled; }
+  idle(): Promise<void> {
+    return this.settled;
+  }
 
   private schedule(): void {
     if (this.running || this.timer !== undefined || this.signal.aborted) return;
-    this.timer = setTimeout(() => { this.timer = undefined; void this.flush(); }, this.delay);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.flush();
+    }, this.delay);
   }
 
   private async flush(): Promise<void> {
-    if (this.signal.aborted || this.pending === undefined) { this.done(); return; }
+    if (this.signal.aborted || this.pending === undefined) {
+      this.done();
+      return;
+    }
     const value = this.pending;
     this.pending = undefined;
     this.running = true;
-    try { await this.run(value, this.signal); }
-    catch (error) { if (!this.signal.aborted) this.failure(error); }
-    finally { this.running = false; }
+    try {
+      await this.run(value, this.signal);
+    } catch (error) {
+      if (!this.signal.aborted) this.failure(error);
+    } finally {
+      this.running = false;
+    }
     if (this.pending !== undefined && !this.signal.aborted) this.schedule();
     else this.done();
   }
 
-  private done(): void { const finish = this.finish; this.finish = undefined; finish?.(); }
+  private done(): void {
+    const finish = this.finish;
+    this.finish = undefined;
+    finish?.();
+  }
 }

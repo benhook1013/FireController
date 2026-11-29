@@ -15,9 +15,14 @@ const components: Components = {
   h4: ({ children }) => <h6>{children}</h6>,
   h5: ({ children }) => <h6>{children}</h6>,
   h6: ({ children }) => <h6>{children}</h6>,
-  a: ({ href, children }) => safeHref(href)
-    ? <a href={href} {...(href.startsWith('#') ? {} : { target: '_blank', rel: 'noreferrer noopener' })}>{children}</a>
-    : <span className="editorial-unsafe-link">{children}</span>,
+  a: ({ href, children }) =>
+    safeHref(href) ? (
+      <a href={href} {...(href.startsWith('#') ? {} : { target: '_blank', rel: 'noreferrer noopener' })}>
+        {children}
+      </a>
+    ) : (
+      <span className="editorial-unsafe-link">{children}</span>
+    ),
   img: ({ alt }) => <span className="editorial-image-alt">{alt ? `Image: ${alt}` : 'Image omitted'}</span>,
   ul: ({ children }) => <ul className="editorial-list editorial-list-unordered">{children}</ul>,
   ol: ({ children }) => <ol className="editorial-list editorial-list-ordered">{children}</ol>,
@@ -33,6 +38,18 @@ const compactComponents: Components = {
   h3: ({ children }) => <h6>{children}</h6>,
 };
 
-export function EditorialMarkdown({ children, className = '', compact = false }: { children: string; className?: string; compact?: boolean }) {
-  return <div className={`editorial-markdown ${className}`.trim()}><ReactMarkdown components={compact ? compactComponents : components}>{children}</ReactMarkdown></div>;
+export function EditorialMarkdown({
+  children,
+  className = '',
+  compact = false,
+}: {
+  children: string;
+  className?: string;
+  compact?: boolean;
+}) {
+  return (
+    <div className={`editorial-markdown ${className}`.trim()}>
+      <ReactMarkdown components={compact ? compactComponents : components}>{children}</ReactMarkdown>
+    </div>
+  );
 }
