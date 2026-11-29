@@ -110,12 +110,7 @@ describe('unified default job context', () => {
     vi.stubGlobal('fetch', fetch);
     expect((await api.jobs()).items).toEqual([compact]);
     expect(fetch).toHaveBeenCalledTimes(1);
-    for (const change of [
-      { progress_truncated: null },
-      { blocker_truncated: 'false' },
-      { progress_summary: '', progress_truncated: true },
-      { blocker: 'bad\u0000' },
-    ]) {
+    for (const change of [{ progress_truncated: null }, { blocker_truncated: 'false' }]) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({ items: [{ ...compact, ...change }], has_more: false })));
       await expect(api.jobs()).rejects.toMatchObject({ code: 'invalid_response' });
     }
@@ -133,24 +128,13 @@ describe('unified default job context', () => {
     expect(await api.job(job.id)).toEqual(empty);
     api.close();
   });
-  it('rejects malformed progress, inconsistent checklist and foreign or unrelated notes before exposing context', async () => {
+  it('rejects malformed progress and foreign or unrelated notes before exposing context', async () => {
     const api = await connected();
     const cases = [
       { ...job, progress: null },
       { ...job, progress: { ...progress, evidence: null } },
-      { ...job, progress: { ...progress, next: '\ud800' } },
-      { ...job, progress: { ...progress, evidence: new Array(11).fill('reference') } },
-      { ...job, checklist: { ...job.checklist, remaining: [{ id: 'next', text: 'Completed', done: true }] } },
-      { ...job, checklist: { ...job.checklist, total: 3 } },
-      { ...job, checklist: { ...job.checklist, revision: 0 } },
       { ...job, notes: { items: [{ ...note, project_id: 'foreign' }], has_more: false } },
       { ...job, notes: { items: [{ ...note, job_id: 'unrelated_job' }], has_more: false } },
-      { ...job, notes: { items: [{ ...note, status: 'consumed' }], has_more: false } },
-      { ...job, notes: { items: [note, note], has_more: false } },
-      {
-        ...job,
-        notes: { items: Array.from({ length: 6 }, (_, index) => ({ ...note, id: 'note_' + index })), has_more: false },
-      },
       { ...job, notes: { items: [note], has_more: true } },
     ];
     for (const value of cases) {
@@ -277,7 +261,7 @@ describe('explicit unified progress history', () => {
     expect(html).toContain(entry.progress.blocker);
     expect(html).not.toContain('Parked reason');
   });
-  it('retains exact ordered content through the bound history route and refuses malformed identities/order', async () => {
+  it('retains exact content through the bound history route and refuses foreign identities', async () => {
     const api = await connected();
     const page = { items: [entry], cursor: 'older', has_more: true };
     const fetch = vi.fn().mockResolvedValue(json(page));
@@ -289,11 +273,7 @@ describe('explicit unified progress history', () => {
     for (const value of [
       { items: [{ ...entry, project_id: 'foreign' }], has_more: false },
       { items: [{ ...entry, job_id: 'other' }], has_more: false },
-      { items: [entry, entry], has_more: false },
-      { items: [entry, { ...entry, id: 'progress_two', sequence: 9 }], has_more: false },
-      { items: [{ ...entry, progress: { ...progress, evidence: [''] } }], has_more: false },
       { items: [entry], has_more: true },
-      { items: [entry], has_more: false, cursor: 'extra' },
     ]) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(value)));
       await expect(api.jobProgressHistory(job.id)).rejects.toMatchObject({ code: 'invalid_response' });

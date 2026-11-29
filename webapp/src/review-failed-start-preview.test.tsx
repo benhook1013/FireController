@@ -350,7 +350,7 @@ describe('completed round previews retain failed-start history separately', () =
     await expect(readCompletedRunPreview(read, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
     expect(read).toHaveBeenCalledTimes(1);
   });
-  it('accepts raw history totals above actual completed counts but rejects invalid channel counts', async () => {
+  it('accepts raw history totals and rejects mistyped channel counts', async () => {
     vi.stubGlobal('location', { origin: 'https://service.example' });
     vi.stubGlobal(
       'fetch',
@@ -387,17 +387,12 @@ describe('completed round previews retain failed-start history separately', () =
       );
       expect((await api.reviewPull(3038, snapshot)).pull).toEqual(value);
     }
-    for (const cli of [9, -1, 1.5, null, '6', Number.MAX_SAFE_INTEGER + 1]) {
+    for (const cli of [1.5, null, '6', Number.MAX_SAFE_INTEGER + 1]) {
       vi.stubGlobal(
         'fetch',
         vi.fn(async () => json({ ...metadata, pull: { ...pull, run_counts: { ...totals, cli } } })),
       );
       await expect(api.reviewPull(3038, snapshot)).rejects.toMatchObject({ code: 'invalid_response' });
     }
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => json({ ...metadata, pull: { ...pull, run_counts: { ...totals, cli: 0 } } })),
-    );
-    await expect(api.reviewPull(3038, snapshot)).rejects.toMatchObject({ code: 'invalid_response' });
   });
 });

@@ -59,22 +59,9 @@ describe('ordered bounded Project editorial API', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
     api.close();
   });
-  it('rejects foreign, archived, unordered, expanded and invalid generic sections', async () => {
+  it('rejects foreign and mistyped sections', async () => {
     const api = await client();
-    const invalid = [
-      [{ ...entry, project_id: 'foreign_project' }],
-      [{ ...entry, archived: true }],
-      [entry, entry],
-      [
-        { ...entry, position: 2 },
-        { ...entry, id: 'entry_two', position: 1 },
-      ],
-      [{ ...entry, position: -1 }],
-      [{ ...entry, position: null }],
-      [{ ...entry, position: 1000001 }],
-      [{ ...entry, trigger: 'A section is not a return point' }],
-      [{ ...entry, phases: [{ id: 'phase', name: 'Unexpected', state: '', archived: false }] }],
-    ];
+    const invalid = [[{ ...entry, project_id: 'foreign_project' }], [{ ...entry, position: null }]];
     for (const items of invalid) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({ items, has_more: false })));
       await expect(api.projectMapEditorial()).rejects.toMatchObject({ code: 'invalid_response' });

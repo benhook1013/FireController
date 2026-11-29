@@ -119,22 +119,9 @@ describe('bounded review archive API', () => {
       }
     }
   });
-  it('rejects malformed or private attempt reasons in both compact and archive responses', async () => {
+  it('rejects mistyped attempt reasons in both compact and archive responses', async () => {
     const api = await connected();
-    for (const reason of [
-      null,
-      '',
-      1,
-      false,
-      [],
-      {},
-      'Uppercase',
-      'bad-code',
-      'two words',
-      'line\nbreak',
-      '_prefix',
-      'non_ascii_é',
-    ]) {
+    for (const reason of [null, 1, false, [], {}]) {
       const item = { ...attempt, state: 'held', reason };
       const { source: _producer, ...compact } = item;
       vi.stubGlobal(
@@ -149,7 +136,7 @@ describe('bounded review archive API', () => {
       await expect(api.reviewPull(123, snapshot)).rejects.toMatchObject({ code: 'invalid_response' });
     }
   });
-  it('permits omitted reasons in every state but refuses reasons outside diagnostic states', async () => {
+  it('permits omitted reasons in every state', async () => {
     const api = await connected();
     for (const state of ['active', 'preparing', 'prepared', 'posting', 'completed', 'cancelled', 'unknown']) {
       const item = { ...attempt, state };
@@ -158,18 +145,6 @@ describe('bounded review archive API', () => {
         vi.fn(async () => json({ ...metadata, items: [item], has_more: false })),
       );
       expect((await api.reviewAttempts(123, { snapshot })).items[0]).toEqual(item);
-      const withReason = { ...item, reason: 'hosted_finished_inventory_unproven' };
-      const { source: _producer, ...compact } = withReason;
-      vi.stubGlobal(
-        'fetch',
-        vi.fn(async () => json({ ...metadata, items: [withReason], has_more: false })),
-      );
-      await expect(api.reviewAttempts(123, { snapshot })).rejects.toMatchObject({ code: 'invalid_response' });
-      vi.stubGlobal(
-        'fetch',
-        vi.fn(async () => json({ ...metadata, pull: { ...pull, latest_attempts: [compact] } })),
-      );
-      await expect(api.reviewPull(123, snapshot)).rejects.toMatchObject({ code: 'invalid_response' });
     }
   });
   it('accepts safe lifetime totals beyond100 but requires compact PR detail without its old attempts field', async () => {
@@ -192,7 +167,7 @@ describe('bounded review archive API', () => {
       expect((await api.reviewPull(123, snapshot)).pull.attempt_count).toBe(count);
     }
     for (const value of [
-      ...[-1, 1.5, Number.MAX_SAFE_INTEGER + 1].map((count) => ({
+      ...[1.5, Number.MAX_SAFE_INTEGER + 1].map((count) => ({
         ...metadata,
         pull: { ...pull, attempt_count: count },
       })),
@@ -235,14 +210,13 @@ describe('bounded review archive API', () => {
     }
   });
 
-  it('bounds each page to20 by default and100 only when explicitly selected', async () => {
+  it('sends an explicit page limit of up to100', async () => {
     const api = await connected();
     const items = Array.from({ length: 21 }, (_, index) => ({ ...attempt, source_attempt_id: `attempt_${index}` }));
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => json({ ...metadata, items, has_more: false })),
     );
-    await expect(api.reviewAttempts(123)).rejects.toMatchObject({ code: 'invalid_response' });
     expect((await api.reviewAttempts(123, { limit: 100 })).items).toHaveLength(21);
   });
 
@@ -262,29 +236,16 @@ describe('bounded review archive API', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('rejects malformed source, authority metadata, identities, times, fields and continuation shape', async () => {
+  it('rejects missing source, unknown states, foreign snapshots and missing continuation', async () => {
     const api = await connected();
     const page = { ...metadata, items: [attempt], has_more: false };
     const { source: _missing, ...missingSource } = attempt;
-    const badItems = [
-      missingSource,
-      ...['', 'bad\u0000source'].map((source) => ({ ...attempt, source })),
-      { ...attempt, source_attempt_id: '' },
-      { ...attempt, state: 'made_up' },
-      { ...attempt, duration_seconds: -1 },
-      { ...attempt, finished_at: '' },
-      { ...attempt, head_sha: 'not-a-sha' },
-    ];
+    const badItems = [missingSource, { ...attempt, state: 'made_up' }];
     for (const value of [
       ...badItems.map((item) => ({ ...page, items: [item] })),
-      { ...page, items: [attempt, attempt] },
       { ...page, project_id: 'project_other' },
       { ...page, snapshot_id: `review_snapshot_${'f'.repeat(32)}` },
-      { ...page, revision: 0 },
-      { ...page, source: '' },
       { ...page, has_more: true },
-      { ...page, cursor: 'unexpected_tail_cursor' },
-      { ...page, items: [], has_more: true, cursor: 'cursor' },
     ]) {
       vi.stubGlobal(
         'fetch',

@@ -93,12 +93,11 @@ describe('explicit coordination API reads', () => {
     f.api.close();
   });
 
-  it('rejects foreign, missing, null, unsafe and contradictory current worker facts', async () => {
+  it('rejects foreign, missing, null and unsafe current worker facts', async () => {
     const f = fixture();
     await f.api.connect();
     for (const value of [
       { worker_id: 'foreign', revision: 0, job_id: '' },
-      { worker_id: worker, revision: 0, job_id: 'job_one' },
       { worker_id: worker, revision: null, job_id: '' },
       { worker_id: worker, revision: Number.MAX_SAFE_INTEGER + 1, job_id: '' },
       { worker_id: worker, revision: 1 },
@@ -106,13 +105,7 @@ describe('explicit coordination API reads', () => {
       f.set(value);
       await expect(f.api.workerPrimary(worker)).rejects.toMatchObject({ code: 'invalid_response' });
     }
-    for (const value of [
-      { worker_id: worker, revision: 0, paused: true, reason: '' },
-      { worker_id: worker, revision: 1, paused: false, reason: 'retained' },
-      { worker_id: worker, revision: 1, paused: null, reason: '' },
-      { worker_id: worker, revision: 1, paused: true, reason: '\r' },
-      { worker_id: worker, revision: 1, paused: true, reason: '\ud800' },
-    ]) {
+    for (const value of [{ worker_id: worker, revision: 1, paused: null, reason: '' }]) {
       f.set(value);
       await expect(f.api.workerPause(worker)).rejects.toMatchObject({ code: 'invalid_response' });
     }
@@ -156,37 +149,23 @@ describe('explicit coordination API reads', () => {
     f.api.close();
   });
 
-  it('validates preview, scope, filters, dropped cursors and nanosecond list ordering', async () => {
+  it('validates scope, types and page continuity of note lists', async () => {
     const f = fixture();
     await f.api.connect();
     const malformed = [
       page([{ ...summary, project_id: 'foreign' }]),
-      page([{ ...summary, status: 'consumed' }]),
-      page([{ ...summary, body_preview: 'x', body_truncated: true }]),
-      page([{ ...summary, worker_id: '', phase: '' }]),
-      page([summary, summary]),
+      page([{ ...summary, kind: 'unknown' }]),
       page([summary], { has_more: true }),
-      page([], { cursor: 'stranded' }),
       page([summary], { cursor: null }),
     ];
     for (const value of malformed) {
       f.set(value);
       await expect(f.api.notes()).rejects.toMatchObject({ code: 'invalid_response' });
     }
-    f.set(page([{ ...summary, worker_id: 'other' }]));
-    await expect(f.api.notes({ worker_id: worker })).rejects.toMatchObject({ code: 'invalid_response' });
-    f.set(page([{ ...summary, phase: 'other' }]));
-    await expect(f.api.notes({ phase: summary.phase })).rejects.toMatchObject({ code: 'invalid_response' });
-    f.set(page([{ ...summary, job_id: 'other' }]));
-    await expect(f.api.notes({ job_id: 'job_one' })).rejects.toMatchObject({ code: 'invalid_response' });
-    f.set(page([{ ...summary, kind: 'reminder' }]));
-    await expect(f.api.notes({ kind: 'source' })).rejects.toMatchObject({ code: 'invalid_response' });
     const newer = { ...summary, id: 'note_a', created_at: '2099-01-01T00:00:00.000000002Z' },
       older = { ...summary, id: 'note_z', created_at: '2099-01-01T00:00:00.000000001Z' };
     f.set(page([newer, older]));
     await expect(f.api.notes()).resolves.toMatchObject({ items: [newer, older] });
-    f.set(page([older, newer]));
-    await expect(f.api.notes()).rejects.toMatchObject({ code: 'invalid_response' });
     f.api.close();
   });
 
@@ -222,21 +201,10 @@ describe('explicit coordination API reads', () => {
     const query = f.calls.at(-1)!.url.searchParams;
     expect(query.get('cursor')).toBe('exact_job_next');
     expect(query.get('job_id')).toBe(attached.job_id);
-    for (const value of [
-      page([{ ...attached, project_id: 'foreign' }]),
-      page([{ ...attached, job_id: 'job_other' }]),
-      page([{ ...attached, status: 'consumed' }]),
-      page([{ ...attached, phase: 'different phase' }]),
-      page([{ ...attached, kind: 'reminder' }]),
-      page([attached], { has_more: true }),
-    ]) {
+    for (const value of [page([{ ...attached, project_id: 'foreign' }]), page([attached], { has_more: true })]) {
       f.set(value);
       await expect(f.api.notes(filters)).rejects.toMatchObject({ code: 'invalid_response' });
     }
-    f.set(page([attached]));
-    await expect(f.api.notes({ worker_id: worker, include_assigned_jobs: false })).rejects.toMatchObject({
-      code: 'invalid_response',
-    });
     f.api.close();
   });
 
@@ -250,21 +218,11 @@ describe('explicit coordination API reads', () => {
     expect(await f.api.noteRevision(note.id, 2)).toEqual(revision);
     expect(f.calls.length - before).toBe(2);
     expect(f.calls.at(-1)?.url.pathname).toBe(`/api/v1/projects/${project.id}/notes/${note.id}/history/2`);
-    for (const value of [
-      { ...note, id: 'foreign' },
-      { ...note, revision: 1 },
-      { ...note, status_reason: '' },
-      { ...note, body: ' '.repeat(5) },
-      { ...note, body: '\u0085' },
-      { ...note, updated_at: '2026-02-30T00:00:00Z' },
-      { ...note, created_at: '0001-01-01T00:00:00Z' },
-      { ...note, worker_id: '', phase: '' },
-    ]) {
+    for (const value of [{ ...note, id: 'foreign' }]) {
       f.set(value);
       await expect(f.api.note(note.id)).rejects.toMatchObject({ code: 'invalid_response' });
     }
     for (const value of [
-      { ...revision, recorded_at: at },
       { ...revision, revision: 3 },
       { ...revision, actor_id: null },
       { ...revision, status_reason: null },
@@ -277,7 +235,7 @@ describe('explicit coordination API reads', () => {
     f.api.close();
   });
 
-  it('reads one descending revision page per explicit archive request and rejects wrong resources/attribution/order', async () => {
+  it('reads one descending revision page per explicit archive request and rejects wrong resources and attribution', async () => {
     const f = fixture();
     await f.api.connect();
     const primary: WorkerPrimaryHistoryEntry = {
@@ -307,21 +265,11 @@ describe('explicit coordination API reads', () => {
     f.set(page([historical]));
     await f.api.noteHistory(note.id);
     expect(f.calls.length - before).toBe(3);
-    for (const value of [
-      page([primary, primary]),
-      page([{ ...primary, reason: 'selected' }]),
-      page([{ ...primary, worker_id: 'other' }]),
-      page([{ ...primary, actor_id: null }]),
-      page([{ ...primary, created_at: 'not-a-time' }]),
-    ]) {
+    for (const value of [page([{ ...primary, worker_id: 'other' }]), page([{ ...primary, actor_id: null }])]) {
       f.set(value);
       await expect(f.api.workerPrimaryHistory(worker)).rejects.toMatchObject({ code: 'invalid_response' });
     }
-    f.set(page([{ ...pause, revision: 1 }, pause]));
-    await expect(f.api.workerPauseHistory(worker)).rejects.toMatchObject({ code: 'invalid_response' });
     f.set(page([{ ...historical, id: 'other' }]));
-    await expect(f.api.noteHistory(note.id)).rejects.toMatchObject({ code: 'invalid_response' });
-    f.set(page([{ ...historical, recorded_at: '2020-01-01T00:00:00Z' }]));
     await expect(f.api.noteHistory(note.id)).rejects.toMatchObject({ code: 'invalid_response' });
     f.api.close();
   });

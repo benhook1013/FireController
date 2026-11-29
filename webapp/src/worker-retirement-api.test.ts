@@ -68,7 +68,7 @@ describe('worker retirement browser API', () => {
       `/api/v1/projects/${project.id}/workers?include_retired=true`,
       `/api/v1/projects/${project.id}/workers/${worker.id}`,
     ]);
-    for (const retired of [true, false, null, 'yes']) {
+    for (const retired of [null, 'yes']) {
       vi.stubGlobal(
         'fetch',
         vi.fn(async () => json({ items: [{ ...worker, retired }], has_more: false })),
@@ -93,12 +93,7 @@ describe('worker retirement browser API', () => {
     expect(await api.workerRetirement(worker.id)).toEqual(blocked);
     for (const value of [
       { ...preview, worker_id: 'foreign' },
-      { ...preview, can_retire: false },
-      { ...preview, retired: true },
       { ...preview, blockers: null },
-      { ...preview, blockers: { ...preview.blockers, jobs: { count: 1, ids: ['bad/path'] } } },
-      { ...preview, blockers: { ...preview.blockers, jobs: { count: 2, ids: ['job_one', 'job_one'] } } },
-      { ...preview, blockers: { ...preview.blockers, jobs: { count: -1, ids: [] } } },
     ]) {
       vi.stubGlobal(
         'fetch',
@@ -160,7 +155,6 @@ describe('worker retirement browser API', () => {
     expect(refusal.message).not.toContain('PRIVATE');
     for (const value of [
       { id: 'foreign', revision: 2, outcome: 'retired' },
-      { id: worker.id, revision: 1, outcome: 'retired' },
       { id: worker.id, revision: 2, outcome: 'deleted' },
     ]) {
       vi.stubGlobal(

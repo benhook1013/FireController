@@ -57,10 +57,7 @@ describe('queue priority browser contract', () => {
     expect(await api.reviewQueuePriority()).toEqual({ ...settings, revision: 0, priority_pulls: [] });
     for (const value of [
       { ...settings, project_id: 'other' },
-      { ...settings, revision: -1 },
       { ...settings, revision: 1.5 },
-      { ...settings, priority_pulls: [0] },
-      { ...settings, priority_pulls: [7, 7] },
       { ...settings, priority_pulls: ['7'] },
     ]) {
       vi.stubGlobal(

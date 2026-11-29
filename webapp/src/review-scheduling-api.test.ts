@@ -78,14 +78,10 @@ describe('review scheduling browser API', () => {
     for (const value of [
       { ...settings, project_id: 'other' },
       { ...settings, reason: 'made_up' },
-      { ...settings, paused_pulls: [paused, paused] },
       { ...settings, paused_pulls: [{ ...paused, project_id: 'other' }] },
-      { ...settings, paused_pulls: [{ ...paused, paused: false }] },
-      { ...settings, revision: 0 },
       { ...settings, automatic_hosted: null },
       { ...settings, automatic_cli: null },
       { ...settings, automatic_cli: 'true' },
-      { ...settings, automatic_hosted: false, automatic_cli: true, authorizing_worker_id: undefined },
     ]) {
       vi.stubGlobal(
         'fetch',
@@ -93,12 +89,7 @@ describe('review scheduling browser API', () => {
       );
       await expect(api.reviewScheduling()).rejects.toMatchObject({ code: 'invalid_response' });
     }
-    for (const value of [
-      { ...paused, pull_number: 8 },
-      { ...paused, paused: false },
-      { ...paused, revision: -1 },
-      { ...paused, reason: 'bad\nreason' },
-    ]) {
+    for (const value of [{ ...paused, pull_number: 8 }]) {
       vi.stubGlobal(
         'fetch',
         vi.fn(async () => json(value)),

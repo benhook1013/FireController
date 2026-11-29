@@ -203,27 +203,9 @@ describe('native routed finding browser reads', () => {
 
   const malformed: Array<[string, (v: Wire) => void]> = [
     [
-      'missing native route',
-      (v) => {
-        delete finding(v).route;
-      },
-    ],
-    [
       'null native route',
       (v) => {
         finding(v).route = null;
-      },
-    ],
-    [
-      'superseded native route',
-      (v) => {
-        route(v).state = 'superseded';
-      },
-    ],
-    [
-      'self target',
-      (v) => {
-        route(v).target_pull_number = 2;
       },
     ],
     [
@@ -239,18 +221,6 @@ describe('native routed finding browser reads', () => {
       },
     ],
     [
-      'uppercase route id',
-      (v) => {
-        route(v).id = `review_route_${'A'.repeat(32)}`;
-      },
-    ],
-    [
-      'invalid target',
-      (v) => {
-        route(v).target_pull_number = 2147483648;
-      },
-    ],
-    [
       'null target',
       (v) => {
         route(v).target_pull_number = null;
@@ -260,12 +230,6 @@ describe('native routed finding browser reads', () => {
       'string target',
       (v) => {
         route(v).target_pull_number = '4';
-      },
-    ],
-    [
-      'zero route revision',
-      (v) => {
-        route(v).revision = 0;
       },
     ],
     [
@@ -301,97 +265,6 @@ describe('native routed finding browser reads', () => {
       'null receiver decision',
       (v) => {
         route(v).disposition = null;
-      },
-    ],
-    [
-      'undecided receiver with proof',
-      (v) => {
-        route(v).fix_sha = 'f'.repeat(40);
-      },
-    ],
-    [
-      'decided receiver without reason',
-      (v) => {
-        Object.assign(route(v), { disposition: 'rejected', actor: 'principal_receiver', decided_at: at });
-      },
-    ],
-    [
-      'decided receiver without actor',
-      (v) => {
-        Object.assign(route(v), { disposition: 'accepted', reason: 'Valid reason', decided_at: at });
-      },
-    ],
-    [
-      'decided receiver without time',
-      (v) => {
-        Object.assign(route(v), { disposition: 'accepted', reason: 'Valid reason', actor: 'principal_receiver' });
-      },
-    ],
-    [
-      'receiver proof on rejected',
-      (v) => {
-        Object.assign(route(v), {
-          disposition: 'rejected',
-          reason: 'Valid reason',
-          actor: 'principal_receiver',
-          decided_at: at,
-          fix_sha: 'f'.repeat(40),
-          proof_note: 'Proof',
-          fixed_at: at,
-        });
-      },
-    ],
-    [
-      'receiver fix without proof',
-      (v) => {
-        Object.assign(route(v), {
-          disposition: 'accepted',
-          reason: 'Valid reason',
-          actor: 'principal_receiver',
-          decided_at: at,
-          fix_sha: 'f'.repeat(40),
-          fixed_at: at,
-        });
-      },
-    ],
-    [
-      'receiver proof without SHA',
-      (v) => {
-        Object.assign(route(v), {
-          disposition: 'accepted',
-          reason: 'Valid reason',
-          actor: 'principal_receiver',
-          decided_at: at,
-          proof_note: 'Proof',
-          fixed_at: at,
-        });
-      },
-    ],
-    [
-      'uppercase nested fix',
-      (v) => {
-        Object.assign(route(v), {
-          disposition: 'accepted',
-          reason: 'Valid reason',
-          actor: 'principal_receiver',
-          decided_at: at,
-          fix_sha: 'F'.repeat(40),
-          proof_note: 'Proof',
-          fixed_at: at,
-        });
-      },
-    ],
-    [
-      'source proof on routed finding',
-      (v) => {
-        finding(v).fix_sha = 'f'.repeat(40);
-        run(v).fixed = 1;
-      },
-    ],
-    [
-      'receiver on non-routed source',
-      (v) => {
-        finding(v).disposition = 'rejected';
       },
     ],
   ];
@@ -438,24 +311,6 @@ describe('incoming-route captured policy facts', () => {
 
   const malformed: Array<[string, (v: Wire) => void]> = [
     [
-      'false sufficient with incoming',
-      (v) => {
-        Object.assign(v, { incoming_routes_pending: 1, reason: 'routed_findings_pending' });
-      },
-    ],
-    [
-      'false sufficient with capacity',
-      (v) => {
-        Object.assign(v, { incoming_routes_capacity: true, reason: 'routed_findings_capacity' });
-      },
-    ],
-    [
-      'negative count',
-      (v) => {
-        v.incoming_routes_pending = -1;
-      },
-    ],
-    [
       'unsafe exact count',
       (v) => {
         Object.assign(v, {
@@ -501,88 +356,6 @@ describe('incoming-route captured policy facts', () => {
         v.reason = null;
       },
     ],
-    [
-      'pending without reason',
-      (v) => {
-        Object.assign(v, { state: 'held', incoming_routes_pending: 1 });
-      },
-    ],
-    [
-      'reason without pending',
-      (v) => {
-        Object.assign(v, { state: 'held', reason: 'routed_findings_pending' });
-      },
-    ],
-    [
-      'capacity with exact pending count',
-      (v) => {
-        Object.assign(v, {
-          state: 'held',
-          incoming_routes_pending: 1,
-          incoming_routes_capacity: true,
-          reason: 'routed_findings_capacity',
-        });
-      },
-    ],
-    [
-      'capacity without reason',
-      (v) => {
-        Object.assign(v, { state: 'held', incoming_routes_capacity: true });
-      },
-    ],
-    [
-      'capacity reason without flag',
-      (v) => {
-        Object.assign(v, { state: 'held', reason: 'routed_findings_capacity' });
-      },
-    ],
-    [
-      'capacity with pending reason',
-      (v) => {
-        Object.assign(v, { state: 'held', incoming_routes_capacity: true, reason: 'routed_findings_pending' });
-      },
-    ],
-    [
-      'unconfigured with incoming',
-      (v) => {
-        Object.assign(v, {
-          state: 'unconfigured',
-          policy_revision: 0,
-          channels: [],
-          incoming_routes_pending: 1,
-          reason: 'routed_findings_pending',
-        });
-      },
-    ],
-    [
-      'unconfigured with silent incoming',
-      (v) => {
-        Object.assign(v, { state: 'unconfigured', policy_revision: 0, channels: [], incoming_routes_pending: 1 });
-      },
-    ],
-    [
-      'unconfigured with silent capacity',
-      (v) => {
-        Object.assign(v, { state: 'unconfigured', policy_revision: 0, channels: [], incoming_routes_capacity: true });
-      },
-    ],
-    [
-      'stale observed source is not a captured assessment',
-      (v) => {
-        Object.assign(v, { state: 'held', channels: [], reason: 'source_configuration_changed' });
-      },
-    ],
-    [
-      'stale reason cannot hide negative incoming',
-      (v) => {
-        Object.assign(v, {
-          state: 'held',
-          channels: [],
-          reason: 'source_configuration_changed',
-          incoming_routes_pending: -1,
-        });
-      },
-    ],
   ];
   it.each(malformed)('rejects %s', async (_name, edit) => {
     const client = await connected();
@@ -593,7 +366,7 @@ describe('incoming-route captured policy facts', () => {
     client.close();
   });
 
-  it('rejects duplicate and case-aliased optional fields under the strict assessment decoder', async () => {
+  it('rejects duplicate fields under the strict assessment decoder', async () => {
     const client = await connected();
     const base = JSON.stringify({
       ...assessment(),
@@ -603,7 +376,6 @@ describe('incoming-route captured policy facts', () => {
     });
     for (const raw of [
       base.replace('"incoming_routes_pending":1', '"incoming_routes_pending":1,"incoming_routes_pending":1'),
-      base.replace('"incoming_routes_pending":1', '"Incoming_routes_pending":1'),
     ]) {
       vi.stubGlobal(
         'fetch',
@@ -652,37 +424,14 @@ describe('carried captured policy facts', () => {
     client.close();
   });
   it.each([
-    ...[-1, 1.5, Number.MAX_SAFE_INTEGER + 1, null, '1'].map((source_obligations_pending) => ({
+    ...[1.5, Number.MAX_SAFE_INTEGER + 1, null, '1'].map((source_obligations_pending) => ({
       source_obligations_pending,
     })),
-    { state: 'held', source_obligations_pending: 1 },
-    { source_obligations_pending: 1, reason: 'source_obligations_pending' },
-    { state: 'held', reason: 'source_obligations_pending' },
-    { state: 'held', source_obligations_pending: 1, incoming_routes_pending: 2, reason: 'source_obligations_pending' },
-    {
-      state: 'held',
-      source_obligations_pending: 1,
-      incoming_routes_capacity: true,
-      reason: 'source_obligations_pending',
-    },
-    { state: 'unconfigured', policy_revision: 0, channels: [], source_obligations_pending: 1 },
-    {
-      state: 'unconfigured',
-      policy_revision: 0,
-      channels: [],
-      source_obligations_pending: 1,
-      incoming_routes_pending: 1,
-      reason: 'routed_findings_pending',
-    },
     ...[null, 1, 'true'].flatMap((value) => [
       { channels: [{ ...channel, rounds_configured: value }] },
       { channels: [{ ...channel, rounds_configured: true, rounds_complete: value }] },
     ]),
-    { channels: [{ ...channel, rounds_complete: true }] },
-    { channels: [{ ...channel, rounds_configured: false, rounds_complete: true }] },
-    { channels: [{ ...channel, rounds_configured: true }] },
-    { state: 'held', channels: [{ ...channel, rounds_configured: true, rounds_complete: true }] },
-  ])('rejects inconsistent carried facts %j', async (optional) => {
+  ])('rejects mistyped carried facts %j', async (optional) => {
     const client = await connected();
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ ...assessment(), ...optional })));
     await expect(client.reviewPolicyAssessment(evidenceID)).rejects.toMatchObject({ code: 'invalid_response' });

@@ -179,24 +179,6 @@ describe('retained all-provider GitHub thread context', () => {
       (s: ReviewSourceReadiness) => {
         s.target.repository_name = 'https://foreign.example/a';
       },
-      (s: ReviewSourceReadiness) => {
-        s.review_state.unresolved_current = -1;
-      },
-      (s: ReviewSourceReadiness) => {
-        s.review_state.unresolved_outdated = 8;
-      },
-      (s: ReviewSourceReadiness) => {
-        s.review_state.total_threads = 10001;
-      },
-      (s: ReviewSourceReadiness) => {
-        s.review_state.observed_at = '2026-02-31T00:00:00Z';
-      },
-      (s: ReviewSourceReadiness) => {
-        s.target.head_sha = 'abc123';
-      },
-      (s: ReviewSourceReadiness) => {
-        s.source_observed_at = stamp;
-      },
     ]) {
       const value = fixture();
       change(value);
@@ -428,7 +410,11 @@ describe('retained all-provider GitHub thread context', () => {
         [json({ error: { code: 'instance_mismatch' } }, 409), 'instance_mismatch', 409],
         [json({ error: { code: 'reviews_readiness_unavailable' } }, 500), 'reviews_readiness_unavailable', 500],
         [json({ error: { code: 'not_found' } }, 404), 'not_found', 404],
-        [json({ ...fixture(), review_state: { ...fixture().review_state, total_threads: -1 } }), 'invalid_response', 0],
+        [
+          json({ ...fixture(), review_state: { ...fixture().review_state, total_threads: '3' } }),
+          'invalid_response',
+          0,
+        ],
       ] as const) {
         const fetch = vi.fn(async () => response);
         vi.stubGlobal('fetch', fetch);

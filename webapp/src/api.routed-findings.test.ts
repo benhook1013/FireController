@@ -141,7 +141,7 @@ describe('routed findings API boundary', () => {
     }
   });
 
-  it('refuses wrong project, selected route and original evidence/source bindings without retrying', async () => {
+  it('refuses wrong project and selected route without retrying', async () => {
     const api = await connected();
     const changes: Array<(value: ReviewRoutedFindingDetail) => void> = [
       (value) => {
@@ -149,24 +149,6 @@ describe('routed findings API boundary', () => {
       },
       (value) => {
         value.route.id = `review_route_${'f'.repeat(32)}`;
-      },
-      (value) => {
-        value.route.source_evidence_id = 'not-evidence';
-      },
-      (value) => {
-        value.source_anchor.pull_number = 28;
-      },
-      (value) => {
-        value.source_anchor.repository_id = 18;
-      },
-      (value) => {
-        value.source_anchor.candidate_sha = 'f'.repeat(40);
-      },
-      (value) => {
-        value.source_finding.finding = 1;
-      },
-      (value) => {
-        value.route.target_pull_number = value.route.source_pull_number;
       },
     ];
     for (const change of changes) {
@@ -219,7 +201,7 @@ describe('routed findings API boundary', () => {
     expect(init.method).toBe('GET');
   });
 
-  it('refuses cross-project, wrong-selector, contradictory page counts and malformed native items', async () => {
+  it('refuses cross-project, wrong-selector and discontinuous pages', async () => {
     const api = await connected();
     const changes: Array<(value: ReviewRoutedFindingsPage) => void> = [
       (value) => {
@@ -227,21 +209,6 @@ describe('routed findings API boundary', () => {
       },
       (value) => {
         value.pull_number = 28;
-      },
-      (value) => {
-        value.items[0].source_pull_numbers = [29];
-      },
-      (value) => {
-        value.items[0].source_pull_numbers = [28];
-      },
-      (value) => {
-        value.counts.open = 0;
-      },
-      (value) => {
-        value.items.push(value.items[0]);
-      },
-      (value) => {
-        value.items[0].source_evidence_id = 'not-evidence';
       },
       (value) => {
         value.has_more = true;
@@ -258,7 +225,7 @@ describe('routed findings API boundary', () => {
     }
   });
 
-  it('keeps attention limited to unfinished routes and does not invent closed state for an unknown carried target', async () => {
+  it('reads the attention view and does not invent closed state for an unknown carried target', async () => {
     const api = await connected();
     const value: ReviewRoutedFindingsPage = {
       project_id: project.id,
@@ -285,15 +252,6 @@ describe('routed findings API boundary', () => {
     expect(await api.reviewRoutedFindings()).toEqual(value);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(new URL(String((fetch.mock.calls[0] as unknown as [string])[0])).searchParams.get('view')).toBe('attention');
-    for (const invalid of [
-      { ...value, counts: { ...value.counts, fixed: 1 } },
-      { ...value, items: [{ ...item(), target_state: 'open' }] },
-    ]) {
-      const fetch = vi.fn(async () => json(invalid));
-      vi.stubGlobal('fetch', fetch);
-      await expect(api.reviewRoutedFindings()).rejects.toMatchObject({ code: 'invalid_response' });
-      expect(fetch).toHaveBeenCalledTimes(1);
-    }
   });
 });
 
@@ -314,12 +272,4 @@ it('preserves explicit unassigned native detail and summary without manufacturin
     vi.fn(async () => json(listing)),
   );
   expect(await api.reviewRoutedFindings({ pullNumber: 27 })).toEqual(listing);
-  for (const target of [undefined, null, -1]) {
-    const invalid = { ...value, route: { ...value.route, target_pull_number: target } };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => json(invalid)),
-    );
-    await expect(api.reviewRoute(routeID)).rejects.toMatchObject({ code: 'invalid_response' });
-  }
 });

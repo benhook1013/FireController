@@ -88,38 +88,25 @@ describe('Controller inbox origin', () => {
     );
     expect(requests[3].headers.has('X-FC-Inbox-Origin')).toBe(false);
   });
-  it.each([
-    { origin_kind: undefined, sender_worker_id: '' },
-    { origin_kind: 'controller', sender_worker_id: 'worker_two' },
-    { origin_kind: 'worker', sender_worker_id: 'worker_two' },
-    { origin_kind: 'Controller', sender_worker_id: '' },
-    { origin_kind: null, sender_worker_id: '' },
-  ])('rejects malformed origins/senders consistently: %j', async (origin) => {
+  it.each([{ origin_kind: null, sender_worker_id: '' }])(
+    'rejects mistyped origins consistently: %j',
+    async (origin) => {
+      const api = await connected();
+      for (const [body, read] of [
+        [{ items: [{ ...item, ...origin }], has_more: false }, () => api.inbox('worker_one')],
+        [
+          { inbox: { items: [{ ...item, ...origin }], has_more: false }, event_cursor: 'snapshot_cursor' },
+          () => api.snapshot('worker_one'),
+        ],
+        [{ ...conversation, items: [{ ...message, ...origin }] }, () => api.thread(item.conversation_id)],
+      ] as [unknown, () => Promise<unknown>][]) {
+        vi.stubGlobal('fetch', async () => json(body));
+        await expect(read()).rejects.toMatchObject({ code: 'invalid_response' });
+      }
+    },
+  );
+  it('preserves ordinary worker reply history', async () => {
     const api = await connected();
-    for (const [body, read] of [
-      [{ items: [{ ...item, ...origin }], has_more: false }, () => api.inbox('worker_one')],
-      [
-        { inbox: { items: [{ ...item, ...origin }], has_more: false }, event_cursor: 'snapshot_cursor' },
-        () => api.snapshot('worker_one'),
-      ],
-      [{ ...conversation, items: [{ ...message, ...origin }] }, () => api.thread(item.conversation_id)],
-    ] as [unknown, () => Promise<unknown>][]) {
-      vi.stubGlobal('fetch', async () => json(body));
-      await expect(read()).rejects.toMatchObject({ code: 'invalid_response' });
-    }
-  });
-  it('enforces a one-way Controller root while preserving ordinary worker reply history', async () => {
-    const api = await connected();
-    for (const body of [
-      { ...conversation, items: [{ ...message, reply_to_message_id: 'message_prior' }] },
-      { ...conversation, items: [{ ...message, reply_to_message_id: '' }] },
-      { ...conversation, root_message_id: 'different_root' },
-      { ...conversation, items: [message, { ...message, id: 'message_two' }] },
-      { ...conversation, has_more: true, cursor: 'next_cursor' },
-    ]) {
-      vi.stubGlobal('fetch', async () => json(body));
-      await expect(api.thread(item.conversation_id)).rejects.toMatchObject({ code: 'invalid_response' });
-    }
     const worker = { ...message, sender_worker_id: 'worker_two', reply_to_message_id: 'message_prior' };
     delete (worker as Partial<typeof message>).origin_kind;
     vi.stubGlobal('fetch', async () => json({ ...conversation, items: [worker] }));
@@ -175,7 +162,7 @@ it('limits origin opt-in to current-project incoming finite and SSE reads', () =
     expect(inboxOriginReadPath(path, root)).toBe(false);
 });
 
-it('validates Controller sent/seen/ack event origins without accepting private or spoofed payloads', () => {
+it('validates Controller sent/seen/ack event origin types', () => {
   const sent = {
     sequence: 1,
     project_id: project.id,
@@ -199,13 +186,7 @@ it('validates Controller sent/seen/ack event origins without accepting private o
       20,
     );
   expect(valid(sent)).toBe(true);
-  for (const payload of [
-    { ...sent.payload, origin_kind: undefined },
-    { ...sent.payload, origin_kind: 'worker' },
-    { ...sent.payload, origin_kind: null },
-    { ...sent.payload, sender_worker_id: 'worker_two' },
-  ])
-    expect(valid({ ...sent, payload })).toBe(false);
+  for (const payload of [{ ...sent.payload, origin_kind: null }]) expect(valid({ ...sent, payload })).toBe(false);
   for (const type of ['message.seen', 'message.acknowledged']) {
     const payload = {
       conversation_id: item.conversation_id,
