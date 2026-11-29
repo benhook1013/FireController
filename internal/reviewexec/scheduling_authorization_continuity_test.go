@@ -265,7 +265,11 @@ func TestAutomaticSameAuthorizerRevisionContinuity(t *testing.T) {
 					}
 					before := selectionCounts(t, f) + snapshotTable(t, f, "review_automatic_selections")
 					err := continuityGuard(t, f, r)
-					denied := change == "off-on" || change == "missing-history"
+					// Reasserting an enabled CLI channel deliberately rearms its
+					// pending intent; unrelated edits and already-linked work
+					// keep their established continuity contracts.
+					denied := change == "off-on" || change == "missing-history" ||
+						(change == "same-settings" && channel == "cli" && state != "selected")
 					if denied {
 						attemptCode(t, err, "automation_authorization_changed")
 					} else if err != nil {

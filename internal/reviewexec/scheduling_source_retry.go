@@ -174,16 +174,17 @@ func automaticSourceInitialRead(ctx context.Context, tx *sql.Tx, r Run) (bool, e
 	}
 	var count, distinct, first, last, invalid int64
 	err = tx.QueryRowContext(ctx, `WITH transitions AS (
- SELECT revision,sequence,payload_json,lag(sequence) OVER (ORDER BY revision,sequence) AS previous_sequence
+ SELECT revision,sequence,actor_id,payload_json,lag(sequence) OVER (ORDER BY revision,sequence) AS previous_sequence
  FROM events WHERE project_id=? AND resource_id=? AND event_type='review.selection_updated'
  )
  SELECT count(*),count(DISTINCT revision),COALESCE(min(revision),0),COALESCE(max(revision),0),COALESCE(sum(
  CASE WHEN typeof(revision)='integer' AND typeof(sequence)='integer' AND sequence>? AND
+ typeof(actor_id)='text' AND actor_id=? AND
  (previous_sequence IS NULL OR sequence>previous_sequence) AND json_valid(payload_json) THEN
   CASE WHEN json_extract(payload_json,'$.state')=CASE WHEN revision%2=0 THEN 'selecting' ELSE 'queued' END
   AND json_extract(payload_json,'$.reason')='' AND (revision<>? OR json_extract(payload_json,'$.state')=?) THEN 0 ELSE 1 END
  ELSE 1 END),0)
- FROM transitions`, r.ProjectID, r.ID, acceptance.sequence, r.Revision, r.State).Scan(&count, &distinct, &first, &last, &invalid)
+ FROM transitions`, r.ProjectID, r.ID, acceptance.sequence, r.ActorID, r.Revision, r.State).Scan(&count, &distinct, &first, &last, &invalid)
 	if err != nil {
 		return false, err
 	}
@@ -194,7 +195,11 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 	// Any later or simultaneous same-channel intent supersedes this recovery, even if
 	// that intent was cancelled, denied, held or completed. A directly submitted
 	// operation is also a fence; never recover behind its cancellation/uncertainty.
-	// Use an exactly linked child's original acceptance sequence, never its later creation.
+	// A positively bound selection child uses its parent's acceptance order,
+	// not the later operation creation event. Missing custody remains a fence.
+	// Match the closed canonical acceptance shapes without parsing untrusted
+	// payloads. Channel and worker are restricted to JSON-safe native IDs,
+	// so SQLite json_object emits the same bytes as selectionRequestedEvent.
 	// Event sequence is the durable acceptance order even if the wall clock
 	// moves backwards. Legacy eventless rows are readable, but their timestamps
 	// cannot prove they preceded this intent. Treat their order as unknown.
@@ -228,7 +233,16 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
      AND parent.configuration_revision=o.configuration_revision AND parent.policy_revision=o.policy_revision
      AND parent.capability_fingerprint=o.capability_fingerprint
      AND parent.expected_pull_number IN (0,o.pull_number)
-     AND accept.actor_id=parent.actor_id AND accept.sequence<e.sequence
+     AND accept.actor_id=parent.actor_id AND typeof(accept.sequence)='integer'
+     AND accept.sequence>0 AND accept.sequence<e.sequence
+     AND typeof(accept.payload_json)='text' AND length(CAST(accept.payload_json AS BLOB))<=4096
+     AND (accept.payload_json=json_object('channel',parent.channel)
+          OR (typeof(parent.worker_id)='text' AND length(parent.worker_id) BETWEEN 1 AND 128
+              AND parent.worker_id NOT GLOB '*[^A-Za-z0-9_-]*'
+              AND instr(parent.worker_id,char(0))=0
+              AND accept.payload_json IN (
+                json_object('channel',parent.channel,'origin','explicit','worker_id',parent.worker_id),
+                json_object('channel',parent.channel,'origin','automatic','worker_id',parent.worker_id))))
      AND (SELECT count(*) FROM events witness WHERE witness.project_id=parent.project_id AND witness.resource_id=parent.id
           AND witness.event_type='review.selection_requested' AND witness.revision=1)=1
  )
