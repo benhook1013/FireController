@@ -87,23 +87,22 @@ func (e *Engine) retryPreparedCLISettlement(ctx context.Context, p *preparedCLIS
 				if errors.As(err, &binding) {
 					return p.refusal
 				}
-				if err == nil || schedulingRefused(err) || !errors.As(err, &history) {
-					if transientPreparedCLISettlement(err) {
-						return err
-					}
+				if schedulingRefused(err) {
 					return p.refusal
+				}
+				if err != nil && !errors.As(err, &history) {
+					return err
 				}
 			case preparedCLIRefusalPolicy:
 				_, _, err = boundPolicy(ctx, tx, o)
-				if !isStoredUnavailable(err, storedPolicyHistory) {
-					if transientPreparedCLISettlement(err) {
-						return err
-					}
-					return p.refusal
+				if err != nil && !isStoredUnavailable(err, storedPolicyHistory) {
+					return err
 				}
 			default:
 				return conflict()
 			}
+			// Even if history recovered, retire this exact unused preparation.
+			// Its original queued request must pass fresh admission.
 			result, err = e.recordPreparedCLISettlement(ctx, tx, p)
 			return err
 		})
@@ -118,7 +117,7 @@ func (e *Engine) retryPreparedCLISettlement(ctx context.Context, p *preparedCLIS
 	return result, err
 }
 
-// A confirmed missing sequence permits only the original guarded write. Any
+// A confirmed missing attempt-local event permits only the original guarded write. Any
 // unreadable or mismatched evidence fails closed and cannot authorize retry.
 func (e *Engine) readPreparedCLISettlement(ctx context.Context, p *preparedCLISettlement) (bool, error) {
 	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -127,22 +126,12 @@ func (e *Engine) readPreparedCLISettlement(ctx context.Context, p *preparedCLISe
 	}
 	defer tx.Rollback()
 	o, a := p.operation, p.attempt
-	var exact bool
-	var at any
-	err = tx.QueryRowContext(ctx, `SELECT project_id=? AND event_type=? AND resource_id=? AND typeof(revision)='integer'
-        AND revision=? AND actor_id=? AND payload_json=?, created_at FROM events WHERE sequence=?`,
-		o.ProjectID, preparedCLISettlementEvent, a.ID, p.result.Revision, o.ActorID,
-		encoded(unusedCLISettlementRecord{OperationID: o.ID, ClaimRevision: o.Revision}), p.sequence).Scan(&exact, &at)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
+	record := unusedCLISettlementRecord{OperationID: o.ID, ClaimRevision: o.Revision}
+	committed, err := scanCLISettlementEvent(ctx, tx, o.ProjectID, a.ID, preparedCLISettlementEvent, o.ActorID, p.result.Revision, record, 0)
+	if err != nil || !committed {
 		return false, err
 	}
-	stamp, ok := at.(string)
-	if !exact || !ok || !roundTime(stamp) {
-		return false, conflict()
-	}
+	var exact bool
 	held, err := readAttempt(ctx, tx, o.ProjectID, a.ID)
 	if err != nil {
 		return false, err
