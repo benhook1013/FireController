@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 
@@ -96,7 +97,7 @@ func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
 		if err = scanSchedulingSnapshot(rows, &s.ProjectID, &s.PullNumber, &s.Revision, &s.Paused, &s.Reason, &s.ActorID, &s.UpdatedAt); err != nil {
 			break
 		}
-		if !identifier.MatchString(s.ProjectID) || s.PullNumber < 1 || s.PullNumber > 2147483647 || s.Revision < 1 || !identifier.MatchString(s.ActorID) || !roundTime(s.UpdatedAt) || !validSchedulingReason(s.Reason) || !s.Paused && s.Reason != "" {
+		if !identifier.MatchString(s.ProjectID) || s.PullNumber < 1 || s.PullNumber > 2147483647 || s.Revision < 1 || s.Paused && s.Revision == math.MaxInt64 || !identifier.MatchString(s.ActorID) || !roundTime(s.UpdatedAt) || !validSchedulingReason(s.Reason) || !s.Paused && s.Reason != "" {
 			err = schedulingUnavailable()
 			break
 		}
@@ -250,20 +251,23 @@ const orphanPullSchedulingSelectSQL = `
 
 // Validate the entire orphan history before selecting its latest resume.
 // Materializing a control must not hide earlier unreadable event timestamps.
-func validateOrphanPullSchedulingTimes(ctx context.Context, tx *sql.Tx, scopeClause string, args ...any) error {
+func validateOrphanPullSchedulingHistory(ctx context.Context, tx *sql.Tx, scopeClause string, args ...any) error {
 	rows, err := tx.QueryContext(ctx, orphanPullSchedulingSQL+scopeClause+`)
-		SELECT CASE WHEN typeof(e.created_at)='text' AND length(CAST(e.created_at AS BLOB))<=64 THEN e.created_at END
+		SELECT o.resource_id,o.payload,CASE WHEN typeof(e.created_at)='text' AND length(CAST(e.created_at AS BLOB))<=64 THEN e.created_at END
 		FROM orphan_history o JOIN events e ON e.sequence=o.sequence`, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var at sql.NullString
-		if err := rows.Scan(&at); err != nil {
+		var at, payload sql.NullString
+		var raw any
+		if err := rows.Scan(&raw, &payload, &at); err != nil {
 			return err
 		}
-		if !at.Valid || !roundTime(at.String) {
+		id, native := raw.(string)
+		pull, parseErr := strconv.ParseInt(id, 10, 32)
+		if !native || parseErr != nil || pull < 1 || strconv.FormatInt(pull, 10) != id || !at.Valid || !roundTime(at.String) || !pullSchedulingPayloadMatchesPull(payload, pull) {
 			return schedulingUnavailable()
 		}
 	}
@@ -274,7 +278,7 @@ func validateOrphanPullSchedulingTimes(ctx context.Context, tx *sql.Tx, scopeCla
 }
 
 func validateOrphanPullSchedulingEvents(ctx context.Context, tx *sql.Tx) error {
-	if err := validateOrphanPullSchedulingTimes(ctx, tx, ""); err != nil {
+	if err := validateOrphanPullSchedulingHistory(ctx, tx, ""); err != nil {
 		return err
 	}
 	rows, err := tx.QueryContext(ctx, orphanPullSchedulingSQL+orphanPullSchedulingRankSQL+orphanPullSchedulingSelectSQL)
@@ -329,19 +333,29 @@ func editablePullScheduling(ctx context.Context, tx *sql.Tx, project string, pul
 	}
 	const scopeClause = ` AND e.project_id=? AND (e.resource_id=? OR (typeof(e.resource_id)='blob' AND CAST(e.resource_id AS TEXT)=?))`
 	pullID := strconv.FormatInt(pull, 10)
-	if err := validateOrphanPullSchedulingTimes(ctx, tx, scopeClause, project, pullID, pullID); err != nil {
+	if err := validateOrphanPullSchedulingHistory(ctx, tx, scopeClause, project, pullID, pullID); err != nil {
 		return current, err
 	}
-	orphan, err := scanOrphanPullResume(tx.QueryRowContext(ctx, orphanPullSchedulingSQL+scopeClause+
-		orphanPullSchedulingRankSQL+orphanPullSchedulingSelectSQL, project, pullID, pullID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return current, nil
-	}
+	rows, err := tx.QueryContext(ctx, orphanPullSchedulingSQL+scopeClause+orphanPullSchedulingRankSQL+orphanPullSchedulingSelectSQL, project, pullID, pullID)
 	if err != nil {
 		return current, err
 	}
-	if orphan.ProjectID != project || orphan.PullNumber != pull {
+	defer rows.Close()
+	if !rows.Next() {
+		return current, rows.Err()
+	}
+	orphan, err := scanOrphanPullResume(rows)
+	if err != nil {
+		return current, err
+	}
+	if orphan.ProjectID != project || orphan.PullNumber != pull || rows.Next() {
 		return current, schedulingUnavailable()
+	}
+	if err := rows.Err(); err != nil {
+		return current, err
+	}
+	if err := rows.Close(); err != nil {
+		return current, err
 	}
 	return orphan, nil
 }
@@ -380,6 +394,13 @@ func RestoreHistoricalPullResumes(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
+func pullSchedulingPayloadMatchesPull(payload sql.NullString, pull int64) bool {
+	var event struct {
+		PullNumber int64 `json:"pull_number"`
+		Paused     *bool `json:"paused"`
+	}
+	return payload.Valid && strictjson.Decode([]byte(payload.String), &event) == nil && event.PullNumber == pull && event.Paused != nil
+}
 func validPullSchedulingPayload(payload sql.NullString, pull int64, paused bool) bool {
 	var event struct {
 		PullNumber int64 `json:"pull_number"`
@@ -434,7 +455,7 @@ func validatePullSchedulingEvents(ctx context.Context, tx *sql.Tx, controls int)
 			return err
 		}
 		revision, integer := nativeRevision.(int64)
-		if !integer || !createdAt.Valid || !roundTime(createdAt.String) {
+		if !integer || !createdAt.Valid || !roundTime(createdAt.String) || !pullSchedulingPayloadMatchesPull(payload, pull) {
 			return schedulingUnavailable()
 		}
 		if revision < controlRevision {

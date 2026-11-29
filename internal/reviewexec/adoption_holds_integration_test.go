@@ -712,9 +712,13 @@ func TestSchedulingCorruptionContinuesHealthyCandidateInSamePass(t *testing.T) {
 		t.Run(channel, func(t *testing.T) {
 			f := newAttemptFixture(t)
 			f.configure(t, attemptProject, "test-capability", 0, false)
-			f.enqueue(t, attemptProject, "first-corrupt", channel, 2, 1)
+			first := f.enqueue(t, attemptProject, "first-corrupt", channel, 2, 1)
 			f.configure(t, otherAttemptProject, "test-capability", 0, false)
-			f.enqueue(t, otherAttemptProject, "later-healthy", channel, 2, 1)
+			later := f.enqueue(t, otherAttemptProject, "later-healthy", channel, 2, 1)
+			// Fixed-width second boundaries make the persisted queue order
+			// independent of RFC3339Nano fractional-length text sorting.
+			admissionSQL(t, f, `UPDATE review_operations SET created_at=? WHERE id=?`, "2001-01-01T00:00:00Z", first.ID)
+			admissionSQL(t, f, `UPDATE review_operations SET created_at=? WHERE id=?`, "2001-01-01T00:00:01Z", later.ID)
 			corruptPrepared := false
 			driver := &controlledDriver{prepare: func(_ context.Context, o Operation, _ Configuration, _ Attempt) (Preparation, error) {
 				if o.ProjectID == attemptProject {

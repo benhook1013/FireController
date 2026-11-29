@@ -247,28 +247,26 @@ func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configurati
    WHERE p.project_id=o.project_id AND p.pull_number=o.pull_number AND typeof(p.paused)='integer' AND p.paused=1)))`, r.ProjectID, r.Channel).Scan(&busy); err != nil {
 		return c, 0, "", err
 	}
-	var unprovedPause bool
-	if r.Channel == "hosted" {
-		// The SQL predicate is only a shortlist. A queued operation
-		// may yield its turn only on a fully validated pull pause.
-		unprovedPause, err = unprovedQueuedHostedPause(ctx, tx, r.ProjectID)
-		if err != nil {
-			return c, 0, "", err
-		}
-		busy = busy || unprovedPause
+	attribution, err := automaticSelectionBinding(ctx, tx, r)
+	if err != nil {
+		return c, 0, "", err
 	}
-	if busy && !unprovedPause {
-		var automatic bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id=?)`, r.ProjectID, r.ID).Scan(&automatic); err != nil {
-			return c, 0, "", err
-		}
-		if automatic {
-			// Existing queued requests retain their turn; automatic front
-			// evaluation considers only the prefix before the earliest one.
+	if attribution.revision != 0 {
+		// The prefix planner owns queued candidacy, including exact local
+		// pause refusals. Executing or uncertain requests fence the lane.
+		if busy {
 			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel=? AND state IN ('preparing','posting','active','uncertain'))`, r.ProjectID, r.Channel).Scan(&busy); err != nil {
 				return c, 0, "", err
 			}
 		}
+	} else if r.Channel == "hosted" {
+		// Explicit Hosted selections require proved pause authority before
+		// yielding an existing queued operation.
+		unproved, err := unprovedQueuedHostedPause(ctx, tx, r.ProjectID)
+		if err != nil {
+			return c, 0, "", err
+		}
+		busy = busy || unproved
 	}
 	if busy {
 		return c, repository, "review_inflight", nil
@@ -628,6 +626,14 @@ func quarantineNativeSelection(ctx context.Context, tx *sql.Tx, project, id any,
 		if inconsistent {
 			return false, &unprovedSelectionCustodyError{runUnavailable()}
 		}
+		direct, err := directOperationConflictsWithSelectionCustody(ctx, tx, pid, op)
+		if err != nil {
+			return false, err
+		}
+		if direct {
+			return false, &unprovedSelectionCustodyError{runUnavailable()}
+		}
+
 		// A conflicting retained diagnostic cannot prove this row's custody.
 		// Detect only these known keys before writing, so recovery can isolate
 		// this row without treating a database failure as a local refusal.

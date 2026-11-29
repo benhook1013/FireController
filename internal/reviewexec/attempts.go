@@ -380,8 +380,10 @@ func (e *Engine) admit(ctx context.Context, project, id string, expectedRevision
 				return settlement.result, nil
 			}
 		}
-		if ctx.Err() == nil && transientPreparedCLISettlement(err) {
-			retryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		if transientPreparedCLISettlement(err) || ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			// Finish only the bounded, readback-proved local settlement, even
+			// when the admitting worker is stopped. This cannot admit work.
+			retryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			result, err = e.retryPreparedCLISettlement(retryCtx, settlement)
 			cancel()
 			if err == nil {
@@ -454,27 +456,14 @@ func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operat
 
 func (e *Engine) settleUnusedCLIPreparationWithAck(ctx context.Context, original Operation, captured Attempt, ack *unusedCLISettlementAck) error {
 	if ack.sequence != 0 {
-		// Reconcile the previous callback before trying the original claim again.
-		// It may already be terminal even though the supervisor lost its acknowledgement.
-		if e.readUnusedCLISettlementReceipt(ctx, original, captured, ack.attempt, ack.sequence) {
+		committed, err := e.probeUnusedCLISettlementReceipt(ctx, original, captured, ack.attempt, 0)
+		if err != nil {
+			return err
+		}
+		if committed {
 			e.notifyOperation(captured.OperationID)
 			return nil
 		}
-		var exists bool
-		if err := e.store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM events WHERE sequence=?)", ack.sequence).Scan(&exists); err != nil {
-			return err
-		}
-		if exists {
-			// A separate successful read saw that position; try the exact receipt
-			// again before refusing. Never write across an ambiguous receipt.
-			if e.readUnusedCLISettlementReceipt(ctx, original, captured, ack.attempt, ack.sequence) {
-				e.notifyOperation(captured.OperationID)
-				return nil
-			}
-			return conflict()
-		}
-		// No committed event at that position. The original transaction guards
-		// still prove ownership and prevent a stale claim from doing anything.
 		*ack = unusedCLISettlementAck{}
 	}
 	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -545,27 +534,56 @@ func (e *Engine) settleUnusedCLIPreparationWithAck(ctx context.Context, original
 // Reconcile the exact attempt-local settlement receipt without consulting the
 // successor. This is acknowledgement only; it cannot grant new work.
 func (e *Engine) readUnusedCLISettlementReceipt(ctx context.Context, original Operation, captured, proposed Attempt, sequence int64) bool {
-	if sequence <= 0 || original.ProjectID != captured.ProjectID || original.ID != captured.OperationID || original.Channel != "cli" ||
-		captured.State != "preparing" || captured.Revision != 1 || captured.Anchor != nil || captured.Intent != "" || captured.ExternalID != "" {
+	if sequence <= 0 {
 		return false
+	}
+	committed, _ := e.probeUnusedCLISettlementReceipt(ctx, original, captured, proposed, sequence)
+	return committed
+}
+
+// A rolled-back SQLite sequence can be reused. Match the old attempt's own
+// event; absence permits the original CAS, not an unrelated event at that slot.
+func scanCLISettlementEvent(ctx context.Context, tx *sql.Tx, project, attemptID, eventType, actor string, revision int64, record any, expectedSequence int64) (bool, error) {
+	var storedActor, storedRevision, body, created any
+	var count int64
+	err := tx.QueryRowContext(ctx, `SELECT actor_id,revision,payload_json,created_at,count(*) OVER ()
+		FROM (SELECT actor_id,revision,payload_json,created_at FROM events
+		WHERE project_id=? AND resource_id=? AND event_type=? AND (?=0 OR sequence=?) LIMIT 2)`,
+		project, attemptID, eventType, expectedSequence, expectedSequence).Scan(&storedActor, &storedRevision, &body, &created, &count)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	stamp, ok := created.(string)
+	if count != 1 || storedActor != actor || storedRevision != revision || body != encoded(record) || !ok || !roundTime(stamp) {
+		return false, conflict()
+	}
+	return true, nil
+}
+
+func (e *Engine) probeUnusedCLISettlementReceipt(ctx context.Context, original Operation, captured, proposed Attempt, expectedSequence int64) (bool, error) {
+	if original.ProjectID != captured.ProjectID || original.ID != captured.OperationID || original.Channel != "cli" ||
+		captured.State != "preparing" || captured.Revision != 1 || captured.Anchor != nil || captured.Intent != "" || captured.ExternalID != "" {
+		return false, conflict()
 	}
 	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer tx.Rollback()
-	a, err := readAttempt(ctx, tx, captured.ProjectID, captured.ID)
-	if err != nil || a != proposed || a.State != "held" || a.Revision != 2 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" {
-		return false
-	}
 	record := unusedCLISettlementRecord{OperationID: original.ID, ClaimRevision: original.Revision + 1}
-	var at any
-	err = tx.QueryRowContext(ctx, `SELECT created_at FROM events WHERE sequence=? AND project_id=? AND event_type=? AND
-		resource_id=? AND typeof(revision)='integer' AND revision=? AND actor_id=? AND payload_json=?`,
-		sequence, captured.ProjectID, unusedCLISettlementEvent, captured.ID, a.Revision, original.ActorID, encoded(record)).Scan(&at)
-	stamp, native := at.(string)
-	if err != nil || !native || !roundTime(stamp) {
-		return false
+	exists, err := scanCLISettlementEvent(ctx, tx, captured.ProjectID, captured.ID, unusedCLISettlementEvent, original.ActorID, proposed.Revision, record, expectedSequence)
+	if err != nil || !exists {
+		return false, err
+	}
+	a, err := readAttempt(ctx, tx, captured.ProjectID, captured.ID)
+	if err != nil {
+		return false, err
+	}
+	if a != proposed || a.State != "held" || a.Revision != 2 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" {
+		return false, conflict()
 	}
 	var exact bool
 	err = tx.QueryRowContext(ctx, `SELECT
@@ -575,7 +593,13 @@ func (e *Engine) readUnusedCLISettlementReceipt(ctx context.Context, original Op
 		AND NOT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=?)
 		AND NOT EXISTS(SELECT 1 FROM review_cli_preflight WHERE attempt_id=?)
 		AND NOT EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?)`, a.ID, a.ID, a.ID, a.ID, a.ID, a.ID).Scan(&exact)
-	return err == nil && exact
+	if err != nil {
+		return false, err
+	}
+	if !exact {
+		return false, conflict()
+	}
+	return true, nil
 }
 
 // Reconcile only the exact guarded transaction whose acknowledgement was
