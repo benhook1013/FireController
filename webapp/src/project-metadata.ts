@@ -17,7 +17,7 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
   const add = (...parts: string[]) => { const prefix = [...key, ...parts]; prefixes.set(JSON.stringify(prefix), prefix); };
   if (all) {
     for (const domain of ['delivery', 'map-editorial', 'map', 'map-entry', 'map-history', 'job-workstream', 'job-workstream-history', 'jobs', 'job', 'job-summary', 'workers', 'worker-retirement', 'worker', 'worker-pause', 'worker-pause-history', 'worker-primary', 'worker-primary-history', 'notes', 'note', 'note-history', 'checklist-current', 'checklist-history', 'checkpoint-latest', 'checkpoints', 'job-updates', 'job-progress-history', 'inbox', 'thread']) add(domain);
-    add('reviews', 'current'); add('reviews', 'policy-assessment');
+    add('reviews', 'current'); add('reviews', 'policy-assessment'); add('review-scheduling');
   }
   for (const { event_type: type, resource_id: id } of items) {
     if (type === 'project.presentation_changed') {
@@ -60,6 +60,9 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
       add('notes'); add('job'); add('note', id); add('note-history', id);
     } else if (type === 'review.activity_observed') {
       add('reviews', 'current', 'round-progress');
+    } else if (type === 'review.scheduling_updated' || type === 'review.pull_scheduling_updated') {
+      add('review-scheduling');
+      add('reviews', 'current', 'fronts');
     } else if (type === 'review.queue_priority_changed') {
       add('review-queue-priority'); add('reviews', 'current');
     } else if (type === 'review.requested' || type === 'review.operation_updated') {

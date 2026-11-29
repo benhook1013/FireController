@@ -21,6 +21,8 @@ export const projectEventTypes = [
   'review.observed',
   'reviews.configured',
   'review.queue_priority_changed',
+  'review.scheduling_updated',
+  'review.pull_scheduling_updated',
   'reviews.policy_configured',
   'reviews.rounds_configured',
   'reviews.adoption_obligations_imported',

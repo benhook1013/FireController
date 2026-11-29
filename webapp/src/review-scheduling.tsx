@@ -56,10 +56,16 @@ function SchedulingDetails({ label, children, onOpen }: { label: string; childre
   return <details className="review-scheduling-menu" ref={ref} onToggle={event=>{if(event.currentTarget.open) {const editor=event.currentTarget.querySelector<HTMLElement>('.review-scheduling-editor');if(editor){editor.style.transform='';const bounds=editor.getBoundingClientRect();const offset=bounds.left<8?8-bounds.left:bounds.right>window.innerWidth-8?window.innerWidth-8-bounds.right:0;editor.style.transform=`translateX(${offset}px)`;}onOpen?.();}}}><summary>{label}</summary><div className="review-scheduling-editor">{children}</div></details>;
 }
 
+export function useReviewScheduling(enabled: boolean) {
+  const {session,key}=useWorkspace();
+  // Scheduling is project-scoped. An authenticated reader may have no inbox.
+  return useQuery({queryKey:reviewSchedulingKey(key),queryFn:({signal})=>session.api.reviewScheduling(signalFor(session,signal)),enabled,staleTime:30_000,refetchInterval:60_000,retry:false});
+}
+
 export function ReviewSchedulingBar() {
-  const {session,key,ready}=useWorkspace();
-  const query=useQuery({queryKey:reviewSchedulingKey(key),queryFn:({signal})=>session.api.reviewScheduling(signalFor(session,signal)),enabled:ready,staleTime:30_000,refetchInterval:60_000,retry:false});
-  const priority=useQuery({queryKey:reviewQueuePriorityKey(key),queryFn:({signal})=>session.api.reviewQueuePriority(signalFor(session,signal)),enabled:ready && session.api.browserCapabilities?.allow_writes===true,staleTime:30_000,refetchInterval:60_000,retry:false});
+  const {session,key}=useWorkspace();
+  const query=useReviewScheduling(true);
+  const priority=useQuery({queryKey:reviewQueuePriorityKey(key),queryFn:({signal})=>session.api.reviewQueuePriority(signalFor(session,signal)),enabled:session.api.browserCapabilities?.allow_writes===true,staleTime:30_000,refetchInterval:60_000,retry:false});
   const priorityNotice=priority.error ? <span className="review-scheduling-status" role="status">Priority unavailable</span> : null;
   const value=query.data;
   if (!value) return <>{priorityNotice}{query.error ? <span className="review-scheduling-status" title="Refresh to retry loading scheduling settings.">Scheduling unavailable</span> : null}</>;
@@ -103,19 +109,30 @@ function ProjectSchedulingEditor({value,reload}:{value:ReviewScheduling;reload()
   </form></SchedulingDetails>;
 }
 
-export function ReviewPullSchedulingControl({number}: {number:number}) {
+function useReviewPullScheduling(number: number) {
   const {session,key}=useWorkspace();
-  const queryClient=useQueryClient();
-  // Subscribe to the one project read owned by ReviewSchedulingBar; rows never
-  // fetch/poll scheduling independently just to show their paused flags.
-  const project=useQuery({queryKey:reviewSchedulingKey(key),queryFn:({signal})=>session.api.reviewScheduling(signalFor(session,signal)),enabled:false,staleTime:Infinity});
+  // Rows share the page's project read. The exact query only runs when a
+  // scheduling editor requests it.
+  const project=useQuery<ReviewScheduling>({queryKey:reviewSchedulingKey(key),enabled:false,staleTime:Infinity});
   const exact=useQuery({queryKey:[...key,'pull-scheduling',number],queryFn:({signal})=>session.api.pullScheduling(number,signalFor(session,signal)),enabled:false,staleTime:Infinity});
   const paused=project.data?.paused_pulls.find(item=>item.pull_number===number);
   const freshExact=exact.dataUpdatedAt>=project.dataUpdatedAt?exact.data:undefined;
   const value=paused && (!freshExact || paused.revision>=freshExact.revision)?paused:freshExact;
+  return { value, exact, projectLoaded: Boolean(project.data) };
+}
+
+export function useReviewPullPause(number: number) {
+  const { value } = useReviewPullScheduling(number);
+  return value?.paused ? value.reason : undefined;
+}
+
+export function ReviewPullSchedulingControl({number}: {number:number}) {
+  const {session,key}=useWorkspace();
+  const queryClient=useQueryClient();
+  const {value,exact,projectLoaded}=useReviewPullScheduling(number);
   const writer=session.api.browserCapabilities?.allow_writes===true;
   const [editEpoch,setEditEpoch]=useState(0);
-  if (!project.data && !value) return null;
+  if (!projectLoaded && !value) return null;
   return <div className="review-pull-scheduling">{value?.paused && <span className="review-scheduling-warning" title={value.reason || 'New Hosted and CLI reviews are paused; issued reviews keep collecting.'}>Reviews paused{value.reason && <span className="review-pause-reason">: {value.reason}</span>}</span>}
     {writer && <SchedulingDetails label={value?.paused?'Resume reviews':'Pause reviews'} onOpen={()=>{setEditEpoch(epoch=>epoch+1);if(!value) void exact.refetch();}}><PullSchedulingEditor key={editEpoch} number={number} value={value} loading={exact.isFetching} error={exact.error} reload={async()=>{const result=await exact.refetch();return result.data;}} changed={async()=>{await queryClient.invalidateQueries({queryKey:reviewSchedulingKey(key)});await exact.refetch();}} /></SchedulingDetails>}
   </div>;

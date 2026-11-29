@@ -16,11 +16,23 @@ const completed: ReviewRunSummary={id:'run',source:'native-executor',source_run_
 const attempt: ReviewAttemptSummary={source_attempt_id:`review_attempt_${'a'.repeat(32)}`,channel:'cli',head_sha:head,state:'active',started_at:stamp,finished_at:'',duration_seconds:0,source_run_id:'evidence',trigger_id:'',provider_review_id:''};
 const progress:ReviewRoundProgress={channel:'cli',configured:true,revision:1,epoch:1,closed:false,minimum:0,maximum:7,taper:2,used:1,dry:0,tapered:false,pending:0,pending_execution:0,pending_adjudication:0};
 afterEach(()=>{archive.items=[];sizing.capacity=6;});
-function markup(runs:ReviewRunSummary[], attempts:ReviewAttemptSummary[]=[], channelProgress?:ReviewRoundProgress, position?:{text:string;description?:string}, hostedLaneHold?:HostedLaneHold){
+function markup(runs:ReviewRunSummary[], attempts:ReviewAttemptSummary[]=[], channelProgress?:ReviewRoundProgress, position?:{text:string;description?:string}, hostedLaneHold?:HostedLaneHold, pauseReason?:string){
  archive.items=runs;
  const client=new QueryClient(); const session={api:{reviewRuns:vi.fn()},controller:new AbortController()} as unknown as Session;
- try{return renderToStaticMarkup(<MemoryRouter><QueryClientProvider client={client}><WorkspaceContext.Provider value={{session,key:['fixture'],home:'/projects/project',ready:true,fail:()=>{},selectWorker:()=>{}}}><ReviewRunsView positions={position?{cli:position,hosted:position}:undefined} number={78} snapshot="snapshot" head={head} attempts={attempts} recentRuns={runs} expected={runs.length} channelTotals={{cli:runs.filter(x=>x.complete && x.channel==='cli').length,hosted:runs.filter(x=>x.complete && x.channel==='hosted').length,manual:0,subagent:0}} progress={channelProgress?{pull_number:78,channels:[channelProgress],hostedLaneHold} as ReviewProgressItem:undefined}/></WorkspaceContext.Provider></QueryClientProvider></MemoryRouter>);}finally{client.clear();}
+ try{return renderToStaticMarkup(<MemoryRouter><QueryClientProvider client={client}><WorkspaceContext.Provider value={{session,key:['fixture'],home:'/projects/project',ready:true,fail:()=>{},selectWorker:()=>{}}}><ReviewRunsView pauseReason={pauseReason} positions={position?{cli:position,hosted:position}:undefined} number={78} snapshot="snapshot" head={head} attempts={attempts} recentRuns={runs} expected={runs.length} channelTotals={{cli:runs.filter(x=>x.complete && x.channel==='cli').length,hosted:runs.filter(x=>x.complete && x.channel==='hosted').length,manual:0,subagent:0}} progress={channelProgress?{pull_number:78,channels:[channelProgress],hostedLaneHold} as ReviewProgressItem:undefined}/></WorkspaceContext.Provider></QueryClientProvider></MemoryRouter>);}finally{client.clear();}
 }
+it('shows a PR pause in both lanes while retaining an issued review', () => {
+  const hosted = { ...attempt, channel: 'hosted' as const, state: 'held' as const, reason: 'hosted_allowance_unproven', finished_at: stamp, source_run_id: '' };
+  const cli = { ...attempt, source_run_id: '' };
+  const activity_evidence = { attempt_id: cli.source_attempt_id, head_sha: head, observed_at: stamp, kind: 'cli_process_spawned' as const, process_started_at: stamp };
+  const html = markup([], [hosted, cli], { ...progress, activity_evidence }, undefined, undefined, 'Wait for Ben.');
+  expect(html).toContain('hosted execution: Paused');
+  expect(html).toContain('cli execution: Paused');
+  expect(html).toContain('Wait for Ben.');
+  expect(html).toContain('review-pill-status">Running');
+  expect(html).not.toContain('Allowance unverified');
+});
+
 describe('three-line review state pills',()=>{
  it('shows counts, each captured result status, then age',()=>{
   const html=markup([completed]);

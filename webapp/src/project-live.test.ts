@@ -241,10 +241,27 @@ describe('live private project views', () => {
     } finally { f.close(); }
   });
 
+  it('refreshes the shared scheduling read and current fronts on a PR pause or resume', async () => {
+    const f = fixture();
+    const scheduling = f.add(['review-scheduling']);
+    const fronts = f.add(['reviews', 'current', 'fronts']);
+    const queue = f.add(['reviews', 'current', 'queue']);
+    try {
+      const change = page([{ event_type: 'review.pull_scheduling_updated', resource_id: '3458' }]);
+      expect(validMetadataPage(change, 25)).toBe(true);
+      expect(validMetadataPage(page([{ event_type: 'review.pull_scheduling_updated', resource_id: '03458' }]), 25)).toBe(false);
+      await refreshProjectMetadata(f.client, key, change, new AbortController().signal);
+      expect(scheduling.reads()).toBe(1);
+      expect(fronts.reads()).toBe(1);
+      expect(queue.reads()).toBe(0);
+    } finally { f.close(); }
+  });
+
   it('accepts only the bounded explicit change vocabulary without messages or payloads', () => {
     const complete = page(projectEventTypes.map(event_type => ({
       event_type,
-      resource_id: event_type === 'reviews.rounds_configured' ? '32/cli' :
+      resource_id: event_type === 'review.pull_scheduling_updated' ? '3458' :
+        event_type === 'reviews.rounds_configured' ? '32/cli' :
         event_type === 'review.activity_observed' ? `review_attempt_${'a'.repeat(32)}` :
         event_type === 'review.requested' || event_type === 'review.operation_updated' ? `review_operation_${'a'.repeat(32)}` : 'record_one',
     })));

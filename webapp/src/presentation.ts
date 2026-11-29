@@ -86,6 +86,7 @@ function metadataResource(event: string, value: unknown): boolean {
   if (event === 'review.requested' || event === 'review.operation_updated') {
     return typeof value === 'string' && value.length === 49 && /^review_operation_[a-f0-9]{32}$/u.test(value);
   }
+  if (event === 'review.pull_scheduling_updated') return typeof value === 'string' && /^[1-9][0-9]{0,9}$/u.test(value) && Number(value) <= 2147483647;
   if (event !== 'reviews.rounds_configured') return identity(value);
   if (typeof value !== 'string') return false;
   const match = /^([1-9][0-9]{0,9})\/(hosted|cli)$/u.exec(value);
