@@ -69,7 +69,7 @@ func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
 		LEFT JOIN review_scheduling s ON s.project_id=e.project_id
 		WHERE (e.event_type='review.scheduling_updated' OR
 			(typeof(e.event_type)='blob' AND CAST(e.event_type AS TEXT)='review.scheduling_updated'))
-		AND (typeof(e.event_type)<>'text' OR typeof(e.resource_id)<>'text' OR e.resource_id<>e.project_id OR s.project_id IS NULL OR e.revision>s.revision))`).Scan(&ahead)
+		AND (typeof(e.event_type)<>'text' OR typeof(e.resource_id)<>'text' OR typeof(e.revision)<>'integer' OR e.resource_id<>e.project_id OR s.project_id IS NULL OR e.revision>s.revision))`).Scan(&ahead)
 	if err != nil {
 		return err
 	}

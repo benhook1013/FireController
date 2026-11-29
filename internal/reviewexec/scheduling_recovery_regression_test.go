@@ -197,7 +197,18 @@ func TestStartupIsolatesDamagedFrontCacheButSnapshotsRejectIt(t *testing.T) {
 			case "json":
 				admissionSQL(t, f, `UPDATE review_front_frames SET prefix_json='not-json'`)
 			case "oversized":
-				admissionSQL(t, f, `UPDATE review_front_frames SET prefix_json=?`, strings.Repeat(" ", maxFrontPrefixBytes+1))
+				// Whitespace around an array is valid JSON. Exercise only
+				// the physical bound here: full snapshot validation also
+				// requires canonical JSON and would reject either padded row.
+				bounded := strings.Repeat(" ", maxFrontPrefixBytes-2) + "[]"
+				admissionSQL(t, f, `UPDATE review_front_frames SET prefix_json=?`, bounded)
+				if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error { return validateFrontPhysical(ctx, tx) }); err != nil {
+					t.Fatalf("physical front prefix at limit was refused: %v", err)
+				}
+				admissionSQL(t, f, `UPDATE review_front_frames SET prefix_json=?`, " "+bounded)
+				if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error { return validateFrontPhysical(ctx, tx) }); err == nil {
+					t.Fatal("physical front prefix exceeded its size limit")
+				}
 			case "timestamp":
 				admissionSQL(t, f, `UPDATE review_front_frames SET checked_at='not-time'`)
 			case "type":

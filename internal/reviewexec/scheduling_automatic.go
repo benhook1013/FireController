@@ -377,6 +377,12 @@ func frontPullIndex(frame frontFrame) map[int64]frontPull {
 }
 
 func automaticDependenciesWithFrame(ctx context.Context, tx *sql.Tx, project string, pull int64, channel string, frame frontFrame, found bool, byNumber map[int64]frontPull, parentFacts map[int64][]any) ([]any, error) {
+	return automaticDependenciesWithAncestorRead(pull, frame, found, byNumber, parentFacts, func(p frontPull) ([]any, error) {
+		return readAutomaticAncestorFacts(ctx, tx, project, channel, frame.repository, p)
+	})
+}
+
+func automaticDependenciesWithAncestorRead(pull int64, frame frontFrame, found bool, byNumber map[int64]frontPull, parentFacts map[int64][]any, read func(frontPull) ([]any, error)) ([]any, error) {
 	out := []any{}
 	if !found {
 		return out, nil
@@ -406,27 +412,10 @@ func automaticDependenciesWithFrame(ctx context.Context, tx *sql.Tx, project str
 			parent = p.ParentPullNumber
 			continue
 		}
-		progress, err := channelProgress(ctx, tx, project, frame.repository, parent, channel)
+		facts, err := read(p)
 		if err != nil {
 			return nil, err
 		}
-		control, err := readRoundRecord(ctx, tx, project, parent, channel)
-		if err != nil {
-			return nil, err
-		}
-		obligations, err := sourceObligationCount(ctx, tx, project, parent)
-		if err != nil {
-			return nil, err
-		}
-		routes, err := pendingIncomingRoutes(ctx, tx, project, parent)
-		if err != nil {
-			return nil, err
-		}
-		var completed int64
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_comparison_proofs WHERE project_id=? AND pull_number=? AND channel='`+channel+`' AND state='ready'`, project, parent).Scan(&completed); err != nil {
-			return nil, err
-		}
-		facts := []any{parent, p.HeadSHA, p.ParentPullNumber, p.ParentSHA, progress, control.Configured, control.Epoch, control.grantRevision, control.Closed, control.Used, control.Dry, control.Tapered, completed, obligations, routes}
 		if parentFacts != nil {
 			parentFacts[parent] = facts
 		}
@@ -434,6 +423,31 @@ func automaticDependenciesWithFrame(ctx context.Context, tx *sql.Tx, project str
 		parent = p.ParentPullNumber
 	}
 	return out, nil
+}
+
+func readAutomaticAncestorFacts(ctx context.Context, tx *sql.Tx, project, channel string, repository int64, p frontPull) ([]any, error) {
+	parent := p.Number
+	progress, err := channelProgress(ctx, tx, project, repository, parent, channel)
+	if err != nil {
+		return nil, err
+	}
+	control, err := readRoundRecord(ctx, tx, project, parent, channel)
+	if err != nil {
+		return nil, err
+	}
+	obligations, err := sourceObligationCount(ctx, tx, project, parent)
+	if err != nil {
+		return nil, err
+	}
+	routes, err := pendingIncomingRoutes(ctx, tx, project, parent)
+	if err != nil {
+		return nil, err
+	}
+	var completed int64
+	if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_comparison_proofs WHERE project_id=? AND pull_number=? AND channel='`+channel+`' AND state='ready'`, project, parent).Scan(&completed); err != nil {
+		return nil, err
+	}
+	return []any{parent, p.HeadSHA, p.ParentPullNumber, p.ParentSHA, progress, control.Configured, control.Epoch, control.grantRevision, control.Closed, control.Used, control.Dry, control.Tapered, completed, obligations, routes}, nil
 }
 
 // Planning can move on to a distinct unattempted PR without treating an
@@ -629,6 +643,13 @@ ORDER BY q.key,o.id LIMIT 101`, string(queue), project, channel)
 			if errors.As(err, &failure) && failure.Code == "automation_authorization_changed" {
 				// Only the cross-PR fence changes. The immutable bound
 				// child is still pending for duplicate suppression.
+				continue
+			}
+			return 0, err
+		}
+		if _, err := readPullScheduling(ctx, tx, project, pull); err != nil {
+			var local *pullSchedulingStateError
+			if errors.As(err, &local) && local.project == project && local.pull == pull {
 				continue
 			}
 			return 0, err

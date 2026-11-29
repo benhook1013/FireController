@@ -453,8 +453,15 @@ func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operat
 	})
 	// A nonzero proposal means the entire transaction callback completed;
 	// only then can this caller have lost the acknowledgement of a commit.
-	if err != nil && proposed.ID != "" && e.unusedCLISettlementCommitted(ctx, original, captured, proposed) {
-		err = nil
+	if err != nil && proposed.ID != "" {
+		// The settlement window may have expired after commit. Give
+		// this exact read-only acknowledgement check its own short window.
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		committed := e.unusedCLISettlementCommitted(readCtx, original, captured, proposed)
+		cancel()
+		if committed {
+			err = nil
+		}
 	}
 	if err == nil {
 		e.notifyOperation(captured.OperationID)
