@@ -529,6 +529,8 @@ const laneAttemptLabels: Partial<Record<string, { text?: string; tone?: 'active'
   'Dependency hold': { tone: 'alert' },
   Held: { tone: 'alert' },
   'Needs agent attention': { text: 'Check attempt', tone: 'alert' },
+  'Allowance unverified': { tone: 'alert' },
+  'Allowance reply missing': { tone: 'alert' },
   'Import incomplete': { tone: 'alert' },
   'Carried work': { tone: 'alert' },
   'Findings pending': { text: 'Routed findings', tone: 'alert' },

@@ -146,6 +146,10 @@ export function reviewAttemptStatus(attempt?: ReviewAttemptSummary, progress?: R
     // A known admission hold is more useful than a generic process alert.
     if (attempt.state === 'held' && attempt.reason === 'predecessor_unfinished') return { text: 'Dependency hold', cause: reviewAttemptCause(attempt), description: `Predecessor work holds this attempt. No retry is confirmed. ${diagnostic}` };
     if (hostedImportIncomplete(attempt)) return { text: 'Import incomplete', kind: 'attention', cause: reviewAttemptCause(attempt), description: diagnostic };
+    if (attempt.channel === 'hosted' && attempt.state === 'held' && !attempt.trigger_id && !attempt.provider_review_id && !attempt.source_run_id) {
+      if (attempt.reason === 'hosted_allowance_reply_pending') return { text: 'Allowance reply missing', kind: 'attention', description: 'The allowance check ended without a confirmed reply. The review did not start.' };
+      if (attempt.reason === 'hosted_allowance_unproven') return { text: 'Allowance unverified', kind: 'attention', description: 'FireController could not verify CodeRabbit’s allowance reply. The review did not start.' };
+    }
     return { text: 'Needs agent attention', kind: 'attention', cause: reviewAttemptCause(attempt), description: `The review attempt stopped. This is a process issue, not a PR review verdict. ${progress ? 'No pending recovery is recorded.' : 'Current recovery status is unavailable.'} ${diagnostic}` };
   }
   if (attempt?.state === 'unknown') return { text: 'Status unknown', kind: 'attention', cause: reviewAttemptCause(attempt), description: diagnostic };

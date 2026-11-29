@@ -241,6 +241,14 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 	for pass := 0; pass < 16; pass++ {
 		observed, err = ObserveHostedAllowance(ctx, d.provider, d.captures, d.engine, attempt, anchor, plan.Repository, actor, d.providerActor())
 		if err != nil {
+			// The provider adapter's local read gate can time out between
+			// pages. Discard the partial scan and try the same posted query.
+			if pass < 15 && observed.Reason == "query_history_incomplete" && observed.QueryID != "" && retryableHostedRetention(err) {
+				if err := d.wait(ctx, 2*time.Second); err != nil {
+					return preparation, reviewexec.PreparationFailureAt("allowance_wait", err)
+				}
+				continue
+			}
 			return preparation, reviewHold(hostedAllowanceFailureReason(observed.Reason, err))
 		}
 		if observed.Observation.State == "available_observed" {
@@ -411,6 +419,9 @@ func hostedAllowanceFailureReason(stage string, err error) string {
 	}
 	switch stage {
 	case "query_history_incomplete":
+		if retryableHostedRetention(err) {
+			return "hosted_allowance_history_unavailable"
+		}
 		var provider *reviewprovider.Error
 		if errors.As(err, &provider) {
 			switch provider.Code {

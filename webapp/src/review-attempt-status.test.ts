@@ -27,6 +27,16 @@ describe('attempt activity is separate from a PR review verdict', () => {
   it('defers to actual provider waits or pause without claiming a running retry', () => {
     for (const paused of [false, true]) expect(reviewAttemptStatus(attempt, { ...progress, pending: 1, pending_execution: 1, wait: { paused, baseline_attempt_id: `review_attempt_${'a'.repeat(32)}`, retry_not_before: '2026-11-02T00:00:00Z' } })).toBeUndefined();
   });
+  it('names a stopped Hosted allowance check and lets a verified cooldown take precedence', () => {
+    const held = { ...attempt, channel: 'hosted' as const, state: 'held' as const, reason: 'hosted_allowance_unproven' };
+    const hostedProgress = { ...progress, channel: 'hosted' as const };
+    expect(reviewAttemptStatus(held, hostedProgress)).toMatchObject({ text: 'Allowance unverified' });
+    expect(reviewAttemptStatus({ ...held, reason: 'hosted_allowance_reply_pending' }, hostedProgress)).toMatchObject({ text: 'Allowance reply missing' });
+    expect(reviewAttemptStatus({ ...held, trigger_id: '1234' }, hostedProgress)).toMatchObject({ text: 'Needs agent attention' });
+    expect(reviewAttemptStatus(held, { ...hostedProgress, wait: {
+      paused: false, baseline_attempt_id: `review_attempt_${'a'.repeat(32)}`, retry_not_before: '2026-11-02T00:00:00Z',
+    } })).toBeUndefined();
+  });
   it('distinguishes preparation from active execution without using the current head as a cancellation signal', () => {
     for (const state of ['preparing', 'prepared', 'posting', 'active'] as const) {
       expect(reviewAttemptStatus({ ...attempt, state, reason: undefined, finished_at: '' }, progress)).toMatchObject({ text: state === 'active' ? 'Reviewing' : 'Preparing', activity: { startedAt: attempt.started_at } });

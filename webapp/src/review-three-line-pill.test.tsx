@@ -159,6 +159,15 @@ describe('complete persisted current-state mapping in both review lanes',()=>{
    expect(html).toContain(`aria-label="${channel} current review state"`);
    expect(html).toContain(channel==='cli'?'Quota wait':'Check in ');
    expect(html).toContain('review-pill-status">Finished');
+   if (channel === 'hosted') {
+    const held = { ...attempt, channel, state: 'held' as const, reason: 'hosted_allowance_unproven', finished_at: completed.finished_at, trigger_id: '', source_run_id: '' };
+    const old = markup([{...completed,channel}],[held],{...progress,channel});
+    expect(old).toContain('Allowance unverified');
+    expect(old).not.toContain('Check attempt');
+    const observed = markup([{...completed,channel}],[held],{...progress,channel,wait});
+    expect(observed).toContain('Check in ');
+    expect(observed).not.toContain('Allowance unverified');
+   }
   });
  }
 });

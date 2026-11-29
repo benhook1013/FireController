@@ -455,3 +455,59 @@ func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.
 		})
 	}
 }
+
+type allowanceHistoryOverloadProvider struct {
+	*driverHostedProvider
+	calls int
+}
+
+func (p *allowanceHistoryOverloadProvider) IssueComments(ctx context.Context, repo string, number int64) ([]reviewprovider.IssueComment, error) {
+	p.calls++
+	if p.calls == 2 {
+		return nil, core.Fail("overloaded", "The local GitHub read gate could not complete.", 503)
+	}
+	return p.driverHostedProvider.IssueComments(ctx, repo, number)
+}
+
+func TestHostedCooldownReplySurvivesLocalHistoryReadOverload(t *testing.T) {
+	f, clock := newHostedCooldownRetryFixture(t)
+	f.provider.delay = 1
+	f.provider.reply = strings.Replace(runtimeAllowanceAvailable, "Reviews are available now.", "More reviews will be available in 31 minutes.", 1)
+	provider := &allowanceHistoryOverloadProvider{driverHostedProvider: f.provider}
+	f.hosted.provider = provider
+	var waits int
+	f.hosted.wait = func(_ context.Context, duration time.Duration) error {
+		if duration != 2*time.Second {
+			t.Fatalf("unexpected allowance poll interval %s", duration)
+		}
+		waits++
+		if waits == 1 {
+			revision, paused := int64(0), true
+			_, err := f.engine.ConfigurePullScheduling(t.Context(), f.scope(t, f.writer, false), "pause-original-allowance-attempt", 2, reviewexec.PullSchedulingRequest{
+				ExpectedRevision: &revision, Paused: &paused, Reason: "Pause the synthetic PR during its allowance check.",
+			})
+			return err
+		}
+		return nil
+	}
+
+	op, attempt, config := f.startHosted(t)
+	queued := scheduleRuntimeCooldown(t, f, op, attempt, config)
+	observations, err := f.engine.ReadHostedObservations(t.Context(), f.project, attempt.ID)
+	if err != nil || len(observations) != 2 || provider.calls != 3 || waits != 2 || f.provider.queries != 1 || f.provider.reviews != 0 {
+		t.Fatalf("query was replaced or a partial scan created evidence: captures=%d reads=%d waits=%d queries=%d reviews=%d err=%v", len(observations), provider.calls, waits, f.provider.queries, f.provider.reviews, err)
+	}
+	want := f.provider.comments[1].CreatedAt.Add(32 * time.Minute).Format(time.RFC3339Nano)
+	if queued.Wait.RetryNotBefore != want {
+		t.Fatalf("retry deadline = %s, want %s", queued.Wait.RetryNotBefore, want)
+	}
+	*clock = f.provider.comments[1].CreatedAt.Add(33 * time.Minute)
+	next, err := f.engine.StartAttempt(t.Context(), f.project, queued.ID)
+	if err != nil || next.ID != "" {
+		t.Fatalf("elapsed cooldown must still respect the PR pause: attempt=%q err=%v", next.ID, err)
+	}
+	after, err := f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), queued.ID)
+	if err != nil || after.State != "queued" || !reflect.DeepEqual(after.Wait, queued.Wait) {
+		t.Fatalf("PR pause lost the original cooldown timer: %+v, %v", after, err)
+	}
+}
