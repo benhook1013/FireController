@@ -168,6 +168,7 @@ func TestPendingScanDoesNotSkipReturnedBatch(t *testing.T) {
 			seed := f.enqueue(t, attemptProject, "batch-seed", "cli", 2, 1)
 			for i := range 2 {
 				admissionSQL(t, f, `INSERT INTO review_operations (id,project_id,actor_id,worker_id,configuration_revision,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,capability_fingerprint,policy_revision) SELECT ?,project_id,actor_id,worker_id,configuration_revision,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,capability_fingerprint,policy_revision FROM review_operations WHERE id=?`, fmt.Sprintf("batch-%03d", i), seed.ID)
+				seedDirectOperationReceipt(t, f, attemptProject, fmt.Sprintf("batch-%03d", i))
 			}
 			// Force a full batch with an unreturned successor without relying on
 			// hundreds of SQLite reads fitting within the worker throughput budget.

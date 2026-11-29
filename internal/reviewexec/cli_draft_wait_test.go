@@ -83,6 +83,7 @@ func TestCLIDraftProbePassIsBoundedAndRotatesAfterTimeout(t *testing.T) {
 	seed := f.enqueue(t, attemptProject, "rotating-draft-probes", "cli", 2, 1)
 	for i := range 2 {
 		schedulerQueuedCopy(t, f, seed.ID, fmt.Sprintf("review_operation_rotate%03d", i))
+		seedDirectOperationReceipt(t, f, attemptProject, fmt.Sprintf("review_operation_rotate%03d", i))
 	}
 	admissionSQL(t, f, `UPDATE review_operations SET reason=?`, cliDraftWait)
 	now := time.Now()

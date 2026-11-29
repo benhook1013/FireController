@@ -183,8 +183,14 @@ func hasDirectOperationReceipt(ctx context.Context, q EvidenceQuery, o Operation
 	if err != nil {
 		return false, err
 	}
+	// Negative allowance recording compares against the current configuration
+	// using a local copy. Origin always uses the immutable accepted revision.
+	var acceptedRevision int64
+	if err := q.QueryRowContext(ctx, `SELECT configuration_revision FROM review_operations WHERE project_id=? AND id=?`, o.ProjectID, o.ID).Scan(operationValue(&acceptedRevision)); err != nil {
+		return false, err
+	}
 	fp, err := core.MutationRequestFingerprint(Request{
-		ExpectedConfigurationRevision: o.ConfigurationRevision,
+		ExpectedConfigurationRevision: acceptedRevision,
 		PullNumber:                    o.PullNumber,
 		Channel:                       o.Channel,
 		HeadSHA:                       o.HeadSHA,
