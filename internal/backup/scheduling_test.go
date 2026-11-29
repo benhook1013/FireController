@@ -137,6 +137,15 @@ func TestSchedulingBackupRetainsNativeControlsAndInactiveRestore(t *testing.T) {
 }
 
 func TestSchedulingRestorePreservesHistoricalPullResumeRevision(t *testing.T) {
+	for _, version := range []string{"1", "2"} {
+		t.Run("schema-v"+version, func(t *testing.T) {
+			testSchedulingRestorePreservesHistoricalPullResumeRevision(t, version)
+		})
+	}
+}
+
+func testSchedulingRestorePreservesHistoricalPullResumeRevision(t *testing.T, version string) {
+	t.Helper()
 	f := newRestoreFixture(t)
 	e := selectionInventoryEngine(t, f.store)
 	scope := routePolicyInventoryScope(t, f)
@@ -170,6 +179,12 @@ func TestSchedulingRestorePreservesHistoricalPullResumeRevision(t *testing.T) {
 	if len(sourceControls) != 1 {
 		t.Fatalf("expected one untouched control, got %v", sourceControls)
 	}
+	if version == "1" {
+		if _, err := f.store.DB().Exec(`DROP TABLE review_scheduling;
+			UPDATE metadata SET value='1' WHERE key='schema:review_scheduling';` + reviewexec.SchedulingSchemaSQL()[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
 	bundle := restoreBundle(t, f)
 	immutable := restoreTree(t, bundle.Path)
 	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
@@ -184,6 +199,14 @@ func TestSchedulingRestorePreservesHistoricalPullResumeRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dst.Close()
+	var marker string
+	var cliColumns int
+	if err := dst.QueryRow(`SELECT value FROM metadata WHERE key='schema:review_scheduling'`).Scan(&marker); err != nil || marker != version {
+		t.Fatalf("restore changed scheduling schema marker: got %q, want %q: %v", marker, version, err)
+	}
+	if err := dst.QueryRow(`SELECT count(*) FROM pragma_table_info('review_scheduling') WHERE name='automatic_cli'`).Scan(&cliColumns); err != nil || (cliColumns == 1) != (version == "2") {
+		t.Fatalf("restore changed physical scheduling schema v%s: columns=%d: %v", version, cliColumns, err)
+	}
 	want := [][]any{sourceControls[0], event[0]}
 	if got := restoreRows(t, dst, controls); !reflect.DeepEqual(want, got) {
 		t.Fatalf("restored controls lost canonical revision or attribution: got %v, want %v", got, want)

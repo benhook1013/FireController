@@ -256,6 +256,7 @@ func automaticBasisAppender(ctx context.Context, tx *sql.Tx, h io.Writer, channe
 			return err
 		}
 		count := 0
+		unavailable := false
 		for rows.Next() {
 			count++
 			if count > 10000 {
@@ -275,7 +276,8 @@ func automaticBasisAppender(ctx context.Context, tx *sql.Tx, h io.Writer, channe
 				}
 			}
 			if adjudication && values[0] == nil {
-				return &automaticPullAdjudicationUnavailable{schedulingUnavailable()}
+				unavailable = true
+				continue
 			}
 			// Keep the original query label and JSON framing. Only the
 			// channel's semantic revision differs after a relevant write.
@@ -292,7 +294,13 @@ func automaticBasisAppender(ctx context.Context, tx *sql.Tx, h io.Writer, channe
 		if err = rows.Err(); err != nil {
 			return err
 		}
-		return rows.Close()
+		if err = rows.Close(); err != nil {
+			return err
+		}
+		if unavailable {
+			return &automaticPullAdjudicationUnavailable{schedulingUnavailable()}
+		}
+		return nil
 	}
 }
 
@@ -790,9 +798,23 @@ func (e *Engine) automaticPullSuppressed(ctx context.Context, tx *sql.Tx, r Run,
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id<>? AND pull_number=? AND pull_basis_sha256=?)`, r.ProjectID, r.ID, pull, basis).Scan(&seen)
 	return seen, err
 }
-func (e *Engine) settleAutomaticBasis(ctx context.Context, tx *sql.Tx, r Run, pull int64, acceptedOnly bool) error {
+func (e *Engine) settleAutomaticBasis(ctx context.Context, tx *sql.Tx, r Run, pull int64, complete, acceptedOnly bool) error {
 	attribution, err := automaticSelectionBinding(ctx, tx, r)
 	if err != nil || attribution.revision == 0 {
+		return err
+	}
+	if !complete && !acceptedOnly && pull == 0 {
+		return nil
+	}
+	pullBasis := ""
+	if pull > 0 {
+		pullBasis, err = automaticPullBasisChannel(ctx, tx, r.ProjectID, pull, r.Channel)
+		if err != nil {
+			return err
+		}
+	}
+	if !complete && !acceptedOnly {
+		_, err = tx.ExecContext(ctx, `UPDATE review_automatic_selections SET pull_number=?,pull_basis_sha256=? WHERE selection_id=? AND project_id=?`, pull, pullBasis, r.ID, r.ProjectID)
 		return err
 	}
 	c, _, err := readConfiguration(ctx, tx, r.ProjectID)
@@ -802,13 +824,6 @@ func (e *Engine) settleAutomaticBasis(ctx context.Context, tx *sql.Tx, r Run, pu
 	basis, _, err := e.automaticPlanningBasisChannel(ctx, tx, r.ProjectID, c, r.ID, r.Channel)
 	if err != nil {
 		return err
-	}
-	pullBasis := ""
-	if pull > 0 {
-		pullBasis, err = automaticPullBasisChannel(ctx, tx, r.ProjectID, pull, r.Channel)
-		if err != nil {
-			return err
-		}
 	}
 	if acceptedOnly {
 		// A repository mismatch proves no new source facts. Retain the
