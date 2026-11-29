@@ -75,6 +75,30 @@ describe('live private project views', () => {
       f.close();
     }
   });
+  it('leaves content-keyed queue lane runs alone on observations and refreshes them on decisions', async () => {
+    const f = fixture(),
+      lane = f.add(['review-lane-runs', 'pull', 31, 'runs', 'cli', 'archive-first', 5, 6, '[3]']),
+      queue = f.add(['reviews', 'current', 'queue', 'recent', '']);
+    try {
+      await refreshProjectMetadata(
+        f.client,
+        key,
+        page([{ event_type: 'review.observed', resource_id: 'review_snapshot_one' }]),
+        new AbortController().signal,
+      );
+      expect(queue.reads()).toBe(1);
+      expect(lane.reads()).toBe(0);
+      await refreshProjectMetadata(
+        f.client,
+        key,
+        page([{ event_type: 'review.evidence.adjudicated', resource_id: 'finding_one' }]),
+        new AbortController().signal,
+      );
+      expect(lane.reads()).toBe(1);
+    } finally {
+      f.close();
+    }
+  });
   it('refreshes selected job summaries and delivery without touching private briefs, archives or another project', async () => {
     const f = fixture(),
       summary = f.add(['job-summary', 'job_one']),

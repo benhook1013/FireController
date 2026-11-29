@@ -122,6 +122,60 @@ describe('shared width-sized review previews', () => {
     },
   );
 
+  it('keys queue lane rounds by the PR runs, not the project snapshot', () => {
+    sizing.capacity = 6;
+    const client = new QueryClient();
+    const session = { api: { reviewRuns: vi.fn() }, controller: new AbortController() } as unknown as Session;
+    const render = (snapshot: string, recent: ReviewRunSummary[]) =>
+      renderToStaticMarkup(
+        <MemoryRouter>
+          <QueryClientProvider client={client}>
+            <WorkspaceContext.Provider
+              value={{
+                session,
+                key: ['test'],
+                home: '/projects/test',
+                ready: true,
+                fail: () => {},
+                selectWorker: () => {},
+              }}
+            >
+              <ReviewRunsView
+                summaryPreview="eager"
+                number={1}
+                snapshot={snapshot}
+                head={'a'.repeat(40)}
+                attempts={[]}
+                recentRuns={recent}
+                expected={4}
+                channelTotals={{ cli: 4, hosted: 0, manual: 0, subagent: 0 }}
+              />
+            </WorkspaceContext.Provider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    const laneKeys = () =>
+      new Set(
+        client
+          .getQueryCache()
+          .getAll()
+          .filter((query) => query.queryKey.includes('cli'))
+          .map((query) => JSON.stringify(query.queryKey)),
+      );
+    try {
+      render('snapshot_one', [rounds[3], rounds[2]]);
+      const first = laneKeys();
+      expect(first.size).toBe(1);
+      expect([...first][0]).not.toContain('snapshot_one');
+      render('snapshot_two', [rounds[3], rounds[2]]);
+      expect(laneKeys()).toEqual(first);
+      render('snapshot_three', [{ ...rounds[3], accepted: 1 }, rounds[2]]);
+      expect(laneKeys().size).toBe(2);
+    } finally {
+      client.clear();
+    }
+  });
+
   it('keeps an unmeasured preview disabled instead of requesting the display fallback', () => {
     sizing.measured = false;
     sizing.capacity = 6;

@@ -70,6 +70,7 @@ export async function refreshProjectMetadata(
     add('reviews', 'current');
     add('reviews', 'policy-assessment');
     add('review-scheduling');
+    add('review-lane-runs');
   }
   for (const { event_type: type, resource_id: id } of items) {
     if (type === 'project.presentation_changed') {
@@ -165,6 +166,10 @@ export async function refreshProjectMetadata(
     } else if (type.startsWith('review.') || type.startsWith('reviews.')) {
       add('reviews', 'current');
       add('reviews', 'policy-assessment');
+      // Queue lane pills are keyed by run content, not snapshot. Decisions,
+      // fixes and routes can change an older run's counts without changing
+      // that key, so these events refresh the lanes explicitly.
+      if (type.startsWith('review.route.') || type.startsWith('review.evidence.')) add('review-lane-runs');
     }
   }
   // Prefixes within a page can overlap (for example a map rename and job

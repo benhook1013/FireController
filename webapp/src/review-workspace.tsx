@@ -1091,6 +1091,10 @@ function useReviewArchive<T extends ReviewRunSummary | ReviewAttemptItem>(
   completedPreview: number | false = false,
   enabled = true,
   retainPreviousSnapshot = true,
+  // Queue lanes pass the pull's run-display fingerprint. Their cache then
+  // follows the PR's own runs instead of the project-wide snapshot, so a
+  // review change on another PR neither refetches nor redraws this lane.
+  contentKey?: string,
 ) {
   const { session, key } = useWorkspace();
   const read = useCallback(
@@ -1125,7 +1129,7 @@ function useReviewArchive<T extends ReviewRunSummary | ReviewAttemptItem>(
     limit,
     view,
     completedPreview,
-    retainPreviousSnapshot ? undefined : snapshot,
+    retainPreviousSnapshot || contentKey !== undefined ? undefined : snapshot,
   ]);
   const readCurrent = useRef(read);
   useLayoutEffect(() => {
@@ -1142,8 +1146,7 @@ function useReviewArchive<T extends ReviewRunSummary | ReviewAttemptItem>(
   const query = useQuery({
     queryKey: [
       ...key,
-      'reviews',
-      snapshot,
+      ...(contentKey === undefined ? ['reviews', snapshot] : [reviewLaneRunsDomain]),
       'pull',
       number,
       feed,
@@ -1152,6 +1155,7 @@ function useReviewArchive<T extends ReviewRunSummary | ReviewAttemptItem>(
       'archive-first',
       limit,
       ...(completedPreview && completedPreview !== limit ? [completedPreview] : []),
+      ...(contentKey === undefined ? [] : [contentKey]),
     ],
     queryFn: ({ signal }) => read(undefined, signal),
     enabled: enabled && expected > 0,
@@ -1179,7 +1183,7 @@ function useReviewArchive<T extends ReviewRunSummary | ReviewAttemptItem>(
       cancel();
     };
   }, [archive, session.controller]);
-  const current = !first || first.snapshot_id === snapshot;
+  const current = !first || contentKey !== undefined || first.snapshot_id === snapshot;
   const displayedExpected = useRetainedRead(`${scope}:count`, current ? expected : undefined, expected > 0) ?? expected;
   return {
     ...state,
@@ -1906,6 +1910,25 @@ function ReviewLane({
     </ReviewLaneDisplay>
   );
 }
+// Run display fields change only through a new or updated recent run (count,
+// head or recent fingerprints) or a finding decision, fix or route on an older
+// run. Those events refresh this domain explicitly (project-metadata.ts).
+export const reviewLaneRunsDomain = 'review-lane-runs';
+function laneContentKey(
+  recentRuns: ReviewRunSummary[],
+  number: number,
+  channel: ReviewChannel,
+  total: number,
+  head: string,
+): string {
+  return JSON.stringify([
+    total,
+    head,
+    recentRuns
+      .filter((run) => run.pull_number === number && run.channel === channel)
+      .map((run) => [run.id, runDisplayFingerprint(run, head)]),
+  ]);
+}
 function ChannelReviewLane({
   number,
   summaryPreview = false,
@@ -1943,6 +1966,7 @@ function ChannelReviewLane({
     capacity,
     measured && inRange && needsArchive,
     !summaryPreview,
+    summaryPreview ? laneContentKey(props.recentRuns, number, props.channel, props.total, props.head) : undefined,
   );
   const highlights = useRef(new Map<string, string>()).current;
   const runs = [...(archive.items.length > 0 ? archive.items : seed)].reverse();
@@ -1964,7 +1988,7 @@ function ChannelReviewLane({
       laneRef={ref}
       capacity={capacity}
       total={archive.expected}
-      snapshot={archive.snapshot}
+      snapshot={summaryPreview ? props.snapshot : archive.snapshot}
       runs={runs}
       loading={needsArchive && archive.loading}
       failed={!!archive.error && runs.length === 0}
