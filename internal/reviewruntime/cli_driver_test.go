@@ -444,7 +444,10 @@ func TestCLIDriverFinalGuardsPreventProcessStart(t *testing.T) {
 			f := newCLIDriverFixture(t)
 			op, a := f.prepareAdmit(t, 2, 1, "guarded-driver")
 			var runs atomic.Int64
-			f.driver.review = func(context.Context, reviewworkspace.Workspace) (reviewprocess.Capture, error) {
+			f.driver.review = func(ctx context.Context, _ reviewworkspace.Workspace, guard func(context.Context) error) (reviewprocess.Capture, error) {
+				if err := guard(ctx); err != nil {
+					return reviewprocess.Capture{}, err
+				}
 				runs.Add(1)
 				return reviewprocess.Capture{}, nil
 			}
@@ -705,7 +708,10 @@ func TestCLIDriverCancelledAndPartialExecutionRetainsHonestEvidence(t *testing.T
 			op, a := f.prepareAdmit(t, 2, 1, "retained-driver")
 			var runs atomic.Int64
 			entered := make(chan struct{})
-			f.driver.review = func(ctx context.Context, w reviewworkspace.Workspace) (reviewprocess.Capture, error) {
+			f.driver.review = func(ctx context.Context, w reviewworkspace.Workspace, guard func(context.Context) error) (reviewprocess.Capture, error) {
+				if err := guard(ctx); err != nil {
+					return reviewprocess.Capture{}, err
+				}
 				runs.Add(1)
 				close(entered)
 				if mode == "no-start" {
@@ -878,7 +884,10 @@ func TestCLIDriverLateAncestorCorrectionStillReviewsChild(t *testing.T) {
 		t.Fatal("preparation did not apply the ancestor correction")
 	}
 	var reviews atomic.Int64
-	f.driver.review = func(context.Context, reviewworkspace.Workspace) (reviewprocess.Capture, error) {
+	f.driver.review = func(ctx context.Context, _ reviewworkspace.Workspace, guard func(context.Context) error) (reviewprocess.Capture, error) {
+		if err := guard(ctx); err != nil {
+			return reviewprocess.Capture{}, err
+		}
 		reviews.Add(1)
 		return reviewprocess.Capture{ExitCode: -1}, &reviewprocess.Error{Code: "process_failed"}
 	}
@@ -926,7 +935,10 @@ func TestCLIDriverAncestorCorrectionAfterGitVerificationKeepsChildReview(t *test
 				}
 				return nil
 			}
-			f.driver.review = func(context.Context, reviewworkspace.Workspace) (reviewprocess.Capture, error) {
+			f.driver.review = func(ctx context.Context, _ reviewworkspace.Workspace, guard func(context.Context) error) (reviewprocess.Capture, error) {
+				if err := guard(ctx); err != nil {
+					return reviewprocess.Capture{}, err
+				}
 				reviews.Add(1)
 				return reviewprocess.Capture{ExitCode: -1}, &reviewprocess.Error{Code: "process_failed"}
 			}
@@ -964,8 +976,8 @@ func TestCLIDriverRetainedEvidenceSurvivesMissingCurrentProjection(t *testing.T)
 			f := newCLIDriverFixture(t)
 			review := f.driver.review
 			hookResult := make(chan error, 1)
-			f.driver.review = func(ctx context.Context, w reviewworkspace.Workspace) (reviewprocess.Capture, error) {
-				capture, err := review(ctx, w)
+			f.driver.review = func(ctx context.Context, w reviewworkspace.Workspace, guard func(context.Context) error) (reviewprocess.Capture, error) {
+				capture, err := review(ctx, w, guard)
 				if err != nil {
 					return capture, err
 				}

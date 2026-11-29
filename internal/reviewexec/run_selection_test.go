@@ -87,6 +87,30 @@ func selectionCounts(t *testing.T, f *attemptFixture) string {
 	}
 	return fmt.Sprint(values)
 }
+func TestRunSelectionDrainDefersNewWorkToAnotherPass(t *testing.T) {
+	f := selectionFixture(t)
+	readers := map[string]TargetReader{"test-capability": &refreshTestReader{}}
+	first, _ := selectionEnqueue(t, f, "first-sweep-cli", "cli", nil)
+	var cursor runCandidateCursor
+	if worked, err := f.e.runNextInDrain(t.Context(), readers, &cursor); err != nil || !worked {
+		t.Fatalf("first accepted selection did not run: %t %v", worked, err)
+	}
+	if got := selectionRead(t, f, first.ID); got.State != "selected" {
+		t.Fatalf("first selection did not create its child: %s", got.State)
+	}
+	next, _ := selectionEnqueue(t, f, "next-sweep-hosted", "hosted", nil)
+	if worked, err := f.e.runNextInDrain(t.Context(), readers, &cursor); err != nil || worked {
+		t.Fatalf("later acceptance joined a pass already in progress: %t %v", worked, err)
+	}
+	cursor = runCandidateCursor{}
+	if worked, err := f.e.runNextInDrain(t.Context(), readers, &cursor); err != nil || !worked {
+		t.Fatalf("later acceptance did not enter the next pass: %t %v", worked, err)
+	}
+	if got := selectionRead(t, f, next.ID); got.State != "selected" {
+		t.Fatalf("next pass did not create its child: %s", got.State)
+	}
+}
+
 func TestRunSelectionOneChildReplayRestartAndOriginalBinding(t *testing.T) {
 	f := selectionFixture(t)
 	reader := &refreshTestReader{}

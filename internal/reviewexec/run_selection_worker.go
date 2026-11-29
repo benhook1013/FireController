@@ -599,6 +599,8 @@ type runCandidateCursor struct {
 	accountAt, accountID any
 	createdAt            any
 	id                   any
+	throughSequence      int64
+	hasHorizon           bool
 }
 
 func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (bool, error) {
@@ -649,6 +651,14 @@ func (e *Engine) runNextCandidate(ctx context.Context, readers map[string]Target
 		project, id, expected = "", "", 0
 		nativeProject, nativeID, nativeCreatedAt = nil, nil, nil
 		return e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			// A drain pass covers the selections already accepted at its start.
+			// Later accepted work is eligible on the next pass.
+			if !cursor.hasHorizon {
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0) FROM events`).Scan(&cursor.throughSequence); err != nil {
+					return err
+				}
+				cursor.hasHorizon = true
+			}
 			// Request capacity is a scheduling constraint, not a terminal hold.
 			// Skip saturated projects before source work so they cannot occupy
 			// both selection workers or repeatedly reacquire provider facts.
@@ -660,6 +670,8 @@ func (e *Engine) runNextCandidate(ctx context.Context, readers map[string]Target
  FROM review_selections s LEFT JOIN projects p ON p.id=s.project_id
  LEFT JOIN json_each(?) a ON s.channel='cli' AND a.key=s.capability_fingerprint AND a.value<>''
  WHERE s.state='queued'
+ AND NOT EXISTS (SELECT 1 FROM events later WHERE later.project_id=s.project_id AND later.resource_id=s.id
+  AND later.event_type='review.selection_requested' AND later.revision=1 AND later.sequence>?)
  AND (s.operation_id IS NULL OR (typeof(s.project_id)='text' AND typeof(s.id)='text'))
  AND (SELECT count(*) FROM review_operations WHERE state IN ('queued','preparing','posting','active','uncertain'))<?
  AND (SELECT count(*) FROM review_operations o WHERE o.project_id=s.project_id AND o.state IN ('queued','preparing','posting','active','uncertain'))<?
@@ -674,7 +686,7 @@ func (e *Engine) runNextCandidate(ctx context.Context, readers map[string]Target
  )
  SELECT s.project_id,s.id,`+selectionClaimRevision+`,s.created_at,s.run_priority,s.account_at,s.account_id FROM candidates s
  WHERE (? IS NULL OR (s.account_at,s.account_id,s.run_priority,s.created_at,s.id)>(?,?,?,?,?))
- ORDER BY s.account_at,s.account_id,s.run_priority,s.created_at,s.id LIMIT 1`, preferredCLIRepository, string(accountJSON), requestGlobalCapacity, requestProjectCapacity,
+ ORDER BY s.account_at,s.account_id,s.run_priority,s.created_at,s.id LIMIT 1`, preferredCLIRepository, string(accountJSON), cursor.throughSequence, requestGlobalCapacity, requestProjectCapacity,
 				cursor.id, cursor.accountAt, cursor.accountID, cursor.priority, cursor.createdAt, cursor.id).
 				Scan(&nativeProject, &nativeID, &expected, &nativeCreatedAt, &candidatePriority, &accountAt, &accountID)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -704,7 +716,7 @@ func (e *Engine) runNextCandidate(ctx context.Context, readers map[string]Target
 	}
 	err = retryRunSelectionLocal(ctx, func() error {
 		// A rolled-back claim cannot retain a selected pointer or notification.
-		selected, changed = nil, ""
+		selected, changed, quarantined = nil, "", false
 		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			if expected == 0 {
 				// An exhausted native revision cannot be advanced. Keep the
@@ -763,11 +775,15 @@ func (e *Engine) runNextCandidate(ctx context.Context, readers map[string]Target
 	if automaticProjectRefused(err) {
 		return e.holdRunLocalRefusal(ctx, Run{ProjectID: project, ID: id, Revision: expected, State: "queued"})
 	}
-	if err == nil && changed != "" {
-		e.notifyOperation(changed)
+	if err == nil {
+		if changed != "" {
+			e.notifyOperation(changed)
+		} else if quarantined {
+			e.notifyOperation(id)
+		}
 	}
 	if err != nil || selected == nil {
-		return changed != "", err
+		return err == nil && (changed != "" || quarantined), err
 	}
 	r := *selected
 	choice, readErr := e.chooseRun(ctx, r, repo, configuration, readers[configuration.CapabilityID])
@@ -897,18 +913,20 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 							}
 						}
 					}
-					// Explicit selection has no automatic basis to acknowledge.
-					if settle && pull > 0 && choice.automaticQueueLimit != nil {
+					// An automatic result may acknowledge only source plans it evaluated.
+					if settle && choice.automaticQueueLimit != nil {
 						index := slices.IndexFunc(choice.prefix, func(plan SourcePlan) bool { return plan.Pull.Number == pull })
-						settle = index >= 0 && choice.prefix[index].Pull.HeadSHA == choice.head
-						if settle {
-							evaluated := choice.prefix[index].Pull
-							retained, err := currentReviewPull(ctx, tx, r.ProjectID, pull)
+						settle = pull == 0 || (index >= 0 && choice.prefix[index].Pull.HeadSHA == choice.head)
+						for _, plan := range choice.prefix {
+							if !settle {
+								break
+							}
+							evaluated := plan.Pull
+							retained, err := currentReviewPull(ctx, tx, r.ProjectID, evaluated.Number)
 							switch {
 							case missingCurrentPull(err):
-								// A new queue entry may not have a workspace projection yet.
-								// Disappearance of a previously pinned entry is a drift.
-								_, pinned := metadataPins[pull]
+								// An entry without a pinned projection may be new.
+								_, pinned := metadataPins[evaluated.Number]
 								settle = !pinned
 							case err != nil:
 								resultErr, settle = err, false
@@ -918,10 +936,11 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 							}
 						}
 					}
-					// A source hold did not evaluate the live workspace facts
-					// that settlement would hash. Keep its accepted basis.
+					// A source hold did not evaluate the live workspace facts.
 					if settle && !(pull == 0 && choice.sourceReason != "") {
-						resultErr = e.settleAutomaticBasis(ctx, tx, r, pull, pull == 0 && reason == "repository_changed")
+						complete := choice.automaticQueueLimit == nil ||
+							(choice.sourcePrefixComplete && len(choice.prefix) == len(boundPrefix))
+						resultErr = e.settleAutomaticBasis(ctx, tx, r, pull, complete, pull == 0 && reason == "repository_changed")
 					}
 				}
 				if automaticProjectRefused(resultErr) {
@@ -992,10 +1011,14 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 						return updateRun(ctx, tx, current, "held", "selection_changed", "")
 					}
 				}
-				if current.Channel == "hosted" && current.Revision >= 4 && choice.state == "selected" {
-					initial, err := automaticSourceInitialRead(ctx, tx, current)
-					if err != nil {
-						return err
+				if current.Channel == "hosted" && choice.state == "selected" {
+					initial := false
+					if current.Revision >= 4 {
+						var err error
+						initial, err = automaticSourceInitialRead(ctx, tx, current)
+						if err != nil {
+							return err
+						}
 					}
 					if !initial {
 						revisions, err := readAutomaticPullSchedulingRevisionsBound(ctx, tx, r.ProjectID, boundPrefix, true, choice.automaticPullScheduling)
