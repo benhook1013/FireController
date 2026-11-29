@@ -102,8 +102,15 @@ func (e *Engine) settleCLIPreparationHandoff(ctx context.Context, original Opera
 	}
 	if h.source == nil {
 		ack := &unusedCLISettlementAck{}
+		reason := "automatic_scheduling_unavailable"
+		var dirty *dirtyComparisonProofError
+		if errors.As(h.recovery.Err, &dirty) {
+			// The existing parent proof did not qualify. Do not spin up another
+			// preparation with the same predecessor, or grant provider work.
+			reason = "preparation_failed"
+		}
 		return settleOwnedCLIWithinWindows(ctx, func(local context.Context) error {
-			return e.settleUnusedCLIPreparationWithAck(local, original, a, ack)
+			return e.settleUnusedCLIPreparationWithReason(local, original, a, ack, reason)
 		})
 	}
 	local, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)

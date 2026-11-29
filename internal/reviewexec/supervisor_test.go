@@ -1523,6 +1523,27 @@ func TestSupervisorCLICooldownDatabaseFailureRemainsFatal(t *testing.T) {
 	}
 }
 
+func TestCLIPreparationKeepsKnownPredecessorRefusalHeld(t *testing.T) {
+	f := supervisorFixture(t)
+	released := 0
+	driver := &controlledDriver{prepare: func(context.Context, Operation, Configuration, Attempt) (Preparation, error) {
+		refusal := &dirtyComparisonProofError{&automaticProjectStateError{adjudicationStorageError()}}
+		return Preparation{}, CLIRefusalBeforeUsage(refusal, func() { released++ })
+	}}
+	r := f.enqueue(t, attemptProject, "cli-local-proof-refusal", "cli", 2, 1)
+	drivers := map[string]Driver{"test-capability": driver}
+	for pass := 0; pass < 2; pass++ {
+		if err := f.e.processNext(t.Context(), drivers); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := cliWaitRead(t, f, r.ID)
+	if got.State != "held" || got.Reason != "preparation_failed" || driver.prepares.Load() != 1 || driver.calls.Load() != 0 || released != 1 ||
+		attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 0 {
+		t.Fatalf("the known predecessor refusal was not held: %+v release=%d", got, released)
+	}
+}
+
 func TestHostedPreparationSettlesTypedComparisonRefusal(t *testing.T) {
 	f := supervisorFixture(t)
 	driver := &controlledDriver{prepare: func(context.Context, Operation, Configuration, Attempt) (Preparation, error) {
