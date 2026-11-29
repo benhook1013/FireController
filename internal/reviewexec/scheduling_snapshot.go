@@ -224,8 +224,7 @@ const orphanPullSchedulingSQL = `WITH orphan_history AS (
         FROM events e LEFT JOIN review_pull_scheduling s
             ON s.project_id=e.project_id AND s.pull_number=CAST(e.resource_id AS INTEGER)
             AND CAST(s.pull_number AS TEXT)=e.resource_id
-        WHERE (e.event_type='review.pull_scheduling_updated'
-            OR (typeof(e.event_type)='blob' AND CAST(e.event_type AS TEXT)='review.pull_scheduling_updated'))
+        WHERE e.event_type IN ('review.pull_scheduling_updated',CAST('review.pull_scheduling_updated' AS BLOB))
             AND s.pull_number IS NULL`
 
 const orphanPullSchedulingRankSQL = `
@@ -331,7 +330,7 @@ func editablePullScheduling(ctx context.Context, tx *sql.Tx, project string, pul
 	if err != nil || current.Revision != 0 {
 		return current, err
 	}
-	const scopeClause = ` AND e.project_id=? AND (e.resource_id=? OR (typeof(e.resource_id)='blob' AND CAST(e.resource_id AS TEXT)=?))`
+	const scopeClause = ` AND e.project_id=? AND e.resource_id IN (?,CAST(? AS BLOB))`
 	pullID := strconv.FormatInt(pull, 10)
 	if err := validateOrphanPullSchedulingHistory(ctx, tx, scopeClause, project, pullID, pullID); err != nil {
 		return current, err
