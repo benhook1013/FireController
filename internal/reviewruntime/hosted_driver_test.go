@@ -246,6 +246,44 @@ func TestHostedAllowanceRetentionKeepsAcceptedOperationOnPullPause(t *testing.T)
 			}}
 			_, err := f.hosted.Prepare(t.Context(), o, c, a)
 			var refusal *core.Error
+			if cooldown {
+				if !errors.As(err, &refusal) || refusal.Code != "review_held" {
+					t.Fatalf("cooldown refusal lost: %v", err)
+				}
+				details, _ := refusal.Details.(map[string]string)
+				if details["reason"] != "hosted_allowance_cooldown" {
+					t.Fatalf("wrong hold reason: %v", refusal.Details)
+				}
+				var body string
+				if err := f.store.DB().QueryRow(`SELECT body_json FROM review_hosted_preflight WHERE project_id=? AND attempt_id=?`, o.ProjectID, a.ID).Scan(&body); err != nil {
+					t.Fatal(err)
+				}
+				var stored struct {
+					Input reviewexec.HostedAllowanceInput `json:"input"`
+				}
+				if err := json.Unmarshal([]byte(body), &stored); err != nil {
+					t.Fatal(err)
+				}
+				observation := stored.Input.Observation
+				if observation.State != "cooldown_observed" || !observation.RetryNotBefore.After(observation.ResponseCreatedAt) {
+					t.Fatalf("cooldown deadline lost: %+v", observation)
+				}
+				_, err = f.engine.ExecutionContext(t.Context(), f.project, o.ID)
+				if !errors.As(err, &refusal) || refusal.Code != "pull_scheduling_paused" {
+					t.Fatalf("ordinary execution was not paused: %v", err)
+				}
+				if _, err := f.engine.ScheduleHostedCooldown(t.Context(), f.project, a.ID, a.Revision); err != nil {
+					t.Fatal(err)
+				}
+				waiting, err := f.engine.ReadOperation(t.Context(), scope, o.ID)
+				if err != nil || waiting.ID != o.ID || waiting.State != "queued" || waiting.AttemptID != "" || waiting.Wait == nil || waiting.Wait.BaselineAttemptID != a.ID || waiting.Wait.RetryNotBefore != observation.RetryNotBefore.Format(time.RFC3339Nano) {
+					t.Fatalf("original operation did not retain its wait: %+v, %v", waiting, err)
+				}
+				if f.provider.queries != 1 || f.provider.reviews != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 0 {
+					t.Fatal("paused operation dispatched a review or retained capacity")
+				}
+				return
+			}
 			if !errors.As(err, &refusal) || refusal.Code != "pull_scheduling_paused" {
 				t.Fatalf("scheduling refusal lost: %v", err)
 			}

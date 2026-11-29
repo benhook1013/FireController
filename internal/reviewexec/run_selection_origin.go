@@ -190,12 +190,7 @@ func hasDirectOperationReceipt(ctx context.Context, q EvidenceQuery, o Operation
 	if err := q.QueryRowContext(ctx, `SELECT configuration_revision FROM review_operations WHERE project_id=? AND id=?`, o.ProjectID, o.ID).Scan(operationValue(&acceptedRevision)); err != nil {
 		return false, err
 	}
-	fp, err := core.MutationRequestFingerprint(Request{
-		ExpectedConfigurationRevision: acceptedRevision,
-		PullNumber:                    o.PullNumber,
-		Channel:                       o.Channel,
-		HeadSHA:                       o.HeadSHA,
-	}, o.WorkerID)
+	fp, err := directOperationReceiptFingerprint(o, acceptedRevision)
 	if err != nil {
 		return false, err
 	}
@@ -206,6 +201,15 @@ func hasDirectOperationReceipt(ctx context.Context, q EvidenceQuery, o Operation
 	  AND target='requests' AND fingerprint=? AND response_json=?)`,
 		o.ActorID, o.ProjectID, fp, response).Scan(&direct)
 	return direct, err
+}
+
+func directOperationReceiptFingerprint(o Operation, acceptedRevision int64) (string, error) {
+	return core.MutationRequestFingerprint(Request{
+		ExpectedConfigurationRevision: acceptedRevision,
+		PullNumber:                    o.PullNumber,
+		Channel:                       o.Channel,
+		HeadSHA:                       o.HeadSHA,
+	}, o.WorkerID)
 }
 
 func directOperationConflictsWithSelectionCustody(ctx context.Context, q EvidenceQuery, project, operation string) (bool, error) {
