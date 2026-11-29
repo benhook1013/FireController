@@ -804,7 +804,9 @@ export function reviewQueueQuery(
     queryFn: ({ signal }: { signal: AbortSignal }) =>
       session.api.reviewQueue({ limit: pageSize, view, ...(cursor ? { cursor } : {}) }, signalFor(session, signal)),
     staleTime: Infinity,
-    refetchInterval: 60_000,
+    // Live events refresh the queue and restart this timer, and it pauses in
+    // background tabs. It only keeps time-based observation health current.
+    refetchInterval: 300_000,
     ...(fresh ? { refetchOnMount: 'always' as const } : {}),
   };
 }

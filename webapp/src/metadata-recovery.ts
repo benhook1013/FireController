@@ -25,6 +25,7 @@ type MetadataOwner = {
 type PendingRefresh = { all: boolean; items: Map<string, ProjectMetadataEvent> };
 // A very large merged backlog is cheaper as one broad refresh of active views.
 const maximumMergedItems = 500;
+const metadataRefreshDelay = 300;
 function mergeRefresh(pending: PendingRefresh | undefined, next: PendingRefresh): PendingRefresh {
   if (!pending) return next;
   if (pending.all || next.all) return { all: true, items: new Map() };
@@ -64,6 +65,9 @@ export function startMetadataAttempt(
     },
     report,
     signal,
+    // Review writes often land as two or three event pages within a few
+    // hundred milliseconds; wait long enough to refresh them as one.
+    metadataRefreshDelay,
   );
   // Presentation rereads may overlap; only the newest started read is applied.
   let presentationRead = 0;
