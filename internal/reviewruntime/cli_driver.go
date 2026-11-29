@@ -29,7 +29,7 @@ type CLIDriver struct {
 	verify      func(context.Context, reviewworkspace.Workspace) error
 	retireUsage func(reviewworkspace.Workspace, reviewprocess.Usage) bool
 	usage       func(context.Context, reviewworkspace.Workspace, string, string) (reviewprocess.Usage, error)
-	review      func(context.Context, reviewworkspace.Workspace) (reviewprocess.Capture, error)
+	review      func(context.Context, reviewworkspace.Workspace, func(context.Context) error) (reviewprocess.Capture, error)
 	mu          sync.Mutex
 	prepared    map[string]*cliPrepared
 	settling    map[string]struct{}
@@ -80,7 +80,7 @@ func NewCLIDriver(store *core.Store, engine *reviewexec.Engine, capability Opera
 	if err != nil {
 		return nil, err
 	}
-	return &CLIDriver{store: store, engine: engine, capability: capability, manager: manager, captures: captures, exhaustions: exhaustions, reader: reader, fetch: manager.Fetch, verify: manager.Verify, usage: runner.Usage, retireUsage: runner.RetireUsagePermit, review: runner.Review, prepared: map[string]*cliPrepared{}, settling: map[string]struct{}{}}, nil
+	return &CLIDriver{store: store, engine: engine, capability: capability, manager: manager, captures: captures, exhaustions: exhaustions, reader: reader, fetch: manager.Fetch, verify: manager.Verify, usage: runner.Usage, retireUsage: runner.RetireUsagePermit, review: runner.ReviewWithStartGuard, prepared: map[string]*cliPrepared{}, settling: map[string]struct{}{}}, nil
 }
 
 // A successful preflight can be held by admission before Dispatch. Expire only
@@ -256,7 +256,23 @@ func (d *CLIDriver) Dispatch(ctx context.Context, operation reviewexec.Operation
 		return refusal, nil
 	}
 	started := time.Now().UTC()
-	capture, executionErr := d.review(ctx, prepared.workspace)
+	var guardedRefusal reviewexec.Result
+	var guardFailed bool
+	capture, executionErr := d.review(ctx, prepared.workspace, func(local context.Context) error {
+		var err error
+		guardedRefusal, err = d.engine.VerifyCLIAction(local, operation.ProjectID, attempt.ID, attempt.Revision, predecessors...)
+		guardFailed = err != nil
+		if guardedRefusal.HasCLIStartRefusal() {
+			return reviewHold("pull_scheduling_paused")
+		}
+		return err
+	})
+	if guardedRefusal.HasCLIStartRefusal() {
+		return guardedRefusal, nil
+	}
+	if guardFailed {
+		return failed("admission_changed")
+	}
 	finished := time.Now().UTC()
 	possibleStart := capture.Started
 	var processFailure *reviewprocess.Error
