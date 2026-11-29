@@ -95,9 +95,26 @@ func TestPausedPlanningBasisUsesDistinctIdentityOnlyForUnreadableLocalEvidence(t
 	schedulingPause(t, f, 2, 1, false)
 	err = f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 		plan, eligible, err := automaticPlanningBasisForPrefix(ctx, tx, attemptProject, []int64{2, 4}, "", "hosted")
+		if err != nil || !eligible {
+			t.Fatalf("unreadable evidence on PR 2 blocked independent PR 4: %q %v %v", plan, eligible, err)
+		}
+		neighbor, err := automaticPullBasisChannel(ctx, tx, attemptProject, 4, "hosted")
+		if err != nil {
+			return err
+		}
+		input := []any{"planning_basis_degraded_paused_v1", []any{[]any{int64(2), nil, int64(2)}, []any{int64(4), neighbor}}, []int64{4}}
+		expected := sha256.Sum256([]byte(encoded(input)))
+		if plan != hex.EncodeToString(expected[:]) || plan == degradedBasis {
+			t.Fatalf("active unreadable row changed eligibility or lost its distinct control revision: %q", plan)
+		}
+		only, eligible, err := automaticPlanningBasisForPrefix(ctx, tx, attemptProject, []int64{2}, "", "hosted")
+		if err != nil || eligible || !hash.MatchString(only) {
+			t.Fatalf("active unreadable row received eligibility by itself: %q %v %v", only, eligible, err)
+		}
+		pull, err := automaticPullBasisChannel(ctx, tx, attemptProject, 2, "hosted")
 		var unreadable *automaticPullAdjudicationUnavailable
-		if plan != "" || eligible || !errors.As(err, &unreadable) {
-			t.Fatalf("active unreadable row was not refused: %q %v %v", plan, eligible, err)
+		if pull != "" || !errors.As(err, &unreadable) {
+			t.Fatalf("active unreadable row received an exact per-pull basis: %q %v", pull, err)
 		}
 		return nil
 	})
