@@ -175,6 +175,18 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 	return usage, nil
 }
 
+// RetireUsagePermit proves the exact permit still existed and was never
+// consumed by Review. A different or absent permit is left untouched.
+func (r *Runner) RetireUsagePermit(workspace reviewworkspace.Workspace) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.permit == nil || r.permit.workspace != keyFor(workspace) {
+		return false
+	}
+	r.permit = nil
+	return true
+}
+
 // Review consumes the exact fresh usage permit before starting one process.
 // A returned capture is raw evidence for a caller-owned private journal; this
 // package does not classify success from exit status or inspect provider data.

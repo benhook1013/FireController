@@ -93,6 +93,8 @@ func TestSupervisorPendingUsesRetainedAccountAndStableTarget(t *testing.T) {
 	if _, err := f.store.DB().Exec(`UPDATE review_operations SET configuration_revision=2,capability_fingerprint=? WHERE id IN ('reserved-target-other-account','free-target-other-account')`, f.e.capabilities["other-account"].Fingerprint); err != nil {
 		t.Fatal(err)
 	}
+	seedDirectOperationReceipt(t, f, attemptProject, "reserved-target-other-account")
+	seedDirectOperationReceipt(t, f, attemptProject, "free-target-other-account")
 	free := Receipt{ID: "free-target-other-account"}
 	hosted := f.enqueue(t, attemptProject, "independent-channel", "hosted", 2, 2)
 	if _, err := f.store.DB().Exec(`UPDATE projects SET repository='renamed/repository' WHERE id=?`, attemptProject); err != nil {

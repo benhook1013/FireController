@@ -679,6 +679,13 @@ ORDER BY q.key,o.id LIMIT 101`, string(queue), project, channel)
 			}
 			return 0, err
 		}
+		if _, err := readPullScheduling(ctx, tx, project, pull); err != nil {
+			var local *pullSchedulingStateError
+			if errors.As(err, &local) && local.project == project && local.pull == pull {
+				continue
+			}
+			return 0, err
+		}
 		return position, nil
 	}
 	if err = rows.Err(); err != nil {

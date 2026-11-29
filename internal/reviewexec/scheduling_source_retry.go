@@ -99,7 +99,8 @@ func (e *Engine) automaticSourceRetryCandidate(ctx context.Context, tx *sql.Tx, 
 
 // Recheck recovery fences during every admission snapshot, including after
 // source I/O. Interrupted initial reads retain ordinary authorization continuity.
-// Completed source holds require the exact accepted scheduling revision even
+// Both recovery paths respect newer intent. Completed source holds require the
+// exact accepted scheduling revision even
 // after further interrupted reads; incomplete transition evidence is conservative.
 func automaticSourceRecoveryFence(ctx context.Context, tx *sql.Tx, r Run) (string, error) {
 	if !validChannel(r.Channel) || r.Revision < 4 {
@@ -137,9 +138,7 @@ func automaticSourceRecoveryFence(ctx context.Context, tx *sql.Tx, r Run) (strin
 		if !proved {
 			return "selection_superseded", nil
 		}
-		return "", nil
-	}
-	if accepted != current.Revision {
+	} else if accepted != current.Revision {
 		return "automation_authorization_changed", nil
 	}
 	superseded, err := automaticSourceSuperseded(ctx, tx, r)
@@ -176,7 +175,7 @@ func automaticSourceInitialRead(ctx context.Context, tx *sql.Tx, r Run) (bool, e
 	var count, distinct, first, last, invalid int64
 	err = tx.QueryRowContext(ctx, `WITH transitions AS (
  SELECT revision,sequence,payload_json,lag(sequence) OVER (ORDER BY revision,sequence) AS previous_sequence
- FROM events WHERE project_id=? AND resource_id=? AND event_type='review.selection_updated' AND revision BETWEEN 2 AND ?
+ FROM events WHERE project_id=? AND resource_id=? AND event_type='review.selection_updated'
  )
  SELECT count(*),count(DISTINCT revision),COALESCE(min(revision),0),COALESCE(max(revision),0),COALESCE(sum(
  CASE WHEN typeof(revision)='integer' AND typeof(sequence)='integer' AND sequence>? AND
@@ -184,7 +183,7 @@ func automaticSourceInitialRead(ctx context.Context, tx *sql.Tx, r Run) (bool, e
   CASE WHEN json_extract(payload_json,'$.state')=CASE WHEN revision%2=0 THEN 'selecting' ELSE 'queued' END
   AND json_extract(payload_json,'$.reason')='' AND (revision<>? OR json_extract(payload_json,'$.state')=?) THEN 0 ELSE 1 END
  ELSE 1 END),0)
- FROM transitions`, r.ProjectID, r.ID, r.Revision, acceptance.sequence, r.Revision, r.State).Scan(&count, &distinct, &first, &last, &invalid)
+ FROM transitions`, r.ProjectID, r.ID, acceptance.sequence, r.Revision, r.State).Scan(&count, &distinct, &first, &last, &invalid)
 	if err != nil {
 		return false, err
 	}
@@ -195,6 +194,7 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 	// Any later or simultaneous same-channel intent supersedes this recovery, even if
 	// that intent was cancelled, denied, held or completed. A directly submitted
 	// operation is also a fence; never recover behind its cancellation/uncertainty.
+	// Use an exactly linked child's original acceptance sequence, never its later creation.
 	// Event sequence is the durable acceptance order even if the wall clock
 	// moves backwards. Legacy eventless rows are readable, but their timestamps
 	// cannot prove they preceded this intent. Treat their order as unknown.
@@ -219,6 +219,19 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 ) OR EXISTS(
  SELECT 1 FROM events e JOIN review_operations o ON o.project_id=e.project_id AND o.id=e.resource_id
  WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.requested' AND e.revision=1 AND o.channel=?
+ AND NOT EXISTS(
+   SELECT 1 FROM review_selections parent
+   JOIN events accept ON accept.project_id=parent.project_id AND accept.resource_id=parent.id
+     AND accept.event_type='review.selection_requested' AND accept.revision=1
+   WHERE parent.project_id=o.project_id AND parent.operation_id=o.id AND parent.state='selected'
+     AND parent.actor_id=o.actor_id AND parent.worker_id=o.worker_id AND parent.channel=o.channel
+     AND parent.configuration_revision=o.configuration_revision AND parent.policy_revision=o.policy_revision
+     AND parent.capability_fingerprint=o.capability_fingerprint
+     AND parent.expected_pull_number IN (0,o.pull_number)
+     AND accept.actor_id=parent.actor_id AND accept.sequence<e.sequence
+     AND (SELECT count(*) FROM events witness WHERE witness.project_id=parent.project_id AND witness.resource_id=parent.id
+          AND witness.event_type='review.selection_requested' AND witness.revision=1)=1
+ )
 )`, r.ProjectID, r.Channel, r.ID, r.ProjectID, r.Channel, r.ProjectID, accepted, r.Channel, r.ProjectID, accepted, r.Channel).Scan(&superseded)
 	return superseded, err
 }

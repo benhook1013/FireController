@@ -69,13 +69,13 @@ func RetainedCLIExhaustionHandoff(err error, source CLIExhaustionRecoverySource,
 }
 
 func (e *Engine) settleCLIPreparationHandoff(ctx context.Context, original Operation, a Attempt, h *CLIPreparationHandoff) error {
-	local, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-	defer cancel()
 	if h.source == nil {
-		return retryRunSelectionLocal(local, func() error {
+		return settleOwnedCLIWithinWindows(ctx, func(local context.Context) error {
 			return e.settleUnusedCLIPreparation(local, original, a)
 		})
 	}
+	local, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
 	record, found, err := h.source.LoadCLIExhaustion(local, a.ID)
 	if err != nil {
 		return err
@@ -91,6 +91,25 @@ func (e *Engine) settleCLIPreparationHandoff(ctx context.Context, original Opera
 		e.notifyOperation(a.OperationID)
 	}
 	return err
+}
+
+// Recovery keeps the original driver ownership marker across both windows.
+// Only explicit local contention may enter the recovery window; ownership,
+// history and unclassified storage errors do not grant a new attempt.
+func settleOwnedCLIWithinWindows(ctx context.Context, settle func(context.Context) error) error {
+	first, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	err := retryRunSelectionLocal(first, func() error { return settle(first) })
+	stop()
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	var refusal *core.Error
+	if !errors.Is(err, context.DeadlineExceeded) && !(errors.As(err, &refusal) && refusal.Code == "overloaded") {
+		return err
+	}
+	second, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return retryRunSelectionLocal(second, func() error { return settle(second) })
 }
 
 // Result describes external execution only. Completed is not policy credit or

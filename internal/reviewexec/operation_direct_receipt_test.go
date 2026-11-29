@@ -47,3 +47,26 @@ func TestDirectOperationAdmissionUsesAtomicEnqueueReceipt(t *testing.T) {
 		})
 	}
 }
+
+// These fixtures bypass public queue capacity or uniqueness solely to test
+// later scheduler boundaries. Give them the direct receipt real Enqueue rows carry.
+func seedDirectOperationReceipt(t *testing.T, f *attemptFixture, project, id string) {
+	t.Helper()
+	var o Operation
+	if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		o, err = readOperationIdentity(ctx, tx, project, id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fp, err := core.MutationRequestFingerprint(Request{
+		ExpectedConfigurationRevision: o.ConfigurationRevision, PullNumber: o.PullNumber,
+		Channel: o.Channel, HeadSHA: o.HeadSHA,
+	}, o.WorkerID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admissionSQL(t, f, `INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json)
+	 VALUES(?,?,?,'reviews.request','requests',?,?,?)`, f.store.InstanceID(), o.ActorID, project, core.NewID("fixture-key"), fp, encoded(Receipt{ID: id, State: "queued", Revision: 1}))
+}
