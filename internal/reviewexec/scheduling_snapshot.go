@@ -404,13 +404,13 @@ const pullSchedulingSnapshotEventsSQL = `WITH represented_history AS (
 		(typeof(e.event_type)='blob' AND CAST(e.event_type AS TEXT)='review.pull_scheduling_updated'))
 	AND s.project_id=e.project_id AND s.pull_number=CAST(e.resource_id AS INTEGER) AND CAST(s.pull_number AS TEXT)=e.resource_id
 	), relevant AS (
-		SELECT *, (typeof(event_type)<>'text' OR typeof(revision)<>'integer' OR revision<1 OR created_at IS NULL OR julianday(created_at) IS NULL OR
+		SELECT *, (typeof(event_type)<>'text' OR typeof(revision)<>'integer' OR revision<1 OR created_at IS NULL OR
 			(prev_revision IS NOT NULL AND revision<=prev_revision)) AS invalid_event
 		FROM represented_history
 	)
 	SELECT project_id,pull_number,control_revision,paused,control_actor,
 		CASE WHEN NOT invalid_event THEN revision END,actor_id,payload,created_at
-	FROM relevant WHERE invalid_event OR revision>=control_revision
+	FROM relevant
 	ORDER BY project_id,pull_number`
 
 func validatePullSchedulingEvents(ctx context.Context, tx *sql.Tx, controls int) error {
@@ -434,8 +434,14 @@ func validatePullSchedulingEvents(ctx context.Context, tx *sql.Tx, controls int)
 			return err
 		}
 		revision, integer := nativeRevision.(int64)
+		if !integer || !createdAt.Valid || !roundTime(createdAt.String) {
+			return schedulingUnavailable()
+		}
+		if revision < controlRevision {
+			continue
+		}
 		eventActor, textActor := nativeEventActor.(string)
-		if (project == lastProject && pull == lastPull) || !integer || !textActor || revision != controlRevision || eventActor != actor || !createdAt.Valid || !roundTime(createdAt.String) || !validPullSchedulingPayload(payload, pull, paused == 1) {
+		if (project == lastProject && pull == lastPull) || !textActor || revision != controlRevision || eventActor != actor || !validPullSchedulingPayload(payload, pull, paused == 1) {
 			return schedulingUnavailable()
 		}
 		count++
