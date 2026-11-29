@@ -102,7 +102,12 @@ func TestRecovery0030CompletedSourceHoldRetainsExactRevisionFence(t *testing.T) 
 						t.Fatal(err)
 					}
 				}
-				recovery0030EnableBoth(t, f)
+				if channel == "hosted" {
+					// Explicitly rearm Hosted without editing the other lane.
+					schedulingEnable(t, f, 1, true)
+				} else {
+					recovery0030EnableBoth(t, f)
+				}
 				reader := &refreshTestReader{}
 				selectionNext(t, f, reader)
 				got := selectionRead(t, f, original.ID)
