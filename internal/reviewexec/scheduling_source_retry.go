@@ -89,9 +89,9 @@ func automaticSourceInitialRead(ctx context.Context, tx *sql.Tx, r Run) (bool, e
  SELECT count(*),count(DISTINCT revision),COALESCE(min(revision),0),COALESCE(max(revision),0),COALESCE(sum(
  CASE WHEN typeof(revision)='integer' AND typeof(sequence)='integer' AND sequence>? AND
  typeof(actor_id)='text' AND actor_id=? AND
- (previous_sequence IS NULL OR sequence>previous_sequence) AND json_valid(payload_json) THEN
-  CASE WHEN json_extract(payload_json,'$.state')=CASE WHEN revision%2=0 THEN 'selecting' ELSE 'queued' END
-  AND json_extract(payload_json,'$.reason')='' AND (revision<>? OR json_extract(payload_json,'$.state')=?) THEN 0 ELSE 1 END
+ (previous_sequence IS NULL OR sequence>previous_sequence) AND typeof(payload_json)='text' THEN
+  CASE WHEN payload_json=json_object('reason','','state',CASE WHEN revision%2=0 THEN 'selecting' ELSE 'queued' END)
+  AND (revision<>? OR payload_json=json_object('reason','','state',?)) THEN 0 ELSE 1 END
  ELSE 1 END),0)
  FROM transitions`, r.ProjectID, r.ID, acceptance.sequence, r.ActorID, r.Revision, r.State).Scan(&count, &distinct, &first, &last, &invalid)
 	if err != nil {

@@ -61,6 +61,12 @@ func validRun(r Run) bool {
 	}
 	return false
 }
+
+// A retained selection decode refusal is local to the positively scoped row.
+type retainedSelectionStateError struct{ error }
+
+func (e *retainedSelectionStateError) Unwrap() error { return e.error }
+
 func readRun(ctx context.Context, q EvidenceQuery, project, id string) (Run, error) {
 	var r Run
 	err := scanRoundValues(q.QueryRowContext(ctx, `SELECT `+runColumns+` FROM review_selections WHERE project_id=? AND id=?`, project, id), &r.ID, &r.ProjectID, &r.ActorID, &r.WorkerID, &r.Channel, &r.ConfigurationRevision, &r.PolicyRevision, &r.CapabilityFingerprint, &r.ExpectedPullNumber, &r.State, &r.Reason, &r.Revision, &r.OperationID, &r.CreatedAt, &r.UpdatedAt)
@@ -68,13 +74,13 @@ func readRun(ctx context.Context, q EvidenceQuery, project, id string) (Run, err
 		return r, core.Fail("not_found", "The review selection is unavailable in this project.", 404)
 	}
 	if automaticProjectRefused(err) {
-		return Run{}, runUnavailable()
+		return Run{}, &retainedSelectionStateError{runUnavailable()}
 	}
 	if err != nil {
 		return r, err
 	}
 	if !validRun(r) {
-		return Run{}, runUnavailable()
+		return Run{}, &retainedSelectionStateError{runUnavailable()}
 	}
 	if r.State == "selected" {
 		child, err := readOperation(ctx, q, r.ProjectID, r.OperationID)

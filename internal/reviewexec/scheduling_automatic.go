@@ -638,7 +638,8 @@ ORDER BY q.key,o.id LIMIT 101`, string(queue), project, channel)
 		r, err := readRun(ctx, tx, project, id)
 		if err != nil {
 			var bindingState *operationSelectionBindingStateError
-			if errors.As(err, &bindingState) {
+			var selectionState *retainedSelectionStateError
+			if errors.As(err, &bindingState) || errors.As(err, &selectionState) {
 				continue
 			}
 			return 0, err

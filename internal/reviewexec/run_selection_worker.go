@@ -254,6 +254,9 @@ func readAutomaticGrantRevisions(ctx context.Context, tx *sql.Tx, project, chann
 			if !errors.As(err, &local) || local.project != project || local.pull != pull {
 				return nil, err
 			}
+			// Unreadable local pause state is not an unpaused grant input.
+			revisions = append(revisions, -3)
+			continue
 		} else if pause.Paused {
 			revisions = append(revisions, -2)
 			continue
@@ -719,7 +722,8 @@ func (e *Engine) runNextCandidate(ctx context.Context, readers map[string]Target
 	}
 	choice.claimAutomaticQueueLimit = claimAutomaticQueueLimit
 	worked, err := e.finishRunChoice(ctx, r, repo, metadataPins, choice)
-	if automaticProjectRefused(err) {
+	var localFront *finishFrontLocalRefusal
+	if automaticProjectRefused(err) || errors.As(err, &localFront) {
 		return e.holdRunLocalRefusal(ctx, r)
 	}
 	return worked, err
@@ -766,6 +770,20 @@ func (e *Engine) holdRunLocalRefusal(ctx context.Context, expected Run) (bool, e
 }
 
 // finishRunChoice validates and records a source selection in one local write.
+// A local refusal at the last front recheck must first roll back the
+// provisional frame. The selection worker can then persist only a guarded hold.
+type finishFrontLocalRefusal struct{ error }
+
+func finishFrontReadError(r Run, err error) error {
+	var pause *pullSchedulingStateError
+	var failure *core.Error
+	if (errors.As(err, &pause) && pause.project == r.ProjectID && pause.pull > 0) ||
+		(errors.As(err, &failure) && failure.Code == "local_read_unavailable") {
+		return &finishFrontLocalRefusal{err}
+	}
+	return err
+}
+
 func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadataPins map[int64]reviews.SourceMetadataPin, choice runChoice) (bool, error) {
 	err := retryRunSelectionLocal(ctx, func() error {
 		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) (resultErr error) {
@@ -891,7 +909,7 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 					// facts rather than dispatch directly from this recheck.
 					_, reason, err := e.runFront(ctx, tx, current, repo, choice.prefix, true)
 					if err != nil {
-						return err
+						return finishFrontReadError(current, err)
 					}
 					if reason != choice.reason {
 						return updateRun(ctx, tx, current, "held", "selection_changed", "")
@@ -901,7 +919,7 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			}
 			front, reason, err := e.runFront(ctx, tx, current, repo, choice.prefix, true)
 			if err != nil {
-				return err
+				return finishFrontReadError(current, err)
 			}
 			if reason != "" {
 				return updateRun(ctx, tx, current, "held", reason, "")
