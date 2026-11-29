@@ -148,3 +148,21 @@ func TestLiveCLIPreparationRetainedHandoffTransfersToSameEngineRecovery(t *testi
 		t.Fatal("startup recovery did not settle the sole original attempt", got)
 	}
 }
+
+func TestUnusedCLIPreparationConfirmsExactCommittedSettlement(t *testing.T) {
+	f := supervisorFixture(t)
+	request := f.enqueue(t, attemptProject, "confirm-exact-cli-settlement", "cli", 2, 1)
+	original := roundOperation(t, f, request.ID)
+	a, err := f.e.startAttempt(t.Context(), original.ProjectID, original.ID, 0, original.Revision)
+	if err != nil || a.ID == "" {
+		t.Fatal("unused preparation did not reserve its attempt", err)
+	}
+	proposed := a
+	proposed.State, proposed.Revision = "held", a.Revision+1
+	if err := f.e.settleUnusedCLIPreparation(t.Context(), original, a); err != nil {
+		t.Fatal("ordinary no-usage settlement failed", err)
+	}
+	if !f.e.unusedCLISettlementCommitted(t.Context(), original, a, proposed) {
+		t.Fatal("exact committed settlement could not be confirmed")
+	}
+}

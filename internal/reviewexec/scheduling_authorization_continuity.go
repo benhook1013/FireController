@@ -47,6 +47,8 @@ func automaticChannelContinuous(ctx context.Context, tx *sql.Tx, r Run, revision
 	}
 	defer rows.Close()
 	expected := revision
+	selectedChild := r.State == "selected" && r.OperationID != ""
+	var acceptedCLIBasis int64
 	for rows.Next() {
 		var retainedRevision any
 		var storedActor any
@@ -56,15 +58,27 @@ func automaticChannelContinuous(ctx context.Context, tx *sql.Tx, r Run, revision
 		}
 		recorded, validRevision := retainedRevision.(int64)
 		actor, nativeText := storedActor.(string)
-		selectedChild := r.State == "selected" && r.OperationID != ""
 		if !validRevision || !nativeText || !identifier.MatchString(actor) || recorded != expected ||
 			(!selectedChild || recorded == revision) && actor != originalActor ||
 			recorded == current.Revision && actor != current.actor {
 			return false, nil
 		}
-		settings, _, _, valid := readSchedulingEventPayload(payload, recorded)
+		settings, _, cliBasis, valid := readSchedulingEventPayload(payload, recorded)
 		if !valid {
 			return false, nil
+		}
+		// A pending CLI selection may survive an unrelated edit only when
+		// each event carries the same explicit writer-owned lane basis.
+		// The legacy decoder fallback is not continuity evidence.
+		if !selectedChild && r.Channel == "cli" {
+			if len(settings.CLIBasis) == 0 {
+				return false, nil
+			}
+			if recorded == revision {
+				acceptedCLIBasis = cliBasis
+			} else if cliBasis != acceptedCLIBasis {
+				return false, nil
+			}
 		}
 		enabled := settings.Hosted
 		if r.Channel == "cli" {
