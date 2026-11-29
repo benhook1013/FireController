@@ -4,15 +4,15 @@
 
 [Build publication](releases.md) provides CI-tested images in GHCR and matching native client bundles. Source builds remain available below.
 
-The root [Dockerfile](../Dockerfile) builds the Linux/amd64 daemon from Go source and committed embedded browser assets. It uses the official Go 1.27.2 Bookworm builder and Debian Bookworm slim runtime, with immutable image-index digests as defaults. The runtime installs Git, its HTTPS transport dependencies and CA certificates through Debian's signed package repositories, retaining package copyright files. It runs as UID/GID 65532 with `/fcd` as its entrypoint. No GitHub credential, operator catalog, provider CLI or CLI authentication context is included.
+The root [Dockerfile](../Dockerfile) builds the browser from the locked `webapp` sources in a Node 22 stage and the Linux/amd64 daemon from Go source with that build embedded. It uses the official Node 22 Bookworm slim and Go 1.27.2 Bookworm builders and Debian Bookworm slim runtime, with immutable image-index digests as defaults. The runtime installs Git, its HTTPS transport dependencies and CA certificates through Debian's signed package repositories, retaining package copyright files. It runs as UID/GID 65532 with `/fcd` as its entrypoint. No GitHub credential, operator catalog, provider CLI or CLI authentication context is included.
 
-The source build uses `CGO_ENABLED=0`, `-trimpath` and `-buildvcs=false`. Preserve the selected source commit and resulting image digest as release evidence: embedded VCS metadata does not identify this archive/context build. The build context allowlist includes only Go source, embedded assets, module files and the license; `.git`, `.local`, host profiles, node_modules and private captures are excluded. Do not place secrets in source files or pass them as build arguments.
+The source build uses `CGO_ENABLED=0`, `-trimpath` and `-buildvcs=false`. Preserve the selected source commit and resulting image digest as release evidence: embedded VCS metadata does not identify this archive/context build. The build context allowlist includes only Go source, the `webapp` sources, module files and the license; a local browser build is excluded and rebuilt; `.git`, `.local`, host profiles, node_modules and private captures are excluded. Do not place secrets in source files or pass them as build arguments.
 
 ```sh
 docker build --platform linux/amd64 -t firecontroller:provider-runtime .
 ```
 
-Node.js is not needed for this image build. Browser changes must first regenerate and validate the committed embedded assets through the [normal build workflow](development.md#build-and-checks). Module downloads use `proxy.golang.org` without a direct-source fallback and verify the Go checksum database. Base images are pinned, but signed Debian package updates are resolved at build time; record the final image digest and installed package versions rather than claiming byte-identical rebuilds. Deliberate base/toolchain upgrades can override `GO_IMAGE` and `RUNTIME_IMAGE` with reviewed tag-and-digest references using `--build-arg`.
+Node.js is not needed on the host for this image build; the Node stage installs the locked webapp dependencies with `npm ci`. Module downloads use `proxy.golang.org` without a direct-source fallback and verify the Go checksum database. Base images are pinned, but signed Debian package updates are resolved at build time; record the final image digest and installed package versions rather than claiming byte-identical rebuilds. Deliberate base/toolchain upgrades can override `GO_IMAGE` and `RUNTIME_IMAGE` with reviewed tag-and-digest references using `--build-arg`.
 
 ## Data, identity and networking
 

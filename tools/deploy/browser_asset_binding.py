@@ -1,8 +1,8 @@
 """Bind read-only browser postflight to immutable qualified source, not old literals."""
 import hashlib
 from html.parser import HTMLParser
+from pathlib import Path
 import re
-import subprocess
 
 class Refuse(ValueError):
     pass
@@ -28,11 +28,17 @@ def asset_paths(html):
         raise Refuse("missing executable or style asset")
     return sorted(parser.paths)
 
-def source_binding(checkout, revision):
+def source_binding(assets_dir, revision):
+    """Bind the browser build produced from `revision` (exported by the image
+    build's web-assets stage) so the host can verify what it serves."""
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise Refuse("full immutable source revision required")
+    root = Path(assets_dir)
     def read(path):
-        return subprocess.check_output(["git", "-C", str(checkout), "show", revision + ":internal/webui/assets/" + path])
+        target = root / path
+        if target.is_symlink() or not target.is_file():
+            raise Refuse("built browser asset missing: " + path)
+        return target.read_bytes()
     html = read("index.html")
     return {"source": revision, "assets": {p: hashlib.sha256(read(p.lstrip("/"))).hexdigest() for p in asset_paths(html)}}
 

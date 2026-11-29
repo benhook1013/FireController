@@ -13,6 +13,8 @@
 !skills/firecontroller-use/
 !skills/firecontroller-use/SKILL.md
 !skills/firecontroller-use/mcp_guidance.go
+!webapp/
+!webapp/**
 
 # Keep private/local content excluded even beneath an allowed source directory.
 **/.git
@@ -32,3 +34,6 @@
 **/review-workspaces
 **/review-workspaces/**
 **/firecontroller.sqlite*
+# Locally built browser output; the image rebuilds it from webapp/.
+internal/webui/assets/**
+!internal/webui/assets/.gitkeep

@@ -24,7 +24,7 @@ HOST = "root@77.42.29.156"
 REMOTE_ROOT = "/root/firecontroller-deploy"
 INSTALL = REPO / "tools" / "install"
 CONTEXT = (
-    "Dockerfile", ".dockerignore", "go.mod", "go.sum", "LICENSE", "cmd", "internal",
+    "Dockerfile", ".dockerignore", "go.mod", "go.sum", "LICENSE", "cmd", "internal", "webapp",
     "skills/firecontroller-use/SKILL.md", "skills/firecontroller-use/mcp_guidance.go",
 )
 RECEIVER = (
@@ -102,7 +102,14 @@ def main(argv=None):
         finally:
             run(["docker", "rm", "--volumes", cid], stdout=subprocess.DEVNULL)
         fcd_sha = hashlib.sha256((tmp / "fcd").read_bytes()).hexdigest()
-        (tmp / "assets.json").write_text(json.dumps(source_binding(REPO, source)))
+        # The browser is built inside the image build, not committed. Export the
+        # same (cached) web-assets stage to bind the hashes the host will serve.
+        web_assets = tmp / "web-assets"
+        with context.open("rb") as stream:
+            run(["docker", "buildx", "build", "-q", "--platform", "linux/amd64", "--target", "web-assets",
+                 "--output", "type=local,dest=" + str(web_assets), "-"],
+                stdin=stream, stdout=subprocess.DEVNULL, env={**os.environ, "DOCKER_CONFIG": str(config)})
+        (tmp / "assets.json").write_text(json.dumps(source_binding(web_assets, source)))
         rclone_sha = out([sys.executable, "-I", str(INSTALL / "qualified_rclone.py"), str(tmp / "rclone")])
         package = tmp / "generation.tar"
         package_args = ["--source", source, "--image", image]

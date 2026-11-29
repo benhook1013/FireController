@@ -4,12 +4,29 @@ import (
 	"bytes"
 	"encoding/json"
 	"image/png"
+	"io/fs"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 )
 
+// requireBrowserBuild skips checks of the real embedded browser when this
+// checkout has no `make browser-build` output. CI builds it before running
+// these tests (FC_REQUIRE_BROWSER_BUILD=1 turns the skip into a failure).
+func requireBrowserBuild(t *testing.T) {
+	t.Helper()
+	if _, err := fs.Stat(assets, "assets/index.html"); err == nil {
+		return
+	}
+	if os.Getenv("FC_REQUIRE_BROWSER_BUILD") == "1" {
+		t.Fatal("the embedded browser build is missing; run make browser-build")
+	}
+	t.Skip("embedded browser build not present; run make browser-build")
+}
+
 func TestHomeScreenAssets(t *testing.T) {
+	requireBrowserBuild(t)
 	h := Handler()
 	for _, route := range []string{"/", "/projects/firemud/reviews", "/projects/firecontroller"} {
 		w := request(t, h, http.MethodGet, route)

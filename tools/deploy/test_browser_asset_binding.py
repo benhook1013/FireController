@@ -1,6 +1,8 @@
 import hashlib
+import tempfile
 import unittest
-from browser_asset_binding import Refuse, asset_paths, verify_live
+from pathlib import Path
+from browser_asset_binding import Refuse, asset_paths, source_binding, verify_live
 
 class BrowserBindingTests(unittest.TestCase):
     def test_qualified_new_assets_not_previous_literals(self):
@@ -14,5 +16,17 @@ class BrowserBindingTests(unittest.TestCase):
     def test_unsafe_missing_duplicate_refused(self):
         for html in [b'',b'<script src="https://other/a.js"></script>',b'<script src="/assets/../a.js"></script>',b'<script src="/assets/a.js"></script><script src="/assets/a.js"></script>']:
             with self.assertRaises(Refuse):asset_paths(html)
+
+    def test_binding_reads_the_built_stage_and_refuses_missing_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"assets").mkdir()
+            (root/"index.html").write_bytes(b'<script src="/assets/a.js"></script><link rel="stylesheet" href="/assets/a.css">')
+            (root/"assets"/"a.js").write_bytes(b"js")
+            with self.assertRaises(Refuse):source_binding(root,"a"*40)  # a.css missing
+            (root/"assets"/"a.css").write_bytes(b"css")
+            self.assertEqual(source_binding(root,"a"*40)["source"],"a"*40)
+            self.assertEqual(source_binding(root,"a"*40)["assets"],{"/assets/a.css":hashlib.sha256(b"css").hexdigest(),"/assets/a.js":hashlib.sha256(b"js").hexdigest()})
+            with self.assertRaises(Refuse):source_binding(root,"HEAD")
 
 if __name__=="__main__":unittest.main()

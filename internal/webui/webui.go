@@ -15,7 +15,9 @@ import (
 	"github.com/benhook1013/FireController/internal/publicsitemodel"
 )
 
-//go:embed assets
+// all: keeps the tracked .gitkeep embeddable so a checkout without a browser
+// build still compiles; the UI then answers 503 browser_unavailable.
+//go:embed all:assets
 var assets embed.FS
 
 const contentSecurityPolicy = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"

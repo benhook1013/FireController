@@ -7,7 +7,7 @@
   },
   "scripts": {
     "check": "tsc --noEmit && vitest run",
-    "build": "vite build"
+    "build": "vite build && node scripts/restore-embed-placeholder.mjs"
   },
   "dependencies": {
     "@tanstack/react-query": "5.108.0",

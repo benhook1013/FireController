@@ -85,10 +85,12 @@ jobs:
       - name: Vet all Go packages
         run: make vet
       - run: make workflow-check ci-selection-check fmt-check docs-check source-converter-check browser-check browser-build
-      - name: Verify embedded browser assets match source
+      - name: Check the embedded browser build and its untracked output
+        env:
+          FC_REQUIRE_BROWSER_BUILD: "1"
         run: |
+          go test -count=1 ./internal/webui
           git diff --exit-code -- internal/webui/assets
-          test -z "$(git ls-files --others --exclude-standard -- internal/webui/assets)"
 
   linux:
     name: Go race (${{ matrix.shard }})
@@ -211,10 +213,6 @@ jobs:
       - run: npm --prefix webapp ci --ignore-scripts --no-audit --no-fund
       - name: Build packaged binaries
         run: make build legacyimport
-      - name: Verify embedded browser assets match source
-        run: |
-          git diff --exit-code -- internal/webui/assets
-          test -z "$(git ls-files --others --exclude-standard -- internal/webui/assets)"
       - name: Check ordinary-runtime limits
         run: make test-budgets
       - name: Check tagged provider-publication integration
@@ -346,6 +344,16 @@ jobs:
           go-version-file: go.mod
           cache: true
           cache-dependency-path: go.sum
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: webapp/package-lock.json
+      # Published native fcd bundles embed the browser, which is no longer committed.
+      - name: Build the embedded browser
+        run: |
+          npm --prefix webapp ci --ignore-scripts --no-audit --no-fund
+          npm --prefix webapp run build
       - name: Build native packaged binaries
         env:
           FC_SMOKE_BIN_DIR: ${{ runner.temp }}/firecontroller-native-bin

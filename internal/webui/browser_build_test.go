@@ -77,6 +77,7 @@ func TestBrowserBuildRejectsIncompleteOrUnsafeRollouts(t *testing.T) {
 	}
 }
 func TestEmbeddedBrowserBuildMatchesEntrypoints(t *testing.T) {
+	requireBrowserBuild(t)
 	result := request(t, Handler(), http.MethodGet, "/browser-build.json")
 	if result.Code != 200 {
 		t.Fatalf("embedded build manifest unavailable: %s", result.Body.String())
