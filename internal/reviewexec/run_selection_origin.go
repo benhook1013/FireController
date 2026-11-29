@@ -24,7 +24,7 @@ type selectionRequestedEvent struct {
 func readSelectionRequestedEvent(ctx context.Context, q EvidenceQuery, r Run) (selectionRequestedEvent, error) {
 	rows, err := q.QueryContext(ctx, `SELECT sequence,actor_id,typeof(event_type),
 	  CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END
-	  FROM events WHERE project_id=? AND (event_type='review.selection_requested' OR (typeof(event_type)='blob' AND CAST(event_type AS TEXT)='review.selection_requested')) AND resource_id=? AND revision=1 LIMIT 2`, r.ProjectID, r.ID)
+	  FROM events WHERE project_id=? AND event_type IN ('review.selection_requested',CAST('review.selection_requested' AS BLOB)) AND resource_id=? AND revision=1 LIMIT 2`, r.ProjectID, r.ID)
 	if err != nil {
 		return selectionRequestedEvent{}, err
 	}

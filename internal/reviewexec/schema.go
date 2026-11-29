@@ -7,6 +7,10 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
+// ReviewEventResourceIndexSQL is the append-only event lookup index owned by
+// the review_event_indexes domain. Backup inspection checks its exact shape.
+const ReviewEventResourceIndexSQL = `CREATE INDEX review_event_resource ON events(project_id,resource_id,event_type,revision)`
+
 func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if _, err := retainedComparisonSchema(ctx, store.DB()); err != nil {
 		return err
@@ -97,7 +101,10 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err := EnsureFrontSchema(ctx, store); err != nil {
 		return err
 	}
-	return EnsureSchedulingSchema(ctx, store)
+	if err := EnsureSchedulingSchema(ctx, store); err != nil {
+		return err
+	}
+	return store.EnsureSchema(ctx, "review_event_indexes", []string{ReviewEventResourceIndexSQL})
 }
 
 // Execution migration nine rebuilds attempts independently of the comparison

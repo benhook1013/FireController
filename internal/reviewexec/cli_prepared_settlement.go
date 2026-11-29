@@ -10,9 +10,11 @@ import (
 )
 
 const (
-	preparedCLISettlementEvent   = "review.cli_prepared_admission_settlement"
-	preparedCLIRefusalScheduling = "scheduling"
-	preparedCLIRefusalPolicy     = "policy"
+	preparedCLISettlementEvent        = "review.cli_prepared_admission_settlement"
+	preparedCLIRefusalScheduling      = "scheduling"
+	preparedCLIRefusalPolicy          = "policy"
+	preparedCLIRefusalPublish         = "publish"
+	recordedCLIPublishSettlementEvent = "review.cli_recorded_publish_settlement"
 )
 
 // Kept only by the live caller that observed the exact prepared refusal.
@@ -20,6 +22,7 @@ type preparedCLISettlement struct {
 	operation Operation
 	attempt   Attempt
 	anchor    Anchor
+	positive  *CLIAllowanceObservation
 	refusal   error
 	kind      string
 	result    Attempt
@@ -31,6 +34,13 @@ func transientPreparedCLISettlement(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &failure) && failure.Code == "overloaded")
 }
 
+func (p *preparedCLISettlement) eventType() string {
+	if p.kind == preparedCLIRefusalPublish {
+		return recordedCLIPublishSettlementEvent
+	}
+	return preparedCLISettlementEvent
+}
+
 func (e *Engine) recordPreparedCLISettlement(ctx context.Context, tx *sql.Tx, p *preparedCLISettlement) (Attempt, error) {
 	result, err := e.settleCLIAdmissionRefusal(ctx, tx, p.operation, p.attempt, p.anchor, p.refusal)
 	if err != nil {
@@ -39,7 +49,7 @@ func (e *Engine) recordPreparedCLISettlement(ctx context.Context, tx *sql.Tx, p 
 	o := p.operation
 	scope := core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}
 	claim := unusedCLISettlementRecord{OperationID: o.ID, ClaimRevision: o.Revision}
-	if err := core.AppendEvent(ctx, tx, scope, preparedCLISettlementEvent, p.attempt.ID, result.Revision, claim); err != nil {
+	if err := core.AppendEvent(ctx, tx, scope, p.eventType(), p.attempt.ID, result.Revision, claim); err != nil {
 		return Attempt{}, err
 	}
 	var sequence int64
@@ -98,6 +108,17 @@ func (e *Engine) retryPreparedCLISettlement(ctx context.Context, p *preparedCLIS
 				if err != nil && !isStoredUnavailable(err, storedPolicyHistory) {
 					return err
 				}
+			case preparedCLIRefusalPublish:
+				if p.positive == nil || p.positive.Remaining <= 0 || p.positive.Anchor != p.anchor {
+					return conflict()
+				}
+				record, err := readCLIAllowanceRecord(ctx, tx, o, a)
+				if err != nil {
+					return err
+				}
+				if record.Observation != *p.positive {
+					return conflict()
+				}
 			default:
 				return conflict()
 			}
@@ -127,7 +148,7 @@ func (e *Engine) readPreparedCLISettlement(ctx context.Context, p *preparedCLISe
 	defer tx.Rollback()
 	o, a := p.operation, p.attempt
 	record := unusedCLISettlementRecord{OperationID: o.ID, ClaimRevision: o.Revision}
-	committed, err := scanCLISettlementEvent(ctx, tx, o.ProjectID, a.ID, preparedCLISettlementEvent, o.ActorID, p.result.Revision, record, 0)
+	committed, err := scanCLISettlementEvent(ctx, tx, o.ProjectID, a.ID, p.eventType(), o.ActorID, p.result.Revision, record, 0)
 	if err != nil || !committed {
 		return false, err
 	}
@@ -143,7 +164,8 @@ func (e *Engine) readPreparedCLISettlement(ctx context.Context, p *preparedCLISe
 	if err != nil {
 		return false, err
 	}
-	if preflight.Observation.Remaining <= 0 || preflight.Observation.Anchor != p.anchor {
+	if preflight.Observation.Remaining <= 0 || preflight.Observation.Anchor != p.anchor ||
+		p.kind == preparedCLIRefusalPublish && (p.positive == nil || preflight.Observation != *p.positive) {
 		return false, conflict()
 	}
 	err = tx.QueryRowContext(ctx, `SELECT

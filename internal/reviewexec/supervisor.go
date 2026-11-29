@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"reflect"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ type Preparation struct {
 type CLIPreparationHandoff struct {
 	recovery *PreparationRecoveryError
 	source   CLIExhaustionRecoverySource
+	positive *CLIAllowanceObservation
 	release  func()
 }
 
@@ -68,7 +70,36 @@ func RetainedCLIExhaustionHandoff(err error, source CLIExhaustionRecoverySource,
 	return &CLIPreparationHandoff{recovery: &PreparationRecoveryError{Err: err}, source: source, release: release}
 }
 
+// CLIRecordedPreflightHandoff retires the exact permit of a completed
+// preparation that has recorded positive allowance but cannot publish locally.
+// A positive allowance is never evidence that a review was started or admitted.
+func CLIRecordedPreflightHandoff(err error, observation CLIAllowanceObservation, retire func() bool, release func()) error {
+	var binding *operationSelectionBindingStateError
+	if !CLIProjectHistoryRefused(err) || isLinkedSelectionCustodyHeld(err) || errors.As(err, &binding) ||
+		observation.Remaining <= 0 || !validCLIAllowanceObservation(observation) || retire == nil || !retire() {
+		return &PreparationRecoveryError{Err: err}
+	}
+	return &CLIPreparationHandoff{recovery: &PreparationRecoveryError{Err: err}, positive: &observation, release: release}
+}
+
 func (e *Engine) settleCLIPreparationHandoff(ctx context.Context, original Operation, a Attempt, h *CLIPreparationHandoff) error {
+	if h.positive != nil {
+		if h.source != nil || original.Revision == math.MaxInt64 {
+			return conflict()
+		}
+		claim := original
+		claim.AttemptID, claim.State, claim.Revision = a.ID, "preparing", original.Revision+1
+		pending := &preparedCLISettlement{operation: claim, attempt: a, anchor: h.positive.Anchor, refusal: h.recovery.Err,
+			kind: preparedCLIRefusalPublish, positive: h.positive}
+		err := settleOwnedCLIWithinWindows(ctx, func(local context.Context) error {
+			_, err := e.retryPreparedCLISettlement(local, pending)
+			return err
+		})
+		if err == nil {
+			e.notifyOperation(a.OperationID)
+		}
+		return err
+	}
 	if h.source == nil {
 		ack := &unusedCLISettlementAck{}
 		return settleOwnedCLIWithinWindows(ctx, func(local context.Context) error {
