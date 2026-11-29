@@ -388,7 +388,7 @@ func (e *Engine) ConfigurePullScheduling(ctx context.Context, scope core.Scope, 
 		if err != nil {
 			return nil, err
 		}
-		if old.Revision != *input.ExpectedRevision {
+		if old.Revision != *input.ExpectedRevision || (*input.Paused && old.Revision == math.MaxInt64-1) {
 			return nil, conflict()
 		}
 		reason := input.Reason

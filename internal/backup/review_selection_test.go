@@ -244,9 +244,9 @@ func dropSelectionPredecessorDomains(t *testing.T, db *sql.DB) {
 	}
 }
 
-// Removing the new optional domains reconstructs a valid parent schema without
-// relabeling a newer reviews/execution migration.
-func TestSelectionInventoryParentUpgradePreservesPhysicalSchemaAndRows(t *testing.T) {
+// Removing the optional selection, scheduling, and front domains models an
+// archive where those domains are absent, not an exact parent checkout.
+func TestSelectionInventoryReinstallsAbsentOptionalDomainsWithoutChangingRows(t *testing.T) {
 	f := newRestoreFixture(t)
 	db := f.store.DB()
 	dropSelectionPredecessorDomains(t, db)
@@ -261,7 +261,7 @@ func TestSelectionInventoryParentUpgradePreservesPhysicalSchemaAndRows(t *testin
 	}
 	bundle := restoreBundle(t, f)
 	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal("actual predecessor schema refused", err)
+		t.Fatal("archive with absent optional selection/front domains refused", err)
 	}
 	destination := filepath.Join(t.TempDir(), "inactive-parent")
 	if _, err := Restore(t.Context(), bundle.Path, destination); err != nil {

@@ -195,6 +195,10 @@ func TestUnusedCLIPreparationConfirmsExactCommittedSettlement(t *testing.T) {
 		f.e.readUnusedCLISettlementReceipt(t.Context(), original, a, proposed, sequence+1) {
 		t.Fatal("receipt did not uniquely confirm the original settlement after the next admission")
 	}
+	ack := unusedCLISettlementAck{attempt: proposed, sequence: sequence}
+	if err := f.e.settleUnusedCLIPreparationWithAck(t.Context(), original, a, &ack); err != nil {
+		t.Fatal("settlement retry could not confirm the prior exact acknowledgement", err)
+	}
 	after := roundOperation(t, f, request.ID)
 	if after.State != before.State || after.AttemptID != before.AttemptID || after.Revision != before.Revision {
 		t.Fatal("acknowledgement changed successor", after)

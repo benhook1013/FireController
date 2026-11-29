@@ -41,12 +41,18 @@ func TestPreparedCLIAdmissionRefusalSettlement(t *testing.T) {
 			before := cliAllowanceState(t, f, a)
 			original := roundOperation(t, f, a.OperationID)
 			var settled Attempt
+			var receipt *preparedCLISettlement
 			err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 				op, err := readOperationBase(ctx, tx, a.ProjectID, a.OperationID)
 				if err != nil {
 					return err
 				}
-				settled, err = f.e.settleCLIAdmissionRefusal(ctx, tx, op, a, anchor, refusal)
+				kind := preparedCLIRefusalPolicy
+				if scenario == "scheduling" {
+					kind = preparedCLIRefusalScheduling
+				}
+				receipt = &preparedCLISettlement{operation: op, attempt: a, anchor: anchor, refusal: refusal, kind: kind}
+				settled, err = f.e.recordPreparedCLISettlement(ctx, tx, receipt)
 				if scenario == "publication-failure" && !errors.Is(err, publicationFailure) {
 					t.Errorf("expected attempt publication to fail, got %v", err)
 				}
@@ -64,6 +70,9 @@ func TestPreparedCLIAdmissionRefusalSettlement(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if exact, err := f.e.readPreparedCLISettlement(t.Context(), receipt); err != nil || !exact {
+				t.Fatal("ordinary settlement did not retain its exact positive allowance acknowledgement", exact, err)
+			}
 			queued := roundOperation(t, f, a.OperationID)
 			if settled.ID != a.ID || settled.Revision != 2 || settled.State != "held" ||
 				queued.ID != original.ID || queued.Revision != original.Revision+1 || queued.State != "queued" ||
@@ -76,5 +85,70 @@ func TestPreparedCLIAdmissionRefusalSettlement(t *testing.T) {
 			assertCLIWaitSnapshot(t, f)
 			assertCLIWaitNoCredit(t, f)
 		})
+	}
+}
+
+func TestPreparedCLISettlementDoesNotAdmitAfterPolicyRecovers(t *testing.T) {
+	f, a, input := cliAllowanceFixture(t)
+	if err := f.e.RecordCLIAllowance(t.Context(), a.ProjectID, a.ID, a.Revision, input); err != nil {
+		t.Fatal(err)
+	}
+	o := roundOperation(t, f, a.OperationID)
+	before := cliAllowanceState(t, f, a)
+	refused := newStoredUnavailable(storedPolicyHistory, "Policy history was not available before retry.")
+	pending := &preparedCLISettlement{operation: o, attempt: a, anchor: input.Anchor, refusal: refused, kind: preparedCLIRefusalPolicy}
+	if _, err := f.e.retryPreparedCLISettlement(t.Context(), pending); !errors.Is(err, refused) {
+		t.Fatalf("healthy policy was not left to a fresh admission: %v", err)
+	}
+	if after := cliAllowanceState(t, f, a); after != before {
+		t.Fatal("resolving the original refusal changed the retained preparation")
+	}
+}
+
+func TestCLIPauseSettlementReadsOnlyOriginalReceipt(t *testing.T) {
+	f := schedulingFixture(t)
+	request := f.enqueue(t, attemptProject, "pause-original-receipt", "cli", 2, 1)
+	original := roundOperation(t, f, request.ID)
+	prepared, err := f.e.startAttempt(t.Context(), original.ProjectID, original.ID, 0, original.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anchor := attemptAnchor(original.ProjectID, original.PullNumber)
+	observation := CLIAllowanceObservation{Anchor: anchor, ObservedAt: stamp(), Remaining: 2, Limit: 5, RollingWindowMS: 3600000, ChangedFiles: 2}
+	if err = f.e.RecordCLIAllowance(t.Context(), original.ProjectID, prepared.ID, prepared.Revision, observation); err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := f.e.Admit(t.Context(), original.ProjectID, prepared.ID, prepared.Revision, anchor, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	schedulingPause(t, f, 2, 0, true)
+	refusal, err := f.e.VerifyCLIAction(t.Context(), original.ProjectID, admitted.ID, admitted.Revision)
+	if err != nil || !refusal.HasCLIStartRefusal() {
+		t.Fatalf("scoped pause not recognized: %v", err)
+	}
+	if err = f.e.settleCLIPauseNoStart(t.Context(), original, admitted, refusal.cliPause); err != nil {
+		t.Fatal(err)
+	}
+	var sequence int64
+	if err = f.store.DB().QueryRow("SELECT sequence FROM events WHERE project_id=? AND resource_id=? AND event_type=?", original.ProjectID, admitted.ID, cliPauseNoStartEvent).Scan(&sequence); err != nil {
+		t.Fatal(err)
+	}
+	schedulingPause(t, f, 2, 1, false)
+	queued := roundOperation(t, f, request.ID)
+	successor, err := f.e.startAttempt(t.Context(), queued.ProjectID, queued.ID, 0, queued.Revision)
+	if err != nil || successor.ID == "" || successor.ID == admitted.ID {
+		t.Fatalf("ordinary successor did not receive a fresh claim: %v", err)
+	}
+	before := roundOperation(t, f, request.ID)
+	if committed, err := f.e.readCLIPauseSettlement(t.Context(), refusal.cliPause, sequence); err != nil || !committed {
+		t.Fatalf("original acknowledgement not confirmed: %v", err)
+	}
+	if err = f.e.settleCLIPauseNoStart(t.Context(), original, admitted, refusal.cliPause); err == nil {
+		t.Fatal("separate invocation reused consumed witness")
+	}
+	after := roundOperation(t, f, request.ID)
+	if after.Revision != before.Revision || after.AttemptID != before.AttemptID || after.State != before.State {
+		t.Fatal("original acknowledgement changed successor")
 	}
 }
