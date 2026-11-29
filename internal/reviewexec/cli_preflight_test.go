@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -336,5 +337,22 @@ func TestCLIAllowanceScopeRevisionAndUpperBounds(t *testing.T) {
 	input.FullCapacityInMS, input.RollingWindowMS, input.ChangedFiles = 86400000, 86400000, 100000
 	if err := f.e.RecordCLIAllowance(t.Context(), attemptProject, a.ID, a.Revision, input); err != nil {
 		t.Fatal("valid upper bounds rejected", err)
+	}
+}
+
+func TestPositiveCLIAllowanceHandoffNeedsTypedRefusalAndPermitRetirement(t *testing.T) {
+	local := newStoredUnavailable(storedPolicyHistory, "Retained policy history unavailable")
+	typed := prewritePositiveCLIRefusal(local)
+	checked := 0
+	retire := func() bool { checked++; return true }
+	var handoff *CLIPreparationHandoff
+	if err := CLIPreflightUnusedHandoff(local, retire, nil); err != local || checked != 0 {
+		t.Fatal("untyped refusal called permit retirement")
+	}
+	if err := CLIPreflightUnusedHandoff(typed, func() bool { return false }, nil); err != typed {
+		t.Fatal("could not retire the permit but handed off settlement")
+	}
+	if err := CLIPreflightUnusedHandoff(typed, retire, nil); !errors.As(err, &handoff) || handoff.source != nil || checked != 1 {
+		t.Fatal("missing exact source-less handoff")
 	}
 }

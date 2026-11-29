@@ -416,7 +416,7 @@ func untouchedCLIReservation(ctx context.Context, tx *sql.Tx, o Operation, a Att
 	return unused, err
 }
 
-// The driver has finished its exclusively owned preparation before usage.
+// The driver has finished its exclusively owned preparation without authorizing review.
 // Release only the original revision-1 reservation and retain the queued request.
 func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operation, captured Attempt) error {
 	var proposed Attempt
