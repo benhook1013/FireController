@@ -455,8 +455,15 @@ func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operat
 }
 
 func (e *Engine) settleUnusedCLIPreparationWithAck(ctx context.Context, original Operation, captured Attempt, ack *unusedCLISettlementAck) error {
+	return e.settleUnusedCLIPreparationWithReason(ctx, original, captured, ack, "automatic_scheduling_unavailable")
+}
+
+func (e *Engine) settleUnusedCLIPreparationWithReason(ctx context.Context, original Operation, captured Attempt, ack *unusedCLISettlementAck, reason string) error {
+	if reason != "automatic_scheduling_unavailable" && reason != "preparation_failed" {
+		return conflict()
+	}
 	if ack.sequence != 0 {
-		committed, err := e.probeUnusedCLISettlementReceipt(ctx, original, captured, ack.attempt, 0)
+		committed, err := e.probeUnusedCLISettlementReceipt(ctx, original, captured, ack.attempt, 0, reason)
 		if err != nil {
 			return err
 		}
@@ -494,7 +501,7 @@ func (e *Engine) settleUnusedCLIPreparationWithAck(ctx context.Context, original
 		if !errors.Is(err, errAllowanceObservationAbsent) {
 			return err
 		}
-		candidate, err := e.advanceAttempt(ctx, tx, o, a, "held", "automatic_scheduling_unavailable", "")
+		candidate, err := e.advanceAttempt(ctx, tx, o, a, "held", reason, "")
 		if err != nil {
 			return err
 		}
@@ -519,7 +526,12 @@ func (e *Engine) settleUnusedCLIPreparationWithAck(ctx context.Context, original
 		// The settlement window may have expired after commit. Give
 		// this exact read-only acknowledgement check its own short window.
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		committed := e.readUnusedCLISettlementReceipt(readCtx, original, captured, ack.attempt, ack.sequence)
+		var committed bool
+		if reason == "automatic_scheduling_unavailable" {
+			committed = e.readUnusedCLISettlementReceipt(readCtx, original, captured, ack.attempt, ack.sequence)
+		} else {
+			committed = e.readUnusedCLISettlementReceiptWithReason(readCtx, original, captured, ack.attempt, ack.sequence, reason)
+		}
 		cancel()
 		if committed {
 			err = nil
@@ -534,10 +546,14 @@ func (e *Engine) settleUnusedCLIPreparationWithAck(ctx context.Context, original
 // Reconcile the exact attempt-local settlement receipt without consulting the
 // successor. This is acknowledgement only; it cannot grant new work.
 func (e *Engine) readUnusedCLISettlementReceipt(ctx context.Context, original Operation, captured, proposed Attempt, sequence int64) bool {
+	return e.readUnusedCLISettlementReceiptWithReason(ctx, original, captured, proposed, sequence, "automatic_scheduling_unavailable")
+}
+
+func (e *Engine) readUnusedCLISettlementReceiptWithReason(ctx context.Context, original Operation, captured, proposed Attempt, sequence int64, reason string) bool {
 	if sequence <= 0 {
 		return false
 	}
-	committed, _ := e.probeUnusedCLISettlementReceipt(ctx, original, captured, proposed, sequence)
+	committed, _ := e.probeUnusedCLISettlementReceipt(ctx, original, captured, proposed, sequence, reason)
 	return committed
 }
 
@@ -563,7 +579,7 @@ func scanCLISettlementEvent(ctx context.Context, tx *sql.Tx, project, attemptID,
 	return true, nil
 }
 
-func (e *Engine) probeUnusedCLISettlementReceipt(ctx context.Context, original Operation, captured, proposed Attempt, expectedSequence int64) (bool, error) {
+func (e *Engine) probeUnusedCLISettlementReceipt(ctx context.Context, original Operation, captured, proposed Attempt, expectedSequence int64, reason string) (bool, error) {
 	if original.ProjectID != captured.ProjectID || original.ID != captured.OperationID || original.Channel != "cli" ||
 		captured.State != "preparing" || captured.Revision != 1 || captured.Anchor != nil || captured.Intent != "" || captured.ExternalID != "" {
 		return false, conflict()
@@ -589,10 +605,10 @@ func (e *Engine) probeUnusedCLISettlementReceipt(ctx context.Context, original O
 	err = tx.QueryRowContext(ctx, `SELECT
 		(SELECT count(*) FROM review_execution_transitions WHERE attempt_id=?)=2
 		AND EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=? AND revision=1 AND state='preparing' AND reason='preparing' AND external_id='')
-		AND EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=? AND revision=2 AND state='held' AND reason='automatic_scheduling_unavailable' AND external_id='')
+		AND EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=? AND revision=2 AND state='held' AND reason=? AND external_id='')
 		AND NOT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=?)
 		AND NOT EXISTS(SELECT 1 FROM review_cli_preflight WHERE attempt_id=?)
-		AND NOT EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?)`, a.ID, a.ID, a.ID, a.ID, a.ID, a.ID).Scan(&exact)
+		AND NOT EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?)`, a.ID, a.ID, a.ID, reason, a.ID, a.ID, a.ID).Scan(&exact)
 	if err != nil {
 		return false, err
 	}
