@@ -82,6 +82,9 @@ func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
 	if ahead {
 		return schedulingUnavailable()
 	}
+	if err = validateSchedulingAuthoritySnapshot(ctx, tx); err != nil {
+		return err
+	}
 
 	rows, err = tx.QueryContext(ctx, `SELECT project_id,pull_number,revision,paused,reason,actor_id,updated_at FROM review_pull_scheduling`)
 	if err != nil {
@@ -222,7 +225,9 @@ const orphanPullSchedulingSQL = `WITH orphan_history AS (
             AND CAST(s.pull_number AS TEXT)=e.resource_id
         WHERE (e.event_type='review.pull_scheduling_updated'
             OR (typeof(e.event_type)='blob' AND CAST(e.event_type AS TEXT)='review.pull_scheduling_updated'))
-            AND s.pull_number IS NULL
+            AND s.pull_number IS NULL`
+
+const orphanPullSchedulingRankSQL = `
     ), orphan AS (
         SELECT project_id,resource_id,revision,sequence,payload,
             ROW_NUMBER() OVER (PARTITION BY project_id,resource_id ORDER BY revision DESC,sequence DESC) AS newest,
@@ -237,12 +242,14 @@ const latestOrphanPullResumesSQL = `
 	FROM orphan o JOIN events e ON e.sequence=o.sequence
 	WHERE o.newest=1`
 
-func validateOrphanPullSchedulingEvents(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, orphanPullSchedulingSQL+`
+const orphanPullSchedulingSelectSQL = `
 	SELECT CASE WHEN typeof(o.project_id)='text' THEN o.project_id END,o.resource_id,
 		CASE WHEN o.bad_revision=0 THEN o.revision END,o.payload,o.matches,
 		CASE WHEN typeof(e.actor_id)='text' AND length(CAST(e.actor_id AS BLOB))<=128 THEN e.actor_id END,
-		CASE WHEN typeof(e.created_at)='text' AND length(CAST(e.created_at AS BLOB))<=64 THEN e.created_at END`+latestOrphanPullResumesSQL)
+		CASE WHEN typeof(e.created_at)='text' AND length(CAST(e.created_at AS BLOB))<=64 THEN e.created_at END` + latestOrphanPullResumesSQL
+
+func validateOrphanPullSchedulingEvents(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, orphanPullSchedulingSQL+orphanPullSchedulingRankSQL+orphanPullSchedulingSelectSQL)
 	if err != nil {
 		return err
 	}
@@ -259,24 +266,52 @@ func validateOrphanPullSchedulingEvents(ctx context.Context, tx *sql.Tx) error {
 }
 
 func validateOrphanPullSchedulingEvent(row interface{ Scan(...any) error }) error {
+	_, err := scanOrphanPullResume(row)
+	return err
+}
+
+func scanOrphanPullResume(row interface{ Scan(...any) error }) (PullScheduling, error) {
 	var storedResource, revision any
 	var matches int64
 	var project, payload, actor, createdAt sql.NullString
 	if err := row.Scan(&project, &storedResource, &revision, &payload, &matches, &actor, &createdAt); err != nil {
-		return err
+		return PullScheduling{}, err
 	}
 	resource, ok := storedResource.(string)
 	if !ok || len(resource) > 10 {
-		return schedulingUnavailable()
+		return PullScheduling{}, schedulingUnavailable()
 	}
 	nativeRevision, revisionOK := revision.(int64)
 	pull, err := strconv.ParseInt(resource, 10, 32)
 	if err != nil || pull < 1 || strconv.FormatInt(pull, 10) != resource || !revisionOK || nativeRevision < 1 || matches != 1 ||
 		!validPullSchedulingPayload(payload, pull, false) || !project.Valid || !identifier.MatchString(project.String) ||
 		!actor.Valid || !identifier.MatchString(actor.String) || !createdAt.Valid || !roundTime(createdAt.String) {
-		return schedulingUnavailable()
+		return PullScheduling{}, schedulingUnavailable()
 	}
-	return nil
+	return PullScheduling{ProjectID: project.String, PullNumber: pull, Revision: nativeRevision, ActorID: actor.String, UpdatedAt: createdAt.String}, nil
+}
+
+// Read/mutate controls must honor the retained CAS position even where an
+// older runtime discarded an unpaused projection. Ordinary admission reads
+// the current pause bit only and need not re-scan historical events.
+func editablePullScheduling(ctx context.Context, tx *sql.Tx, project string, pull int64) (PullScheduling, error) {
+	current, err := readPullScheduling(ctx, tx, project, pull)
+	if err != nil || current.Revision != 0 {
+		return current, err
+	}
+	orphan, err := scanOrphanPullResume(tx.QueryRowContext(ctx, orphanPullSchedulingSQL+`
+		AND e.project_id=? AND (e.resource_id=? OR (typeof(e.resource_id)='blob' AND CAST(e.resource_id AS TEXT)=?))`+
+		orphanPullSchedulingRankSQL+orphanPullSchedulingSelectSQL, project, strconv.FormatInt(pull, 10), strconv.FormatInt(pull, 10)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return current, nil
+	}
+	if err != nil {
+		return current, err
+	}
+	if orphan.ProjectID != project || orphan.PullNumber != pull {
+		return current, schedulingUnavailable()
+	}
+	return orphan, nil
 }
 
 // RestoreHistoricalPullResumes preserves the CAS revision of valid legacy
@@ -307,7 +342,7 @@ func RestoreHistoricalPullResumes(ctx context.Context, tx *sql.Tx) error {
 	}
 	// Both reads are in the same transaction, and no projection was inserted
 	// until the complete set was validated. Keep the source event sequence.
-	_, err = tx.ExecContext(ctx, orphanPullSchedulingSQL+`
+	_, err = tx.ExecContext(ctx, orphanPullSchedulingSQL+orphanPullSchedulingRankSQL+`
 	INSERT INTO review_pull_scheduling(project_id,pull_number,revision,paused,reason,actor_id,updated_at)
 	SELECT o.project_id,CAST(o.resource_id AS INTEGER),o.revision,0,'',e.actor_id,e.created_at`+latestOrphanPullResumesSQL)
 	return err
@@ -329,6 +364,7 @@ func validPullSchedulingPayload(payload sql.NullString, pull int64, paused bool)
 const pullSchedulingSnapshotEventsSQL = `WITH represented_history AS (
 	SELECT s.project_id,s.pull_number,s.revision AS control_revision,s.paused,s.actor_id AS control_actor,
 		e.revision,e.actor_id,e.event_type,
+		CASE WHEN typeof(e.created_at)='text' AND length(CAST(e.created_at AS BLOB))<=64 THEN e.created_at END AS created_at,
 		CASE WHEN typeof(e.payload_json)='text' AND length(CAST(e.payload_json AS BLOB))<=4096 THEN e.payload_json END AS payload,
 		LAG(e.revision) OVER (PARTITION BY s.project_id,s.pull_number ORDER BY e.sequence) AS prev_revision
 	FROM events e CROSS JOIN review_pull_scheduling s
@@ -336,12 +372,12 @@ const pullSchedulingSnapshotEventsSQL = `WITH represented_history AS (
 		(typeof(e.event_type)='blob' AND CAST(e.event_type AS TEXT)='review.pull_scheduling_updated'))
 	AND s.project_id=e.project_id AND s.pull_number=CAST(e.resource_id AS INTEGER) AND CAST(s.pull_number AS TEXT)=e.resource_id
 	), relevant AS (
-		SELECT *, (typeof(event_type)<>'text' OR typeof(revision)<>'integer' OR revision<1 OR
+		SELECT *, (typeof(event_type)<>'text' OR typeof(revision)<>'integer' OR revision<1 OR created_at IS NULL OR julianday(created_at) IS NULL OR
 			(prev_revision IS NOT NULL AND revision<=prev_revision)) AS invalid_event
 		FROM represented_history
 	)
 	SELECT project_id,pull_number,control_revision,paused,control_actor,
-		CASE WHEN NOT invalid_event THEN revision END,actor_id,payload
+		CASE WHEN NOT invalid_event THEN revision END,actor_id,payload,created_at
 	FROM relevant WHERE invalid_event OR revision>=control_revision
 	ORDER BY project_id,pull_number`
 
@@ -361,13 +397,13 @@ func validatePullSchedulingEvents(ctx context.Context, tx *sql.Tx, controls int)
 		var project, actor string
 		var pull, controlRevision, paused int64
 		var nativeRevision, nativeEventActor any
-		var payload sql.NullString
-		if err := rows.Scan(&project, &pull, &controlRevision, &paused, &actor, &nativeRevision, &nativeEventActor, &payload); err != nil {
+		var payload, createdAt sql.NullString
+		if err := rows.Scan(&project, &pull, &controlRevision, &paused, &actor, &nativeRevision, &nativeEventActor, &payload, &createdAt); err != nil {
 			return err
 		}
 		revision, integer := nativeRevision.(int64)
 		eventActor, textActor := nativeEventActor.(string)
-		if (project == lastProject && pull == lastPull) || !integer || !textActor || revision != controlRevision || eventActor != actor || !validPullSchedulingPayload(payload, pull, paused == 1) {
+		if (project == lastProject && pull == lastPull) || !integer || !textActor || revision != controlRevision || eventActor != actor || !createdAt.Valid || !roundTime(createdAt.String) || !validPullSchedulingPayload(payload, pull, paused == 1) {
 			return schedulingUnavailable()
 		}
 		count++

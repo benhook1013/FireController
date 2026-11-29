@@ -94,6 +94,8 @@ func schedulingBackupRows(t *testing.T, db *sql.DB) map[string][][]any {
 	for _, table := range []string{"review_scheduling", "review_pull_scheduling", "review_automatic_selections"} {
 		rows[table] = restoreRows(t, db, `SELECT * FROM `+table+` ORDER BY 1`)
 	}
+	rows["authority_journal"] = restoreRows(t, db, `SELECT * FROM events WHERE event_type IN
+		('review.scheduling_updated','review.scheduling_authority_bound') ORDER BY sequence`)
 	return rows
 }
 
@@ -187,6 +189,27 @@ func TestSchedulingRestorePreservesHistoricalPullResumeRevision(t *testing.T) {
 	}
 	if !reflect.DeepEqual(sourceControls, restoreRows(t, f.store.DB(), controls)) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
 		t.Fatal("restore mutated source controls or validated bundle")
+	}
+	current, err := e.ReadPullScheduling(t.Context(), scope, 4)
+	if err != nil || current.Revision != 2 || current.Paused {
+		t.Fatal("legacy resume lost its CAS revision", current, err)
+	}
+	two := int64(2)
+	if _, err := e.ConfigurePullScheduling(t.Context(), scope, "live-pause-after-resume", 4,
+		reviewexec.PullSchedulingRequest{ExpectedRevision: &two, Paused: &paused, Reason: "Fixture pause again"}); err != nil {
+		t.Fatal(err)
+	}
+	current, err = e.ReadPullScheduling(t.Context(), scope, 4)
+	if err != nil || current.Revision != 3 || !current.Paused {
+		t.Fatal("live update did not extend retained journal", current, err)
+	}
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := reviewexec.ValidateSchedulingSnapshot(t.Context(), tx); err != nil {
+		t.Fatal("legitimate next revision failed snapshot verification", err)
 	}
 }
 

@@ -51,7 +51,8 @@ func (e *Engine) automaticSourceRetryCandidate(ctx context.Context, tx *sql.Tx, 
 		return nil, schedulingUnavailable()
 	}
 	var id string
-	err := tx.QueryRowContext(ctx, `SELECT s.id FROM review_selections s JOIN review_automatic_selections a ON a.selection_id=s.id AND a.project_id=s.project_id WHERE s.project_id=? AND s.channel=? AND s.state='held' AND s.reason<>'linked_selection_quarantined' AND s.operation_id IS NULL AND s.revision BETWEEN 3 AND 6 AND a.scheduling_revision=? AND (a.basis_sha256=? OR a.settled_basis_sha256=?) ORDER BY s.created_at DESC,s.id LIMIT 1`, project, channel, schedulingRevision, basis, basis).Scan(&id)
+	var retainedRevision any
+	err := tx.QueryRowContext(ctx, `SELECT s.id,a.scheduling_revision FROM review_selections s JOIN review_automatic_selections a ON a.selection_id=s.id AND a.project_id=s.project_id WHERE s.project_id=? AND s.channel=? AND s.state='held' AND s.reason<>'linked_selection_quarantined' AND s.operation_id IS NULL AND s.revision BETWEEN 3 AND 6 AND (a.scheduling_revision=? OR (s.channel='hosted' AND typeof(a.scheduling_revision)='integer' AND a.scheduling_revision BETWEEN 1 AND ?-1)) AND (a.basis_sha256=? OR a.settled_basis_sha256=?) ORDER BY s.created_at DESC,s.id LIMIT 1`, project, channel, schedulingRevision, schedulingRevision, basis, basis).Scan(&id, &retainedRevision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -80,6 +81,16 @@ func (e *Engine) automaticSourceRetryCandidate(ctx context.Context, tx *sql.Tx, 
 	if err != nil || reason != "" {
 		return nil, err
 	}
+	accepted, validRevision := retainedRevision.(int64)
+	if !validRevision || accepted < 1 {
+		return nil, schedulingUnavailable()
+	}
+	if accepted != schedulingRevision {
+		generation, err := schedulingAuthorityContinuity(ctx, tx, project, r.ActorID, accepted, schedulingRevision, true)
+		if err != nil || generation == 0 {
+			return nil, err
+		}
+	}
 	if r.Reason == "routed_findings_unavailable" {
 		// A repaired projection can have the same source digest as before
 		// invalidation. Reconsider the same intent, but do not spend its
@@ -100,8 +111,8 @@ func (e *Engine) automaticSourceRetryCandidate(ctx context.Context, tx *sql.Tx, 
 // Recheck recovery fences during every admission snapshot, including after
 // source I/O. Interrupted initial reads retain ordinary authorization continuity.
 // Both recovery paths respect newer intent. Completed source holds require the
-// exact accepted scheduling revision even
-// after further interrupted reads; incomplete transition evidence is conservative.
+// exact accepted revision unless a pending Hosted retry proves unchanged
+// persisted authority and lane basis. Incomplete evidence remains conservative.
 func automaticSourceRecoveryFence(ctx context.Context, tx *sql.Tx, r Run) (string, error) {
 	if !validChannel(r.Channel) || r.Revision < 4 {
 		return "", nil
@@ -139,7 +150,16 @@ func automaticSourceRecoveryFence(ctx context.Context, tx *sql.Tx, r Run) (strin
 			return "selection_superseded", nil
 		}
 	} else if accepted != current.Revision {
-		return "automation_authorization_changed", nil
+		if r.Channel != "hosted" || r.State == "selected" || r.OperationID != "" || accepted >= current.Revision {
+			return "automation_authorization_changed", nil
+		}
+		generation, err := schedulingAuthorityContinuity(ctx, tx, r.ProjectID, r.ActorID, accepted, current.Revision, true)
+		if err != nil {
+			return "", err
+		}
+		if generation == 0 {
+			return "automation_authorization_changed", nil
+		}
 	}
 	superseded, err := automaticSourceSuperseded(ctx, tx, r)
 	if err != nil {
@@ -200,9 +220,10 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 	// Match the closed canonical acceptance shapes without parsing untrusted
 	// payloads. Channel and worker are restricted to JSON-safe native IDs,
 	// so SQLite json_object emits the same bytes as selectionRequestedEvent.
+	// Compare parsed times, not RFC3339 text with variable fractional precision.
+	// For rows with no acceptance event, millisecond ties conservatively fence.
 	// Event sequence is the durable acceptance order even if the wall clock
-	// moves backwards. Legacy eventless rows are readable, but their timestamps
-	// cannot prove they preceded this intent. Treat their order as unknown.
+	// moves backwards. Missing acceptance evidence is not permission to retry.
 	var accepted int64
 	err := tx.QueryRowContext(ctx, `SELECT sequence FROM events WHERE project_id=? AND resource_id=? AND event_type='review.selection_requested' AND revision=1 ORDER BY sequence DESC LIMIT 1`, r.ProjectID, r.ID).Scan(&accepted)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -214,9 +235,10 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 	var superseded bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM review_selections s WHERE s.project_id=? AND s.channel=? AND s.id<>?
+ AND (typeof(s.created_at)<>'text' OR length(s.created_at)<19 OR substr(s.created_at,11,1) NOT IN ('T',' ') OR julianday(s.created_at) IS NULL OR julianday(s.created_at)>=julianday(?))
  AND NOT EXISTS(SELECT 1 FROM events e WHERE e.project_id=s.project_id AND e.resource_id=s.id AND e.event_type='review.selection_requested' AND e.revision=1)
 ) OR EXISTS(
- SELECT 1 FROM review_operations o WHERE o.project_id=? AND o.channel=?
+ SELECT 1 FROM review_operations o WHERE o.project_id=? AND o.channel=? AND (typeof(o.created_at)<>'text' OR length(o.created_at)<19 OR substr(o.created_at,11,1) NOT IN ('T',' ') OR julianday(o.created_at) IS NULL OR julianday(o.created_at)>=julianday(?))
  AND NOT EXISTS(SELECT 1 FROM events e WHERE e.project_id=o.project_id AND e.resource_id=o.id AND e.event_type='review.requested' AND e.revision=1)
 ) OR EXISTS(
  SELECT 1 FROM events e JOIN review_selections s ON s.project_id=e.project_id AND s.id=e.resource_id
@@ -246,6 +268,6 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
      AND (SELECT count(*) FROM events witness WHERE witness.project_id=parent.project_id AND witness.resource_id=parent.id
           AND witness.event_type='review.selection_requested' AND witness.revision=1)=1
  )
-)`, r.ProjectID, r.Channel, r.ID, r.ProjectID, r.Channel, r.ProjectID, accepted, r.Channel, r.ProjectID, accepted, r.Channel).Scan(&superseded)
+)`, r.ProjectID, r.Channel, r.ID, r.CreatedAt, r.ProjectID, r.Channel, r.CreatedAt, r.ProjectID, accepted, r.Channel, r.ProjectID, accepted, r.Channel).Scan(&superseded)
 	return superseded, err
 }
