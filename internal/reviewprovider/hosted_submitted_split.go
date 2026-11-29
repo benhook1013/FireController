@@ -1,0 +1,55 @@
+package reviewprovider
+
+// CodeRabbit can revise its counted outside inventory in a second submitted
+// review. The later form repeats the full metadata and every original outside
+// finding. Only the later actionable count governs the original attached roots.
+func splitSubmittedReviews(reviews []HostedReview, head string) ([]HostedReview, string, int, map[string]bool, map[string]bool, bool) {
+	first, latest := reviews[0], reviews[1]
+	if latest.SubmittedAt.Before(first.SubmittedAt) {
+		first, latest = latest, first
+	}
+	if first.ID == latest.ID || !first.SubmittedAt.Before(latest.SubmittedAt) {
+		return nil, "", 0, nil, nil, false
+	}
+	var firstScope, latestScope string
+	run, firstCount, selected, firstValid := parseSubmittedReviewScope(first.Body, head, true, false, false, &firstScope)
+	latestRun, count, _, latestValid := parseSubmittedReviewScope(latest.Body, head, true, false, false, &latestScope)
+	if !firstValid || !latestValid || run != latestRun || firstCount == 0 || count == 0 || firstScope != latestScope {
+		return nil, "", 0, nil, nil, false
+	}
+	old, okOld := splitSubmittedOutside(first, selected)
+	current, okCurrent := splitSubmittedOutside(latest, selected)
+	if !okOld || !okCurrent || len(old) == 0 || len(old) >= len(current) {
+		return nil, "", 0, nil, nil, false
+	}
+	repeated := make(map[string]bool, len(old))
+	for fingerprint, previous := range old {
+		if current[fingerprint] != previous {
+			return nil, "", 0, nil, nil, false
+		}
+		repeated[fingerprint] = true
+	}
+	return []HostedReview{first, latest}, run, count, selected, repeated, true
+}
+
+func splitSubmittedOutside(review HostedReview, selected map[string]bool) (map[string]string, bool) {
+	inventory := HostedFindingInventory{Complete: true}
+	outside := map[string]string{}
+	decoder := findingDecoder{inventory: &inventory, seen: map[string]bool{}, outsideSource: outside}
+	decoder.summary(review, true)
+	for _, finding := range inventory.Findings {
+		if finding.Kind != "outside_diff" || !selected[finding.Path] {
+			return nil, false
+		}
+	}
+	return outside, inventory.Complete && len(outside) == len(inventory.Findings)
+}
+
+func splitSubmittedInlineCount(roots []ReviewComment, count int) bool {
+	inventory := HostedFindingInventory{Complete: true}
+	decoder := findingDecoder{inventory: &inventory, seen: map[string]bool{}}
+	for _, root := range roots {
+		decoder.inline(root)
+	}
+	return inventory.Complete && len(inventory.Findings) == count
+}

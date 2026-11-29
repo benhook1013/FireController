@@ -141,8 +141,11 @@ func findingLines(body string) ([]findingLine, bool) {
 }
 
 type findingDecoder struct {
-	inventory *HostedFindingInventory
-	seen      map[string]bool
+	inventory     *HostedFindingInventory
+	seen          map[string]bool
+	splitLatestID int64
+	splitRepeated map[string]bool
+	outsideSource map[string]string
 }
 
 func (d *findingDecoder) fail(reason string) {
@@ -168,6 +171,9 @@ func (d *findingDecoder) record(body string, start, end int, f HostedFinding) {
 		return
 	}
 	if d.seen[f.Fingerprint] {
+		if f.Kind == "outside_diff" && f.ReviewID == d.splitLatestID && d.splitRepeated[f.Fingerprint] {
+			return
+		}
 		d.fail("finding_fingerprint_repeated")
 		return
 	}
@@ -540,6 +546,11 @@ func (d *findingDecoder) outsideItem(body string, lines []findingLine, start, en
 				f := HostedFinding{Kind: "outside_diff", ReviewID: reviewID, Path: fields.path, StartLine: fields.start, EndLine: fields.end}
 				fields.apply(&f)
 				d.add(body, lines[start].start, l, f)
+				if d.outsideSource != nil {
+					if match := findingMarker.FindStringSubmatch(l.text); match != nil {
+						d.outsideSource[match[1]] = body[lines[start].start:lines[end].end]
+					}
+				}
 				markers++
 				closed = true
 			} else if !knownNested {
@@ -1115,6 +1126,10 @@ func decodeHostedFindings(publication HostedPublication) HostedFindingInventory 
 	}
 	result.Complete = true
 	decoder := findingDecoder{inventory: &result, seen: map[string]bool{}}
+	if publication.SubmittedReview != nil && len(publication.Batches) == 2 {
+		decoder.splitLatestID = publication.Batches[1].ID
+		decoder.splitRepeated = publication.SubmittedReview.repeatedOutside
+	}
 	for _, root := range publication.Roots {
 		decoder.inline(root)
 	}

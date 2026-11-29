@@ -1,13 +1,60 @@
 package reviewruntime
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
+
+func TestRetainHostedSubmittedSplitPreservesRawSourceAndProvenance(t *testing.T) {
+	f, record := runtimeSubmittedSettlementFixture(t, nil)
+	icon := `<picture><img src="https://example.invalid/icon.svg" width="16" height="16" align="absmiddle" alt=""></picture>`
+	template := strings.Replace(record.Snapshot.Reviews[0].Body, "\n---\n", "\n---\n"+
+		"<details>\n<summary>"+icon+" Prompt to fix all issues</summary>\n```\nFixture\n```\n</details>\n<h6>\n", 1)
+	template = strings.Replace(template, "\n<!-- This is an auto-generated comment", "\n</h6>\n<!-- This is an auto-generated comment", 1)
+	outside := func(index int) string {
+		return fmt.Sprintf("> <details>\n> <summary><strong>🔵 Trivial</strong> · Preserve fixture. · <code>source.go:%d</code></summary><blockquote>\n>\n> `source.go:%d`\n> **📐 Maintainability & Code Quality** | **🔵 Trivial**\n>\n> **Preserve source %d.**\n>\n> Verified fixture text.\n>\n> <!-- cr-comment:v1:%024x -->\n>\n> </blockquote></details>\n", index, index, index, index)
+	}
+	body := func(actionable, count int, entries string) string {
+		caution := fmt.Sprintf("> [!CAUTION]\n> Some comments are outside the diff and can’t be posted inline due to GitHub limitations.\n>\n> **⚠️ Outside diff range comments (%d)**\n>\n%s", count, entries)
+		return strings.Replace(template, "**Actionable comments posted: 1**",
+			fmt.Sprintf("**Actionable comments posted: %d**\n\n%s", actionable, caution), 1)
+	}
+	first, last := record.Snapshot.Reviews[0], record.Snapshot.Reviews[0]
+	first.Body = body(2, 1, outside(2))
+	last.Body = body(1, 2, outside(2)+">\n"+outside(3))
+	last.ID++
+	last.SubmittedAt = last.SubmittedAt.Add(150 * time.Millisecond)
+	record.Snapshot.Reviews = []reviewprovider.HostedReview{first, last}
+
+	retained, err := RetainHosted(t.Context(), f.captures, f.f.engine, f.a, record)
+	if err != nil || !retained.Complete {
+		t.Fatalf("split observation did not reach the evidence ledger: %+v %v", retained, err)
+	}
+	raw, err := f.captures.Read(t.Context(), f.a.ID, retained.Capture)
+	if err != nil || !reflect.DeepEqual(raw, record) {
+		t.Fatal("original raw reviews changed", err)
+	}
+	evidence, err := f.f.engine.ReadReviewEvidence(t.Context(), f.f.scopeWithAccess(t, f.f.reader, false, "read"), retained.Receipt.ID)
+	if err != nil || evidence.Capture.Hosted == nil || !reflect.DeepEqual(evidence.Capture.Hosted.ReviewIDs, []int64{first.ID, last.ID}) ||
+		evidence.Capture.Review.ReportedFindings != 3 || len(evidence.Capture.Hosted.Sources) != 3 {
+		t.Fatal("split evidence lost review IDs or findings", err)
+	}
+	for i, want := range []int64{first.ID, first.ID, last.ID} {
+		if evidence.Capture.Hosted.Sources[i].ReviewID != want {
+			t.Fatal("finding lost its original review ID")
+		}
+	}
+	replay, err := RetainHosted(t.Context(), f.captures, f.f.engine, f.a, record)
+	if err != nil || replay != retained || recoveryRuntimeCount(t, f.f, "review_round_completions") != 0 {
+		t.Fatal("replay changed evidence or invented round credit", err)
+	}
+}
 
 func runtimeSubmittedSettlementFixture(t *testing.T, edit func(*reviewexec.HostedObservationInput)) (*runtimeAllowanceFixture, HostedCaptureRecord) {
 	t.Helper()

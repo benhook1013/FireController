@@ -285,6 +285,23 @@ func TestHostedSubmittedReviewMetadataIsDistinctAndPositive(t *testing.T) {
 	}
 }
 
+func TestHostedSubmittedSplitEvidenceRetainsBothReviewIdentities(t *testing.T) {
+	h, anchor, review := hostedEvidenceMetadataFixture()
+	h.PublicationID, h.ProviderAttemptID = "", ""
+	h.SubmittedReview = &HostedSubmittedReviewMetadata{ProviderRunID: "33333333-3333-4333-8333-333333333333", AcknowledgementCommentID: 102}
+	last := &h.Sources[2]
+	last.Kind, last.Side = "outside_diff", ""
+	last.SourceKey = fmt.Sprintf("hosted-review:%d:outside_diff:%s", last.ReviewID, last.Fingerprint)
+	if err := validateHostedEvidenceMetadata(h, anchor, review); err != nil {
+		t.Fatal("positive split evidence rejected", err)
+	}
+	last.ReviewID = h.ReviewIDs[0]
+	last.SourceKey = fmt.Sprintf("hosted-review:%d:outside_diff:%s", last.ReviewID, last.Fingerprint)
+	if err := validateHostedEvidenceMetadata(h, anchor, review); err == nil {
+		t.Fatal("empty revision identity accepted")
+	}
+}
+
 func TestHostedAdditionalEvidenceRetainsRealReviewAndCoordinates(t *testing.T) {
 	h, anchor, review := hostedEvidenceMetadataFixture()
 	s := &h.Sources[2]

@@ -91,7 +91,8 @@ func ExtractHostedFindingsWithBaseline(snapshot, baseline HostedPublicationSnaps
 	// omitted edit no later than its finished acknowledgment keeps annotations
 	// inside that proven window without duplicating the closing-window logic.
 	positiveInline := len(fallback.Findings) > 0 && publicationInlineInventory(fallback.Publication)
-	if fallbackErr == nil && fallback.Complete && (fallback.Publication.StandingZero != nil || fallback.Publication.markedZero || summaryOnly || positiveInline) &&
+	positiveSplit := fallback.Publication.SubmittedReview != nil && len(fallback.Publication.Batches) == 2
+	if fallbackErr == nil && fallback.Complete && (fallback.Publication.StandingZero != nil || fallback.Publication.markedZero || summaryOnly || positiveInline || positiveSplit) &&
 		!lastOmitted.After(fallback.Publication.FinishedAt) {
 		return fallback, nil
 	}

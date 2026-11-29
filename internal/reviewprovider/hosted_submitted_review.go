@@ -13,6 +13,7 @@ import (
 type HostedSubmittedReview struct {
 	ProviderRunID   string
 	Acknowledgement IssueComment
+	repeatedOutside map[string]bool
 }
 
 var submittedIgnored = regexp.MustCompile(`^<summary>(?:⛔|` + standingPicture + `) Files ignored due to path filters: (0|[1-9][0-9]{0,4})</summary>$`)
@@ -174,6 +175,10 @@ func parseSubmittedReviewEnvelope(body, head string, current, marked bool) (run 
 }
 
 func parseSubmittedReviewKind(body, head string, current, marked, additionalOnly bool) (run string, count int, selected map[string]bool, ok bool) {
+	return parseSubmittedReviewScope(body, head, current, marked, additionalOnly, nil)
+}
+
+func parseSubmittedReviewScope(body, head string, current, marked, additionalOnly bool, scope *string) (run string, count int, selected map[string]bool, ok bool) {
 	if !validBody(body) {
 		return
 	}
@@ -246,6 +251,13 @@ func parseSubmittedReviewKind(body, head string, current, marked, additionalOnly
 				}
 			}
 		}
+	}
+	if scope != nil {
+		line, found := p.next()
+		if !found {
+			return
+		}
+		*scope = body[line.start:]
 	}
 	if !p.block("ℹ️ Review info") {
 		return
@@ -418,22 +430,36 @@ func resolveSubmittedReview(snapshot HostedPublicationSnapshot, result HostedPub
 // A non-nil baseline permits only independently proven terminal publication
 // settlement; ordinary extraction retains its submission-time edit boundary.
 func resolveSubmittedReviewBound(snapshot HostedPublicationSnapshot, result HostedPublication, intent HostedTriggerIntent, provider Author, closing time.Time, baseline *HostedPublicationSnapshot) (HostedPublication, bool) {
-	if len(result.EligibleReviews) != 1 {
+	reviews := result.EligibleReviews
+	if len(reviews) != 1 && len(reviews) != 2 {
 		return result, false
 	}
-	review := result.EligibleReviews[0]
-	run, count, selected, valid := parseSubmittedReview(review.Body, intent.HeadSHA)
-	if !valid {
-		run, count, selected, valid = parseSubmittedReviewEnvelope(review.Body, intent.HeadSHA, true, false)
-	}
+	var run string
+	var count int
+	var selected map[string]bool
+	var repeatedOutside map[string]bool
 	additionalOnly := false
-	if !valid {
-		run, count, selected, valid = parseSubmittedReviewKind(review.Body, intent.HeadSHA, true, false, true)
-		additionalOnly = valid
+	if len(reviews) == 2 {
+		var valid bool
+		reviews, run, count, selected, repeatedOutside, valid = splitSubmittedReviews(reviews, intent.HeadSHA)
+		if !valid {
+			return result, false
+		}
+	} else {
+		var valid bool
+		run, count, selected, valid = parseSubmittedReview(reviews[0].Body, intent.HeadSHA)
+		if !valid {
+			run, count, selected, valid = parseSubmittedReviewEnvelope(reviews[0].Body, intent.HeadSHA, true, false)
+		}
+		if !valid {
+			run, count, selected, valid = parseSubmittedReviewKind(reviews[0].Body, intent.HeadSHA, true, false, true)
+			additionalOnly = valid
+		}
+		if !valid || count == 0 && !additionalOnly {
+			return result, false
+		}
 	}
-	if !valid || count == 0 && !additionalOnly {
-		return result, false
-	}
+	review, latest := reviews[0], reviews[len(reviews)-1]
 	inside := func(at time.Time) bool {
 		return !at.Before(result.Trigger.CreatedAt) && (closing.IsZero() || at.Before(closing))
 	}
@@ -441,7 +467,7 @@ func resolveSubmittedReviewBound(snapshot HostedPublicationSnapshot, result Host
 		if !publicationActor(other.Author, provider) {
 			continue
 		}
-		if other.State == "pending" || other.ID != review.ID && (inside(other.SubmittedAt) || submittedRunReused(other.Body, run)) {
+		if other.State == "pending" || other.ID != review.ID && other.ID != latest.ID && (inside(other.SubmittedAt) || submittedRunReused(other.Body, run)) {
 			return result, false
 		}
 	}
@@ -462,7 +488,7 @@ func resolveSubmittedReviewBound(snapshot HostedPublicationSnapshot, result Host
 			continue
 		}
 		if standingFinishedAck(comment.Body) {
-			if ack != nil || !comment.CreatedAt.After(result.Trigger.CreatedAt) || !inside(comment.CreatedAt) || !inside(comment.UpdatedAt) || !comment.UpdatedAt.After(review.SubmittedAt) {
+			if ack != nil || !comment.CreatedAt.After(result.Trigger.CreatedAt) || !inside(comment.CreatedAt) || !inside(comment.UpdatedAt) || !comment.UpdatedAt.After(latest.SubmittedAt) {
 				return result, false
 			}
 			copy := comment
@@ -474,7 +500,7 @@ func resolveSubmittedReviewBound(snapshot HostedPublicationSnapshot, result Host
 	if ack == nil {
 		return result, false
 	}
-	if baseline != nil && !submittedSettlementBaseline(*baseline, result, review, *ack, provider, run) {
+	if baseline != nil && !submittedSettlementBaseline(*baseline, result, reviews, *ack, provider, run) {
 		return result, false
 	}
 	roots := []ReviewComment{}
@@ -483,6 +509,9 @@ func resolveSubmittedReviewBound(snapshot HostedPublicationSnapshot, result Host
 			continue
 		}
 		if comment.ReviewID != review.ID {
+			if latest.ID != review.ID && comment.ReviewID == latest.ID {
+				return result, false
+			}
 			if publicationActor(comment.Author, provider) && (inside(comment.CreatedAt) || inside(comment.UpdatedAt)) {
 				return result, false
 			}
@@ -511,12 +540,17 @@ func resolveSubmittedReviewBound(snapshot HostedPublicationSnapshot, result Host
 		if snapshot.ReviewComments == nil || len(roots) != 0 || !publicationCountAbsent(result) || !submittedAdditionalInventory(review, selected) {
 			return result, false
 		}
+	} else if len(reviews) == 2 {
+		if !splitSubmittedInlineCount(roots, count) {
+			return result, false
+		}
 	} else if !hostedInlineCountMatches(roots, count) {
 		return result, false
 	}
 	sort.Slice(roots, func(i, j int) bool { return roots[i].ID < roots[j].ID })
 	result.State, result.Reason = "attributed", "submitted_review_inventory_attributed"
-	result.SubmittedReview = &HostedSubmittedReview{ProviderRunID: run, Acknowledgement: *ack}
-	result.Batches, result.Roots, result.FinishedAt = []HostedReview{review}, roots, ack.UpdatedAt
+	result.SubmittedReview = &HostedSubmittedReview{ProviderRunID: run, Acknowledgement: *ack, repeatedOutside: repeatedOutside}
+	result.EligibleReviews = reviews
+	result.Batches, result.Roots, result.FinishedAt = reviews, roots, ack.UpdatedAt
 	return result, true
 }

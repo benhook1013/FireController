@@ -6,7 +6,7 @@ import "strings"
 // A complete earlier snapshot proves new review/root/run identity, not the old
 // contents of newly created roots. Their final publication boundary is instead
 // the unique terminal ACK already proven by resolveSubmittedReviewBound.
-func submittedSettlementBaseline(baseline HostedPublicationSnapshot, result HostedPublication, review HostedReview, ack IssueComment, provider Author, run string) bool {
+func submittedSettlementBaseline(baseline HostedPublicationSnapshot, result HostedPublication, reviews []HostedReview, ack IssueComment, provider Author, run string) bool {
 	if !baseline.Complete || baseline.IssueComments == nil || baseline.Reviews == nil || baseline.ReviewComments == nil || !hostedTriggerTime(baseline.ObservedAt) || !baseline.ObservedAt.Before(result.Trigger.CreatedAt) || !validPublicationSnapshot(baseline) {
 		return false
 	}
@@ -18,13 +18,17 @@ func submittedSettlementBaseline(baseline HostedPublicationSnapshot, result Host
 			return false
 		}
 	}
+	reviewIDs := make(map[int64]bool, len(reviews))
+	for _, review := range reviews {
+		reviewIDs[review.ID] = true
+	}
 	for _, old := range baseline.Reviews {
-		if old.ID == review.ID || reused(old.Author, old.Body) {
+		if reviewIDs[old.ID] || reused(old.Author, old.Body) {
 			return false
 		}
 	}
 	for _, old := range baseline.ReviewComments {
-		if old.ReviewID == review.ID || reused(old.Author, old.Body) {
+		if reviewIDs[old.ReviewID] || reused(old.Author, old.Body) {
 			return false
 		}
 	}

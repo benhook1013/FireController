@@ -329,7 +329,7 @@ func validHostedControlCapture(capture ReviewEvidenceCapture, anchor ReviewAncho
 		return updated.After(started) && !updated.After(finished)
 	}
 	if submitted := hosted.SubmittedReview; submitted != nil {
-		if hosted.PublicationID != "" || hosted.ProviderAttemptID != "" || len(hosted.ReviewIDs) != 1 || len(capture.Findings) == 0 || !controlUUID(submitted.ProviderRunID) || submitted.AcknowledgementCommentID <= 0 || submitted.AcknowledgementCommentID == hosted.TriggerCommentID {
+		if hosted.PublicationID != "" || hosted.ProviderAttemptID != "" || len(hosted.ReviewIDs) < 1 || len(hosted.ReviewIDs) > 2 || len(capture.Findings) == 0 || !controlUUID(submitted.ProviderRunID) || submitted.AcknowledgementCommentID <= 0 || submitted.AcknowledgementCommentID == hosted.TriggerCommentID {
 			return false
 		}
 	} else {
@@ -345,6 +345,8 @@ func validHostedControlCapture(capture ReviewEvidenceCapture, anchor ReviewAncho
 		reviews[id] = true
 	}
 	fingerprints := make(map[string]bool, len(capture.Findings))
+	split := hosted.SubmittedReview != nil && len(hosted.ReviewIDs) == 2
+	var firstInline, firstOutside, latestOutside bool
 	// Provenance labels may grow. The review/comment-bound source identity
 	// and location shape remain required, independent of the display label.
 	for _, finding := range capture.Findings {
@@ -353,6 +355,18 @@ func validHostedControlCapture(capture ReviewEvidenceCapture, anchor ReviewAncho
 			return false
 		}
 		fingerprints[source.Fingerprint] = true
+		if split {
+			switch {
+			case source.Kind == "inline" && source.ReviewID == hosted.ReviewIDs[0]:
+				firstInline = true
+			case source.Kind == "outside_diff" && source.ReviewID == hosted.ReviewIDs[0]:
+				firstOutside = true
+			case source.Kind == "outside_diff" && source.ReviewID == hosted.ReviewIDs[1]:
+				latestOutside = true
+			default:
+				return false
+			}
+		}
 		if source.Kind == "inline" {
 			if source.CommentID <= 0 || source.SourceKey != "hosted-comment:"+strconv.FormatInt(source.CommentID, 10)+":"+source.Fingerprint {
 				return false
@@ -361,7 +375,7 @@ func validHostedControlCapture(capture ReviewEvidenceCapture, anchor ReviewAncho
 			return false
 		}
 	}
-	return true
+	return !split || firstInline && firstOutside && latestOutside
 }
 
 func (c *Client) ReviewAdjudication(ctx context.Context, id string) (ReviewAdjudication, error) {

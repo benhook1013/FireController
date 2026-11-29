@@ -651,6 +651,29 @@ func TestReviewAdditionalEvidenceWireRetainsRealSource(t *testing.T) {
 	}
 }
 
+func TestReviewHostedSubmittedSplitEvidenceWire(t *testing.T) {
+	value := sampleHostedControlEvidence()
+	h := value.Capture.Hosted
+	h.PublicationID, h.ProviderAttemptID = "", ""
+	h.SubmittedReview = &client.ReviewHostedSubmittedReview{ProviderRunID: "33333333-3333-4333-8333-333333333333", AcknowledgementCommentID: 19}
+	last := value.Capture.Findings[2].Source
+	last.Kind, last.ReviewID, last.Side = "outside_diff", 12, ""
+	last.SourceKey = "hosted-review:12:outside_diff:" + last.Fingerprint
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := readControlEvidenceWire(t, data)
+	if err != nil || !reflect.DeepEqual(got, value) {
+		t.Fatal("split wire evidence lost its original review IDs", err)
+	}
+	last.ReviewID, last.SourceKey = 11, "hosted-review:11:outside_diff:"+last.Fingerprint
+	data, _ = json.Marshal(value)
+	if _, err = readControlEvidenceWire(t, data); err == nil {
+		t.Fatal("a second review ID without source evidence was accepted")
+	}
+}
+
 func TestReviewHostedExtensibleProvenanceLabelRead(t *testing.T) {
 	for _, kind := range []string{"additional", "provider_note_v2"} {
 		v := sampleHostedControlEvidence()
