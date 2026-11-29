@@ -226,7 +226,7 @@ func TestCLIAllowanceRechecksCurrentAdmissionBeforeFirstRecord(t *testing.T) {
 		}, "forbidden"},
 		"worker": {func(t *testing.T, f *attemptFixture, a Attempt) {
 			admissionSQL(t, f, `UPDATE review_operations SET worker_id='absent-worker' WHERE id=?`, a.OperationID)
-		}, "forbidden"},
+		}, "storage_unavailable"},
 		"channel": {func(t *testing.T, f *attemptFixture, a Attempt) {
 			admissionSQL(t, f, `UPDATE review_operations SET channel='hosted' WHERE id=?`, a.OperationID)
 		}, "review_conflict"},

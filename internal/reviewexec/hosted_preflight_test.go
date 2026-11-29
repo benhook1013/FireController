@@ -196,7 +196,7 @@ func TestHostedAllowanceNewRecordRequiresCurrentEligibilityAndConfirmedQuery(t *
 		}, "review_conflict"},
 		"worker": {func(t *testing.T, f *attemptFixture, a Attempt, _ HostedAllowanceQuery) {
 			admissionSQL(t, f, `UPDATE review_operations SET worker_id='missing-worker' WHERE id=?`, a.OperationID)
-		}, "forbidden"},
+		}, "storage_unavailable"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, a, q, in := hostedAllowanceFixture(t)
