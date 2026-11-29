@@ -221,10 +221,9 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 	// Match the closed canonical acceptance shapes without parsing untrusted
 	// payloads. Channel and worker are restricted to JSON-safe native IDs,
 	// so SQLite json_object emits the same bytes as selectionRequestedEvent.
-	// Compare parsed times, not RFC3339 text with variable fractional precision.
-	// For rows with no acceptance event, millisecond ties conservatively fence.
 	// Event sequence is the durable acceptance order even if the wall clock
-	// moves backwards. Missing acceptance evidence is not permission to retry.
+	// moves backwards. Legacy eventless rows stay readable, but their
+	// timestamps cannot prove same-channel precedence for automatic recovery.
 	var accepted int64
 	err := tx.QueryRowContext(ctx, `SELECT sequence FROM events WHERE project_id=? AND resource_id=? AND event_type='review.selection_requested' AND revision=1 ORDER BY sequence DESC LIMIT 1`, r.ProjectID, r.ID).Scan(&accepted)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -236,10 +235,9 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 	var superseded bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM review_selections s WHERE s.project_id=? AND s.channel=? AND s.id<>?
- AND (typeof(s.created_at)<>'text' OR length(s.created_at)<19 OR substr(s.created_at,11,1) NOT IN ('T',' ') OR julianday(s.created_at) IS NULL OR julianday(s.created_at)>=julianday(?))
  AND NOT EXISTS(SELECT 1 FROM events e WHERE e.project_id=s.project_id AND e.resource_id=s.id AND e.event_type='review.selection_requested' AND e.revision=1)
 ) OR EXISTS(
- SELECT 1 FROM review_operations o WHERE o.project_id=? AND o.channel=? AND (typeof(o.created_at)<>'text' OR length(o.created_at)<19 OR substr(o.created_at,11,1) NOT IN ('T',' ') OR julianday(o.created_at) IS NULL OR julianday(o.created_at)>=julianday(?))
+ SELECT 1 FROM review_operations o WHERE o.project_id=? AND o.channel=?
  AND NOT EXISTS(SELECT 1 FROM events e WHERE e.project_id=o.project_id AND e.resource_id=o.id AND e.event_type='review.requested' AND e.revision=1)
 ) OR EXISTS(
  SELECT 1 FROM events e JOIN review_selections s ON s.project_id=e.project_id AND s.id=e.resource_id
@@ -269,6 +267,6 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
      AND (SELECT count(*) FROM events witness WHERE witness.project_id=parent.project_id AND witness.resource_id=parent.id
           AND witness.event_type='review.selection_requested' AND witness.revision=1)=1
  )
-)`, r.ProjectID, r.Channel, r.ID, r.CreatedAt, r.ProjectID, r.Channel, r.CreatedAt, r.ProjectID, accepted, r.Channel, r.ProjectID, accepted, r.Channel).Scan(&superseded)
+)`, r.ProjectID, r.Channel, r.ID, r.ProjectID, r.Channel, r.ProjectID, accepted, r.Channel, r.ProjectID, accepted, r.Channel).Scan(&superseded)
 	return superseded, err
 }
