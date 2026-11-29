@@ -39,6 +39,7 @@ func (s *Store) read(ctx context.Context, scope Scope, permission string, fn fun
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	s.readerPool.observe(parent, s.db, time.Now())
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil {
 			return &readAdmissionOverload{storageError(err)}

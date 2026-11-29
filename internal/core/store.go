@@ -52,6 +52,7 @@ type Store struct {
 	eventCount       int
 	principalWaiters map[string]int
 	workerContact    workerContactState
+	readerPool       readerPoolReport
 
 	schemaMigrationTimeout time.Duration
 }
@@ -120,7 +121,9 @@ func Open(ctx context.Context, dataDir string, options ...OpenOption) (*Store, e
 		_ = writer.Close()
 		return nil, Fail("storage_unavailable", "The database could not be opened.", 500)
 	}
-	s.db.SetMaxOpenConns(4)
+	s.db.SetMaxOpenConns(ReaderPoolSize)
+	// Keep warm connections: the default of two idle would reopen the rest.
+	s.db.SetMaxIdleConns(ReaderPoolSize)
 	if err = s.db.PingContext(ctx); err != nil {
 		_ = s.Close()
 		return nil, storageError(err)
