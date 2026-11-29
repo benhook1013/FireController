@@ -14,17 +14,19 @@ import (
 // PolicyConfiguration is an explicit project preference, not a provider quota.
 // A zero MaxReviewFiles adds no project ceiling and asserts no provider limit.
 type PolicyConfiguration struct {
-	ExpectedRevision *int64         `json:"expected_revision"`
-	RequiredChannels []string       `json:"required_channels"`
-	MaxReviewFiles   int64          `json:"max_review_files"`
-	RoundDefaults    *RoundDefaults `json:"round_defaults,omitempty"`
+	ExpectedRevision               *int64         `json:"expected_revision"`
+	RequiredChannels               []string       `json:"required_channels"`
+	MaxReviewFiles                 int64          `json:"max_review_files"`
+	RoundDefaults                  *RoundDefaults `json:"round_defaults,omitempty"`
+	BlockReviewsOnIncomingFindings bool           `json:"block_reviews_on_incoming_findings,omitempty"`
 }
 
 // Policy omits the previous-revision assertion from the current stored values.
 type Policy struct {
-	RequiredChannels []string       `json:"required_channels"`
-	MaxReviewFiles   int64          `json:"max_review_files"`
-	RoundDefaults    *RoundDefaults `json:"round_defaults,omitempty"`
+	RequiredChannels               []string       `json:"required_channels"`
+	MaxReviewFiles                 int64          `json:"max_review_files"`
+	RoundDefaults                  *RoundDefaults `json:"round_defaults,omitempty"`
+	BlockReviewsOnIncomingFindings bool           `json:"block_reviews_on_incoming_findings,omitempty"`
 }
 
 type PolicyRecord struct {
@@ -74,7 +76,7 @@ func (e *Engine) ConfigurePolicy(ctx context.Context, scope core.Scope, key stri
 		return nil, invalid()
 	}
 	input = clonePolicyConfiguration(input)
-	policy := Policy{RequiredChannels: input.RequiredChannels, MaxReviewFiles: input.MaxReviewFiles, RoundDefaults: input.RoundDefaults}
+	policy := Policy{RequiredChannels: input.RequiredChannels, MaxReviewFiles: input.MaxReviewFiles, RoundDefaults: input.RoundDefaults, BlockReviewsOnIncomingFindings: input.BlockReviewsOnIncomingFindings}
 	if !identifier.MatchString(scope.ProjectID) || input.ExpectedRevision == nil || *input.ExpectedRevision < 0 || *input.ExpectedRevision == math.MaxInt64 || !validPolicy(policy) {
 		return nil, invalid()
 	}

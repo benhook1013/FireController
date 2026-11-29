@@ -264,56 +264,64 @@ func TestExplicitOrderFinalGuardRetainsTargetGuardsBothChannels(t *testing.T) {
 func TestExplicitOrderIncomingRoutesGuardEveryDirectBoundary(t *testing.T) {
 	for _, channel := range []string{"cli", "hosted"} {
 		for _, allow := range []bool{false, true} {
-			for _, phase := range []string{"enqueue", "prepare", "admit", "dispatch", "dirty"} {
-				t.Run(fmt.Sprintf("%s/%t/%s", channel, allow, phase), func(t *testing.T) {
-					hostedAdmissionNoHTTP(t)
-					f, source, id := routeFixture(t, 1)
-					adjudicationComplete(t, f, source)
-					var a Attempt
-					if phase != "enqueue" {
-						a = f.start(t, attemptProject, explicitOrderEnqueue(t, f, "route-target", channel, allow, 2))
-						if phase == "dispatch" || phase == "dirty" {
-							a = explicitOrderAdmit(t, f, a, channel)
+			for _, blockIncoming := range []bool{false, true} {
+				for _, phase := range []string{"enqueue", "prepare", "admit", "dispatch", "dirty"} {
+					t.Run(fmt.Sprintf("%s/override=%t/block=%t/%s", channel, allow, blockIncoming, phase), func(t *testing.T) {
+						hostedAdmissionNoHTTP(t)
+						f, source, id := routeFixture(t, 1)
+						if blockIncoming {
+							setIncomingRouteReviewHold(t, f, true)
 						}
-					}
-					route := routeCreate(t, f, id, "late-target-route", routeRequest(0, 0, 4))
-					if phase == "dirty" {
-						admissionSQL(t, f, `UPDATE review_finding_route_revisions SET body_json='{}' WHERE route_id=? AND revision=1`, route.ID)
-					}
-					before := routeState(t, f, source)
-					var err error
-					switch phase {
-					case "enqueue":
-						request := explicitOrderRequest(channel, allow)
-						request.ExpectedConfigurationRevision = 2
-						_, err = f.e.Enqueue(t.Context(), f.scope(t, attemptProject, f.writer, false), "route-target", request)
-					case "prepare":
-						_, err = f.e.ExecutionContext(t.Context(), attemptProject, a.OperationID)
-					case "admit":
-						intent := ""
-						if channel == "hosted" {
-							intent, _ = reviewprovider.HostedTriggerBody(reviewprovider.HostedTriggerIntent{OperationID: a.OperationID, AttemptID: a.ID, HeadSHA: strings.Repeat("a", 40)})
+						adjudicationComplete(t, f, source)
+						var a Attempt
+						if phase != "enqueue" {
+							a = f.start(t, attemptProject, explicitOrderEnqueue(t, f, "route-target", channel, allow, 2))
+							if phase == "dispatch" || phase == "dirty" {
+								a = explicitOrderAdmit(t, f, a, channel)
+							}
 						}
-						_, err = f.e.Admit(t.Context(), attemptProject, a.ID, a.Revision, explicitOrderAnchor(), intent)
-					default:
-						err = f.e.VerifyAction(t.Context(), attemptProject, a.ID, a.Revision)
-					}
-					if phase == "dirty" {
-						attemptCode(t, err, "storage_unavailable")
-					} else {
-						attemptCode(t, err, "review_held")
-						var failure *core.Error
-						if !errors.As(err, &failure) || !reflect.DeepEqual(failure.Details, map[string]string{"reason": "routed_findings_pending"}) {
-							t.Fatal("wrong route hold", err)
+						route := routeCreate(t, f, id, "late-target-route", routeRequest(0, 0, 4))
+						if phase == "dirty" {
+							admissionSQL(t, f, `UPDATE review_finding_route_revisions SET body_json='{}' WHERE route_id=? AND revision=1`, route.ID)
 						}
-						if phase == "prepare" && preparationReason(PreparationFailureAt("execution_context", err)) != "routed_findings_pending" {
-							t.Fatal("preparation lost the incoming route refusal")
+						before := routeState(t, f, source)
+						var err error
+						switch phase {
+						case "enqueue":
+							request := explicitOrderRequest(channel, allow)
+							request.ExpectedConfigurationRevision = 2
+							_, err = f.e.Enqueue(t.Context(), f.scope(t, attemptProject, f.writer, false), "route-target", request)
+						case "prepare":
+							_, err = f.e.ExecutionContext(t.Context(), attemptProject, a.OperationID)
+						case "admit":
+							intent := ""
+							if channel == "hosted" {
+								intent, _ = reviewprovider.HostedTriggerBody(reviewprovider.HostedTriggerIntent{OperationID: a.OperationID, AttemptID: a.ID, HeadSHA: strings.Repeat("a", 40)})
+							}
+							_, err = f.e.Admit(t.Context(), attemptProject, a.ID, a.Revision, explicitOrderAnchor(), intent)
+						default:
+							err = f.e.VerifyAction(t.Context(), attemptProject, a.ID, a.Revision)
 						}
-					}
-					if routeState(t, f, source) != before {
-						t.Fatal("held direct request changed route/journal/evidence state")
-					}
-				})
+						if phase == "dirty" {
+							attemptCode(t, err, "storage_unavailable")
+						} else if blockIncoming {
+							attemptCode(t, err, "review_held")
+							var failure *core.Error
+							if !errors.As(err, &failure) || !reflect.DeepEqual(failure.Details, map[string]string{"reason": "routed_findings_pending"}) {
+								t.Fatal("wrong route hold", err)
+							}
+							if phase == "prepare" && preparationReason(PreparationFailureAt("execution_context", err)) != "routed_findings_pending" {
+								t.Fatal("preparation lost the incoming route refusal")
+							}
+						}
+						if !blockIncoming && phase != "dirty" && err != nil {
+							t.Fatal("default policy stopped a review with an incoming route", err)
+						}
+						if (blockIncoming || phase == "dirty") && routeState(t, f, source) != before {
+							t.Fatal("held direct request changed route/journal/evidence state")
+						}
+					})
+				}
 			}
 		}
 	}

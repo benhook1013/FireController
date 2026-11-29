@@ -20,7 +20,7 @@ func (f evaluatedFront) holdsPull(number int64) bool {
 	return number != 0 && f.state == "held" && f.plan != nil && f.plan.Pull.Number == number
 }
 
-func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan) (evaluatedFront, error) {
+func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, policy Policy) (evaluatedFront, error) {
 	if plan.schedulingPaused {
 		control, err := readPullScheduling(ctx, q, r.ProjectID, plan.Pull.Number)
 		if err != nil {
@@ -63,7 +63,7 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 		}
 		return evaluatedFront{}, err
 	}
-	if pending > 0 {
+	if policy.BlockReviewsOnIncomingFindings && pending > 0 {
 		return evaluatedFront{state: "held", reason: "routed_findings_pending", plan: plan}, nil
 	}
 	state, err := channelProgress(ctx, q, r.ProjectID, repo, plan.Pull.Number, r.Channel)
@@ -105,8 +105,8 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 
 // evaluateCandidatePlan shares source-identity checks with lane diagnostics.
 // Ancestor review sufficiency is not permission to review a child's pinned diff.
-func (e *Engine) evaluateCandidatePlan(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, byNumber map[int64]*SourcePlan) (evaluatedFront, error) {
-	return evaluateCandidateLocalState(plan, byNumber, func(p *SourcePlan) (evaluatedFront, error) { return e.evaluateFrontPlan(ctx, q, r, repo, p) })
+func (e *Engine) evaluateCandidatePlan(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, byNumber map[int64]*SourcePlan, policy Policy) (evaluatedFront, error) {
+	return evaluateCandidateLocalState(plan, byNumber, func(p *SourcePlan) (evaluatedFront, error) { return e.evaluateFrontPlan(ctx, q, r, repo, p, policy) })
 }
 
 func evaluateCandidateLocalState(plan *SourcePlan, byNumber map[int64]*SourcePlan, evaluate func(*SourcePlan) (evaluatedFront, error)) (evaluatedFront, error) {
@@ -147,6 +147,10 @@ func evaluateCandidateLocalState(plan *SourcePlan, byNumber map[int64]*SourcePla
 }
 
 func (e *Engine) evaluateFront(ctx context.Context, q *sql.Tx, r Run, repo int64, prefix []SourcePlan, complete bool) (evaluatedFront, error) {
+	policy, err := readPolicy(ctx, q, r.ProjectID)
+	if err != nil {
+		return evaluatedFront{}, err
+	}
 	byNumber := map[int64]*SourcePlan{}
 	for i := range prefix {
 		byNumber[prefix[i].Pull.Number] = &prefix[i]
@@ -154,7 +158,7 @@ func (e *Engine) evaluateFront(ctx context.Context, q *sql.Tx, r Run, repo int64
 	var firstHeld *evaluatedFront
 	for i := range prefix {
 		plan := &prefix[i]
-		result, err := e.evaluateCandidatePlan(ctx, q, r, repo, plan, byNumber)
+		result, err := e.evaluateCandidatePlan(ctx, q, r, repo, plan, byNumber, policy.Policy)
 		if err == nil {
 			traceDecision(ctx, plan.Pull.Number, plan.Pull.HeadSHA, result.state, result.reason, result.blockingPull)
 		}

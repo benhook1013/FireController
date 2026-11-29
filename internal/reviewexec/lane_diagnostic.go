@@ -78,7 +78,8 @@ func (e *Engine) ReadLaneDiagnostic(ctx context.Context, scope core.Scope, chann
 		}
 		// Integrated policy has no per-channel pause field; execution and PR
 		// scheduling own those controls. Preserve the configured-policy read.
-		if _, err := readPolicy(ctx, tx, scope.ProjectID); err != nil {
+		policy, err := readPolicy(ctx, tx, scope.ProjectID)
+		if err != nil {
 			return err
 		}
 		frame, found, err := readFrontFrame(ctx, tx, scope.ProjectID, channel)
@@ -124,7 +125,7 @@ func (e *Engine) ReadLaneDiagnostic(ctx context.Context, scope core.Scope, chann
 			if state, ok := local[plan.Pull.Number]; ok {
 				return state, nil
 			}
-			state, err := e.evaluateFrontPlan(ctx, tx, r, repository, plan)
+			state, err := e.evaluateFrontPlan(ctx, tx, r, repository, plan, policy.Policy)
 			if err == nil {
 				local[plan.Pull.Number] = state
 			}

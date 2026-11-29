@@ -7,14 +7,14 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
-// Receiving obligations belong to the target regardless of queue scheduling.
-// The indexed owner refuses dirty authority instead of treating it as empty.
-func requireIncomingRoutesClear(ctx context.Context, tx *sql.Tx, project string, pull int64) error {
+// The indexed owner refuses dirty route authority. Valid open routes only
+// stop a review start when the project's policy opts into that hold.
+func checkIncomingRoutesForReview(ctx context.Context, tx *sql.Tx, project string, pull int64, policy Policy) error {
 	pending, err := pendingIncomingRoutes(ctx, tx, project, pull)
 	if err != nil {
 		return err
 	}
-	if pending > 0 {
+	if policy.BlockReviewsOnIncomingFindings && pending > 0 {
 		return &core.Error{Code: "review_held", Message: "Resolve incoming routed findings before requesting another review.", Status: 409, Details: map[string]string{"reason": "routed_findings_pending"}}
 	}
 	return nil

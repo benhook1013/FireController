@@ -30,7 +30,7 @@ func TestHostedLookaheadKeepsAncestorFindingsAndOwnGuard(t *testing.T) {
 			childPlan.ParentPullNumber, childPlan.ParentSHA = 2, parent.Pull.HeadSHA
 			before := adjudicationState(t, f, prior)
 			if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-				own, err := f.e.evaluateFrontPlan(ctx, tx, Run{ProjectID: attemptProject, Channel: "hosted"}, 801, &parent)
+				own, err := f.e.evaluateFrontPlan(ctx, tx, Run{ProjectID: attemptProject, Channel: "hosted"}, 801, &parent, Policy{})
 				if err != nil || own.state != "held" || own.reason != "review_evidence_pending" {
 					t.Fatalf("own unresolved evidence no longer holds: %+v %v", own, err)
 				}

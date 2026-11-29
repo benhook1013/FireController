@@ -65,9 +65,6 @@ func (e *Engine) executionContext(ctx context.Context, tx *sql.Tx, operation Ope
 	if err := requireSourceObligationsClear(ctx, tx, operation.ProjectID, operation.PullNumber); err != nil {
 		return ExecutionContext{}, err
 	}
-	if err := requireIncomingRoutesClear(ctx, tx, operation.ProjectID, operation.PullNumber); err != nil {
-		return ExecutionContext{}, err
-	}
 	configuration, revision, err := readConfiguration(ctx, tx, operation.ProjectID)
 	if err != nil {
 		return ExecutionContext{}, err
@@ -101,6 +98,9 @@ func (e *Engine) executionContext(ctx context.Context, tx *sql.Tx, operation Ope
 	}
 	if reason != "" {
 		return ExecutionContext{}, policyAdmissionConflict()
+	}
+	if err := checkIncomingRoutesForReview(ctx, tx, operation.ProjectID, operation.PullNumber, policy.Policy); err != nil {
+		return ExecutionContext{}, err
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, operation.ProjectID).Scan(&result.RepositoryID); err != nil {
 		return ExecutionContext{}, err

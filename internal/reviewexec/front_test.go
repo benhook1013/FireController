@@ -294,6 +294,7 @@ func frontMergedPull() reviews.PullInput { p := projectionPull(1); p.State = "me
 
 func TestFrontsEvaluatorIncomingRouteAndPendingEvidenceNamesBlocker(t *testing.T) {
 	f, sourceID := runRouteSetup(t)
+	setIncomingRouteReviewHold(t, f, true)
 	routeCreate(t, f, sourceID, "front-incoming-route", routeRequest(0, 0, 4))
 	plans := []SourcePlan{{Repository: reviewprovider.Repository{ID: 801}, Pull: reviewprovider.Pull{RepositoryID: 801, Number: 4, State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main"}, ParentSHA: strings.Repeat("b", 40), ObservedAt: stamp()}}
 	if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {

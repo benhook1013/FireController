@@ -85,10 +85,10 @@ func TestProjectOwnerSDKManagementAndSelectedWorker(t *testing.T) {
 	identity := profile.Context{Profile: "owner", ServerURL: server.URL, InstanceID: f.store.InstanceID(), ProjectID: f.project, WorkerID: f.sender}
 	session := reviewControlsStdio(t, profiles(t, map[string]profile.Context{"owner": identity}, tokenFile), "owner")
 	var policy client.ReviewRequestReceipt
-	decodeResult(t, call(t, session, "review_policy_configure", map[string]any{"expected_revision": 0, "required_channels": []string{"cli", "hosted"}, "max_review_files": 100, "round_defaults": map[string]any{"hosted": map[string]any{"minimum": 2, "maximum": 5}, "cli": map[string]any{"minimum": 0, "maximum": 8}}, "idempotency_key": "policy"}), &policy)
+	decodeResult(t, call(t, session, "review_policy_configure", map[string]any{"expected_revision": 0, "required_channels": []string{"cli", "hosted"}, "max_review_files": 100, "block_reviews_on_incoming_findings": true, "round_defaults": map[string]any{"hosted": map[string]any{"minimum": 2, "maximum": 5}, "cli": map[string]any{"minimum": 0, "maximum": 8}}, "idempotency_key": "policy"}), &policy)
 	var current client.ReviewPolicyRecord
 	decodeResult(t, call(t, session, "review_policy_read", nil), &current)
-	if current.Revision != policy.Revision || current.Policy.MaxReviewFiles != 100 || current.Policy.RoundDefaults == nil || current.Policy.RoundDefaults.Hosted.Maximum != 5 || current.Policy.RoundDefaults.CLI.Maximum != 8 {
+	if current.Revision != policy.Revision || current.Policy.MaxReviewFiles != 100 || !current.Policy.BlockReviewsOnIncomingFindings || current.Policy.RoundDefaults == nil || current.Policy.RoundDefaults.Hosted.Maximum != 5 || current.Policy.RoundDefaults.CLI.Maximum != 8 {
 		t.Fatal(current)
 	}
 	var configured client.ReviewRequestReceipt

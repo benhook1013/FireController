@@ -314,9 +314,6 @@ func (e *Engine) Admit(ctx context.Context, project, id string, expectedRevision
 		if err := requireSourceObligationsClear(ctx, tx, project, o.PullNumber); err != nil {
 			return err
 		}
-		if err := requireIncomingRoutesClear(ctx, tx, project, o.PullNumber); err != nil {
-			return err
-		}
 		var repositoryID int64
 		if err = tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repositoryID); err != nil {
 			return err
@@ -346,12 +343,15 @@ func (e *Engine) Admit(ctx context.Context, project, id string, expectedRevision
 		if !ok || e.validateConfiguration(c) != nil || capability.Provider != a.Provider || capability.Account != a.Account || capability.Fingerprint != o.CapabilityFingerprint {
 			return conflict()
 		}
-		_, reason, err := boundPolicy(ctx, tx, o)
+		policy, reason, err := boundPolicy(ctx, tx, o)
 		if err != nil {
 			return err
 		}
 		if reason != "" {
 			return policyAdmissionConflict()
+		}
+		if err := checkIncomingRoutesForReview(ctx, tx, project, o.PullNumber, policy.Policy); err != nil {
+			return err
 		}
 		if _, err := admitRoundControl(ctx, tx, o); err != nil {
 			return err

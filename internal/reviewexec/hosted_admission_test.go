@@ -211,6 +211,7 @@ func TestOutgoingRouteReleasesSourceReviewAndKeepsReceiverHold(t *testing.T) {
 			} else {
 				f, prior, evidence, _ = hostedComparisonFixture(t, false)
 			}
+			setIncomingRouteReviewHold(t, f, true)
 			adjudicationComplete(t, f, prior)
 			route := routeCreate(t, f, evidence, "outgoing-to-receiver", routeRequest(0, 0, 4))
 			routeDecision(t, f, route.ID, "receiver-owns-open-fix", 1, "accepted")

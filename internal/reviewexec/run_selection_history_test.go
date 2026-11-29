@@ -254,7 +254,7 @@ func TestRunSelectionPausedActualParentsStillAcquired(t *testing.T) {
 					}
 					if plan.Pull.Number == 2 {
 						err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-							own, err := f.e.evaluateFrontPlan(ctx, tx, Run{ProjectID: attemptProject, Channel: channel}, 801, &plan)
+							own, err := f.e.evaluateFrontPlan(ctx, tx, Run{ProjectID: attemptProject, Channel: channel}, 801, &plan, Policy{})
 							if err == nil && (own.state != "held" || own.reason != "pull_scheduling_paused") {
 								t.Fatal("ancestor's own pause no longer holds", own)
 							}

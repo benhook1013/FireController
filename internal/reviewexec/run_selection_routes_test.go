@@ -21,6 +21,25 @@ func runRouteSetup(t *testing.T) (*attemptFixture, string) {
 	return f, sourceID
 }
 
+func setIncomingRouteReviewHold(t *testing.T, f *attemptFixture, block bool) {
+	t.Helper()
+	scope := f.scope(t, attemptProject, f.admin, true)
+	current, err := f.e.ReadPolicy(t.Context(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := PolicyConfiguration{
+		ExpectedRevision:               &current.Revision,
+		RequiredChannels:               current.Policy.RequiredChannels,
+		MaxReviewFiles:                 current.Policy.MaxReviewFiles,
+		RoundDefaults:                  current.Policy.RoundDefaults,
+		BlockReviewsOnIncomingFindings: block,
+	}
+	if _, err := f.e.ConfigurePolicy(t.Context(), scope, fmt.Sprintf("incoming-hold-%d", current.Revision), input); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func runRouteQueue(t *testing.T, f *attemptFixture, queue []int64) {
 	t.Helper()
 	revision := int64(2)
@@ -36,6 +55,7 @@ func TestRunSelectionReceivingRoutesHoldCoveredOrClosedFront(t *testing.T) {
 	for _, closed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "covered", true: "closed"}[closed], func(t *testing.T) {
 			f, sourceID := runRouteSetup(t)
+			setIncomingRouteReviewHold(t, f, true)
 			route := routeCreate(t, f, sourceID, "incoming-selection-route", routeRequest(0, 0, 4))
 			// The routed source is outside the selected queue. Its receiving
 			// obligation still belongs to the covered/finished front.
@@ -76,8 +96,21 @@ func TestRunSelectionReceivingRoutesHoldCoveredOrClosedFront(t *testing.T) {
 	}
 }
 
-func TestRunSelectionReceivingRouteArrivingDuringSourcePreventsChild(t *testing.T) {
+func TestRunSelectionReceivingRouteArrivingDuringSourceUsesProjectPolicy(t *testing.T) {
+	t.Run("default allows selection", func(t *testing.T) {
+		runSelectionWithLateReceivingRoute(t, false)
+	})
+	t.Run("opt-in holds selection", func(t *testing.T) {
+		runSelectionWithLateReceivingRoute(t, true)
+	})
+}
+
+func runSelectionWithLateReceivingRoute(t *testing.T, block bool) {
+	t.Helper()
 	f, sourceID := runRouteSetup(t)
+	if block {
+		setIncomingRouteReviewHold(t, f, true)
+	}
 	runRouteQueue(t, f, []int64{2, 4, 6})
 	r, _ := selectionEnqueue(t, f, "late-receiving-route", "cli", nil)
 	var routeOnce sync.Once
@@ -101,7 +134,14 @@ func TestRunSelectionReceivingRouteArrivingDuringSourcePreventsChild(t *testing.
 	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_operations`).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
-	if got.State != "held" || got.Reason != "routed_findings_pending" || got.OperationID != "" || after != before || reader.calls.Load() != 4 {
-		t.Fatal("final selection transaction missed incoming route", got, before, after, reader.calls.Load())
+	if block {
+		if got.State != "held" || got.Reason != "routed_findings_pending" || got.OperationID != "" || after != before {
+			t.Fatal("final selection transaction missed incoming route", got, before, after)
+		}
+	} else if got.State != "selected" || got.OperationID == "" || after != before+1 {
+		t.Fatal("incoming route stopped selection by default", got, before, after)
+	}
+	if reader.calls.Load() != 4 {
+		t.Fatal("unexpected source read count", reader.calls.Load())
 	}
 }
