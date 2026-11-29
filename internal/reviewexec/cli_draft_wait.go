@@ -231,6 +231,9 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 	if matching != 1 {
 		return Operation{}, false, waitUnavailable()
 	}
+	if scheduling && reason == cliPauseNoStartReason {
+		return historicalCLIPauseBeforeStart(ctx, q, o, a)
+	}
 	draft := reason == cliDraftWait
 	if !draft && !(scheduling && (reason == "pull_scheduling_paused" || reason == "automation_authorization_changed" || reason == "automatic_scheduling_unavailable")) {
 		return Operation{}, false, nil

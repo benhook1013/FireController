@@ -20,12 +20,29 @@ func TestSchedulingBoundaryExistingChildAndUnselectedOwnership(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := schedulingEventSnapshotFixture(t)
-			const settings = `{"automatic_hosted":true}`
-			if _, err := tx.ExecContext(t.Context(), `INSERT INTO events(project_id,resource_id,event_type,revision,actor_id,payload_json) VALUES
-			 ('test-project','test-project','review.scheduling_updated',1,'test-actor',?),
-			 ('test-project','test-project','review.scheduling_updated',2,?,?),
-			 ('test-project','test-project','review.scheduling_updated',3,'test-actor',?)`, settings, tc.intermediate, settings, settings); err != nil {
-				t.Fatal(err)
+			const settings = `{"automatic_hosted":true,"automatic_cli":false,"hosted_basis_revision":1,"cli_basis_revision":1}`
+			const insert = `INSERT INTO events(project_id,resource_id,event_type,revision,actor_id,payload_json,created_at) VALUES ('test-project','test-project',?,?,?,?,?)`
+			at := stamp()
+			for i, actor := range []string{"test-actor", tc.intermediate, "test-actor"} {
+				revision := int64(i + 1)
+				generation := int64(1)
+				if tc.intermediate != "test-actor" {
+					generation = revision
+				}
+				if _, err := tx.ExecContext(t.Context(), insert, "review.scheduling_updated", revision, actor, settings, at); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(t.Context(), insert, schedulingAuthorityBoundEvent, revision, actor, encoded(schedulingAuthorityPayload{Generation: generation}), at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.intermediate == "test-actor" {
+				for _, stable := range []bool{false, true} {
+					got, err := schedulingAuthorityContinuity(t.Context(), tx, "test-project", "test-actor", 1, 3, stable)
+					if err != nil || got != 1 {
+						t.Fatalf("canonical authority continuity generation=%d err=%v", got, err)
+					}
+				}
 			}
 			current := schedulingRecord{Scheduling: Scheduling{ProjectID: "test-project", Revision: 3, AutomaticHosted: true}, actor: "test-actor"}
 			r := Run{ProjectID: "test-project", Channel: "hosted", State: "selecting"}

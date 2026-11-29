@@ -58,6 +58,7 @@ type Usage struct {
 	Limit            int64
 	FullCapacityInMS int64
 	RollingWindowMS  int64
+	permit           *usagePermit
 }
 
 type Capture struct {
@@ -171,16 +172,17 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 		return usage, processError("rate_limited", false)
 	}
 	r.permit = &usagePermit{workspace: keyFor(workspace), issued: r.now()}
+	usage.permit = r.permit
 	r.mu.Unlock()
 	return usage, nil
 }
 
 // RetireUsagePermit proves the exact permit still existed and was never
 // consumed by Review. A different or absent permit is left untouched.
-func (r *Runner) RetireUsagePermit(workspace reviewworkspace.Workspace) bool {
+func (r *Runner) RetireUsagePermit(workspace reviewworkspace.Workspace, usage Usage) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.permit == nil || r.permit.workspace != keyFor(workspace) {
+	if r.permit == nil || r.permit != usage.permit || r.permit.workspace != keyFor(workspace) {
 		return false
 	}
 	r.permit = nil

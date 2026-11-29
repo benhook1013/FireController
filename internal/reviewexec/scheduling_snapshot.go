@@ -248,7 +248,35 @@ const orphanPullSchedulingSelectSQL = `
 		CASE WHEN typeof(e.actor_id)='text' AND length(CAST(e.actor_id AS BLOB))<=128 THEN e.actor_id END,
 		CASE WHEN typeof(e.created_at)='text' AND length(CAST(e.created_at AS BLOB))<=64 THEN e.created_at END` + latestOrphanPullResumesSQL
 
+// Validate the entire orphan history before selecting its latest resume.
+// Materializing a control must not hide earlier unreadable event timestamps.
+func validateOrphanPullSchedulingTimes(ctx context.Context, tx *sql.Tx, scopeClause string, args ...any) error {
+	rows, err := tx.QueryContext(ctx, orphanPullSchedulingSQL+scopeClause+`)
+		SELECT CASE WHEN typeof(e.created_at)='text' AND length(CAST(e.created_at AS BLOB))<=64 THEN e.created_at END
+		FROM orphan_history o JOIN events e ON e.sequence=o.sequence`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var at sql.NullString
+		if err := rows.Scan(&at); err != nil {
+			return err
+		}
+		if !at.Valid || !roundTime(at.String) {
+			return schedulingUnavailable()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return rows.Close()
+}
+
 func validateOrphanPullSchedulingEvents(ctx context.Context, tx *sql.Tx) error {
+	if err := validateOrphanPullSchedulingTimes(ctx, tx, ""); err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, orphanPullSchedulingSQL+orphanPullSchedulingRankSQL+orphanPullSchedulingSelectSQL)
 	if err != nil {
 		return err
@@ -299,9 +327,13 @@ func editablePullScheduling(ctx context.Context, tx *sql.Tx, project string, pul
 	if err != nil || current.Revision != 0 {
 		return current, err
 	}
-	orphan, err := scanOrphanPullResume(tx.QueryRowContext(ctx, orphanPullSchedulingSQL+`
-		AND e.project_id=? AND (e.resource_id=? OR (typeof(e.resource_id)='blob' AND CAST(e.resource_id AS TEXT)=?))`+
-		orphanPullSchedulingRankSQL+orphanPullSchedulingSelectSQL, project, strconv.FormatInt(pull, 10), strconv.FormatInt(pull, 10)))
+	const scopeClause = ` AND e.project_id=? AND (e.resource_id=? OR (typeof(e.resource_id)='blob' AND CAST(e.resource_id AS TEXT)=?))`
+	pullID := strconv.FormatInt(pull, 10)
+	if err := validateOrphanPullSchedulingTimes(ctx, tx, scopeClause, project, pullID, pullID); err != nil {
+		return current, err
+	}
+	orphan, err := scanOrphanPullResume(tx.QueryRowContext(ctx, orphanPullSchedulingSQL+scopeClause+
+		orphanPullSchedulingRankSQL+orphanPullSchedulingSelectSQL, project, pullID, pullID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return current, nil
 	}

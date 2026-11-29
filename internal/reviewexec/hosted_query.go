@@ -188,6 +188,10 @@ func (e *Engine) ReadHostedAllowanceQuery(ctx context.Context, project, attemptI
 		if err != nil {
 			return err
 		}
+		o, err = historicalHostedRetainedReadOperation(ctx, tx, o, a)
+		if err != nil {
+			return err
+		}
 		result, err = readHostedQuery(ctx, tx, a, o)
 		return err
 	})

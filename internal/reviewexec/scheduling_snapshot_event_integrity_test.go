@@ -1,7 +1,9 @@
 package reviewexec
 
 import (
+	"context"
 	"database/sql"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -62,12 +64,13 @@ func TestSchedulingSnapshotRequiresNativeEventRevision(t *testing.T) {
 	}{{"integer", int64(1), true}, {"real", float64(1), false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := schedulingEventSnapshotFixture(t)
-			_, err := tx.ExecContext(t.Context(), `INSERT INTO events(project_id,resource_id,event_type,revision,actor_id,payload_json)
-				VALUES ('test-project','2','review.pull_scheduling_updated',?,'test-actor','{"pull_number":2,"paused":true}')`, tc.revision)
+			at := stamp()
+			_, err := tx.ExecContext(t.Context(), `INSERT INTO events(project_id,resource_id,event_type,revision,actor_id,payload_json,created_at)
+				VALUES ('test-project','2','review.pull_scheduling_updated',?,'test-actor','{"pull_number":2,"paused":true}',?)`, tc.revision, at)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := tx.ExecContext(t.Context(), `INSERT INTO review_pull_scheduling VALUES ('test-project',2,1,1,'','test-actor',?)`, stamp()); err != nil {
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO review_pull_scheduling VALUES ('test-project',2,1,1,'','test-actor',?)`, at); err != nil {
 				t.Fatal(err)
 			}
 			err = ValidateSchedulingSnapshot(t.Context(), tx)
@@ -86,16 +89,17 @@ func TestSchedulingSnapshotRequiresNativeEventRevision(t *testing.T) {
 // one's newest event must remain attached to its own represented control.
 func TestSchedulingSnapshotPullEventStreamKeepsProjectIdentity(t *testing.T) {
 	tx := schedulingEventSnapshotFixture(t)
+	at := stamp()
 	if _, err := tx.ExecContext(t.Context(), `INSERT INTO review_pull_scheduling VALUES
 		('test-project',2,2,0,'','test-actor',?),
-		('other-project',2,1,1,'','other-actor',?)`, stamp(), stamp()); err != nil {
+		('other-project',2,1,1,'','other-actor',?)`, at, at); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tx.ExecContext(t.Context(), `INSERT INTO events(project_id,resource_id,event_type,revision,actor_id,payload_json) VALUES
-		('test-project','2','review.pull_scheduling_updated',1,'test-actor','{"pull_number":2,"paused":true}'),
-		('other-project','2','review.pull_scheduling_updated',1,'other-actor','{"pull_number":2,"paused":true}'),
-		('test-project','2','review.pull_scheduling_updated',2,'test-actor','{"pull_number":2,"paused":false}'),
-		('other-project','2','ordinary.event',9,'other-actor','{}')`); err != nil {
+	if _, err := tx.ExecContext(t.Context(), `INSERT INTO events(project_id,resource_id,event_type,revision,actor_id,payload_json,created_at) VALUES
+		('test-project','2','review.pull_scheduling_updated',1,'test-actor','{"pull_number":2,"paused":true}',?),
+		('other-project','2','review.pull_scheduling_updated',1,'other-actor','{"pull_number":2,"paused":true}',?),
+		('test-project','2','review.pull_scheduling_updated',2,'test-actor','{"pull_number":2,"paused":false}',?),
+		('other-project','2','ordinary.event',9,'other-actor','{}',?)`, at, at, at, at); err != nil {
 		t.Fatal(err)
 	}
 	if err := ValidateSchedulingSnapshot(t.Context(), tx); err != nil {
@@ -211,4 +215,32 @@ func TestOrphanResumeReadsRevisionWithSQLiteIntegerAffinity(t *testing.T) {
 		t.Fatal(err)
 	}
 	attemptCode(t, validateOrphanPullSchedulingEvent(tx.QueryRowContext(t.Context(), query, stamp(), 2)), "storage_unavailable")
+}
+
+func TestAutomaticGrantPrefixPreservesOrdinaryGrantsAndPausedOmission(t *testing.T) {
+	f := schedulingFixture(t)
+	roundGrant(t, f, 2, "hosted", 0, 2, 4, "ordinary-hosted-grant")
+	cfg := Configuration{Queue: []int64{2, 4}}
+	check := func(hosted, cli []int64) {
+		t.Helper()
+		err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			for channel, want := range map[string][]int64{"hosted": hosted, "cli": cli} {
+				limit, blocked, err := f.e.automaticQueuedPrefixBounds(ctx, tx, attemptProject, cfg, channel)
+				if err != nil || blocked || limit != len(cfg.Queue) {
+					t.Fatalf("prefix %s = %d,%v,%v", channel, limit, blocked, err)
+				}
+				got, err := readAutomaticGrantRevisions(ctx, tx, attemptProject, channel, cfg.Queue[:limit])
+				if err != nil || !slices.Equal(got, want) {
+					t.Fatalf("%s grant revisions = %v,%v; want %v", channel, got, err, want)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check([]int64{1, -1}, []int64{-1, -1})
+	schedulingPause(t, f, 2, 0, true)
+	check([]int64{-2, -1}, []int64{-2, -1})
 }

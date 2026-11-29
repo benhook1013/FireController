@@ -117,6 +117,7 @@ func settleOwnedCLIWithinWindows(ctx context.Context, settle func(context.Contex
 // returning a proven terminal result; unresolved outcomes return uncertain.
 type Result struct {
 	State, Reason, ExternalID string
+	cliPause                  *cliPauseNoStart
 }
 
 // Driver is an in-process operator-selected adapter, never a client-provided
@@ -1023,6 +1024,12 @@ func (e *Engine) processPendingBatchWithDraftCheck(ctx context.Context, drivers 
 		cancel()
 		progressMu.Lock()
 		defer progressMu.Unlock()
+		if err == nil && result.cliPause != nil {
+			if e.settleCLIPauseNoStart(ctx, o, a, result.cliPause) != nil {
+				return persistenceFailure()
+			}
+			return nil
+		}
 		if err != nil {
 			result = Result{State: "uncertain", Reason: "dispatch_interrupted", ExternalID: result.ExternalID}
 		}
