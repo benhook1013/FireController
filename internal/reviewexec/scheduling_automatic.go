@@ -627,8 +627,13 @@ ORDER BY q.key,o.id LIMIT 101`, string(queue), project, channel)
 			return position, nil
 		}
 		id, validID := selection.(string)
-		if selectionProject != project || !validID || !validRunID(id) {
+		if selectionProject != project {
 			return 0, schedulingUnavailable()
+		}
+		// An unreadable exact local binding cannot claim this prefix.
+		// Keep cross-project custody refusals and shared read errors hard.
+		if !validID || !validRunID(id) {
+			continue
 		}
 		r, err := readRun(ctx, tx, project, id)
 		if err != nil {
