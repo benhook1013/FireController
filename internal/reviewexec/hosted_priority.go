@@ -149,6 +149,15 @@ func (e *Engine) hostedPriorityBinding(ctx context.Context, tx *sql.Tx, o Operat
 		return false, err
 	}
 	var err error
+	if o.Channel == "cli" {
+		var dirty bool
+		if err := tx.QueryRowContext(ctx, "SELECT "+comparisonDirtyExists, o.ProjectID, o.PullNumber, o.Channel).Scan(&dirty); err != nil {
+			return false, err
+		}
+		if dirty {
+			return false, nil
+		}
+	}
 	if o.Channel == "hosted" {
 		var installed bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:reviews')`).Scan(&installed); err != nil {
@@ -176,7 +185,8 @@ func (e *Engine) hostedPriorityBinding(ctx context.Context, tx *sql.Tx, o Operat
 	// A proved mismatch removes only this candidate's priority. Its own
 	// admission remains refused, and operational storage errors still return.
 	var binding *operationSelectionBindingStateError
-	if errors.As(err, &binding) {
+	var selection *retainedSelectionStateError
+	if errors.As(err, &binding) || errors.As(err, &selection) {
 		return false, nil
 	}
 	var refusal *core.Error

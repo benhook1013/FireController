@@ -48,7 +48,7 @@ func automaticChannelContinuous(ctx context.Context, tx *sql.Tx, r Run, revision
 			return false, err
 		}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT revision,actor_id,CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END FROM events WHERE project_id=? AND event_type='review.scheduling_updated' AND resource_id=? AND revision BETWEEN ? AND ? ORDER BY revision,sequence LIMIT 10002`, r.ProjectID, r.ProjectID, revision, current.Revision)
+	rows, err := tx.QueryContext(ctx, `SELECT revision,actor_id,typeof(event_type),CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END FROM events WHERE project_id=? AND (event_type='review.scheduling_updated' OR (typeof(event_type)='blob' AND CAST(event_type AS TEXT)='review.scheduling_updated')) AND resource_id=? AND revision BETWEEN ? AND ? ORDER BY revision,sequence LIMIT 10002`, r.ProjectID, r.ProjectID, revision, current.Revision)
 	if err != nil {
 		return false, err
 	}
@@ -58,13 +58,14 @@ func automaticChannelContinuous(ctx context.Context, tx *sql.Tx, r Run, revision
 	for rows.Next() {
 		var retainedRevision any
 		var storedActor any
+		var eventType string
 		var payload sql.NullString
-		if err = rows.Scan(&retainedRevision, &storedActor, &payload); err != nil {
+		if err = rows.Scan(&retainedRevision, &storedActor, &eventType, &payload); err != nil {
 			return false, err
 		}
 		recorded, validRevision := retainedRevision.(int64)
 		actor, nativeText := storedActor.(string)
-		if !validRevision || !nativeText || !identifier.MatchString(actor) || recorded != expected ||
+		if eventType != "text" || !validRevision || !nativeText || !identifier.MatchString(actor) || recorded != expected ||
 			(!selectedChild || recorded == revision) && actor != originalActor ||
 			recorded == current.Revision && actor != current.actor {
 			return false, nil

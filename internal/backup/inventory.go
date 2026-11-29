@@ -632,7 +632,13 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			}
 			return nil, err
 		}
+	} else if err = validateAbsentSchedulingSchema(ctx, db); err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, err
 	}
+
 	if versions["worker_retirements"] > 0 {
 		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{"worker_retirements": {"table", `CREATE TABLE worker_retirements(project_id TEXT NOT NULL REFERENCES projects(id),worker_id TEXT NOT NULL,retired_at TEXT NOT NULL,actor_id TEXT NOT NULL,PRIMARY KEY(project_id,worker_id),FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id))`}}, []string{"worker_retirements"}); err != nil {
 			if contextErr := checkContext(ctx); contextErr != nil {
@@ -1696,6 +1702,25 @@ func validateExternalHostedEvidenceIndexes(ctx context.Context, db sqlReader, ve
 		seen[name] = true
 	}
 	if rows.Err() != nil || len(seen) != len(expected) {
+		return invalid()
+	}
+	return nil
+}
+
+func validateAbsentSchedulingSchema(ctx context.Context, db sqlReader) error {
+	var params []string
+	var names []any
+	for _, statement := range reviewexec.SchedulingSchemaV2SQL() {
+		fields := strings.Fields(statement)
+		if len(fields) < 3 {
+			return invalid()
+		}
+		name, _, _ := strings.Cut(fields[2], "(")
+		params = append(params, "?")
+		names = append(names, name)
+	}
+	var present bool
+	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE IN ("+strings.Join(params, ",")+"))", names...).Scan(&present); err != nil || present {
 		return invalid()
 	}
 	return nil
