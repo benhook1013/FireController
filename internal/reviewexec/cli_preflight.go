@@ -74,6 +74,30 @@ func (e *Engine) RecordCLIExhaustion(ctx context.Context, project, attemptID str
 	return e.recordCLIAllowance(ctx, project, attemptID, expectedRevision, input)
 }
 
+// Positive allowance is not a review. This marker certifies only that the
+// exact preparing attempt was refused before any allowance write.
+type unrecordedPositiveCLIAllowance struct{ error }
+
+func (e *unrecordedPositiveCLIAllowance) Unwrap() error { return e.error }
+
+func prewritePositiveCLIRefusal(err error) error {
+	var binding *operationSelectionBindingStateError
+	if err == nil || isLinkedSelectionCustodyHeld(err) || errors.As(err, &binding) || !CLIProjectHistoryRefused(err) {
+		return err
+	}
+	return &unrecordedPositiveCLIAllowance{err}
+}
+
+// CLIPreflightUnusedHandoff requires concrete driver proof that its exact
+// private permit was retired before a review was authorized.
+func CLIPreflightUnusedHandoff(err error, retire func() bool, release func()) error {
+	var refused *unrecordedPositiveCLIAllowance
+	if !errors.As(err, &refused) || retire == nil || !retire() {
+		return err
+	}
+	return &CLIPreparationHandoff{recovery: &PreparationRecoveryError{Err: err}, release: release}
+}
+
 func (e *Engine) recordCLIAllowance(ctx context.Context, project, attemptID string, expectedRevision int64, input CLIAllowanceObservation) error {
 	if !identifier.MatchString(project) || !identifier.MatchString(attemptID) || expectedRevision < 1 || !validCLIAllowanceObservation(input) {
 		return invalid()
@@ -132,6 +156,9 @@ func (e *Engine) recordCLIAllowance(ctx context.Context, project, attemptID stri
 		}
 		current, err := e.executionContext(ctx, tx, checked, input.Remaining == 0)
 		if err != nil {
+			if input.Remaining > 0 {
+				return prewritePositiveCLIRefusal(err)
+			}
 			return err
 		}
 		capability := e.capabilities[current.Configuration.CapabilityID]

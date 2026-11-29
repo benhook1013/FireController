@@ -27,6 +27,7 @@ type CLIDriver struct {
 	reader      reviewexec.TargetReader
 	fetch       func(context.Context, int64, string, string, string, string) error
 	verify      func(context.Context, reviewworkspace.Workspace) error
+	retireUsage func(reviewworkspace.Workspace) bool
 	usage       func(context.Context, reviewworkspace.Workspace, string, string) (reviewprocess.Usage, error)
 	review      func(context.Context, reviewworkspace.Workspace) (reviewprocess.Capture, error)
 	mu          sync.Mutex
@@ -79,7 +80,7 @@ func NewCLIDriver(store *core.Store, engine *reviewexec.Engine, capability Opera
 	if err != nil {
 		return nil, err
 	}
-	return &CLIDriver{store: store, engine: engine, capability: capability, manager: manager, captures: captures, exhaustions: exhaustions, reader: reader, fetch: manager.Fetch, verify: manager.Verify, usage: runner.Usage, review: runner.Review, prepared: map[string]*cliPrepared{}, settling: map[string]struct{}{}}, nil
+	return &CLIDriver{store: store, engine: engine, capability: capability, manager: manager, captures: captures, exhaustions: exhaustions, reader: reader, fetch: manager.Fetch, verify: manager.Verify, usage: runner.Usage, retireUsage: runner.RetireUsagePermit, review: runner.Review, prepared: map[string]*cliPrepared{}, settling: map[string]struct{}{}}, nil
 }
 
 // A successful preflight can be held by admission before Dispatch. Expire only
@@ -203,7 +204,9 @@ func (d *CLIDriver) Prepare(ctx context.Context, operation reviewexec.Operation,
 		return preparation, reviewHold("allowance_unavailable")
 	}
 	if err := d.engine.RecordCLIAllowance(ctx, operation.ProjectID, attempt.ID, attempt.Revision, reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Remaining: usage.Remaining, Limit: usage.Limit, FullCapacityInMS: usage.FullCapacityInMS, RollingWindowMS: usage.RollingWindowMS, ChangedFiles: changedFiles}); err != nil {
-		return preparation, err
+		return preparation, reviewexec.CLIPreflightUnusedHandoff(err, func() bool {
+			return d.retireUsage != nil && d.retireUsage(workspace)
+		}, releaseSettlement)
 	}
 	if err := publishPreparedAttempt(ctx, d.engine, operation.ProjectID, attempt.ID, plan); err != nil {
 		if reviewexec.CLIProjectHistoryRefused(err) {

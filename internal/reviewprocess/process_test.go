@@ -709,3 +709,16 @@ func TestZeroUsageRejectsWorkspaceChangedByCommand(t *testing.T) {
 		t.Fatalf("changed workspace authorized review: %v", err)
 	}
 }
+
+func TestRetireUsagePermitOnlyRemovesExactWorkspace(t *testing.T) {
+	want := reviewworkspace.Workspace{Directory: "owned-attempt", ComparisonRef: "pinned"}
+	other := want
+	other.Directory = "different-attempt"
+	r := &Runner{permit: &usagePermit{workspace: keyFor(want)}}
+	if r.RetireUsagePermit(other) || r.permit == nil {
+		t.Fatal("wrong workspace retired the permit")
+	}
+	if !r.RetireUsagePermit(want) || r.permit != nil || r.RetireUsagePermit(want) {
+		t.Fatal("matching permit was not retired exactly once")
+	}
+}

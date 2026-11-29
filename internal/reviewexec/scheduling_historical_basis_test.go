@@ -16,6 +16,9 @@ func TestSchedulingSnapshotDiscoversDetachedNativeHoldWithoutJournalRow(t *testi
 	if _, err := f.e.Advance(t.Context(), attemptProject, attempt.ID, attempt.Revision, "held", "pull_scheduling_paused", ""); err != nil {
 		t.Fatal(err)
 	}
+	if waits := attemptCount(t, f.store, `SELECT count(*) FROM review_operation_waits WHERE operation_id=?`, receipt.ID); waits != 0 {
+		t.Fatalf("detached preparation unexpectedly has a wait row: %d", waits)
+	}
 	assertCLIWaitSnapshot(t, f)
 	admissionSQL(t, f, "DELETE FROM review_execution_transitions WHERE attempt_id=? AND revision=2", attempt.ID)
 	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {

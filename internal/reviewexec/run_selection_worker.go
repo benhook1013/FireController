@@ -174,6 +174,7 @@ type runChoice struct {
 	automaticBasisRevision   int64
 	automaticPullScheduling  []int64
 	automaticGrantRevisions  []int64
+	automaticRouteSequence   int64
 }
 
 // retryRunSelectionLocal retains completed source reads while only retrying
@@ -263,6 +264,16 @@ func readAutomaticGrantRevisions(ctx context.Context, tx *sql.Tx, project, chann
 	return revisions, nil
 }
 
+// The route writer atomically journals every route revision with its
+// projection. A project-scoped watermark also covers routes on stack parents
+// discovered later during source I/O; it never includes another project.
+func automaticRouteSequence(ctx context.Context, tx *sql.Tx, project string) (int64, error) {
+	var sequence int64
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence),0) FROM events
+		WHERE project_id=? AND event_type GLOB 'review.route.*'`, project).Scan(&sequence)
+	return sequence, err
+}
+
 func (e *Engine) chooseRun(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader) (runChoice, error) {
 	return e.chooseRunWithSourceBudget(ctx, r, repo, c, reader, e.runSourceBudget)
 }
@@ -270,13 +281,14 @@ func (e *Engine) chooseRun(ctx context.Context, r Run, repo int64, c Configurati
 func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader, sourceBudget time.Duration) (result runChoice, resultErr error) {
 	var automaticQueueLimit *int
 
-	var basisRevision int64
+	var basisRevision, routeSequence int64
 	var pullScheduling, grantRevisions []int64
 	defer func() {
 		result.automaticQueueLimit = automaticQueueLimit
 		result.automaticBasisRevision = basisRevision
 		result.automaticPullScheduling = pullScheduling
 		result.automaticGrantRevisions = grantRevisions
+		result.automaticRouteSequence = routeSequence
 	}()
 	// Bound source work before metadata lookahead. Local suppression still
 	// rechecks the live prefix at admission if queued work changes afterward.
@@ -285,6 +297,7 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 		// An expired snapshot must not shorten a later retry's input.
 		limit, automatic, basisRevision = len(c.Queue), false, 0
 		pullScheduling, grantRevisions = nil, nil
+		routeSequence = 0
 		return e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			attribution, err := automaticSelectionBinding(ctx, tx, r)
 			if err != nil {
@@ -310,6 +323,10 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 				return err
 			}
 			grantRevisions, err = readAutomaticGrantRevisions(ctx, tx, r.ProjectID, r.Channel, c.Queue[:limit])
+			if err != nil {
+				return err
+			}
+			routeSequence, err = automaticRouteSequence(ctx, tx, r.ProjectID)
 			return err
 		})
 	})
@@ -642,10 +659,13 @@ func (e *Engine) runNextCandidate(ctx context.Context, readers map[string]Target
 	project, projectOK = nativeProject.(string)
 	id, idOK = nativeID.(string)
 	if !projectOK || !idOK {
-		err = e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			var err error
-			quarantined, err = quarantineNativeSelection(ctx, tx, nativeProject, nativeID, "queued", expected)
-			return err
+		err = retryRunSelectionLocal(ctx, func() error {
+			quarantined = false
+			return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				var err error
+				quarantined, err = quarantineNativeSelection(ctx, tx, nativeProject, nativeID, "queued", expected)
+				return err
+			})
 		})
 		return quarantined, err
 	}
@@ -797,22 +817,20 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 						resultErr = err
 						return
 					}
-					settle := !zeroPrefixHold && state != "queued" && reason != "selection_changed"
-					// An exhausted local read did not verify the final front. Keep
-					// the accepted basis for unchanged-work suppression, but don't
-					// consume a new basis (e.g. a resumed PR) from this failed read.
-					// A repository mismatch never proves the sampled comparison.
-					// Keep the accepted basis only; do not stamp any later round
-					// grant or planning facts as served by this read.
-					if pull == 0 && reason == "local_read_unavailable" {
-						settle = false
-					}
+					// An incomplete local front read never evaluated this
+					// basis, even if grant identity matches. Do not mark it served.
+					settle := !zeroPrefixHold && state != "queued" && reason != "selection_changed" && reason != "local_read_unavailable"
 					if settle && choice.automaticQueueLimit != nil && choice.automaticBasisRevision != 0 {
 						var currentBasis int64
 						currentBasis, resultErr = automaticChannelBasisRevision(ctx, tx, r.ProjectID, r.Channel)
 						// Retain an older result and any selected child as history.
 						// It must not mark a newly rearmed lane basis served.
 						settle = resultErr == nil && currentBasis == choice.automaticBasisRevision
+						if settle {
+							var routeSequence int64
+							routeSequence, resultErr = automaticRouteSequence(ctx, tx, r.ProjectID)
+							settle = resultErr == nil && routeSequence == choice.automaticRouteSequence
+						}
 						if settle && pull == 0 {
 							var revisions []int64
 							// A newly unreadable row must roll back the provisional
@@ -879,8 +897,11 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			if err = publishSourcePlans(ctx, tx, core.Scope{ProjectID: current.ProjectID, PrincipalID: current.ActorID, WorkerID: current.WorkerID}, repo, metadataPins, choice.prefix); err != nil {
 				return err
 			}
-			zeroPrefixHold = choice.state == "held" && choice.automaticQueueLimit != nil &&
+			zeroPrefixHold = choice.automaticQueueLimit != nil &&
 				*choice.automaticQueueLimit == 0 && len(c.Queue) > 0 && len(choice.prefix) == 0
+			if zeroPrefixHold && choice.state == "empty" && choice.reason == "queue_complete" {
+				return updateRun(ctx, tx, current, "empty", "queue_complete", "")
+			}
 			if !zeroPrefixHold {
 				if err = writeFrontFrame(ctx, tx, current, repo, c, choice); err != nil {
 					return err

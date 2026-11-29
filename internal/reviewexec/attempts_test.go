@@ -613,6 +613,7 @@ func TestAttemptExactTargetReservationRejectsDirectQueuedFixture(t *testing.T) {
 	// on another account must still be stopped by StartAttempt's target lock.
 	id := core.NewID("review_operation")
 	admissionSQL(t, f, `INSERT INTO review_operations(id,project_id,actor_id,worker_id,configuration_revision,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,capability_fingerprint,policy_revision) SELECT ?,project_id,actor_id,worker_id,2,pull_number,channel,head_sha,'queued',1,'','',created_at,updated_at,?,policy_revision FROM review_operations WHERE id=?`, id, f.e.capabilities["other-account"].Fingerprint, first.OperationID)
+	seedDirectOperationReceipt(t, f, attemptProject, id)
 	before := snapshotTable(t, f, "review_operations") + snapshotTable(t, f, "review_execution_attempts") + snapshotTable(t, f, "review_execution_reservations")
 	_, err := f.e.StartAttempt(t.Context(), attemptProject, id)
 	attemptCode(t, err, "review_busy")
