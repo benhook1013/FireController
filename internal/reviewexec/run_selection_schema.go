@@ -38,10 +38,19 @@ const selectionQuarantineTableSQL = `CREATE TABLE review_selection_quarantine(
 
 const linkedSelectionCustodyHeld = "selection_custody_quarantined"
 
+// localSelectionCustodyConflict classifies only a proved, same-project
+// conflict. Its wrapped refusal remains unchanged for operation admission.
+type localSelectionCustodyConflict struct {
+	error
+	project, operation string
+}
+
+func (e *localSelectionCustodyConflict) Unwrap() error { return e.error }
+
 // requireUnquarantinedSelectionLink only denies work. The custody row cannot
 // replace active selection attribution or authorize a new provider action.
 func requireUnquarantinedSelectionLink(ctx context.Context, q EvidenceQuery, project, operation string) error {
-	var proved bool
+	var proved, hasLive, hasLocalLive bool
 	err := q.QueryRowContext(ctx, `SELECT COALESCE(s.project_id=d.project_id AND s.state='held' AND
 	  s.reason='linked_selection_quarantined' AND s.operation_id IS NULL AND
 	  typeof(d.observed_revision)='integer' AND d.observed_revision>0 AND
@@ -51,15 +60,16 @@ func requireUnquarantinedSelectionLink(ctx context.Context, q EvidenceQuery, pro
 	  (o.id IS NULL OR (o.project_id=s.project_id AND o.actor_id=s.actor_id AND o.worker_id=s.worker_id AND
 	     o.channel=s.channel AND o.configuration_revision=s.configuration_revision AND o.policy_revision=s.policy_revision AND
 	     o.capability_fingerprint=s.capability_fingerprint AND (s.expected_pull_number=0 OR s.expected_pull_number=o.pull_number)))
-	  AND NOT EXISTS(SELECT 1 FROM review_selections live WHERE live.operation_id=d.original_operation_id)
-	  AND NOT EXISTS(SELECT 1 FROM review_automatic_selections a WHERE a.selection_id=s.id AND
+		  AND NOT EXISTS(SELECT 1 FROM review_automatic_selections a WHERE a.selection_id=s.id AND
 	    (a.project_id<>s.project_id OR a.actor_id<>s.actor_id OR a.worker_id<>s.worker_id OR
 	     typeof(a.pull_number)<>'integer' OR a.pull_number<0 OR a.pull_number>2147483647 OR
 	     (a.pull_number<>0 AND (o.id IS NULL OR o.pull_number<>a.pull_number)) OR
-	     (a.pull_number=0 AND a.pull_basis_sha256<>''))), 0)
+	     (a.pull_number=0 AND a.pull_basis_sha256<>''))), 0),
+	  EXISTS(SELECT 1 FROM review_selections live WHERE live.operation_id=d.original_operation_id),
+	  EXISTS(SELECT 1 FROM review_selections live WHERE live.operation_id=d.original_operation_id AND live.project_id=d.project_id)
 	  FROM review_selection_quarantine d LEFT JOIN review_selections s ON s.id=d.selection_id
 	  LEFT JOIN review_operations o ON o.id=d.original_operation_id
-	  WHERE d.project_id=? AND d.original_operation_id=?`, project, operation).Scan(&proved)
+	  WHERE d.project_id=? AND d.original_operation_id=?`, project, operation).Scan(&proved, &hasLive, &hasLocalLive)
 	if errors.Is(err, sql.ErrNoRows) {
 		// A detached marker without its diagnostic has lost the only
 		// exact child link. Do not infer ordinary authority for any
@@ -82,6 +92,12 @@ func requireUnquarantinedSelectionLink(ctx context.Context, q EvidenceQuery, pro
 	}
 	if !proved {
 		// An unknown custody row cannot establish ordinary ineligibility.
+		return runUnavailable()
+	}
+	if hasLive {
+		if hasLocalLive {
+			return &localSelectionCustodyConflict{error: runUnavailable(), project: project, operation: operation}
+		}
 		return runUnavailable()
 	}
 	return automaticProjectStateFailure(linkedSelectionCustodyHeld, "This review operation is held for selection custody recovery.", 403)

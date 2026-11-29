@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
@@ -48,6 +49,37 @@ func hostedAllowanceRead(t *testing.T, f *attemptFixture, a Attempt) (hostedAllo
 		t.Fatal(err)
 	}
 	return record, body
+}
+
+func TestHostedAllowanceReadsOriginalAfterOrdinaryPauseAndResume(t *testing.T) {
+	f, old, query, input := hostedAllowanceFixture(t)
+	if err := f.e.RecordHostedAllowance(t.Context(), attemptProject, old.ID, old.Revision, input); err != nil {
+		t.Fatal(err)
+	}
+	scope := f.scope(t, attemptProject, f.writer, false)
+	setPaused := func(revision int64, paused bool) {
+		t.Helper()
+		if _, err := f.e.ConfigurePullScheduling(t.Context(), scope, core.NewID("pause"), 2, PullSchedulingRequest{ExpectedRevision: &revision, Paused: &paused, Reason: "Fix in progress"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPaused(0, true)
+	if _, err := f.e.Advance(t.Context(), attemptProject, old.ID, old.Revision, "held", "pull_scheduling_paused", ""); err != nil {
+		t.Fatal(err)
+	}
+	setPaused(1, false)
+	next := f.start(t, attemptProject, Receipt{ID: old.OperationID})
+	if next.ID == old.ID {
+		t.Fatal("ordinary resume did not acquire a separate attempt")
+	}
+	retainedQuery, err := f.e.ReadHostedAllowanceQuery(t.Context(), attemptProject, old.ID)
+	if err != nil || !reflect.DeepEqual(retainedQuery, query) {
+		t.Fatalf("retained query changed after resume: %v", err)
+	}
+	retainedInput, err := f.e.ReadHostedAllowance(t.Context(), attemptProject, old.ID)
+	if err != nil || !reflect.DeepEqual(retainedInput, input) {
+		t.Fatalf("retained allowance changed after resume: %v", err)
+	}
 }
 
 func TestHostedAllowanceRecordOriginalBindingReplayAndNoAdmission(t *testing.T) {

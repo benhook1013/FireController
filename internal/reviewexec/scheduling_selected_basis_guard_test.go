@@ -3,19 +3,19 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 func TestSelectedChildDoesNotSettleRearmedLaneBasis(t *testing.T) {
-	for _, rearm := range []bool{false, true} {
-		name := "stable-basis"
-		if rearm {
-			name = "rearmed-during-valid-read"
-		}
+	for _, name := range []string{"stable-basis", "rearmed-during-valid-read", "source-head-advanced-during-read"} {
+		rearm := name == "rearmed-during-valid-read"
+		drift := name == "source-head-advanced-during-read"
 		t.Run(name, func(t *testing.T) {
 			f := schedulingFixtureWithQueue(t, []int64{2})
 			scope := selectionScope(t, f, attemptProject, f.admin, "write")
@@ -45,8 +45,35 @@ func TestSelectedChildDoesNotSettleRearmedLaneBasis(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			advanced := false
+			newHead := strings.Repeat("f", 40)
+			if drift {
+				reviews.Register(f.handler.(*http.ServeMux), f.store)
+				initial := projectionPull(2)
+				rr := f.request(http.MethodPost, "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "initial-source-drift", encoded(reviews.ObservationRequest{ExpectedRevision: adjudicationRevision(0), RepositoryID: 801, Source: "source-drift-fixture", ObservedAt: stamp(), Queue: []reviews.PullInput{initial}, Retired: []reviews.RetiredPull{}}))
+				if rr.Code != http.StatusCreated {
+					t.Fatal(rr.Code, rr.Body.String())
+				}
+			}
 			edited := false
 			reader := &refreshTestReader{repository: func(ctx context.Context, id int64) (reviewprovider.Repository, error) {
+				if drift && !advanced {
+					err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+						pins, err := reviews.PinSourceMetadata(ctx, tx, scope.ProjectID, []int64{2})
+						if err != nil {
+							return err
+						}
+						next := projectionPull(2)
+						next.HeadSHA = newHead
+						next.CIState, next.Mergeability, next.MergeStateStatus, next.Complete = "", "", "", false
+						_, err = reviews.PublishSourceMetadata(ctx, tx, scope, id, pins, []reviews.PullInput{next})
+						return err
+					})
+					if err != nil {
+						return reviewprovider.Repository{}, err
+					}
+					advanced = true
+				}
 				if rearm && !edited {
 					err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 						if _, err := tx.ExecContext(ctx, `UPDATE review_scheduling SET revision=2, updated_at=? WHERE project_id=? AND revision=1`, stamp(), scope.ProjectID); err != nil {
@@ -66,7 +93,7 @@ func TestSelectedChildDoesNotSettleRearmedLaneBasis(t *testing.T) {
 			}}
 			selectionNext(t, f, reader)
 			got := selectionRead(t, f, receipt.ID)
-			if edited != rearm || got.State != "selected" || got.OperationID == "" {
+			if edited != rearm || (!drift || got.State != "held" || got.Reason != "selection_changed") && (got.State != "selected" || got.OperationID == "") {
 				t.Fatalf("legitimate selection did not keep its linked child: rearm=%v callback=%v got=%+v", rearm, edited, got)
 			}
 			var settled, pullBasis string
@@ -74,9 +101,23 @@ func TestSelectedChildDoesNotSettleRearmedLaneBasis(t *testing.T) {
 			if err := f.store.DB().QueryRow(`SELECT settled_basis_sha256,pull_number,pull_basis_sha256 FROM review_automatic_selections WHERE selection_id=? AND project_id=?`, receipt.ID, scope.ProjectID).Scan(&settled, &pull, &pullBasis); err != nil {
 				t.Fatal(err)
 			}
-			if rearm {
+			if drift {
+				if !advanced {
+					t.Fatal("fixture did not publish current head during source acquisition")
+				}
+				if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+					current, err := currentReviewPull(ctx, tx, scope.ProjectID, 2)
+					if err == nil && current.HeadSHA != newHead {
+						t.Fatalf("current head = %s; want %s", current.HeadSHA, newHead)
+					}
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if rearm || drift {
 				if settled != "" || pull != 0 || pullBasis != "" {
-					t.Fatalf("old selection incorrectly marked a rearmed lane served")
+					t.Fatalf("old selection incorrectly marked an unevaluated basis served")
 				}
 			} else if !hash.MatchString(settled) || pull != 2 || !hash.MatchString(pullBasis) {
 				t.Fatalf("stable selection did not settle its own lane/pull basis")

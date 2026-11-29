@@ -53,6 +53,23 @@ func retrySourceDirect(t *testing.T, f *attemptFixture, r Run, now time.Time) bo
 	}
 	return worked
 }
+func TestAutomaticHostedFreshBasisAfterPullPauseAndResume(t *testing.T) {
+	f, original := sourceRetryFixture(t)
+	schedulingPause(t, f, 2, 0, true)
+	schedulingPause(t, f, 2, 1, false)
+	schedulingGenerate(t, f, true)
+	selectionNext(t, f, &refreshTestReader{})
+	retained := selectionRead(t, f, original.ID)
+	fresh := schedulingLatest(t, f)
+	if retained.State != original.State || retained.Revision != original.Revision || retained.OperationID != "" ||
+		fresh.ID == original.ID || fresh.State != "selected" || fresh.OperationID == "" {
+		t.Fatalf("fresh selection did not preserve the original source hold: old=%+v new=%+v", retained, fresh)
+	}
+	if operations := attemptCount(t, f.store, `SELECT count(*) FROM review_operations`); operations != 1 {
+		t.Fatalf("created %d review operations; want one", operations)
+	}
+}
+
 func TestAutomaticSourceRetryDelayedSameIntentSingleChild(t *testing.T) {
 	f, original := sourceRetryFixture(t)
 	schedulingGenerate(t, f, false)

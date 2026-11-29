@@ -34,6 +34,8 @@ An already queued explicit or automatic CLI operation prevents a duplicate reque
 
 An ordinary project writer can pause new reviews for a PR, even before its first review intent. CLI, MCP and the project scheduling API expose pause and resume. Browser queue controls are a separate consumer. The pause covers undispatched work in both channels, preserves queued identities and cooldown deadlines, and permits collection of an already issued review. An optional short reason explains the pause; resume clears it.
 
+When the owned CLI driver observes a pause at its final local check before starting the review process, it can retain the original request using an attempt-bound no-start receipt. It releases the exact unused reservation and keeps the prior attempt as history. Resume takes the ordinary admission path with a new attempt; an issued action or uncertain outcome never uses this automatic path.
+
 Draft PRs are separately ineligible for dispatch. [Explicit CLI requests can wait for readiness](retained-review-quota-controls.md). A PR pause does not change GitHub Draft state, round settings, earned taper, channel closure, worker coordination pause, project execution pause or an individual operation's pause. Resuming a PR does not resume an explicitly paused operation or reopen a closed channel. See [operation controls](retained-review-quota-controls.md) and [round controls](review-round-controls.md).
 
 ## Accepted queue priority
