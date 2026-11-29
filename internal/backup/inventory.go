@@ -233,7 +233,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"review_scheduling": 2, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 2, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 1, "project_map": 1, "jobs": 6, "inbox": 1, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"review_event_indexes": 1, "review_scheduling": 2, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 2, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 1, "project_map": 1, "jobs": 6, "inbox": 1, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_scheduling":                {"review_scheduling", 1, "project_id revision automatic_hosted actor_id worker_id credential_id updated_at"},
 	"review_pull_scheduling":           {"review_scheduling", 1, "project_id pull_number revision paused reason actor_id updated_at"},
@@ -646,6 +646,12 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			}
 			return nil, err
 		}
+	}
+	if err = validateReviewEventResourceIndex(ctx, db, versions["review_event_indexes"]); err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, err
 	}
 	if versions["review_execution_indexes"] < 4 {
 		var count int
@@ -1721,6 +1727,23 @@ func validateAbsentSchedulingSchema(ctx context.Context, db sqlReader) error {
 	}
 	var present bool
 	if err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name COLLATE NOCASE IN ("+strings.Join(params, ",")+"))", names...).Scan(&present); err != nil || present {
+		return invalid()
+	}
+	return nil
+}
+
+func validateReviewEventResourceIndex(ctx context.Context, db sqlReader, version int) error {
+	if version == 0 {
+		var exists bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='review_event_resource' COLLATE NOCASE)`).Scan(&exists); err != nil || exists {
+			return invalid()
+		}
+		return nil
+	}
+	var definition string
+	if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema
+		WHERE type='index' AND name='review_event_resource' AND tbl_name='events'`).Scan(&definition); err != nil ||
+		historyDefinitionSQL(definition) != historyDefinitionSQL(reviewexec.ReviewEventResourceIndexSQL) {
 		return invalid()
 	}
 	return nil
