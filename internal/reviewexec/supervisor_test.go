@@ -214,11 +214,9 @@ func TestSupervisorBusyQueueDoesNotEnterWriterAndCoordinationStaysUsable(t *test
 	if _, err := f.e.Advance(context.Background(), attemptProject, busy.ID, busy.Revision+2, "cancelled", "synthetic_release", ""); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-ready:
-	case <-time.After(2 * time.Second):
-		t.Fatal("supervisor did not resume queued work after reservation release")
-	}
+	waitSupervisor(t, "supervisor resumes queued work after reservation release", func() bool {
+		return len(ready) != 0
+	})
 	stop()
 }
 
