@@ -93,34 +93,43 @@ func requireUnquarantinedSelectionLink(ctx context.Context, q EvidenceQuery, pro
 		if !unproved {
 			// A structurally attributable diagnostic still cannot prove a child
 			// when its receipt says the operation was accepted independently.
-			rows, err := q.QueryContext(ctx, `SELECT d.original_operation_id FROM review_selection_quarantine d
-     JOIN review_selections s ON s.id=d.selection_id AND s.project_id=d.project_id
-     JOIN review_operations o ON o.id=d.original_operation_id AND o.project_id=d.project_id
-     WHERE d.project_id=? AND s.reason='linked_selection_quarantined'`, project)
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var link string
-				if err := rows.Scan(&link); err != nil {
-					return err
-				}
-				direct, err := directOperationConflictsWithSelectionCustody(ctx, q, project, link)
+			if tx, ok := q.(*sql.Tx); ok {
+				unproved, err = projectCustodyConflictsWithDirectReceipt(ctx, tx, project)
 				if isRetainedOperationDecodeError(err) {
 					unproved = true
-					break
+				} else if err != nil {
+					return err
 				}
+			} else {
+				rows, err := q.QueryContext(ctx, `SELECT d.original_operation_id FROM review_selection_quarantine d
+	     JOIN review_selections s ON s.id=d.selection_id AND s.project_id=d.project_id
+	     JOIN review_operations o ON o.id=d.original_operation_id AND o.project_id=d.project_id
+	     WHERE d.project_id=? AND s.reason='linked_selection_quarantined'`, project)
 				if err != nil {
 					return err
 				}
-				if direct {
-					unproved = true
-					break
+				defer rows.Close()
+				for rows.Next() {
+					var link string
+					if err := rows.Scan(&link); err != nil {
+						return err
+					}
+					direct, err := directOperationConflictsWithSelectionCustody(ctx, q, project, link)
+					if isRetainedOperationDecodeError(err) {
+						unproved = true
+						break
+					}
+					if err != nil {
+						return err
+					}
+					if direct {
+						unproved = true
+						break
+					}
 				}
-			}
-			if err := rows.Err(); err != nil {
-				return err
+				if err := rows.Err(); err != nil {
+					return err
+				}
 			}
 		}
 		if unproved {
