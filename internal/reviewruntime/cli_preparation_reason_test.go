@@ -113,7 +113,10 @@ func TestCLIDriverRealUsageHoldSettlesSupervisorWithoutReview(t *testing.T) {
 				}
 			}
 			var reviews atomic.Int64
-			f.driver.review = func(context.Context, reviewworkspace.Workspace) (reviewprocess.Capture, error) {
+			f.driver.review = func(ctx context.Context, _ reviewworkspace.Workspace, guard func(context.Context) error) (reviewprocess.Capture, error) {
+				if err := guard(ctx); err != nil {
+					return reviewprocess.Capture{}, err
+				}
 				reviews.Add(1)
 				return reviewprocess.Capture{}, errors.New("review must not execute")
 			}
