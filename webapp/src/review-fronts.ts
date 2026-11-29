@@ -16,7 +16,12 @@ export interface ReviewFronts {
   queue: number[]; channels: ReviewFrontChannel[];
 }
 export interface ReviewQueueBadge { kind: 'front' | 'closed' | 'queued'; text: string; description: string; channels?: ('hosted' | 'cli')[] }
-export interface ReviewChannelPosition { text: string; description?: string }
+export interface ReviewChannelPosition { text: string; description?: string; checkedAt?: string }
+
+export function formatReviewReason(reason: string): string {
+  const words = reason.replaceAll('_', ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1).replace(/\b(?:ci|cli|pr)\b/giu, acronym => acronym.toUpperCase());
+}
 export const reviewFixesPending: ReviewChannelPosition = {text:'Fixes pending',description:'See the accepted findings in Review history.'};
 export function parentBaseMovedDescription(parentPullNumber?: number): string {
   return parentPullNumber ? `Parent PR #${parentPullNumber} changed; this child still targets its earlier base.` : 'The parent changed; this child still targets its earlier base.';
@@ -55,11 +60,12 @@ export function reviewChannelPosition(pull: ReviewPullSummary, snapshot: string,
       ['review_fixes_pending', reviewFixesPending],
       ['predecessor_unfinished', {text:'Dependency hold',description:'Check the parent PR’s remaining reviews and fixes.'}],
     ]);
-    return held.get(front.reason ?? '') ?? {text:'Held',description:'See Review history for details before requesting a review.'};
+    const label = held.get(front.reason ?? '') ?? {text: front.reason ? formatReviewReason(front.reason) : 'Held', description:'The latest source check held this lane. See Review history for details.'};
+    return front.checked_at ? {...label, checkedAt: front.checked_at} : label;
   }
   const rounds = progress?.pull_number === pull.number ? progress.channels.find(item => item.channel === channel) : undefined;
   if (rounds?.configured && (rounds.closed || rounds.tapered || !rounds.maximum_unbounded && rounds.used >= rounds.maximum)) return undefined;
-  if (front.state === 'ready') return {text:'Up next'};
+  if (front.state === 'ready') return {text:'Up next', ...(front.checked_at ? {checkedAt: front.checked_at} : {})};
   if (front.state === 'held' && ['reviews_paused', 'local_queue_position'].includes(front.reason ?? '')) return {text:'Queue position',description:front.reason === 'reviews_paused' ? 'First in line. New reviews wait until scheduling resumes.' : 'First in line. Source checks are still outstanding.'};
   return undefined;
 }

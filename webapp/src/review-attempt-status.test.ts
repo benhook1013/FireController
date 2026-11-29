@@ -9,8 +9,8 @@ const progress: ReviewRoundProgress = { channel: 'cli', configured: true, revisi
 describe('attempt activity is separate from a PR review verdict', () => {
   it('shows unresolved process attention, retaining diagnostics without a Failed verdict', () => {
     const value = reviewAttemptStatus(attempt, progress, { text: 'Up next' });
-    expect(value).toMatchObject({ text: 'Needs agent attention', kind: 'attention' });
-    expect(value?.description).toContain('process issue, not a PR review verdict');
+    expect(value).toMatchObject({ text: 'Last stop · Admission changed', kind: 'history' });
+    expect(value?.description).toContain('The review attempt stopped');
     expect(value?.description).toContain('No pending recovery is recorded');
     expect(value?.description).toContain('failed (admission_changed)');
     expect(progress.used).toBe(6); expect(attempt.reason).toBe('admission_changed');
@@ -18,6 +18,16 @@ describe('attempt activity is separate from a PR review verdict', () => {
   it('does not infer retry from head movement, queue position, missing progress or combined pending counts', () => {
     expect(reviewAttemptStatus({ ...attempt, head_sha: 'b'.repeat(40) }, undefined, { text: 'Up next' })?.description).toContain('Current recovery status is unavailable');
     expect(reviewAttemptStatus(attempt, { ...progress, pending: 1, pending_execution: undefined, pending_adjudication: undefined })).toMatchObject({ text: 'Pending' });
+  });
+  it('uses the reason on a stopped comparison until a newer current check explains the lane', () => {
+    const stopped = { ...attempt, state: 'held' as const, reason: 'predecessor_parent_moved' };
+    const current = { text: 'Up next', checkedAt: '2026-11-01T00:00:21Z' };
+    expect(reviewAttemptStatus(stopped, progress, { ...current, checkedAt: stopped.started_at })?.text).toBe('Last stop · Stale ancestor base');
+    expect(reviewAttemptStatus(stopped, progress, current)).toMatchObject({
+      text: 'Up next', description: expect.stringContaining('earlier in the stack had a stale base'),
+    });
+    expect(reviewAttemptStatus({ ...stopped, trigger_id: '1234' }, progress, current)?.text).toBe('Last stop · Stale ancestor base');
+    expect(reviewAttemptStatus({ ...stopped, reason: 'future_scheduler_stop' }, progress)?.text).toBe('Last stop · Future scheduler stop');
   });
   it('uses explicit execution and adjudication stages instead of the older failure', () => {
     expect(reviewAttemptStatus(attempt, { ...progress, pending: 1, pending_execution: 1 })).toMatchObject({ text: 'Queued' });
@@ -32,7 +42,7 @@ describe('attempt activity is separate from a PR review verdict', () => {
     const hostedProgress = { ...progress, channel: 'hosted' as const };
     expect(reviewAttemptStatus(held, hostedProgress)).toMatchObject({ text: 'Allowance unverified' });
     expect(reviewAttemptStatus({ ...held, reason: 'hosted_allowance_reply_pending' }, hostedProgress)).toMatchObject({ text: 'Allowance reply missing' });
-    expect(reviewAttemptStatus({ ...held, trigger_id: '1234' }, hostedProgress)).toMatchObject({ text: 'Needs agent attention' });
+    expect(reviewAttemptStatus({ ...held, trigger_id: '1234' }, hostedProgress)).toMatchObject({ text: 'Last stop · Hosted allowance unproven' });
     expect(reviewAttemptStatus(held, { ...hostedProgress, wait: {
       paused: false, baseline_attempt_id: `review_attempt_${'a'.repeat(32)}`, retry_not_before: '2026-11-02T00:00:00Z',
     } })).toBeUndefined();
@@ -50,7 +60,7 @@ describe('attempt activity is separate from a PR review verdict', () => {
   });
   it('explains a stopped dependency attempt without inventing an automatic retry', () => {
     const result = reviewAttemptStatus({ ...attempt, state: 'held', reason: 'predecessor_unfinished' }, progress);
-    expect(result?.text).toBe('Dependency hold'); expect(result?.description).toContain('No retry is confirmed');
+    expect(result?.text).toBe('Last stop · Dependency hold'); expect(result?.description).toContain('No retry is confirmed');
     expect(reviewAttemptStatus({ ...attempt, state: 'held', reason: 'predecessor_unfinished' }, { ...progress, pending: 1, pending_execution: 1 })?.text).toBe('Queued');
   });
   it('keeps merged/closed history quiet and closed grants separate from unfinished activity', () => {
@@ -119,11 +129,11 @@ describe('cancelled queued waits do not become current process attention', () =>
       { reason: 'capture_retention_failed' }, { reason: undefined },
       { source_run_id: 'review_evidence_retained' }, { trigger_id: '42' }, { provider_review_id: 'provider-review' },
       { finished_at: '' }, { finished_at: 'invalid' }, { finished_at: '2026-11-01T00:02:00Z' },
-    ]) expect(reviewAttemptStatus({ ...held, ...change }, current)?.text).toBe('Needs agent attention');
+    ]) expect(reviewAttemptStatus({ ...held, ...change }, current)?.text).toMatch(/^(Last stop · |Needs agent attention$)/u);
     expect(reviewAttemptStatus({ ...held, state: 'unknown' }, current)?.text).toBe('Status unknown');
-    expect(reviewAttemptStatus(held, { ...current, cancelled_wait: { ...cancelled_wait, baseline_attempt_id: 'invalid' } })?.text).toBe('Needs agent attention');
-    expect(reviewAttemptStatus(held, { ...current, pending_execution: undefined, pending_adjudication: undefined })?.text).toBe('Needs agent attention');
-    expect(reviewAttemptStatus(held, progress)?.text).toBe('Needs agent attention');
+    expect(reviewAttemptStatus(held, { ...current, cancelled_wait: { ...cancelled_wait, baseline_attempt_id: 'invalid' } })?.text).toBe('Last stop · Allowance exhausted');
+    expect(reviewAttemptStatus(held, { ...current, pending_execution: undefined, pending_adjudication: undefined })?.text).toBe('Last stop · Allowance exhausted');
+    expect(reviewAttemptStatus(held, progress)?.text).toBe('Last stop · Allowance exhausted');
   });
   it('keeps actual waiting, newer execution, adjudication and closure ahead of cancelled history', () => {
     expect(reviewAttemptStatus(held, { ...current, wait: { paused: true } })).toBeUndefined();
@@ -178,7 +188,7 @@ it('keeps a settled partial CLI attempt in history and shows only the current qu
 
 it('shows a GitHub preparation stop only when no current request supersedes it', () => {
   const held = { ...attempt, state: 'held' as const, reason: 'preparation_source_resolution_provider_rate_limited' };
-  expect(reviewAttemptStatus(held, progress)).toMatchObject({ text: 'Needs agent attention', cause: 'GitHub rate limit. The review did not start.' });
+  expect(reviewAttemptStatus(held, progress)).toMatchObject({ text: 'Last stop · GitHub rate limit', cause: 'GitHub rate limit. The review did not start.' });
   expect(reviewAttemptStatus(held, { ...progress, pending: 1, pending_execution: 1 })).toEqual({ text: 'Queued' });
   const source_retry = { attempt_id: held.source_attempt_id, observed_at: held.started_at, retry_not_before: held.finished_at, sequence: 1 };
   expect(reviewAttemptStatus({ ...held, reason: 'source_rate_limit_wait' }, progress)).toBeUndefined();
@@ -211,7 +221,7 @@ it.each(['cli','hosted'] as const)('retains exact grant semantics and unresolved
  expect(reviewAttemptStatus(completed,{...progress,channel,maximum_unbounded:true,maximum:0})?.text).not.toBe('Cap reached');
  expect(reviewAttemptStatus(completed,{...progress,channel,configured:false,maximum:0})?.text).not.toBe('Cap reached');
  for(const grant of [{used:7},{tapered:true}]) {
-  expect(reviewAttemptStatus({...attempt,channel},{...progress,channel,...grant})?.text).toBe('Needs agent attention');
+  expect(reviewAttemptStatus({...attempt,channel},{...progress,channel,...grant})?.text).toBe('Last stop · Admission changed');
   expect(reviewAttemptStatus({...attempt,channel,state:'uncertain'},{...progress,channel,...grant})?.text).toBe('Needs agent attention');
  }
 });

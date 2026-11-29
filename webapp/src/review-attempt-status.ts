@@ -1,6 +1,6 @@
 import type { ReviewAttemptSummary } from './types';
 import { validActivityEvidence, validCancelledWait, type ReviewActivityEvidence, type ReviewRoundProgress } from './review-progress';
-import { reviewFixesPending, type ReviewChannelPosition } from './review-fronts';
+import { formatReviewReason, reviewFixesPending, type ReviewChannelPosition } from './review-fronts';
 
 export interface ReviewAttemptStatus {
   text: string;
@@ -41,6 +41,7 @@ function isGitHubPreparationHold(reason?: string): boolean {
 export function reviewAttemptCause(attempt: ReviewAttemptSummary): string {
   const causes: Record<string, string> = {
     predecessor_unfinished: 'Waiting for earlier PR work',
+    predecessor_parent_moved: 'A PR earlier in the stack had a stale base',
     admission_changed: 'Review eligibility changed before start',
     source_admission_changed: 'Source eligibility changed before start',
     source_changed: 'The review comparison changed',
@@ -67,10 +68,7 @@ export function reviewAttemptCause(attempt: ReviewAttemptSummary): string {
   };
   if (isGitHubPreparationHold(attempt.reason)) return githubRateLimit;
   if (attempt.reason && Object.hasOwn(causes, attempt.reason)) return causes[attempt.reason];
-  if (attempt.reason) {
-    const words = attempt.reason.replaceAll('_', ' ');
-    return `${words[0].toUpperCase()}${words.slice(1)}`.replace(/\b(?:ci|cli)\b/giu, acronym => acronym.toUpperCase());
-  }
+  if (attempt.reason) return formatReviewReason(attempt.reason);
   return attempt.state === 'uncertain' ? 'The provider outcome is unconfirmed' : 'No reason was recorded';
 }
 
@@ -142,15 +140,24 @@ export function reviewAttemptStatus(attempt?: ReviewAttemptSummary, progress?: R
     };
   }
   if (stopped && !settled && !priorSourceWait) {
-    if (githubHold) return { text: 'Needs agent attention', kind: 'attention', cause: githubRateLimit, description: 'See Attempts in review history.' };
+    const noProviderResult = !attempt.source_run_id && !attempt.trigger_id && !attempt.provider_review_id;
+    // Only a newer check of this exact current comparison can explain what
+    // happens next. A saved queue position can't resolve an old stop.
+    if (attempt.state === 'held' && noProviderResult && position?.checkedAt && Date.parse(position.checkedAt) > Date.parse(attempt.finished_at)) {
+      return { ...position, description: [position.description, `Last attempt stopped. ${reviewAttemptCause(attempt)}.`].filter(Boolean).join(' ') };
+    }
+    if (githubHold) return { text: 'Last stop · GitHub rate limit', kind: 'history', cause: githubRateLimit, description: 'See Attempts in review history.' };
     // A known admission hold is more useful than a generic process alert.
-    if (attempt.state === 'held' && attempt.reason === 'predecessor_unfinished') return { text: 'Dependency hold', cause: reviewAttemptCause(attempt), description: `Predecessor work holds this attempt. No retry is confirmed. ${diagnostic}` };
+    if (attempt.state === 'held' && attempt.reason === 'predecessor_unfinished') return { text: 'Last stop · Dependency hold', kind: 'history', cause: reviewAttemptCause(attempt), description: `Predecessor work held this attempt. No retry is confirmed. ${diagnostic}` };
     if (hostedImportIncomplete(attempt)) return { text: 'Import incomplete', kind: 'attention', cause: reviewAttemptCause(attempt), description: diagnostic };
     if (attempt.channel === 'hosted' && attempt.state === 'held' && !attempt.trigger_id && !attempt.provider_review_id && !attempt.source_run_id) {
       if (attempt.reason === 'hosted_allowance_reply_pending') return { text: 'Allowance reply missing', kind: 'attention', description: 'The allowance check ended without a confirmed reply. The review did not start.' };
       if (attempt.reason === 'hosted_allowance_unproven') return { text: 'Allowance unverified', kind: 'attention', description: 'FireController could not verify CodeRabbit’s allowance reply. The review did not start.' };
     }
-    return { text: 'Needs agent attention', kind: 'attention', cause: reviewAttemptCause(attempt), description: `The review attempt stopped. This is a process issue, not a PR review verdict. ${progress ? 'No pending recovery is recorded.' : 'Current recovery status is unavailable.'} ${diagnostic}` };
+    const label = attempt.reason === 'predecessor_parent_moved' ? 'Stale ancestor base'
+      : attempt.reason === 'routed_findings_pending' ? 'Incoming findings pending'
+      : attempt.reason ? formatReviewReason(attempt.reason) : '';
+    return { text: label ? `Last stop · ${label}` : 'Needs agent attention', kind: label ? 'history' : 'attention', cause: reviewAttemptCause(attempt), description: `The review attempt stopped. ${progress ? 'No pending recovery is recorded.' : 'Current recovery status is unavailable.'} ${diagnostic}` };
   }
   if (attempt?.state === 'unknown') return { text: 'Status unknown', kind: 'attention', cause: reviewAttemptCause(attempt), description: diagnostic };
   if (progress?.configured && !progress.maximum_unbounded && progress.used >= progress.maximum) return { text: 'Cap reached', description: 'The configured round cap is reached; this channel cannot start another review under the current grant.' };

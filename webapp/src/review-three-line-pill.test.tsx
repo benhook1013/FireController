@@ -59,7 +59,7 @@ describe('three-line review state pills',()=>{
   const html=markup([partial],[{...attempt,state:'failed',finished_at:partial.finished_at,reason:'capture_retained'}]);
   expect(html).toContain('>Adjudicating</span>');
   expect(html).toContain('aria-label="cli current review state"');
-  expect(html).toContain('Check attempt');
+  expect(html).toContain('Last stop · Capture retained');
   expect(html).toContain('0 runs');
   expect(html).not.toContain('review-pill-running');
   const compact=markup([{...partial,retained_undecided:undefined}],[{...attempt,state:'failed',finished_at:partial.finished_at,reason:'capture_retained'}]);

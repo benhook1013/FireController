@@ -26,11 +26,11 @@ describe('accessible attempt activity details', () => {
     expect(html).toContain('Waiting for confirmation that the review started.');
     expect(html).not.toContain('<time');
   });
-  it('leaves nonactivity labels and visible stop causes unchanged without new focus stops', () => {
+  it('shows the last stop reason without adding a focus stop', () => {
     const status = reviewAttemptStatus({ ...attempt, state: 'failed', finished_at: '2026-11-01T00:01:00Z', reason: 'process_not_started' })!;
     const html = renderToStaticMarkup(<ReviewAttemptBadge channel="hosted" status={status} />);
-    expect(html).toContain('Needs agent attention');
-    expect(html).toContain('review-attempt-attention');
+    expect(html).toContain('Last stop · Process not started');
+    expect(html).toContain('review-attempt-history');
     expect(html).not.toMatch(/tabindex|role="button"|role="tooltip"/u);
   });
 });

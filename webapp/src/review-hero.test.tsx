@@ -170,7 +170,7 @@ describe('retained attempt diagnostics', () => {
     archive.items = []; archive.hasMore = false;
     const compact = markup(true, [value]);
     expect(compact).toContain(`Retained attempt: ${state} (${reason})`);
-    expect(compact).toContain(reason.startsWith('hosted_finished_') ? '>Import incomplete</span>' : '>Check attempt</span>');
+    expect(compact).toContain(reason.startsWith('hosted_finished_') ? '>Import incomplete</span>' : '>Last stop · ');
     expect(compact).not.toContain(`>${label}</span>`);
     expect(compact.match(/class="badge review-channel-position review-attempt-state /gu)).toHaveLength(1);
     archive.items = [value];
@@ -226,7 +226,7 @@ it('shows closed native rounds instead of historical Held while preserving unfin
   expect(render(closed)).toContain('Manually closed');
   expect(render(undefined)).toContain('>Status unavailable<');
   expect(render(undefined)).not.toContain('>Check attempt<');
-  expect(render({...closed,closed:false})).toContain('>Check attempt<');
+  expect(render({...closed,closed:false})).toContain('>Last stop · Hosted allowance cooldown<');
   expect(render({...closed,pending:1,pending_execution:0,pending_adjudication:1})).toContain('1 awaiting adjudication');
   expect(render({...closed,pending:1})).not.toContain('>Closed<');
   expect(render(closed,{...attempt,state:'active',finished_at:''})).toContain('>Review active<');

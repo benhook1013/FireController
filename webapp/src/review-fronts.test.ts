@@ -35,6 +35,12 @@ describe('current review position badges',()=>{
     expect(reviewChannelPosition(pull(3),snapshot,'cli',ready,{...progress,pull_number:3})?.text).toBe('Up next');
     expect(reviewChannelPosition(pull(4),snapshot,'cli',ready,progress)?.text).toBe('Queued');
   });
+  it('shows an unlisted reason from an exact current source check', () => {
+    const v = value();
+    v.channels = [{...front('cli',3),state:'held',reason:'future_scheduler_stop'}];
+    expect(reviewChannelPosition(pull(3),snapshot,'cli',v)).toMatchObject({text:'Future scheduler stop',checkedAt:time});
+    expect(reviewChannelPosition(pull(3),'stale','cli',v)).toBeUndefined();
+  });
   it('distinguishes a verified front, local queue position and carried admission hold',()=>{
     const v=value();v.channels=[front('hosted',2)];
     expect(reviewChannelPosition(pull(2),snapshot,'hosted',v)?.text).toBe('Up next');
@@ -51,7 +57,7 @@ describe('current review position badges',()=>{
   it.each(['hosted', 'cli'] as const)('distinguishes finalized fixes from results pending for %s without inferring from the recent preview', channel => {
     const v = value();
     v.channels = [{ ...front(channel, 2), state: 'held', reason: 'review_fixes_pending' }];
-    expect(reviewChannelPosition(pull(2), snapshot, channel, v)).toEqual({ text: 'Fixes pending', description: 'See the accepted findings in Review history.' });
+    expect(reviewChannelPosition(pull(2), snapshot, channel, v)).toMatchObject({ text: 'Fixes pending', description: 'See the accepted findings in Review history.' });
     v.channels[0].reason = 'review_evidence_pending';
     expect(reviewChannelPosition(pull(2), snapshot, channel, v)).toMatchObject({ text: 'Results pending', description: expect.stringContaining('captured results or decisions') });
     v.channels[0].reason = 'external_hosted_pending';

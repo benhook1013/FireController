@@ -65,7 +65,7 @@ function reviewAttemptReason(attempt: ReviewAttemptSummary): string | undefined 
 }
 function ReviewNotice({ history = false }: { history?: boolean }) {
   const { home } = useWorkspace();
-  return <aside className="review-guide" aria-label="Reading the review queue"><h3>Review states</h3><dl><div><dt>Preparing / Review active</dt><dd>Current attempt state. Hover or focus for timing and details.</dd></div><div><dt>Check in / Recheck due / Quota wait</dt><dd>Waiting for a provider allowance check.</dd></div><div><dt>Check attempt</dt><dd>See Attempts in Review history for a stopped or unconfirmed review.</dd></div><div><dt>Past attempt</dt><dd>Diagnostics retained in review details.</dd></div></dl><p className="review-count-key"><strong>Reading rounds:</strong> found / accepted / routed. Highlighted zero-accepted rounds have no accepted findings. {history ? 'Merged PRs are shown newest first.' : <>Merged PRs from the last 48 hours and the latest two known merges stay here. Full retained history is in <Link to={`${home}/reviews/history`}>Queue history</Link>.</>}</p></aside>;
+  return <aside className="review-guide" aria-label="Reading the review queue"><h3>Review states</h3><dl><div><dt>Preparing / Review active</dt><dd>Current attempt state. Hover or focus for timing and details.</dd></div><div><dt>Check in / Recheck due / Quota wait</dt><dd>Waiting for a provider allowance check.</dd></div><div><dt>Last stop</dt><dd>The last attempt stopped for the reason shown. See Attempts in Review history for details.</dd><dt>Check attempt</dt><dd>FireController could not confirm the outcome or has no recorded reason.</dd></div><div><dt>Past attempt</dt><dd>Diagnostics retained in review details.</dd></div></dl><p className="review-count-key"><strong>Reading rounds:</strong> found / accepted / routed. Highlighted zero-accepted rounds have no accepted findings. {history ? 'Merged PRs are shown newest first.' : <>Merged PRs from the last 48 hours and the latest two known merges stay here. Full retained history is in <Link to={`${home}/reviews/history`}>Queue history</Link>.</>}</p></aside>;
 }
 function ReviewProvenance({ value }: { value: ReviewSnapshot }) {
   return <div className="review-freshness"><details><summary>Source details</summary><dl><div><dt>Source</dt><dd>{value.source}</dd></div><div><dt>Snapshot origin timestamp</dt><dd>{time(value.observed_at)}</dd></div><div><dt>Recorded</dt><dd>{time(value.recorded_at)}</dd></div><div><dt>Snapshot</dt><dd><code>{value.snapshot_id}</code> · revision {value.revision}</dd></div></dl></details></div>;
@@ -585,7 +585,7 @@ function ReviewLane({ number, channel, title, runs, attempts, snapshot, head, lo
   const pauseOnly = paused && !activeAttempt && attempt?.state !== 'uncertain';
   const waiting = paused || historical || progress?.closed || (progress?.source_retry && !progress.wait?.paused) ? undefined : progress?.wait;
   const waitingForParent = parentBaseMoved && !historical && !activeAttempt && !waiting && !terminalStatus &&
-    (!candidateBadge || ['Queued', 'Up next', 'Queue position', 'Source unverified'].includes(candidateBadge.text));
+    (!candidateBadge || candidateBadge.kind === 'history' || ['Queued', 'Up next', 'Queue position', 'Source unverified'].includes(candidateBadge.text));
   const partials = channel === 'cli' ? recentRuns.filter(partialCLIResult).reverse() : [];
   const completed = runs.filter(run => run.channel === channel && run.outcome === 'completed');
   const pills = [

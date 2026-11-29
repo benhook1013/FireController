@@ -93,7 +93,7 @@ describe('truthful stored review presentation', () => {
   it('uses the standard channel badge for process attention and keeps quota reasons noninteractive', () => {
     const attempt = { channel: 'cli', state: 'failed', reason: 'allowance_exhausted', finished_at: '2026-10-22T00:00:20Z' } as ReviewAttemptSummary;
     const html = markup(<ReviewRunsView number={2} snapshot="snapshot" head={pull(2).head_sha} attempts={[attempt]} expected={0} channelTotals={pull(2).run_counts} />);
-    expect(html).toContain('class="badge review-channel-position review-attempt-state review-attempt-attention"');
+    expect(html).toContain('class="badge review-channel-position review-attempt-state review-attempt-history"');
     expect(html).toContain('title="Included CLI quota was exhausted');
     expect(html).not.toContain('>Included CLI quota was exhausted<');
     expect(html).not.toMatch(/<details|<summary|<button|tabindex=/u);
@@ -104,7 +104,7 @@ describe('truthful stored review presentation', () => {
     const row = { ...pull(2), run_count: 6, run_counts: { ...pull(2).run_counts, cli: 6 }, attempt_count: 7, latest_attempts: [attempt] };
     const rounds: ReviewProgressItem = { pull_number: 2, channels: [{ channel: 'cli', configured: true, revision: 1, epoch: 1, closed: false, minimum: 0, maximum: 7, taper: 2, used: 6, dry: 0, tapered: false, pending: 0, pending_execution: 0, pending_adjudication: 0 }] };
     const stopped = markup(<ReviewQueueRow pull={row} snapshot="snapshot" progress={rounds} />);
-    expect(stopped).toContain('>Check attempt</span>'); expect(stopped).toContain('failed (admission_changed)');
+    expect(stopped).toContain('>Last stop · Admission changed</span>'); expect(stopped).toContain('failed (admission_changed)');
     expect(stopped).not.toContain('>Failed</span>'); expect(stopped).toContain('6 runs');
     expect(stopped).toContain('title="Review eligibility changed before start');
     expect(stopped).not.toContain('>Review eligibility changed before start<');
@@ -113,7 +113,7 @@ describe('truthful stored review presentation', () => {
     const historical = markup(<ReviewQueueRow pull={{ ...row, state: 'merged' }} snapshot="snapshot" progress={rounds} />);
     expect(historical).toContain('>Past attempt</span>'); expect(historical).not.toContain('>Check attempt</span>'); expect(historical).not.toContain('>Queued</span>');
     const held = markup(<ReviewQueueRow pull={{ ...row, latest_attempts: [{ ...attempt, state: 'held', reason: 'predecessor_unfinished' }] }} snapshot="snapshot" progress={rounds} />);
-    expect(held).toContain('>Dependency hold</span>'); expect(held).toContain('title="Waiting for earlier PR work'); expect(held).toContain('No retry is confirmed'); expect(held).not.toContain('>Failed</span>');
+    expect(held).toContain('>Last stop · Dependency hold</span>'); expect(held).toContain('title="Waiting for earlier PR work'); expect(held).toContain('No retry is confirmed'); expect(held).not.toContain('>Failed</span>');
   });
 
   it('shows unresolved incoming routes only on their open receiving queue row', () => {
@@ -188,7 +188,7 @@ describe('truthful stored review presentation', () => {
     expect(historical).toContain('>Past attempt</span>');
     expect(historical).toContain('held (hosted_allowance_cooldown)');
     const unrelated = markup(<ReviewQueueRow pull={{ ...row, latest_attempts: [{ ...attempt, source_attempt_id: `review_attempt_${'b'.repeat(32)}` }] }} snapshot="snapshot" progress={progress} />);
-    expect(unrelated).toContain('>Check attempt</span>');
+    expect(unrelated).toContain('>Last stop · Hosted allowance cooldown</span>');
     expect(unrelated).not.toContain('>Request cancelled</span>');
   });
 
@@ -551,7 +551,7 @@ describe('truthful stored review presentation', () => {
     expect(markup(<ReviewRunsView {...props} attempts={[{ ...attempt, state: 'rate_limited' }]} />)).toContain('Retained attempt: rate_limited.');
     expect(markup(<ReviewRunsView {...props} attempts={[]} />)).not.toContain('review-attempt-state');
     const held = markup(<ReviewRunsView {...props} attempts={[{ ...attempt, channel: 'hosted', state: 'held', reason: 'hosted_allowance_cooldown' }]} />);
-    expect(held).toContain('>Check attempt</span>');
+    expect(held).toContain('>Last stop · Hosted allowance cooldown</span>');
     expect(held).toContain('held (hosted_allowance_cooldown)');
     expect(held).not.toContain('>Check in ');
   });
