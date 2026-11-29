@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-func TestAutomaticHostedSourceRetryPreservesBindingAcrossUnrelatedEdit(t *testing.T) {
+func TestAutomaticHostedSourceRetryRequiresOriginalSchedulingRevision(t *testing.T) {
 	f, original := sourceRetryFixture(t)
 	scope := selectionScope(t, f, attemptProject, f.writer, "write")
 	revision, enabled := int64(1), true
@@ -16,18 +16,15 @@ func TestAutomaticHostedSourceRetryPreservesBindingAcrossUnrelatedEdit(t *testin
 		t.Fatal("settings edit shortened the original retry backoff")
 	}
 	ageSourceRetry(t, f, original.ID)
-	schedulingGenerate(t, f, true)
-	queued := schedulingLatest(t, f)
-	if queued.ID != original.ID || queued.State != "queued" || queued.Revision != 4 || queued.ActorID != original.ActorID || queued.WorkerID != original.WorkerID {
-		t.Fatal(queued)
+	if retrySourceDirect(t, f, original, time.Now()) {
+		t.Fatal("older completed retry passed the shared scheduling revision guard")
 	}
-	selectionNext(t, f, &refreshTestReader{})
-	selected := schedulingLatest(t, f)
-	if selected.ID != original.ID || selected.State != "selected" || selected.OperationID == "" {
-		t.Fatal(selected)
+	retained := selectionRead(t, f, original.ID)
+	if retained.State != original.State || retained.Revision != original.Revision || retained.OperationID != "" {
+		t.Fatal("refusal changed the original source hold", retained)
 	}
-	if attemptCount(t, f.store, `SELECT count(*) FROM review_selections`) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM review_operations`) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_attempts`) != 0 {
-		t.Fatal("changed settings created replacement intent or started provider work")
+	if attemptCount(t, f.store, `SELECT count(*) FROM review_operations`) != 0 {
+		t.Fatal("refused older retry created an operation")
 	}
 }
 
