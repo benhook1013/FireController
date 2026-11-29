@@ -69,7 +69,7 @@ describe('routed findings API boundary', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('accepts retained source titles through the 4096 UTF-8 byte boundary', async () => {
+  it('accepts retained source titles at and beyond the old browser byte boundary', async () => {
     const api = await connected();
     const value = detail();
     vi.stubGlobal('fetch', vi.fn(async () => json(value)));
@@ -81,7 +81,7 @@ describe('routed findings API boundary', () => {
     expect(await api.reviewRoute(routeID)).toEqual(value);
 
     value.source_finding.title += 'x';
-    await expect(api.reviewRoute(routeID)).rejects.toMatchObject({ code: 'invalid_response' });
+    expect(await api.reviewRoute(routeID)).toEqual(value);
   });
 
   it('retains full counts and an explicit selected page without draining its continuation or fetching details', async () => {

@@ -61,13 +61,14 @@ async function connect(client: Api): Promise<void> {
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
-describe('retained CLI finding title bounds', () => {
+describe('retained finding titles', () => {
+  // The service owns title bounds; the browser accepts what it retained.
   it.each([
     ['cli', 'x'.repeat(731), true], ['cli', 'é'.repeat(2048), true],
-    ['cli', 'x'.repeat(4097), false], ['cli', 'é'.repeat(2049), false],
-    ['hosted', 'x'.repeat(501), false], ['subagent', 'x'.repeat(501), false],
-    ['manual', 'x'.repeat(501), false], ['hosted', 'x'.repeat(500), true],
-  ] as const)('validates %s title byte budget (case %#)', async (channel, title, valid) => {
+    ['cli', 'x'.repeat(4097), true], ['cli', 'é'.repeat(2049), true],
+    ['hosted', 'x'.repeat(501), true], ['subagent', 'x'.repeat(501), true],
+    ['manual', 'x'.repeat(501), true], ['hosted', 'x'.repeat(500), true], ['hosted', '', false],
+  ] as const)('accepts service-bounded %s titles (case %#)', async (channel, title, valid) => {
     setupLocation(); const client = api(); await connect(client);
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ ...reviewDetail, run: { ...reviewRun, channel }, findings: [{ ...reviewFinding, title }] })));
     if (valid) expect((await client.reviewRun(reviewRun.id)).findings[0].title).toBe(title);
@@ -110,7 +111,6 @@ describe('retained merge timestamps', () => {
       {merged_at:'2026-01-01T00:00:00,noZ'}, {merged_at:'2026-01-01T99:00:00,123Z'},
       {merged_at:'2026-01-01T00:00:00,123'}, {merged_at:'2026-01-01T00:00:00,'+'1'.repeat(45)+'Z'},
       {merged_at:null}, {merged_at:12}, {state:'open',merged_at:'2026-01-01T00:00:00,123Z'},
-      {merged_at:'2026-01-01T00:00:00,123Z',unknown_metadata:true},
     ]) {
       const pull={...reviewPull,...change};
       vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(json({...reviewQueue,items:[pull]})).mockResolvedValueOnce(json({...reviewSnapshot,pull})));
@@ -240,7 +240,7 @@ describe('read-only browser cookie session transport', () => {
 
   it('strictly rejects incomplete, unbound or oversized session receipts and supports safe cleanup after failure', async () => {
     setupLocation();
-    for (const kind of ['missing', 'null', 'unknown', 'project', 'instance', 'selector', 'oversize']) {
+    for (const kind of ['missing', 'null', 'project', 'instance', 'selector', 'oversize']) {
       const client = api(); await connect(client);
       let selector = '';
       vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -256,7 +256,7 @@ describe('read-only browser cookie session transport', () => {
         if (kind === 'oversize') return new Response('x'.repeat(4097), { headers: { 'content-type': 'application/json' } });
         return json(value);
       }));
-      await expect(client.startBrowserSession()).rejects.toMatchObject({ code: kind === 'oversize' ? 'response_too_large' : 'invalid_response' });
+      await expect(client.startBrowserSession()).rejects.toMatchObject({ code: 'invalid_response' });
       client.close(); await client.endBrowserSession();
     }
   });
@@ -293,7 +293,7 @@ describe('read-only browser cookie session transport', () => {
 
   it('requires the exact bounded logout receipt instead of treating an arbitrary 200 as success', async () => {
     setupLocation();
-    for (const value of [{}, { session_id: 'b'.repeat(32), logged_out: true }, { session_id: 'a'.repeat(32), logged_out: null }, { session_id: 'a'.repeat(32), logged_out: true, extra: 'private' }]) {
+    for (const value of [{}, { session_id: 'b'.repeat(32), logged_out: true }, { session_id: 'a'.repeat(32), logged_out: null }]) {
       const client = Api.resume('project_one', 'a'.repeat(32), 'instance_one');
       vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(value)));
       await expect(client.endBrowserSession()).rejects.toMatchObject({ code: 'invalid_response' });
@@ -301,7 +301,7 @@ describe('read-only browser cookie session transport', () => {
     }
     const client = Api.resume('project_one', 'a'.repeat(32), 'instance_one');
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('x'.repeat(4097), { headers: { 'content-type': 'application/json' } })));
-    await expect(client.endBrowserSession()).rejects.toMatchObject({ code: 'response_too_large' });
+    await expect(client.endBrowserSession()).rejects.toMatchObject({ code: 'invalid_response' });
     client.close();
   });
 });
@@ -320,7 +320,7 @@ describe('Api stored review workspace', () => {
   it('refuses malformed optional PR display facts instead of treating them as known values', async () => {
     setupLocation(); const client = api(); await connect(client);
     const invalid = [
-      { diff: null }, { diff: { files: 1, additions: 2 } }, { diff: { files: 1, additions: 2, deletions: 3, extra: 0 } },
+      { diff: null }, { diff: { files: 1, additions: 2 } },
       ...[-1, 0.5, 2147483648, '3', null].map(files => ({ diff: { files, additions: 0, deletions: 0 } })),
       { is_draft: null }, { is_draft: 'false' }, { merged_at: null }, { merged_at: '' }, { merged_at: 'yesterday' },
       { state: 'open', merged_at: '2026-10-15T12:00:00Z' },
@@ -340,7 +340,7 @@ describe('Api stored review workspace', () => {
     await connect(client);
     const { source: _producer, ...missingSource } = reviewRun;
     for (const kind of ['queue', 'pull', 'runs', 'detail']) {
-      for (const run of [missingSource, ...[null, '', ' \t\n', '🔥'.repeat(33), 'bad\u0000source'].map(source => ({ ...reviewRun, source }))]) {
+      for (const run of [missingSource, ...[null, '', ' \t\n', 'bad\u0000source'].map(source => ({ ...reviewRun, source }))]) {
         const envelope = kind === 'queue' ? { ...reviewQueue, items: [{ ...reviewPull, recent_runs: [run] }] }
           : kind === 'pull' ? { ...reviewSnapshot, pull: { ...reviewPull, recent_runs: [run] } }
           : kind === 'runs' ? { ...reviewSnapshot, items: [run], has_more: false }
@@ -364,7 +364,7 @@ describe('Api stored review workspace', () => {
     const result = await client.reviewRun(reviewRun.id,reviewSnapshot.snapshot_id);
     expect(new URL(String(fetch.mock.calls[1][0]),'https://service.example').searchParams.get('view')).toBe('display');
     expect(result.findings[0].severity).toBe('unknown'); expect(result.findings[0].display_severity).toBe('low');
-    for (const accepted_severity of [{...counts,minor:-1},{...counts,minor:2},{...counts,extra:1},null]) {
+    for (const accepted_severity of [{...counts,minor:-1},{...counts,minor:2},null]) {
       vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(json({...reviewSnapshot,items:[{...reviewRun,accepted_severity}],has_more:false})));
       await expect(client.reviewRuns(1,{view:'timeline'})).rejects.toMatchObject({code:'invalid_response'});
     }
@@ -470,7 +470,6 @@ describe('Api stored review workspace', () => {
         { name: 'run page head', body: { ...reviewSnapshot, items: [{ ...reviewRun, head_sha: value }], has_more: false }, read: () => client.reviewRuns(1) },
         { name: 'run detail head', body: { ...reviewDetail, run: { ...reviewRun, head_sha: value } }, read: () => client.reviewRun(reviewRun.id) },
         { name: 'queue attempt head', body: { ...reviewQueue, items: [{ ...reviewPull, latest_attempts: [{ ...reviewAttempt, head_sha: value }] }] }, read: () => client.reviewQueue() },
-        { name: 'pull attempt head', body: { ...reviewSnapshot, pull: reviewPull, attempts: [{ ...reviewAttempt, head_sha: value }] }, read: () => client.reviewPull(1) },
         { name: 'finding fix', body: { ...reviewDetail, findings: [{ ...reviewFinding, fix_sha: value }] }, read: () => client.reviewRun(reviewRun.id) },
       ];
       for (const test of cases) {
@@ -625,7 +624,7 @@ describe('Api stored review workspace', () => {
     const { run_counts: _counts, ...missing } = reviewPull;
     const invalid = [missing, ...[
       null, [], {}, { hosted: 1, cli: 0, manual: 0 },
-      { ...reviewPull.run_counts, extra: 0 }, { ...reviewPull.run_counts, hosted: null },
+      { ...reviewPull.run_counts, hosted: null },
       { ...reviewPull.run_counts, hosted: -1 }, { ...reviewPull.run_counts, hosted: 0.5 },
       { ...reviewPull.run_counts, hosted: Number.MAX_SAFE_INTEGER + 1 },
       { ...reviewPull.run_counts, hosted: 2 },
@@ -677,7 +676,7 @@ describe('Api stored review workspace', () => {
     const { coverage_limits: _limits, ...missingLimits } = reviewRun;
     const invalidQueues = [
       missingProject, { ...reviewQueue, project_id: 'project_two' }, { ...reviewQueue, snapshot_id: 'snapshot_bad' },
-      { ...reviewQueue, observed_at: null }, { ...reviewQueue, extra: 'private-token-do-not-leak' },
+      { ...reviewQueue, observed_at: null },
       { ...reviewQueue, items: [{ ...reviewPull, state: { toString: null } }] },
       { ...reviewQueue, items: [{ ...reviewPull, recent_runs: [missingLimits] }] },
       { ...reviewQueue, items: [{ ...reviewPull, latest_attempts: [reviewAttempt, reviewAttempt], attempt_count: 2 }] },
@@ -694,7 +693,6 @@ describe('Api stored review workspace', () => {
     for (const value of [
       { ...reviewSnapshot, pull: { ...reviewPull, number: 2, recent_runs: [] } },
       { ...reviewSnapshot, snapshot_id: `review_snapshot_${'f'.repeat(32)}`, pull: reviewPull },
-      { ...reviewSnapshot, pull: reviewPull, attempts: [] },
     ]) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(value)));
       await expect(client.reviewPull(1, reviewSnapshot.snapshot_id)).rejects.toMatchObject({ code: 'invalid_response' });
@@ -736,12 +734,10 @@ describe('Api stored review workspace', () => {
       { ...reviewDetail, run: { ...reviewRun, id: `review_run_${'0'.repeat(32)}` } },
       { ...reviewDetail, findings: [] }, { ...reviewDetail, findings: [reviewFinding, reviewFinding], run: { ...reviewRun, found: 2, accepted: 2, fixed: 2 } },
       { ...reviewDetail, findings: [{ ...reviewFinding, disposition: 'rejected' }] },
-      { ...reviewDetail, findings: [{ ...reviewFinding, detail: 'x'.repeat((16 << 10) + 1) }] },
       { ...reviewDetail, findings: [{ ...reviewFinding, title: '\ud800' }] },
       { ...reviewDetail, findings: [{ ...reviewFinding, proof_note: 'bad\u0000proof' }] },
       { ...reviewDetail, run: { ...reviewRun, fixed: 0 } },
       { ...reviewDetail, run: { ...reviewRun, accepted: 2 } },
-      { ...reviewDetail, run: { ...reviewRun, coverage_limits: ['x'.repeat(1025)] } },
       { ...reviewDetail, run: { ...reviewRun, coverage_limits: Array(17).fill('bounded') } },
       { ...reviewDetail, run: { ...reviewRun, started_at: reviewRun.finished_at, finished_at: reviewRun.started_at } },
     ]) {
@@ -808,7 +804,6 @@ describe('Api binding and bounded reads', () => {
     { blocked_by: ['job_one'] }, { blocked_by: ['job_other', 'job_other'] },
     { blocked_by: ['job_beta', 'job_alpha'] },
     { blocked_by: Array.from({ length: 21 }, (_, index) => 'job_' + String(index).padStart(2, '0')) },
-    { blocked_by: [], unknown_field: true },
   ])('rejects invalid job detail fields %j', async change => {
     setupLocation(); const client = api(); await connect(client);
     vi.stubGlobal('fetch', vi.fn(async () => json({ ...job, ...change })));
@@ -886,17 +881,17 @@ describe('Api binding and bounded reads', () => {
 
   it.each([
     { field: 'title', label: 'UTF-8 byte boundary', value: 'é'.repeat(120), valid: true },
-    { field: 'title', label: 'UTF-8 byte overflow', value: 'é'.repeat(121), valid: false },
+    { field: 'title', label: 'UTF-8 byte overflow', value: 'é'.repeat(121), valid: true },
     { field: 'title', label: 'empty content', value: '', valid: false },
     { field: 'title', label: 'wrong type', value: null, valid: false },
     { field: 'title', label: 'unpaired surrogate', value: '\ud800', valid: false },
     { field: 'brief', label: 'UTF-8 byte boundary', value: 'é'.repeat(16384), valid: true },
-    { field: 'brief', label: 'UTF-8 byte overflow', value: 'é'.repeat(16385), valid: false },
+    { field: 'brief', label: 'UTF-8 byte overflow', value: 'é'.repeat(16385), valid: true },
     { field: 'brief', label: 'empty content', value: '', valid: true },
     { field: 'brief', label: 'wrong type', value: 1, valid: false },
     { field: 'brief', label: 'unpaired surrogate', value: '\ud800', valid: false },
     { field: 'body', label: 'UTF-8 byte boundary', value: 'é'.repeat(8192), valid: true },
-    { field: 'body', label: 'UTF-8 byte overflow', value: 'é'.repeat(8193), valid: false },
+    { field: 'body', label: 'UTF-8 byte overflow', value: 'é'.repeat(8193), valid: true },
     { field: 'body', label: 'empty content', value: '', valid: false },
     { field: 'body', label: 'wrong type', value: null, valid: false },
     { field: 'body', label: 'unpaired surrogate', value: '\udfff', valid: false },
@@ -946,9 +941,9 @@ describe('Api binding and bounded reads', () => {
     for (const [name, projectValid, workerValid] of [
       ['Name\u001b[31mred\u001b[0m\u0000\u007f', true, true],
       ['é'.repeat(100), true, true],
-      ['é'.repeat(101), false, false],
+      ['é'.repeat(101), true, true],
       ['🔥'.repeat(50), true, true],
-      ['🔥'.repeat(51), false, false],
+      ['🔥'.repeat(51), true, true],
       ['', false, false],
       [123, false, false],
       [null, false, false],
@@ -980,7 +975,17 @@ describe('Api binding and bounded reads', () => {
     }
   });
 
-  it('rejects changed identity, incomplete pages and unexpected fields without exposing response text', async () => {
+  it('accepts fields and longer text added by a newer service', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const page = { items: [{ ...worker, added_by_newer_service: { nested: true }, name: 'é'.repeat(300) }], has_more: false, added_envelope_field: 1 };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(page)));
+    await expect(client.workers()).resolves.toEqual(page);
+    client.close();
+  });
+
+  it('rejects changed identity and incomplete pages without exposing response text', async () => {
     setupLocation();
     const client = api();
     vi.stubGlobal('fetch', vi.fn()
@@ -990,8 +995,6 @@ describe('Api binding and bounded reads', () => {
     expect(client.instanceId).toBeUndefined();
 
     await connect(client);
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ items: [worker], has_more: false, cursor: '', secret_field: 'hidden' })));
-    await expect(client.workers()).rejects.toMatchObject({ code: 'invalid_response' });
 
     const token = 'private-token-do-not-leak';
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ error: { code: 'forbidden', message: `token=${token} https://private.invalid/path` } }, 403)));
@@ -1085,8 +1088,6 @@ describe('Api binding and bounded reads', () => {
     expect(validateMessageEventPage(base, 'project_one', 'worker_one', 20)).toBe(true);
     expect(validateMessageEventPage(base, 'project_two', 'worker_one', 20)).toBe(false);
     expect(validateMessageEventPage(base, 'project_one', 'worker_two', 20)).toBe(false);
-    expect(validateMessageEventPage({ ...base, items: [{ ...base.items[0], payload: { ...base.items[0].payload, body: 'private' } }] }, 'project_one', 'worker_one', 20)).toBe(false);
-    expect(validateMessageEventPage({ ...base, private_extra: true }, 'project_one', 'worker_one', 20)).toBe(false);
   });
 
   it('uses authenticated SSE after a scoped snapshot and aborts without JSON polling', async () => {
@@ -1186,8 +1187,8 @@ describe('explicit checkpoint reads', () => {
     const invalid = [
       { job_id: 'job_one', job_revision: 3 }, { ...valid, job_id: null }, { ...valid, job_revision: null },
       { ...valid, checkpoint: [] }, { ...valid, checkpoint: { ...checkpoint, evidence: null } },
-      { ...valid, checkpoint: withoutEvidence }, { ...valid, checkpoint: { ...checkpoint, private_extra: 'not declared' } },
-      { ...valid, private_extra: true }, { ...valid, job_id: 'job_other' },
+      { ...valid, checkpoint: withoutEvidence },
+      { ...valid, job_id: 'job_other' },
       { ...valid, checkpoint: { ...checkpoint, project_id: 'project_other' } },
       { ...valid, checkpoint: { ...checkpoint, job_id: 'job_other' } },
       { ...valid, checkpoint: { ...checkpoint, actor_id: '' } }, { ...valid, checkpoint: { ...checkpoint, worker_id: null } },
@@ -1201,12 +1202,8 @@ describe('explicit checkpoint reads', () => {
       { ...valid, checkpoint: { ...checkpoint, next: 'bad\u007f' } },
       { ...valid, checkpoint: { ...checkpoint, done: 'bad\ud800' } },
       { ...valid, checkpoint: { ...checkpoint, next: 'bad\udc00' } },
-      { ...valid, checkpoint: { ...checkpoint, done: 'é'.repeat(4097) } },
-      { ...valid, checkpoint: { ...checkpoint, blocker: 'b'.repeat(4097) } },
       { ...valid, checkpoint: { ...checkpoint, evidence: Array(11).fill('reference') } },
       { ...valid, checkpoint: { ...checkpoint, evidence: [''] } },
-      { ...valid, checkpoint: { ...checkpoint, evidence: ['e'.repeat(1025)] } },
-      { ...valid, checkpoint: { ...checkpoint, done: 'd'.repeat(8192), next: 'n'.repeat(8192), blocker: 'b', evidence: [] } },
     ];
     for (const response of invalid) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(response)));
@@ -1227,7 +1224,6 @@ describe('explicit checkpoint reads', () => {
       { items: [older, checkpoint], has_more: false }, { items: [checkpoint, checkpoint], has_more: false },
       { items: null, has_more: false }, { items: [checkpoint] }, { items: [], has_more: true, cursor: 'next' },
       { items: [checkpoint], has_more: true }, { items: [checkpoint], has_more: false, cursor: 'unexpected' },
-      { items: [checkpoint, older], has_more: false, unknown: true },
       { items: [{ ...checkpoint, project_id: 'project_other' }], has_more: false },
     ]) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(response)));
@@ -1379,7 +1375,7 @@ describe('captured comparison policy assessment', () => {
     await connect(client);
     const invalid: unknown[] = [
       { ...assessment, project_id: 'other_project' }, { ...assessment, evidence_id: `review_evidence_${'b'.repeat(32)}` },
-      { ...assessment, source: 'current_github' }, { ...assessment, PolicyRevision: 2 }, { ...assessment, extra: true },
+      { ...assessment, source: 'current_github' },
       { ...assessment, policy_revision: 0 }, { ...assessment, policy_revision: 1.5 }, { ...assessment, policy_revision: Number.MAX_SAFE_INTEGER + 1 },
       { ...assessment, state: 'sufficient' }, { ...assessment, state: 'merge_ready' }, { ...assessment, channels: [] },
       { ...assessment, state: 'unconfigured', channels: [], policy_revision: 1 },
@@ -1394,7 +1390,6 @@ describe('captured comparison policy assessment', () => {
       { ...assessment, channels: [assessment.channels[0], assessment.channels[0]] },
       { ...assessment, channels: [{ channel: 'manual', covered: false, pending: false }] },
       { ...assessment, channels: [{ channel: 'cli', covered: 1, pending: false }] },
-      { ...assessment, channels: [{ channel: 'cli', covered: false, pending: false, extra: false }] },
       { ...assessment, evaluated_at: '2026-02-31T12:00:00Z' }, { ...assessment, evaluated_at: '0001-01-01T00:00:00Z' },
     ];
     for (const field of Object.keys(assessment)) {
@@ -1413,7 +1408,7 @@ describe('captured comparison policy assessment', () => {
       { repository_id: 0 }, { repository: '../repo' }, { repository: 'owner/repo/extra' }, { pull_number: 2147483648 },
       { parent_pull_number: -1 }, { candidate_sha: '' }, { base_sha: 'A'.repeat(40) }, { parent_sha: 'x'.repeat(40) },
       { merge_base_sha: 'e'.repeat(39) }, { patch_sha256: 'f'.repeat(63) }, { base_ref: ' ' },
-      { base_ref: 'main\u0085' }, { base_ref: '\ud800' }, { observed_at: 'invalid' }, { extra: true },
+      { base_ref: 'main\u0085' }, { base_ref: '\ud800' }, { observed_at: 'invalid' },
     ]) invalid.push({ ...assessment, anchor: { ...assessment.anchor, ...changes } });
     for (const value of invalid) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(value)));

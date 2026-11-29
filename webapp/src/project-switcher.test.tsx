@@ -103,8 +103,8 @@ describe('browser project catalog', () => {
     [projects[0], projects[0]], [projects[0], { ...projects[1], handle: projects[0].handle }],
     [{ ...projects[0], id: '../project' }], [{ ...projects[0], id: 'x'.repeat(129) }],
     [{ ...projects[0], handle: 'Uppercase' }], [{ ...projects[0], handle: 'bad/handle' }], [{ ...projects[0], handle: 'trailing-' }], [{ ...projects[0], handle: 'x'.repeat(64) }],
-    [{ ...projects[0], name: '' }], [{ ...projects[0], name: ' padded' }], [{ ...projects[0], name: 'é'.repeat(101) }], [{ ...projects[0], name: '\ud800' }],
-    [{ id: projects[0].id, name: projects[0].name }], [{ ...projects[0], private_record: 'NOT_ALLOWED' }],
+    [{ ...projects[0], name: '' }], [{ ...projects[0], name: ' padded' }], [{ ...projects[0], name: '\ud800' }],
+    [{ id: projects[0].id, name: projects[0].name }],
   ];
   it.each(['create', 'current', 'renew', 'switch'])('strictly rejects malformed %s catalogs without broadening the source', async phase => {
     const f = fixture(), api = await source();

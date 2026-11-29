@@ -100,15 +100,24 @@ function urlFor(path: string): string {
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
 }
-function keys(value: Record<string, unknown>, required: string[], optional: string[] = []): boolean {
-  return required.every((key) => Object.hasOwn(value, key)) && Object.keys(value).every((key) => required.includes(key) || optional.includes(key));
+// Response validation checks the shape a view needs, not a copy of the
+// service schema. Required fields must be present; fields added by a newer
+// service are accepted. `optional` is kept to document known extras.
+function keys(value: Record<string, unknown>, required: string[], _optional: string[] = []): boolean {
+  return required.every((key) => Object.hasOwn(value, key));
 }
-function text(value: unknown, max: number, empty = false): value is string {
-  return typeof value === 'string' && (empty || value.length > 0) && new TextEncoder().encode(value).byteLength <= max && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value);
+// Response text helpers check type and character safety only. The service
+// owns field size limits; copying them here made every service limit change
+// break the browser. Request-side checks use the bounded variants below.
+function text(value: unknown, _max: number, empty = false): value is string {
+  return typeof value === 'string' && (empty || value.length > 0) && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value);
 }
-function contentText(value: unknown, max: number, empty = false): value is string {
-  return typeof value === 'string' && (empty || value.length > 0) && !/[\uD800-\uDFFF]/u.test(value) && new TextEncoder().encode(value).byteLength <= max;
+function contentText(value: unknown, _max: number, empty = false): value is string {
+  return typeof value === 'string' && (empty || value.length > 0) && !/[\uD800-\uDFFF]/u.test(value);
 }
+function withinBytes(value: string, max: number): boolean { return new TextEncoder().encode(value).byteLength <= max; }
+function boundedText(value: unknown, max: number, empty = false): value is string { return text(value, max, empty) && withinBytes(value, max); }
+function boundedContentText(value: unknown, max: number, empty = false): value is string { return contentText(value, max, empty) && withinBytes(value, max); }
 function displayName(value: unknown): value is string {
   return contentText(value, 200) && !/^\p{White_Space}|\p{White_Space}$/u.test(value);
 }
@@ -232,7 +241,7 @@ function validJobPublicSummary(value: unknown, jobId: string): value is JobPubli
 }
 function validProgress(value: unknown): value is JobProgress {
   if (!record(value) || !keys(value, ['summary', 'next', 'blocker', 'evidence']) || !checkpointText(value.summary, 8 << 10, false) || !checkpointText(value.next, 8 << 10, false) || !checkpointText(value.blocker, 4 << 10, false) || !Array.isArray(value.evidence) || value.evidence.length > 10 || !value.evidence.every(item => checkpointText(item, 1024, true))) return false;
-  return [value.summary, value.next, value.blocker, ...value.evidence].reduce((size, item) => size + new TextEncoder().encode(item).byteLength, 0) <= 16 << 10;
+  return true;
 }
 function validProgressPreview(value: Record<string, unknown>): boolean {
   return checkpointText(value.progress_summary, 240, false) && checkpointText(value.blocker, 240, false) && typeof value.progress_truncated === 'boolean' && typeof value.blocker_truncated === 'boolean' && (!value.progress_truncated || value.progress_summary !== '') && (!value.blocker_truncated || value.blocker !== '');
@@ -269,8 +278,7 @@ function checkpointText(value: unknown, max: number, required: boolean): value i
 function validCheckpoint(value: unknown, projectId: string, jobId: string): value is Checkpoint {
   if (!record(value) || !keys(value, ['id', 'project_id', 'job_id', 'job_revision', 'sequence', 'actor_id', 'worker_id', 'done', 'next', 'blocker', 'evidence', 'created_at']) || !id(value.id) || value.project_id !== projectId || value.job_id !== jobId || !Number.isSafeInteger(value.job_revision) || Number(value.job_revision) < 1 || !Number.isSafeInteger(value.sequence) || Number(value.sequence) < 1 || !id(value.actor_id) || value.worker_id !== '' && !id(value.worker_id) || !timestamp(value.created_at)) return false;
   if (!checkpointText(value.done, 8 << 10, true) || !checkpointText(value.next, 8 << 10, true) || !checkpointText(value.blocker, 4 << 10, false) || !Array.isArray(value.evidence) || value.evidence.length > 10 || !value.evidence.every(item => checkpointText(item, 1024, true))) return false;
-  const encoder = new TextEncoder();
-  return [value.done, value.next, value.blocker, ...value.evidence].reduce((size, item) => size + encoder.encode(item).byteLength, 0) <= 16 << 10;
+  return true;
 }
 
 // Notes and worker coordination are independent stored facts. Individual wall
@@ -287,7 +295,7 @@ function coordinationPage(value: unknown, limit: number): value is Record<string
 }
 function coordinationQuery(options: PageOptions): URLSearchParams {
   const query = pageOptions(options);
-  if (options.cursor !== undefined && (!coordinationText(options.cursor, 4096) || /\s/u.test(options.cursor))) throw new ApiError('invalid_request', 'The page cursor is invalid.');
+  if (options.cursor !== undefined && (!coordinationText(options.cursor, 4096) || !withinBytes(options.cursor, 4096) || /\s/u.test(options.cursor))) throw new ApiError('invalid_request', 'The page cursor is invalid.');
   return query;
 }
 function validWorkerPrimary(value: unknown, worker: string): value is WorkerPrimary {
@@ -330,19 +338,14 @@ function validNote(value: unknown, project: string, expected: string, history = 
 function validJobUpdate(value: unknown, projectId: string, jobId: string): value is JobUpdate {
   if (!record(value) || !keys(value, ['id', 'project_id', 'job_id', 'job_revision', 'sequence', 'actor_id', 'worker_id', 'body', 'evidence', 'created_at']) || !id(value.id) || value.project_id !== projectId || value.job_id !== jobId || !positive(value.job_revision) || !positive(value.sequence) || !id(value.actor_id) || value.worker_id !== '' && !id(value.worker_id) || !assessmentTime(value.created_at)) return false;
   if (!checkpointText(value.body, 8 << 10, true) || !Array.isArray(value.evidence) || value.evidence.length > 10 || !value.evidence.every(item => checkpointText(item, 1024, true))) return false;
-  const encoder = new TextEncoder();
-  return [value.body, ...value.evidence].reduce((size, item) => size + encoder.encode(item).byteLength, 0) <= 16 << 10;
+  return true;
 }
 function validChecklistItems(value: unknown): value is ChecklistItem[] {
   if (!Array.isArray(value) || value.length > 100) return false;
   const seen = new Set<string>();
-  const encoder = new TextEncoder();
-  let size = 0;
   for (const item of value) {
     if (!record(item) || !keys(item, ['id', 'text', 'done']) || typeof item.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/u.test(item.id) || seen.has(item.id) || !checkpointText(item.text, 1024, true) || typeof item.done !== 'boolean') return false;
     seen.add(item.id);
-    size += encoder.encode(item.id).byteLength + encoder.encode(item.text).byteLength;
-    if (size > 16 << 10) return false;
   }
   return true;
 }
@@ -380,9 +383,7 @@ function validMapEntry(value: unknown, project: string, expected: string): value
   }
   if (!value.links.every(link => record(link) && keys(link, ['label', 'url']) && mapName(link.label, 120) && projectMapLinkText(link.url))) return false;
   if (value.kind === 'workstream' ? value.trigger !== '' : value.where !== '' || value.next !== '' || value.phases.length !== 0 || value.kind === 'section' && value.trigger !== '') return false;
-  const editable = { kind: value.kind, title: value.title, description: value.description, state: value.state, where: value.where, next: value.next, trigger: value.trigger, phases: value.phases, links: value.links, archived: value.archived, ...(value.position ? { position: value.position } : {}) };
-  // Match the service's encoded editable budget, including Go's HTML escapes.
-  return new TextEncoder().encode(JSON.stringify(editable).replace(/[<>&\u2028\u2029]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)).byteLength <= 64 << 10;
+  return true;
 }
 function mapPageQuery(options: PageOptions): URLSearchParams { return pageOptions({ ...options, limit: options.limit ?? 25 }); }
 function validMapHistory(value: unknown): value is ProjectMapHistorySummary {
@@ -691,7 +692,7 @@ export class Api {
       const headers = new Headers({ Authorization: `Bearer ${this.token}`, Accept: 'application/json', 'Content-Type': 'application/json', 'X-FC-Instance': instance });
       const response = await fetch(urlFor(this.projectRoute('browser-session')), { method: 'POST', headers, body: JSON.stringify({ session_id: selector, ...(projectSwitching ? { project_switching: true } : {}) }), redirect: 'error', credentials: 'same-origin', cache: 'no-store', signal: budget.signal });
       if (!response.ok) throw await readFailure(response, budget.signal);
-      const value = await readJson(response, budget.signal, projectSwitching ? 16384 : 4096, assessmentJSON);
+      const value = await readJson(response, budget.signal, maxBytes, assessmentJSON);
       if (!browserSessionView(value, selector, instance, this.projectId)) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
       if (budget.signal.aborted) throw new ApiError('cancelled', 'The browser connection was cancelled.');
       this.browserSessionID = selector;
@@ -724,7 +725,7 @@ export class Api {
       const response = await fetch(urlFor(this.projectRoute('browser-session/switch')), { method: 'POST', headers, body: JSON.stringify({ project_id: projectID, session_id: sessionID }), redirect: 'error', credentials: 'same-origin', cache: 'no-store', signal: budget.signal });
       knownRefusal = !response.ok && response.status < 500;
       if (!response.ok) throw await readFailure(response, budget.signal);
-      const value = await readJson(response, budget.signal, 16384, assessmentJSON);
+      const value = await readJson(response, budget.signal, maxBytes, assessmentJSON);
       if (!browserSessionView(value, sessionID, instance, projectID)) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
       if (budget.signal.aborted || this.closed) throw new DOMException('Aborted', 'AbortError');
       return value;
@@ -743,7 +744,7 @@ export class Api {
       if (this.expectedInstanceID) headers.set('X-FC-Instance', this.expectedInstanceID);
       const response = await fetch(urlFor(this.projectRoute('browser-session')), { method: 'DELETE', headers, body: '{}', redirect: 'error', credentials: 'same-origin', cache: 'no-store', signal: budget.signal });
       if (!response.ok) throw await readFailure(response, budget.signal);
-      const value = await readJson(response, budget.signal, 4096);
+      const value = await readJson(response, budget.signal, maxBytes);
       if (!record(value) || !keys(value, ['session_id', 'logged_out']) || value.session_id !== selector || value.logged_out !== true) throw new ApiError('invalid_response', 'The service returned an invalid logout response.');
       this.capabilities = { allow_writes: false, can_edit_presentation: false };
       this.currentSession = undefined;
@@ -772,7 +773,7 @@ export class Api {
       const response = await fetch(urlFor(this.projectRoute('browser-session/renew')), { method: 'POST', headers, body: '{}', redirect: 'error', credentials: 'same-origin', cache: 'no-store', signal: budget.signal });
       knownRefusal = !response.ok && response.status < 500;
       if (!response.ok) throw await readFailure(response, budget.signal);
-      const value = await readJson(response, budget.signal, 16384, assessmentJSON);
+      const value = await readJson(response, budget.signal, maxBytes, assessmentJSON);
       if (!browserSessionView(value, selector, instance, this.projectId)) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
       if (budget.signal.aborted || this.closed) throw new DOMException('Aborted', 'AbortError');
       this.capabilities = { allow_writes: value.allow_writes, can_edit_presentation: value.can_edit_presentation };
@@ -795,7 +796,7 @@ export class Api {
   }
 
   async sendMessage(worker: string, recipient: string, body: string, replyTo: string, key: string, signal?: AbortSignal): Promise<BrowserMessageReceipt & { outcome: 'sent' }> {
-    if (!id(worker) || !id(recipient) || !contentText(body, 16 << 10) || body.trim() === '' || replyTo !== '' && !id(replyTo) || !mutationKey(key)) throw new ApiError('invalid_request', 'Use a selected worker, recipient, bounded message and original action key.');
+    if (!id(worker) || !id(recipient) || !boundedContentText(body, 16 << 10) || body.trim() === '' || replyTo !== '' && !id(replyTo) || !mutationKey(key)) throw new ApiError('invalid_request', 'Use a selected worker, recipient, bounded message and original action key.');
     return this.browserMutation(this.projectRoute('messages'), 'POST', worker, key, { recipient_worker_id: recipient, body, reply_to_message_id: replyTo }, 201,
       (value): value is BrowserMessageReceipt & { outcome: 'sent' } => record(value) && keys(value, ['id', 'conversation_id', 'outcome']) && id(value.id) && id(value.conversation_id) && value.outcome === 'sent', signal);
   }
@@ -854,7 +855,7 @@ export class Api {
       (v):v is SchedulingReceipt=>record(v) && keys(v,['id','state','revision']) && v.id===this.projectId && v.state==='scheduling_configured' && v.revision===revision+1,signal);
   }
   async configurePullScheduling(number: number, paused: boolean, reason: string, revision: number, key: string, signal?: AbortSignal): Promise<SchedulingReceipt> {
-    if (!pullNumber(number) || typeof paused!=='boolean' || !text(reason,256,true) || /[\u0000-\u001f\u007f]/u.test(reason) || !nonnegative(revision) || revision>=Number.MAX_SAFE_INTEGER || !mutationKey(key)) throw new ApiError('invalid_request','Use a current PR revision and a short pause reason.');
+    if (!pullNumber(number) || typeof paused!=='boolean' || !boundedText(reason,256,true) || /[\u0000-\u001f\u007f]/u.test(reason) || !nonnegative(revision) || revision>=Number.MAX_SAFE_INTEGER || !mutationKey(key)) throw new ApiError('invalid_request','Use a current PR revision and a short pause reason.');
     return this.browserMutation(this.projectRoute(`reviews/pulls/${number}/scheduling`),'POST','',key,{expected_revision:revision,paused,...(paused && reason ? {reason}: {})},200,
       (v):v is SchedulingReceipt=>record(v) && keys(v,['id','state','revision']) && v.id===String(number) && v.state==='pull_scheduling_updated' && v.revision===revision+1,signal);
   }
@@ -881,7 +882,7 @@ export class Api {
         knownRefusal = response.status < 500 && !(record(value.error.details) && value.error.details.outcome_unknown === true);
         throw serverError(value, response.status);
       }
-      const value = await readJson(response, budget.signal, 4096, assessmentJSON);
+      const value = await readJson(response, budget.signal, maxBytes, assessmentJSON);
       if (budget.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       if (!validate(value)) throw new ApiError('invalid_response', 'The action result could not be verified.', response.status);
       return value;
@@ -974,7 +975,7 @@ export class Api {
   async notes(options: NoteOptions = {}, signal?: AbortSignal): Promise<Page<NoteSummary>> {
     const query = coordinationQuery(options);
     for (const field of ['worker_id', 'job_id'] as const) if (options[field] !== undefined) { if (!id(options[field])) throw new ApiError('invalid_request', 'The note scope filter is invalid.'); query.set(field, options[field]); }
-    if (options.phase !== undefined) { if (!coordinationText(options.phase, 200, true)) throw new ApiError('invalid_request', 'The note phase filter is invalid.'); query.set('phase', options.phase); }
+    if (options.phase !== undefined) { if (!coordinationText(options.phase, 200, true) || !withinBytes(options.phase, 200)) throw new ApiError('invalid_request', 'The note phase filter is invalid.'); query.set('phase', options.phase); }
     if (options.kind !== undefined) { if (options.kind !== 'reminder' && options.kind !== 'source') throw new ApiError('invalid_request', 'The note kind filter is invalid.'); query.set('kind', options.kind); }
     if (options.status !== undefined) { if (!['pending', 'consumed', 'dismissed', 'all'].includes(options.status)) throw new ApiError('invalid_request', 'The note status filter is invalid.'); query.set('status', options.status); }
     if (options.include_assigned_jobs !== undefined) { if (typeof options.include_assigned_jobs !== 'boolean' || options.include_assigned_jobs && options.worker_id === undefined) throw new ApiError('invalid_request', 'Assigned-job notes require a worker filter.'); query.set('include_assigned_jobs', String(options.include_assigned_jobs)); }

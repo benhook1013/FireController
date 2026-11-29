@@ -49,7 +49,7 @@ describe('current round progress', () => {
   });
   it('refuses malformed or cross-scoped progress instead of displaying invented limits', async () => {
     const api = await connected();
-    const badChannels = [{...current,used:6},{...current,pending:-1},{...current,pending:33},{...current,epoch:4},{...current,taper:0},{...current,configured:false},{...current,origin_key:'PRIVATE'}, {...absent,maximum:8}];
+    const badChannels = [{...current,used:6},{...current,pending:-1},{...current,pending:33},{...current,epoch:4},{...current,taper:0},{...current,configured:false}, {...absent,maximum:8}];
     const bad = [ {...result,project_id:'project_other'}, {...result,evaluated_at:'not-time'}, {...result,items:[]}, {...result,items:[{...result.items[0],pull_number:32}]}, {...result,items:[{pull_number:31,channels:[absent,current]}]}, ...badChannels.map(channel=>({...result,items:[{pull_number:31,channels:[channel,absent]}]})) ];
     for (const value of bad) { vi.stubGlobal('fetch', vi.fn(async()=>json(value))); await expect(api.reviewProgress([31])).rejects.toMatchObject({code:'invalid_response'}); }
   });
@@ -63,7 +63,7 @@ describe('current round progress', () => {
     vi.stubGlobal('fetch', vi.fn(async () => json(response)));
     expect(await api.reviewProgress([31])).toEqual(response);
     for (const invalid of [{ ...hold, pull_number: 0 }, { ...hold, attempt: { ...attempt, channel: 'cli' } },
-      { ...hold, attempt: { ...attempt, state: 'failed' } }, { ...hold, private_identity: 'private' }]) {
+      { ...hold, attempt: { ...attempt, state: 'failed' } }]) {
       vi.stubGlobal('fetch', vi.fn(async () => json({ ...result, hosted_lane_hold: invalid })));
       await expect(api.reviewProgress([31])).rejects.toMatchObject({ code: 'invalid_response' });
     }

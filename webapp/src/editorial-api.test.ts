@@ -27,7 +27,6 @@ describe('ordered bounded Project editorial API', () => {
       [{ ...entry, position: 2 }, { ...entry, id: 'entry_two', position: 1 }],
       [{ ...entry, position: -1 }], [{ ...entry, position: null }], [{ ...entry, position: 1000001 }],
       [{ ...entry, trigger: 'A section is not a return point' }], [{ ...entry, phases: [{ id: 'phase', name: 'Unexpected', state: '', archived: false }] }],
-      [{ ...entry, private_extra: 'not selected' }],
     ];
     for (const items of invalid) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({ items, has_more: false })));

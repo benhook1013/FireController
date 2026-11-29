@@ -32,7 +32,8 @@ export function progressPulls(value: unknown): value is number[] {
     value.every(number => Number.isSafeInteger(number) && number > 0 && number <= 2147483647) && new Set(value).size === value.length;
 }
 function object(value: unknown): value is Record<string, unknown> { return !!value && typeof value === 'object' && !Array.isArray(value); }
-function fields(value: Record<string, unknown>, keys: string[]) { return Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)); }
+// Required fields only; fields added by a newer service are accepted.
+function fields(value: Record<string, unknown>, keys: string[]) { return keys.every(key => Object.hasOwn(value, key)); }
 function natural(value: unknown): value is number { return Number.isSafeInteger(value) && (value as number) >= 0; }
 function validQueueDetails(value: unknown): value is ReviewQueueDetails {
   if (!object(value) || Object.keys(value).some(key => !['ahead', 'holding', 'more'].includes(key))) return false;

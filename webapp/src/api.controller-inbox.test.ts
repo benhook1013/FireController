@@ -78,12 +78,11 @@ it('validates Controller sent/seen/ack event origins without accepting private o
   const sent = { sequence: 1, project_id: project.id, type: 'message.sent', resource_id: item.id, revision: 1, actor_id: 'principal_one', payload: { conversation_id: item.conversation_id, recipient_worker_id: 'worker_one', sender_worker_id: '', origin_kind: 'controller' }, created_at: at };
   const valid = (event: unknown) => validateMessageEventPage({ items: [event], cursor: 'event_cursor', has_more: false, timed_out: false }, project.id, 'worker_one', 20);
   expect(valid(sent)).toBe(true);
-  for (const payload of [{ ...sent.payload, origin_kind: undefined }, { ...sent.payload, origin_kind: 'worker' }, { ...sent.payload, origin_kind: null }, { ...sent.payload, sender_worker_id: 'worker_two' }, { ...sent.payload, body: 'private content' }]) expect(valid({ ...sent, payload })).toBe(false);
+  for (const payload of [{ ...sent.payload, origin_kind: undefined }, { ...sent.payload, origin_kind: 'worker' }, { ...sent.payload, origin_kind: null }, { ...sent.payload, sender_worker_id: 'worker_two' }]) expect(valid({ ...sent, payload })).toBe(false);
   for (const type of ['message.seen', 'message.acknowledged']) {
     const payload = { conversation_id: item.conversation_id, recipient_worker_id: 'worker_one', origin_kind: 'controller' };
     expect(valid({ ...sent, type, payload })).toBe(true);
     expect(valid({ ...sent, type, payload: { ...payload, origin_kind: null } })).toBe(false);
-    expect(valid({ ...sent, type, payload: { ...payload, sender_worker_id: '' } })).toBe(false);
   }
 });
 

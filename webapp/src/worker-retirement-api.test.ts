@@ -31,7 +31,7 @@ describe('worker retirement browser API', () => {
     const api = await connected();
     const blocked = { ...preview, can_retire: false, blockers: { ...preview.blockers, jobs: { count: 23, ids: Array.from({ length: 20 }, (_, index) => `job_${index}`) } } };
     vi.stubGlobal('fetch', vi.fn(async () => json(blocked))); expect(await api.workerRetirement(worker.id)).toEqual(blocked);
-    for (const value of [{ ...preview, worker_id: 'foreign' }, { ...preview, can_retire: false }, { ...preview, retired: true }, { ...preview, private: 'PRIVATE' }, { ...preview, blockers: null }, { ...preview, blockers: { ...preview.blockers, jobs: { count: 1, ids: ['bad/path'] } } }, { ...preview, blockers: { ...preview.blockers, jobs: { count: 2, ids: ['job_one', 'job_one'] } } }, { ...preview, blockers: { ...preview.blockers, jobs: { count: -1, ids: [] } } }]) {
+    for (const value of [{ ...preview, worker_id: 'foreign' }, { ...preview, can_retire: false }, { ...preview, retired: true }, { ...preview, blockers: null }, { ...preview, blockers: { ...preview.blockers, jobs: { count: 1, ids: ['bad/path'] } } }, { ...preview, blockers: { ...preview.blockers, jobs: { count: 2, ids: ['job_one', 'job_one'] } } }, { ...preview, blockers: { ...preview.blockers, jobs: { count: -1, ids: [] } } }]) {
       vi.stubGlobal('fetch', vi.fn(async () => json(value))); await expect(api.workerRetirement(worker.id)).rejects.toMatchObject({ code: 'invalid_response' });
     }
   });
@@ -52,7 +52,7 @@ describe('worker retirement browser API', () => {
     vi.stubGlobal('fetch', vi.fn(async () => json({ error: { code: 'worker_retirement_blocked', message: 'PRIVATE_BODY', details: { jobs: { count: 1, ids: ['job_one'] } } }, request_id: 'request_one' }, 409)));
     const refusal = await api.retireWorker(worker.id, 'worker_actor', 'key').catch(error => error);
     expect(refusal).toMatchObject({ code: 'worker_retirement_blocked', status: 409, outcomeUnknown: false }); expect(refusal.message).not.toContain('PRIVATE');
-    for (const value of [{ id: 'foreign', revision: 2, outcome: 'retired' }, { id: worker.id, revision: 1, outcome: 'retired' }, { id: worker.id, revision: 2, outcome: 'deleted' }, { id: worker.id, revision: 2, outcome: 'retired', private: 'PRIVATE' }]) {
+    for (const value of [{ id: 'foreign', revision: 2, outcome: 'retired' }, { id: worker.id, revision: 1, outcome: 'retired' }, { id: worker.id, revision: 2, outcome: 'deleted' }]) {
       vi.stubGlobal('fetch', vi.fn(async () => json(value)));
       await expect(api.retireWorker(worker.id, '', 'key')).rejects.toMatchObject({ code: 'invalid_response', outcomeUnknown: true });
     }

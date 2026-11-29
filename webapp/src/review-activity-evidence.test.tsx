@@ -18,10 +18,10 @@ describe('current native activity evidence', () => {
     expect(validRoundProgress({ ...progress, activity_evidence: cli }, 'cli')).toBe(true);
     expect(validActivityEvidence(cli, 'hosted')).toBe(false);
     expect(validActivityEvidence(hosted, 'cli')).toBe(false);
-    for (const change of [{ attempt_id: 'foreign' }, { head_sha: 'unknown' }, { observed_at: '' }, { observed_at: 'not a date' }, { kind: 'running' }, { raw_body: 'private' }, { process_started_at: '2026-11-11T09:00:16Z' }]) {
+    for (const change of [{ attempt_id: 'foreign' }, { head_sha: 'unknown' }, { observed_at: '' }, { observed_at: 'not a date' }, { kind: 'running' }]) {
       expect(validActivityEvidence({ ...cli, ...change }, 'cli')).toBe(false);
     }
-    for (const change of [{ comment_updated_at: '' }, { comment_updated_at: '2026-11-11T09:00:16Z' }, { source_comment_id: 0 }, { source_comment_id: 1.5 }, { provider_run_id: 'unknown' }, { trigger_id: '' }, { trigger_id: '42\n' }, { process_started_at: observed }]) {
+    for (const change of [{ comment_updated_at: '' }, { comment_updated_at: '2026-11-11T09:00:16Z' }, { source_comment_id: 0 }, { source_comment_id: 1.5 }, { provider_run_id: 'unknown' }, { trigger_id: '' }, { trigger_id: '42\n' }]) {
       expect(validActivityEvidence({ ...hosted, ...change }, 'hosted')).toBe(false);
     }
     for (const field of Object.keys(hosted)) {

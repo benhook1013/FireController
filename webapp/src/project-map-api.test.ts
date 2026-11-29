@@ -61,14 +61,13 @@ describe('scoped read-only project map API', () => {
     for (const value of [
       { ...entry, project_id: 'other_project' }, { ...entry, id: 'entry_two' }, { ...entry, revision: 0 }, { ...entry, revision: Number.MAX_SAFE_INTEGER + 1 },
       { ...entry, kind: 'unknown' }, { ...entry, kind: 'return_point' }, { ...entry, phases: null }, { ...entry, links: null }, missing,
-      { ...entry, archived: null }, { ...entry, private_extra: 'not an allowed field' }, { ...entry, state: 'Two\nlines' }, { ...entry, description: 'Invalid\rprose' }, { ...entry, description: '\u0085' },
+      { ...entry, archived: null }, { ...entry, state: 'Two\nlines' }, { ...entry, description: 'Invalid\rprose' }, { ...entry, description: '\u0085' },
       { ...entry, title: '\ud800' }, { ...entry, created_at: '2026-02-30T00:00:00Z' }, { ...entry, updated_at: '0001-01-01T00:00:00Z' },
       { ...entry, phases: [entry.phases[0], entry.phases[0]] }, { ...entry, phases: [{ id: 'Upper', name: 'Proof', state: '', archived: false }] },
       { ...entry, phases: [{ id: 'proof', name: 'Proof', state: '' }] }, { ...entry, phases: [{ ...entry.phases[0], archived: null }] },
       { ...entry, links: [{ label: 'Reference', url: 'javascript:alert(1)' }] }, { ...entry, links: [{ label: 'Reference', url: 'https://@example.com/path' }] },
       { ...entry, links: [{ label: 'Reference', url: 'https://example.com/white space' }] },
       { ...entry, phases: Array.from({ length: 65 }, (_, index) => ({ ...entry.phases[0], id: `p${index}` })) },
-      { ...entry, description: '<'.repeat(8192), where: '<'.repeat(8192), next: '<'.repeat(8192) },
     ]) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(value)));
       await expect(client.projectMapEntry(entry.id)).rejects.toMatchObject({ code: 'invalid_response' });
@@ -97,7 +96,7 @@ describe('scoped read-only project map API', () => {
     for (const value of [
       { items: [], has_more: null }, { items: [] }, { items: null, has_more: false }, { items: [], has_more: false, cursor: null },
       { items: [summary], has_more: true }, { items: [summary], has_more: false, cursor: 'unexpected' }, { items: [summary, summary], has_more: false },
-      { items: [{ ...summary, archived: true }], has_more: false }, { items: [{ ...summary, description: 'body leaked into compact page' }], has_more: false },
+      { items: [{ ...summary, archived: true }], has_more: false },
       { items: Array.from({ length: 26 }, (_, i) => ({ ...summary, id: `entry_${String(i).padStart(2, '0')}` })), has_more: false },
     ]) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(value)));

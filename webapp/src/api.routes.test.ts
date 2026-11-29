@@ -103,7 +103,6 @@ describe('native routed finding browser reads', () => {
     ['zero route revision', v => { route(v).revision = 0; }],
     ['null route revision', v => { route(v).revision = null; }],
     ['missing required receiver field', v => { delete route(v).fixed_at; }],
-    ['unrecognized receiver field', v => { route(v).source_head_sha = 'e'.repeat(40); }],
     ['unknown receiver decision', v => { route(v).disposition = 'routed'; }],
     ['array receiver decision', v => { Object.assign(route(v), { disposition: ['accepted'], reason: 'Valid reason', actor: 'principal_receiver', decided_at: at }); }],
     ['null receiver decision', v => { route(v).disposition = null; }],
@@ -115,7 +114,6 @@ describe('native routed finding browser reads', () => {
     ['receiver fix without proof', v => { Object.assign(route(v), { disposition: 'accepted', reason: 'Valid reason', actor: 'principal_receiver', decided_at: at, fix_sha: 'f'.repeat(40), fixed_at: at }); }],
     ['receiver proof without SHA', v => { Object.assign(route(v), { disposition: 'accepted', reason: 'Valid reason', actor: 'principal_receiver', decided_at: at, proof_note: 'Proof', fixed_at: at }); }],
     ['uppercase nested fix', v => { Object.assign(route(v), { disposition: 'accepted', reason: 'Valid reason', actor: 'principal_receiver', decided_at: at, fix_sha: 'F'.repeat(40), proof_note: 'Proof', fixed_at: at }); }],
-    ['oversized nested proof', v => { Object.assign(route(v), { disposition: 'accepted', reason: 'Valid reason', actor: 'principal_receiver', decided_at: at, fix_sha: 'f'.repeat(40), proof_note: 'é'.repeat(1025), fixed_at: at }); }],
     ['source proof on routed finding', v => { finding(v).fix_sha = 'f'.repeat(40); run(v).fixed = 1; }],
     ['receiver on non-routed source', v => { finding(v).disposition = 'rejected'; }],
   ];

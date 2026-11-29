@@ -21,7 +21,7 @@ describe('worker client contact',()=>{
   const api=await connected();const fetch=vi.fn();vi.stubGlobal('fetch',fetch);
   for(const ids of [[],[worker,worker],['worker_bad'],[worker+' '],Array.from({length:101},(_,n)=>'worker_'+n.toString(16).padStart(32,'0'))])await expect(api.workerPresence(ids)).rejects.toMatchObject({code:'invalid_request'});
   expect(fetch).not.toHaveBeenCalled();
-  for(const result of [{...value,project_id:'project_other'},{...value,principal_id:'private'},{...value,items:[]},{...value,items:[{...value.items[0],worker_id:other}]},{...value,items:[{...value.items[0],session_id:'private'}]},{...value,items:[{...value.items[0],last_seen_at:null}]},{...value,observed_since:'bad-date'}]){fetch.mockResolvedValue(json(result));await expect(api.workerPresence([worker])).rejects.toMatchObject({code:'invalid_response'});}
+  for(const result of [{...value,project_id:'project_other'},{...value,items:[]},{...value,items:[{...value.items[0],worker_id:other}]},{...value,items:[{...value.items[0],last_seen_at:null}]},{...value,observed_since:'bad-date'}]){fetch.mockResolvedValue(json(result));await expect(api.workerPresence([worker])).rejects.toMatchObject({code:'invalid_response'});}
  });
  it('keeps unknown, attached and last contact distinct from job progress',()=>{
   const unknown=renderToStaticMarkup(<WorkerPresenceView value={undefined} worker={worker} name="Builder"/>);

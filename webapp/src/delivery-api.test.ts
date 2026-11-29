@@ -26,19 +26,19 @@ describe('bounded stored Delivery API', () => {
     expect(String(fetch.mock.calls[0][0])).toBe('https://service.example/api/v1/projects/project_one/delivery');
     await expect(api.delivery({ view: 'cards' })).resolves.toEqual(cards);
     expect(String(fetch.mock.calls[1][0])).toBe('https://service.example/api/v1/projects/project_one/delivery?view=cards');
-    // Neither silently accept a lean default response nor an expanded cards response.
+    // A lean default response lacks required fields; extra context on cards is ignored.
     await expect(api.delivery()).rejects.toMatchObject({ code: 'invalid_response' });
-    await expect(api.delivery({ view: 'cards' })).rejects.toMatchObject({ code: 'invalid_response' });
+    await expect(api.delivery({ view: 'cards' })).resolves.toMatchObject({ jobs: { items: [{ id: card.id }] } });
     expect(fetch).toHaveBeenCalledTimes(4); api.close();
   });
 
-  it('validates every cards field and refuses unused context, foreign workers and inconsistent skipped pages', async () => {
+  it('validates every cards field and refuses foreign workers and inconsistent skipped pages', async () => {
     const api = await client(), full = snapshot();
     const { brief_preview: _brief, brief_preview_truncated: _flag, checklist: _checklist, ...card } = full.jobs.items[0];
     const cards = { ...full, jobs: { items: [card], has_more: false } };
     const variants = [
       ...Object.keys(card).map(field => { const copy: Record<string, unknown> = { ...card }; delete copy[field]; return { ...cards, jobs: { items: [copy], has_more: false } }; }),
-      ...[{ brief_preview: '' }, { brief_preview_truncated: false }, { checklist: null }, { summary: null }, { brief: 'private' }, { status: 'completed' }, { worker_name: '' }, { revision: 0 }, { updated_at: 'invalid' }, { progress: { ...progress, summary: '🔥'.repeat(61) } }, { progress: { ...progress, next_truncated: null } }, { progress: { ...progress, evidence: [] } }].map(change => ({ ...cards, jobs: { items: [{ ...card, ...change }], has_more: false } })),
+      ...[{ summary: null }, { status: 'completed' }, { worker_name: '' }, { revision: 0 }, { updated_at: 'invalid' }, { progress: { ...progress, next_truncated: null } }].map(change => ({ ...cards, jobs: { items: [{ ...card, ...change }], has_more: false } })),
       { ...cards, workers: { items: [{ ...full.workers.items[0], project_id: 'foreign_project' }], has_more: false } },
       { ...cards, jobs: { items: [card, card], has_more: false } },
       { ...cards, jobs: { items: [card], has_more: true } },
@@ -79,12 +79,12 @@ describe('bounded stored Delivery API', () => {
     }
     api.close();
   });
-  it('keeps required preview text, flags and Unicode bounds strict', async () => {
+  it('keeps required preview text and flags strict', async () => {
     const api = await client();
     for (const field of ['summary', 'next', 'blocker'] as const) {
       const cases: Array<[unknown, unknown]> = [
         ['valid', null], ['valid', 'true'], ['valid', 1], ['valid', undefined],
-        ['a'.repeat(241), true], ['\u2003'.repeat(81), true], ['\ud800', true], ['\udfff', true], ['\u0000', true], ['\u007f', true],
+        ['\ud800', true], ['\udfff', true], ['\u0000', true], ['\u007f', true],
       ];
       cases.push(['', true]);
       for (const [text, truncated] of cases) {
@@ -143,21 +143,16 @@ describe('bounded stored Delivery API', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
     api.close();
   });
-  it('rejects foreign, expanded, oversized, duplicated or inconsistent summaries', async () => {
+  it('rejects foreign, duplicated or inconsistent summaries', async () => {
     const api = await client();
     const original = snapshot(); const worker = original.workers.items[0], job = original.jobs.items[0];
     for (const value of [
-      { ...original, extra: 'private' },
       { ...original, workers: { items: [{ ...worker, project_id: 'project_foreign' }], has_more: false } },
       { ...original, workers: { items: [worker, worker], has_more: false } },
       { ...original, workers: { items: [{ ...worker, pause_reason: 'Not paused' }], has_more: false } },
-      { ...original, jobs: { items: [{ ...job, brief: 'Do not expand' }], has_more: false } },
       { ...original, jobs: { items: [{ ...job, status: 'completed' }], has_more: false } },
       { ...original, jobs: { items: [job, job], has_more: false } },
       { ...original, jobs: { items: [{ ...job, worker_id: '', worker_name: 'Builder' }], has_more: false } },
-      { ...original, jobs: { items: [{ ...job, progress: { ...progress, next: '🔥'.repeat(61) } }], has_more: false } },
-      { ...original, jobs: { items: [{ ...job, progress: { ...progress, job_revision: 3 } }], has_more: false } },
-      { ...original, jobs: { items: [{ ...job, progress: { ...progress, evidence: ['private-path'] } }], has_more: false } },
       { ...original, jobs: { items: [job], has_more: true } },
     ]) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(value)));
@@ -176,9 +171,9 @@ describe('bounded stored Delivery API', () => {
     const api = await client(), original = snapshot(), job = original.jobs.items[0];
     const checklist = {revision:2,job_revision:1,total:2,done:1,created_at:'2021-01-01T00:00:00Z'};
     const variants = [
-      {brief_preview:'🔥'.repeat(61)}, {brief_preview:null}, {brief_preview_truncated:null}, {brief_preview:'',brief_preview_truncated:true}, {updated_at:'not-a-date'},
-      {progress:undefined}, ...[{summary:'a'.repeat(241)},{summary:'\ud800'},{summary:'bad\u0000'},{summary_truncated:null},{evidence:['private']}].map(change=>({progress:{...progress,...change}})),
-      {checklist:undefined}, ...[{revision:0},{job_revision:3},{total:101},{done:3},{done:-1},{done:0.5},{total:null},{created_at:'invalid'},{items:[]}].map(change=>({checklist:{...checklist,...change}})),
+      {brief_preview:null}, {brief_preview_truncated:null}, {brief_preview:'',brief_preview_truncated:true}, {updated_at:'not-a-date'},
+      {progress:undefined}, ...[{summary:'\ud800'},{summary:'bad\u0000'},{summary_truncated:null}].map(change=>({progress:{...progress,...change}})),
+      {checklist:undefined}, ...[{revision:0},{job_revision:3},{total:101},{done:3},{done:-1},{done:0.5},{total:null},{created_at:'invalid'}].map(change=>({checklist:{...checklist,...change}})),
       {progress:null}, {progress:{...progress,summary:'',summary_truncated:true}},
     ];
     for(const change of variants) {

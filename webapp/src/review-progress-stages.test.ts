@@ -37,7 +37,7 @@ it('validates exact cancelled-wait identity only with explicit staged progress',
   const staged = { ...channel, pending_execution: 2, pending_adjudication: 1 };
   for (const channel of ['hosted', 'cli']) expect(validRoundProgress({ ...staged, channel, cancelled_wait }, channel)).toBe(true);
   expect(validRoundProgress({ ...channel, cancelled_wait }, 'hosted')).toBe(false);
-  for (const value of [null, [], {}, { ...cancelled_wait, extra: true }, { ...cancelled_wait, baseline_attempt_id: 'attempt' }, { ...cancelled_wait, baseline_attempt_id: `review_operation_${'a'.repeat(32)}` }, { ...cancelled_wait, head_sha: '' }, { ...cancelled_wait, head_sha: 'b'.repeat(41) }, { ...cancelled_wait, cancelled_at: '' }, { ...cancelled_wait, cancelled_at: 'invalid' }, { ...cancelled_wait, cancelled_at: 42 }]) {
+  for (const value of [null, [], {}, { ...cancelled_wait, baseline_attempt_id: 'attempt' }, { ...cancelled_wait, baseline_attempt_id: `review_operation_${'a'.repeat(32)}` }, { ...cancelled_wait, head_sha: '' }, { ...cancelled_wait, head_sha: 'b'.repeat(41) }, { ...cancelled_wait, cancelled_at: '' }, { ...cancelled_wait, cancelled_at: 'invalid' }, { ...cancelled_wait, cancelled_at: 42 }]) {
     expect(validRoundProgress({ ...staged, cancelled_wait: value }, 'hosted')).toBe(false);
   }
 });

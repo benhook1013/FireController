@@ -32,7 +32,7 @@ describe('finite existing-cookie renewal', () => {
 
   it('validates all six response fields, expiry, strict shape and identity before changing capabilities', async () => {
     const api = await connected(); vi.useFakeTimers();
-    for (const value of [{ ...session(), session_id: 'b'.repeat(32) }, { ...session(), project_id: 'project_other' }, { ...session(), instance_id: 'instance_other' }, { ...session(), expires_at: '2026-02-30T12:00:00Z' }, { ...session(), expires_at: '2026-10-16T12:00:00+00:00' }, { ...session(), allow_writes: null }, { ...session(), allow_writes: false, can_edit_presentation: true }, { ...session(), can_edit_presentation: undefined }, { ...session(), credential: 'PRIVATE_SENTINEL' }]) {
+    for (const value of [{ ...session(), session_id: 'b'.repeat(32) }, { ...session(), project_id: 'project_other' }, { ...session(), instance_id: 'instance_other' }, { ...session(), expires_at: '2026-02-30T12:00:00Z' }, { ...session(), expires_at: '2026-10-16T12:00:00+00:00' }, { ...session(), allow_writes: null }, { ...session(), allow_writes: false, can_edit_presentation: true }, { ...session(), can_edit_presentation: undefined }]) {
       vi.stubGlobal('fetch', vi.fn(async () => json(value))); await expect(api.renewBrowserSession()).rejects.toMatchObject({ code: 'invalid_response' });
       expect(api.browserCapabilities).toEqual({ allow_writes: true, can_edit_presentation: true });
     }

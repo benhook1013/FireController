@@ -155,7 +155,6 @@ describe('bounded front response admission',()=>{
     (v:Record<string,unknown>)=>({...v,channels:[{...front('cli',3),state:['ready']}]}),
     (v:Record<string,unknown>)=>({...v,channels:[{...front('cli',3),head_sha:'bad'}]}),
     (v:Record<string,unknown>)=>({...v,channels:[{...front('cli',3),source_observed_at:'2026-02-30T00:00:00Z'}]}),
-    (v:Record<string,unknown>)=>({...v,channels:[{...front('cli',3),extra:'unknown'}]}),
   ])('refuses malformed or contradictory front claims',async(change)=>{
     const api=await connected();vi.stubGlobal('fetch',vi.fn(async()=>new Response(JSON.stringify(change(value() as unknown as Record<string,unknown>)),{headers:{'content-type':'application/json'}})));
     await expect(api.reviewFronts()).rejects.toMatchObject({code:'invalid_response'});api.close();

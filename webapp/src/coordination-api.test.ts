@@ -42,7 +42,7 @@ describe('explicit coordination API reads', () => {
 
   it('rejects foreign, missing, null, unsafe and contradictory current worker facts', async () => {
     const f = fixture(); await f.api.connect();
-    for (const value of [{ worker_id: 'foreign', revision: 0, job_id: '' }, { worker_id: worker, revision: 0, job_id: 'job_one' }, { worker_id: worker, revision: null, job_id: '' }, { worker_id: worker, revision: Number.MAX_SAFE_INTEGER + 1, job_id: '' }, { worker_id: worker, revision: 1 }, { worker_id: worker, revision: 1, job_id: '', extra: 1 }]) { f.set(value); await expect(f.api.workerPrimary(worker)).rejects.toMatchObject({ code: 'invalid_response' }); }
+    for (const value of [{ worker_id: 'foreign', revision: 0, job_id: '' }, { worker_id: worker, revision: 0, job_id: 'job_one' }, { worker_id: worker, revision: null, job_id: '' }, { worker_id: worker, revision: Number.MAX_SAFE_INTEGER + 1, job_id: '' }, { worker_id: worker, revision: 1 }]) { f.set(value); await expect(f.api.workerPrimary(worker)).rejects.toMatchObject({ code: 'invalid_response' }); }
     for (const value of [{ worker_id: worker, revision: 0, paused: true, reason: '' }, { worker_id: worker, revision: 1, paused: false, reason: 'retained' }, { worker_id: worker, revision: 1, paused: null, reason: '' }, { worker_id: worker, revision: 1, paused: true, reason: '\r' }, { worker_id: worker, revision: 1, paused: true, reason: '\ud800' }]) { f.set(value); await expect(f.api.workerPause(worker)).rejects.toMatchObject({ code: 'invalid_response' }); }
     f.set({ id: worker, project_id: 'foreign', name: 'Builder' }); await expect(f.api.worker(worker)).rejects.toMatchObject({ code: 'invalid_response' });
     f.raw(`{"worker_id":"${worker}","revision":0,"revision":0,"job_id":""}`); await expect(f.api.workerPrimary(worker)).rejects.toMatchObject({ code: 'invalid_response' });
@@ -65,7 +65,7 @@ describe('explicit coordination API reads', () => {
 
   it('validates preview, scope, filters, dropped cursors and nanosecond list ordering', async () => {
     const f = fixture(); await f.api.connect();
-    const malformed = [page([{ ...summary, project_id: 'foreign' }]), page([{ ...summary, status: 'consumed' }]), page([{ ...summary, body: 'full body leaked' }]), page([{ ...summary, body_preview: 'x', body_truncated: true }]), page([{ ...summary, body_preview: '雪'.repeat(81) }]), page([{ ...summary, worker_id: '', phase: '' }]), page([summary, summary]), page([summary], { has_more: true }), page([], { cursor: 'stranded' }), page([summary], { cursor: null })];
+    const malformed = [page([{ ...summary, project_id: 'foreign' }]), page([{ ...summary, status: 'consumed' }]), page([{ ...summary, body_preview: 'x', body_truncated: true }]), page([{ ...summary, worker_id: '', phase: '' }]), page([summary, summary]), page([summary], { has_more: true }), page([], { cursor: 'stranded' }), page([summary], { cursor: null })];
     for (const value of malformed) { f.set(value); await expect(f.api.notes()).rejects.toMatchObject({ code: 'invalid_response' }); }
     f.set(page([{ ...summary, worker_id: 'other' }])); await expect(f.api.notes({ worker_id: worker })).rejects.toMatchObject({ code: 'invalid_response' });
     f.set(page([{ ...summary, phase: 'other' }])); await expect(f.api.notes({ phase: summary.phase })).rejects.toMatchObject({ code: 'invalid_response' });
