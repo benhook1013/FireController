@@ -76,3 +76,37 @@ func TestFrontLocalSchedulingHoldPreservesIndependentAndStackedEligibility(t *te
 		t.Fatal(err)
 	}
 }
+
+func TestPendingCLISchedulingRequiresExplicitStableBasis(t *testing.T) {
+	const initial = `{"automatic_hosted":true,"automatic_cli":true,"hosted_basis_revision":1,"cli_basis_revision":1}`
+	const unrelated = `{"automatic_hosted":false,"automatic_cli":true,"hosted_basis_revision":2,"cli_basis_revision":1}`
+	const changed = `{"automatic_hosted":false,"automatic_cli":true,"hosted_basis_revision":2,"cli_basis_revision":2}`
+	const legacy = `{"automatic_hosted":true,"automatic_cli":true}`
+	for _, tc := range []struct {
+		name, before, after string
+		selected, want      bool
+	}{
+		{"unrelated-setting", initial, unrelated, false, true},
+		{"changed-lane-basis", initial, changed, false, false},
+		{"legacy-is-not-continuity-proof", legacy, unrelated, false, false},
+		{"selected-child-keeps-its-own-contract", initial, changed, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := schedulingEventSnapshotFixture(t)
+			if _, err := tx.ExecContext(t.Context(), `INSERT INTO events(project_id,resource_id,event_type,revision,actor_id,payload_json) VALUES
+			 ('test-project','test-project','review.scheduling_updated',1,'test-actor',?),
+			 ('test-project','test-project','review.scheduling_updated',2,'test-actor',?)`, tc.before, tc.after); err != nil {
+				t.Fatal(err)
+			}
+			current := schedulingRecord{Scheduling: Scheduling{ProjectID: "test-project", Revision: 2, AutomaticCLI: true}, actor: "test-actor"}
+			r := Run{ProjectID: "test-project", Channel: "cli", State: "selecting"}
+			if tc.selected {
+				r.State, r.OperationID = "selected", "retained-child"
+			}
+			got, err := automaticChannelContinuous(t.Context(), tx, r, 1, "test-actor", current)
+			if err != nil || got != tc.want {
+				t.Fatalf("continuity = %v, %v; want %v, nil", got, err, tc.want)
+			}
+		})
+	}
+}

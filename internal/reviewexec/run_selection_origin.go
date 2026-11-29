@@ -140,15 +140,9 @@ func automaticSelectionBinding(ctx context.Context, tx *sql.Tx, r Run) (automati
 // Only a positive match proves legacy explicit origin; normal current
 // authorization is still independently required to admit the retained work.
 func legacyExplicitSelection(ctx context.Context, q EvidenceQuery, r Run) (bool, error) {
-	var hasHistory bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='restore_history')`).Scan(&hasHistory); err != nil {
+	origins, err := operationReceiptOrigins(ctx, q)
+	if err != nil {
 		return false, err
-	}
-	origins := `SELECT value FROM metadata WHERE key IN ('instance_id','restore:source_instance_id')`
-	if hasHistory {
-		// Startup validates the connected recovery provenance of this table.
-		origins += ` UNION SELECT instance_id FROM restore_history
-		  UNION SELECT CASE WHEN json_valid(body_json) THEN json_extract(body_json,'$."restore:source_instance_id"') END FROM restore_history`
 	}
 	fingerprint, err := core.MutationRequestFingerprint(RunRequest{Channel: r.Channel}, r.WorkerID)
 	if err != nil {
@@ -165,6 +159,46 @@ func legacyExplicitSelection(ctx context.Context, q EvidenceQuery, r Run) (bool,
 	  AND target='channel-selection' AND fingerprint IN (?,?) AND response_json=?)`,
 		r.ActorID, r.ProjectID, fingerprint, pinnedFingerprint, response).Scan(&explicit)
 	return explicit, err
+}
+
+// Receipt origins include verified backup ancestry, not arbitrary stored instances.
+func operationReceiptOrigins(ctx context.Context, q EvidenceQuery) (string, error) {
+	var hasHistory bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='restore_history')`).Scan(&hasHistory); err != nil {
+		return "", err
+	}
+	origins := `SELECT value FROM metadata WHERE key IN ('instance_id','restore:source_instance_id')`
+	if hasHistory {
+		// Startup validates the connected recovery provenance of this table.
+		origins += ` UNION SELECT instance_id FROM restore_history
+		  UNION SELECT CASE WHEN json_valid(body_json) THEN json_extract(body_json,'$."restore:source_instance_id"') END FROM restore_history`
+	}
+	return origins, nil
+}
+
+// Only the public Enqueue mutation writes this exact receipt, in the same
+// transaction as the operation. A selection child never writes it.
+func hasDirectOperationReceipt(ctx context.Context, q EvidenceQuery, o Operation) (bool, error) {
+	origins, err := operationReceiptOrigins(ctx, q)
+	if err != nil {
+		return false, err
+	}
+	fp, err := core.MutationRequestFingerprint(Request{
+		ExpectedConfigurationRevision: o.ConfigurationRevision,
+		PullNumber:                    o.PullNumber,
+		Channel:                       o.Channel,
+		HeadSHA:                       o.HeadSHA,
+	}, o.WorkerID)
+	if err != nil {
+		return false, err
+	}
+	response := encoded(Receipt{ID: o.ID, State: "queued", Revision: 1})
+	var direct bool
+	err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM receipts
+	  WHERE instance_id IN (`+origins+`) AND principal_id=? AND project_id=? AND operation='reviews.request'
+	  AND target='requests' AND fingerprint=? AND response_json=?)`,
+		o.ActorID, o.ProjectID, fp, response).Scan(&direct)
+	return direct, err
 }
 
 func selectionLocalHoldReason(ctx context.Context, q EvidenceQuery, r Run) (string, error) {
