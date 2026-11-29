@@ -117,18 +117,12 @@ An authenticated HTTP 503 `overloaded` read response means the controller tempor
 
 Fast work returns its useful result directly. Variable-duration commands use a short bounded wait and return an operation receipt only when the work remains pending; explicit wait or immediate-return options let the caller choose. Known long-running work can detach immediately. Durable operation identity remains inside the adapter when possible. Where the host supports asynchronous execution and completion, a native review tool can stay pending and return its useful final result while the model continues independent work. A CLI wait can run through a background-capable shell handle where the installed host supports it; an explicit immediate return exposes the operation receipt. Ordinary reads and quick writes return their result directly. A receipt/poll workflow is a fallback for incapable hosts, not the mandatory agent experience.
 
-## Actual host CLI wait proof
-
-An actual Codex session exercised the unchanged clean `5ba5ed5b7ba620b4b32bfce2cd07c3b701887eea` CLI and daemon through a background shell handle. Two separately bound projects used the same worker display name. Six foreground context, job and inbox reads completed while the original message wait stayed silent. A committed message in the other project left that wait pending; the intended project's incoming message completed the same call with one matching event and `timed_out: false`. Reads and cancellation left both messages unseen and unacknowledged, original-cursor replay matched, and exact-key replay added no durable effects. Every unrelated retained table and both input binaries stayed unchanged; owned processes and private fixture state were cleaned.
-
-The orchestrator explicitly inspected the original handle once to verify silence after the other project's message, then collected its completed result. A second wait returned cancellation exit code 6 without changing durable state. This demonstrates background CLI use in that installed session. It does not establish native MCP concurrency in the host, automatic result injection, delivery across turns, idle wakeup, model token cost or sustained throughput. The [packaged wait checks](../tools/packagedsmoke/smoke_test.go) and [same-session MCP checks](../internal/mcpadapter/review_wait_test.go) remain separate SDK/executable proof.
-
-## Installed Codex host long-wait proof
-
-The same bundled Codex app-server binary used by the desktop completed one original quiet synthetic MCP call after 72.07 seconds with a 120-second per-server timeout. Independent configuration and server-status reads completed while it was pending. The thread was ephemeral with no persisted path; no model turn, provider request, worker mutation or real configuration change was used. This proves that the installed host binary can support quiet calls beyond 60 seconds. It does not prove that an already running desktop connection has reloaded new configuration, nor automatic idle-chat wakeup.
-
 ## Explicit Actions update-age diagnostic
 
 Use `reviews actions-liveness --age-hours 24 --limit 10` or MCP `actions_liveness_read` only for an explicit bounded read of the bound project's configured repository. This is a provider read, not an ordinary stored view or a recurring watchdog. It uses existing source workers, refuses unavailable/busy admission and never automatically retries. The [provider observation contract](provider-observations.md#explicit-actions-diagnostic-read) defines byte/count limits, omitted rows and current authorization checks. `capacity: unknown` and non-atomic bucket completeness are deliberate: an aged run is not a dead run, and neither a result nor an empty scan permits cancellation, recovery or a passing CI claim.
 
 For one selected run, use `reviews actions-run --run N --attempt N` or MCP `actions_run_read`; the current expected attempt is mandatory and cannot silently advance. This shares the same one-shot admission, not an independent scan loop. The [selected-run contract](provider-observations.md#exact-selected-run-job-diagnostic) defines exact identities, bounded complete counts and omissions. Observed job state is not a heartbeat, capacity verdict or permission to recover the run.
+
+## Proof records
+
+Executed proof, QA and validation records for this contract are in [records/agent-client.md](records/agent-client.md).

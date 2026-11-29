@@ -62,10 +62,6 @@ MCP equivalents are `review_scheduling_read`, `review_scheduling_configure`, `re
 
 Backups retain scheduling, PR pauses and automatic-intent attribution. Older bundles without this optional domain remain off; version-one Hosted-only records migrate with automatic CLI off. Restore remains inactive with provider execution held. Historical authorizers remain valid historical evidence after revocation or retirement.
 
-## Validation
-
-Focused tests cover default-off behavior, authorization withdrawal, read-only and project-write browser boundaries, pause before intent and dispatch, timer identity, cancellation suppression, independent progression and same-head dependency release, ordinary supervisor dispatch, typed CLI/MCP/browser contracts, exact-key recovery and backup/inactive restore. Controlled providers spend no live review allowance. Actual Chromium interaction proof covers desktop and mobile width. Installed release verification is recorded with deployment evidence rather than inferred from component tests.
-
 ## Queue priority and lane details
 
 Automatic selection, queued admission and queued lane details use the same effective configured order. Auto applies known PR topology to the saved order. Manual uses the saved positions directly. A queued predecessor must still qualify for priority under the ordinary admission checks.
@@ -93,3 +89,7 @@ Recording automatic-plan telemetry does not manufacture intent or convert a no-o
 The query response also includes `omitted_recent_passes`: a project/channel-scoped lower bound from the last 256 omitted telemetry writes across this Engine process. This fixed-size in-memory gap ring does not wait for the database writer; counts reset on restart and fall as old entries are evicted. Zero is not proof of exhaustive history. Durable records and server warning logs remain separate evidence.
 
 Slow-selection diagnostics use the existing warning event when either the current queued interval before a successful worker claim or the subsequent selection phases take at least ten seconds. `queued_to_claim_ms` measures from the retained queued transition to the post-claim sample immediately before source selection, including claim notification bookkeeping; `accepted_to_claim_ms` measures from original acceptance and can include earlier holds or retries. These are not eligibility, provider-start or throughput measurements. Invalid or future retained timestamps omit both ages and set `admission_timing_known` false; phase timing remains available. The existing source/local/settlement phase fields retain their original meanings. No extra provider reads, scheduling changes or per-poll logging are introduced.
+
+## Proof records
+
+Executed proof, QA and validation records for this contract are in [records/review-scheduling.md](records/review-scheduling.md).

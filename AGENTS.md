@@ -2,7 +2,7 @@
 
 ## Authority and scope
 
-- Read `docs/README.md` and the owning design before changing behavior. Design contracts define the target; implementation tracking reports actual proof.
+- Read `docs/README.md` and the owning design before changing behavior. Design contracts define the target; implementation tracking reports actual proof. `docs/records/` keeps past executed-proof and QA records out of the contracts; read a record only when you need that history.
 - Keep repository, project, worker, and connection identities explicit. Never change another project's launchers, runtime selections, databases, or workers as an incidental consequence of this project's development.
 - Preserve unrelated and concurrent edits. Do not restore, reset, clean, stash, or delete other work. Delegated edits need disjoint file scopes and must stop for overlapping changes.
 - Keep private profiles, credentials, messages, runtime state, and provider captures outside Git. Public source evidence must reference committed files rather than publish live private records.

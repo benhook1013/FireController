@@ -1,0 +1,15 @@
+# Incoming Message Events: proof records
+
+Executed proof, QA and validation records moved out of the [Incoming Message Events](../message-events.md) contract. They describe what was checked at the time and are not part of the contract.
+
+## Proof and limits
+
+Focused assignment tests cover transactional create/reassign/unassign attention, self-notification suppression, exact replay, ordinary-progress silence, rollback of ownership/history/receipts, selected finite and SSE replay, unchanged default HTTP selection, strict opt-in arguments, active quiet-wait delivery, cancellation and no retrospective replay after a filtered cursor advance. Actual local HTTP and the typed client verify both workers' administrative reassignment events without fabricating inbox messages or making provider calls. Installed CLI/MCP rollout and idle-model wakeup remain separate from this source/transport proof.
+
+Focused race tests cover scoped cursors, filtered gaps, pagination, expiry, commit/wait registration order, failed writes, exact replay, cancellation, capacity release and revocation. A deterministic interleaving commits a public API message while a read snapshot remains open, verifies inbox and watermark exclude that commit, then retrieves it through replay. Actual Linux `fcd` HTTP checks cover project/worker/grant bootstrap, snapshot, send/replay and wait delivery. Provider bootstrap uses a read-only GitHub repository lookup; message events perform no provider work.
+
+An isolated SQLite probe with one million synthetic project events measured a current-cursor store replay median of 0.092 ms after replacing the full-history retention aggregate (370.838 ms before). Replaying a large recent backlog still cost 161.588 ms in that probe. These are store-call measurements on one machine, excluding HTTP/client costs; they do not establish fleet throughput.
+
+Seven packaged MCP event groups passed for discovery, strict arguments, scoped snapshot/replay, filtered paging, concurrent pending wait, cancellation, shared deadline and revocation; see the [MCP proof](mcp.md#proof-and-limitations). Six packaged CLI groups also passed, including twelve invalid-flag cases with zero HTTP, scope/filter/paging/restart replay, cancellation and a measured 5.005-second shared deadline. Four actual `fcd` SSE groups passed for readiness/commit delivery, replay reconnect, revocation/error/EOF and prompt HEAD rejection. Public stream tests additionally cover shutdown cancellation, unchanged recipient state and replay after reattachment, idle write-timeout override, a non-reading native socket, frame bounds and shared capacity.
+
+The embedded browser now consumes this stream; its separate [browser proof](browser-guide.md#proof-and-limits) includes real restart and resumed delivery. The bounded CLI/MCP wait has its own [proof](message-wait.md#executed-proof). These checks do not establish fleet throughput, physical event retention, subscriptions that outlive one call, network/TLS deployment or native agent-host wakeup. The performance acceptance scenarios remain required before those capabilities are claimed.

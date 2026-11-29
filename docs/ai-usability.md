@@ -69,10 +69,12 @@ CLI timings include subprocess startup, profile validation and the API identity 
 
 ## Blocked provider collection and coordination
 
-A separate check used clean packaged runtime `923bf9c4a14517f85ceb7dc9a5739fbac318ef44` with one synthetic project and two workers. The actual CLI queued history collection in the daemon, while an owned loopback provider held its second review page closed. Four concurrent send/read lanes and four quiet typed-client waits continued during five seconds of blocked provider I/O. Twelve HTTP message creations and twelve selected inbox reads completed without errors; send p95/maximum was 14.94 ms and read p95/maximum was 6.45 ms. The four waits returned their selected quiet timeouts normally. Every message remained unseen and unacknowledged.
-
 The initial private harness incorrectly required HTTP 200 for creation responses that correctly returned 201. Its failed result and raw samples were preserved; after that assertion alone was corrected, one authorized fresh workload passed. Source and supplied binaries stayed unchanged, six controlled provider GETs reached only the owned fixture, and cleanup left no owned processes. Finite timings measure direct loopback HTTP, not CLI startup or model-visible delivery. This small sample proves coordination continued during blocked collection I/O; it does not establish native-review interference, cross-project fairness, sustained throughput or fleet capacity.
 
 ## Gameplay audit improvements
 
 Routine active-queue selection filters open PRs before pagination and returns only selected scalar facts. Full queue/history views retain merged records. Agent run summaries omit unrelated workspace-origin timestamps; each original run keeps its own start/finish times and pinned cursor. Review-operation reads default to compact retained stages, causes, evidence handles and next actions, with full diagnostics explicit. No claim of provider execution is inferred from a posted trigger. Bounded same-evidence decision/fix batches replace per-item revision loops while preserving explicit reasons, atomicity, source counts and same-key recovery. See the owning [workspace](review-workspace.md), [operation](review-operations.md) and [control](review-controls.md) contracts.
+
+## Proof records
+
+Executed proof, QA and validation records for this contract are in [records/ai-usability.md](records/ai-usability.md).

@@ -82,5 +82,6 @@ The service implements project-scoped jobs, durable messages and native CLI/host
 - [Source-pass adjudication](source-review.md) records independent extraction coverage and the main worker's evidence-backed decisions.
 - [Design decisions](decisions.md) records the selected technical direction and remaining implementation selection work.
 - [Delivery plan](delivery.md) records implementation sequence and actual validation status.
+- [Proof records](records/) keep each contract's past executed proof, QA upgrades and validation narratives, linked from that contract's last section. They are history, not contract text.
 
 Public documentation must not contain live messages, private job briefs, credentials, installed user paths, or provider captures. Historical code references use the pinned public source snapshot.

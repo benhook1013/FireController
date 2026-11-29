@@ -4,6 +4,6 @@
 
 Schema-eight migration converts earlier checkpoint and narrative records into the canonical progress archive, retaining original source records for historical inspection. Those source archives are not another current-state authority or everyday write interface.
 
-## Proof and limits
+## Proof records
 
-Earlier checkpoint-only proof belongs to its pinned historical source, including `1b824d31` and the packaged checks described in repository history. Those results do not prove the unified model. Current migration, default-read, atomic-update, client/browser and installed proof are tracked at the [job-state owner](job-state.md#required-proof).
+Executed proof, QA and validation records for this contract are in [records/job-checkpoints.md](records/job-checkpoints.md).

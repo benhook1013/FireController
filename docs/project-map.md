@@ -6,14 +6,6 @@ The selected [editorial Project page](browser-experience.md#editorial-project-pa
 
 The API, typed client, CLI/MCP, read-only browser and backup integration are implemented. Focused checks, full validation at the recorded checkpoint and actual packaged CLI/MCP/browser checks passed. Earlier combined validation runs encountered review-engine setup deadlines and CI exposed a client timeout-classification defect. The timeout defect is fixed with direct regression proof; fixture failures now report their setup phase, without changed deadlines or assertions. A subsequent full check/build passed at the checkpoint below; the earlier failures remain recorded and their setup-time cause was not established. The inherited source/test inventory informs observable behavior; it does not require the old file layout or controller internals. Prepared historical map import remains a separate explicit preview/apply boundary under [onboarding](onboarding.md).
 
-## Editorial redesign proof
-
-Focused race groups cover generic sections, position validation, exact replay and historical bytes, bounded indexed editorial reads, populated version-2 migration/restart and rollback, typed clients, CLI/MCP, and backup/inspection/inactive restore. Resealed version-3 schema damage is refused before creating a restore destination. The earlier map proofs below describe their recorded checkpoints rather than exact coverage of this redesign.
-
-An actual packaged Chromium check passed the private and anonymous public presentation at 1440, 390 and 320 pixels. It exercised safe Markdown, deliberate order, a live added section, optional metadata, explicit catalogue expansion, publication allowlists and absence of private fields. The private overview made two editorial reads and one deliberately opened catalogue read, with no automatic individual-entry reads. A separate deliberate entry-detail navigation checks card-context Markdown. Browser domain writes and external HTTP requests were zero. The [packaged fixture](../tools/packagedsmoke/editorial_browser_test.go) keeps setup writes separate from browser activity.
-
-The same fixture first reproduced headings hidden behind the sticky header and canvas prose using card text colours. Both fixes then passed with actual section-link clicks and deliberately distinct project canvas/card themes. This is synthetic local executable proof; installed migration, physical-phone behavior and human visual acceptance remain separate. The broader local race run reached its package time budget in backup and review execution; focused passing checks do not turn that run into a full-suite pass.
-
 ## Authoring without duplicate progress
 
 Use a narrative `section` for ordinary high-level project information: title and Markdown description supply the page content, with optional state or links. A `workstream` adds optional milestone structure when useful. Its description explains purpose; `where` can hold a concise project-level position, `next` a distinct milestone and phases the ordered milestone states. Leave redundant fields empty rather than copying one paragraph into each or reproducing a linked job's working brief/progress. These fields remain available for existing content and deliberate editorial choices; a workstream is not a mandatory form to fill out.
@@ -65,10 +57,6 @@ All map content and history use authenticated project reads. This slice adds no 
 
 The domain is installed during exclusive startup before handlers run. Schema version 3 widens entry kinds to include sections, preserving current rows, immutable history, job associations and import mappings atomically. Migration failure rolls back the schema and data together; startup is retried explicitly. Position remains in canonical entry JSON rather than a second independent source of ordering truth. Backups retain current entries, contiguous full history and job associations/history; inspection rejects orphaned, malformed or inconsistent retained map records. Restore preserves stable identities and revisions. No private deployment data or historical source file enters public Git.
 
-## Focused proof
-
-Prove scoped read/write authority and project isolation, strict bounded values, free-form states, stable phase rename/reorder/archive semantics, no-op conservation, CAS conflicts, exact replay after later edits and restart, transaction rollback and event privacy. Prove compact list/history pagination binds filters and does not return bodies. Prove job references reject foreign/return-point/archived targets, preserve captured meaning through rename/archive, support clearing and do not alter brief revisions. Prove backup/inspection/restore retains full history and rejects inconsistent records. Exercise the real CLI/MCP and read-only browser separately before claiming those interfaces complete; migration/import and live deployment require their own proof.
-
 ## Agent commands
 
 A bound profile supplies project/worker identity as usual. `fc map list` returns compact entries; select `read`, `history` or `revision` deliberately. `--kind section|workstream|return_point` and `--archived true|false` filter the list; explicit limit/cursor reads one page.
@@ -87,26 +75,6 @@ fc jobs workstream-history JOB_ID
 
 Map files contain the editable object, require an absolute regular-file path and strict UTF-8 JSON, and are limited to 64 KiB before normalization. Simple creation can contain only `kind` and `title`; optional fields have the defaults above. Replacement is complete: retain fields/phases that should remain. A successful local mutation returns its compact receipt directly, without an operation-polling cycle. Lost response/output recovery uses the same key, content and binding. The [MCP inventory](mcp.md#tools-and-output) documents equivalent bound tools.
 
-## Focused implementation proof
-
-Real SQLite/authenticated-handler groups pass normal/race in 0.533/3.915 seconds, including scope and current authorization, free-form states, phase retention, full editorial snapshots, CAS/no-op/replay after reopen, compact pagination, transaction rollback and captured job references without changing job briefs/revisions. An actual query-plan regression reproduced history continuation scans limited only by project/record; production continuation queries now seek the revision range on existing indexes, without another index or schema migration.
-
-Typed-client groups pass normal/race in 0.252/1.563 seconds. Actual-handler CLI groups pass in 0.184/2.932 seconds; official SDK and affected discovery race groups pass in 6.233 seconds, with final focused checks in 1.632 seconds. Tests exercise committed lost response, same-key recovery across clients, malformed/strict input, cancellation, failed/short receipt output, and zero additional provider work after setup. Discovery followed every page at the then-current production page size of 64; the current 128-tool first-page boundary and its proof are recorded in the [MCP guide](mcp.md#discovery-page-boundary). The independent documentation inventory compares the actual complete SDK catalog with the table.
-
-Backup/inspection/inactive-restore integration passes race checks in 12.199 seconds, preserving full editorial history and captured association titles through rename/archive. Resealed inconsistent current/history records are refused. Browser TypeScript and 198 unit tests pass, including strict map API and literal rendering cases. Native map deep-link/history route checks pass race tests in 1.021 seconds. These are the focused checkpoint results; later full-build and real packaged CLI/MCP/Chromium results are recorded under [executed packaged proof](#executed-packaged-proof) below.
-
-The read-only browser adds Map lists and explicit current/history views using existing panels and navigation. Job references are loaded deliberately. Existing explicit visible-data refresh invalidates scoped map queries; message SSE is unchanged and does not imply automatic live map invalidation. No custom theme or cosmetic redesign is included.
-
-## Executed packaged proof
-
-Clean map checkpoint `cf0baef` passed six actual CLI/operator/MCP groups in 2.812 seconds, using 24 CLI calls, three operator calls and 11 official SDK sessions. At that historical checkpoint, discovery followed both pages at page size 64 (64 and 9 tools). The checks covered original-key replay after lost output, full editorial and phase history, compact pagination, scoped/CAS refusals, captured job-reference titles, restart and backup/inspection/inactive restore. Source, supplied binaries and earlier evidence stayed unchanged; owned processes were joined and no external/provider calls occurred. Independent canonical builds later matched all three supplied binary hashes.
-
-Actual Chromium checks at 1440 and 390 pixels passed the map navigation, history, filtering, recorded job reference, explicit refresh, reload and project-isolation cases. They also found a real narrow-title clipping defect. Checkpoint `22a2ea5` adds only wrapping for that title; a separate packaged Chromium retest inspected current/historical titles at both widths and confirmed full text remained inside the panel without changing its font size. The targeted fix retest does not repin the entire earlier browser matrix.
-
-These checks do not establish full-suite success, physical-phone behavior, fleet throughput, installed deployment or human GUI acceptance. The retained operational website is unchanged. Broad historical map import remains separate.
-
-Clean checkpoint `a61c5fba16b98cd12737ac950bf9546211ead306` subsequently passed canonical `make check build`: TypeScript/198 browser tests, all Go race tests, vet, documentation checks, regenerated assets and three CGO-free binaries. The review-engine package completed in 334.388 seconds without a failure; this does not establish why its earlier setup deadlines failed. The canonical packaged daemon/CLI/MCP smoke then passed in 0.444 seconds. Later source changes require their own relevant validation rather than inheriting an exact-head full-run claim.
-
 ## Oversized retained-state reads
 
 Current and historical entry reads, plus editorial pages including continuation and lookahead rows, return the safe `storage_unavailable` response when stored JSON exceeds the byte bound. The SQL size guard does not expose a driver scan error or load the oversized body. Multibyte regressions reproduced the HTTP 500 failures before correction. Authenticated SQLite/HTTP checks prove HTTP 503, unchanged retained bodies, history, receipts and events, and continued valid reads. Editorial coverage includes first pages, both continuation positions and oversized lookahead rows. The complete project-map race suite passed in 10.550 seconds after the editorial correction. This is local synthetic proof, not deployed-data validation.
@@ -115,10 +83,10 @@ Current and historical entry reads, plus editorial pages including continuation 
 
 Stored HTTP link text is validated separately from browser navigation. If browser URL parsing rejects a retained link, the entry and its historical revisions still load; the link label displays as unavailable without an anchor. Safe HTTP/HTTPS links remain clickable, and text is rendered literally. This avoids making a browser-parser difference invalidate the whole stored entry.
 
-Focused response/renderer regressions reproduced unreadable entries and now pass, including strict refusal of script URLs, credentials and whitespace. All 201 browser tests and TypeScript checks pass. Clean `c5d6529c832d98bcea85244b0269e0c380ff4858` then passed actual embedded Chromium checks at 1440px and 390px on the first attempt. Real API-seeded current and historical revisions preserved three non-navigable links and one safe link; both views displayed the unavailable labels and safe anchor. All 55 logical tables, 567 tracked file hashes, embedded assets and tested executable stayed unchanged; browser domain writes and external/provider calls were zero. The tested CGO-free daemon SHA-256 was `aab51331ae064bbb1461c6eb6cce20c694457ae2561b27e51fa8848d56b4b3cc`. This is local synthetic proof, not installed deployment or physical-phone validation.
-
 ## Shared browser workspace
 
 The app shell and map page share their session context, paging and read-state helpers through a separate workspace module. The module does not import either page.
 
-Clean checkpoint `2d91c8bed4d9cfd1649ecd87750a10fd00ee5ba1` passed TypeScript and all 201 browser tests, then actual packaged Chromium checks at 1440px and 390px. Current and retained map revisions preserved the safe anchor and three unavailable-link labels. All 55 logical tables, 569 tracked file hashes, embedded assets and supplied inputs stayed unchanged; browser domain writes and external/provider calls were zero. The tested CGO-free daemon SHA-256 was `6ba4716fa4ff50f62002bacdd1ab6ca2f36d24aebaaeae1d5a61b4a4f8f0d881`. This checks behavior after removing the import cycle; it does not establish installed deployment or physical-phone behavior.
+## Proof records
+
+Executed proof, QA and validation records for this contract are in [records/project-map.md](records/project-map.md).
