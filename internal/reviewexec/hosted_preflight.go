@@ -132,7 +132,7 @@ func (e *Engine) recordHostedAllowance(ctx context.Context, project, attemptID s
 			if err != nil {
 				return err
 			}
-			operation, err = historicalCooldownOperation(ctx, tx, operation, attempt)
+			operation, err = historicalHostedAllowanceOperation(ctx, tx, operation, attempt, retained.Input.Observation.State == "available_observed")
 			if err != nil {
 				return err
 			}
@@ -212,7 +212,21 @@ func (e *Engine) recordHostedAllowance(ctx context.Context, project, attemptID s
 	})
 }
 
-func readHostedAllowance(ctx context.Context, tx *sql.Tx, project, attemptID string) (hostedAllowanceRecord, Attempt, Operation, error) {
+// Historical positive allowance is an exact read or replay, never live authority.
+func historicalHostedAllowanceOperation(ctx context.Context, q EvidenceQuery, o Operation, a Attempt, positive bool) (Operation, error) {
+	if positive && o.Channel == "hosted" && o.AttemptID != a.ID {
+		historical, unused, err := historicalUnusedPreparationOperation(ctx, q, o, a, true)
+		if err != nil {
+			return Operation{}, err
+		}
+		if unused && historical.Reason == "pull_scheduling_paused" {
+			return historical, nil
+		}
+	}
+	return historicalCooldownOperation(ctx, q, o, a)
+}
+
+func readHostedAllowance(ctx context.Context, tx *sql.Tx, project, attemptID string, retainedRead bool) (hostedAllowanceRecord, Attempt, Operation, error) {
 	var body string
 	err := tx.QueryRowContext(ctx, `SELECT body_json FROM review_hosted_preflight WHERE project_id=? AND attempt_id=?`, project, attemptID).Scan(&body)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -233,7 +247,7 @@ func readHostedAllowance(ctx context.Context, tx *sql.Tx, project, attemptID str
 	if err != nil {
 		return record, attempt, operation, err
 	}
-	operation, err = historicalCooldownOperation(ctx, tx, operation, attempt)
+	operation, err = historicalHostedAllowanceOperation(ctx, tx, operation, attempt, retainedRead && record.Input.Observation.State == "available_observed")
 	if err != nil {
 		return record, attempt, operation, err
 	}
@@ -255,7 +269,7 @@ func (e *Engine) ReadHostedAllowance(ctx context.Context, project, attemptID str
 	}
 	var input HostedAllowanceInput
 	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		record, _, _, err := readHostedAllowance(ctx, tx, project, attemptID)
+		record, _, _, err := readHostedAllowance(ctx, tx, project, attemptID, true)
 		input = record.Input
 		if err == nil && !validHostedAllowanceInput(input) {
 			return conflict()
@@ -280,7 +294,7 @@ func (e *Engine) VerifyHostedAction(ctx context.Context, project, attemptID stri
 		if err := e.verifyAction(ctx, tx, project, attemptID, expectedRevision, predecessors); err != nil {
 			return err
 		}
-		record, attempt, operation, err := readHostedAllowance(ctx, tx, project, attemptID)
+		record, attempt, operation, err := readHostedAllowance(ctx, tx, project, attemptID, false)
 		if err != nil {
 			return err
 		}

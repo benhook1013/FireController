@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 )
 
 // Recheck recovery fences during every admission snapshot, including after
@@ -32,7 +33,7 @@ func automaticSourceRecoveryFence(ctx context.Context, tx *sql.Tx, r Run) (strin
 	if err != nil {
 		return "", err
 	}
-	if current.Revision == 0 {
+	if current.Revision == 0 || accepted > current.Revision {
 		return "automation_authorization_changed", nil
 	}
 	initial, err := automaticSourceInitialRead(ctx, tx, r)
@@ -123,14 +124,19 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 	// For rows with no acceptance event, millisecond ties conservatively fence.
 	// Event sequence is the durable acceptance order even if the wall clock
 	// moves backwards. Missing acceptance evidence is not permission to retry.
-	var accepted int64
-	err := tx.QueryRowContext(ctx, `SELECT sequence FROM events WHERE project_id=? AND resource_id=? AND event_type='review.selection_requested' AND revision=1 ORDER BY sequence DESC LIMIT 1`, r.ProjectID, r.ID).Scan(&accepted)
-	if errors.Is(err, sql.ErrNoRows) {
-		return true, nil
-	}
+	acceptance, err := readSelectionRequestedEvent(ctx, tx, r)
 	if err != nil {
 		return false, err
 	}
+	if acceptance.sequence == 0 {
+		return true, nil
+	}
+	acceptedAt, err := time.Parse(time.RFC3339Nano, r.CreatedAt)
+	if err != nil || acceptedAt.IsZero() {
+		return true, nil
+	}
+	comparedAt := acceptedAt.UTC().Format(time.RFC3339Nano)
+	accepted := acceptance.sequence
 	var superseded bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM review_selections s WHERE s.project_id=? AND s.channel=? AND s.id<>?
@@ -167,6 +173,6 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
      AND (SELECT count(*) FROM events witness WHERE witness.project_id=parent.project_id AND witness.resource_id=parent.id
           AND witness.event_type='review.selection_requested' AND witness.revision=1)=1
  )
-)`, r.ProjectID, r.Channel, r.ID, r.CreatedAt, r.ProjectID, r.Channel, r.CreatedAt, r.ProjectID, accepted, r.Channel, r.ProjectID, accepted, r.Channel).Scan(&superseded)
+)`, r.ProjectID, r.Channel, r.ID, comparedAt, r.ProjectID, r.Channel, comparedAt, r.ProjectID, accepted, r.Channel, r.ProjectID, accepted, r.Channel).Scan(&superseded)
 	return superseded, err
 }

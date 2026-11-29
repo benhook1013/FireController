@@ -266,6 +266,12 @@ func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configurati
 		if err != nil {
 			return c, 0, "", err
 		}
+		if busy && !unproved {
+			busy, err = e.explicitHostedLaneBusy(ctx, tx, r.ProjectID)
+			if err != nil {
+				return c, 0, "", err
+			}
+		}
 		busy = busy || unproved
 	}
 	if busy {
@@ -514,6 +520,54 @@ func AbandonReviewRuns(ctx context.Context, tx *sql.Tx, at time.Time) (int64, er
 		}
 	}
 	return int64(len(selected)), nil
+}
+
+// A definitively unauthorized automatic intent has not acquired this lane
+// while it remains queued with no retained attempts. Its own immutable child
+// still exists for same-pull duplicate suppression; this only releases the
+// unrelated explicit Hosted lane fence.
+func (e *Engine) explicitHostedLaneBusy(ctx context.Context, tx *sql.Tx, project string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT o.id,o.state,EXISTS(SELECT 1 FROM review_execution_attempts a WHERE a.operation_id=o.id),
+		EXISTS(SELECT 1 FROM review_selections s WHERE s.operation_id=o.id AND s.project_id=o.project_id)
+		FROM review_operations o WHERE o.project_id=? AND o.channel='hosted' AND o.state IN ('queued','preparing','posting','active','uncertain')
+		AND NOT (o.state='queued' AND EXISTS(SELECT 1 FROM review_pull_scheduling p
+		 WHERE p.project_id=o.project_id AND p.pull_number=o.pull_number AND typeof(p.paused)='integer' AND p.paused=1))
+		ORDER BY o.id LIMIT 101`, project)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var intents []string
+	for rows.Next() {
+		var id, state string
+		var attempted, linked bool
+		if err := rows.Scan(&id, &state, &attempted, &linked); err != nil {
+			return false, err
+		}
+		if state != "queued" || attempted || !linked || len(intents) == 100 {
+			return true, nil
+		}
+		intents = append(intents, id)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	for _, id := range intents {
+		o, err := readOperationIdentity(ctx, tx, project, id)
+		if err != nil {
+			return false, err
+		}
+		err = e.requireAutomaticOperation(ctx, tx, o)
+		var refusal *core.Error
+		if errors.As(err, &refusal) && refusal.Code == "automation_authorization_changed" {
+			continue
+		}
+		return err == nil, err
+	}
+	return false, nil
 }
 
 func unprovedQueuedHostedPause(ctx context.Context, tx *sql.Tx, project string) (bool, error) {
