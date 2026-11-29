@@ -350,6 +350,26 @@ func TestCLIWaitRecoveryRequiresProvenUnusedExhaustion(t *testing.T) {
 	}
 }
 
+func TestCLIExhaustionReplayAcknowledgesExactCooldown(t *testing.T) {
+	f, a, observation, _ := cliWaitFixture(t)
+	original := cliWaitRead(t, f, a.OperationID)
+	recovery := CLIExhaustionRecovery{Operation: original, Attempt: a, Observation: observation}
+	if _, err := f.e.ScheduleCLICooldown(t.Context(), attemptProject, a.ID, a.Revision); err != nil {
+		t.Fatal(err)
+	}
+	queued := cliWaitRead(t, f, a.OperationID)
+	cliWaitDue(t, queued)
+	for _, live := range []bool{false, true} {
+		if err := f.e.replayCLIExhaustion(t.Context(), recovery, live); err != nil {
+			t.Fatalf("exact settled replay (live=%v): %v", live, err)
+		}
+	}
+	if after := cliWaitRead(t, f, a.OperationID); after.Revision != queued.Revision || !sameCLIWait(after.Wait, queued.Wait) {
+		t.Fatal("settled replay changed the existing wait", after)
+	}
+	assertCLIWaitNoCredit(t, f)
+}
+
 func TestCLIWaitDoesNotReopenTerminalQuotaHold(t *testing.T) {
 	f, a, _, _ := cliWaitFixture(t)
 	if _, err := f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", "allowance_exhausted", ""); err != nil {

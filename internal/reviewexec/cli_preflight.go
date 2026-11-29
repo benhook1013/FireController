@@ -261,10 +261,22 @@ func (e *Engine) replayCLIExhaustion(ctx context.Context, r CLIExhaustionRecover
 			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=?`, a.ID).Scan(&reservations); err != nil {
 				return err
 			}
-			if o.Wait.BaselineAttemptID != baseline || o.Revision != original.Revision+1 || reservations != 0 {
+			if o.Wait.BaselineAttemptID != baseline || o.Revision != original.Revision+1 || reservations != 0 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" {
 				return invalid()
 			}
-			return nil
+			if live && (o.AllowOutOfOrder != original.AllowOutOfOrder || o.OverrideFileLimit != original.OverrideFileLimit ||
+				o.Wait.Paused != (original.Wait != nil && original.Wait.Paused)) {
+				return invalid()
+			}
+			// readOperation validates the projected deadline, but its baseline
+			// may belong to an earlier attempt. Require this attempt's own
+			// retained cooldown transition before acknowledging the replay.
+			var recorded int
+			err := tx.QueryRowContext(ctx, `SELECT 1 FROM review_execution_transitions WHERE attempt_id=? AND revision=? AND state='held' AND reason='allowance_exhausted'`, a.ID, a.Revision).Scan(&recorded)
+			if errors.Is(err, sql.ErrNoRows) {
+				return invalid()
+			}
+			return err
 		}
 		if a.State != "preparing" || a.Revision != 1 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" || o.State != "preparing" || o.AttemptID != a.ID || o.Revision != original.Revision {
 			return invalid()
