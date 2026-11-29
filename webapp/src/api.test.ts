@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Api, ApiError, validateMessageEventPage } from './api';
+import { Api, ApiError, responseGuardBytes, validateMessageEventPage } from './api';
 
 const project = { id: 'project_one', name: 'Test project', github_repository_id: 123, repository: 'owner/repository' };
 const worker = { id: 'worker_one', project_id: 'project_one', name: 'Builder' };
@@ -766,14 +766,14 @@ describe('Api stored review workspace', () => {
     }
   });
 
-  it('uses the separate four MiB run-detail budget and cancels review requests', async () => {
+  it('applies the shared response guard to queue and run-detail reads and cancels review requests', async () => {
     setupLocation();
     const client = api();
     await connect(client);
     const findings = Array.from({ length: 100 }, (_, index) => ({ ...reviewFinding, source_finding_id: `finding-${index}`, detail: 'x'.repeat(12 << 10) }));
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ ...reviewDetail, findings, run: { ...reviewRun, found: 100, accepted: 100, fixed: 100 } })));
     expect((await client.reviewRun(reviewRun.id)).findings).toHaveLength(100);
-    for (const [size, call] of [[1 << 20, () => client.reviewQueue()], [4 << 20, () => client.reviewRun(reviewRun.id)]] as const) {
+    for (const [size, call] of [[responseGuardBytes, () => client.reviewQueue()], [responseGuardBytes, () => client.reviewRun(reviewRun.id)]] as const) {
       const cancelled = vi.fn();
       vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
         start(controller) { controller.enqueue(new Uint8Array(size + 1)); }, cancel: cancelled,
@@ -1012,7 +1012,7 @@ describe('Api binding and bounded reads', () => {
     const client = api();
     await connect(client);
     const fetchMock = vi.fn().mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
-      start(controller) { controller.enqueue(new Uint8Array((1 << 20) + 1)); controller.close(); },
+      start(controller) { controller.enqueue(new Uint8Array(responseGuardBytes + 1)); controller.close(); },
     }), { status: 200, headers: { 'content-type': 'application/json' } }));
     vi.stubGlobal('fetch', fetchMock);
     await expect(client.workers()).rejects.toMatchObject({ code: 'response_too_large' });
@@ -1257,7 +1257,7 @@ describe('explicit checkpoint reads', () => {
     expect(new URL(String(fetchMock.mock.calls[1][0])).searchParams.get('limit')).toBe('21');
   });
 
-  it('bounds latest to 128 KiB and archive to 4 MiB without truncation or automatic paging', async () => {
+  it('applies the shared guard to latest and archive without truncation or automatic paging', async () => {
     setupLocation();
     const client = api();
     await connect(client);
@@ -1270,7 +1270,7 @@ describe('explicit checkpoint reads', () => {
     vi.stubGlobal('fetch', fetchMock);
     expect((await client.checkpoints('job_one', { limit: 100 })).items).toHaveLength(100);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    for (const [kind, size] of [['latest', 128 << 10], ['archive', 4 << 20]] as const) {
+    for (const [kind, size] of [['latest', responseGuardBytes], ['archive', responseGuardBytes]] as const) {
       const cancelled = vi.fn();
       vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
         start(controller) { controller.enqueue(new Uint8Array(size + 1)); }, cancel: cancelled,
@@ -1279,7 +1279,7 @@ describe('explicit checkpoint reads', () => {
       await expect(call).rejects.toMatchObject({ code: 'response_too_large' });
       expect(cancelled).toHaveBeenCalledTimes(1);
     }
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('{}', { headers: { 'content-type': 'application/json', 'content-length': String((128 << 10) + 1) } })));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('{}', { headers: { 'content-type': 'application/json', 'content-length': String(responseGuardBytes + 1) } })));
     await expect(client.checkpointLatest('job_one')).rejects.toMatchObject({ code: 'response_too_large' });
   });
 
@@ -1440,7 +1440,7 @@ describe('captured comparison policy assessment', () => {
     }
     client.close();
   });
-  it('enforces the actual 16KiB byte budget and cancels oversized streams', async () => {
+  it('applies the shared response guard and cancels oversized streams', async () => {
     setupLocation();
     const client = api();
     await connect(client);
@@ -1449,11 +1449,11 @@ describe('captured comparison policy assessment', () => {
     await expect(client.reviewPolicyAssessment(evidenceID)).resolves.toEqual(assessment);
     const cancelled = vi.fn();
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
-      start(controller) { controller.enqueue(new TextEncoder().encode(raw.padEnd((16 << 10) + 1))); }, cancel: cancelled,
+      start(controller) { controller.enqueue(new Uint8Array(responseGuardBytes + 1)); }, cancel: cancelled,
     }), { headers: { 'content-type': 'application/json' } })));
     await expect(client.reviewPolicyAssessment(evidenceID)).rejects.toMatchObject({ code: 'response_too_large' });
     expect(cancelled).toHaveBeenCalledTimes(1);
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(raw, { headers: { 'content-type': 'application/json', 'content-length': String((16 << 10) + 1) } })));
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response(raw, { headers: { 'content-type': 'application/json', 'content-length': String(responseGuardBytes + 1) } })));
     await expect(client.reviewPolicyAssessment(evidenceID)).rejects.toMatchObject({ code: 'response_too_large' });
     client.close();
   });

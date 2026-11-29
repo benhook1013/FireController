@@ -1,3 +1,4 @@
+import { responseGuardBytes } from './api';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PublicSiteApi, validatePublicChange, validatePublicSnapshot, type PublicSnapshot } from './public-site-api';
 import { publicProjectLocation } from './public-site-api';
@@ -101,7 +102,7 @@ describe('public transport has no private connection authority', () => {
       vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(snapshot()), { headers: { 'content-type': 'application/json', 'content-encoding': encoding, 'content-length': '100' } })));
       expect((await new PublicSiteApi('showcase').snapshot(new AbortController().signal)).content.presentation.name).toBe('Showcase');
     }
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(' '.repeat(512 << 10) + JSON.stringify(snapshot()), { headers: { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': '100' } })));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(' '.repeat(responseGuardBytes) + JSON.stringify(snapshot()), { headers: { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': '100' } })));
     await expect(new PublicSiteApi('showcase').snapshot(new AbortController().signal)).rejects.toMatchObject({ code: 'invalid_response' });
   });
   it('uses credentials omit and public-only routes for current and frozen history', async () => {
@@ -116,7 +117,7 @@ describe('public transport has no private connection authority', () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(snapshot()).replace('"slug":"showcase"', '"slug":"showcase","slug":"showcase"'), { headers: { 'content-type': 'application/json' } })));
     await expect(new PublicSiteApi('showcase').snapshot(new AbortController().signal)).rejects.toMatchObject({ code: 'invalid_response' });
     let canceled = false;
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream({ start(output) { output.enqueue(new Uint8Array((512 << 10) + 1)); }, cancel() { canceled = true; } }), { headers: { 'content-type': 'application/json' } })));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new ReadableStream({ start(output) { output.enqueue(new Uint8Array(responseGuardBytes + 1)); }, cancel() { canceled = true; } }), { headers: { 'content-type': 'application/json' } })));
     await expect(new PublicSiteApi('showcase').snapshot(new AbortController().signal)).rejects.toMatchObject({ code: 'invalid_response' });
     expect(canceled).toBe(true);
   });

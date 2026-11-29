@@ -74,7 +74,7 @@ func handlerFS(files fs.FS) http.Handler {
 		if hasVariant {
 			w.Header().Add("Vary", "Accept-Encoding")
 		}
-		if hasVariant && acceptsGzip(r.Header.Values("Accept-Encoding")) {
+		if hasVariant && core.AcceptsGzip(r.Header.Values("Accept-Encoding")) {
 			w.Header().Set("Content-Encoding", "gzip")
 		} else {
 			var err error
@@ -124,75 +124,6 @@ func gzipAssets(files fs.FS) map[string][]byte {
 		}
 	}
 	return variants
-}
-
-func acceptsGzip(fields []string) bool {
-	gzipQ, wildcardQ, identityQ := -1, -1, -1
-	for _, field := range fields {
-		for _, item := range strings.Split(field, ",") {
-			parts := strings.Split(item, ";")
-			var quality *int
-			switch strings.ToLower(strings.TrimSpace(parts[0])) {
-			case "gzip":
-				quality = &gzipQ
-			case "*":
-				quality = &wildcardQ
-			case "identity":
-				quality = &identityQ
-			default:
-				continue
-			}
-			q := 1000
-			if len(parts) == 2 {
-				key, value, ok := strings.Cut(strings.TrimSpace(parts[1]), "=")
-				if !ok || !strings.EqualFold(strings.TrimSpace(key), "q") {
-					q = 0
-				} else {
-					q = encodingQuality(strings.TrimSpace(value))
-				}
-			} else if len(parts) > 2 {
-				q = 0
-			}
-			// Conflicting or malformed duplicates must not override an exclusion.
-			if *quality < 0 || q == 0 || (*quality > 0 && q > *quality) {
-				*quality = q
-			}
-		}
-	}
-	if gzipQ < 0 {
-		gzipQ = wildcardQ
-	}
-	if identityQ < 0 {
-		identityQ = 1000
-		if wildcardQ == 0 {
-			identityQ = 0
-		}
-	}
-	// Preserve the existing identity fallback when gzip is unavailable.
-	return gzipQ > 0 && identityQ <= gzipQ
-}
-
-// Parse the HTTP qvalue grammar, not floats (which accept NaN and exponents).
-// Invalid qualities are treated as unacceptable.
-func encodingQuality(value string) int {
-	whole, fraction, _ := strings.Cut(value, ".")
-	if (whole != "0" && whole != "1") || len(fraction) > 3 {
-		return 0
-	}
-	q := 0
-	for _, digit := range fraction {
-		if digit < '0' || digit > '9' || (whole == "1" && digit != '0') {
-			return 0
-		}
-		q = q*10 + int(digit-'0')
-	}
-	for i := len(fraction); i < 3; i++ {
-		q *= 10
-	}
-	if whole == "1" {
-		return 1000
-	}
-	return q
 }
 
 func securityHeaders(w http.ResponseWriter) {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Api } from './api';
+import { Api, responseGuardBytes } from './api';
 import type { ChecklistHistoryEntry, JobChecklist, JobUpdate, Page } from './types';
 
 const project = { id: 'project_one', name: 'Progress project', github_repository_id: 42, repository: 'synthetic/progress' };
@@ -136,7 +136,7 @@ describe('job progress read-only API', () => {
     expect(new TextEncoder().encode(raw).byteLength).toBeGreaterThan(90 << 10);
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(raw, { headers: { 'content-type': 'application/json' } })));
     expect((await client.jobChecklist('job_one')).items).toEqual(items);
-    for (const [route, size] of [['checklist', 128 << 10], ['updates', 4 << 20], ['history', 4 << 20]] as const) {
+    for (const [route, size] of [['checklist', responseGuardBytes], ['updates', responseGuardBytes], ['history', responseGuardBytes]] as const) {
       vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(' '.repeat(size) + '{}', { headers: { 'content-type': 'application/json' } })));
       const request = route === 'checklist' ? client.jobChecklist('job_one') : route === 'updates' ? client.jobUpdates('job_one') : client.jobChecklistHistory('job_one');
       await expect(request).rejects.toMatchObject({ code: 'response_too_large' });

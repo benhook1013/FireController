@@ -1,4 +1,4 @@
-import { ApiError } from './api';
+import { ApiError, responseGuardBytes } from './api';
 import { runEventWatch, type EventWatchCallbacks } from './events';
 import { presentationDefaults, type HeadingKey, type ThemeToken } from './presentation';
 
@@ -13,7 +13,7 @@ export interface PublicSnapshot { slug: string; generation: string; revision: nu
 export interface PublicChange { revision: number; published_at: string; cursor: string }
 export interface PublicHistory { slug: string; generation: string; items: { revision: number; published_at: string }[]; cursor?: string; has_more: boolean }
 const encoder = new TextEncoder();
-const maximumBytes = 512 << 10;
+const maximumBytes = responseGuardBytes;
 const object = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const exact = (v: Record<string, unknown>, keys: string[], optional: string[] = []) => keys.every(k => Object.hasOwn(v, k)) && Object.keys(v).every(k => keys.includes(k) || optional.includes(k));
 const positive = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) > 0;

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Api } from './api';
+import { Api, responseGuardBytes } from './api';
 import { parseNoteFilters } from './coordination';
 import type { Note, NoteSummary, NoteRevision, WorkerPrimaryHistoryEntry, WorkerPauseHistoryEntry } from './types';
 
@@ -146,10 +146,10 @@ describe('explicit coordination API reads', () => {
     f.api.close();
   });
 
-  it('enforces current and compact byte budgets without rejecting legal escaped pause reasons', async () => {
+  it('applies the shared response guard without rejecting legal escaped pause reasons', async () => {
     const f = fixture(); await f.api.connect();
-    f.raw(' '.repeat((128 << 10) + 1)); await expect(f.api.note(note.id)).rejects.toMatchObject({ code: 'response_too_large' });
-    f.raw(' '.repeat((512 << 10) + 1)); await expect(f.api.notes()).rejects.toMatchObject({ code: 'response_too_large' });
+    f.raw(' '.repeat(responseGuardBytes + 1)); await expect(f.api.note(note.id)).rejects.toMatchObject({ code: 'response_too_large' });
+    f.raw(' '.repeat(responseGuardBytes + 1)); await expect(f.api.notes()).rejects.toMatchObject({ code: 'response_too_large' });
     f.raw(JSON.stringify({ worker_id: worker, revision: 1, paused: true, reason: '<'.repeat(1024) }).replaceAll('<', '\\u003c')); await expect(f.api.workerPause(worker)).resolves.toMatchObject({ paused: true });
     f.api.close();
   });

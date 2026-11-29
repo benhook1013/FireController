@@ -347,7 +347,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	// Ensure result collectors detach before the worker and HTTP shutdown waits
 	// on every exit path, while ordinary in-flight mutations keep draining.
 	defer cancelOperationWaits()
-	srv := newHTTPServer(ctx, mux)
+	srv := newHTTPServer(ctx, core.CompressJSON(mux))
 	_ = json.NewEncoder(stdout).Encode(map[string]string{"event": "listening", "address": listener.Addr().String(), "instance_id": store.InstanceID()})
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(listener) }()
