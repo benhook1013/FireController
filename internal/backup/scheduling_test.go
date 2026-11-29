@@ -198,6 +198,10 @@ func TestSchedulingRestorePreservesHistoricalPullResumeRevision(t *testing.T) {
 	if err != nil || current.Revision != 2 || current.Paused {
 		t.Fatal("legacy resume lost its CAS revision", current, err)
 	}
+	if _, err := e.ConfigurePullScheduling(t.Context(), scope, "stale-legacy-pause", 4,
+		reviewexec.PullSchedulingRequest{ExpectedRevision: &zero, Paused: &paused, Reason: "Fixture pause"}); err == nil {
+		t.Fatal("legacy resume incorrectly allowed a revision-zero overwrite")
+	}
 	two := int64(2)
 	if _, err := e.ConfigurePullScheduling(t.Context(), scope, "live-pause-after-resume", 4,
 		reviewexec.PullSchedulingRequest{ExpectedRevision: &two, Paused: &paused, Reason: "Fixture pause again"}); err != nil {

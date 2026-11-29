@@ -135,7 +135,7 @@ func automaticSourceRecoveryFence(ctx context.Context, tx *sql.Tx, r Run) (strin
 	if err != nil {
 		return "", err
 	}
-	if current.Revision == 0 {
+	if current.Revision == 0 || accepted > current.Revision {
 		return "automation_authorization_changed", nil
 	}
 	initial, err := automaticSourceInitialRead(ctx, tx, r)
@@ -303,14 +303,14 @@ func automaticSourceSuperseded(ctx context.Context, tx *sql.Tx, r Run) (bool, er
 	// Event sequence is the durable acceptance order even if the wall clock
 	// moves backwards. Legacy eventless rows stay readable, but their
 	// timestamps cannot prove same-channel precedence for automatic recovery.
-	var accepted int64
-	err := tx.QueryRowContext(ctx, `SELECT sequence FROM events WHERE project_id=? AND resource_id=? AND event_type='review.selection_requested' AND revision=1 ORDER BY sequence DESC LIMIT 1`, r.ProjectID, r.ID).Scan(&accepted)
-	if errors.Is(err, sql.ErrNoRows) {
-		return true, nil
-	}
+	acceptance, err := readSelectionRequestedEvent(ctx, tx, r)
 	if err != nil {
 		return false, err
 	}
+	if acceptance.sequence == 0 {
+		return true, nil
+	}
+	accepted := acceptance.sequence
 	var superseded bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM review_selections s WHERE s.project_id=? AND s.channel=? AND s.id<>?

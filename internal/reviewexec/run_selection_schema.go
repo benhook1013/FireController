@@ -107,6 +107,10 @@ func requireUnquarantinedSelectionLink(ctx context.Context, q EvidenceQuery, pro
 					return err
 				}
 				direct, err := directOperationConflictsWithSelectionCustody(ctx, q, project, link)
+				if isRetainedOperationDecodeError(err) {
+					unproved = true
+					break
+				}
 				if err != nil {
 					return err
 				}
@@ -132,6 +136,9 @@ func requireUnquarantinedSelectionLink(ctx context.Context, q EvidenceQuery, pro
 		return runUnavailable()
 	}
 	direct, err := directOperationConflictsWithSelectionCustody(ctx, q, project, operation)
+	if isRetainedOperationDecodeError(err) {
+		return automaticProjectStateFailure(linkedSelectionCustodyHeld, "This review operation is held for selection custody recovery.", 403)
+	}
 	if err != nil {
 		return err
 	}

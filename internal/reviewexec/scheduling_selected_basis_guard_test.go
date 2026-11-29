@@ -102,6 +102,12 @@ func TestSelectedChildDoesNotSettleRearmedLaneBasis(t *testing.T) {
 				t.Fatal(err)
 			}
 			if drift {
+				if got.OperationID != "" {
+					child, err := f.e.ReadOperation(t.Context(), scope, got.OperationID)
+					if err != nil || child.PullNumber != 2 || child.HeadSHA != strings.Repeat("a", 40) {
+						t.Fatalf("retained child must bind the originally read source: child=%+v err=%v", child, err)
+					}
+				}
 				if !advanced {
 					t.Fatal("fixture did not publish current head during source acquisition")
 				}
