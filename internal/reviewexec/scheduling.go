@@ -156,7 +156,7 @@ func schedulingBasisRevisions(ctx context.Context, tx *sql.Tx, s schedulingRecor
 	if s.Revision == 0 {
 		return 0, 0, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT actor_id,CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END FROM events WHERE project_id=? AND event_type='review.scheduling_updated' AND resource_id=? AND revision=? LIMIT 2`, s.ProjectID, s.ProjectID, s.Revision)
+	rows, err := tx.QueryContext(ctx, `SELECT actor_id,typeof(event_type),CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END FROM events WHERE project_id=? AND (event_type='review.scheduling_updated' OR (typeof(event_type)='blob' AND CAST(event_type AS TEXT)='review.scheduling_updated')) AND resource_id=? AND revision=? LIMIT 2`, s.ProjectID, s.ProjectID, s.Revision)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -165,13 +165,14 @@ func schedulingBasisRevisions(ctx context.Context, tx *sql.Tx, s schedulingRecor
 	for rows.Next() {
 		count++
 		var nativeActor any
+		var eventType string
 		var payload sql.NullString
-		if err = rows.Scan(&nativeActor, &payload); err != nil {
+		if err = rows.Scan(&nativeActor, &eventType, &payload); err != nil {
 			return 0, 0, err
 		}
 		event, eventHosted, eventCLI, valid := readSchedulingEventPayload(payload, s.Revision)
 		actor, textActor := nativeActor.(string)
-		if count != 1 || !textActor || actor != s.actor || !valid || *event.Hosted != s.AutomaticHosted || event.CLI == nil && s.AutomaticCLI || event.CLI != nil && *event.CLI != s.AutomaticCLI {
+		if count != 1 || eventType != "text" || !textActor || actor != s.actor || !valid || *event.Hosted != s.AutomaticHosted || event.CLI == nil && s.AutomaticCLI || event.CLI != nil && *event.CLI != s.AutomaticCLI {
 			return 0, 0, schedulingUnavailable()
 		}
 		hosted, cli = eventHosted, eventCLI

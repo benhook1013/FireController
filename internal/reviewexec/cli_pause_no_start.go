@@ -165,26 +165,19 @@ func (e *Engine) settleCLIPauseNoStart(ctx context.Context, original Operation, 
 // Acknowledgement is read-only and belongs to the one-use live witness.
 // A live successor cannot substitute for proof of the original settlement.
 func (e *Engine) readCLIPauseSettlement(ctx context.Context, w *cliPauseNoStart, sequence int64) (bool, error) {
+	if sequence <= 0 {
+		return false, conflict()
+	}
 	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 	o := w.operation
-	var exact bool
-	var recorded any
-	err = tx.QueryRowContext(ctx, `SELECT project_id=? AND event_type=? AND resource_id=? AND actor_id=? AND typeof(revision)='integer' AND revision=? AND payload_json=?,created_at
-  FROM events WHERE sequence=?`, o.ProjectID, cliPauseNoStartEvent, w.attempt.ID, o.ActorID, w.attempt.Revision+1,
-		encoded(cliPauseNoStartRecord{OperationID: o.ID, PauseRevision: w.pauseRevision}), sequence).Scan(&exact, &recorded)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
+	record := cliPauseNoStartRecord{OperationID: o.ID, PauseRevision: w.pauseRevision}
+	committed, err := scanCLISettlementEvent(ctx, tx, o.ProjectID, w.attempt.ID, cliPauseNoStartEvent, o.ActorID, w.attempt.Revision+1, record, 0)
+	if err != nil || !committed {
 		return false, err
-	}
-	stamp, ok := recorded.(string)
-	if !exact || !ok || !roundTime(stamp) {
-		return false, conflict()
 	}
 	a, err := readAttempt(ctx, tx, o.ProjectID, w.attempt.ID)
 	if err != nil {

@@ -811,7 +811,7 @@ func (e *Engine) processPendingBatchWithDraftCheck(ctx context.Context, drivers 
 			if ctx.Err() != nil {
 				return nil
 			}
-			if automaticProjectRefused(err) || e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
+			if automaticProjectRefused(err) || isLinkedSelectionCustodyHeld(err) || e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
 				continue
 			}
 			var refusal *core.Error

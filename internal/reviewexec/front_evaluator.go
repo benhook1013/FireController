@@ -85,15 +85,15 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 	if scheduling.Paused {
 		return evaluatedFront{state: "held", reason: "pull_scheduling_paused", plan: plan}, nil
 	}
+	if plan.Pull.State != "open" {
+		return evaluatedFront{state: "held", reason: "front_unavailable", plan: plan}, nil
+	}
 	suppressed, err := e.automaticPullSuppressed(ctx, q, r, plan.Pull.Number)
 	if err != nil {
 		return evaluatedFront{}, err
 	}
 	if suppressed {
 		return evaluatedFront{state: "held", reason: "automatic_intent_retained", plan: plan}, nil
-	}
-	if plan.Pull.State != "open" {
-		return evaluatedFront{state: "held", reason: "front_unavailable", plan: plan}, nil
 	}
 	return evaluatedFront{state: "ready", plan: plan}, nil
 }

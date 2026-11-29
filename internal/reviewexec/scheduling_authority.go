@@ -34,7 +34,7 @@ func schedulingAuthorityContinuity(ctx context.Context, tx *sql.Tx, project, act
 		FROM events WHERE project_id=? AND resource_id=? AND (event_type='review.scheduling_updated' OR (typeof(event_type)='blob' AND CAST(event_type AS TEXT)='review.scheduling_updated')) AND revision BETWEEN ? AND ?
 		GROUP BY resource_id,revision
 	)
-	SELECT w.resource_id,w.actor_id,w.revision,w.sequence,
+	SELECT w.resource_id,w.actor_id,w.revision,w.sequence,u.sequence,
 		CASE WHEN typeof(w.event_type)='text' AND typeof(w.payload_json)='text' AND length(CAST(w.payload_json AS BLOB))<=4096 THEN w.payload_json END,
 		CASE WHEN u.copies=1 AND typeof(u.actor_id)='text' AND u.actor_id=w.actor_id AND u.sequence<w.sequence THEN u.body END
 	FROM events w LEFT JOIN settings u ON u.resource_id=w.resource_id AND u.revision=w.revision
@@ -46,14 +46,15 @@ func schedulingAuthorityContinuity(ctx context.Context, tx *sql.Tx, project, act
 	defer rows.Close()
 	var generation, hostedBasis, seen, previousSequence int64
 	for rows.Next() {
-		var resource, owner, revision, sequence any
+		var resource, owner, revision, sequence, settingsSequence any
 		var witness, settingsBody sql.NullString
-		if err = rows.Scan(&resource, &owner, &revision, &sequence, &witness, &settingsBody); err != nil {
+		if err = rows.Scan(&resource, &owner, &revision, &sequence, &settingsSequence, &witness, &settingsBody); err != nil {
 			return 0, err
 		}
 		rev, validRevision := revision.(int64)
 		ord, validSequence := sequence.(int64)
-		if resource != project || owner != actor || !validRevision || !validSequence || ord <= previousSequence || seen > last-first || rev != first+seen {
+		settingsOrd, validSettingsSequence := settingsSequence.(int64)
+		if resource != project || owner != actor || !validRevision || !validSequence || !validSettingsSequence || settingsOrd <= previousSequence || settingsOrd >= ord || seen > last-first || rev != first+seen {
 			return 0, nil
 		}
 		value, valid := decodeSchedulingAuthorityGeneration(witness, rev)
