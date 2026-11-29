@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -153,6 +154,13 @@ func automaticSourceRecoveryFence(ctx context.Context, tx *sql.Tx, r Run) (strin
 		if r.Channel != "hosted" || r.State == "selected" || r.OperationID != "" || accepted >= current.Revision {
 			return "automation_authorization_changed", nil
 		}
+		completed, err := verifiedCompletedAutomaticSourceHistory(ctx, tx, r)
+		if err != nil {
+			return "", err
+		}
+		if !completed {
+			return "automation_authorization_changed", nil
+		}
 		generation, err := schedulingAuthorityContinuity(ctx, tx, r.ProjectID, r.ActorID, accepted, current.Revision, true)
 		if err != nil {
 			return "", err
@@ -169,6 +177,77 @@ func automaticSourceRecoveryFence(ctx context.Context, tx *sql.Tx, r Run) (strin
 		return "selection_superseded", nil
 	}
 	return "", nil
+}
+
+// Only a complete canonical source journal distinguishes a completed retry
+// from an unproved interrupted read. Settings authority cannot supply that proof.
+func verifiedCompletedAutomaticSourceHistory(ctx context.Context, tx *sql.Tx, r Run) (bool, error) {
+	if r.Revision < 4 || r.Revision > 10000 {
+		return false, nil
+	}
+	acceptance, err := readSelectionRequestedEvent(ctx, tx, r)
+	if err != nil || acceptance.sequence == 0 || acceptance.Origin != selectionOriginAutomatic {
+		return false, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT revision,sequence,actor_id,typeof(event_type),
+ CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END
+ FROM events WHERE project_id=? AND resource_id=? AND (event_type='review.selection_updated'
+ OR (typeof(event_type)='blob' AND CAST(event_type AS TEXT)='review.selection_updated'))
+ ORDER BY revision,sequence LIMIT ?`, r.ProjectID, r.ID, r.Revision+1)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	previous, sequence, next, completed := "queued", acceptance.sequence, int64(2), false
+	for rows.Next() {
+		var revision, order, actor any
+		var eventType string
+		var body sql.NullString
+		if err := rows.Scan(&revision, &order, &actor, &eventType, &body); err != nil {
+			return false, err
+		}
+		ord, ok := order.(int64)
+		if revision != next || next > r.Revision || !ok || ord <= sequence || actor != r.ActorID || eventType != "text" || !body.Valid {
+			return false, nil
+		}
+		var event struct {
+			Reason string `json:"reason"`
+			State  string `json:"state"`
+		}
+		if json.Unmarshal([]byte(body.String), &event) != nil || encoded(event) != body.String {
+			return false, nil
+		}
+		switch event.State {
+		case "selecting":
+			if previous != "queued" || event.Reason != "" {
+				return false, nil
+			}
+		case "queued":
+			if (previous != "selecting" && previous != "held") || event.Reason != "" {
+				return false, nil
+			}
+		case "held":
+			if previous != "selecting" {
+				return false, nil
+			}
+			switch event.Reason {
+			case "source_budget_exhausted", "source_fetch_timeout", "source_provider_unavailable", "routed_findings_unavailable":
+				completed = true
+			default:
+				return false, nil
+			}
+		default:
+			return false, nil
+		}
+		if next == r.Revision && (event.State != r.State || event.Reason != r.Reason) {
+			return false, nil
+		}
+		previous, sequence, next = event.State, ord, next+1
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return completed && next == r.Revision+1, nil
 }
 
 // An interrupted read can relax exact-revision continuity only when this
