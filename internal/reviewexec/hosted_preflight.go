@@ -89,7 +89,7 @@ func (e *Engine) RecordHostedAllowance(ctx context.Context, project, attemptID s
 	if !validHostedAllowanceInput(input) {
 		return invalid()
 	}
-	return e.recordHostedAllowance(ctx, project, attemptID, expectedRevision, input)
+	return e.recordHostedAllowance(ctx, project, attemptID, expectedRevision, input, "")
 }
 
 // RecordHostedCooldown retains attributed cooldown facts, never positive admission.
@@ -97,10 +97,27 @@ func (e *Engine) RecordHostedCooldown(ctx context.Context, project, attemptID st
 	if input.Observation.State != "cooldown_observed" {
 		return invalid()
 	}
-	return e.recordHostedAllowance(ctx, project, attemptID, expectedRevision, input)
+	return e.recordHostedAllowance(ctx, project, attemptID, expectedRevision, input, "")
 }
 
-func (e *Engine) recordHostedAllowance(ctx context.Context, project, attemptID string, expectedRevision int64, input HostedAllowanceInput) error {
+// RetainRecoveredHostedCooldown is an exact negative-only recovery write.
+// Only Engine's private startup callback can supply the original custody
+// binding. Other callers keep the ordinary retention checks.
+func (e *Engine) RetainRecoveredHostedCooldown(ctx context.Context, project, attemptID string, expectedRevision int64, input HostedAllowanceInput) error {
+	if ctx == nil || input.Observation.State != "cooldown_observed" {
+		return invalid()
+	}
+	custody, ok := ctx.Value(hostedPreparationRecoveryKey{}).(hostedPreparationRecovery)
+	if !ok {
+		return e.RecordHostedCooldown(ctx, project, attemptID, expectedRevision, input)
+	}
+	if custody.engine != e || custody.project != project || custody.attempt != attemptID || custody.revision != expectedRevision || custody.operation == "" {
+		return conflict()
+	}
+	return e.recordHostedAllowance(ctx, project, attemptID, expectedRevision, input, custody.operation)
+}
+
+func (e *Engine) recordHostedAllowance(ctx context.Context, project, attemptID string, expectedRevision int64, input HostedAllowanceInput, recoveryOperation string) error {
 	if ctx == nil || e == nil || e.store == nil || !identifier.MatchString(project) || !hostedObservationID(attemptID, "review_attempt_") || expectedRevision != 1 || !validHostedAllowanceObservation(input) {
 		return invalid()
 	}
@@ -114,6 +131,15 @@ func (e *Engine) recordHostedAllowance(ctx context.Context, project, attemptID s
 		return invalid()
 	}
 	return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if recoveryOperation != "" {
+			a, err := readAttempt(ctx, tx, project, attemptID)
+			if err != nil {
+				return err
+			}
+			if a.OperationID != recoveryOperation {
+				return conflict()
+			}
+		}
 		var body string
 		err := tx.QueryRowContext(ctx, `SELECT body_json FROM review_hosted_preflight WHERE project_id=? AND attempt_id=?`, project, attemptID).Scan(&body)
 		if err == nil {
@@ -179,7 +205,7 @@ func (e *Engine) recordHostedAllowance(ctx context.Context, project, attemptID s
 		if query.ID != owned.QueryID || query.Comment == nil || query.Comment.ID != observation.QueryCommentID || !query.Comment.CreatedAt.Equal(observation.QueryCreatedAt) || !hostedAllowanceSameSource(query.Anchor, owned.Anchor) {
 			return conflict()
 		}
-		current, err := e.executionContext(ctx, tx, operation, observation.State == "cooldown_observed")
+		current, err := e.executionContextForRetention(ctx, tx, operation, observation.State == "cooldown_observed", recoveryOperation != "")
 		if err != nil {
 			return err
 		}

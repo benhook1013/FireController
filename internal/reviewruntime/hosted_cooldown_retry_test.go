@@ -2,8 +2,10 @@ package reviewruntime
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -379,11 +381,82 @@ func TestHostedCooldownRetentionRetriesOnlyStorageFailures(t *testing.T) {
 	}
 }
 
+// Only credentials and worker are synthetic fixture setup. The review
+// selection, child and grant are authored through the normal scheduling APIs.
+func startOrdinaryAutomaticHostedCooldown(t *testing.T, f *hostedDriverFixture) (reviewexec.Operation, reviewexec.Attempt, reviewexec.Configuration, core.Scope) {
+	t.Helper()
+	const worker = "cooldown-recovery-worker"
+	if _, err := f.store.DB().Exec(`INSERT INTO workers(project_id,id,name) VALUES(?,?,?);
+		UPDATE grants SET can_manage=1 WHERE project_id=? AND credential_id='runtime-evidence-writer'`, f.project, worker, worker, f.project); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("POST", "/", nil)
+	r.SetPathValue("project_id", f.project)
+	r.Header.Set("Authorization", "Bearer "+f.writer)
+	r.Header.Set("X-FC-Worker", worker)
+	scope, err := f.store.Scope(r, "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero, enabled := int64(0), true
+	if _, err := f.engine.ConfigureScheduling(t.Context(), scope, "recover-auto-enable", reviewexec.SchedulingRequest{ExpectedRevision: &zero, AutomaticHosted: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done, err := f.engine.StartReviewRuns(ctx, map[string]reviewexec.TargetReader{f.capability.ID: f.reader})
+	if err != nil {
+		t.Fatal(err)
+	}
+	timer := time.NewTicker(10 * time.Millisecond)
+	defer timer.Stop()
+	var opID string
+	for opID == "" {
+		err = f.store.DB().QueryRowContext(ctx, `SELECT o.id FROM review_operations o JOIN review_selections s ON s.operation_id=o.id
+			JOIN review_automatic_selections a ON a.selection_id=s.id
+			WHERE o.project_id=? AND o.pull_number=2 AND o.channel='hosted' AND o.state='queued'`, f.project).Scan(&opID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			t.Fatal(err)
+		}
+		if opID != "" {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatal("automatic selector stopped", err)
+		case <-ctx.Done():
+			t.Fatal("automatic scheduler did not author a linked operation")
+		case <-timer.C:
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := f.engine.StartAttempt(t.Context(), f.project, opID)
+	if err != nil || attempt.ID == "" {
+		t.Fatal("automatic attempt was not claimed", err)
+	}
+	current, err := f.engine.ExecutionContext(t.Context(), f.project, opID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return current.Operation, attempt, current.Configuration, scope
+}
+
 func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.T) {
-	for _, damage := range []string{"none", "clock-boundary", "missing-capture", "malformed-capture", "workspace", "operational-workspace", "operational-query", "project-pause", "project-pause-source-changed", "observation"} {
+	for _, damage := range []string{"none", "clock-boundary", "missing-capture", "malformed-capture", "workspace", "operational-workspace", "operational-query", "project-pause", "pull-pause", "automatic-disable", "project-pause-source-changed", "observation"} {
 		t.Run(damage, func(t *testing.T) {
 			f, _ := newHostedCooldownRetryFixture(t)
-			operation, attempt, config := f.startHosted(t)
+			var operation reviewexec.Operation
+			var attempt reviewexec.Attempt
+			var config reviewexec.Configuration
+			var managed core.Scope
+			if damage == "automatic-disable" {
+				operation, attempt, config, managed = startOrdinaryAutomaticHostedCooldown(t, f)
+			} else {
+				operation, attempt, config = f.startHosted(t)
+			}
 			if damage == "clock-boundary" {
 				f.hosted.provider.(*cooldownRetryProvider).postedAt = func() time.Time {
 					query, err := f.engine.ReadHostedAllowanceQuery(t.Context(), f.project, attempt.ID)
@@ -514,6 +587,27 @@ func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.
 					t.Fatal(err)
 				}
 			}
+			if damage == "pull-pause" {
+				zero, paused := int64(0), true
+				if _, err := f.engine.ConfigurePullScheduling(t.Context(), f.scope(t, f.writer, false), "recovery-pull-pause", operation.PullNumber,
+					reviewexec.PullSchedulingRequest{ExpectedRevision: &zero, Paused: &paused, Reason: "Ordinary pause during retention"}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.engine.ExecutionContext(t.Context(), operation.ProjectID, operation.ID); err == nil {
+					t.Fatal("ordinary preparation unexpectedly admitted a paused pull")
+				}
+			}
+			if damage == "automatic-disable" {
+				one, disabled := int64(1), false
+				if _, err := f.engine.ConfigureScheduling(t.Context(), managed, "recover-auto-disable",
+					reviewexec.SchedulingRequest{ExpectedRevision: &one, AutomaticHosted: &disabled}); err != nil {
+					t.Fatal(err)
+				}
+				var refusal *core.Error
+				if _, err := f.engine.ExecutionContext(t.Context(), operation.ProjectID, operation.ID); !errors.As(err, &refusal) || refusal.Code != "automation_authorization_changed" {
+					t.Fatal("ordinary preparation no longer refused disabled automatic eligibility", err)
+				}
+			}
 			before := []int{f.provider.queries, f.provider.reviews, f.provider.histories, f.reader.repositoryCalls}
 			for pass := 0; pass < 2; pass++ {
 				ctx, cancel := context.WithCancel(t.Context())
@@ -530,9 +624,25 @@ func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.
 				if err != nil || got.ID != operation.ID {
 					t.Fatal("request identity changed", got, err)
 				}
-				if damage == "none" || damage == "clock-boundary" || damage == "project-pause" {
+				if damage == "none" || damage == "clock-boundary" || damage == "project-pause" || damage == "pull-pause" || damage == "automatic-disable" {
 					if got.State != "queued" || got.Wait == nil || got.Wait.BaselineAttemptID != attempt.ID || got.Wait.RetryNotBefore == "" {
 						t.Fatal("original cooldown not recovered", got)
+					}
+					if damage == "pull-pause" || damage == "automatic-disable" {
+						var body []byte
+						err := f.store.DB().QueryRow(`SELECT body_json FROM review_hosted_preflight WHERE project_id=? AND attempt_id=?`, operation.ProjectID, attempt.ID).Scan(&body)
+						var stored struct {
+							Input reviewexec.HostedAllowanceInput `json:"input"`
+						}
+						if err != nil || json.Unmarshal(body, &stored) != nil || stored.Input.Observation.State != "cooldown_observed" ||
+							got.Wait.RetryNotBefore != stored.Input.Observation.RetryNotBefore.Format(time.RFC3339Nano) ||
+							cliCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 0 ||
+							cliCount(t, f.store, `SELECT count(*) FROM review_execution_evidence`) != 0 {
+							t.Fatal("negative custody invented authority or changed timer", err)
+						}
+						if _, err := f.engine.ExecutionContext(t.Context(), operation.ProjectID, operation.ID); err == nil {
+							t.Fatal("recovering the timer admitted ordinary preparation")
+						}
 					}
 				} else if got.State != "cancelled" || cliCount(t, f.store, `SELECT count(*) FROM review_hosted_preflight`) != 0 {
 					t.Fatal("unproven recovery retained cooldown", got)
