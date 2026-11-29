@@ -569,7 +569,6 @@ func TestAutomaticSelectionSettlementRefusalIsAtomicAndLocal(t *testing.T) {
 				admissionSQL(t, f, `ALTER TABLE review_finding_routes RENAME TO saved_finding_routes`)
 				admissionSQL(t, f, `CREATE TABLE review_finding_routes(project_id TEXT,id TEXT,revision INTEGER,state TEXT,disposition TEXT,has_fix INTEGER,source_pull_number INTEGER,target_pull_number INTEGER)`)
 				admissionSQL(t, f, `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10001) INSERT INTO review_finding_routes SELECT ?,printf('route-%d',x),1,'active','accepted',0,2,4 FROM n`, attemptProject)
-				choice = runChoice{state: "held", reason: "source_fetch_timeout", sourceReason: "source_fetch_timeout"}
 			} else {
 				if fault == "sql-after-child" {
 					admissionSQL(t, f, `CREATE TRIGGER fail_basis BEFORE UPDATE ON review_automatic_selections BEGIN SELECT RAISE(ABORT,'synthetic settlement write failure'); END`)
@@ -582,7 +581,12 @@ func TestAutomaticSelectionSettlementRefusalIsAtomicAndLocal(t *testing.T) {
 			}
 			attribution := snapshotTable(t, f, "review_automatic_selections")
 			frames := snapshotTable(t, f, "review_front_frames")
-			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			timeout := 3 * time.Second
+			if fault == "basis-cap" {
+				// Reading the deliberately oversized basis is slower under the race detector.
+				timeout = 10 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
 			defer cancel()
 			_, err = f.e.finishRunChoice(ctx, r, 801, nil, choice)
 			fatal := fault == "sql-after-child" || fault == "hold-write"
