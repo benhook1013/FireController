@@ -291,10 +291,45 @@ func TestHTTPShutdownDetachesSelectionWaitsAndKeepsAcceptedWork(t *testing.T) {
 				case result := <-done:
 					var accepted reviewexec.Receipt
 					postAccepted := index == 0 && result.status == http.StatusAccepted && json.Unmarshal([]byte(result.body), &accepted) == nil && accepted.State == "queued" && accepted.Revision == 1 && strings.HasPrefix(accepted.ID, "review_selection_") && !strings.Contains(result.body, "outcome_unknown")
-					if revoked && index == 0 {
-						postAccepted = result.status == http.StatusUnauthorized && accepted.ID == "" && !strings.Contains(result.body, "review_selection_")
+					safeError := func(code string) bool {
+						var envelope, failure map[string]json.RawMessage
+						var gotCode string
+						if strings.Contains(result.body, "review_selection_") ||
+							json.Unmarshal([]byte(result.body), &envelope) != nil ||
+							json.Unmarshal(envelope["error"], &failure) != nil ||
+							json.Unmarshal(failure["code"], &gotCode) != nil || gotCode != code {
+							return false
+						}
+						for field := range envelope {
+							if field != "error" && field != "request_id" {
+								return false
+							}
+						}
+						for field := range failure {
+							if field != "code" && field != "message" && field != "details" {
+								return false
+							}
+						}
+						if raw := failure["details"]; raw != nil {
+							var details map[string]json.RawMessage
+							if json.Unmarshal(raw, &details) != nil {
+								return false
+							}
+							for field := range details {
+								if field != "reason" && field != "outcome_unknown" {
+									return false
+								}
+							}
+						}
+						return true
 					}
-					getCanceled := index == 1 && result.status == http.StatusServiceUnavailable && strings.Contains(result.body, `"code":"overloaded"`) && !strings.Contains(result.body, `"state":"completed"`)
+					unauthorized := revoked && result.status == http.StatusUnauthorized && safeError("unauthorized")
+					if revoked && index == 0 {
+						postAccepted = unauthorized
+					}
+					// A read may observe revocation during authorization before
+					// it observes lifetime cancellation. Neither may expose state.
+					getCanceled := index == 1 && (unauthorized || result.status == http.StatusServiceUnavailable && safeError("overloaded"))
 					if !postAccepted && !getCanceled {
 						t.Fatal("accepted wait returned unsafe shutdown response", result.status, result.body)
 					}
