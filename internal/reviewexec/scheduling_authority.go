@@ -36,9 +36,8 @@ func schedulingAuthorityContinuity(ctx context.Context, tx *sql.Tx, project, act
 	)
 	SELECT w.resource_id,w.actor_id,w.revision,w.sequence,
 		CASE WHEN typeof(w.payload_json)='text' AND length(CAST(w.payload_json AS BLOB))<=4096 THEN w.payload_json END,
-		u.body
-	FROM events w JOIN settings u ON u.resource_id=w.resource_id AND u.revision=w.revision
-		AND u.copies=1 AND typeof(u.actor_id)='text' AND u.actor_id=w.actor_id AND u.sequence<w.sequence
+		CASE WHEN u.copies=1 AND typeof(u.actor_id)='text' AND u.actor_id=w.actor_id AND u.sequence<w.sequence THEN u.body END
+	FROM events w LEFT JOIN settings u ON u.resource_id=w.resource_id AND u.revision=w.revision
 	WHERE w.project_id=? AND w.event_type=? AND w.revision BETWEEN ? AND ?
 	ORDER BY w.revision,w.sequence LIMIT 10002`, project, project, first, last, project, schedulingAuthorityBoundEvent, first, last)
 	if err != nil {

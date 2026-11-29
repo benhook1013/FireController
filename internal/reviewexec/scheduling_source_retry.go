@@ -92,12 +92,13 @@ func automaticSourceInitialRead(ctx context.Context, tx *sql.Tx, r Run) (bool, e
 	}
 	var count, distinct, first, last, invalid int64
 	err = tx.QueryRowContext(ctx, `WITH transitions AS (
- SELECT revision,sequence,actor_id,payload_json,lag(sequence) OVER (ORDER BY revision,sequence) AS previous_sequence
- FROM events WHERE project_id=? AND resource_id=? AND event_type='review.selection_updated'
+ SELECT revision,sequence,actor_id,payload_json,event_type,lag(sequence) OVER (ORDER BY revision,sequence) AS previous_sequence
+ FROM events WHERE project_id=? AND resource_id=? AND (event_type='review.selection_updated'
+ OR (typeof(event_type)='blob' AND CAST(event_type AS TEXT)='review.selection_updated'))
  )
  SELECT count(*),count(DISTINCT revision),COALESCE(min(revision),0),COALESCE(max(revision),0),COALESCE(sum(
  CASE WHEN typeof(revision)='integer' AND typeof(sequence)='integer' AND sequence>? AND
- typeof(actor_id)='text' AND actor_id=? AND
+ typeof(actor_id)='text' AND actor_id=? AND typeof(event_type)='text' AND
  (previous_sequence IS NULL OR sequence>previous_sequence) AND typeof(payload_json)='text' THEN
   CASE WHEN payload_json=json_object('reason','','state',CASE WHEN revision%2=0 THEN 'selecting' ELSE 'queued' END)
   AND (revision<>? OR payload_json=json_object('reason','','state',?)) THEN 0 ELSE 1 END

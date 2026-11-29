@@ -416,10 +416,18 @@ func untouchedCLIReservation(ctx context.Context, tx *sql.Tx, o Operation, a Att
 	return unused, err
 }
 
+const unusedCLISettlementEvent = "review.cli_unused_settlement"
+
+type unusedCLISettlementRecord struct {
+	OperationID   string `json:"operation_id"`
+	ClaimRevision int64  `json:"claim_revision"`
+}
+
 // The driver has finished its exclusively owned preparation without authorizing review.
 // Release only the original revision-1 reservation and retain the queued request.
 func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operation, captured Attempt) error {
 	var proposed Attempt
+	var receiptSequence int64
 	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		a, err := readAttempt(ctx, tx, captured.ProjectID, captured.ID)
 		if err != nil {
@@ -448,8 +456,23 @@ func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operat
 		if !errors.Is(err, errAllowanceObservationAbsent) {
 			return err
 		}
-		proposed, err = e.advanceAttempt(ctx, tx, o, a, "held", "automatic_scheduling_unavailable", "")
-		return err
+		candidate, err := e.advanceAttempt(ctx, tx, o, a, "held", "automatic_scheduling_unavailable", "")
+		if err != nil {
+			return err
+		}
+		record := unusedCLISettlementRecord{OperationID: o.ID, ClaimRevision: o.Revision}
+		if err := core.AppendEvent(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID},
+			unusedCLISettlementEvent, a.ID, candidate.Revision, record); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT last_insert_rowid()`).Scan(&receiptSequence); err != nil {
+			return err
+		}
+		if receiptSequence <= 0 {
+			return conflict()
+		}
+		proposed = candidate
+		return nil
 	})
 	// A nonzero proposal means the entire transaction callback completed;
 	// only then can this caller have lost the acknowledgement of a commit.
@@ -457,7 +480,7 @@ func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operat
 		// The settlement window may have expired after commit. Give
 		// this exact read-only acknowledgement check its own short window.
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		committed := e.unusedCLISettlementCommitted(readCtx, original, captured, proposed)
+		committed := e.readUnusedCLISettlementReceipt(readCtx, original, captured, proposed, receiptSequence)
 		cancel()
 		if committed {
 			err = nil
@@ -467,6 +490,42 @@ func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operat
 		e.notifyOperation(captured.OperationID)
 	}
 	return err
+}
+
+// Reconcile the exact attempt-local settlement receipt without consulting the
+// successor. This is acknowledgement only; it cannot grant new work.
+func (e *Engine) readUnusedCLISettlementReceipt(ctx context.Context, original Operation, captured, proposed Attempt, sequence int64) bool {
+	if sequence <= 0 || original.ProjectID != captured.ProjectID || original.ID != captured.OperationID || original.Channel != "cli" ||
+		captured.State != "preparing" || captured.Revision != 1 || captured.Anchor != nil || captured.Intent != "" || captured.ExternalID != "" {
+		return false
+	}
+	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false
+	}
+	defer tx.Rollback()
+	a, err := readAttempt(ctx, tx, captured.ProjectID, captured.ID)
+	if err != nil || a != proposed || a.State != "held" || a.Revision != 2 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" {
+		return false
+	}
+	record := unusedCLISettlementRecord{OperationID: original.ID, ClaimRevision: original.Revision + 1}
+	var at any
+	err = tx.QueryRowContext(ctx, `SELECT created_at FROM events WHERE sequence=? AND project_id=? AND event_type=? AND
+		resource_id=? AND typeof(revision)='integer' AND revision=? AND actor_id=? AND payload_json=?`,
+		sequence, captured.ProjectID, unusedCLISettlementEvent, captured.ID, a.Revision, original.ActorID, encoded(record)).Scan(&at)
+	stamp, native := at.(string)
+	if err != nil || !native || !roundTime(stamp) {
+		return false
+	}
+	var exact bool
+	err = tx.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM review_execution_transitions WHERE attempt_id=?)=2
+		AND EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=? AND revision=1 AND state='preparing' AND reason='preparing' AND external_id='')
+		AND EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=? AND revision=2 AND state='held' AND reason='automatic_scheduling_unavailable' AND external_id='')
+		AND NOT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=?)
+		AND NOT EXISTS(SELECT 1 FROM review_cli_preflight WHERE attempt_id=?)
+		AND NOT EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?)`, a.ID, a.ID, a.ID, a.ID, a.ID, a.ID).Scan(&exact)
+	return err == nil && exact
 }
 
 // Reconcile only the exact guarded transaction whose acknowledgement was
@@ -600,6 +659,10 @@ func (e *Engine) Advance(ctx context.Context, project, id string, expectedRevisi
 // advanceAttempt records a transition for the attempt and operation already
 // checked in this write transaction.
 func (e *Engine) advanceAttempt(ctx context.Context, tx *sql.Tx, o Operation, a Attempt, state, reason, externalID string) (Attempt, error) {
+	return e.advanceAttemptWithCLIPause(ctx, tx, o, a, state, reason, externalID, false)
+}
+
+func (e *Engine) advanceAttemptWithCLIPause(ctx context.Context, tx *sql.Tx, o Operation, a Attempt, state, reason, externalID string, cliBeforeStart bool) (Attempt, error) {
 	at, err := attemptRecordingStamp(ctx, tx, o, &a, e.sampleAttemptTime())
 	if err != nil {
 		return Attempt{}, err
@@ -616,6 +679,9 @@ func (e *Engine) advanceAttempt(ctx context.Context, tx *sql.Tx, o Operation, a 
 		return Attempt{}, err
 	}
 	operationState, operationAttempt := state, o.AttemptID
+	if cliBeforeStart {
+		operationState, operationAttempt = "queued", ""
+	}
 	// Only an unused preparation may detach and retain the same queued intent.
 	retainQueued := o.Channel == "cli" && reason == cliDraftWait || reason == "pull_scheduling_paused" || reason == "automation_authorization_changed" || reason == "automatic_scheduling_unavailable"
 	if retainQueued && state == "held" && o.State == "preparing" && o.AttemptID == a.ID && a.Anchor == nil && a.Intent == "" && a.ExternalID == "" {

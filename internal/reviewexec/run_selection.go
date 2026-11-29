@@ -247,15 +247,17 @@ func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configurati
    WHERE p.project_id=o.project_id AND p.pull_number=o.pull_number AND typeof(p.paused)='integer' AND p.paused=1)))`, r.ProjectID, r.Channel).Scan(&busy); err != nil {
 		return c, 0, "", err
 	}
-	if !busy && r.Channel == "hosted" {
+	var unprovedPause bool
+	if r.Channel == "hosted" {
 		// The SQL predicate is only a shortlist. A queued operation
 		// may yield its turn only on a fully validated pull pause.
-		busy, err = unprovedQueuedHostedPause(ctx, tx, r.ProjectID)
+		unprovedPause, err = unprovedQueuedHostedPause(ctx, tx, r.ProjectID)
 		if err != nil {
 			return c, 0, "", err
 		}
+		busy = busy || unprovedPause
 	}
-	if busy {
+	if busy && !unprovedPause {
 		var automatic bool
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id=?)`, r.ProjectID, r.ID).Scan(&automatic); err != nil {
 			return c, 0, "", err
@@ -627,6 +629,17 @@ func quarantineNativeSelection(ctx context.Context, tx *sql.Tx, project, id any,
 			return false, err
 		}
 		if inconsistent {
+			return false, &unprovedSelectionCustodyError{runUnavailable()}
+		}
+		// A conflicting retained diagnostic cannot prove this row's custody.
+		// Detect only these known keys before writing, so recovery can isolate
+		// this row without treating a database failure as a local refusal.
+		var conflict bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selection_quarantine
+		  WHERE selection_id=? OR (project_id=? AND original_operation_id=?))`, sid, pid, op).Scan(&conflict); err != nil {
+			return false, err
+		}
+		if conflict {
 			return false, &unprovedSelectionCustodyError{runUnavailable()}
 		}
 		// Preserve the observed exact link without copying child or credential

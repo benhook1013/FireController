@@ -2,6 +2,7 @@ package reviewruntime
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -338,6 +339,104 @@ WHERE (project_id,source,source_attempt_id,version_revision) IN (
 // The embedded fixture's reader token and this fixture's provider reader have
 // intentionally distinct identities.
 func (f *cliDriverFixture) readerToken() string { return f.cliEvidenceFixture.reader }
+
+func TestCLISupervisorResumesOriginalRequestAfterPreStartPause(t *testing.T) {
+	f := newCLIDriverFixture(t)
+	scope := f.scope(t, f.writer, false)
+	setPaused := func(ctx context.Context, expected int64, paused bool) error {
+		_, err := f.engine.ConfigurePullScheduling(ctx, scope, core.NewID("pause"), 2, reviewexec.PullSchedulingRequest{ExpectedRevision: &expected, Paused: &paused, Reason: "Review updates"})
+		return err
+	}
+	raw, err := f.engine.Enqueue(t.Context(), scope, "normal-pause-before-start", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "cli", HeadSHA: f.headSHA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var receipt reviewexec.Receipt
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		t.Fatal(err)
+	}
+	var pauseOnce sync.Once
+	var pauseErr error
+	originalVerify := f.driver.verify
+	f.driver.verify = func(ctx context.Context, w reviewworkspace.Workspace) error {
+		if err := originalVerify(ctx, w); err != nil {
+			return err
+		}
+		current, err := f.engine.ReadOperation(ctx, scope, receipt.ID)
+		if err != nil || current.State != "active" {
+			return err
+		}
+		pauseOnce.Do(func() { pauseErr = setPaused(ctx, 0, true) })
+		return pauseErr
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done, err := f.engine.Start(ctx, map[string]reviewexec.Driver{f.capability.ID: f.driver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor := func(wanted string) reviewexec.Operation {
+		t.Helper()
+		deadline := time.NewTimer(10 * time.Second)
+		defer deadline.Stop()
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			o, err := f.engine.ReadOperation(t.Context(), scope, receipt.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if o.State == wanted && (wanted != "queued" || o.Reason == "pull_scheduling_paused_before_cli_start") {
+				return o
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("supervisor stopped before %s: %v; operation=%+v", wanted, err, o)
+			case <-deadline.C:
+				t.Fatalf("request did not reach %s: %+v", wanted, o)
+			case <-tick.C:
+			}
+		}
+	}
+	paused := waitFor("queued")
+	if paused.AttemptID != "" {
+		t.Fatal("paused request retained attached attempt")
+	}
+	var original string
+	if err := f.store.DB().QueryRow(`SELECT id FROM review_execution_attempts WHERE operation_id=? AND state='failed'`, receipt.ID).Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.ReadFile(f.log)
+	if err != nil || !strings.Contains(string(log), "usage --agent") || strings.Contains(string(log), "review ") {
+		t.Fatalf("review started before resume: %v", err)
+	}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error { return reviewexec.ValidateOperationWaitsSnapshot(ctx, tx) }); err != nil {
+		t.Fatal("paused snapshot:", err)
+	}
+	if err := setPaused(t.Context(), 1, false); err != nil {
+		t.Fatal(err)
+	}
+	completed := waitFor("completed")
+	if completed.AttemptID == "" || completed.AttemptID == original {
+		t.Fatal("resume did not create a fresh attempt on the same request")
+	}
+	log, err = os.ReadFile(f.log)
+	if err != nil || strings.Count(string(log), "review ") != 1 {
+		t.Fatalf("resumed request did not run exactly once: %v", err)
+	}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error { return reviewexec.ValidateOperationWaitsSnapshot(ctx, tx) }); err != nil {
+		t.Fatal("resumed snapshot:", err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("supervisor did not stop")
+	}
+}
 
 func TestCLIDriverFinalGuardsPreventProcessStart(t *testing.T) {
 	for _, mode := range []string{"source-head", "policy", "revocation", "workspace", "expired-context"} {
