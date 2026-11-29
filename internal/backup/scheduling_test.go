@@ -85,6 +85,10 @@ func TestSchedulingRestorePreservesHistoricalPullResumeRevision(t *testing.T) {
 		reviewexec.PullSchedulingRequest{ExpectedRevision: &one, Paused: &resumed}); err != nil {
 		t.Fatal(err)
 	}
+	represented := restoreBundle(t, f)
+	if _, err := Inspect(t.Context(), represented.Path); err != nil {
+		t.Fatal("normal represented pause and resume history was not inspectable", err)
+	}
 	event := restoreRows(t, f.store.DB(), `SELECT project_id,4,revision,0,'',actor_id,created_at
 		FROM events WHERE event_type='review.pull_scheduling_updated' AND resource_id='4' AND revision=2`)
 	if len(event) != 1 || len(event[0]) != 7 {

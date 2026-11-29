@@ -543,16 +543,13 @@ func unprovedQueuedHostedPause(ctx context.Context, tx *sql.Tx, project string) 
 		return false, err
 	}
 	for _, pull := range pulls {
-		s, err := readPullScheduling(ctx, tx, project, pull)
+		_, err := readPullScheduling(ctx, tx, project, pull)
 		if err != nil {
 			var invalid *pullSchedulingStateError
 			if errors.As(err, &invalid) {
 				return true, nil
 			}
 			return false, err
-		}
-		if !s.Paused {
-			return true, nil
 		}
 	}
 	return false, nil

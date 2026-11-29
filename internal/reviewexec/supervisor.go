@@ -70,8 +70,9 @@ func RetainedCLIExhaustionHandoff(err error, source CLIExhaustionRecoverySource,
 
 func (e *Engine) settleCLIPreparationHandoff(ctx context.Context, original Operation, a Attempt, h *CLIPreparationHandoff) error {
 	if h.source == nil {
+		ack := &unusedCLISettlementAck{}
 		return settleOwnedCLIWithinWindows(ctx, func(local context.Context) error {
-			return e.settleUnusedCLIPreparation(local, original, a)
+			return e.settleUnusedCLIPreparationWithAck(local, original, a, ack)
 		})
 	}
 	local, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)

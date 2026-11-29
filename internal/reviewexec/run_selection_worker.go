@@ -170,6 +170,7 @@ type runChoice struct {
 	number                   int64
 	head                     string
 	automaticQueueLimit      *int
+	automaticGrantBlocked    bool
 	claimAutomaticQueueLimit *int
 	automaticBasisRevision   int64
 	automaticPullScheduling  []int64
@@ -304,6 +305,7 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 	var pullScheduling, grantRevisions []int64
 	defer func() {
 		result.automaticQueueLimit = automaticQueueLimit
+		result.automaticGrantBlocked = grantBlocked
 		result.automaticBasisRevision = basisRevision
 		result.automaticPullScheduling = pullScheduling
 		result.automaticGrantRevisions = grantRevisions
@@ -837,14 +839,15 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 							// front frame; it is not equivalent to an ordinary revision change.
 							revisions, resultErr = readAutomaticPullSchedulingRevisionsBound(ctx, tx, r.ProjectID, boundPrefix, true, choice.automaticPullScheduling)
 							settle = resultErr == nil && slices.Equal(revisions, choice.automaticPullScheduling)
-							if settle && (pull > 0 || choice.sourceReason != "") {
+							if settle {
 								grants, err := readAutomaticGrantRevisions(ctx, tx, r.ProjectID, r.Channel, boundPrefix)
 								resultErr = err
 								settle = err == nil && slices.Equal(grants, choice.automaticGrantRevisions)
 							}
 						}
 					}
-					if settle && pull > 0 {
+					// Explicit selection has no automatic basis to acknowledge.
+					if settle && pull > 0 && choice.automaticQueueLimit != nil {
 						index := slices.IndexFunc(choice.prefix, func(plan SourcePlan) bool { return plan.Pull.Number == pull })
 						settle = index >= 0 && choice.prefix[index].Pull.HeadSHA == choice.head
 						if settle {
@@ -907,9 +910,14 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 				// The existing binding pins the configured queue. If its
 				// waiting boundary moved while reading source, do not settle
 				// stale source bounds without an ordinary fresh read.
-				limit, err := e.automaticHostedQueuedPrefixChannel(ctx, tx, r.ProjectID, c, r.Channel)
+				limit, blocked, err := e.automaticQueuedPrefixBounds(ctx, tx, r.ProjectID, c, r.Channel)
 				if err != nil {
 					return err
+				}
+				if blocked != choice.automaticGrantBlocked {
+					// Equal numeric prefixes need not carry the same grant proof.
+					bindingValidated = false
+					return updateRun(ctx, tx, current, "held", "automatic_scheduling_unavailable", "")
 				}
 				if limit != *choice.automaticQueueLimit || (choice.claimAutomaticQueueLimit != nil && limit > *choice.claimAutomaticQueueLimit) {
 					return updateRun(ctx, tx, current, "held", "selection_changed", "")
