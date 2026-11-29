@@ -1522,3 +1522,19 @@ func TestSupervisorCLICooldownDatabaseFailureRemainsFatal(t *testing.T) {
 		t.Fatal("database failure became a hold or lost guarded preparation")
 	}
 }
+
+func TestHostedPreparationSettlesTypedComparisonRefusal(t *testing.T) {
+	f := supervisorFixture(t)
+	driver := &controlledDriver{prepare: func(context.Context, Operation, Configuration, Attempt) (Preparation, error) {
+		return Preparation{}, &dirtyComparisonProofError{&automaticProjectStateError{adjudicationStorageError()}}
+	}}
+	r := f.enqueue(t, attemptProject, "hosted-local-proof-refusal", "hosted", 2, 1)
+	if err := f.e.processNext(t.Context(), map[string]Driver{"test-capability": driver}); err != nil {
+		t.Fatal(err)
+	}
+	got := cliWaitRead(t, f, r.ID)
+	if got.State != "held" || got.Reason != "preparation_failed" || driver.prepares.Load() != 1 || driver.calls.Load() != 0 ||
+		attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 0 {
+		t.Fatal(got)
+	}
+}

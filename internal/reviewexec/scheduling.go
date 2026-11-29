@@ -286,6 +286,16 @@ func (e *Engine) ConfigureScheduling(ctx context.Context, scope core.Scope, key 
 			return nil, err
 		}
 		authorizerChanged := old.actor != scope.PrincipalID || old.AuthorizingWorkerID != scope.WorkerID || old.credential != credential
+		generation := old.Revision + 1
+		if !authorizerChanged && old.Revision > 0 {
+			prior, err := schedulingAuthorityContinuity(ctx, tx, scope.ProjectID, old.actor, old.Revision, old.Revision, false)
+			if err != nil {
+				return nil, err
+			}
+			if prior != 0 {
+				generation = prior
+			}
+		}
 		hostedChanged, cliChanged := old.AutomaticHosted != *input.AutomaticHosted, old.AutomaticCLI != automaticCLI
 		// A write changing only the other channel is not a new intent here.
 		// Reasserting unchanged settings remains an intentional rearm of the
@@ -304,6 +314,9 @@ func (e *Engine) ConfigureScheduling(ctx context.Context, scope core.Scope, key 
 			return nil, err
 		}
 		if err = core.AppendEvent(ctx, tx, scope, "review.scheduling_updated", scope.ProjectID, old.Revision+1, map[string]any{"automatic_hosted": *input.AutomaticHosted, "automatic_cli": automaticCLI, "hosted_basis_revision": hostedBasis, "cli_basis_revision": cliBasis}); err != nil {
+			return nil, err
+		}
+		if err = core.AppendEvent(ctx, tx, scope, schedulingAuthorityBoundEvent, scope.ProjectID, old.Revision+1, schedulingAuthorityPayload{Generation: generation}); err != nil {
 			return nil, err
 		}
 		return Receipt{ID: scope.ProjectID, State: "scheduling_configured", Revision: old.Revision + 1}, nil
@@ -361,7 +374,7 @@ func (e *Engine) ReadPullScheduling(ctx context.Context, scope core.Scope, pull 
 	var out PullScheduling
 	err := e.store.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		out, err = readPullScheduling(ctx, tx, scope.ProjectID, pull)
+		out, err = editablePullScheduling(ctx, tx, scope.ProjectID, pull)
 		return err
 	})
 	return out, err
@@ -371,7 +384,7 @@ func (e *Engine) ConfigurePullScheduling(ctx context.Context, scope core.Scope, 
 		return nil, invalid()
 	}
 	out, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.pull_scheduling", Target: strconv.FormatInt(pull, 10), Key: key, Request: input}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		old, err := readPullScheduling(ctx, tx, scope.ProjectID, pull)
+		old, err := editablePullScheduling(ctx, tx, scope.ProjectID, pull)
 		if err != nil {
 			return nil, err
 		}
