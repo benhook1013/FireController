@@ -17,6 +17,7 @@ import (
 
 // all: keeps the tracked .gitkeep embeddable so a checkout without a browser
 // build still compiles; the UI then answers 503 browser_unavailable.
+//
 //go:embed all:assets
 var assets embed.FS
 
