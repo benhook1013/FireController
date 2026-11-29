@@ -22,9 +22,9 @@ type selectionRequestedEvent struct {
 }
 
 func readSelectionRequestedEvent(ctx context.Context, q EvidenceQuery, r Run) (selectionRequestedEvent, error) {
-	rows, err := q.QueryContext(ctx, `SELECT sequence,actor_id,
+	rows, err := q.QueryContext(ctx, `SELECT sequence,actor_id,typeof(event_type),
 	  CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END
-	  FROM events WHERE project_id=? AND event_type='review.selection_requested' AND resource_id=? AND revision=1 LIMIT 2`, r.ProjectID, r.ID)
+	  FROM events WHERE project_id=? AND (event_type='review.selection_requested' OR (typeof(event_type)='blob' AND CAST(event_type AS TEXT)='review.selection_requested')) AND resource_id=? AND revision=1 LIMIT 2`, r.ProjectID, r.ID)
 	if err != nil {
 		return selectionRequestedEvent{}, err
 	}
@@ -34,12 +34,13 @@ func readSelectionRequestedEvent(ctx context.Context, q EvidenceQuery, r Run) (s
 	}
 	var actor any
 	var sequence int64
+	var eventType string
 	var body sql.NullString
-	if err = rows.Scan(&sequence, &actor, &body); err != nil {
+	if err = rows.Scan(&sequence, &actor, &eventType, &body); err != nil {
 		return selectionRequestedEvent{}, err
 	}
 	var event selectionRequestedEvent
-	if sequence < 1 || actor != r.ActorID || !body.Valid || strictjson.Decode([]byte(body.String), &event) != nil || event.Channel != r.Channel || body.String != encoded(event) {
+	if sequence < 1 || eventType != "text" || actor != r.ActorID || !body.Valid || strictjson.Decode([]byte(body.String), &event) != nil || event.Channel != r.Channel || body.String != encoded(event) {
 		return selectionRequestedEvent{}, schedulingUnavailable()
 	}
 	switch event.Origin {

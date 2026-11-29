@@ -13,10 +13,13 @@ func TestSchedulingBoundaryExistingChildAndUnselectedOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		name, intermediate string
 		selected, capable  bool
+		newGeneration      bool
 	}{
-		{"unchanged-owner", "test-actor", false, true},
-		{"new-selection-requires-continuity", "alternate-authorizer", false, false},
-		{"retained-child-keeps-continuity-rule", "alternate-authorizer", true, true},
+		{"unchanged-owner", "test-actor", false, true, false},
+		{"new-selection-requires-continuity", "alternate-authorizer", false, false, true},
+		{"retained-child-keeps-continuity-rule", "alternate-authorizer", true, true, true},
+		{"same-actor-new-generation-pending", "test-actor", false, false, true},
+		{"same-actor-new-generation-selected", "test-actor", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := schedulingEventSnapshotFixture(t)
@@ -26,7 +29,7 @@ func TestSchedulingBoundaryExistingChildAndUnselectedOwnership(t *testing.T) {
 			for i, actor := range []string{"test-actor", tc.intermediate, "test-actor"} {
 				revision := int64(i + 1)
 				generation := int64(1)
-				if tc.intermediate != "test-actor" {
+				if tc.newGeneration {
 					generation = revision
 				}
 				if _, err := tx.ExecContext(t.Context(), insert, "review.scheduling_updated", revision, actor, settings, at); err != nil {
@@ -36,7 +39,10 @@ func TestSchedulingBoundaryExistingChildAndUnselectedOwnership(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tc.intermediate == "test-actor" {
+			if err := validateSchedulingAuthoritySnapshot(t.Context(), tx); err != nil {
+				t.Fatal("canonical scheduling events and witnesses did not qualify", err)
+			}
+			if !tc.newGeneration {
 				for _, stable := range []bool{false, true} {
 					got, err := schedulingAuthorityContinuity(t.Context(), tx, "test-project", "test-actor", 1, 3, stable)
 					if err != nil || got != 1 {
@@ -125,5 +131,24 @@ func TestPendingCLISchedulingRequiresExplicitStableBasis(t *testing.T) {
 				t.Fatalf("continuity = %v, %v; want %v, nil", got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestOrdinaryQueuedHostedLeavesEarlierPrefixReadable(t *testing.T) {
+	f := schedulingFixtureWithQueue(t, []int64{2, 4})
+	f.enqueue(t, attemptProject, "ordinary-later-hosted", "hosted", 4, 1)
+	cfg := Configuration{Queue: []int64{2, 4}}
+	if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		unknown, err := unprovedQueuedHostedPause(ctx, tx, attemptProject)
+		if err != nil || unknown {
+			t.Fatalf("ordinary queued Hosted request did not have readable pause state: %v %v", unknown, err)
+		}
+		prefix, blocked, err := f.e.automaticQueuedPrefixBounds(ctx, tx, attemptProject, cfg, "hosted")
+		if err != nil || blocked || prefix != 1 {
+			t.Fatalf("ordinary later request blocked earlier work or did not bound it: %d %v %v", prefix, blocked, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

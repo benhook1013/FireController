@@ -265,7 +265,7 @@ func (e *Engine) admit(ctx context.Context, project, id string, expectedRevision
 		return Attempt{}, invalid()
 	}
 	var result Attempt
-	var handlingPreparedRefusal bool
+	var settlement *preparedCLISettlement
 	err = e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		a, err := readAttempt(ctx, tx, project, id)
 		if err != nil {
@@ -297,8 +297,8 @@ func (e *Engine) admit(ctx context.Context, project, id string, expectedRevision
 			}
 			var schedulingHistory *schedulingHistoryUnavailable
 			if settlePreparedCLI && o.Channel == "cli" && intent == "" && !schedulingRefused(err) && errors.As(err, &schedulingHistory) {
-				handlingPreparedRefusal = true
-				result, err = e.settleCLIAdmissionRefusal(ctx, tx, o, a, anchor, err)
+				settlement = &preparedCLISettlement{operation: o, attempt: a, anchor: anchor, refusal: err, kind: preparedCLIRefusalScheduling}
+				result, err = e.recordPreparedCLISettlement(ctx, tx, settlement)
 			}
 			return err
 		}
@@ -334,8 +334,8 @@ func (e *Engine) admit(ctx context.Context, project, id string, expectedRevision
 		_, reason, err := boundPolicy(ctx, tx, o)
 		if err != nil {
 			if settlePreparedCLI && o.Channel == "cli" && intent == "" && isStoredUnavailable(err, storedPolicyHistory) {
-				handlingPreparedRefusal = true
-				result, err = e.settleCLIAdmissionRefusal(ctx, tx, o, a, anchor, err)
+				settlement = &preparedCLISettlement{operation: o, attempt: a, anchor: anchor, refusal: err, kind: preparedCLIRefusalPolicy}
+				result, err = e.recordPreparedCLISettlement(ctx, tx, settlement)
 			}
 			return err
 		}
@@ -379,7 +379,25 @@ func (e *Engine) admit(ctx context.Context, project, id string, expectedRevision
 	})
 	if err == nil {
 		e.notifyOperation(result.OperationID)
-	} else if handlingPreparedRefusal {
+	} else if settlement != nil {
+		if settlement.sequence != 0 {
+			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			committed, _ := e.readPreparedCLISettlement(readCtx, settlement)
+			cancel()
+			if committed {
+				e.notifyOperation(settlement.operation.ID)
+				return settlement.result, nil
+			}
+		}
+		if ctx.Err() == nil && transientPreparedCLISettlement(err) {
+			retryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			result, err = e.retryPreparedCLISettlement(retryCtx, settlement)
+			cancel()
+			if err == nil {
+				e.notifyOperation(result.OperationID)
+				return result, nil
+			}
+		}
 		// Guard or transaction failures must not enter generic admission
 		// settlement, even if the caller is also shutting down.
 		return Attempt{}, &preparedCLIAdmissionRefusal{err}
@@ -434,9 +452,40 @@ type unusedCLISettlementRecord struct {
 
 // The driver has finished its exclusively owned preparation without authorizing review.
 // Release only the original revision-1 reservation and retain the queued request.
+type unusedCLISettlementAck struct {
+	attempt  Attempt
+	sequence int64
+}
+
 func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operation, captured Attempt) error {
-	var proposed Attempt
-	var receiptSequence int64
+	return e.settleUnusedCLIPreparationWithAck(ctx, original, captured, &unusedCLISettlementAck{})
+}
+
+func (e *Engine) settleUnusedCLIPreparationWithAck(ctx context.Context, original Operation, captured Attempt, ack *unusedCLISettlementAck) error {
+	if ack.sequence != 0 {
+		// Reconcile the previous callback before trying the original claim again.
+		// It may already be terminal even though the supervisor lost its acknowledgement.
+		if e.readUnusedCLISettlementReceipt(ctx, original, captured, ack.attempt, ack.sequence) {
+			e.notifyOperation(captured.OperationID)
+			return nil
+		}
+		var exists bool
+		if err := e.store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM events WHERE sequence=?)", ack.sequence).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			// A separate successful read saw that position; try the exact receipt
+			// again before refusing. Never write across an ambiguous receipt.
+			if e.readUnusedCLISettlementReceipt(ctx, original, captured, ack.attempt, ack.sequence) {
+				e.notifyOperation(captured.OperationID)
+				return nil
+			}
+			return conflict()
+		}
+		// No committed event at that position. The original transaction guards
+		// still prove ownership and prevent a stale claim from doing anything.
+		*ack = unusedCLISettlementAck{}
+	}
 	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		a, err := readAttempt(ctx, tx, captured.ProjectID, captured.ID)
 		if err != nil {
@@ -474,22 +523,23 @@ func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operat
 			unusedCLISettlementEvent, a.ID, candidate.Revision, record); err != nil {
 			return err
 		}
+		var receiptSequence int64
 		if err := tx.QueryRowContext(ctx, `SELECT last_insert_rowid()`).Scan(&receiptSequence); err != nil {
 			return err
 		}
 		if receiptSequence <= 0 {
 			return conflict()
 		}
-		proposed = candidate
+		*ack = unusedCLISettlementAck{attempt: candidate, sequence: receiptSequence}
 		return nil
 	})
 	// A nonzero proposal means the entire transaction callback completed;
 	// only then can this caller have lost the acknowledgement of a commit.
-	if err != nil && proposed.ID != "" {
+	if err != nil && ack.sequence != 0 {
 		// The settlement window may have expired after commit. Give
 		// this exact read-only acknowledgement check its own short window.
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		committed := e.readUnusedCLISettlementReceipt(readCtx, original, captured, proposed, receiptSequence)
+		committed := e.readUnusedCLISettlementReceipt(readCtx, original, captured, ack.attempt, ack.sequence)
 		cancel()
 		if committed {
 			err = nil
