@@ -97,6 +97,13 @@ func (e *Engine) requireAutomaticOperation(ctx context.Context, tx *sql.Tx, o Op
 	var project, selection any
 	err := tx.QueryRowContext(ctx, `SELECT project_id,id FROM review_selections WHERE operation_id=?`, o.ID).Scan(&project, &selection)
 	if errors.Is(err, sql.ErrNoRows) {
+		direct, err := hasDirectOperationReceipt(ctx, tx, o)
+		if err != nil {
+			return err
+		}
+		if !direct {
+			return &operationSelectionBindingStateError{schedulingUnavailable()}
+		}
 		return nil
 	}
 	if err != nil {
@@ -613,6 +620,20 @@ ORDER BY q.key,o.id LIMIT 101`, string(queue), project, channel)
 		// A readable direct operation keeps its fence. A locally
 		// unavailable control cannot prevent independent pulls being assessed.
 		if selection == nil {
+			o, err := readOperationIdentity(ctx, tx, project, operation)
+			if err != nil {
+				if isRetainedOperationDecodeError(err) {
+					continue
+				}
+				return 0, err
+			}
+			direct, err := hasDirectOperationReceipt(ctx, tx, o)
+			if err != nil {
+				return 0, err
+			}
+			if !direct {
+				continue
+			}
 			if _, err := readPullScheduling(ctx, tx, project, pull); err != nil {
 				var local *pullSchedulingStateError
 				if errors.As(err, &local) && local.project == project && local.pull == pull {

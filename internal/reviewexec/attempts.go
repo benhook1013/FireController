@@ -428,6 +428,7 @@ func untouchedCLIReservation(ctx context.Context, tx *sql.Tx, o Operation, a Att
 // The driver has finished its exclusively owned preparation before usage.
 // Release only the original revision-1 reservation and retain the queued request.
 func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operation, captured Attempt) error {
+	var proposed Attempt
 	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		a, err := readAttempt(ctx, tx, captured.ProjectID, captured.ID)
 		if err != nil {
@@ -456,13 +457,50 @@ func (e *Engine) settleUnusedCLIPreparation(ctx context.Context, original Operat
 		if !errors.Is(err, errAllowanceObservationAbsent) {
 			return err
 		}
-		_, err = e.advanceAttempt(ctx, tx, o, a, "held", "automatic_scheduling_unavailable", "")
+		proposed, err = e.advanceAttempt(ctx, tx, o, a, "held", "automatic_scheduling_unavailable", "")
 		return err
 	})
+	// A nonzero proposal means the entire transaction callback completed;
+	// only then can this caller have lost the acknowledgement of a commit.
+	if err != nil && proposed.ID != "" && e.unusedCLISettlementCommitted(ctx, original, captured, proposed) {
+		err = nil
+	}
 	if err == nil {
 		e.notifyOperation(captured.OperationID)
 	}
 	return err
+}
+
+// Reconcile only the exact guarded transaction whose acknowledgement was
+// uncertain. The observations come from one snapshot and cannot grant work.
+func (e *Engine) unusedCLISettlementCommitted(ctx context.Context, original Operation, captured, proposed Attempt) bool {
+	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false
+	}
+	defer tx.Rollback()
+	a, err := readAttempt(ctx, tx, captured.ProjectID, captured.ID)
+	if err != nil || a != proposed || a.State != "held" || a.Revision != captured.Revision+1 {
+		return false
+	}
+	o, err := readOperation(ctx, tx, captured.ProjectID, captured.OperationID)
+	if err != nil || o.State != "queued" || o.AttemptID != "" || o.Reason != "automatic_scheduling_unavailable" || !sameCLIWait(original.Wait, o.Wait) {
+		return false
+	}
+	// Compare the same immutable claim fields as the settlement writer.
+	claimed := o
+	claimed.State, claimed.AttemptID = "preparing", captured.ID
+	if !sameCLIClaim(original, claimed, captured, original.Revision+2) {
+		return false
+	}
+	var exact bool
+	err = tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=? AND revision=? AND state='held' AND reason='automatic_scheduling_unavailable' AND external_id='')
+		AND NOT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=?)
+		AND NOT EXISTS(SELECT 1 FROM review_cli_preflight WHERE attempt_id=?)
+		AND NOT EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?)`,
+		a.ID, a.Revision, a.ID, a.ID, a.ID).Scan(&exact)
+	return err == nil && exact
 }
 
 func sameCLIClaim(original, current Operation, a Attempt, expectedRevision int64) bool {
