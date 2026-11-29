@@ -132,7 +132,11 @@ func (e *Engine) recordHostedAllowance(ctx context.Context, project, attemptID s
 			if err != nil {
 				return err
 			}
-			operation, err = historicalCooldownOperation(ctx, tx, operation, attempt)
+			if retained.Input.Observation.State == "available_observed" {
+				operation, err = historicalHostedRetainedReadOperation(ctx, tx, operation, attempt)
+			} else {
+				operation, err = historicalCooldownOperation(ctx, tx, operation, attempt)
+			}
 			if err != nil {
 				return err
 			}
@@ -248,7 +252,7 @@ func readHostedAllowance(ctx context.Context, tx *sql.Tx, project, attemptID str
 	if err != nil {
 		return record, attempt, operation, err
 	}
-	if retainedRead {
+	if retainedRead && record.Input.Observation.State == "available_observed" {
 		operation, err = historicalHostedRetainedReadOperation(ctx, tx, operation, attempt)
 	} else {
 		operation, err = historicalCooldownOperation(ctx, tx, operation, attempt)

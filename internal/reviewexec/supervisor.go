@@ -349,6 +349,13 @@ func (e *Engine) scanPendingForWorker(ctx context.Context, probeDrafts bool, bat
 	return e.scanPendingInLane(ctx, probeDrafts, batchLimit, worker, nil)
 }
 
+// A custody conflict can isolate only the exact refused operation.
+func pendingSelectionCustodyRefused(o Operation, err error) bool {
+	var conflict *localSelectionCustodyConflict
+	return isLinkedSelectionCustodyHeld(err) ||
+		errors.As(err, &conflict) && conflict.project == o.ProjectID && conflict.operation == o.ID
+}
+
 func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchLimit, worker int, receipt *pendingExhaustion) (operations []Operation, resultErr error) {
 	// SQL may report ErrTxDone after the scan deadline rolls back its transaction.
 	defer func() {
@@ -402,7 +409,7 @@ func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchL
 			return Operation{}, nil
 		}
 		if err := requireUnquarantinedSelectionLink(ctx, tx, o.ProjectID, o.ID); err != nil {
-			if automaticProjectRefused(err) {
+			if automaticProjectRefused(err) || pendingSelectionCustodyRefused(o, err) {
 				return Operation{}, nil
 			}
 			return Operation{}, err
@@ -842,7 +849,7 @@ func (e *Engine) processPendingBatchWithDraftCheck(ctx context.Context, drivers 
 			if ctx.Err() != nil {
 				return nil
 			}
-			if automaticProjectRefused(err) || isLinkedSelectionCustodyHeld(err) || e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
+			if automaticProjectRefused(err) || pendingSelectionCustodyRefused(o, err) || e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
 				continue
 			}
 			var refusal *core.Error
@@ -872,7 +879,7 @@ func (e *Engine) processPendingBatchWithDraftCheck(ctx context.Context, drivers 
 			if ctx.Err() != nil {
 				return nil
 			}
-			if automaticProjectRefused(err) || e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
+			if automaticProjectRefused(err) || pendingSelectionCustodyRefused(o, err) || e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
 				continue
 			}
 			var failure *core.Error

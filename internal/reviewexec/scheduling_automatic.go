@@ -500,12 +500,12 @@ func automaticPlanningBasisForPrefix(ctx context.Context, tx *sql.Tx, project st
 		basis, legacyBasis, err := automaticPullBasisFormats(ctx, tx, project, pull, channel, shared)
 		if err != nil {
 			var unreadable *automaticPullAdjudicationUnavailable
-			if !p.Paused || !errors.As(err, &unreadable) {
+			if !errors.As(err, &unreadable) {
 				return "", false, err
 			}
 			// This is not a per-pull eligibility basis and it is never used
-			// for a selected pull. Keep the paused row and its revision in
-			// the degraded queue identity without pretending its hash exists.
+			// for a selected pull. Keep the row position and observed
+			// revision without pretending its digest or readiness exists.
 			values = append(values, []any{pull, nil, p.Revision})
 			degraded = true
 			continue
@@ -728,6 +728,16 @@ ORDER BY q.key,o.id LIMIT 101`, string(queue), project, channel)
 				continue
 			}
 			return 0, err
+		}
+		o, err := readOperationIdentity(ctx, tx, project, operation)
+		if err != nil {
+			if isRetainedOperationDecodeError(err) {
+				continue
+			}
+			return 0, err
+		}
+		if r.OperationID != o.ID || r.ActorID != o.ActorID || r.WorkerID != o.WorkerID || r.Channel != o.Channel {
+			continue
 		}
 		if err = e.requireAutomaticRun(ctx, tx, r); err != nil {
 			var failure *core.Error

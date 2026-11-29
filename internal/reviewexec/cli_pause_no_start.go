@@ -114,7 +114,7 @@ func (e *Engine) settleCLIPauseNoStart(ctx context.Context, original Operation, 
 	var receipt int64
 	err := settleOwnedCLIWithinWindows(ctx, func(local context.Context) error {
 		if receipt != 0 {
-			committed, err := e.readCLIPauseSettlement(local, w, receipt)
+			committed, err := e.probeCLIPauseSettlement(local, w, 0)
 			if err != nil || committed {
 				return err
 			}
@@ -168,6 +168,12 @@ func (e *Engine) readCLIPauseSettlement(ctx context.Context, w *cliPauseNoStart,
 	if sequence <= 0 {
 		return false, conflict()
 	}
+	return e.probeCLIPauseSettlement(ctx, w, sequence)
+}
+
+// A retry discovers the exact attempt-local event, because an uncommitted
+// sequence can be reused. A supplied receipt is verified by its own sequence.
+func (e *Engine) probeCLIPauseSettlement(ctx context.Context, w *cliPauseNoStart, sequence int64) (bool, error) {
 	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return false, err
@@ -175,7 +181,7 @@ func (e *Engine) readCLIPauseSettlement(ctx context.Context, w *cliPauseNoStart,
 	defer tx.Rollback()
 	o := w.operation
 	record := cliPauseNoStartRecord{OperationID: o.ID, PauseRevision: w.pauseRevision}
-	committed, err := scanCLISettlementEvent(ctx, tx, o.ProjectID, w.attempt.ID, cliPauseNoStartEvent, o.ActorID, w.attempt.Revision+1, record, 0)
+	committed, err := scanCLISettlementEvent(ctx, tx, o.ProjectID, w.attempt.ID, cliPauseNoStartEvent, o.ActorID, w.attempt.Revision+1, record, sequence)
 	if err != nil || !committed {
 		return false, err
 	}

@@ -118,6 +118,17 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return err
 		}
 		if unused {
+			if o.Channel == "cli" && a.Revision == 2 && historicalUnused.Reason != cliDraftWait {
+				// A zero observation proves exhaustion, not an ordinary
+				// unused scheduling hold. An absent preflight is valid.
+				record, err := readCLIAllowanceRecord(ctx, tx, historicalUnused, a)
+				if err != nil && !errors.Is(err, errAllowanceObservationAbsent) {
+					return waitDependencyError(err)
+				}
+				if err == nil && record.Observation.Remaining == 0 {
+					return waitUnavailable()
+				}
+			}
 			foundDetached = true
 			foundDraft = foundDraft || historicalUnused.Reason == cliDraftWait
 			continue

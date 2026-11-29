@@ -92,6 +92,12 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 	}
 	suppressed, err := e.automaticPullSuppressed(ctx, q, r, plan.Pull.Number)
 	if err != nil {
+		var local *automaticPullAdjudicationUnavailable
+		if errors.As(err, &local) {
+			// The basis query is scoped to this pull. Keep dependent work
+			// held but do not deny independently proved candidates.
+			return evaluatedFront{state: "held", reason: "automatic_scheduling_unavailable", plan: plan, localRefusal: err}, nil
+		}
 		return evaluatedFront{}, err
 	}
 	if suppressed {
