@@ -26,7 +26,14 @@ func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
 		  EXISTS(SELECT 1 FROM review_execution_transitions t WHERE t.attempt_id=a.id AND t.reason IN ('pull_scheduling_paused','automation_authorization_changed','automatic_scheduling_unavailable'))
 		  OR (a.state='held' AND a.revision=2 AND a.anchor_json='null' AND a.intent='' AND a.external_id='')
 		)
-		ORDER BY 2`, cliDraftWait, cliDraftWait)
+		UNION SELECT m.project_id,coalesce(a.operation_id,'') FROM events m
+		LEFT JOIN review_execution_attempts a ON a.project_id=m.project_id AND a.id=m.resource_id
+		WHERE m.event_type=? OR (typeof(m.event_type)='blob' AND CAST(m.event_type AS TEXT)=?)
+		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a
+		LEFT JOIN review_operations o ON o.id=a.operation_id
+		JOIN review_execution_transitions t ON t.attempt_id=a.id AND t.revision=a.revision
+		WHERE o.attempt_id IS NOT a.id AND t.reason=?
+		ORDER BY 2`, cliDraftWait, cliDraftWait, cliPauseNoStartEvent, cliPauseNoStartEvent, cliPauseNoStartReason)
 	if err != nil {
 		return err
 	}

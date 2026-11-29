@@ -177,5 +177,26 @@ func TestUnusedCLIPreparationConfirmsExactCommittedSettlement(t *testing.T) {
 	if current.State != "preparing" || current.AttemptID != successor.ID || current.Revision != queued.Revision+1 {
 		t.Fatal("read-only proof changed the successor claim", current)
 	}
-
+	var sequence int64
+	if err := f.store.DB().QueryRow(`SELECT sequence FROM events WHERE project_id=? AND resource_id=? AND event_type=?`, original.ProjectID, a.ID, unusedCLISettlementEvent).Scan(&sequence); err != nil {
+		t.Fatal(err)
+	}
+	anchor := attemptAnchor(original.ProjectID, original.PullNumber)
+	input := CLIAllowanceObservation{Anchor: anchor, ObservedAt: stamp(), Remaining: 2, Limit: 5, RollingWindowMS: 3600000, ChangedFiles: 2}
+	if err := f.e.RecordCLIAllowance(t.Context(), original.ProjectID, successor.ID, successor.Revision, input); err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := f.e.Admit(t.Context(), original.ProjectID, successor.ID, successor.Revision, anchor, "")
+	if err != nil || admitted.State != "active" {
+		t.Fatal("ordinary successor did not reach admission", err)
+	}
+	before := roundOperation(t, f, request.ID)
+	if !f.e.readUnusedCLISettlementReceipt(t.Context(), original, a, proposed, sequence) ||
+		f.e.readUnusedCLISettlementReceipt(t.Context(), original, a, proposed, sequence+1) {
+		t.Fatal("receipt did not uniquely confirm the original settlement after the next admission")
+	}
+	after := roundOperation(t, f, request.ID)
+	if after.State != before.State || after.AttemptID != before.AttemptID || after.Revision != before.Revision {
+		t.Fatal("acknowledgement changed successor", after)
+	}
 }

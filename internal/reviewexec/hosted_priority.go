@@ -98,6 +98,13 @@ ORDER BY q.key,o.created_at,o.id`, string(queue), position, o.ProjectID, o.Chann
 		}
 		valid, err := e.hostedPriorityBinding(ctx, tx, earlier)
 		if err != nil {
+			// A proved conflict affects this earlier queued Hosted intent only.
+			// Independent admission and dependency checks still run normally.
+			var conflict *localSelectionCustodyConflict
+			if o.Channel == "hosted" && errors.As(err, &conflict) &&
+				conflict.project == earlier.ProjectID && conflict.operation == earlier.ID {
+				continue
+			}
 			var local *pullSchedulingStateError
 			if !errors.As(err, &local) || local.project != earlier.ProjectID || local.pull != earlier.PullNumber ||
 				!independentClaimPair(c, revision, earlier, o) {

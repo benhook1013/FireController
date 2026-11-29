@@ -595,6 +595,59 @@ func (e *Engine) automaticHostedQueuedPrefix(ctx context.Context, tx *sql.Tx, pr
 }
 
 func (e *Engine) automaticHostedQueuedPrefixChannel(ctx context.Context, tx *sql.Tx, project string, c Configuration, channel string) (int, error) {
+	limit, _, err := e.automaticQueuedPrefixBounds(ctx, tx, project, c, channel)
+	return limit, err
+}
+
+// Only a readable strictly earlier prefix can establish automatic coverage.
+// Keep normal operation ordering; an unreadable grant is an additional boundary.
+func (e *Engine) automaticQueuedPrefixBounds(ctx context.Context, tx *sql.Tx, project string, c Configuration, channel string) (int, bool, error) {
+	limit, err := e.automaticQueuedOperationPrefixChannel(ctx, tx, project, c, channel)
+	if err != nil {
+		return 0, false, err
+	}
+	if limit < 0 || limit > len(c.Queue) {
+		return 0, false, schedulingUnavailable()
+	}
+	if limit == 0 {
+		return 0, false, nil
+	}
+	queue, err := json.Marshal(c.Queue[:limit])
+	if err != nil {
+		return 0, false, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT q.key,g.pull_number FROM json_each(?) q
+		JOIN review_round_controls g ON g.pull_number=q.value
+		WHERE g.project_id=? AND g.channel=? AND (typeof(g.grant_revision)<>'integer' OR g.grant_revision<0)
+		ORDER BY q.key`, string(queue), project, channel)
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i int
+		var pull int64
+		if err := rows.Scan(&i, &pull); err != nil {
+			return 0, false, err
+		}
+		_, readable, err := automaticGrantRevision(ctx, tx, project, channel, pull)
+		if err != nil {
+			return 0, false, err
+		}
+		if !readable {
+			if i < 0 || i >= limit || c.Queue[i] != pull {
+				return 0, false, schedulingUnavailable()
+			}
+			return i, true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, err
+	}
+	return limit, false, rows.Close()
+}
+
+func (e *Engine) automaticQueuedOperationPrefixChannel(ctx context.Context, tx *sql.Tx, project string, c Configuration, channel string) (int, error) {
 	queue, err := json.Marshal(c.Queue)
 	if err != nil {
 		return 0, err

@@ -711,14 +711,22 @@ func TestZeroUsageRejectsWorkspaceChangedByCommand(t *testing.T) {
 }
 
 func TestRetireUsagePermitOnlyRemovesExactWorkspace(t *testing.T) {
-	want := reviewworkspace.Workspace{Directory: "owned-attempt", ComparisonRef: "pinned"}
-	other := want
-	other.Directory = "different-attempt"
-	r := &Runner{permit: &usagePermit{workspace: keyFor(want)}}
-	if r.RetireUsagePermit(other) || r.permit == nil {
-		t.Fatal("wrong workspace retired the permit")
+	f := newProcessFixture(t)
+	r := f.runner(t, fmt.Sprintf(`printf '%%s' %q`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000)))
+	original, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !r.RetireUsagePermit(want) || r.permit != nil || r.RetireUsagePermit(want) {
-		t.Fatal("matching permit was not retired exactly once")
+	current, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := f.workspace
+	other.Directory = "different-attempt"
+	if r.RetireUsagePermit(f.workspace, original) || r.RetireUsagePermit(other, current) {
+		t.Fatal("an unrelated allowance or workspace retired the current permit")
+	}
+	if !r.RetireUsagePermit(f.workspace, current) || r.RetireUsagePermit(f.workspace, current) {
+		t.Fatal("matching allowance was not retired exactly once")
 	}
 }

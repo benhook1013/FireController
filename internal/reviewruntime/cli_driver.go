@@ -27,7 +27,7 @@ type CLIDriver struct {
 	reader      reviewexec.TargetReader
 	fetch       func(context.Context, int64, string, string, string, string) error
 	verify      func(context.Context, reviewworkspace.Workspace) error
-	retireUsage func(reviewworkspace.Workspace) bool
+	retireUsage func(reviewworkspace.Workspace, reviewprocess.Usage) bool
 	usage       func(context.Context, reviewworkspace.Workspace, string, string) (reviewprocess.Usage, error)
 	review      func(context.Context, reviewworkspace.Workspace) (reviewprocess.Capture, error)
 	mu          sync.Mutex
@@ -205,7 +205,7 @@ func (d *CLIDriver) Prepare(ctx context.Context, operation reviewexec.Operation,
 	}
 	if err := d.engine.RecordCLIAllowance(ctx, operation.ProjectID, attempt.ID, attempt.Revision, reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Remaining: usage.Remaining, Limit: usage.Limit, FullCapacityInMS: usage.FullCapacityInMS, RollingWindowMS: usage.RollingWindowMS, ChangedFiles: changedFiles}); err != nil {
 		return preparation, reviewexec.CLIPreflightUnusedHandoff(err, func() bool {
-			return d.retireUsage != nil && d.retireUsage(workspace)
+			return d.retireUsage != nil && d.retireUsage(workspace, usage)
 		}, releaseSettlement)
 	}
 	if err := publishPreparedAttempt(ctx, d.engine, operation.ProjectID, attempt.ID, plan); err != nil {
@@ -248,8 +248,12 @@ func (d *CLIDriver) Dispatch(ctx context.Context, operation reviewexec.Operation
 	if err := d.verify(ctx, prepared.workspace); err != nil {
 		return failed("workspace_changed")
 	}
-	if err := d.engine.VerifyAction(ctx, operation.ProjectID, attempt.ID, attempt.Revision, predecessors...); err != nil {
+	refusal, err := d.engine.VerifyCLIAction(ctx, operation.ProjectID, attempt.ID, attempt.Revision, predecessors...)
+	if err != nil {
 		return failed("admission_changed")
+	}
+	if refusal.HasCLIStartRefusal() {
+		return refusal, nil
 	}
 	started := time.Now().UTC()
 	capture, executionErr := d.review(ctx, prepared.workspace)

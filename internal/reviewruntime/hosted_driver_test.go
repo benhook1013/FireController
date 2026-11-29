@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
@@ -204,6 +205,65 @@ func hostedDriverJournal(t *testing.T, f *hostedDriverFixture, id string) string
 		t.Fatal(err)
 	}
 	return state
+}
+
+type pauseAfterHostedReply struct {
+	*driverHostedProvider
+	pause func(context.Context) error
+}
+
+func (p *pauseAfterHostedReply) IssueComments(ctx context.Context, repo string, pull int64) ([]reviewprovider.IssueComment, error) {
+	comments, err := p.driverHostedProvider.IssueComments(ctx, repo, pull)
+	if err != nil {
+		return nil, err
+	}
+	for _, comment := range comments {
+		if p.pause != nil && comment.ID == 101 {
+			pause := p.pause
+			p.pause = nil
+			if err := pause(ctx); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return comments, nil
+}
+
+func TestHostedAllowanceRetentionKeepsAcceptedOperationOnPullPause(t *testing.T) {
+	for _, cooldown := range []bool{false, true} {
+		t.Run(map[bool]string{false: "available", true: "cooldown"}[cooldown], func(t *testing.T) {
+			f := newHostedDriverFixture(t)
+			if cooldown {
+				f.provider.reply = strings.Replace(runtimeAllowanceAvailable, "Reviews are available now.", "More reviews will be available in 3 minutes.", 1)
+			}
+			o, a, c := f.startHosted(t)
+			scope := f.scope(t, f.writer, false)
+			zero, one := int64(0), int64(1)
+			paused, resumed := true, false
+			f.hosted.provider = &pauseAfterHostedReply{driverHostedProvider: f.provider, pause: func(ctx context.Context) error {
+				_, err := f.engine.ConfigurePullScheduling(ctx, scope, "hosted-allowance-pause", o.PullNumber, reviewexec.PullSchedulingRequest{ExpectedRevision: &zero, Paused: &paused})
+				return err
+			}}
+			_, err := f.hosted.Prepare(t.Context(), o, c, a)
+			var refusal *core.Error
+			if !errors.As(err, &refusal) || refusal.Code != "pull_scheduling_paused" {
+				t.Fatalf("scheduling refusal lost: %v", err)
+			}
+			if f.provider.queries != 1 || f.provider.reviews != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_hosted_preflight`) != 0 {
+				t.Fatal("paused operation started or retained new allowance")
+			}
+			if _, err := f.engine.Advance(t.Context(), f.project, a.ID, a.Revision, "held", refusal.Code, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.engine.ConfigurePullScheduling(t.Context(), scope, "hosted-allowance-resume", o.PullNumber, reviewexec.PullSchedulingRequest{ExpectedRevision: &one, Paused: &resumed}); err != nil {
+				t.Fatal(err)
+			}
+			next, err := f.engine.StartAttempt(t.Context(), f.project, o.ID)
+			if err != nil || next.ID == a.ID || next.OperationID != o.ID {
+				t.Fatalf("ordinary resume changed request: %v", err)
+			}
+		})
+	}
 }
 
 func TestHostedDriverQueryAdmitPublishThenSupervisorSettlement(t *testing.T) {

@@ -132,6 +132,14 @@ func (d *HostedDriver) purgePrepared() {
 	}
 }
 
+// Preserve explicit scheduling refusals without promoting generic retention
+// failures or unknown outcomes to resumable review work.
+func hostedRetentionSchedulingRefusal(err error) bool {
+	var failure *core.Error
+	return errors.As(err, &failure) &&
+		(failure.Code == "pull_scheduling_paused" || failure.Code == "automation_authorization_changed")
+}
+
 func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operation, configuration reviewexec.Configuration, attempt reviewexec.Attempt) (preparation reviewexec.Preparation, failure error) {
 	if ctx == nil {
 		return preparation, reviewHold("execution_binding_changed")
@@ -209,6 +217,9 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 			if err := retryAllowanceRetention(ctx, d.wait, func() error {
 				return RetainHostedCooldown(ctx, d.captures, d.engine, attempt, anchor, fileCount, observed.Capture)
 			}); err != nil {
+				if ctx.Err() == nil && hostedRetentionSchedulingRefusal(err) {
+					return preparation, err
+				}
 				if retryableHostedRetention(err) || ctx.Err() != nil {
 					return preparation, &reviewexec.PreparationRecoveryError{Err: err}
 				}
@@ -228,6 +239,9 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 	}); err != nil {
 		if ctx.Err() != nil {
 			return preparation, ctx.Err()
+		}
+		if hostedRetentionSchedulingRefusal(err) {
+			return preparation, err
 		}
 		return preparation, reviewHold("hosted_allowance_unproven")
 	}

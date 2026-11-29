@@ -242,41 +242,44 @@ func readAutomaticPullSchedulingRevisionsBound(ctx context.Context, tx *sql.Tx, 
 	return revisions, nil
 }
 
-// Read the exact round grants included in a source-held choice's pull basis.
+// Read the exact round grants included in a source choice's pull basis.
 func readAutomaticGrantRevisions(ctx context.Context, tx *sql.Tx, project, channel string, pulls []int64) ([]int64, error) {
 	revisions := make([]int64, 0, len(pulls))
 	for _, pull := range pulls {
-		// Keep a position for a provably paused pull, without consulting
-		// its grant. The caller separately compares the full pause basis.
-		pause, err := readPullScheduling(ctx, tx, project, pull)
-		if err != nil {
-			var local *pullSchedulingStateError
-			if !errors.As(err, &local) || local.project != project || local.pull != pull {
-				return nil, err
-			}
-			// Unreadable local pause state is not an unpaused grant input.
-			revisions = append(revisions, -3)
-			continue
-		} else if pause.Paused {
-			revisions = append(revisions, -2)
-			continue
-		}
-		var native any
-		err = tx.QueryRowContext(ctx, `SELECT grant_revision FROM review_round_controls WHERE project_id=? AND channel=? AND pull_number=?`, project, channel, pull).Scan(&native)
-		if errors.Is(err, sql.ErrNoRows) {
-			revisions = append(revisions, -1)
-			continue
-		}
+		revision, readable, err := automaticGrantRevision(ctx, tx, project, channel, pull)
 		if err != nil {
 			return nil, err
 		}
-		revision, ok := native.(int64)
-		if !ok || revision < 0 {
+		if !readable {
 			return nil, schedulingUnavailable()
 		}
 		revisions = append(revisions, revision)
 	}
 	return revisions, nil
+}
+
+func automaticGrantRevision(ctx context.Context, tx *sql.Tx, project, channel string, pull int64) (int64, bool, error) {
+	pause, err := readPullScheduling(ctx, tx, project, pull)
+	if err != nil {
+		var local *pullSchedulingStateError
+		if !errors.As(err, &local) || local.project != project || local.pull != pull {
+			return 0, false, err
+		}
+		return -3, true, nil
+	}
+	if pause.Paused {
+		return -2, true, nil
+	}
+	var native any
+	err = tx.QueryRowContext(ctx, `SELECT grant_revision FROM review_round_controls WHERE project_id=? AND channel=? AND pull_number=?`, project, channel, pull).Scan(&native)
+	if errors.Is(err, sql.ErrNoRows) {
+		return -1, true, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	revision, ok := native.(int64)
+	return revision, ok && revision >= 0, nil
 }
 
 // The route writer atomically journals every route revision with its
@@ -295,6 +298,7 @@ func (e *Engine) chooseRun(ctx context.Context, r Run, repo int64, c Configurati
 
 func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader, sourceBudget time.Duration) (result runChoice, resultErr error) {
 	var automaticQueueLimit *int
+	var grantBlocked bool
 
 	var basisRevision, routeSequence int64
 	var pullScheduling, grantRevisions []int64
@@ -304,6 +308,10 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 		result.automaticPullScheduling = pullScheduling
 		result.automaticGrantRevisions = grantRevisions
 		result.automaticRouteSequence = routeSequence
+		if grantBlocked && resultErr == nil && result.state == "empty" {
+			result.state = "held"
+			result.reason, result.sourceReason = "automatic_scheduling_unavailable", "automatic_scheduling_unavailable"
+		}
 	}()
 	// Bound source work before metadata lookahead. Local suppression still
 	// rechecks the live prefix at admission if queued work changes afterward.
@@ -311,6 +319,7 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 	err := retryRunSelectionRead(ctx, func() error {
 		// An expired snapshot must not shorten a later retry's input.
 		limit, automatic, basisRevision = len(c.Queue), false, 0
+		grantBlocked = false
 		pullScheduling, grantRevisions = nil, nil
 		routeSequence = 0
 		return e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -322,7 +331,7 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 			if !automatic {
 				return nil
 			}
-			limit, err = e.automaticHostedQueuedPrefixChannel(ctx, tx, r.ProjectID, c, r.Channel)
+			limit, grantBlocked, err = e.automaticQueuedPrefixBounds(ctx, tx, r.ProjectID, c, r.Channel)
 			if err != nil {
 				return err
 			}
@@ -861,16 +870,36 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 							routeSequence, resultErr = automaticRouteSequence(ctx, tx, r.ProjectID)
 							settle = resultErr == nil && routeSequence == choice.automaticRouteSequence
 						}
-						if settle && pull == 0 {
+						if settle {
 							var revisions []int64
 							// A newly unreadable row must roll back the provisional
 							// front frame; it is not equivalent to an ordinary revision change.
 							revisions, resultErr = readAutomaticPullSchedulingRevisionsBound(ctx, tx, r.ProjectID, boundPrefix, true, choice.automaticPullScheduling)
 							settle = resultErr == nil && slices.Equal(revisions, choice.automaticPullScheduling)
-							if settle && choice.sourceReason != "" {
+							if settle && (pull > 0 || choice.sourceReason != "") {
 								grants, err := readAutomaticGrantRevisions(ctx, tx, r.ProjectID, r.Channel, boundPrefix)
 								resultErr = err
 								settle = err == nil && slices.Equal(grants, choice.automaticGrantRevisions)
+							}
+						}
+					}
+					if settle && pull > 0 {
+						index := slices.IndexFunc(choice.prefix, func(plan SourcePlan) bool { return plan.Pull.Number == pull })
+						settle = index >= 0 && choice.prefix[index].Pull.HeadSHA == choice.head
+						if settle {
+							evaluated := choice.prefix[index].Pull
+							retained, err := currentReviewPull(ctx, tx, r.ProjectID, pull)
+							switch {
+							case missingCurrentPull(err):
+								// A new queue entry may not have a workspace projection yet.
+								// Disappearance of a previously pinned entry is a drift.
+								_, pinned := metadataPins[pull]
+								settle = !pinned
+							case err != nil:
+								resultErr, settle = err, false
+							default:
+								settle = retained.HeadSHA == evaluated.HeadSHA &&
+									retained.BaseSHA == evaluated.BaseSHA && retained.BaseRef == evaluated.BaseRef
 							}
 						}
 					}
@@ -925,6 +954,21 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 					return updateRun(ctx, tx, current, "held", "selection_changed", "")
 				}
 				boundPrefix = c.Queue[:limit]
+				if current.Channel == "hosted" && current.Revision >= 4 && choice.state == "selected" {
+					initial, err := automaticSourceInitialRead(ctx, tx, current)
+					if err != nil {
+						return err
+					}
+					if !initial {
+						revisions, err := readAutomaticPullSchedulingRevisionsBound(ctx, tx, r.ProjectID, boundPrefix, true, choice.automaticPullScheduling)
+						if err != nil {
+							return err
+						}
+						if !slices.Equal(revisions, choice.automaticPullScheduling) {
+							return updateRun(ctx, tx, current, "held", "selection_changed", "")
+						}
+					}
+				}
 			}
 			if err = publishSourcePlans(ctx, tx, core.Scope{ProjectID: current.ProjectID, PrincipalID: current.ActorID, WorkerID: current.WorkerID}, repo, metadataPins, choice.prefix); err != nil {
 				return err

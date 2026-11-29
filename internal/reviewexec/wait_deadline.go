@@ -150,6 +150,11 @@ func validateFirstCooldown(ctx context.Context, q EvidenceQuery, o Operation, ba
 			cancelled = append(cancelled, id)
 			continue
 		}
+		if o.Channel == "cli" && state.Valid && retainedReason.Valid && state.String == "failed" &&
+			attemptState == "failed" && retainedReason.String == cliPauseNoStartReason {
+			detachedHolds = append(detachedHolds, id)
+			continue
+		}
 		if !state.Valid || !retainedReason.Valid || state.String != "held" || attemptState != "held" {
 			return waitUnavailable()
 		}
