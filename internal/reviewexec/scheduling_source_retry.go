@@ -9,8 +9,8 @@ import (
 // Recheck recovery fences during every admission snapshot, including after
 // source I/O. Interrupted initial reads retain ordinary authorization continuity.
 // Both recovery paths respect newer intent. Completed source holds require the
-// exact accepted scheduling revision even
-// after further interrupted reads; incomplete transition evidence is conservative.
+// exact accepted revision unless a pending Hosted retry proves unchanged
+// persisted authority and lane basis. Incomplete evidence remains conservative.
 func automaticSourceRecoveryFence(ctx context.Context, tx *sql.Tx, r Run) (string, error) {
 	if !validChannel(r.Channel) || r.Revision < 4 {
 		return "", nil
@@ -48,7 +48,16 @@ func automaticSourceRecoveryFence(ctx context.Context, tx *sql.Tx, r Run) (strin
 			return "selection_superseded", nil
 		}
 	} else if accepted != current.Revision {
-		return "automation_authorization_changed", nil
+		if r.Channel != "hosted" || r.State == "selected" || r.OperationID != "" || accepted >= current.Revision {
+			return "automation_authorization_changed", nil
+		}
+		generation, err := schedulingAuthorityContinuity(ctx, tx, r.ProjectID, r.ActorID, accepted, current.Revision, true)
+		if err != nil {
+			return "", err
+		}
+		if generation == 0 {
+			return "automation_authorization_changed", nil
+		}
 	}
 	superseded, err := automaticSourceSuperseded(ctx, tx, r)
 	if err != nil {

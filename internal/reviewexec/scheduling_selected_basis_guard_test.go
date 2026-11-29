@@ -31,6 +31,9 @@ func TestSelectedChildDoesNotSettleRearmedLaneBasis(t *testing.T) {
 				if err := core.AppendEvent(ctx, tx, scope, "review.scheduling_updated", scope.ProjectID, 1, map[string]any{"automatic_hosted": true, "automatic_cli": false, "hosted_basis_revision": 1, "cli_basis_revision": 1}); err != nil {
 					return err
 				}
+				if err := core.AppendEvent(ctx, tx, scope, schedulingAuthorityBoundEvent, scope.ProjectID, 1, schedulingAuthorityPayload{Generation: 1}); err != nil {
+					return err
+				}
 				var err error
 				receipt, err = f.e.enqueueRunTx(ctx, tx, scope, RunRequest{Channel: "hosted", origin: selectionOriginAutomatic})
 				if err != nil {
@@ -49,7 +52,10 @@ func TestSelectedChildDoesNotSettleRearmedLaneBasis(t *testing.T) {
 						if _, err := tx.ExecContext(ctx, `UPDATE review_scheduling SET revision=2, updated_at=? WHERE project_id=? AND revision=1`, stamp(), scope.ProjectID); err != nil {
 							return err
 						}
-						return core.AppendEvent(ctx, tx, scope, "review.scheduling_updated", scope.ProjectID, 2, map[string]any{"automatic_hosted": true, "automatic_cli": false, "hosted_basis_revision": 2, "cli_basis_revision": 1})
+						if err := core.AppendEvent(ctx, tx, scope, "review.scheduling_updated", scope.ProjectID, 2, map[string]any{"automatic_hosted": true, "automatic_cli": false, "hosted_basis_revision": 2, "cli_basis_revision": 1}); err != nil {
+							return err
+						}
+						return core.AppendEvent(ctx, tx, scope, schedulingAuthorityBoundEvent, scope.ProjectID, 2, schedulingAuthorityPayload{Generation: 1})
 					})
 					if err != nil {
 						return reviewprovider.Repository{}, err

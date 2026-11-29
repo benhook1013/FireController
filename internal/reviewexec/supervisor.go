@@ -872,6 +872,13 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 				return err
 			}
 			if ctx.Err() == nil {
+				var dirtyComparison *dirtyComparisonProofError
+				if o.Channel == "hosted" && errors.As(err, &dirtyComparison) {
+					if err := e.finishPreparation(a, "held", "preparation_failed"); err != nil {
+						return err
+					}
+					continue
+				}
 				if o.Channel == "hosted" && isSourceObligationProjectStateError(err) {
 					if err := e.finishPreparation(a, "held", "automatic_scheduling_unavailable"); err != nil {
 						return err

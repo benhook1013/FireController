@@ -29,12 +29,17 @@ func TestSchedulingBackupRetainsCanonicalProjectRow(t *testing.T) {
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
 			VALUES(?,'review.scheduling_updated',?,1,?,'{"automatic_hosted":true,"automatic_cli":false,"hosted_basis_revision":1,"cli_basis_revision":1}',?)`, f.project, f.project, f.principal, at)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
+			VALUES(?,'review.scheduling_authority_bound',?,1,?,'{"generation":1}',?)`, f.project, f.project, f.principal, at)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 	const controls = `SELECT * FROM review_scheduling`
-	const journal = `SELECT * FROM events WHERE event_type='review.scheduling_updated' ORDER BY sequence`
+	const journal = `SELECT * FROM events WHERE event_type IN ('review.scheduling_updated','review.scheduling_authority_bound') ORDER BY sequence`
 	wantControls, wantJournal := restoreRows(t, f.store.DB(), controls), restoreRows(t, f.store.DB(), journal)
 	bundle := restoreBundle(t, f)
 	immutable := restoreTree(t, bundle.Path)

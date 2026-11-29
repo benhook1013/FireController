@@ -267,7 +267,7 @@ func (e *Engine) ReadPullScheduling(ctx context.Context, scope core.Scope, pull 
 	var out PullScheduling
 	err := e.store.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		out, err = readPullScheduling(ctx, tx, scope.ProjectID, pull)
+		out, err = editablePullScheduling(ctx, tx, scope.ProjectID, pull)
 		return err
 	})
 	return out, err
@@ -277,7 +277,7 @@ func (e *Engine) ConfigurePullScheduling(ctx context.Context, scope core.Scope, 
 		return nil, invalid()
 	}
 	out, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.pull_scheduling", Target: strconv.FormatInt(pull, 10), Key: key, Request: input}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		old, err := readPullScheduling(ctx, tx, scope.ProjectID, pull)
+		old, err := editablePullScheduling(ctx, tx, scope.ProjectID, pull)
 		if err != nil {
 			return nil, err
 		}
