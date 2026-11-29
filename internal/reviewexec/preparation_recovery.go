@@ -15,6 +15,14 @@ func (e *PreparationRecoveryError) Error() string {
 }
 func (e *PreparationRecoveryError) Unwrap() error { return e.Err }
 
+type hostedPreparationRecoveryKey struct{}
+
+type hostedPreparationRecovery struct {
+	engine                      *Engine
+	project, operation, attempt string
+	revision                    int64
+}
+
 type preparationRecoveryDriver interface {
 	RecoverPreparation(context.Context, Operation, Attempt) error
 }
@@ -87,7 +95,15 @@ func (e *Engine) reconcilePreparingDrivers(ctx context.Context, drivers map[stri
 			}
 			if driver, ok := drivers[key].(preparationRecoveryDriver); ok {
 				replayed = true
-				if err := driver.RecoverPreparation(ctx, o, a); err != nil {
+				recoveryCtx, cancelRecovery := context.WithCancel(ctx)
+				if id.hasRecoveryEvidence {
+					recoveryCtx = context.WithValue(recoveryCtx, hostedPreparationRecoveryKey{}, hostedPreparationRecovery{
+						engine: e, project: o.ProjectID, operation: o.ID, attempt: a.ID, revision: a.Revision,
+					})
+				}
+				err := driver.RecoverPreparation(recoveryCtx, o, a)
+				cancelRecovery()
+				if err != nil {
 					return nil, err
 				}
 			}

@@ -52,12 +52,30 @@ func (e *Engine) currentExecutionContext(ctx context.Context, tx *sql.Tx, operat
 // A cooldown is retained negative evidence, not admission. Project pause may
 // delay its retry without discarding it; all other authority checks still apply.
 func (e *Engine) executionContext(ctx context.Context, tx *sql.Tx, operation Operation, retainCooldown bool) (ExecutionContext, error) {
+	return e.executionContextForRetention(ctx, tx, operation, retainCooldown, false)
+}
+
+func (e *Engine) executionContextForRetention(ctx context.Context, tx *sql.Tx, operation Operation, retainCooldown, recoverCooldown bool) (ExecutionContext, error) {
+	recoverCooldown = recoverCooldown && retainCooldown && operation.Channel == "hosted"
+	acceptsNegativeHold := func(err error, code string) bool {
+		var failure *core.Error
+		return recoverCooldown && errors.As(err, &failure) && failure.Code == code
+	}
 	result := ExecutionContext{Operation: operation}
-	if err := requirePullScheduling(ctx, tx, operation.ProjectID, operation.PullNumber); err != nil {
+	if err := requirePullScheduling(ctx, tx, operation.ProjectID, operation.PullNumber); err != nil && !acceptsNegativeHold(err, "pull_scheduling_paused") {
 		return ExecutionContext{}, err
 	}
 	if err := e.requireAutomaticOperation(ctx, tx, operation); err != nil {
-		return ExecutionContext{}, err
+		if !acceptsNegativeHold(err, "automation_authorization_changed") {
+			return ExecutionContext{}, err
+		}
+		disabled, proofErr := provedHostedAutomaticDisableForCooldown(ctx, tx, operation)
+		if proofErr != nil {
+			return ExecutionContext{}, proofErr
+		}
+		if !disabled {
+			return ExecutionContext{}, err
+		}
 	}
 	if err := requireSourceObligationsClear(ctx, tx, operation.ProjectID, operation.PullNumber); err != nil {
 		return ExecutionContext{}, err
@@ -112,6 +130,44 @@ func (e *Engine) executionContext(ctx context.Context, tx *sql.Tx, operation Ope
 	}
 	result.Configuration, result.Policy = original, policy
 	return result, nil
+}
+
+// A valid later settings event explicitly disabling automatic Hosted is
+// negative scheduling evidence, not a new grant. Never reinterpret a missing,
+// structurally inconsistent or merely unproved authorization as this case.
+func provedHostedAutomaticDisableForCooldown(ctx context.Context, tx *sql.Tx, operation Operation) (bool, error) {
+	var id string
+	err := tx.QueryRowContext(ctx, `SELECT id FROM review_selections WHERE project_id=? AND operation_id=?`,
+		operation.ProjectID, operation.ID).Scan(operationValue(&id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	r, err := readRun(ctx, tx, operation.ProjectID, id)
+	if err != nil {
+		return false, err
+	}
+	if r.Channel != "hosted" || r.State != "selected" || r.OperationID != operation.ID ||
+		r.ActorID != operation.ActorID || r.WorkerID != operation.WorkerID {
+		return false, nil
+	}
+	attribution, err := automaticSelectionBinding(ctx, tx, r)
+	if err != nil || attribution.revision == 0 {
+		return false, err
+	}
+	current, err := readScheduling(ctx, tx, operation.ProjectID)
+	if err != nil {
+		return false, err
+	}
+	if current.AutomaticHosted || current.Revision <= attribution.revision {
+		return false, nil
+	}
+	if _, _, err := schedulingBasisRevisions(ctx, tx, current); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // readAdmission uses one finite read-only snapshot without retaining credentials
