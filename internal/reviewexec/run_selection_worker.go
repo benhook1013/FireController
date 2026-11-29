@@ -167,6 +167,7 @@ type runChoice struct {
 	state, reason            string
 	sourceReason             string
 	prefix                   []SourcePlan
+	sourcePrefixComplete     bool
 	number                   int64
 	head                     string
 	automaticQueueLimit      *int
@@ -439,6 +440,7 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 			}
 		}
 		choice.prefix = append(choice.prefix, plan)
+		choice.sourcePrefixComplete = i == len(queue)-1
 		var target int64
 		var reason string
 		bindingHeld := false
@@ -543,6 +545,7 @@ func (e *Engine) StartReviewRuns(ctx context.Context, readers map[string]TargetR
 			wg.Go(func() {
 				timer := time.NewTimer(0)
 				defer timer.Stop()
+				var cursor runCandidateCursor
 				for {
 					select {
 					case <-workerCtx.Done():
@@ -553,7 +556,7 @@ func (e *Engine) StartReviewRuns(ctx context.Context, readers map[string]TargetR
 					if workerCtx.Err() != nil {
 						return
 					}
-					worked, err := e.runNext(workerCtx, owned)
+					worked, err := e.runNextInDrain(workerCtx, owned, &cursor)
 					if err != nil {
 						if workerCtx.Err() != nil {
 							return
@@ -568,6 +571,7 @@ func (e *Engine) StartReviewRuns(ctx context.Context, readers map[string]TargetR
 					if worked {
 						timer.Reset(0)
 					} else {
+						cursor = runCandidateCursor{}
 						timer.Reset(500 * time.Millisecond)
 					}
 				}
@@ -591,9 +595,12 @@ type runCandidateCursor struct {
 }
 
 func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (bool, error) {
-	var cursor runCandidateCursor
+	return e.runNextInDrain(ctx, readers, &runCandidateCursor{})
+}
+
+func (e *Engine) runNextInDrain(ctx context.Context, readers map[string]TargetReader, cursor *runCandidateCursor) (bool, error) {
 	for {
-		worked, err := e.runNextCandidate(ctx, readers, &cursor)
+		worked, err := e.runNextCandidate(ctx, readers, cursor)
 		if !selectionCustodyUnproved(err) {
 			return worked, err
 		}
@@ -929,6 +936,13 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 				}
 				boundPrefix = c.Queue[:limit]
 				if choice.state == "selected" && choice.automaticBasisRevision != 0 {
+					grants, err := readAutomaticGrantRevisions(ctx, tx, r.ProjectID, r.Channel, boundPrefix)
+					if err != nil {
+						return err
+					}
+					if !slices.Equal(grants, choice.automaticGrantRevisions) {
+						return updateRun(ctx, tx, current, "held", "selection_changed", "")
+					}
 					routeSequence, err := automaticRouteSequence(ctx, tx, r.ProjectID)
 					if err != nil {
 						return err
@@ -985,9 +999,14 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 				}
 				return updateRun(ctx, tx, current, "held", choice.reason, "")
 			}
-			front, reason, err := e.runFront(ctx, tx, current, repo, choice.prefix, true)
+			front, reason, err := e.runFront(ctx, tx, current, repo, choice.prefix, choice.sourcePrefixComplete)
 			if err != nil {
 				return finishFrontReadError(current, err)
+			}
+			if choice.state == "selected" && front != choice.number && !choice.sourcePrefixComplete && !globalFrontHold(reason) {
+				// The selected pull ended the first source read early. A
+				// changed front cannot acknowledge unseen pulls as served.
+				return updateRun(ctx, tx, current, "held", "selection_changed", "")
 			}
 			if reason != "" {
 				return updateRun(ctx, tx, current, "held", reason, "")

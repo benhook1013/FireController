@@ -127,6 +127,25 @@ func TestSchedulingRestorePreservesHistoricalPullResumeRevision(t *testing.T) {
 	if !reflect.DeepEqual(sourceControls, restoreRows(t, f.store.DB(), controls)) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
 		t.Fatal("restore mutated source controls or validated bundle")
 	}
+	// The same valid retained resume supplies the live CAS basis before
+	// an offline restore materializes its projection.
+	recovered, err := e.ReadPullScheduling(t.Context(), scope, 4)
+	if err != nil || recovered.Revision != 2 || recovered.Paused {
+		t.Fatal("legacy resume did not provide its live CAS revision", recovered, err)
+	}
+	if _, err := e.ConfigurePullScheduling(t.Context(), scope, "stale-legacy-pause", 4,
+		reviewexec.PullSchedulingRequest{ExpectedRevision: &zero, Paused: &paused, Reason: "Fixture pause"}); err == nil {
+		t.Fatal("legacy resume incorrectly allowed a revision-zero overwrite")
+	}
+	two := int64(2)
+	if _, err := e.ConfigurePullScheduling(t.Context(), scope, "next-legacy-pause", 4,
+		reviewexec.PullSchedulingRequest{ExpectedRevision: &two, Paused: &paused, Reason: "Fixture pause"}); err != nil {
+		t.Fatal("legacy CAS could not materialize a legitimate pause", err)
+	}
+	control, err := e.ReadPullScheduling(t.Context(), scope, 4)
+	if err != nil || control.Revision != 3 || !control.Paused {
+		t.Fatal("legacy CAS did not create its next pause", control, err)
+	}
 }
 
 func TestSchedulingInventoryAcceptsLegacyHostedAndItsActualMigration(t *testing.T) {

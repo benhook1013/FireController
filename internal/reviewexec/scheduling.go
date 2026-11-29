@@ -232,7 +232,20 @@ type pullSchedulingStateError struct {
 func (e *pullSchedulingStateError) Error() string { return e.err.Error() }
 func (e *pullSchedulingStateError) Unwrap() error { return e.err }
 
-func readPullScheduling(ctx context.Context, tx *sql.Tx, project string, pull int64) (s PullScheduling, err error) {
+func readPullScheduling(ctx context.Context, tx *sql.Tx, project string, pull int64) (PullScheduling, error) {
+	current, err := readPullSchedulingProjection(ctx, tx, project, pull)
+	if err != nil || current.Revision != 0 {
+		return current, err
+	}
+	orphan, err := retainedOrphanPullScheduling(ctx, tx, current)
+	var unavailable *schedulingHistoryUnavailable
+	if errors.As(err, &unavailable) {
+		return current, &pullSchedulingStateError{err, project, pull}
+	}
+	return orphan, err
+}
+
+func readPullSchedulingProjection(ctx context.Context, tx *sql.Tx, project string, pull int64) (s PullScheduling, err error) {
 	s.ProjectID = project
 	s.PullNumber = pull
 	var revision, paused, reason, actor, updated any
