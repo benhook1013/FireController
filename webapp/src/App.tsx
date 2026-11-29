@@ -20,6 +20,7 @@ import { githubRepositoryURL } from './github-links';
 import { Delivery, DeliveryHero } from './delivery';
 import { jobFilterSearch, readJobFilters, type JobFilters } from './job-navigation';
 import { refreshEventQueries } from './queries';
+import { CoalescedRefresh } from './live-refresh';
 import { ReviewQueueView, ReviewPullView, ReviewRunView } from './review-workspace';
 import { HeaderUtilitiesSkeleton, PageSkeleton, WorkspaceSkeleton } from './loading';
 import { clearBrowserSession, forgetBrowserSession, hasBrowserSession, loadBrowserSession, newSessionID, renewedBrowserSessionBinding, saveBrowserSession, terminalBrowserSession, type BrowserSessionBinding } from './browser-session';
@@ -487,6 +488,15 @@ export function ProjectUpdateNotice({ status, reconnect }: { status: LiveStatus;
   return <p className="notice" role="status">Project updates disconnected. Displayed project data may be stale. <button type="button" onClick={reconnect}>Reconnect project updates</button></p>;
 }
 
+type InboxRefresh = { inbox: 'none' | 'later-pages' | 'all'; threads: Set<string> | 'all' };
+const inboxRank = { none: 0, 'later-pages': 1, all: 2 } as const;
+function mergeInboxRefresh(pending: InboxRefresh | undefined, next: InboxRefresh): InboxRefresh {
+  if (!pending) return next;
+  const inbox = inboxRank[next.inbox] > inboxRank[pending.inbox] ? next.inbox : pending.inbox;
+  const threads = pending.threads === 'all' || next.threads === 'all' ? 'all' : new Set([...pending.threads, ...next.threads]);
+  return { inbox, threads };
+}
+
 export function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWorker, fail }: { session: Session; metadataStatus: LiveStatus; reconnectProjectUpdates(): void; selectWorker(worker: Worker | null): void; fail(error: unknown): void }) {
   const presentation = usePresentation();
   const jobsHeading = useProjectHeading('jobs'), workersHeading = useProjectHeading('workers'), inboxHeading = useProjectHeading('inbox'), reviewsHeading = useProjectHeading('reviews'), projectHeading = useProjectHeading('map');
@@ -517,21 +527,27 @@ export function Workspace({ session, metadataStatus, reconnectProjectUpdates, se
     const signal = signalFor(session, controller.signal);
     let active = true;
     setLive('connecting'); setFeedError(null);
+    // View refreshes run beside the feed and merge while one is running, so a
+    // failing or slow inbox/thread read never disconnects or replays the feed.
+    const refreshes = new CoalescedRefresh<InboxRefresh>(mergeInboxRefresh, async value => {
+      if (!active || signal.aborted) return;
+      const reads: Promise<void>[] = [];
+      if (value.inbox !== 'none') reads.push(refreshEventQueries(queryClient, [...key, 'inbox'], signal, value.inbox === 'later-pages'));
+      if (value.threads === 'all') reads.push(refreshEventQueries(queryClient, [...key, 'thread'], signal));
+      else for (const conversation of value.threads) reads.push(refreshEventQueries(queryClient, [...key, 'thread', conversation], signal));
+      const failed = (await Promise.allSettled(reads)).find((result): result is PromiseRejectedResult => result.status === 'rejected');
+      if (failed) throw failed.reason;
+    }, error => { if (active && !signal.aborted) onFailure(error); }, signal);
     void session.api.watchMessages(session.worker.id, { limit: pageSize }, {
-      snapshot: async value => {
+      snapshot: value => {
         if (!active || signal.aborted) return;
         queryClient.setQueryData([...key, 'inbox', ''], value.inbox);
         setReady(true);
-        await refreshEventQueries(queryClient, [...key, 'inbox'], signal, true);
-        await refreshEventQueries(queryClient, [...key, 'thread'], signal);
+        refreshes.request({ inbox: 'later-pages', threads: 'all' });
       },
-      events: async value => {
+      events: value => {
         if (!active || signal.aborted || value.items.length === 0) return;
-        await refreshEventQueries(queryClient, [...key, 'inbox'], signal);
-        for (const conversation of new Set(value.items.map(item => item.payload.conversation_id))) {
-          if (!active || signal.aborted) return;
-          await refreshEventQueries(queryClient, [...key, 'thread', conversation], signal);
-        }
+        refreshes.request({ inbox: 'all', threads: new Set(value.items.map(item => item.payload.conversation_id)) });
       },
       status: value => { if (active && !signal.aborted) setLive(value); },
     }, signal).catch(error => {

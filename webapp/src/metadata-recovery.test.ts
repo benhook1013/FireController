@@ -56,8 +56,9 @@ describe('project metadata recovery owner', () => {
       await flush(); expect(opens).toBe(1); // No owner-level automatic retry.
       first.cancel(); timeline.length = 0;
       retry = startMetadataAttempt(api, initial, { ...owner, retry: true });
-      await vi.waitFor(() => expect(states.at(-1)).toBe('live'));
-      expect(timeline).toEqual(['snapshot', 'query', 'stream:fresh_cursor']);
+      await vi.waitFor(() => expect(states.at(-1)).toBe('live')); await retry.idle();
+      // The post-snapshot refresh runs beside the stream rather than gating it.
+      expect(timeline[0]).toBe('snapshot'); expect([...timeline].sort()).toEqual(['query', 'snapshot', 'stream:fresh_cursor']);
       expect(states.at(-1)).toBe('live'); expect(appearances.at(-1)).toBe('Fresh brand');
       expect(client.getQueryData([...key, 'map'])).toBe('map 1');
       expect(client.getQueryState([...key, 'map-history', 'inactive'])?.isInvalidated).toBe(true);
@@ -66,7 +67,7 @@ describe('project metadata recovery owner', () => {
       expect(opens).toBe(2); expect(streamSignal?.aborted).toBe(false);
       snapshot = { presentation: { ...fresh.presentation, revision: 2, brand_name: 'Live brand' }, event_cursor: 'live_cursor' };
       output!.enqueue(new TextEncoder().encode(`event: project-events\nid: live_cursor\ndata: ${JSON.stringify({ items: [{ event_type: 'project.presentation_changed', resource_id: project.id, revision: 2, event_cursor: 'brand_cursor' }, { event_type: 'map.entry_updated', resource_id: 'entry_one', revision: 2, event_cursor: 'live_cursor' }], event_cursor: 'live_cursor', has_more: false })}\n\n`));
-      await vi.waitFor(() => expect(appearances.at(-1)).toBe('Live brand'));
+      await vi.waitFor(() => expect(appearances.at(-1)).toBe('Live brand')); await retry.idle();
       expect(presentationReads).toBe(2); expect(appearances.at(-1)).toBe('Live brand'); expect(mapReads).toBe(2);
     } finally { first.cancel(); retry?.cancel(); lifetime.abort(); await Promise.all([first.done, retry?.done]); unsubscribe(); client.clear(); api.close(); }
     expect(streamSignal?.aborted).toBe(true);
@@ -135,5 +136,28 @@ describe('project metadata recovery owner', () => {
     release(fresh); await event; await attempt.done;
     await callbacks.snapshot(fresh); callbacks.status('closed');
     expect(refresh).not.toHaveBeenCalled(); expect(appearance.mock.calls).toEqual([[initial.presentation]]); expect(status).toHaveBeenLastCalledWith('live'); expect(failure).not.toHaveBeenCalled();
+  });
+
+  it('keeps the feed live when a view refresh fails and merges a backlog into one refresh', async () => {
+    let callbacks!: EventWatchCallbacks<PresentationSnapshot, ProjectMetadataPage>;
+    const source = { presentation: vi.fn(), watchProjectMetadata: async (_initial: PresentationSnapshot, selected: EventWatchCallbacks<PresentationSnapshot, ProjectMetadataPage>, signal: AbortSignal) => {
+      callbacks = selected; await selected.snapshot(initial); selected.status('live');
+      await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    } };
+    const oversized = Object.assign(new Error('too large'), { code: 'response_too_large' });
+    const refresh = vi.fn(async (_page: ProjectMetadataPage | undefined) => { throw oversized; });
+    const status = vi.fn(), failure = vi.fn(), lifetime = new AbortController();
+    const attempt = startMetadataAttempt(source, initial, { retry: false, lifetime: lifetime.signal, current: () => true, refresh, appearance: vi.fn(), status, failure });
+    await flush();
+    const item = (id: string, cursor: string) => ({ event_type: 'job.updated' as const, resource_id: id, revision: 1, event_cursor: cursor });
+    // Event delivery returns at once, so the stream can advance its cursor.
+    expect(callbacks.events({ items: [item('job_one', 'a')], event_cursor: 'a', has_more: true })).toBeUndefined();
+    callbacks.events({ items: [item('job_two', 'b'), item('job_one', 'c')], event_cursor: 'c', has_more: false });
+    await attempt.idle();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh.mock.calls[0][0]?.items.map(value => value.resource_id)).toEqual(['job_one', 'job_two']);
+    expect(failure).toHaveBeenCalledWith(oversized);
+    expect(status).toHaveBeenLastCalledWith('live'); expect(status).not.toHaveBeenCalledWith('closed');
+    lifetime.abort(); await attempt.done;
   });
 });

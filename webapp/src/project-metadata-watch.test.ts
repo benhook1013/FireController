@@ -38,8 +38,9 @@ describe('independent project metadata transport', () => {
     try {
       await flush();
       output.enqueue(frame('project-events', page.event_cursor, page));
-      await flush();
-      expect(received).toEqual([page]);
+      await flush(); await watch.idle();
+      // Refreshes run beside the stream; repeated resources merge into one refresh.
+      expect(received).toEqual([{ items: [page.items[2], page.items[1]], event_cursor: '', has_more: false }]);
       expect(failures).toEqual([]);
       expect(opens).toEqual(['project_start']);
     } finally { lifetime.abort(); await watch.done; api.close(); }
@@ -78,7 +79,7 @@ describe('independent project metadata transport', () => {
     expect(projectStream.signal.aborted).toBe(false);
     expect(streams.filter(stream => stream.path.includes('project-events'))).toHaveLength(1);
     projectStream.output.enqueue(frame('project-events', 'project_changed', { items: [{ event_type: 'project.presentation_changed', resource_id: project.id, revision: 1, event_cursor: 'project_changed' }], event_cursor: 'project_changed', has_more: false }));
-    await flush(); expect(received).toEqual(['project_changed']);
+    await flush(); await watching.idle(); expect(received).toEqual(['project_changed']);
     metadata.abort(); message.abort(); await Promise.all([watching.done, firstInbox, secondInbox]); api.close();
     expect(streams.every(stream => stream.signal.aborted)).toBe(true);
     expect(failures).toEqual([]);

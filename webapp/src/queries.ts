@@ -1,8 +1,9 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import { ApiError } from './api';
 
-// Require a post-event read before the caller advances its processed cursor.
-// Invalidation alone can reuse a pending first read with a pre-event snapshot.
+// Force a post-event read. Invalidation alone can reuse a pending first read
+// with a pre-event snapshot. Live feeds call this through CoalescedRefresh so a
+// failure stays with its view rather than the feed.
 export async function refreshEventQueries(client: QueryClient, queryKey: QueryKey, signal: AbortSignal, skipFirstPage = false): Promise<void> {
   if (signal.aborted) return;
   const predicate = (query: { queryKey: QueryKey }) => !skipFirstPage || query.queryKey.at(-1) !== '';
