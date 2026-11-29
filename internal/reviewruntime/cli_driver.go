@@ -203,14 +203,17 @@ func (d *CLIDriver) Prepare(ctx context.Context, operation reviewexec.Operation,
 		}
 		return preparation, reviewHold("allowance_unavailable")
 	}
-	if err := d.engine.RecordCLIAllowance(ctx, operation.ProjectID, attempt.ID, attempt.Revision, reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Remaining: usage.Remaining, Limit: usage.Limit, FullCapacityInMS: usage.FullCapacityInMS, RollingWindowMS: usage.RollingWindowMS, ChangedFiles: changedFiles}); err != nil {
+	observation := reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Remaining: usage.Remaining, Limit: usage.Limit, FullCapacityInMS: usage.FullCapacityInMS, RollingWindowMS: usage.RollingWindowMS, ChangedFiles: changedFiles}
+	if err := d.engine.RecordCLIAllowance(ctx, operation.ProjectID, attempt.ID, attempt.Revision, observation); err != nil {
 		return preparation, reviewexec.CLIPreflightUnusedHandoff(err, func() bool {
 			return d.retireUsage != nil && d.retireUsage(workspace, usage)
 		}, releaseSettlement)
 	}
 	if err := publishPreparedAttempt(ctx, d.engine, operation.ProjectID, attempt.ID, plan); err != nil {
 		if reviewexec.CLIProjectHistoryRefused(err) {
-			return preparation, &reviewexec.PreparationRecoveryError{Err: err}
+			return preparation, reviewexec.CLIRecordedPreflightHandoff(err, observation, func() bool {
+				return d.retireUsage != nil && d.retireUsage(workspace, usage)
+			}, releaseSettlement)
 		}
 		return preparation, err
 	}
