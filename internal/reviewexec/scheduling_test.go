@@ -74,6 +74,11 @@ func TestSchedulingHTTPDefaultsStrictCASAndPermissions(t *testing.T) {
 	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"paused_pulls":[],"project_id":"exec-project-one","revision":0,"automatic_cli":false,"automatic_hosted":false}` {
 		t.Fatal(w.Code, w.Body.String())
 	}
+	for _, path := range []string{"scheduling", "pulls/2/scheduling"} {
+		if head := call("HEAD", path, f.reader, "", ""); head.Code != 200 {
+			t.Fatalf("HEAD %s must use the read path: status=%d body=%s", path, head.Code, head.Body.String())
+		}
+	}
 	w = call("GET", "pulls/2/scheduling", f.reader, "", "")
 	var p PullScheduling
 	if json.Unmarshal(w.Body.Bytes(), &p) != nil || p.Paused || p.Revision != 0 || p.Reason != "" {
