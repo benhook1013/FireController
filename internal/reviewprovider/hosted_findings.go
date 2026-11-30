@@ -51,12 +51,16 @@ var findingTitle = regexp.MustCompile("^\\*\\*((?:[^*`\\r\\n]|`[^`\\r\\n]+`)+)\\
 var findingHTML = regexp.MustCompile(`</?(?:details|blockquote)>`)
 var findingPre = regexp.MustCompile(`(?i)</?pre(?:[ \t/>]|$)`)
 var findingQuotedHTML = regexp.MustCompile(`(?i)</?blockquote(?:[ \t][^<>]*)?>`)
-var findingConfirmation = regexp.MustCompile(`^✅ Confirmed as addressed by @[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+
+// Provider footers close CodeRabbit's generated inline source. Bytes after one
+// are later provider edits, such as "Addressed in commit" acknowledgements.
+const findingCommentFooter = "<!-- This is an auto-generated comment by CodeRabbit -->"
+const findingReplyFooter = "<!-- This is an auto-generated reply by CodeRabbit -->"
 
 type findingLine struct {
 	start, end, next, quote int
 	text                    string
-	hidden                  bool
+	hidden, footer          bool
 }
 
 // findingLines interprets quoting without changing source byte offsets. Hidden
@@ -124,6 +128,7 @@ func findingLines(body string) ([]findingLine, bool) {
 		} else if strings.Contains(trimmed, "<!--") && !strings.HasPrefix(trimmed, "<!-- cr-comment") && !publicationMarker.MatchString(trimmed) {
 			l.hidden = true
 			comment = !strings.Contains(trimmed[strings.Index(trimmed, "<!--")+4:], "-->")
+			l.footer = quote == 0 && (l.text == findingCommentFooter || l.text == findingReplyFooter)
 		} else if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
 			n := 0
 			for n < len(trimmed) && trimmed[n] == trimmed[0] {
@@ -306,30 +311,6 @@ func findingSourceMetadata(text string) bool {
 	return text == "" || (strings.HasPrefix(text, "_Source: ") || strings.HasPrefix(text, "_Sources: ")) && strings.HasSuffix(text, "_")
 }
 
-// An edited provider acknowledgement is metadata only. Require the complete
-// known wrapper and bounded handle; neither its actor nor its claim creates a
-// local disposition, fix proof or another source finding.
-func findingConfirmationEnd(lines []findingLine, start int) (int, bool) {
-	if lines[start].quote != 0 || lines[start].text != "<!-- This is an auto-generated reply by CodeRabbit -->" {
-		return start, false
-	}
-	i := start + 1
-	for i < len(lines) && lines[i].text == "" {
-		i++
-	}
-	if i >= len(lines) || lines[i].quote != 0 || lines[i].hidden || !findingConfirmation.MatchString(lines[i].text) {
-		return start, false
-	}
-	i++
-	for i < len(lines) && lines[i].text == "" {
-		i++
-	}
-	if i >= len(lines) || lines[i].quote != 0 || lines[i].text != "<!-- This is an auto-generated comment by CodeRabbit -->" {
-		return start, false
-	}
-	return i, true
-}
-
 func findingTags(text string, details, quotes *int) {
 	if !strings.HasPrefix(text, "<") {
 		return
@@ -417,12 +398,16 @@ func (d *findingDecoder) inline(root ReviewComment) {
 	blockquotes := 0
 	for i := 0; i < len(lines); i++ {
 		l := lines[i]
-		if after && !pending {
-			if end, ok := findingConfirmationEnd(lines, i); ok {
-				i = end
-				start = lines[end].next
-				continue
+		// Inline identity comes from GitHub's structured comment fields and the
+		// provider fingerprints before the footer. Later provider edits are retained
+		// raw but never supply findings; a visible marker there stays unsupported.
+		if after && !pending && l.footer {
+			for _, rest := range lines[i+1:] {
+				if !rest.hidden && strings.Contains(rest.text, "cr-comment") {
+					d.fail("finding_format_unsupported")
+				}
 			}
+			break
 		}
 		if l.hidden || l.quote != 0 {
 			continue

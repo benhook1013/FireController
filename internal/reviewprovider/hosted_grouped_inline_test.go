@@ -6,13 +6,22 @@ import (
 	"testing"
 )
 
+// hfGroupInline adds a grouped finding where CodeRabbit places it: before the
+// provider footer, since later bytes are provider edits rather than source.
+func hfGroupInline(body, finding string) string {
+	if at := strings.LastIndex(body, "\n\n"+findingCommentFooter); at >= 0 {
+		return body[:at] + finding + body[at:]
+	}
+	return body + finding
+}
+
 func TestHostedGroupedInlineInventoryMatchesDeclaredFindings(t *testing.T) {
 	for _, kind := range []string{"publication", "submitted"} {
 		t.Run(kind, func(t *testing.T) {
 			f := hfNew(t, []string{hfInline(1) + "\n\n---\n\n" + hfInline(3), hfInline(2)}, "")
 			if kind == "submitted" {
 				f = submittedTestFixture(t)
-				f.snapshot.ReviewComments[0].Body += "\n\n---\n\n" + hfInline(3)
+				f.snapshot.ReviewComments[0].Body = hfGroupInline(f.snapshot.ReviewComments[0].Body, "\n\n---\n\n"+hfInline(3))
 			}
 			f.snapshot.Reviews[0].Body = strings.Replace(f.snapshot.Reviews[0].Body, "Actionable comments posted: 2", "Actionable comments posted: 3", 1)
 			before := append([]ReviewComment(nil), f.snapshot.ReviewComments...)
@@ -67,7 +76,7 @@ func TestExternalHostedGroupedInlineDiscoveryPreservesCompleteInventory(t *testi
 			f := hfNew(t, []string{hfInline(1) + "\n\n---\n\n" + hfInline(3), hfInline(2)}, "")
 			if kind == "submitted" {
 				f = submittedTestFixture(t)
-				f.snapshot.ReviewComments[0].Body += "\n\n---\n\n" + hfInline(3)
+				f.snapshot.ReviewComments[0].Body = hfGroupInline(f.snapshot.ReviewComments[0].Body, "\n\n---\n\n"+hfInline(3))
 			}
 			f.snapshot.IssueComments = []IssueComment{}
 			f.snapshot.Reviews[0].Body = strings.Replace(f.snapshot.Reviews[0].Body, "Actionable comments posted: 2", "Actionable comments posted: 3", 1)

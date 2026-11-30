@@ -350,15 +350,8 @@ func TestHostedFindingEditedConfirmationIsOnlyBoundedSourceMetadata(t *testing.T
 	if got.Findings[0].Detail != hfInline(1) || got.Findings[0].Title != "Retain the envelope." || !strings.Contains(got.Publication.Roots[0].Body, confirmation) {
 		t.Fatal("provider confirmation changed source finding or raw retention")
 	}
-	for _, bad := range []string{
-		"✅ Confirmed as addressed by @synthetic-author",
-		strings.TrimSuffix(confirmation, "<!-- This is an auto-generated comment by CodeRabbit -->"),
-		strings.Replace(confirmation, "@synthetic-author", "@synthetic-author plus another obligation", 1),
-		strings.Replace(confirmation, "✅ Confirmed as addressed", "✅ Assessed as accepted", 1),
-		confirmation + "\nAdditional unmarked finding.",
-	} {
-		hfWant(t, hfNew(t, []string{hfInline(1) + "\n\n" + bad}, ""), false, 1)
-	}
+	// Without the provider footer, the same text is an unmarked trailer.
+	hfWant(t, hfNew(t, []string{hfInline(1) + "\n\n✅ Confirmed as addressed by @synthetic-author"}, ""), false, 1)
 }
 
 func TestHostedFindingCommittableSuggestionQuotesCannotHideOwnedMarker(t *testing.T) {

@@ -64,7 +64,7 @@ func TestHostedSubmittedSplitSettlesOnlyWithOriginalBaseline(t *testing.T) {
 
 func TestHostedSubmittedSplitCountUsesAtomicInlineFindings(t *testing.T) {
 	f, baseline := submittedSplitFixture(t)
-	f.snapshot.ReviewComments[0].Body += "\n\n" + hfInline(5)
+	f.snapshot.ReviewComments[0].Body = hfGroupInline(f.snapshot.ReviewComments[0].Body, "\n\n"+hfInline(5))
 	got, err := ExtractHostedFindingsWithBaseline(f.snapshot, baseline, f.intent, f.poster, f.bot, f.earliest)
 	if err != nil || got.Complete {
 		t.Fatal("matching the number of root comments cannot prove a smaller atomic count")
