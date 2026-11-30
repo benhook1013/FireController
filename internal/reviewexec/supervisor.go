@@ -74,7 +74,7 @@ func (e *Engine) Start(ctx context.Context, drivers map[string]Driver) (<-chan e
 	}
 	done := make(chan error, 1)
 	go func() {
-		err := e.supervise(ctx, owned)
+		err := e.supervise(ctx, owned, skipped)
 		e.running.Store(false)
 		done <- err
 		close(done)
@@ -84,11 +84,22 @@ func (e *Engine) Start(ctx context.Context, drivers map[string]Driver) (<-chan e
 
 // supervise owns two finite work slots. Either idle worker can probe a Draft
 // wait, with a shared permit limiting that probe to one worker at a time.
-func (e *Engine) supervise(ctx context.Context, owned map[string]Driver) error {
+// Unreadable startup CLI recovery sources have a separate serialized retry
+// owner, not a provider work slot.
+func (e *Engine) supervise(ctx context.Context, owned map[string]Driver, skipped map[string]bool) error {
 	workCtx, cancelWork := context.WithCancel(ctx)
 	defer cancelWork()
 	failures := make(chan error, 1)
 	var workers sync.WaitGroup
+	workers.Go(func() {
+		if err := e.retrySkippedCLIPreparations(workCtx, skipped); err != nil && workCtx.Err() == nil {
+			select {
+			case failures <- err:
+			default:
+			}
+			cancelWork()
+		}
+	})
 	// One slot for Hosted and draft probes plus one per parallel CLI run.
 	for range 1 + e.cliLimit() {
 		workers.Go(func() {

@@ -170,7 +170,9 @@ func (d *CLIDriver) Prepare(ctx context.Context, operation reviewexec.Operation,
 				// local refusal before classifying this as another provider wait.
 				observation := reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Remaining: usage.Remaining, Limit: usage.Limit, FullCapacityInMS: usage.FullCapacityInMS, RollingWindowMS: usage.RollingWindowMS, ChangedFiles: changedFiles}
 				retentionCtx, retentionCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				retainErr := d.exhaustions.Save(retentionCtx, reviewexec.CLIExhaustionRecovery{Operation: current.Operation, Attempt: attempt, Observation: observation})
+				retainErr := retryCLIExhaustionSave(retentionCtx, waitPreparation, func() error {
+					return d.exhaustions.Save(retentionCtx, reviewexec.CLIExhaustionRecovery{Operation: current.Operation, Attempt: attempt, Observation: observation})
+				})
 				retentionCancel()
 				if retainErr != nil {
 					return preparation, &reviewexec.PreparationRecoveryError{Err: retainErr}
@@ -352,4 +354,23 @@ func cliCaptureRetentionFailureReason(err error) string {
 		}
 	}
 	return "capture_retention_failed"
+}
+
+// Save uses immutable no-replace publication and reconciles byte-identical
+// existing records, including a prior failed directory sync. Retrying the same
+// record is safe; conflicts and validation refusals must not be retried.
+func retryCLIExhaustionSave(ctx context.Context, wait func(context.Context, time.Duration) error, save func() error) error {
+	var original error
+	err := retryAllowanceRetention(ctx, wait, func() error {
+		original = save()
+		var failure *core.Error
+		if errors.As(original, &failure) && failure.Code == "capture_unavailable" {
+			return core.Fail("storage_unavailable", "Private exhaustion retention is unavailable.", 503)
+		}
+		return core.NormalizeStorageError(original)
+	})
+	if err != nil && original != nil {
+		return original
+	}
+	return err
 }
