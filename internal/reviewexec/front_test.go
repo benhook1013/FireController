@@ -240,24 +240,32 @@ func TestFrontsReadIsolationAndMissingSource(t *testing.T) {
 	}
 }
 
+// Backup inspection rejects every malformed frame. Runtime reads reject only
+// frames they cannot decode; writeFrontFrame already validated stored values.
 func TestFrontsMalformedAndHistoricalPrefixValidation(t *testing.T) {
-	for _, query := range []string{
-		`UPDATE review_front_frames SET prefix_json='null'`,
-		`UPDATE review_front_frames SET prefix_json=replace(replace(prefix_json,',"visible_at_acquisition":true',''),',"visible_at_acquisition":false','')`,
-		`UPDATE review_front_frames SET prefix_json=replace(replace(prefix_json,'"visible_at_acquisition":true','"visible_at_acquisition":"yes"'),'"visible_at_acquisition":false','"visible_at_acquisition":"yes"')`,
-		`UPDATE review_front_frames SET prefix_json=' []'`,
-		`UPDATE review_front_frames SET prefix_json=replace(prefix_json,'"number":2','"number":4')`,
-		`UPDATE review_front_frames SET prefix_json=replace(prefix_json,'"number":2','"number":2,"number":2')`,
-		`UPDATE review_front_frames SET checked_at=CAST(checked_at AS BLOB)`,
-		`UPDATE review_front_frames SET source_observed_at='unknown'`,
-		`UPDATE review_front_frames SET prefix_json=prefix_json||replace(hex(zeroblob(131073)),'0',' ')`,
+	for _, test := range []struct {
+		query     string
+		undecoded bool
+	}{
+		{`UPDATE review_front_frames SET prefix_json='null'`, false},
+		{`UPDATE review_front_frames SET prefix_json=replace(replace(prefix_json,',"visible_at_acquisition":true',''),',"visible_at_acquisition":false','')`, false},
+		{`UPDATE review_front_frames SET prefix_json=replace(replace(prefix_json,'"visible_at_acquisition":true','"visible_at_acquisition":"yes"'),'"visible_at_acquisition":false','"visible_at_acquisition":"yes"')`, true},
+		{`UPDATE review_front_frames SET prefix_json=' []'`, false},
+		{`UPDATE review_front_frames SET prefix_json=replace(prefix_json,'"number":2','"number":4')`, false},
+		{`UPDATE review_front_frames SET prefix_json=replace(prefix_json,'"number":2','"number":2,"number":2')`, true},
+		{`UPDATE review_front_frames SET checked_at=CAST(checked_at AS BLOB)`, true},
+		{`UPDATE review_front_frames SET source_observed_at='unknown'`, false},
+		{`UPDATE review_front_frames SET prefix_json=prefix_json||replace(hex(zeroblob(131073)),'0',' ')`, true},
 	} {
-		t.Run(query[:min(55, len(query))], func(t *testing.T) {
+		t.Run(test.query[:min(55, len(test.query))], func(t *testing.T) {
 			f := frontFixture(t)
 			frontSelect(t, f, "front-valid", "cli", &refreshTestReader{})
-			admissionSQL(t, f, query)
+			admissionSQL(t, f, test.query)
 			if err := ValidateFrontSnapshot(t.Context(), f.store.DB()); err == nil {
 				t.Fatal("corrupt source cache accepted")
+			}
+			if !test.undecoded {
+				return
 			}
 			if got := frontChannel(t, frontRead(t, f), "cli"); got.State != "unknown" || got.Reason != "source_frame_invalid" {
 				t.Fatal(got)

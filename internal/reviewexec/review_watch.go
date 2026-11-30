@@ -82,7 +82,7 @@ func (e *Engine) reviewWatchChanges(ctx context.Context, scope core.Scope, o Rev
 			if err := rows.Scan(&c.Sequence, &c.EventType, &c.Revision, &p.ID, &p.PullNumber, &p.Channel, &p.HeadSHA, &p.WorkerID, &p.State, &p.Reason, &p.AttemptID, &p.Revision, &p.CreatedAt, &p.UpdatedAt); err != nil {
 				return err
 			}
-			if c.Sequence <= after || c.Revision < 1 || c.Revision > p.Revision || !validOperationSummary(*p) {
+			if c.Sequence <= after || c.Revision < 1 || c.Revision > p.Revision {
 				return core.Fail("storage_unavailable", "Stored review changes are unavailable.", 500)
 			}
 			if len(out.Changes) == o.Limit {

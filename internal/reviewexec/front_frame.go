@@ -150,39 +150,58 @@ func writeFrontFrame(ctx context.Context, tx *sql.Tx, r Run, repo int64, c Confi
 	_, err = tx.ExecContext(ctx, `INSERT INTO review_front_frames(project_id,channel,repository_id,configuration_revision,checked_at,source_observed_at,complete,source_reason,prefix_json) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,channel) DO UPDATE SET repository_id=excluded.repository_id,configuration_revision=excluded.configuration_revision,checked_at=excluded.checked_at,source_observed_at=excluded.source_observed_at,complete=excluded.complete,source_reason=excluded.source_reason,prefix_json=excluded.prefix_json`, r.ProjectID, r.Channel, f.repository, f.configuration, f.checkedAt, f.observedAt, f.complete, f.sourceReason, string(body))
 	return err
 }
+
+// readFrontFrame decodes the stored frame. writeFrontFrame validated it against
+// its configuration before storing it, so runtime reads do not repeat that;
+// backup inspection uses validateRetainedFrontFrame.
 func readFrontFrame(ctx context.Context, q EvidenceQuery, project, channel string) (frontFrame, bool, error) {
+	f, _, found, err := readFrontFrameRow(ctx, q, project, channel)
+	return f, found, err
+}
+
+func readFrontFrameRow(ctx context.Context, q EvidenceQuery, project, channel string) (frontFrame, string, bool, error) {
 	var f frontFrame
 	var repository, configuration, complete sql.NullInt64
 	var checked, observed, reason, body sql.NullString
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(repository_id)='integer' THEN repository_id END,CASE WHEN typeof(configuration_revision)='integer' THEN configuration_revision END,CASE WHEN typeof(checked_at)='text' AND length(CAST(checked_at AS BLOB))<=64 THEN checked_at END,CASE WHEN typeof(source_observed_at)='text' AND length(CAST(source_observed_at AS BLOB))<=64 THEN source_observed_at END,CASE WHEN typeof(complete)='integer' THEN complete END,CASE WHEN typeof(source_reason)='text' AND length(CAST(source_reason AS BLOB))<=128 THEN source_reason END,CASE WHEN typeof(prefix_json)='text' AND length(CAST(prefix_json AS BLOB))<=131072 THEN prefix_json END FROM review_front_frames WHERE project_id=? AND channel=?`, project, channel).Scan(&repository, &configuration, &checked, &observed, &complete, &reason, &body)
 	if errors.Is(err, sql.ErrNoRows) {
-		return f, false, nil
+		return f, "", false, nil
 	}
 	if err != nil {
-		return f, false, err
+		return f, "", false, err
 	}
 	// Guarded NULLs are malformed project data, not query/transaction failures.
 	if !repository.Valid || !configuration.Valid || !checked.Valid || !observed.Valid || !complete.Valid || !reason.Valid || !body.Valid || complete.Int64 < 0 || complete.Int64 > 1 || strictjson.Decode([]byte(body.String), &f.prefix) != nil {
-		return f, false, runUnavailable()
+		return f, "", false, runUnavailable()
 	}
 	f.repository, f.configuration = repository.Int64, configuration.Int64
 	f.checkedAt, f.observedAt, f.sourceReason = checked.String, observed.String, reason.String
 	f.complete = complete.Int64 == 1
+	return f, body.String, true, nil
+}
+
+// validateRetainedFrontFrame checks an inspected frame against its stored
+// configuration, as writeFrontFrame did before storing it.
+func validateRetainedFrontFrame(ctx context.Context, q EvidenceQuery, project, channel string) error {
+	f, body, found, err := readFrontFrameRow(ctx, q, project, channel)
+	if err != nil || !found {
+		return err
+	}
 	canonical, err := json.Marshal(f.prefix)
-	if err != nil || !bytes.Equal(canonical, []byte(body.String)) {
-		return f, false, runUnavailable()
+	if err != nil || !bytes.Equal(canonical, []byte(body)) {
+		return runUnavailable()
 	}
 	var configBody sql.NullString
 	err = q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(body_json)='text' AND length(CAST(body_json AS BLOB))<=16384 THEN body_json END FROM review_execution_config WHERE project_id=? AND revision=?`, project, f.configuration).Scan(&configBody)
 	if errors.Is(err, sql.ErrNoRows) {
-		return f, false, runUnavailable()
+		return runUnavailable()
 	}
 	if err != nil {
-		return f, false, err
+		return err
 	}
 	var c Configuration
 	if !configBody.Valid || strictjson.Decode([]byte(configBody.String), &c) != nil || !validFrontFrame(f, c, channel) {
-		return f, false, runUnavailable()
+		return runUnavailable()
 	}
-	return f, true, nil
+	return nil
 }

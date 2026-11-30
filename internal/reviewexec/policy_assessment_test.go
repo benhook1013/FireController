@@ -214,7 +214,7 @@ func TestPolicyAssessmentRechecksReadAuthorizationAndProjectIsolation(t *testing
 }
 
 func TestPolicyAssessmentRejectsMalformedMissingOrCorruptTarget(t *testing.T) {
-	for _, name := range []string{"invalid-id", "missing-id", "corrupt-source", "wrong-target-channel", "wrong-target-anchor", "empty-required-policy", "foreign-repository"} {
+	for _, name := range []string{"invalid-id", "missing-id", "corrupt-source", "wrong-target-channel", "wrong-target-anchor", "foreign-repository"} {
 		t.Run(name, func(t *testing.T) {
 			f, a, id, _ := coverageFixture(t, 0, false)
 			coverageFinalize(t, f, a, id, 0)
@@ -241,8 +241,6 @@ func TestPolicyAssessmentRejectsMalformedMissingOrCorruptTarget(t *testing.T) {
 					t.Fatal(err)
 				}
 				admissionSQL(t, f, `UPDATE review_execution_evidence SET body_json=? WHERE id=?`, string(raw), id)
-			case "empty-required-policy":
-				admissionSQL(t, f, `UPDATE review_policy_config SET body_json='{"required_channels":[],"max_review_files":0}' WHERE project_id=?`, attemptProject)
 			case "foreign-repository":
 				admissionSQL(t, f, `UPDATE projects SET github_repository_id=999 WHERE id=?`, attemptProject)
 				code = "review_held"

@@ -115,7 +115,7 @@ func readPolicy(ctx context.Context, tx *sql.Tx, project string) (PolicyRecord, 
 	var validBody, validRevision bool
 	body, validBody = bodyValue.(string)
 	record.Revision, validRevision = revisionValue.(int64)
-	if !validBody || !validRevision || record.Revision < 1 || len(body) > 1024 || strictjson.Decode([]byte(body), &record.Policy) != nil || !validPolicy(record.Policy) {
+	if !validBody || !validRevision || record.Revision < 1 || len(body) > 1024 || strictjson.Decode([]byte(body), &record.Policy) != nil {
 		return PolicyRecord{}, automaticProjectStateFailure("storage_unavailable", "Stored project review policy is unavailable.", 500)
 	}
 	return record, nil

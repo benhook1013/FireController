@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -605,8 +606,7 @@ func TestAutomaticParentReadersIsolateRetainedCorruption(t *testing.T) {
 	for _, channel := range []string{"hosted", "cli"} {
 		for _, fault := range []string{"proof", "round-body", "round-type", "route", "adoption"} {
 			t.Run(channel+"/"+fault, func(t *testing.T) {
-				f := schedulingFixtureWithQueue(t, []int64{2})
-				f.configure(t, otherAttemptProject, "test-capability", 0, false)
+				f := schedulingFixtureWithQueue(t, []int64{2, 4})
 				now, sha := stamp(), strings.Repeat("a", 40)
 				prefix := []frontPull{{Number: 2, State: "open", HeadSHA: sha, BaseSHA: sha, BaseRef: "four", ParentPullNumber: 4, ParentSHA: sha, ObservedAt: now}, {Number: 4, State: "open", HeadSHA: sha, BaseSHA: sha, BaseRef: "main", ObservedAt: now}}
 				raw, err := json.Marshal(prefix)
@@ -634,30 +634,16 @@ func TestAutomaticParentReadersIsolateRetainedCorruption(t *testing.T) {
 				case "route":
 					admissionSQL(t, f, `INSERT INTO review_route_policy_invalidations VALUES(?,4,'broken-route')`, attemptProject)
 				}
+				// A child's intent carries only its ancestors' source identity, so
+				// corrupt parent review state cannot reach it.
+				var deps []any
 				err = f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-					_, err := automaticDependenciesChannel(ctx, tx, attemptProject, 2, channel)
+					var err error
+					deps, err = automaticDependenciesChannel(ctx, tx, attemptProject, 2, channel)
 					return err
 				})
-				if !automaticProjectRefused(err) {
-					t.Fatal("retained corruption not classified", err)
-				}
-				for _, project := range []string{attemptProject, otherAttemptProject} {
-					zero := int64(0)
-					hosted, cli := channel == "hosted", channel == "cli"
-					if _, err = f.e.ConfigureScheduling(t.Context(), selectionScope(t, f, project, f.admin, "write"), core.NewID("enable"), SchedulingRequest{ExpectedRevision: &zero, AutomaticHosted: &hosted, AutomaticCLI: &cli}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				generate := f.e.generateAutomaticHosted
-				if channel == "cli" {
-					generate = f.e.generateAutomaticCLI
-				}
-				worked, err := generate(t.Context(), map[string]TargetReader{"test-capability": &refreshTestReader{}})
-				if err != nil || !worked {
-					t.Fatal("corruption stopped healthy project", worked, err)
-				}
-				if n := attemptCount(t, f.store, `SELECT count(*) FROM review_automatic_selections WHERE project_id=?`, otherAttemptProject); n != 1 {
-					t.Fatal("healthy project not selected", n)
+				if err != nil || !reflect.DeepEqual(deps, []any{[]any{int64(4), sha, int64(0), ""}}) {
+					t.Fatal("parent review state reached the child's intent", deps, err)
 				}
 			})
 		}

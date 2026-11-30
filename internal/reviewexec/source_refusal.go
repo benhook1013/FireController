@@ -117,7 +117,7 @@ func readSourceRefusal(ctx context.Context, tx *sql.Tx, o Operation) (*SourceRef
 		return nil, nil
 	}
 	var v *SourceRefusal
-	if len(body) > 512 || strictjson.Decode([]byte(body), &v) != nil || !validSourceRefusal(v, o.State, o.Reason, o.PullNumber) || !sourceRefusalVersionAllows(v, o.Reason, version) {
+	if len(body) > 512 || strictjson.Decode([]byte(body), &v) != nil || v == nil || !sourceRefusalVersionAllows(v, o.Reason, version) {
 		return nil, adjudicationStorageError()
 	}
 	return v, nil

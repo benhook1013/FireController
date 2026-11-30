@@ -95,9 +95,6 @@ func (e *Engine) ReadOperationStatus(ctx context.Context, scope core.Scope, id s
 		if err != nil {
 			return err
 		}
-		if !validOperationSummary(OperationSummary{ID: o.ID, PullNumber: o.PullNumber, Channel: o.Channel, HeadSHA: o.HeadSHA, WorkerID: o.WorkerID, State: o.State, Reason: o.Reason, AttemptID: o.AttemptID, Revision: o.Revision, CreatedAt: o.CreatedAt, UpdatedAt: o.UpdatedAt}) {
-			return adjudicationStorageError()
-		}
 		facts, err := operationStatusEvidence(ctx, tx, o)
 		if err != nil {
 			return err

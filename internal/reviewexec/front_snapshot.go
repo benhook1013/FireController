@@ -43,6 +43,9 @@ func ValidateFrontSnapshot(ctx context.Context, q EvidenceQuery) error {
 			} else if !found {
 				return runUnavailable()
 			}
+			if err := validateRetainedFrontFrame(ctx, q, k.project, k.channel); err != nil {
+				return err
+			}
 			project, channel = k.project, k.channel
 		}
 		if len(page) < 64 {

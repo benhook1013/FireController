@@ -45,19 +45,6 @@ func operationListTime(value string) (time.Time, bool) {
 	return at, err == nil && !at.IsZero() && len(value) <= 40
 }
 
-func validOperationSummary(o OperationSummary) bool {
-	_, c := operationListTime(o.CreatedAt)
-	_, u := operationListTime(o.UpdatedAt)
-	if !hostedObservationID(o.ID, "review_operation_") || !validRoutePull(o.PullNumber) || !validChannel(o.Channel) || !sha.MatchString(o.HeadSHA) || o.WorkerID != "" && !identifier.MatchString(o.WorkerID) || o.Reason != "" && !identifier.MatchString(o.Reason) || o.AttemptID != "" && !hostedObservationID(o.AttemptID, "review_attempt_") || o.Revision < 1 || !c || !u {
-		return false
-	}
-	switch o.State {
-	case "queued", "preparing", "posting", "active", "uncertain", "held", "completed", "failed", "cancelled", "rate_limited":
-		return true
-	}
-	return false
-}
-
 // pendingOperationCandidates starts with live-state index entries and retained
 // reservations, never with terminal history. CROSS JOIN preserves that traversal
 // order; the outer query sorts only candidates. Both branches are disjoint.
@@ -166,10 +153,6 @@ func (e *Engine) listOperationsSnapshot(ctx context.Context, scope core.Scope, o
 			if err := rows.Scan(&item.ID, &item.PullNumber, &item.Channel, &item.HeadSHA, &item.WorkerID, &item.State, &item.Reason, &item.AttemptID, &item.Revision, &item.CreatedAt, &item.UpdatedAt); err != nil {
 				_ = rows.Close()
 				return err
-			}
-			if !validOperationSummary(item) {
-				_ = rows.Close()
-				return core.Fail("storage_unavailable", "Stored review operation summaries are unavailable.", 500)
 			}
 			items = append(items, item)
 		}
