@@ -386,7 +386,7 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 	case "reviews scheduling diagnostics":
 		out.Usage = "<bound launcher> reviews scheduling diagnostics --channel cli|hosted"
 		out.Required = []string{"--channel cli|hosted"}
-		out.Semantics = []string{"Read retained source time/completeness and current local evidence/dependency state for every configured PR. locally_ready is not fresh admission, automatic eligibility or a dispatch promise. No source/provider refresh, review request or mutation."}
+		out.Semantics = []string{"Read retained source time/completeness and current local evidence/dependency state for every configured PR. locally_ready is not fresh admission or a dispatch promise; its selection says whether automatic scheduling will pick it (automatic), already used this PR state (retained) or is off for the lane (manual). No source/provider refresh, review request or mutation."}
 		out.Example = "<bound launcher> reviews scheduling diagnostics --channel cli"
 		out.Documentation = "docs/review-lane-diagnostics.md"
 	case "reviews scheduling read":

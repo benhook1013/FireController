@@ -33,6 +33,17 @@ func TestReviewLaneDiagnosticBoundReadAndStrictResponses(t *testing.T) {
 		"missing-blocker": func(v *client.ReviewLaneDiagnostic) { v.Candidates[1].BlockingPullNumber = 0 },
 		"bad-time":        func(v *client.ReviewLaneDiagnostic) { v.SourceCheckedAt = "yesterday" },
 		"null-candidates": func(v *client.ReviewLaneDiagnostic) { v.Candidates = nil },
+		"valid-selection": func(v *client.ReviewLaneDiagnostic) {
+			v.Candidates[0].LocalState, v.Candidates[0].LocalReason, v.Candidates[0].Selection = "locally_ready", "", "retained"
+		},
+		"held-selection": func(v *client.ReviewLaneDiagnostic) { v.Candidates[0].Selection = "automatic" },
+		"unknown-selection": func(v *client.ReviewLaneDiagnostic) {
+			v.Candidates[0].LocalState, v.Candidates[0].LocalReason, v.Candidates[0].Selection = "locally_ready", "", "soon"
+		},
+		"paused-lane-selection": func(v *client.ReviewLaneDiagnostic) {
+			v.LaneReason = "reviews_paused"
+			v.Candidates[0].LocalState, v.Candidates[0].LocalReason, v.Candidates[0].Selection = "locally_ready", "", "manual"
+		},
 	}
 	for name, edit := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -45,7 +56,7 @@ func TestReviewLaneDiagnosticBoundReadAndStrictResponses(t *testing.T) {
 					return
 				}
 				calls++
-				if r.Method != "GET" || r.URL.Path != "/api/v1/projects/project-one/reviews/lanes/cli/diagnostics" || r.URL.RawQuery != "" || r.Header.Get("Idempotency-Key") != "" {
+				if r.Method != "GET" || r.URL.Path != "/api/v1/projects/project-one/reviews/lanes/cli/diagnostics" || r.URL.RawQuery != "include_selection=true" || r.Header.Get("Idempotency-Key") != "" {
 					t.Error("diagnostic changed method or binding")
 				}
 				write(w, 200, value)
@@ -56,8 +67,8 @@ func TestReviewLaneDiagnosticBoundReadAndStrictResponses(t *testing.T) {
 			if calls != 1 {
 				t.Fatal("unexpected fanout", calls)
 			}
-			if name == "valid" {
-				if err != nil || got.Candidates[1].BlockingPullNumber != 2 {
+			if name == "valid" || name == "valid-selection" {
+				if err != nil || got.Candidates[1].BlockingPullNumber != 2 || name == "valid-selection" && got.Candidates[0].Selection != "retained" {
 					t.Fatal(got, err)
 				}
 			} else {
@@ -172,5 +183,47 @@ func TestReviewLaneDiagnosticPendingSelectionStrictShape(t *testing.T) {
 				checkError(t, err, "invalid_response")
 			}
 		})
+	}
+}
+
+// A service that predates include_selection refuses the unknown query field.
+// The client reads the original shape once more and reports no selection.
+func TestReviewLaneDiagnosticFallsBackForOlderService(t *testing.T) {
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/instance") {
+			handshake(w)
+			return
+		}
+		queries = append(queries, r.URL.RawQuery)
+		if r.URL.RawQuery != "" {
+			write(w, 400, map[string]any{"error": map[string]any{"code": "validation_failed", "message": "Use supported query fields once each."}, "request_id": "request-one"})
+			return
+		}
+		write(w, 200, sampleLaneDiagnostic())
+	}))
+	defer srv.Close()
+	got, err := newClient(t, srv).ReviewLaneDiagnostic(t.Context(), "cli")
+	if err != nil || len(got.Candidates) != 2 || got.Candidates[0].Selection != "" || len(queries) != 2 || queries[0] != "include_selection=true" || queries[1] != "" {
+		t.Fatal(got, err, queries)
+	}
+}
+
+// Any other refusal is returned as-is without a second read.
+func TestReviewLaneDiagnosticKeepsOtherRefusals(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/instance") {
+			handshake(w)
+			return
+		}
+		calls++
+		write(w, 403, map[string]any{"error": map[string]any{"code": "forbidden", "message": "No."}, "request_id": "request-two"})
+	}))
+	defer srv.Close()
+	_, err := newClient(t, srv).ReviewLaneDiagnostic(t.Context(), "cli")
+	checkError(t, err, "forbidden")
+	if calls != 1 {
+		t.Fatal("refusal retried", calls)
 	}
 }
