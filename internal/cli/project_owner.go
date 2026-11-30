@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"path/filepath"
 	"strconv"
@@ -154,6 +155,9 @@ func prepareOwnerManagement(ctx context.Context, in *ownerManagementInvocation) 
 		return &client.Error{Code: "invalid_management_input", Message: "Use the declared complete management fields in a bounded owner-private input file.", Action: "Check local help and correct the selected file; no service request was sent.", Status: 400}
 	}
 	if in.credentialFile != "" {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		token, ok := readPrivateTextFile(in.credentialFile, 4096)
 		if !ok {
 			return bad()
@@ -174,6 +178,9 @@ func prepareOwnerManagement(ctx context.Context, in *ownerManagementInvocation) 
 		return nil
 	}
 	body, err := readOwnerPrivateJSON(ctx, in.file)
+	if errors.Is(err, errInvalidOwnerPrivateJSONFile) {
+		return bad()
+	}
 	if err != nil {
 		return err
 	}
@@ -246,7 +253,7 @@ func executeOwnerManagement(ctx, parent context.Context, c *client.Client, in *o
 		}
 	}
 	if err != nil {
-		return reportDetails(stderr, ExitConfig, diagnostic{Code: "output_failed", Message: "The management receipt could not be written.", Action: "Retain the original exact arguments, selected project and idempotency key for recovery.", OutcomeUnknown: true})
+		return reportDetails(stderr, ExitConfig, diagnostic{Code: "output_failed", Message: "The management receipt could not be written.", Action: "Retain the original request values, idempotency key and selected binding for recovery. Preserve original file contents; for credential grants, the original digest can be reused with --token-sha256.", OutcomeUnknown: true})
 	}
 	return ExitSuccess
 }

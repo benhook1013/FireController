@@ -14,7 +14,7 @@ The retirement preview identifies three kinds of blockers in the selected projec
 
 Retirement never clears assignments, resolves notes or acknowledges messages automatically. Completed jobs, resolved notes, acknowledged conversations, focus and pause history remain retained. Review-operation worker IDs record attribution and do not add another retirement prerequisite.
 
-The preview returns exact counts and up to twenty IDs per blocker kind. The mutation checks the blockers again in its write transaction, so a concurrent assignment or delivery either prevents retirement or is refused after retirement. New assignments, reopened work, pending-note targets and message delivery cannot target a retired worker. Historical references remain valid.
+The preview returns exact counts and up to twenty IDs per blocker kind. Refresh the preview after each cleanup batch and repeat until `can_retire` is true. The mutation checks the blockers again in its write transaction, so a concurrent assignment or delivery either prevents retirement or is refused after retirement. New assignments, reopened work, pending-note targets and message delivery cannot target a retired worker. Historical references remain valid.
 
 ## Agent and browser operations
 
