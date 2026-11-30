@@ -24,10 +24,13 @@ func lineageFixture(t *testing.T, lineage string) *apiFixture {
 		migrations = append(migrations, ExternalHostedSchemaSQL())
 	case "integrated11":
 		migrations = append(migrations, ExternalHostedSchemaSQL(), deliverySelectionMigrationSQL())
-	case "integrated12", "integrated13":
+	case "integrated12", "integrated13", "integrated14":
 		migrations = append(migrations, ExternalHostedSchemaSQL(), deliverySelectionMigrationSQL(), completedChannelRunCountsMigrationSQL())
-		if lineage == "integrated13" {
+		if lineage != "integrated12" {
 			migrations = append(migrations, operationalProofMigrationSQL())
+		}
+		if lineage == "integrated14" {
+			migrations = append(migrations, findingTextMigrationSQL())
 		}
 	default:
 		t.Fatal("unknown fixture lineage")
@@ -52,11 +55,11 @@ func lineageFixture(t *testing.T, lineage string) *apiFixture {
 }
 
 func TestReviewSchemaLineagesConvergeWithoutChangingRetainedData(t *testing.T) {
-	for _, lineage := range []string{"main10", "slice11", "integrated10", "integrated11", "integrated12", "integrated13"} {
+	for _, lineage := range []string{"main10", "slice11", "integrated10", "integrated11", "integrated12", "integrated13", "integrated14"} {
 		t.Run(lineage, func(t *testing.T) {
 			f := lineageFixture(t, lineage)
 			wantUnselected := 0
-			if lineage == "integrated11" || lineage == "integrated12" || lineage == "integrated13" {
+			if lineage == "integrated11" || lineage == "integrated12" || lineage == "integrated13" || lineage == "integrated14" {
 				if _, err := f.store.DB().Exec(`UPDATE review_pull_versions SET delivery_selected=0 WHERE rowid=(SELECT min(rowid) FROM review_pull_versions)`); err != nil {
 					t.Fatal(err)
 				}
@@ -69,7 +72,7 @@ func TestReviewSchemaLineagesConvergeWithoutChangingRetainedData(t *testing.T) {
 				}
 				wantFrontiers = 1
 			}
-			if lineage == "integrated13" {
+			if lineage == "integrated14" {
 				if err := EnsureNotificationSchema(t.Context(), f.store); err != nil {
 					t.Fatal(err)
 				}
@@ -90,7 +93,7 @@ func TestReviewSchemaLineagesConvergeWithoutChangingRetainedData(t *testing.T) {
 			if err := EnsureSchema(t.Context(), f.store); err != nil {
 				t.Fatal(err)
 			}
-			if lineage == "integrated13" && currentDigest != historyMigrationDatabaseDigest(t, f) {
+			if lineage == "integrated14" && currentDigest != historyMigrationDatabaseDigest(t, f) {
 				t.Fatal("startup after all current migrations was not an exact no-op")
 			}
 			if after := metadataLegacyRows(t, f); !reflect.DeepEqual(before, after) {
@@ -101,7 +104,7 @@ func TestReviewSchemaLineagesConvergeWithoutChangingRetainedData(t *testing.T) {
 				t.Fatal("retained metadata bodies changed", err)
 			}
 			var version string
-			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "13" {
+			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "14" {
 				t.Fatal(version, err)
 			}
 			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_hosted_request_times'`).Scan(&version); err != nil || version != "1" {

@@ -69,7 +69,7 @@ func TestReviewSnapshotReferenceIndexes(t *testing.T) {
 				f = newAPIFixture(t)
 			}
 
-			for key, want := range map[string]string{"schema:reviews": "13", "schema:review_retention_indexes": "1"} {
+			for key, want := range map[string]string{"schema:reviews": "14", "schema:review_retention_indexes": "1"} {
 				var got string
 				if err := f.store.DB().QueryRowContext(t.Context(), `SELECT value FROM metadata WHERE key=?`, key).Scan(&got); err != nil || got != want {
 					t.Fatalf("%s = %q, want %q: %v", key, got, want, err)

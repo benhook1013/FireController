@@ -36,8 +36,8 @@ func historyInventoryFixture(t *testing.T) (*core.Store, string) {
 		t.Fatal(err)
 	}
 	var version string
-	if err = store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "13" {
-		t.Fatal("owning startup must install reviews v13", version, err)
+	if err = store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "14" {
+		t.Fatal("owning startup must install reviews v14", version, err)
 	}
 	return store, dir
 }
@@ -46,7 +46,7 @@ func TestHistoryInventoryV6CanonicalEmptySchemaIsReadOnly(t *testing.T) {
 	store, dir := historyInventoryFixture(t)
 	before := backupRows(t, store.DB())
 	versions, err := validateSchema(t.Context(), store.DB(), false)
-	if err != nil || versions["reviews"] != 13 {
+	if err != nil || versions["reviews"] != 14 {
 		t.Fatal("canonical v6 refused", versions, err)
 	}
 	// The five/six-column groups are checked independently of exact DDL too.
@@ -94,11 +94,12 @@ func TestHistoryInventoryV6RehashedSchemaViewsAndIndexesRefused(t *testing.T) {
 		{"extra-column", `ALTER TABLE review_run_versions ADD COLUMN ignored TEXT`},
 		{"missing-table", `DROP TABLE review_current_attempts`},
 		{"missing-run-order-table", `DROP TABLE review_current_run_order`},
+		{"missing-finding-text-table", `DROP VIEW review_findings; DROP TABLE review_finding_texts`},
 		{"missing-run-order-index", `DROP INDEX review_current_run_order_eligible`},
 		{"wrong-run-order-index", `DROP INDEX review_current_run_order_eligible; CREATE INDEX review_current_run_order_eligible ON review_current_run_order(project_id,pull_number,channel,run_order ASC) WHERE outcome='completed' AND finalized=1`},
 		{"wrong-run-order-predicate", `DROP INDEX review_current_run_order_eligible; CREATE INDEX review_current_run_order_eligible ON review_current_run_order(project_id,pull_number,channel,run_order DESC) WHERE outcome='completed'`},
 		{"wrong-version", `UPDATE metadata SET value='3' WHERE key='schema:reviews'`},
-		{"future-version", `UPDATE metadata SET value='14' WHERE key='schema:reviews'`},
+		{"future-version", `UPDATE metadata SET value='15' WHERE key='schema:reviews'`},
 	}
 	for _, test := range []struct{ name, table, old, new string }{
 		{"missing-order-check", "review_current_pulls", "CHECK (position >= 0)", "CHECK (position >= -1)"},
@@ -108,6 +109,8 @@ func TestHistoryInventoryV6RehashedSchemaViewsAndIndexesRefused(t *testing.T) {
 		{"changed-default", "review_finding_versions", "DEFAULT 'null'", "DEFAULT '{}'"},
 		{"changed-run-order-check", "review_current_run_order", "CHECK(finalized IN(0,1))", "CHECK(finalized IN(0,1,2))"},
 		{"changed-run-order-cascade", "review_current_run_order", "ON DELETE CASCADE", "ON DELETE NO ACTION"},
+		{"changed-text-key", "review_finding_texts", "PRIMARY KEY (project_id,run_id,source_finding_id,text_revision)", "PRIMARY KEY (project_id,run_id,source_finding_id)"},
+		{"changed-text-revision-check", "review_finding_versions", "text_revision <= run_version_revision", "text_revision >= 1"},
 	} {
 		definition := historyTableDefinition(t, test.table)
 		changed := strings.Replace(definition, test.old, test.new, 1)
@@ -671,7 +674,7 @@ func TestHistoryInventoryV6RehashedCurrentRunOrderDamageRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			versions, err := validateSchema(t.Context(), db, false)
-			if err != nil || versions["reviews"] != 13 {
+			if err != nil || versions["reviews"] != 14 {
 				t.Fatal("logical fixture changed canonical physical layout", versions, err)
 			}
 			fk, err := db.QueryContext(t.Context(), `PRAGMA foreign_key_check`)

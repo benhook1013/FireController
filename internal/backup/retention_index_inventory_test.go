@@ -20,8 +20,8 @@ func retentionInventoryIndexNames() []string {
 func assertRetentionIndexInventory(t *testing.T, db *sql.DB, installed bool) {
 	t.Helper()
 	var version string
-	if err := db.QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "13" {
-		t.Fatal("retention indexes must not change reviews v13", version, err)
+	if err := db.QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "14" {
+		t.Fatal("retention indexes must not change reviews v14", version, err)
 	}
 	want := 0
 	if installed {

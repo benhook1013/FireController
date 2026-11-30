@@ -44,7 +44,7 @@ func TestNativeAttemptGrowthRetainsUnrelatedBodiesAndPinnedResponses(t *testing.
 	newPR := nativeAttempt("native-pr-101-attempt", "prepared")
 	mustNativePublish(t, f, NativePublication{Pull: nativePull(101), Attempt: &newPR})
 	var beforeBodies, beforeDetailBytes, beforePages int64
-	if err := f.store.DB().QueryRow(`SELECT count(*),sum(length(CAST(detail AS BLOB))) FROM review_finding_versions`).Scan(&beforeBodies, &beforeDetailBytes); err != nil {
+	if err := f.store.DB().QueryRow(`SELECT (SELECT count(*) FROM review_finding_versions),(SELECT sum(length(CAST(detail AS BLOB))) FROM review_finding_texts)`).Scan(&beforeBodies, &beforeDetailBytes); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.store.DB().QueryRow(`PRAGMA page_count`).Scan(&beforePages); err != nil {
@@ -55,7 +55,7 @@ func TestNativeAttemptGrowthRetainsUnrelatedBodiesAndPinnedResponses(t *testing.
 		mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Attempt: &attempt})
 	}
 	var afterBodies, afterDetailBytes, afterPages, runBodies, unrelatedPullBodies int64
-	if err := f.store.DB().QueryRow(`SELECT count(*),sum(length(CAST(detail AS BLOB))) FROM review_finding_versions`).Scan(&afterBodies, &afterDetailBytes); err != nil {
+	if err := f.store.DB().QueryRow(`SELECT (SELECT count(*) FROM review_finding_versions),(SELECT sum(length(CAST(detail AS BLOB))) FROM review_finding_texts)`).Scan(&afterBodies, &afterDetailBytes); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_run_versions`).Scan(&runBodies); err != nil {

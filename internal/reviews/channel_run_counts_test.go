@@ -151,7 +151,7 @@ func TestChannelRunCountsSchemaEightMigrationAndRestart(t *testing.T) {
 			if err := EnsureSchema(t.Context(), f.store); err != nil {
 				t.Fatal(err)
 			}
-			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "13" {
+			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "14" {
 				t.Fatal("successful retry did not reach current schema", version, err)
 			}
 			var p PullResponse
@@ -341,7 +341,7 @@ func TestChannelRunCountsLegacyElevenValidationAndAtomicTwelveUpgrade(t *testing
 		t.Fatal(err)
 	}
 	var version string
-	if err := f.store.DB().QueryRow("SELECT value FROM metadata WHERE key='schema:reviews'").Scan(&version); err != nil || version != "13" {
+	if err := f.store.DB().QueryRow("SELECT value FROM metadata WHERE key='schema:reviews'").Scan(&version); err != nil || version != "14" {
 		t.Fatal("semantic version not advanced", version, err)
 	}
 	got := assertCurrentSummaryReduction(t, f, 1)

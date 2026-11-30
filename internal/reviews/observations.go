@@ -529,8 +529,8 @@ func validateFinalizedFindings(ctx context.Context, q HistoryQuery, projectID st
 	for _, finding := range current {
 		currentByID[finding.SourceFindingID] = finding
 	}
-	rows, err := q.QueryContext(ctx, `SELECT source_finding_id,title,detail FROM review_finding_versions
-		WHERE project_id=? AND run_version_revision=? AND pull_number=? AND run_id=?`, projectID, version, pullNumber, runID)
+	rows, err := q.QueryContext(ctx, `SELECT f.source_finding_id,t.title,t.detail FROM review_finding_versions f`+historyFindingTextJoin+`
+		WHERE f.project_id=? AND f.run_version_revision=? AND f.pull_number=? AND f.run_id=?`, projectID, version, pullNumber, runID)
 	if err != nil {
 		return err
 	}

@@ -24,6 +24,8 @@ var historyKinds = []historyKind{
 	{"review_retired_memberships", "review_current_retired", []string{"number"}},
 }
 
+const findingTextOrphan = `review_finding_texts.project_id=? AND NOT EXISTS(SELECT 1 FROM review_finding_versions v WHERE v.project_id=review_finding_texts.project_id AND v.run_id=review_finding_texts.run_id AND v.source_finding_id=review_finding_texts.source_finding_id AND v.text_revision=review_finding_texts.text_revision)`
+
 var versionTables = []string{"review_finding_versions", "review_run_versions", "review_attempt_versions", "review_pull_versions"}
 
 type historyReader interface {
@@ -337,6 +339,11 @@ func pruneHistoryProject(ctx context.Context, p *pass, refs historyReferences, p
 		if err := p.delete(ctx, table, table+".project_id=? AND "+versionDelete(refs, table, table, fence, p.dryRun), project); err != nil {
 			return historyFailure("version_delete", err)
 		}
+	}
+	// A finding text row lives while any retained version still names it. A
+	// dry run deletes no versions, so it reports only already orphaned text.
+	if err := p.delete(ctx, "review_finding_texts", findingTextOrphan, project); err != nil {
+		return historyFailure("version_delete", err)
 	}
 	return historyFailure("snapshot_batch", pruneHistorySnapshots(ctx, p, refs, project, fence))
 }

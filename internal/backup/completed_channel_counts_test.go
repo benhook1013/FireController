@@ -74,7 +74,7 @@ func TestCompletedChannelCountsBackupLegacyElevenAndTwelve(t *testing.T) {
 			if err := reviews.EnsureSchema(t.Context(), upgraded); err != nil {
 				t.Fatal("restored derived cache migration", err)
 			}
-			assertCompletedBackupCounts(t, upgraded.DB(), "13", 1)
+			assertCompletedBackupCounts(t, upgraded.DB(), "14", 1)
 			if err := reviews.ValidateCurrentSummaries(t.Context(), upgraded.DB()); err != nil {
 				t.Fatal(err)
 			}

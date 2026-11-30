@@ -191,7 +191,7 @@ func TestReviewHistoryRetentionKeepsNativeAndHostedAuthorityAnchors(t *testing.T
 			return err
 		}
 		runBody := strings.Join(historyRunRecord.body, ",")
-		findBody := strings.Join(append([]string{"pull_number"}, historyFindingColumns...), ",")
+		findBody := strings.Join(append([]string{"pull_number"}, historyFindingDecisionColumns...), ",")
 		for _, rev := range []int64{origin.Revision, finalized, floor.Revision} {
 			if _, err := tx.ExecContext(ctx, "INSERT INTO review_run_versions(project_id,id,version_revision,"+runBody+") SELECT project_id,id,?,"+runBody+" FROM review_run_versions WHERE project_id=? AND id=? AND version_revision=?", rev, f.project, nativeID, start.Revision); err != nil {
 				return err
@@ -226,6 +226,14 @@ func TestReviewHistoryRetentionKeepsNativeAndHostedAuthorityAnchors(t *testing.T
 	var history RunsResponse
 	route := "/pulls/1/runs?view=timeline&snapshot=" + url.QueryEscape(latest.ID)
 	baseline := nativeRead(t, f, route, &history)
+	// A text row that no retained version names is reclaimed; referenced text stays.
+	if _, err = f.store.DB().Exec(`INSERT INTO review_finding_texts VALUES(?,?,'orphan-finding',1,'Orphan','No version names this text','low')`, f.project, nativeID); err != nil {
+		t.Fatal(err)
+	}
+	var textsBefore int
+	if err = f.store.DB().QueryRow(`SELECT count(*) FROM review_finding_texts`).Scan(&textsBefore); err != nil {
+		t.Fatal(err)
+	}
 	cfg := retention.Config{Interval: retention.DefaultInterval, ReviewHistory: retention.DefaultHistory, JobHistory: retention.DefaultHistory, Receipts: retention.DefaultHistory, Diagnostics: retention.DefaultDiagnostics, DryRun: true}
 	dry, skip, err := retention.RunPass(t.Context(), f.store, cfg, now)
 	if err != nil || skip {
@@ -240,6 +248,13 @@ func TestReviewHistoryRetentionKeepsNativeAndHostedAuthorityAnchors(t *testing.T
 		if dry.Deleted[table] != 1 || actual.Deleted[table] != 1 {
 			t.Fatal("expected exactly one dead version+finding", table, dry.Deleted, actual.Deleted)
 		}
+	}
+	var textsAfter, unnamed int
+	if err = f.store.DB().QueryRow(`SELECT count(*),coalesce(sum(NOT EXISTS(SELECT 1 FROM review_finding_versions v WHERE v.project_id=t.project_id AND v.run_id=t.run_id AND v.source_finding_id=t.source_finding_id AND v.text_revision=t.text_revision)),0) FROM review_finding_texts t`).Scan(&textsAfter, &unnamed); err != nil {
+		t.Fatal(err)
+	}
+	if dry.Deleted["review_finding_texts"] != 1 || actual.Deleted["review_finding_texts"] != 1 || textsAfter != textsBefore-1 || unnamed != 0 {
+		t.Fatal("finding text reclaim", dry.Deleted, actual.Deleted, textsBefore, textsAfter, unnamed)
 	}
 	if !bytes.Equal(baseline, nativeRead(t, f, route, &history)) {
 		t.Fatal("retention altered native finalized timeline response")

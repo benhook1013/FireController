@@ -56,7 +56,8 @@ func historyPhysicalFixture(t *testing.T) *apiFixture {
 		if version == 3 {
 			pull = 2
 		}
-		historyPhysicalExec(t, f, `INSERT INTO review_finding_versions VALUES(?,'run-one',?,?,0,'finding-one','Title',?,'medium','accepted','','','','','','','null','null')`, f.project, version, pull, fmt.Sprintf("Detail at version %d", version))
+		historyPhysicalExec(t, f, `INSERT INTO review_finding_texts VALUES(?,'run-one','finding-one',?,'Title',?,'medium')`, f.project, version, fmt.Sprintf("Detail at version %d", version))
+		historyPhysicalExec(t, f, `INSERT INTO review_finding_versions VALUES(?,'run-one',?,?,0,'finding-one',?,'accepted','','','','','','','null','null')`, f.project, version, pull, version)
 	}
 	return f
 }
@@ -94,7 +95,7 @@ func TestHistoryPhysicalSchemaExactVersionsAndHistoricalMembership(t *testing.T)
 	f := historyPhysicalFixture(t)
 	historyPhysicalMemberships(t, f)
 	var schema string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&schema); err != nil || schema != "13" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&schema); err != nil || schema != "14" {
 		t.Fatal("physical declarations changed legacy schema version", schema, err)
 	}
 	var tables int
@@ -131,7 +132,7 @@ func TestHistoryPhysicalSchemaExactVersionsAndHistoricalMembership(t *testing.T)
 		detail        string
 	}{{1, 1, "Detail at version 1"}, {3, 2, "Detail at version 3"}} {
 		var detail string
-		err := f.store.DB().QueryRow(`SELECT f.detail FROM review_run_versions r JOIN review_finding_versions f ON f.project_id=r.project_id AND f.run_id=r.id AND f.run_version_revision=r.version_revision AND f.pull_number=r.pull_number WHERE r.project_id=? AND r.id='run-one' AND r.version_revision=? AND r.pull_number=?`, f.project, test.version, test.pull).Scan(&detail)
+		err := f.store.DB().QueryRow(`SELECT t.detail FROM review_run_versions r JOIN review_finding_versions f ON f.project_id=r.project_id AND f.run_id=r.id AND f.run_version_revision=r.version_revision AND f.pull_number=r.pull_number`+historyFindingTextJoin+` WHERE r.project_id=? AND r.id='run-one' AND r.version_revision=? AND r.pull_number=?`, f.project, test.version, test.pull).Scan(&detail)
 		if err != nil || detail != test.detail {
 			t.Fatal("exact historical finding version lost", detail, err)
 		}

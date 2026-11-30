@@ -82,7 +82,7 @@ func projectionDigest(t *testing.T, f *attemptFixture, snapshot string) string {
 	h := sha256.New()
 	tables := []string{"review_snapshots", "review_pulls", "review_runs", "review_findings", "review_attempts", "review_retired_pulls"}
 	if snapshot == "" {
-		tables = append(tables, "review_workspace", "review_pull_versions", "review_run_versions", "review_finding_versions", "review_attempt_versions", "review_retired_versions", "review_pull_memberships", "review_run_memberships", "review_attempt_memberships", "review_retired_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_retired")
+		tables = append(tables, "review_workspace", "review_pull_versions", "review_run_versions", "review_finding_versions", "review_finding_texts", "review_attempt_versions", "review_retired_versions", "review_pull_memberships", "review_run_memberships", "review_attempt_memberships", "review_retired_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_retired")
 	}
 	for _, table := range tables {
 		query, args := "SELECT * FROM "+table+" WHERE project_id=?", []any{attemptProject}

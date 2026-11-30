@@ -234,7 +234,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 3, "project_tracking": 1, "jobs": 9, "inbox": 2, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 13, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 3, "project_tracking": 1, "jobs": 9, "inbox": 2, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_hosted_submission_evidence": {"review_hosted_submission_evidence", 1, "attempt_id project_id head_sha trigger_id submitted_at observed_at"},
 
@@ -319,6 +319,7 @@ var tables = map[string]tableVersion{
 	"review_pull_versions":         {"reviews", 4, "project_id number version_revision title state head_sha base_ref base_sha ci_state mergeability complete run_count attempt_count recent_runs_json latest_attempts_json"},
 	"review_run_versions":          {"reviews", 4, "project_id id version_revision pull_number source source_run_id channel head_sha reviewer scope outcome attributable complete started_at finished_at found accepted routed finalized fixed coverage_limits_json"},
 	"review_finding_versions":      {"reviews", 4, "project_id run_id run_version_revision pull_number position source_finding_id title detail severity disposition decision_reason actor decided_at fix_sha proof_note resolved_at route_json"},
+	"review_finding_texts":         {"reviews", 14, "project_id run_id source_finding_id text_revision title detail severity"},
 	"review_attempt_versions":      {"reviews", 4, "project_id source source_attempt_id version_revision pull_number channel head_sha state started_at finished_at duration_seconds source_run_id trigger_id provider_review_id"},
 	"review_retired_versions":      {"reviews", 4, "project_id number version_revision reason"},
 	"review_pull_memberships":      {"reviews", 4, "project_id number start_revision end_revision version_revision position"},
@@ -604,14 +605,14 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || (version < 1 || version > 6) {
 		return nil, invalid()
 	}
-	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 129`)
+	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 257`)
 	if err != nil {
 		return nil, invalid()
 	}
 	actual := map[string]bool{}
 	for rows.Next() {
 		var name string
-		if rows.Scan(&name) != nil || len(actual) >= 128 {
+		if rows.Scan(&name) != nil || len(actual) >= 256 {
 			rows.Close()
 			return nil, invalid()
 		}
@@ -883,6 +884,9 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 		if name == "review_finding_versions" && versions["reviews"] >= 13 {
 			columns += " operational_proof_json"
+		}
+		if name == "review_finding_versions" && versions["reviews"] >= 14 {
+			columns = "project_id run_id run_version_revision pull_number position source_finding_id text_revision disposition decision_reason actor decided_at fix_sha proof_note resolved_at route_json operational_proof_json"
 		}
 		if name == "review_pull_versions" && versions["reviews"] >= 11 {
 			columns += " metadata_json delivery_selected"
@@ -1656,6 +1660,9 @@ func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) 
 			expected = reviews.HistoryReadViewSQLV12()
 		}
 		if reviewVersion >= 13 {
+			expected = reviews.HistoryReadViewSQLV13()
+		}
+		if reviewVersion >= 14 {
 			expected = reviews.HistoryReadViewSQL()
 		}
 	}
@@ -1729,9 +1736,12 @@ func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version in
 		definitions = reviews.HistorySchemaSQLV12()
 	}
 	if version >= 13 {
-		definitions = reviews.HistorySchemaSQL()
+		definitions = reviews.HistorySchemaSQLV13()
 	}
 	expectedTables, expectedObjects := 13, 22
+	if version >= 14 {
+		definitions = reviews.HistorySchemaSQL()
+	}
 	if version >= 5 {
 		if version >= 9 {
 			definitions = append(definitions, reviews.CurrentSummarySchemaSQL()...)
@@ -1747,6 +1757,9 @@ func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version in
 	if version >= 11 || version == 10 && hasHostedDiscovery {
 		definitions = append(definitions, reviews.ExternalHostedSchemaSQL()...)
 		expectedTables, expectedObjects = 17, 29
+	}
+	if version >= 14 {
+		expectedTables, expectedObjects = expectedTables+1, expectedObjects+1 // review_finding_texts
 	}
 	if hasSnapshotReferenceIndexes {
 		definitions = append(definitions, reviews.SnapshotReferenceIndexSchemaSQL()...)
@@ -2099,6 +2112,15 @@ func validateForeignKeys(ctx context.Context, db sqlReader, table string) error 
 		}
 		if present {
 			expected[canonicalFK("review_operations", "intent_predecessor_id", "id", "NO ACTION")]++
+		}
+	}
+	if table == "review_finding_versions" {
+		var split bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_finding_texts')`).Scan(&split); err != nil {
+			return invalid()
+		}
+		if split {
+			expected[canonicalFK("review_finding_texts", "project_id,run_id,source_finding_id,text_revision", "project_id,run_id,source_finding_id,text_revision", "NO ACTION")]++
 		}
 	}
 	for _, key := range canonicalForeignKeys[table] {

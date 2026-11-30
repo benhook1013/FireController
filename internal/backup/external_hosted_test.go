@@ -69,7 +69,7 @@ func TestExternalHostedCanonicalBackupAndInactiveRestore(t *testing.T) {
 	}
 	var detail, head string
 	var finalized, hosted int
-	if err = db.QueryRow(`SELECT detail FROM review_finding_versions WHERE source_finding_id='github-comment-1'`).Scan(&detail); err != nil || detail != "Literal retained provider detail" {
+	if err = db.QueryRow(`SELECT detail FROM review_finding_texts WHERE source_finding_id='github-comment-1'`).Scan(&detail); err != nil || detail != "Literal retained provider detail" {
 		t.Fatal(detail, err)
 	}
 	if err = db.QueryRow(`SELECT head_sha,finalized FROM review_run_versions WHERE source='github-hosted-observer'`).Scan(&head, &finalized); err != nil || head != strings.Repeat("c", 40) || finalized != 0 {

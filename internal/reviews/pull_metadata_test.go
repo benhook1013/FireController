@@ -168,7 +168,7 @@ func TestPullMetadataSchema6UpgradePreservesIdentityAndOldFacts(t *testing.T) {
 	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='instance_id'`).Scan(&nextInstance)
 	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='signing_key'`).Scan(&nextSigning)
 	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version)
-	if version != "13" || instance != nextInstance || signing != nextSigning {
+	if version != "14" || instance != nextInstance || signing != nextSigning {
 		t.Fatal("migration changed identity/version")
 	}
 	if after := metadataLegacyRows(t, f); !reflect.DeepEqual(before, after) {
@@ -252,8 +252,22 @@ func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 	}
 	names.Close()
 	result := map[string]string{}
+	split := false
 	for _, table := range tables {
-		rows, err := f.store.DB().Query(`SELECT * FROM "` + table + `" ORDER BY rowid`)
+		split = split || table == "review_finding_texts"
+	}
+	for _, table := range tables {
+		if table == "review_finding_texts" {
+			continue // Compared through the logical finding rows below.
+		}
+		query := `SELECT * FROM "` + table + `" ORDER BY rowid`
+		if table == "review_finding_versions" && split {
+			// The text split is physical only: compare each version's full logical value.
+			query = `SELECT f.project_id,f.run_id,f.run_version_revision,f.pull_number,f.position,f.source_finding_id,t.title,t.detail,t.severity,f.disposition,f.decision_reason,f.actor,f.decided_at,f.fix_sha,f.proof_note,f.resolved_at,f.route_json,f.operational_proof_json FROM review_finding_versions f` + historyFindingTextJoin + ` ORDER BY f.project_id,f.run_id,f.run_version_revision,f.position`
+		} else if table == "review_finding_versions" {
+			query = `SELECT * FROM review_finding_versions ORDER BY project_id,run_id,run_version_revision,position`
+		}
+		rows, err := f.store.DB().Query(query)
 		if err != nil {
 			t.Fatal(err)
 		}

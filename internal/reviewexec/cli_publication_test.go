@@ -2,6 +2,7 @@ package reviewexec
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -391,9 +392,9 @@ func TestPublishEvidenceReplayRejectsChangedAndHistoricalOnlyNativeSources(t *te
 			var err error
 			switch mode {
 			case "text":
-				_, err = f.store.DB().Exec(`UPDATE review_finding_versions SET detail='replaced' WHERE project_id=? AND run_id=? AND run_version_revision=?`, attemptProject, runID, version)
+				_, err = f.store.DB().Exec(`UPDATE review_finding_texts SET detail='replaced' WHERE project_id=? AND run_id=? AND text_revision<=?`, attemptProject, runID, version)
 			case "finding-id":
-				_, err = f.store.DB().Exec(`UPDATE review_finding_versions SET source_finding_id='replaced' WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, attemptProject, runID, version)
+				err = replaceFindingIdentity(f.store.DB(), runID, version, "replaced")
 			case "head":
 				_, err = f.store.DB().Exec(`UPDATE review_run_versions SET head_sha=? WHERE project_id=? AND id=? AND version_revision=?`, strings.Repeat("9", 40), attemptProject, runID, version)
 			case "counts":
@@ -466,4 +467,16 @@ func TestPublishEvidenceOversizedDetailRollsBackInitialProjection(t *testing.T) 
 	if receipt != (reviews.Receipt{}) || adjudicationState(t, f, a) != before || projectionDigest(t, f, "") != projection {
 		t.Fatal("oversized initial publication committed partial projection/event effects")
 	}
+}
+
+// replaceFindingIdentity rewrites one retained finding identity together with a
+// text row under that identity, so the fixture keeps referential integrity.
+func replaceFindingIdentity(db *sql.DB, runID string, version int64, identity string) error {
+	if _, err := db.Exec(`INSERT OR IGNORE INTO review_finding_texts(project_id,run_id,source_finding_id,text_revision,title,detail,severity)
+ SELECT t.project_id,t.run_id,?,t.text_revision,t.title,t.detail,t.severity FROM review_finding_versions f JOIN review_finding_texts t ON t.project_id=f.project_id AND t.run_id=f.run_id AND t.source_finding_id=f.source_finding_id AND t.text_revision=f.text_revision
+ WHERE f.project_id=? AND f.run_id=? AND f.run_version_revision=? AND f.position=0`, identity, attemptProject, runID, version); err != nil {
+		return err
+	}
+	_, err := db.Exec(`UPDATE review_finding_versions SET source_finding_id=? WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, identity, attemptProject, runID, version)
+	return err
 }
