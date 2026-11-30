@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	stdhash "hash"
 	"log/slog"
 	"slices"
 	"strings"
@@ -147,24 +148,48 @@ func (e *Engine) requireAutomaticOperation(ctx context.Context, tx *sql.Tx, o Op
 	return nil
 }
 
-const automaticCurrentRunsBasisQuery = `SELECT v.id,v.channel,v.head_sha,v.complete,v.finalized,v.found,v.accepted,v.routed,v.fixed FROM review_current_runs c JOIN review_run_memberships m ON m.project_id=c.project_id AND m.id=c.id AND m.start_revision=c.start_revision JOIN review_run_versions v ON v.project_id=m.project_id AND v.id=m.id AND v.version_revision=m.version_revision WHERE c.project_id=? AND c.pull_number=? AND v.channel='hosted' AND v.outcome='completed' ORDER BY v.id LIMIT 10001`
-const automaticCurrentFindingsBasisQuery = `SELECT f.run_id,f.source_finding_id,f.disposition,f.fix_sha,f.proof_note,f.route_json FROM review_current_runs c JOIN review_run_memberships m ON m.project_id=c.project_id AND m.id=c.id AND m.start_revision=c.start_revision JOIN review_finding_versions f ON f.project_id=m.project_id AND f.run_id=m.id AND f.run_version_revision=m.version_revision WHERE c.project_id=? AND c.pull_number=? ORDER BY f.run_id,f.position LIMIT 10001`
+// These are physical reads only. The per-PR intent digest frames their rows with
+// stable fact labels (automaticBasisFacts), so query wording, join order and
+// index hints can change without changing any retained digest.
+const automaticCurrentRunsBasisQuery = `SELECT v.id,v.channel,v.head_sha,v.complete,v.finalized,v.found,v.accepted,v.routed,v.fixed FROM review_current_runs c CROSS JOIN review_run_memberships m ON m.project_id=c.project_id AND m.id=c.id AND m.start_revision=c.start_revision CROSS JOIN review_run_versions v ON v.project_id=m.project_id AND v.id=m.id AND v.version_revision=m.version_revision WHERE c.project_id=? AND c.pull_number=? AND v.channel='hosted' AND v.outcome='completed' ORDER BY v.id LIMIT 10001`
+const automaticCurrentFindingsBasisQuery = `SELECT f.run_id,f.source_finding_id,f.disposition,f.fix_sha,f.proof_note,f.route_json FROM review_current_runs c CROSS JOIN review_run_memberships m ON m.project_id=c.project_id AND m.id=c.id AND m.start_revision=c.start_revision CROSS JOIN review_finding_versions f ON f.project_id=m.project_id AND f.run_id=m.id AND f.run_version_revision=m.version_revision WHERE c.project_id=? AND c.pull_number=? ORDER BY f.run_id,f.position LIMIT 10001`
+const automaticAdjudicationBasisQuery = `SELECT a.evidence_id,a.revision FROM review_operations o CROSS JOIN review_execution_evidence e ON e.operation_id=o.id AND e.project_id=o.project_id CROSS JOIN review_adjudication_state a ON a.evidence_id=e.id AND a.project_id=e.project_id WHERE o.project_id=? AND o.pull_number=? AND (o.channel='hosted' OR json_array_length(json_extract(e.body_json,'$.capture.review.Findings'))>0) ORDER BY a.evidence_id LIMIT 10001`
 
-const automaticAdjudicationBasisQuery = `SELECT a.evidence_id,a.revision FROM review_adjudication_state a JOIN review_execution_evidence e ON e.id=a.evidence_id AND e.project_id=a.project_id JOIN review_operations o ON o.id=e.operation_id AND o.project_id=e.project_id WHERE a.project_id=? AND o.pull_number=? AND (o.channel='hosted' OR json_array_length(json_extract(e.body_json,'$.capture.review.Findings'))>0) ORDER BY a.evidence_id LIMIT 10001`
-const automaticTargetAdjudicationQuery = `SELECT a.evidence_id,a.revision FROM review_operations o CROSS JOIN review_execution_evidence e ON e.operation_id=o.id AND e.project_id=o.project_id CROSS JOIN review_adjudication_state a ON a.evidence_id=e.id AND a.project_id=e.project_id WHERE o.project_id=? AND o.pull_number=? AND (o.channel='hosted' OR json_array_length(json_extract(e.body_json,'$.capture.review.Findings'))>0) ORDER BY a.evidence_id LIMIT 10001`
+// automaticIntentDigestVersion frames every per-PR intent digest. Change it only
+// when the set or meaning of digested facts changes: every retained digest then
+// stops matching and each queued PR with open rounds becomes a new intent.
+const automaticIntentDigestVersion = "fc.automatic-intent-digest/v2"
 
-// Query text remains part of the retained intent digest. Pin only physical join
-// order for current-reference and adjudication reads; never replace the digest input.
-func automaticBasisQuery(query string, pinJoins bool) string {
-	for _, channel := range []string{"hosted", "cli"} {
-		if query == strings.ReplaceAll(automaticAdjudicationBasisQuery, "'hosted'", "'"+channel+"'") {
-			return strings.ReplaceAll(automaticTargetAdjudicationQuery, "'hosted'", "'"+channel+"'")
-		}
+type automaticBasisFact struct {
+	label string
+	query string
+	args  []any
+}
+
+// automaticBasisFacts lists the semantic facts behind one PR/channel intent.
+// Labels, not SQL text, identify each fact in the digest.
+func automaticBasisFacts(project string, pull int64, channel string, basisRevision int64, hasWorkspace bool) []automaticBasisFact {
+	lane := func(query string) string { return strings.ReplaceAll(query, "'hosted'", "'"+channel+"'") }
+	facts := []automaticBasisFact{
+		// The channel's semantic basis revision replaces the shared scheduling
+		// revision, so changing only the other channel does not recreate an intent.
+		{"scheduling", `SELECT ?,automatic_` + channel + ` FROM review_scheduling WHERE project_id=?`, []any{basisRevision, project}},
+		{"execution_config_revision", `SELECT revision FROM review_execution_config WHERE project_id=? ORDER BY revision DESC LIMIT 1`, []any{project}},
+		{"policy_config_revision", `SELECT revision FROM review_policy_config WHERE project_id=? ORDER BY revision DESC LIMIT 1`, []any{project}},
+		{"pull_scheduling", `SELECT revision,paused,reason FROM review_pull_scheduling WHERE project_id=? AND pull_number=?`, []any{project, pull}},
+		{"round_control", `SELECT epoch,grant_revision,closed,minimum,maximum,maximum_unbounded,used,dry,tapered FROM review_round_controls WHERE project_id=? AND pull_number=? AND channel=?`, []any{project, pull, channel}},
+		{"adjudication", lane(automaticAdjudicationBasisQuery), []any{project, pull}},
+		{"finding_routes", `SELECT id,revision,state,disposition,has_fix FROM review_finding_routes WHERE project_id=? AND (source_pull_number=? OR target_pull_number=?) ORDER BY id LIMIT 10001`, []any{project, pull, pull}},
+		{"adoption_obligations", `SELECT o.id,o.revision,o.status FROM review_adoption_targets t JOIN review_adoption_obligations o ON o.id=t.obligation_id AND o.project_id=t.project_id WHERE t.project_id=? AND t.pull_number=? ORDER BY o.id LIMIT 10001`, []any{project, pull}},
 	}
-	if pinJoins {
-		return strings.ReplaceAll(query, " JOIN ", " CROSS JOIN ")
+	if hasWorkspace {
+		facts = append(facts,
+			automaticBasisFact{"current_pull", `SELECT p.state,p.head_sha,p.base_ref,p.base_sha,json_extract(p.metadata_json,'$.is_draft') FROM review_current_pulls c JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision JOIN review_pull_versions p ON p.project_id=m.project_id AND p.number=m.number AND p.version_revision=m.version_revision WHERE c.project_id=? AND c.number=?`, []any{project, pull}},
+			automaticBasisFact{"current_runs", lane(automaticCurrentRunsBasisQuery), []any{project, pull}},
+			automaticBasisFact{"current_findings", automaticCurrentFindingsBasisQuery, []any{project, pull}},
+		)
 	}
-	return query
+	return facts
 }
 
 // The semantic digest excludes projection revisions, observation timestamps,
@@ -196,88 +221,22 @@ func automaticPullBasisChannel(ctx context.Context, tx *sql.Tx, project string, 
 }
 
 func automaticPullBasisAtRevision(ctx context.Context, tx *sql.Tx, project string, pull int64, channel string, basisRevision int64) (string, error) {
-	h := sha256.New()
-	appendRows := func(query string, pinJoins bool, args ...any) error {
-		if channel == "cli" {
-			query = strings.ReplaceAll(query, "revision,automatic_hosted", "revision,automatic_cli")
-		}
-		h.Write([]byte(query))
-		h.Write([]byte{0})
-		rows, err := tx.QueryContext(ctx, automaticBasisQuery(query, pinJoins), args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		cols, err := rows.Columns()
-		if err != nil {
-			return err
-		}
-		count := 0
-		for rows.Next() {
-			count++
-			if count > 10000 {
-				return automaticProjectStateFailure("overloaded", "Automatic scheduling needs a narrower retained review scope.", 503)
-			}
-			values := make([]any, len(cols))
-			ptrs := make([]any, len(cols))
-			for i := range values {
-				ptrs[i] = &values[i]
-			}
-			if err = rows.Scan(ptrs...); err != nil {
-				return err
-			}
-			for i, v := range values {
-				if b, ok := v.([]byte); ok {
-					values[i] = string(b)
-				}
-			}
-			// Keep the original query label and JSON framing. Only the
-			// channel's semantic revision differs after a relevant write.
-			if query == `SELECT revision,automatic_`+channel+` FROM review_scheduling WHERE project_id=?` {
-				values[0] = basisRevision
-			}
-			b, err := json.Marshal(values)
-			if err != nil {
-				return err
-			}
-			h.Write(b)
-			h.Write([]byte{'\n'})
-		}
-		if err = rows.Err(); err != nil {
-			return err
-		}
-		return rows.Close()
-	}
-	queries := []struct {
-		sql  string
-		args []any
-	}{
-		{`SELECT revision,automatic_hosted FROM review_scheduling WHERE project_id=?`, []any{project}},
-		{`SELECT revision FROM review_execution_config WHERE project_id=? ORDER BY revision DESC LIMIT 1`, []any{project}},
-		{`SELECT revision FROM review_policy_config WHERE project_id=? ORDER BY revision DESC LIMIT 1`, []any{project}},
-		{`SELECT revision,paused,reason FROM review_pull_scheduling WHERE project_id=? AND pull_number=?`, []any{project, pull}},
-		{`SELECT epoch,grant_revision,closed,minimum,maximum,maximum_unbounded,used,dry,tapered FROM review_round_controls WHERE project_id=? AND pull_number=? AND channel='` + channel + `'`, []any{project, pull}},
-		{strings.ReplaceAll(automaticAdjudicationBasisQuery, "'hosted'", "'"+channel+"'"), []any{project, pull}},
-		{`SELECT id,revision,state,disposition,has_fix FROM review_finding_routes WHERE project_id=? AND (source_pull_number=? OR target_pull_number=?) ORDER BY id LIMIT 10001`, []any{project, pull, pull}},
-		{`SELECT o.id,o.revision,o.status FROM review_adoption_targets t JOIN review_adoption_obligations o ON o.id=t.obligation_id AND o.project_id=t.project_id WHERE t.project_id=? AND t.pull_number=? ORDER BY o.id LIMIT 10001`, []any{project, pull}},
-	}
-	for _, q := range queries {
-		if err := appendRows(q.sql, false, q.args...); err != nil {
-			return "", err
-		}
+	if !validChannel(channel) {
+		return "", invalid()
 	}
 	var hasWorkspace bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='review_current_pulls' AND type='table')`).Scan(&hasWorkspace); err != nil {
 		return "", err
 	}
-	if hasWorkspace {
-		if err := appendRows(`SELECT p.state,p.head_sha,p.base_ref,p.base_sha,json_extract(p.metadata_json,'$.is_draft') FROM review_current_pulls c JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision JOIN review_pull_versions p ON p.project_id=m.project_id AND p.number=m.number AND p.version_revision=m.version_revision WHERE c.project_id=? AND c.number=?`, false, project, pull); err != nil {
-			return "", err
-		}
-		if err := appendRows(strings.ReplaceAll(automaticCurrentRunsBasisQuery, "'hosted'", "'"+channel+"'"), true, project, pull); err != nil {
-			return "", err
-		}
-		if err := appendRows(automaticCurrentFindingsBasisQuery, true, project, pull); err != nil {
+	h := sha256.New()
+	h.Write([]byte(automaticIntentDigestVersion))
+	h.Write([]byte{0})
+	// Retained intents are matched by PR and digest only, so the channel itself
+	// must separate Hosted and CLI digests.
+	h.Write([]byte("channel\x00" + channel))
+	h.Write([]byte{0})
+	for _, fact := range automaticBasisFacts(project, pull, channel, basisRevision, hasWorkspace) {
+		if err := appendAutomaticBasisFact(ctx, tx, h, fact); err != nil {
 			return "", err
 		}
 	}
@@ -285,9 +244,56 @@ func automaticPullBasisAtRevision(ctx context.Context, tx *sql.Tx, project strin
 	if err != nil {
 		return "", err
 	}
+	h.Write([]byte("dependencies"))
+	h.Write([]byte{0})
 	h.Write([]byte(encoded(dependencies)))
-
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func appendAutomaticBasisFact(ctx context.Context, tx *sql.Tx, h stdhash.Hash, fact automaticBasisFact) error {
+	h.Write([]byte(fact.label))
+	h.Write([]byte{0})
+	rows, err := tx.QueryContext(ctx, fact.query, fact.args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	count := 0
+	for rows.Next() {
+		count++
+		if count > 10000 {
+			return automaticProjectStateFailure("overloaded", "Automatic scheduling needs a narrower retained review scope.", 503)
+		}
+		values := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range values {
+			ptrs[i] = &values[i]
+		}
+		if err = rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		for i, v := range values {
+			if b, ok := v.([]byte); ok {
+				values[i] = string(b)
+			}
+		}
+		b, err := json.Marshal(values)
+		if err != nil {
+			return err
+		}
+		h.Write(b)
+		h.Write([]byte{'\n'})
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	// Terminate the fact so rows cannot drift into the next label.
+	h.Write([]byte{0})
+	return rows.Close()
 }
 
 // Only a source-owned retained parent chain supplies dependency identity.

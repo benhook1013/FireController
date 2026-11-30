@@ -2,7 +2,9 @@ package reviewexec
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"strings"
@@ -15,10 +17,7 @@ import (
 func TestSchedulingAutomaticWorkspaceBasisUsesTargetFirstCurrentReferences(t *testing.T) {
 	f := frontFixture(t)
 	for _, query := range []string{automaticCurrentRunsBasisQuery, automaticCurrentFindingsBasisQuery} {
-		if automaticBasisQuery(query, false) != query {
-			t.Fatal("ordinary query text changed")
-		}
-		rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+automaticBasisQuery(query, true), attemptProject, 2)
+		rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, attemptProject, 2)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -45,6 +44,81 @@ func TestSchedulingAutomaticWorkspaceBasisUsesTargetFirstCurrentReferences(t *te
 				t.Fatal("basis walks unrelated historical versions", plan)
 			}
 		}
+	}
+}
+
+// The ordinary-join form of the adjudication read, kept only as the row reference
+// for the target-first physical query.
+const logicalAdjudicationBasisQuery = `SELECT a.evidence_id,a.revision FROM review_adjudication_state a JOIN review_execution_evidence e ON e.id=a.evidence_id AND e.project_id=a.project_id JOIN review_operations o ON o.id=e.operation_id AND o.project_id=e.project_id WHERE a.project_id=? AND o.pull_number=? AND (o.channel='hosted' OR json_array_length(json_extract(e.body_json,'$.capture.review.Findings'))>0) ORDER BY a.evidence_id LIMIT 10001`
+
+// Digest v2 frames rows by fact label. Rewording a read that returns the same
+// rows must keep the digest; a changed label or digest version must not.
+func TestSchedulingAutomaticDigestIgnoresQueryWording(t *testing.T) {
+	f := frontFixture(t)
+	digest := func(version string, edit func([]automaticBasisFact)) string {
+		t.Helper()
+		var sum string
+		err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			h := sha256.New()
+			h.Write([]byte(version))
+			h.Write([]byte{0})
+			facts := automaticBasisFacts(attemptProject, 2, "hosted", 1, true)
+			edit(facts)
+			for _, fact := range facts {
+				if err := appendAutomaticBasisFact(ctx, tx, h, fact); err != nil {
+					return err
+				}
+			}
+			sum = hex.EncodeToString(h.Sum(nil))
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sum
+	}
+	same := func([]automaticBasisFact) {}
+	base := digest(automaticIntentDigestVersion, same)
+	reworded := digest(automaticIntentDigestVersion, func(facts []automaticBasisFact) {
+		for i := range facts {
+			facts[i].query = strings.ReplaceAll(facts[i].query, " CROSS JOIN ", " JOIN ")
+			facts[i].query = strings.Replace(facts[i].query, "SELECT ", "SELECT /* reworded */ ", 1)
+			if facts[i].label == "adjudication" {
+				facts[i].query = logicalAdjudicationBasisQuery
+			}
+		}
+	})
+	if reworded != base {
+		t.Fatal("query wording changed the intent digest")
+	}
+	relabeled := digest(automaticIntentDigestVersion, func(facts []automaticBasisFact) { facts[0].label = "scheduling-renamed" })
+	if relabeled == base {
+		t.Fatal("fact label does not frame the intent digest")
+	}
+	if digest("fc.automatic-intent-digest/v1", same) == base {
+		t.Fatal("digest version does not frame the intent digest")
+	}
+	var full string
+	if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		full, err = automaticPullBasisAtRevision(ctx, tx, attemptProject, 2, "hosted", 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(full) != 64 {
+		t.Fatal("pull basis is not a sha256 digest", full)
+	}
+	var cli string
+	if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		cli, err = automaticPullBasisAtRevision(ctx, tx, attemptProject, 2, "cli", 1)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cli == full {
+		t.Fatal("Hosted and CLI share one intent digest")
 	}
 }
 
@@ -344,8 +418,8 @@ func TestAutomaticAdjudicationBasisUsesTargetFirstEquivalentRows(t *testing.T) {
 		return out
 	}
 	for _, lane := range []string{"hosted", "cli"} {
-		original := strings.ReplaceAll(automaticAdjudicationBasisQuery, "'hosted'", "'"+lane+"'")
-		physical := automaticBasisQuery(original, false)
+		original := strings.ReplaceAll(logicalAdjudicationBasisQuery, "'hosted'", "'"+lane+"'")
+		physical := strings.ReplaceAll(automaticAdjudicationBasisQuery, "'hosted'", "'"+lane+"'")
 		want, got := read(original), read(physical)
 		if fmt.Sprint(got) != fmt.Sprint(want) || len(got) != 3 {
 			t.Fatal("changed rows/order/other-lane finding coverage", lane, want, got)
