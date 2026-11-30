@@ -284,6 +284,9 @@ type runChoice struct {
 	number        int64
 	head          string
 	expectedHeld  bool
+	// automaticBasisRevision is the channel basis revision an automatic
+	// selection started from; zero for explicit selections.
+	automaticBasisRevision int64
 }
 
 // retryRunSelectionLocal retains completed source reads while only retrying
@@ -330,9 +333,15 @@ func retryRunSelectionRead(ctx context.Context, local func() error) error {
 
 func (e *Engine) chooseRun(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader) (runChoice, error) {
 	var automatic bool
+	var basisRevision int64
 	err := retryRunSelectionRead(ctx, func() error {
 		return e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			return tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id=?)`, r.ProjectID, r.ID).Scan(&automatic)
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id=?)`, r.ProjectID, r.ID).Scan(&automatic); err != nil || !automatic {
+				return err
+			}
+			var err error
+			basisRevision, err = automaticChannelBasisRevision(ctx, tx, r.ProjectID, r.Channel)
+			return err
 		})
 	})
 	if err != nil {
@@ -342,7 +351,9 @@ func (e *Engine) chooseRun(ctx context.Context, r Run, repo int64, c Configurati
 	if automatic {
 		budget = e.selection.automatic
 	}
-	return e.chooseRunWithBudget(ctx, r, repo, c, reader, budget)
+	choice, err := e.chooseRunWithBudget(ctx, r, repo, c, reader, budget)
+	choice.automaticBasisRevision = basisRevision
+	return choice, err
 }
 
 // chooseRunWithBudget applies the budget's wall, if any, around one scan.
@@ -930,8 +941,18 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 						resultErr = err
 						return
 					}
-					if reason != "selection_changed" {
-						resultErr = e.settleAutomaticBasis(ctx, tx, r, pull)
+					settle := reason != "selection_changed"
+					if settle && choice.automaticBasisRevision != 0 {
+						// Retain an older result and any selected child as history,
+						// but never mark a lane rearmed during this selection served.
+						var current int64
+						current, resultErr = automaticChannelBasisRevision(ctx, tx, r.ProjectID, r.Channel)
+						settle = resultErr == nil && current == choice.automaticBasisRevision
+					}
+					if settle {
+						// A repository mismatch proves no new source facts: keep the
+						// original suppression only if the accepted basis is still current.
+						resultErr = e.settleAutomaticBasis(ctx, tx, r, pull, pull == 0 && reason == "repository_changed")
 					}
 				}
 				if automaticProjectRefused(resultErr) {

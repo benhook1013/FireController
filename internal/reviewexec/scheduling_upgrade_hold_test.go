@@ -40,7 +40,7 @@ func TestStackedReviewUpgradeRetainsOldHoldAndAllowsGuardedSelection(t *testing.
 				if err != nil {
 					return err
 				}
-				return f.e.settleAutomaticBasis(ctx, tx, held, 0)
+				return f.e.settleAutomaticBasis(ctx, tx, held, 0, false)
 			})
 			if err != nil {
 				t.Fatal(err)
