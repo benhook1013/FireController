@@ -133,7 +133,8 @@ func (e *Engine) enqueueRunHTTP(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	if err = operationResponseDeadline(w, seconds); err != nil {
+	responseDeadline := operationResultWriteDeadline(seconds)
+	if err = operationResponseDeadlineAt(w, responseDeadline); err != nil {
 		core.WriteError(w, err)
 		return
 	}
@@ -168,7 +169,7 @@ func (e *Engine) enqueueRunHTTP(w http.ResponseWriter, r *http.Request) {
 			if state.Operation != nil {
 				state.Operation.Wait = operationWaitForResponse(state.Operation.Wait, state.Operation.Channel, r.Header.Get(operationWaitHeader))
 			}
-			e.queuedRunResponseHeader(w, r, scope, state)
+			e.queuedRunResponseHeader(w, r, scope, state, responseDeadline)
 			core.WriteJSON(w, http.StatusOK, state)
 			return
 		}
@@ -198,7 +199,8 @@ func (e *Engine) readRunHTTP(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	if err = operationResponseDeadline(w, seconds); err != nil {
+	responseDeadline := operationResultWriteDeadline(seconds)
+	if err = operationResponseDeadlineAt(w, responseDeadline); err != nil {
 		core.WriteError(w, err)
 		return
 	}
@@ -215,7 +217,7 @@ func (e *Engine) readRunHTTP(w http.ResponseWriter, r *http.Request) {
 	if state.Operation != nil {
 		state.Operation.Wait = operationWaitForResponse(state.Operation.Wait, state.Operation.Channel, r.Header.Get(operationWaitHeader))
 	}
-	e.queuedRunResponseHeader(w, r, scope, state)
+	e.queuedRunResponseHeader(w, r, scope, state, responseDeadline)
 	core.WriteJSON(w, http.StatusOK, state)
 }
 

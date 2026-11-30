@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 )
@@ -25,11 +26,32 @@ type queuedReservation struct {
 // admission authority. Drift or unavailable facts omit the header, not the
 // original response/receipt. The exact operation is reauthorized and compared
 // with the response revision before consulting any current scheduling facts.
+// queuedDiagnosticBudget bounds the optional queued diagnostic headers. They
+// never delay or replace the retained result itself.
+const queuedDiagnosticBudget = 250 * time.Millisecond
+
 func (e *Engine) queuedResponseHeader(w http.ResponseWriter, r *http.Request, scope core.Scope, id, state, channel string, revision int64) {
+	e.queuedResponseHeaderBefore(w, r, scope, id, state, channel, revision, time.Time{})
+}
+
+func (e *Engine) queuedResponseHeaderBefore(w http.ResponseWriter, r *http.Request, scope core.Scope, id, state, channel string, revision int64, responseDeadline time.Time) {
 	if state != "queued" {
 		return
 	}
-	cause, reservation := e.queuedDiagnosticDetails(r.Context(), scope, id, revision)
+	deadline := time.Now().Add(queuedDiagnosticBudget)
+	if !responseDeadline.IsZero() {
+		// SetWriteDeadline bounds the socket, not the request context.
+		// Leave a separate window for encoding and writing the retained result.
+		if latest := responseDeadline.Add(-queuedDiagnosticBudget); latest.Before(deadline) {
+			deadline = latest
+		}
+	}
+	if !deadline.After(time.Now()) {
+		return
+	}
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
+	cause, reservation := e.queuedDiagnosticDetails(ctx, scope, id, revision)
 	if (cause == "cli_quota_wait" || cause == "queue_order" && channel == "cli") && r.Header.Get(operationWaitHeader) != "2" && r.Header.Get(operationWaitHeader) != "3" && r.Header.Get(operationWaitHeader) != "4" && r.Header.Get(operationWaitHeader) != "6" {
 		cause = "awaiting_scheduler"
 	}
@@ -200,10 +222,10 @@ func queuedReservationHolder(ctx context.Context, tx *sql.Tx, waiting Operation,
 func reservationLiveState(state string) bool {
 	return state == "preparing" || state == "posting" || state == "active" || state == "uncertain"
 }
-func (e *Engine) queuedRunResponseHeader(w http.ResponseWriter, r *http.Request, scope core.Scope, state RunState) {
+func (e *Engine) queuedRunResponseHeader(w http.ResponseWriter, r *http.Request, scope core.Scope, state RunState, responseDeadline time.Time) {
 	if state.Operation != nil {
 		o := state.Operation
-		e.queuedResponseHeader(w, r, scope, o.ID, o.State, o.Channel, o.Revision)
+		e.queuedResponseHeaderBefore(w, r, scope, o.ID, o.State, o.Channel, o.Revision, responseDeadline)
 		e.deploymentResponseHeader(w)
 	}
 }
