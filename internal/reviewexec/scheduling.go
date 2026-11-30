@@ -235,9 +235,6 @@ func (e *Engine) ReadScheduling(ctx context.Context, scope core.Scope) (Scheduli
 				return configErr
 			}
 		} else {
-			if validateConfigurationShape(c) != nil {
-				return schedulingUnavailable()
-			}
 			for _, pull := range c.Queue {
 				p, err := readPullScheduling(ctx, tx, scope.ProjectID, pull)
 				if err != nil {

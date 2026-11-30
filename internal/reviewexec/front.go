@@ -87,9 +87,6 @@ func (e *Engine) ReadFronts(ctx context.Context, scope core.Scope) (FrontSnapsho
 			}
 			return err
 		}
-		if validateConfigurationShape(c) != nil {
-			return runUnavailable()
-		}
 		policy, err := readPolicy(ctx, tx, scope.ProjectID)
 		if err != nil {
 			return err

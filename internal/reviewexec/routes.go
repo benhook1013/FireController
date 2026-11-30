@@ -322,9 +322,6 @@ func (e *Engine) CreateFindingRoute(ctx context.Context, scope core.Scope, key, 
 		if err != nil {
 			return nil, err
 		}
-		if validateConfigurationShape(c) != nil {
-			return nil, routeStorageError()
-		}
 		if request.TargetPullNumber == evidence.Anchor.PullNumber || request.TargetPullNumber != 0 && !slices.Contains(c.Queue, request.TargetPullNumber) {
 			return nil, invalid()
 		}

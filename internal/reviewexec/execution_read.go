@@ -30,9 +30,6 @@ func (e *Engine) ReadExecutionConfiguration(ctx context.Context, scope core.Scop
 		if err != nil {
 			return err
 		}
-		if revision < 1 || validateConfigurationShape(configuration) != nil {
-			return core.Fail("storage_unavailable", "Stored review configuration is unavailable.", 500)
-		}
 		result = ExecutionConfiguration{ProjectID: scope.ProjectID, Revision: revision, CapabilityID: configuration.CapabilityID, Mode: configuration.Mode, QueueSortMode: configuration.QueueSortMode, Queue: configuration.Queue, Channels: configuration.Channels, Paused: configuration.Paused}
 		return nil
 	})
