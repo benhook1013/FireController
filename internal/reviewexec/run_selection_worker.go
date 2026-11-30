@@ -936,12 +936,13 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			defer func() {
 				if resultErr == nil && bindingValidated {
 					var pull int64
-					var reason string
-					if err := tx.QueryRowContext(ctx, `SELECT COALESCE(o.pull_number,0),s.reason FROM review_selections s LEFT JOIN review_operations o ON o.id=s.operation_id WHERE s.id=? AND s.project_id=?`, r.ID, r.ProjectID).Scan(&pull, &reason); err != nil {
+					var state, reason string
+					if err := tx.QueryRowContext(ctx, `SELECT COALESCE(o.pull_number,0),s.state,s.reason FROM review_selections s LEFT JOIN review_operations o ON o.id=s.operation_id WHERE s.id=? AND s.project_id=?`, r.ID, r.ProjectID).Scan(&pull, &state, &reason); err != nil {
 						resultErr = err
 						return
 					}
-					settle := reason != "selection_changed"
+					// A requeued selection has not finished evaluating its basis.
+					settle := state != "queued" && reason != "selection_changed"
 					if settle && choice.automaticBasisRevision != 0 {
 						// Retain an older result and any selected child as history,
 						// but never mark a lane rearmed during this selection served.
