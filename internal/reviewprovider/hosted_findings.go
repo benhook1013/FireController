@@ -60,6 +60,7 @@ const findingReplyFooter = "<!-- This is an auto-generated reply by CodeRabbit -
 type findingLine struct {
 	start, end, next, quote int
 	text                    string
+	countText               string // Rendered, comment-excluded text for contradictory count refusal only.
 	hidden, footer          bool
 }
 
@@ -109,8 +110,13 @@ func findingLines(body string) ([]findingLine, bool) {
 			}
 		} else if indent > 3 || strings.HasPrefix(trimmed, "\t") {
 			l.hidden = true
+			if pre > 0 {
+				l.countText = submittedCountComment.ReplaceAllString(l.text, "")
+			}
 		} else if pre > 0 || findingPre.MatchString(preText) {
 			l.hidden = true
+			// HTML preformatted text is still rendered; keep it for count refusal.
+			l.countText = submittedCountComment.ReplaceAllString(l.text, "")
 			for _, tag := range findingPre.FindAllString(preText, -1) {
 				if strings.HasPrefix(tag, "</") {
 					if pre > 0 {
@@ -122,12 +128,18 @@ func findingLines(body string) ([]findingLine, bool) {
 			}
 		} else if comment {
 			l.hidden = true
-			if strings.Contains(trimmed, "-->") {
+			if at := strings.Index(l.text, "-->"); at >= 0 {
 				comment = false
+				l.countText = l.text[at+3:]
 			}
 		} else if strings.Contains(trimmed, "<!--") && !strings.HasPrefix(trimmed, "<!-- cr-comment") && !publicationMarker.MatchString(trimmed) {
 			l.hidden = true
 			comment = !strings.Contains(trimmed[strings.Index(trimmed, "<!--")+4:], "-->")
+			if !comment {
+				l.countText = submittedCountComment.ReplaceAllString(l.text, "")
+			} else {
+				l.countText = l.text[:strings.Index(l.text, "<!--")]
+			}
 			l.footer = quote == 0 && (l.text == findingCommentFooter || l.text == findingReplyFooter)
 		} else if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
 			n := 0
@@ -138,6 +150,9 @@ func findingLines(body string) ([]findingLine, bool) {
 				fence, fenceLength, fenceQuote = trimmed[0], n, quote
 				l.hidden = true
 			}
+		}
+		if !l.hidden {
+			l.countText = l.text
 		}
 		lines = append(lines, l)
 		offset = next
