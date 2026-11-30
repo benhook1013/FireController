@@ -179,7 +179,11 @@ func ownerManagementDefinitions() []definition {
 	sha["pattern"] = "^[a-f0-9]{40}$"
 	var defs []definition
 	add := func(name, desc string, props map[string]any, required ...string) {
-		defs = append(defs, definition{name, desc, map[string]any{"type": "object", "additionalProperties": false, "properties": props, "required": required}})
+		schema := map[string]any{"type": "object", "additionalProperties": false, "properties": props}
+		if len(required) > 0 {
+			schema["required"] = required
+		}
+		defs = append(defs, definition{name, desc, schema})
 	}
 	operationID := text(49)
 	operationID["pattern"] = "^review_operation_[a-f0-9]{32}$"
