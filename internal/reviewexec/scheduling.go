@@ -9,6 +9,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -104,6 +105,47 @@ func readScheduling(ctx context.Context, tx *sql.Tx, project string) (s scheduli
 	return s, nil
 }
 
+// schedulingBasisCache remembers basis revisions already read from the
+// append-only journal. The key holds every record field the read compares, so
+// a changed setting reads its own event. Automatic planning attaches it to
+// avoid scanning the project's journal on every pass.
+type schedulingBasisCache struct {
+	mu      sync.Mutex
+	entries map[schedulingBasisKey][2]int64
+}
+
+type schedulingBasisKey struct {
+	project     string
+	revision    int64
+	actor       string
+	hosted, cli bool
+}
+
+type schedulingBasisCacheKey struct{}
+
+func (c *schedulingBasisCache) get(key schedulingBasisKey) ([2]int64, bool) {
+	if c == nil {
+		return [2]int64{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	basis, ok := c.entries[key]
+	return basis, ok
+}
+
+func (c *schedulingBasisCache) put(key schedulingBasisKey, basis [2]int64) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Old revisions are never read again; a small bound keeps this flat.
+	if c.entries == nil || len(c.entries) >= 64 {
+		c.entries = make(map[schedulingBasisKey][2]int64)
+	}
+	c.entries[key] = basis
+}
+
 // Channel basis revisions are carried in the current scheduling event, not in
 // the authorization revision. Legacy events retain the shared revision verbatim:
 // deploying this change must not regenerate cancelled or failed intent digests.
@@ -111,6 +153,16 @@ func schedulingBasisRevisions(ctx context.Context, tx *sql.Tx, s schedulingRecor
 	if s.Revision == 0 {
 		return 0, 0, nil
 	}
+	cache, _ := ctx.Value(schedulingBasisCacheKey{}).(*schedulingBasisCache)
+	key := schedulingBasisKey{s.ProjectID, s.Revision, s.actor, s.AutomaticHosted, s.AutomaticCLI}
+	if basis, ok := cache.get(key); ok {
+		return basis[0], basis[1], nil
+	}
+	defer func() {
+		if err == nil {
+			cache.put(key, [2]int64{hosted, cli})
+		}
+	}()
 	rows, err := tx.QueryContext(ctx, `SELECT actor_id,CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END FROM events WHERE project_id=? AND event_type='review.scheduling_updated' AND resource_id=? AND revision=? LIMIT 2`, s.ProjectID, s.ProjectID, s.Revision)
 	if err != nil {
 		return 0, 0, err

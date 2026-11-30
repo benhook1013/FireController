@@ -143,6 +143,7 @@ type Engine struct {
 	automaticCLICursor         string
 	automaticMu                sync.Mutex
 	automaticNext              time.Time
+	schedulingBasis            schedulingBasisCache
 	hostedObserverMu           sync.Mutex
 	hostedObservers            map[hostedObserverKey]*hostedObserverEntry
 	hostedAccountNext          map[hostedAccountKey]time.Time

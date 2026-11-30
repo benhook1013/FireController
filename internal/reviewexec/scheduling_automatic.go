@@ -586,6 +586,7 @@ func (e *Engine) coordinateAutomaticHosted(ctx context.Context, readers map[stri
 		return false, nil
 	}
 	e.automaticNext = now.Add(5 * time.Second)
+	ctx = context.WithValue(ctx, schedulingBasisCacheKey{}, &e.schedulingBasis)
 	worked, hostedErr := e.generateAutomaticHosted(ctx, readers)
 	if ctx.Err() != nil {
 		return worked, ctx.Err()

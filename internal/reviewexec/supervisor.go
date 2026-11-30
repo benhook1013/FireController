@@ -185,10 +185,16 @@ func (e *Engine) pendingSchedulingCandidates(ctx context.Context, probeDrafts bo
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
+	// The CLI hold only filters queued CLI operations. Skip the allowance
+	// reads, which scan every retained preflight, when none are queued.
+	var cliQueued bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE state='queued' AND channel='cli')`).Scan(&cliQueued); err != nil {
+		return nil, err
+	}
 	for _, capability := range ordered {
 		key := accountKey{capability.Provider, capability.Account}
 		held, checked := quotaHeld[key]
-		if !checked {
+		if !checked && cliQueued {
 			due, err := cliAccountRetryDeadline(ctx, tx, capability, now)
 			if err != nil && !isWaitUnavailable(err) {
 				return nil, err
