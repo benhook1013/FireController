@@ -31,6 +31,12 @@ export async function refreshEventQueries(
     .filter((result): result is PromiseRejectedResult => result.status === 'rejected')
     .map((result) => result.reason as unknown)
     .filter((error) => !(error instanceof ApiError && error.code === 'not_found' && error.status === 404));
+  throwEventQueryFailures(failures);
+}
+
+// Prefer an authorization failure, then an invalid response, so one broken
+// view cannot hide that the session lost access.
+export function throwEventQueryFailures(failures: readonly unknown[]): void {
   const failure =
     failures.find(
       (error) =>

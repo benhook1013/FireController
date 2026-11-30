@@ -1,6 +1,6 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import type { ProjectMetadataPage } from './types';
-import { refreshEventQueries } from './queries';
+import { refreshEventQueries, throwEventQueryFailures } from './queries';
 
 export function isCurrentProjectView(
   project: string,
@@ -180,8 +180,15 @@ export async function refreshProjectMetadata(
         (other) => other.length < prefix.length && other.every((part, index) => part === prefix[index]),
       ),
   );
+  // One failed view must not stop later views from receiving this event.
+  const failures: unknown[] = [];
   for (const prefix of selected) {
     if (signal.aborted) return;
-    await refreshEventQueries(client, prefix, signal);
+    try {
+      await refreshEventQueries(client, prefix, signal);
+    } catch (error) {
+      failures.push(error);
+    }
   }
+  if (!signal.aborted) throwEventQueryFailures(failures);
 }
