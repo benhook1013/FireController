@@ -1131,7 +1131,10 @@ function useReviewArchive<T extends ReviewRunSummary | ReviewAttemptItem>(
     limit,
     view,
     completedPreview,
-    retainPreviousSnapshot || contentKey !== undefined ? undefined : snapshot,
+    // A queue lane's own content key, not the project snapshot, decides when
+    // its retained pages are stale. Another PR's change keeps them; a change to
+    // this PR's runs drops them so old pills never stand in for new runs.
+    contentKey ?? (retainPreviousSnapshot ? undefined : snapshot),
   ]);
   const readCurrent = useRef(read);
   useLayoutEffect(() => {
