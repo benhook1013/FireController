@@ -176,6 +176,67 @@ describe('shared width-sized review previews', () => {
     }
   });
 
+  it('selects and orders queue lane rounds by review time, not recording order', () => {
+    sizing.capacity = 6;
+    // A Hosted review published on GitHub days earlier and captured last has
+    // the newest recording order, so the stored recent runs list it first.
+    const late = {
+      ...rounds[9],
+      source: 'github-hosted-observer',
+      started_at: '2026-11-23T15:12:39Z',
+      finished_at: '2026-11-23T15:12:39Z',
+    };
+    const newer = { ...rounds[8], finished_at: '2026-11-29T10:00:00Z' };
+    const older = { ...rounds[7], finished_at: '2026-11-29T09:00:00Z' };
+    const render = (client: QueryClient, total: number) =>
+      renderToStaticMarkup(
+        <MemoryRouter>
+          <QueryClientProvider client={client}>
+            <WorkspaceContext.Provider
+              value={{
+                session: { api: { reviewRuns: vi.fn() }, controller: new AbortController() } as unknown as Session,
+                key: ['test'],
+                home: '/projects/test',
+                ready: true,
+                fail: () => {},
+                selectWorker: () => {},
+              }}
+            >
+              <ReviewRunsView
+                summaryPreview="eager"
+                number={1}
+                snapshot="snapshot"
+                head={'a'.repeat(40)}
+                attempts={[]}
+                recentRuns={[late, newer]}
+                expected={total}
+                channelTotals={{ cli: total, hosted: 0, manual: 0, subagent: 0 }}
+              />
+            </WorkspaceContext.Provider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+    const shown = (html: string) =>
+      [...html.matchAll(/aria-label="Open cli run round_(\d+):/gu)].map((match) => Number(match[1]));
+    const client = new QueryClient();
+    try {
+      // The stored prefix covers the whole lane: show it oldest to newest.
+      expect(shown(render(client, 2))).toEqual([9, 8]);
+      client.clear();
+      // A longer lane reads the timeline view, newest review time first.
+      fixture.items = [newer, older, late];
+      const html = render(client, 3);
+      const query = client
+        .getQueryCache()
+        .getAll()
+        .find((query) => query.queryKey.includes('cli'))!;
+      expect(query.queryKey).toContain('timeline');
+      expect(shown(html)).toEqual([9, 7, 8]);
+    } finally {
+      client.clear();
+    }
+  });
+
   it('keeps an unmeasured preview disabled instead of requesting the display fallback', () => {
     sizing.measured = false;
     sizing.capacity = 6;

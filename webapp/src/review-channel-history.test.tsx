@@ -146,7 +146,8 @@ describe('bounded channel review history', () => {
     );
     const queries = client.getQueryCache().getAll();
     expect(queries).toHaveLength(3);
-    expect(queries.map((query) => query.queryKey.at(-3)).sort()).toEqual(['cli', 'hosted', 'subagent']);
+    expect(queries.map((query) => query.queryKey.at(-4)).sort()).toEqual(['cli', 'hosted', 'subagent']);
+    expect(queries.every((query) => query.queryKey.at(-3) === 'timeline')).toBe(true);
     expect(queries.every((query) => query.queryKey.at(-1) === 6)).toBe(true);
     const pages = await Promise.all(
       queries.map((query) => client.fetchQuery({ ...query.options, queryKey: query.queryKey }) as Promise<ReviewRuns>),
@@ -157,6 +158,7 @@ describe('bounded channel review history', () => {
       expect(url.pathname).toBe('/api/v1/projects/project_one/reviews/pulls/2967/runs');
       expect(url.searchParams.get('snapshot')).toBe(snapshot);
       expect(url.searchParams.get('limit')).toBe('6');
+      expect(url.searchParams.get('view')).toBe('timeline');
       expect(url.searchParams.has('cursor')).toBe(false);
     }
     const hosted = pages.find((page) => page.items[0].channel === 'hosted')!;
@@ -229,7 +231,7 @@ describe('bounded channel review history', () => {
 
   it('marks a missing expected channel page unavailable instead of treating it as empty or outside a global preview', async () => {
     const { client, render } = await fixture();
-    client.setQueryData([...key, 'reviews', snapshot, 'pull', 2967, 'runs', 'hosted', 'archive-first', 6], {
+    client.setQueryData([...key, 'reviews', snapshot, 'pull', 2967, 'runs', 'hosted', 'timeline', 'archive-first', 6], {
       ...metadata,
       items: [],
       has_more: false,

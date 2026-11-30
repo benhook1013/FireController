@@ -270,6 +270,11 @@ function useSemanticHighlight(fingerprint: string, history?: Map<string, string>
   }, [history, identity, fingerprint]);
   return state.version ? `semantic-change semantic-change-${state.version % 2}` : '';
 }
+// The review time a lane orders rounds by: finish, else start. This matches
+// the server's timeline view.
+export function reviewRunTime(run: ReviewRunSummary): number {
+  return Date.parse(run.finished_at || run.started_at) || 0;
+}
 export function runDisplayFingerprint(run: ReviewRunSummary, head: string): string {
   // A known older head has the same pill presentation as a known current head.
   return JSON.stringify([
@@ -1800,11 +1805,9 @@ function ReviewLane({
       ? [{ run: returned, snapshot: recentSnapshot }]
       : []),
   ];
-  if (partials.length)
-    pills.sort((a, b) => {
-      const finished = (run: ReviewRunSummary) => Date.parse(run.finished_at || run.started_at) || 0;
-      return finished(a.run) - finished(b.run);
-    });
+  // Archive pages arrive in review-time order; merged partial CLI results
+  // need the same order.
+  if (partials.length) pills.sort((a, b) => reviewRunTime(a.run) - reviewRunTime(b.run));
   // Decisions and fix obligations belong to their retained result. The lane
   // heading describes execution and scheduling; aggregate counts stay below it.
   const resultStatus = candidateBadge?.text === 'Needs adjudication' || candidateBadge?.text === 'Fixes pending';
@@ -1963,6 +1966,7 @@ function ChannelReviewLane({
   const seed = summaryPreview
     ? props.recentRuns
         .filter((run) => run.pull_number === number && run.channel === props.channel && run.outcome === 'completed')
+        .sort((a, b) => reviewRunTime(b) - reviewRunTime(a))
         .slice(0, wanted)
     : [];
   const needsArchive = seed.length < wanted;
@@ -1973,7 +1977,9 @@ function ChannelReviewLane({
     props.total,
     props.channel,
     Math.min(100, capacity),
-    undefined,
+    // Lanes show the newest rounds by review time. Recording order differs
+    // when an older external Hosted review is captured late.
+    'timeline',
     capacity,
     measured && inRange && needsArchive,
     !summaryPreview,

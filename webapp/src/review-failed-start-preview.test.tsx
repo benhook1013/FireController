@@ -72,7 +72,7 @@ function render(compact: boolean, history = false, limited = false) {
   archive.items = limited ? [] : mixed;
   const client = new QueryClient();
   if (limited)
-    client.setQueryData(['fixture', 'reviews', snapshot, 'pull', 3038, 'runs', 'cli', 'archive-first', 6], {
+    client.setQueryData(['fixture', 'reviews', snapshot, 'pull', 3038, 'runs', 'cli', 'timeline', 'archive-first', 6], {
       ...metadata,
       items: [],
       has_more: true,
