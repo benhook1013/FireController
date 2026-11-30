@@ -164,6 +164,16 @@ func TestPackagedPublicBrowserSmoke(t *testing.T) {
 		if response.StatusCode != http.StatusOK || !strings.HasPrefix(response.Request.URL.Path, "/api/v1/public/projects/") || strings.HasSuffix(response.Request.URL.Path, "/events") {
 			return nil
 		}
+		// The service gzips JSON itself for clients that accept it; a real
+		// proxy passes an already-encoded body through rather than encoding it
+		// twice.
+		if response.Header.Get("Content-Encoding") != "" {
+			if response.Header.Get("Content-Encoding") != "gzip" {
+				return io.ErrUnexpectedEOF
+			}
+			compressed.Add(1)
+			return nil
+		}
 		raw, err := io.ReadAll(io.LimitReader(response.Body, (512<<10)+1))
 		_ = response.Body.Close()
 		if err != nil || len(raw) > 512<<10 {
