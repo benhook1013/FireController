@@ -201,6 +201,12 @@ func (m *Manager) verify(ctx context.Context, w Workspace) error {
 		}
 		origin, err := m.output(ctx, w.Directory, "remote", "get-url", "origin")
 		if err != nil {
+			// Git remote get-url uses exit 2 for a missing named remote.
+			// Other execution failures remain operational, not invalid source.
+			var exit *exec.ExitError
+			if errors.As(err, &exit) && exit.ExitCode() == 2 {
+				return errVerification
+			}
 			return err
 		}
 		if origin != "https://github.com/"+w.RepositoryCanonical+".git" {
@@ -211,13 +217,19 @@ func (m *Manager) verify(ctx context.Context, w Workspace) error {
 		args []string
 		want string
 	}{
-		{[]string{"rev-parse", "--verify", "HEAD"}, w.CandidateSHA},
-		{[]string{"rev-parse", "--verify", w.ComparisonRef}, w.BaseSHA},
+		{[]string{"rev-parse", "--verify", "--quiet", "HEAD^{commit}"}, w.CandidateSHA},
+		{[]string{"rev-parse", "--verify", "--quiet", w.ComparisonRef + "^{commit}"}, w.BaseSHA},
 		{[]string{"merge-base", w.BaseSHA, w.CandidateSHA}, w.MergeBaseSHA},
 		{[]string{"status", "--porcelain=v1", "--untracked-files=all", "--ignored", "-z"}, ""},
 	} {
 		value, err := m.output(ctx, w.Directory, check.args...)
 		if err != nil {
+			// Quiet name verification and disconnected merge-base histories use exit 1.
+			// Other command exits, I/O errors and cancellation remain operational.
+			var exit *exec.ExitError
+			if (check.args[0] == "rev-parse" || check.args[0] == "merge-base") && errors.As(err, &exit) && exit.ExitCode() == 1 {
+				return errVerification
+			}
 			return err
 		}
 		if value != check.want {
