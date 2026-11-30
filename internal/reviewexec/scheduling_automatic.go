@@ -889,6 +889,10 @@ func (e *Engine) generateAutomaticProject(ctx context.Context, project, channel 
 }
 
 func (e *Engine) acceptAutomaticProject(ctx context.Context, project, channel string, readers map[string]TargetReader, candidate *automaticProjectPlan) (bool, error) {
+	return e.acceptAutomaticProjectWithEnqueue(ctx, project, channel, readers, candidate, e.enqueueRunTx)
+}
+
+func (e *Engine) acceptAutomaticProjectWithEnqueue(ctx context.Context, project, channel string, readers map[string]TargetReader, candidate *automaticProjectPlan, enqueue func(context.Context, *sql.Tx, core.Scope, RunRequest) (Receipt, error)) (bool, error) {
 	worked := false
 	var requeued string
 	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -917,10 +921,12 @@ func (e *Engine) acceptAutomaticProject(ctx context.Context, project, channel st
 			if current.continuation != nil {
 				request.ExpectedPullNumber = &current.continuation.Anchor.PullNumber
 			}
-			receipt, enqueueErr := e.enqueueRunTx(ctx, tx, current.scope, request)
+			receipt, enqueueErr := enqueue(ctx, tx, current.scope, request)
 			if enqueueErr != nil {
+				// A prewrite conflict is benign. A transient overload may follow
+				// partial selection writes, so it must roll the transaction back.
 				var failure *core.Error
-				if errors.As(enqueueErr, &failure) && (failure.Status == 409 || failure.Code == "overloaded") {
+				if errors.As(enqueueErr, &failure) && failure.Status == 409 {
 					return nil
 				}
 				return enqueueErr
