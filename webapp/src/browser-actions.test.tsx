@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ApiError } from './api';
 import { BrowserActionMemory, MessageComposer, RecipientActions, actionEndsAccess } from './browser-actions';
-import type { InboxItem } from './types';
+import type { InboxItem, Message } from './types';
 
 const context = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 vi.mock('./workspace', () => ({
@@ -11,7 +11,12 @@ vi.mock('./workspace', () => ({
   signalFor: (session: { controller: AbortController }, signal: AbortSignal) =>
     AbortSignal.any([session.controller.signal, signal]),
 }));
-function workspace(allowWrites = true, worker = 'worker_one', actions = new BrowserActionMemory(() => 'test_key')) {
+function workspace(
+  allowWrites = true,
+  worker = 'worker_one',
+  actions = new BrowserActionMemory(() => 'test_key'),
+  retired = false,
+) {
   const api = {
     browserCapabilities: { allow_writes: allowWrites, can_edit_presentation: false },
     sendMessage: vi.fn(),
@@ -23,7 +28,7 @@ function workspace(allowWrites = true, worker = 'worker_one', actions = new Brow
       api,
       actions,
       controller: new AbortController(),
-      worker: worker ? { id: worker, name: 'Worker' } : null,
+      worker: worker ? { id: worker, name: 'Worker', retired } : null,
     },
     key: ['test', worker],
     home: '/projects/project_one',
@@ -221,6 +226,27 @@ describe('explicit browser actions', () => {
     const html = render(<RecipientActions item={item} />);
     expect(html).toContain('Mark seen');
     expect(html).toContain('Acknowledge');
+  });
+  it('does not offer new message or reply from a retired historical selection', () => {
+    const api = workspace(true, 'worker_one', undefined, true);
+    const reply = {
+      id: item.id,
+      conversation_id: item.conversation_id,
+      sender_worker_id: 'worker_sender',
+      recipient_worker_id: 'worker_one',
+      body: 'History',
+      created_at: item.created_at,
+    } as Message;
+    expect(
+      render(
+        <>
+          <MessageComposer />
+          <MessageComposer reply={reply} />
+        </>,
+      ),
+    ).toBe('');
+    expect(api.sendMessage).not.toHaveBeenCalled();
+    expect(render(<RecipientActions item={item} />)).toContain('Mark seen');
   });
   it('restores locked retry content in its original worker view, including seen state updated by live reads', async () => {
     const actions = new BrowserActionMemory(() => 'original_key');

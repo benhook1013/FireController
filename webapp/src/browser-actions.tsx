@@ -206,6 +206,7 @@ export function MessageComposer({ reply }: { reply?: Message }) {
   );
   if (
     !worker ||
+    session.worker?.retired ||
     !session.api.browserCapabilities.allow_writes ||
     reply?.origin_kind === 'controller' ||
     (reply && reply.sender_worker_id !== worker && reply.recipient_worker_id !== worker)
