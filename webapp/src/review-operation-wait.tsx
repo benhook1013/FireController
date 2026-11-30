@@ -211,7 +211,11 @@ export function ReviewOperationWaitBadge({
         if (!event.currentTarget.contains(event.relatedTarget)) setExpanded(false);
       }}
       onKeyDown={(event) => {
-        if (event.key === 'Escape') setExpanded(reviewWaitExpandedForKey(event.key, expanded)!);
+        if (event.key === 'Escape') {
+          // Return focus to the trigger so closing never strands keyboard focus.
+          trigger.current?.focus();
+          setExpanded(false);
+        }
       }}
     >
       <span
