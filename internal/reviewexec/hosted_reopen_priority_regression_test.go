@@ -141,3 +141,19 @@ func TestHostedAutomaticPausedQueuedFrontAllowsIndependentSuccessor(t *testing.T
 		})
 	}
 }
+
+func TestHostedExplicitSelectionPassesPausedPullQueuedRequest(t *testing.T) {
+	f := schedulingFixture(t)
+	first := f.enqueue(t, attemptProject, "explicit-paused-pull", "hosted", 2, 1)
+	schedulingPause(t, f, 2, 0, true)
+	r, _ := selectionEnqueue(t, f, "explicit-after-pause", "hosted", nil)
+	selectionNext(t, f, &refreshTestReader{})
+	selected := selectionRead(t, f, r.ID)
+	if selected.Reason == "review_inflight" {
+		t.Fatal("a paused PR's queued request held the explicit Hosted lane", selected)
+	}
+	scope := selectionScope(t, f, attemptProject, f.writer, "read")
+	if op, err := f.e.ReadOperation(t.Context(), scope, first.ID); err != nil || op.State != "queued" {
+		t.Fatal("paused request changed", op, err)
+	}
+}

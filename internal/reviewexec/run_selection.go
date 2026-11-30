@@ -251,14 +251,25 @@ func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configurati
 	if repository < 1 {
 		return c, 0, "repository_changed", nil
 	}
+	// A queued Hosted request on a paused PR cannot dispatch, so it does not
+	// hold the Hosted lane against another PR's selection.
 	var busy bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel=? AND state IN ('queued','preparing','posting','active','uncertain'))`, r.ProjectID, r.Channel).Scan(&busy); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations o
+ WHERE o.project_id=? AND o.channel=? AND o.state IN ('queued','preparing','posting','active','uncertain')
+ AND NOT (o.channel='hosted' AND o.state='queued' AND EXISTS(SELECT 1 FROM review_pull_scheduling p
+   WHERE p.project_id=o.project_id AND p.pull_number=o.pull_number AND p.paused=1)))`, r.ProjectID, r.Channel).Scan(&busy); err != nil {
 		return c, 0, "", err
 	}
 	if busy {
 		var automatic bool
 		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id=?)`, r.ProjectID, r.ID).Scan(&automatic); err != nil {
 			return c, 0, "", err
+		}
+		if !automatic && r.Channel == "hosted" {
+			busy, err = e.explicitHostedLaneBusy(ctx, tx, r.ProjectID)
+			if err != nil {
+				return c, 0, "", err
+			}
 		}
 		if automatic {
 			// Existing queued requests retain their turn; automatic front
@@ -507,4 +518,51 @@ func quarantineSelection(ctx context.Context, tx *sql.Tx, expected Run) (bool, e
 	}
 	n, err := result.RowsAffected()
 	return n == 1, err
+}
+
+// A definitively unauthorized automatic intent has not acquired this lane
+// while it remains queued with no attempts. Its own child still exists for
+// same-pull duplicate suppression; this only releases the explicit Hosted fence.
+func (e *Engine) explicitHostedLaneBusy(ctx context.Context, tx *sql.Tx, project string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT o.id,o.state,EXISTS(SELECT 1 FROM review_execution_attempts a WHERE a.operation_id=o.id),
+		EXISTS(SELECT 1 FROM review_selections s WHERE s.operation_id=o.id AND s.project_id=o.project_id)
+		FROM review_operations o WHERE o.project_id=? AND o.channel='hosted' AND o.state IN ('queued','preparing','posting','active','uncertain')
+		AND NOT (o.state='queued' AND EXISTS(SELECT 1 FROM review_pull_scheduling p
+		 WHERE p.project_id=o.project_id AND p.pull_number=o.pull_number AND p.paused=1))
+		ORDER BY o.id LIMIT 101`, project)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var intents []string
+	for rows.Next() {
+		var id, state string
+		var attempted, linked bool
+		if err := rows.Scan(&id, &state, &attempted, &linked); err != nil {
+			return false, err
+		}
+		if state != "queued" || attempted || !linked || len(intents) == 100 {
+			return true, nil
+		}
+		intents = append(intents, id)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	for _, id := range intents {
+		o, err := readOperation(ctx, tx, project, id)
+		if err != nil {
+			return false, err
+		}
+		err = e.requireAutomaticOperation(ctx, tx, o)
+		var refusal *core.Error
+		if errors.As(err, &refusal) && refusal.Code == "automation_authorization_changed" {
+			continue
+		}
+		return err == nil, err
+	}
+	return false, nil
 }
