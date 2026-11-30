@@ -50,12 +50,13 @@ try {
       if (match) {
         const limit = Number(url.searchParams.get('limit'));
         const view = url.searchParams.get('view'), channel = url.searchParams.get('channel');
+        // Lane previews read one channel's timeline; the history section reads every channel's.
         archives.push({name,pull:Number(url.pathname.split('/').at(-2)),feed:match[1],snapshot:url.searchParams.get('snapshot'),cursor:url.searchParams.get('cursor'),limit,view,channel});
-        const bounded = match[1] === 'attempts' ? limit === 20 && view === null && channel === null : view === 'timeline' ? limit === 25 && channel === null : view === null && Number.isInteger(limit) && limit >= 1 && limit <= 100 && ['cli','hosted','manual','subagent'].includes(channel);
+        const bounded = match[1] === 'attempts' ? limit === 20 && view === null && channel === null : channel === null ? view === 'timeline' && limit === 25 : view === 'timeline' && Number.isInteger(limit) && limit >= 1 && limit <= 100 && ['cli','hosted','manual','subagent'].includes(channel);
         if (!bounded || !/^review_snapshot_[a-f0-9]{32}$/u.test(url.searchParams.get('snapshot') ?? '')) errors++;
         // Six is the pre-measurement/mobile demand. Every other preview limit
         // must match an actual lane, not an arbitrary larger archive page.
-        if (match[1] === 'runs' && view === null && limit !== 6) previewDemandChecks.push(page.locator('.review-lane').evaluateAll((lanes,requested) => lanes.some(lane => { const style=getComputedStyle(lane), width=lane.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight); return Math.min(100,innerWidth<=650?6:Math.max(1,Math.floor((width+5)/81))) === requested; }),limit).catch(()=>false));
+        if (match[1] === 'runs' && channel !== null && limit !== 6) previewDemandChecks.push(page.locator('.review-lane').evaluateAll((lanes,requested) => lanes.some(lane => { const style=getComputedStyle(lane), width=lane.clientWidth-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight); return Math.min(100,innerWidth<=650?6:Math.max(1,Math.floor((width+5)/81))) === requested; }),limit).catch(()=>false));
       }
     });
     await page.goto(config.origin+path+(snapshot ? `?snapshot=${snapshot}` : ''));
@@ -96,7 +97,7 @@ try {
     need(!stored.includes(token) && !stored.includes(admin));
     return {page,rounds,attempts,name,snapshot,home,path:canonicalPath};
   };
-  const requests = (view,feed) => archives.filter(item => item.name === view.name && item.feed === feed && (feed !== 'runs' || item.view === 'timeline') && (!view.snapshot || item.snapshot === view.snapshot));
+  const requests = (view,feed) => archives.filter(item => item.name === view.name && item.feed === feed && (feed !== 'runs' || (item.view === 'timeline' && item.channel === null)) && (!view.snapshot || item.snapshot === view.snapshot));
   const more = async (view,feed,shown) => {
     const section = feed === 'runs' ? view.rounds : view.attempts;
     const before = requests(view,feed).length;
@@ -394,7 +395,7 @@ try {
   await expect(pinned.page.locator('.delivery-merge-head').getByRole('link',{name:/^Open cli run current-only-run:/u})).toHaveCount(1);
   // Reload restores the current hero and may invalidate its first page once
   // when the live workspace snapshot arrives. Neither read follows a cursor.
-  const previews = archives.filter(item=>item.feed === 'runs' && item.view === null);
+  const previews = archives.filter(item=>item.feed === 'runs' && item.channel !== null);
   need((await Promise.all(previewDemandChecks)).every(Boolean));
   // All fixture rounds completed: each width-sized preview is one first page.
   // At most one reload/current-snapshot invalidation may repeat a cached key.
@@ -402,7 +403,7 @@ try {
   const previewKeys = new Map();
   for (const item of previews) { const key=JSON.stringify([item.name,item.pull,item.snapshot,item.channel,item.limit]); previewKeys.set(key,(previewKeys.get(key) ?? 0)+1); }
   need([...previewKeys.values()].every(reads=>reads<=2));
-  const explicit = archives.filter(item=>item.feed === 'attempts' || item.view === 'timeline');
+  const explicit = archives.filter(item=>item.feed === 'attempts' || item.channel === null);
   const explicitKey = item=>JSON.stringify([item.name,item.pull,item.feed,item.snapshot === config.snapshot ? 'original' : 'current',item.cursor !== null]);
   const explicitPages = new Map();
   for (const item of explicit) { const key=explicitKey(item); explicitPages.set(key,(explicitPages.get(key) ?? 0)+1); }

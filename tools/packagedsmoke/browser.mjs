@@ -1171,8 +1171,12 @@ try {
     await expect(pill).toHaveAttribute('aria-label',`hosted execution: ${importIncompleteLabel}. ${reasonPillText}`);
   }
   checkpoint = 'attempt-visible-reason';
+  // The unfinished attempt keeps its own unknown-count pill; its reason stays
+  // behind the pill's closed details rather than printed in the lane.
   for (const lane of [queueHosted, heroHosted]) {
-    await expect(lane).not.toContainText(reasonText);
+    await expect(lane.locator('button[popovertarget] > strong').filter({hasText:/^\?\/\?\/\?$/u})).toHaveCount(1);
+    await expect(lane.locator('.review-attention-detail')).toBeHidden();
+    need(!(await lane.innerText()).includes(reasonText));
   }
   checkpoint = 'queue-jump-link';
   const jump = hero.getByRole('link', {name:'Jump to review queue', exact:true});
