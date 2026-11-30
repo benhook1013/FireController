@@ -16,9 +16,47 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
-// runSourceBudget bounds cumulative source acquisition, excluding local SQL
-// admission and its retry backoff. It lives only for one selection phase.
-type runSourceBudget struct{ remaining time.Duration }
+// selectionBudget is the one time model for a selection phase. Every limit a
+// selection observes comes from here; nothing elsewhere compares against a
+// default to decide which limits apply.
+type selectionBudget struct {
+	// perRead caps any one provider source boundary.
+	perRead time.Duration
+	// source is the cumulative provider-time allowance, excluding local SQL
+	// admission and its retry backoff. With perFresh set it is the floor.
+	source time.Duration
+	// perFresh adds provider time per non-retained queue member, up to
+	// sourceMax. Zero keeps the allowance fixed at source.
+	perFresh  time.Duration
+	sourceMax time.Duration
+	// wall bounds the whole cancellation-aware computation, local reads
+	// included. Expiry holds as selection_budget_exhausted. Zero means none.
+	wall time.Duration
+}
+
+// selectionBudgets holds the explicit manual and automatic profiles.
+type selectionBudgets struct{ manual, automatic selectionBudget }
+
+// Fresh identity plus its possible parent lookup normally costs 0.7–1s in
+// observed production, so automatic selection grants one second per fresh
+// member between a 15s floor and a 30s ceiling, inside a 45s scan wall.
+// Explicit/manual selection keeps its fixed 15s source allowance.
+var defaultSelectionBudgets = selectionBudgets{
+	manual:    selectionBudget{perRead: 15 * time.Second, source: 15 * time.Second},
+	automatic: selectionBudget{perRead: 15 * time.Second, source: 15 * time.Second, perFresh: time.Second, sourceMax: 30 * time.Second, wall: 45 * time.Second},
+}
+
+// sourceFor returns the cumulative provider allowance for fresh members.
+func (b selectionBudget) sourceFor(fresh int) time.Duration {
+	if b.perFresh <= 0 {
+		return b.source
+	}
+	return min(max(b.source, b.sourceMax), max(b.source, time.Duration(fresh)*b.perFresh))
+}
+
+// runSourceBudget tracks cumulative source acquisition for one selection
+// phase. perRead caps each boundary; zero leaves only the remaining time.
+type runSourceBudget struct{ remaining, perRead time.Duration }
 
 func (b *runSourceBudget) read(ctx context.Context, read func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
@@ -28,7 +66,10 @@ func (b *runSourceBudget) read(ctx context.Context, read func(context.Context) e
 		return errRunSourceBudget
 	}
 	started := time.Now()
-	limit := min(b.remaining, 15*time.Second)
+	limit := b.remaining
+	if b.perRead > 0 {
+		limit = min(limit, b.perRead)
+	}
 	sourceCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	err := read(sourceCtx)
@@ -297,17 +338,21 @@ func (e *Engine) chooseRun(ctx context.Context, r Run, repo int64, c Configurati
 	if err != nil {
 		return runChoice{}, err
 	}
-	if !automatic || e.runSourceBudget != 15*time.Second {
-		return e.chooseRunWithSourceBudget(ctx, r, repo, c, reader, e.runSourceBudget)
+	budget := e.selection.manual
+	if automatic {
+		budget = e.selection.automatic
 	}
-	return e.chooseRunBounded(ctx, r, repo, c, reader, 45*time.Second)
+	return e.chooseRunWithBudget(ctx, r, repo, c, reader, budget)
 }
 
-func (e *Engine) chooseRunBounded(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader, wall time.Duration) (runChoice, error) {
-	scanCtx, cancel := context.WithTimeout(ctx, wall)
+// chooseRunWithBudget applies the budget's wall, if any, around one scan.
+func (e *Engine) chooseRunWithBudget(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader, budget selectionBudget) (runChoice, error) {
+	if budget.wall <= 0 {
+		return e.scanRun(ctx, r, repo, c, reader, budget)
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, budget.wall)
 	defer cancel()
-	scanCtx = context.WithValue(scanCtx, queueCostBudgetKey{}, true)
-	choice, err := e.chooseRunWithSourceBudget(scanCtx, r, repo, c, reader, e.runSourceBudget)
+	choice, err := e.scanRun(scanCtx, r, repo, c, reader, budget)
 	if ctx.Err() == nil && errors.Is(scanCtx.Err(), context.DeadlineExceeded) {
 		choice.state, choice.reason, choice.sourceReason = "held", "selection_budget_exhausted", "selection_budget_exhausted"
 		choice.number, choice.head = 0, ""
@@ -316,7 +361,7 @@ func (e *Engine) chooseRunBounded(ctx context.Context, r Run, repo int64, c Conf
 	return choice, err
 }
 
-func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader, sourceBudget time.Duration) (result runChoice, resultErr error) {
+func (e *Engine) scanRun(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader, budget selectionBudget) (result runChoice, resultErr error) {
 	trace := &decisionTrace{}
 	ctx = context.WithValue(ctx, decisionTraceKey{}, trace)
 	defer func() { result.decisions = trace.candidates }()
@@ -324,7 +369,8 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 		return runChoice{state: "empty", reason: "queue_complete"}, nil
 	}
 	reads := &runReads{reader: reader, repos: map[int64]reviewprovider.Repository{}, pulls: map[string]map[int64]reviewprovider.Pull{}}
-	source := runSourceBudget{remaining: sourceBudget}
+	sourceBudget := budget.source
+	source := runSourceBudget{remaining: sourceBudget, perRead: budget.perRead}
 	defer func() {
 		result.sourceElapsed = sourceBudget - source.remaining
 	}()
@@ -373,14 +419,14 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 	if err != nil {
 		return runChoice{}, err
 	}
-	if adaptive, _ := ctx.Value(queueCostBudgetKey{}).(bool); adaptive {
+	if budget.perFresh > 0 {
 		fresh := 0
 		for _, number := range queue {
 			if _, retained := history[number]; !retained {
 				fresh++
 			}
 		}
-		allowance := selectionSourceAllowance(fresh)
+		allowance := budget.sourceFor(fresh)
 		source.remaining += allowance - sourceBudget
 		sourceBudget = allowance
 	}
@@ -1093,13 +1139,4 @@ func nextFairSelection(ctx context.Context, tx *sql.Tx) *sql.Row {
  CASE WHEN manual.waiting THEN 0 ELSE julianday(s.updated_at) END,
  CASE WHEN manual.waiting THEN '' ELSE s.updated_at END,
  s.created_at,s.id LIMIT 1`, requestGlobalCapacity, requestProjectCapacity)
-}
-
-type queueCostBudgetKey struct{}
-
-// Fresh identity plus its possible parent lookup normally costs 0.7–1s in
-// observed production. Count only non-retained members, keep the small-queue
-// allowance, and cap provider time independently of the 45s scan wall.
-func selectionSourceAllowance(fresh int) time.Duration {
-	return min(30*time.Second, max(15*time.Second, time.Duration(fresh)*time.Second))
 }

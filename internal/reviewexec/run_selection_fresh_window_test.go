@@ -52,7 +52,7 @@ func TestRunSelectionFreshWindowsReachLongMergedPrefix(t *testing.T) {
 	}}
 	// The production budget stays fifteen seconds. Scale only this private
 	// phase's budget: sequential acquisition needs850ms, four fresh slots225ms.
-	choice, err := f.e.chooseRunWithSourceBudget(t.Context(), r, 801, c, reader, 500*time.Millisecond)
+	choice, err := f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(500*time.Millisecond))
 	if err != nil || choice.state != "selected" || choice.number != expected || len(choice.prefix) != int(expected) {
 		t.Fatal("long merged prefix exhausted selection before the live target", choice.state, choice.reason, choice.number, len(choice.prefix), err)
 	}
@@ -150,7 +150,7 @@ func TestRunSelectionEarlyMismatchCancelsLookaheadAndFailureRetainsPrefix(t *tes
 		}
 	}}
 	started := time.Now()
-	choice, err := f.e.chooseRunWithSourceBudget(t.Context(), r, 801, c, reader, 500*time.Millisecond)
+	choice, err := f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(500*time.Millisecond))
 	if err != nil || choice.state != "held" || choice.reason != "expected_pr_mismatch" || len(choice.prefix) != 2 || !joined.Load() || time.Since(started) >= 500*time.Millisecond {
 		t.Fatal("unused slow/failed lookahead overrode the earlier fresh candidate", choice.state, choice.reason, len(choice.prefix), joined.Load(), time.Since(started), err)
 	}
@@ -162,7 +162,7 @@ func TestRunSelectionEarlyMismatchCancelsLookaheadAndFailureRetainsPrefix(t *tes
 		}
 		return selectionSnapshotReader{merged: true}.Pull(ctx, "owner/repo", n)
 	}}
-	choice, err = f.e.chooseRunWithSourceBudget(t.Context(), r, 801, c, reader, 500*time.Millisecond)
+	choice, err = f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(500*time.Millisecond))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,11 +175,11 @@ func TestRunSelectionEarlyMismatchCancelsLookaheadAndFailureRetainsPrefix(t *tes
 
 func TestRunSelectionInjectedBudgetBoundsProviderReads(t *testing.T) {
 	f := selectionFixture(t)
-	f.e.runSourceBudget = 30 * time.Millisecond
+	f.e.selection.manual.source = 30 * time.Millisecond
 	receipt, _ := selectionEnqueue(t, f, "injected-source-deadline", "cli", nil)
 	reader := &refreshTestReader{repository: func(ctx context.Context, _ int64) (reviewprovider.Repository, error) {
 		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > f.e.runSourceBudget {
+		if !ok || time.Until(deadline) > f.e.selection.manual.source {
 			t.Error("provider did not receive injected source deadline")
 		}
 		<-ctx.Done()

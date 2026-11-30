@@ -109,7 +109,7 @@ func TestRunSelectionKnownMergedPrefixAndInterleavedPausedDonorsUseNoCalls(t *te
 				}
 				return p, err
 			}}
-			choice, err := f.e.chooseRunWithSourceBudget(t.Context(), r, 801, c, reader, 500*time.Millisecond)
+			choice, err := f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(500*time.Millisecond))
 			if err != nil || choice.state != "selected" || choice.number != 86 || len(choice.prefix) != 86 || reader.calls.Load() != int64(pulls.Load())+1 {
 				t.Fatal(choice.state, choice.reason, choice.number, len(choice.prefix), pulls.Load(), reader.calls.Load(), err)
 			}

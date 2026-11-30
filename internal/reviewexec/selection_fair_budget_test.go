@@ -54,7 +54,7 @@ func TestOfflineQueueCostBudgetComparison(t *testing.T) {
 				reader := &adaptiveStackReader{actualParentSelectionReader: actualParentSelectionReader{pulls: pulls}, delay: delay}
 				budget := 15 * time.Second
 				if adaptive {
-					budget = selectionSourceAllowance(len(queue))
+					budget = defaultSelectionBudgets.automatic.sourceFor(len(queue))
 				}
 				start := time.Now()
 				var choice runChoice
@@ -62,7 +62,7 @@ func TestOfflineQueueCostBudgetComparison(t *testing.T) {
 					choice, err = f.e.chooseRun(t.Context(), r, 801, c, reader)
 				} else {
 					for retry := 0; retry < 3; retry++ {
-						choice, err = f.e.chooseRunWithSourceBudget(t.Context(), r, 801, c, reader, budget)
+						choice, err = f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(budget))
 						if err != nil || choice.reason != "source_budget_exhausted" {
 							t.Fatal("fixed retry changed result", retry, choice.reason, err)
 						}
@@ -100,7 +100,10 @@ func TestOfflineLongSourceBudgetDoesNotHoldDatabaseWriter(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { _, err := f.e.chooseRunWithSourceBudget(ctx, r, 801, c, reader, 45*time.Second); done <- err }()
+	go func() {
+		_, err := f.e.chooseRunWithBudget(ctx, r, 801, c, reader, fixedSourceBudget(45*time.Second))
+		done <- err
+	}()
 	selectionContentionEntered(t, entered)
 	start := time.Now()
 	err = f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
@@ -123,7 +126,6 @@ func TestOfflineLongSourceBudgetDoesNotHoldDatabaseWriter(t *testing.T) {
 
 func TestFairSelectionContenderArrivesAfterBothSlotsBusy(t *testing.T) {
 	f := selectionFixtureWithQueue(t, []int64{2})
-	f.e.runSourceBudget = 45 * time.Second
 	one, _ := selectionEnqueue(t, f, "slot-one", "hosted", nil)
 	two, _ := selectionEnqueue(t, f, "slot-two", "cli", nil)
 	markFairAutomatic(t, f, attemptProject, one.ID)
@@ -194,11 +196,11 @@ func TestSelectionSourceAllowanceBounds(t *testing.T) {
 		n    int
 		want time.Duration
 	}{{0, 15 * time.Second}, {1, 15 * time.Second}, {15, 15 * time.Second}, {17, 17 * time.Second}, {30, 30 * time.Second}, {100, 30 * time.Second}} {
-		if got := selectionSourceAllowance(c.n); got != c.want {
+		if got := defaultSelectionBudgets.automatic.sourceFor(c.n); got != c.want {
 			t.Fatal(c.n, got, c.want)
 		}
 	}
-	b := runSourceBudget{remaining: 30 * time.Second}
+	b := runSourceBudget{remaining: 30 * time.Second, perRead: defaultSelectionBudgets.automatic.perRead}
 	if err := b.read(t.Context(), func(ctx context.Context) error {
 		d, ok := ctx.Deadline()
 		if !ok || time.Until(d) > 15*time.Second {
@@ -257,7 +259,7 @@ func TestSelectionWallCeilingKeepsWorkerAliveAndNoAdmission(t *testing.T) {
 		<-ctx.Done()
 		return reviewprovider.Repository{}, ctx.Err()
 	}}
-	choice, err := f.e.chooseRunBounded(t.Context(), r, 801, c, reader, 20*time.Millisecond)
+	choice, err := f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, selectionBudget{perRead: 15 * time.Second, source: 15 * time.Second, wall: 20 * time.Millisecond})
 	if err != nil || choice.state != "held" || choice.reason != "selection_budget_exhausted" || choice.sourceReason != choice.reason || choice.number != 0 || t.Context().Err() != nil {
 		t.Fatal(choice, err)
 	}
@@ -318,5 +320,48 @@ func TestFairSelectionManualKeepsOriginalFIFO(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// fixedSourceBudget is the manual profile with a different source allowance.
+func fixedSourceBudget(source time.Duration) selectionBudget {
+	b := defaultSelectionBudgets.manual
+	b.source = source
+	return b
+}
+
+// Overriding the manual profile must not move automatic selection off its own
+// profile; the choice depends only on automatic membership.
+func TestSelectionProfileFollowsAutomaticMembershipOnly(t *testing.T) {
+	for _, automatic := range []bool{false, true} {
+		t.Run(fmt.Sprintf("automatic=%t", automatic), func(t *testing.T) {
+			f := selectionFixtureWithQueue(t, []int64{2})
+			f.e.selection.manual = selectionBudget{perRead: 30 * time.Millisecond, source: 30 * time.Millisecond}
+			f.e.selection.automatic.perRead = 400 * time.Millisecond
+			receipt, _ := selectionEnqueue(t, f, fmt.Sprintf("profile-%t", automatic), "cli", nil)
+			r := selectionRead(t, f, receipt.ID)
+			if automatic {
+				markFairAutomatic(t, f, r.ProjectID, r.ID)
+			}
+			c, err := f.e.configurationRevision(t.Context(), r.ProjectID, r.ConfigurationRevision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var limit time.Duration
+			reader := &refreshTestReader{repository: func(ctx context.Context, _ int64) (reviewprovider.Repository, error) {
+				deadline, ok := ctx.Deadline()
+				if !ok {
+					t.Error("source read had no deadline")
+				}
+				limit = time.Until(deadline)
+				return reviewprovider.Repository{}, context.Canceled
+			}}
+			if _, err = f.e.chooseRun(t.Context(), r, 801, c, reader); err != nil {
+				t.Fatal(err)
+			}
+			if automatic && (limit <= 30*time.Millisecond || limit > 400*time.Millisecond) || !automatic && limit > 30*time.Millisecond {
+				t.Fatal("wrong selection profile", automatic, limit)
+			}
+		})
 	}
 }

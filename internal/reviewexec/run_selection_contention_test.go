@@ -243,7 +243,7 @@ func TestRunSelectionContentionLocalReadRetainsSourceAndRechecksBinding(t *testi
 
 func TestRunSelectionContentionLocalReadBeyondSourceBudgetRetainsFacts(t *testing.T) {
 	f := selectionFixture(t)
-	f.e.runSourceBudget = time.Second
+	f.e.selection.manual.source = time.Second
 	receipt, _ := selectionEnqueue(t, f, "prolonged-local-read", "cli", nil)
 	r, entered, release := selectionContentionReader()
 	ctx, cancel := context.WithCancel(t.Context())

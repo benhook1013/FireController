@@ -49,7 +49,7 @@ func TestRunSelectionAdaptiveUnknownOpenQueue(t *testing.T) {
 				return p, err
 			}}
 			start := time.Now()
-			choice, err := f.e.chooseRunWithSourceBudget(t.Context(), r, 801, c, reader, time.Second)
+			choice, err := f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(time.Second))
 			if err != nil || choice.state != "selected" || choice.number != 17 || len(choice.prefix) != 17 || calls.Load() != 17 || cancelled.Load() != 0 || reader.calls.Load() != 18 {
 				t.Fatal(choice.state, choice.reason, choice.number, len(choice.prefix), calls.Load(), cancelled.Load(), reader.calls.Load(), err)
 			}
@@ -211,7 +211,7 @@ func TestRunSelectionAdaptiveStackSourceBudget(t *testing.T) {
 			}
 			reader := &adaptiveStackReader{actualParentSelectionReader: actualParentSelectionReader{pulls: pulls}, delay: delay}
 			start := time.Now()
-			choice, err := f.e.chooseRunWithSourceBudget(t.Context(), r, 801, c, reader, 15*time.Second)
+			choice, err := f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(15*time.Second))
 			if err != nil {
 				t.Fatal(err)
 			}

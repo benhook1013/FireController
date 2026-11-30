@@ -204,7 +204,7 @@ func TestRunSelectionParentPipelineReopenedRoundsRecheck(t *testing.T) {
 			return p, err
 		},
 	}
-	choice, err := f.e.chooseRunWithSourceBudget(t.Context(), r, 801, c, reader, time.Second)
+	choice, err := f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(time.Second))
 	if err != nil || choice.state != "selected" || choice.number != 2 || len(choice.prefix) != 2 {
 		t.Fatal(choice.state, choice.reason, choice.number, len(choice.prefix), err)
 	}

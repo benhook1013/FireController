@@ -42,7 +42,7 @@ func TestRunSelectionStopsBeforePausedHistoricalTail(t *testing.T) {
 				}
 				return p, nil
 			}}
-			choice, err := f.e.chooseRunWithSourceBudget(t.Context(), r, 801, c, reader, time.Second)
+			choice, err := f.e.chooseRunWithBudget(t.Context(), r, 801, c, reader, fixedSourceBudget(time.Second))
 			if err != nil || choice.state != "held" || choice.reason != "pull_draft" || choice.sourceReason != "" || len(choice.prefix) != 56 || len(choice.pausedSuffix) != 28 || donors.Load() != 0 || calls.Load() > 59 {
 				t.Fatal("paused donors consumed source budget or changed hold", choice.state, choice.reason, len(choice.prefix), len(choice.pausedSuffix), calls.Load(), donors.Load(), err)
 			}
