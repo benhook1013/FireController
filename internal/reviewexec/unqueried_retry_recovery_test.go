@@ -35,6 +35,7 @@ func TestInterruptedUnqueriedHostedRetryPreservesIntent(t *testing.T) {
 	if !reflect.DeepEqual(after, stable) {
 		t.Fatal("repeat recovery mutated intent")
 	}
+	assertCLIWaitSnapshot(t, f)
 	next := f.start(t, attemptProject, Receipt{ID: after.ID})
 	if next.ID == retry.ID || next.OperationID != original.OperationID {
 		t.Fatal("replacement identity", next)

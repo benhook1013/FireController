@@ -89,6 +89,12 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			foundCurrent = true
 			continue
 		}
+		if a.State == "cancelled" && hasBaseline && o.Channel == "hosted" {
+			if err := validateUnqueriedRetryHistory(ctx, tx, o, a.ID, o.Wait.BaselineAttemptID); err != nil {
+				return err
+			}
+			continue
+		}
 		intent, err := historicalIntentReplacement(ctx, tx, o, a)
 		if err != nil {
 			return err
