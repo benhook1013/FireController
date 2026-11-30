@@ -158,7 +158,7 @@ const automaticAdjudicationBasisQuery = `SELECT a.evidence_id,a.revision FROM re
 // automaticIntentDigestVersion frames every per-PR intent digest. Change it only
 // when the set or meaning of digested facts changes: every retained digest then
 // stops matching and each queued PR with open rounds becomes a new intent.
-const automaticIntentDigestVersion = "fc.automatic-intent-digest/v2"
+const automaticIntentDigestVersion = "fc.automatic-intent-digest/v3"
 
 type automaticBasisFact struct {
 	label string
@@ -328,27 +328,11 @@ func automaticDependenciesChannel(ctx context.Context, tx *sql.Tx, project strin
 			out = append(out, []any{parent, "source_prefix_incomplete"})
 			break
 		}
-		progress, err := channelProgress(ctx, tx, project, frame.repository, parent, channel)
-		if err != nil {
-			return nil, err
-		}
-		control, err := readRoundRecord(ctx, tx, project, parent, channel)
-		if err != nil {
-			return nil, err
-		}
-		obligations, err := sourceObligationCount(ctx, tx, project, parent)
-		if err != nil {
-			return nil, err
-		}
-		routes, err := pendingIncomingRoutes(ctx, tx, project, parent)
-		if err != nil {
-			return nil, err
-		}
-		var completed int64
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_comparison_proofs WHERE project_id=? AND pull_number=? AND channel='`+channel+`' AND state='ready'`, project, parent).Scan(&completed); err != nil {
-			return nil, err
-		}
-		out = append(out, []any{parent, p.HeadSHA, p.ParentPullNumber, p.ParentSHA, progress, control.Configured, control.Epoch, control.grantRevision, control.Closed, control.Used, control.Dry, control.Tapered, completed, obligations, routes})
+		// Only the ancestor's source identity belongs in a child's intent.
+		// Its review progress, rounds, obligations and routes change with every
+		// parent review and must not re-trigger a review of an unchanged child;
+		// selection evaluates ancestor readiness separately.
+		out = append(out, []any{parent, p.HeadSHA, p.ParentPullNumber, p.ParentSHA})
 		parent = p.ParentPullNumber
 	}
 	return out, nil
