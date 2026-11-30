@@ -2110,6 +2110,8 @@ export class Api {
         (channel) =>
           (channel.channel === 'hosted' || channel.channel === 'cli') &&
           ['ready', 'held', 'complete', 'unknown'].includes(channel.state) &&
+          (channel.selection === undefined ||
+            (channel.state === 'ready' && ['automatic', 'retained', 'manual'].includes(channel.selection))) &&
           (channel.review_size === undefined || validReviewSize(channel.review_size, Number(channel.pull_number))),
       )
     )

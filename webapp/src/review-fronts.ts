@@ -20,6 +20,7 @@ export interface ReviewFrontChannel {
   base_ref?: string;
   source_observed_at?: string;
   checked_at?: string;
+  selection?: 'automatic' | 'retained' | 'manual';
 }
 export interface ReviewFronts {
   project_id: string;
@@ -151,7 +152,25 @@ export function reviewChannelPosition(
     (rounds.closed || rounds.tapered || (!rounds.maximum_unbounded && rounds.used >= rounds.maximum))
   )
     return undefined;
-  if (front.state === 'ready') return { text: 'Up next', ...(front.checked_at ? { checkedAt: front.checked_at } : {}) };
+  // Source eligibility is not selection. Only a front automatic planning will
+  // actually pick is Up next; the shared-slot wait is shown by the lane itself.
+  if (front.state === 'ready') {
+    const checked = front.checked_at ? { checkedAt: front.checked_at } : {};
+    if (front.selection === 'retained')
+      return {
+        text: 'Not scheduled',
+        description:
+          'Checks pass, but automatic scheduling already handled this exact PR state and will not start it again by itself. A new commit, review result, finding decision or round change schedules it. Request a review to run it now.',
+        ...checked,
+      };
+    if (front.selection === 'manual')
+      return {
+        text: 'Ready to request',
+        description: 'Checks pass. Automatic reviews are off for this lane, so request a review to start it.',
+        ...checked,
+      };
+    return { text: 'Up next', ...checked };
+  }
   if (front.state === 'held' && ['reviews_paused', 'local_queue_position'].includes(front.reason ?? ''))
     return {
       text: 'Queue position',

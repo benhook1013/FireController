@@ -131,6 +131,18 @@ describe('current review position badges', () => {
     });
     expect(reviewChannelPosition(pull(3), 'stale', 'cli', v)).toBeUndefined();
   });
+  it('keeps Up next for fronts automatic planning will select', () => {
+    const v = value();
+    v.channels = [{ ...front('cli', 3), selection: 'automatic' }];
+    expect(reviewChannelPosition(pull(3), snapshot, 'cli', v)?.text).toBe('Up next');
+    v.channels = [{ ...front('cli', 3), selection: 'retained' }];
+    expect(reviewChannelPosition(pull(3), snapshot, 'cli', v)).toMatchObject({
+      text: 'Not scheduled',
+      checkedAt: time,
+    });
+    v.channels = [{ ...front('cli', 3), selection: 'manual' }];
+    expect(reviewChannelPosition(pull(3), snapshot, 'cli', v)?.text).toBe('Ready to request');
+  });
   it('distinguishes a verified front, local queue position and carried admission hold', () => {
     const v = value();
     v.channels = [front('hosted', 2)];

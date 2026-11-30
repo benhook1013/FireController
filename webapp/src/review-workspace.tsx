@@ -1623,6 +1623,7 @@ function RunningReviewPill({
 }
 const laneAttemptLabels: Partial<Record<string, { text?: string; tone?: 'active' | 'alert' }>> = {
   'Up next': { tone: 'active' },
+  'Not scheduled': { tone: 'alert' },
   'Queue position': { text: 'First in line' },
   'Source unverified': { tone: 'alert' },
   Preparing: { tone: 'active' },
@@ -1785,7 +1786,9 @@ function ReviewLane({
     !terminalStatus &&
     (!candidateBadge ||
       candidateBadge.kind === 'history' ||
-      ['Queued', 'Up next', 'Queue position', 'Source unverified'].includes(candidateBadge.text));
+      ['Queued', 'Up next', 'Not scheduled', 'Ready to request', 'Queue position', 'Source unverified'].includes(
+        candidateBadge.text,
+      ));
   const partials = channel === 'cli' ? recentRuns.filter(partialCLIResult).reverse() : [];
   const completed = runs.filter((run) => run.channel === channel && run.outcome === 'completed');
   const pills = [
@@ -1820,7 +1823,10 @@ function ReviewLane({
     !resultStatus &&
     progress?.configured &&
     !roundProgressStopReason(progress) &&
-    (!badge || ['Queued', 'Up next', 'Queue position', 'Source unverified'].includes(badge.text));
+    (!badge ||
+      ['Queued', 'Up next', 'Not scheduled', 'Ready to request', 'Queue position', 'Source unverified'].includes(
+        badge.text,
+      ));
   const label = badge && laneAttemptLabels[badge.text];
   const queueDetails = !historical && badge?.text === 'Queued' ? reviewQueueDescription(progress?.queue) : undefined;
   const currentStatus = (paused || (!attemptPill && (waiting || badge || waitingOnHosted))) && (

@@ -52,6 +52,10 @@ type FrontChannel struct {
 	BaseRef          string                 `json:"base_ref,omitempty"`
 	SourceObservedAt string                 `json:"source_observed_at,omitempty"`
 	CheckedAt        string                 `json:"checked_at,omitempty"`
+	// Selection is set only for a ready front: automatic (planning will pick
+	// it), retained (an earlier automatic selection already consumed this
+	// exact PR state), or manual (automatic scheduling is off for the lane).
+	Selection string `json:"selection,omitempty"`
 }
 
 // ReadFronts reuses the admission evaluator against current local policy and
@@ -216,6 +220,11 @@ func (e *Engine) ReadFronts(ctx context.Context, scope core.Scope) (FrontSnapsho
 				}
 				if fixesPending {
 					value.Reason = "review_fixes_pending"
+				}
+			}
+			if value.State == "ready" && value.PullNumber > 0 {
+				if value.Selection, err = frontSelection(ctx, tx, scope.ProjectID, channel, value.PullNumber); err != nil {
+					return err
 				}
 			}
 			if value.PullNumber > 0 {
