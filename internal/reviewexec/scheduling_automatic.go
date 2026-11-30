@@ -575,6 +575,11 @@ func (e *Engine) generateAutomaticHosted(ctx context.Context, readers map[string
 	return false, nil
 }
 
+// automaticPlanningInterval spaces automatic planning passes. Each pass digests
+// every queued PR in both channels, so it dominates idle CPU; 15 seconds keeps
+// that cost low while new automatic work still starts promptly.
+const automaticPlanningInterval = 15 * time.Second
+
 func (e *Engine) coordinateAutomaticHosted(ctx context.Context, readers map[string]TargetReader) (bool, error) {
 	e.automaticMu.Lock()
 	defer e.automaticMu.Unlock()
@@ -585,7 +590,7 @@ func (e *Engine) coordinateAutomaticHosted(ctx context.Context, readers map[stri
 	if now.Before(e.automaticNext) {
 		return false, nil
 	}
-	e.automaticNext = now.Add(5 * time.Second)
+	e.automaticNext = now.Add(automaticPlanningInterval)
 	ctx = context.WithValue(ctx, schedulingBasisCacheKey{}, &e.schedulingBasis)
 	worked, hostedErr := e.generateAutomaticHosted(ctx, readers)
 	if ctx.Err() != nil {
