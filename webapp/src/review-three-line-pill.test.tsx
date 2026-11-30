@@ -649,9 +649,33 @@ it('preserves a proven uncertain review as one partial pill with its original st
     { ...signal, attempt_id: 'review_attempt_other' },
     { ...signal, head_sha: 'f'.repeat(40) },
   ]) {
-    expect(markup([], [uncertain], { ...progress, activity_evidence: wrong })).not.toContain('review-pill-partial');
+    // An unmatched signal never lends its start time; the unfinished
+    // attempt still keeps its own pill.
+    const unmatched = markup([], [uncertain], { ...progress, activity_evidence: wrong });
+    expect(unmatched).toContain('review-pill-partial');
+    expect(unmatched).not.toContain('dateTime="2026-11-15T05:35:10Z"');
   }
-  expect(markup([], [uncertain], progress)).not.toContain('review-pill-partial');
+  expect(markup([], [uncertain], progress)).not.toContain('dateTime="2026-11-15T05:35:10Z"');
+});
+
+it('keeps a pill for every unfinished attempt, even without a lane hold or with the round closed', () => {
+  const pending = {
+    ...attempt,
+    channel: 'hosted' as const,
+    source_run_id: '',
+    trigger_id: '42',
+    state: 'uncertain' as const,
+    reason: 'hosted_observation_pending',
+  };
+  const preparing = { ...attempt, channel: 'hosted' as const, source_run_id: '', state: 'preparing' as const };
+  const current = { ...progress, channel: 'hosted' as const };
+  for (const unfinished of [pending, preparing])
+    for (const channelProgress of [current, { ...current, closed: true }]) {
+      const html = markup([], [unfinished], channelProgress);
+      expect(html).toMatch(/<strong>\?\/\?\/\?<\/strong><span class="review-pill-status">(Requested|Needs attention)/u);
+    }
+  const failed = { ...preparing, state: 'failed' as const, finished_at: stamp, reason: 'review_round_closed' };
+  expect(markup([], [failed], { ...current, closed: true })).not.toContain('<strong>?/?/?</strong>');
 });
 
 it('keeps a verified Hosted request visible while scheduled observation takes over', () => {
@@ -784,7 +808,7 @@ it('shows an older Hosted capacity holder and identifies it from another waiting
   expect(markup([], [newer], current)).not.toContain('holds the Hosted lane');
 });
 
-it('shows proven finished Hosted capture without inventing a start or treating trigger-only attempts as reviews', () => {
+it('shows proven finished Hosted capture without inventing a start or calling trigger-only attempts finished', () => {
   const proven = {
     ...attempt,
     channel: 'hosted' as const,
@@ -808,7 +832,11 @@ it('shows proven finished Hosted capture without inventing a start or treating t
     { reason: 'provider_outcome_unknown' },
     { channel: 'cli' as const },
   ]) {
-    expect(markup([], [{ ...proven, ...change }])).not.toContain('review-pill-partial');
+    // Without the finished-capture proof the unfinished attempt still keeps
+    // a pill, but never gains a start time.
+    const html = markup([], [{ ...proven, ...change }]);
+    expect(html).toContain('<strong>?/?/?</strong>');
+    expect(html).not.toMatch(/<strong>\?\/\?\/\?<\/strong><span class="review-pill-status">[^<]*<\/span><time/u);
   }
   const recovered = markup(
     [{ ...completed, channel: 'hosted' }],

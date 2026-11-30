@@ -1757,7 +1757,11 @@ function ReviewLane({
     submission.trigger_id === attempt.trigger_id
       ? submission.submitted_at
       : undefined;
-  const attemptPill = !!holder || !!running || finishedUncaptured;
+  // Any unfinished attempt keeps a pill, whatever the round allowance says:
+  // a requested review stays visible until it returns or fails.
+  const liveAttempt = !historical && !returned && !!attempt && (!!activeAttempt || attempt.state === 'uncertain');
+  const providerPill = !!holder || !!running || finishedUncaptured;
+  const attemptPill = providerPill || liveAttempt;
   const attention =
     status?.kind === 'attention'
       ? [
@@ -1774,7 +1778,7 @@ function ReviewLane({
   // Keep actionable waits and unfinished work, not a duplicate unknown-count pill.
   const terminalStatus = status?.text === 'Closed' || status?.text === 'Cap reached';
   const candidateBadge =
-    (returned && (status?.activity || status?.text === 'Import incomplete')) || attemptPill || terminalStatus
+    (returned && (status?.activity || status?.text === 'Import incomplete')) || providerPill || terminalStatus
       ? undefined
       : status;
   const paused = !historical && pauseReason !== undefined;
@@ -1832,7 +1836,7 @@ function ReviewLane({
       ));
   const label = badge && laneAttemptLabels[badge.text];
   const queueDetails = !historical && badge?.text === 'Queued' ? reviewQueueDescription(progress?.queue) : undefined;
-  const currentStatus = (paused || (!attemptPill && (waiting || badge || waitingOnHosted))) && (
+  const currentStatus = (paused || (!providerPill && (waiting || badge || waitingOnHosted))) && (
     <span className="review-lane-current-state" aria-label={`${channel} current review state`}>
       {paused && (
         <ReviewLaneDetailsBadge channel={channel} text="Paused">
@@ -1910,7 +1914,7 @@ function ReviewLane({
               channel={channel}
               attention={attention}
               importIncomplete={status?.text === 'Import incomplete'}
-              awaitingStart={!!holder && !running && !attention}
+              awaitingStart={(!!holder || liveAttempt) && !running && !attention}
             />
           )}
         </div>
