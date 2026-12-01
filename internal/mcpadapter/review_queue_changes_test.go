@@ -143,6 +143,24 @@ func TestQueueChangeMCPOrdinaryWriterAndLostResponse(t *testing.T) {
 		t.Fatal("restore/reorder dispatch did not publish selected order", config)
 	}
 }
+func TestQueueAddMCPSettings(t *testing.T) {
+	f, handler, _ := reviewControlsFixture(t, true)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	session := reviewControlsStdio(t, reviewControlsProfile(t, f, server.URL), "chosen")
+	var added client.ReviewRequestReceipt
+	decodeResult(t, call(t, session, "review_queue_add", map[string]any{"expected_configuration_revision": 1, "pull_number": 3, "review_closed": true, "rounds": map[string]any{"cli": map[string]any{"maximum": 2, "taper": 1}}, "idempotency_key": "mcp-add-settings"}), &added)
+	if added.Revision != 2 {
+		t.Fatal(added)
+	}
+	for _, channel := range []string{"hosted", "cli"} {
+		var control client.ReviewRoundControl
+		decodeResult(t, call(t, session, "review_rounds_read", map[string]any{"pull_number": 3, "channel": channel}), &control)
+		if !control.Closed || channel == "cli" && (control.Maximum != 2 || control.Taper != 1) {
+			t.Fatalf("%s: %+v", channel, control)
+		}
+	}
+}
 func TestQueueChangeMCPInvalidArgumentsBeforeCredentials(t *testing.T) {
 	var requests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
@@ -179,6 +197,9 @@ func TestQueueChangeMCPInvalidArgumentsBeforeCredentials(t *testing.T) {
 		{"review_queue_remove", `{"expected_configuration_revision":1,"pull_number":3,"reason":"defunct","before":2,"idempotency_key":"k"}`},
 		{"review_queue_remove", `{"expected_configuration_revision":1,"pull_number":3,"reason":null,"idempotency_key":"k"}`},
 		{"review_queue_add", `{}`},
+		{"review_queue_move", `{"expected_configuration_revision":1,"pull_number":3,"position":"first","review_closed":true,"idempotency_key":"k"}`},
+		{"review_queue_add", `{"expected_configuration_revision":1,"pull_number":3,"rounds":{"cli":{"minimum":1}},"idempotency_key":"k"}`},
+		{"review_queue_add", `{"expected_configuration_revision":1,"pull_number":3,"rounds":{"web":{"closed":true}},"idempotency_key":"k"}`},
 		{"review_queue_add", `{"expected_configuration_revision":1,"pull_number":3,"before":null,"idempotency_key":"k"}`},
 		{"review_queue_add", `{"expected_configuration_revision":1,"pull_number":3,"paused":true,"idempotency_key":"k"}`},
 		{"review_queue_move", `{"expected_configuration_revision":1,"pull_number":3,"idempotency_key":"k"}`},

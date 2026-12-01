@@ -44,11 +44,27 @@ func parseReviewQueueChange(call invocation, args []string) (invocation, bool) {
 			allowed = allowed || flag == "--reason"
 		default:
 			allowed = allowed || flag == "--before" || flag == "--after" || flag == "--first" || flag == "--last"
+			if in.action == "add" {
+				allowed = allowed || queueAddRoundFlags[flag] != ""
+			}
 		}
 		if !allowed || seen[flag] {
 			return call, false
 		}
 		seen[flag] = true
+		if flag == "--review-closed" || flag == "--hosted-closed" || flag == "--cli-closed" {
+			if assigned {
+				return call, false
+			}
+			if flag == "--review-closed" {
+				in.input.ReviewClosed = true
+				continue
+			}
+			round := queueAddRound(&in.input, queueAddRoundFlags[flag])
+			round.Closed = true
+			in.input.Rounds[queueAddRoundFlags[flag]] = *round
+			continue
+		}
 		if flag == "--first" || flag == "--last" {
 			if assigned || in.input.Position != "" {
 				return call, false
@@ -81,6 +97,23 @@ func parseReviewQueueChange(call invocation, args []string) (invocation, bool) {
 			}
 			continue
 		}
+		if channel := queueAddRoundFlags[flag]; channel != "" {
+			n, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || n < 0 || strconv.FormatInt(n, 10) != value {
+				return call, false
+			}
+			round := queueAddRound(&in.input, channel)
+			switch strings.TrimPrefix(flag, "--"+channel+"-") {
+			case "min":
+				round.Minimum = &n
+			case "max":
+				round.Maximum = &n
+			case "taper":
+				round.Taper = &n
+			}
+			in.input.Rounds[channel] = *round
+			continue
+		}
 		n, ok := parseNumber(value)
 		if !ok {
 			return call, false
@@ -100,6 +133,18 @@ func parseReviewQueueChange(call invocation, args []string) (invocation, bool) {
 	call.reviewQueueChange = in
 	return call, true
 }
+
+// Queue-add round flags map to their channel; --review-closed closes both.
+var queueAddRoundFlags = map[string]string{"--review-closed": "all", "--hosted-closed": "hosted", "--cli-closed": "cli", "--hosted-min": "hosted", "--hosted-max": "hosted", "--hosted-taper": "hosted", "--cli-min": "cli", "--cli-max": "cli", "--cli-taper": "cli"}
+
+func queueAddRound(input *client.ReviewQueueChange, channel string) *client.ReviewQueueAddRound {
+	if input.Rounds == nil {
+		input.Rounds = map[string]client.ReviewQueueAddRound{}
+	}
+	round := input.Rounds[channel]
+	return &round
+}
+
 func executeReviewQueueChange(ctx, parent context.Context, c *client.Client, in *reviewQueueChangeInvocation, stdout, stderr io.Writer) int {
 	out, err := c.ChangeReviewQueue(ctx, in.action, in.key, in.input)
 	if err != nil {

@@ -18,10 +18,52 @@ type ReviewQueueChange struct {
 	Position                      string  `json:"position,omitempty"`
 	Reason                        string  `json:"reason,omitempty"`
 	Order                         []int64 `json:"order,omitempty"`
+	// Add only: optional enrollment settings applied in the same transaction.
+	ReviewClosed bool                           `json:"review_closed,omitempty"`
+	Rounds       map[string]ReviewQueueAddRound `json:"rounds,omitempty"`
+}
+
+// ReviewQueueAddRound selects one channel's initial rounds at enqueue.
+// Minimum and maximum count additional rounds (minimum defaults to zero).
+type ReviewQueueAddRound struct {
+	Minimum *int64 `json:"minimum,omitempty"`
+	Maximum *int64 `json:"maximum,omitempty"`
+	Taper   *int64 `json:"taper,omitempty"`
+	Closed  bool   `json:"closed,omitempty"`
+}
+
+func validQueueAddSettings(action string, r ReviewQueueChange) bool {
+	if action != "add" {
+		return !r.ReviewClosed && r.Rounds == nil
+	}
+	if r.Rounds == nil {
+		return true
+	}
+	if len(r.Rounds) == 0 {
+		return false
+	}
+	for channel, round := range r.Rounds {
+		if !oneReviewOf(channel, "hosted", "cli") || round.Minimum != nil && round.Maximum == nil || round.Maximum == nil && round.Taper == nil && !round.Closed {
+			return false
+		}
+		if round.Maximum != nil {
+			minimum := int64(0)
+			if round.Minimum != nil {
+				minimum = *round.Minimum
+			}
+			if minimum < 0 || *round.Maximum < 1 || *round.Maximum > 1000 || minimum > *round.Maximum {
+				return false
+			}
+		}
+		if round.Taper != nil && (*round.Taper < 1 || *round.Taper > 1000) {
+			return false
+		}
+	}
+	return true
 }
 
 func ValidateReviewQueueChange(action string, r ReviewQueueChange) error {
-	if !oneReviewOf(action, "add", "move", "remove", "restore", "reorder") || r.ExpectedConfigurationRevision < 1 || r.ExpectedConfigurationRevision == math.MaxInt64 {
+	if !oneReviewOf(action, "add", "move", "remove", "restore", "reorder") || r.ExpectedConfigurationRevision < 1 || r.ExpectedConfigurationRevision == math.MaxInt64 || !validQueueAddSettings(action, r) {
 		return mutationValidation()
 	}
 	if action == "reorder" {

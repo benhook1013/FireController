@@ -24,6 +24,101 @@ type QueueChange struct {
 	Position                      string  `json:"position,omitempty"`
 	Reason                        string  `json:"reason,omitempty"`
 	Order                         []int64 `json:"order,omitempty"`
+	// Optional enrollment settings, add only. Omitted settings keep the
+	// ordinary project defaults. They apply in the enqueue transaction, so the
+	// scheduler never sees the PR without them.
+	ReviewClosed bool                     `json:"review_closed,omitempty"`
+	Rounds       map[string]QueueAddRound `json:"rounds,omitempty"`
+}
+
+// QueueAddRound selects one channel's initial round settings. Minimum and
+// maximum count additional rounds like a grant (minimum defaults to zero);
+// closed stops further review of that channel until an explicit grant.
+type QueueAddRound struct {
+	Minimum *int64 `json:"minimum,omitempty"`
+	Maximum *int64 `json:"maximum,omitempty"`
+	Taper   *int64 `json:"taper,omitempty"`
+	Closed  bool   `json:"closed,omitempty"`
+}
+
+func validateQueueAddSettings(action string, r QueueChange) error {
+	if action != "add" {
+		if r.ReviewClosed || r.Rounds != nil {
+			return core.Fail("validation_failed", "review_closed and rounds apply only to queue add.", 400)
+		}
+		return nil
+	}
+	if r.Rounds == nil {
+		return nil
+	}
+	if len(r.Rounds) == 0 {
+		return core.Fail("validation_failed", "rounds must name hosted and/or cli when supplied.", 400)
+	}
+	for channel, round := range r.Rounds {
+		if channel != "hosted" && channel != "cli" {
+			return core.Fail("validation_failed", "rounds accepts only hosted and cli.", 400)
+		}
+		if round.Minimum != nil && round.Maximum == nil || round.Maximum == nil && round.Taper == nil && !round.Closed {
+			return core.Fail("validation_failed", "Each rounds entry needs maximum (with optional minimum), taper or closed.", 400)
+		}
+		if round.Maximum != nil {
+			minimum := int64(0)
+			if round.Minimum != nil {
+				minimum = *round.Minimum
+			}
+			if minimum < 0 || *round.Maximum < 1 || *round.Maximum > 1000 || minimum > *round.Maximum {
+				return core.Fail("validation_failed", "rounds maximum must be 1-1000 and minimum 0 through maximum.", 400)
+			}
+		}
+		if round.Taper != nil && (*round.Taper < 1 || *round.Taper > 1000) {
+			return core.Fail("validation_failed", "rounds taper must be 1-1000.", 400)
+		}
+	}
+	return nil
+}
+
+// applyQueueAddSettings runs inside the enqueue transaction after enrollment
+// installed any default controls: limits, then taper, then closure.
+func (e *Engine) applyQueueAddSettings(ctx context.Context, tx *sql.Tx, scope core.Scope, r QueueChange) ([]string, error) {
+	var cancelled []string
+	for _, channel := range []string{"hosted", "cli"} {
+		round, selected := r.Rounds[channel]
+		round.Closed = round.Closed || r.ReviewClosed
+		if !selected && !round.Closed {
+			continue
+		}
+		var changes []RoundControlRequest
+		if round.Maximum != nil {
+			minimum := int64(0)
+			if round.Minimum != nil {
+				minimum = *round.Minimum
+			}
+			changes = append(changes, RoundControlRequest{Action: "grant", Minimum: &minimum, Maximum: round.Maximum})
+		}
+		if round.Taper != nil {
+			changes = append(changes, RoundControlRequest{Action: "taper", Taper: round.Taper})
+		}
+		if round.Closed {
+			changes = append(changes, RoundControlRequest{Action: "close"})
+		}
+		for _, change := range changes {
+			current, err := readRoundRecord(ctx, tx, scope.ProjectID, r.PullNumber, channel)
+			if err != nil {
+				return nil, err
+			}
+			revision := current.Revision
+			change.ExpectedRevision = &revision
+			if change, err = normalizeRoundControlRequest(change); err != nil {
+				return nil, err
+			}
+			_, withdrawn, err := e.applyRoundControl(ctx, tx, scope, r.PullNumber, channel, change)
+			if err != nil {
+				return nil, err
+			}
+			cancelled = append(cancelled, withdrawn...)
+		}
+	}
+	return cancelled, nil
 }
 
 func validateQueueChange(action string, r QueueChange) error {
@@ -141,7 +236,11 @@ func (e *Engine) ChangeQueue(ctx context.Context, scope core.Scope, key, action 
 	if err := validateQueueChange(action, r); err != nil {
 		return nil, err
 	}
-	return e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.queue." + action, Target: "configuration", Key: key, Request: r}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+	if err := validateQueueAddSettings(action, r); err != nil {
+		return nil, err
+	}
+	var cancelled []string
+	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.queue." + action, Target: "configuration", Key: key, Request: r}, func(ctx context.Context, tx *sql.Tx) (any, error) {
 		allowed, err := actorAllowed(ctx, tx, scope.ProjectID, scope.PrincipalID, scope.WorkerID)
 		if err != nil {
 			return nil, err
@@ -200,10 +299,17 @@ func (e *Engine) ChangeQueue(ctx context.Context, scope core.Scope, key, action 
 			err = reviews.RetireExecutionPull(ctx, tx, scope, r.PullNumber, r.Reason)
 		}
 		if err == nil && action == "add" {
+			cancelled, err = e.applyQueueAddSettings(ctx, tx, scope, r)
+		}
+		if err == nil && action == "add" {
 			receipt.ReviewSize = reviews.CurrentReviewSize(ctx, tx, scope.ProjectID, r.PullNumber)
 		}
 		return receipt, err
 	})
+	if err == nil {
+		e.notifyClosedRoundQueue(cancelled)
+	}
+	return result, err
 }
 func (e *Engine) changeQueueHTTP(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

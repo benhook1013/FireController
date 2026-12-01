@@ -184,44 +184,88 @@ func (e *Engine) ReadRoundControl(ctx context.Context, scope core.Scope, pull in
 func (e *Engine) ConfigureRoundControl(ctx context.Context, scope core.Scope, key string, pull int64, channel string, input RoundControlRequest) (json.RawMessage, error) {
 	// Store.Mutate rechecks current project write permission transactionally,
 	// including exact-key receipt replay before the callback is considered.
-	if !roundScope(scope.ProjectID, pull, channel) || input.ExpectedRevision == nil || *input.ExpectedRevision < 0 || *input.ExpectedRevision == math.MaxInt64 {
+	if !roundScope(scope.ProjectID, pull, channel) {
 		return nil, invalid()
+	}
+	input, err := normalizeRoundControlRequest(input)
+	if err != nil {
+		return nil, err
+	}
+	target := fmt.Sprintf("%d/%s", pull, channel)
+	var cancelled []string
+	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.rounds.configure", Target: target, Key: key, Request: input}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		receipt, withdrawn, err := e.applyRoundControl(ctx, tx, scope, pull, channel, input)
+		cancelled = withdrawn
+		return receipt, err
+	})
+	if err == nil {
+		e.notifyClosedRoundQueue(cancelled)
+	}
+	return result, err
+}
+
+func (e *Engine) notifyClosedRoundQueue(cancelled []string) {
+	if len(cancelled) == 0 {
+		return
+	}
+	for _, id := range cancelled {
+		e.notifyOperation(id)
+	}
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+// normalizeRoundControlRequest copies and validates one grant, taper or close
+// request before any transaction begins.
+func normalizeRoundControlRequest(input RoundControlRequest) (RoundControlRequest, error) {
+	if input.ExpectedRevision == nil || *input.ExpectedRevision < 0 || *input.ExpectedRevision == math.MaxInt64 {
+		return input, invalid()
 	}
 	previous := *input.ExpectedRevision
 	input.ExpectedRevision = &previous
 	if input.Action == "grant" {
 		if input.Minimum == nil || input.Maximum == nil || input.Taper != nil {
-			return nil, invalid()
+			return input, invalid()
 		}
 		minimum, maximum := *input.Minimum, *input.Maximum
 		if minimum < 0 || maximum < 1 || maximum > 1000 || minimum > maximum {
-			return nil, invalid()
+			return input, invalid()
 		}
 		input.Minimum, input.Maximum = &minimum, &maximum
 	} else if input.Action == "taper" {
 		if input.Taper == nil || *input.Taper < 1 || *input.Taper > 1000 || input.Minimum != nil || input.Maximum != nil {
-			return nil, invalid()
+			return input, invalid()
 		}
 		taper := *input.Taper
 		input.Taper = &taper
 	} else if input.Action != "close" || input.Minimum != nil || input.Maximum != nil || input.Taper != nil {
-		return nil, invalid()
+		return input, invalid()
 	}
+	return input, nil
+}
+
+// applyRoundControl performs one normalized round-control change inside the
+// caller's writer transaction. It returns queued operations withdrawn by a
+// close so the caller can notify them after commit.
+func (e *Engine) applyRoundControl(ctx context.Context, tx *sql.Tx, scope core.Scope, pull int64, channel string, input RoundControlRequest) (RoundControlReceipt, []string, error) {
 	target := fmt.Sprintf("%d/%s", pull, channel)
+	previous := *input.ExpectedRevision
 	var cancelled []string
-	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.rounds.configure", Target: target, Key: key, Request: input}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+	receipt, err := func() (RoundControlReceipt, error) {
 		c, err := readRoundRecord(ctx, tx, scope.ProjectID, pull, channel)
 		if err != nil {
-			return nil, err
+			return RoundControlReceipt{}, err
 		}
 		if c.Revision != previous {
-			return nil, &core.Error{Code: "review_round_revision_conflict", Message: "Reload the current review round control before changing it.", Status: 409, Details: map[string]int64{"current_revision": c.Revision}}
+			return RoundControlReceipt{}, &core.Error{Code: "review_round_revision_conflict", Message: "Reload the current review round control before changing it.", Status: 409, Details: map[string]int64{"current_revision": c.Revision}}
 		}
 		if c.Revision == math.MaxInt64 {
-			return nil, roundDenied("review_round_revision_exhausted", "The retained round control cannot advance.")
+			return RoundControlReceipt{}, roundDenied("review_round_revision_exhausted", "The retained round control cannot advance.")
 		}
 		if input.Action == "taper" && !c.Configured {
-			return nil, roundDenied("review_round_unconfigured", "This PR review channel has no round control to update.")
+			return RoundControlReceipt{}, roundDenied("review_round_unconfigured", "This PR review channel has no round control to update.")
 		}
 		if input.Action == "taper" && c.Taper == *input.Taper {
 			return RoundControlReceipt{PullNumber: pull, Channel: channel, Revision: c.Revision, Epoch: c.Epoch, Outcome: "taper_updated"}, nil
@@ -238,30 +282,30 @@ func (e *Engine) ConfigureRoundControl(ctx context.Context, scope core.Scope, ke
 		c.UpdatedAt = at
 		if input.Action == "grant" {
 			if c.Used > roundSafeInteger-*input.Maximum {
-				return nil, roundDenied("review_round_capacity", "The cumulative review limit cannot advance safely.")
+				return RoundControlReceipt{}, roundDenied("review_round_capacity", "The cumulative review limit cannot advance safely.")
 			}
 			// Closing an unconfigured pair can precede its first grant, so this
 			// guard must not depend on Configured or the placeholder grant revision.
 			unbound, err := roundUnboundOccupied(ctx, tx, c)
 			if err != nil {
-				return nil, err
+				return RoundControlReceipt{}, err
 			}
 			if unbound {
-				return nil, roundDenied("review_round_inflight", "Finish or settle review work accepted without a round grant before granting additional rounds.")
+				return RoundControlReceipt{}, roundDenied("review_round_inflight", "Finish or settle review work accepted without a round grant before granting additional rounds.")
 			}
 			if !c.cumulative {
 				c.Dry, err = cumulativeLegacyDry(ctx, tx, c)
 				if err != nil {
-					return nil, err
+					return RoundControlReceipt{}, err
 				}
 			}
 			c.cumulative = true
 			occupied, err := roundOccupied(ctx, tx, c, "")
 			if err != nil {
-				return nil, err
+				return RoundControlReceipt{}, err
 			}
 			if occupied > *input.Maximum {
-				return nil, roundDenied("review_round_inflight", "The requested maximum is below review work already underway.")
+				return RoundControlReceipt{}, roundDenied("review_round_inflight", "The requested maximum is below review work already underway.")
 			}
 			c.Minimum, c.Maximum = c.Used+*input.Minimum, c.Used+*input.Maximum
 			c.MaximumUnbounded = false
@@ -276,16 +320,16 @@ func (e *Engine) ConfigureRoundControl(ctx context.Context, scope core.Scope, ke
 			if !c.cumulative {
 				c.Dry, err = cumulativeLegacyDry(ctx, tx, c)
 				if err != nil {
-					return nil, err
+					return RoundControlReceipt{}, err
 				}
 			}
 			var original string
 			if err = tx.QueryRowContext(ctx, `SELECT body_json FROM review_round_changes WHERE project_id=? AND pull_number=? AND channel=? AND revision=? AND epoch=?`, c.ProjectID, c.PullNumber, c.Channel, c.grantRevision, c.Epoch).Scan(&original); err != nil {
-				return nil, err
+				return RoundControlReceipt{}, err
 			}
 			bound, _, err := decodeRoundHistory(original)
 			if err != nil {
-				return nil, err
+				return RoundControlReceipt{}, err
 			}
 			c.Taper = *input.Taper
 			c.cumulative, c.taperSet = true, true
@@ -298,40 +342,31 @@ func (e *Engine) ConfigureRoundControl(ctx context.Context, scope core.Scope, ke
 			c.Closed = true
 		}
 		if !validRoundControl(c.RoundControl) {
-			return nil, roundUnavailable()
+			return RoundControlReceipt{}, roundUnavailable()
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO review_round_changes(project_id,pull_number,channel,revision,epoch,action,body_json,worker_id) VALUES(?,?,?,?,?,?,?,?)`, c.ProjectID, c.PullNumber, c.Channel, c.Revision, c.Epoch, input.Action, encodeRoundHistory(c.RoundControl, c.cumulative), scope.WorkerID); err != nil {
-			return nil, err
+			return RoundControlReceipt{}, err
 		}
 		if err = storeRoundRecord(ctx, tx, c); err != nil {
-			return nil, err
+			return RoundControlReceipt{}, err
 		}
 
 		if err = core.AppendEvent(ctx, tx, scope, "reviews.rounds_configured", target, c.Revision, map[string]any{"pull_number": pull, "channel": channel, "revision": c.Revision}); err != nil {
-			return nil, err
+			return RoundControlReceipt{}, err
 		}
 		outcome := "granted"
 		if input.Action == "close" {
 			cancelled, err = e.cancelClosedRoundQueue(ctx, tx, scope, pull, channel)
 			if err != nil {
-				return nil, err
+				return RoundControlReceipt{}, err
 			}
 			outcome = "closed"
 		} else if input.Action == "taper" {
 			outcome = "taper_updated"
 		}
 		return RoundControlReceipt{PullNumber: pull, Channel: channel, Revision: c.Revision, Epoch: c.Epoch, Outcome: outcome}, nil
-	})
-	if err == nil && len(cancelled) > 0 {
-		for _, id := range cancelled {
-			e.notifyOperation(id)
-		}
-		select {
-		case e.wake <- struct{}{}:
-		default:
-		}
-	}
-	return result, err
+	}()
+	return receipt, cancelled, err
 }
 
 // Closing a round and withdrawing its undispatched requests share one writer

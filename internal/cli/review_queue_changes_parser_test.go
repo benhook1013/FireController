@@ -38,3 +38,25 @@ func TestQueueRestoreReorderDispatchAndHelpExamples(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueAddSettingsFlags(t *testing.T) {
+	call, ok := parseInvocation([]string{"reviews", "queue-add", "42", "--expect-config=3", "--key=add-42", "--review-closed", "--cli-max", "4", "--cli-min=1", "--cli-taper=1", "--hosted-closed"})
+	if !ok || call.reviewQueueChange == nil {
+		t.Fatal(call, ok)
+	}
+	in := call.reviewQueueChange.input
+	cli, hosted := in.Rounds["cli"], in.Rounds["hosted"]
+	if !in.ReviewClosed || cli.Maximum == nil || *cli.Maximum != 4 || cli.Minimum == nil || *cli.Minimum != 1 || cli.Taper == nil || *cli.Taper != 1 || cli.Closed || !hosted.Closed || hosted.Maximum != nil {
+		t.Fatalf("%+v", in)
+	}
+	for _, args := range [][]string{
+		{"reviews", "queue-move", "42", "--first", "--expect-config=3", "--key=k", "--review-closed"},
+		{"reviews", "queue-add", "42", "--expect-config=3", "--key=k", "--cli-min=1"},
+		{"reviews", "queue-add", "42", "--expect-config=3", "--key=k", "--cli-max=0"},
+		{"reviews", "queue-add", "42", "--expect-config=3", "--key=k", "--review-closed=true"},
+	} {
+		if _, ok := parseInvocation(args); ok {
+			t.Fatal("accepted", args)
+		}
+	}
+}

@@ -326,8 +326,12 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 		out.Usage = "<bound launcher> " + operation + " PR --expect-config N --key KEY [destination]"
 		out.Required = []string{"PR", "--expect-config N (read reviews execution)", "--key KEY"}
 		out.Optional = []string{"--before PR | --after PR | --first | --last"}
-		out.Semantics = []string{"Project write access; changes one queue entry without replacing provider, mode, channels or pause settings. Adding without a destination appends; moving requires one destination.", "Updates website enrollment/order in the same transaction. Existing allowances/taper/history stay unchanged; new PR/channel pairs receive product defaults. No provider call or review request. A no-op move retains its configuration revision. Enqueue may include review_size with stored file count, independently configured sizing settings, headroom and historical completed-review context. A suggested-size warning never refuses enrollment or needs acknowledgement.", recovery}
-		out.Example = "<bound launcher> reviews queue-add 42 --after 41 --expect-config 3 --key queue-add-42"
+		if operation == "reviews queue-add" {
+			out.Usage = "<bound launcher> reviews queue-add PR --expect-config N --key KEY [destination] [--review-closed] [--hosted-max N [--hosted-min N]] [--hosted-taper N] [--hosted-closed] [--cli-max N [--cli-min N]] [--cli-taper N] [--cli-closed]"
+			out.Optional = append(out.Optional, "--review-closed (close every channel for this PR at enqueue; reopen later with reviews rounds grant)", "--hosted-max/--cli-max N with optional --hosted-min/--cli-min N (additional rounds, like reviews rounds grant; min defaults to 0)", "--hosted-taper/--cli-taper N (clean-round streak, 1-1000)", "--hosted-closed / --cli-closed (close one channel)")
+		}
+		out.Semantics = []string{"Project write access; changes one queue entry without replacing provider, mode, channels or pause settings. Adding without a destination appends; moving requires one destination.", "Updates website enrollment/order in the same transaction. Existing allowances/taper/history stay unchanged; new PR/channel pairs receive product defaults unless queue-add round options are supplied; those apply in the same transaction (grant, then taper, then close). No provider call or review request. A no-op move retains its configuration revision. Enqueue may include review_size with stored file count, independently configured sizing settings, headroom and historical completed-review context. A suggested-size warning never refuses enrollment or needs acknowledgement.", recovery}
+		out.Example = "<bound launcher> reviews queue-add 42 --after 41 --expect-config 3 --key queue-add-42 --review-closed"
 		if operation == "reviews queue-move" {
 			out.Example = "<bound launcher> reviews queue-move 42 --after 41 --expect-config 3 --key queue-move-42"
 		}

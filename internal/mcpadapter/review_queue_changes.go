@@ -26,6 +26,9 @@ func queueChangeArguments(name string, raw json.RawMessage) (arguments, error) {
 				allowed = allowed || field == "reason"
 			} else {
 				allowed = allowed || field == "before" || field == "after" || field == "position"
+				if action == "add" {
+					allowed = allowed || field == "review_closed" || field == "rounds"
+				}
 			}
 		}
 		if !allowed {
@@ -33,21 +36,23 @@ func queueChangeArguments(name string, raw json.RawMessage) (arguments, error) {
 		}
 	}
 	var in struct {
-		ExpectedConfigurationRevision int64   `json:"expected_configuration_revision"`
-		PullNumber                    int64   `json:"pull_number"`
-		Before                        *int64  `json:"before,omitempty"`
-		After                         *int64  `json:"after,omitempty"`
-		Position                      string  `json:"position,omitempty"`
-		Reason                        string  `json:"reason,omitempty"`
-		Order                         []int64 `json:"order,omitempty"`
-		Key                           string  `json:"idempotency_key"`
+		ExpectedConfigurationRevision int64                                 `json:"expected_configuration_revision"`
+		PullNumber                    int64                                 `json:"pull_number"`
+		Before                        *int64                                `json:"before,omitempty"`
+		After                         *int64                                `json:"after,omitempty"`
+		Position                      string                                `json:"position,omitempty"`
+		Reason                        string                                `json:"reason,omitempty"`
+		Order                         []int64                               `json:"order,omitempty"`
+		ReviewClosed                  bool                                  `json:"review_closed,omitempty"`
+		Rounds                        map[string]client.ReviewQueueAddRound `json:"rounds,omitempty"`
+		Key                           string                                `json:"idempotency_key"`
 	}
 	if strictjson.Decode(raw, &in) != nil || !validKey(in.Key) {
 		return args, invalidArguments()
 	}
-	args.queueChange = client.ReviewQueueChange{ExpectedConfigurationRevision: in.ExpectedConfigurationRevision, PullNumber: in.PullNumber, Before: in.Before, After: in.After, Position: in.Position, Reason: in.Reason, Order: in.Order}
+	args.queueChange = client.ReviewQueueChange{ExpectedConfigurationRevision: in.ExpectedConfigurationRevision, PullNumber: in.PullNumber, Before: in.Before, After: in.After, Position: in.Position, Reason: in.Reason, Order: in.Order, ReviewClosed: in.ReviewClosed, Rounds: in.Rounds}
 	if client.ValidateReviewQueueChange(action, args.queueChange) != nil {
-		return args, diagnostic("invalid_arguments", "Supply the current expected_configuration_revision and explicit key. Add and restore take pull_number and at most one destination. Move needs one destination. Remove takes pull_number and reason superseded or defunct. Reorder takes order with 2–100 unique enrolled PR numbers.", "Read review_execution_read for the current order and revision. No request was sent.")
+		return args, diagnostic("invalid_arguments", "Supply the current expected_configuration_revision and explicit key. Add and restore take pull_number and at most one destination. Add may also take review_closed and rounds {hosted|cli: {minimum, maximum, taper, closed}}. Move needs one destination. Remove takes pull_number and reason superseded or defunct. Reorder takes order with 2–100 unique enrolled PR numbers.", "Read review_execution_read for the current order and revision. No request was sent.")
 	}
 	args.key = in.Key
 	return args, nil
@@ -76,6 +81,17 @@ func queueChangeDefinitions() []definition {
 			properties["before"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 2147483647}
 			properties["after"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 2147483647}
 			properties["position"] = map[string]any{"type": "string", "enum": []string{"first", "last"}}
+			if action == "add" {
+				round := map[string]any{"type": "object", "additionalProperties": false, "minProperties": 1, "properties": map[string]any{
+					"minimum": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000},
+					"maximum": map[string]any{"type": "integer", "minimum": 1, "maximum": 1000},
+					"taper":   map[string]any{"type": "integer", "minimum": 1, "maximum": 1000},
+					"closed":  map[string]any{"type": "boolean"},
+				}}
+				properties["review_closed"] = map[string]any{"type": "boolean", "description": "Close review on every channel for this PR in the same transaction, so it is queued but never selected until an explicit rounds grant reopens it."}
+				properties["rounds"] = map[string]any{"type": "object", "additionalProperties": false, "minProperties": 1, "description": "Optional per-channel initial round settings applied atomically at enqueue: maximum (with optional minimum, default 0) counts additional rounds like review_rounds_configure grant; taper sets the clean streak; closed closes that channel.", "properties": map[string]any{"hosted": round, "cli": round}}
+				description += " Optional review_closed and rounds settings apply in the same transaction; omit them for project defaults."
+			}
 			if action == "restore" {
 				description = "Project-writer restore of one explicitly retired PR to scheduling and Delivery in one transaction. Takes current expected_configuration_revision, pull_number, an explicit key and at most one before, after or position (first/last). Without a destination the PR stays in its configured slot if present, otherwise it is appended. Preserves retained history, controls and unrelated settings. Local provider-free write. Retain exact arguments and key after an unknown outcome."
 			}
