@@ -21,7 +21,7 @@ func componentNumbers(nodes []queueNode) []int64 {
 	}
 	return out
 }
-func TestTopologyDraftIsNotOrderingAuthority(t *testing.T) {
+func TestTopologyDraftOnlyBreaksPeerTies(t *testing.T) {
 	nodes := []queueNode{componentNode(2, "child", "root"), componentNode(1, "root", "develop"), componentNode(3, "independent", "develop"), componentNode(4, "sibling", "root")}
 	// Nil draft truth does not erase otherwise proven branch topology.
 	for _, draft := range []*bool{nil, new(true), new(false)} {
@@ -38,6 +38,14 @@ func TestTopologyDraftIsNotOrderingAuthority(t *testing.T) {
 	got, _, _ := topologyOrders(nodes, 701)
 	if !slices.Equal(componentNumbers(got), []int64{3, 1, 2, 4}) {
 		t.Fatal("draft parent moved behind ready child", got)
+	}
+	// Among peers, a draft sorts below ready PRs: independent roots and siblings.
+	nodes = append(nodes, componentNode(5, "ready", "develop"))
+	nodes[2].metadata.IsDraft, nodes[4].metadata.IsDraft = new(true), new(false)
+	nodes[0].metadata.IsDraft, nodes[3].metadata.IsDraft = new(true), new(false)
+	got, _, _ = topologyOrders(nodes, 701)
+	if !slices.Equal(componentNumbers(got), []int64{5, 3, 1, 4, 2}) {
+		t.Fatal("draft did not sort below ready peers", componentNumbers(got))
 	}
 }
 func TestTopologyUnresolvedComponentsKeepOnlyTheirSlots(t *testing.T) {
@@ -182,11 +190,11 @@ func TestTopologyMergedParentAnchorsOnlyShortenedStackOrder(t *testing.T) {
 	for _, soleChild := range []bool{false, true} {
 		t.Run(map[bool]string{false: "stack", true: "sole-child"}[soleChild], func(t *testing.T) {
 			nodes := shortenedStackNodes()
-			want := []int64{83, 45, 108, 84, 102, 87}
+			want := []int64{83, 108, 45, 84, 102, 87}
 			wantParents := map[int64]int64{102: 84, 87: 102}
 			if soleChild {
 				nodes = append(nodes[:2], nodes[4:]...)
-				want = []int64{83, 45, 108, 84}
+				want = []int64{83, 108, 45, 84}
 				wantParents = map[int64]int64{}
 			}
 			before, _ := json.Marshal(nodes)
@@ -241,7 +249,11 @@ func TestTopologyMergedAnchorRequiresUniqueMatchingIdentity(t *testing.T) {
 				nodes = append(nodes, duplicate)
 			}
 			got, parents, complete := topologyOrders(nodes, 701)
-			if complete || !slices.Equal(componentNumbers(got), componentNumbers(nodes)) || parents[84] != 0 {
+			// The unanchored stack keeps its slots; ready #108 still sorts above draft #45.
+			want := componentNumbers(nodes)
+			a, b := slices.Index(want, 45), slices.Index(want, 108)
+			want[a], want[b] = want[b], want[a]
+			if complete || !slices.Equal(componentNumbers(got), want) || parents[84] != 0 {
 				t.Fatalf("%s incorrectly anchored: %v %v %v", kind, componentNumbers(got), parents, complete)
 			}
 		})
@@ -273,7 +285,7 @@ func TestRecentTopologyMergedAnchorOutsideRecentHistory(t *testing.T) {
 		nodes = append(nodes, n)
 	}
 	got, parents := orderedRecentNodes(nodes, 701, time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC))
-	if !slices.Equal(componentNumbers(got), []int64{92, 91, 45, 108, 84, 102, 87}) || !reflect.DeepEqual(parents, map[int64]int64{102: 84, 87: 102}) {
+	if !slices.Equal(componentNumbers(got), []int64{92, 91, 108, 45, 84, 102, 87}) || !reflect.DeepEqual(parents, map[int64]int64{102: 84, 87: 102}) {
 		t.Fatalf("old merged anchor lost when excluded from recent history: %v %v", componentNumbers(got), parents)
 	}
 	if !slices.Equal(componentNumbers(mergedQueueNodes(nodes)), []int64{92, 91, 83}) {
@@ -323,7 +335,7 @@ func TestExecutionTopologyMergedParentRetainsConfiguredSlot(t *testing.T) {
 			t.Fatalf("browser rewrote retained base: %q", p.BaseRef)
 		}
 	}
-	if !slices.Equal(browserOrder, []int64{83, 45, 108, 84, 102, 87}) || !reflect.DeepEqual(parents, map[int64]int64{102: 84, 87: 102}) {
+	if !slices.Equal(browserOrder, []int64{83, 108, 45, 84, 102, 87}) || !reflect.DeepEqual(parents, map[int64]int64{102: 84, 87: 102}) {
 		t.Fatalf("browser order %v parents %v", browserOrder, parents)
 	}
 	tx, err := f.store.DB().BeginTx(t.Context(), nil)
@@ -333,7 +345,7 @@ func TestExecutionTopologyMergedParentRetainsConfiguredSlot(t *testing.T) {
 	defer tx.Rollback()
 	configured := componentNumbers(nodes)
 	got, err := OrderedExecutionQueue(t.Context(), tx, f.project, configured)
-	if err != nil || !slices.Equal(got, []int64{45, 83, 108, 84, 102, 87}) {
+	if err != nil || !slices.Equal(got, []int64{108, 83, 45, 84, 102, 87}) {
 		t.Fatalf("execution order %v: %v", got, err)
 	}
 	if !slices.Equal(configured, componentNumbers(nodes)) {

@@ -19,7 +19,8 @@ type queueNode struct {
 }
 
 // topologyOrders sorts only proven components into their existing slots. Draft
-// status is dispatch eligibility, not topology. Unresolved components retain
+// status never overrides topology; it only moves a draft below its ready peers
+// (roots of the same kind, or siblings under one parent). Unresolved components retain
 // saved order without preventing independent, fully observed stacks from sorting.
 // The boolean reports whole-queue completeness, not whether partial order is useful.
 func topologyOrders(nodes []queueNode, repository int64) ([]queueNode, map[int64]int64, bool) {
@@ -151,6 +152,23 @@ func topologyOrders(nodes []queueNode, repository int64) ([]queueNode, map[int64
 				stackRoots = append(stackRoots, i)
 			}
 		}
+	}
+	draft := func(i int) bool { d := nodes[i].metadata.IsDraft; return d != nil && *d }
+	readyFirst := func(peers []int) {
+		slices.SortStableFunc(peers, func(a, b int) int {
+			if draft(a) == draft(b) {
+				return 0
+			}
+			if draft(a) {
+				return 1
+			}
+			return -1
+		})
+	}
+	readyFirst(independent)
+	readyFirst(stackRoots)
+	for _, peers := range children {
+		readyFirst(peers)
 	}
 	ordered := make([]queueNode, 0, len(nodes))
 	var walk func(int)
