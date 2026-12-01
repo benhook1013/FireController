@@ -12,8 +12,9 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
-// A qualified original release permits at most one fresh automatic child.
-// Children never mint a new root. Original failed operations are immutable.
+// Releases before December 2026 could qualify one fresh automatic child.
+// No new receipts are minted; retained ones still run, or are invalidated,
+// under these rules. Children never mint a new root.
 const hostedContinuationDelay = 2 * time.Minute
 
 type hostedContinuation struct {
@@ -46,50 +47,6 @@ func scanContinuation(row interface{ Scan(...any) error }) (*hostedContinuation,
 }
 func continuationForSelection(ctx context.Context, q EvidenceQuery, project, selection string) (*hostedContinuation, error) {
 	return scanContinuation(q.QueryRowContext(ctx, `SELECT `+continuationColumns+` FROM review_hosted_continuations WHERE project_id=? AND child_selection=?`, project, selection))
-}
-
-// Invoked only inside the existing audited release transaction, after fresh
-// original-capture decoding proved finished with no recoverable inventory.
-func (e *Engine) qualifyHostedContinuation(ctx context.Context, tx *sql.Tx, a Attempt, o Operation, source HostedIncompleteCapture, now time.Time) error {
-	var child bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_continuations WHERE child_operation=?)`, o.ID).Scan(&child); err != nil {
-		return err
-	}
-	if child {
-		return nil
-	}
-	s, err := readScheduling(ctx, tx, o.ProjectID)
-	if err != nil {
-		return err
-	}
-	if !s.AutomaticHosted {
-		return nil
-	}
-	if _, err = e.store.ProjectAutomationScope(ctx, tx, o.ProjectID, s.actor, s.AuthorizingWorkerID, s.credential); err != nil {
-		var f *core.Error
-		if errors.As(err, &f) && f.Status < 500 {
-			return nil
-		}
-		return err
-	}
-	if _, err = e.currentExecutionContext(ctx, tx, o); err != nil {
-		var f *core.Error
-		if errors.As(err, &f) && f.Status < 500 {
-			return nil
-		}
-		return err
-	}
-	var event int64
-	if err = tx.QueryRowContext(ctx, `SELECT sequence FROM events WHERE project_id=? AND event_type='review.requested' AND resource_id=?`, o.ProjectID, o.ID).Scan(&event); err != nil {
-		return err
-	}
-	due := now.Add(hostedContinuationDelay).UTC().Format(time.RFC3339Nano)
-	_, err = tx.ExecContext(ctx, `INSERT INTO review_hosted_continuations(root_attempt,project_id,root_operation,release_revision,capture_sha256,anchor_json,scheduling_revision,configuration_revision,policy_revision,accepted_sequence,not_before) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, a.ID, o.ProjectID, o.ID, a.Revision+1, source.SHA256, encoded(*a.Anchor), s.Revision, o.ConfigurationRevision, o.PolicyRevision, event, due)
-	if err != nil {
-		return err
-	}
-	c := &hostedContinuation{Operation: o.ID, Capture: source.SHA256, AnchorJSON: encoded(*a.Anchor), Scheduling: s.Revision, Configuration: o.ConfigurationRevision, Policy: o.PolicyRevision, Event: event, Due: due}
-	return core.AppendEvent(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, "review.hosted_continuation_qualified", a.ID, a.Revision+1, continuationProvenance(c))
 }
 
 // A later explicit request supersedes even when it has already been cancelled

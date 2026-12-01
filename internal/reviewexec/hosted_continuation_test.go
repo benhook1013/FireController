@@ -3,9 +3,11 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
 )
@@ -52,10 +54,69 @@ func continuationFixture(t *testing.T, beforeRelease ...func(*attemptFixture)) (
 	if err != nil {
 		t.Fatal(err)
 	}
-	if attemptCount(t, f.store, `SELECT count(*) FROM review_hosted_continuations`) != 1 {
-		t.Fatal("release did not qualify continuation")
+	if attemptCount(t, f.store, `SELECT count(*) FROM review_hosted_continuations`) != 0 {
+		t.Fatal("release qualified an automatic retry")
+	}
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	o, err := readOperation(t.Context(), tx, attemptProject, a.OperationID)
+	if err == nil {
+		err = f.e.seedLegacyContinuation(t.Context(), tx, a, o, incompleteHostedSource(in), now)
+	}
+	if err == nil {
+		err = tx.Commit()
+	}
+	if err != nil || attemptCount(t, f.store, `SELECT count(*) FROM review_hosted_continuations`) != 1 {
+		t.Fatal("legacy continuation not seeded", err)
 	}
 	return f, released, &now
+}
+
+// seedLegacyContinuation writes the receipt that releases minted before
+// December 2026, so retained receipts keep their tested behavior.
+func (e *Engine) seedLegacyContinuation(ctx context.Context, tx *sql.Tx, a Attempt, o Operation, source HostedIncompleteCapture, now time.Time) error {
+	var child bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_continuations WHERE child_operation=?)`, o.ID).Scan(&child); err != nil {
+		return err
+	}
+	if child {
+		return nil
+	}
+	s, err := readScheduling(ctx, tx, o.ProjectID)
+	if err != nil {
+		return err
+	}
+	if !s.AutomaticHosted {
+		return nil
+	}
+	if _, err = e.store.ProjectAutomationScope(ctx, tx, o.ProjectID, s.actor, s.AuthorizingWorkerID, s.credential); err != nil {
+		var f *core.Error
+		if errors.As(err, &f) && f.Status < 500 {
+			return nil
+		}
+		return err
+	}
+	if _, err = e.currentExecutionContext(ctx, tx, o); err != nil {
+		var f *core.Error
+		if errors.As(err, &f) && f.Status < 500 {
+			return nil
+		}
+		return err
+	}
+	var event int64
+	if err = tx.QueryRowContext(ctx, `SELECT sequence FROM events WHERE project_id=? AND event_type='review.requested' AND resource_id=?`, o.ProjectID, o.ID).Scan(&event); err != nil {
+		return err
+	}
+	due := now.Add(hostedContinuationDelay).UTC().Format(time.RFC3339Nano)
+	_, err = tx.ExecContext(ctx, `INSERT INTO review_hosted_continuations(root_attempt,project_id,root_operation,release_revision,capture_sha256,anchor_json,scheduling_revision,configuration_revision,policy_revision,accepted_sequence,not_before) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, a.ID, o.ProjectID, o.ID, a.Revision+1, source.SHA256, encoded(*a.Anchor), s.Revision, o.ConfigurationRevision, o.PolicyRevision, event, due)
+	if err != nil {
+		return err
+	}
+	c := &hostedContinuation{Operation: o.ID, Capture: source.SHA256, AnchorJSON: encoded(*a.Anchor), Scheduling: s.Revision, Configuration: o.ConfigurationRevision, Policy: o.PolicyRevision, Event: event, Due: due}
+	return core.AppendEvent(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, "review.hosted_continuation_qualified", a.ID, a.Revision+1, continuationProvenance(c))
 }
 func readContinuationTest(t *testing.T, f *attemptFixture) *hostedContinuation {
 	t.Helper()
@@ -220,28 +281,6 @@ func TestHostedContinuationCoordinatorRaceAndLateManualCancellation(t *testing.T
 	}
 	if count := attemptCount(t, f.store, `SELECT count(*) FROM review_round_completions`); count != 0 {
 		t.Fatal("failed work received review credit", count)
-	}
-}
-
-func TestHostedContinuationNeverMintsAChildRoot(t *testing.T) {
-	f, _, now := continuationFixture(t)
-	*now = now.Add(hostedContinuationDelay)
-	schedulingGenerate(t, f, true)
-	selectionNext(t, f, &refreshTestReader{})
-	c := readContinuationTest(t, f)
-	a := f.start(t, attemptProject, Receipt{ID: c.Child})
-	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		o, err := readOperationBase(ctx, tx, attemptProject, c.Child)
-		if err != nil {
-			return err
-		}
-		return f.e.qualifyHostedContinuation(ctx, tx, a, o, HostedIncompleteCapture{}, *now)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if attemptCount(t, f.store, `SELECT count(*) FROM review_hosted_continuations`) != 1 {
-		t.Fatal("fresh child replenished retry budget")
 	}
 }
 
