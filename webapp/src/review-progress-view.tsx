@@ -45,7 +45,6 @@ export function ReviewProgressView({ value, queued = false }: { value?: ReviewRo
       ) : (
         <span className="review-progress-state">{roundProgressAllowance(value)}</span>
       )}
-      {!finished && remaining && value.minimum > value.used && <span>At least {value.minimum - value.used} more</span>}
       {!finished && remaining && (
         <span
           title={`${value.dry} reviews in a row with no accepted findings. This can end reviews once the minimum is met.`}

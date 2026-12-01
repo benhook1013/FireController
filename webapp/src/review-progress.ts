@@ -331,8 +331,14 @@ export function roundProgressStopReason(c: ReviewRoundProgress): string | undefi
   return undefined;
 }
 
+const reviewsNoun = (n: number) => (n === 1 ? 'review' : 'reviews');
+
 export function roundProgressAllowance(c: ReviewRoundProgress): string {
-  if (c.maximum_unbounded) return 'No maximum';
-  const remaining = c.maximum - c.used;
-  return remaining > 0 ? `Up to ${remaining} more ${remaining === 1 ? 'review' : 'reviews'}` : 'No reviews remaining';
+  const least = Math.max(c.minimum - c.used, 0);
+  if (c.maximum_unbounded) return least > 0 ? `At least ${least} more ${reviewsNoun(least)}` : 'No maximum';
+  const most = c.maximum - c.used;
+  if (most <= 0) return 'No reviews remaining';
+  if (least >= most) return `${most} more ${reviewsNoun(most)}`;
+  if (least > 0) return `${least} to ${most} more reviews`;
+  return `Up to ${most} more ${reviewsNoun(most)}`;
 }

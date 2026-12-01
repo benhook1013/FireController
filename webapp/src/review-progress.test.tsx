@@ -201,7 +201,11 @@ describe('current round progress', () => {
     expect(roundProgressState({ ...current, tapered: true, dry: 1 })).toBe('No reviews remaining');
     expect(roundProgressState({ ...current, used: 5 })).toBe('No reviews remaining');
     const exact = renderToStaticMarkup(<ReviewProgressView value={{ ...current, minimum: 5 }} />);
-    expect(exact).toContain('At least 3 more');
+    expect(exact).toContain('3 more reviews');
+    expect(exact).not.toMatch(/Up to|At least/);
+    expect(renderToStaticMarkup(<ReviewProgressView value={{ ...current, minimum: 3 }} />)).toContain(
+      '1 to 3 more reviews',
+    );
   });
   it('renders a minimum-only rule without fabricating an exhausted maximum', async () => {
     const value: ReviewRoundProgress = {
@@ -215,8 +219,7 @@ describe('current round progress', () => {
     expect(validRoundProgress(value, 'hosted')).toBe(true);
     expect(roundProgressState(value)).toBe('More rounds allowed');
     const html = renderToStaticMarkup(<ReviewProgressView value={value} />);
-    expect(html).toContain('No maximum');
-    expect(html).toContain('At least 1 more');
+    expect(html).toContain('At least 1 more review');
     expect(html).toContain('Clean streak 0/1');
     expect(html).not.toMatch(/remaining|of 0 used|Allowance used/u);
     const api = await connected();
@@ -264,8 +267,7 @@ describe('current round progress', () => {
       const value: ReviewRoundProgress = { ...current, minimum: 1, used: 0, dry, taper: 1, tapered: false, pending: 0 };
       expect(validRoundProgress(value, 'hosted')).toBe(true);
       const html = renderToStaticMarkup(<ReviewProgressView value={value} />);
-      expect(html).toContain('Up to 5 more reviews');
-      expect(html).toContain('At least 1 more');
+      expect(html).toContain('1 to 5 more reviews');
       expect(html).toContain('Clean streak target met');
       expect(html).toContain(
         `title="${dry} reviews in a row with no accepted findings. This can end reviews once the minimum is met.`,
@@ -276,7 +278,7 @@ describe('current round progress', () => {
       <ReviewProgressView value={{ ...current, minimum: 1, used: 0, dry: 1, taper: 2, pending: 0 }} />,
     );
     expect(pendingStreak).toContain('Clean streak 1/2');
-    expect(pendingStreak).toContain('At least 1 more');
+    expect(pendingStreak).toContain('1 to 5 more reviews');
     expect(pendingStreak).not.toContain('Clean streak target met');
   });
   it('requires an explicit boolean and zero placeholder and rejects unsafe counters', () => {
