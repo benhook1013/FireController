@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -23,35 +22,8 @@ import (
 // TestPackagedMultiProjectBrowserSmoke checks real rendered multiproject-data and
 // browser-session workflows against the unchanged supplied daemon.
 func TestPackagedMultiProjectBrowserSmoke(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	t.Cleanup(cancel)
-	private := privateFixtureDirectory(t)
-	if os.Chmod(private, 0700) != nil {
-		t.Fatal("private multiproject browser fixture unavailable")
-	}
-	binDir := os.Getenv("FC_SMOKE_BIN_DIR")
-	if binDir == "" {
-		binDir, _ = filepath.Abs("../../bin")
-	}
-	if !filepath.IsAbs(binDir) {
-		t.Fatal("FC_SMOKE_BIN_DIR must be absolute")
-	}
-	binary := filepath.Join(binDir, "fcd")
-	hash := binaryHash(t, binary)
-	t.Logf("multiproject browser packaged input fcd sha256=%x", hash)
-	defer func() {
-		if binaryHash(t, binary) != hash {
-			t.Error("multiproject browser smoke modified fcd")
-		}
-	}()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Fatal("Node is required for multiproject browser smoke")
-	}
-	node, err = filepath.Abs(node)
-	if err != nil {
-		t.Fatal("Node executable unavailable")
-	}
+	in := packagedBrowserInput(t, "multiproject browser", 45*time.Second)
+	ctx, private, binary := in.ctx, in.private, in.binary
 	var external atomic.Int64
 	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { external.Add(1); w.WriteHeader(502) }))
 	defer deny.Close()
@@ -80,76 +52,12 @@ func TestPackagedMultiProjectBrowserSmoke(t *testing.T) {
 		t.Fatal("multiproject browser fixture identity changed")
 	}
 	health(t, ctx, daemon.address)
-	executable := os.Getenv("FC_BROWSER_EXECUTABLE")
-	if executable != "" {
-		if !filepath.IsAbs(executable) {
-			t.Fatal("FC_BROWSER_EXECUTABLE must be absolute")
-		}
-		if info, err := os.Stat(executable); err != nil || !info.Mode().IsRegular() {
-			t.Fatal("FC_BROWSER_EXECUTABLE unavailable")
-		}
-	}
-	browserPath := os.Getenv("PLAYWRIGHT_BROWSERS_PATH")
-	if browserPath == "" {
-		browserPath, err = os.UserCacheDir()
-		if err != nil {
-			t.Fatal("Playwright browser cache unavailable")
-		}
-		browserPath = filepath.Join(browserPath, "ms-playwright")
-	}
-	if !filepath.IsAbs(browserPath) {
-		t.Fatal("PLAYWRIGHT_BROWSERS_PATH must be absolute")
-	}
-	env = append(env, "PLAYWRIGHT_BROWSERS_PATH="+browserPath)
+	executable, env := playwrightEnvironment(t, env)
 	config := map[string]string{"origin": "http://" + daemon.address, "project": project, "worker": worker, "other_worker": otherWorker, "instance": daemon.instance, "admin_file": filepath.Join(data, "bootstrap-admin.token"), "credential_file": credential, "executable": executable, "proxy": browserDeny.URL, "second_project": secondProject, "second_worker": secondWorker, "second_other_worker": secondOther, "second_credential_file": secondCredential}
-	if directory := os.Getenv("FC_BROWSER_PROOF_DIR"); directory != "" {
-		if !filepath.IsAbs(directory) {
-			t.Fatal("FC_BROWSER_PROOF_DIR must be absolute")
-		}
+	if directory := browserProofDirectory(t); directory != "" {
 		config["diagnostic_directory"] = directory
 	}
-	raw, err := json.Marshal(config)
-	if err != nil {
-		t.Fatal("private multiproject browser configuration unavailable")
-	}
-	configFile := filepath.Join(private, "multiproject-browser.json")
-	if os.WriteFile(configFile, raw, 0600) != nil {
-		t.Fatal("private multiproject browser configuration unavailable")
-	}
-	script, _ := filepath.Abs("multiproject_browser_smoke.mjs")
-	command := exec.Command(node, script, configFile)
-	command.Env, command.SysProcAttr, command.WaitDelay = env, &syscall.SysProcAttr{Setpgid: true}, time.Second
-	output, stderr := &browserOutput{}, &boundedOutput{}
-	command.Stdout, command.Stderr = output, stderr
-	if command.Start() != nil {
-		t.Fatal("multiproject browser driver could not start")
-	}
-	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
-	joined := false
-	defer func() {
-		if pid := output.browserPID(); pid > 1 {
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
-		}
-		_ = syscall.Kill(-command.Process.Pid, syscall.SIGKILL)
-		if !joined {
-			select {
-			case <-done:
-			case <-time.After(stepTimeout):
-				t.Error("owned multiproject browser driver did not join")
-			}
-		}
-	}()
-	select {
-	case err = <-done:
-		joined = true
-	case <-ctx.Done():
-		t.Fatal("multiproject browser workload deadline")
-	}
-	t.Logf("multiproject browser driver: %s", output.bytes())
-	if err != nil || stderr.len() != 0 {
-		t.Fatalf("multiproject browser failed; stderr_bytes=%d", stderr.len())
-	}
+	output, command := in.runBrowserDriver(t, "multiproject_browser_smoke.mjs", env, config)
 	lines := bytes.Split(bytes.TrimSpace(output.bytes()), []byte("\n"))
 	var result struct {
 		State  string   `json:"state"`

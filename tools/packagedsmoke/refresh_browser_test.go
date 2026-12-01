@@ -24,35 +24,8 @@ import (
 // TestPackagedRefreshBrowserSmoke consumes immutable packaged assets; it never builds.
 func TestPackagedRefreshBrowserSmoke(t *testing.T) {
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	t.Cleanup(cancel)
-	private := privateFixtureDirectory(t)
-	if os.Chmod(private, 0700) != nil {
-		t.Fatal("private refresh fixture unavailable")
-	}
-	binDir := os.Getenv("FC_SMOKE_BIN_DIR")
-	if binDir == "" {
-		binDir, _ = filepath.Abs("../../bin")
-	}
-	if !filepath.IsAbs(binDir) {
-		t.Fatal("FC_SMOKE_BIN_DIR must be absolute")
-	}
-	binary := filepath.Join(binDir, "fcd")
-	hash := binaryHash(t, binary)
-	t.Logf("refresh packaged input fcd sha256=%x", hash)
-	defer func() {
-		if binaryHash(t, binary) != hash {
-			t.Error("refresh proof modified fcd")
-		}
-	}()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Fatal("Node required")
-	}
-	node, err = filepath.Abs(node)
-	if err != nil {
-		t.Fatal("Node unavailable")
-	}
+	in := packagedBrowserInput(t, "refresh", 45*time.Second)
+	ctx, private, binary, node := in.ctx, in.private, in.binary, in.node
 	var external atomic.Int64
 	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { external.Add(1); w.WriteHeader(502) }))
 	defer deny.Close()
@@ -87,25 +60,7 @@ func TestPackagedRefreshBrowserSmoke(t *testing.T) {
 	if daemon.instance != bootstrap.instance {
 		t.Fatal("refresh fixture identity changed")
 	}
-	executable := os.Getenv("FC_BROWSER_EXECUTABLE")
-	if executable != "" {
-		info, err := os.Stat(executable)
-		if !filepath.IsAbs(executable) || err != nil || !info.Mode().IsRegular() {
-			t.Fatal("browser executable override unavailable")
-		}
-	}
-	browserPath := os.Getenv("PLAYWRIGHT_BROWSERS_PATH")
-	if browserPath == "" {
-		browserPath, err = os.UserCacheDir()
-		if err != nil {
-			t.Fatal("browser cache unavailable")
-		}
-		browserPath = filepath.Join(browserPath, "ms-playwright")
-	}
-	if !filepath.IsAbs(browserPath) {
-		t.Fatal("browser cache must be absolute")
-	}
-	env = append(env, "PLAYWRIGHT_BROWSERS_PATH="+browserPath)
+	executable, env := playwrightEnvironment(t, env)
 	defaults, _ := filepath.Abs("../../internal/presentationmodel/defaults.json")
 	config := map[string]string{"origin": "http://" + daemon.address, "project": project, "worker": worker, "target_project": targetProject, "target_worker": targetWorker, "instance": daemon.instance, "admin_file": adminFile, "credential_file": credential, "target_credential_file": targetCredential, "defaults_file": defaults, "executable": executable, "proxy": browserDeny.URL}
 	if directory := os.Getenv("FC_BROWSER_PROOF_DIR"); directory != "" {

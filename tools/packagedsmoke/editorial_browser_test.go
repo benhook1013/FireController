@@ -4,7 +4,6 @@ package packagedsmoke
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -22,35 +21,8 @@ import (
 
 func TestPackagedEditorialBrowserSmoke(t *testing.T) {
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	t.Cleanup(cancel)
-	private := privateFixtureDirectory(t)
-	if os.Chmod(private, 0700) != nil {
-		t.Fatal("private editorial browser fixture unavailable")
-	}
-	binDir := os.Getenv("FC_SMOKE_BIN_DIR")
-	if binDir == "" {
-		binDir, _ = filepath.Abs("../../bin")
-	}
-	if !filepath.IsAbs(binDir) {
-		t.Fatal("FC_SMOKE_BIN_DIR must be absolute")
-	}
-	binary := filepath.Join(binDir, "fcd")
-	hash := binaryHash(t, binary)
-	t.Logf("editorial browser packaged input fcd sha256=%x", hash)
-	defer func() {
-		if binaryHash(t, binary) != hash {
-			t.Error("editorial browser smoke modified fcd")
-		}
-	}()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Fatal("Node is required for editorial browser smoke")
-	}
-	node, err = filepath.Abs(node)
-	if err != nil {
-		t.Fatal("Node executable unavailable")
-	}
+	in := packagedBrowserInput(t, "editorial browser", 45*time.Second)
+	ctx, private, binary, node, hash := in.ctx, in.private, in.binary, in.node, in.hash
 	var external atomic.Int64
 	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { external.Add(1); w.WriteHeader(502) }))
 	defer deny.Close()
@@ -92,32 +64,9 @@ func TestPackagedEditorialBrowserSmoke(t *testing.T) {
 		proxy.ServeHTTP(w, r)
 	}))
 	t.Cleanup(func() { gateway.CloseClientConnections(); gateway.Close() })
-	executable := os.Getenv("FC_BROWSER_EXECUTABLE")
-	if executable != "" {
-		if !filepath.IsAbs(executable) {
-			t.Fatal("FC_BROWSER_EXECUTABLE must be absolute")
-		}
-		if info, err := os.Stat(executable); err != nil || !info.Mode().IsRegular() {
-			t.Fatal("FC_BROWSER_EXECUTABLE unavailable")
-		}
-	}
-	browserPath := os.Getenv("PLAYWRIGHT_BROWSERS_PATH")
-	if browserPath == "" {
-		browserPath, err = os.UserCacheDir()
-		if err != nil {
-			t.Fatal("Playwright browser cache unavailable")
-		}
-		browserPath = filepath.Join(browserPath, "ms-playwright")
-	}
-	if !filepath.IsAbs(browserPath) {
-		t.Fatal("PLAYWRIGHT_BROWSERS_PATH must be absolute")
-	}
-	env = append(env, "PLAYWRIGHT_BROWSERS_PATH="+browserPath)
+	executable, env := playwrightEnvironment(t, env)
 	config := map[string]string{"origin": gateway.URL, "project": project, "worker": worker, "other_worker": otherWorker, "instance": daemon.instance, "admin_file": filepath.Join(data, "bootstrap-admin.token"), "credential_file": credential, "executable": executable, "proxy": browserDeny.URL}
-	if directory := os.Getenv("FC_BROWSER_PROOF_DIR"); directory != "" {
-		if !filepath.IsAbs(directory) {
-			t.Fatal("FC_BROWSER_PROOF_DIR must be absolute")
-		}
+	if directory := browserProofDirectory(t); directory != "" {
 		config["diagnostic_directory"] = directory
 	}
 	raw, err := json.Marshal(config)

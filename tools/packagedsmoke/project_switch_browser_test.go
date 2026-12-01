@@ -31,35 +31,8 @@ import (
 // Optional FC_PROJECT_SWITCH_SCREENSHOTS retains masked desktop/phone PNGs in an
 // absolute, owner-private directory outside the checkout. No traces are saved.
 func TestPackagedProjectSwitchBrowserSmoke(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
-	t.Cleanup(cancel) // Daemon cleanup must run before cancellation on failure.
-	private := privateFixtureDirectory(t)
-	if os.Chmod(private, 0700) != nil {
-		t.Fatal("private project-switch fixture unavailable")
-	}
-	binDir := os.Getenv("FC_SMOKE_BIN_DIR")
-	if binDir == "" {
-		binDir, _ = filepath.Abs("../../bin")
-	}
-	if !filepath.IsAbs(binDir) {
-		t.Fatal("FC_SMOKE_BIN_DIR must be absolute")
-	}
-	binary := filepath.Join(binDir, "fcd")
-	hash := binaryHash(t, binary)
-	t.Logf("project-switch packaged input fcd sha256=%x", hash)
-	defer func() {
-		if binaryHash(t, binary) != hash {
-			t.Error("project-switch proof modified fcd")
-		}
-	}()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Fatal("Node required for project-switch browser proof")
-	}
-	node, err = filepath.Abs(node)
-	if err != nil {
-		t.Fatal("Node executable unavailable")
-	}
+	in := packagedBrowserInput(t, "project-switch", 65*time.Second)
+	ctx, private, binary, node := in.ctx, in.private, in.binary, in.node
 	var external, engine atomic.Int64
 	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { external.Add(1); w.WriteHeader(502) }))
 	defer deny.Close()
@@ -81,26 +54,7 @@ func TestPackagedProjectSwitchBrowserSmoke(t *testing.T) {
 		t.Fatal("project-switch fixture identity changed")
 	}
 	health(t, ctx, daemon.address)
-	executable := os.Getenv("FC_BROWSER_EXECUTABLE")
-	if executable != "" {
-		info, err := os.Stat(executable)
-		if !filepath.IsAbs(executable) || err != nil || !info.Mode().IsRegular() {
-			t.Fatal("FC_BROWSER_EXECUTABLE must select an absolute regular executable")
-		}
-		t.Log("project-switch proof uses explicit browser executable override")
-	}
-	browserPath := os.Getenv("PLAYWRIGHT_BROWSERS_PATH")
-	if browserPath == "" {
-		cache, err := os.UserCacheDir()
-		if err != nil {
-			t.Fatal("Playwright cache unavailable")
-		}
-		browserPath = filepath.Join(cache, "ms-playwright")
-	}
-	if !filepath.IsAbs(browserPath) {
-		t.Fatal("PLAYWRIGHT_BROWSERS_PATH must be absolute")
-	}
-	env = append(env, "PLAYWRIGHT_BROWSERS_PATH="+browserPath)
+	executable, env := playwrightEnvironment(t, env)
 	playwright, _ := filepath.Abs("../../webapp/node_modules/@playwright/test/index.mjs")
 	config := map[string]any{"origin": "http://" + daemon.address, "instance": daemon.instance, "projects": projects, "credential_file": credentialFile, "admin_file": adminFile, "playwright": playwright, "executable": executable, "proxy": browserDeny.URL}
 	if directory := os.Getenv("FC_PROJECT_SWITCH_SCREENSHOTS"); directory != "" {

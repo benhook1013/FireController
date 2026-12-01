@@ -31,39 +31,8 @@ import (
 // never builds assets/binaries or installs Chromium.
 func TestPackagedBrowserSmoke(t *testing.T) {
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	// Run owned-daemon cleanups before cancellation, including assertion failures.
-	t.Cleanup(cancel)
-	private := privateFixtureDirectory(t)
-	if os.Chmod(private, 0700) != nil {
-		t.Fatal("private browser fixture unavailable")
-	}
-	binDir := os.Getenv("FC_SMOKE_BIN_DIR")
-	if binDir == "" {
-		binDir, _ = filepath.Abs("../../bin")
-	}
-	if !filepath.IsAbs(binDir) {
-		t.Fatal("FC_SMOKE_BIN_DIR must be absolute")
-	}
-	binary := filepath.Join(binDir, "fcd")
-	if info, err := os.Stat(binary); err != nil || !info.Mode().IsRegular() {
-		t.Fatal("packaged fcd missing; build before browser smoke")
-	}
-	hash := binaryHash(t, binary)
-	t.Logf("browser packaged input fcd sha256=%x", hash)
-	defer func() {
-		if binaryHash(t, binary) != hash {
-			t.Error("browser smoke modified fcd")
-		}
-	}()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Fatal("Node is required for packaged browser smoke")
-	}
-	node, err = filepath.Abs(node)
-	if err != nil {
-		t.Fatal("Node executable unavailable")
-	}
+	in := packagedBrowserInput(t, "browser", 45*time.Second)
+	ctx, private, binary, node := in.ctx, in.private, in.binary, in.node
 	var external atomic.Int64
 	deny := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { external.Add(1); w.WriteHeader(502) }))
 	defer deny.Close()
@@ -90,32 +59,7 @@ func TestPackagedBrowserSmoke(t *testing.T) {
 		t.Fatal("browser fixture identity changed")
 	}
 	health(t, ctx, daemon.address)
-	executable := os.Getenv("FC_BROWSER_EXECUTABLE")
-	if executable != "" {
-		if !filepath.IsAbs(executable) {
-			t.Fatal("FC_BROWSER_EXECUTABLE must be absolute")
-		}
-		if info, err := os.Stat(executable); err != nil || !info.Mode().IsRegular() {
-			t.Fatal("browser executable override unavailable")
-		}
-		t.Log("browser smoke uses explicit FC_BROWSER_EXECUTABLE override")
-	} else {
-		t.Log("browser smoke uses Playwright's installed default Chromium")
-	}
-	// Preserve only the browser installation selector, never installed profiles or
-	// application/provider credentials. HOME remains the disposable fixture.
-	browserPath := os.Getenv("PLAYWRIGHT_BROWSERS_PATH")
-	if browserPath == "" {
-		cache, err := os.UserCacheDir()
-		if err != nil {
-			t.Fatal("Playwright browser cache unavailable")
-		}
-		browserPath = filepath.Join(cache, "ms-playwright")
-	}
-	if !filepath.IsAbs(browserPath) {
-		t.Fatal("PLAYWRIGHT_BROWSERS_PATH must be absolute")
-	}
-	env = append(env, "PLAYWRIGHT_BROWSERS_PATH="+browserPath)
+	executable, env := playwrightEnvironment(t, env)
 	config := map[string]string{"origin": "http://" + daemon.address, "project": project, "worker": worker, "other_worker": otherWorker, "instance": daemon.instance, "admin_file": adminFile, "credential_file": credentialFile, "executable": executable, "proxy": browserDeny.URL, "progress_file": filepath.Join(private, "browser-progress.json")}
 	if directory := os.Getenv("FC_BROWSER_PROOF_DIR"); directory != "" {
 		if !filepath.IsAbs(directory) {
