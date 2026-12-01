@@ -136,6 +136,9 @@ func sameHistoricalAnnotationReview(baseline, current HostedReview) bool {
 		return false
 	}
 	heading := "\n\n**Actionable comments posted: " + strconv.Itoa(count) + "**"
+	if strings.Count(baseline.Body, heading) != 1 {
+		heading = "\n\n**Actionable comments posted (" + strconv.Itoa(count) + ")**"
+	}
 	if strings.Count(baseline.Body, heading) != 1 || strings.Replace(baseline.Body, heading, "", 1) != current.Body {
 		return false
 	}

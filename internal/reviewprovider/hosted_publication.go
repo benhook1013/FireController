@@ -42,7 +42,16 @@ type HostedPublication struct {
 const publicationUUID = `[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}`
 
 var publicationMarker = regexp.MustCompile(`^<!-- coderabbit-review-publication v1 publication=(` + publicationUUID + `) attempt=(` + publicationUUID + `) batch=([1-9][0-9]{0,2})/([1-9][0-9]{0,2}) -->$`)
-var publicationActionable = regexp.MustCompile(`^\*\*Actionable comments posted: (0|[1-9][0-9]{0,2})\*\*$`)
+
+// CodeRabbit writes the count as "posted: N" or, since December 2026, "posted (N)".
+var publicationActionable = regexp.MustCompile(`^\*\*Actionable comments posted(?:: (0|[1-9][0-9]{0,2})| \((0|[1-9][0-9]{0,2})\))\*\*$`)
+
+// publicationActionableCount reads either count form from a matched heading.
+func publicationActionableCount(match []string) int {
+	count, _ := strconv.Atoi(match[1] + match[2])
+	return count
+}
+
 var publicationHTMLBlockTag = regexp.MustCompile(`(?i)</?(pre|blockquote)(?:[ \t/>]|$)`)
 var publicationCommand = regexp.MustCompile(`(?i)@coderabbitai[ \t]+(?:full[ \t]+review|review|resume)(?:[ \t]|$)`)
 
@@ -191,14 +200,14 @@ func publicationBatchMarker(body string) (publicationBatch, bool, bool) {
 func publicationRootCount(body string) (int, bool) {
 	count, matches := 0, 0
 	for _, line := range publicationVisibleLines(body) {
-		if !strings.Contains(line, "Actionable comments posted:") {
+		if !strings.Contains(line, "Actionable comments posted") {
 			continue
 		}
 		match := publicationActionable.FindStringSubmatch(line)
 		if match == nil {
 			return 0, false
 		}
-		count, _ = strconv.Atoi(match[1])
+		count = publicationActionableCount(match)
 		matches++
 	}
 	return count, matches == 1 && count <= 200

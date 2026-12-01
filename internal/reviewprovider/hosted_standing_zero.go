@@ -579,7 +579,7 @@ func parseStandingMetadata(body string, requireZero bool) (zero HostedStandingZe
 		return zero, false
 	}
 	for index, line := range lines {
-		if requireZero && !line.hidden && (strings.Contains(line.text, "cr-comment") || strings.Contains(line.text, "Actionable comments posted:") || standingFindingClaim.MatchString(line.text) && !historical.allows(index)) {
+		if requireZero && !line.hidden && (strings.Contains(line.text, "cr-comment") || strings.Contains(line.text, "Actionable comments posted") || standingFindingClaim.MatchString(line.text) && !historical.allows(index)) {
 			return zero, false
 		}
 	}

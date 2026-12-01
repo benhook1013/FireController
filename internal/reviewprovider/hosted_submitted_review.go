@@ -202,7 +202,7 @@ func parseSubmittedReviewScope(body, head string, current, marked, additionalOnl
 			if !valid || match == nil {
 				return
 			}
-			count, _ = strconv.Atoi(match[1])
+			count = publicationActionableCount(match)
 			if count < 1 || count > 200 || !p.caution(body) {
 				return
 			}
