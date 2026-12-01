@@ -2,7 +2,7 @@ package reviewprovider
 
 // CodeRabbit can revise its counted outside inventory in a second submitted
 // review. The later form repeats the full metadata and every original outside
-// finding. Only the later actionable count governs the original attached roots.
+// finding, if the first had any. Only the later actionable count governs the original attached roots.
 func splitSubmittedReviews(reviews []HostedReview, head string) ([]HostedReview, string, int, map[string]bool, map[string]bool, bool) {
 	first, latest := reviews[0], reviews[1]
 	if latest.SubmittedAt.Before(first.SubmittedAt) {
@@ -19,7 +19,9 @@ func splitSubmittedReviews(reviews []HostedReview, head string) ([]HostedReview,
 	}
 	old, okOld := splitSubmittedOutside(first, selected)
 	current, okCurrent := splitSubmittedOutside(latest, selected)
-	if !okOld || !okCurrent || len(old) == 0 || len(old) >= len(current) {
+	// The first review may have no outside section at all; the revision then
+	// moves every outside finding into the later review.
+	if !okOld || !okCurrent || len(old) >= len(current) {
 		return nil, "", 0, nil, nil, false
 	}
 	repeated := make(map[string]bool, len(old))
