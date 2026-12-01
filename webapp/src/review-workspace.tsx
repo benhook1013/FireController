@@ -1462,14 +1462,16 @@ function reviewAge(run: ReviewRunSummary, start = reviewStart(run)): { value: st
     start ?? (run.finished_at ? { value: run.finished_at, label: `${reviewEndLabel(run)} (start unknown)` } : undefined)
   );
 }
-export function reviewRunPillStatus(run: ReviewRunSummary): string {
+// A merged or closed PR needs no more adjudication; its findings stay on record.
+export function reviewRunPillStatus(run: ReviewRunSummary, closedPull = false): string {
+  const adjudicate = closedPull ? 'Closed with PR' : 'Needs adjudication';
   if (partialCLIResult(run)) {
-    if ((run.retained_undecided ?? 0) > 0) return 'Needs adjudication';
+    if ((run.retained_undecided ?? 0) > 0) return adjudicate;
     if (!run.finalized && run.retained_undecided === undefined && (run.current_pending_fixes ?? 0) === 0)
       return 'Status unknown';
   } else {
     if (!run.complete || !run.attributable) return 'Incomplete';
-    if (!run.finalized) return 'Needs adjudication';
+    if (!run.finalized) return adjudicate;
   }
   return run.current_pending_fixes === undefined
     ? 'Reviewed'
@@ -1482,11 +1484,13 @@ function CompactRunPill({
   snapshot,
   head,
   highlights,
+  closedPull,
 }: {
   run: ReviewRunSummary;
   snapshot: string;
   head: string;
   highlights: Map<string, string>;
+  closedPull: boolean;
 }) {
   const { home } = useWorkspace();
   const start = reviewStart(run);
@@ -1511,7 +1515,7 @@ function CompactRunPill({
     .filter(Boolean)
     .join('. ');
   const description = `${reviewRoundCountText(run.found, accepted, routed)} (found / accepted / routed). ${partial ? 'Partial review' : reviewLabel(run.outcome)}. ${start ? `${start.label} ${time(start.value)}` : 'Start time unknown'}.${run.finished_at ? ` ${endLabel} ${time(run.finished_at)}.` : ''}${warnings ? ` ${warnings}.` : ''} ${run.current_pending_fixes === undefined ? 'Current fix inventory unavailable.' : `${run.current_accepted} currently accepted; ${run.current_pending_fixes} fixes pending.`}`;
-  const status = reviewRunPillStatus(run);
+  const status = reviewRunPillStatus(run, closedPull);
   return (
     <ReviewRoundPillDisplay
       found={run.found}
@@ -1918,7 +1922,14 @@ function ReviewLane({
         <div className="review-round-pills review-recent-rounds">
           <ReviewRoundPlaceholders count={placeholders} />
           {visiblePills.map(({ run, snapshot }) => (
-            <CompactRunPill key={run.id} run={run} snapshot={snapshot} head={head} highlights={highlights} />
+            <CompactRunPill
+              key={run.id}
+              run={run}
+              snapshot={snapshot}
+              head={head}
+              highlights={highlights}
+              closedPull={historical}
+            />
           ))}
           {attemptPill && attempt && (
             <RunningReviewPill

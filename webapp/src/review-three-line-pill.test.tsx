@@ -163,6 +163,7 @@ describe('three-line review state pills', () => {
     );
     expect(reviewRunPillStatus({ ...completed, fixed: 0, current_pending_fixes: 1 })).toBe('Fixes pending');
     expect(reviewRunPillStatus({ ...completed, finalized: false })).toBe('Needs adjudication');
+    expect(reviewRunPillStatus({ ...completed, finalized: false }, true)).toBe('Closed with PR');
     expect(reviewRunPillStatus({ ...completed, attributable: false })).toBe('Incomplete');
   });
   it('keeps confirmed running counts, elapsed time and status as distinct lines', () => {
