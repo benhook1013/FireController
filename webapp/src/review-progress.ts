@@ -333,12 +333,14 @@ export function roundProgressStopReason(c: ReviewRoundProgress): string | undefi
 
 const reviewsNoun = (n: number) => (n === 1 ? 'review' : 'reviews');
 
+// Only outcomes the rules can reach: an open channel ends early only after a
+// completed review leaves the minimum met and the clean streak at the taper
+// target, so the earliest stop is whichever of those comes later.
 export function roundProgressAllowance(c: ReviewRoundProgress): string {
-  const least = Math.max(c.minimum - c.used, 0);
-  if (c.maximum_unbounded) return least > 0 ? `At least ${least} more ${reviewsNoun(least)}` : 'No maximum';
+  const earliest = Math.max(c.minimum - c.used, c.taper - c.dry, 1);
+  if (c.maximum_unbounded) return `At least ${earliest} more ${reviewsNoun(earliest)}`;
   const most = c.maximum - c.used;
   if (most <= 0) return 'No reviews remaining';
-  if (least >= most) return `${most} more ${reviewsNoun(most)}`;
-  if (least > 0) return `${least} to ${most} more reviews`;
-  return `Up to ${most} more ${reviewsNoun(most)}`;
+  if (earliest >= most) return `${most} more ${reviewsNoun(most)}`;
+  return `${earliest} to ${most} more reviews`;
 }

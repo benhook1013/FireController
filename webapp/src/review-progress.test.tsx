@@ -191,7 +191,7 @@ describe('current round progress', () => {
   });
   it('keeps historical run counts separate and does not turn allowance into permission to dispatch', () => {
     const html = renderToStaticMarkup(<ReviewProgressView value={current} />);
-    expect(html).toContain('Up to 3 more reviews');
+    expect(html).toContain('1 to 3 more reviews');
     expect(html).not.toContain('of 5 used');
     expect(html).toContain('1 review pending');
     expect(html).toContain('Clean streak 0/1');
@@ -203,6 +203,9 @@ describe('current round progress', () => {
     const exact = renderToStaticMarkup(<ReviewProgressView value={{ ...current, minimum: 5 }} />);
     expect(exact).toContain('3 more reviews');
     expect(exact).not.toMatch(/Up to|At least/);
+    const unreachable = renderToStaticMarkup(<ReviewProgressView value={{ ...current, taper: 4 }} />);
+    expect(unreachable).toContain('3 more reviews');
+    expect(unreachable).not.toMatch(/to 3 more/);
     expect(renderToStaticMarkup(<ReviewProgressView value={{ ...current, minimum: 3 }} />)).toContain(
       '1 to 3 more reviews',
     );
@@ -238,7 +241,7 @@ describe('current round progress', () => {
     expect(validRoundProgress(reopened, 'hosted')).toBe(true);
     expect(roundProgressState(reopened)).toBe('More rounds allowed');
     const html = renderToStaticMarkup(<ReviewProgressView value={reopened} />);
-    expect(html).toContain('Up to 2 more reviews');
+    expect(html).toContain('1 to 2 more reviews');
     expect(html).toContain('Clean streak target met');
     expect(html).not.toMatch(/No reviews remaining|At least/);
     const api = await connected();
@@ -321,7 +324,7 @@ describe('current round progress', () => {
       dry: 0,
     };
     expect(validRoundProgress(edge, 'hosted')).toBe(true);
-    expect(renderToStaticMarkup(<ReviewProgressView value={edge} />)).toContain('Up to 1 more review');
+    expect(renderToStaticMarkup(<ReviewProgressView value={edge} />)).toContain('1 more review');
     for (const bad of [
       { ...value, maximum: Number.MAX_SAFE_INTEGER + 1 },
       { ...value, minimum: value.maximum + 1 },
@@ -347,7 +350,7 @@ describe('current round progress', () => {
     expect(validRoundProgress(value, 'cli')).toBe(true);
     expect(roundProgressState(value)).toBe('More rounds allowed');
     const html = renderToStaticMarkup(<ReviewProgressView value={value} />);
-    expect(html).toContain('Up to 1 more review');
+    expect(html).toContain('1 more review');
     expect(html).toContain('Clean streak 0/3');
     expect(html).not.toMatch(/Taper met|Clean streak target met|No reviews remaining/u);
   });
