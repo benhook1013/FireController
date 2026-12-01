@@ -567,6 +567,12 @@ func TestRunSelectionNativeCoverageAndAdditionalGrantRemainChannelLocal(t *testi
 }
 
 func TestRunSelectionEvidenceProofBetweenChoiceAndSettlement(t *testing.T) {
+	testSelectionEvidenceProof(t, false)
+}
+
+// testSelectionEvidenceProof covers explicit selections and, with automatic,
+// the incident where evidence movement must rearm automatic selection alone.
+func testSelectionEvidenceProof(t *testing.T, automatic bool) {
 	for _, channel := range []string{"cli", "hosted"} {
 		for _, scenario := range []struct {
 			name                  string
@@ -608,8 +614,33 @@ func TestRunSelectionEvidenceProofBetweenChoiceAndSettlement(t *testing.T) {
 					t.Fatal(err)
 				}
 				roundGrant(t, f, 2, channel, 0, 2, 3, "more-review-after-fix")
-				receipt, _ := selectionEnqueue(t, f, "proof-selection", channel, nil)
-				r := selectionRead(t, f, receipt.ID)
+				start := func(key string) Run {
+					receipt, _ := selectionEnqueue(t, f, key, channel, nil)
+					return selectionRead(t, f, receipt.ID)
+				}
+				if automatic {
+					admissionSQL(t, f, `UPDATE grants SET can_manage=1 WHERE credential_id='exec-writer-cred'`)
+					zero := int64(0)
+					enabled := true
+					if _, err = f.e.ConfigureScheduling(t.Context(), selectionScope(t, f, attemptProject, f.writer, "write"), "automatic-rearm", SchedulingRequest{ExpectedRevision: &zero, AutomaticCLI: &enabled, AutomaticHosted: &enabled}); err != nil {
+						t.Fatal(err)
+					}
+					start = func(key string) Run {
+						var worked bool
+						var err error
+						readers := map[string]TargetReader{"test-capability": &refreshTestReader{}}
+						if channel == "cli" {
+							worked, err = f.e.generateAutomaticCLI(t.Context(), readers)
+						} else {
+							worked, err = f.e.generateAutomaticHosted(t.Context(), readers)
+						}
+						if err != nil || !worked {
+							t.Fatal("automatic selection did not start without an unrelated event", key, worked, err)
+						}
+						return schedulingLatest(t, f)
+					}
+				}
+				r := start("proof-selection")
 				var configuration Configuration
 				var repo int64
 				var pins map[int64]reviews.SourceMetadataPin
@@ -684,9 +715,12 @@ func TestRunSelectionEvidenceProofBetweenChoiceAndSettlement(t *testing.T) {
 				if !proofBeforeSettlement {
 					coverageFix(t, f, evidence, "later-fix-proof", finalRevision, 0, "")
 				}
-				freshReceipt, _ := selectionEnqueue(t, f, "fresh-proof-selection", channel, nil)
+				freshRun := start("fresh-proof-selection")
+				if freshRun.ID == r.ID {
+					t.Fatal("reused terminal selection")
+				}
 				selectionNext(t, f, reader)
-				fresh := selectionRead(t, f, freshReceipt.ID)
+				fresh := selectionRead(t, f, freshRun.ID)
 				if fresh.State != "selected" || fresh.OperationID == "" || reader.calls.Load() != 2*choiceReads {
 					t.Fatal("did not dispatch through one fresh source pass", fresh, reader.calls.Load())
 				}
