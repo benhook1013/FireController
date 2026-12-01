@@ -238,8 +238,7 @@ describe('three-line review state pills', () => {
   });
   it('never lets a stale completion replace an active attempt with matching source identity', () => {
     const html = markup([completed], [attempt], { ...progress, closed: true });
-    expect(html).toContain('aria-label="cli execution: Review active"');
-    expect(html).toContain('aria-label="cli current review state"');
+    expect(html).toContain('review-pill-status">Confirming<');
     expect(html).not.toContain('>Closed</span>');
   });
   it('keeps waiting and uncertain states as lane text without invented review pills', () => {
@@ -321,8 +320,7 @@ describe('adjudication indicator age', () => {
       };
       const html = markup([run], [a], { ...progress, pending: 1, pending_adjudication: 1 });
       const indicator = html.split('aria-label="cli current review state"')[1]?.split('</h4>')[0];
-      if (scenario === 'active') expect(indicator).not.toContain('Needs adjudication');
-      else expect(indicator).toBeUndefined();
+      expect(indicator).toBeUndefined();
     },
   );
 });
@@ -672,7 +670,9 @@ it('keeps a pill for every unfinished attempt, even without a lane hold or with 
   for (const unfinished of [pending, preparing])
     for (const channelProgress of [current, { ...current, closed: true }]) {
       const html = markup([], [unfinished], channelProgress);
-      expect(html).toMatch(/<strong>\?\/\?\/\?<\/strong><span class="review-pill-status">(Requested|Needs attention)/u);
+      expect(html).toMatch(
+        /<strong>\?\/\?\/\?<\/strong><span class="review-pill-status">(Requested|Preparing|Needs attention)/u,
+      );
     }
   const failed = { ...preparing, state: 'failed' as const, finished_at: stamp, reason: 'review_round_closed' };
   expect(markup([], [failed], { ...current, closed: true })).not.toContain('<strong>?/?/?</strong>');
@@ -725,7 +725,7 @@ it('keeps a verified Hosted request visible while scheduled observation takes ov
   ]) {
     expect(render(requested, undefined, wrong)).toContain('title="Start time unknown">—');
   }
-  expect(markup([], [pending], current)).toContain('hosted execution: Requested');
+  expect(markup([], [pending], current)).toContain('review-pill-status">Requested<');
   expect(render(pending, processing)).toContain('review-pill-status">Running');
   const observedAt = '2026-11-15T05:35:11Z';
   const running = render(pending, { ...processing, observed_at: observedAt }, submission);

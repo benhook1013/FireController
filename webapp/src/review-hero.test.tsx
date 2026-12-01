@@ -510,7 +510,7 @@ it('shows the same-operation timer instead of a historical Held attempt or pendi
         progress={{ pull_number: 7, channels: [{ ...pending, wait: undefined }] }}
       />,
     );
-    expect(active).toContain('>Review active<');
+    expect(active).toMatch(/review-pill-status">(Confirming|Requested)<\/span>/u);
     expect(active).not.toContain('Check in ');
   } finally {
     vi.useRealTimers();
@@ -561,7 +561,9 @@ it('shows closed native rounds instead of historical Held while preserving unfin
     '1 awaiting adjudication',
   );
   expect(render({ ...closed, pending: 1 })).not.toContain('>Closed<');
-  expect(render(closed, { ...attempt, state: 'active', finished_at: '' })).toContain('>Review active<');
+  expect(render(closed, { ...attempt, state: 'active', finished_at: '' })).toMatch(
+    /review-pill-status">(Confirming|Requested)<\/span>/u,
+  );
   expect(render(closed, { ...attempt, state: 'active', finished_at: '' })).not.toContain('>Closed<');
   expect(
     render({

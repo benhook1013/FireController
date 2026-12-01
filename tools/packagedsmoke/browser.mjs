@@ -1036,28 +1036,13 @@ try {
   for (const width of [1440, 390]) {
     await page.setViewportSize({width,height:900});
     for (const channel of ['hosted','cli']) {
-      const badge = activityRow.getByRole('button',{name:`${channel} execution: Review active`,exact:true});
-      await badge.hover();
-      const tooltip = activityRow.locator(`[id="${await badge.getAttribute('aria-describedby')}"]`);
-      await expect(tooltip).toBeVisible();
-      await expect(tooltip).toContainText('Preparation began:');
-      await expect(tooltip.locator('time')).toHaveAttribute('datetime',activityStart);
-      await expect(tooltip).toContainText(channel==='hosted'?'Review requested. Waiting for CodeRabbit to report progress.':'Waiting for confirmation that the review started.');
-      await tooltip.hover();
-      await expect(tooltip).toBeVisible();
-      need(await tooltip.evaluate(el=>{const r=el.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth+1&&r.top>=0&&r.bottom<=innerHeight+1;}));
+      // The live stage sits in the attempt pill's middle row; no separate lane lines.
+      const lane = activityRow.getByRole('region',{name:channel==='hosted'?'Hosted CodeRabbit':'CLI CodeRabbit',exact:true});
+      await expect(lane.getByLabel(`${channel} current review state`,{exact:true})).toHaveCount(0);
+      const pill = lane.locator('.review-round-pill',{has:page.locator('.review-pill-status')}).last();
+      await expect(pill.locator('.review-pill-status')).toHaveText(channel==='hosted'?'Requested':'Confirming');
+      await expect(pill).toHaveAttribute('aria-label',new RegExp(channel==='hosted'?'Review requested\\. Waiting for CodeRabbit to report progress\\.':'Waiting for confirmation that the review started\\.','u'));
       if (config.diagnostic_directory && channel==='hosted') await page.screenshot({path:config.diagnostic_directory+`/review-activity-${width}.png`,timeout:2000});
-      await badge.focus();
-      await badge.press('Escape');
-      await expect(tooltip).toBeHidden();
-      await badge.press('Enter');
-      await expect(tooltip).toBeVisible();
-      await badge.press('Space');
-      await expect(tooltip).toBeHidden();
-      await badge.click();
-      await expect(tooltip).toBeVisible();
-      await page.getByRole('heading',{name:'Review queue',exact:true}).click();
-      await expect(tooltip).toBeHidden();
     }
   }
   need(JSON.stringify(activityReadCounts)===JSON.stringify([reviewOperationReads,reviewAttemptReads]));

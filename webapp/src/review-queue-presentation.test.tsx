@@ -684,7 +684,7 @@ describe('truthful stored review presentation', () => {
       undefined,
       { fronts: fronts() },
     );
-    expect(html).toContain('aria-label="hosted execution: Review active"');
+    expect(html).toMatch(/review-pill-status">(Confirming|Requested)<\/span>/u);
     expect(html).not.toContain('>Up next</span>');
     const stale = markup(
       <ReviewQueueView />,
@@ -692,7 +692,7 @@ describe('truthful stored review presentation', () => {
       undefined,
       { fronts: fronts() },
     );
-    expect(stale).toContain('aria-label="hosted execution: Review active"');
+    expect(stale).toMatch(/review-pill-status">(Confirming|Requested)<\/span>/u);
     expect(stale).not.toContain('>Up next</span>');
   });
   it('shows carried admission work without claiming Up next, and keeps independent channel readiness', () => {
@@ -720,7 +720,7 @@ describe('truthful stored review presentation', () => {
     const running = markup(<ReviewQueueView />, queue([{ ...pull(2), latest_attempts: [attempt] }]), undefined, {
       fronts: held,
     });
-    expect(running).toContain('aria-label="hosted execution: Review active"');
+    expect(running).toMatch(/review-pill-status">(Confirming|Requested)<\/span>/u);
     expect(running).not.toContain('>Carried work</span>');
     const stale = markup(<ReviewQueueView />, queue([pull(2)]), undefined, { fronts: { ...held, snapshot_id: 'old' } });
     expect(stale).not.toContain('>Carried work</span>');
@@ -1071,7 +1071,7 @@ describe('truthful stored review presentation', () => {
       fronts: stackedFronts(),
       progress: [progress],
     });
-    expect(live).toContain('aria-label="hosted execution: Review active"');
+    expect(live).toMatch(/review-pill-status">(Confirming|Requested)<\/span>/u);
     expect(live).toContain('>1/1/0</strong>');
     expect(live).toContain('1 incoming routed finding');
     expect(live).toMatch(

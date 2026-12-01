@@ -1550,7 +1550,11 @@ function RunningReviewPill({
   submittedAt,
   awaitingStart,
   importIncomplete,
+  stage,
+  explanation,
 }: {
+  stage?: string;
+  explanation?: string;
   evidence?: ReviewActivityEvidence;
   attemptID: string;
   channel: ReviewChannel;
@@ -1576,7 +1580,15 @@ function RunningReviewPill({
   const timing = date ? `${timeLabel} ${time(date)}` : 'Start time unknown';
   const description = importIncomplete
     ? `${attention} Finding count unverified. ${timing}.`
-    : `${channel === 'cli' ? 'CLI' : 'Hosted'} ${attention ? 'review needs attention. ' + attention : awaitingStart ? 'review requested. Waiting for a start signal.' : 'review running.'} Counts pending. ${timing}.`;
+    : `${channel === 'cli' ? 'CLI' : 'Hosted'} ${
+        attention
+          ? 'review needs attention. ' + attention
+          : awaitingStart
+            ? explanation
+              ? `review ${stage?.toLowerCase()}. ${explanation}`
+              : 'review requested. Waiting for a start signal.'
+            : 'review running.'
+      } Counts pending. ${timing}.`;
   const instanceID = useId();
   const detailID = `review-attention-${attemptID}-${instanceID}`;
   return (
@@ -1591,9 +1603,7 @@ function RunningReviewPill({
             ? 'Import incomplete'
             : attention
               ? 'Needs attention'
-              : awaitingStart
-                ? 'Requested'
-                : 'Running'
+              : (stage ?? (awaitingStart ? 'Requested' : 'Running'))
         }
         title={description}
         label={description}
@@ -1778,7 +1788,11 @@ function ReviewLane({
   // Keep actionable waits and unfinished work, not a duplicate unknown-count pill.
   const terminalStatus = status?.text === 'Closed' || status?.text === 'Cap reached';
   const candidateBadge =
-    (returned && (status?.activity || status?.text === 'Import incomplete')) || providerPill || terminalStatus
+    (returned && (status?.activity || status?.text === 'Import incomplete')) ||
+    providerPill ||
+    terminalStatus ||
+    // The attempt pill's middle row carries a live attempt's moving stage.
+    (liveAttempt && status?.activity)
       ? undefined
       : status;
   const paused = !historical && pauseReason !== undefined;
@@ -1826,6 +1840,7 @@ function ReviewLane({
     !paused &&
     hostedHold &&
     !holder &&
+    !liveAttempt &&
     !waiting &&
     !resultStatus &&
     progress?.configured &&
@@ -1915,6 +1930,8 @@ function ReviewLane({
               attention={attention}
               importIncomplete={status?.text === 'Import incomplete'}
               awaitingStart={(!!holder || liveAttempt) && !running && !attention}
+              stage={running || holder ? undefined : status?.activity?.stage}
+              explanation={running || holder ? undefined : status?.activity?.explanation}
             />
           )}
         </div>

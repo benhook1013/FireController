@@ -12,7 +12,7 @@ export interface ReviewAttemptStatus {
   description?: string;
   cause?: string;
   kind?: 'attention' | 'history';
-  activity?: { startedAt: string; explanation: string; evidence?: ReviewActivityEvidence };
+  activity?: { startedAt: string; explanation: string; stage?: string; evidence?: ReviewActivityEvidence };
 }
 
 // The browser attempt timestamp is the first journal transition (preparation),
@@ -43,9 +43,19 @@ function activeAttemptStatus(attempt: ReviewAttemptSummary, progress?: ReviewRou
           : attempt.state === 'posting'
             ? 'Sending the review request to CodeRabbit.'
             : 'Preparing the review.';
+  // One short line that moves with the attempt; the explanation stays in the title.
+  const stage = evidence
+    ? 'Running'
+    : attempt.state === 'active'
+      ? attempt.channel === 'hosted' && attempt.trigger_id
+        ? 'Requested'
+        : 'Confirming'
+      : attempt.state === 'posting'
+        ? 'Sending'
+        : 'Preparing';
   return {
     text: attempt.state === 'active' ? 'Reviewing' : 'Preparing',
-    activity: { startedAt, explanation, ...(evidence ? { evidence } : {}) },
+    activity: { startedAt, explanation, stage, ...(evidence ? { evidence } : {}) },
   };
 }
 
@@ -140,7 +150,11 @@ export function reviewAttemptStatus(
         ? { text: 'Reviewing', activity }
         : {
             text: 'Requested',
-            activity: { ...activity, explanation: 'Review requested. Waiting for CodeRabbit to report progress.' },
+            activity: {
+              ...activity,
+              stage: 'Requested',
+              explanation: 'Review requested. Waiting for CodeRabbit to report progress.',
+            },
           };
     }
     // Other uncertain outcomes require reconciliation even after closure.
