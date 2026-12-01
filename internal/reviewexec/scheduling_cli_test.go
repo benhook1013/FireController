@@ -30,75 +30,10 @@ func schedulingCLIGenerate(t *testing.T, f *attemptFixture, want bool) {
 	}
 }
 func TestSchedulingCLIAutomaticDefaultOffCancellationAndRestart(t *testing.T) {
-	f := schedulingFixtureWithQueue(t, []int64{2})
-	schedulingCLIGenerate(t, f, false)
-	schedulingCLIEnable(t, f, 0, true)
-	schedulingCLIGenerate(t, f, true)
-	r := schedulingLatest(t, f)
-	if r.Channel != "cli" || r.ActorID != "exec-writer-principal" || r.WorkerID != "selection-worker" {
-		t.Fatal(r)
-	}
-	selectionNext(t, f, &refreshTestReader{})
-	r = schedulingLatest(t, f)
-	if r.State != "selected" {
-		t.Fatal(r)
-	}
-	_, err := f.e.ControlOperation(t.Context(), selectionScope(t, f, attemptProject, f.writer, "write"), "cancel-auto", r.OperationID, OperationControl{ExpectedRevision: 1, Action: "cancel"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	counts := selectionCounts(t, f)
-	schedulingCLIGenerate(t, f, false)
-	restarted, err := New(f.store, attemptCapabilities)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.e = restarted
-	if err = f.e.RecoverReviewRuns(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	schedulingCLIGenerate(t, f, false)
-	if selectionCounts(t, f) != counts {
-		t.Fatal("cancelled intent regenerated")
-	}
-	// A deliberate scheduling revision authorizes a new semantic intent, not a tick.
-	schedulingCLIEnable(t, f, 1, true)
-	schedulingCLIGenerate(t, f, true)
+	testSchedulingAutomaticDefaultOffCancellationAndRestart(t, "cli")
 }
 func TestSchedulingCLIAutomaticAuthorizerWithdrawalAndRestoreHold(t *testing.T) {
-	for _, kind := range []string{"lost-write", "revoked", "retired", "disabled", "restore"} {
-		t.Run(kind, func(t *testing.T) {
-			f := schedulingFixture(t)
-			schedulingCLIEnable(t, f, 0, true)
-			switch kind {
-			case "lost-write":
-				admissionSQL(t, f, `UPDATE grants SET can_write=0 WHERE credential_id='exec-writer-cred'`)
-			case "revoked":
-				admissionSQL(t, f, `UPDATE credentials SET revoked=1 WHERE id='exec-writer-cred'`)
-			case "retired":
-				admissionSQL(t, f, `INSERT INTO worker_retirements VALUES(?,'selection-worker',?,'synthetic-actor')`, attemptProject, stamp())
-			case "disabled":
-				schedulingCLIEnable(t, f, 1, false)
-			case "restore":
-				admissionSQL(t, f, `INSERT INTO metadata VALUES('restore:provider_state','held')`)
-			}
-			schedulingCLIGenerate(t, f, false)
-			if attemptCount(t, f.store, `SELECT count(*) FROM review_selections`) != 0 {
-				t.Fatal("withdrawn authority generated selection")
-			}
-		})
-	}
-	// Authorization is also checked after a selection has created its child.
-	f := schedulingFixture(t)
-	schedulingCLIEnable(t, f, 0, true)
-	schedulingCLIGenerate(t, f, true)
-	selectionNext(t, f, &refreshTestReader{})
-	r := schedulingLatest(t, f)
-	admissionSQL(t, f, `UPDATE grants SET can_write=0 WHERE credential_id='exec-writer-cred'`)
-	a, err := f.e.StartAttempt(t.Context(), attemptProject, r.OperationID)
-	if err != nil || a.ID != "" {
-		t.Fatal("withdrawn writer claimed attempt", a, err)
-	}
+	testSchedulingAutomaticAuthorizerWithdrawalAndRestoreHold(t, "cli")
 }
 
 func TestSchedulingCLIPreservesHostedAndExplicitIntent(t *testing.T) {

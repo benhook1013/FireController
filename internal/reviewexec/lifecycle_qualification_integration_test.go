@@ -14,19 +14,25 @@ import (
 )
 
 func TestLifecycleSuiteQualificationUsesActualCredentialAndReservation(t *testing.T) {
-	testLifecycleSuiteQualification(t, false)
+	testLifecycleCohortCI(t, "qualify")
 }
 
 func TestLifecycleSuiteQualificationLimitPreservesCooldownAndEvidence(t *testing.T) {
-	testLifecycleSuiteQualification(t, true)
+	testLifecycleCohortCI(t, "limit")
 }
 
-// testLifecycleSuiteQualification runs one cohort qualification; limit makes
-// the provider refuse it, which must keep the shared cooldown and prior due rows.
-func testLifecycleSuiteQualification(t *testing.T, limit bool) {
+// testLifecycleCohortCI publishes required CI for one cohort through the
+// actual provider. Mode "qualify" also qualifies suite batching once, and
+// "limit" makes the provider refuse that qualification, which must keep the
+// shared cooldown and prior due rows.
+func testLifecycleCohortCI(t *testing.T, mode string) {
+	limit := mode == "limit"
 	cases := []struct{ enabled, watching bool }{{false, false}, {false, true}}
 	failure, ciState := "", "success"
-	if limit {
+	switch mode {
+	case "publish":
+		cases = []struct{ enabled, watching bool }{{false, false}, {true, false}, {false, true}, {true, true}}
+	case "limit":
 		cases, failure, ciState = cases[:1], "qualification_limit", "failure"
 	}
 	for _, tc := range cases {
@@ -65,7 +71,7 @@ func testLifecycleSuiteQualification(t *testing.T, limit bool) {
 			r.gateReady = true
 			clock.Add(6 * time.Minute)
 			s.options.BatchCIWitnesses = enabled
-			s.options.QualifyCIBatching = true
+			s.options.QualifyCIBatching = mode != "publish"
 			calls.Store(0)
 			sourceCalls.Store(0)
 			first, err := f.e.claimLifecycleLane(t.Context(), map[string]TargetReader{"test-capability": r}, s, lifecycleEnrichment)
@@ -89,12 +95,12 @@ func testLifecycleSuiteQualification(t *testing.T, limit bool) {
 			if err = f.e.observeLifecycleCohort(t.Context(), *first, map[string]TargetReader{"test-capability": r}, s); err != nil {
 				t.Fatal(err)
 			}
-			want := int64(53)
+			want := int64(48)
+			if mode != "publish" && !watching {
+				want = 53
+			}
 			if limit {
 				want = 3
-			}
-			if watching {
-				want = 48
 			}
 			if enabled && !watching {
 				want = 40
@@ -135,7 +141,9 @@ func testLifecycleSuiteQualification(t *testing.T, limit bool) {
 			} else if counts[batchEligible] != 1 || counts[batchPrepared] != 1 || counts[batchPublishedMember] != 2 || counts[batchDiscardedMember] != 0 {
 				t.Fatal("prepared member diagnostics", counts)
 			}
-			if !watching {
+			if mode == "publish" {
+				// Plain publication never qualifies batching.
+			} else if !watching {
 				if limit && !clock.Now().Before(s.accounts[first.account].until) {
 					t.Fatal("qualification limit lost shared cooldown")
 				}

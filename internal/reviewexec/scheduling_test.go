@@ -49,6 +49,15 @@ func schedulingGenerate(t *testing.T, f *attemptFixture, want bool) {
 		t.Fatalf("automatic selection worked=%v want=%v: %v", worked, want, err)
 	}
 }
+
+// schedulingLaneHelpers returns the enable/generate helpers for one channel so
+// hosted and CLI automatic scheduling share the same scenarios.
+func schedulingLaneHelpers(channel string) (func(*testing.T, *attemptFixture, int64, bool), func(*testing.T, *attemptFixture, bool)) {
+	if channel == "cli" {
+		return schedulingCLIEnable, schedulingCLIGenerate
+	}
+	return schedulingEnable, schedulingGenerate
+}
 func schedulingLatest(t *testing.T, f *attemptFixture) Run {
 	t.Helper()
 	var id string
@@ -168,12 +177,17 @@ func TestSchedulingPausedBothChannelsPreservesQueuedIdentityAndOperationPause(t 
 	}
 }
 func TestSchedulingAutomaticDefaultOffCancellationAndRestart(t *testing.T) {
+	testSchedulingAutomaticDefaultOffCancellationAndRestart(t, "hosted")
+}
+
+func testSchedulingAutomaticDefaultOffCancellationAndRestart(t *testing.T, channel string) {
+	schedulingEnable, schedulingGenerate := schedulingLaneHelpers(channel)
 	f := schedulingFixtureWithQueue(t, []int64{2})
 	schedulingGenerate(t, f, false)
 	schedulingEnable(t, f, 0, true)
 	schedulingGenerate(t, f, true)
 	r := schedulingLatest(t, f)
-	if r.Channel != "hosted" || r.ActorID != "exec-writer-principal" || r.WorkerID != "selection-worker" {
+	if r.Channel != channel || r.ActorID != "exec-writer-principal" || r.WorkerID != "selection-worker" {
 		t.Fatal(r)
 	}
 	selectionNext(t, f, &refreshTestReader{})
@@ -204,6 +218,11 @@ func TestSchedulingAutomaticDefaultOffCancellationAndRestart(t *testing.T) {
 	schedulingGenerate(t, f, true)
 }
 func TestSchedulingAutomaticAuthorizerWithdrawalAndRestoreHold(t *testing.T) {
+	testSchedulingAutomaticAuthorizerWithdrawalAndRestoreHold(t, "hosted")
+}
+
+func testSchedulingAutomaticAuthorizerWithdrawalAndRestoreHold(t *testing.T, channel string) {
+	schedulingEnable, schedulingGenerate := schedulingLaneHelpers(channel)
 	for _, kind := range []string{"lost-write", "revoked", "retired", "disabled", "restore"} {
 		t.Run(kind, func(t *testing.T) {
 			f := schedulingFixture(t)
