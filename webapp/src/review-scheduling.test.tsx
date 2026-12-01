@@ -78,6 +78,20 @@ describe('compact review scheduling controls', () => {
       f.client.clear();
     }
   });
+  it('shows a project-wide Hosted pause on every unpaused PR', () => {
+    const f = fixture(false, false);
+    const data = f.client.getQueryData<{ automatic_hosted: boolean }>(
+      reviewSchedulingKey(['scheduling', 'project_one']),
+    );
+    f.client.setQueryData(reviewSchedulingKey(['scheduling', 'project_one']), { ...data, automatic_hosted: false });
+    try {
+      const html = f.render();
+      expect(html).toContain('No automatic Hosted reviews will start');
+      expect(html.match(/Hosted paused/g)).toHaveLength(1); // PR 8; PR 7 shows its own pause
+    } finally {
+      f.client.clear();
+    }
+  });
   it('omits any guessed off/paused state before the shared project read exists', () => {
     const f = fixture(true, true);
     f.client.clear();

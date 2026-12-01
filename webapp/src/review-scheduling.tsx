@@ -178,6 +178,9 @@ export function ReviewSchedulingBar() {
       <span className="review-scheduling-status" title="These settings control new automatic requests.">
         Automatic Hosted: {value.automatic_hosted ? 'On' : 'Off'} · Automatic CLI: {value.automatic_cli ? 'On' : 'Off'}
       </span>
+      {!value.automatic_hosted && (
+        <span className="review-scheduling-warning">No automatic Hosted reviews will start</span>
+      )}
       {blocked && <span className="review-scheduling-warning">{blocked}</span>}
       {priorityNotice}
       {session.api.browserCapabilities?.allow_writes && (
@@ -376,7 +379,7 @@ function useReviewPullScheduling(number: number) {
   const paused = project.data?.paused_pulls.find((item) => item.pull_number === number);
   const freshExact = exact.dataUpdatedAt >= project.dataUpdatedAt ? exact.data : undefined;
   const value = paused && (!freshExact || paused.revision >= freshExact.revision) ? paused : freshExact;
-  return { value, exact, projectLoaded: Boolean(project.data) };
+  return { value, exact, projectLoaded: Boolean(project.data), hostedOff: project.data?.automatic_hosted === false };
 }
 
 export function useReviewPullPause(number: number) {
@@ -387,7 +390,7 @@ export function useReviewPullPause(number: number) {
 export function ReviewPullSchedulingControl({ number }: { number: number }) {
   const { session, key } = useWorkspace();
   const queryClient = useQueryClient();
-  const { value, exact, projectLoaded } = useReviewPullScheduling(number);
+  const { value, exact, projectLoaded, hostedOff } = useReviewPullScheduling(number);
   const writer = session.api.browserCapabilities?.allow_writes === true;
   const [editEpoch, setEditEpoch] = useState(0);
   if (!projectLoaded && !value) return null;
@@ -399,6 +402,14 @@ export function ReviewPullSchedulingControl({ number }: { number: number }) {
           title={value.reason || 'New Hosted and CLI reviews are paused; issued reviews keep collecting.'}
         >
           Reviews paused{value.reason && <span className="review-pause-reason">: {value.reason}</span>}
+        </span>
+      )}
+      {!value?.paused && hostedOff && (
+        <span
+          className="review-scheduling-warning"
+          title="Set for the whole project: new automatic Hosted reviews are paused."
+        >
+          Hosted paused<span className="review-pause-reason">: project setting</span>
         </span>
       )}
       {writer && (
