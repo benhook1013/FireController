@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Plan and run Go tests as duration-balanced slices on concurrent workers.
+
+Most FireController tests do not call t.Parallel, so one `go test` process
+uses about one core. This tool packs whole packages, or the individual
+top-level tests of long packages, into bins by recorded duration and runs one
+`go test` process per worker at a time. CI uses it for each race shard and
+local checks use it to fill every core. See tools/ci/README.md.
+"""
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PREFIX = "github.com/benhook1013/FireController/"
+DURATIONS = Path(__file__).with_name("go-test-durations.json")
+# Unrecorded packages and the unrecorded tests of a split package are planned
+# with these estimates. They still run; only their placement is approximate.
+UNKNOWN_PACKAGE_SECONDS = 30.0
+UNKNOWN_TESTS_SECONDS = 10.0
+NAME = re.compile(r"(?:Test|Example|Fuzz)\w*")
+
+
+def anchored(names):
+    return "^(" + "|".join(re.escape(name) for name in sorted(set(names))) + ")$"
+
+
+def load_durations(path=DURATIONS):
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    packages = raw.get("packages", {})
+    result = {}
+    for package, record in packages.items():
+        tests = {name: float(seconds) for name, seconds in record.get("tests", {}).items() if NAME.fullmatch(name)}
+        result[PREFIX + package] = {"seconds": float(record.get("seconds", sum(tests.values()))), "tests": tests}
+    return result
+
+
+def units_for(packages, durations, bins):
+    """Return planning units: whole packages, or one test of a split package.
+
+    A package is split when it alone would take more than half a bin. Its
+    recorded tests become separate units, and one remainder unit runs every
+    test the record does not name, so new tests are never left out.
+    """
+    total = sum(durations.get(p, {}).get("seconds", UNKNOWN_PACKAGE_SECONDS) for p in packages)
+    target = total / bins
+    units = []
+    for package in packages:
+        record = durations.get(package)
+        if record is None:
+            units.append({"package": package, "seconds": UNKNOWN_PACKAGE_SECONDS})
+        elif bins > 1 and record["seconds"] > target / 2 and len(record["tests"]) > 1:
+            for name, seconds in record["tests"].items():
+                units.append({"package": package, "test": name, "seconds": seconds})
+            units.append({"package": package, "remainder": sorted(record["tests"]), "seconds": UNKNOWN_TESTS_SECONDS})
+        else:
+            units.append({"package": package, "seconds": record["seconds"]})
+    return units
+
+
+def pack(units, bins):
+    """Longest-processing-time-first: deterministic and near-balanced."""
+    def key(unit):
+        return (-unit["seconds"], unit["package"], unit.get("test", ""), "remainder" in unit)
+    loads = [0.0] * bins
+    result = [[] for _ in range(bins)]
+    for unit in sorted(units, key=key):
+        index = min(range(bins), key=lambda i: (loads[i], i))
+        result[index].append(unit)
+        loads[index] += unit["seconds"]
+    return result
+
+
+def invocations(units, skip):
+    """Merge one bin's units into `go test` calls: one per package and kind."""
+    whole, tests, rest = {}, {}, {}
+    for unit in units:
+        package = unit["package"]
+        if "test" in unit:
+            entry = tests.setdefault(package, [0.0, []])
+            entry[1].append(unit["test"])
+        elif "remainder" in unit:
+            entry = rest.setdefault(package, [0.0, unit["remainder"]])
+        else:
+            entry = whole.setdefault(package, [0.0, None])
+        entry[0] += unit["seconds"]
+    calls = []
+    for package, (seconds, _) in whole.items():
+        calls.append({"package": package, "run": ".", "skip": skip, "seconds": seconds})
+    for package, (seconds, names) in tests.items():
+        calls.append({"package": package, "run": anchored(names), "skip": skip, "seconds": seconds})
+    for package, (seconds, known) in rest.items():
+        calls.append({"package": package, "run": ".", "skip": sorted(set(known) | set(skip)), "seconds": seconds})
+    return sorted(calls, key=lambda call: (-call["seconds"], call["package"], call["run"]))
+
+
+def go_packages(go, patterns):
+    output = subprocess.run([go, "list", *patterns], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    packages = output.split()
+    if not packages or len(packages) != len(set(packages)) or any(not p.startswith(PREFIX) for p in packages):
+        raise ValueError("invalid or duplicate Go package inventory")
+    return packages
+
+
+def changed_packages(go, packages, base):
+    """Packages whose directory has changes since base, including uncommitted work."""
+    def lines(*args):
+        return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout.splitlines()
+    files = set(lines("diff", "--name-only", base)) | set(lines("ls-files", "--others", "--exclude-standard"))
+    if {"go.mod", "go.sum"} & files:
+        return packages
+    dirs = {str(Path(name).parent) for name in files}
+    selected = []
+    for package in packages:
+        relative = package[len(PREFIX):]
+        if any(d == relative or d.startswith(relative + "/testdata") for d in dirs):
+            selected.append(package)
+    return selected
+
+
+def run_call(go, call, race, timeout, log_dir, index):
+    command = [go, "test", "-json", "-count=1", f"-timeout={timeout}", "-run", call["run"]]
+    if race:
+        command.append("-race")
+    if call["skip"]:
+        command += ["-skip", anchored(call["skip"])]
+    command.append(call["package"])
+    log = Path(log_dir) / f"{index:04}.json"
+    started = time.monotonic()
+    with log.open("w", encoding="utf-8") as output:
+        code = subprocess.run(command, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT).returncode
+    return code, time.monotonic() - started, log
+
+
+def failure_text(log):
+    """Plain go test output for a failed call, from its JSON events."""
+    text = []
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            text.append(line + "\n")
+            continue
+        if event.get("Action") == "output":
+            text.append(event.get("Output", ""))
+    return "".join(text)
+
+
+def record(log_dir, path=DURATIONS):
+    """Merge top-level test and package durations from JSON logs into the file."""
+    try:
+        existing = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        existing = {"packages": {}}
+    packages = existing.setdefault("packages", {})
+    observed = {}
+    for log in sorted(Path(log_dir).glob("*.json")):
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            package, test, action = event.get("Package", ""), event.get("Test"), event.get("Action")
+            if not package.startswith(PREFIX) or action not in ("pass", "fail", "skip") or "Elapsed" not in event:
+                continue
+            entry = observed.setdefault(package[len(PREFIX):], {"seconds": 0.0, "tests": {}})
+            if test is None:
+                entry["seconds"] += event["Elapsed"]
+            elif "/" not in test:
+                entry["tests"][test] = round(entry["tests"].get(test, 0.0) + event["Elapsed"], 2)
+    for package, entry in observed.items():
+        current = packages.setdefault(package, {"seconds": 0.0, "tests": {}})
+        current["tests"].update(entry["tests"])
+        # Split runs report each call separately; keep the larger whole figure.
+        current["seconds"] = round(max(entry["seconds"], sum(current["tests"].values())), 2)
+    existing["packages"] = dict(sorted(packages.items()))
+    Path(path).write_text(json.dumps(existing, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    plan_parser = sub.add_parser("plan", help="print the calls one shard would run")
+    run_parser = sub.add_parser("run", help="run a shard's calls on concurrent workers")
+    for p in (plan_parser, run_parser):
+        p.add_argument("--packages", default="./...", help="go list patterns, space separated")
+        p.add_argument("--shards", type=int, default=1)
+        p.add_argument("--shard", type=int, default=0)
+        p.add_argument("--jobs", type=int, default=0, help="concurrent go test processes (default: CPU count, at most 8)")
+        p.add_argument("--race", action=argparse.BooleanOptionalAction, default=True)
+        p.add_argument("--run", default=".", help="custom -run filter; disables test splitting")
+        p.add_argument("--skip", default="", help="exact top-level test names to skip, separated by |")
+        p.add_argument("--changed-since", metavar="REF", help="only packages with changes since REF, including uncommitted work")
+        p.add_argument("--durations", type=Path, default=DURATIONS)
+    run_parser.add_argument("--timeout", default="20m")
+    run_parser.add_argument("--keep-logs", type=Path, help="write go test -json logs here")
+    run_parser.add_argument("--record", action="store_true", help="update the durations file from this run")
+    args = parser.parse_args()
+    go = os.environ.get("GO", "go")
+    if args.shards < 1 or not 0 <= args.shard < args.shards:
+        parser.error("invalid shard selection")
+    jobs = args.jobs or min(8, os.cpu_count() or 1)
+    skip = [name for name in args.skip.split("|") if name]
+    if any(not NAME.fullmatch(name) for name in skip):
+        parser.error("--skip takes exact top-level test names")
+    packages = go_packages(go, args.packages.split())
+    if args.changed_since:
+        packages = changed_packages(go, packages, args.changed_since)
+        if not packages:
+            print("No Go packages changed since " + args.changed_since)
+            return 0
+    durations = load_durations(args.durations)
+    if args.run != ".":
+        durations = {p: {"seconds": r["seconds"], "tests": {}} for p, r in durations.items()}
+    shard_units = pack(units_for(packages, durations, args.shards * jobs), args.shards)[args.shard]
+    workers = [invocations(units, skip) for units in pack(shard_units, jobs)]
+    if args.run != ".":
+        workers = [[dict(call, run=args.run) for call in calls] for calls in workers]
+    if args.command == "plan":
+        for index, calls in enumerate(workers):
+            print(f"worker {index}: {sum(c['seconds'] for c in calls):.0f}s planned")
+            for call in calls:
+                print(f"  {call['package'][len(PREFIX):]} run={call['run'][:80]} skip={len(call['skip'])} ~{call['seconds']:.0f}s")
+        return 0
+    if not any(workers):
+        parser.error("empty shard")
+    mode = "race" if args.race else "plain"
+    all_packages = sorted({call["package"] for calls in workers for call in calls})
+    print(f"Building {len(all_packages)} {mode} test packages", flush=True)
+    build = [go, "test", "-count=1", "-run", "^$", f"-p={jobs}", *(["-race"] if args.race else []), *all_packages]
+    if subprocess.run(build, cwd=ROOT, stdout=subprocess.DEVNULL).returncode != 0:
+        subprocess.run(build, cwd=ROOT)
+        return 1
+    log_dir = args.keep_logs or Path(tempfile.mkdtemp(prefix="fc-go-tests-"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    failed = []
+    counter = iter(range(1_000_000))
+
+    def worker(calls):
+        results = []
+        for call in calls:
+            code, seconds, log = run_call(go, call, args.race, args.timeout, log_dir, next(counter))
+            label = call["package"][len(PREFIX):] + ("" if call["run"] == "." and len(call["skip"]) <= len(skip) else " (slice)")
+            print(f"{'ok  ' if code == 0 else 'FAIL'} {label} {seconds:.0f}s", flush=True)
+            results.append((code, call, log))
+        return results
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        for results in pool.map(worker, workers):
+            failed += [(call, log) for code, call, log in results if code != 0]
+    for call, log in failed:
+        print(f"\n--- output of failed {call['package']} -run {call['run'][:200]}", flush=True)
+        sys.stdout.write(failure_text(log))
+    print(f"\n{mode} tests: {sum(map(len, workers)) - len(failed)} calls passed, {len(failed)} failed, {time.monotonic() - started:.0f}s on {jobs} workers")
+    if args.record:
+        record(log_dir, args.durations)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

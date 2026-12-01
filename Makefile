@@ -2,6 +2,13 @@ GO ?= go
 GOFMT ?= gofmt
 GO_TEST_PACKAGES ?= ./...
 GO_TEST_RUN ?= .
+# Concurrent go test processes; 0 selects the CPU count, at most eight.
+GO_TEST_JOBS ?= 0
+GO_TEST_SHARDS ?= 1
+GO_TEST_SHARD ?= 0
+# Base for the race half of check-predeploy: packages changed since this ref.
+RACE_BASE ?= origin/develop
+GO_TESTS := GO="$(GO)" python3 tools/ci/go-tests.py
 RCLONE ?= rclone
 REVIEW_TRANSFER_BUDGET_TEST := TestReviewTransferMaximumBatchUsesOrdinaryWriteBudget
 ADOPTION_OBLIGATIONS_BUDGET_TEST := TestAdoptionObligationsMaximumBatchUsesOrdinaryWriteBudget
@@ -12,9 +19,13 @@ ORDINARY_BUDGET_TESTS := $(REVIEW_TRANSFER_BUDGET_TEST)|$(ADOPTION_OBLIGATIONS_B
 COHORT_INTEGRATION_TESTS := TestLifecycleBatchedCohortDoesNotCreditLateWatch|TestLifecycleBatchedCohortStopsPartnerAfterProviderLimit|TestLifecycleCohortRealProviderPublication|TestLifecycleMetadataPairActualProviderPublication|TestLifecycleMetadataQualificationActualProvider|TestLifecycleRequiredCIBatchActualPublication|TestLifecycleSuiteQualificationLimitPreservesCooldownAndEvidence|TestLifecycleSuiteQualificationUsesActualCredentialAndReservation
 ACTIONLINT ?= $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-.PHONY: check workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke legacyimport migration-smoke source-converter-check offsite-smoke
+.PHONY: check check-predeploy test-predeploy workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke legacyimport migration-smoke source-converter-check offsite-smoke
 
 check: workflow-check ci-selection-check browser-check fmt-check test docs-check source-converter-check
+
+# Lighter local gate before a deploy: every test without race instrumentation,
+# plus race on the packages changed since RACE_BASE. CI runs the full race suite.
+check-predeploy: workflow-check ci-selection-check browser-check fmt-check test-predeploy docs-check source-converter-check
 
 # actionlint v1.7.12 lacks GitHub concurrency.queue (upstream #657).
 # CI selection validates workflow supersession and every shared job lane; every other lint error remains fatal.
@@ -34,8 +45,15 @@ test: test-race
 	$(MAKE) test-budgets
 	$(MAKE) vet
 
+# Duration-balanced slices on concurrent workers; see tools/ci/README.md.
 test-race:
-	$(GO) test -race -count=1 -p=2 -timeout=20m -run '$(GO_TEST_RUN)' -skip '^($(ORDINARY_BUDGET_TESTS))$$' $(GO_TEST_PACKAGES)
+	$(GO_TESTS) run --race --jobs $(GO_TEST_JOBS) --shards $(GO_TEST_SHARDS) --shard $(GO_TEST_SHARD) --packages '$(GO_TEST_PACKAGES)' --run '$(GO_TEST_RUN)' --skip '$(ORDINARY_BUDGET_TESTS)'
+
+test-predeploy:
+	$(GO_TESTS) run --no-race --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --skip '$(ORDINARY_BUDGET_TESTS)'
+	$(GO_TESTS) run --race --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --changed-since '$(RACE_BASE)' --skip '$(ORDINARY_BUDGET_TESTS)'
+	$(MAKE) test-budgets
+	$(MAKE) vet
 
 # Loopback-only tagged provider/publication fixtures are absent from ordinary race discovery.
 test-cohort-integration:

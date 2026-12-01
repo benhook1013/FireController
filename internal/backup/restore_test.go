@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/fixturestore"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/reviewexec"
@@ -39,16 +40,7 @@ func newRestoreFixture(t *testing.T) *restoreFixture {
 	t.Helper()
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "source")
-	s, err := core.Open(ctx, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	for _, init := range []func(context.Context, *core.Store) error{jobs.EnsureSchema, inbox.EnsureSchema, reviews.EnsureSchema, reviewexec.EnsureSchema} {
-		if err = init(ctx, s); err != nil {
-			t.Fatal(err)
-		}
-	}
+	s := fixturestore.Open(t, dir, "backup-restore", jobs.EnsureSchema, inbox.EnsureSchema, reviews.EnsureSchema, reviewexec.EnsureSchema)
 	f := &restoreFixture{dir: dir, store: s}
 	b, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
 	if err != nil {

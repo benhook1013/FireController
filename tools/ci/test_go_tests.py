@@ -1,0 +1,99 @@
+import importlib.util
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).with_name("go-tests.py")
+SPEC = importlib.util.spec_from_file_location("go_tests", SCRIPT)
+GO = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(GO)
+P = GO.PREFIX
+
+
+def durations():
+    big = {f"TestBig{i:03}": float(i % 7 + 1) for i in range(60)}
+    return {
+        P + "internal/big": {"seconds": sum(big.values()), "tests": big},
+        P + "internal/small": {"seconds": 5.0, "tests": {"TestSmall": 5.0}},
+        P + "cmd/fc": {"seconds": 20.0, "tests": {"TestA": 10.0, "TestB": 10.0}},
+    }
+
+
+def plan(packages, record, shards, jobs):
+    shard_units = GO.pack(GO.units_for(packages, record, shards * jobs), shards)
+    return [[GO.invocations(units, ["TestBudget"]) for units in GO.pack(units, jobs)] for units in shard_units]
+
+
+class PlanTests(unittest.TestCase):
+    packages = [P + "internal/big", P + "internal/small", P + "cmd/fc", P + "internal/new"]
+
+    def selected(self, call, names):
+        run = re.compile(call["run"])
+        skip = re.compile(GO.anchored(call["skip"])) if call["skip"] else None
+        return {n for n in names if run.search(n) and not (skip and skip.fullmatch(n))}
+
+    def test_every_recorded_and_new_test_runs_exactly_once(self):
+        record = durations()
+        actual = {p: set(r["tests"]) for p, r in record.items()}
+        actual[P + "internal/big"] |= {"TestBigNew", "ExampleBig", "FuzzBig"}
+        actual[P + "internal/new"] = {"TestNew"}
+        for shards, jobs in [(1, 1), (1, 8), (3, 4), (12, 3)]:
+            seen = {}
+            for workers in plan(self.packages, record, shards, jobs):
+                for calls in workers:
+                    for call in calls:
+                        for name in self.selected(call, actual[call["package"]]):
+                            key = (call["package"], name)
+                            seen[key] = seen.get(key, 0) + 1
+            expected = {(p, n) for p, names in actual.items() for n in names}
+            self.assertEqual(set(seen), expected, (shards, jobs))
+            self.assertEqual(set(seen.values()), {1}, (shards, jobs))
+
+    def test_budget_tests_are_always_skipped(self):
+        for workers in plan(self.packages, durations(), 3, 4):
+            for calls in workers:
+                for call in calls:
+                    self.assertIn("TestBudget", call["skip"])
+
+    def test_long_packages_split_and_bins_balance(self):
+        units = GO.units_for(self.packages, durations(), 8)
+        self.assertGreater(sum(u["package"] == P + "internal/big" for u in units), 1)
+        self.assertEqual(sum(u["package"] == P + "internal/small" for u in units), 1)
+        loads = [sum(u["seconds"] for u in b) for b in GO.pack(units, 8)]
+        self.assertLess(max(loads) - min(loads), 8)
+
+    def test_one_bin_runs_whole_packages(self):
+        units = GO.units_for(self.packages, durations(), 1)
+        self.assertEqual(len(units), len(self.packages))
+
+    def test_plan_is_deterministic(self):
+        self.assertEqual(plan(self.packages, durations(), 6, 4), plan(list(reversed(self.packages)), durations(), 6, 4))
+
+    def test_record_keeps_top_level_tests_and_package_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            logs = Path(directory) / "logs"
+            logs.mkdir()
+            events = [
+                {"Action": "pass", "Package": P + "internal/x", "Test": "TestOne", "Elapsed": 1.5},
+                {"Action": "pass", "Package": P + "internal/x", "Test": "TestOne/sub", "Elapsed": 1.0},
+                {"Action": "fail", "Package": P + "internal/x", "Test": "TestTwo", "Elapsed": 2.0},
+                {"Action": "pass", "Package": P + "internal/x", "Elapsed": 4.0},
+                {"Action": "output", "Package": P + "internal/x", "Output": "ok\n"},
+            ]
+            (logs / "0000.json").write_text("\n".join(map(json.dumps, events)) + "\nnot json\n")
+            path = Path(directory) / "durations.json"
+            GO.record(logs, path)
+            loaded = GO.load_durations(path)[P + "internal/x"]
+            self.assertEqual(loaded["tests"], {"TestOne": 1.5, "TestTwo": 2.0})
+            self.assertEqual(loaded["seconds"], 4.0)
+
+    def test_committed_durations_load(self):
+        record = GO.load_durations()
+        self.assertTrue(record)
+        self.assertTrue(all(r["seconds"] >= 0 for r in record.values()))
+
+
+if __name__ == "__main__":
+    unittest.main()

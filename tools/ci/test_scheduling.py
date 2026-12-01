@@ -66,12 +66,12 @@ def inventory(text):
         else:
             assert slot[1].isdigit()
             result.append((expected_names[job], int(slot[1]), job))
-    assert len(result) == 31
-    assert len({name for name, _, _ in result}) == 31
-    assert {lane for _, lane, _ in result} == set(range(20))
+    assert len(result) == 16
+    assert len({name for name, _, _ in result}) == 16
+    assert {lane for _, lane, _ in result} == set(range(15)) | {19}
     assert all(0 <= lane < 20 for _, lane, _ in result)
     assert Counter(family for _, _, family in result) == {
-        'linux': 23, 'changes': 1, 'container': 1, 'publish': 1, 'native-smoke': 2, 'static': 1, 'qualification': 1, 'validate': 1,
+        'linux': 8, 'changes': 1, 'container': 1, 'publish': 1, 'native-smoke': 2, 'static': 1, 'qualification': 1, 'validate': 1,
     }
     expected_lanes = {
         'Select development checks': 6, 'Source and browser checks': 2,
@@ -79,17 +79,9 @@ def inventory(text):
         'Native smoke (windows-latest)': 4, 'Native smoke (macos-latest)': 5,
         'validate': 19, 'Publish tested container': 7,
     }
-    race_order = [
-        'backup-0', 'reviewexec-0', 'reviews-0', 'reviewruntime-0', 'rest-0',
-        'backup-1', 'reviewexec-1', 'reviews-1', 'reviewruntime-1', 'rest-1',
-        'backup-2', 'reviewexec-2', 'reviews-2', 'reviewruntime-2',
-        'backup-3', 'reviewexec-3', 'reviews-3', 'backup-4', 'reviewexec-4',
-        'backup-5', 'reviewexec-5', 'backup-6', 'backup-7',
-    ]
-    expected_lanes.update({f'Go race ({name})': index % 20
-                           for index, name in enumerate(race_order)})
-    expected_lanes['Go race (backup-5)'] = 4
-    expected_lanes['Go race (rest-0)'] = 12
+    # Race shards use lanes no other job uses, so none waits behind a check.
+    race_lanes = [0, 1, 9, 10, 11, 12, 13, 14]
+    expected_lanes.update({f'Go race ({index})': lane for index, lane in enumerate(race_lanes)})
     assert all(family == 'validate' for _, lane, family in result if lane == 19)
     assert {name: lane for name, lane, _ in result} == expected_lanes, 'documented slot affinity changed'
     return result
@@ -211,7 +203,7 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         self.assertFalse(scheduler.rejected)
         self.assertLessEqual(max(map(len, scheduler.snapshots)), 20)
         for run in runs:
-            expected = 6 if run.website else 31
+            expected = 6 if run.website else 16
             if not run.publish:
                 expected -= 1
             self.assertEqual(len(run.done), expected)
@@ -226,7 +218,7 @@ class DevelopmentSchedulingTests(unittest.TestCase):
                 self.assertGreaterEqual(intervals['Publish tested container'][0], intervals['validate'][1])
 
     def test_exact_development_inventory_and_preserved_conditions(self):
-        self.assertEqual(len(self.jobs), 31)
+        self.assertEqual(len(self.jobs), 16)
         self.assertIn(WORKFLOW_SUPERSESSION, self.text)
         self.assertEqual(self.text.count("if: needs.changes.outputs.website_only != 'true'"), 2)
         self.assertEqual(self.text.count('    needs: [changes]\n'), 2)
@@ -240,7 +232,7 @@ class DevelopmentSchedulingTests(unittest.TestCase):
     def test_inventory_refuses_uncounted_jobs_and_altered_lock(self):
         for changed in [self.text.replace('group: firecontroller-ci-slot-19', 'group: firecontroller-ci-slot-20'),
                         self.text.replace('group: firecontroller-ci-slot-2', 'group: firecontroller-ci-slot-9', 1),
-                        self.text.replace('shard: backup-0\n            slot: 0', 'shard: backup-0\n            slot: 19', 1),
+                        self.text.replace('shard: 0\n            slot: 0', 'shard: 0\n            slot: 19', 1),
                         self.text.replace('queue: max', 'queue: single', 1),
                         self.text.replace(WORKFLOW_SUPERSESSION, WORKFLOW_SUPERSESSION.replace('github.ref', 'github.run_id'), 1),
                         self.text.replace(WORKFLOW_SUPERSESSION, WORKFLOW_SUPERSESSION.replace('github.event_name', 'github.run_id'), 1),
@@ -313,11 +305,12 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         self.assertEqual(list(admission.active.values()), [119])
         self.assertEqual(admission.cancelled, list(range(119)))
 
-    def test_single_full_run_uses_nineteen_non_gate_lanes(self):
+    def test_single_full_run_stays_within_non_gate_lanes(self):
         s = Scheduler()
         run = DevelopmentRun(s, self.jobs, 'develop')
         self.finish(s, [run])
-        self.assertEqual(max(map(len, s.snapshots)), 19)
+        # Race and native jobs start after the selector, so at most ten run at once.
+        self.assertEqual(max(map(len, s.snapshots)), 10)
 
     def test_website_only_dag_preserves_six_jobs_and_skips_only_race_native(self):
         s = Scheduler()
@@ -335,13 +328,13 @@ class DevelopmentSchedulingTests(unittest.TestCase):
 
     def test_interleaving_slow_tail_gate_and_publish_all_count(self):
         s = Scheduler()
-        slow = 'Go race (backup-0)'
+        slow = 'Go race (0)'
         names = {name for name, _, _ in self.jobs}
         self.assertIn(slow, names)
-        self.assertIn('Go race (backup-5)', names)
+        self.assertIn('Go race (5)', names)
         slow_lane, = [lane for name, lane, _ in self.jobs if name == slow]
         runs = [DevelopmentRun(s, self.jobs, 'PR-A', publish=False, slow=slow),
-                DevelopmentRun(s, self.jobs, 'develop-B', slow='Go race (backup-5)'),
+                DevelopmentRun(s, self.jobs, 'develop-B', slow='Go race (5)'),
                 DevelopmentRun(s, self.jobs, 'develop-website', website=True)]
         self.finish(s, runs)
         self.assertTrue(any(len({job.run for job in snapshot}) > 1 for snapshot in s.snapshots))
@@ -351,15 +344,16 @@ class DevelopmentSchedulingTests(unittest.TestCase):
                                 for snapshot in s.snapshots), name)
         progressed = {job.lane for start, _, job in s.intervals
                       if job.run == 'develop-B' and start < 100}
-        gate_lane = next(lane for _, lane, family in self.jobs if family == 'validate')
-        self.assertEqual(progressed, {lane for _, lane, _ in self.jobs} - {slow_lane, gate_lane})
+        # Publication waits for the gate; every other lane except the slow one progresses.
+        self.assertEqual(progressed, {lane for _, lane, family in self.jobs
+                                      if family not in ('validate', 'publish')} - {slow_lane})
 
     def test_slow_tail_follows_reassigned_inventory_lanes(self):
         self.jobs = [(name, (lane + 7) % 20, family) for name, lane, family in self.jobs]
         self.test_interleaving_slow_tail_gate_and_publish_all_count()
 
     def test_overlap_refuses_missing_slow_job(self):
-        self.jobs = [('renamed' if name == 'Go race (backup-0)' else name, lane, family)
+        self.jobs = [('renamed' if name == 'Go race (0)' else name, lane, family)
                      for name, lane, family in self.jobs]
         with self.assertRaises(AssertionError):
             self.test_interleaving_slow_tail_gate_and_publish_all_count()
@@ -391,7 +385,7 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         s = Scheduler()
         run = DevelopmentRun(s, self.jobs, 'future')
         self.finish(s, [run])
-        self.assertEqual(max(map(len, s.snapshots)) + 20, 39)
+        self.assertEqual(max(map(len, s.snapshots)) + 20, 30)
         self.assertIn(WORKFLOW_SUPERSESSION, self.text)
 
 

@@ -105,54 +105,24 @@ jobs:
       fail-fast: false
       # Shared job lanes bound admission, including selector and publication.
       matrix:
-        shard: [backup-0, reviewexec-0, reviews-0, reviewruntime-0, rest-0, backup-1, reviewexec-1, reviews-1, reviewruntime-1, rest-1, backup-2, reviewexec-2, reviews-2, reviewruntime-2, backup-3, reviewexec-3, reviews-3, backup-4, reviewexec-4, backup-5, reviewexec-5, backup-6, backup-7]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
         include:
-          - shard: backup-0
+          - shard: 0
             slot: 0
-          - shard: reviewexec-0
+          - shard: 1
             slot: 1
-          - shard: reviews-0
-            slot: 2
-          - shard: reviewruntime-0
-            slot: 3
-          - shard: rest-0
-            slot: 12
-          - shard: backup-1
-            slot: 5
-          - shard: reviewexec-1
-            slot: 6
-          - shard: reviews-1
-            slot: 7
-          - shard: reviewruntime-1
-            slot: 8
-          - shard: rest-1
+          - shard: 2
             slot: 9
-          - shard: backup-2
+          - shard: 3
             slot: 10
-          - shard: reviewexec-2
+          - shard: 4
             slot: 11
-          - shard: reviews-2
+          - shard: 5
             slot: 12
-          - shard: reviewruntime-2
+          - shard: 6
             slot: 13
-          - shard: backup-3
+          - shard: 7
             slot: 14
-          - shard: reviewexec-3
-            slot: 15
-          - shard: reviews-3
-            slot: 16
-          - shard: backup-4
-            slot: 17
-          - shard: reviewexec-4
-            slot: 18
-          - shard: backup-5
-            slot: 4
-          - shard: reviewexec-5
-            slot: 0
-          - shard: backup-6
-            slot: 1
-          - shard: backup-7
-            slot: 2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -164,29 +134,9 @@ jobs:
           go-version-file: go.mod
           cache: true
           cache-dependency-path: go.sum
-      - name: Select Go packages
-        id: packages
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-          go list ./... > "$RUNNER_TEMP/firecontroller-go-packages"
-          python3 tools/ci/select-go-tests.py "$SHARD" "$RUNNER_TEMP/firecontroller-go-packages" >> "$GITHUB_OUTPUT"
-      - name: Select complementary package tests
-        id: partition
-        if: steps.packages.outputs.partitioned == 'true'
-        env:
-          SHARD: ${{ matrix.shard }}
-          GO_TEST_PACKAGES: ${{ steps.packages.outputs.packages }}
-        run: |
-          set -euo pipefail
-          go test -race -p=2 -list . "$GO_TEST_PACKAGES" > "$RUNNER_TEMP/firecontroller-go-tests"
-          python3 tools/ci/select-go-tests.py "$SHARD" "$RUNNER_TEMP/firecontroller-go-packages" --tests "$RUNNER_TEMP/firecontroller-go-tests" >> "$GITHUB_OUTPUT"
+      # One duration-balanced slice of every package, four test processes at a time.
       - name: Run fresh race tests
-        env:
-          GO_TEST_PACKAGES: ${{ steps.packages.outputs.packages }}
-          GO_TEST_RUN: ${{ steps.partition.outputs.run || '.' }}
-        run: make test-race
+        run: make test-race GO_TEST_SHARDS=8 GO_TEST_SHARD=${{ matrix.shard }} GO_TEST_JOBS=4
 
   qualification:
     name: Packaged qualification

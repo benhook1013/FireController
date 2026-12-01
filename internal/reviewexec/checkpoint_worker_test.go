@@ -119,7 +119,8 @@ func checkpointStop(t *testing.T, cancel context.CancelFunc, done <-chan error) 
 }
 func checkpointTerminal(t *testing.T, f *attemptFixture, id string) CheckpointPublication {
 	t.Helper()
-	v, terminal, err := f.e.WaitCheckpointPublication(t.Context(), evidenceReadScope(t, f, attemptProject, f.reader), id, 3)
+	// The wait returns at the terminal state; the bound only absorbs race-detector load.
+	v, terminal, err := f.e.WaitCheckpointPublication(t.Context(), evidenceReadScope(t, f, attemptProject, f.reader), id, 30)
 	if err != nil || !terminal {
 		t.Fatal("no terminal", v, err)
 	}
