@@ -1138,8 +1138,8 @@ try {
   checkpoint = 'current-round-grants';
   await write('POST', '/reviews/rounds/32/hosted', {expected_revision:0,action:'grant',minimum:0,maximum:5}, 200);
   await write('POST', '/reviews/rounds/32/cli', {expected_revision:0,action:'grant',minimum:2,maximum:4}, 200);
-  await expect(page.locator('#review-queue [aria-label="Current hosted round limits"]')).toContainText('Up to 5 more reviews');
-  await expect(page.locator('#review-queue [aria-label="Current cli round limits"]')).toContainText('At least 2 more');
+  await expect(page.locator('#review-queue [aria-label="Current hosted round limits"]')).toContainText('2 to 5 more reviews');
+  await expect(page.locator('#review-queue [aria-label="Current cli round limits"]')).toContainText('2 to 4 more reviews');
   checkpoint = 'merged-retention';
   need(await page.locator('.review-state-merged').filter({hasText:'Merged'}).count() === 1);
   checkpoint = 'delivery-queue';
@@ -1219,9 +1219,9 @@ try {
   const expectedHeadPosition = {belowHeader:true, inViewport:true, atRowTarget:true, contextVisible:true, margin:page.viewportSize().width <= 650 ? '160px' : 'merged-card'};
   await expect(hero.getByRole('region', {name:'Hosted CodeRabbit', exact:true}).locator('.review-lane-heading')).toContainText('1 run');
   checkpoint = 'current-round-limits-shared';
-  await expect(hero.locator('[aria-label="Current hosted round limits"]')).toContainText('Up to 5 more reviews');
+  await expect(hero.locator('[aria-label="Current hosted round limits"]')).toContainText('2 to 5 more reviews');
   // Imported recorded history does not count against a new native grant.
-  await expect(queueHosted.locator('[aria-label="Current hosted round limits"]')).toContainText('Up to 5 more reviews');
+  await expect(queueHosted.locator('[aria-label="Current hosted round limits"]')).toContainText('2 to 5 more reviews');
   checkpoint = 'current-round-close-live';
   await write('POST', '/reviews/rounds/32/hosted', {expected_revision:1,action:'close'}, 200);
   for (const [surface,limits] of [['hero',hero.locator('[aria-label="Current hosted round limits"]')], ['queue',queueHosted.locator('[aria-label="Current hosted round limits"]')]]) {
