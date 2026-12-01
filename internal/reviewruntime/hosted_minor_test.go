@@ -8,10 +8,18 @@ import (
 )
 
 func TestRecoverHostedMinorGroupPreservesOriginalAttempt(t *testing.T) {
+	testRecoverHostedGroupedFindingPreservesOriginalAttempt(t, "minor", "Preserve the minor finding.", func(icon string) string {
+		return "<details>\n<summary>" + icon + " Minor comments: 1</summary><blockquote>\n<dl>\n<dd>\n<br>\n\n<details>\n<summary>engine/events.go: 1</summary><blockquote>\n<dl>\n<dd>\n<br>\n\n`19-19`: **" + icon + " Minor** · **Functional Correctness** · **Low value**\n\n**Preserve the minor finding.**\n\nKeep its original source text.\n\n<!-- cr-comment:v1:000000000000000000000002 -->\n\n</dd>\n</dl>\n</blockquote></details>\n\n</dd>\n</dl>\n</blockquote></details>\n\n"
+	})
+}
+
+// testRecoverHostedGroupedFindingPreservesOriginalAttempt recovers a capture
+// whose second finding sits in a grouped section of the review body.
+func testRecoverHostedGroupedFindingPreservesOriginalAttempt(t *testing.T, kind, title string, section func(icon string) string) {
 	f, captures, a, reader := recoveryRuntimeFixture(t, "uncertain")
 	recoveryRuntimeMetadata(t, f, a)
 	icon := `<picture><img src="https://assets.invalid/minor.svg" width="16" height="16" align="absmiddle" alt=""></picture>`
-	outside := "<details>\n<summary>" + icon + " Minor comments: 1</summary><blockquote>\n<dl>\n<dd>\n<br>\n\n<details>\n<summary>engine/events.go: 1</summary><blockquote>\n<dl>\n<dd>\n<br>\n\n`19-19`: **" + icon + " Minor** · **Functional Correctness** · **Low value**\n\n**Preserve the minor finding.**\n\nKeep its original source text.\n\n<!-- cr-comment:v1:000000000000000000000002 -->\n\n</dd>\n</dl>\n</blockquote></details>\n\n</dd>\n</dl>\n</blockquote></details>\n\n"
+	outside := section(icon)
 	review := &reader.record.Snapshot.Reviews[0]
 	review.Body = outside + review.Body
 	original, _ := json.Marshal(reader.record)
@@ -34,11 +42,11 @@ func TestRecoverHostedMinorGroupPreservesOriginalAttempt(t *testing.T) {
 		if source.Kind == "inline" && finding.Detail != reader.record.Snapshot.ReviewComments[0].Body {
 			t.Fatal("inline source changed")
 		}
-		if source.Kind == "minor" && (!strings.Contains(review.Body, finding.Detail) || !strings.Contains(finding.Detail, icon) || finding.Title != "Preserve the minor finding.") {
+		if source.Kind == kind && (!strings.Contains(review.Body, finding.Detail) || !strings.Contains(finding.Detail, icon) || finding.Title != title) {
 			t.Fatal("outside source changed")
 		}
 	}
-	if !seen["inline"] || !seen["minor"] {
+	if !seen["inline"] || !seen[kind] {
 		t.Fatal("mixed inventory lost source kinds")
 	}
 	adjudication, err := f.engine.ReadReviewAdjudication(t.Context(), f.scope(t, f.writer, false), got.EvidenceID)

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -195,55 +194,7 @@ func TestAutomaticGeneratorsIsolateRetainedParentCycle(t *testing.T) {
 }
 
 func TestAutomaticCLISourceRetryRechecksFencesAfterSourceIO(t *testing.T) {
-	for _, mode := range []string{"cancelled-operation", "scheduling", "configuration", "policy"} {
-		t.Run(mode, func(t *testing.T) {
-			f, r := cliSourceRetryFixture(t)
-			ageSourceRetry(t, f, r.ID)
-			schedulingCLIGenerate(t, f, true)
-			var once sync.Once
-			reader := &refreshTestReader{repository: func(context.Context, int64) (reviewprovider.Repository, error) {
-				once.Do(func() {
-					switch mode {
-					case "cancelled-operation":
-						raw, err := f.e.Enqueue(t.Context(), selectionScope(t, f, attemptProject, f.writer, "write"), "during-source", Request{ExpectedConfigurationRevision: 1, PullNumber: 2, HeadSHA: strings.Repeat("a", 40), Channel: "cli"})
-						if err != nil {
-							t.Fatal(err)
-						}
-						var receipt Receipt
-						if err = json.Unmarshal(raw, &receipt); err != nil {
-							t.Fatal(err)
-						}
-						_, err = f.e.ControlOperation(t.Context(), selectionScope(t, f, attemptProject, f.writer, "write"), "cancel-during-source", receipt.ID, OperationControl{ExpectedRevision: 1, Action: "cancel"})
-						if err != nil {
-							t.Fatal(err)
-						}
-					case "scheduling":
-						schedulingCLIEnable(t, f, 1, true)
-					case "configuration":
-						f.configure(t, attemptProject, "test-capability", 1, false)
-					case "policy":
-						assessmentPolicy(t, f, 1, []string{"cli"})
-					}
-				})
-				return reviewprovider.Repository{ID: 801, FullName: "owner/repo", DefaultBranch: "main"}, nil
-			}}
-			selectionNext(t, f, reader)
-			got := selectionRead(t, f, r.ID)
-			if got.State != "held" || got.OperationID != "" {
-				t.Fatal("changed authority or cancelled successor ignored", got)
-			}
-			expected := 0
-			if mode == "cancelled-operation" {
-				expected = 1
-				if got.Reason != "selection_superseded" {
-					t.Fatal(got)
-				}
-			}
-			if attemptCount(t, f.store, `SELECT count(*) FROM review_operations`) != expected {
-				t.Fatal("retry created a child after its fence changed")
-			}
-		})
-	}
+	testAutomaticSourceRetryRechecksFences(t, "cli")
 }
 
 func TestAutomaticCoordinatorIsolatesProjectState(t *testing.T) {

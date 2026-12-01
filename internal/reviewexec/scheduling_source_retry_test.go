@@ -323,17 +323,27 @@ func TestAutomaticSourceRetryTimestampPrecisionFence(t *testing.T) {
 }
 
 func TestAutomaticSourceRetryRechecksFencesAfterSourceIO(t *testing.T) {
+	testAutomaticSourceRetryRechecksFences(t, "hosted")
+}
+
+// testAutomaticSourceRetryRechecksFences covers hosted and CLI automatic
+// source retries, which must both recheck every fence after provider I/O.
+func testAutomaticSourceRetryRechecksFences(t *testing.T, channel string) {
+	fixture, generate, enable := sourceRetryFixture, schedulingGenerate, schedulingEnable
+	if channel == "cli" {
+		fixture, generate, enable = cliSourceRetryFixture, schedulingCLIGenerate, schedulingCLIEnable
+	}
 	for _, mode := range []string{"cancelled-operation", "scheduling", "configuration", "policy"} {
 		t.Run(mode, func(t *testing.T) {
-			f, r := sourceRetryFixture(t)
+			f, r := fixture(t)
 			ageSourceRetry(t, f, r.ID)
-			schedulingGenerate(t, f, true)
+			generate(t, f, true)
 			var once sync.Once
 			reader := &refreshTestReader{repository: func(context.Context, int64) (reviewprovider.Repository, error) {
 				once.Do(func() {
 					switch mode {
 					case "cancelled-operation":
-						raw, err := f.e.Enqueue(t.Context(), selectionScope(t, f, attemptProject, f.writer, "write"), "during-source", Request{ExpectedConfigurationRevision: 1, PullNumber: 2, HeadSHA: strings.Repeat("a", 40), Channel: "hosted"})
+						raw, err := f.e.Enqueue(t.Context(), selectionScope(t, f, attemptProject, f.writer, "write"), "during-source", Request{ExpectedConfigurationRevision: 1, PullNumber: 2, HeadSHA: strings.Repeat("a", 40), Channel: channel})
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -346,7 +356,7 @@ func TestAutomaticSourceRetryRechecksFencesAfterSourceIO(t *testing.T) {
 							t.Fatal(err)
 						}
 					case "scheduling":
-						schedulingEnable(t, f, 1, true)
+						enable(t, f, 1, true)
 					case "configuration":
 						f.configure(t, attemptProject, "test-capability", 1, false)
 					case "policy":

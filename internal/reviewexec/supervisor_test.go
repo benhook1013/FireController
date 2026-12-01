@@ -1358,44 +1358,58 @@ func TestSupervisorAdmissionWriterOverloadRetainsPreparation(t *testing.T) {
 }
 
 func TestSupervisorUnusableHostedCooldownHoldsOnlyItsOperation(t *testing.T) {
+	testUnusableCooldownHoldsOnlyItsOperation(t, "hosted", supervisorFixture, nil)
+}
+
+// testUnusableCooldownHoldsOnlyItsOperation proves an unusable retained
+// cooldown holds one operation locally while other projects keep working;
+// extra adds checks once the hold is in place.
+func testUnusableCooldownHoldsOnlyItsOperation(t *testing.T, channel string, fixture func(*testing.T) *attemptFixture, extra func(t *testing.T, f *attemptFixture, operationID, scenario string)) {
+	table, reason := "review_hosted_preflight", "hosted_allowance_cooldown"
+	if channel == "cli" {
+		table, reason = "review_cli_preflight", "allowance_exhausted"
+	}
 	for _, scenario := range []string{"absent", "malformed", "oversized"} {
 		t.Run(scenario, func(t *testing.T) {
-			f := supervisorFixture(t)
+			f := fixture(t)
 			f.configure(t, otherAttemptProject, "other-account", 0, false)
-			receipt := f.enqueue(t, attemptProject, "unusable-hosted-cooldown", "hosted", 2, 1)
+			receipt := f.enqueue(t, attemptProject, "unusable-"+channel+"-cooldown", channel, 2, 1)
 			body := "{}"
 			if scenario == "oversized" {
 				body = strings.Repeat("x", 16385)
 			}
 			driver := &controlledDriver{prepare: func(ctx context.Context, o Operation, _ Configuration, a Attempt) (Preparation, error) {
-				if o.Channel != "hosted" {
+				if o.ProjectID != attemptProject {
 					return Preparation{Anchor: attemptAnchor(o.ProjectID, o.PullNumber)}, nil
 				}
 				if scenario != "absent" {
-					if _, err := f.store.DB().ExecContext(ctx, `INSERT INTO review_hosted_preflight(attempt_id,project_id,body_json) VALUES(?,?,?)`, a.ID, o.ProjectID, body); err != nil {
+					if _, err := f.store.DB().ExecContext(ctx, `INSERT INTO `+table+`(attempt_id,project_id,body_json) VALUES(?,?,?)`, a.ID, o.ProjectID, body); err != nil {
 						return Preparation{}, err
 					}
 				}
-				return Preparation{}, sourceHold("hosted_allowance_cooldown")
+				return Preparation{}, sourceHold(reason)
 			}}
 			drivers := map[string]Driver{"test-capability": driver, "other-account": driver}
 			if err := f.e.processNext(t.Context(), drivers); err != nil {
-				t.Fatal("unusable Hosted evidence stopped unrelated work", err)
+				t.Fatal("unusable cooldown evidence stopped unrelated work", channel, err)
 			}
-			var state, reason string
-			if err := f.store.DB().QueryRow(`SELECT state,reason FROM review_operations WHERE id=?`, receipt.ID).Scan(&state, &reason); err != nil || state != "held" || reason != "hosted_allowance_cooldown" {
-				t.Fatal("cooldown refusal did not retain local hold", state, reason, err)
+			var state, got string
+			if err := f.store.DB().QueryRow(`SELECT state,reason FROM review_operations WHERE id=?`, receipt.ID).Scan(&state, &got); err != nil || state != "held" || got != reason {
+				t.Fatal("cooldown refusal did not retain local hold", state, got, err)
 			}
 			if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 0 || attemptCount(t, f.store, `SELECT count(*) FROM review_operation_waits WHERE baseline_attempt_id IS NOT NULL`) != 0 || driver.calls.Load() != 0 {
 				t.Fatal("unproven cooldown retained capacity, invented timer, or dispatched")
 			}
 			if scenario != "absent" {
 				var retained string
-				if err := f.store.DB().QueryRow(`SELECT body_json FROM review_hosted_preflight`).Scan(&retained); err != nil || retained != body {
+				if err := f.store.DB().QueryRow(`SELECT body_json FROM ` + table).Scan(&retained); err != nil || retained != body {
 					t.Fatal("local hold rewrote malformed retained evidence", err)
 				}
 			}
-			other := f.enqueue(t, otherAttemptProject, "healthy-after-hosted-hold", "cli", 2, 1)
+			if extra != nil {
+				extra(t, f, receipt.ID, scenario)
+			}
+			other := f.enqueue(t, otherAttemptProject, "healthy-after-"+channel+"-hold", "cli", 2, 1)
 			if err := f.e.processNext(t.Context(), drivers); err != nil || supervisorOperationState(t, f, other.ID) != "completed" || driver.calls.Load() != 1 {
 				t.Fatal("another project did not continue after local hold", err)
 			}
@@ -1404,13 +1418,21 @@ func TestSupervisorUnusableHostedCooldownHoldsOnlyItsOperation(t *testing.T) {
 }
 
 func TestSupervisorHostedCooldownDatabaseFailureRemainsFatal(t *testing.T) {
+	testCooldownDatabaseFailureRemainsFatal(t, "hosted")
+}
+
+func testCooldownDatabaseFailureRemainsFatal(t *testing.T, channel string) {
+	table, reason := "review_hosted_preflight", "hosted_allowance_cooldown"
+	if channel == "cli" {
+		table, reason = "review_cli_preflight", "allowance_exhausted"
+	}
 	f := supervisorFixture(t)
-	receipt := f.enqueue(t, attemptProject, "cooldown-database-failure", "hosted", 2, 1)
+	receipt := f.enqueue(t, attemptProject, "cooldown-database-failure", channel, 2, 1)
 	driver := &controlledDriver{prepare: func(ctx context.Context, _ Operation, _ Configuration, _ Attempt) (Preparation, error) {
-		if _, err := f.store.DB().ExecContext(ctx, `DROP TABLE review_hosted_preflight`); err != nil {
+		if _, err := f.store.DB().ExecContext(ctx, `DROP TABLE `+table); err != nil {
 			return Preparation{}, err
 		}
-		return Preparation{}, sourceHold("hosted_allowance_cooldown")
+		return Preparation{}, sourceHold(reason)
 	}}
 	err := f.e.processNext(t.Context(), map[string]Driver{"test-capability": driver})
 	attemptCode(t, err, "review_persistence_failed")
