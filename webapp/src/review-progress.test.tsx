@@ -256,13 +256,12 @@ describe('current round progress', () => {
     const tapered = renderToStaticMarkup(
       <ReviewProgressView value={{ ...current, maximum: 0, used: 0, dry: 1, taper: 1, tapered: true, pending: 0 }} />,
     );
-    expect(tapered).toContain('No reviews remaining');
-    expect(tapered).toContain('Taper met');
+    expect(tapered).toContain('Clean streak met');
     expect(tapered).not.toMatch(/of 0|Clean streak 1\/1/u);
     const exhausted = renderToStaticMarkup(
       <ReviewProgressView value={{ ...current, maximum: 0, used: 0, pending: 0 }} />,
     );
-    expect(exhausted).toContain('No reviews remaining');
+    expect(exhausted).toMatch(/Closed manually|Max reached|Clean streak met/u);
     expect(exhausted).not.toMatch(/of 0|Clean streak 0\/1/u);
   });
   it('keeps an added minimum visible when the retained clean streak already meets its target', () => {
@@ -275,7 +274,7 @@ describe('current round progress', () => {
       expect(html).toContain(
         `title="${dry} reviews in a row with no accepted findings. This can end reviews once the minimum is met.`,
       );
-      expect(html).not.toMatch(/Clean streak [12]\/1|No reviews remaining|Taper met/u);
+      expect(html).not.toMatch(/Clean streak [12]\/1|No reviews remaining|Clean streak met/u);
     }
     const pendingStreak = renderToStaticMarkup(
       <ReviewProgressView value={{ ...current, minimum: 1, used: 0, dry: 1, taper: 2, pending: 0 }} />,
@@ -352,26 +351,22 @@ describe('current round progress', () => {
     const html = renderToStaticMarkup(<ReviewProgressView value={value} />);
     expect(html).toContain('1 more review');
     expect(html).toContain('Clean streak 0/3');
-    expect(html).not.toMatch(/Taper met|Clean streak target met|No reviews remaining/u);
+    expect(html).not.toMatch(/Clean streak met|Clean streak target met|No reviews remaining/u);
   });
 
-  it('uses one stopped label with a distinct accessible reason for each channel stop', () => {
+  it('shows each channel stop inline as one label', () => {
     const cases: [ReviewRoundProgress, string][] = [
-      [{ ...current, closed: true }, 'Manually closed'],
-      [{ ...current, tapered: true, dry: 1 }, 'Taper met'],
-      [{ ...current, used: 5 }, 'Maximum reached'],
-      [{ ...current, closed: true, tapered: true, dry: 1, used: 5 }, 'Manually closed'],
+      [{ ...current, closed: true }, 'Closed manually'],
+      [{ ...current, tapered: true, dry: 1 }, 'Clean streak met'],
+      [{ ...current, used: 5 }, 'Max reached (5)'],
+      [{ ...current, closed: true, tapered: true, dry: 1, used: 5 }, 'Closed manually'],
     ];
     for (const [value, reason] of cases) {
       const html = renderToStaticMarkup(<ReviewProgressView value={value} />);
       expect(roundProgressState(value)).toBe('No reviews remaining');
       expect(roundProgressStopReason(value)).toBe(reason);
-      expect(html).toContain(
-        '<details><summary class="review-progress-state">No reviews remaining</summary><span>' +
-          reason +
-          '</span></details>',
-      );
-      expect(html.match(/No reviews remaining/gu)).toHaveLength(1);
+      expect(html).toContain(`<span class="review-progress-state">${reason}</span>`);
+      expect(html).not.toMatch(/<details|No reviews remaining/u);
       expect(html).not.toMatch(/Up to|At least|Clean streak 0\/1|Review closed/);
     }
     expect(roundProgressStopReason(current)).toBeUndefined();

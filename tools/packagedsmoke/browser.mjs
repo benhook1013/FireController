@@ -1225,13 +1225,9 @@ try {
   checkpoint = 'current-round-close-live';
   await write('POST', '/reviews/rounds/32/hosted', {expected_revision:1,action:'close'}, 200);
   for (const [surface,limits] of [['hero',hero.locator('[aria-label="Current hosted round limits"]')], ['queue',queueHosted.locator('[aria-label="Current hosted round limits"]')]]) {
-    checkpoint=`current-round-close-${surface}-summary`;
-    await expect(limits.locator('summary')).toHaveText('No reviews remaining');
-    checkpoint=`current-round-close-${surface}-open`;
-    await limits.locator('summary').click();
     checkpoint=`current-round-close-${surface}-reason`;
-    await expect(limits.getByText('Manually closed',{exact:true})).toBeVisible();
-    await limits.locator('summary').click();
+    await expect(limits.locator('.review-progress-state')).toHaveText('Closed manually');
+    await expect(limits.locator('summary')).toHaveCount(0);
   }
   await expect(queueHosted.locator('.review-lane-heading')).toContainText('1 run');
   const age = queueHosted.locator('.review-round-pill time');

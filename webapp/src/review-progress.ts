@@ -325,9 +325,9 @@ export function roundProgressState(c: ReviewRoundProgress): string {
 }
 
 export function roundProgressStopReason(c: ReviewRoundProgress): string | undefined {
-  if (c.closed) return 'Manually closed';
-  if (c.tapered) return 'Taper met';
-  if (!c.maximum_unbounded && c.used >= c.maximum) return 'Maximum reached';
+  if (c.closed) return 'Closed manually';
+  if (c.tapered) return 'Clean streak met';
+  if (!c.maximum_unbounded && c.used >= c.maximum) return c.maximum > 0 ? `Max reached (${c.maximum})` : 'Max reached';
   return undefined;
 }
 

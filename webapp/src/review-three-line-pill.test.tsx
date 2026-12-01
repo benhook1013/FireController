@@ -349,7 +349,7 @@ describe('complete persisted current-state mapping in both review lanes', () => 
           const current = html.split(`aria-label="${channel} current review state"`)[1]?.split('</span></div>')[0];
           if (label === 'Closed' || label === 'Cap reached') {
             expect(current).toBeUndefined();
-            expect(html).toContain('No reviews remaining');
+            expect(html).toMatch(/Closed manually|Max reached|Clean streak met/u);
           } else if (label === 'Needs adjudication' || label === 'Fixes pending') {
             expect(current).toBeUndefined();
             if (label === 'Needs adjudication') expect(html).toContain('1 awaiting adjudication');
@@ -444,7 +444,7 @@ describe('terminal channel state stays in lane progress', () => {
     'does not add a redundant terminal pill: %j',
     (terminal) => {
       const html = markup([completed], [], { ...progress, ...terminal });
-      expect(html).toContain('No reviews remaining');
+      expect(html).toMatch(/Closed manually|Max reached|Clean streak met/u);
       expect(html).not.toContain('aria-label="cli current review state"');
       expect(html).not.toMatch(/>Closed<|>Cap reached</u);
       expect(html).toMatch(/review-pill-status">Finished<\/span><time/u);
@@ -464,7 +464,7 @@ describe('terminal channel state stays in lane progress', () => {
       pending: 1,
       pending_execution: 1,
     });
-    expect(html).toContain('No reviews remaining');
+    expect(html).toMatch(/Closed manually|Max reached|Clean streak met/u);
     expect(html).toContain('review-pill-status">Finished');
     expect(html).not.toContain(`aria-label="${channel} current review state"`);
     expect(html).not.toMatch(/Check in |Quota wait/u);

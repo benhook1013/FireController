@@ -153,7 +153,7 @@ describe('merge-head recent review rounds', () => {
     expect(html).toContain('4 runs');
     expect(html).not.toContain('Up to 3 more reviews');
     expect(html).not.toContain('5 of 8 used');
-    expect(html).toContain('Taper met');
+    expect(html).toContain('Clean streak met');
     expect(html).toContain('<strong>5/2/1</strong>');
     expect(html).not.toContain('Load more');
     expect(links(markup(false))).toEqual(['h1', 'h2', 'h3', 'h4', 'h5', 'c1', 'c2', 'c3', 'c4']);
@@ -551,9 +551,9 @@ it('shows closed native rounds instead of historical Held while preserving unfin
       />,
     );
   expect(render(closed)).not.toContain('>Closed<');
-  expect(render(closed)).toContain('No reviews remaining');
+  expect(render(closed)).toMatch(/Closed manually|Max reached|Clean streak met/u);
   expect(render(closed)).not.toContain('>Held<');
-  expect(render(closed)).toContain('Manually closed');
+  expect(render(closed)).toContain('Closed manually');
   expect(render(undefined)).toContain('>Status unavailable<');
   expect(render(undefined)).not.toContain('>Check attempt<');
   expect(render({ ...closed, closed: false })).toContain('>Last stop · Hosted allowance cooldown<');

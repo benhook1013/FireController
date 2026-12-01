@@ -1,12 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { signalFor, useWorkspace } from './workspace';
-import {
-  roundProgressState,
-  roundProgressAllowance,
-  roundProgressStopReason,
-  type ReviewRoundProgress,
-} from './review-progress';
+import { roundProgressAllowance, roundProgressStopReason, type ReviewRoundProgress } from './review-progress';
 import { useRetainedRead } from './retained-read';
 
 export function useReviewProgress(pulls: number[]) {
@@ -38,10 +33,7 @@ export function ReviewProgressView({ value, queued = false }: { value?: ReviewRo
   return (
     <div className="review-current-progress" aria-label={`Current ${value.channel} round limits`}>
       {finished ? (
-        <details>
-          <summary className="review-progress-state">{roundProgressState(value)}</summary>
-          <span>{stopReason}</span>
-        </details>
+        <span className="review-progress-state">{stopReason}</span>
       ) : (
         <span className="review-progress-state">{roundProgressAllowance(value)}</span>
       )}
