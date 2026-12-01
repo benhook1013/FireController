@@ -56,6 +56,20 @@ func (d *reviewControlsRPCDrain) observe(p []byte, request bool) {
 		var message struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
+			Params struct {
+				RequestID json.RawMessage `json:"requestId"`
+			} `json:"params"`
+		}
+		// MCP servers send no response to a request the client cancelled, so the
+		// cancellation itself completes that request.
+		if request && json.Unmarshal(line, &message) == nil && message.Method == "notifications/cancelled" {
+			var id bytes.Buffer
+			if json.Compact(&id, message.Params.RequestID) == nil {
+				delete(d.pending, id.String())
+				close(d.changed)
+				d.changed = make(chan struct{})
+			}
+			continue
 		}
 		if json.Unmarshal(line, &message) != nil || len(message.ID) == 0 || bytes.Equal(message.ID, []byte("null")) || request != (message.Method != "") {
 			continue
@@ -600,28 +614,27 @@ func TestReviewControlsCanceledContextStopsBeforeCredentialAndHTTP(t *testing.T)
 	}
 }
 
-// A canceled SDK call is retired locally before its response is received. Keep
-// one real adapter response in flight to make the fixture shutdown order exact.
-type reviewControlsBlockedResultWriter struct {
+// The MCP specification gives a cancelled request no response. The adapter must
+// still release its owned HTTP call and exit cleanly once input closes. A
+// canceled call's would-be response is an isError tool result.
+type reviewControlsResultRecorder struct {
 	io.Writer
-	entered chan struct{}
-	release chan struct{}
+	errors atomic.Int32
 }
 
-func (w *reviewControlsBlockedResultWriter) Write(p []byte) (int, error) {
+func (w *reviewControlsResultRecorder) Write(p []byte) (int, error) {
 	var message struct {
 		Result struct {
 			IsError bool `json:"isError"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(p, &message); err == nil && message.Result.IsError {
-		close(w.entered)
-		<-w.release
+	if json.Unmarshal(p, &message) == nil && message.Result.IsError {
+		w.errors.Add(1)
 	}
 	return w.Writer.Write(p)
 }
 
-func TestReviewControlsStdioDrainsCanceledResponseBeforeClosingReader(t *testing.T) {
+func TestReviewControlsStdioCanceledCallReleasesHTTPWithoutResponse(t *testing.T) {
 	binding := localContext()
 	entered, released := make(chan struct{}), make(chan struct{})
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -645,22 +658,15 @@ func TestReviewControlsStdioDrainsCanceledResponseBeforeClosingReader(t *testing
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	drain := newReviewControlsRPCDrain()
-	blocked := &reviewControlsBlockedResultWriter{Writer: outW, entered: make(chan struct{}), release: make(chan struct{})}
-	defer func() {
-		select {
-		case <-blocked.release:
-		default:
-			close(blocked.release)
-		}
-	}()
+	recorder := &reviewControlsResultRecorder{Writer: outW}
 	var stderr bytes.Buffer
 	done := make(chan int, 1)
 	go func() {
-		code := mcpadapter.Run(ctx, []string{"--profile", "chosen", "--profiles-file", path}, nil, inR, &reviewControlsRPCWriter{Writer: blocked, drain: drain}, &stderr)
+		code := mcpadapter.Run(ctx, []string{"--profile", "chosen", "--profiles-file", path}, nil, inR, &reviewControlsRPCWriter{Writer: recorder, drain: drain}, &stderr)
 		outW.Close()
 		done <- code
 	}()
-	sdk := mcp.NewClient(&mcp.Implementation{Name: "review-controls-drain-fixture", Version: "1"}, nil)
+	sdk := mcp.NewClient(&mcp.Implementation{Name: "review-controls-cancel-fixture", Version: "1"}, nil)
 	session, err := sdk.Connect(ctx, &mcp.IOTransport{Reader: outR, Writer: &reviewControlsRPCWriter{Writer: inW, drain: drain, request: true}}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -694,24 +700,14 @@ func TestReviewControlsStdioDrainsCanceledResponseBeforeClosingReader(t *testing
 	case <-ctx.Done():
 		t.Fatal("cancellation retained owned HTTP call")
 	}
-	select {
-	case <-blocked.entered:
-	case <-ctx.Done():
-		t.Fatal("canceled response did not reach fixture writer")
-	}
-	// The canceled call remains outstanding even though CallTool returned.
-	// A blocked server write cannot be treated as a completed wire response.
-	drain.mu.Lock()
-	pending := len(drain.pending)
-	drain.mu.Unlock()
-	if pending != 1 {
-		t.Fatalf("canceled response lost its outstanding ID: %d", pending)
-	}
-	close(blocked.release)
 	drainCtx, stop := context.WithTimeout(ctx, time.Second)
 	defer stop()
 	if err := drain.wait(drainCtx); err != nil {
-		t.Fatal("canceled response did not drain", err)
+		t.Fatal("canceled request stayed outstanding", err)
+	}
+	// The session still serves later calls on the same connection.
+	if _, err := session.ListTools(ctx, nil); err != nil {
+		t.Fatal(err)
 	}
 	if err := inW.Close(); err != nil {
 		t.Fatal(err)
@@ -719,10 +715,13 @@ func TestReviewControlsStdioDrainsCanceledResponseBeforeClosingReader(t *testing
 	select {
 	case code := <-done:
 		if code != 0 || stderr.Len() != 0 {
-			t.Fatalf("stdio session did not drain cleanly: code=%d diagnostic=%q", code, stderr.String())
+			t.Fatalf("stdio session did not exit cleanly: code=%d diagnostic=%q", code, stderr.String())
 		}
 	case <-ctx.Done():
 		t.Fatal("stdio session leaked")
+	}
+	if n := recorder.errors.Load(); n != 0 {
+		t.Fatalf("canceled call wrote %d responses", n)
 	}
 }
 
