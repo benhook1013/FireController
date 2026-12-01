@@ -91,18 +91,25 @@ func explicitOrderReopen(t *testing.T, f *attemptFixture) {
 }
 
 func TestExplicitOrderHTTPStrictBooleanAndRetainedChoice(t *testing.T) {
+	testBypassHTTPStrictBooleanAndRetainedChoice(t, "allow_out_of_order")
+}
+
+// testBypassHTTPStrictBooleanAndRetainedChoice covers both request bypass
+// flags (allow_out_of_order and override_file_limit), which share one wire shape.
+func testBypassHTTPStrictBooleanAndRetainedChoice(t *testing.T, wire string) {
+	field := `,"` + wire + `":`
 	f := newAttemptFixture(t)
 	explicitOrderConfigure(t, f)
 	path := "/api/v1/projects/" + attemptProject + "/reviews/requests"
 	base := `{"expected_configuration_revision":1,"pull_number":4,"channel":"cli","head_sha":"` + strings.Repeat("a", 40) + `"`
-	for i, tail := range []string{`,"allow_out_of_order":null}`, `,"allow_out_of_order":"true"}`, `,"allow_out_of_order":1}`, `,"allow_out_of_order":0}`, `,"allow_out_of_order":{}}`, `,"allow_out_of_order":[]}`, `,"allow_out_of_order":true,"allow_out_of_order":false}`, `,"allow_out_of_order":true,"unknown":1}`} {
+	for i, tail := range []string{field + `null}`, field + `"true"}`, field + `1}`, field + `0}`, field + `{}}`, field + `[]}`, field + `true` + field + `false}`, field + `true,"unknown":1}`} {
 		before := policyState(t, f)
 		response := f.request("POST", path, f.writer, fmt.Sprintf("invalid-order-%d", i), base+tail)
 		if response.Code != 400 || before != policyState(t, f) {
 			t.Fatal("malformed choice admitted or changed state", response.Code, response.Body.String())
 		}
 	}
-	for i, tail := range []string{`}`, `,"allow_out_of_order":false}`, `,"allow_out_of_order":true}`} {
+	for i, tail := range []string{`}`, field + `false}`, field + `true}`} {
 		response := f.request("POST", path, f.writer, fmt.Sprintf("valid-order-%d", i), base+tail)
 		var receipt Receipt
 		if response.Code != 202 || json.Unmarshal(response.Body.Bytes(), &receipt) != nil {
@@ -110,18 +117,18 @@ func TestExplicitOrderHTTPStrictBooleanAndRetainedChoice(t *testing.T) {
 		}
 		detail := f.request("GET", "/api/v1/projects/"+attemptProject+"/reviews/operations/"+receipt.ID, f.reader, "", "")
 		var operation Operation
-		if detail.Code != 200 || json.Unmarshal(detail.Body.Bytes(), &operation) != nil || operation.AllowOutOfOrder != (i == 2) || (i < 2 && strings.Contains(detail.Body.String(), "allow_out_of_order")) {
+		if detail.Code != 200 || json.Unmarshal(detail.Body.Bytes(), &operation) != nil || (map[bool]bool{true: operation.OverrideFileLimit, false: operation.AllowOutOfOrder}[wire == "override_file_limit"]) != (i == 2) || (i < 2 && strings.Contains(detail.Body.String(), wire)) {
 			t.Fatal("choice not faithfully retained", detail.Code, detail.Body.String())
 		}
 		// These are independent flag cases, not concurrent requests for one PR.
-		cancelled := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/operations/"+receipt.ID+"/control", f.writer, fmt.Sprintf("cancel-order-%d", i), fmt.Sprintf(`{"expected_revision":%d,"action":"cancel"}`, operation.Revision))
+		cancelled := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/operations/"+receipt.ID+"/control", f.writer, fmt.Sprintf("cancel-%s-%d", wire, i), fmt.Sprintf(`{"expected_revision":%d,"action":"cancel"}`, operation.Revision))
 		if cancelled.Code != 200 {
 			t.Fatal("failed to retire previous undispatched flag case", cancelled.Code, cancelled.Body.String())
 		}
 	}
 	for _, token := range []string{f.reader, f.other, ""} {
 		before := policyState(t, f)
-		response := f.request("POST", path, token, "unauthorized-explicit", base+`,"allow_out_of_order":true}`)
+		response := f.request("POST", path, token, "unauthorized-explicit", base+field+`true}`)
 		if response.Code == 202 || before != policyState(t, f) {
 			t.Fatal("explicit choice changed authorization", response.Code)
 		}

@@ -21,12 +21,20 @@ func executionArguments() map[string]any {
 }
 
 func TestReviewExecutionStdioExplicitOrderBoundWire(t *testing.T) {
+	testReviewExecutionStdioBypassBoundWire(t, "allow_out_of_order")
+}
+
+func TestReviewExecutionStdioFileLimitOverrideBoundWire(t *testing.T) {
+	testReviewExecutionStdioBypassBoundWire(t, "override_file_limit")
+}
+
+func testReviewExecutionStdioBypassBoundWire(t *testing.T, wire string) {
 	for _, choice := range []string{"omitted", "false", "true"} {
 		t.Run(choice, func(t *testing.T) {
 			var posts atomic.Int64
 			want := `{"expected_configuration_revision":1,"pull_number":2,"channel":"cli","head_sha":"` + strings.Repeat("a", 40) + `"`
 			if choice == "true" {
-				want += `,"allow_out_of_order":true`
+				want += `,"` + wire + `":true`
 			}
 			want += `}`
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,7 +57,7 @@ func TestReviewExecutionStdioExplicitOrderBoundWire(t *testing.T) {
 			session := reviewControlsStdio(t, profiles(t, map[string]profile.Context{"alpha": binding}, credential(t)), "alpha")
 			args := executionArguments()
 			if choice != "omitted" {
-				args["allow_out_of_order"] = choice == "true"
+				args[wire] = choice == "true"
 			}
 			var receipt client.ReviewRequestReceipt
 			decodeResult(t, call(t, session, "review_request", args), &receipt)
@@ -393,44 +401,4 @@ func TestReviewExecutionStdioCancellationReleasesOwnedHTTP(t *testing.T) {
 	}
 	var receipt client.ReviewRequestReceipt
 	decodeResult(t, call(t, session, "review_request", executionArguments()), &receipt)
-}
-
-func TestReviewExecutionStdioFileLimitOverrideBoundWire(t *testing.T) {
-	for _, choice := range []string{"omitted", "false", "true"} {
-		t.Run(choice, func(t *testing.T) {
-			var posts atomic.Int64
-			want := `{"expected_configuration_revision":1,"pull_number":2,"channel":"cli","head_sha":"` + strings.Repeat("a", 40) + `"`
-			if choice == "true" {
-				want += `,"override_file_limit":true`
-			}
-			want += `}`
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				if r.URL.Path == "/api/v1/instance" {
-					_ = json.NewEncoder(w).Encode(map[string]string{"instance_id": "instance-one"})
-					return
-				}
-				posts.Add(1)
-				body, err := io.ReadAll(r.Body)
-				if err != nil || string(body) != want || r.Method != "POST" || r.URL.Path != "/api/v1/projects/project-one/reviews/requests" || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-FC-Worker") != "worker-one" || r.Header.Get("X-FC-Instance") != "instance-one" || r.Header.Get("Idempotency-Key") != "explicit-native-review" || r.Header.Get("Prefer") != "wait=0" {
-					t.Error("MCP changed exact body or bound action", string(body), err)
-				}
-				w.WriteHeader(http.StatusAccepted)
-				_ = json.NewEncoder(w).Encode(client.ReviewRequestReceipt{ID: "review_operation_" + strings.Repeat("a", 32), State: "queued", Revision: 1})
-			}))
-			defer server.Close()
-			binding := localContext()
-			binding.ServerURL = server.URL
-			session := reviewControlsStdio(t, profiles(t, map[string]profile.Context{"alpha": binding}, credential(t)), "alpha")
-			args := executionArguments()
-			if choice != "omitted" {
-				args["override_file_limit"] = choice == "true"
-			}
-			var receipt client.ReviewRequestReceipt
-			decodeResult(t, call(t, session, "review_request", args), &receipt)
-			if receipt.State != "queued" || posts.Load() != 1 {
-				t.Fatal("MCP request did not return one original receipt")
-			}
-		})
-	}
 }

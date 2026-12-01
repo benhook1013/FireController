@@ -11,41 +11,7 @@ import (
 )
 
 func TestFileLimitOverrideHTTPStrictBooleanAndRetainedChoice(t *testing.T) {
-	f := newAttemptFixture(t)
-	explicitOrderConfigure(t, f)
-	path := "/api/v1/projects/" + attemptProject + "/reviews/requests"
-	base := `{"expected_configuration_revision":1,"pull_number":4,"channel":"cli","head_sha":"` + strings.Repeat("a", 40) + `"`
-	for i, tail := range []string{`,"override_file_limit":null}`, `,"override_file_limit":"true"}`, `,"override_file_limit":1}`, `,"override_file_limit":0}`, `,"override_file_limit":{}}`, `,"override_file_limit":[]}`, `,"override_file_limit":true,"override_file_limit":false}`, `,"override_file_limit":true,"unknown":1}`} {
-		before := policyState(t, f)
-		response := f.request("POST", path, f.writer, fmt.Sprintf("invalid-order-%d", i), base+tail)
-		if response.Code != 400 || before != policyState(t, f) {
-			t.Fatal("malformed choice admitted or changed state", response.Code, response.Body.String())
-		}
-	}
-	for i, tail := range []string{`}`, `,"override_file_limit":false}`, `,"override_file_limit":true}`} {
-		response := f.request("POST", path, f.writer, fmt.Sprintf("valid-order-%d", i), base+tail)
-		var receipt Receipt
-		if response.Code != 202 || json.Unmarshal(response.Body.Bytes(), &receipt) != nil {
-			t.Fatal(response.Code, response.Body.String())
-		}
-		detail := f.request("GET", "/api/v1/projects/"+attemptProject+"/reviews/operations/"+receipt.ID, f.reader, "", "")
-		var operation Operation
-		if detail.Code != 200 || json.Unmarshal(detail.Body.Bytes(), &operation) != nil || operation.OverrideFileLimit != (i == 2) || (i < 2 && strings.Contains(detail.Body.String(), "override_file_limit")) {
-			t.Fatal("choice not faithfully retained", detail.Code, detail.Body.String())
-		}
-		// These are independent flag cases, not concurrent requests for one PR.
-		cancelled := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/operations/"+receipt.ID+"/control", f.writer, fmt.Sprintf("cancel-override-%d", i), fmt.Sprintf(`{"expected_revision":%d,"action":"cancel"}`, operation.Revision))
-		if cancelled.Code != 200 {
-			t.Fatal("failed to retire previous undispatched flag case", cancelled.Code, cancelled.Body.String())
-		}
-	}
-	for _, token := range []string{f.reader, f.other, ""} {
-		before := policyState(t, f)
-		response := f.request("POST", path, token, "unauthorized-explicit", base+`,"override_file_limit":true}`)
-		if response.Code == 202 || before != policyState(t, f) {
-			t.Fatal("explicit choice changed authorization", response.Code)
-		}
-	}
+	testBypassHTTPStrictBooleanAndRetainedChoice(t, "override_file_limit")
 }
 
 func fileOverrideEnqueue(t *testing.T, f *attemptFixture, key, channel string, allow bool) (Receipt, Request) {
