@@ -139,6 +139,12 @@ func TestPrimaryJobToolsStrictArgumentsBeforeCredentialAndHTTP(t *testing.T) {
 }
 
 func TestPrimaryJobToolsSharedDeadlineAndOwnedCancellation(t *testing.T) {
+	testReadToolSharedDeadlineAndCancellation(t, "job_primary_read", "/primary-job")
+}
+
+// testReadToolSharedDeadlineAndCancellation proves a single-read MCP tool
+// spends one five-second budget, honors owned cancellation and never fans out.
+func testReadToolSharedDeadlineAndCancellation(t *testing.T, tool, pathSuffix string) {
 	for _, mode := range []string{"five-second-budget", "canceled-context"} {
 		t.Run(mode, func(t *testing.T) {
 			f := mutationFixture(t)
@@ -155,12 +161,12 @@ func TestPrimaryJobToolsSharedDeadlineAndOwnedCancellation(t *testing.T) {
 					f.handler.ServeHTTP(w, r)
 					return
 				}
-				if strings.HasSuffix(r.URL.Path, "/primary-job") {
+				if strings.HasSuffix(r.URL.Path, pathSuffix) {
 					reads.Add(1)
 					<-r.Context().Done()
 					return
 				}
-				t.Error("unexpectedfanout")
+				t.Error("unexpected fanout")
 			}))
 			defer service.Close()
 			a := f.adapter(t, service.URL, f.sender)
@@ -178,7 +184,7 @@ func TestPrimaryJobToolsSharedDeadlineAndOwnedCancellation(t *testing.T) {
 			}
 			session := connect(t, a, "")
 			start := time.Now()
-			diagnosticResult(t, call(t, session, "job_primary_read", map[string]any{}), "deadline_exceeded", false)
+			diagnosticResult(t, call(t, session, tool, map[string]any{}), "deadline_exceeded", false)
 			elapsed := time.Since(start)
 			if reads.Load() != 1 || mode == "five-second-budget" && (elapsed < 4500*time.Millisecond || elapsed > 6*time.Second) || mode == "canceled-context" && elapsed > time.Second {
 				t.Fatal("shared deadline/cancellation failed", elapsed, reads.Load())
