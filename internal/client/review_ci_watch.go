@@ -68,6 +68,7 @@ type CIWatchTargetResult struct {
 	WaitingForChange       bool                    `json:"waiting_for_change,omitempty"`
 	WorkflowFailures       []CIWorkflowFailure     `json:"workflow_failures,omitempty"`
 	WorkflowObservations   []CIWorkflowObservation `json:"workflow_observations,omitempty"`
+	IncomingRoutesPending  int64                   `json:"incoming_routes_pending,omitempty"`
 }
 
 type CIWatchResult struct {
@@ -159,7 +160,7 @@ func (c *Client) watchCI(ctx context.Context, targets []CIWatchTarget, seconds i
 	var status int
 	read := func(ctx context.Context, remaining int) error {
 		value = CIWatchResult{}
-		return c.requestBoundedOptions(ctx, http.MethodPost, c.projectPath("reviews", "ci", "watch"), nil, true, "", body, http.StatusOK, false, &value, 512<<10, decodeReviewResponse, &sourceWaitOptions{seconds: remaining, status: &status, ciWatchChange: true, ciFailedTests: failedTests, ciWorkflowDetails: workflowDetails})
+		return c.requestBoundedOptions(ctx, http.MethodPost, c.projectPath("reviews", "ci", "watch"), nil, true, "", body, http.StatusOK, false, &value, 512<<10, decodeReviewResponse, &sourceWaitOptions{seconds: remaining, status: &status, ciWatchChange: true, ciFailedTests: failedTests, ciWorkflowDetails: workflowDetails, incomingRoutes: true})
 	}
 	if explicitBases {
 		err = resumeTracedResultWait(ctx, requested, seconds, read)
@@ -295,7 +296,7 @@ func validCIWatchResult(value CIWatchResult, targets []CIWatchTarget) bool {
 		if item.MergeBaseMismatch != nil && (item.Reason != "ci_merge_base_mismatch" || item.ObservedHeadSHA != pin.HeadSHA || item.ObservedBaseSHA == "" || pin.BaseSHA != "" && item.ObservedBaseSHA != pin.BaseSHA || !validCIMergeBaseMismatch(item.MergeBaseMismatch, item.ObservedHeadSHA, item.ObservedBaseSHA)) {
 			return false
 		}
-		if !validCIWatchWorkflowFailures(item, pin) || !validCIWatchWorkflowObservations(item, pin) {
+		if item.IncomingRoutesPending < 0 || item.IncomingRoutesPending > maxIncomingRoutePending || !validCIWatchWorkflowFailures(item, pin) || !validCIWatchWorkflowObservations(item, pin) {
 			return false
 		}
 		attention := item.State == "pending" && len(item.WorkflowFailures) > 0

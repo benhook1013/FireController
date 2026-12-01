@@ -54,6 +54,33 @@ func TestRoundProgressCountsOnlyUnsettledIncomingRoutes(t *testing.T) {
 	if got := readHTTP("v2"); got.Items[0].IncomingRoutesPending == nil || *got.Items[0].IncomingRoutesPending != 0 || got.Items[1].IncomingRoutesPending == nil || *got.Items[1].IncomingRoutesPending != 1 {
 		t.Fatalf("v2 counts: %+v", got)
 	}
+	// Single-PR review watches report open incoming routes only on opt-in.
+	watch := func(query string, optIn bool) map[string]any {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+attemptProject+"/reviews/watch?"+query, nil)
+		r.Header.Set("Authorization", "Bearer "+f.reader)
+		if optIn {
+			r.Header.Set(incomingRoutesHeader, "1")
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		var v map[string]any
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &v) != nil {
+			t.Fatalf("watch: %d %s", w.Code, w.Body.String())
+		}
+		return v
+	}
+	if got := watch("pull_number=6", true)["incoming_routes_pending"]; got != float64(1) {
+		t.Fatalf("watch count: %v", got)
+	}
+	for _, c := range []struct {
+		query string
+		optIn bool
+	}{{"pull_number=6", false}, {"pull_number=4", true}, {"", true}} {
+		if _, ok := watch(c.query, c.optIn)["incoming_routes_pending"]; ok {
+			t.Fatalf("watch %q opt-in %v must omit the count", c.query, c.optIn)
+		}
+	}
 	if _, err := f.store.DB().Exec(`UPDATE review_finding_route_revisions SET body_json='{}' WHERE route_id=? AND revision=1`, one.ID); err != nil {
 		t.Fatal(err)
 	}

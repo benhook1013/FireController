@@ -65,7 +65,7 @@ const control = (channel: 'cli' | 'hosted', closed = false): ReviewRoundProgress
 afterEach(() => vi.unstubAllGlobals());
 
 describe('current review position badges', () => {
-  it('keeps the PR queue label independent of either lane’s work and incoming findings', () => {
+  it('keeps the PR queue label independent of lane work; incoming findings replace only Review closed', () => {
     const v = value();
     v.channels = v.channels.map((channel) => ({ ...channel, state: 'held', reason: 'review_evidence_pending' }));
     const progress: ReviewProgressItem = {
@@ -97,7 +97,7 @@ describe('current review position badges', () => {
         ...progress,
         channels: [control('hosted', true), control('cli', true)],
       })[0]?.text,
-    ).toBe('Review closed');
+    ).toBe('1 incoming finding');
     expect(
       reviewQueueBadges(pull(4), snapshot, v, {
         ...progress,
@@ -225,6 +225,10 @@ describe('current review position badges', () => {
   it('uses current controls for closure without converting missing controls into completion', () => {
     const progress: ReviewProgressItem = { pull_number: 2, channels: [control('hosted', true), control('cli', true)] };
     expect(reviewQueueBadges(pull(2), snapshot, value(), progress)[0]?.text).toBe('Review closed');
+    // Open incoming routes keep a closed PR from looking finished.
+    expect(reviewQueueBadges(pull(2), snapshot, value(), { ...progress, incoming_routes_pending: 3 })[0]).toMatchObject(
+      { kind: 'incoming', text: '3 incoming findings' },
+    );
     progress.channels[1] = { ...control('cli'), configured: false, revision: 0, epoch: 0, maximum: 0, taper: 0 };
     expect(reviewQueueBadges(pull(2), snapshot, value(), progress)).toEqual([]);
   });

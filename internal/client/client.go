@@ -416,6 +416,7 @@ type sourceWaitOptions struct {
 	ciWatchChange      bool
 	ciFailedTests      bool
 	ciWorkflowDetails  bool
+	incomingRoutes     bool // Opt into open incoming-route counts on CI and review waits.
 	seconds            int
 	status             *int
 	budget             time.Duration // Optional domain-owned budget; zero preserves existing waits.
@@ -493,6 +494,9 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		}
 		if wait.ciWorkflowDetails {
 			r.Header.Set("X-FC-CI-Workflow-Details", "3")
+		}
+		if wait.incomingRoutes {
+			r.Header.Set("X-FC-Incoming-Routes", "1")
 		}
 
 		if wait.reviewBlockers {

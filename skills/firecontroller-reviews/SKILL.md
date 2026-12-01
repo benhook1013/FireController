@@ -13,6 +13,8 @@ For project-wide hourly Hosted/CLI activity, use `reviews activity` / `review_ac
 
 For newly created automatic requests or project/PR/channel activity without a known operation ID, use `reviews watch` / `wait_for_reviews`; load [quiet review activity watch](../../docs/review-operations.md#quiet-review-activity-watch) for initial snapshot, separate event cursor and host-delivery limits.
 
+A PR is not done while findings routed to it from other PRs are open. `ci-wait` / `wait_for_ci` and single-PR `reviews watch` / `wait_for_reviews` report them as `incoming_routes_pending` with an `incoming_routes_action`; decide each with `reviews route-decide` / `review_route_decide` and record fixes with `reviews route-fix` / `review_route_fix`.
+
 For optional automatic Hosted scheduling or pausing new reviews on a PR, load [scheduling controls](../../docs/review-scheduling.md). These are explicit project/PR controls, separate from ordinary requests and worker pauses.
 
 This skill describes existing tool mechanics. It does not select project priorities, pipeline depth, successor-publication cadence, merge authority or new review-train strategy. Those remain in the human's instructions and project workflow. Tool availability never authorizes a review request, allowance query, new grant or pause change. A project instruction to defer reviews remains in force.

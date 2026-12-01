@@ -49,6 +49,7 @@ type CIWatchItem struct {
 	WaitingForChange       bool                                `json:"waiting_for_change,omitempty"`
 	WorkflowFailures       []reviewprovider.CIWorkflowFailure  `json:"workflow_failures,omitempty"`
 	WorkflowObservations   []CIWorkflowObservation             `json:"workflow_observations,omitempty"`
+	IncomingRoutesPending  int64                               `json:"incoming_routes_pending,omitempty"`
 }
 
 type CIWatchResult struct {

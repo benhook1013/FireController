@@ -191,3 +191,10 @@ func TestCIWatchWorkflowObservationsUsesSharedProviderDiagnostic(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentCIWatchNamesOpenIncomingRoutesWithoutChangingTheVerdict(t *testing.T) {
+	out := client.AgentCIWatch(client.CIWatchResult{Targets: []client.CIWatchTargetResult{{PullNumber: 7, State: "passed", IncomingRoutesPending: 1}, {PullNumber: 8, State: "passed"}}})
+	if !out.AllTargetsPassed || !strings.Contains(out.Targets[0].IncomingRoutesAction, "1 incoming routed finding is open on PR #7") || out.Targets[1].IncomingRoutesAction != "" {
+		t.Fatalf("%+v", out)
+	}
+}

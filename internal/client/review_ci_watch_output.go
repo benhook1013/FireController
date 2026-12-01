@@ -1,11 +1,15 @@
 package client
 
+import "fmt"
+
 // These fields explain a read result after wire validation. The transport DTO,
 // original source pins, check facts and observation timestamps stay unchanged.
 type CIWatchTargetOutput struct {
 	CIWatchTargetResult
 	Phase      string                     `json:"phase,omitempty"`
 	Diagnostic *ReviewOperationDiagnostic `json:"diagnostic,omitempty"`
+	// Open incoming routes are review work on this PR, independent of the CI verdict.
+	IncomingRoutesAction string `json:"incoming_routes_action,omitempty"`
 }
 
 type CIWatchOutput struct {
@@ -41,9 +45,22 @@ func AgentCIWatch(value CIWatchResult) CIWatchOutput {
 				diagnostic = &copy
 			}
 		}
-		out.Targets = append(out.Targets, CIWatchTargetOutput{item, phase, diagnostic})
+		out.Targets = append(out.Targets, CIWatchTargetOutput{item, phase, diagnostic, IncomingRoutesAction(item.PullNumber, item.IncomingRoutesPending)})
 	}
 	return out
+}
+
+// IncomingRoutesAction tells the PR's worker that findings routed to this PR
+// from other PRs still need a decision or fix proof. Empty when none are open.
+func IncomingRoutesAction(number, pending int64) string {
+	if number < 1 || pending < 1 {
+		return ""
+	}
+	noun := "findings are"
+	if pending == 1 {
+		noun = "finding is"
+	}
+	return fmt.Sprintf("%d incoming routed %s open on PR #%d. This PR is not done until each is decided (and fixed if accepted). List them with reviews routes --pr %d (MCP review_routes_list), then use reviews route-decide / route-fix (review_route_decide / review_route_fix).", pending, noun, number, number)
 }
 
 func ciWatchDiagnostic(item CIWatchTargetResult) (string, *ReviewOperationDiagnostic) {

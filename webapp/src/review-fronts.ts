@@ -33,7 +33,7 @@ export interface ReviewFronts {
   channels: ReviewFrontChannel[];
 }
 export interface ReviewQueueBadge {
-  kind: 'front' | 'closed' | 'queued';
+  kind: 'front' | 'closed' | 'queued' | 'incoming';
   text: string;
   description: string;
   channels?: ('hosted' | 'cli')[];
@@ -248,13 +248,21 @@ export function reviewQueueBadges(
   const selected = channels ?? (fronts?.configured ? fronts.channels.map((channel) => channel.channel) : []);
   // Closure is retained PR/channel control state, independent of the source
   // snapshot that happens to be loading. Missing controls never mean closed.
+  const incoming = progress?.pull_number === pull.number ? (progress.incoming_routes_pending ?? 0) : 0;
   if (selected.length > 0 && selected.every(closed))
     return [
-      {
-        kind: 'closed',
-        text: 'Review closed',
-        description: 'Current configured channels allow no further rounds; this is not a merge-readiness verdict.',
-      },
+      incoming > 0
+        ? {
+            kind: 'incoming',
+            text: `${incoming} incoming ${incoming === 1 ? 'finding' : 'findings'}`,
+            description:
+              'Review rounds are used up, but findings routed here from other PRs still need a decision, and a fix if accepted.',
+          }
+        : {
+            kind: 'closed',
+            text: 'Review closed',
+            description: 'Current configured channels allow no further rounds; this is not a merge-readiness verdict.',
+          },
     ];
   if (!fronts?.configured || fronts.snapshot_id !== snapshot || !fronts.queue.includes(pull.number)) return [];
   const positions = new Map(fronts.queue.map((number, index) => [number, index]));

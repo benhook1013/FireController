@@ -22,6 +22,7 @@ func (e *Engine) ciWatchHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "X-FC-CI-Watch")
 	w.Header().Add("Vary", "X-FC-CI-Workflow-Details")
 	w.Header().Add("Vary", "X-FC-CI-Failed-Tests")
+	w.Header().Add("Vary", incomingRoutesHeader)
 	watchVersion := r.Header.Get("X-FC-CI-Watch")
 	changeAware := len(r.Header.Values("X-FC-CI-Watch")) == 1 && (watchVersion == "change-v1" || watchVersion == "change-v2" || watchVersion == "change-v3")
 	workflowVersion := r.Header.Get("X-FC-CI-Workflow-Details")
@@ -142,6 +143,16 @@ func (e *Engine) ciWatchHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		core.WriteError(w, err)
 		return
+	}
+	if incomingRoutesRequested(r) {
+		numbers := make([]int64, 0, len(result.Targets))
+		for _, item := range result.Targets {
+			numbers = append(numbers, item.PullNumber)
+		}
+		counts := e.readIncomingRouteAttention(r.Context(), scope, numbers)
+		for i := range result.Targets {
+			result.Targets[i].IncomingRoutesPending = counts[result.Targets[i].PullNumber]
+		}
 	}
 	if changeAware && watchVersion == "change-v3" {
 		w.Header().Set("X-FC-CI-Watch", "change-v3")
