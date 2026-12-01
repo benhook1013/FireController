@@ -4,7 +4,7 @@
     "config:recommended"
   ],
   "baseBranchPatterns": [
-    "main"
+    "develop"
   ],
   "schedule": [],
   "prConcurrentLimit": 5,
