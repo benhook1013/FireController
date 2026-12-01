@@ -91,7 +91,7 @@ func roundHook(t *testing.T, f *attemptFixture, fn func(context.Context, *sql.Tx
 }
 func roundOperation(t *testing.T, f *attemptFixture, id string) Operation {
 	t.Helper()
-	op, err := readOperation(t.Context(), f.store.DB(), attemptProject, id)
+	op, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, id)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -167,7 +167,7 @@ func TestExplicitOrderLegacyFingerprintMigrationAndRestart(t *testing.T) {
 	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
 	restorePreCooldownAttemptSchema(t, f)
 	admissionSQL(t, f, `UPDATE metadata SET value='6' WHERE key='schema:review_execution'`)
-	if read, err := readOperation(t.Context(), f.store.DB(), attemptProject, receipt.ID); err != nil || read.AllowOutOfOrder || !reflect.DeepEqual(old, read) {
+	if read, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, receipt.ID); err != nil || read.AllowOutOfOrder || !reflect.DeepEqual(old, read) {
 		t.Fatal("old snapshot read did not retain false", read, err)
 	}
 	explicitOrderReopen(t, f)
@@ -344,7 +344,7 @@ func TestExplicitOrderAutomaticChildRemainsFalseIncludingOldSnapshot(t *testing.
 	if err != nil || run.State != "selected" {
 		t.Fatal(run, err)
 	}
-	op, err := readOperation(t.Context(), f.store.DB(), attemptProject, run.OperationID)
+	op, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, run.OperationID)
 	if err != nil || op.AllowOutOfOrder {
 		t.Fatal("automatic selection gained bypass", op, err)
 	}
@@ -384,7 +384,7 @@ func TestExplicitOrderMalformedStoredFlagOrVersionNeverDefaults(t *testing.T) {
 			case "noncanonical-version":
 				admissionSQL(t, f, `UPDATE metadata SET value='07' WHERE key='schema:review_execution'`)
 			}
-			if _, err := readOperation(t.Context(), f.store.DB(), attemptProject, receipt.ID); err == nil {
+			if _, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, receipt.ID); err == nil {
 				t.Fatal("malformed current state silently became false")
 			}
 		})

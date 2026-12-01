@@ -473,7 +473,7 @@ func TestHeldAllowancePreservesLookupErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			o, err := readOperation(t.Context(), f.store.DB(), attemptProject, a.OperationID)
+			o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, a.OperationID)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -38,7 +38,7 @@ func cliWaitFixture(t *testing.T) (*attemptFixture, Attempt, CLIAllowanceObserva
 
 func cliWaitRead(t *testing.T, f *attemptFixture, id string) Operation {
 	t.Helper()
-	o, err := readOperation(t.Context(), f.store.DB(), attemptProject, id)
+	o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +523,7 @@ func TestCLIAccountRetryDeadlineLatestWithinSameMillisecond(t *testing.T) {
 	if _, err := f.e.ScheduleCLICooldown(t.Context(), otherAttemptProject, b.ID, b.Revision); err != nil {
 		t.Fatal(err)
 	}
-	second, err := readOperation(t.Context(), f.store.DB(), otherAttemptProject, b.OperationID)
+	second, err := readOperationSnapshot(t.Context(), f.store.DB(), otherAttemptProject, b.OperationID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -879,7 +879,7 @@ func TestSkippedCLIRecoveryRetriesWithoutRecoveringLiveWork(t *testing.T) {
 func TestSupervisorRetriesStartupCLIExhaustionWithoutRestart(t *testing.T) {
 	f := supervisorFixture(t)
 	a := f.start(t, attemptProject, f.enqueue(t, attemptProject, "startup-retry", "cli", 2, 1))
-	o, err := readOperation(t.Context(), f.store.DB(), attemptProject, a.OperationID)
+	o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, a.OperationID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -908,7 +908,7 @@ func TestSupervisorRetriesStartupCLIExhaustionWithoutRestart(t *testing.T) {
 	}()
 	deadline := time.Now().Add(12 * time.Second)
 	for time.Now().Before(deadline) {
-		current, err := readOperation(t.Context(), f.store.DB(), attemptProject, o.ID)
+		current, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, o.ID)
 		if err != nil {
 			t.Fatal(err)
 		}

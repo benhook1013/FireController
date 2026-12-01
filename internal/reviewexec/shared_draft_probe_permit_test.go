@@ -63,7 +63,7 @@ func TestIdleWorkerProbesDraftWhilePeerOwnsHostedWork(t *testing.T) {
 				t.Fatal("long Hosted work retained probe permit")
 			}
 			draft := f.enqueue(t, attemptProject, "ready-draft", "cli", 2, 1)
-			o, err := readOperation(t.Context(), f.store.DB(), attemptProject, draft.ID)
+			o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, draft.ID)
 			if err != nil {
 				t.Fatal(err)
 			}

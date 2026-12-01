@@ -25,7 +25,7 @@ func TestIntentRebindProcessHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old, err := readOperation(t.Context(), store.DB(), attemptProject, os.Getenv("FC_INTENT_TEST_OPERATION"))
+	old, err := readOperationSnapshot(t.Context(), store.DB(), attemptProject, os.Getenv("FC_INTENT_TEST_OPERATION"))
 	if err != nil {
 		t.Fatal(err)
 	}

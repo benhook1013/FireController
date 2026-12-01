@@ -241,7 +241,7 @@ func TestHostedPriorityInvalidIntentCannotReserveTurn(t *testing.T) {
 	if a, err := f.e.StartAttempt(t.Context(), attemptProject, head.ID); err != nil || a.ID != "" {
 		t.Fatal(a, err)
 	}
-	op, err := readOperation(t.Context(), f.store.DB(), attemptProject, head.ID)
+	op, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, head.ID)
 	if err != nil || op.State != "held" || op.Reason != "capability_changed" {
 		t.Fatal("invalid intent not resolved normally", op, err)
 	}
@@ -281,7 +281,7 @@ func TestPriorityConfigurationHistoryIsolation(t *testing.T) {
 					} else {
 						admissionSQL(t, f, `UPDATE review_execution_config SET body_json='private-corrupt-history' WHERE project_id=? AND revision=2`, attemptProject)
 					}
-					before, err := readOperation(t.Context(), f.store.DB(), attemptProject, bad.ID)
+					before, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, bad.ID)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -299,7 +299,7 @@ func TestPriorityConfigurationHistoryIsolation(t *testing.T) {
 							t.Fatal("candidate history stopped shared scheduling", err)
 						}
 					}
-					after, err := readOperation(t.Context(), f.store.DB(), attemptProject, bad.ID)
+					after, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, bad.ID)
 					if err != nil || encoded(after) != encoded(before) {
 						t.Fatal("damaged request mutated", before, after, err)
 					}

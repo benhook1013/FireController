@@ -744,7 +744,7 @@ func TestOperationWaitPreservesDependencyLookupErrors(t *testing.T) {
 			} else {
 				f, a, _, _ = queuedCooldown(t)
 			}
-			o, err := readOperation(t.Context(), f.store.DB(), attemptProject, a.OperationID)
+			o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, a.OperationID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -779,7 +779,7 @@ func TestOperationWaitRejectsMissingAndCorruptBaseline(t *testing.T) {
 	for _, damage := range []string{"missing attempt", "invalid anchor", "missing allowance", "corrupt allowance"} {
 		t.Run(damage, func(t *testing.T) {
 			f, a, _, _ := queuedCooldown(t)
-			o, err := readOperation(t.Context(), f.store.DB(), attemptProject, a.OperationID)
+			o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, a.OperationID)
 			if err != nil {
 				t.Fatal(err)
 			}

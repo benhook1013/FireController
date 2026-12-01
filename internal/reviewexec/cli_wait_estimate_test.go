@@ -48,7 +48,7 @@ func TestCLIWaitEstimateProjectionPreservesBaselineAndVersionContract(t *testing
 	}
 	// The original attempt comparison is still required for its estimate.
 	admissionSQL(t, f, `UPDATE review_operations SET head_sha=? WHERE id=?`, strings.Repeat("c", 40), a.OperationID)
-	if _, err := readOperation(t.Context(), f.store.DB(), attemptProject, a.OperationID); err == nil {
+	if _, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, a.OperationID); err == nil {
 		t.Fatal("mismatched baseline comparison supplied an estimate")
 	}
 }

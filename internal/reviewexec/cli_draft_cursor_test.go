@@ -46,7 +46,7 @@ func TestCLIDraftProbeDamagedWaitDoesNotStarveOtherProject(t *testing.T) {
 			first := f.enqueue(t, attemptProject, "draft-cursor-first", "cli", 2, 1)
 			second := f.enqueue(t, otherAttemptProject, "draft-cursor-second", "cli", 2, 1)
 			for _, owner := range [][2]string{{attemptProject, first.ID}, {otherAttemptProject, second.ID}} {
-				o, err := readOperation(t.Context(), f.store.DB(), owner[0], owner[1])
+				o, err := readOperationSnapshot(t.Context(), f.store.DB(), owner[0], owner[1])
 				if err != nil {
 					t.Fatal(err)
 				}
