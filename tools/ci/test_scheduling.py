@@ -66,12 +66,12 @@ def inventory(text):
         else:
             assert slot[1].isdigit()
             result.append((expected_names[job], int(slot[1]), job))
-    assert len(result) == 16
-    assert len({name for name, _, _ in result}) == 16
-    assert {lane for _, lane, _ in result} == set(range(15)) | {19}
+    assert len(result) == 20
+    assert len({name for name, _, _ in result}) == 20
+    assert {lane for _, lane, _ in result} == set(range(20))
     assert all(0 <= lane < 20 for _, lane, _ in result)
     assert Counter(family for _, _, family in result) == {
-        'linux': 8, 'changes': 1, 'container': 1, 'publish': 1, 'native-smoke': 2, 'static': 1, 'qualification': 1, 'validate': 1,
+        'linux': 12, 'changes': 1, 'container': 1, 'publish': 1, 'native-smoke': 2, 'static': 1, 'qualification': 1, 'validate': 1,
     }
     expected_lanes = {
         'Select development checks': 6, 'Source and browser checks': 2,
@@ -80,7 +80,7 @@ def inventory(text):
         'validate': 19, 'Publish tested container': 7,
     }
     # Race shards use lanes no other job uses, so none waits behind a check.
-    race_lanes = [0, 1, 9, 10, 11, 12, 13, 14]
+    race_lanes = [0, 1, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
     expected_lanes.update({f'Go race ({index})': lane for index, lane in enumerate(race_lanes)})
     assert all(family == 'validate' for _, lane, family in result if lane == 19)
     assert {name: lane for name, lane, _ in result} == expected_lanes, 'documented slot affinity changed'
@@ -203,7 +203,7 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         self.assertFalse(scheduler.rejected)
         self.assertLessEqual(max(map(len, scheduler.snapshots)), 20)
         for run in runs:
-            expected = 6 if run.website else 16
+            expected = 6 if run.website else 20
             if not run.publish:
                 expected -= 1
             self.assertEqual(len(run.done), expected)
@@ -218,7 +218,7 @@ class DevelopmentSchedulingTests(unittest.TestCase):
                 self.assertGreaterEqual(intervals['Publish tested container'][0], intervals['validate'][1])
 
     def test_exact_development_inventory_and_preserved_conditions(self):
-        self.assertEqual(len(self.jobs), 16)
+        self.assertEqual(len(self.jobs), 20)
         self.assertIn(WORKFLOW_SUPERSESSION, self.text)
         self.assertEqual(self.text.count("if: needs.changes.outputs.website_only != 'true'"), 2)
         self.assertEqual(self.text.count('    needs: [changes]\n'), 2)
@@ -309,8 +309,8 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         s = Scheduler()
         run = DevelopmentRun(s, self.jobs, 'develop')
         self.finish(s, [run])
-        # Race and native jobs start after the selector, so at most ten run at once.
-        self.assertEqual(max(map(len, s.snapshots)), 10)
+        # Race and native jobs start after the selector, so at most fourteen run at once.
+        self.assertEqual(max(map(len, s.snapshots)), 14)
 
     def test_website_only_dag_preserves_six_jobs_and_skips_only_race_native(self):
         s = Scheduler()
@@ -385,7 +385,7 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         s = Scheduler()
         run = DevelopmentRun(s, self.jobs, 'future')
         self.finish(s, [run])
-        self.assertEqual(max(map(len, s.snapshots)) + 20, 30)
+        self.assertEqual(max(map(len, s.snapshots)) + 20, 34)
         self.assertIn(WORKFLOW_SUPERSESSION, self.text)
 
 
