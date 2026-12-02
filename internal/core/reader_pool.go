@@ -1,0 +1,51 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"log/slog"
+	"sync"
+	"time"
+)
+
+// ReaderPoolSize bounds concurrent read transactions. WAL readers do not block
+// each other or the single writer; the bound keeps SQLite page caches and CPU
+// within the controller's container limits.
+const ReaderPoolSize = 8
+
+const readerPoolReportWindow = time.Minute
+
+// readerPoolReport logs, at most once per window, how long reads waited for a
+// pooled connection. A window without waits logs nothing. Reports ride on
+// completed reads, so an idle process keeps no timer.
+type readerPoolReport struct {
+	mu       sync.Mutex
+	started  time.Time
+	waits    int64
+	waitTime time.Duration
+}
+
+func (r *readerPoolReport) observe(ctx context.Context, db *sql.DB, now time.Time) {
+	if !r.mu.TryLock() {
+		return
+	}
+	defer r.mu.Unlock()
+	if r.started.IsZero() {
+		stats := db.Stats()
+		r.started, r.waits, r.waitTime = now, stats.WaitCount, stats.WaitDuration
+		return
+	}
+	if now.Sub(r.started) < readerPoolReportWindow {
+		return
+	}
+	stats := db.Stats()
+	waits, waitTime := stats.WaitCount-r.waits, stats.WaitDuration-r.waitTime
+	window := now.Sub(r.started)
+	r.started, r.waits, r.waitTime = now, stats.WaitCount, stats.WaitDuration
+	if waits <= 0 {
+		return
+	}
+	slog.InfoContext(ctx, "SQLite reader pool waits", "window_ms", window.Milliseconds(), "waits", waits,
+		"wait_ms_total", waitTime.Milliseconds(), "wait_ms_avg", (waitTime / time.Duration(waits)).Milliseconds(),
+		"max_open", stats.MaxOpenConnections, "open", stats.OpenConnections, "in_use", stats.InUse)
+}

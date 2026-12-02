@@ -29,6 +29,7 @@ type browserSessionClaims struct {
 	ExpiresAt           int64  `json:"expires_at"`
 	AllowWrites         bool   `json:"allow_writes"`
 	CanEditPresentation bool   `json:"can_edit_presentation"`
+	ProjectGrants       string `json:"ps,omitempty"`
 }
 
 type BrowserSession struct {
@@ -38,6 +39,9 @@ type BrowserSession struct {
 	ExpiresAt           string `json:"expires_at"`
 	AllowWrites         bool   `json:"allow_writes"`
 	CanEditPresentation bool   `json:"can_edit_presentation"`
+	// A pointer keeps legacy session values comparable, with no wire change
+	// when project switching was not explicitly enabled at login.
+	Projects *[]BrowserSessionProject `json:"projects,omitempty"`
 }
 
 func (s *Store) browserSessionCodec() *securecookie.SecureCookie {
@@ -76,8 +80,15 @@ func browserSessionCookie(r *http.Request, id string) *http.Cookie {
 }
 
 // CreateBrowserSession derives an attenuated encrypted transport session from a
-// current bearer credential. It allocates no durable mutation or user receipt.
-func (s *Store) CreateBrowserSession(r *http.Request, id string, allowWrites bool) (BrowserSession, *http.Cookie, error) {
+// current bearer credential, pinning its effective initial capabilities. It
+// allocates no durable mutation or user receipt.
+func (s *Store) CreateBrowserSession(r *http.Request, id string) (BrowserSession, *http.Cookie, error) {
+	return s.CreateBrowserSessionWithProjectSwitching(r, id, false)
+}
+
+// CreateBrowserSessionWithProjectSwitching optionally freezes a bounded set of
+// currently readable projects and their independent initial browser ceilings.
+func (s *Store) CreateBrowserSessionWithProjectSwitching(r *http.Request, id string, switching bool) (BrowserSession, *http.Cookie, error) {
 	if !browserSessionID.MatchString(id) {
 		return BrowserSession{}, nil, Fail("validation_failed", "Provide a 32-character lowercase hexadecimal session identity.", 400)
 	}
@@ -91,20 +102,26 @@ func (s *Store) CreateBrowserSession(r *http.Request, id string, allowWrites boo
 	if err != nil {
 		return BrowserSession{}, nil, err
 	}
-	var writes, presentation bool
+	if scope.connector {
+		return BrowserSession{}, nil, Fail("forbidden", "A connector credential cannot create a browser session.", 403)
+	}
+	expires := time.Now().UTC().Truncate(time.Second).Add(browserSessionLifetime)
+	claims := browserSessionClaims{SessionID: id, InstanceID: s.instanceID, ProjectID: scope.ProjectID, CredentialHash: scope.tokenHash, ExpiresAt: expires.Unix()}
+	var projects *[]BrowserSessionProject
 	err = s.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		writes, presentation, err = s.browserCapabilities(ctx, tx, scope, allowWrites, true)
+		claims.AllowWrites, claims.CanEditPresentation, err = s.browserCapabilities(ctx, tx, scope, true, true)
+		if err == nil && switching {
+			claims.ProjectGrants, err = s.captureBrowserProjectGrants(ctx, tx, scope)
+			if err == nil {
+				projects, err = s.browserSelectableProjects(ctx, tx, scope, claims)
+			}
+		}
 		return err
 	})
 	if err != nil {
 		return BrowserSession{}, nil, err
 	}
-	if allowWrites && !writes {
-		return BrowserSession{}, nil, Fail("forbidden", "Project write permission is required to enable browser changes.", 403)
-	}
-	expires := time.Now().UTC().Truncate(time.Second).Add(browserSessionLifetime)
-	claims := browserSessionClaims{SessionID: id, InstanceID: s.instanceID, ProjectID: scope.ProjectID, CredentialHash: scope.tokenHash, ExpiresAt: expires.Unix(), AllowWrites: allowWrites, CanEditPresentation: presentation}
 	cookie := browserSessionCookie(r, id)
 	cookie.Value, err = s.browserSessionCodec().Encode(cookie.Name, claims)
 	if err != nil {
@@ -112,7 +129,7 @@ func (s *Store) CreateBrowserSession(r *http.Request, id string, allowWrites boo
 	}
 	cookie.MaxAge = int(browserSessionLifetime.Seconds())
 	cookie.Expires = expires
-	return BrowserSession{SessionID: id, InstanceID: s.instanceID, ProjectID: scope.ProjectID, ExpiresAt: expires.Format(time.RFC3339), AllowWrites: writes, CanEditPresentation: presentation}, cookie, nil
+	return BrowserSession{SessionID: id, InstanceID: s.instanceID, ProjectID: scope.ProjectID, ExpiresAt: expires.Format(time.RFC3339), AllowWrites: claims.AllowWrites, CanEditPresentation: claims.CanEditPresentation, Projects: projects}, cookie, nil
 }
 
 // CurrentBrowserSession returns effective capabilities of the explicitly bound
@@ -129,9 +146,54 @@ func (s *Store) CurrentBrowserSession(r *http.Request) (BrowserSession, error) {
 	err = s.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
 		out.AllowWrites, out.CanEditPresentation, err = s.browserCapabilities(ctx, tx, scope, claims.AllowWrites, claims.CanEditPresentation)
+		if err == nil {
+			out.Projects, err = s.browserSelectableProjects(ctx, tx, scope, claims)
+		}
 		return err
 	})
 	return out, err
+}
+
+// RenewBrowserSession renews only an existing cookie-bound connection. Reading
+// current authority never replaces the original encrypted capability ceiling.
+func (s *Store) RenewBrowserSession(r *http.Request) (BrowserSession, *http.Cookie, error) {
+	if len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("X-FC-Browser-Session")) != 1 {
+		return BrowserSession{}, nil, Fail("unauthorized", "Select one browser session authentication method.", 401)
+	}
+	if err := BrowserSessionOrigin(r, true); err != nil {
+		return BrowserSession{}, nil, err
+	}
+	// The transport is POST because it replaces a cookie, but renewal requires
+	// read access even when the original connection cannot perform mutations.
+	readRequest := r.Clone(r.Context())
+	readRequest.Method = http.MethodGet
+	scope, claims, err := s.browserScope(readRequest)
+	if err != nil {
+		return BrowserSession{}, nil, err
+	}
+	var writes, presentation bool
+	var projects *[]BrowserSessionProject
+	err = s.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		writes, presentation, err = s.browserCapabilities(ctx, tx, scope, claims.AllowWrites, claims.CanEditPresentation)
+		if err == nil {
+			projects, err = s.browserSelectableProjects(ctx, tx, scope, claims)
+		}
+		return err
+	})
+	if err != nil {
+		return BrowserSession{}, nil, err
+	}
+	expires := time.Now().UTC().Truncate(time.Second).Add(browserSessionLifetime)
+	claims.ExpiresAt = expires.Unix()
+	cookie := browserSessionCookie(r, claims.SessionID)
+	cookie.Value, err = s.browserSessionCodec().Encode(cookie.Name, claims)
+	if err != nil {
+		return BrowserSession{}, nil, Fail("internal_error", "The browser session could not be renewed.", 500)
+	}
+	cookie.MaxAge = int(browserSessionLifetime.Seconds())
+	cookie.Expires = expires
+	return BrowserSession{SessionID: claims.SessionID, InstanceID: claims.InstanceID, ProjectID: claims.ProjectID, ExpiresAt: expires.Format(time.RFC3339), AllowWrites: writes, CanEditPresentation: presentation, Projects: projects}, cookie, nil
 }
 
 func (s *Store) browserCapabilities(ctx context.Context, q querier, scope Scope, requested, allowPresentation bool) (bool, bool, error) {
@@ -201,21 +263,22 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 		return Scope{}, browserSessionClaims{}, bad
 	}
 	var claims browserSessionClaims
-	if s.browserSessionCodec().Decode(cookie.Name, value, &claims) != nil || claims.SessionID != values[0] || claims.InstanceID != s.instanceID || !browserSessionIdentity.MatchString(claims.InstanceID) || !browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || claims.ExpiresAt <= time.Now().Unix() || claims.ExpiresAt > time.Now().Add(browserSessionLifetime+5*time.Second).Unix() {
+	if s.browserSessionCodec().Decode(cookie.Name, value, &claims) != nil || claims.SessionID != values[0] || claims.InstanceID != s.instanceID || !browserSessionIdentity.MatchString(claims.InstanceID) || !browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || !browserSessionExpiryValid(claims.ExpiresAt, time.Now()) {
 		return Scope{}, browserSessionClaims{}, bad
 	}
-	project := r.PathValue("project_id")
-	if project == "" {
-		if r.URL.Path != "/api/v1/instance" {
-			return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session permits only its project reads.", 403)
-		}
-		project = claims.ProjectID
+	if !browserProjectGrantsValid(claims) {
+		return Scope{}, browserSessionClaims{}, bad
 	}
-	if project != claims.ProjectID {
-		return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session permits only its project reads.", 403)
+	var principal string
+	err := s.db.QueryRowContext(r.Context(), `SELECT principal_id FROM credentials WHERE token_sha256=? AND revoked=0 AND NOT EXISTS (SELECT 1 FROM connector_credentials WHERE credential_id=credentials.id)`, claims.CredentialHash).Scan(&principal)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Scope{}, browserSessionClaims{}, bad
 	}
-	scope := Scope{ProjectID: project, WorkerID: r.Header.Get("X-FC-Worker"), tokenHash: claims.CredentialHash, instanceID: s.instanceID, readOnly: true, expiresAt: time.Unix(claims.ExpiresAt, 0), sessionProject: claims.ProjectID, sessionManage: claims.CanEditPresentation}
-	if len(r.Header.Values("X-FC-Worker")) > 1 || len(scope.WorkerID) > 128 {
+	if err != nil {
+		return Scope{}, browserSessionClaims{}, storageError(err)
+	}
+	worker := r.Header.Get("X-FC-Worker")
+	if len(r.Header.Values("X-FC-Worker")) > 1 || len(worker) > 128 {
 		return Scope{}, browserSessionClaims{}, Fail("validation_failed", "Select at most one valid worker identity.", 400)
 	}
 	if len(r.Header.Values("X-FC-Instance")) != 1 {
@@ -224,18 +287,27 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 	if err := s.checkExpectedInstance(r); err != nil {
 		return Scope{}, browserSessionClaims{}, err
 	}
-	err := s.db.QueryRowContext(r.Context(), `SELECT principal_id FROM credentials WHERE token_sha256=? AND revoked=0`, scope.tokenHash).Scan(&scope.PrincipalID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Scope{}, browserSessionClaims{}, bad
+	projectReference := r.PathValue("project_id")
+	project := projectReference
+	if project == "" {
+		if r.URL.Path != "/api/v1/instance" {
+			return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session permits only its project reads.", 403)
+		}
+		project = claims.ProjectID
+	} else if resolved, resolveErr := s.ResolveProjectID(r.Context(), project); resolveErr != nil {
+		return Scope{}, browserSessionClaims{}, resolveErr
+	} else {
+		project = resolved
 	}
-	if err != nil {
-		return Scope{}, browserSessionClaims{}, storageError(err)
+	if project != claims.ProjectID {
+		return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session permits only its project reads.", 403)
 	}
+	scope := Scope{PrincipalID: principal, ProjectID: project, WorkerID: worker, tokenHash: claims.CredentialHash, instanceID: s.instanceID, readOnly: true, expiresAt: time.Unix(claims.ExpiresAt, 0), sessionProject: claims.ProjectID, sessionManage: claims.CanEditPresentation}
 	// Every read remains attenuated, including /instance and administrator
 	// credentials. Only these explicit mutation routes can widen to write.
 	permission := "read"
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if !claims.AllowWrites || !browserMutationAllowed(r, project) || r.Method == http.MethodPut && !claims.CanEditPresentation {
+		if !claims.AllowWrites || !browserMutationAllowed(r, projectReference) || r.Method == http.MethodPut && !claims.CanEditPresentation {
 			return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session does not permit this operation.", 403)
 		}
 		if err = BrowserSessionOrigin(r, true); err != nil {
@@ -248,4 +320,8 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 		return Scope{}, browserSessionClaims{}, err
 	}
 	return scope, claims, nil
+}
+
+func browserSessionExpiryValid(expiresAt int64, now time.Time) bool {
+	return expiresAt > now.Unix() && expiresAt <= now.Add(browserSessionLifetime+5*time.Second).Unix()
 }
