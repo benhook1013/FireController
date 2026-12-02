@@ -46,7 +46,7 @@ func normalizeChanges(data []byte) (map[string]json.RawMessage, error) {
 	if strictjson.Decode(encoded, &request) != nil {
 		return nil, invalid()
 	}
-	value, err := request.value()
+	value, err := request.fields()
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package presentationmodel
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -130,7 +131,14 @@ func TestWorkerOrderValidationAndCopies(t *testing.T) {
 			t.Fatal("invalid order accepted", raw)
 		}
 	}
-	if _, err := Normalize(Config{Name: "one", WorkerOrder: make([]string, 101)}); err == nil {
+	overLimit := make([]string, 101)
+	for i := range overLimit {
+		overLimit[i] = fmt.Sprintf("worker_%03d", i)
+	}
+	if _, err := Normalize(Config{Name: "one", WorkerOrder: overLimit[:100]}); err != nil {
+		t.Fatal("maximum valid order rejected", err)
+	}
+	if _, err := Normalize(Config{Name: "one", WorkerOrder: overLimit}); err == nil {
 		t.Fatal("unbounded order accepted")
 	}
 }

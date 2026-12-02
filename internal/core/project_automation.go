@@ -41,11 +41,8 @@ func (s *Store) ProjectAutomationScope(ctx context.Context, tx *sql.Tx, project,
 	if err != nil {
 		return Scope{}, storageError(err)
 	}
-	scope := Scope{ProjectID: project, PrincipalID: principal, WorkerID: worker, tokenHash: hash, instanceID: s.instanceID}
+	scope := Scope{ProjectID: project, PrincipalID: principal, WorkerID: worker, tokenHash: hash, instanceID: s.instanceID, activeAutomation: true}
 	if err := s.authorize(ctx, tx, scope, "write"); err != nil {
-		return Scope{}, err
-	}
-	if err := CheckActiveWorker(ctx, tx, project, worker); err != nil {
 		return Scope{}, err
 	}
 	return scope, nil

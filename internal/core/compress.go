@@ -15,15 +15,15 @@ var gzipWriters = sync.Pool{New: func() any {
 }}
 
 // CompressJSON gzips application/json responses for clients that ask for
-// gzip. Event streams, other media types and clients that do not send
-// Accept-Encoding (the Go CLI/MCP client disables compression) are untouched.
+// gzip. Event streams and other media types are untouched. Negotiable JSON
+// responses vary by Accept-Encoding even when sent without compression.
 func CompressJSON(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead || !AcceptsGzip(r.Header.Values("Accept-Encoding")) {
+		if r.Method == http.MethodHead {
 			next.ServeHTTP(w, r)
 			return
 		}
-		writer := &jsonGzipWriter{ResponseWriter: w}
+		writer := &jsonGzipWriter{ResponseWriter: w, wantsGzip: AcceptsGzip(r.Header.Values("Accept-Encoding"))}
 		defer writer.close()
 		next.ServeHTTP(writer, r)
 	})
@@ -31,8 +31,9 @@ func CompressJSON(next http.Handler) http.Handler {
 
 type jsonGzipWriter struct {
 	http.ResponseWriter
-	decided bool
-	gz      *gzip.Writer
+	decided   bool
+	wantsGzip bool
+	gz        *gzip.Writer
 }
 
 func (w *jsonGzipWriter) decide(status int) {
@@ -42,10 +43,13 @@ func (w *jsonGzipWriter) decide(status int) {
 	w.decided = true
 	header := w.Header()
 	media, _, _ := mime.ParseMediaType(header.Get("Content-Type"))
-	if media != "application/json" || header.Get("Content-Encoding") != "" || status < 200 || status == http.StatusNoContent || status == http.StatusNotModified {
+	if media != "application/json" || header.Get("Content-Encoding") != "" || status < 200 || status == http.StatusNoContent || status == http.StatusResetContent || status == http.StatusNotModified {
 		return
 	}
 	header.Add("Vary", "Accept-Encoding")
+	if !w.wantsGzip {
+		return
+	}
 	header.Set("Content-Encoding", "gzip")
 	header.Del("Content-Length")
 	w.gz = gzipWriters.Get().(*gzip.Writer)
@@ -53,7 +57,9 @@ func (w *jsonGzipWriter) decide(status int) {
 }
 
 func (w *jsonGzipWriter) WriteHeader(status int) {
-	w.decide(status)
+	if status < 100 || status >= 200 || status == http.StatusSwitchingProtocols {
+		w.decide(status)
+	}
 	w.ResponseWriter.WriteHeader(status)
 }
 
@@ -68,6 +74,9 @@ func (w *jsonGzipWriter) Write(data []byte) (int, error) {
 }
 
 func (w *jsonGzipWriter) FlushError() error {
+	if !w.decided {
+		w.WriteHeader(http.StatusOK)
+	}
 	if w.gz != nil {
 		if err := w.gz.Flush(); err != nil {
 			return err

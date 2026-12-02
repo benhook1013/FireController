@@ -99,7 +99,8 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
  );`,
 	}}
 	migrations = append(migrations, sectionMigration(migrations[0]))
-	return store.EnsureSchema(ctx, "project_map", migrations...)
+	migrations = append(migrations, []string{ImportIdentitySchemaSQL()})
+	return store.EnsureSchemaWithBackfill(ctx, "project_map", migrations, backfillImportIdentities)
 }
 
 // SQLite cannot widen a CHECK in place. Keep every dependent row in private

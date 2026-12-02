@@ -44,6 +44,6 @@ func (s *Store) EnsureIncrementalVacuum(ctx context.Context) error {
 	// Migration readers may have cached the old database-header mode.
 	// Startup has no serving readers; retire idle handles before serving.
 	s.db.SetMaxIdleConns(0)
-	s.db.SetMaxIdleConns(2)
+	s.db.SetMaxIdleConns(ReaderPoolSize)
 	return nil
 }

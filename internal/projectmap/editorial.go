@@ -10,7 +10,9 @@ import (
 )
 
 const editorialPositionSQL = `COALESCE(json_extract(state_json,'$.position'),0)`
-const editorialColumns = `SELECT id,kind,title,state,archived,revision,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END,` + editorialPositionSQL + ` FROM project_map_entries WHERE project_id=? AND archived=0 AND `
+const editorialBaseColumns = `SELECT id,kind,title,state,archived,revision,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END,` + editorialPositionSQL + ` FROM project_map_entries WHERE project_id=? AND archived=0`
+const editorialColumns = editorialBaseColumns + ` AND `
+const editorialFirstPageQuery = editorialBaseColumns + ` ORDER BY ` + editorialPositionSQL + `,id LIMIT ?`
 const editorialSamePositionQuery = editorialColumns + editorialPositionSQL + `=? AND id>? ORDER BY id LIMIT ?`
 const editorialLaterPositionQuery = editorialColumns + editorialPositionSQL + `>? ORDER BY ` + editorialPositionSQL + `,id LIMIT ?`
 
@@ -72,11 +74,12 @@ func editorialEntries(store *core.Store) http.HandlerFunc {
 				for rows.Next() {
 					var summary Summary
 					var body sql.NullString
-					var pos int64
-					if err := rows.Scan(&summary.ID, &summary.Kind, &summary.Title, &summary.State, &summary.Archived, &summary.Revision, &body, &pos); err != nil {
+					var rawPosition any
+					if err := rows.Scan(&summary.ID, &summary.Kind, &summary.Title, &summary.State, &summary.Archived, &summary.Revision, &body, &rawPosition); err != nil {
 						return err
 					}
-					if !body.Valid {
+					pos, validPosition := rawPosition.(int64)
+					if !body.Valid || !validPosition || pos < 0 || pos > 1000000 {
 						return unavailable()
 					}
 					value, err := decodeEntry(body.String)
@@ -90,14 +93,18 @@ func editorialEntries(store *core.Store) http.HandlerFunc {
 				}
 				return rows.Err()
 			}
-			if after.Position >= 0 {
+			if raw == "" {
+				if err := readPage(editorialFirstPageQuery, maxEntryBytes, scope.ProjectID, limit+1); err != nil {
+					return err
+				}
+			} else {
 				if err := readPage(editorialSamePositionQuery, maxEntryBytes, scope.ProjectID, after.Position, after.ID, limit+1); err != nil {
 					return err
 				}
-			}
-			if remaining := limit + 1 - len(result.Items); remaining > 0 {
-				if err := readPage(editorialLaterPositionQuery, maxEntryBytes, scope.ProjectID, after.Position, remaining); err != nil {
-					return err
+				if remaining := limit + 1 - len(result.Items); remaining > 0 {
+					if err := readPage(editorialLaterPositionQuery, maxEntryBytes, scope.ProjectID, after.Position, remaining); err != nil {
+						return err
+					}
 				}
 			}
 			if len(result.Items) > limit {

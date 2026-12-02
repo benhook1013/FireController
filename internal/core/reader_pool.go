@@ -16,7 +16,8 @@ const ReaderPoolSize = 8
 const readerPoolReportWindow = time.Minute
 
 // readerPoolReport logs, at most once per window, how long reads waited for a
-// pooled connection. A window without waits logs nothing. Reports ride on
+// pooled connection. Wait starts and completed wait durations may fall in
+// different windows; report each delta independently. Reports ride on
 // completed reads, so an idle process keeps no timer.
 type readerPoolReport struct {
 	mu       sync.Mutex
@@ -42,10 +43,10 @@ func (r *readerPoolReport) observe(ctx context.Context, db *sql.DB, now time.Tim
 	waits, waitTime := stats.WaitCount-r.waits, stats.WaitDuration-r.waitTime
 	window := now.Sub(r.started)
 	r.started, r.waits, r.waitTime = now, stats.WaitCount, stats.WaitDuration
-	if waits <= 0 {
+	if waits <= 0 && waitTime <= 0 {
 		return
 	}
 	slog.InfoContext(ctx, "SQLite reader pool waits", "window_ms", window.Milliseconds(), "waits", waits,
-		"wait_ms_total", waitTime.Milliseconds(), "wait_ms_avg", (waitTime / time.Duration(waits)).Milliseconds(),
+		"wait_ms_total", waitTime.Milliseconds(),
 		"max_open", stats.MaxOpenConnections, "open", stats.OpenConnections, "in_use", stats.InUse)
 }

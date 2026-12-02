@@ -84,10 +84,23 @@ func TestControllerInboxDurableDedupeOriginProjectionAndOneWay(t *testing.T) {
 	if r := controllerRead(t, f, f.path(f.a, "conversations/"+conversation), true); r.Code != 200 {
 		t.Fatal(r.Code, r.Body.String())
 	}
-	for _, body := range []map[string]any{{"recipient_worker_id": f.sender, "body": "reply", "reply_to_message_id": id}, {"recipient_worker_id": f.recipient, "body": "forged", "origin_kind": "controller"}} {
-		w := f.request(http.MethodPost, f.path(f.a, "messages"), f.clientA, f.recipient, "no-controller-forgery", body)
-		if w.Code != 409 && w.Code != 400 {
-			t.Fatal("reply/origin forgery accepted", w.Code, w.Body.String())
+	for _, refusal := range []struct {
+		key    string
+		body   map[string]any
+		status int
+		code   string
+	}{
+		{"controller-reply-refused", map[string]any{"recipient_worker_id": f.sender, "body": "reply", "reply_to_message_id": id}, 409, "controller_message_one_way"},
+		{"controller-origin-refused", map[string]any{"recipient_worker_id": f.recipient, "body": "forged", "origin_kind": "controller"}, 400, "validation_failed"},
+	} {
+		w := f.request(http.MethodPost, f.path(f.a, "messages"), f.clientA, f.recipient, refusal.key, refusal.body)
+		var response struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if w.Code != refusal.status || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Error.Code != refusal.code {
+			t.Fatal("unexpected refusal", w.Code, w.Body.String())
 		}
 	}
 	ack := f.request(http.MethodPost, messagePath+"/ack", f.clientA, f.recipient, "ack-controller", map[string]any{})
@@ -98,7 +111,7 @@ func TestControllerInboxDurableDedupeOriginProjectionAndOneWay(t *testing.T) {
 	if delivery.Code != 200 || !strings.Contains(delivery.Body.String(), `"acknowledged":true`) {
 		t.Fatal(delivery.Code, delivery.Body.String())
 	}
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 2); err != nil {
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 3); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -262,7 +275,7 @@ VALUES('p','message.sent','m00001',1,'principal','{"id":"m00001"}','2026-11-02T0
 	if got := controllerRows(t, store.DB(), `SELECT name FROM sqlite_schema WHERE name LIKE 'inbox_migration_%'`); len(got) != 0 {
 		t.Fatal("migration leaked intermediate schema objects", got)
 	}
-	if err = inbox.ValidateSnapshot(t.Context(), store.DB(), 2); err != nil {
+	if err = inbox.ValidateSnapshot(t.Context(), store.DB(), 3); err != nil {
 		t.Fatal(err)
 	}
 	if err = inbox.EnsureSchema(t.Context(), store); err != nil {
@@ -313,7 +326,7 @@ func TestControllerInboxProjectionPagingEventsAndOldCursorRecovery(t *testing.T)
 		Items  []map[string]any `json:"items"`
 		Cursor string           `json:"cursor"`
 	}
-	if oldEvents.Code != 200 || json.Unmarshal(oldEvents.Body.Bytes(), &oldFeed) != nil || len(oldFeed.Items) != 0 || oldFeed.Cursor == snapshot.EventCursor {
+	if oldEvents.Code != 200 || json.Unmarshal(oldEvents.Body.Bytes(), &oldFeed) != nil || len(oldFeed.Items) != 0 || (oldFeed.Cursor == "" || oldFeed.Cursor == snapshot.EventCursor) {
 		t.Fatal("old feed did not safely advance", oldEvents.Code, oldEvents.Body.String())
 	}
 	fresh := controllerRead(t, f, f.path(f.a, "inbox/"+f.recipient+"/snapshot"), true)
@@ -321,7 +334,7 @@ func TestControllerInboxProjectionPagingEventsAndOldCursorRecovery(t *testing.T)
 		t.Fatal("new snapshot lost unacknowledged old-feed notice", fresh.Code, fresh.Body.String())
 	}
 	first := f.send(f.a, f.clientA, f.sender, f.recipient, "worker-first", "", "")
-	f.send(f.a, f.clientA, f.sender, f.recipient, "worker-second", "", "")
+	second := f.send(f.a, f.clientA, f.sender, f.recipient, "worker-second", "", "")
 	path := f.path(f.a, "inbox/"+f.recipient) + "?limit=1"
 	var oldPage, newPage struct {
 		Items   []map[string]any `json:"items"`
@@ -342,9 +355,17 @@ func TestControllerInboxProjectionPagingEventsAndOldCursorRecovery(t *testing.T)
 	if r := controllerRead(t, f, path+"&cursor="+url.QueryEscape(newPage.Cursor), false); r.Code != 400 {
 		t.Fatal("new cursor crossed projection", r.Code)
 	}
-	oldEvents = controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(snapshot.EventCursor)+"&limit=1", false)
-	if json.Unmarshal(oldEvents.Body.Bytes(), &oldFeed) != nil || len(oldFeed.Items) != 1 || oldFeed.Items[0]["resource_id"] != first.ID {
-		t.Fatal("old event feed filtered after LIMIT", oldEvents.Code, oldEvents.Body.String())
+	start := oldFeed.Cursor
+	oldFeed.Items, oldFeed.Cursor = nil, ""
+	oldEvents = controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(start)+"&limit=1", false)
+	if oldEvents.Code != 200 || json.Unmarshal(oldEvents.Body.Bytes(), &oldFeed) != nil || len(oldFeed.Items) != 1 || oldFeed.Items[0]["resource_id"] != first.ID || oldFeed.Cursor == "" || oldFeed.Cursor == start {
+		t.Fatal("old event feed did not resume at first worker event", oldEvents.Code, oldEvents.Body.String())
+	}
+	start = oldFeed.Cursor
+	oldFeed.Items, oldFeed.Cursor = nil, ""
+	oldEvents = controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(start)+"&limit=1", false)
+	if oldEvents.Code != 200 || json.Unmarshal(oldEvents.Body.Bytes(), &oldFeed) != nil || len(oldFeed.Items) != 1 || oldFeed.Items[0]["resource_id"] != second.ID {
+		t.Fatal("old event feed did not resume at second worker event", oldEvents.Code, oldEvents.Body.String())
 	}
 }
 
@@ -380,5 +401,46 @@ func TestControllerInboxRollbackChangedKeyAndRetiredRecipient(t *testing.T) {
 	}
 	if got := controllerRows(t, f.store.DB(), `SELECT id FROM inbox_messages WHERE origin_kind='controller'`); len(got) != 1 || got[0][0] != id {
 		t.Fatal("replay/skip changed originals", got)
+	}
+}
+
+func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
+	store, err := core.Open(t.Context(), filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.EnsureSchema(t.Context(), "inbox", inbox.SchemaSQL(1), []string{
+		"DROP TABLE inbox_messages", inbox.SchemaSQL(2)[1], inbox.SchemaSQL(2)[3], inbox.SchemaSQL(2)[4],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 2); err != nil {
+		t.Fatal("original v2 snapshot", err)
+	}
+	if err := inbox.EnsureSchema(t.Context(), store); err != nil {
+		t.Fatal("migrate v2 to v3", err)
+	}
+	if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "3" {
+		t.Fatal("missing v3 metadata", got)
+	}
+	var id, parent, unused int
+	var plan string
+	if err := store.DB().QueryRow(`EXPLAIN QUERY PLAN SELECT sequence,id FROM inbox_messages WHERE project_id=? AND sender_worker_id=? AND sequence<? ORDER BY sequence DESC LIMIT 20`, "p", "s", 100).Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "USING INDEX inbox_sender_page") {
+		t.Fatalf("outbox lookup misses sender index: %q (%v)", plan, err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 3); err != nil {
+		t.Fatal("canonical v3 snapshot", err)
+	}
+	for _, ddl := range []string{
+		"DROP INDEX inbox_sender_page",
+		"CREATE INDEX inbox_sender_page ON inbox_messages(project_id,recipient_worker_id,sequence)",
+	} {
+		if _, err := store.DB().Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+		if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 3); err == nil {
+			t.Fatalf("accepted a noncanonical v3 after %q", ddl)
+		}
 	}
 }

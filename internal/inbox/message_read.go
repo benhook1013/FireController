@@ -32,6 +32,10 @@ func (h *handler) readMessage(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, core.Fail("storage_unavailable", "Stored message origin is unavailable.", 500))
 		return
 	}
+	if !validStoredBody(value.Body) {
+		core.WriteError(w, core.Fail("storage_unavailable", "Stored message body is unavailable.", http.StatusInternalServerError))
+		return
+	}
 	core.WriteJSON(w, http.StatusOK, value)
 }
 

@@ -4,6 +4,7 @@ package apiroutes
 
 import (
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -97,7 +98,12 @@ func (r *Recorder) register(pattern string, handler http.Handler, kind classific
 		host, path = path[:i], path[i:]
 	}
 	v1 := path == "/api/v1" || strings.HasPrefix(path, "/api/v1/")
-	if v1 && kind == "" {
+	first, rest, firstSeparator := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+	second, _, _ := strings.Cut(rest, "/")
+	decodedFirst, firstErr := url.PathUnescape(first)
+	decodedSecond, secondErr := url.PathUnescape(second)
+	decodedV1 := strings.HasPrefix(path, "/") && firstSeparator && firstErr == nil && secondErr == nil && decodedFirst == "api" && decodedSecond == "v1"
+	if (v1 || decodedV1) && kind == "" {
 		panic("apiroutes: unclassified v1 registration: " + pattern)
 	}
 	advertise := kind == client || kind == public

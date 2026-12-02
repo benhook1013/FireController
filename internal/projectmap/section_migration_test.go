@@ -97,6 +97,11 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	f := setupWithMapSchema(t, func(ctx context.Context, s *core.Store) error {
 		return s.EnsureSchema(ctx, "project_map", preSectionMigrations...)
 	})
+	// Use the current writer to seed historical import rows, then strip its
+	// additive identity table before running the genuine predecessor migration.
+	if _, err := f.store.DB().Exec(projectmap.ImportIdentitySchemaSQL()); err != nil {
+		t.Fatal(err)
+	}
 	doc := importDocument()
 	preview := f.previewImport(doc)
 	f.applyImport(preview, "pre-section-import")
@@ -112,6 +117,9 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	}
 	decode(t, w, &job)
 	expect(t, f.call("PUT", "/api/v1/projects/"+f.project+"/jobs/"+job.ID+"/workstream", f.token, "pre-section-link", map[string]any{"expected_revision": 0, "workstream_id": id}), 200)
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_identities`); err != nil {
+		t.Fatal(err)
+	}
 	before := f.importState()
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
@@ -120,11 +128,12 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	// Metadata advances; all application rows retain their exact values/JSON.
 	delete(before, "metadata")
 	delete(after, "metadata")
+	delete(after, "project_map_import_identities")
 	if !reflect.DeepEqual(before, after) {
 		t.Fatal("section migration changed retained data")
 	}
 	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "3" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "4" {
 		t.Fatal(version, err)
 	}
 	if err := f.validate(); err != nil {
@@ -136,6 +145,9 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	}
 	if rows.Next() {
 		t.Fatal("migration broke FK graph")
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
 	}
 	if err = rows.Close(); err != nil {
 		t.Fatal(err)

@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -79,12 +81,18 @@ func TestBrowserProjectSwitchOptInFrozenCredentialDiscoveryAndLegacyWire(t *test
 		t.Fatal(err)
 	}
 	var wire map[string]any
-	if err := json.Unmarshal(data, &wire); err != nil || len(wire) != 6 {
-		t.Fatal("legacy response changed")
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if got := slices.Sorted(maps.Keys(wire)); !slices.Equal(got, []string{"allow_writes", "can_edit_presentation", "expires_at", "instance_id", "project_id", "session_id"}) {
+		t.Fatalf("legacy response keys changed: %v", got)
 	}
 	var claimsWire map[string]any
-	if err := s.browserSessionCodec().Decode(legacyCookie.Name, legacyCookie.Value, &claimsWire); err != nil || len(claimsWire) != 7 {
-		t.Fatal("legacy encrypted wire changed", err)
+	if err := s.browserSessionCodec().Decode(legacyCookie.Name, legacyCookie.Value, &claimsWire); err != nil {
+		t.Fatal(err)
+	}
+	if got := slices.Sorted(maps.Keys(claimsWire)); !slices.Equal(got, []string{"allow_writes", "can_edit_presentation", "credential_hash", "expires_at", "instance_id", "project_id", "session_id"}) {
+		t.Fatalf("legacy encrypted keys changed: %v", got)
 	}
 	// Reproduce a pre-capability cookie, with all new fields absent.
 	delete(claimsWire, "allow_writes")
@@ -417,5 +425,18 @@ func TestBrowserProjectSwitchRejectsMalformedFrozenGrantsAndConnector(t *testing
 	browserCoreCode(t, err, "forbidden")
 	if next != nil {
 		t.Fatal("connector minted switchable browser cookie")
+	}
+}
+
+func TestBrowserProjectSwitchRetainsFinalFractionalSecond(t *testing.T) {
+	for _, tc := range []struct {
+		left time.Duration
+		want int
+	}{
+		{-time.Millisecond, 0}, {0, 0}, {750 * time.Millisecond, 1}, {time.Second, 1}, {time.Second + time.Nanosecond, 2},
+	} {
+		if got := browserSwitchMaxAge(tc.left); got != tc.want {
+			t.Errorf("age for %v = %d, want %d", tc.left, got, tc.want)
+		}
 	}
 }

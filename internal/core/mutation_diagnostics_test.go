@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -18,7 +19,7 @@ func assertMutationOverloadLog(t *testing.T, err error, stage, cause string) {
 	t.Helper()
 	var failure *Error
 	var observation *mutationOverload
-	if !errors.As(err, &failure) || failure.Code != "overloaded" || failure.Status != 503 || !errors.As(err, &observation) {
+	if !errors.As(err, &failure) || failure.Code != "overloaded" || failure.Status != http.StatusServiceUnavailable || !errors.As(err, &observation) {
 		t.Fatal("original overload class or private metadata lost", err)
 	}
 	var output bytes.Buffer
@@ -43,7 +44,7 @@ func assertMutationOverloadLog(t *testing.T, err error, stage, cause string) {
 	plain := httptest.NewRecorder()
 	plain.Header().Set("X-Request-ID", w.Header().Get("X-Request-ID"))
 	WriteError(plain, failure)
-	if w.Code != plain.Code || w.Body.String() != plain.Body.String() || fmt.Sprint(w.Header()) != fmt.Sprint(plain.Header()) || strings.TrimSpace(output.String()) != lines {
+	if w.Code != http.StatusServiceUnavailable || w.Code != plain.Code || w.Body.String() != plain.Body.String() || fmt.Sprint(w.Header()) != fmt.Sprint(plain.Header()) || strings.TrimSpace(output.String()) != lines {
 		t.Fatal("instrumentation changed response or logged an ordinary refusal")
 	}
 }

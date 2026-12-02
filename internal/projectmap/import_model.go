@@ -225,15 +225,16 @@ func NormalizeImportDocument(doc ImportDocument) (ImportDocument, error) {
 	}
 	return doc, nil
 }
-func importFingerprint(instance string, scope core.Scope, doc ImportDocument) (string, error) {
+func importFingerprint(instance string, scope core.Scope, doc ImportDocument, sourceRevision int64) (string, error) {
 	body, err := json.Marshal(struct {
-		Domain    string         `json:"domain"`
-		Instance  string         `json:"instance"`
-		Project   string         `json:"project"`
-		Principal string         `json:"principal"`
-		Worker    string         `json:"worker"`
-		Document  ImportDocument `json:"document"`
-	}{"firecontroller.map-import.preview/v1", instance, scope.ProjectID, scope.PrincipalID, scope.WorkerID, doc})
+		Domain         string         `json:"domain"`
+		Instance       string         `json:"instance"`
+		Project        string         `json:"project"`
+		Principal      string         `json:"principal"`
+		Worker         string         `json:"worker"`
+		Document       ImportDocument `json:"document"`
+		SourceRevision int64          `json:"source_revision"`
+	}{"firecontroller.map-import.preview/v2", instance, scope.ProjectID, scope.PrincipalID, scope.WorkerID, doc, sourceRevision})
 	if err != nil {
 		return "", invalid()
 	}

@@ -3,6 +3,7 @@ package projectmap
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 )
 
@@ -17,7 +18,7 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 	if version == "1" || version == "2" {
 		return nil
 	}
-	if version != "3" {
+	if version != "3" && version != "4" {
 		return unavailable()
 	}
 	normalize := func(sql string) string {
@@ -27,11 +28,16 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 		{"project_map_entries", "table", mapEntriesSectionDDL()},
 		{"project_map_entries_editorial_order", "index", editorialIndexDDL},
 	} {
-		var kind, table, definition string
-		if err := tx.QueryRowContext(ctx, `SELECT type,tbl_name,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE name=?`, object.name).Scan(&kind, &table, &definition); err != nil {
+		var kind, table string
+		var definition sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT type,tbl_name,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE name=?`, object.name).Scan(&kind, &table, &definition)
+		if errors.Is(err, sql.ErrNoRows) {
+			return unavailable()
+		}
+		if err != nil {
 			return err
 		}
-		if kind != object.kind || table != "project_map_entries" || normalize(definition) != normalize(object.sql) {
+		if !definition.Valid || kind != object.kind || table != "project_map_entries" || normalize(definition.String) != normalize(object.sql) {
 			return unavailable()
 		}
 	}

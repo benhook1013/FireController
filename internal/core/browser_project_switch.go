@@ -225,13 +225,22 @@ func (s *Store) mintBrowserProjectSession(r *http.Request, source Scope, claims 
 		return BrowserSession{}, nil, Fail("internal_error", "The browser session could not be created.", 500)
 	}
 	cookie.Expires = time.Unix(claims.ExpiresAt, 0).UTC()
-	cookie.MaxAge = int(time.Until(cookie.Expires).Seconds())
+	cookie.MaxAge = browserSwitchMaxAge(time.Until(cookie.Expires))
 	if cookie.MaxAge < 1 {
 		return BrowserSession{}, nil, Fail("unauthorized", "The browser session has expired; connect again.", 401)
 	}
 	out.SessionID, out.InstanceID, out.ProjectID = id, claims.InstanceID, target.id
 	out.ExpiresAt = cookie.Expires.Format(time.RFC3339)
 	return out, cookie, nil
+}
+
+// Round the cookie transport age up to seconds without extending the signed
+// expiry, which is still enforced by every browser-session authorization.
+func browserSwitchMaxAge(remaining time.Duration) int {
+	if remaining <= 0 {
+		return 0
+	}
+	return int((remaining-1)/time.Second) + 1
 }
 
 // PruneBrowserSwitchSessions uses the ordinary count/byte caps but reserves both

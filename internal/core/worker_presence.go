@@ -75,7 +75,7 @@ func (p *workerContactState) expire(now time.Time) {
 // authorization. A capacity refusal never refuses the actual coordination call.
 func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) {
 	key, ok := contactKey(scope)
-	if !ok || ctx.Err() != nil {
+	if !ok || ctx.Err() != nil || ctx.Done() == nil {
 		return
 	}
 	p := &s.workerContact

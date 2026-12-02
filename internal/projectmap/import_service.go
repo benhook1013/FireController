@@ -55,7 +55,7 @@ func readImportRecord(ctx context.Context, tx *sql.Tx, project, source string, r
 	if revision == 0 {
 		// Scalar pointer and latest immutable source record must agree even on
 		// ordinary reads. This stays bounded to one record, not its whole history.
-		err = tx.QueryRowContext(ctx, `SELECT s.revision,CASE WHEN length(CAST(s.record_json AS BLOB))<=? AND s.record_json=h.record_json THEN s.record_json ELSE NULL END,h.actor_id,h.worker_id,h.created_at FROM project_map_import_sources s LEFT JOIN project_map_import_history h ON h.project_id=s.project_id AND h.source_key=s.source_key AND h.revision=s.revision WHERE s.project_id=? AND s.source_key=?`, MaxImportRecordBytes, project, source).Scan(&rowRevision, &raw, &actor, &worker, &at)
+		err = tx.QueryRowContext(ctx, `SELECT s.revision,CASE WHEN length(CAST(s.record_json AS BLOB))<=? AND s.record_json=h.record_json AND NOT EXISTS (SELECT 1 FROM project_map_import_history newer WHERE newer.project_id=s.project_id AND newer.source_key=s.source_key AND newer.revision>s.revision) THEN s.record_json ELSE NULL END,h.actor_id,h.worker_id,h.created_at FROM project_map_import_sources s LEFT JOIN project_map_import_history h ON h.project_id=s.project_id AND h.source_key=s.source_key AND h.revision=s.revision WHERE s.project_id=? AND s.source_key=?`, MaxImportRecordBytes, project, source).Scan(&rowRevision, &raw, &actor, &worker, &at)
 	} else {
 		err = tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json ELSE NULL END,actor_id,worker_id,created_at FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?`, MaxImportRecordBytes, project, source, revision).Scan(&rowRevision, &raw, &actor, &worker, &at)
 	}
@@ -102,12 +102,26 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		return nil, 0, err
 	}
 	retainedTargetsMatch := retainedExists && sameImportDocument(retained.Document, doc)
+	retainedMappings := make(map[string]ImportMapping, len(retained.Mappings))
+	for _, mapping := range retained.Mappings {
+		retainedMappings[mapping.SourceKey] = mapping
+	}
 	plan := make([]ImportPlanItem, 0, len(doc.Entries))
 	conflicts := 0
 	for n, item := range doc.Entries {
 		m, exists, err := readImportMapping(ctx, tx, project, doc.Source.Key, item.SourceKey)
 		if err != nil {
 			return nil, 0, err
+		}
+		identity, known, err := readImportIdentity(ctx, tx, project, doc.Source.Key, item.SourceKey)
+		if err != nil {
+			return nil, 0, err
+		}
+		if known != exists || (known && identity != m.EntryID) {
+			return nil, 0, unavailable()
+		}
+		if expected, inLatest := retainedMappings[item.SourceKey]; inLatest && (!exists || m != expected) {
+			return nil, 0, unavailable()
 		}
 		p := ImportPlanItem{SourceKey: item.SourceKey, Action: "create", Reason: "new_source_item"}
 		if !exists {
@@ -169,18 +183,37 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 	}
 	return plan, conflicts, nil
 }
-func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scope, key string, doc ImportDocument) (json.RawMessage, error) {
+func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scope, key, previewSHA string, doc ImportDocument) (json.RawMessage, error) {
 	return store.Mutate(ctx, scope, core.Mutation{Operation: "map.import.apply", Target: doc.Source.Key, Key: key, Request: doc}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		current, exists, err := existingImportRecord(ctx, tx, scope.ProjectID, doc.Source.Key)
+		if err != nil {
+			return nil, err
+		}
+		fingerprint, err := importFingerprint(store.InstanceID(), scope, doc, current.Revision)
+		if err != nil {
+			return nil, err
+		}
+		previewMismatch := func() error {
+			return core.Fail("import_preview_mismatch", "The document, selected destination or source revision changed; preview again.", 409)
+		}
+		stale := fingerprint != previewSHA
+		if stale {
+			// Concurrent applications of the same preview may converge, but
+			// never overwrite newer provenance or an intervening revision.
+			if !exists || !sameImportDocument(current.Document, doc) {
+				return nil, previewMismatch()
+			}
+			prior, err := importFingerprint(store.InstanceID(), scope, doc, current.Revision-1)
+			if err != nil || prior != previewSHA {
+				return nil, previewMismatch()
+			}
+		}
 		plan, conflicts, err := planImport(ctx, tx, scope.ProjectID, doc)
 		if err != nil {
 			return nil, err
 		}
 		if conflicts != 0 {
 			return nil, &core.Error{Code: "map_import_conflict", Message: "Resolve the map import conflicts and preview again.", Status: 409, Details: map[string]any{"conflicts": conflicts}}
-		}
-		current, exists, err := existingImportRecord(ctx, tx, scope.ProjectID, doc.Source.Key)
-		if err != nil {
-			return nil, err
 		}
 		receipt := ImportReceipt{SourceKey: doc.Source.Key, Revision: current.Revision, Outcome: "unchanged"}
 		for _, p := range plan {
@@ -195,6 +228,9 @@ func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scop
 		}
 		if exists && receipt.Created == 0 && receipt.Updated == 0 && sameImportDocument(current.Document, doc) {
 			return receipt, nil
+		}
+		if stale {
+			return nil, previewMismatch()
 		}
 		if current.Revision == math.MaxInt64 {
 			return nil, invalid()
@@ -230,7 +266,12 @@ func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scop
 		if _, err = tx.ExecContext(ctx, `INSERT INTO project_map_import_history(project_id,source_key,revision,actor_id,worker_id,record_json,created_at) VALUES(?,?,?,?,?,?,?)`, scope.ProjectID, record.SourceKey, record.Revision, record.ActorID, record.WorkerID, string(raw), record.CreatedAt); err != nil {
 			return nil, err
 		}
-		for _, m := range record.Mappings {
+		for n, m := range record.Mappings {
+			if plan[n].Action == "create" {
+				if _, err = tx.ExecContext(ctx, insertImportIdentity, scope.ProjectID, record.SourceKey, m.SourceKey, m.EntryID); err != nil {
+					return nil, err
+				}
+			}
 			if _, err = tx.ExecContext(ctx, `INSERT INTO project_map_import_items(project_id,source_key,item_key,entry_id,entry_revision,source_revision) VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,source_key,item_key) DO UPDATE SET entry_id=excluded.entry_id,entry_revision=excluded.entry_revision,source_revision=excluded.source_revision`, scope.ProjectID, record.SourceKey, m.SourceKey, m.EntryID, m.EntryRevision, m.SourceRevision); err != nil {
 				return nil, err
 			}

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -333,6 +334,13 @@ func TestMultiProjectConnectorManagementReplayAndRetainedAdministrator(t *testin
 	s, _ := multiConnectorFixture(t, 3)
 	multiConnectorBind(t, s, 1, 0)
 	var scopes []Scope
+	checkReceiptProject := func(raw json.RawMessage, project string) {
+		t.Helper()
+		var fields map[string]string
+		if err := json.Unmarshal(raw, &fields); err != nil || fields["project_id"] != project {
+			t.Fatalf("receipt project = %q, want %q (decode: %v)", fields["project_id"], project, err)
+		}
+	}
 	mutation := Mutation{Operation: "test.connector.manage", Target: "settings", Key: "original-key", Request: "original"}
 	for i := range 2 {
 		scope, err := s.AdminScope(multiConnectorRequest(s, multiConnectorProject(i), "worker"))
@@ -340,11 +348,13 @@ func TestMultiProjectConnectorManagementReplayAndRetainedAdministrator(t *testin
 			t.Fatal(err)
 		}
 		scopes = append(scopes, scope)
-		if _, err := s.Mutate(t.Context(), scope, mutation, func(context.Context, *sql.Tx) (any, error) {
+		receipt, err := s.Mutate(t.Context(), scope, mutation, func(context.Context, *sql.Tx) (any, error) {
 			return map[string]string{"project_id": scope.ProjectID}, nil
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
+		checkReceiptProject(receipt, multiConnectorProject(i))
 	}
 	checkRetained := func(project, worker, code string) {
 		t.Helper()
@@ -381,9 +391,11 @@ func TestMultiProjectConnectorManagementReplayAndRetainedAdministrator(t *testin
 		return nil, nil
 	})
 	receiptCode(t, err, "forbidden")
-	if _, found, err := s.Replay(t.Context(), scopes[1], mutation); err != nil || !found {
+	replayed, found, err := s.Replay(t.Context(), scopes[1], mutation)
+	if err != nil || !found {
 		t.Fatal("another project's downgrade invalidated management replay", err)
 	}
+	checkReceiptProject(replayed, "project-01")
 	multiConnectorExec(t, s, `INSERT INTO worker_retirements VALUES('project-01','worker','2026-11-01T00:00:00Z','synthetic-actor')`)
 	checkRetained("project-01", "worker", "forbidden")
 	err = s.Read(t.Context(), scopes[1], func(context.Context, *sql.Tx) error { t.Fatal("retired manager invoked callback"); return nil })
@@ -452,6 +464,20 @@ func multiConnectorV4Fixture(t *testing.T) (*Store, string) {
 
 func TestMultiProjectConnectorV4MigrationPreservesHistoryAndCanonicalSchema(t *testing.T) {
 	old, dir := multiConnectorV4Fixture(t)
+	scope, err := old.Scope(multiConnectorRequest(old, "project-00", "worker"), "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = old.Mutate(t.Context(), scope, Mutation{Operation: "fixture.save", Target: "v4-history", Key: "v4-history"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		return struct{}{}, AppendEvent(ctx, tx, scope, "fixture.saved", "v4-history", 1, struct{}{})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var eventCount, receiptCount int
+	if err := old.DB().QueryRow(`SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM receipts)`).Scan(&eventCount, &receiptCount); err != nil || eventCount != 1 || receiptCount != 1 {
+		t.Fatalf("v4 history fixture: events=%d receipts=%d err=%v", eventCount, receiptCount, err)
+	}
 	queries := []string{
 		`SELECT * FROM connector_credentials ORDER BY credential_id,project_id`,
 		`SELECT * FROM credentials ORDER BY id`, `SELECT * FROM grants ORDER BY credential_id,project_id`,
@@ -499,6 +525,7 @@ func TestMultiProjectConnectorV4MigrationPreservesHistoryAndCanonicalSchema(t *t
 	r.Header.Set("Authorization", "Bearer synthetic-revoked-connector-token")
 	_, _, err = s.AuthenticateConnector(r)
 	receiptCode(t, err, "unauthorized")
+	multiConnectorExec(t, s, `INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('revoked','project-00',1,1)`)
 	if _, err := s.DB().Exec(`INSERT INTO connector_credentials VALUES('revoked','project-00','worker')`); err == nil {
 		t.Fatal("new insert guard permitted a revoked credential")
 	}
@@ -578,6 +605,20 @@ func TestMultiProjectConnectorV3UpgradesDirectlyToCompositeBindings(t *testing.T
 	defer s.Close()
 	multiConnectorBind(t, s, 1, 0)
 	if access := multiConnectorAccess(t, s); !access.MultiProject || len(access.Bindings) != 2 {
-		t.Fatal("pre-v4 schema did not upgrade directly to v5")
+		t.Fatal("pre-v4 schema did not upgrade directly to current")
+	}
+	scope, err := s.Scope(multiConnectorRequest(s, "project-00", "worker"), "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "v3-upgrade-receipt"
+	if _, err := s.Mutate(t.Context(), scope, Mutation{Operation: "fixture.save", Target: key, Key: key}, func(context.Context, *sql.Tx) (any, error) {
+		return struct{}{}, nil
+	}); err != nil {
+		t.Fatal("authentic v3 receipt layout cannot write after upgrade", err)
+	}
+	var created string
+	if err := s.DB().QueryRow("SELECT created_at FROM receipts WHERE key=?", key).Scan(&created); err != nil || created == "" {
+		t.Fatal("missing post-upgrade receipt timestamp", err)
 	}
 }

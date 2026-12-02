@@ -56,6 +56,17 @@ func validKind(kind string) bool {
 	return kind == "workstream" || kind == "return_point" || kind == "section"
 }
 func validateEditable(e Editable) error {
+	if err := validateEditableFields(e); err != nil {
+		return err
+	}
+	data, err := json.Marshal(e)
+	if err != nil || len(data) > maxEditableBytes {
+		return invalid()
+	}
+	return nil
+}
+
+func validateEditableFields(e Editable) error {
 	if !validKind(e.Kind) || e.Position < 0 || e.Position > 1000000 || !named(e.Title, 240) || !short(e.State, 240) || !text(e.Description, 8<<10) || !text(e.Where, 8<<10) || !text(e.Next, 8<<10) || !text(e.Trigger, 8<<10) || e.Phases == nil || e.Links == nil || len(e.Phases) > 64 || len(e.Links) > 12 {
 		return invalid()
 	}
@@ -74,10 +85,6 @@ func validateEditable(e Editable) error {
 		if !named(l.Label, 120) || len(l.URL) > 2048 || !utf8.ValidString(l.URL) || strings.IndexFunc(l.URL, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) >= 0 || err != nil || u == nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" {
 			return invalid()
 		}
-	}
-	data, err := json.Marshal(e)
-	if err != nil || len(data) > maxEditableBytes {
-		return invalid()
 	}
 	return nil
 }
@@ -192,6 +199,14 @@ func stringValue(v *string) string {
 }
 func boolValue(v *bool) bool { return v != nil && *v }
 func (r editableRequest) value() (Editable, error) {
+	value, err := r.fields()
+	if err != nil {
+		return Editable{}, err
+	}
+	return value, validateEditable(value)
+}
+
+func (r editableRequest) fields() (Editable, error) {
 	if r.Kind == nil || r.Title == nil {
 		return Editable{}, invalid()
 	}
@@ -211,7 +226,7 @@ func (r editableRequest) value() (Editable, error) {
 		}
 		e.Links = append(e.Links, Link{strings.TrimSpace(*l.Label), *l.URL})
 	}
-	return e, validateEditable(e)
+	return e, validateEditableFields(e)
 }
 
 type replaceRequest struct {

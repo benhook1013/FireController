@@ -125,6 +125,7 @@ func TestMapImportPreviewConservationNormalizationAndBinding(t *testing.T) {
 			request := projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}
 			path := f.importPath()
 			oldWorker := f.worker
+			defer func() { f.worker = oldWorker }()
 			switch change {
 			case "document":
 				request.Document.Source.Snapshot = "different"
@@ -139,7 +140,6 @@ func TestMapImportPreviewConservationNormalizationAndBinding(t *testing.T) {
 				status = 400
 			} // explicit worker admission precedes hash checks
 			expect(t, f.call("POST", path, f.admin, "changed-"+change, request), status)
-			f.worker = oldWorker
 		})
 	}
 	if !reflect.DeepEqual(before, f.importState()) {
@@ -216,7 +216,13 @@ func TestMapImportStableMappingProvenanceOmissionReplayAndHistory(t *testing.T) 
 	if len(page.Items) != 1 || page.Items[0].Revision != 2 || !page.HasMore || page.Cursor == "" || strings.Contains(history.Body.String(), "uncertainty") {
 		t.Fatal("history not compact")
 	}
-	expect(t, f.call("GET", f.importPath()+"s/selected-history/history?limit=1&cursor="+url.QueryEscape(page.Cursor), f.admin, "", nil), 200)
+	older := f.call("GET", f.importPath()+"s/selected-history/history?limit=1&cursor="+url.QueryEscape(page.Cursor), f.admin, "", nil)
+	expect(t, older, 200)
+	page = projectmap.Page[projectmap.ImportHistorySummary]{}
+	decode(t, older, &page)
+	if len(page.Items) != 1 || page.Items[0].Revision != 1 || page.HasMore || page.Cursor != "" {
+		t.Fatal("history did not advance", page)
+	}
 	if !reflect.DeepEqual(original, f.importRecord(1)) {
 		t.Fatal("historical source facts rewritten")
 	}

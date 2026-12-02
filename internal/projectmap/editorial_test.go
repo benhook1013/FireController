@@ -43,7 +43,10 @@ func TestMapEditorialPagesFullBodiesAndReadConservation(t *testing.T) {
 	}
 	var actual []projectmap.Entry
 	cursor := ""
-	for {
+	for requests := 1; ; requests++ {
+		if requests > 4 {
+			t.Fatal("editorial list exceeded four pages")
+		}
 		query := "?limit=2"
 		if cursor != "" {
 			query += "&cursor=" + url.QueryEscape(cursor)
@@ -61,6 +64,9 @@ func TestMapEditorialPagesFullBodiesAndReadConservation(t *testing.T) {
 				t.Fatal(page)
 			}
 			break
+		}
+		if page.Cursor == "" || page.Cursor == cursor {
+			t.Fatal("editorial cursor did not advance")
 		}
 		cursor = page.Cursor
 	}

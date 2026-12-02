@@ -13,7 +13,10 @@ import (
 
 func TestMapPartialUpdatePreservesContentHistoryAndReplay(t *testing.T) {
 	f := setup(t)
-	original := f.create("original", workstream())
+	initial := workstream()
+	initial.Archived = true
+	initial.Position = 17
+	original := f.create("original", initial)
 	before := f.read(original.ID)
 	path := f.base() + "/" + original.ID
 	patch := func(key string, rev int64, changes any) *httptest.ResponseRecorder {
@@ -45,7 +48,7 @@ func TestMapPartialUpdatePreservesContentHistoryAndReplay(t *testing.T) {
 	clear := patch("clear", 2, map[string]any{"description": "", "links": []any{}, "position": 0, "archived": false})
 	expect(t, clear, 200)
 	current = f.read(original.ID)
-	if current.Description != "" || len(current.Links) != 0 || len(current.Phases) != 2 || current.State != "proof complete" || current.Revision != 3 {
+	if current.Archived || current.Position != 0 || current.Description != "" || len(current.Links) != 0 || len(current.Phases) != 2 || current.State != "proof complete" || current.Revision != 3 {
 		t.Fatal(current)
 	}
 	counts = f.counts()
@@ -109,7 +112,14 @@ func TestMapPartialUpdateStrictRefusalsScopeAndPhaseRetention(t *testing.T) {
 	expect(t, f.call("PATCH", path, f.reader, "read-only", body), 403)
 	// Existing and absent foreign IDs have the same scoped not-found result.
 	foreign := "/api/v1/projects/" + f.other + "/map/entries/" + created.ID
-	expect(t, f.call("PATCH", foreign, f.admin, "foreign", body), 404)
+	oldWorker := f.worker
+	f.worker = ""
+	foreignResponse := f.call("PATCH", foreign, f.admin, "foreign", body)
+	f.worker = oldWorker
+	expect(t, foreignResponse, 404)
+	if !strings.Contains(foreignResponse.Body.String(), "The selected record is unavailable in this project.") {
+		t.Fatal(foreignResponse.Body.String())
+	}
 	expect(t, f.call("PATCH", f.base()+"/map_entry_"+strings.Repeat("a", 32), f.token, "absent", body), 404)
 	if !reflect.DeepEqual(before, f.counts()) {
 		t.Fatal("refusals mutated state")

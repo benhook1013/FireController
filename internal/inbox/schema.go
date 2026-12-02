@@ -46,11 +46,16 @@ CREATE TABLE IF NOT EXISTS inbox_recipient_state (
 	`CREATE INDEX IF NOT EXISTS inbox_recipient_page ON inbox_messages(project_id,recipient_worker_id,sequence)`,
 	`CREATE INDEX IF NOT EXISTS inbox_conversation_page ON inbox_messages(project_id,conversation_id,sequence)`}
 
+const senderPageIndexSQL = `CREATE INDEX inbox_sender_page ON inbox_messages(project_id,sender_worker_id,sequence)`
+
 // SchemaSQL retains the exact supported bundle layouts; reads never upgrade them.
 func SchemaSQL(version int) []string {
 	out := append([]string(nil), schemaOne...)
-	if version == 2 {
+	if version >= 2 {
 		out[1] = strings.Replace(out[1], "sender_worker_id TEXT NOT NULL,", "sender_worker_id TEXT,\n origin_kind TEXT NOT NULL DEFAULT 'worker' CHECK((origin_kind='worker' AND sender_worker_id IS NOT NULL) OR (origin_kind='controller' AND sender_worker_id IS NULL AND reply_to_message_id IS NULL)),", 1)
+	}
+	if version == 3 {
+		out = append(out, senderPageIndexSQL)
 	}
 	return out
 }
@@ -81,7 +86,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		"DROP INDEX inbox_migration_root_fk",
 		"DROP INDEX inbox_migration_next_reply_fk",
 	}
-	return store.EnsureSchemaWithBackfill(ctx, "inbox", [][]string{schemaOne, migration}, func(ctx context.Context, conn *sql.Conn) error {
+	return store.EnsureSchemaWithBackfill(ctx, "inbox", [][]string{schemaOne, migration, {senderPageIndexSQL}}, func(ctx context.Context, conn *sql.Conn) error {
 		// DROP/rebuild can leave SQLite's deferred violation counter pending
 		// even after all same-ID parents have been restored. Check the actual
 		// complete graph before restoring ordinary FK enforcement and commit.

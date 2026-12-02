@@ -59,7 +59,12 @@ func previewPreparedImport(store *core.Store) http.HandlerFunc {
 			}
 			out.Ready = out.Conflicts == 0
 			if out.Ready {
-				out.PreviewSHA256, err = importFingerprint(store.InstanceID(), scope, doc)
+				current, _, err := existingImportRecord(ctx, tx, scope.ProjectID, doc.Source.Key)
+				if err != nil {
+					return err
+				}
+				out.PreviewSHA256, err = importFingerprint(store.InstanceID(), scope, doc, current.Revision)
+				return err
 			}
 			return err
 		})
@@ -86,21 +91,12 @@ func applyImportHTTP(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		fingerprint, err := importFingerprint(store.InstanceID(), scope, doc)
-		if err != nil {
-			core.WriteError(w, err)
-			return
-		}
-		if fingerprint != req.PreviewSHA256 {
-			core.WriteError(w, core.Fail("import_preview_mismatch", "The document or selected destination changed; preview again.", 409))
-			return
-		}
 		key, err := core.IdempotencyKey(r, "idempotency_key_required")
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
-		result, err := applyPreparedImport(r.Context(), store, scope, key, doc)
+		result, err := applyPreparedImport(r.Context(), store, scope, key, req.PreviewSHA256, doc)
 		respond(w, json.RawMessage(result), err, 200)
 	}
 }

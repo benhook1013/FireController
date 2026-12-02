@@ -20,11 +20,10 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 		t.Fatalf("reader pool = %d, want %d", got, ReaderPoolSize)
 	}
 	var logs bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	defer slog.SetDefault(previous)
+	setTestDefaultLogger(t, slog.New(slog.NewTextHandler(&logs, nil)))
 
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	report := &readerPoolReport{}
 	start := time.Now()
 	report.observe(ctx, store.db, start)
@@ -41,6 +40,7 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 			t.Fatal(err)
 		}
 		conns = append(conns, conn)
+		t.Cleanup(func() { _ = conn.Close() })
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -51,16 +51,32 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 		done <- err
 	}()
 	for store.db.Stats().WaitCount == 0 {
-		time.Sleep(time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Fatal("connection acquisition never entered the wait queue")
+		case <-time.After(time.Millisecond):
+		}
 	}
+	report.observe(ctx, store.db, start.Add(4*readerPoolReportWindow))
+	if !strings.Contains(logs.String(), "waits=1 wait_ms_total=0") {
+		t.Fatalf("missing wait-start report: %s", logs.String())
+	}
+	logs.Reset()
+	// WaitDuration advances on release, after the wait count was reported.
+	time.Sleep(2 * time.Millisecond)
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	report.observe(ctx, store.db, start.Add(4*readerPoolReportWindow))
-	if !strings.Contains(logs.String(), "SQLite reader pool waits") || !strings.Contains(logs.String(), "waits=1") {
-		t.Fatalf("missing wait report: %s", logs.String())
+	report.observe(ctx, store.db, start.Add(6*readerPoolReportWindow))
+	if !strings.Contains(logs.String(), "waits=0 wait_ms_total=") || store.db.Stats().WaitDuration < time.Millisecond {
+		t.Fatalf("missing completed duration in a later window: %s", logs.String())
+	}
+	logs.Reset()
+	report.observe(ctx, store.db, start.Add(8*readerPoolReportWindow))
+	if logs.Len() != 0 {
+		t.Fatalf("reported the same wait duration again: %s", logs.String())
 	}
 }

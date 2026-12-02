@@ -52,15 +52,24 @@ func TestMapImportStrictInputAuthorityAndNormalizedWireBounds(t *testing.T) {
 		"credential_reference": func(d *projectmap.ImportDocument) {
 			d.Entries[0].Provenance.References = []string{"https://user:secret@example.invalid/"}
 		},
-		"reference_count": func(d *projectmap.ImportDocument) { d.Entries[0].Provenance.References = make([]string, 21) },
-		"duplicate_item":  func(d *projectmap.ImportDocument) { d.Entries = append(d.Entries, d.Entries[0]) },
-		"utc_lower_year":  func(d *projectmap.ImportDocument) { d.Source.CollectedAt = "0001-01-01T00:30:00+01:00" },
-		"utc_upper_year":  func(d *projectmap.ImportDocument) { d.Source.CollectedAt = "9999-12-31T23:30:00-01:00" },
+		"reference_count": func(d *projectmap.ImportDocument) {
+			d.Entries[0].Provenance.References = make([]string, 21)
+			for n := range d.Entries[0].Provenance.References {
+				d.Entries[0].Provenance.References[n] = fmt.Sprintf("https://example.com/reference/%d", n)
+			}
+		},
+		"duplicate_item": func(d *projectmap.ImportDocument) { d.Entries = append(d.Entries, d.Entries[0]) },
+		"utc_lower_year": func(d *projectmap.ImportDocument) { d.Source.CollectedAt = "0001-01-01T00:30:00+01:00" },
+		"utc_upper_year": func(d *projectmap.ImportDocument) { d.Source.CollectedAt = "9999-12-31T23:30:00-01:00" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := importDocument()
 			change(&d)
 			expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", d), 400)
+			if name == "reference_count" {
+				d.Entries[0].Provenance.References = d.Entries[0].Provenance.References[:20]
+				expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", d), 200)
+			}
 		})
 	}
 	for _, token := range []string{"", f.reader, f.token} {
@@ -174,7 +183,7 @@ func TestMapImportMigratesActualVersionOneWithoutChangingExistingMap(t *testing.
 		t.Fatal(err)
 	}
 	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "3" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "4" {
 		t.Fatal("migration version", version, err)
 	}
 	if !reflect.DeepEqual(before, f.read(created.ID)) {
@@ -224,5 +233,40 @@ func TestMapImportConcurrentNewKeysCreateOnlyOneSourceMapping(t *testing.T) {
 	}
 	if err := f.validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMapImportPreviewBindsSourceRevisionAndKeepsOriginalReplay(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	doc.Entries[0].Entry.Position = 17
+	first := f.previewImport(doc)
+	if first.Document.Entries[0].Entry.Position != 17 {
+		t.Fatal("preview lost position")
+	}
+	receipt := f.applyImport(first, "original-positioned-import")
+	record := f.importRecord(0)
+	if receipt.Revision != 1 || f.read(record.Mappings[0].EntryID).Position != 17 {
+		t.Fatal("apply lost position", receipt)
+	}
+
+	olderDoc := importDocument()
+	olderDoc.Source.Snapshot = "older preview"
+	olderDoc.Entries[0].Entry.Position = 17
+	newerDoc := importDocument()
+	newerDoc.Source.Snapshot = "newer provenance"
+	newerDoc.Entries[0].Entry.Position = 17
+	older := f.previewImport(olderDoc)
+	newer := f.previewImport(newerDoc)
+	if next := f.applyImport(newer, "newer-provenance"); next.Revision != 2 || next.Created != 0 || next.Updated != 0 {
+		t.Fatal("provenance-only refresh changed map content", next)
+	}
+	rejected := f.call("POST", f.importPath(), f.admin, "stale-source-preview", projectmap.ImportApplyRequest{Document: older.Document, PreviewSHA256: older.PreviewSHA256})
+	expect(t, rejected, 409)
+	if !strings.Contains(rejected.Body.String(), "import_preview_mismatch") {
+		t.Fatal(rejected.Body.String())
+	}
+	if f.importRecord(0).Document.Source.Snapshot != newerDoc.Source.Snapshot || f.applyImport(first, "original-positioned-import") != receipt {
+		t.Fatal("stale preview changed history or broke original replay")
 	}
 }
