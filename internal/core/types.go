@@ -24,6 +24,7 @@ type Scope struct {
 	sessionProject   string
 	sessionManage    bool
 	clientSession    string
+	workerContact    *workerContactRegistration
 }
 
 type Mutation struct {

@@ -20,7 +20,11 @@ type workerContactEntry struct {
 	lastSeen time.Time
 	attached int
 }
-type workerContactRegistration struct{ stop func() bool }
+type workerContactRegistration struct {
+	key      workerContactKey
+	lifetime context.Context
+	stop     func() bool
+}
 
 type workerContactState struct {
 	mu                 sync.Mutex
@@ -77,21 +81,21 @@ func (p *workerContactState) expire(now time.Time) {
 
 // Admission only follows successful authentication and current project/worker
 // authorization. A capacity refusal never refuses the actual coordination call.
-func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) {
+func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerContactRegistration {
 	key, ok := contactKey(scope)
 	if !ok || ctx.Err() != nil || ctx.Done() == nil {
-		return
+		return nil
 	}
 	p := &s.workerContact
 	p.mu.Lock()
 	if p.closed || ctx.Err() != nil {
 		p.mu.Unlock()
-		return
+		return nil
 	}
 	if len(p.registrations) >= workerContactRegistrationLimit {
 		p.incomplete = true
 		p.mu.Unlock()
-		return
+		return nil
 	}
 	now := time.Now()
 	p.expire(now)
@@ -113,7 +117,7 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) {
 			if candidate == nil {
 				p.incomplete = true
 				p.mu.Unlock()
-				return
+				return nil
 			}
 			// Inactive keys contribute only their worker's latest contact, not
 			// an exported connection count. Preserve completeness if that same
@@ -138,7 +142,7 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) {
 	}
 	entry.lastSeen = now
 	entry.attached++
-	reg := &workerContactRegistration{}
+	reg := &workerContactRegistration{key: key, lifetime: ctx}
 	p.registrations[reg] = struct{}{}
 	reg.stop = context.AfterFunc(ctx, func() {
 		p.mu.Lock()
@@ -147,6 +151,7 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) {
 		p.releaseLocked(key, entry)
 	})
 	p.mu.Unlock()
+	return reg
 }
 
 func (p *workerContactState) release(key workerContactKey, entry *workerContactEntry) {
@@ -165,13 +170,19 @@ func (p *workerContactState) releaseLocked(key workerContactKey, entry *workerCo
 }
 
 func (s *Store) touchWorkerContact(scope Scope) {
+	reg := scope.workerContact
 	key, ok := contactKey(scope)
-	if !ok {
+	if !ok || reg == nil || reg.key != key {
 		return
 	}
 	p := &s.workerContact
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	// Sharing a contact key does not share a request lifetime. In particular,
+	// a replacement request cannot make a delayed delivery from an old one live.
+	if _, live := p.registrations[reg]; !live || reg.lifetime.Err() != nil {
+		return
+	}
 	if entry := p.entries[key]; entry != nil && entry.attached > 0 {
 		entry.lastSeen = time.Now()
 	}
@@ -260,6 +271,9 @@ func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []strin
 	p := &s.workerContact
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return WorkerPresence{}, Fail("overloaded", "Worker presence is unavailable while the service is closing.", 503)
+	}
 	now := time.Now()
 	p.expire(now)
 	result := WorkerPresence{ProjectID: scope.ProjectID, EvaluatedAt: now.UTC(), ObservedSince: p.since.UTC(), Complete: !p.incomplete, Items: make([]WorkerPresenceItem, len(ids))}
