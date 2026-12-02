@@ -188,3 +188,42 @@ func TestSubagentRecordPreservesCompletePRFacts(t *testing.T) {
 		t.Fatal("report replaced PR facts", w.Code, w.Body.String())
 	}
 }
+
+func TestSubagentReportFollowsPullThroughDeliveryPlacement(t *testing.T) {
+	f := newAPIFixture(t)
+	token := subagentWriter(t, f)
+	base := importBase(f) + "/subagent-reports"
+	created := subagentRecord(t, f, token, base, "independent-report", subagentInput())
+	reportPath := base + "/" + created.ID
+	initial := subagentRead(t, f, f.readToken, reportPath)
+	p := samplePull(7, "Delivery metadata")
+	p.Runs = []RunInput{{SourceRunID: "delivery-retained", Channel: "cli", Scope: "delivery observation", Outcome: "unknown"}}
+	queued := reviewRequest(created.Revision, []PullInput{p})
+	f.observe(t, queued, "delivery-select")
+	assertReport := func(wantRuns int64, wantSelected bool) {
+		t.Helper()
+		got := subagentRead(t, f, f.readToken, reportPath)
+		if !reflect.DeepEqual(got, initial) {
+			t.Fatal("Delivery placement changed independent review", got)
+		}
+		var selected bool
+		var runs int64
+		if err := f.store.DB().QueryRow(`SELECT v.delivery_selected,v.run_count FROM review_current_pulls c JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision WHERE c.project_id=? AND c.number=7`, f.project).Scan(&selected, &runs); err != nil || selected != wantSelected || runs != wantRuns {
+			t.Fatalf("Delivery=%v runs=%d, want %v and %d, err=%v", selected, runs, wantSelected, wantRuns, err)
+		}
+		assertCurrentSummaryReduction(t, f, 7)
+	}
+	assertReport(2, true)
+	retired := reviewRequest(created.Revision+1, nil)
+	retired.Retired = []RetiredPull{{Number: 7, Reason: "superseded"}}
+	f.observe(t, retired, "delivery-retire")
+	assertReport(1, false)
+	update := SubagentUpdateRequest{ExpectedRevision: &initial.Revision, Decisions: []SubagentDecisionInput{{Finding: 0, Disposition: "rejected", Reason: "Verified existing coverage"}}, Finalize: true}
+	w := f.call(http.MethodPost, reportPath+"/updates", token, "adjudicate-retired-report", update)
+	if w.Code != http.StatusOK {
+		t.Fatalf("retired Delivery pull's report cannot be updated: %d %s", w.Code, w.Body.String())
+	}
+	if got := subagentRead(t, f, f.readToken, reportPath); !got.Run.Finalized || got.Findings[0].Disposition != "rejected" {
+		t.Fatal("independent report adjudication did not survive retirement", got)
+	}
+}
