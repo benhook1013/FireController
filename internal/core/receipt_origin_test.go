@@ -136,7 +136,9 @@ func TestReceiptOriginMigratesV1BytesAndInactiveProvenance(t *testing.T) {
 			if err := old.Close(); err != nil {
 				t.Fatal(err)
 			}
+			started := time.Now()
 			s, err := Open(t.Context(), dir)
+			finished := time.Now()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -154,8 +156,12 @@ func TestReceiptOriginMigratesV1BytesAndInactiveProvenance(t *testing.T) {
 				t.Fatal("base version not advanced")
 			}
 			stamps := receiptRows(t, s.DB(), `SELECT DISTINCT created_at FROM receipts`)
-			if len(stamps) != 1 || len(stamps[0][0]) != len(ReceiptTimestamp(time.Now())) {
+			if len(stamps) != 1 {
 				t.Fatalf("existing v1 receipt timestamps not backfilled once: %v", stamps)
+			}
+			at, err := time.Parse(time.RFC3339Nano, stamps[0][0])
+			if err != nil || ReceiptTimestamp(at) != stamps[0][0] || at.Before(started) || at.After(finished) {
+				t.Fatalf("migration timestamp %q outside [%v, %v] or noncanonical: %v", stamps[0][0], started, finished, err)
 			}
 			for i, q := range queries {
 				if !reflect.DeepEqual(receiptRows(t, s.DB(), q), unchanged[i]) {
@@ -313,5 +319,36 @@ func TestReceiptOriginInvalidRestoreAndSQLFailureRollBack(t *testing.T) {
 				t.Fatal("failed migration advanced base version")
 			}
 		})
+	}
+}
+
+func TestNegativeBaseSchemaVersionLeavesPredecessorUnchanged(t *testing.T) {
+	dir, old, _, _ := receiptLegacyFixture(t)
+	queries := []string{`SELECT sql FROM sqlite_schema WHERE type='table' AND name='receipts'`, `SELECT * FROM receipts ORDER BY key`, `PRAGMA user_version`}
+	if _, err := old.DB().Exec(`PRAGMA user_version=-1`); err != nil {
+		t.Fatal(err)
+	}
+	want := make([][][]string, len(queries))
+	for i, query := range queries {
+		want[i] = receiptRows(t, old.DB(), query)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := Open(t.Context(), dir)
+	if err == nil {
+		opened.Close()
+		t.Fatal("opened predecessor with an invalid version")
+	}
+	receiptCode(t, err, "schema_unsupported")
+	db, err := sql.Open("sqlite", filepath.Join(dir, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for i, query := range queries {
+		if got := receiptRows(t, db, query); !reflect.DeepEqual(got, want[i]) {
+			t.Fatalf("rejected version changed predecessor state through %s: %v", query, got)
+		}
 	}
 }

@@ -7,10 +7,15 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestMutationContentionLeavesFullBoundedTransactionBudget(t *testing.T) {
+	synctest.Test(t, testMutationContentionLeavesFullBoundedTransactionBudget)
+}
+
+func testMutationContentionLeavesFullBoundedTransactionBudget(t *testing.T) {
 	s, scope, _ := streamFixture(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	backgroundDone := make(chan error, 1)
@@ -76,6 +81,7 @@ func TestMutationContentionLeavesFullBoundedTransactionBudget(t *testing.T) {
 		close(release)
 		t.Fatal("mutation did not enter writer admission")
 	}
+	synctest.Wait()
 	time.Sleep(1200 * time.Millisecond)
 	close(release)
 	if err := <-backgroundDone; err != nil {
@@ -109,112 +115,116 @@ func (ctx *admissionObservedContext) Done() <-chan struct{} {
 func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) {
 	for _, stop := range []string{"expired", "cancelled-admission", "deadline-after-admission", "cancelled-apply"} {
 		t.Run(stop, func(t *testing.T) {
-			s, scope, _ := streamFixture(t)
-			var ctx context.Context
-			var cancel context.CancelFunc
-			if stop == "expired" {
-				ctx, cancel = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
-			} else if stop == "cancelled-admission" || stop == "cancelled-apply" {
-				ctx, cancel = context.WithCancel(t.Context())
-			} else {
-				ctx, cancel = context.WithTimeout(t.Context(), 1500*time.Millisecond)
-			}
-			defer cancel()
-			if stop == "cancelled-admission" || stop == "deadline-after-admission" {
-				s.admission <- struct{}{}
-			}
-			var admissionEntered chan struct{}
-			if stop == "cancelled-admission" || stop == "deadline-after-admission" {
-				admissionEntered = make(chan struct{})
-				ctx = &admissionObservedContext{Context: ctx, entered: admissionEntered}
-			}
-			entered := make(chan struct{})
-			var calls int
-			done := make(chan error, 1)
-			go func() {
-				_, err := s.Mutate(ctx, scope, Mutation{Operation: "parent.save", Target: "probe", Key: "parent-bound"}, func(work context.Context, tx *sql.Tx) (any, error) {
-					calls++
-					parentDeadline, hasParentDeadline := ctx.Deadline()
-					workDeadline, ok := work.Deadline()
-					if !ok || hasParentDeadline && !workDeadline.Equal(parentDeadline) {
-						return nil, errors.New("transaction extended its parent deadline")
-					}
-					if _, err := tx.ExecContext(work, `INSERT INTO metadata(key,value) VALUES('parent-result','must-roll-back')`); err != nil {
-						return nil, err
-					}
-					close(entered)
-					<-work.Done()
-					return nil, work.Err()
-				})
-				done <- err
-			}()
-			switch stop {
-			case "cancelled-admission":
-				select {
-				case <-admissionEntered:
-					cancel()
-				case err := <-done:
-					t.Fatal("mutation returned before setting up writer admission", err)
-				case <-time.After(time.Second):
-					t.Fatal("mutation did not reach writer admission")
+			synctest.Test(t, func(t *testing.T) {
+				s, scope, _ := streamFixture(t)
+				var ctx context.Context
+				var cancel context.CancelFunc
+				if stop == "expired" {
+					ctx, cancel = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+				} else if stop == "cancelled-admission" || stop == "cancelled-apply" {
+					ctx, cancel = context.WithCancel(t.Context())
+				} else {
+					ctx, cancel = context.WithTimeout(t.Context(), 1500*time.Millisecond)
 				}
-			case "deadline-after-admission":
-				select {
-				case <-admissionEntered:
-					<-s.admission
-				case err := <-done:
-					t.Fatal("mutation returned before attempting writer admission", err)
-				case <-time.After(time.Second):
-					t.Fatal("mutation did not reach writer admission")
+				defer cancel()
+				if stop == "cancelled-admission" {
+					s.admission <- struct{}{}
 				}
-			case "cancelled-apply":
+				var admissionEntered chan struct{}
+				if stop == "cancelled-admission" {
+					admissionEntered = make(chan struct{})
+					ctx = &admissionObservedContext{Context: ctx, entered: admissionEntered}
+				}
+				entered := make(chan struct{})
+				var calls int
+				done := make(chan error, 1)
+				go func() {
+					_, err := s.Mutate(ctx, scope, Mutation{Operation: "parent.save", Target: "probe", Key: "parent-bound"}, func(work context.Context, tx *sql.Tx) (any, error) {
+						calls++
+						parentDeadline, hasParentDeadline := ctx.Deadline()
+						workDeadline, ok := work.Deadline()
+						if !ok || hasParentDeadline && !workDeadline.Equal(parentDeadline) {
+							return nil, errors.New("transaction extended its parent deadline")
+						}
+						if _, err := tx.ExecContext(work, `INSERT INTO metadata(key,value) VALUES('parent-result','must-roll-back')`); err != nil {
+							return nil, err
+						}
+						close(entered)
+						<-work.Done()
+						return nil, work.Err()
+					})
+					done <- err
+				}()
+				switch stop {
+				case "cancelled-admission":
+					select {
+					case <-admissionEntered:
+						cancel()
+					case err := <-done:
+						t.Fatal("mutation returned before setting up writer admission", err)
+					case <-time.After(time.Second):
+						t.Fatal("mutation did not reach writer admission")
+					}
+				case "deadline-after-admission":
+					select {
+					case <-entered:
+						// Fake time advances only after all goroutines are blocked.
+						// Exceed the confirmed parent budget while apply is waiting.
+						time.Sleep(1500 * time.Millisecond)
+					case err := <-done:
+						t.Fatal("mutation returned before entering apply", err)
+					case <-time.After(writeTimeout + time.Second):
+						t.Fatal("mutation did not enter apply before the watchdog")
+					}
+				case "cancelled-apply":
+					select {
+					case <-entered:
+						cancel()
+					case err := <-done:
+						t.Fatal("mutation returned before entering apply", err)
+					case <-time.After(writeTimeout + time.Second):
+						t.Fatal("mutation did not enter apply before the watchdog")
+					}
+				}
+				var err error
 				select {
-				case <-entered:
-					cancel()
-				case err := <-done:
-					t.Fatal("mutation returned before entering apply", err)
+				case err = <-done:
 				case <-time.After(writeTimeout + time.Second):
-					t.Fatal("mutation did not enter apply before the watchdog")
+					t.Fatal("mutation result did not reach the watchdog")
 				}
-			}
-			var err error
-			select {
-			case err = <-done:
-			case <-time.After(writeTimeout + time.Second):
-				t.Fatal("mutation result did not reach the watchdog")
-			}
-			if stop == "cancelled-admission" {
-				<-s.admission
-			}
-			var failure *Error
-			if !errors.As(err, &failure) || failure.Code != "overloaded" {
-				t.Fatal("parent boundary lost its classified refusal", err)
-			}
-			if stop == "cancelled-admission" {
-				var observation *mutationOverload
-				if !errors.As(err, &observation) || observation.stage != "writer_admission" || observation.cause != "canceled" {
-					t.Fatal("mutation did not observe cancellation in writer admission", err)
+				if stop == "cancelled-admission" {
+					<-s.admission
 				}
-			}
-			if stop == "deadline-after-admission" {
-				var observation *mutationOverload
-				if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "deadline" || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					t.Fatal("parent deadline was not observed in apply", err)
+				var failure *Error
+				if !errors.As(err, &failure) || failure.Code != "overloaded" {
+					t.Fatal("parent boundary lost its classified refusal", err)
 				}
-			}
-			if stop == "cancelled-apply" {
-				var observation *mutationOverload
-				if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "canceled" {
-					t.Fatal("explicit apply cancellation was not observed", err)
+				if stop == "cancelled-admission" {
+					var observation *mutationOverload
+					if !errors.As(err, &observation) || observation.stage != "writer_admission" || observation.cause != "canceled" {
+						t.Fatal("mutation did not observe cancellation in writer admission", err)
+					}
 				}
-			}
-			if (stop == "expired" || stop == "cancelled-admission") && calls != 0 || (stop == "deadline-after-admission" || stop == "cancelled-apply") && calls != 1 {
-				t.Fatal("parent cancellation ran or skipped wrong transaction phase", stop, calls)
-			}
-			var changes int
-			if err := s.DB().QueryRow(`SELECT (SELECT count(*) FROM metadata WHERE key='parent-result')+(SELECT count(*) FROM receipts)`).Scan(&changes); err != nil || changes != 0 {
-				t.Fatal("parent interruption committed partial effects", changes, err)
-			}
+				if stop == "deadline-after-admission" {
+					var observation *mutationOverload
+					if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "deadline" || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						t.Fatal("parent deadline was not observed in apply", err)
+					}
+				}
+				if stop == "cancelled-apply" {
+					var observation *mutationOverload
+					if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "canceled" {
+						t.Fatal("explicit apply cancellation was not observed", err)
+					}
+				}
+				if (stop == "expired" || stop == "cancelled-admission") && calls != 0 || (stop == "deadline-after-admission" || stop == "cancelled-apply") && calls != 1 {
+					t.Fatal("parent cancellation ran or skipped wrong transaction phase", stop, calls)
+				}
+				var changes int
+				if err := s.DB().QueryRow(`SELECT (SELECT count(*) FROM metadata WHERE key='parent-result')+(SELECT count(*) FROM receipts)`).Scan(&changes); err != nil || changes != 0 {
+					t.Fatal("parent interruption committed partial effects", changes, err)
+				}
+			})
 		})
 	}
 }
@@ -276,5 +286,26 @@ func TestMutationTransactionDeadlineRollsBackAndRetainsSameKeyRecovery(t *testin
 	replayed, err := s.Mutate(t.Context(), scope, mutation, apply)
 	if err != nil || !bytes.Equal(first, replayed) || calls != 2 {
 		t.Fatal("recovery/replay duplicated effect", calls, err)
+	}
+}
+
+type unpublishedAdmissionDeadline struct {
+	context.Context
+	deadline time.Time
+}
+
+func (ctx unpublishedAdmissionDeadline) Deadline() (time.Time, bool) { return ctx.deadline, true }
+
+func TestMutationAdmissionDeadlineWinsBeforeTimerCallback(t *testing.T) {
+	now := time.Now()
+	ctx := unpublishedAdmissionDeadline{t.Context(), now}
+	if ctx.Err() != nil {
+		t.Fatal("test requires cancellation not to have been published")
+	}
+	if err := mutationAdmissionError(ctx, now.Add(-time.Nanosecond)); err != nil {
+		t.Fatalf("unexpired admission was refused: %v", err)
+	}
+	if err := mutationAdmissionError(ctx, now); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("elapsed admission received another budget: %v", err)
 	}
 }

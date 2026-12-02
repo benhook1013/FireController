@@ -53,6 +53,9 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 			if _, err := db.Exec(`INSERT INTO metadata VALUES ('instance_id','instance-test'),('signing_key',?);
 				INSERT INTO projects VALUES('project-a','A',1,'owner/a');
 				INSERT INTO workers VALUES('project-a','worker-old','Gameplay');
+				INSERT INTO credentials VALUES('connector-old','principal-old','fixture-token-hash',0,0);
+				INSERT INTO grants VALUES('connector-old','project-a',1,0);
+				INSERT INTO connector_credentials VALUES('connector-old','project-a','worker-old');
 				CREATE TABLE worker_reference(project_id TEXT, worker_id TEXT, FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id) ON DELETE CASCADE);
 				INSERT INTO worker_reference VALUES('project-a','worker-old');
 				CREATE TRIGGER verify_worker_reference BEFORE INSERT ON worker_reference
@@ -92,6 +95,10 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 				if err := db.QueryRow(`SELECT name FROM workers WHERE id='worker-old'`).Scan(&name); err != nil || name != "Gameplay" {
 					t.Fatalf("failed migration changed original worker: %q %v", name, err)
 				}
+				var definition string
+				if err := db.QueryRow(`SELECT sql FROM sqlite_schema WHERE type='table' AND name='workers'`).Scan(&definition); err != nil || definition != predecessorWorkerTable {
+					t.Fatalf("failed migration changed original v5 schema: %q %v", definition, err)
+				}
 				return
 			}
 			if err != nil {
@@ -101,6 +108,9 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 			var id, name string
 			if err := store.DB().QueryRow(`SELECT r.worker_id,w.name FROM worker_reference r JOIN workers w ON (w.project_id,w.id)=(r.project_id,r.worker_id)`).Scan(&id, &name); err != nil || id != "worker-old" || name != "Gameplay" {
 				t.Fatalf("retained worker or reference changed: %q %q %v", id, name, err)
+			}
+			if err := store.DB().QueryRow(`SELECT c.worker_id,w.name FROM connector_credentials c JOIN workers w ON (w.project_id,w.id)=(c.project_id,c.worker_id) WHERE c.credential_id='connector-old'`).Scan(&id, &name); err != nil || id != "worker-old" || name != "Gameplay" {
+				t.Fatalf("existing v5 connector binding no longer resolves: %q %q %v", id, name, err)
 			}
 			var version, foreignKeys int
 			if err := store.writer.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 6 {

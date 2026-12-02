@@ -185,6 +185,7 @@ func TestProjectAutomationScopeReauthorizesAtNormalStoreBoundaries(t *testing.T)
 	for _, tc := range []struct{ query, reset, code string }{
 		{`UPDATE grants SET can_write=0,can_manage=0 WHERE credential_id='credential'`, `UPDATE grants SET can_write=1,can_manage=1 WHERE credential_id='credential'`, "forbidden"},
 		{`UPDATE credentials SET revoked=1 WHERE id='credential'`, `UPDATE credentials SET revoked=0 WHERE id='credential'`, "unauthorized"},
+		{`INSERT INTO worker_retirements VALUES('project','worker','2026-11-01T00:00:00Z','synthetic-actor')`, `DELETE FROM worker_retirements WHERE project_id='project' AND worker_id='worker'`, "worker_retired"},
 	} {
 		if _, err := s.DB().Exec(tc.query); err != nil {
 			t.Fatal(err)

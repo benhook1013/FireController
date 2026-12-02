@@ -42,12 +42,22 @@ func TestPublicationRequiresManagementAtServiceBoundary(t *testing.T) {
 	for _, permission := range []string{"read", "write"} {
 		t.Run(permission, func(t *testing.T) {
 			f := newPublicationFixture(t)
-			if permission == "read" {
-				if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=0 WHERE project_id=?`, f.project); err != nil {
-					t.Fatal(err)
-				}
+			digest := sha256.Sum256([]byte(f.reader))
+			updated, err := f.store.DB().Exec(`UPDATE grants SET can_read=1,can_write=?,can_manage=0 WHERE project_id=? AND credential_id=(SELECT id FROM credentials WHERE token_sha256=?)`, permission == "write", f.project, hex.EncodeToString(digest[:]))
+			if err != nil {
+				t.Fatal(err)
 			}
-			scope := publicationScope(t, f, f.reader, false)
+			if count, err := updated.RowsAffected(); err != nil || count != 1 {
+				t.Fatal("expected one explicit fixture grant", count, err)
+			}
+			request := httptest.NewRequest("GET", f.base()+"/publication", nil).WithContext(t.Context())
+			request.SetPathValue("project_id", f.project)
+			request.Header.Set("Authorization", "Bearer "+f.reader)
+			request.Header.Set("X-FC-Worker", f.worker)
+			scope, err := f.store.Scope(request, permission)
+			if err != nil {
+				t.Fatal("fixture does not have proposed ordinary authority", err)
+			}
 			input := Approved{0, true, testPublicManifest()}
 			preview := f.service.previewHash(scope, input)
 			before := publicationCounts(t, f.store)
@@ -70,7 +80,7 @@ func TestPublicationRequiresManagementAtServiceBoundary(t *testing.T) {
 			}
 			// Direct service entry points must not rely on an HTTP handler to
 			// strengthen an otherwise authenticated ordinary project scope.
-			_, err := f.service.Configuration(t.Context(), scope)
+			_, err = f.service.Configuration(t.Context(), scope)
 			requirePublicationError(t, err, "forbidden")
 			_, err = f.service.Preview(t.Context(), scope, input)
 			requirePublicationError(t, err, "forbidden")

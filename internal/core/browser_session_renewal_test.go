@@ -117,7 +117,7 @@ func TestBrowserSessionRenewalOriginalCapabilityCeilingAndCurrentGrants(t *testi
 	}
 }
 func TestBrowserSessionRenewalDeniesExpiredRevokedAndForeign(t *testing.T) {
-	for _, kind := range []string{"expired", "expiry-boundary", "revoked", "read-revoked", "foreign-project", "foreign-instance", "tampered", "bearer", "missing-origin"} {
+	for _, kind := range []string{"expired", "expiry-boundary", "revoked", "read-revoked", "foreign-project", "unknown-project", "foreign-instance", "tampered", "bearer", "missing-origin"} {
 		t.Run(kind, func(t *testing.T) {
 			s, _, _ := streamFixture(t)
 			id, cookie := browserCoreSession(t, s)
@@ -141,8 +141,15 @@ func TestBrowserSessionRenewalDeniesExpiredRevokedAndForeign(t *testing.T) {
 				}
 				code = "forbidden"
 			case "foreign-project":
+				if _, err := s.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('other','Other',2,'synthetic/other')`); err != nil {
+					t.Fatal(err)
+				}
 				r.SetPathValue("project_id", "other")
 				r.URL.Path = "/api/v1/projects/other/browser-session/renew"
+				code = "forbidden"
+			case "unknown-project":
+				r.SetPathValue("project_id", "missing-project")
+				r.URL.Path = "/api/v1/projects/missing-project/browser-session/renew"
 				code = "forbidden"
 			case "foreign-instance":
 				r.Header.Set("X-FC-Instance", "instance_other")

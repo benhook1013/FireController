@@ -420,7 +420,7 @@ func TestMultiProjectConnectorRejectsNonConnectorAndMalformedBearers(t *testing.
 	multiConnectorExec(t, s, `INSERT INTO credentials VALUES('ordinary','ordinary-principal',?,0,0),('admin','admin-principal',?,1,0)`, tokenHash("synthetic-ordinary-token"), tokenHash("synthetic-admin-token"))
 	multiConnectorExec(t, s, `INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('ordinary','project-00',1,1)`)
 	for _, headers := range [][]string{
-		nil, {"Bearer missing-token"}, {"bearer " + multiConnectorToken},
+		nil, {"Bearer missing-token"}, {"Bearer"}, {"Basic " + multiConnectorToken},
 		{"Bearer " + multiConnectorToken, "Bearer " + multiConnectorToken},
 		{"Bearer " + multiConnectorToken + ","}, {"Bearer " + multiConnectorToken + " "},
 		{"Bearer synthetic-ordinary-token"}, {"Bearer synthetic-admin-token"},
@@ -436,6 +436,15 @@ func TestMultiProjectConnectorRejectsNonConnectorAndMalformedBearers(t *testing.
 			t.Fatal("invalid connector did not fail closed with a bearer challenge")
 		}
 	}
+	for _, scheme := range []string{"Bearer", "bearer", "bEaReR"} {
+		r := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		r.Header.Set("Authorization", scheme+" "+multiConnectorToken)
+		access, token, err := s.AuthenticateConnector(r)
+		if err != nil || token != multiConnectorToken || len(access.Bindings) != 1 || access.Bindings[0].ProjectID != "project-00" {
+			t.Fatalf("%s did not retain ordinary connector authentication: %v", scheme, err)
+		}
+	}
+
 	// Native ordinary and instance-administrator behavior remains unchanged.
 	r := multiConnectorRequest(s, "project-00", "other-worker")
 	r.Header.Set("Authorization", "Bearer synthetic-ordinary-token")
