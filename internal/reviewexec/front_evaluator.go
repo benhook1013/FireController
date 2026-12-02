@@ -36,6 +36,22 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 		}
 		return evaluatedFront{}, err
 	}
+	if plan.Pull.State == "open" {
+		if err := requirePullScheduling(ctx, q, r.ProjectID, plan.Pull.Number); err != nil {
+			var failure *core.Error
+			if errors.As(err, &failure) && failure.Code == "pull_scheduling_paused" {
+				return evaluatedFront{state: "held", reason: failure.Code, plan: plan}, nil
+			}
+			return evaluatedFront{}, err
+		}
+		suppressed, err := e.automaticPullSuppressed(ctx, q, r, plan)
+		if err != nil {
+			return evaluatedFront{}, err
+		}
+		if suppressed {
+			return evaluatedFront{state: "held", reason: "automatic_intent_already_served", plan: plan}, nil
+		}
+	}
 	if plan.Pull.Merged {
 		return evaluatedFront{state: "complete", plan: plan}, nil
 	}

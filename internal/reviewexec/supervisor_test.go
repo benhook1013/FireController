@@ -1515,3 +1515,31 @@ func TestSupervisorCLICooldownDatabaseFailureRemainsFatal(t *testing.T) {
 		t.Fatal("database failure became a hold or lost guarded preparation")
 	}
 }
+
+func TestSupervisorPendingKeepsFreeParallelSlotAndEndReleasesOnlyAccount(t *testing.T) {
+	f, attempts := parallelCLIFixture(t, 2)
+	if err := admitWithAllowance(t, f, attempts[0], attemptProject, 2, 3); err != nil {
+		t.Fatal(err)
+	}
+	queued := f.enqueue(t, attemptProject, "different-target", "cli", 4, 1)
+	check := func(want bool) {
+		t.Helper()
+		got, err := f.e.pending(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want && (len(got) != 1 || got[0].ID != queued.ID) || !want && len(got) != 0 {
+			t.Fatalf("pending selection: want eligible=%v for %s, got %v", want, queued.ID, got)
+		}
+	}
+	// Two live reservations fill the account even before the second process starts.
+	check(false)
+	if err := f.e.RecordCLIProcessExit(t.Context(), attemptProject, attempts[0].ID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	// An ended process leaves its exact target reserved, but does not consume a slot.
+	if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=? AND execution_ended_at<>''`, attempts[0].ID) != 1 {
+		t.Fatal("process exit did not retain the exact target reservation")
+	}
+	check(true)
+}

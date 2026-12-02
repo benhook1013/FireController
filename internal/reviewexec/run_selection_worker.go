@@ -162,11 +162,13 @@ func (r *runReads) ParentPull(ctx context.Context, repository, branch string) (r
 }
 
 type runChoice struct {
-	state, reason string
-	sourceReason  string
-	prefix        []SourcePlan
-	number        int64
-	head          string
+	selectionOrder         []int64
+	automaticBasisRevision int64
+	state, reason          string
+	sourceReason           string
+	prefix                 []SourcePlan
+	number                 int64
+	head                   string
 }
 
 // retryRunSelectionLocal retains completed source reads while only retrying
@@ -239,6 +241,22 @@ func (e *Engine) chooseRunWithSourceBudget(ctx context.Context, r Run, repo int6
 		return choice
 	}
 	queue := c.Queue
+	if err := retryRunSelectionRead(ctx, func() error {
+		return e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			choice.automaticBasisRevision, err = retainedAutomaticBasisRevision(ctx, tx, r)
+			if err != nil || choice.automaticBasisRevision == 0 {
+				return err
+			}
+			queue, err = orderedConfiguredQueue(ctx, tx, r.ProjectID, c)
+			return err
+		})
+	}); err != nil {
+		return runChoice{}, err
+	}
+	if choice.automaticBasisRevision > 0 {
+		choice.selectionOrder = slices.Clone(queue)
+	}
 	if index := slices.Index(queue, r.ExpectedPullNumber); index >= 0 {
 		queue = queue[:index+1]
 	}
@@ -398,7 +416,12 @@ func (e *Engine) StartReviewRuns(ctx context.Context, readers map[string]TargetR
 					if workerCtx.Err() != nil {
 						return
 					}
-					worked, err := e.runNext(workerCtx, owned)
+					generated, err := e.coordinateAutomaticHosted(workerCtx, owned)
+					var worked bool
+					if err == nil {
+						worked, err = e.runNext(workerCtx, owned)
+					}
+					worked = worked || generated
 					if err != nil {
 						if workerCtx.Err() != nil {
 							return
@@ -515,7 +538,7 @@ func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (
 // finishRunChoice validates and records a source selection in one local write.
 func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadataPins map[int64]reviews.SourceMetadataPin, choice runChoice) (bool, error) {
 	err := retryRunSelectionLocal(ctx, func() error {
-		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) (resultErr error) {
 			current, err := readRun(ctx, tx, r.ProjectID, r.ID)
 			if err != nil {
 				return err
@@ -533,6 +556,44 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			if reason != "" {
 				return updateRun(ctx, tx, current, "held", reason, "")
 			}
+			if choice.automaticBasisRevision > 0 {
+				revised, err := retainedAutomaticBasisRevision(ctx, tx, r)
+				if err != nil {
+					return err
+				}
+				if revised != choice.automaticBasisRevision {
+					return updateRun(ctx, tx, current, "held", "selection_changed", "")
+				}
+				ordered, err := orderedConfiguredQueue(ctx, tx, r.ProjectID, c)
+				if err != nil {
+					return err
+				}
+				if !slices.Equal(ordered, choice.selectionOrder) {
+					return updateRun(ctx, tx, current, "held", "selection_changed", "")
+				}
+			}
+			defer func() {
+				if resultErr != nil {
+					return
+				}
+				revised, err := retainedAutomaticBasisRevision(ctx, tx, r)
+				if err != nil {
+					resultErr = err
+					return
+				}
+				if revised == 0 || choice.automaticBasisRevision != 0 && revised != choice.automaticBasisRevision {
+					return
+				}
+				var pull int64
+				var state, reason string
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(o.pull_number,0),s.state,s.reason FROM review_selections s LEFT JOIN review_operations o ON o.id=s.operation_id WHERE s.id=? AND s.project_id=?`, r.ID, r.ProjectID).Scan(&pull, &state, &reason); err != nil {
+					resultErr = err
+					return
+				}
+				if state != "queued" && reason != "selection_changed" {
+					resultErr = e.settleAutomaticBasis(ctx, tx, r, pull, pull == 0 && reason == "repository_changed")
+				}
+			}()
 			if err = publishSourcePlans(ctx, tx, core.Scope{ProjectID: current.ProjectID, PrincipalID: current.ActorID, WorkerID: current.WorkerID}, repo, metadataPins, choice.prefix); err != nil {
 				return err
 			}
@@ -600,7 +661,28 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			if _, err = tx.ExecContext(ctx, `RELEASE review_selection_child`); err != nil {
 				return err
 			}
-			return updateRun(ctx, tx, current, "selected", "", receipt.ID)
+			continuation, err := continuationForSelection(ctx, tx, current.ProjectID, current.ID)
+			if err != nil {
+				return err
+			}
+			if continuation != nil {
+				result, err := tx.ExecContext(ctx, `UPDATE review_hosted_continuations SET child_operation=? WHERE project_id=? AND child_selection=? AND child_operation IS NULL`, receipt.ID, current.ProjectID, current.ID)
+				if err != nil {
+					return err
+				}
+				changed, err := result.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if changed != 1 {
+					return conflict()
+				}
+			}
+			if err := updateRun(ctx, tx, current, "selected", "", receipt.ID); err != nil {
+				return err
+			}
+
+			return nil
 		})
 	})
 	if err == nil {
