@@ -131,7 +131,7 @@ func continuationMatches(c *hostedContinuation, p *SourcePlan) bool {
 }
 func (e *Engine) pendingHostedContinuation(ctx context.Context, tx *sql.Tx, project string, config Configuration) (*hostedContinuation, error) {
 	for _, pull := range config.Queue {
-		rows, err := tx.QueryContext(ctx, `SELECT `+continuationColumns+` FROM review_hosted_continuations WHERE project_id=? AND child_operation IS NULL AND json_extract(anchor_json,'$.pull_number')=? ORDER BY accepted_sequence DESC LIMIT 2`, project, pull)
+		rows, err := tx.QueryContext(ctx, `SELECT `+continuationColumns+` FROM review_hosted_continuations WHERE project_id=? AND child_operation IS NULL AND EXISTS(SELECT 1 FROM review_operations o WHERE o.project_id=review_hosted_continuations.project_id AND o.id=review_hosted_continuations.root_operation AND o.pull_number=?) ORDER BY accepted_sequence DESC LIMIT 2`, project, pull)
 		if err != nil {
 			return nil, err
 		}
@@ -139,6 +139,9 @@ func (e *Engine) pendingHostedContinuation(ctx context.Context, tx *sql.Tx, proj
 		for rows.Next() {
 			c, err := scanContinuation(rows)
 			if err != nil {
+				if isWaitUnavailable(err) {
+					continue
+				}
 				rows.Close()
 				return nil, err
 			}
@@ -153,6 +156,9 @@ func (e *Engine) pendingHostedContinuation(ctx context.Context, tx *sql.Tx, proj
 			if e.sampleExecutionTime().Before(mustWaitTime(c.Due)) {
 				continue
 			}
+			if c.Anchor.PullNumber != pull {
+				continue
+			}
 			if c.Selection != "" {
 				r, err := readRun(ctx, tx, project, c.Selection)
 				if err != nil {
@@ -161,10 +167,19 @@ func (e *Engine) pendingHostedContinuation(ctx context.Context, tx *sql.Tx, proj
 				if !continuationSelectionWait(r) || e.sampleExecutionTime().Before(mustWaitTime(r.UpdatedAt).Add(hostedContinuationDelay)) {
 					continue
 				}
+				if r.Reason == "source_obligations_pending" {
+					if err := requireSourceObligationsClear(ctx, tx, project, pull); err != nil {
+						var failure *core.Error
+						if errors.As(err, &failure) && failure.Code == "review_held" {
+							continue
+						}
+						return nil, err
+					}
+				}
 			}
 			if err = e.validateHostedContinuation(ctx, tx, c); err != nil {
 				var f *core.Error
-				if errors.As(err, &f) && f.Status < 500 {
+				if retainedContinuationUnavailable(err) || errors.As(err, &f) && f.Status < 500 {
 					continue
 				}
 				return nil, err
@@ -335,7 +350,7 @@ func continuationSelectionWait(r Run) bool {
 		return false
 	}
 	switch r.Reason {
-	case "expected_pr_mismatch", "selection_changed", "source_prefix_incomplete":
+	case "expected_pr_mismatch", "selection_changed", "source_prefix_incomplete", "source_obligations_pending":
 		return true
 	}
 	return false
@@ -345,9 +360,15 @@ func continuationSelectionWait(r Run) bool {
 // own target while serving earlier work. Explicit manual requests remain free
 // to supersede it through their existing guarded path.
 func (e *Engine) continuationOwnsPull(ctx context.Context, tx *sql.Tx, project string, pull int64) (bool, error) {
-	c, err := scanContinuation(tx.QueryRowContext(ctx, `SELECT `+continuationColumns+` FROM review_hosted_continuations WHERE project_id=? AND child_operation IS NULL AND json_extract(anchor_json,'$.pull_number')=? ORDER BY accepted_sequence DESC LIMIT 1`, project, pull))
+	c, err := scanContinuation(tx.QueryRowContext(ctx, `SELECT `+continuationColumns+` FROM review_hosted_continuations WHERE project_id=? AND child_operation IS NULL AND EXISTS(SELECT 1 FROM review_operations o WHERE o.project_id=review_hosted_continuations.project_id AND o.id=review_hosted_continuations.root_operation AND o.pull_number=?) ORDER BY accepted_sequence DESC LIMIT 1`, project, pull))
+	if retainedContinuationUnavailable(err) {
+		return true, nil // Unknown retained authority holds only its owning pull.
+	}
 	if err != nil || c == nil {
 		return false, err
+	}
+	if c.Anchor.PullNumber != pull {
+		return true, nil
 	}
 	if c.Selection != "" {
 		r, err := readRun(ctx, tx, project, c.Selection)
@@ -359,6 +380,9 @@ func (e *Engine) continuationOwnsPull(ctx context.Context, tx *sql.Tx, project s
 		}
 	}
 	if err = e.validateHostedContinuation(ctx, tx, c); err != nil {
+		if retainedContinuationUnavailable(err) {
+			return true, nil
+		}
 		var f *core.Error
 		if errors.As(err, &f) && f.Status < 500 {
 			return false, nil
@@ -366,6 +390,12 @@ func (e *Engine) continuationOwnsPull(ctx context.Context, tx *sql.Tx, project s
 		return false, err
 	}
 	return true, nil
+}
+func retainedContinuationUnavailable(err error) bool {
+	var failure *core.Error
+	return isWaitUnavailable(err) || isStoredUnavailable(err, storedReviewAdmission) ||
+		isRetainedOperationDecodeError(err) || IsInvalidHostedPreparationEvidence(err) ||
+		errors.As(err, &failure) && failure.Code == "review_settlement_unavailable"
 }
 
 func continuationProvenance(c *hostedContinuation) any {

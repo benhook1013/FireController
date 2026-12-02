@@ -117,14 +117,14 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 			} else if stop == "cancelled-admission" || stop == "cancelled-apply" {
 				ctx, cancel = context.WithCancel(t.Context())
 			} else {
-				ctx, cancel = context.WithTimeout(t.Context(), 500*time.Millisecond)
+				ctx, cancel = context.WithTimeout(t.Context(), 1500*time.Millisecond)
 			}
 			defer cancel()
 			if stop == "cancelled-admission" || stop == "deadline-after-admission" {
 				s.admission <- struct{}{}
 			}
 			var admissionEntered chan struct{}
-			if stop == "cancelled-admission" {
+			if stop == "cancelled-admission" || stop == "deadline-after-admission" {
 				admissionEntered = make(chan struct{})
 				ctx = &admissionObservedContext{Context: ctx, entered: admissionEntered}
 			}
@@ -136,7 +136,7 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 					calls++
 					parentDeadline, hasParentDeadline := ctx.Deadline()
 					workDeadline, ok := work.Deadline()
-					if !ok || hasParentDeadline && workDeadline.After(parentDeadline) {
+					if !ok || hasParentDeadline && !workDeadline.Equal(parentDeadline) {
 						return nil, errors.New("transaction extended its parent deadline")
 					}
 					if _, err := tx.ExecContext(work, `INSERT INTO metadata(key,value) VALUES('parent-result','must-roll-back')`); err != nil {
@@ -159,8 +159,21 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 					t.Fatal("mutation did not reach writer admission")
 				}
 			case "deadline-after-admission":
-				time.Sleep(250 * time.Millisecond)
-				<-s.admission
+				select {
+				case <-admissionEntered:
+					<-s.admission
+				case err := <-done:
+					t.Fatal("mutation returned before attempting writer admission", err)
+				case <-time.After(time.Second):
+					t.Fatal("mutation did not reach writer admission")
+				}
+				select {
+				case <-entered:
+				case err := <-done:
+					t.Fatal("mutation did not enter apply under the parent deadline", err)
+				case <-time.After(writeTimeout + time.Second):
+					t.Fatal("mutation did not enter apply before the watchdog")
+				}
 			case "cancelled-apply":
 				select {
 				case <-entered:
@@ -183,6 +196,12 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 				var observation *mutationOverload
 				if !errors.As(err, &observation) || observation.stage != "writer_admission" || observation.cause != "canceled" {
 					t.Fatal("mutation did not observe cancellation in writer admission", err)
+				}
+			}
+			if stop == "deadline-after-admission" {
+				var observation *mutationOverload
+				if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "deadline" || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					t.Fatal("parent deadline was not observed in apply", err)
 				}
 			}
 			if stop == "cancelled-apply" {

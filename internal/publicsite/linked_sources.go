@@ -24,7 +24,32 @@ func linkedSourceUnavailable() error {
 // deliberately selected anonymous fields. The returned manifest contains no
 // source IDs or source-revision selections.
 func resolveLinkedSources(ctx context.Context, tx *sql.Tx, project string, manifest Manifest) (Manifest, error) {
-	resolved, err := NormalizeManifest(manifest)
+	return resolveLinkedProjection(ctx, tx, project, manifest, NormalizeManifest)
+}
+
+func resolveLinkedProjection(ctx context.Context, tx *sql.Tx, project string, manifest Manifest, normalize func(Manifest) (Manifest, error)) (Manifest, error) {
+	resolved, err := resolveLinkedEditorial(ctx, tx, project, manifest, normalize)
+	if err != nil {
+		return Manifest{}, err
+	}
+	resolved, err = normalize(resolved)
+	if err != nil {
+		return Manifest{}, unavailable()
+	}
+	resolved.JobRefs = nil
+	resolved.MapRefs = nil
+	resolved.WorkerRefs = nil
+	// Guard the resolver boundary independently of the eventual Content encoder.
+	if data, marshalErr := json.Marshal(resolved); marshalErr != nil || len(data) > MaxManifestBytes {
+		return Manifest{}, unavailable()
+	}
+	return resolved, nil
+}
+
+// resolveLinkedEditorial also supplies the immutable editorial portion used to
+// validate the last good projection if current dynamic fields do not fit.
+func resolveLinkedEditorial(ctx context.Context, tx *sql.Tx, project string, manifest Manifest, normalize func(Manifest) (Manifest, error)) (Manifest, error) {
+	resolved, err := normalize(manifest)
 	if err != nil {
 		return Manifest{}, invalid()
 	}
@@ -87,16 +112,5 @@ func resolveLinkedSources(ctx context.Context, tx *sql.Tx, project string, manif
 	resolved.JobRefs = nil
 	resolved.MapRefs = nil
 	resolved.WorkerRefs = nil
-	resolved, err = NormalizeManifest(resolved)
-	if err != nil {
-		return Manifest{}, unavailable()
-	}
-	resolved.JobRefs = nil
-	resolved.MapRefs = nil
-	resolved.WorkerRefs = nil
-	// Guard the resolver boundary independently of the eventual Content encoder.
-	if data, marshalErr := json.Marshal(resolved); marshalErr != nil || len(data) > MaxManifestBytes {
-		return Manifest{}, unavailable()
-	}
 	return resolved, nil
 }

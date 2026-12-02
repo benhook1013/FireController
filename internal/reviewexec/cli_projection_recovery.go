@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviews"
 	"slices"
@@ -48,6 +49,22 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 		}
 		// Exact replay never reopens a completed operation or repeats an audit.
 		if prior == fingerprint {
+			var original, recovered, at string
+			err := tx.QueryRowContext(ctx, `SELECT original_fingerprint,recovered_fingerprint,recovered_at FROM review_cli_evidence_recovery WHERE evidence_id=? AND project_id=?`, id, project).Scan(&original, &recovered, &at)
+			if errors.Is(err, sql.ErrNoRows) {
+				return conflict()
+			}
+			if err != nil {
+				return err
+			}
+			var current ReviewEvidence
+			if len(body) > evidenceInputLimit+(8<<10) || json.Unmarshal([]byte(body), &current) != nil || encoded(current) != body ||
+				current.ID != id || current.ProjectID != project || current.AttemptID != a.ID || current.OperationID != o.ID ||
+				encoded(current.Capture) != string(canonical) || current.Recovery == nil || current.Recovery.Reason != "cli_capture_reparsed" ||
+				recovered != fingerprint || !hash.MatchString(original) || original == recovered ||
+				current.Recovery.PriorFingerprint != original || current.Recovery.RecoveredAt != at || !roundTime(at) {
+				return conflict()
+			}
 			receipt = Receipt{ID: id, State: "captured", Revision: 1}
 			return nil
 		}

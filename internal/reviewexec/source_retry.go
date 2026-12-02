@@ -278,7 +278,10 @@ func (e *Engine) ScheduleSourceRetry(ctx context.Context, project, attemptID str
 		if a.Revision == revision+1 && a.State == "held" {
 			var observed, due, state string
 			err := tx.QueryRowContext(ctx, `SELECT observed_at,retry_not_before,timing_state FROM review_source_retries WHERE attempt_id=? AND operation_id=?`, a.ID, o.ID).Scan(&observed, &due, &state)
-			if err == nil && (state == "conservative") == conservative && observed == timing.ObservedAt.UTC().Format(time.RFC3339Nano) && due == timing.NotBefore.UTC().Format(time.RFC3339Nano) {
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if err == nil && (state == "proven" || state == "conservative") && (state == "conservative") == conservative && observed == timing.ObservedAt.UTC().Format(time.RFC3339Nano) && due == timing.NotBefore.UTC().Format(time.RFC3339Nano) {
 				scheduled = true
 				return nil
 			}

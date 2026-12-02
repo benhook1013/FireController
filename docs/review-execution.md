@@ -523,7 +523,13 @@ A restart between interpretation recovery and completion resumes from the retain
 
 A native CLI reservation guards two independent things: one live process per provider account and one unresolved attempt per PR. After the trusted runner has waited for its child and successfully cleaned up its owned process group, the runtime records `execution_ended_at` on the reservation before interpreting or publishing the capture. The timestamp releases account execution capacity regardless of the result's uncertainty reason, without removing the PR reservation or changing its review state, findings, credit or adjudication. Another PR may then use the freed capacity; the original PR remains blocked from launching a duplicate until its result is settled. Unknown liveness retains capacity. The persisted proof survives supervisor restart.
 
-A daemon that is the init process of its own PID namespace (PID 1 in a container) treats its own start as proof that every process of the previous instance ended. Startup recovery then records `execution_ended_at` on every uncertain CLI reservation. The retained CLI recovery worker settles each restart-interrupted (`supervisor_interrupted`) attempt as `failed` / `cli_restart_settled` once its raw capture is absent or already recorded as incomplete evidence, releasing the PR reservation. Evidence stays; no completion, credit or taper progress is granted. A complete retained result still completes through ordinary recovery, and a raw capture awaiting recording is recorded first. Without the PID-namespace proof, restart-interrupted attempts keep their reservations as before.
+A successor running as PID 1 does not establish that the predecessor's CLI
+processes ended, especially when a data directory moves between runtimes.
+Production startup does not infer exit or settle interrupted CLI work from that
+topology alone. Valid retained process-exit evidence and complete captured
+results still follow their ordinary recovery paths. Unproven exits retain
+account capacity and the PR reservation; an unreadable capture stays held for
+inspection, without credit or redispatch.
 
 ### Parallel CLI runs
 

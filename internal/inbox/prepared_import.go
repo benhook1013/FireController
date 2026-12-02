@@ -63,11 +63,64 @@ func preparedMessageSelection(project, message, conversation, reply string, item
 	return nil
 }
 
+// PreparedMessageBatch is confined to one preparation transaction and project.
+// The importer may append native rows through Insert; it must not edit existing
+// message ancestry, conversations, or workers while this proof is live.
+type PreparedMessageBatch struct {
+	tx      *sql.Tx
+	project string
+	reader  PreparedMessageSnapshotReader
+	proved  map[preparedProofKey]int64
+}
+
+type preparedProofKey struct {
+	conversation, message, first, second string
+}
+
+// NewPreparedMessageBatch binds proof reuse to the given transaction and project.
+func NewPreparedMessageBatch(tx *sql.Tx, project string) *PreparedMessageBatch {
+	return &PreparedMessageBatch{tx: tx, project: project, reader: tx, proved: make(map[preparedProofKey]int64)}
+}
+
+func preparedKey(conversation, message string, item PreparedMessage) preparedProofKey {
+	a, b := item.SenderWorkerID, item.RecipientWorkerID
+	if a > b {
+		a, b = b, a
+	}
+	return preparedProofKey{conversation, message, a, b}
+}
+
+func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference, reply string, sequence int64, item PreparedMessage) (int64, error) {
+	key := preparedKey(conversation, reference, item)
+	if b != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if previous := b.proved[key]; previous != 0 {
+			if sequence != 0 && previous != sequence {
+				return 0, preparedMessageInvalid()
+			}
+			return previous, nil
+		}
+		if reply != "" {
+			if parent := b.proved[preparedKey(conversation, reply, item)]; parent != 0 {
+				if sequence <= parent {
+					return 0, preparedMessageInvalid()
+				}
+				return sequence, nil
+			}
+		}
+		q = b.reader
+	}
+	return preparedMessageGraph(ctx, q, project, conversation, reference, item)
+}
+
 // preparedMessageGraph follows strictly decreasing insertion sequences. A
 // corrupt cycle terminates as invalid; an absent/foreign ancestor cannot reach
 // the one root of this same-project, same-participant conversation.
-func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference string, item PreparedMessage) error {
+func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference string, item PreparedMessage) (int64, error) {
 	var valid bool
+	var sequence int64
 	err := q.QueryRowContext(ctx, `WITH RECURSIVE ancestry(id,sequence,parent,conversation,sender,recipient,valid) AS (
  SELECT id,sequence,reply_to_message_id,conversation_id,sender_worker_id,recipient_worker_id,
   typeof(id)='text' AND typeof(sequence)='integer' AND sequence>0 AND typeof(conversation_id)='text' AND typeof(sender_worker_id)='text' AND typeof(recipient_worker_id)='text' AND (reply_to_message_id IS NULL OR typeof(reply_to_message_id)='text')
@@ -82,21 +135,31 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
  AND (SELECT count(*) FROM ancestry a JOIN inbox_conversations c ON c.project_id=? AND c.id=? AND c.root_message_id=a.id WHERE a.parent IS NULL)=1
  AND NOT EXISTS(SELECT 1 FROM ancestry WHERE valid<>1 OR conversation<>? OR NOT ((sender=? AND recipient=?) OR (sender=? AND recipient=?)))
  AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1
- AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1`,
-		project, reference, project, project, conversation, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID).Scan(&valid)
+ AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1,
+ COALESCE((SELECT MAX(sequence) FROM ancestry WHERE valid=1),0)`,
+		project, reference, project, project, conversation, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID).Scan(&valid, &sequence)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if !valid {
-		return preparedMessageInvalid()
+		return 0, preparedMessageInvalid()
 	}
-	return nil
+	return sequence, nil
 }
 
 // InsertPreparedMessage writes historical native rows only. The caller owns
 // authorization, source mappings, transaction rollback, and any import event.
 // Historical sends/handling do not emit message events, receipts, or hints.
 func InsertPreparedMessage(ctx context.Context, tx *sql.Tx, projectID, messageID, conversationID, replyID string, item PreparedMessage) error {
+	return insertPreparedMessage(ctx, tx, projectID, messageID, conversationID, replyID, item, nil)
+}
+
+// Insert appends one prepared message without skipping per-row admission.
+func (b *PreparedMessageBatch) Insert(ctx context.Context, messageID, conversationID, replyID string, item PreparedMessage) error {
+	return insertPreparedMessage(ctx, b.tx, b.project, messageID, conversationID, replyID, item, b)
+}
+
+func insertPreparedMessage(ctx context.Context, tx *sql.Tx, projectID, messageID, conversationID, replyID string, item PreparedMessage, batch *PreparedMessageBatch) error {
 	if ctx == nil || tx == nil {
 		return preparedMessageInvalid()
 	}
@@ -117,29 +180,52 @@ func InsertPreparedMessage(ctx context.Context, tx *sql.Tx, projectID, messageID
 			return err
 		}
 	}
+	var parentSequence int64
 	if replyID == "" {
 		if _, err = tx.ExecContext(ctx, `INSERT INTO inbox_conversations(project_id,id,root_message_id) VALUES(?,?,?)`, projectID, conversationID, messageID); err != nil {
 			return err
 		}
 	} else {
-		if err = preparedMessageGraph(ctx, tx, projectID, conversationID, replyID, item); err != nil {
+		parentSequence, err = batch.prove(ctx, tx, projectID, conversationID, replyID, "", 0, item)
+		if err != nil {
 			return err
+		}
+		if batch != nil {
+			batch.proved[preparedKey(conversationID, replyID, item)] = parentSequence
 		}
 	}
 	var parent any
 	if replyID != "" {
 		parent = replyID
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at) VALUES(?,?,?,?,?,?,?,?)`, projectID, messageID, conversationID, item.SenderWorkerID, item.RecipientWorkerID, parent, item.Body, item.CreatedAt); err != nil {
+	var sequence int64
+	if err = tx.QueryRowContext(ctx, `INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at) VALUES(?,?,?,?,?,?,?,?) RETURNING sequence`, projectID, messageID, conversationID, item.SenderWorkerID, item.RecipientWorkerID, parent, item.Body, item.CreatedAt).Scan(&sequence); err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO inbox_recipient_state(project_id,message_id,worker_id,seen,acknowledged,revision) VALUES(?,?,?,?,?,1)`, projectID, messageID, item.RecipientWorkerID, item.SeenAt != "", item.AcknowledgedAt != "")
+	// A new root is proved from stored rows on first use. A new reply extends
+	// its proven parent only after both native inserts have succeeded.
+	if err == nil && batch != nil && replyID != "" && sequence > parentSequence {
+		batch.proved[preparedKey(conversationID, messageID, item)] = sequence
+	}
 	return err
 }
 
 // ValidatePreparedMessageSnapshot checks immutable originals and source graph,
 // allowing only monotone native receipt evolution after the imported flags.
 func ValidatePreparedMessageSnapshot(ctx context.Context, q PreparedMessageSnapshotReader, projectID, messageID, conversationID, replyID string, item PreparedMessage) error {
+	return validatePreparedMessageSnapshot(ctx, q, projectID, messageID, conversationID, replyID, item, nil)
+}
+
+// ValidateSnapshot checks the full original and recipient state for one row.
+func (b *PreparedMessageBatch) ValidateSnapshot(ctx context.Context, messageID, conversationID, replyID string, item PreparedMessage) error {
+	if b.tx == nil {
+		return preparedMessageInvalid()
+	}
+	return validatePreparedMessageSnapshot(ctx, b.reader, b.project, messageID, conversationID, replyID, item, b)
+}
+
+func validatePreparedMessageSnapshot(ctx context.Context, q PreparedMessageSnapshotReader, projectID, messageID, conversationID, replyID string, item PreparedMessage, batch *PreparedMessageBatch) error {
 	if ctx == nil || q == nil {
 		return preparedMessageInvalid()
 	}
@@ -163,7 +249,7 @@ func ValidatePreparedMessageSnapshot(ctx context.Context, q PreparedMessageSnaps
 	if !typed || count != 1 || sequence < 1 || conversation != conversationID || sender != item.SenderWorkerID || recipient != item.RecipientWorkerID || parent != replyID || body != item.Body || created != item.CreatedAt {
 		return preparedMessageInvalid()
 	}
-	if err = preparedMessageGraph(ctx, q, projectID, conversationID, messageID, item); err != nil {
+	if _, err = batch.prove(ctx, q, projectID, conversationID, messageID, replyID, sequence, item); err != nil {
 		return err
 	}
 	var seen, ack, revision, states int64
@@ -186,6 +272,9 @@ func ValidatePreparedMessageSnapshot(ctx context.Context, q PreparedMessageSnaps
 	}
 	if revision != expected && !(item.SeenAt == "" && ack == 1 && revision == 3) {
 		return preparedMessageInvalid()
+	}
+	if batch != nil {
+		batch.proved[preparedKey(conversationID, messageID, item)] = sequence
 	}
 	return nil
 }

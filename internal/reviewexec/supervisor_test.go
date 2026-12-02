@@ -169,6 +169,33 @@ func TestSupervisorPrioritySkipsAdmissionOnlyWhenNoEarlierQueuedIntent(t *testin
 	}
 }
 
+func TestSupervisorPendingCLIQuotaDeadlineLeavesHostedProgress(t *testing.T) {
+	f := supervisorFixture(t)
+	f.configure(t, otherAttemptProject, "other-account", 0, false)
+	cli := f.enqueue(t, attemptProject, "quota-deferred-cli", "cli", 2, 1)
+	hosted := f.enqueue(t, otherAttemptProject, "quota-independent-hosted", "hosted", 2, 1)
+
+	// Only the shared quota allowance expires. The same SQLite transaction
+	// must still select independently eligible Hosted work.
+	candidates, err := f.e.pendingSchedulingCandidatesWithQuotaBudget(t.Context(), false, 0)
+	if err != nil || len(candidates) != 1 || candidates[0].operation != hosted.ID {
+		t.Fatalf("quota expiry did not defer CLI and preserve Hosted: %+v, %v", candidates, err)
+	}
+	if state := supervisorOperationState(t, f, cli.ID); state != "queued" {
+		t.Fatalf("temporary unproven quota changed CLI operation: %s", state)
+	}
+	candidates, err = f.e.pendingSchedulingCandidates(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range candidates {
+		if candidate.operation == cli.ID {
+			return
+		}
+	}
+	t.Fatal("later scan did not reconsider the deferred CLI operation")
+}
+
 func TestSupervisorPendingUsesRetainedAccountAndStableTarget(t *testing.T) {
 	f := supervisorFixture(t)
 	f.start(t, attemptProject, f.enqueue(t, attemptProject, "reserved", "cli", 2, 1))

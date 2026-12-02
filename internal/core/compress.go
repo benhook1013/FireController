@@ -43,14 +43,14 @@ func (w *jsonGzipWriter) decide(status int) {
 	w.decided = true
 	header := w.Header()
 	media, _, _ := mime.ParseMediaType(header.Get("Content-Type"))
-	if media != "application/json" || header.Get("Content-Encoding") != "" || status < 200 || status == http.StatusNoContent || status == http.StatusResetContent || status == http.StatusNotModified {
+	if media != "application/json" || header.Get("Content-Encoding") != "" || status < 200 || status == http.StatusNoContent || status == http.StatusResetContent {
 		return
 	}
 	if status == http.StatusPartialContent || header.Get("Content-Range") != "" || strings.HasPrefix(strings.TrimSpace(header.Get("ETag")), `"`) {
 		return
 	}
 	header.Add("Vary", "Accept-Encoding")
-	if !w.wantsGzip {
+	if status == http.StatusNotModified || !w.wantsGzip {
 		return
 	}
 	header.Set("Content-Encoding", "gzip")

@@ -46,8 +46,10 @@ func (r *SchedulingRequest) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	if raw, exists := fields["automatic_cli"]; exists && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		return invalid()
+	for key, raw := range fields {
+		if strings.EqualFold(key, "automatic_cli") && bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return invalid()
+		}
 	}
 	*r = SchedulingRequest(value)
 	return nil

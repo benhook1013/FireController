@@ -221,8 +221,18 @@ func normalizeLinks(in []Link) ([]Link, error) {
 }
 
 func NormalizeManifest(in Manifest) (Manifest, error) {
-	// Queue headings are private operational metadata, not public appearance.
-	if len(in.Presentation.ReviewGroups) != 0 || len(in.Presentation.WorkerOrder) != 0 || in.Presentation.SuggestedMaxPRFiles != 0 {
+	return normalizeManifest(in, false)
+}
+
+// NormalizeRetainedManifest preserves the previously public per-project size
+// hint in existing data. It is never accepted in a new publication approval.
+func NormalizeRetainedManifest(in Manifest) (Manifest, error) {
+	return normalizeManifest(in, true)
+}
+
+func normalizeManifest(in Manifest, retained bool) (Manifest, error) {
+	// The retained exception is limited to the previously approved size hint.
+	if len(in.Presentation.ReviewGroups) != 0 || len(in.Presentation.WorkerOrder) != 0 || !retained && in.Presentation.SuggestedMaxPRFiles != 0 {
 		return Manifest{}, invalidModel()
 	}
 	if !slugPattern.MatchString(in.Slug) || !publicText(in.Description, 8<<10, true, false) || len(in.ProjectMap)+len(in.MapRefs) > MaxCards || len(in.Progress)+len(in.JobRefs) > MaxCards || len(in.WorkerLanes)+len(in.WorkerRefs) > MaxWorkerLanes || len(in.Reviews) > MaxReviews {
@@ -312,6 +322,15 @@ func NormalizeManifest(in Manifest) (Manifest, error) {
 // malformed Unicode before normalization. Omitted optional collections become
 // empty arrays; omitted presentation defaults use the shared selected theme.
 func DecodeManifest(raw []byte) (Manifest, error) {
+	return decodeManifest(raw, false)
+}
+
+// DecodeRetainedManifest validates stored settings against their historical wire contract.
+func DecodeRetainedManifest(raw []byte) (Manifest, error) {
+	return decodeManifest(raw, true)
+}
+
+func decodeManifest(raw []byte, retained bool) (Manifest, error) {
 	var in Manifest
 	if len(raw) > MaxManifestBytes || strictjson.Decode(raw, &in) != nil {
 		return Manifest{}, invalidModel()
@@ -329,7 +348,7 @@ func DecodeManifest(raw []byte) (Manifest, error) {
 		return Manifest{}, invalidModel()
 	}
 	in.Presentation = presentation
-	return NormalizeManifest(in)
+	return normalizeManifest(in, retained)
 }
 
 func nonNull(value any) bool {
@@ -400,8 +419,8 @@ func publicRounds(in []RoundFacts, keys map[string]bool, limit int) ([]PublicRou
 	return out, nil
 }
 
-func normalizeContent(manifest Manifest, facts []ReviewFacts, roundLimit int) (Content, error) {
-	approved, err := NormalizeManifest(manifest)
+func normalizeContent(manifest Manifest, facts []ReviewFacts, roundLimit int, retained bool) (Content, error) {
+	approved, err := normalizeManifest(manifest, retained)
 	if err != nil {
 		return Content{}, err
 	}
@@ -439,7 +458,7 @@ func normalizeContent(manifest Manifest, facts []ReviewFacts, roundLimit int) (C
 // BuildContent remains the strict retained-content boundary. Historical reads
 // never trim a selected round or reinterpret earlier canonical content.
 func BuildContent(manifest Manifest, facts []ReviewFacts) (Content, error) {
-	out, err := normalizeContent(manifest, facts, MaxChannelRounds)
+	out, err := normalizeContent(manifest, facts, MaxChannelRounds, false)
 	if err != nil {
 		return Content{}, err
 	}
@@ -453,6 +472,15 @@ func BuildContent(manifest Manifest, facts []ReviewFacts) (Content, error) {
 // eligible summaries. It preserves every editorial selection while exposing an
 // honest finite review window, without mutating either input.
 func BuildWindowContent(manifest Manifest, facts []ReviewFacts) (Content, error) {
+	return buildWindowContent(manifest, facts, false)
+}
+
+// BuildRetainedWindowContent refreshes an already approved retained publication.
+func BuildRetainedWindowContent(manifest Manifest, facts []ReviewFacts) (Content, error) {
+	return buildWindowContent(manifest, facts, true)
+}
+
+func buildWindowContent(manifest Manifest, facts []ReviewFacts, retained bool) (Content, error) {
 	enrolled := make(map[int64]bool, len(manifest.Reviews))
 	for _, review := range manifest.Reviews {
 		enrolled[review.Number] = true
@@ -462,7 +490,7 @@ func BuildWindowContent(manifest Manifest, facts []ReviewFacts) (Content, error)
 			return Content{}, invalidModel()
 		}
 	}
-	out, err := normalizeContent(manifest, facts, 2*MaxChannelRounds)
+	out, err := normalizeContent(manifest, facts, 2*MaxChannelRounds, retained)
 	if err != nil {
 		return Content{}, err
 	}
@@ -546,7 +574,7 @@ func DecodeContent(raw []byte) (Content, error) {
 		}
 		facts[i] = ReviewFacts{Number: review.Number, Lifecycle: review.Lifecycle, CLI: copyRounds(review.CLI), Hosted: copyRounds(review.Hosted), CLIHasMore: review.CLIHasMore, HostedHasMore: review.HostedHasMore}
 	}
-	validated, err := BuildContent(manifest, facts)
+	validated, err := normalizeContent(manifest, facts, MaxChannelRounds, true)
 	if err != nil {
 		return Content{}, err
 	}

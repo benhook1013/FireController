@@ -67,10 +67,16 @@ AND json_valid(c.body_json) AND json_extract(c.body_json,'$.capability_id')=? AN
 			last = c.id
 			a, err := readAttempt(ctx, tx, c.project, c.id)
 			if err != nil {
+				if isStoredUnavailable(err, storedReviewAdmission) {
+					continue
+				}
 				return err
 			}
 			o, err := readOperation(ctx, tx, c.project, a.OperationID)
 			if err != nil {
+				if isRetainedOperationDecodeError(err) || isWaitUnavailable(err) {
+					continue
+				}
 				return err
 			}
 			var configuration Configuration

@@ -12,10 +12,10 @@ import (
 // immutable-history attribution after its current scheduling intent has ended.
 func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT coalesce(o.project_id,''),w.operation_id FROM review_operation_waits w LEFT JOIN review_operations o ON o.id=w.operation_id
-		UNION SELECT project_id,id FROM review_operations WHERE reason=?
-		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason=?
+		UNION SELECT project_id,id FROM review_operations WHERE reason IN (?,?)
+		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason IN (?,?)
 		UNION SELECT o.project_id,o.id FROM review_operations o JOIN review_execution_attempts a ON a.operation_id=o.id JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE a.id<>o.attempt_id AND t.reason IN ('pull_scheduling_paused','automation_authorization_changed','intent_source_changed','supervisor_stopping',?,?)
-		ORDER BY 2`, cliDraftWait, cliDraftWait, transientCLISourceHold, legacyCLISourceHold)
+		ORDER BY 2`, cliDraftWait, CLICapacityBusyReason, cliDraftWait, CLICapacityBusyReason, transientCLISourceHold, legacyCLISourceHold)
 	if err != nil {
 		return err
 	}
@@ -43,7 +43,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 	if hasBaseline && o.AttemptID == o.Wait.BaselineAttemptID {
 		return waitUnavailable()
 	}
-	if o.Reason == cliDraftWait && (o.Channel != "cli" || o.State != "queued" || o.AttemptID != "") {
+	if (o.Reason == cliDraftWait || o.Reason == CLICapacityBusyReason) && (o.Channel != "cli" || o.State != "queued" || o.AttemptID != "") {
 		return waitUnavailable()
 	}
 	if o.AttemptID == "" {
@@ -74,6 +74,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 	var firstDeadline, lastDeadline, baselineDeadline time.Time
 	foundCurrent := o.AttemptID == ""
 	foundDraft := o.Reason == cliDraftWait
+	foundBusy := false
 	foundSource := false
 	foundTransient := false
 	foundIntent := false
@@ -101,6 +102,23 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 		}
 		if intent {
 			foundIntent = true
+			continue
+		}
+		busyOperation, busy, err := historicalCLICapacityBusyOperation(ctx, tx, o, a)
+		if err != nil {
+			return waitDependencyError(err)
+		}
+		if busy {
+			// The parallel limit can refuse before allowance is read. An
+			// existing record is history, not proof for another preparation.
+			record, err := readCLIAllowanceRecord(ctx, tx, busyOperation, a)
+			if err != nil && !errors.Is(err, errAllowanceObservationAbsent) {
+				return waitDependencyError(err)
+			}
+			if err == nil && record.Observation.Remaining <= 0 {
+				return waitUnavailable()
+			}
+			foundBusy = true
 			continue
 		}
 		original, unused, err := historicalUnusedPreparationOperation(ctx, tx, o, a, true)
@@ -190,7 +208,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return waitUnavailable()
 		}
 	}
-	if !foundCurrent || o.Wait == nil && !foundDraft && !foundSource && !foundTransient && !foundIntent {
+	if !foundCurrent || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundBusy && !foundDraft && !foundSource && !foundTransient && !foundIntent {
 		return waitUnavailable()
 	}
 	if hasBaseline && (baselineDeadline.IsZero() || !baselineDeadline.Equal(firstDeadline) || lastDeadline.UTC().Format(time.RFC3339Nano) != o.Wait.RetryNotBefore) {

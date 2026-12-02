@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/publicsitemodel"
 )
 
 type SourceReader func(context.Context, *sql.Tx, string, Manifest, string) ([]ReviewFacts, error)
@@ -126,7 +127,7 @@ func (s *Service) previewHash(scope core.Scope, input Approved) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func build(ctx context.Context, tx *sql.Tx, project string, m Manifest, salt string, reader SourceReader, preserve bool) (Content, string, error) {
+func build(ctx context.Context, tx *sql.Tx, project string, m Manifest, salt string, reader SourceReader, preserve, retained bool) (Content, string, error) {
 	var facts []ReviewFacts
 	var err error
 	if reader != nil {
@@ -141,11 +142,15 @@ func build(ctx context.Context, tx *sql.Tx, project string, m Manifest, salt str
 			return Content{}, "", err
 		}
 	}
-	resolved, err := resolveLinkedSources(ctx, tx, project, m)
+	normalize, buildWindow := NormalizeManifest, BuildWindowContent
+	if retained {
+		normalize, buildWindow = publicsitemodel.NormalizeRetainedManifest, publicsitemodel.BuildRetainedWindowContent
+	}
+	resolved, err := resolveLinkedProjection(ctx, tx, project, m, normalize)
 	if err != nil {
 		return Content{}, "", err
 	}
-	content, err := BuildWindowContent(resolved, facts)
+	content, err := buildWindow(resolved, facts)
 	if err != nil {
 		return Content{}, "", unavailable()
 	}
@@ -240,7 +245,7 @@ func (s *Service) Configuration(ctx context.Context, scope core.Scope) (Configur
 		if err != nil || !found {
 			return err
 		}
-		m, err := DecodeManifest([]byte(r.manifest))
+		m, err := publicsitemodel.DecodeRetainedManifest([]byte(r.manifest))
 		if err != nil {
 			return unavailable()
 		}
@@ -268,7 +273,7 @@ func (s *Service) Preview(ctx context.Context, scope core.Scope, input Approved)
 		if r.salt == "" {
 			r.salt = core.NewID("public_salt")
 		}
-		out.Content, _, err = build(ctx, tx, scope.ProjectID, input.Manifest, r.salt, s.reader, r.enabled && input.Enabled && r.slug == input.Manifest.Slug)
+		out.Content, _, err = build(ctx, tx, scope.ProjectID, input.Manifest, r.salt, s.reader, r.enabled && input.Enabled && r.slug == input.Manifest.Slug, false)
 		return err
 	})
 	return out, err
@@ -309,7 +314,7 @@ func (s *Service) Apply(ctx context.Context, scope core.Scope, key string, input
 		changedRoute := found && r.slug != input.Manifest.Slug
 		var content string
 		if input.Enabled {
-			_, content, err = build(ctx, tx, scope.ProjectID, input.Manifest, r.salt, s.reader, r.enabled && !changedRoute)
+			_, content, err = build(ctx, tx, scope.ProjectID, input.Manifest, r.salt, s.reader, r.enabled && !changedRoute, false)
 			if err != nil {
 				return nil, err
 			}
@@ -369,7 +374,7 @@ func (s *Service) Unpublish(ctx context.Context, scope core.Scope, key string, r
 }
 
 func refresh(ctx context.Context, tx *sql.Tx, r record, m Manifest, reader SourceReader) error {
-	_, content, err := build(ctx, tx, r.project, m, r.salt, reader, true)
+	_, content, err := build(ctx, tx, r.project, m, r.salt, reader, true, true)
 	if err != nil {
 		return err
 	}
@@ -420,7 +425,7 @@ func RefreshForJob(ctx context.Context, tx *sql.Tx, project, job string, reader 
 	if !found || !r.enabled {
 		return nil
 	}
-	m, err := DecodeManifest([]byte(r.manifest))
+	m, err := publicsitemodel.DecodeRetainedManifest([]byte(r.manifest))
 	if err != nil {
 		return Refresh(ctx, tx, project, reader)
 	}
@@ -459,7 +464,7 @@ func Refresh(ctx context.Context, tx *sql.Tx, project string, reader SourceReade
 	if _, err = tx.ExecContext(ctx, `SAVEPOINT public_projection_refresh`); err != nil {
 		return unavailable()
 	}
-	m, decodeErr := DecodeManifest([]byte(r.manifest))
+	m, decodeErr := publicsitemodel.DecodeRetainedManifest([]byte(r.manifest))
 	if decodeErr == nil {
 		err = refresh(ctx, tx, r, m, reader)
 	} else {

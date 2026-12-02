@@ -17,7 +17,8 @@ func TestMessageReadPreservesFullBodyAndReceiptState(t *testing.T) {
 		var fields map[string]any
 		w := f.request("GET", f.path(f.a, "messages/"+reply.ID), f.readonly, worker, "", nil)
 		decode(t, w, http.StatusOK, &fields)
-		if len(fields) != 7 || fields["id"] != reply.ID || fields["conversation_id"] != root.ConversationID || fields["sender_worker_id"] != f.recipient || fields["recipient_worker_id"] != f.sender || fields["reply_to_message_id"] != root.ID || fields["body"] != body || fields["created_at"] == "" {
+		createdAt, ok := fields["created_at"].(string)
+		if len(fields) != 7 || fields["id"] != reply.ID || fields["conversation_id"] != root.ConversationID || fields["sender_worker_id"] != f.recipient || fields["recipient_worker_id"] != f.sender || fields["reply_to_message_id"] != root.ID || fields["body"] != body || !ok || createdAt == "" {
 			t.Fatalf("incorrect selected message shape: keys=%d", len(fields))
 		}
 	}

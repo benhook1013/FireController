@@ -81,6 +81,24 @@ func TestActivityEvidenceIsPrivateCurrentAndIdempotent(t *testing.T) {
 		tx.Rollback()
 		t.Fatal("valid retained evidence rejected", err)
 	}
+	var boundary string
+	if err := tx.QueryRow(`SELECT created_at FROM review_execution_transitions WHERE attempt_id=? AND state='active' ORDER BY revision LIMIT 1`, a.ID).Scan(&boundary); err != nil {
+		t.Fatal(err)
+	}
+	at, err := time.Parse(time.RFC3339Nano, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	early := at.Add(-time.Nanosecond).Format(time.RFC3339Nano)
+	if _, err := tx.ExecContext(t.Context(), `UPDATE review_activity_evidence SET body_json=json_set(body_json,'$.observed_at',?,'$.process_started_at',?)`, early, early); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateActivityEvidenceSnapshot(t.Context(), tx); err == nil {
+		t.Fatal("accepted observation before active boundary")
+	}
+	if _, err := tx.ExecContext(t.Context(), `UPDATE review_activity_evidence SET body_json=?`, encoded(v)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tx.ExecContext(t.Context(), `UPDATE review_activity_evidence SET body_json=json_set(body_json,'$.head_sha',?)`, strings.Repeat("b", 40)); err != nil {
 		tx.Rollback()
 		t.Fatal(err)

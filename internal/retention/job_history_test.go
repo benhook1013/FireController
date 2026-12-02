@@ -145,3 +145,56 @@ func TestJobHistoryPassDryRunAndIdempotence(t *testing.T) {
 		}
 	}
 }
+
+func TestJobSummaryRetentionKeepsEnabledPublicationSelectionOnly(t *testing.T) {
+	ctx := t.Context()
+	s, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.DB().ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE TABLE project_publications(project_id TEXT PRIMARY KEY,enabled INTEGER,manifest_json TEXT)`)
+	exec(`INSERT INTO project_publications VALUES
+		('one',1,'{"job_refs":[{"key":"approved","job_id":"selected","summary_revision":2}]}'),
+		('off',0,'{"job_refs":[{"key":"approved","job_id":"selected","summary_revision":2}]}')`)
+	cutoff := time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)
+	for _, spec := range jobHistoryPolicies {
+		columns := fmt.Sprintf("project_id TEXT, %s TEXT, %s INTEGER, %s TEXT", spec.owner, spec.revision, spec.timestamp)
+		if spec.table == "job_progress_history" {
+			columns += ", sequence INTEGER PRIMARY KEY"
+		}
+		exec("CREATE TABLE " + spec.table + "(" + columns + ")")
+	}
+	for _, owner := range [][2]string{{"one", "selected"}, {"one", "other"}, {"off", "selected"}, {"other", "selected"}} {
+		exec(`WITH RECURSIVE revisions(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM revisions WHERE n<23)
+			INSERT INTO job_summary_history(project_id,job_id,revision,created_at) SELECT ?,?,n,? FROM revisions`, owner[0], owner[1], stamp(cutoff.Add(-time.Hour)))
+	}
+	run := func(dry bool) int64 {
+		t.Helper()
+		p := &pass{store: s, dryRun: dry, deleted: map[string]int64{}}
+		if err := pruneJobHistory(ctx, p, cutoff); err != nil {
+			t.Fatal(err)
+		}
+		return p.deleted["job_summary_history"]
+	}
+	if n := run(true); n != 7 {
+		t.Fatalf("dry run selected %d, want 7", n)
+	}
+	if n := run(false); n != 7 {
+		t.Fatalf("deleted %d, want 7", n)
+	}
+	var retained string
+	if err = s.DB().QueryRowContext(ctx, `SELECT COALESCE(group_concat(project_id||'/'||job_id),'') FROM job_summary_history WHERE revision=2`).Scan(&retained); err != nil || retained != "one/selected" {
+		t.Fatalf("exact published pins remaining: %q, %v", retained, err)
+	}
+	exec(`UPDATE project_publications SET enabled=0 WHERE project_id='one'`)
+	if n := run(false); n != 1 {
+		t.Fatalf("withdrawn selection deletions=%d, want 1", n)
+	}
+}

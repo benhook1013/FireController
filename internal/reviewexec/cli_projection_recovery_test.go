@@ -61,7 +61,25 @@ func TestRecoverInvalidCLIProjectionArchivesAndPreservesSource(t *testing.T) {
 	if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=?`, a.ID) != 1 {
 		t.Fatal("reparse released slot before ordinary completion")
 	}
+	if _, err := f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, "completed", "cli_evidence_recovered", ""); err != nil {
+		t.Fatal(err)
+	}
+	before = evidenceState(t, f, a)
+	if replay, err := f.e.RecoverInvalidCLIProjection(t.Context(), a.ProjectID, a.ID, a.Revision, in); err != nil || replay != rec || before != evidenceState(t, f, a) {
+		t.Fatal("replay after later settlement changed result", replay, err)
+	}
 }
+func TestRecoverInvalidCLIProjectionDoesNotReplayOrdinaryCapture(t *testing.T) {
+	f, a, in := evidenceFixture(t, "cli", true)
+	ordinary, err := f.e.RecordReviewEvidence(t.Context(), a.ProjectID, a.ID, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.RecoverInvalidCLIProjection(t.Context(), a.ProjectID, a.ID, a.Revision, in); err == nil {
+		t.Fatal("ordinary capture was treated as a recovered projection", ordinary.ID)
+	}
+}
+
 func TestRecoverInvalidCLIProjectionRefusesChangesAndDecisions(t *testing.T) {
 	for _, mode := range []string{"digest", "bytes", "time", "anchor", "stale", "incomplete", "decision", "audit", "capability", "configuration", "reason", "reservation"} {
 		t.Run(mode, func(t *testing.T) {

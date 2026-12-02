@@ -131,8 +131,11 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 			return nil, err
 		}
 		front, _, err := e.runFront(ctx, tx, run, frame.repository, plans)
-		if err != nil || front != o.PullNumber {
+		if err != nil {
 			return nil, err
+		}
+		if front != o.PullNumber {
+			continue
 		}
 		a, err := readAttempt(ctx, tx, project, o.AttemptID)
 		if err != nil {
@@ -141,8 +144,11 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 		detached := o
 		detached.AttemptID = ""
 		old, unused, err := historicalUnusedPreparationOperation(ctx, tx, detached, a, true)
-		if err != nil || !unused || old.Reason != o.Reason {
+		if err != nil {
 			return nil, err
+		}
+		if !unused || old.Reason != o.Reason {
+			continue
 		}
 		return &o, nil
 	}

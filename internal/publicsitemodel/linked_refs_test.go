@@ -2,6 +2,7 @@ package publicsitemodel
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -50,6 +51,18 @@ func TestLinkedReferenceValidationAndLegacyWire(t *testing.T) {
 	}
 	over := legacy
 	over.Progress = make([]Card, MaxCards)
+	for i := range over.Progress {
+		over.Progress[i] = Card{Key: fmt.Sprintf("progress_%d", i), Title: fmt.Sprintf("Progress %d", i)}
+	}
+	if _, err := NormalizeManifest(over); err != nil {
+		t.Fatalf("valid static card limit refused: %v", err)
+	}
+	atLimit := over
+	atLimit.Progress = atLimit.Progress[:MaxCards-1]
+	atLimit.JobRefs = valid.JobRefs
+	if _, err := NormalizeManifest(atLimit); err != nil {
+		t.Fatalf("valid combined boundary refused: %v", err)
+	}
 	over.JobRefs = valid.JobRefs
 	if _, err = NormalizeManifest(over); err == nil {
 		t.Fatal("combined static and linked card limit was not enforced")

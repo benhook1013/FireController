@@ -274,10 +274,11 @@ func upgradeBackupErrorCode(err error) string {
 }
 
 type upgradeState struct {
-	version  int
-	metadata map[string]string
-	tables   map[string][32]byte
-	counts   map[string]int
+	version   int
+	metadata  map[string]string
+	tables    map[string][32]byte
+	counts    map[string]int
+	sequences map[string]int64
 }
 
 // Snapshot only; never call core.Open here, which could migrate before fcd.
@@ -318,7 +319,7 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 	if invalid || fkErr != nil {
 		t.Fatal("upgrade foreign-key failure")
 	}
-	out := upgradeState{metadata: map[string]string{}, tables: map[string][32]byte{}, counts: map[string]int{}}
+	out := upgradeState{metadata: map[string]string{}, tables: map[string][32]byte{}, counts: map[string]int{}, sequences: map[string]int64{}}
 	if tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&out.version) != nil {
 		t.Fatal("upgrade base version unavailable")
 	}
@@ -389,6 +390,28 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 		copy(sum[:], h.Sum(nil))
 		out.tables[name] = sum
 	}
+	rows, err = tx.QueryContext(ctx, `SELECT name,seq FROM sqlite_sequence ORDER BY name`)
+	if err != nil {
+		t.Fatal("upgrade sequences unavailable")
+	}
+	for rows.Next() {
+		var name string
+		var seq int64
+		if err := rows.Scan(&name, &seq); err != nil {
+			rows.Close()
+			t.Fatal("upgrade sequence unreadable", err)
+		}
+		if _, exists := out.sequences[name]; exists {
+			rows.Close()
+			t.Fatal("duplicate upgrade sequence", name)
+		}
+		out.sequences[name] = seq
+	}
+	rowErr = rows.Err()
+	rows.Close()
+	if rowErr != nil {
+		t.Fatal("upgrade sequence read interrupted", rowErr)
+	}
 	return out
 }
 
@@ -417,7 +440,7 @@ func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
 	}
 	for name, hash := range before.tables {
 		if name == "sqlite_sequence" {
-			if after.counts[name] != before.counts[name]+1 {
+			if after.counts[name] != before.counts[name]+1 || !progressUpgradeSequencesMatch(before.sequences, after.sequences) {
 				t.Fatal("progress migration sequence inventory changed unexpectedly")
 			}
 			continue
@@ -425,6 +448,36 @@ func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
 		if after.counts[name] != before.counts[name] || name != "metadata" && after.tables[name] != hash {
 			t.Fatal("upgrade changed retained table", name)
 		}
+	}
+}
+
+func progressUpgradeSequencesMatch(before, after map[string]int64) bool {
+	const progress = "job_progress_history"
+	if _, exists := before[progress]; exists {
+		return false
+	}
+	expected := maps.Clone(before)
+	if expected == nil {
+		expected = map[string]int64{}
+	}
+	expected[progress] = 1
+	return maps.Equal(expected, after)
+}
+
+func TestProgressUpgradeSequencesPreserveExistingCounters(t *testing.T) {
+	before := map[string]int64{"events": 83, "inbox_messages": 2}
+	after := map[string]int64{"events": 83, "inbox_messages": 2, "job_progress_history": 1}
+	if !progressUpgradeSequencesMatch(before, after) {
+		t.Fatal("preserved sequence counters were not recognized")
+	}
+	after["events"] = 82
+	if progressUpgradeSequencesMatch(before, after) {
+		t.Fatal("an existing counter changed without changing the sequence count")
+	}
+	after["events"] = 83
+	after["job_progress_history"] = 2
+	if progressUpgradeSequencesMatch(before, after) {
+		t.Fatal("new one-row progress inventory did not start at sequence 1")
 	}
 }
 

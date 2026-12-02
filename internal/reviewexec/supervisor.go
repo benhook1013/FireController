@@ -155,7 +155,15 @@ func (e *Engine) pendingCandidates(ctx context.Context) ([]pendingCandidateID, e
 	return ids, nil
 }
 
+// Leave most of the snapshot's two-second budget for actual traversal. All
+// configured CLI accounts share this smaller allowance, not one timer each.
+const pendingCLIQuotaBudget = 250 * time.Millisecond
+
 func (e *Engine) pendingSchedulingCandidates(ctx context.Context, probeDrafts bool) ([]pendingSchedulingCandidate, error) {
+	return e.pendingSchedulingCandidatesWithQuotaBudget(ctx, probeDrafts, pendingCLIQuotaBudget)
+}
+
+func (e *Engine) pendingSchedulingCandidatesWithQuotaBudget(ctx context.Context, probeDrafts bool, quotaBudget time.Duration) ([]pendingSchedulingCandidate, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	// Snapshot candidates and reservations together, without entering writer
@@ -191,18 +199,25 @@ func (e *Engine) pendingSchedulingCandidates(ctx context.Context, probeDrafts bo
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE state='queued' AND channel='cli')`).Scan(&cliQueued); err != nil {
 		return nil, err
 	}
+	// The child bounds only statements. The parent owns the read-only
+	// transaction so a quota timeout leaves the same snapshot usable.
+	quotaCtx, cancelQuota := context.WithTimeout(ctx, quotaBudget)
+	defer cancelQuota()
+	quotaExpired := func(err error) bool {
+		return ctx.Err() == nil && quotaCtx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded)
+	}
 	for _, capability := range ordered {
 		key := accountKey{capability.Provider, capability.Account}
 		held, checked := quotaHeld[key]
 		if !checked && cliQueued {
-			due, err := cliAccountRetryDeadline(ctx, tx, capability, now)
-			if err != nil && !isWaitUnavailable(err) {
+			due, err := cliAccountRetryDeadline(quotaCtx, tx, capability, now)
+			if err != nil && !quotaExpired(err) && !isWaitUnavailable(err) {
 				return nil, err
 			}
 			held = err != nil || now.Before(due)
 			if !held && slices.Contains(capability.Channels, "cli") {
-				free, err := e.cliAccountFree(ctx, tx, capability.Provider, capability.Account)
-				if err != nil && !isWaitUnavailable(err) {
+				free, err := e.cliAccountFree(quotaCtx, tx, capability.Provider, capability.Account)
+				if err != nil && !quotaExpired(err) && !isWaitUnavailable(err) {
 					return nil, err
 				}
 				held = err != nil || free <= 0
@@ -211,6 +226,7 @@ func (e *Engine) pendingSchedulingCandidates(ctx context.Context, probeDrafts bo
 		}
 		args = append(args, capability.ID, capability.Provider, capability.Account, capability.Fingerprint, e.sourceReadGroups[capability.ID], held)
 	}
+	cancelQuota()
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	args = append(args, stamp, stamp, stamp, stamp)
 	// Only matching retained bindings can be skipped as busy. Missing/changed

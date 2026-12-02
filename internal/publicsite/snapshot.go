@@ -37,7 +37,13 @@ func orderedTitleSubsequence(values, enrolled []string) bool {
 }
 
 func validateCurrentEditorial(ctx context.Context, tx *sql.Tx, r record, stored Manifest, content Content) error {
-	expected, err := resolveLinkedSources(ctx, tx, r.project, stored)
+	var expected Manifest
+	var err error
+	if r.refreshError == "projection_unavailable" {
+		expected, err = resolveLinkedEditorial(ctx, tx, r.project, stored, publicsitemodel.NormalizeRetainedManifest)
+	} else {
+		expected, err = resolveLinkedProjection(ctx, tx, r.project, stored, publicsitemodel.NormalizeRetainedManifest)
+	}
 	if err != nil {
 		return unavailable()
 	}
@@ -94,7 +100,7 @@ func validateCurrentEditorial(ctx context.Context, tx *sql.Tx, r record, stored 
 			}
 			expected.WorkerLanes[i].Headline = lane.Headline
 			expected.WorkerLanes[i].Status = lane.Status
-			expected.WorkerLanes[i].Milestones = append([]string(nil), lane.Milestones...)
+			expected.WorkerLanes[i].Milestones = append([]string{}, lane.Milestones...)
 		}
 	}
 	expectedJSON, err := json.Marshal(expected)
@@ -152,7 +158,7 @@ func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
 		if err != nil || !found || r.revision < 1 || !publicSaltPattern.MatchString(r.salt) || r.refreshError != "" && r.refreshError != "projection_unavailable" {
 			return unavailable()
 		}
-		manifest, err := DecodeManifest([]byte(r.manifest))
+		manifest, err := publicsitemodel.DecodeRetainedManifest([]byte(r.manifest))
 		if err != nil || manifest.Slug != r.slug {
 			return unavailable()
 		}

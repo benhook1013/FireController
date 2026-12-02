@@ -3,6 +3,7 @@ package retention
 import (
 	"bufio"
 	"database/sql/driver"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -72,6 +73,23 @@ SELECT 'p-ret',x,1,2,1,x FROM n`,
 	if _, err := store.DB().Exec(`CREATE TRIGGER test_synthetic_hold AFTER DELETE ON review_pull_memberships WHEN OLD.number=550 BEGIN SELECT retention_hold_synthetic_delete(); END`); err != nil {
 		t.Fatal(err)
 	}
+	token, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	reviews.Register(mux, store)
+	floorRead := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/p-ret/reviews/pulls/550?snapshot="+s1, nil)
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+		req.Header.Set("X-FC-Instance", store.InstanceID())
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w
+	}
+	if w := floorRead(); w.Code != http.StatusOK {
+		t.Fatalf("pre-prune selected snapshot returned %d, %s", w.Code, w.Body.String())
+	}
 	argv := exec.Command(os.Args[0], "-test.run=^TestRetentionKillInFlightBatchFencesHistory$")
 	argv.Env = append(os.Environ(), env+"="+dir)
 	output, err := argv.StdoutPipe()
@@ -124,18 +142,12 @@ SELECT 'p-ret',x,1,2,1,x FROM n`,
 	if err = reviews.ValidateHistoryReferences(t.Context(), store.DB()); err != nil {
 		t.Fatal(err)
 	}
-	token, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
-	if err != nil {
-		t.Fatal(err)
+	w := floorRead()
+	var failure struct {
+		Error struct{ Code, Message string }
 	}
-	mux := http.NewServeMux()
-	reviews.Register(mux, store)
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/p-ret/reviews/pulls/1?snapshot="+s1, nil)
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
-	req.Header.Set("X-FC-Instance", store.InstanceID())
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, req)
-	if w.Code != http.StatusNotFound {
+	if w.Code != http.StatusNotFound || json.Unmarshal(w.Body.Bytes(), &failure) != nil ||
+		failure.Error.Code != "not_found" || failure.Error.Message != "The review snapshot is unavailable." {
 		t.Fatalf("below-floor read returned %d, %s", w.Code, w.Body.String())
 	}
 	if _, err = store.DB().Exec(`DROP TRIGGER test_synthetic_hold`); err != nil {

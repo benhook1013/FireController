@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"time"
@@ -64,13 +65,14 @@ func ValidateReviewApplicability(ctx context.Context, q EvidenceQuery) error {
 	}
 	last := ""
 	for {
-		rows, err := q.QueryContext(ctx, `SELECT id,project_id,evidence_id,repository_id,pull_number,channel,candidate_sha,base_sha,parent_sha,parent_pull_number,base_ref,body_json FROM review_applicability WHERE id>? ORDER BY id LIMIT 64`, last)
+		rows, err := q.QueryContext(ctx, `SELECT id,project_id,evidence_id,repository_id,pull_number,channel,candidate_sha,base_sha,parent_sha,parent_pull_number,base_ref,CASE WHEN length(CAST(body_json AS BLOB))<=8192 THEN body_json END FROM review_applicability WHERE id>? ORDER BY id LIMIT 64`, last)
 		if err != nil {
 			return err
 		}
 		type record struct {
-			id, project, evidence, channel, candidate, base, parent, ref, body string
-			repository, number, parentNumber                                   int64
+			id, project, evidence, channel, candidate, base, parent, ref string
+			body                                                         sql.NullString
+			repository, number, parentNumber                             int64
 		}
 		var records []record
 		for rows.Next() {
@@ -92,7 +94,7 @@ func ValidateReviewApplicability(ctx context.Context, q EvidenceQuery) error {
 		}
 		for _, r := range records {
 			var p ReviewApplicability
-			if len(r.body) > 8192 || strictjson.Decode([]byte(r.body), &p) != nil || encoded(p) != r.body || !validApplicability(p) || r.id != applicabilityID(p) || r.evidence != p.EvidenceID || r.repository != p.Current.RepositoryID || r.number != p.Current.PullNumber || r.channel != p.Channel || r.candidate != p.Current.CandidateSHA || r.base != p.Current.BaseSHA || r.parent != p.Current.ParentSHA || r.parentNumber != p.Current.ParentPullNumber || r.ref != p.Current.BaseRef {
+			if !r.body.Valid || len(r.body.String) > 8192 || strictjson.Decode([]byte(r.body.String), &p) != nil || encoded(p) != r.body.String || !validApplicability(p) || r.id != applicabilityID(p) || r.evidence != p.EvidenceID || r.repository != p.Current.RepositoryID || r.number != p.Current.PullNumber || r.channel != p.Channel || r.candidate != p.Current.CandidateSHA || r.base != p.Current.BaseSHA || r.parent != p.Current.ParentSHA || r.parentNumber != p.Current.ParentPullNumber || r.ref != p.Current.BaseRef {
 				return adjudicationStorageError()
 			}
 			evidence, _, err := loadReviewAdjudication(ctx, q, r.project, p.EvidenceID)

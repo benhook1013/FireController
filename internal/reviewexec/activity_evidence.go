@@ -67,17 +67,12 @@ func (e *Engine) RecordActivityEvidence(ctx context.Context, project, attemptID 
 		if o.Channel == "hosted" && a.ExternalID != v.TriggerID {
 			return conflict()
 		}
-		boundaryState := "active"
-		if o.Channel == "hosted" {
-			boundaryState = "posting"
-		}
-		var activeAt string
-		if err := tx.QueryRowContext(ctx, `SELECT created_at FROM review_execution_transitions WHERE attempt_id=? AND state=? ORDER BY revision LIMIT 1`, a.ID, boundaryState).Scan(&activeAt); err != nil {
+		var boundary string
+		if err := tx.QueryRowContext(ctx, `SELECT created_at FROM review_execution_transitions WHERE attempt_id=? AND state=? ORDER BY revision LIMIT 1`, a.ID, activityBoundaryState(o.Channel)).Scan(&boundary); err != nil {
 			return err
 		}
-		active, ok := hostedObservationTime(activeAt)
 		observed, _ := hostedObservationTime(v.ObservedAt)
-		if !ok || observed.Before(active) || observed.After(time.Now().UTC().Add(5*time.Second)) {
+		if !activityAfterBoundary(v, boundary) || observed.After(time.Now().UTC().Add(5*time.Second)) {
 			return invalid()
 		}
 		body, err := json.Marshal(v)
@@ -112,20 +107,34 @@ func readActivityEvidence(ctx context.Context, tx *sql.Tx, project string, numbe
 	return &v, nil
 }
 
+func activityBoundaryState(channel string) string {
+	if channel == "hosted" {
+		return "posting"
+	}
+	return "active"
+}
+
+func activityAfterBoundary(v ActivityEvidence, boundary string) bool {
+	active, valid := hostedObservationTime(boundary)
+	observed, observedValid := hostedObservationTime(v.ObservedAt)
+	return valid && observedValid && !observed.Before(active)
+}
+
 // ValidateActivityEvidenceSnapshot verifies optional diagnostic rows on restore.
 func ValidateActivityEvidenceSnapshot(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN length(CAST(e.body_json AS BLOB))<=2048 THEN e.body_json ELSE NULL END,e.attempt_id,e.project_id,a.project_id,o.head_sha,o.channel,a.external_id FROM review_activity_evidence e JOIN review_execution_attempts a ON a.id=e.attempt_id JOIN review_operations o ON o.id=a.operation_id`)
+	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN length(CAST(e.body_json AS BLOB))<=2048 THEN e.body_json ELSE NULL END,e.attempt_id,e.project_id,a.project_id,o.head_sha,o.channel,a.external_id, (SELECT t.created_at FROM review_execution_transitions t WHERE t.attempt_id=a.id AND t.state=CASE o.channel WHEN 'hosted' THEN 'posting' ELSE 'active' END ORDER BY t.revision LIMIT 1) FROM review_activity_evidence e JOIN review_execution_attempts a ON a.id=e.attempt_id JOIN review_operations o ON o.id=a.operation_id`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var body, id, project, owner, head, channel, external string
-		if err := rows.Scan(&body, &id, &project, &owner, &head, &channel, &external); err != nil {
+		var boundary sql.NullString
+		if err := rows.Scan(&body, &id, &project, &owner, &head, &channel, &external, &boundary); err != nil {
 			return err
 		}
 		var v ActivityEvidence
-		if len(body) > 2048 || !decodeActivityEvidence(body, &v) || !validActivityEvidence(v) || v.AttemptID != id || project != owner || v.HeadSHA != head || channel == "cli" && v.Kind != "cli_process_spawned" || channel == "hosted" && (v.Kind != "hosted_processing_observed" || v.TriggerID != external) {
+		if len(body) > 2048 || !decodeActivityEvidence(body, &v) || !validActivityEvidence(v) || !boundary.Valid || !activityAfterBoundary(v, boundary.String) || v.AttemptID != id || project != owner || v.HeadSHA != head || channel == "cli" && v.Kind != "cli_process_spawned" || channel == "hosted" && (v.Kind != "hosted_processing_observed" || v.TriggerID != external) {
 			return hostedObservationUnavailable()
 		}
 	}

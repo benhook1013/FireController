@@ -20,8 +20,18 @@ var jobHistoryPolicies = []jobHistoryPolicy{
 }
 
 func pruneJobHistory(ctx context.Context, p *pass, cutoff time.Time) error {
+	// Older/partial schemas can have no public-site domain. Once present, its
+	// live selection is read by every deletion batch on the same connection.
+	var publications bool
+	if err := p.store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_publications')").Scan(&publications); err != nil {
+		return err
+	}
 	for _, spec := range jobHistoryPolicies {
-		if err := p.delete(ctx, spec.table, spec.where(), cutoff.Unix(), cutoff.Nanosecond()); err != nil {
+		where := spec.where()
+		if publications && spec.table == "job_summary_history" {
+			where += publicationSummaryGuard
+		}
+		if err := p.delete(ctx, spec.table, where, cutoff.Unix(), cutoff.Nanosecond()); err != nil {
 			return fmt.Errorf("prune %s: %w", spec.table, err)
 		}
 	}
@@ -66,3 +76,13 @@ func (s jobHistoryPolicy) where() string {
 		historyTimeTuple(s.table+"."+s.timestamp), s.table, s.revision, s.table, s.table, s.owner, s.table, s.owner, s.revision, s.table, s.revision, s.revision, retainedJobHistoryRevisions-1,
 	)
 }
+
+// An enabled publication pins an exact explicitly approved summary. Preserve it
+// regardless of age or position, but do not suppress retention for other
+// projects, jobs, revisions, or a withdrawn publication.
+const publicationSummaryGuard = ` AND NOT EXISTS(
+	SELECT 1 FROM project_publications p, json_each(p.manifest_json, '$.job_refs') ref
+	WHERE p.project_id=job_summary_history.project_id AND p.enabled=1
+	AND json_extract(ref.value,'$.job_id')=job_summary_history.job_id
+	AND json_extract(ref.value,'$.summary_revision')=job_summary_history.revision
+)`

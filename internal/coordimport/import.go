@@ -249,7 +249,7 @@ func preview(store *core.Store) http.HandlerFunc {
 			if e != nil {
 				return e
 			}
-			plans, e := admitMessages(ctx, tx, scope.ProjectID, batch)
+			plans, e := admitMessages(ctx, tx, scope.ProjectID, batch, inbox.NewPreparedMessageBatch(tx, scope.ProjectID))
 			if e == nil {
 				countMessages(&counts, plans)
 			}
@@ -299,7 +299,8 @@ func apply(store *core.Store) http.HandlerFunc {
 			if err != nil {
 				return nil, err
 			}
-			plans, err := admitMessages(ctx, tx, scope.ProjectID, batch)
+			proof := inbox.NewPreparedMessageBatch(tx, scope.ProjectID)
+			plans, err := admitMessages(ctx, tx, scope.ProjectID, batch, proof)
 			if err != nil {
 				return nil, err
 			}
@@ -324,7 +325,7 @@ func apply(store *core.Store) http.HandlerFunc {
 					return nil, err
 				}
 			}
-			if err := insertMessages(ctx, tx, scope.ProjectID, batch, plans, now, &receipt); err != nil {
+			if err := insertMessages(ctx, tx, scope.ProjectID, batch, plans, now, &receipt, proof); err != nil {
 				return nil, err
 			}
 			if counts.NewJobs+counts.NewMessages > 0 {

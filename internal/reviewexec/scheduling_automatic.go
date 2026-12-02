@@ -915,15 +915,24 @@ func (e *Engine) acceptAutomaticProjectWithEnqueue(ctx context.Context, project,
 			if current.continuation != nil {
 				request.ExpectedPullNumber = &current.continuation.Anchor.PullNumber
 			}
+			if _, err := tx.ExecContext(ctx, `SAVEPOINT automatic_selection_acceptance`); err != nil {
+				return err
+			}
 			receipt, enqueueErr := enqueue(ctx, tx, current.scope, request)
 			if enqueueErr != nil {
-				// A prewrite conflict is benign. A transient overload may follow
-				// partial selection writes, so it must roll the transaction back.
 				var failure *core.Error
 				if errors.As(enqueueErr, &failure) && failure.Status == 409 {
-					return nil
+					// Even a conflict must not expose a partially accepted selection.
+					if _, err := tx.ExecContext(ctx, `ROLLBACK TO automatic_selection_acceptance`); err != nil {
+						return err
+					}
+					_, err := tx.ExecContext(ctx, `RELEASE automatic_selection_acceptance`)
+					return err
 				}
 				return enqueueErr
+			}
+			if _, err := tx.ExecContext(ctx, `RELEASE automatic_selection_acceptance`); err != nil {
+				return err
 			}
 			s := current.scheduling
 			_, err = tx.ExecContext(ctx, `INSERT INTO review_automatic_selections(selection_id,project_id,scheduling_revision,basis_sha256,actor_id,worker_id,credential_id) VALUES(?,?,?,?,?,?,?)`, receipt.ID, project, s.Revision, current.basis, s.actor, s.AuthorizingWorkerID, s.credential)

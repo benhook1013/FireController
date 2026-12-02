@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +64,7 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 			reports := make(chan Report, 1)
 			failures := make(chan error, 1)
 			done := Run(ctx, db, cfg, func(r Report) {
+				cancel() // RunPass already persisted this report; do not allow another pass.
 				select {
 				case reports <- r:
 				default:
@@ -83,7 +86,6 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 			var report Report
 			select {
 			case report = <-reports:
-				cancel()
 			case err := <-failures:
 				t.Fatalf("unexpected generic failure: %v", err)
 			case <-time.After(9 * time.Second):
@@ -111,7 +113,7 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 			}
 			expected, err := json.Marshal(report)
 			var fields map[string]json.RawMessage
-			if err != nil || raw != string(expected) || json.Unmarshal([]byte(raw), &fields) != nil || len(fields) != 5 || strings.Contains(raw, marker) {
+			if err != nil || raw != string(expected) || json.Unmarshal([]byte(raw), &fields) != nil || !slices.Equal(slices.Sorted(maps.Keys(fields)), []string{"deleted", "dry_run", "error", "finished_at", "started_at"}) || strings.Contains(raw, marker) {
 				t.Fatalf("durable report changed: %s", raw)
 			}
 			for _, q := range []string{"SELECT count(*) FROM review_snapshots WHERE snapshot_id=?", "SELECT count(*) FROM events WHERE resource_id=? AND event_type='review.observed'"} {

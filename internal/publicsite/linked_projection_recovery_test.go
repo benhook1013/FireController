@@ -3,8 +3,10 @@ package publicsite
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -63,5 +65,108 @@ func TestLinkedProjectionPrivateEditsAndWithdrawnReplay(t *testing.T) {
 	}
 	if w := f.call(t, "GET", "/api/v1/public/projects/showcase", "", "", nil); w.Code != http.StatusNotFound {
 		t.Fatal("historical apply recovery republished withdrawn content")
+	}
+}
+
+func TestRetainedIdleProjectionSurvivesOrdinaryCapacityRefresh(t *testing.T) {
+	f := newPublicationFixture(t)
+	write := func(method, path, key string, input any) []byte {
+		t.Helper()
+		w := f.call(t, method, path, f.admin, key, input)
+		if w.Code != http.StatusOK && w.Code != http.StatusCreated {
+			t.Fatalf("synthetic write refused: %d: %s", w.Code, w.Body.String())
+		}
+		return w.Body.Bytes()
+	}
+	var job struct{ ID string }
+	if err := json.Unmarshal(write("POST", f.base()+"/jobs", "capacity-job", map[string]any{"title": "Unassigned", "brief": "Fixture"}), &job); err != nil || job.ID == "" {
+		t.Fatal("job setup", err)
+	}
+	path := f.base() + "/jobs/" + job.ID
+	write("PUT", path+"/summary", "capacity-summary", map[string]any{"expected_job_revision": 1, "expected_revision": 0, "title": strings.Repeat("x", 240), "body": "Approved narrative"})
+	m := testPublicManifest()
+	m.JobRefs = []JobRef{{Key: "selected_job", JobID: job.ID, SummaryRevision: 1}}
+	m.WorkerRefs = []WorkerRef{{Key: "idle_worker", WorkerID: f.worker, Label: "Idle worker"}}
+	for i := range 34 {
+		m.ProjectMap = append(m.ProjectMap, Card{Key: fmt.Sprintf("static_%d", i), Title: fmt.Sprintf("Static %d", i), Links: []Link{}})
+	}
+	initial, err := json.Marshal(f.prepare(t, Approved{0, true, m}).Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remaining := MaxContentBytes - 90 - len(initial)
+	for i := range m.ProjectMap {
+		n := min(8000, remaining)
+		m.ProjectMap[i].Description = strings.Repeat("p", n)
+		remaining -= n
+	}
+	if remaining != 0 {
+		t.Fatal("fixture item capacity insufficient")
+	}
+	if w := f.apply(t, Approved{0, true, m}, "capacity-publish"); w.Code != http.StatusOK {
+		t.Fatalf("publication: %d %s", w.Code, w.Body.String())
+	}
+	before := f.public(t)
+	encoded, err := json.Marshal(before.Content)
+	if err != nil || len(encoded) != MaxContentBytes-90 || len(before.Content.WorkerLanes) != 1 || before.Content.WorkerLanes[0].Status != "idle" || before.Content.WorkerLanes[0].Milestones == nil {
+		t.Fatalf("fixture did not publish near capacity with canonical idle array: %d, %v", len(encoded), err)
+	}
+	write("PATCH", path, "capacity-assignment", map[string]any{"expected_revision": 1, "worker_id": f.worker})
+	var code, assigned string
+	if err = f.store.DB().QueryRow(`SELECT refresh_error FROM project_publications WHERE project_id=?`, f.project).Scan(&code); err != nil || code != "projection_unavailable" {
+		t.Fatalf("fixture did not reach ordinary refresh refusal: %q, %v", code, err)
+	}
+	if err = f.store.DB().QueryRow(`SELECT worker_id FROM jobs WHERE project_id=? AND id=?`, f.project, job.ID).Scan(&assigned); err != nil || assigned != f.worker {
+		t.Fatalf("optional failure changed the authoritative assignment: %q, %v", assigned, err)
+	}
+	if after := f.public(t); !reflect.DeepEqual(before, after) {
+		t.Fatal("optional refresh changed retained content or metadata")
+	}
+	if err = validatePublicationSnapshot(t, f); err != nil {
+		t.Fatalf("last good idle publication refused by snapshot validation: %v", err)
+	}
+}
+
+// Simulate upgrading a canonical publication written before the new-approval
+// restriction on the formerly public size hint. It remains readable verbatim.
+func TestRetainedLegacySizeHintDoesNotPermitNewApproval(t *testing.T) {
+	f := newPublicationFixture(t)
+	m := testPublicManifest()
+	if w := f.apply(t, Approved{0, true, m}, "legacy-bootstrap"); w.Code != http.StatusOK {
+		t.Fatalf("setup: %d", w.Code)
+	}
+	before := f.public(t)
+	m.Presentation.SuggestedMaxPRFiles = 25
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before.Content.Presentation.SuggestedMaxPRFiles = 25
+	oldContent, err := json.Marshal(before.Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.DB().Exec(`UPDATE project_publications SET manifest_json=? WHERE project_id=?`, string(b), f.project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.DB().Exec(`UPDATE public_project_snapshots SET content_json=? WHERE project_id=?`, string(oldContent), f.project); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := json.Marshal(f.public(t).Content); err != nil || !bytes.Equal(got, oldContent) {
+		t.Fatal("anonymous retained bytes changed or refused", err)
+	}
+	if err = validatePublicationSnapshot(t, f); err != nil {
+		t.Fatal("stored legacy publication failed validation", err)
+	}
+	config := f.call(t, "GET", f.base()+"/publication", f.admin, "", nil)
+	if config.Code != http.StatusOK || !bytes.Contains(config.Body.Bytes(), []byte(`"suggested_max_pr_files":25`)) {
+		t.Fatal("retained admin read refused", config.Code)
+	}
+	preview := f.call(t, "POST", f.base()+"/publication/preview", f.admin, "", Approved{1, true, m})
+	if preview.Code != http.StatusBadRequest {
+		t.Fatal("new approval allowed old hint", preview.Code)
+	}
+	if got, err := json.Marshal(f.public(t).Content); err != nil || !bytes.Equal(got, oldContent) {
+		t.Fatal("refused approval changed old bytes", err)
 	}
 }

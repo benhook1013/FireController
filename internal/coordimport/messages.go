@@ -28,6 +28,10 @@ type retainedMessage struct {
 }
 
 func readMessage(ctx context.Context, q SnapshotReader, project, source, key string) (retainedMessage, error) {
+	return readPreparedMessage(ctx, q, project, source, key, nil)
+}
+
+func readPreparedMessage(ctx context.Context, q SnapshotReader, project, source, key string, proof *inbox.PreparedMessageBatch) (retainedMessage, error) {
 	var v retainedMessage
 	var body, hash string
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(message_id AS BLOB))<=128 THEN message_id END,CASE WHEN length(CAST(conversation_id AS BLOB))<=128 THEN conversation_id END,CASE WHEN length(CAST(reply_message_id AS BLOB))<=128 THEN reply_message_id END,CASE WHEN length(CAST(item_json AS BLOB))<=262144 THEN item_json END,item_sha256 FROM coordination_import_messages WHERE project_id=? AND source=? AND source_key=?`, project, source, key).Scan(&v.id, &v.conversation, &v.reply, &body, &hash)
@@ -45,7 +49,12 @@ func readMessage(ctx context.Context, q SnapshotReader, project, source, key str
 	if string(normalized) != body {
 		return v, conflict()
 	}
-	if err = inbox.ValidatePreparedMessageSnapshot(ctx, q, project, v.id, v.conversation, v.reply, v.item); err != nil {
+	if proof == nil {
+		err = inbox.ValidatePreparedMessageSnapshot(ctx, q, project, v.id, v.conversation, v.reply, v.item)
+	} else {
+		err = proof.ValidateSnapshot(ctx, v.id, v.conversation, v.reply, v.item)
+	}
+	if err != nil {
 		// Only the provenance lookup's ErrNoRows means a new selection. A mapped
 		// message with missing native rows is corruption, never a fresh import.
 		if errors.Is(err, sql.ErrNoRows) {
@@ -65,7 +74,7 @@ func readMessage(ctx context.Context, q SnapshotReader, project, source, key str
 
 // Admission resolves only explicit selected or retained source mappings. DFS is
 // bounded by the selected batch, and insertion order is independent of its wire order.
-func admitMessages(ctx context.Context, tx *sql.Tx, project string, batch Batch) ([]messagePlan, error) {
+func admitMessages(ctx context.Context, tx *sql.Tx, project string, batch Batch, proof *inbox.PreparedMessageBatch) ([]messagePlan, error) {
 	plans := make([]messagePlan, len(batch.Messages))
 	selected := map[string]int{}
 	for i, item := range batch.Messages {
@@ -101,7 +110,7 @@ func admitMessages(ctx context.Context, tx *sql.Tx, project string, batch Batch)
 				p.conversation = plans[j].conversation
 				parent = plans[j].item
 			} else {
-				retained, err := readMessage(ctx, tx, project, batch.Source, item.ReplyToSourceKey)
+				retained, err := readPreparedMessage(ctx, tx, project, batch.Source, item.ReplyToSourceKey, proof)
 				if errors.Is(err, sql.ErrNoRows) {
 					return conflict()
 				}
@@ -116,7 +125,7 @@ func admitMessages(ctx context.Context, tx *sql.Tx, project string, batch Batch)
 				return conflict()
 			}
 		}
-		old, err := readMessage(ctx, tx, project, batch.Source, item.SourceKey)
+		old, err := readPreparedMessage(ctx, tx, project, batch.Source, item.SourceKey, proof)
 		if err == nil {
 			a, _ := json.Marshal(old.item)
 			b, _ := json.Marshal(item)
@@ -169,7 +178,7 @@ func countMessages(counts *Counts, plans []messagePlan) {
 		}
 	}
 }
-func insertMessages(ctx context.Context, tx *sql.Tx, project string, batch Batch, plans []messagePlan, now string, receipt *Receipt) error {
+func insertMessages(ctx context.Context, tx *sql.Tx, project string, batch Batch, plans []messagePlan, now string, receipt *Receipt, proof *inbox.PreparedMessageBatch) error {
 	if len(plans) == 0 {
 		return nil
 	}
@@ -192,7 +201,7 @@ func insertMessages(ctx context.Context, tx *sql.Tx, project string, batch Batch
 			}
 		}
 		if p.fresh {
-			if err := inbox.InsertPreparedMessage(ctx, tx, project, p.id, p.conversation, p.reply, p.item); err != nil {
+			if err := proof.Insert(ctx, p.id, p.conversation, p.reply, p.item); err != nil {
 				return err
 			}
 			body, _ := json.Marshal(p.item)

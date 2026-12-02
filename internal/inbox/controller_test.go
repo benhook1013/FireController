@@ -371,14 +371,27 @@ func TestControllerInboxProjectionPagingEventsAndOldCursorRecovery(t *testing.T)
 
 func TestControllerInboxRollbackChangedKeyAndRetiredRecipient(t *testing.T) {
 	f := setup(t)
+	rollback := errors.New("controlled rollback")
+	countSent := func() int {
+		t.Helper()
+		var count int
+		if err := f.store.DB().QueryRow(`SELECT count(*) FROM events WHERE project_id=? AND event_type='message.sent'`, f.a).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	before := countSent()
 	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := inbox.PublishControllerMessage(ctx, tx, core.Scope{ProjectID: f.a, PrincipalID: "service-lifecycle-sync"}, "rolled-back", f.recipient, "notice"); err != nil {
 			return err
 		}
-		return errors.New("controlled rollback")
+		return rollback
 	})
-	if err == nil {
-		t.Fatal("fixture rollback committed")
+	if !errors.Is(err, rollback) {
+		t.Fatalf("expected controlled rollback, got %v", err)
+	}
+	if got := countSent(); got != before {
+		t.Fatalf("rolled-back send changed event count: %d != %d", got, before)
 	}
 	if got := controllerRows(t, f.store.DB(), `SELECT id FROM inbox_messages WHERE origin_kind='controller'`); len(got) != 0 {
 		t.Fatal("rolled-back message survived", got)
@@ -401,6 +414,9 @@ func TestControllerInboxRollbackChangedKeyAndRetiredRecipient(t *testing.T) {
 	}
 	if got := controllerRows(t, f.store.DB(), `SELECT id FROM inbox_messages WHERE origin_kind='controller'`); len(got) != 1 || got[0][0] != id {
 		t.Fatal("replay/skip changed originals", got)
+	}
+	if got := countSent(); got != before+1 {
+		t.Fatalf("successful retry should add exactly one event: %d != %d", got, before+1)
 	}
 }
 

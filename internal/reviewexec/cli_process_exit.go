@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -40,8 +41,26 @@ func (e *Engine) RecordCLIProcessExit(ctx context.Context, project, attemptID st
 			return err
 		}
 		n, err := result.RowsAffected()
-		if err != nil || n == 0 {
+		if err != nil {
 			return err
+		}
+		if n == 0 {
+			var retained string
+			err = tx.QueryRowContext(ctx, `SELECT execution_ended_at FROM review_execution_reservations WHERE attempt_id=? AND provider=? AND account=? AND action_class='cli' AND repository_id=? AND pull_number=?`, a.ID, a.Provider, a.Account, a.Anchor.RepositoryID, o.PullNumber).Scan(&retained)
+			if errors.Is(err, sql.ErrNoRows) {
+				return conflict()
+			}
+			if err != nil {
+				return err
+			}
+			proof, valid := hostedObservationTime(retained)
+			if !valid || proof.Before(at) {
+				return conflict()
+			}
+			return nil
+		}
+		if n != 1 {
+			return conflict()
 		}
 		return core.AppendEvent(ctx, tx, core.Scope{ProjectID: project, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, "review.cli_process_exited", a.ID, a.Revision, struct{}{})
 	})

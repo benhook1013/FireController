@@ -167,3 +167,53 @@ func TestCompressJSONPreservesRepresentationSemantics(t *testing.T) {
 		})
 	}
 }
+
+func TestCompressJSONConditionalResponseRetainsNegotiatedVary(t *testing.T) {
+	for _, accepted := range []string{"gzip", "identity"} {
+		t.Run(accepted, func(t *testing.T) {
+			server := httptest.NewServer(CompressJSON(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				const tag = `W/"logical-tag"`
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("ETag", tag)
+				w.Header().Add("Vary", "Origin")
+				if r.Header.Get("If-None-Match") == tag {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				_, _ = io.WriteString(w, "{}")
+			})))
+			defer server.Close()
+			var successfulVary string
+			for _, conditional := range []bool{false, true} {
+				req, err := http.NewRequest(http.MethodGet, server.URL, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Accept-Encoding", accepted)
+				if conditional {
+					req.Header.Set("If-None-Match", `W/"logical-tag"`)
+				}
+				resp, err := server.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				vary := strings.Join(resp.Header.Values("Vary"), ",")
+				if conditional {
+					if resp.StatusCode != http.StatusNotModified || vary != successfulVary || resp.Header.Get("Content-Encoding") != "" || len(data) != 0 {
+						t.Fatalf("conditional response changed selection or added a body: %d %v %d bytes", resp.StatusCode, resp.Header, len(data))
+					}
+				} else {
+					if resp.StatusCode != http.StatusOK || !strings.Contains(vary, "Origin") || !strings.Contains(vary, "Accept-Encoding") {
+						t.Fatalf("missing successful representation selection: %d %v", resp.StatusCode, resp.Header)
+					}
+					successfulVary = vary
+				}
+			}
+		})
+	}
+}

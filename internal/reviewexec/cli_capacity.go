@@ -17,6 +17,42 @@ const cliAdmissionMargin = 5 * time.Minute
 // account's parallel limit or observed allowance is already spoken for.
 const CLICapacityBusyReason = "cli_capacity_busy"
 
+// historicalCLICapacityBusyOperation restores local ownership for an unused,
+// detached preparation. It does not grant a permit or establish a fallback
+// for the currently attached attempt.
+func historicalCLICapacityBusyOperation(ctx context.Context, q EvidenceQuery, o Operation, a Attempt) (Operation, bool, error) {
+	var reason string
+	if err := q.QueryRowContext(ctx, `SELECT reason FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, a.Revision).Scan(&reason); err != nil {
+		return Operation{}, false, err
+	}
+	if reason != CLICapacityBusyReason {
+		return Operation{}, false, nil
+	}
+	if o.Channel != "cli" || a.OperationID != o.ID || a.ProjectID != o.ProjectID || a.ID == o.AttemptID || a.State != "held" || a.Revision != 2 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" {
+		return Operation{}, false, waitUnavailable()
+	}
+	var startedAt, heldAt string
+	var occupied bool
+	err := q.QueryRowContext(ctx, `SELECT first.created_at,last.created_at,
+		EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=first.attempt_id AND revision NOT IN (1,2))
+		OR EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=first.attempt_id)
+		OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=first.attempt_id)
+		FROM review_execution_transitions first
+		JOIN review_execution_transitions last ON last.attempt_id=first.attempt_id AND last.revision=2
+		WHERE first.attempt_id=? AND first.revision=1 AND first.state='preparing' AND first.reason='preparing'
+		AND last.state='held' AND last.reason=? AND first.external_id='' AND last.external_id=''`, a.ID, CLICapacityBusyReason).Scan(&startedAt, &heldAt, &occupied)
+	if err != nil {
+		return Operation{}, false, waitDependencyError(err)
+	}
+	started, startOK := attemptRecordedTime(startedAt)
+	held, holdOK := attemptRecordedTime(heldAt)
+	if occupied || !startOK || !holdOK || held.Before(started) {
+		return Operation{}, false, waitUnavailable()
+	}
+	o.AttemptID, o.State, o.Reason, o.Wait = a.ID, "held", CLICapacityBusyReason, nil
+	return o, true, nil
+}
+
 // WithCLIParallelLimit sets how many CLI review processes one provider account
 // may run at once. The observed provider allowance can lower it further.
 func WithCLIParallelLimit(limit int) EngineOption {
