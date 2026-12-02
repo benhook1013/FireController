@@ -23,3 +23,20 @@ func TestRouteReceiverRequiresExplicitZero(t *testing.T) {
 		}
 	}
 }
+
+func TestFindingRouteZeroAndAbsentPersistAcrossObservationRead(t *testing.T) {
+	f := newAPIFixture(t)
+	pull := nativePull(1)
+	run := nativeUndecidedRun("route-storage-roundtrip", 2)
+	route := FindingRoute{ID: "review_route_00000000000000000000000000000001", TargetPullNumber: 0, Revision: 1, State: "active", Disposition: "unadjudicated"}
+	run.Findings[0].Disposition, run.Findings[0].Route = "routed", &route
+	run.Routed = 1
+	pull.Runs = []RunInput{run}
+	input := reviewRequest(0, []PullInput{pull})
+	historyObservationPost(t, f, input, "route-storage-roundtrip")
+	var detail RunDetailResponse
+	nativeRead(t, f, "/runs/"+runOpaqueID(f.project, input.Source, run.SourceRunID), &detail)
+	if len(detail.Findings) != 2 || detail.Findings[0].Route == nil || *detail.Findings[0].Route != route || detail.Findings[1].Route != nil {
+		t.Fatal("non-pull and absent routes did not round-trip", detail.Findings)
+	}
+}

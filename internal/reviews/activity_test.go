@@ -1,13 +1,20 @@
 package reviews
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func activityHTTP(t *testing.T, f *apiFixture, query string) ActivityResponse {
@@ -44,7 +51,7 @@ func TestActivityEmptyDefaultsAndStrictWindow(t *testing.T) {
 			t.Fatal(bucket)
 		}
 	}
-	for _, query := range []string{"?hours=0", "?hours=169", "?hours=01", "?hours=1&hours=2", "?since=2025-01-01T00:00:00Z", "?until=2025-01-01T00:00:00Z", "?since=x&until=x", "?since=2025-01-01T00:00:00Z&until=2025-01-09T00:00:00Z", "?since=2025-01-02T00:00:00Z&until=2025-01-01T00:00:00Z", "?since=2099-01-01T00:00:00Z&until=2099-01-02T00:00:00Z", "?hours=1&since=2025-01-01T00:00:00Z&until=2025-01-02T00:00:00Z", "?timezone=Local", "?timezone=not_a_zone", "?timezone=", "?pull_number=0", "?pull_number=2147483648", "?private=true"} {
+	for _, query := range []string{"?since=0000-01-01T00:00:00%2B01:00&until=0000-01-01T01:00:00%2B01:00", "?hours=0", "?hours=169", "?hours=01", "?hours=1&hours=2", "?since=2025-01-01T00:00:00Z", "?until=2025-01-01T00:00:00Z", "?since=x&until=x", "?since=2025-01-01T00:00:00Z&until=2025-01-09T00:00:00Z", "?since=2025-01-02T00:00:00Z&until=2025-01-01T00:00:00Z", "?since=2099-01-01T00:00:00Z&until=2099-01-02T00:00:00Z", "?hours=1&since=2025-01-01T00:00:00Z&until=2025-01-02T00:00:00Z", "?timezone=Local", "?timezone=not_a_zone", "?timezone=", "?pull_number=0", "?pull_number=2147483648", "?private=true"} {
 		if w := f.call(http.MethodGet, importBase(f)+"/activity"+query, f.readToken, "", nil); w.Code != 400 {
 			t.Fatalf("query=%s status=%d", query, w.Code)
 		}
@@ -138,11 +145,34 @@ func TestActivityCandidateLimitRefusesWithoutPartialTotals(t *testing.T) {
 	f := newAPIFixture(t)
 	runs, attempts := nativePull(1), nativePull(2)
 	for index := 0; index <= activityRowLimit; index++ {
-		runs.Runs = append(runs.Runs, activityTestRun(fmt.Sprintf("cap-run-%d", index), "cli", "2025-01-01T00:30:00Z"))
-		attempts.Attempts = append(attempts.Attempts, activityTestAttempt(fmt.Sprintf("cap-attempt-%d", index), "failed", "", "2025-01-01T00:30:00Z"))
+		runs.Runs = append(runs.Runs, activityTestRun(fmt.Sprintf("cap-run-%d", index), "cli", "2025-01-02T00:29:00+23:59"))
+		attempts.Attempts = append(attempts.Attempts, activityTestAttempt(fmt.Sprintf("cap-attempt-%d", index), "failed", "", "2025-01-02T00:29:00+23:59"))
 	}
 	publicWindowArchive(t, f, 1, []PullInput{runs, attempts})
 	query := "?since=2025-01-01T00:00:00Z&until=2025-01-01T01:00:00Z"
+	for i, aggregate := range []func(context.Context, *sql.Tx, string, activityWindow, *ActivityResponse) error{activityRuns, activityAttempts} {
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		req := httptest.NewRequest(http.MethodGet, "/activity"+query+"&pull_number="+strconv.Itoa(i+1), nil)
+		asOf := time.Now().UTC()
+		window, err := activityQuery(req, asOf)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		tx, err := f.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		response := newActivity(f.project, asOf, window)
+		var failure *core.Error
+		err = aggregate(ctx, tx, f.project, window, &response)
+		tx.Rollback()
+		cancel()
+		if !errors.As(err, &failure) || failure.Code != "review_activity_limit" {
+			t.Fatalf("aggregate %d missed its candidate limit: %v", i, err)
+		}
+	}
 	for _, pull := range []string{"1", "2"} {
 		w := f.call(http.MethodGet, importBase(f)+"/activity"+query+"&pull_number="+pull, f.readToken, "", nil)
 		var body struct {
@@ -165,7 +195,7 @@ func TestActivityCandidateLimitRefusesWithoutPartialTotals(t *testing.T) {
 		}
 		t.Logf("PR %s: fail-closed activity refusal HTTP %d / %s", pull, w.Code, body.Error.Code)
 	}
-	empty := activityHTTP(t, f, "?since=2025-01-02T00:00:00Z&until=2025-01-02T01:00:00Z&pull_number=3")
+	empty := activityHTTP(t, f, "?since=2025-02-02T00:00:00Z&until=2025-02-02T01:00:00Z")
 	if empty.Totals != (ActivityCounts{}) || empty.Diagnostics != (ActivityDiagnostics{}) {
 		t.Fatal(empty)
 	}

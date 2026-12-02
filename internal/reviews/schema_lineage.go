@@ -81,6 +81,21 @@ func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version i
 		if !frontier || !selectedPull {
 			return incompatible()
 		}
+		if version == 14 {
+			for _, object := range []struct{ name, kind, expected string }{
+				{"review_finding_texts", "table", findingTextTableSQL},
+				{"review_finding_versions", "table", findingVersionTableSQL},
+				{"review_findings", "view", HistoryReadViewSQL()["review_findings"]},
+			} {
+				actual, err := definition(object.name, object.kind)
+				if err != nil {
+					return err
+				}
+				if actual != canonical(object.expected) {
+					return incompatible()
+				}
+			}
+		}
 	default:
 		return incompatible()
 	}

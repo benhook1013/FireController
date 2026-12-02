@@ -3,9 +3,11 @@ package reviews
 import (
 	"context"
 	"database/sql"
-	"github.com/benhook1013/FireController/internal/core"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func captureFallback() RunInput {
@@ -82,6 +84,32 @@ func TestNativeCLIProjectionRecoveryRefusesChangedSource(t *testing.T) {
 			for table, n := range counts {
 				if countRows(t, f.store, table) != n {
 					t.Fatal("mutation on failure", table)
+				}
+			}
+		})
+	}
+}
+
+func TestNativeCLIProjectionRecoveryAbsentCurrentTargetConflicts(t *testing.T) {
+	for _, tc := range []string{"pull", "run"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newAPIFixture(t)
+			if tc == "run" {
+				other := captureFallback()
+				other.SourceRunID = "other-capture"
+				mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Run: &other})
+			}
+			before := captureFallback()
+			recovered := nativeUndecidedRun(before.SourceRunID, 1)
+			counts := nativeProjectionCounts(t, f)
+			_, err := applyCaptureRecovery(f, before, recovered)
+			var failure *core.Error
+			if !errors.As(err, &failure) || failure.Code != "observation_conflict" || failure.Status != 409 {
+				t.Fatal("missing current target is not an observation conflict", err)
+			}
+			for table, n := range counts {
+				if countRows(t, f.store, table) != n {
+					t.Fatal("missing target changed", table)
 				}
 			}
 		})

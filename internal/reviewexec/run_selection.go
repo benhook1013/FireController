@@ -190,7 +190,7 @@ func (e *Engine) enqueueRunTx(ctx context.Context, tx *sql.Tx, scope core.Scope,
 	}
 	receipt := Receipt{ID: id, State: "queued", Revision: 1}
 	if expected > 0 {
-		receipt.ReviewSize = reviews.CurrentReviewSize(ctx, tx, scope.ProjectID, expected)
+		receipt.ReviewSize = reviews.ReceiptReviewSize(ctx, tx, scope.ProjectID, expected, "")
 	}
 	return receipt, nil
 }

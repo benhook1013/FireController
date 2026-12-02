@@ -105,8 +105,16 @@ func activeQueue(store *core.Store) http.HandlerFunc {
 			if err := rows.Err(); err != nil {
 				return err
 			}
-			for i := range out.Items {
-				out.Items[i].ReviewSize = reviewSizeAt(ctx, tx, scope.ProjectID, meta.SnapshotID, out.Items[i].Number, "")
+			if len(out.Items) != 0 {
+				limits, limitsErr := readSizeLimits(ctx, tx, scope.ProjectID)
+				for i := range out.Items {
+					item := &out.Items[i]
+					if limitsErr != nil {
+						item.ReviewSize = reviewsize.Unavailable(item.Number)
+						continue
+					}
+					item.ReviewSize = reviewSizeWithLimits(ctx, tx, scope.ProjectID, meta.SnapshotID, item.Number, "", limits)
+				}
 			}
 			if out.HasMore {
 				out.Cursor = store.Cursor(scope, filter, encodePosition(meta.SnapshotID, last))

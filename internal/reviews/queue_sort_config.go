@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"github.com/benhook1013/FireController/internal/strictjson"
 	"slices"
+
+	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
 // Execution owns the full retained configuration. This read-only projection
@@ -32,18 +34,18 @@ func queueSortingConfiguration(ctx context.Context, tx *sql.Tx, project string) 
 		Queue []int64 `json:"queue"`
 	}
 	if len(raw) > 8192 || strictjson.Validate([]byte(raw)) != nil || json.Unmarshal([]byte(raw), &c) != nil || revision < 1 || c.Queue == nil || len(c.Queue) > 100 {
-		return "", 0, nil, validationError("Stored queue sorting is unavailable.")
+		return "", 0, nil, core.Fail("storage_unavailable", "Stored queue sorting is unavailable.", 500)
 	}
 	if c.Mode == "" {
 		c.Mode = "auto"
 	}
 	if c.Mode != "auto" && c.Mode != "manual" {
-		return "", 0, nil, validationError("Stored queue sorting is unavailable.")
+		return "", 0, nil, core.Fail("storage_unavailable", "Stored queue sorting is unavailable.", 500)
 	}
 	seen := map[int64]bool{}
 	for _, n := range c.Queue {
 		if n < 1 || seen[n] {
-			return "", 0, nil, validationError("Stored queue sorting is unavailable.")
+			return "", 0, nil, core.Fail("storage_unavailable", "Stored queue sorting is unavailable.", 500)
 		}
 		seen[n] = true
 	}

@@ -433,3 +433,50 @@ func TestExternalHostedCaptureCannotBeForgedOrOmittedByFullObservation(t *testin
 	_, err = admitObservation(t.Context(), tx, f.project, reviewRequest(2, []PullInput{pull}))
 	nativeErrorCode(t, err, "external_hosted_pending")
 }
+
+func TestPendingExternalHostedRetainsOriginalCaptureAcrossSettlementHistory(t *testing.T) {
+	f := newAPIFixture(t)
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{nativePull(1)}), "external-settlement-initial")
+	externalInit(t, f)
+	run := externalRun(1)
+	externalMustPublish(t, f, run)
+	scope := core.Scope{ProjectID: f.project, PrincipalID: "fixture"}
+	id := ExternalHostedRunID(f.project, run.SourceRunID)
+	checkPending := func(want []string) {
+		t.Helper()
+		got, err := PendingExternalHosted(t.Context(), f.store.DB(), f.project, 701, 1, 10)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("pending original capture: got %v want %v, err=%v", got, want, err)
+		}
+	}
+	checkPending([]string{id})
+	partial := NativeAdjudication{SourceRunID: run.SourceRunID, Findings: []NativeFindingUpdate{{
+		SourceFindingID: run.Findings[0].SourceFindingID, Disposition: "rejected", DecisionReason: "Fixture settled", Actor: scope.PrincipalID, DecidedAt: run.FinishedAt,
+	}}}
+	before := historyMigrationDatabaseDigest(t, f)
+	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return FinalizeExternalHostedRun(ctx, tx, scope, partial)
+	})
+	if err == nil || before != historyMigrationDatabaseDigest(t, f) {
+		t.Fatal("the finalization boundary accepted partial input or changed history", err)
+	}
+	// Model an already retained progress version produced before the finalizer
+	// required explicit finalization. It is still the original observer capture.
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		_, changed, err := updateSourceAdjudication(ctx, tx, scope, externalHostedSource, partial)
+		if err == nil && !changed {
+			t.Error("legacy progress fixture did not create an adjudication version")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkPending([]string{id})
+	partial.Finalized, partial.FrozenCounts = true, &NativeCounts{Found: 1}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return FinalizeExternalHostedRun(ctx, tx, scope, partial)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkPending([]string{})
+}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -82,6 +81,7 @@ func TestQueueTopologyBeforePaging(t *testing.T) {
 	}
 	var all []int64
 	parents := map[int64]int64{}
+	seen := map[string]bool{}
 	for cursor := ""; ; {
 		page := get(cursor)
 		if page.HeadPosition == nil || *page.HeadPosition != 2 {
@@ -99,7 +99,7 @@ func TestQueueTopologyBeforePaging(t *testing.T) {
 		if !page.HasMore {
 			break
 		}
-		cursor = "&cursor=" + url.QueryEscape(page.Cursor)
+		cursor = "&cursor=" + requireQueueContinuation(t, seen, page.Cursor)
 	}
 	if want := []int64{3433, 3430, 3417, 3427, 3408, 3410, 3438, 3435, 3424, 3425}; !slices.Equal(all, want) {
 		t.Fatalf("ordered %v want %v", all, want)
@@ -242,14 +242,21 @@ func TestParentBaseMovedProjectionUsesFullSnapshotAndPreservesOtherFacts(t *test
 	if all.Code != http.StatusOK || json.Unmarshal(all.Body.Bytes(), &allPage) != nil {
 		t.Fatalf("full projected queue: %d %s", all.Code, all.Body.String())
 	}
+	foundAligned := false
 	for _, raw := range allPage.Items {
 		var item map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &item); err != nil {
 			t.Fatal(err)
 		}
-		if string(item["number"]) == "3" && len(item["parent_base_moved"]) != 0 {
-			t.Fatalf("aligned base emitted a false hold: %s", raw)
+		if string(item["number"]) == "3" {
+			foundAligned = true
+			if len(item["parent_base_moved"]) != 0 {
+				t.Fatalf("aligned base emitted a false hold: %s", raw)
+			}
 		}
+	}
+	if !foundAligned {
+		t.Fatal("full response omitted the aligned child")
 	}
 	detail := f.call(http.MethodGet, "/api/v1/projects/"+f.project+"/reviews/pulls/2?include_merge_status=true", f.readToken, "", nil)
 	var pull struct {
@@ -307,13 +314,48 @@ func TestParentBaseMovedRejectsUnprovenRelationshipsAndIdentities(t *testing.T) 
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &page) != nil {
 		t.Fatalf("conservative queue: %d %s", w.Code, w.Body.String())
 	}
+	if len(page.Items) != len(rows) {
+		t.Fatalf("fixture member count = %d, want %d", len(page.Items), len(rows))
+	}
+	seen := make(map[int64]bool, len(rows))
 	for _, raw := range page.Items {
 		var item map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &item); err != nil {
 			t.Fatal(err)
 		}
+		var number int64
+		if err := json.Unmarshal(item["number"], &number); err != nil || seen[number] {
+			t.Fatalf("invalid or repeated fixture pull: %s", raw)
+		}
+		seen[number] = true
 		if len(item["parent_base_moved"]) != 0 {
 			t.Fatalf("unproven relationship or incomplete SHA asserted a hold: %s", raw)
 		}
+	}
+	for _, fixture := range rows {
+		if !seen[fixture.number] {
+			t.Fatalf("response omitted fixture pull %d", fixture.number)
+		}
+	}
+}
+
+func TestParentDisplayPrefersKnownChildDeliveryRef(t *testing.T) {
+	parent := componentNode(1, "root", "develop")
+	child := componentNode(2, "child", "root")
+	unrelated := componentNode(9, "unrelated", "root")
+	unrelated.state = "unknown"
+	unrelated.metadata.Branches.DeliveryRef = "root"
+	for _, n := range []*queueNode{&parent, &child} {
+		n.headSHA = strings.Repeat("a", 40)
+		n.baseSHA = strings.Repeat("b", 40)
+	}
+	nodes := []queueNode{unrelated, child, parent}
+	parents := displayParents(nodes, 701)
+	if parents[2] != 1 || !parentBaseMovedFromParents(nodes, 701, parents)[2] {
+		t.Fatalf("lost known child relationship and movement: %v", parents)
+	}
+	nodes[1].metadata.Branches = nil
+	if parents := displayParents(nodes, 701); parents[2] != 0 {
+		t.Fatalf("missing child delivery bypassed conservative fallback: %v", parents)
 	}
 }

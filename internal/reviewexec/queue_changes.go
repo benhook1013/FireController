@@ -302,7 +302,7 @@ func (e *Engine) ChangeQueue(ctx context.Context, scope core.Scope, key, action 
 			cancelled, err = e.applyQueueAddSettings(ctx, tx, scope, r)
 		}
 		if err == nil && action == "add" {
-			receipt.ReviewSize = reviews.CurrentReviewSize(ctx, tx, scope.ProjectID, r.PullNumber)
+			receipt.ReviewSize = reviews.ReceiptReviewSize(ctx, tx, scope.ProjectID, r.PullNumber, "")
 		}
 		return receipt, err
 	})

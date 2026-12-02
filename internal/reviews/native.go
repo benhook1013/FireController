@@ -103,6 +103,9 @@ func publishNative(ctx context.Context, tx *sql.Tx, scope core.Scope, p NativePu
 		if recovering != nil {
 			var order int
 			if err = tx.QueryRowContext(ctx, `SELECT run_order FROM review_current_runs WHERE project_id=? AND pull_number=? AND id=?`, scope.ProjectID, pull.Number, runOpaqueID(scope.ProjectID, nativeSource, p.Run.SourceRunID)).Scan(&order); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Receipt{}, nativeCaptureRecoveryConflict()
+				}
 				return Receipt{}, err
 			}
 			err = write.run(ctx, tx, nativeSource, pull.Number, order, pull.Runs[0])

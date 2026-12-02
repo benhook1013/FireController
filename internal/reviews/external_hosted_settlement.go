@@ -42,7 +42,8 @@ func PendingExternalHosted(ctx context.Context, q HistoryQuery, project string, 
  FROM review_current_runs c
  JOIN review_run_memberships m ON m.project_id=c.project_id AND m.id=c.id AND m.start_revision=c.start_revision
  JOIN review_run_versions v ON v.project_id=m.project_id AND v.id=m.id AND v.version_revision=m.version_revision
- JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=v.version_revision
+ JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=(
+   SELECT min(initial.version_revision) FROM review_run_versions initial WHERE initial.project_id=v.project_id AND initial.id=v.id)
  WHERE c.project_id=? AND v.source=? AND v.channel='hosted'
  AND v.complete=1 AND v.attributable=1 AND v.outcome='completed' AND v.finalized=0 AND s.repository_id=? AND `+
 		externalHostedCaptureProof+condition+` ORDER BY c.run_order LIMIT ?`, args...)
@@ -104,6 +105,9 @@ func externalHostedArchiveRun(ctx context.Context, tx *sql.Tx, project string, r
 }
 
 func FinalizeExternalHostedRun(ctx context.Context, tx *sql.Tx, scope core.Scope, input NativeAdjudication) error {
+	if !input.Finalized {
+		return validationError("External Hosted settlement must finalize the original capture.")
+	}
 	_, changed, err := updateSourceAdjudication(ctx, tx, scope, externalHostedSource, input)
 	if err == nil && !changed {
 		return nativeAdjudicationConflict()

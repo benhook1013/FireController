@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewsize"
 	"github.com/benhook1013/FireController/internal/strictjson"
@@ -102,16 +103,30 @@ func attachReviewSizes(ctx context.Context, tx *sql.Tx, project, snapshot string
 	}
 }
 
-// CurrentReviewSize is bounded local information for enqueue receipts and next
-// targets. An unavailable optional read cannot refuse a successful action.
+// CurrentReviewSize reads current size context for a read-only projection.
 func CurrentReviewSize(ctx context.Context, tx *sql.Tx, project string, number int64) *reviewsize.Assessment {
 	return reviewSizeAt(ctx, tx, project, "", number, "")
 }
 
-// ReviewSizeForHead never presents another candidate's observed file count as
-// sizing for an explicitly requested head. Historical review context remains.
-func ReviewSizeForHead(ctx context.Context, tx *sql.Tx, project string, number int64, head string) *reviewsize.Assessment {
-	return reviewSizeAt(ctx, tx, project, "", number, head)
+// ReceiptReviewSize provides optional size context without spending the write
+// transaction's remaining budget. A nonempty head pins observed file counts.
+func ReceiptReviewSize(ctx context.Context, tx *sql.Tx, project string, number int64, head string) *reviewsize.Assessment {
+	const readLimit = 50 * time.Millisecond
+	const writeSlack = 100 * time.Millisecond
+	budget := readLimit
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)-writeSlack)
+	}
+	if budget <= 0 || ctx.Err() != nil {
+		return reviewsize.Unavailable(number)
+	}
+	optional, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	size := reviewSizeAt(optional, tx, project, "", number, head)
+	if optional.Err() != nil {
+		return reviewsize.Unavailable(number)
+	}
+	return size
 }
 
 func reviewSizeAt(ctx context.Context, tx *sql.Tx, project, selectedSnapshot string, number int64, head string) *reviewsize.Assessment {
@@ -119,11 +134,15 @@ func reviewSizeAt(ctx context.Context, tx *sql.Tx, project, selectedSnapshot str
 	if err != nil {
 		return reviewsize.Unavailable(number)
 	}
+	return reviewSizeWithLimits(ctx, tx, project, selectedSnapshot, number, head, limits)
+}
+
+func reviewSizeWithLimits(ctx context.Context, tx *sql.Tx, project, selectedSnapshot string, number int64, head string, limits reviewsize.Limits) *reviewsize.Assessment {
 	if limits.Suggested == 0 && limits.Maximum == 0 {
 		return nil
 	}
 	var installed bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_workspace')`).Scan(&installed); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_workspace')`).Scan(&installed); err != nil {
 		return reviewsize.Unavailable(number)
 	}
 	if !installed {
@@ -131,6 +150,7 @@ func reviewSizeAt(ctx context.Context, tx *sql.Tx, project, selectedSnapshot str
 	}
 	var snapshot, raw, state, observedHead string
 	var retained int64
+	var err error
 	if selectedSnapshot == "" {
 		err = tx.QueryRowContext(ctx, `SELECT w.snapshot_id,p.metadata_json,p.run_count,p.state,p.head_sha FROM review_workspace w JOIN review_pulls p ON p.project_id=w.project_id AND p.snapshot_id=w.snapshot_id WHERE w.project_id=? AND p.number=?`, project, number).Scan(&snapshot, &raw, &retained, &state, &observedHead)
 	} else {

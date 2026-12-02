@@ -215,7 +215,7 @@ func TestPullMetadataQueueEditAndAdditivePreserve(t *testing.T) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	kept := metadataRead(t, f, 1, "")
-	if !reflect.DeepEqual(kept.Pull.Diff, p.Diff) || kept.Pull.IsDraft == nil || kept.Pull.MergedAt != p.MergedAt {
+	if !reflect.DeepEqual(kept.Pull.Diff, p.Diff) || kept.Pull.IsDraft == nil || *kept.Pull.IsDraft != draft || kept.Pull.MergedAt != p.MergedAt {
 		t.Fatal("additive/edit discarded metadata")
 	}
 	q.HeadSHA = strings.Repeat("d", 40)
