@@ -146,7 +146,8 @@ func NewRemoteHandler(lifetime context.Context, store *core.Store, c RemoteConfi
 		if err != nil {
 			var failure *core.Error
 			if errors.As(err, &failure) && failure.Status == http.StatusUnauthorized {
-				w.Header().Set("WWW-Authenticate", `Bearer realm="FireController MCP"`)
+				// OAuth clients discover the authorization server from here.
+				w.Header().Set("WWW-Authenticate", `Bearer realm="FireController MCP", resource_metadata="`+c.Origin+`/.well-known/oauth-protected-resource/mcp"`)
 			}
 			core.WriteError(w, err)
 			return

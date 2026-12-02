@@ -26,6 +26,7 @@ import (
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/mcpadapter"
+	"github.com/benhook1013/FireController/internal/oauth"
 	"github.com/benhook1013/FireController/internal/opvars"
 	"github.com/benhook1013/FireController/internal/presentation"
 	"github.com/benhook1013/FireController/internal/projectmap"
@@ -261,6 +262,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		}
 		defer closeRemote()
 		mux.Handle("/mcp", handler)
+		oauth.New(store, remoteMCP.Origin).Register(mux)
 	}
 	reviewCtx, cancelReviews := context.WithCancel(ctx)
 	var reviewDone <-chan error

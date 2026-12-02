@@ -172,6 +172,9 @@ func uiRoute(path string) bool {
 	if path == "/" {
 		return true
 	}
+	if path == "/oauth/authorize" {
+		return true
+	}
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	if len(parts) >= 2 && parts[0] == "public" && publicsitemodel.ValidSlug(parts[1]) {
 		if len(parts) == 2 {

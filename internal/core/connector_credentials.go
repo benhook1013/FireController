@@ -101,9 +101,10 @@ func bearerToken(r *http.Request) (string, error) {
 
 func currentCredential(ctx context.Context, q querier, hash string) (bearerCredential, error) {
 	var c bearerCredential
+	match, args := credentialMatch(hash)
 	err := q.QueryRowContext(ctx, `SELECT c.id,c.principal_id,c.is_admin,
 		EXISTS(SELECT 1 FROM connector_credentials b WHERE b.credential_id=c.id)
-		FROM credentials c WHERE c.token_sha256=? AND c.revoked=0`, hash).Scan(&c.id, &c.principal, &c.admin, &c.connector)
+		FROM credentials c WHERE `+match+` AND c.revoked=0`, args...).Scan(&c.id, &c.principal, &c.admin, &c.connector)
 	if errors.Is(err, sql.ErrNoRows) {
 		return bearerCredential{}, invalidBearer()
 	}
@@ -154,7 +155,7 @@ func (s *Store) AuthenticateConnector(r *http.Request) (ConnectorAccess, string,
 // ReauthorizeConnector checks the original binding and its current access
 // before returning a tool result to the authenticated caller.
 func (s *Store) ReauthorizeConnector(ctx context.Context, token string, binding ConnectorBinding) error {
-	c, err := currentCredential(ctx, s.db, tokenHash(token))
+	c, err := currentCredential(ctx, s.db, bearerHash(token))
 	if err != nil {
 		return err
 	}
@@ -173,14 +174,15 @@ func (s *Store) ReauthorizeConnector(ctx context.Context, token string, binding 
 func (s *Store) connectorAccess(ctx context.Context, token string) (ConnectorAccess, error) {
 	// Mode and active grants share one read snapshot. Counting historical bindings
 	// separately from filtering active grants prevents implicit legacy fallback.
+	match, args := credentialMatch(bearerHash(token))
 	rows, err := s.db.QueryContext(ctx, `SELECT b.project_id,b.worker_id,g.can_write,g.can_manage,
 		(SELECT count(*) FROM connector_credentials all_bindings WHERE all_bindings.credential_id=c.id)
 		FROM credentials c JOIN connector_credentials b ON b.credential_id=c.id
 		JOIN grants g ON g.credential_id=b.credential_id AND g.project_id=b.project_id
 		JOIN workers w ON w.project_id=b.project_id AND w.id=b.worker_id
-		WHERE c.token_sha256=? AND c.revoked=0 AND c.is_admin=0 AND g.can_read=1
+		WHERE `+match+` AND c.revoked=0 AND c.is_admin=0 AND g.can_read=1
 		AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)
-		ORDER BY b.project_id,b.worker_id LIMIT ?`, tokenHash(token), MaxConnectorProjects)
+		ORDER BY b.project_id,b.worker_id LIMIT ?`, append(args, MaxConnectorProjects)...)
 	if err != nil {
 		return ConnectorAccess{}, storageError(err)
 	}

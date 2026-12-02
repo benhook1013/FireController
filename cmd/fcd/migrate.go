@@ -33,6 +33,7 @@ func ensureDaemonSchemas(ctx context.Context, store *core.Store) error {
 		publicsite.EnsureSchema, reviewexec.EnsureSchema, reviewexec.EnsureEvidenceSchema,
 		reviewexec.EnsureAdjudicationSchema, reviewexec.EnsurePolicySchema,
 		reviewexec.SeedNotificationFollowers, backup.EnsureManagedSchema, historycollect.EnsureSchema,
+		func(ctx context.Context, store *core.Store) error { return store.EnsureOAuthSchema(ctx) },
 	}
 	for _, step := range steps {
 		if err := step(ctx, store); err != nil {

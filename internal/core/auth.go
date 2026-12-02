@@ -124,7 +124,7 @@ func (s *Store) authenticate(r *http.Request) (Scope, error) {
 	if len(clientSessions) > 1 || len(clientSessions) == 1 && !validClientSession(clientSessions[0]) {
 		return Scope{}, Fail("validation_failed", "Select at most one valid client connection identity.", 400)
 	}
-	scope := Scope{ProjectID: r.PathValue("project_id"), WorkerID: r.Header.Get("X-FC-Worker"), tokenHash: tokenHash(token), instanceID: s.instanceID}
+	scope := Scope{ProjectID: r.PathValue("project_id"), WorkerID: r.Header.Get("X-FC-Worker"), tokenHash: bearerHash(token), instanceID: s.instanceID}
 	if len(clientSessions) == 1 {
 		scope.clientSession = clientSessions[0]
 	}
