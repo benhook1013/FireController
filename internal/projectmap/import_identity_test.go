@@ -79,3 +79,42 @@ func TestMapImportIdentityMigrationRollsBackOnInvalidHistory(t *testing.T) {
 		t.Fatal("failed migration changed predecessor schema or data")
 	}
 }
+
+func TestMapImportOmittedBindingMustMatchApprovedRevision(t *testing.T) {
+	f := setup(t)
+	initial := importDocument()
+	omitted := initial.Entries[0]
+	omitted.SourceKey = "omitted-track"
+	omitted.Entry.Title = "Originally approved track"
+	initial.Entries = append(initial.Entries, omitted)
+	f.applyImport(f.previewImport(initial), "approved-pair")
+	approved := f.importRecord(1).Mappings[1]
+	selected := importDocument()
+	selected.Source.Snapshot = "temporarily omitted"
+	f.applyImport(f.previewImport(selected), "omit-approved-track")
+	selected.Source.Snapshot = "return approved track"
+	selected.Entries = []projectmap.ImportItem{omitted}
+	fresh := f.previewImport(selected)
+	if !fresh.Ready || fresh.Plan[0].Action != "unchanged" || fresh.Plan[0].EntryID != approved.EntryID {
+		t.Fatal(fresh)
+	}
+	// Simulate damaged stored metadata after a legitimate manual edit.
+	// Preview and apply may not invent provenance for the opened revision.
+	modified := omitted.Entry
+	modified.Title = "Manually updated track"
+	expect(t, f.replace(approved.EntryID, "manual-rename", approved.EntryRevision, modified), http.StatusOK)
+	selected.Entries[0].Entry = modified
+	conflict := f.previewImport(selected)
+	if conflict.Ready || conflict.Plan[0].Reason != "entry_changed" {
+		t.Fatal(conflict)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_import_items SET entry_revision=? WHERE project_id=? AND source_key=? AND item_key=?`, approved.EntryRevision+1, f.project, selected.Source.Key, omitted.SourceKey); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", selected), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "damaged-binding", projectmap.ImportApplyRequest{Document: fresh.Document, PreviewSHA256: fresh.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("invalid binding changed retained rows, receipts, or events")
+	}
+}

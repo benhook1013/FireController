@@ -465,3 +465,38 @@ func TestPreparedMessagesMappedRecipientMissingRefusesPreview(t *testing.T) {
 	errorIs(t, f.call("POST", f.base()+"/preview", f.admin, f.worker, "", b), 409, "coordination_import_conflict")
 	conserved(t, before, f.snapshot(false))
 }
+
+func TestPreparedMessagesReadSparseRetainedAncestorsInEitherOrder(t *testing.T) {
+	f := newImportFixture(t)
+	recipient := f.workerFor(f.project, "Recipient")
+	batch := messageBatch(f.worker, recipient, 0)
+	template := batch.Messages[0]
+	batch.Messages = nil
+	for i := 0; i < 10; i++ {
+		item := template
+		item.SourceKey = fmt.Sprintf("sparse-%d", i)
+		if i > 0 {
+			item.ReplyToSourceKey = fmt.Sprintf("sparse-%d", i-1)
+		}
+		batch.Messages = append(batch.Messages, item)
+	}
+	initial := checked[coordimport.Receipt](t, f.apply(batch, f.preview(batch), "seed-sparse-chain"), 200)
+	if initial.Counts.NewMessages != 10 || initial.Revision != 1 {
+		t.Fatalf("sparse fixture was not imported: %+v", initial)
+	}
+	original := batch.Messages
+	batch.ExpectedRevision = &initial.Revision
+	for _, order := range [][]int{{2, 5, 8}, {8, 5, 2}} {
+		batch.Messages = []coordimportmodel.PreparedMessage{original[order[0]], original[order[1]], original[order[2]]}
+		preview := f.preview(batch)
+		got := checked[coordimport.Receipt](t, f.apply(batch, preview, fmt.Sprintf("sparse-%d-first", order[0])), 200)
+		if got.Revision != 1 || got.Outcome != "unchanged" || got.Counts.UnchangedMessages != len(order) || len(got.MessageMappings) != len(order) {
+			t.Fatalf("sparse retained batch %v: %+v", order, got)
+		}
+		for i, selected := range order {
+			if got.MessageMappings[i] != initial.MessageMappings[selected] {
+				t.Fatalf("source mapping changed in sparse order %v: %+v", order, got)
+			}
+		}
+	}
+}

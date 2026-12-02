@@ -3,6 +3,7 @@ package inbox
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"time"
@@ -91,6 +92,7 @@ type PreparedMessageBatch struct {
 	project string
 	reader  PreparedMessageSnapshotReader
 	proved  map[preparedProofKey]int64
+	tracked string
 }
 
 type preparedProofKey struct {
@@ -100,6 +102,32 @@ type preparedProofKey struct {
 // NewPreparedMessageBatch binds proof reuse to the given transaction and project.
 func NewPreparedMessageBatch(tx *sql.Tx, project string) *PreparedMessageBatch {
 	return &PreparedMessageBatch{tx: tx, project: project, reader: tx, proved: make(map[preparedProofKey]int64)}
+}
+
+// TrackRetained identifies the native IDs that a selected batch may validate.
+// Register the selection and its explicit parent references before any reads.
+// An ancestry walk can retain proof for those IDs without materializing a
+// potentially much larger durable conversation in Go.
+func (b *PreparedMessageBatch) TrackRetained(ids []string) error {
+	// Admission permits at most 100 selected messages and one parent each.
+	if b == nil || b.tx == nil || len(ids) > 200 || b.tracked != "" || len(b.proved) != 0 {
+		return preparedMessageInvalid()
+	}
+	for _, id := range ids {
+		if !preparedMessageID.MatchString(id) {
+			return preparedMessageInvalid()
+		}
+	}
+	if len(ids) == 0 {
+		b.tracked = "[]"
+		return nil
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	b.tracked = string(encoded)
+	return nil
 }
 
 func preparedKey(conversation, message string, item PreparedMessage) preparedProofKey {
@@ -132,15 +160,41 @@ func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnaps
 		}
 		q = b.reader
 	}
-	return preparedMessageGraph(ctx, q, project, conversation, reference, item)
+	tracked, cached := "[]", "{}"
+	if b != nil && b.tracked != "" {
+		tracked = b.tracked
+		known := make(map[string]int64)
+		for candidate, sequence := range b.proved {
+			if candidate.conversation == conversation && candidate.first == key.first && candidate.second == key.second {
+				known[candidate.message] = sequence
+			}
+		}
+		encoded, err := json.Marshal(known)
+		if err != nil {
+			return 0, err
+		}
+		cached = string(encoded)
+	}
+	sequence, witnessed, err := preparedMessageGraph(ctx, q, project, conversation, reference, item, tracked, cached)
+	if err != nil {
+		return 0, err
+	}
+	if b != nil && b.tracked != "" {
+		// Graph proof alone never caches the checked row body or receipt.
+		for id, at := range witnessed {
+			b.proved[preparedKey(conversation, id, item)] = at
+		}
+	}
+	return sequence, nil
 }
 
 // preparedMessageGraph follows strictly decreasing insertion sequences. A
 // corrupt cycle terminates as invalid; an absent/foreign ancestor cannot reach
 // the one root of this same-project, same-participant conversation.
-func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference string, item PreparedMessage) (int64, error) {
+func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference string, item PreparedMessage, tracked, cached string) (int64, map[string]int64, error) {
 	var valid bool
 	var sequence int64
+	var witnessed string
 	err := q.QueryRowContext(ctx, `WITH RECURSIVE ancestry(id,sequence,parent,conversation,sender,recipient,valid) AS (
  SELECT id,sequence,reply_to_message_id,conversation_id,sender_worker_id,recipient_worker_id,
   typeof(id)='text' AND typeof(sequence)='integer' AND sequence>0 AND typeof(conversation_id)='text' AND typeof(sender_worker_id)='text' AND typeof(recipient_worker_id)='text' AND (reply_to_message_id IS NULL OR typeof(reply_to_message_id)='text')
@@ -149,22 +203,30 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
  SELECT p.id,p.sequence,p.reply_to_message_id,p.conversation_id,p.sender_worker_id,p.recipient_worker_id,
   typeof(p.id)='text' AND typeof(p.sequence)='integer' AND p.sequence>0 AND p.sequence<a.sequence AND typeof(p.conversation_id)='text' AND typeof(p.sender_worker_id)='text' AND typeof(p.recipient_worker_id)='text' AND (p.reply_to_message_id IS NULL OR typeof(p.reply_to_message_id)='text')
  FROM ancestry a JOIN inbox_messages p ON p.project_id=? AND p.id=a.parent WHERE a.parent IS NOT NULL AND a.valid=1
- ) SELECT
+  AND NOT EXISTS(SELECT 1 FROM cached c WHERE a.id=c.id AND a.sequence=c.sequence)
+ ), cached(id,sequence) AS MATERIALIZED (SELECT key,value FROM json_each(?))
+ SELECT
  (SELECT count(*) FROM inbox_conversations WHERE project_id=? AND id=?)=1
  AND (SELECT count(*) FROM inbox_messages WHERE project_id=? AND conversation_id=? AND reply_to_message_id IS NULL)=1
- AND (SELECT count(*) FROM ancestry a JOIN inbox_conversations c ON c.project_id=? AND c.id=? AND c.root_message_id=a.id WHERE a.parent IS NULL)=1
+ AND (EXISTS(SELECT 1 FROM ancestry a JOIN inbox_conversations c ON c.project_id=? AND c.id=? AND c.root_message_id=a.id WHERE a.parent IS NULL)
+   OR EXISTS(SELECT 1 FROM ancestry a JOIN cached c ON a.id=c.id AND a.sequence=c.sequence))
  AND NOT EXISTS(SELECT 1 FROM ancestry WHERE valid<>1 OR conversation<>? OR NOT ((sender=? AND recipient=?) OR (sender=? AND recipient=?)))
  AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1
  AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1,
- COALESCE((SELECT MAX(sequence) FROM ancestry WHERE valid=1),0)`,
-		project, reference, project, project, conversation, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID).Scan(&valid, &sequence)
+ COALESCE((SELECT MAX(sequence) FROM ancestry WHERE valid=1),0),
+ (SELECT json_group_object(id,sequence) FROM ancestry WHERE id IN (SELECT value FROM json_each(?)))`,
+		project, reference, project, cached, project, conversation, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked).Scan(&valid, &sequence, &witnessed)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if !valid {
-		return 0, preparedMessageInvalid()
+		return 0, nil, preparedMessageInvalid()
 	}
-	return sequence, nil
+	var proved map[string]int64
+	if err := json.Unmarshal([]byte(witnessed), &proved); err != nil {
+		return 0, nil, err
+	}
+	return sequence, proved, nil
 }
 
 // InsertPreparedMessage writes historical native rows only. The caller owns

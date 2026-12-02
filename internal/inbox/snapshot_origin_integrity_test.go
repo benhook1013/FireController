@@ -1,0 +1,117 @@
+package inbox_test
+
+import (
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
+)
+
+func TestInboxSnapshotPreservesLiteralDefaults(t *testing.T) {
+	for _, defaultValue := range []string{"worker", "worker rewritten", "IF NOT EXISTS worker"} {
+		t.Run(defaultValue, func(t *testing.T) {
+			ctx := t.Context()
+			store, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			d := inbox.SchemaSQL(2)
+			d[1] = strings.Replace(d[1], "DEFAULT 'worker'", "DEFAULT '"+defaultValue+"'", 1)
+			if err := store.EnsureSchema(ctx, "inbox", inbox.SchemaSQL(1), []string{"DROP TABLE inbox_messages", d[1], d[3], d[4]}); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, store.DB(), 2); (err == nil) != (defaultValue == "worker") {
+				t.Fatalf("unexpected snapshot decision for %q: %v", defaultValue, err)
+			}
+		})
+	}
+}
+
+func TestInboxSnapshotRequiresConsistentOriginOnRetainedHandling(t *testing.T) {
+	for _, tc := range []struct{ origin, action, stored string }{
+		{"controller", "seen", "{}"},
+		{"controller", "ack", "null"},
+		{"worker", "seen", `"controller"`},
+		{"worker", "ack", "null"},
+	} {
+		t.Run(tc.origin+"_"+tc.action, func(t *testing.T) {
+			f := setup(t)
+			var id string
+			if tc.origin == "controller" {
+				id = controllerNotice(t, f, "handling-test", f.recipient, "Fixture controller notice")
+			} else {
+				w := f.request(http.MethodPost, f.path(f.a, "messages"), f.clientA, f.sender, "fixture-send", map[string]any{"recipient_worker_id": f.recipient, "body": "Fixture worker message"})
+				if w.Code != http.StatusCreated {
+					t.Fatalf("send: %d %s", w.Code, w.Body)
+				}
+				if err := f.store.DB().QueryRow(`SELECT id FROM inbox_messages WHERE body='Fixture worker message'`).Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w := f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/"+tc.action), f.clientA, f.recipient, "fixture-handle", map[string]any{})
+			if w.Code != 200 {
+				t.Fatalf("handling: %d %s", w.Code, w.Body)
+			}
+			if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 3); err != nil {
+				t.Fatal("valid snapshot:", err)
+			}
+			event := "message.seen"
+			if tc.action == "ack" {
+				event = "message.acknowledged"
+			}
+			set := `json_set(payload_json,'$.origin_kind',json(?))`
+			arg := tc.stored
+			if tc.stored == "{}" {
+				set = `json_remove(payload_json,?)`
+				arg = "$.origin_kind"
+			}
+			result, err := f.store.DB().Exec("UPDATE events SET payload_json="+set+" WHERE project_id=? AND resource_id=? AND event_type=?", arg, f.a, id, event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if count, err := result.RowsAffected(); err != nil || count != 1 {
+				t.Fatalf("handling event fixture count=%d err=%v", count, err)
+			}
+			if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 3); err == nil {
+				t.Fatal("snapshot admitted an inconsistent retained handling origin")
+			}
+		})
+	}
+}
+
+// Establish the watermark from the first selected snapshot while paging the
+// older inbox suffix; the later notice is delivered only by event replay.
+func TestControllerOriginFirstSnapshotCursorSurvivesNewestContinuation(t *testing.T) {
+	f := setup(t)
+	firstMessage := f.send(f.a, f.clientA, f.sender, f.recipient, "older", "", "")
+	secondMessage := f.send(f.a, f.clientA, f.sender, f.recipient, "latest", "", "")
+	path := f.path(f.a, "inbox/"+f.recipient+"/snapshot") + "?newest=true&limit=1"
+	type selectedSnapshot struct {
+		Inbox struct {
+			Items   []struct{ ID string }
+			Cursor  string
+			HasMore bool `json:"has_more"`
+		}
+		EventCursor string `json:"event_cursor"`
+	}
+	var first, continuation selectedSnapshot
+	decode(t, controllerRead(t, f, path, true), 200, &first)
+	if len(first.Inbox.Items) != 1 || first.Inbox.Items[0].ID != secondMessage.ID || !first.Inbox.HasMore || first.EventCursor == "" {
+		t.Fatalf("first selected snapshot: %+v", first)
+	}
+	notice := controllerNotice(t, f, "paging-notice", f.recipient, "Fixture notice while paging")
+	decode(t, controllerRead(t, f, path+"&cursor="+url.QueryEscape(first.Inbox.Cursor), true), 200, &continuation)
+	if len(continuation.Inbox.Items) != 1 || continuation.Inbox.Items[0].ID != firstMessage.ID || continuation.EventCursor == first.EventCursor {
+		t.Fatalf("continuation selected wrong suffix or watermark: %+v", continuation)
+	}
+	var replay core.EventPage
+	decode(t, controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(first.EventCursor), true), 200, &replay)
+	if len(replay.Items) != 1 || replay.Items[0].ResourceID != notice || !strings.Contains(string(replay.Items[0].Payload), `"origin_kind":"controller"`) {
+		t.Fatalf("first selected cursor missed Controller notice: %+v", replay)
+	}
+}

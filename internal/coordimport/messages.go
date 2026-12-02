@@ -77,8 +77,16 @@ func readPreparedMessage(ctx context.Context, q SnapshotReader, project, source,
 func admitMessages(ctx context.Context, tx *sql.Tx, project string, batch Batch, proof *inbox.PreparedMessageBatch) ([]messagePlan, error) {
 	plans := make([]messagePlan, len(batch.Messages))
 	selected := map[string]int{}
+	tracked := make([]string, 0, len(batch.Messages)*2)
 	for i, item := range batch.Messages {
 		selected[item.SourceKey] = i
+		tracked = append(tracked, resourceID(project, batch.Source, "message", "", item.SourceKey))
+		if item.ReplyToSourceKey != "" {
+			tracked = append(tracked, resourceID(project, batch.Source, "message", "", item.ReplyToSourceKey))
+		}
+	}
+	if err := proof.TrackRetained(tracked); err != nil {
+		return nil, err
 	}
 	state := make([]uint8, len(plans))
 	var resolve func(int) error

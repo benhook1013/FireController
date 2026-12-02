@@ -8,9 +8,20 @@ import (
 )
 
 func inboxDefinition(sql string) string {
-	sql = strings.ReplaceAll(sql, "\"inbox_messages\"", "inbox_messages")
-	sql = strings.ReplaceAll(sql, "IF NOT EXISTS ", "")
-	return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(sql), ";")), " ")
+	sql = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
+	// SQLite strips IF NOT EXISTS when storing CREATE statements and quotes
+	// a table name after ALTER TABLE RENAME. Canonicalize these header forms
+	// only: the exact body (including defaults) is part of the backup format.
+	for _, header := range []string{"CREATE TABLE ", "CREATE INDEX "} {
+		if rest, ok := strings.CutPrefix(sql, header); ok {
+			rest = strings.TrimPrefix(rest, "IF NOT EXISTS ")
+			if header == "CREATE TABLE " && strings.HasPrefix(rest, `"inbox_messages" (`) {
+				rest = "inbox_messages" + rest[len(`"inbox_messages"`):]
+			}
+			return header + rest
+		}
+	}
+	return sql
 }
 
 // ValidateSnapshot checks retained origin/receipt/conversation authority without
@@ -58,6 +69,9 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  WHERE e.event_type='message.sent' AND m.origin_kind='controller' GROUP BY e.project_id,e.resource_id)
  SELECT EXISTS(SELECT 1 FROM inbox_messages m LEFT JOIN sent s ON s.project_id=m.project_id AND s.resource_id=m.id WHERE m.origin_kind='controller' AND (coalesce(s.total,0)<>1 OR coalesce(s.valid,0)<>1))
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id WHERE e.event_type='message.sent' AND m.origin_kind='worker' AND json_type(e.payload_json,'$.origin_kind') IS NOT NULL)
+ OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id WHERE e.event_type IN ('message.seen','message.acknowledged')
+  AND ((m.origin_kind='worker' AND json_type(e.payload_json,'$.origin_kind') IS NOT NULL)
+   OR (m.origin_kind='controller' AND json_extract(e.payload_json,'$.origin_kind') IS NOT 'controller')))
  OR EXISTS(SELECT 1 FROM inbox_messages x JOIN inbox_messages p ON p.project_id=x.project_id AND p.id=x.reply_to_message_id WHERE p.origin_kind='controller')`).Scan(&bad)
 		if err != nil || bad {
 			return invalid()

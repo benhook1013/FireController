@@ -149,11 +149,6 @@ func TestMapImportHashBindsActualWorkerAndPrincipal(t *testing.T) {
 	}
 	decode(t, w, &connected)
 	if !connected.AllowWrites {
-		w = f.call("POST", login, f.admin, "", map[string]any{"session_id": selector, "allow_writes": true})
-		expect(t, w, 200)
-		decode(t, w, &connected)
-	}
-	if !connected.AllowWrites {
 		t.Fatal("administrator cookie must have a write allowance for this refusal proof")
 	}
 	raw, _ := json.Marshal(doc)
@@ -169,6 +164,43 @@ func TestMapImportHashBindsActualWorkerAndPrincipal(t *testing.T) {
 	f.mux.ServeHTTP(out, r)
 	expect(t, out, http.StatusForbidden)
 }
+func TestMapImportHTTPPreviewHashBindsInstanceAlone(t *testing.T) {
+	f := setup(t)
+	prior := f.previewImport(importDocument())
+	if !prior.Ready || prior.PreviewSHA256 == "" {
+		t.Fatal("fixture should yield an applicable preview")
+	}
+	// Change only the identity of this synthetic instance, preserving its
+	// project, principal, worker and unapplied source. Reopen the HTTP server.
+	instance := core.NewID("instance")
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE metadata SET value=? WHERE key='instance_id'`, instance); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := core.Open(t.Context(), f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if store.InstanceID() != instance {
+		t.Fatal("test server did not load the new instance identity")
+	}
+	f.store = store
+	f.mount()
+	request := projectmap.ImportApplyRequest{Document: prior.Document, PreviewSHA256: prior.PreviewSHA256}
+	rejected := f.call("POST", f.importPath(), f.admin, "other-instance-preview", request)
+	expect(t, rejected, http.StatusConflict)
+	if !strings.Contains(rejected.Body.String(), `"code":"import_preview_mismatch"`) {
+		t.Fatal(rejected.Body.String())
+	}
+	current := f.previewImport(prior.Document)
+	if receipt := f.applyImport(current, "matching-instance-preview"); receipt.Revision != 1 || receipt.Created != 1 {
+		t.Fatal(receipt)
+	}
+}
+
 func TestMapImportMigratesActualVersionOneWithoutChangingExistingMap(t *testing.T) {
 	f := setupWithMapSchema(t, func(ctx context.Context, s *core.Store) error {
 		return s.EnsureSchema(ctx, "project_map", preSectionMigrations[:1]...)

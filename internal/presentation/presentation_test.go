@@ -525,13 +525,18 @@ func TestPresentationExplicitRepairOfRetainedInvalidProjectName(t *testing.T) {
 func TestReviewGroupPresentationHistoryReplayAndProjectIsolation(t *testing.T) {
 	f := setup(t)
 	request := map[string]any{"expected_revision": 0, "presentation": map[string]any{"name": "one", "review_groups": []map[string]any{{"title": "Foundation", "pull_numbers": []int64{1, 2}}}}}
-	expect(t, f.call("PUT", f.base(), f.admin, "groups", request), 200)
+	first := f.call("PUT", f.base(), f.admin, "groups", request)
+	expect(t, first, 200)
 	state := f.read().Presentation
 	if state.Revision != 1 || len(state.ReviewGroups) != 1 || state.ReviewGroups[0].Title != "Foundation" {
 		t.Fatal(state)
 	}
 	before := f.counts()
-	expect(t, f.call("PUT", f.base(), f.admin, "groups", request), 200)
+	replay := f.call("PUT", f.base(), f.admin, "groups", request)
+	expect(t, replay, 200)
+	if !bytes.Equal(first.Body.Bytes(), replay.Body.Bytes()) {
+		t.Fatal("review group replay changed the original receipt")
+	}
 	if !reflect.DeepEqual(before, f.counts()) {
 		t.Fatal("replay added effects")
 	}

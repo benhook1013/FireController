@@ -47,19 +47,33 @@ func decodeImportRecord(raw string) (ImportRecord, error) {
 	}
 	return record, nil
 }
+
+// importRecordRow projects the bounded raw columns before Go receives JSON.
+func importRecordRow(ctx context.Context, tx *sql.Tx, project, source string, revision int64) *sql.Row {
+	if revision == 0 {
+		// Scalar pointer and latest immutable source record must agree even on
+		// ordinary reads. This stays bounded to one record, not its whole history.
+		return tx.QueryRowContext(ctx, `SELECT s.revision,CASE WHEN length(CAST(s.record_json AS BLOB))<=? AND s.record_json=h.record_json AND NOT EXISTS (SELECT 1 FROM project_map_import_history newer WHERE newer.project_id=s.project_id AND newer.source_key=s.source_key AND newer.revision>s.revision) THEN s.record_json ELSE NULL END,h.actor_id,h.worker_id,h.created_at FROM project_map_import_sources s LEFT JOIN project_map_import_history h ON h.project_id=s.project_id AND h.source_key=s.source_key AND h.revision=s.revision WHERE s.project_id=? AND s.source_key=?`, MaxImportRecordBytes, project, source)
+	}
+	return tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json ELSE NULL END,actor_id,worker_id,created_at FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?`, MaxImportRecordBytes, project, source, revision)
+}
 func readImportRecord(ctx context.Context, tx *sql.Tx, project, source string, revision int64) (ImportRecord, error) {
 	var raw sql.NullString
 	var rowRevision int64
 	var actor, worker, at sql.NullString
-	var err error
-	if revision == 0 {
-		// Scalar pointer and latest immutable source record must agree even on
-		// ordinary reads. This stays bounded to one record, not its whole history.
-		err = tx.QueryRowContext(ctx, `SELECT s.revision,CASE WHEN length(CAST(s.record_json AS BLOB))<=? AND s.record_json=h.record_json AND NOT EXISTS (SELECT 1 FROM project_map_import_history newer WHERE newer.project_id=s.project_id AND newer.source_key=s.source_key AND newer.revision>s.revision) THEN s.record_json ELSE NULL END,h.actor_id,h.worker_id,h.created_at FROM project_map_import_sources s LEFT JOIN project_map_import_history h ON h.project_id=s.project_id AND h.source_key=s.source_key AND h.revision=s.revision WHERE s.project_id=? AND s.source_key=?`, MaxImportRecordBytes, project, source).Scan(&rowRevision, &raw, &actor, &worker, &at)
-	} else {
-		err = tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json ELSE NULL END,actor_id,worker_id,created_at FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?`, MaxImportRecordBytes, project, source, revision).Scan(&rowRevision, &raw, &actor, &worker, &at)
-	}
+	err := importRecordRow(ctx, tx, project, source, revision).Scan(&rowRevision, &raw, &actor, &worker, &at)
 	if errors.Is(err, sql.ErrNoRows) {
+		if revision == 0 {
+			// A missing current pointer is new only if no history remains.
+			// Use the indexed project/source prefix without scanning records.
+			var history bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=?)`, project, source).Scan(&history); err != nil {
+				return ImportRecord{}, err
+			}
+			if history {
+				return ImportRecord{}, unavailable()
+			}
+		}
 		return ImportRecord{}, notFound()
 	}
 	if err != nil {
@@ -78,25 +92,12 @@ func readImportRecord(ctx context.Context, tx *sql.Tx, project, source string, r
 	return record, nil
 }
 func existingImportRecord(ctx context.Context, tx *sql.Tx, project, source string) (ImportRecord, bool, error) {
-	var exists int
-	err := tx.QueryRowContext(ctx, `SELECT 1 FROM project_map_import_sources WHERE project_id=? AND source_key=?`, project, source).Scan(&exists)
-	if errors.Is(err, sql.ErrNoRows) {
-		// An absent current pointer can be new only if there is no retained
-		// history. Probe the indexed project/source prefix without scanning it.
-		var history bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=?)`, project, source).Scan(&history); err != nil {
-			return ImportRecord{}, false, err
-		}
-		if history {
-			return ImportRecord{}, false, unavailable()
-		}
+	record, err := readImportRecord(ctx, tx, project, source, 0)
+	var failure *core.Error
+	if errors.As(err, &failure) && failure.Code == "not_found" {
 		return ImportRecord{}, false, nil
 	}
-	if err != nil {
-		return ImportRecord{}, false, err
-	}
-	record, err := readImportRecord(ctx, tx, project, source, 0)
-	return record, true, err
+	return record, err == nil, err
 }
 func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocument) ([]ImportPlanItem, int, error) {
 	var repository int64
@@ -115,6 +116,9 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 	for _, mapping := range retained.Mappings {
 		retainedMappings[mapping.SourceKey] = mapping
 	}
+	// For requested items omitted from the current source, cache one bounded
+	// exact history lookup per referenced revision. Never scan source history.
+	historicalMappings := make(map[int64]map[string]ImportMapping)
 	plan := make([]ImportPlanItem, 0, len(doc.Entries))
 	conflicts := 0
 	for n, item := range doc.Entries {
@@ -129,8 +133,33 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		if known != exists || (known && identity != m.EntryID) {
 			return nil, 0, unavailable()
 		}
-		if expected, inLatest := retainedMappings[item.SourceKey]; inLatest && (!exists || m != expected) {
-			return nil, 0, unavailable()
+		if expected, inLatest := retainedMappings[item.SourceKey]; inLatest {
+			if !exists || m != expected {
+				return nil, 0, unavailable()
+			}
+		} else if exists {
+			if !retainedExists || m.SourceRevision >= retained.Revision {
+				return nil, 0, unavailable()
+			}
+			bindings, loaded := historicalMappings[m.SourceRevision]
+			if !loaded {
+				approved, err := readImportRecord(ctx, tx, project, doc.Source.Key, m.SourceRevision)
+				if err != nil {
+					var failure *core.Error
+					if errors.As(err, &failure) && failure.Code == "not_found" {
+						return nil, 0, unavailable()
+					}
+					return nil, 0, err
+				}
+				bindings = make(map[string]ImportMapping, len(approved.Mappings))
+				for _, mapping := range approved.Mappings {
+					bindings[mapping.SourceKey] = mapping
+				}
+				historicalMappings[m.SourceRevision] = bindings
+			}
+			if approved, ok := bindings[item.SourceKey]; !ok || m != approved {
+				return nil, 0, unavailable()
+			}
 		}
 		p := ImportPlanItem{SourceKey: item.SourceKey, Action: "create", Reason: "new_source_item"}
 		if !exists {
