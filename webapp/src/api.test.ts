@@ -60,6 +60,71 @@ async function connect(client: Api): Promise<void> {
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
+describe('project handle wire compatibility', () => {
+  it.each([undefined, 'test-project', 'a'.repeat(63)])('accepts a canonical handle or legacy omission (%s)', async handle => {
+    setupLocation();
+    const body = handle === undefined ? project : { ...project, handle };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ instance_id: 'instance_one' })).mockResolvedValueOnce(json(body)));
+    await expect(api().connect()).resolves.toEqual(body);
+  });
+
+  it.each([{ ...project, handle: '-test' }, { ...project, handle: 'a'.repeat(64) }, { ...project, handle: null },
+    { ...project, handle: 'test-project', id: 'foreign' }, { ...project, handle: 'test-project', extra: 'bad' }])(
+    'rejects unexpected project identity or metadata', async body => {
+      setupLocation();
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ instance_id: 'instance_one' })).mockResolvedValueOnce(json(body)));
+      await expect(api().connect()).rejects.toMatchObject({code: 'invalid_response'});
+    },
+  );
+});
+
+describe('job summary preview wire compatibility', () => {
+  const summary = { ...jobSummary, progress_summary: '  Progress\n雪', blocker: '', progress_truncated: true, blocker_truncated: false };
+  it('accepts and bounds the current native job list preview group', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const page = {items: [summary], has_more: false};
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(page)));
+    expect(await client.jobs()).toEqual(page);
+  });
+
+  it.each([{ ...summary, progress_summary: '雪'.repeat(81) }, { ...summary, blocker_truncated: null }, { ...jobSummary, blocker: '' }])(
+    'rejects malformed bounded native previews', async item => {
+      setupLocation();
+      const client = api();
+      await connect(client);
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json({items: [item], has_more: false})));
+      await expect(client.jobs()).rejects.toMatchObject({code: 'invalid_response'});
+    },
+  );
+});
+
+describe('job detail context wire compatibility', () => {
+  const detail = { ...job, progress: { summary: 'Working', next: '', blocker: '', evidence: [] },
+    checklist: { revision: 0, remaining: [], completed: 0, total: 0 },
+    notes: { items: [], has_more: false }, blocked_by: [] };
+  it('accepts the current native job record', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(detail)));
+    expect(await client.job(job.id)).toEqual(detail);
+  });
+  it.each([{ ...detail, notes: {items: [], has_more: true} },
+    { ...detail, checklist: {...detail.checklist, completed: 1} },
+    { ...detail, progress: {...detail.progress, evidence: [' ']} },
+    { ...detail, blocked_by: ['same', 'same'] }, { ...detail, project_id: 'foreign' }])(
+    'rejects malformed or foreign native job context', async body => {
+      setupLocation();
+      const client = api();
+      await connect(client);
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(json(body)));
+      await expect(client.job(job.id)).rejects.toMatchObject({code: 'invalid_response'});
+    },
+  );
+});
+
 describe('stored review CI states', () => {
   it.each(['unknown', 'pending', 'success', 'failure', 'not_required'])('accepts %s in queue and pull detail', async ci_state => {
     setupLocation();
