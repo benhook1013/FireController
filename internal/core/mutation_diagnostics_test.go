@@ -33,19 +33,45 @@ func assertMutationOverloadLog(t *testing.T, err error, stage, cause string) {
 	if !errors.As(err, &failure) || failure.Code != "overloaded" || failure.Status != http.StatusServiceUnavailable || !errors.As(err, &observation) {
 		t.Fatal("original overload class or private metadata lost", err)
 	}
-	output := make(mutationTestLog, 4)
+	output := make(mutationTestLog, cap(mutationOverloadLogs)+2)
 	prior := log.Writer()
 	log.SetOutput(output)
 	defer log.SetOutput(prior)
 	w := httptest.NewRecorder()
 	WriteError(w, fmt.Errorf("PRIVATE wrapper SQL: %w", err))
-	var lines string
+	// A normal classified error must produce the same response without a
+	// second diagnostic. Drain the FIFO behind both writes to prove it.
+	plain := httptest.NewRecorder()
+	requestID := w.Header().Get("X-Request-ID")
+	plain.Header().Set("X-Request-ID", requestID)
+	WriteError(plain, failure)
+	barrier := "mutation diagnostic drain " + requestID
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
 	select {
-	case entry := <-output:
-		lines = strings.TrimSpace(entry)
-	case <-time.After(time.Second):
-		t.Fatal("no overload diagnostic")
+	case mutationOverloadLogs <- barrier:
+	case <-timer.C:
+		t.Fatal("diagnostic drain could not be queued")
 	}
+	var matches []string
+drain:
+	for {
+		select {
+		case line := <-output:
+			if strings.Contains(line, barrier) {
+				break drain
+			}
+			if strings.Contains(line, requestID) {
+				matches = append(matches, strings.TrimSpace(line))
+			}
+		case <-timer.C:
+			t.Fatal("diagnostic drain did not complete")
+		}
+	}
+	if len(matches) != 1 {
+		t.Fatalf("got %d diagnostics for one wrapped refusal", len(matches))
+	}
+	lines := matches[0]
 	var entry map[string]any
 	start := strings.IndexByte(lines, '{')
 	if start < 0 || json.Unmarshal([]byte(lines[start:]), &entry) != nil || len(entry) != 6 || entry["event"] != "mutation_overloaded" || entry["request_id"] != w.Header().Get("X-Request-ID") || entry["stage"] != stage || entry["cause"] != cause || strings.Contains(lines, "PRIVATE") || strings.Contains(lines, "private") {
@@ -58,9 +84,6 @@ func assertMutationOverloadLog(t *testing.T, err error, stage, cause string) {
 	}
 	// The public response is byte-for-byte the original classified error. Only
 	// the private wrapper produces a log, and no metadata enters JSON/headers.
-	plain := httptest.NewRecorder()
-	plain.Header().Set("X-Request-ID", w.Header().Get("X-Request-ID"))
-	WriteError(plain, failure)
 	if w.Code != http.StatusServiceUnavailable || w.Code != plain.Code || w.Body.String() != plain.Body.String() || fmt.Sprint(w.Header()) != fmt.Sprint(plain.Header()) {
 		t.Fatal("instrumentation changed response or logged an ordinary refusal")
 	}
@@ -113,9 +136,19 @@ func TestMutationOverloadAdmissionAndApplyTimingPreserveRollbackAndReplay(t *tes
 	if err != nil || !bytes.Equal(first, replayed) || calls != 2 {
 		t.Fatal("exact replay changed effect or callback count", string(replayed), calls, err)
 	}
-	if err := s.DB().QueryRow(`SELECT (SELECT count(*) FROM metadata WHERE key='mutation-diagnostic-probe')+(SELECT count(*) FROM receipts)+(SELECT count(*) FROM events)`).Scan(&changes); err != nil || changes != 3 {
-		t.Fatal("recovery/replay duplicated committed work", changes, err)
+	var metadata, receipts, events int
+	if err := s.DB().QueryRow(`SELECT (SELECT count(*) FROM metadata WHERE key='mutation-diagnostic-probe'),(SELECT count(*) FROM receipts),(SELECT count(*) FROM events)`).Scan(&metadata, &receipts, &events); err != nil || metadata != 1 || receipts != 1 || events != 1 {
+		t.Fatal("recovery/replay changed committed effects", metadata, receipts, events, err)
 	}
+}
+
+func TestMutationOverloadReportsReturnedCancellationOverRawBusy(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	raw := storageTestCode(5)
+	returned := mutationError(ctx, raw)
+	err := observeMutationOverload(returned, raw, "apply", time.Second, 0)
+	assertMutationOverloadLog(t, err, "apply", "canceled")
 }
 
 func TestMutationOverloadKeepsProvenBusyAndUnknownCauseDistinct(t *testing.T) {

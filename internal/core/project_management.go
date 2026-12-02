@@ -35,10 +35,22 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
 			return Fail("schema_unsupported", "A domain schema is newer than this service; use a compatible binary.", 500)
 		}
 	}
+	// Do not advance the companion domain when an existing management stamp
+	// no longer has the column installed by its migration.
+	var missingManagementColumn bool
+	err := conn.QueryRowContext(ctx, `SELECT
+        EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_management')
+        AND NOT EXISTS(SELECT 1 FROM pragma_table_xinfo('grants') WHERE name='can_manage' AND hidden=0)`).Scan(&missingManagementColumn)
+	if err != nil {
+		return storageError(err)
+	}
+	if missingManagementColumn {
+		return Fail("schema_invalid", "The project management schema is missing.", 500)
+	}
 	// A version stamp is insufficient when the retirement table has been
 	// omitted or replaced. Keep runtime startup aligned with backup validation.
 	var definition sql.NullString
-	err := conn.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
+	err = conn.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
         FROM sqlite_schema WHERE type='table' AND name='worker_retirements'
         AND EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements')`).Scan(&definition)
 	if errors.Is(err, sql.ErrNoRows) {
