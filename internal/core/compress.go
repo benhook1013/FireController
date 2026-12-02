@@ -33,6 +33,7 @@ type jsonGzipWriter struct {
 	decided   bool
 	wantsGzip bool
 	head      bool
+	headGzip  bool
 	gz        *gzip.Writer
 }
 
@@ -56,6 +57,7 @@ func (w *jsonGzipWriter) decide(status int) {
 	header.Set("Content-Encoding", "gzip")
 	header.Del("Content-Length")
 	if w.head {
+		w.headGzip = true
 		return
 	}
 	w.gz = gzipWriters.Get().(*gzip.Writer)
@@ -73,7 +75,9 @@ func (w *jsonGzipWriter) Write(data []byte) (int, error) {
 	if !w.decided {
 		w.WriteHeader(http.StatusOK)
 	}
-	if w.head {
+	// Let the real server sniff and measure identity responses. It
+	// suppresses HEAD bodies itself, including when content is untyped.
+	if w.headGzip {
 		return len(data), nil
 	}
 	if w.gz != nil {

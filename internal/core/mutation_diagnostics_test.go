@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -144,7 +145,7 @@ func TestMutationOverloadKeepsProvenBusyAndUnknownCauseDistinct(t *testing.T) {
 	}
 }
 
-type blockedMutationLog struct{ entered, release chan struct{} }
+type blockedMutationLog struct{ entered, release, written chan struct{} }
 
 func (out blockedMutationLog) Write(b []byte) (int, error) {
 	select {
@@ -152,14 +153,20 @@ func (out blockedMutationLog) Write(b []byte) (int, error) {
 	default:
 	}
 	<-out.release
+	select {
+	case out.written <- struct{}{}:
+	default:
+	}
 	return len(b), nil
 }
 
 func TestMutationOverloadResponseDoesNotWaitForLogSink(t *testing.T) {
-	out := blockedMutationLog{make(chan struct{}, 1), make(chan struct{})}
+	out := blockedMutationLog{make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 2)}
 	prior := log.Writer()
 	log.SetOutput(out)
-	defer func() { close(out.release); log.SetOutput(prior) }()
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(out.release) }) }
+	defer func() { unblock(); log.SetOutput(prior) }()
 	err := observeMutationOverload(Fail("overloaded", "Paused synthetic sink.", 503), context.Canceled, "apply", time.Second, 0)
 	requests := make(chan int, 2)
 	call := func() {
@@ -182,6 +189,14 @@ func TestMutationOverloadResponseDoesNotWaitForLogSink(t *testing.T) {
 			}
 		case <-time.After(time.Second):
 			t.Fatal("503 waited for the stalled diagnostic sink")
+		}
+	}
+	unblock()
+	for range 2 {
+		select {
+		case <-out.written:
+		case <-time.After(time.Second):
+			t.Fatal("queued diagnostic did not drain through this logger")
 		}
 	}
 }

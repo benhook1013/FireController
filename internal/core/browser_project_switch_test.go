@@ -440,3 +440,22 @@ func TestBrowserProjectSwitchRetainsFinalFractionalSecond(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserProjectSwitchLoginWithSelectedWorkerPinsProjectCeiling(t *testing.T) {
+	s := browserSwitchFixture(t)
+	id := strings.Repeat("a", 32)
+	r := httptest.NewRequest("POST", "http://localhost/api/v1/projects/project/browser-session", nil)
+	r.SetPathValue("project_id", "project")
+	r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
+	r.Header.Set("X-FC-Instance", s.InstanceID())
+	r.Header.Set("X-FC-Worker", "worker")
+	out, cookie, err := s.CreateBrowserSessionWithProjectSwitching(r, id, true)
+	if err != nil || cookie == nil || !out.AllowWrites || out.CanEditPresentation {
+		t.Fatal("selected worker changed its project's original capability ceiling", err)
+	}
+	browserSwitchProjects(t, out, "project", "manage", "read")
+	resumed, err := s.CurrentBrowserSession(browserCoreRequest(s, id, cookie))
+	if err != nil || resumed.AllowWrites != out.AllowWrites || resumed.CanEditPresentation != out.CanEditPresentation {
+		t.Fatal("selected worker's cookie did not resume with the same ceiling", err)
+	}
+}

@@ -286,16 +286,28 @@ func TestMultiProjectConnectorNativeScopeAndBrowserIsolation(t *testing.T) {
 }
 
 func TestMultiProjectConnectorReauthorizationIsSelectedAndPermissionPinned(t *testing.T) {
-	for _, tc := range []struct{ name, change string }{
-		{"read revoked", `UPDATE grants SET can_read=0,can_write=0,can_manage=0 WHERE credential_id='connector' AND project_id='project-00'`},
-		{"write removed", `UPDATE grants SET can_write=0,can_manage=0 WHERE credential_id='connector' AND project_id='project-00'`},
-		{"management removed", `UPDATE grants SET can_manage=0 WHERE credential_id='connector' AND project_id='project-00'`},
-		{"worker retired", `INSERT INTO worker_retirements VALUES('project-00','worker','2026-11-01T00:00:00Z','synthetic-actor')`},
+	for _, tc := range []struct {
+		name, change       string
+		initiallyWriteOnly bool
+	}{
+		{"read revoked", `UPDATE grants SET can_read=0,can_write=0,can_manage=0 WHERE credential_id='connector' AND project_id='project-00'`, false},
+		{"write removed", `UPDATE grants SET can_write=0 WHERE credential_id='connector' AND project_id='project-00'`, true},
+		{"management removed", `UPDATE grants SET can_manage=0 WHERE credential_id='connector' AND project_id='project-00'`, false},
+		{"worker retired", `INSERT INTO worker_retirements VALUES('project-00','worker','2026-11-01T00:00:00Z','synthetic-actor')`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _ := multiConnectorFixture(t, 2)
 			multiConnectorBind(t, s, 1, 0)
+			if tc.initiallyWriteOnly {
+				multiConnectorExec(t, s, `UPDATE grants SET can_manage=0 WHERE credential_id='connector' AND project_id='project-00'`)
+			}
 			original := multiConnectorAccess(t, s)
+			if tc.initiallyWriteOnly {
+				binding := original.Bindings[0]
+				if binding.ProjectID != "project-00" || !binding.write || binding.manage {
+					t.Fatal("write revocation fixture must capture precisely read/write authority")
+				}
+			}
 			multiConnectorExec(t, s, tc.change)
 			receiptCode(t, s.ReauthorizeConnector(t.Context(), multiConnectorToken, original.Bindings[0]), "unauthorized")
 			if err := s.ReauthorizeConnector(t.Context(), multiConnectorToken, original.Bindings[1]); err != nil {

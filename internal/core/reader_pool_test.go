@@ -1,11 +1,12 @@
 package core
 
 import (
-	"bytes"
 	"context"
+	"database/sql"
 	"log/slog"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -19,18 +20,35 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 	if got := store.db.Stats().MaxOpenConnections; got != ReaderPoolSize {
 		t.Fatalf("reader pool = %d, want %d", got, ReaderPoolSize)
 	}
-	var logs bytes.Buffer
-	setTestDefaultLogger(t, slog.New(slog.NewTextHandler(&logs, nil)))
+	logs := make(mutationTestLog, 4)
+	setTestDefaultLogger(t, slog.New(slog.NewTextHandler(logs, nil)))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	report := &readerPoolReport{}
 	start := time.Now()
-	report.observe(ctx, store.db, start)
-	report.observe(ctx, store.db, start.Add(2*readerPoolReportWindow))
-	if logs.Len() != 0 {
-		t.Fatalf("logged a window without waits: %s", logs.String())
+	report.observe(store.db, start)
+	report.observe(store.db, start.Add(2*readerPoolReportWindow))
+	expectQuiet := func() {
+		t.Helper()
+		select {
+		case entry := <-logs:
+			t.Fatalf("logged a window without new waits: %s", entry)
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
+	expectLog := func(want string) {
+		t.Helper()
+		select {
+		case entry := <-logs:
+			if !strings.Contains(entry, want) {
+				t.Fatalf("wrong pool report: %s", entry)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("reader pool report was not emitted")
+		}
+	}
+	expectQuiet()
 
 	// Hold every connection so one more read waits for a release.
 	conns := make([]interface{ Close() error }, 0, ReaderPoolSize)
@@ -57,11 +75,8 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 	}
-	report.observe(ctx, store.db, start.Add(4*readerPoolReportWindow))
-	if !strings.Contains(logs.String(), "waits=1 wait_ms_total=0") {
-		t.Fatalf("missing wait-start report: %s", logs.String())
-	}
-	logs.Reset()
+	report.observe(store.db, start.Add(4*readerPoolReportWindow))
+	expectLog("waits=1 wait_ms_total=0")
 	// WaitDuration advances on release, after the wait count was reported.
 	time.Sleep(2 * time.Millisecond)
 	for _, conn := range conns {
@@ -70,13 +85,58 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	report.observe(ctx, store.db, start.Add(6*readerPoolReportWindow))
-	if !strings.Contains(logs.String(), "waits=0 wait_ms_total=") || store.db.Stats().WaitDuration < time.Millisecond {
-		t.Fatalf("missing completed duration in a later window: %s", logs.String())
+	report.observe(store.db, start.Add(6*readerPoolReportWindow))
+	expectLog("waits=0 wait_ms_total=")
+	if store.db.Stats().WaitDuration < time.Millisecond {
+		t.Fatal("completed wait did not have a duration")
 	}
-	logs.Reset()
-	report.observe(ctx, store.db, start.Add(8*readerPoolReportWindow))
-	if logs.Len() != 0 {
-		t.Fatalf("reported the same wait duration again: %s", logs.String())
+	report.observe(store.db, start.Add(8*readerPoolReportWindow))
+	expectQuiet()
+}
+
+func TestReaderPoolDeadlineDoesNotWaitForLogSink(t *testing.T) {
+	s, scope, _ := streamFixture(t)
+	out := blockedMutationLog{make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 1)}
+	setTestDefaultLogger(t, slog.New(slog.NewTextHandler(out, nil)))
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(out.release) }) }
+	defer unblock()
+
+	parent, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for range ReaderPoolSize {
+		conn, err := s.db.Conn(parent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+	}
+	// Seed a real rollover window without waiting a minute.
+	s.readerPool.observe(s.db, time.Now().Add(-2*readerPoolReportWindow))
+	result := make(chan error, 1)
+	go func() {
+		result <- s.Read(parent, scope, func(context.Context, *sql.Tx) error {
+			t.Error("apply ran without a reader connection")
+			return nil
+		})
+	}()
+	select {
+	case <-out.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("overloaded reader did not queue a wait report")
+	}
+	select {
+	case err := <-result:
+		if !IsReadAdmissionOverload(err) || parent.Err() != nil {
+			t.Fatal("reader deadline classification or caller budget changed", err, parent.Err())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reader admission refusal waited for the diagnostic sink")
+	}
+	unblock()
+	select {
+	case <-out.written:
+	case <-time.After(time.Second):
+		t.Fatal("the reader diagnostic did not drain")
 	}
 }

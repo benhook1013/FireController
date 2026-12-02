@@ -26,7 +26,28 @@ type readerPoolReport struct {
 	waitTime time.Duration
 }
 
-func (r *readerPoolReport) observe(ctx context.Context, db *sql.DB, now time.Time) {
+type readerPoolLogEntry struct {
+	logger                  *slog.Logger
+	window, waits, waitTime int64
+	maxOpen, open, inUse    int
+}
+
+// One bounded sink worker serves all stores. A stalled handler may drop a
+// report but never holds a read, connection, request context, or observer lock.
+var readerPoolLog = make(chan readerPoolLogEntry, 32)
+
+func init() {
+	go func() {
+		for entry := range readerPoolLog {
+			entry.logger.LogAttrs(context.Background(), slog.LevelInfo, "SQLite reader pool waits",
+				slog.Int64("window_ms", entry.window), slog.Int64("waits", entry.waits),
+				slog.Int64("wait_ms_total", entry.waitTime), slog.Int("max_open", entry.maxOpen),
+				slog.Int("open", entry.open), slog.Int("in_use", entry.inUse))
+		}
+	}()
+}
+
+func (r *readerPoolReport) observe(db *sql.DB, now time.Time) {
 	if !r.mu.TryLock() {
 		return
 	}
@@ -46,7 +67,10 @@ func (r *readerPoolReport) observe(ctx context.Context, db *sql.DB, now time.Tim
 	if waits <= 0 && waitTime <= 0 {
 		return
 	}
-	slog.InfoContext(ctx, "SQLite reader pool waits", "window_ms", window.Milliseconds(), "waits", waits,
-		"wait_ms_total", waitTime.Milliseconds(),
-		"max_open", stats.MaxOpenConnections, "open", stats.OpenConnections, "in_use", stats.InUse)
+	entry := readerPoolLogEntry{slog.Default(), window.Milliseconds(), waits, waitTime.Milliseconds(),
+		stats.MaxOpenConnections, stats.OpenConnections, stats.InUse}
+	select {
+	case readerPoolLog <- entry:
+	default:
+	}
 }

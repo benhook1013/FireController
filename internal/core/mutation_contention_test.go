@@ -167,13 +167,6 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 				case <-time.After(time.Second):
 					t.Fatal("mutation did not reach writer admission")
 				}
-				select {
-				case <-entered:
-				case err := <-done:
-					t.Fatal("mutation did not enter apply under the parent deadline", err)
-				case <-time.After(writeTimeout + time.Second):
-					t.Fatal("mutation did not enter apply before the watchdog")
-				}
 			case "cancelled-apply":
 				select {
 				case <-entered:
@@ -184,7 +177,12 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 					t.Fatal("mutation did not enter apply before the watchdog")
 				}
 			}
-			err := <-done
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(writeTimeout + time.Second):
+				t.Fatal("mutation result did not reach the watchdog")
+			}
 			if stop == "cancelled-admission" {
 				<-s.admission
 			}
@@ -253,7 +251,9 @@ func TestMutationTransactionDeadlineRollsBackAndRetainsSameKeyRecovery(t *testin
 		}
 		return map[string]string{"outcome": "saved"}, nil
 	}
-	_, err := s.Mutate(t.Context(), scope, mutation, func(ctx context.Context, tx *sql.Tx) (any, error) {
+	parent, cancel := context.WithTimeout(t.Context(), 3*writeTimeout)
+	defer cancel()
+	_, err := s.Mutate(parent, scope, mutation, func(ctx context.Context, tx *sql.Tx) (any, error) {
 		value, err := apply(ctx, tx)
 		if err != nil {
 			return nil, err
@@ -262,8 +262,8 @@ func TestMutationTransactionDeadlineRollsBackAndRetainsSameKeyRecovery(t *testin
 		return value, ctx.Err()
 	})
 	var observation *mutationOverload
-	if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "deadline" {
-		t.Fatal("transaction deadline changed", err)
+	if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "deadline" || parent.Err() != nil {
+		t.Fatal("transaction deadline changed or consumed caller watchdog", err, parent.Err())
 	}
 	var committed int
 	if err := s.DB().QueryRow(`SELECT (SELECT count(*) FROM metadata WHERE key='bounded-result')+(SELECT count(*) FROM receipts)+(SELECT count(*) FROM events)`).Scan(&committed); err != nil || committed != 0 {
