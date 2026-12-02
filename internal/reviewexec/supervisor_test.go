@@ -72,6 +72,34 @@ func TestSupervisorPendingSkipsBusyBeforeLimitAndWakesAfterRelease(t *testing.T)
 	}
 }
 
+func TestSupervisorPendingCLIQuotaDeadlineLeavesHostedProgress(t *testing.T) {
+	f := supervisorFixture(t)
+	f.configure(t, otherAttemptProject, "other-account", 0, false)
+	cli := f.enqueue(t, attemptProject, "quota-deferred-cli", "cli", 2, 1)
+	hosted := f.enqueue(t, otherAttemptProject, "quota-independent-hosted", "hosted", 2, 1)
+
+	// Expire only the shared quota allowance deterministically. The real
+	// SQLite scan must still read independently eligible Hosted work.
+	operations, err := f.e.scanPendingWithQuotaBudget(t.Context(), false, 256, 0, nil, 0)
+	if err != nil || len(operations) != 1 || operations[0].ID != hosted.ID {
+		t.Fatalf("quota expiry did not defer CLI and preserve Hosted: %+v, %v", operations, err)
+	}
+	if state := supervisorOperationState(t, f, cli.ID); state != "queued" {
+		t.Fatalf("temporary unproven quota changed CLI operation: %s", state)
+	}
+	// The temporary hold must not survive a later scan with proven quota.
+	operations, err = f.e.pending(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, operation := range operations {
+		if operation.ID == cli.ID {
+			return
+		}
+	}
+	t.Fatal("later scan did not reconsider the deferred CLI operation")
+}
+
 func TestSupervisorPendingUsesRetainedAccountAndStableTarget(t *testing.T) {
 	f := supervisorFixture(t)
 
@@ -1514,4 +1542,32 @@ func TestSupervisorCLICooldownDatabaseFailureRemainsFatal(t *testing.T) {
 	if supervisorOperationState(t, f, receipt.ID) != "preparing" || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 1 || driver.calls.Load() != 0 {
 		t.Fatal("database failure became a hold or lost guarded preparation")
 	}
+}
+
+func TestSupervisorPendingKeepsFreeParallelSlotAndEndReleasesOnlyAccount(t *testing.T) {
+	f, attempts := parallelCLIFixture(t, 2)
+	if err := admitWithAllowance(t, f, attempts[0], attemptProject, 2, 3); err != nil {
+		t.Fatal(err)
+	}
+	queued := f.enqueue(t, attemptProject, "different-target", "cli", 4, 1)
+	check := func(want bool) {
+		t.Helper()
+		got, err := f.e.pending(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want && (len(got) != 1 || got[0].ID != queued.ID) || !want && len(got) != 0 {
+			t.Fatalf("pending selection: want eligible=%v for %s, got %v", want, queued.ID, got)
+		}
+	}
+	// Two live reservations fill the account even before the second process starts.
+	check(false)
+	if err := f.e.RecordCLIProcessExit(t.Context(), attemptProject, attempts[0].ID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	// An ended process leaves its exact target reserved, but does not consume a slot.
+	if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=? AND execution_ended_at<>''`, attempts[0].ID) != 1 {
+		t.Fatal("process exit did not retain the exact target reservation")
+	}
+	check(true)
 }
