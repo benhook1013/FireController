@@ -2,11 +2,16 @@ package core
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+const predecessorWorkerTable = `CREATE TABLE "workers"` + predecessorWorkerColumns
+
+const predecessorWorkerColumns = `(project_id TEXT NOT NULL REFERENCES projects(id),id TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(project_id,id),UNIQUE(project_id,name))`
 
 func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 	for _, orphaned := range []bool{false, true} {
@@ -34,7 +39,7 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 					continue
 				}
 				if statement == workersV6Table {
-					statement = strings.TrimSuffix(statement, ")") + ",UNIQUE(project_id,name))"
+					statement = predecessorWorkerTable
 				}
 				if _, err := db.Exec(statement); err != nil {
 					t.Fatal(err)
@@ -70,6 +75,10 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 					store.Close()
 					t.Fatal("migration accepted a reference with no worker")
 				}
+				var schemaErr *Error
+				if !errors.As(err, &schemaErr) || schemaErr.Code != "schema_invalid" || !strings.Contains(schemaErr.Message, "invalid retained reference") {
+					t.Fatalf("expected worker migration foreign-key refusal, got %v", err)
+				}
 				db, err = sql.Open("sqlite", path)
 				if err != nil {
 					t.Fatal(err)
@@ -99,6 +108,9 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 			}
 			if err := store.writer.QueryRow(`PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil || foreignKeys != 1 {
 				t.Fatalf("writer foreign keys were not restored: %d %v", foreignKeys, err)
+			}
+			if _, err := store.writer.Exec(`INSERT INTO workers VALUES('project-a','worker-new','Gameplay')`); err != nil {
+				t.Fatalf("obsolete worker name uniqueness survived migration: %v", err)
 			}
 			if _, err := store.writer.Exec(`INSERT INTO worker_reference VALUES('project-a','missing')`); err == nil || !strings.Contains(err.Error(), "missing worker") {
 				t.Fatalf("dependent trigger stopped referencing workers: %v", err)

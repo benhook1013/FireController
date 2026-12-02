@@ -428,12 +428,12 @@ func NormalizeStorageError(err error) error {
 
 func storageError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return Fail("overloaded", "The operation deadline or cancellation prevented completion.", 503)
+		return &classifiedStorageOverload{Fail("overloaded", "The operation deadline or cancellation prevented completion.", 503), classifyStorageOverload(err)}
 	}
 	// Driver codes are inspected without returning SQL or private values.
 	var coded interface{ Code() int }
 	if errors.As(err, &coded) && (coded.Code()&255 == 5 || coded.Code()&255 == 6) {
-		return Fail("overloaded", "Storage is busy; retry the same mutation key later.", 503)
+		return &classifiedStorageOverload{Fail("overloaded", "Storage is busy; retry the same mutation key later.", 503), "sqlite_busy"}
 	}
 	return Fail("storage_unavailable", "The storage operation could not be completed.", 500)
 }

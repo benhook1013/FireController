@@ -18,6 +18,7 @@ func (a *api) createBrowserSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
+		AllowWrites      json.RawMessage `json:"allow_writes"`
 		SessionID        string          `json:"session_id"`
 		ProjectSwitching json.RawMessage `json:"project_switching"`
 	}
@@ -34,7 +35,16 @@ func (a *api) createBrowserSession(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, core.Fail("validation_failed", "Project switching must be a boolean when supplied.", 400))
 		return
 	}
-	response, cookie, err := a.store.CreateBrowserSessionWithProjectSwitching(r, body.SessionID, switching)
+	allowWrites := false
+	switch string(bytes.TrimSpace(body.AllowWrites)) {
+	case "", "false":
+	case "true":
+		allowWrites = true
+	default:
+		core.WriteError(w, core.Fail("validation_failed", "Write approval must be a boolean when supplied.", 400))
+		return
+	}
+	response, cookie, err := a.store.CreateBrowserSessionWithOptions(r, body.SessionID, allowWrites, switching)
 	if err != nil {
 		core.WriteError(w, err)
 		return

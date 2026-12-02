@@ -19,13 +19,12 @@ var gzipWriters = sync.Pool{New: func() any {
 // responses vary by Accept-Encoding even when sent without compression.
 func CompressJSON(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead {
-			next.ServeHTTP(w, r)
-			return
-		}
-		writer := &jsonGzipWriter{ResponseWriter: w, wantsGzip: AcceptsGzip(r.Header.Values("Accept-Encoding"))}
+		writer := &jsonGzipWriter{ResponseWriter: w, head: r.Method == http.MethodHead, wantsGzip: AcceptsGzip(r.Header.Values("Accept-Encoding"))}
 		defer writer.close()
 		next.ServeHTTP(writer, r)
+		if writer.head && !writer.decided {
+			writer.WriteHeader(http.StatusOK)
+		}
 	})
 }
 
@@ -33,6 +32,7 @@ type jsonGzipWriter struct {
 	http.ResponseWriter
 	decided   bool
 	wantsGzip bool
+	head      bool
 	gz        *gzip.Writer
 }
 
@@ -46,12 +46,18 @@ func (w *jsonGzipWriter) decide(status int) {
 	if media != "application/json" || header.Get("Content-Encoding") != "" || status < 200 || status == http.StatusNoContent || status == http.StatusResetContent || status == http.StatusNotModified {
 		return
 	}
+	if status == http.StatusPartialContent || header.Get("Content-Range") != "" || strings.HasPrefix(strings.TrimSpace(header.Get("ETag")), `"`) {
+		return
+	}
 	header.Add("Vary", "Accept-Encoding")
 	if !w.wantsGzip {
 		return
 	}
 	header.Set("Content-Encoding", "gzip")
 	header.Del("Content-Length")
+	if w.head {
+		return
+	}
 	w.gz = gzipWriters.Get().(*gzip.Writer)
 	w.gz.Reset(w.ResponseWriter)
 }
@@ -66,6 +72,9 @@ func (w *jsonGzipWriter) WriteHeader(status int) {
 func (w *jsonGzipWriter) Write(data []byte) (int, error) {
 	if !w.decided {
 		w.WriteHeader(http.StatusOK)
+	}
+	if w.head {
+		return len(data), nil
 	}
 	if w.gz != nil {
 		return w.gz.Write(data)

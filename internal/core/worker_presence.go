@@ -9,9 +9,10 @@ import (
 )
 
 const (
-	workerContactLimit          = 8192
-	workerContactPrincipalLimit = 256
-	workerContactRetention      = time.Hour
+	workerContactLimit             = 8192
+	workerContactPrincipalLimit    = 256
+	workerContactRetention         = time.Hour
+	workerContactRegistrationLimit = 8192
 )
 
 type workerContactKey struct{ project, worker, principal, client string }
@@ -19,17 +20,20 @@ type workerContactEntry struct {
 	lastSeen time.Time
 	attached int
 }
+type workerContactRegistration struct{ stop func() bool }
+
 type workerContactState struct {
 	mu                 sync.Mutex
 	nextExpiry         time.Time
 	since              time.Time
 	entries            map[workerContactKey]*workerContactEntry
 	principals         map[string]int
+	registrations      map[*workerContactRegistration]struct{}
 	incomplete, closed bool
 }
 
 func newWorkerContactState(now time.Time) workerContactState {
-	return workerContactState{since: now.UTC(), entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int)}
+	return workerContactState{since: now.UTC(), entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{})}
 }
 
 func validClientSession(value string) bool {
@@ -84,6 +88,11 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) {
 		p.mu.Unlock()
 		return
 	}
+	if len(p.registrations) >= workerContactRegistrationLimit {
+		p.incomplete = true
+		p.mu.Unlock()
+		return
+	}
 	now := time.Now().UTC()
 	p.expire(now)
 	entry := p.entries[key]
@@ -129,15 +138,24 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) {
 	}
 	entry.lastSeen = now
 	entry.attached++
+	reg := &workerContactRegistration{}
+	p.registrations[reg] = struct{}{}
+	reg.stop = context.AfterFunc(ctx, func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		delete(p.registrations, reg)
+		p.releaseLocked(key, entry)
+	})
 	p.mu.Unlock()
-	// AfterFunc makes request cancellation nonblocking. Entry identity protects
-	// a replacement generation from a delayed callback for an evicted entry.
-	context.AfterFunc(ctx, func() { p.release(key, entry) })
 }
 
 func (p *workerContactState) release(key workerContactKey, entry *workerContactEntry) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.releaseLocked(key, entry)
+}
+
+func (p *workerContactState) releaseLocked(key workerContactKey, entry *workerContactEntry) {
 	if p.entries[key] == entry && entry.attached > 0 {
 		entry.attached--
 		if entry.attached == 0 && entry.lastSeen.Add(workerContactRetention).Before(p.nextExpiry) {
@@ -164,6 +182,10 @@ func (s *Store) closeWorkerContact() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = true
+	for reg := range p.registrations {
+		reg.stop()
+	}
+	clear(p.registrations)
 	clear(p.entries)
 	clear(p.principals)
 }

@@ -61,7 +61,7 @@ func browserProjectGrantsValid(claims browserSessionClaims) bool {
 	return valid
 }
 
-func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, scope Scope) (string, error) {
+func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, scope Scope, allowWrites bool) (string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT p.id FROM projects p JOIN credentials c ON c.token_sha256=?
 		WHERE c.revoked=0 AND NOT EXISTS(SELECT 1 FROM connector_credentials b WHERE b.credential_id=c.id)
 		AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=p.id AND g.can_read=1))
@@ -96,7 +96,7 @@ func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, sco
 		if err := s.authorize(ctx, tx, projectScope, "read"); err != nil {
 			return "", err
 		}
-		writes, presentation, err := s.browserCapabilities(ctx, tx, projectScope, true, true)
+		writes, presentation, err := s.browserCapabilities(ctx, tx, projectScope, allowWrites, true)
 		if err != nil {
 			return "", err
 		}

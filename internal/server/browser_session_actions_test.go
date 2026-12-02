@@ -31,7 +31,7 @@ func browserActionsFixture(t *testing.T) *fixture {
 
 func browserActionsLogin(t *testing.T, f *fixture, project, token, id string, admin bool) *http.Cookie {
 	t.Helper()
-	w := browserRequest(f, "POST", "/api/v1/projects/"+project+"/browser-session", token, "", `{"session_id":"`+id+`"}`, "localhost")
+	w := browserRequest(f, "POST", "/api/v1/projects/"+project+"/browser-session", token, "", `{"session_id":"`+id+`","allow_writes":true}`, "localhost")
 	v := require(t, w, 200)
 	if len(v) != 6 || v["allow_writes"] != true || v["can_edit_presentation"] != admin || v["session_id"] != id || v["project_id"] != project || v["instance_id"] != f.store.InstanceID() {
 		t.Fatal("write session capability mismatch")
@@ -63,7 +63,7 @@ func serveBrowserAction(f *fixture, r *http.Request) *httptest.ResponseRecorder 
 	return w
 }
 
-func TestBrowserSessionAutomaticLoginCapabilitiesAndNoEffects(t *testing.T) {
+func TestBrowserSessionExplicitLoginCapabilitiesAndNoEffects(t *testing.T) {
 	f := browserActionsFixture(t)
 	project := f.project(t, "owner/one")
 	reader, writer := "synthetic-auto-browser-read-token-1234567", "synthetic-auto-browser-write-token-1234567"
@@ -75,16 +75,20 @@ func TestBrowserSessionAutomaticLoginCapabilitiesAndNoEffects(t *testing.T) {
 	}
 	providers := f.calls.Load()
 	for index, test := range []struct {
-		name, token      string
-		writes, settings bool
-	}{{"reader", reader, false, false}, {"writer", writer, true, false}, {"administrator", f.admin, true, true}} {
+		name, token                string
+		approval, writes, settings bool
+	}{{"reader", reader, true, false, false}, {"writer", writer, true, true, false}, {"administrator", f.admin, true, true, true}, {"writer without approval", writer, false, false, false}} {
 		t.Run(test.name, func(t *testing.T) {
 			id := strings.Repeat(string(rune('a'+index)), 32)
 			path := "/api/v1/projects/" + project + "/browser-session"
-			w := browserRequest(f, "POST", path, test.token, "", `{"session_id":"`+id+`"}`, "localhost")
+			body := `{"session_id":"` + id + `"}`
+			if test.approval {
+				body = `{"session_id":"` + id + `","allow_writes":true}`
+			}
+			w := browserRequest(f, "POST", path, test.token, "", body, "localhost")
 			value := require(t, w, 200)
 			if len(value) != 6 || value["allow_writes"] != test.writes || value["can_edit_presentation"] != test.settings {
-				t.Fatalf("credential capabilities were not automatic: %#v", value)
+				t.Fatalf("credential capabilities did not respect explicit approval: %#v", value)
 			}
 			cookies := w.Result().Cookies()
 			if len(cookies) != 1 {
@@ -314,16 +318,16 @@ func TestBrowserSessionActionsStrictCreationAndReadOnlyCredential(t *testing.T) 
 	id := strings.Repeat("f", 32)
 	token := "synthetic-browser-readonly-action-token-1234567"
 	f.grant(t, p, token, false)
-	for _, value := range []string{`true`, `false`, `null`, `"true"`, `1`, `{}`, `[]`} {
+	for _, value := range []string{`null`, `"true"`, `1`, `{}`, `[]`} {
 		require(t, browserRequest(f, "POST", "/api/v1/projects/"+p+"/browser-session", f.admin, "", `{"session_id":"`+id+`","allow_writes":`+value+`}`, "localhost"), 400)
 	}
 	for _, extra := range []string{`,"allow_writes":true`, `,"Allow_Writes":true`, `,"unexpected":true`} {
 		require(t, browserRequest(f, "POST", "/api/v1/projects/"+p+"/browser-session", f.admin, "", `{"session_id":"`+id+`","allow_writes":false`+extra+`}`, "localhost"), 400)
 	}
 	w := browserRequest(f, "POST", "/api/v1/projects/"+p+"/browser-session", token, "", `{"session_id":"`+id+`","allow_writes":true}`, "localhost")
-	require(t, w, 400)
-	if len(w.Result().Cookies()) != 0 {
-		t.Fatal("unsupported connection field installed cookie")
+	v := require(t, w, 200)
+	if v["allow_writes"] != false || v["can_edit_presentation"] != false {
+		t.Fatal("opt-in elevated a read-only credential")
 	}
 	cookie := browserLogin(t, f, p, token, id, "localhost")
 	current := require(t, browserRequest(f, "GET", "/api/v1/projects/"+p+"/browser-session", "", id, "", "localhost", cookie), 200)

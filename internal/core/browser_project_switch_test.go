@@ -440,3 +440,24 @@ func TestBrowserProjectSwitchRetainsFinalFractionalSecond(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserProjectSwitchRetainsReadOnlyApproval(t *testing.T) {
+	s := browserSwitchFixture(t)
+	id, nextID := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	r := httptest.NewRequest("POST", "http://localhost/api/v1/projects/project/browser-session", nil)
+	r.SetPathValue("project_id", "project")
+	r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
+	r.Header.Set("X-FC-Instance", s.InstanceID())
+	initial, cookie, err := s.CreateBrowserSessionWithOptions(r, id, false, true)
+	if err != nil || initial.AllowWrites || initial.CanEditPresentation {
+		t.Fatalf("read-only login: %+v %v", initial, err)
+	}
+	selected, targetCookie, err := s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "manage", nextID)
+	if err != nil || selected.AllowWrites || selected.CanEditPresentation {
+		t.Fatalf("switch widened read-only session: %+v %v", selected, err)
+	}
+	target := renewalClaims(t, s, targetCookie)
+	if target.AllowWrites || target.CanEditPresentation {
+		t.Fatal("switched cookie widened read-only session")
+	}
+}

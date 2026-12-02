@@ -41,6 +41,18 @@ func (s *Store) notifyEvents(changes *eventChanges) {
 	}
 }
 
+// Use distinct wake hints for assignment-aware readers without changing the
+// signed replay cursor shared by both message feed modes.
+func messageNotificationTopic(scope Scope, assignments bool) messageTopic {
+	feed := messageFeed
+	if assignments {
+		feed = assignmentAwareMessageTopic
+	}
+	return messageTopic{project: scope.ProjectID, worker: scope.WorkerID, feed: feed}
+}
+
+const assignmentAwareMessageTopic = "events:incoming-messages-with-assignments:"
+
 func (s *Store) addMessageWaiter(scope Scope) (*messageWaiter, func(), error) {
 	return s.addEventWaiter(scope, messageTopic{project: scope.ProjectID, worker: scope.WorkerID, feed: messageFeed})
 }
@@ -89,7 +101,7 @@ func (s *Store) MessageEvents(ctx context.Context, scope Scope, cursor string, l
 		return EventPage{}, err
 	}
 	if wait > 0 {
-		waiter, release, err := s.addMessageWaiter(scope)
+		waiter, release, err := s.addEventWaiter(scope, messageNotificationTopic(scope, len(includeAssignments) > 0 && includeAssignments[0]))
 		if err != nil {
 			return EventPage{}, err
 		}

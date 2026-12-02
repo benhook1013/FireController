@@ -89,6 +89,11 @@ func (s *Store) CreateBrowserSession(r *http.Request, id string) (BrowserSession
 // CreateBrowserSessionWithProjectSwitching optionally freezes a bounded set of
 // currently readable projects and their independent initial browser ceilings.
 func (s *Store) CreateBrowserSessionWithProjectSwitching(r *http.Request, id string, switching bool) (BrowserSession, *http.Cookie, error) {
+	return s.CreateBrowserSessionWithOptions(r, id, true, switching)
+}
+
+// CreateBrowserSessionWithOptions pins explicitly requested browser capabilities.
+func (s *Store) CreateBrowserSessionWithOptions(r *http.Request, id string, allowWrites, switching bool) (BrowserSession, *http.Cookie, error) {
 	if !browserSessionID.MatchString(id) {
 		return BrowserSession{}, nil, Fail("validation_failed", "Provide a 32-character lowercase hexadecimal session identity.", 400)
 	}
@@ -110,9 +115,9 @@ func (s *Store) CreateBrowserSessionWithProjectSwitching(r *http.Request, id str
 	var projects *[]BrowserSessionProject
 	err = s.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		claims.AllowWrites, claims.CanEditPresentation, err = s.browserCapabilities(ctx, tx, scope, true, true)
+		claims.AllowWrites, claims.CanEditPresentation, err = s.browserCapabilities(ctx, tx, scope, allowWrites, true)
 		if err == nil && switching {
-			claims.ProjectGrants, err = s.captureBrowserProjectGrants(ctx, tx, scope)
+			claims.ProjectGrants, err = s.captureBrowserProjectGrants(ctx, tx, scope, allowWrites)
 			if err == nil {
 				projects, err = s.browserSelectableProjects(ctx, tx, scope, claims)
 			}
@@ -184,7 +189,11 @@ func (s *Store) RenewBrowserSession(r *http.Request) (BrowserSession, *http.Cook
 	if err != nil {
 		return BrowserSession{}, nil, err
 	}
-	expires := time.Now().UTC().Truncate(time.Second).Add(browserSessionLifetime)
+	now := time.Now().UTC()
+	if !browserSessionExpiryValid(claims.ExpiresAt, now) {
+		return BrowserSession{}, nil, Fail("unauthorized", "The browser session has expired; connect again.", 401)
+	}
+	expires := now.Truncate(time.Second).Add(browserSessionLifetime)
 	claims.ExpiresAt = expires.Unix()
 	cookie := browserSessionCookie(r, claims.SessionID)
 	cookie.Value, err = s.browserSessionCodec().Encode(cookie.Name, claims)

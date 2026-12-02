@@ -438,6 +438,29 @@ func TestMultiProjectConnectorRejectsNonConnectorAndMalformedBearers(t *testing.
 	}
 }
 
+// Replace the current worker table with the predecessor physical layout before
+// an upgrade fixture is reopened. Keep references to the original table name.
+func multiConnectorPredecessorWorkers(t *testing.T, s *Store) {
+	t.Helper()
+	conn, err := s.writer.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, statement := range []string{
+		"PRAGMA foreign_keys=OFF", "BEGIN EXCLUSIVE",
+		"CREATE TABLE workers_predecessor" + predecessorWorkerColumns,
+		"INSERT INTO workers_predecessor SELECT * FROM workers",
+		"DROP TABLE workers", "PRAGMA legacy_alter_table=ON",
+		"ALTER TABLE workers_predecessor RENAME TO workers",
+		"PRAGMA legacy_alter_table=OFF", "COMMIT", "PRAGMA foreign_keys=ON",
+	} {
+		if _, err := conn.ExecContext(t.Context(), statement); err != nil {
+			t.Fatalf("construct predecessor workers: %s: %v", statement, err)
+		}
+	}
+}
+
 // Reconstruct the exported canonical v4 objects, rather than relabel a v5 table.
 func multiConnectorV4Fixture(t *testing.T) (*Store, string) {
 	t.Helper()
@@ -458,6 +481,7 @@ func multiConnectorV4Fixture(t *testing.T) (*Store, string) {
 	multiConnectorExec(t, s, `INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('revoked','project-01',1,1)`)
 	multiConnectorExec(t, s, `INSERT INTO connector_credentials VALUES('revoked','project-01','worker')`)
 	multiConnectorExec(t, s, `UPDATE credentials SET revoked=1 WHERE id='revoked'`)
+	multiConnectorPredecessorWorkers(t, s)
 	multiConnectorExec(t, s, `PRAGMA user_version=4`)
 	return s, dir
 }
@@ -483,7 +507,7 @@ func TestMultiProjectConnectorV4MigrationPreservesHistoryAndCanonicalSchema(t *t
 		`SELECT * FROM credentials ORDER BY id`, `SELECT * FROM grants ORDER BY credential_id,project_id`,
 		`SELECT * FROM projects ORDER BY id`, `SELECT * FROM workers ORDER BY project_id,id`,
 		`SELECT * FROM metadata ORDER BY key`, `SELECT * FROM events ORDER BY sequence`, `SELECT * FROM receipts`,
-		`SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'connector_%' AND name<>'workers' ORDER BY type,name`,
+		`SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'connector_%' AND name NOT IN ('workers','workers_project_name') ORDER BY type,name`,
 	}
 	before := make([][][]string, len(queries))
 	for i, query := range queries {
@@ -594,6 +618,7 @@ func TestMultiProjectConnectorV4MigrationFailureIsAtomic(t *testing.T) {
 
 func TestMultiProjectConnectorV3UpgradesDirectlyToCompositeBindings(t *testing.T) {
 	old, dir := multiConnectorFixture(t, 2)
+	multiConnectorPredecessorWorkers(t, old)
 	multiConnectorExec(t, old, `DROP TABLE connector_credentials; PRAGMA user_version=3`)
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
