@@ -33,7 +33,7 @@ type workerContactState struct {
 }
 
 func newWorkerContactState(now time.Time) workerContactState {
-	return workerContactState{since: now.UTC(), entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{})}
+	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{})}
 }
 
 func validClientSession(value string) bool {
@@ -93,7 +93,7 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) {
 		p.mu.Unlock()
 		return
 	}
-	now := time.Now().UTC()
+	now := time.Now()
 	p.expire(now)
 	entry := p.entries[key]
 	if entry == nil {
@@ -173,7 +173,7 @@ func (s *Store) touchWorkerContact(scope Scope) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if entry := p.entries[key]; entry != nil && entry.attached > 0 {
-		entry.lastSeen = time.Now().UTC()
+		entry.lastSeen = time.Now()
 	}
 }
 
@@ -260,9 +260,9 @@ func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []strin
 	p := &s.workerContact
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := time.Now().UTC()
+	now := time.Now()
 	p.expire(now)
-	result := WorkerPresence{ProjectID: scope.ProjectID, EvaluatedAt: now, ObservedSince: p.since, Complete: !p.incomplete, Items: make([]WorkerPresenceItem, len(ids))}
+	result := WorkerPresence{ProjectID: scope.ProjectID, EvaluatedAt: now.UTC(), ObservedSince: p.since.UTC(), Complete: !p.incomplete, Items: make([]WorkerPresenceItem, len(ids))}
 	positions := make(map[string]int, len(ids))
 	for i, id := range ids {
 		positions[id] = i
@@ -278,6 +278,14 @@ func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []strin
 		if item.LastSeenAt == nil || entry.lastSeen.After(*item.LastSeenAt) {
 			at := entry.lastSeen
 			item.LastSeenAt = &at
+		}
+	}
+	// Compare internal instants with their elapsed-time clocks first. Normalize
+	// the chosen timestamp only when constructing its wire representation.
+	for i := range result.Items {
+		if at := result.Items[i].LastSeenAt; at != nil {
+			utc := at.UTC()
+			result.Items[i].LastSeenAt = &utc
 		}
 	}
 	return result, nil

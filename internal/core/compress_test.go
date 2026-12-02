@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -212,6 +213,49 @@ func TestCompressJSONConditionalResponseRetainsNegotiatedVary(t *testing.T) {
 						t.Fatalf("missing successful representation selection: %d %v", resp.StatusCode, resp.Header)
 					}
 					successfulVary = vary
+				}
+			}
+		})
+	}
+}
+
+func TestCompressJSONHEADPreservesOrdinaryWireHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, encoding, advertisedType, body, vary string
+	}{
+		{"sniffed HTML", "", "gzip", "text/html; charset=utf-8", "<html>ok</html>", ""},
+		{"identity JSON", "application/json", "identity", "application/json", `{"ok":true}`, "Accept-Encoding"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(CompressJSON(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.content != "" {
+					w.Header().Set("Content-Type", tc.content)
+				}
+				_, _ = io.WriteString(w, tc.body)
+			})))
+			defer server.Close()
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				req, err := http.NewRequestWithContext(t.Context(), method, server.URL, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Accept-Encoding", tc.encoding)
+				resp, err := server.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != tc.advertisedType ||
+					resp.Header.Get("Vary") != tc.vary || resp.Header.Get("Content-Encoding") != "" ||
+					resp.Header.Get("Content-Length") != strconv.Itoa(len(tc.body)) {
+					t.Fatalf("%s lost representation headers: %v", method, resp.Header)
+				}
+				if method == http.MethodHead && len(body) != 0 || method == http.MethodGet && string(body) != tc.body {
+					t.Fatalf("%s: unexpected body %q", method, body)
 				}
 			}
 		})

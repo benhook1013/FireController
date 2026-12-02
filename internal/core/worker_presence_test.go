@@ -699,3 +699,67 @@ func TestWorkerPresenceSameKeyRegistrationsAreBoundedAndStoppedOnClose(t *testin
 		t.Fatal("shutdown retained contact state")
 	}
 }
+
+func TestWorkerPresenceEntryCapacityWithRegistrationRoom(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	p := &s.workerContact
+	at := time.Now().Add(-time.Minute)
+	p.mu.Lock()
+	for i := 0; i < workerContactLimit; i++ {
+		key := workerContactKey{reader.ProjectID, presenceID(1), fmt.Sprintf("principal-%d", i/workerContactPrincipalLimit), fmt.Sprintf("%032x", i)}
+		p.entries[key] = &workerContactEntry{lastSeen: at.Add(time.Duration(i))}
+		p.principals[key.principal]++
+	}
+	p.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scope := reader
+	scope.WorkerID = presenceID(1)
+	scope.PrincipalID = "new-contact"
+	scope.clientSession = strings.Repeat("f", 32)
+	s.observeWorkerContact(ctx, scope)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key, _ := contactKey(scope)
+	if len(p.entries) != workerContactLimit || len(p.registrations) != 1 || p.entries[key] == nil || p.entries[key].attached != 1 {
+		t.Fatalf("entry cap or reclamation failed with room for registration: %d entries, %d registrations", len(p.entries), len(p.registrations))
+	}
+}
+
+func TestWorkerPresenceRetainsElapsedClockAndProjectsUTC(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	scope := reader
+	scope.WorkerID = presenceID(1)
+	scope.clientSession = strings.Repeat("b", 32)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s.observeWorkerContact(ctx, scope)
+	s.touchWorkerContact(scope)
+
+	p := &s.workerContact
+	key, _ := contactKey(scope)
+	p.mu.Lock()
+	entry := p.entries[key]
+	lastSeen := entry.lastSeen
+	since := p.since
+	p.releaseLocked(key, entry)
+	expiry := p.nextExpiry
+	p.expire(lastSeen.Add(workerContactRetention - time.Nanosecond))
+	alive := p.entries[key] != nil
+	p.expire(lastSeen.Add(workerContactRetention))
+	evicted := p.entries[key] == nil
+	p.mu.Unlock()
+	if lastSeen == lastSeen.Round(0) || since == since.Round(0) || expiry == expiry.Round(0) {
+		t.Fatal("presence dropped the monotonic reading before comparison")
+	}
+	if !alive || !evicted {
+		t.Fatal("inactive contact did not follow its elapsed retention boundary")
+	}
+
+	s.observeWorkerContact(ctx, scope)
+	view := presenceRead(t, s, reader, presenceID(1))
+	if at := view.Items[0].LastSeenAt; at == nil || at.Location() != time.UTC || view.EvaluatedAt.Location() != time.UTC || view.ObservedSince.Location() != time.UTC {
+		t.Fatalf("presence timestamps were not projected in UTC: %+v", view)
+	}
+}

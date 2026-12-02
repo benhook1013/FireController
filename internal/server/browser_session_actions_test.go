@@ -75,15 +75,17 @@ func TestBrowserSessionExplicitLoginCapabilitiesAndNoEffects(t *testing.T) {
 	}
 	providers := f.calls.Load()
 	for index, test := range []struct {
-		name, token                string
-		approval, writes, settings bool
-	}{{"reader", reader, true, false, false}, {"writer", writer, true, true, false}, {"administrator", f.admin, true, true, true}, {"writer without approval", writer, false, false, false}} {
+		name, token                                  string
+		approval, writes, settings, explicitReadOnly bool
+	}{{"reader", reader, true, false, false, false}, {"writer", writer, true, true, false, false}, {"administrator", f.admin, true, true, true, false}, {"writer without approval", writer, false, false, false, false}, {"writer explicitly read-only", writer, false, false, false, true}} {
 		t.Run(test.name, func(t *testing.T) {
 			id := strings.Repeat(string(rune('a'+index)), 32)
 			path := "/api/v1/projects/" + project + "/browser-session"
 			body := `{"session_id":"` + id + `"}`
 			if test.approval {
 				body = `{"session_id":"` + id + `","allow_writes":true}`
+			} else if test.explicitReadOnly {
+				body = `{"session_id":"` + id + `","allow_writes":false}`
 			}
 			w := browserRequest(f, "POST", path, test.token, "", body, "localhost")
 			value := require(t, w, 200)

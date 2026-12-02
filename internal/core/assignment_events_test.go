@@ -48,11 +48,6 @@ func TestAssignmentEventsWakeActiveStreamAndReplayOnlySelectedSuffix(t *testing.
 	}
 	commitAssignmentEvent(t, s, scope, "other-worker", "irrelevant-assignment", false)
 	commitAssignmentEvent(t, s, scope, scope.WorkerID, "rolled-back-assignment", true)
-	select {
-	case page := <-delivery:
-		t.Fatal("irrelevant or failed assignment woke the selected stream", page)
-	case <-time.After(30 * time.Millisecond):
-	}
 	commitAssignmentEvent(t, s, scope, scope.WorkerID, "relevant-assignment", false)
 	select {
 	case page := <-delivery:
@@ -92,6 +87,22 @@ func TestAssignmentNotificationDoesNotWakeMessageOnlyWaiter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer releaseOpted()
+	assertQuiet := func(after string) {
+		t.Helper()
+		for _, w := range []*messageWaiter{plain, opted} {
+			select {
+			case <-w.ready:
+				t.Fatalf("selected recipient woke after %s", after)
+			default:
+			}
+		}
+	}
+	// Mutation notification runs synchronously after commit. Inspect the
+	// registered hints before any relevant mutation can queue another hint.
+	commitAssignmentEvent(t, s, scope, "other-worker", "irrelevant", false)
+	assertQuiet("irrelevant assignment")
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "rolled-back", true)
+	assertQuiet("rolled-back assignment")
 	commitAssignmentEvent(t, s, scope, scope.WorkerID, "only-opted", false)
 	select {
 	case <-opted.ready:
