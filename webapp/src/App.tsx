@@ -38,9 +38,10 @@ import { CoalescedRefresh } from './live-refresh';
 import { ReviewQueueView, ReviewPullView, ReviewRunView } from './review-workspace';
 import { HeaderUtilitiesSkeleton, PageSkeleton, WorkspaceSkeleton } from './loading';
 import {
+  clearAllBrowserSessions,
   clearBrowserSession,
-  forgetBrowserSession,
   hasBrowserSession,
+  forgetBrowserSession,
   loadBrowserSession,
   newSessionID,
   renewedBrowserSessionBinding,
@@ -170,23 +171,31 @@ function PrivateApp() {
   const [notice, setNotice] = useState('');
   const [connecting, setConnecting] = useState(false);
   const [restoring, setRestoring] = useState(() => hasBrowserSession(routeProject));
+  const signedOut = useRef(false);
   const [appearance, setAppearance] = useState<Presentation>();
   const appearanceAcceptor = useRef<ReturnType<typeof createAppearanceAcceptor> | null>(null);
   const [metadataStatus, setMetadataStatus] = useState<LiveStatus>('connecting');
   const [refreshingSession, setRefreshingSession] = useState<Session | null>(null);
   const renewal = useRef<BrowserSessionRenewal<BrowserSessionView> | null>(null);
   const [metadataRetry, setMetadataRetry] = useState<{ lifetime: AbortController; attempt: number }>();
+  // end: 'tab' closes this tab's session, 'everywhere' signs the browser out
+  // and 'none' leaves the cookie for other tabs and later adoption.
   const clear = useCallback(
-    (message = '') => {
+    (message = '', end: 'tab' | 'everywhere' | 'none' = 'tab') => {
       switching.current?.controller.abort();
       switching.current?.api.close();
       switching.current = null;
       setSwitchBusy(false);
       setSwitchNotice('');
       const expiring = pending.current?.api ?? current.current?.api;
-      if (expiring) void expiring.endBrowserSession().catch(() => {});
-      else if (saved.current) expireBinding(saved.current);
-      clearBrowserSession();
+      if (end !== 'none') {
+        if (expiring) void expiring.endBrowserSession(undefined, end === 'everywhere').catch(() => {});
+        else if (saved.current) expireBinding(saved.current);
+      }
+      if (end === 'everywhere') {
+        signedOut.current = true;
+        clearAllBrowserSessions();
+      } else clearBrowserSession();
       saved.current = null;
       setResumable(null);
       pending.current?.controller.abort();
@@ -231,8 +240,8 @@ function PrivateApp() {
   }, [blocker, clear]);
   useEffect(() => {
     if (current.current && !projectMatches(current.current.project, routeProject))
-      clear('Connect to open this project.');
-    if (pending.current && location.key !== pending.current.routeKey) clear('Connect to open this project.');
+      clear('Connect to open this project.', 'none');
+    if (pending.current && location.key !== pending.current.routeKey) clear('Connect to open this project.', 'none');
     if (switching.current && location.key !== switching.current.routeKey) {
       switching.current.controller.abort();
       switching.current.api.close();
@@ -273,9 +282,40 @@ function PrivateApp() {
     setResumable(binding);
     setRestoring(Boolean(binding));
     if (binding) void connect(binding.projectID, undefined, binding);
+    else void adopt(routeProject);
   }, [routeProject, reconnect]);
+  // A tab without its own session opens from the browser-wide sign-in, if any.
+  // Refusal is the ordinary signed-out state and shows the sign-in form.
+  async function adopt(project: string | undefined) {
+    const routeKey = location.key;
+    if (signedOut.current) {
+      setRestoring(false);
+      return;
+    }
+    setRestoring(true);
+    let adopted: BrowserSessionView;
+    try {
+      adopted = await Api.adoptBrowserSession(project);
+    } catch {
+      if (route.current.key === routeKey && !current.current && !pending.current) setRestoring(false);
+      return;
+    }
+    if (route.current.key !== routeKey || current.current || pending.current) return;
+    const binding: BrowserSessionBinding = {
+      version: 1,
+      projectID: adopted.project_id,
+      instanceID: adopted.instance_id,
+      sessionID: adopted.session_id,
+      expiresAt: adopted.expires_at,
+      selectedworkerID: '',
+    };
+    saved.current = binding;
+    setResumable(binding);
+    void connect(binding.projectID, undefined, binding);
+  }
   async function connect(projectId: string, token?: string, restored?: BrowserSessionBinding) {
     if (!restored) clear();
+    if (token) signedOut.current = false;
     let api: Api;
     try {
       api = restored
@@ -650,7 +690,7 @@ function PrivateApp() {
     const live = current.current;
     if (!live || (live.actions.unresolved > 0 && !window.confirm(discardActionWarning))) return;
     const home = projectHome(live.project);
-    clear();
+    clear('', 'everywhere');
     setSignIn(false);
     navigate(home);
   }

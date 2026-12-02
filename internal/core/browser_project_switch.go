@@ -171,12 +171,6 @@ func (s *Store) SwitchBrowserSession(r *http.Request, project, id string) (Brows
 	if id == claims.SessionID || project == claims.ProjectID {
 		return BrowserSession{}, nil, Fail("validation_failed", "Select a different project and a new session identity.", 400)
 	}
-	cookie := browserSessionCookie(r, id)
-	for _, existing := range r.Cookies() {
-		if existing.Name == cookie.Name {
-			return BrowserSession{}, nil, Fail("conflict", "Select a fresh browser session identity.", 409)
-		}
-	}
 	grants, _ := browserProjectGrants(claims)
 	var target *browserProjectGrant
 	for i := range grants {
@@ -188,9 +182,29 @@ func (s *Store) SwitchBrowserSession(r *http.Request, project, id string) (Brows
 	if target == nil {
 		return BrowserSession{}, nil, Fail("forbidden", "The browser session does not permit this project selection.", 403)
 	}
+	out, cookie, err := s.mintBrowserProjectSession(r, source, claims, *target, id)
+	if err != nil {
+		return BrowserSession{}, nil, err
+	}
+	// Admission must be able to retain both cookies without exceeding the cap.
+	if _, err := s.PruneBrowserSwitchSessions(r, cookie); err != nil {
+		return BrowserSession{}, nil, err
+	}
+	return out, cookie, nil
+}
+
+// mintBrowserProjectSession issues a fresh tab cookie for one frozen grant of a
+// verified source. Expiry and the original ceilings are copied, never extended.
+func (s *Store) mintBrowserProjectSession(r *http.Request, source Scope, claims browserSessionClaims, target browserProjectGrant, id string) (BrowserSession, *http.Cookie, error) {
+	cookie := browserSessionCookie(r, id)
+	for _, existing := range r.Cookies() {
+		if existing.Name == cookie.Name {
+			return BrowserSession{}, nil, Fail("conflict", "Select a fresh browser session identity.", 409)
+		}
+	}
 	var out BrowserSession
-	err = s.Read(r.Context(), source, func(ctx context.Context, tx *sql.Tx) error {
-		scope := browserTargetScope(source, claims, *target)
+	err := s.Read(r.Context(), source, func(ctx context.Context, tx *sql.Tx) error {
+		scope := browserTargetScope(source, claims, target)
 		if err := s.authorize(ctx, tx, scope, "read"); err != nil {
 			return err
 		}
@@ -204,22 +218,18 @@ func (s *Store) SwitchBrowserSession(r *http.Request, project, id string) (Brows
 	if err != nil {
 		return BrowserSession{}, nil, err
 	}
-	claims.SessionID, claims.ProjectID = id, project
+	claims.SessionID, claims.ProjectID = id, target.id
 	claims.AllowWrites, claims.CanEditPresentation = target.writes, target.presentation
 	cookie.Value, err = s.browserSessionCodec().Encode(cookie.Name, claims)
 	if err != nil {
-		return BrowserSession{}, nil, Fail("internal_error", "The browser session could not be switched.", 500)
+		return BrowserSession{}, nil, Fail("internal_error", "The browser session could not be created.", 500)
 	}
 	cookie.Expires = time.Unix(claims.ExpiresAt, 0).UTC()
 	cookie.MaxAge = int(time.Until(cookie.Expires).Seconds())
 	if cookie.MaxAge < 1 {
 		return BrowserSession{}, nil, Fail("unauthorized", "The browser session has expired; connect again.", 401)
 	}
-	// Admission must be able to retain both cookies without exceeding the cap.
-	if _, err := s.PruneBrowserSwitchSessions(r, cookie); err != nil {
-		return BrowserSession{}, nil, err
-	}
-	out.SessionID, out.InstanceID, out.ProjectID = id, claims.InstanceID, project
+	out.SessionID, out.InstanceID, out.ProjectID = id, claims.InstanceID, target.id
 	out.ExpiresAt = cookie.Expires.Format(time.RFC3339)
 	return out, cookie, nil
 }

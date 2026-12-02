@@ -1015,7 +1015,46 @@ export class Api {
     }
   }
 
-  async endBrowserSession(signal?: AbortSignal): Promise<void> {
+  // Opens this tab from the browser-wide sign-in carried by existing session
+  // cookies. The returned selector is new; expiry and access are copied.
+  static async adoptBrowserSession(project: string | undefined, signal?: AbortSignal): Promise<BrowserSessionView> {
+    if (project !== undefined && !sessionIdentity(project))
+      throw new ApiError('invalid_request', 'Select a valid project.');
+    const selector = newSessionID();
+    const budget = requestBudget([signal], 5000);
+    try {
+      const path = project
+        ? `/api/v1/projects/${encodeURIComponent(project)}/browser-session/adopt`
+        : '/api/v1/browser-session/adopt';
+      const response = await fetch(urlFor(path), {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: selector }),
+        redirect: 'error',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: budget.signal,
+      });
+      if (!response.ok) throw await readFailure(response, budget.signal);
+      const value = await readJson(response, budget.signal, maxBytes, assessmentJSON);
+      if (
+        !record(value) ||
+        !sessionIdentity(value.instance_id) ||
+        !sessionIdentity(value.project_id) ||
+        !browserSessionView(value, selector, value.instance_id, value.project_id)
+      )
+        throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
+      return copyBrowserSession(value);
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      if (budget.expired()) throw new ApiError('timeout', 'The browser sign-in check timed out.');
+      throw new ApiError('unavailable', 'The browser sign-in could not be checked.');
+    } finally {
+      budget.close();
+    }
+  }
+
+  async endBrowserSession(signal?: AbortSignal, everywhere = false): Promise<void> {
     const selector = this.browserSessionID ?? this.pendingBrowserSessionID;
     if (!selector) return;
     const budget = requestBudget([signal], 5000);
@@ -1029,7 +1068,7 @@ export class Api {
       const response = await fetch(urlFor(this.projectRoute('browser-session')), {
         method: 'DELETE',
         headers,
-        body: '{}',
+        body: everywhere ? '{"all_sessions":true}' : '{}',
         redirect: 'error',
         credentials: 'same-origin',
         cache: 'no-store',

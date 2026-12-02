@@ -55,7 +55,9 @@ func (a *api) deleteBrowserSession(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	var body struct{}
+	var body struct {
+		AllSessions bool `json:"all_sessions"`
+	}
 	if err := core.ReadJSON(w, r, &body); err != nil {
 		core.WriteError(w, err)
 		return
@@ -64,6 +66,15 @@ func (a *api) deleteBrowserSession(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		core.WriteError(w, err)
 		return
+	}
+	// The sign-in is browser-wide: an explicit sign-out ends every tab's
+	// session, while a tab closing its own selector leaves the others.
+	if body.AllSessions {
+		for _, other := range a.store.ExpireBrowserSessions(r) {
+			if other.Name != cookie.Name {
+				http.SetCookie(w, other)
+			}
+		}
 	}
 	http.SetCookie(w, cookie)
 	core.WriteJSON(w, 200, struct {
@@ -139,6 +150,32 @@ func (a *api) switchBrowserSession(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, expired := range stale {
 		http.SetCookie(w, expired)
+	}
+	http.SetCookie(w, cookie)
+	core.WriteJSON(w, 200, response)
+}
+
+// adoptBrowserSession opens a tab from the browser-wide sign-in without asking
+// for the credential again. The project route is optional.
+func (a *api) adoptBrowserSession(w http.ResponseWriter, r *http.Request) {
+	if _, err := core.QueryKeys(r, "validation_failed"); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	var body struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := core.ReadJSON(w, r, &body); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	response, cookie, err := a.store.AdoptBrowserSession(r, r.PathValue("project_id"), body.SessionID)
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	for _, stale := range a.store.PruneBrowserSessions(r, cookie) {
+		http.SetCookie(w, stale)
 	}
 	http.SetCookie(w, cookie)
 	core.WriteJSON(w, 200, response)

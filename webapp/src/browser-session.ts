@@ -135,6 +135,17 @@ export function clearBrowserSession(target = storage(), recovery = recoveryStora
     /* storage may be disabled */
   }
 }
+// Signing out is browser-wide, so every tab's public metadata goes with it.
+export function clearAllBrowserSessions(target = storage(), recovery = recoveryStorage()): void {
+  for (const store of [target, recovery]) {
+    try {
+      store?.removeItem(browserSessionKey);
+      store?.removeItem(browserRecoveryKey);
+    } catch {
+      /* storage may be disabled */
+    }
+  }
+}
 // A verified handoff can forget the retired source without erasing the new
 // tab binding or a newer same-project recovery record from another tab.
 export function forgetBrowserSession(

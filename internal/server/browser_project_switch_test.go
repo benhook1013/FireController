@@ -208,3 +208,72 @@ func TestBrowserProjectSwitchHTTPStrictBodyOriginAuthenticationAndSelectors(t *t
 		require(t, w, 400)
 	}
 }
+
+// A browser signs in once: a tab without its own selector adopts the existing
+// sign-in for any project it froze, and an explicit sign-out ends every tab.
+func TestBrowserSignInIsSharedByTabsAndSignOutEndsAll(t *testing.T) {
+	f := setup(t)
+	project, other, foreign := f.project(t, "owner/one"), f.project(t, "owner/two"), "project_unknown"
+	token := "synthetic-shared-sign-in-token-1234567"
+	credential := f.grant(t, project, token, true)
+	if _, err := f.store.DB().Exec(`INSERT INTO grants(credential_id,project_id,can_read,can_write,can_manage) VALUES(?,?,1,0,0)`, credential, other); err != nil {
+		t.Fatal(err)
+	}
+	host, origin := "preview.example", "https://preview.example"
+	first, second, third := strings.Repeat("a", 32), strings.Repeat("c", 32), strings.Repeat("d", 32)
+	w := browserRequest(f, "POST", "/api/v1/projects/"+project+"/browser-session", token, "", `{"session_id":"`+first+`","project_switching":true}`, host)
+	signIn := require(t, w, 200)
+	login := w.Result().Cookies()[0]
+	adopt := func(path, id string, origin string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "https://"+host+path, strings.NewReader(`{"session_id":"`+id+`"}`))
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		for _, cookie := range cookies {
+			r.AddCookie(cookie)
+		}
+		w := httptest.NewRecorder()
+		f.handler.ServeHTTP(w, r)
+		return w
+	}
+	require(t, adopt("/api/v1/browser-session/adopt", second, origin), 401)
+	require(t, adopt("/api/v1/browser-session/adopt", second, "", login), 403)
+	require(t, adopt("/api/v1/browser-session/adopt", second, "https://evil.example", login), 403)
+	require(t, adopt("/api/v1/projects/"+foreign+"/browser-session/adopt", second, origin, login), 403)
+	w = adopt("/api/v1/projects/"+other+"/browser-session/adopt", second, origin, login)
+	adopted := require(t, w, 200)
+	if adopted["project_id"] != other || adopted["session_id"] != second || adopted["expires_at"] != signIn["expires_at"] || adopted["allow_writes"] != false {
+		t.Fatal("adoption changed the project ceiling or extended the sign-in")
+	}
+	tab := w.Result().Cookies()[len(w.Result().Cookies())-1]
+	require(t, browserRequest(f, "GET", "/api/v1/projects/"+other, "", second, "", host, login, tab), 200)
+	w = adopt("/api/v1/browser-session/adopt", third, origin, login, tab)
+	if require(t, w, 200)["project_id"] != project {
+		t.Fatal("root adoption did not open the signed-in project")
+	}
+
+	// Closing one tab leaves the others; signing out ends them all.
+	r := httptest.NewRequest("DELETE", "https://"+host+"/api/v1/projects/"+other+"/browser-session", strings.NewReader(`{}`))
+	r.Header.Set("X-FC-Browser-Session", second)
+	r.AddCookie(login)
+	r.AddCookie(tab)
+	w = httptest.NewRecorder()
+	f.handler.ServeHTTP(w, r)
+	if require(t, w, 200); len(w.Result().Cookies()) != 1 {
+		t.Fatal("closing one tab expired other sessions")
+	}
+	r = httptest.NewRequest("DELETE", "https://"+host+"/api/v1/projects/"+other+"/browser-session", strings.NewReader(`{"all_sessions":true}`))
+	r.Header.Set("X-FC-Browser-Session", second)
+	r.AddCookie(login)
+	r.AddCookie(tab)
+	w = httptest.NewRecorder()
+	f.handler.ServeHTTP(w, r)
+	require(t, w, 200)
+	expired := map[string]bool{}
+	for _, cookie := range w.Result().Cookies() {
+		expired[cookie.Name] = cookie.MaxAge < 0
+	}
+	if !expired[login.Name] || !expired[tab.Name] {
+		t.Fatalf("sign-out left sessions: %v", expired)
+	}
+}
