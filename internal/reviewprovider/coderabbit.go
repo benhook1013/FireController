@@ -43,6 +43,10 @@ const (
 
 // ParseCLIReview parses bounded structured JSONL without running commands or
 // consulting configuration, the filesystem, credentials or provider state.
+
+// MaxFindingTitleBytes retains full provider titles under a bounded shared budget.
+const MaxFindingTitleBytes = 4 << 10
+
 func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedReview, error) {
 	result := ParsedReview{Outcome: "uncertain", Findings: []ParsedFinding{}, ReviewedFiles: []string{}}
 	if exitCode != 0 {
