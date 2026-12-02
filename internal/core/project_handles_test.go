@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -64,6 +65,48 @@ func TestProjectHandleStartupBackfillStableAndIdempotent(t *testing.T) {
 	var version string
 	if err = s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_handles'`).Scan(&version); err != nil || version != "1" {
 		t.Fatalf("wrong handle schema version: %q %v", version, err)
+	}
+}
+
+func TestProjectHandleStartupBackfillSpansCollisionBoundary(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "private")
+	s, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().ExecContext(ctx, `DROP TABLE project_handles;
+		DELETE FROM metadata WHERE key='schema:project_handles';
+		WITH RECURSIVE seed(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seed WHERE n<?)
+		INSERT INTO projects(id,name,github_repository_id,repository)
+		SELECT printf('id-%04d',n),CASE WHEN n>=? THEN 'Shared Name' ELSE printf('Project %04d',n) END,
+			n,printf('owner/project-%04d',n) FROM seed`, projectHandleBackfillBatchSize+2, projectHandleBackfillBatchSize); err != nil {
+		_ = s.Close()
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var count int
+	if err := s.DB().QueryRowContext(ctx, `SELECT count(*) FROM project_handles`).Scan(&count); err != nil ||
+		count != projectHandleBackfillBatchSize+2 {
+		t.Fatalf("missing handled projects: got count %d: %v", count, err)
+	}
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("id-%04d", projectHandleBackfillBatchSize+i)
+		want := "shared-name"
+		if i != 0 {
+			want = suffixedProjectHandle(want, id, 0)
+		}
+		got, err := s.ProjectHandle(ctx, id)
+		if err != nil || got != want {
+			t.Fatalf("handle for %q = %q; want %q: %v", id, got, want, err)
+		}
 	}
 }
 

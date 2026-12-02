@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -131,6 +132,53 @@ func presenceDurableHash(t *testing.T, s *Store) [32]byte {
 		t.Fatal(err)
 	}
 	return sha256.Sum256(data)
+}
+
+// Signal after the first lifetime check has captured its result so cancellation
+// is deterministically between that check and mutex admission.
+type contactAdmissionContext struct {
+	context.Context
+	firstCheck chan struct{}
+	once       sync.Once
+}
+
+func (c *contactAdmissionContext) Err() error {
+	err := c.Context.Err()
+	c.once.Do(func() { close(c.firstCheck) })
+	return err
+}
+
+func TestWorkerPresenceCancelledBeforeAdmissionDoesNotRecord(t *testing.T) {
+	s, _ := workerPresenceFixture(t)
+	scope, err := s.Scope(presenceRequest(context.Background(), presenceID(1), strings.Repeat("a", 32)), "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	probe := &contactAdmissionContext{Context: ctx, firstCheck: make(chan struct{})}
+	returned := make(chan struct{})
+	s.workerContact.mu.Lock()
+	go func() {
+		s.observeWorkerContact(probe, scope)
+		close(returned)
+	}()
+	select {
+	case <-probe.firstCheck:
+		cancel()
+		s.workerContact.mu.Unlock()
+	case <-time.After(time.Second):
+		s.workerContact.mu.Unlock()
+		t.Fatal("contact never checked its lifetime")
+	}
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("contact did not return")
+	}
+	if got := presenceRead(t, s, scope, scope.WorkerID).Items[0]; got.Attached || got.LastSeenAt != nil {
+		t.Fatal("cancelled contact was recorded")
+	}
 }
 
 func TestWorkerPresenceOverlappingLifetimesIsolationAndNoDurableWrites(t *testing.T) {
