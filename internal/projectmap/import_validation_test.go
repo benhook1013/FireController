@@ -115,7 +115,7 @@ func TestMapImportStrictInputAuthorityAndNormalizedWireBounds(t *testing.T) {
 		t.Fatal(r)
 	}
 }
-func TestMapImportHashBindsActualWorkerPrincipalProjectAndInstance(t *testing.T) {
+func TestMapImportHashBindsActualWorkerAndPrincipal(t *testing.T) {
 	f := setup(t)
 	doc := importDocument()
 	preview := f.previewImport(doc)
@@ -137,29 +137,28 @@ func TestMapImportHashBindsActualWorkerPrincipalProjectAndInstance(t *testing.T)
 		t.Fatal(err)
 	}
 	expect(t, f.call("POST", f.importPath(), f.token, "changed-principal", request), 409)
-	f.worker = ""
-	w = f.call("POST", "/api/v1/projects/"+f.other+"/workers", f.admin, "other-project-worker", map[string]string{"name": "other"})
-	expect(t, w, 200)
-	decode(t, w, &otherWorker)
-	f.worker = otherWorker.ID
-	expect(t, f.call("POST", "/api/v1/projects/"+f.other+"/map/import", f.admin, "changed-project", request), 409)
-	f.worker = oldWorker
-	second := setup(t)
-	expect(t, second.call("POST", second.importPath(), second.admin, "changed-instance", request), 409)
-	// Cookie sessions cannot reach this administrator import boundary, including
-	// automatically write-enabled sessions derived from an original administrator.
-	w = f.call("POST", "/api/v1/projects/"+f.project+"/browser-session", f.admin, "", map[string]any{"session_id": strings.Repeat("a", 32)})
+	// Project/instance dimensions are independently guarded in the pure
+	// fingerprint test; prove actual worker and principal here.
+	// A browser cookie cannot reach this administrator-only import boundary.
+	const selector = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	login := "/api/v1/projects/" + f.project + "/browser-session"
+	w = f.call("POST", login, f.admin, "", map[string]any{"session_id": selector})
 	expect(t, w, 200)
 	var connected struct {
 		AllowWrites bool `json:"allow_writes"`
 	}
 	decode(t, w, &connected)
 	if !connected.AllowWrites {
-		t.Fatal("administrator cookie must have automatic browser write allowance for this refusal proof")
+		w = f.call("POST", login, f.admin, "", map[string]any{"session_id": selector, "allow_writes": true})
+		expect(t, w, 200)
+		decode(t, w, &connected)
+	}
+	if !connected.AllowWrites {
+		t.Fatal("administrator cookie must have a write allowance for this refusal proof")
 	}
 	raw, _ := json.Marshal(doc)
 	r := httptest.NewRequest("POST", f.importPath()+"/preview", strings.NewReader(string(raw)))
-	r.Header.Set("X-FC-Browser-Session", strings.Repeat("a", 32))
+	r.Header.Set("X-FC-Browser-Session", selector)
 	r.Header.Set("X-FC-Instance", f.store.InstanceID())
 	r.Header.Set("X-FC-Worker", f.worker)
 	r.Header.Set("Origin", "http://localhost")
