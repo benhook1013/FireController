@@ -107,6 +107,15 @@ func TestQueueWindowExactInstantsOrderingPositionsAndConservation(t *testing.T) 
 	}
 }
 
+func requireQueueContinuation(t *testing.T, seen map[string]bool, cursor string) string {
+	t.Helper()
+	if cursor == "" || seen[cursor] {
+		t.Fatalf("queue pagination did not advance: %q", cursor)
+	}
+	seen[cursor] = true
+	return url.QueryEscape(cursor)
+}
+
 func TestQueueWindowNewestTwoStableTiesAndNoStarvation(t *testing.T) {
 	f := newAPIFixture(t)
 	old := time.Now().UTC().Add(-10 * 24 * time.Hour)
@@ -119,12 +128,13 @@ func TestQueueWindowNewestTwoStableTiesAndNoStarvation(t *testing.T) {
 	f.observe(t, reviewRequest(0, queue), "old-merged-prefix")
 	page := windowRead(t, f, "?view=recent&limit=1")
 	var got []int64
+	seen := make(map[string]bool)
 	for {
 		got = append(got, windowNumbers(page)...)
 		if !page.HasMore {
 			break
 		}
-		page = windowRead(t, f, "?view=recent&limit=1&cursor="+url.QueryEscape(page.Cursor))
+		page = windowRead(t, f, "?view=recent&limit=1&cursor="+requireQueueContinuation(t, seen, page.Cursor))
 	}
 	if !reflect.DeepEqual(got, []int64{1, 2, 30}) {
 		t.Fatal("stable top-two known ties / hidden prefix starved open work", got)
@@ -256,7 +266,12 @@ func TestQueueWindowUnknownHeadAndHiddenCorruption(t *testing.T) {
 	unknown.State, open.State = "unknown", "open"
 	merged := samplePull(3, "hidden malformed old history")
 	merged.MergedAt = time.Now().UTC().Add(-100 * 24 * time.Hour).Format(time.RFC3339Nano)
-	f.observe(t, reviewRequest(0, []PullInput{unknown, open, merged}), "unknown-head")
+	newer := samplePull(4, "valid newer merge")
+	newer.MergedAt = time.Now().UTC().Add(-90 * 24 * time.Hour).Format(time.RFC3339Nano)
+	f.observe(t, reviewRequest(0, []PullInput{unknown, open, merged, newer}), "unknown-head")
+	if page := windowRead(t, f, "?view=merged&limit=1"); !page.HasMore || !reflect.DeepEqual(windowNumbers(page), []int64{4}) {
+		t.Fatal("corruption fixture must start outside the first merged page", page)
+	}
 	if page := windowRead(t, f, "?view=recent"); page.HeadPosition != nil {
 		t.Fatal("unknown predecessor invented open head")
 	}
@@ -360,6 +375,7 @@ func TestQueueWindowLargeRetainedQueueAndPageOnlyDetails(t *testing.T) {
 	before := importDatabaseState(t, f)
 	page := windowRead(t, f, "?view=recent&limit=1")
 	var got []int64
+	seen := make(map[string]bool)
 	for {
 		if page.HeadPosition == nil || *page.HeadPosition != 202 || len(page.Items) != 1 {
 			t.Fatal("large queue head or bounded page lost", page)
@@ -368,7 +384,7 @@ func TestQueueWindowLargeRetainedQueueAndPageOnlyDetails(t *testing.T) {
 		if !page.HasMore {
 			break
 		}
-		page = windowRead(t, f, "?view=recent&limit=1&cursor="+url.QueryEscape(page.Cursor))
+		page = windowRead(t, f, "?view=recent&limit=1&cursor="+requireQueueContinuation(t, seen, page.Cursor))
 	}
 	if !reflect.DeepEqual(got, []int64{1, 2, 3, 203}) || page.Items[0].QueuePosition == nil || *page.Items[0].QueuePosition != 202 {
 		t.Fatal("large retained queue was capped, ties shifted, or positions compressed", got, page)

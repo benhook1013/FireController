@@ -164,7 +164,12 @@ func TestCurrentFindingsDisplayExternalAndUnknownInventory(t *testing.T) {
 	for _, route := range []string{"/pulls/1/runs", "/pulls/1/runs?view=timeline"} {
 		var value RunsResponse
 		currentFindingsDisplayRead(t, f, route, &value)
+		seen := map[string]bool{}
 		for _, run := range value.Items {
+			if seen[run.SourceRunID] {
+				t.Fatal("duplicate fixture run", route, run.SourceRunID)
+			}
+			seen[run.SourceRunID] = true
 			switch run.SourceRunID {
 			case complete.SourceRunID:
 				assertCurrentFindingCounts(t, run, 1, 1)
@@ -176,6 +181,11 @@ func TestCurrentFindingsDisplayExternalAndUnknownInventory(t *testing.T) {
 				}
 			default:
 				t.Fatal("unexpected run", run)
+			}
+		}
+		for _, id := range []string{complete.SourceRunID, incomplete.SourceRunID, zero.SourceRunID} {
+			if !seen[id] {
+				t.Fatal("missing fixture run", route, id)
 			}
 		}
 	}

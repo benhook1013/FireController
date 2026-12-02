@@ -136,3 +136,39 @@ func TestActiveQueueScopeAndConfiguredEmpty(t *testing.T) {
 		t.Fatal("configured empty active queue", r.Code, r.Body.String())
 	}
 }
+
+func TestActiveQueueReviewSizeProjectsLimitsAndPullFacts(t *testing.T) {
+	f := newAPIFixture(t)
+	one, two := samplePull(1, "small"), samplePull(2, "large")
+	one.State, two.State = "open", "open"
+	one.Diff, two.Diff = &PullDiff{Files: 4}, &PullDiff{Files: 18}
+	f.observe(t, reviewRequest(0, []PullInput{one, two}), "active-sizes")
+	if _, err := f.store.DB().Exec(`CREATE TABLE project_presentations(project_id TEXT PRIMARY KEY,state_json TEXT NOT NULL);
+		INSERT INTO project_presentations VALUES(?, '{"suggested_max_pr_files":10}')`, f.project); err != nil {
+		t.Fatal(err)
+	}
+	read := func() []ActiveQueueItem {
+		t.Helper()
+		w := f.call("GET", importBase(f)+"/queue/active", f.readToken, "", nil)
+		var out ActiveQueueResponse
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || len(out.Items) != 2 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return out.Items
+	}
+	for i, item := range read() {
+		wantFiles := []int64{4, 18}[i]
+		a := item.ReviewSize
+		if a == nil || a.Unavailable || a.PullNumber != item.Number || a.SuggestedMaxPRFiles != 10 || a.Files == nil || *a.Files != wantFiles || a.AboveSuggested != (wantFiles > 10) {
+			t.Fatalf("wrong assessment for pull %d: %+v", item.Number, a)
+		}
+	}
+	if _, err := f.store.DB().Exec(`UPDATE project_presentations SET state_json='{"suggested_max_pr_files":null}' WHERE project_id=?`, f.project); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range read() {
+		if item.ReviewSize == nil || !item.ReviewSize.Unavailable || item.ReviewSize.PullNumber != item.Number {
+			t.Fatalf("size read failure did not preserve the page for pull %d: %+v", item.Number, item.ReviewSize)
+		}
+	}
+}

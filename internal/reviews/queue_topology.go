@@ -49,7 +49,7 @@ func topologyOrders(nodes []queueNode, repository int64) ([]queueNode, map[int64
 		if b != nil && b.HeadRepositoryID > 0 && b.HeadRef != "" {
 			key := branch{b.HeadRepositoryID, b.HeadRef}
 			observedByBranch[key] = append(observedByBranch[key], i)
-			if n.state == "open" {
+			if n.state == "open" || n.state == "unknown" {
 				byBranch[key] = append(byBranch[key], i)
 			}
 		}
@@ -101,7 +101,7 @@ func topologyOrders(nodes []queueNode, repository int64) ([]queueNode, map[int64
 		}
 		j := matches[0]
 		join(i, j)
-		if i == j {
+		if i == j || nodes[j].state != "open" {
 			invalid[i] = true
 			continue
 		}
@@ -259,10 +259,10 @@ func displayParents(nodes []queueNode, repository int64) map[int64]int64 {
 		if (n.state == "open" || n.state == "unknown") && b != nil {
 			deliveryRefs[b.DeliveryRef] = true
 		}
-		if n.state != "open" || b == nil || b.HeadRepositoryID != repository {
+		if (n.state != "open" && n.state != "unknown") || b == nil || b.HeadRepositoryID != repository {
 			continue
 		}
-		if _, exists := byBranch[b.HeadRef]; exists {
+		if _, exists := byBranch[b.HeadRef]; exists || n.state == "unknown" {
 			byBranch[b.HeadRef] = 0
 		} else {
 			byBranch[b.HeadRef] = n.number
@@ -273,7 +273,11 @@ func displayParents(nodes []queueNode, repository int64) map[int64]int64 {
 		if n.state != "open" {
 			continue
 		}
-		if deliveryRefs[n.base] {
+		if b := n.metadata.Branches; b != nil && b.DeliveryRef != "" {
+			if n.base == b.DeliveryRef {
+				continue
+			}
+		} else if deliveryRefs[n.base] {
 			continue
 		}
 		if parent := byBranch[n.base]; parent != 0 && parent != n.number {

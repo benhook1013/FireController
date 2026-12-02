@@ -119,7 +119,7 @@ func activityQuery(r *http.Request, asOf time.Time) (activityWindow, error) {
 		selected.since = asOf.Add(-time.Duration(hours) * time.Hour)
 	}
 	selected.since, selected.until = selected.since.UTC(), selected.until.UTC()
-	if selected.since.IsZero() || selected.until.IsZero() || !selected.since.Before(selected.until) || selected.until.Sub(selected.since) > 7*24*time.Hour || selected.until.After(asOf.Add(5*time.Second)) {
+	if selected.since.IsZero() || selected.until.IsZero() || selected.since.Year() < 0 || selected.until.Year() > 9999 || !selected.since.Before(selected.until) || selected.until.Sub(selected.since) > 7*24*time.Hour || selected.until.After(asOf.Add(5*time.Second)) {
 		return invalid()
 	}
 	return selected, nil
@@ -201,12 +201,20 @@ func activitySelection(from, project string, w activityWindow) (string, []any) {
 	}
 	return from, args
 }
+
+// Normalize numeric offsets explicitly: the retained Go parser accepts
+// offsets outside SQLite's timezone parser. NULL remains a candidate for
+// the normal fail-closed retained timestamp validation.
+const activityFinishedJulian = `(CASE WHEN substr(v.finished_at,-6,1) IN ('+','-') AND substr(v.finished_at,-5) GLOB '[0-9][0-9]:[0-9][0-9]'
+ THEN julianday(replace(substr(v.finished_at,1,length(v.finished_at)-6),',','.'))
+  - CASE substr(v.finished_at,-6,1) WHEN '+' THEN 1 ELSE -1 END * (CAST(substr(v.finished_at,-5,2) AS INTEGER)*60+CAST(substr(v.finished_at,-2) AS INTEGER))/1440.0
+ ELSE julianday(replace(v.finished_at,',','.')) END)`
+
 func activityRange(from string, args []any, w activityWindow) (string, []any) {
-	// SQLite's date representation has less precision than retained timestamps.
-	// This broad candidate window is followed by exact nanosecond UTC checks.
-	// Retained RFC3339 offsets accepted by Go can exceed SQLite's timezone
-	// range. Include those nonempty values for the same bounded exact check.
-	return from + ` AND v.finished_at<>'' AND (julianday(v.finished_at) IS NULL OR (julianday(v.finished_at)>=julianday(?) AND julianday(v.finished_at)<julianday(?))) LIMIT 10001`, append(args, w.since.Add(-time.Second).Format(time.RFC3339Nano), w.until.Add(time.Second).Format(time.RFC3339Nano))
+	// Use numeric bounds even near the RFC3339 year edges. Broad bounds
+	// accommodate SQLite millisecond rounding; Go checks exact instants.
+	julianSecond := func(t time.Time) float64 { return float64(t.Unix())/86400 + 2440587.5 }
+	return from + ` AND v.finished_at<>'' AND (` + activityFinishedJulian + ` IS NULL OR (` + activityFinishedJulian + `>=? AND ` + activityFinishedJulian + `<?)) LIMIT 10001`, append(args, julianSecond(w.since)-1.0/86400, julianSecond(w.until)+2.0/86400)
 }
 func activityLimit() error {
 	return core.Fail("review_activity_limit", "This activity window contains too many retained result or attempt candidates. Narrow the time window or select pull_number.", http.StatusConflict)

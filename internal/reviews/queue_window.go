@@ -317,6 +317,9 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 			}
 		}
 		attachReviewSizes(ctx, tx, scope.ProjectID, meta.SnapshotID, response.Items)
+		if mergeProjection {
+			includeMergeStatus(response.Items)
+		}
 		if response.HasMore {
 			if displayPositions != nil {
 				cursor.Position += len(positions)

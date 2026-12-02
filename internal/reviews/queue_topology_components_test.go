@@ -197,7 +197,22 @@ func TestTopologyMergedParentAnchorsOnlyShortenedStackOrder(t *testing.T) {
 				want = []int64{83, 108, 45, 84}
 				wantParents = map[int64]int64{}
 			}
-			before, _ := json.Marshal(nodes)
+			snapshot := func() []byte {
+				type retained struct {
+					Base     string
+					Metadata PullDisplayMetadata
+				}
+				facts := make([]retained, len(nodes))
+				for i, n := range nodes {
+					facts[i] = retained{n.base, n.metadata}
+				}
+				raw, err := json.Marshal(facts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return raw
+			}
+			before := snapshot()
 			got, parents, _ := topologyOrders(nodes, 701)
 			if !slices.Equal(componentNumbers(got), want) || !reflect.DeepEqual(parents, wantParents) {
 				t.Fatalf("execution order %v parents %v; want %v parents %v", componentNumbers(got), parents, want, wantParents)
@@ -212,7 +227,7 @@ func TestTopologyMergedParentAnchorsOnlyShortenedStackOrder(t *testing.T) {
 					t.Fatalf("%s browser order %v parents %v", mode, componentNumbers(recent), display)
 				}
 			}
-			after, _ := json.Marshal(nodes)
+			after := snapshot()
 			if string(before) != string(after) || nodes[1].base != "old-root" {
 				t.Fatal("sorting changed retained metadata/base")
 			}
@@ -354,5 +369,20 @@ func TestExecutionTopologyMergedParentRetainsConfiguredSlot(t *testing.T) {
 	var base, state string
 	if err := tx.QueryRow(`SELECT base_ref,state FROM review_pull_versions WHERE project_id=? AND number=84`, f.project).Scan(&base, &state); err != nil || base != "old-root" || state != "open" {
 		t.Fatalf("stored child changed: %q %q %v", base, state, err)
+	}
+}
+
+func TestTopologyUnknownCompetingClaimantKeepsChildUnresolved(t *testing.T) {
+	child := componentNode(2, "child", "root")
+	parent := componentNode(1, "root", "develop")
+	unknown := componentNode(9, "root", "develop")
+	unknown.state = "unknown"
+	nodes := []queueNode{child, parent, unknown}
+	got, parents, complete := topologyOrders(nodes, 701)
+	if complete || parents[2] != 0 || !slices.Equal(componentNumbers(got), []int64{2, 1, 9}) {
+		t.Fatalf("ambiguous component reordered or resolved: %v %v %v", componentNumbers(got), parents, complete)
+	}
+	if parents := displayParents(nodes, 701); parents[2] != 0 {
+		t.Fatalf("display disagrees about ambiguous parent: %v", parents)
 	}
 }
