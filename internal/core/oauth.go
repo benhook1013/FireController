@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -448,5 +449,135 @@ func (s *Store) RevokeOAuthToken(ctx context.Context, clientID, token string) er
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM oauth_access_tokens WHERE token_sha256=? AND grant_id IN(SELECT id FROM oauth_grants WHERE client_id=?)`, digest, clientID)
 		return err
+	})
+}
+
+// OAuthApp is one active consented grant as the Connected apps page shows it.
+type OAuthApp struct {
+	ID            string            `json:"id"`
+	ClientName    string            `json:"client_name"`
+	RedirectHost  string            `json:"redirect_host"`
+	CreatedAt     string            `json:"created_at"`
+	LastUsedAt    string            `json:"last_used_at"`
+	Projects      []OAuthAppProject `json:"projects"`
+	CanDisconnect bool              `json:"can_disconnect"`
+	credential    string
+}
+
+type OAuthAppProject struct {
+	ProjectID  string `json:"project_id"`
+	Handle     string `json:"handle"`
+	Name       string `json:"name"`
+	WorkerName string `json:"worker_name"`
+	Access     string `json:"access"`
+}
+
+func oauthRedirectHost(uris string) string {
+	var list []string
+	if json.Unmarshal([]byte(uris), &list) != nil || len(list) == 0 {
+		return ""
+	}
+	u, err := url.Parse(list[0])
+	if err != nil {
+		return ""
+	}
+	if u.Host == "" {
+		return u.Scheme + ":"
+	}
+	return u.Host
+}
+
+func oauthTime(stamp string) string {
+	t, err := time.Parse("2006-01-02T15:04:05.000000000Z", stamp)
+	if err != nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// ListOAuthApps lists active grants bound to any project the browser sign-in
+// manages. Disconnect requires managing every project the grant covers.
+func (s *Store) ListOAuthApps(r *http.Request) ([]OAuthApp, error) {
+	_, managed, err := s.OAuthConsentProjects(r)
+	if err != nil {
+		return nil, err
+	}
+	manages := map[string]bool{}
+	for _, project := range managed {
+		manages[project.ID] = true
+	}
+	apps := []OAuthApp{}
+	if len(manages) == 0 {
+		return apps, nil
+	}
+	rows, err := s.db.QueryContext(r.Context(), `SELECT g.id,c.client_name,c.redirect_uris_json,g.created_at,g.last_used_at,g.credential_id,
+		b.project_id,COALESCE(h.handle,p.id),p.name,w.name,gr.can_write
+		FROM oauth_grants g JOIN oauth_clients c ON c.client_id=g.client_id
+		JOIN credentials cr ON cr.id=g.credential_id AND cr.revoked=0
+		JOIN connector_credentials b ON b.credential_id=g.credential_id
+		JOIN grants gr ON gr.credential_id=b.credential_id AND gr.project_id=b.project_id
+		JOIN projects p ON p.id=b.project_id LEFT JOIN project_handles h ON h.project_id=p.id
+		JOIN workers w ON w.project_id=b.project_id AND w.id=b.worker_id
+		WHERE g.revoked=0 AND g.refresh_expires_at>? ORDER BY g.created_at DESC,g.id,b.project_id LIMIT 2000`, ReceiptTimestamp(time.Now()))
+	if err != nil {
+		return nil, storageError(err)
+	}
+	defer rows.Close()
+	index := map[string]int{}
+	var all []OAuthApp
+	for rows.Next() {
+		var app OAuthApp
+		var uris string
+		var project OAuthAppProject
+		var write bool
+		if err := rows.Scan(&app.ID, &app.ClientName, &uris, &app.CreatedAt, &app.LastUsedAt, &app.credential, &project.ProjectID, &project.Handle, &project.Name, &project.WorkerName, &write); err != nil {
+			return nil, storageError(err)
+		}
+		project.Access = "read"
+		if write {
+			project.Access = "write"
+		}
+		i, ok := index[app.ID]
+		if !ok {
+			app.RedirectHost = oauthRedirectHost(uris)
+			app.CreatedAt, app.LastUsedAt = oauthTime(app.CreatedAt), oauthTime(app.LastUsedAt)
+			all = append(all, app)
+			i = len(all) - 1
+			index[app.ID] = i
+		}
+		all[i].Projects = append(all[i].Projects, project)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, storageError(err)
+	}
+	for _, app := range all {
+		visible, every := false, true
+		for _, project := range app.Projects {
+			visible = visible || manages[project.ProjectID]
+			every = every && manages[project.ProjectID]
+		}
+		if visible {
+			app.CanDisconnect = every
+			apps = append(apps, app)
+		}
+	}
+	return apps, nil
+}
+
+// DisconnectOAuthApp revokes a grant the browser sign-in may disconnect.
+func (s *Store) DisconnectOAuthApp(r *http.Request, id string) error {
+	if err := BrowserSessionOrigin(r, true); err != nil {
+		return err
+	}
+	apps, err := s.ListOAuthApps(r)
+	if err != nil {
+		return err
+	}
+	index := slices.IndexFunc(apps, func(app OAuthApp) bool { return app.ID == id })
+	if index < 0 || !apps[index].CanDisconnect {
+		return Fail("not_found", "This connected app is unavailable.", 404)
+	}
+	return s.BackgroundWrite(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return s.revokeOAuthGrant(ctx, tx, id, apps[index].credential)
 	})
 }

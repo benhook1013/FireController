@@ -59,6 +59,7 @@ import { RestoringReadingPosition, useReadingPosition } from './reading-position
 import { createAppearanceAcceptor, refreshProjectView } from './appearance-refresh';
 import type { Presentation } from './types';
 import flameEmber from './flame-ember.svg?no-inline';
+import { ConnectedApps, OAuthConsent } from './oauth';
 import { BackupHealthIndicator } from './backup-health';
 import type {
   ChecklistItem,
@@ -127,7 +128,11 @@ export default function App() {
   return (
     <>
       <BrowserUpdate />
-      {location.pathname === '/public' || location.pathname.startsWith('/public/') ? (
+      {location.pathname === '/oauth/authorize' ? (
+        <OAuthConsent />
+      ) : location.pathname === '/oauth/apps' ? (
+        <ConnectedApps />
+      ) : location.pathname === '/public' || location.pathname.startsWith('/public/') ? (
         <PublicSiteRouter />
       ) : (
         <PrivateApp />
@@ -1169,6 +1174,9 @@ export function ProjectHeaderUtilities({
       >
         {refreshing ? 'Refreshing…' : 'Refresh'}
       </button>
+      <a className="header-utility-link" href="/oauth/apps" target="_blank" rel="noopener">
+        Connected apps
+      </a>
       <button type="button" onClick={disconnect}>
         Sign out
       </button>

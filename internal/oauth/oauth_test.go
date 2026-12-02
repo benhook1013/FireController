@@ -306,3 +306,42 @@ func TestAuthorizationFailuresStayOnThePageOrReturnToTheClient(t *testing.T) {
 		t.Fatalf("wrong verifier: %d", w.Code)
 	}
 }
+
+func TestConnectedAppsListAndDisconnect(t *testing.T) {
+	f := newFixture(t)
+	client := f.register(`{"redirect_uris":["https://client.test/cb"],"token_endpoint_auth_method":"none","client_name":"Synthetic"}`)["client_id"].(string)
+	code := redirectParams(t, f.decide(authorizeQuery(client, nil), "approve", `[{"project_id":"managed","worker_id":"agent","access":"write"}]`, true)).Get("code")
+	tokens := decode(t, f.token(url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {client}, "code_verifier": {verifier}}))
+	access := tokens["access_token"].(string)
+
+	list := httptest.NewRequest(http.MethodGet, origin+"/api/v1/oauth/apps", nil)
+	if w := f.do(list); w.Code != http.StatusUnauthorized {
+		t.Fatalf("apps without sign-in: %d", w.Code)
+	}
+	list.AddCookie(f.cookie)
+	apps := decode(t, f.do(list))["apps"].([]any)
+	app := apps[0].(map[string]any)
+	if len(apps) != 1 || app["client_name"] != "Synthetic" || app["redirect_host"] != "client.test" || app["can_disconnect"] != true || app["projects"].([]any)[0].(map[string]any)["access"] != "write" {
+		t.Fatalf("apps %v", apps)
+	}
+	remove := func(origin string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodDelete, "https://fc.test/api/v1/oauth/apps/"+app["id"].(string), nil)
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		r.AddCookie(f.cookie)
+		return f.do(r)
+	}
+	if w := remove(""); w.Code != http.StatusForbidden {
+		t.Fatalf("disconnect without origin: %d", w.Code)
+	}
+	if w := remove(origin); w.Code != 200 {
+		t.Fatalf("disconnect: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := connector(f, access, "managed", "agent"); err == nil {
+		t.Fatal("access survived disconnect")
+	}
+	if w := f.do(list); len(decode(t, w)["apps"].([]any)) != 0 {
+		t.Fatal("disconnected app still listed")
+	}
+}

@@ -85,6 +85,8 @@ func (s *Server) Register(mux apiroutes.Registrar) {
 	private.HandleFunc("/oauth/revoke", s.public(s.revoke))
 	private.HandleFunc("GET /api/v1/oauth/authorization", s.browser(s.describe))
 	private.HandleFunc("POST /api/v1/oauth/authorization", s.browser(s.decide))
+	private.HandleFunc("GET /api/v1/oauth/apps", s.browser(s.apps))
+	private.HandleFunc("DELETE /api/v1/oauth/apps/{grant_id}", s.browser(s.disconnect))
 }
 
 // public wraps endpoints used by MCP clients, including browser-based ones,
@@ -667,4 +669,22 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) apps(w http.ResponseWriter, r *http.Request) {
+	apps, err := s.store.ListOAuthApps(r)
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	core.WriteJSON(w, 200, map[string]any{"apps": apps})
+}
+
+func (s *Server) disconnect(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("grant_id")
+	if err := s.store.DisconnectOAuthApp(r, id); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	core.WriteJSON(w, 200, map[string]any{"id": id, "disconnected": true})
 }
