@@ -62,13 +62,13 @@ func TestPreparedMessageBatchBoundsSparseAncestryProof(t *testing.T) {
 				t.Fatal(i, err)
 			}
 		}
-		if reader.graph != 3 || reader.native != 3 || reader.receipts != 3 || len(batch.proved) != 3 {
-			t.Fatalf("graph/native/receipts/cache = %d/%d/%d/%d, want 3/3/3/3", reader.graph, reader.native, reader.receipts, len(batch.proved))
+		if reader.graph != 3 || reader.rootChecks != 1 || reader.native != 3 || reader.receipts != 3 || len(batch.proved) != 3 {
+			t.Fatalf("graph/root/native/receipts/cache = %d/%d/%d/%d/%d, want 3/1/3/3/3", reader.graph, reader.rootChecks, reader.native, reader.receipts, len(batch.proved))
 		}
 		// The witnessed suffix at the same exact proved sequence excludes
 		// m0, even when the SQL request explicitly asks to retain that ID.
 		m3Seq := batch.proved[preparedKey("conversation", "m3", items[3])]
-		_, witnessed, err := preparedMessageGraph(ctx, reader, "p", "conversation", "m5", items[5], `["m0","m3","m5"]`, `{"m3":`+strconv.FormatInt(m3Seq, 10)+`}`)
+		_, witnessed, err := preparedMessageGraph(ctx, reader, "p", "conversation", "m5", items[5], `["m0","m3","m5"]`, `{"m3":`+strconv.FormatInt(m3Seq, 10)+`}`, true)
 		if err != nil || len(witnessed) != 2 || witnessed["m0"] != 0 || witnessed["m3"] != m3Seq || witnessed["m5"] <= m3Seq {
 			t.Fatalf("walk did not stop at exact proven ancestor: %v (%v)", witnessed, err)
 		}
@@ -90,7 +90,7 @@ func TestPreparedMessageBatchBoundsSparseAncestryProof(t *testing.T) {
 	}
 	t.Run("malformed ancestry never seeds the cache", func(t *testing.T) {
 		batch, _ := newBatch(t)
-		if err := validate(batch, 5); err == nil || len(batch.proved) > 0 {
+		if err := validate(batch, 5); err == nil || len(batch.proved) > 0 || len(batch.uniqueRoots) > 0 {
 			t.Fatalf("unproved malformed ancestry was cached: %v (%v)", batch.proved, err)
 		}
 	})

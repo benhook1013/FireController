@@ -2,6 +2,7 @@ package projectmap
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -81,7 +82,11 @@ func TestImportRecordSQLProjectionBoundsStoredBytesBeforeDecoding(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	inBound := `{"value":"normal"}`
+	wantRecord, err := decodeImportRecord(prePositionImportRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inBound := prePositionImportRecord
 	oversized := `{"value":"` + strings.Repeat("界", MaxImportRecordBytes/3) + `"}`
 	if len(oversized) <= MaxImportRecordBytes || utf8.RuneCountInString(oversized) >= MaxImportRecordBytes {
 		t.Fatal("fixture does not distinguish SQL byte and character lengths")
@@ -89,11 +94,11 @@ func TestImportRecordSQLProjectionBoundsStoredBytesBeforeDecoding(t *testing.T) 
 	for _, tc := range []struct {
 		source, body string
 		inBounds     bool
-	}{{"normal", inBound, true}, {"wide", oversized, false}} {
+	}{{wantRecord.SourceKey, inBound, true}, {"wide", oversized, false}} {
 		if _, err = tx.ExecContext(ctx, `INSERT INTO project_map_import_sources VALUES('project',?,1,?)`, tc.source, tc.body); err != nil {
 			t.Fatal(err)
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO project_map_import_history VALUES('project',?,1,?,'actor','worker','time')`, tc.source, tc.body); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO project_map_import_history VALUES('project',?,1,?,?,?,?)`, tc.source, tc.body, wantRecord.ActorID, wantRecord.WorkerID, wantRecord.CreatedAt); err != nil {
 			t.Fatal(err)
 		}
 		for _, revision := range []int64{0, 1} {
@@ -107,18 +112,26 @@ func TestImportRecordSQLProjectionBoundsStoredBytesBeforeDecoding(t *testing.T) 
 	}
 	// A missing current pointer with historical records is storage damage,
 	// but the explicitly requested retained revision still reads its row.
-	if _, err = tx.ExecContext(ctx, `DELETE FROM project_map_import_sources WHERE source_key='normal'`); err != nil {
+	if _, err = tx.ExecContext(ctx, `DELETE FROM project_map_import_sources WHERE source_key=?`, wantRecord.SourceKey); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
 		key      string
 		revision int64
 		want     string
-	}{{"normal", 0, "storage_unavailable"}, {"missing", 0, "not_found"}, {"normal", 2, "not_found"}} {
+	}{{wantRecord.SourceKey, 0, "storage_unavailable"}, {"missing", 0, "not_found"}, {wantRecord.SourceKey, 2, "not_found"}} {
 		_, err := readImportRecord(ctx, tx, "project", tc.key, tc.revision)
 		var failure *core.Error
 		if !errors.As(err, &failure) || failure.Code != tc.want {
 			t.Fatalf("source %s revision %d got %v, want %s", tc.key, tc.revision, err, tc.want)
 		}
+	}
+	captured, err := readImportRecord(ctx, tx, "project", wantRecord.SourceKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(captured)
+	if err != nil || string(got) != inBound {
+		t.Fatal("exact historical record changed after removing its current pointer", err)
 	}
 }

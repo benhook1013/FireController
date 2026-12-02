@@ -1,6 +1,7 @@
 package inbox_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -106,12 +107,37 @@ func TestControllerOriginFirstSnapshotCursorSurvivesNewestContinuation(t *testin
 	}
 	notice := controllerNotice(t, f, "paging-notice", f.recipient, "Fixture notice while paging")
 	decode(t, controllerRead(t, f, path+"&cursor="+url.QueryEscape(first.Inbox.Cursor), true), 200, &continuation)
-	if len(continuation.Inbox.Items) != 1 || continuation.Inbox.Items[0].ID != firstMessage.ID || continuation.EventCursor == first.EventCursor {
+	if len(continuation.Inbox.Items) != 1 || continuation.Inbox.Items[0].ID != firstMessage.ID || continuation.EventCursor == "" || continuation.EventCursor == first.EventCursor {
 		t.Fatalf("continuation selected wrong suffix or watermark: %+v", continuation)
+	}
+	// Exercise the actual sender-less handling event as well as the sent
+	// event with an explicitly empty worker sender.
+	for _, action := range []string{"seen", "ack"} {
+		decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+notice+"/"+action), f.clientA, f.recipient, "paging-notice-"+action, map[string]any{}), http.StatusOK, nil)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 3); err != nil {
+		t.Fatal("valid retained Controller events:", err)
 	}
 	var replay core.EventPage
 	decode(t, controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(first.EventCursor), true), 200, &replay)
-	if len(replay.Items) != 1 || replay.Items[0].ResourceID != notice || !strings.Contains(string(replay.Items[0].Payload), `"origin_kind":"controller"`) {
-		t.Fatalf("first selected cursor missed Controller notice: %+v", replay)
+	wantKinds := []string{"message.sent", "message.seen", "message.acknowledged"}
+	if len(replay.Items) != len(wantKinds) {
+		t.Fatalf("first selected cursor missed Controller events: %+v", replay)
+	}
+	var conversation string
+	for i, item := range replay.Items {
+		var payload map[string]string
+		if err := json.Unmarshal(item.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			conversation = payload["conversation_id"]
+		}
+		sender, hasSender := payload["sender_worker_id"]
+		if item.Type != wantKinds[i] || item.ResourceID != notice || payload["origin_kind"] != "controller" ||
+			payload["recipient_worker_id"] != f.recipient || conversation == "" || payload["conversation_id"] != conversation ||
+			hasSender != (i == 0) || sender != "" {
+			t.Fatalf("invalid Controller event projection: %+v, fields: %+v", item, payload)
+		}
 	}
 }

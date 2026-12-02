@@ -3,6 +3,7 @@ package projectmap
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -101,8 +102,14 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		mapImportItemsVersionTwoDDL,
 	}}
 	migrations = append(migrations, sectionMigration(migrations[0]))
-	migrations = append(migrations, []string{ImportIdentitySchemaSQL()})
-	return store.EnsureSchemaWithBackfill(ctx, "project_map", migrations, backfillImportIdentities)
+	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()})
+	var predecessor int
+	return store.EnsureSchemaWithCompatibility(ctx, "project_map", migrations, func(_ context.Context, _ *sql.Conn, version int) error {
+		predecessor = version
+		return nil
+	}, func(ctx context.Context, c *sql.Conn) error {
+		return backfillImportIndexes(ctx, c, predecessor >= 4)
+	})
 }
 
 // SQLite cannot widen a CHECK in place. Keep every dependent row in private

@@ -43,7 +43,7 @@ func readImportIdentity(ctx context.Context, q importIdentityReader, project, so
 
 // Only the exclusive migration reads history. Process one bounded canonical
 // row at a time using its indexed key; live preview/apply never scan history.
-func backfillImportIdentities(ctx context.Context, c *sql.Conn) error {
+func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities bool) error {
 	var project, source string
 	var revision int64
 	for {
@@ -55,7 +55,7 @@ func backfillImportIdentities(ctx context.Context, c *sql.Conn) error {
  FROM project_map_import_history WHERE (project_id,source_key,revision)>(?,?,?)
  ORDER BY project_id,source_key,revision LIMIT 1`, MaxImportRecordBytes, project, source, revision).Scan(&nextProject, &nextSource, &nextRevision, &actor, &worker, &at, &raw)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return verifyImportApprovalBackfill(ctx, c)
 		}
 		if err != nil {
 			return err
@@ -73,9 +73,15 @@ func backfillImportIdentities(ctx context.Context, c *sql.Conn) error {
 				return unavailable()
 			}
 			if !exists {
+				if requireIdentities {
+					return unavailable()
+				}
 				if _, err := c.ExecContext(ctx, insertImportIdentity, nextProject, nextSource, m.SourceKey, m.EntryID); err != nil {
 					return err
 				}
+			}
+			if err := advanceImportApproval(ctx, c, nextProject, nextSource, m); err != nil {
+				return err
 			}
 		}
 		project, source, revision = nextProject, nextSource, nextRevision

@@ -422,11 +422,11 @@ func admitEntryReplacement(current Entry, expected int64, value Editable) (bool,
 	if !validGuard(&expected, 1) {
 		return false, invalid()
 	}
-	if err := validateEditable(value); err != nil {
-		return false, err
-	}
 	if current.Revision != expected {
 		return false, conflict(current.Revision)
+	}
+	if err := validateEditable(value); err != nil {
+		return false, err
 	}
 	old := editable(current)
 	if old.Kind != value.Kind || !retainsPhases(old, value) {

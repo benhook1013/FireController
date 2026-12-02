@@ -195,7 +195,14 @@ func TestActivityCandidateLimitRefusesWithoutPartialTotals(t *testing.T) {
 		}
 		t.Logf("PR %s: fail-closed activity refusal HTTP %d / %s", pull, w.Code, body.Error.Code)
 	}
-	empty := activityHTTP(t, f, "?since=2025-02-02T00:00:00Z&until=2025-02-02T01:00:00Z")
+	// A small independent fixture qualifies the positive path without
+	// requiring the saturated archive to finish a second timed scan.
+	control := newAPIFixture(t)
+	controlPull := nativePull(1)
+	controlPull.Runs = []RunInput{activityTestRun("outside-window", "cli", "2025-01-01T00:29:00Z")}
+	controlPull.Attempts = []Attempt{activityTestAttempt("outside-window", "failed", "", "2025-01-01T00:29:00Z")}
+	historyObservationPost(t, control, reviewRequest(0, []PullInput{controlPull}), "activity-out-of-window")
+	empty := activityHTTP(t, control, "?since=2025-02-02T00:00:00Z&until=2025-02-02T01:00:00Z")
 	if empty.Totals != (ActivityCounts{}) || empty.Diagnostics != (ActivityDiagnostics{}) {
 		t.Fatal(empty)
 	}

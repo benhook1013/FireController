@@ -84,7 +84,7 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) {
 	}
 	p := &s.workerContact
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || ctx.Err() != nil {
 		p.mu.Unlock()
 		return
 	}

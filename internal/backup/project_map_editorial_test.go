@@ -124,40 +124,53 @@ func TestProjectMapVersionTwoBundleRemainsCanonical(t *testing.T) {
 	}
 }
 
-// Downgrade only the new additive table in this fixture to model an already
-// published v3 bundle. The sealed v3 state must not upgrade during inspection
-// or inactive restore, even though the installed map writer supports v4.
-func TestProjectMapVersionThreeBundleRemainsCanonicalWithoutIdentityTable(t *testing.T) {
-	f := mapImportRestoreFixture(t)
-	_, err := f.store.DB().Exec(`DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := restoreRows(t, f.store.DB(), `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`)
-	bundle := restoreBundle(t, f)
-	sealed := restoreTree(t, bundle.Path)
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal(err)
-	}
-	target := filepath.Join(t.TempDir(), "restored")
-	if _, err := Restore(t.Context(), bundle.Path, target); err != nil {
-		t.Fatal(err)
-	}
-	db, err := openSnapshot(t.Context(), filepath.Join(target, "firecontroller.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	var version string
-	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "3" {
-		t.Fatal(version, err)
-	}
-	var count int
-	if err = db.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_identities'`).Scan(&count); err != nil || count != 0 {
-		t.Fatal("v3 restore unexpectedly installed the identity table", count, err)
-	}
-	if !reflect.DeepEqual(before, restoreRows(t, db, `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`)) || !reflect.DeepEqual(sealed, restoreTree(t, bundle.Path)) {
-		t.Fatal("older backup changed")
+// Historical bundles stay byte-identical during inspection and inactive restore;
+// opening an older artifact does not start the live approval backfill.
+func TestProjectMapPreApprovalBundlesRemainCanonical(t *testing.T) {
+	for _, predecessor := range []struct {
+		version, downgrade string
+		identities         int
+	}{
+		{"3", `DROP TABLE project_map_import_identities;`, 0},
+		{"4", "", 1},
+	} {
+		t.Run(predecessor.version, func(t *testing.T) {
+			f := mapImportRestoreFixture(t)
+			_, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals;`+predecessor.downgrade+`UPDATE metadata SET value=? WHERE key='schema:project_map'`, predecessor.version)
+			if err != nil {
+				t.Fatal(err)
+			}
+			query := `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`
+			before := restoreRows(t, f.store.DB(), query)
+			bundle := restoreBundle(t, f)
+			sealed := restoreTree(t, bundle.Path)
+			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(t.TempDir(), "restored")
+			if _, err := Restore(t.Context(), bundle.Path, target); err != nil {
+				t.Fatal(err)
+			}
+			db, err := openSnapshot(t.Context(), filepath.Join(target, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var version string
+			if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != predecessor.version {
+				t.Fatal(version, err)
+			}
+			var identities, approvals int
+			asyncInventory := `SELECT
+			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_identities'),
+			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_approvals')`
+			if err = db.QueryRow(asyncInventory).Scan(&identities, &approvals); err != nil || identities != predecessor.identities || approvals != 0 {
+				t.Fatal("historical restore installed a successor schema", identities, approvals, err)
+			}
+			if !reflect.DeepEqual(before, restoreRows(t, db, query)) || !reflect.DeepEqual(sealed, restoreTree(t, bundle.Path)) {
+				t.Fatal("older backup changed")
+			}
+		})
 	}
 }
 
@@ -204,7 +217,7 @@ func TestProjectMapEditorialBundleRetainsSectionsPositionsAndImportHistory(t *te
 		}
 	}
 	var version, state string
-	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "4" {
+	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "5" {
 		t.Fatal(version, err)
 	}
 	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='restore:state'`).Scan(&state); err != nil || state != "inactive" {

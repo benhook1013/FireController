@@ -623,6 +623,7 @@ func TestMultiProjectConnectorV4MigrationFailureIsAtomic(t *testing.T) {
 	for _, change := range []string{
 		`CREATE TABLE connector_credentials_v4(conflict TEXT)`,
 		`ALTER TABLE connector_credentials RENAME COLUMN worker_id TO broken_worker`,
+		`CREATE TABLE workers_v6(conflict TEXT)`,
 	} {
 		t.Run(change, func(t *testing.T) {
 			old, dir := multiConnectorV4Fixture(t)
@@ -631,6 +632,7 @@ func TestMultiProjectConnectorV4MigrationFailureIsAtomic(t *testing.T) {
 				`SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name`,
 				`SELECT * FROM connector_credentials ORDER BY credential_id`,
 				`SELECT * FROM credentials ORDER BY id`, `SELECT * FROM grants ORDER BY credential_id,project_id`,
+				`SELECT * FROM workers ORDER BY project_id,id`,
 				`SELECT * FROM metadata ORDER BY key`, `PRAGMA user_version`,
 			}
 			before := make([][][]string, len(queries))

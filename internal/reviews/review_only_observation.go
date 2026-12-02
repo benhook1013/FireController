@@ -96,7 +96,7 @@ func (w *historySnapshotWrite) preserveReviewOnly(ctx context.Context, tx *sql.T
 // snapshot. Keep their immutable versions while giving the merged membership
 // distinct positions after the incoming runs.
 func (w *historySnapshotWrite) preserveWorkerReviewRuns(ctx context.Context, tx *sql.Tx, number int64, order int, selected map[string]bool, total *summaryTotals, recent []RunSummary) ([]RunSummary, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT m.version_revision,`+currentRecentRunColumns+`,c.run_order`+currentRecentRunFrom+` WHERE c.project_id=? AND c.pull_number=? AND v.source=? ORDER BY c.run_order`, w.project, number, subagentSource)
+	rows, err := w.historyRead(tx).QueryContext(ctx, `SELECT m.version_revision,`+currentRecentRunColumns+`,c.run_order`+currentRecentRunFrom+` WHERE c.project_id=? AND c.pull_number=? AND v.source=? ORDER BY c.run_order`, w.project, number, subagentSource)
 	if err != nil {
 		return nil, err
 	}

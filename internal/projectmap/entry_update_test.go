@@ -157,11 +157,61 @@ func TestMapPartialUpdateMergedBudgetAndAtomicRollback(t *testing.T) {
 	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_patch_event BEFORE INSERT ON events WHEN NEW.event_type LIKE 'map.%' BEGIN SELECT RAISE(ABORT,'fixture'); END`); err != nil {
 		t.Fatal(err)
 	}
-	failed := f.call("PATCH", f.base()+"/"+original.ID, f.token, "rollback", map[string]any{"expected_revision": 1, "changes": map[string]any{"state": "Changed"}})
+	path := f.base() + "/" + original.ID
+	change := map[string]any{"expected_revision": 1, "changes": map[string]any{"state": "Changed"}}
+	failed := f.call("PATCH", path, f.token, "rollback", change)
 	if failed.Code < 500 {
 		t.Fatal("event insertion should fail", failed.Code, failed.Body.String())
 	}
 	if !reflect.DeepEqual(current, f.read(original.ID)) || !reflect.DeepEqual(counts, f.counts()) {
 		t.Fatal("failed event retained state/history/receipt")
+	}
+	if _, err := f.store.DB().Exec(`DROP TRIGGER fail_patch_event`); err != nil {
+		t.Fatal(err)
+	}
+	retry := f.call("PATCH", path, f.token, "rollback", change)
+	expect(t, retry, 200)
+	var receipt projectmap.Receipt
+	decode(t, retry, &receipt)
+	if receipt.ID != original.ID || receipt.Revision != 2 || receipt.Outcome != "updated" {
+		t.Fatal(receipt)
+	}
+	if updated := f.read(original.ID); updated.Revision != 2 || updated.State != "Changed" {
+		t.Fatal(updated)
+	}
+	// Only the entry history, event and keyed receipt gain one row each.
+	want := append([]int(nil), counts...)
+	for _, i := range []int{1, 4, 5} {
+		want[i]++
+	}
+	if after := f.counts(); !reflect.DeepEqual(after, want) {
+		t.Fatalf("successful retry left counts %v, want %v (before %v)", after, want, counts)
+	}
+}
+
+func TestMapPartialUpdateReportsStaleRevisionBeforeMergedBudget(t *testing.T) {
+	f := setup(t)
+	original := f.create("create", workstream())
+	next := workstream()
+	next.Where = strings.Repeat("<", 5000)
+	next.Next = strings.Repeat("<", 5000)
+	expect(t, f.replace(original.ID, "other-writer", 1, next), 200)
+	current := f.read(original.ID)
+	if current.Revision != 2 {
+		t.Fatal(current.Revision)
+	}
+	counts := f.counts()
+	changes := map[string]any{"description": strings.Repeat("d", 8192)}
+	patch := func(revision int64, key string) *httptest.ResponseRecorder {
+		return f.call("PATCH", f.base()+"/"+original.ID, f.token, key, map[string]any{"expected_revision": revision, "changes": changes})
+	}
+	stale := patch(1, "stale")
+	expect(t, stale, 409)
+	if !strings.Contains(stale.Body.String(), `"code":"revision_conflict"`) || !strings.Contains(stale.Body.String(), `"current_revision":2`) {
+		t.Fatal(stale.Body.String())
+	}
+	expect(t, patch(2, "matched"), 400)
+	if !reflect.DeepEqual(f.read(original.ID), current) || !reflect.DeepEqual(f.counts(), counts) {
+		t.Fatal("refused patch changed state or mutation effects")
 	}
 }

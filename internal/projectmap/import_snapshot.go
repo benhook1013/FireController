@@ -17,7 +17,7 @@ func validateImportSnapshot(ctx context.Context, tx *sql.Tx) error {
 	if version == "1" {
 		return nil
 	}
-	if version != "2" && version != "3" && version != "4" {
+	if version != "2" && version != "3" && version != "4" && version != "5" {
 		return unavailable()
 	}
 	var orphans int
@@ -31,8 +31,17 @@ func validateImportSnapshot(ctx context.Context, tx *sql.Tx) error {
 		return unavailable()
 	}
 
-	if version == "4" {
+	if version == "4" || version == "5" {
 		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM project_map_import_identities i LEFT JOIN project_map_import_sources s ON s.project_id=i.project_id AND s.source_key=i.source_key WHERE s.source_key IS NULL`).Scan(&orphans); err != nil {
+			return err
+		}
+		if orphans != 0 {
+			return unavailable()
+		}
+	}
+
+	if version == "5" {
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM project_map_import_approvals a LEFT JOIN project_map_import_identities i USING(project_id,source_key,item_key) WHERE i.item_key IS NULL`).Scan(&orphans); err != nil {
 			return err
 		}
 		if orphans != 0 {
@@ -66,13 +75,13 @@ func validateImportSnapshot(ctx context.Context, tx *sql.Tx) error {
 		if !validID(project) || !importKey.MatchString(source) {
 			return unavailable()
 		}
-		if err = validateImportHistory(ctx, tx, project, source, version == "4"); err != nil {
+		if err = validateImportHistory(ctx, tx, project, source, version == "4" || version == "5", version == "5"); err != nil {
 			return err
 		}
 	}
 	return rows.Err()
 }
-func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source string, requireIdentities bool) error {
+func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source string, requireIdentities, requireApprovals bool) error {
 	current, err := readImportRecord(ctx, tx, project, source, 0)
 	if err != nil {
 		return err
@@ -136,7 +145,7 @@ func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source stri
 				}
 			}
 			var captured sql.NullString
-			err = tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, maxEntryBytes, project, m.EntryID, m.EntryRevision).Scan(&captured)
+			err = importCapturedEntryRow(ctx, tx, project, m.EntryID, m.EntryRevision).Scan(&captured)
 			if errors.Is(err, sql.ErrNoRows) || err == nil && !captured.Valid {
 				return unavailable()
 			}
@@ -201,5 +210,27 @@ func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source stri
 			}
 		}
 	}
+	if requireApprovals {
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM project_map_import_approvals WHERE project_id=? AND source_key=?`, project, source).Scan(&seen); err != nil {
+			return err
+		}
+		if seen != len(latest) {
+			return unavailable()
+		}
+		for key, expected := range latest {
+			got, exists, err := readImportApproval(ctx, tx, project, source, key)
+			if err != nil {
+				return err
+			}
+			if !exists || got != expected {
+				return unavailable()
+			}
+		}
+	}
+
 	return nil
+}
+
+func importCapturedEntryRow(ctx context.Context, tx *sql.Tx, project, entry string, revision int64) *sql.Row {
+	return tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, maxEntryBytes, project, entry, revision)
 }

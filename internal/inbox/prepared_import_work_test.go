@@ -12,14 +12,17 @@ import (
 )
 
 type preparedWorkReader struct {
-	tx                      *sql.Tx
-	graph, native, receipts int
+	tx                                  *sql.Tx
+	graph, native, receipts, rootChecks int
 }
 
 func (r *preparedWorkReader) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	switch {
 	case strings.HasPrefix(query, "WITH RECURSIVE ancestry"):
 		r.graph++
+		if rootProved, _ := args[6].(bool); !rootProved {
+			r.rootChecks++
+		}
 	case strings.HasPrefix(query, "SELECT sequence,conversation_id"):
 		r.native++
 	case strings.HasPrefix(query, "SELECT worker_id,seen"):
@@ -122,9 +125,9 @@ func TestPreparedMessageBatchReusesAncestryAcrossOrdinaryChains(t *testing.T) {
 			t.Fatalf("unshared retained %d: %v", i, err)
 		}
 	}
-	if unshared.graph != n || unshared.native != n || unshared.receipts != n {
-		t.Fatalf("unshared graph/native/receipt reads=%d/%d/%d, want %d/%d/%d",
-			unshared.graph, unshared.native, unshared.receipts, n, n, n)
+	if unshared.graph != n || unshared.rootChecks != n || unshared.native != n || unshared.receipts != n {
+		t.Fatalf("unshared graph/root/native/receipt reads=%d/%d/%d/%d, want %d/%d/%d/%d",
+			unshared.graph, unshared.rootChecks, unshared.native, unshared.receipts, n, n, n, n)
 	}
 
 }

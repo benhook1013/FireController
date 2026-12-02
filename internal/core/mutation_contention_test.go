@@ -267,13 +267,19 @@ func TestMutationTransactionDeadlineRollsBackAndRetainsSameKeyRecovery(t *testin
 	}
 	parent, cancel := context.WithTimeout(t.Context(), 3*writeTimeout)
 	defer cancel()
+	watchdog := time.NewTimer(4 * writeTimeout)
+	defer watchdog.Stop()
 	_, err := s.Mutate(parent, scope, mutation, func(ctx context.Context, tx *sql.Tx) (any, error) {
 		value, err := apply(ctx, tx)
 		if err != nil {
 			return nil, err
 		}
-		<-ctx.Done()
-		return value, ctx.Err()
+		select {
+		case <-ctx.Done():
+			return value, ctx.Err()
+		case <-watchdog.C:
+			return nil, errors.New("transaction callback did not receive a deadline")
+		}
 	})
 	var observation *mutationOverload
 	if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "deadline" || parent.Err() != nil {

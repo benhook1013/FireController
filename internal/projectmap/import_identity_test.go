@@ -24,7 +24,7 @@ func TestMapImportIdentitySurvivesOmissionAndMigration(t *testing.T) {
 
 	// Reconstruct the exact additive predecessor layout; approved history
 	// and live mappings are not rewritten by this fixture conversion.
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.validate(); err != nil {
@@ -67,8 +67,16 @@ func TestMapImportIdentitySurvivesOmissionAndMigration(t *testing.T) {
 
 func TestMapImportIdentityMigrationRollsBackOnInvalidHistory(t *testing.T) {
 	f := setup(t)
-	f.applyImport(f.previewImport(importDocument()), "identity-fixture")
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'; UPDATE project_map_import_history SET record_json='{}'`); err != nil {
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "identity-fixture")
+	doc.Source.Snapshot = "later"
+	f.applyImport(f.previewImport(doc), "identity-fixture-later")
+	original := f.importState()
+	var retained string
+	if err := f.store.DB().QueryRow(`SELECT record_json FROM project_map_import_history WHERE revision=2`).Scan(&retained); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'; UPDATE project_map_import_history SET record_json='{}' WHERE revision=2`); err != nil {
 		t.Fatal(err)
 	}
 	before := f.importState()
@@ -77,6 +85,15 @@ func TestMapImportIdentityMigrationRollsBackOnInvalidHistory(t *testing.T) {
 	}
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("failed migration changed predecessor schema or data")
+	}
+	if _, err := f.store.DB().Exec(`UPDATE project_map_import_history SET record_json=? WHERE revision=2`, retained); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("repaired predecessor did not migrate", err)
+	}
+	if !reflect.DeepEqual(original, f.importState()) {
+		t.Fatal("retried migration did not reconstruct the exact inventory")
 	}
 }
 
@@ -116,5 +133,81 @@ func TestMapImportOmittedBindingMustMatchApprovedRevision(t *testing.T) {
 	expect(t, f.call("POST", f.importPath(), f.admin, "damaged-binding", projectmap.ImportApplyRequest{Document: fresh.Document, PreviewSHA256: fresh.PreviewSHA256}), http.StatusServiceUnavailable)
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("invalid binding changed retained rows, receipts, or events")
+	}
+}
+
+// A predecessor legitimately omitted this item after updating it. Restoring
+// an older catalog pointer with intact foreign keys must not restore approval.
+func TestMapImportOmittedApprovalBackfillRejectsStaleLiveBinding(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	item := doc.Entries[0]
+	item.SourceKey = "omitted-track"
+	item.Entry.Title = "First approved track"
+	doc.Entries = append(doc.Entries, item)
+	f.applyImport(f.previewImport(doc), "approval-first")
+	original := f.importRecord(1).Mappings[1]
+	item.ExpectedRevision = original.EntryRevision
+	item.Entry.Title = "Second approved track"
+	doc.Entries[1] = item
+	doc.Source.Snapshot = "updated"
+	f.applyImport(f.previewImport(doc), "approval-second")
+	latest := f.importRecord(2).Mappings[1]
+	doc.Entries = doc.Entries[:1]
+	doc.Source.Snapshot = "omitted"
+	f.applyImport(f.previewImport(doc), "approval-omission")
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("valid v4 snapshot", err)
+	}
+	setLive := func(m projectmap.ImportMapping) {
+		t.Helper()
+		if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_import_items SET entry_revision=?,source_revision=? WHERE project_id=? AND source_key=? AND item_key=?`, m.EntryRevision, m.SourceRevision, f.project, doc.Source.Key, item.SourceKey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setLive(original)
+	stale := f.importState()
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("migration blessed stale live approval")
+	}
+	if !reflect.DeepEqual(stale, f.importState()) {
+		t.Fatal("failed migration wrote version or inventory rows")
+	}
+	setLive(latest)
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("intact predecessor migration", err)
+	}
+	doc.Source.Snapshot = "returned"
+	item.ExpectedRevision = latest.EntryRevision
+	doc.Entries = []projectmap.ImportItem{item}
+	preview := f.previewImport(doc)
+	if !preview.Ready || preview.Plan[0].EntryID != latest.EntryID || preview.Plan[0].Action != "unchanged" {
+		t.Fatal(preview)
+	}
+	setLive(original)
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "stale-omitted-pointer", projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}), http.StatusServiceUnavailable)
+	if err := f.validate(); err == nil {
+		t.Fatal("snapshot accepted stale live approval")
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("rejected operation changed state")
+	}
+	setLive(latest)
+	if receipt := f.applyImport(preview, "reapproved-track"); receipt.Revision != 4 || receipt.Unchanged != 1 {
+		t.Fatal(receipt)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_import_approvals SET source_revision=? WHERE project_id=? AND source_key=? AND item_key=?`, latest.SourceRevision, f.project, doc.Source.Key, item.SourceKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err == nil {
+		t.Fatal("snapshot accepted stale independent approval")
 	}
 }

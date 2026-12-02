@@ -39,6 +39,10 @@ func TestMapImportStrictInputAuthorityAndNormalizedWireBounds(t *testing.T) {
 		t.Run(name, func(t *testing.T) { expect(t, f.raw("POST", f.importPath()+"/preview", f.admin, "", []byte(raw)), 400) })
 	}
 	for name, change := range map[string]func(*projectmap.ImportDocument){
+		"entry_exceeds_encoded_bound": func(d *projectmap.ImportDocument) {
+			d.Entries[0].Entry.Description = strings.Repeat("<", 8192)
+			d.Entries[0].Entry.Where = strings.Repeat("<", 4096)
+		},
 		"blank_snapshot":      func(d *projectmap.ImportDocument) { d.Source.Snapshot = " \t " },
 		"blank_scope":         func(d *projectmap.ImportDocument) { d.Source.Scope = "\n " },
 		"unknown_source_kind": func(d *projectmap.ImportDocument) { d.Source.Kind = "provider" },
@@ -214,7 +218,7 @@ func TestMapImportMigratesActualVersionOneWithoutChangingExistingMap(t *testing.
 		t.Fatal(err)
 	}
 	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "4" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "5" {
 		t.Fatal("migration version", version, err)
 	}
 	if !reflect.DeepEqual(before, f.read(created.ID)) {

@@ -130,7 +130,11 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		if err != nil {
 			return nil, 0, err
 		}
-		if known != exists || (known && identity != m.EntryID) {
+		approval, approved, err := readImportApproval(ctx, tx, project, doc.Source.Key, item.SourceKey)
+		if err != nil {
+			return nil, 0, err
+		}
+		if known != exists || approved != exists || (exists && (identity != m.EntryID || approval != m)) {
 			return nil, 0, unavailable()
 		}
 		if expected, inLatest := retainedMappings[item.SourceKey]; inLatest {
@@ -309,6 +313,9 @@ func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scop
 				if _, err = tx.ExecContext(ctx, insertImportIdentity, scope.ProjectID, record.SourceKey, m.SourceKey, m.EntryID); err != nil {
 					return nil, err
 				}
+			}
+			if err = advanceImportApproval(ctx, tx, scope.ProjectID, record.SourceKey, m); err != nil {
+				return nil, err
 			}
 			if _, err = tx.ExecContext(ctx, `INSERT INTO project_map_import_items(project_id,source_key,item_key,entry_id,entry_revision,source_revision) VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,source_key,item_key) DO UPDATE SET entry_id=excluded.entry_id,entry_revision=excluded.entry_revision,source_revision=excluded.source_revision`, scope.ProjectID, record.SourceKey, m.SourceKey, m.EntryID, m.EntryRevision, m.SourceRevision); err != nil {
 				return nil, err

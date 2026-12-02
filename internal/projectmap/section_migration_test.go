@@ -102,9 +102,12 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	if _, err := f.store.DB().Exec(projectmap.ImportIdentitySchemaSQL()); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.DB().Exec(projectmap.ImportApprovalSchemaSQL()); err != nil {
+		t.Fatal(err)
+	}
 	doc := importDocument()
 	preview := f.previewImport(doc)
-	f.applyImport(preview, "pre-section-import")
+	receipt := f.applyImport(preview, "pre-section-import")
 	record := f.importRecord(0)
 	id := record.Mappings[0].EntryID
 	v := doc.Entries[0].Entry
@@ -117,8 +120,11 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	}
 	decode(t, w, &job)
 	expect(t, f.call("PUT", "/api/v1/projects/"+f.project+"/jobs/"+job.ID+"/workstream", f.token, "pre-section-link", map[string]any{"expected_revision": 0, "workstream_id": id}), 200)
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_identities`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities`); err != nil {
 		t.Fatal(err)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("v2 snapshot invalid", err)
 	}
 	before := f.importState()
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
@@ -129,11 +135,12 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	delete(before, "metadata")
 	delete(after, "metadata")
 	delete(after, "project_map_import_identities")
+	delete(after, "project_map_import_approvals")
 	if !reflect.DeepEqual(before, after) {
 		t.Fatal("section migration changed retained data")
 	}
 	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "4" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "5" {
 		t.Fatal(version, err)
 	}
 	if err := f.validate(); err != nil {
@@ -174,6 +181,12 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	}
 	if !reflect.DeepEqual(unchanged, f.importState()) {
 		t.Fatal("restart changed data")
+	}
+	if replayed := f.applyImport(preview, "pre-section-import"); replayed != receipt {
+		t.Fatalf("original v2-layout receipt changed across restart: got %+v want %+v", replayed, receipt)
+	}
+	if !reflect.DeepEqual(unchanged, f.importState()) {
+		t.Fatal("original source receipt replay wrote new state")
 	}
 	section := projectmap.Editable{Kind: "section", Title: "Added after upgrade", Description: "Markdown **text**"}
 	f.create("section-after-migration", section)

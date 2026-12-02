@@ -88,11 +88,12 @@ func preparedMessageSelection(project, message, conversation, reply string, item
 // The importer may append native rows through Insert; it must not edit existing
 // message ancestry, conversations, or workers while this proof is live.
 type PreparedMessageBatch struct {
-	tx      *sql.Tx
-	project string
-	reader  PreparedMessageSnapshotReader
-	proved  map[preparedProofKey]int64
-	tracked string
+	tx          *sql.Tx
+	project     string
+	reader      PreparedMessageSnapshotReader
+	proved      map[preparedProofKey]int64
+	uniqueRoots map[string]bool
+	tracked     string
 }
 
 type preparedProofKey struct {
@@ -101,7 +102,7 @@ type preparedProofKey struct {
 
 // NewPreparedMessageBatch binds proof reuse to the given transaction and project.
 func NewPreparedMessageBatch(tx *sql.Tx, project string) *PreparedMessageBatch {
-	return &PreparedMessageBatch{tx: tx, project: project, reader: tx, proved: make(map[preparedProofKey]int64)}
+	return &PreparedMessageBatch{tx: tx, project: project, reader: tx, proved: make(map[preparedProofKey]int64), uniqueRoots: make(map[string]bool)}
 }
 
 // TrackRetained identifies the native IDs that a selected batch may validate.
@@ -110,7 +111,7 @@ func NewPreparedMessageBatch(tx *sql.Tx, project string) *PreparedMessageBatch {
 // potentially much larger durable conversation in Go.
 func (b *PreparedMessageBatch) TrackRetained(ids []string) error {
 	// Admission permits at most 100 selected messages and one parent each.
-	if b == nil || b.tx == nil || len(ids) > 200 || b.tracked != "" || len(b.proved) != 0 {
+	if b == nil || b.tx == nil || len(ids) > 200 || b.tracked != "" || len(b.proved) != 0 || len(b.uniqueRoots) != 0 {
 		return preparedMessageInvalid()
 	}
 	for _, id := range ids {
@@ -175,9 +176,16 @@ func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnaps
 		}
 		cached = string(encoded)
 	}
-	sequence, witnessed, err := preparedMessageGraph(ctx, q, project, conversation, reference, item, tracked, cached)
+	// A successful graph proof established root uniqueness in this transaction.
+	// Subsequent sparse walks still check their ancestry and participants, but
+	// need not scan the same conversation range to count its roots again.
+	rootProved := b != nil && b.uniqueRoots[conversation]
+	sequence, witnessed, err := preparedMessageGraph(ctx, q, project, conversation, reference, item, tracked, cached, rootProved)
 	if err != nil {
 		return 0, err
+	}
+	if b != nil {
+		b.uniqueRoots[conversation] = true
 	}
 	if b != nil && b.tracked != "" {
 		// Graph proof alone never caches the checked row body or receipt.
@@ -191,7 +199,7 @@ func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnaps
 // preparedMessageGraph follows strictly decreasing insertion sequences. A
 // corrupt cycle terminates as invalid; an absent/foreign ancestor cannot reach
 // the one root of this same-project, same-participant conversation.
-func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference string, item PreparedMessage, tracked, cached string) (int64, map[string]int64, error) {
+func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference string, item PreparedMessage, tracked, cached string, rootProved bool) (int64, map[string]int64, error) {
 	var valid bool
 	var sequence int64
 	var witnessed string
@@ -207,7 +215,7 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
  ), cached(id,sequence) AS MATERIALIZED (SELECT key,value FROM json_each(?))
  SELECT
  (SELECT count(*) FROM inbox_conversations WHERE project_id=? AND id=?)=1
- AND (SELECT count(*) FROM inbox_messages WHERE project_id=? AND conversation_id=? AND reply_to_message_id IS NULL)=1
+ AND CASE WHEN ? THEN 1 ELSE (SELECT count(*) FROM inbox_messages WHERE project_id=? AND conversation_id=? AND reply_to_message_id IS NULL)=1 END
  AND (EXISTS(SELECT 1 FROM ancestry a JOIN inbox_conversations c ON c.project_id=? AND c.id=? AND c.root_message_id=a.id WHERE a.parent IS NULL)
    OR EXISTS(SELECT 1 FROM ancestry a JOIN cached c ON a.id=c.id AND a.sequence=c.sequence))
  AND NOT EXISTS(SELECT 1 FROM ancestry WHERE valid<>1 OR conversation<>? OR NOT ((sender=? AND recipient=?) OR (sender=? AND recipient=?)))
@@ -215,7 +223,7 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
  AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1,
  COALESCE((SELECT MAX(sequence) FROM ancestry WHERE valid=1),0),
  (SELECT json_group_object(id,sequence) FROM ancestry WHERE id IN (SELECT value FROM json_each(?)))`,
-		project, reference, project, cached, project, conversation, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked).Scan(&valid, &sequence, &witnessed)
+		project, reference, project, cached, project, conversation, rootProved, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked).Scan(&valid, &sequence, &witnessed)
 	if err != nil {
 		return 0, nil, err
 	}
