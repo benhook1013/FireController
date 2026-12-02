@@ -60,6 +60,15 @@ func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities b
 		if err != nil {
 			return err
 		}
+		// A source starts at revision one, and every subsequent retained
+		// revision must follow it without gaps, as in snapshot inspection.
+		expected := int64(1)
+		if project == nextProject && source == nextSource {
+			expected = revision + 1
+		}
+		if nextRevision != expected {
+			return unavailable()
+		}
 		record, err := decodeImportRecord(raw.String)
 		if err != nil || record.SourceKey != nextSource || record.Revision != nextRevision || record.ActorID != actor || record.WorkerID != worker || record.CreatedAt != at {
 			return unavailable()

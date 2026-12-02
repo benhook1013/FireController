@@ -145,12 +145,20 @@ func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source stri
 				}
 			}
 			var captured sql.NullString
-			err = importCapturedEntryRow(ctx, tx, project, m.EntryID, m.EntryRevision).Scan(&captured)
+			var entryActor string
+			err = importCapturedEntryRow(ctx, tx, project, m.EntryID, m.EntryRevision).Scan(&captured, &entryActor)
 			if errors.Is(err, sql.ErrNoRows) || err == nil && !captured.Valid {
 				return unavailable()
 			}
 			if err != nil {
 				return err
+			}
+			// First mappings create the target; a guarded revision increment
+			// writes an update. Provenance-only imports can instead capture a
+			// revision written by another actor.
+			wroteEntry := !existed || item.ExpectedRevision > 0 && m.EntryRevision == item.ExpectedRevision+1
+			if wroteEntry && entryActor != actor {
+				return unavailable()
 			}
 			e, err := decodeEntry(captured.String)
 			if err != nil || e.ProjectID != project || e.ID != m.EntryID || e.Revision != m.EntryRevision || !equalEditable(editable(e), item.Entry) {
@@ -232,5 +240,5 @@ func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source stri
 }
 
 func importCapturedEntryRow(ctx context.Context, tx *sql.Tx, project, entry string, revision int64) *sql.Row {
-	return tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, maxEntryBytes, project, entry, revision)
+	return tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END, actor_id FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, maxEntryBytes, project, entry, revision)
 }

@@ -348,3 +348,23 @@ func TestPreparedMessageOrdersFullOriginalTimestampPrecision(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparedMessagePreservesFractionAfterZeroInstant(t *testing.T) {
+	f := setup(t)
+	item := preparedMessage(f)
+	item.CreatedAt = "0001-01-01T00:00:00.0000000001Z"
+	item.SeenAt = "0001-01-01T00:00:00.0000000002Z"
+	if err := preparedMessageTx(t, f, func(tx *sql.Tx) error {
+		return inbox.InsertPreparedMessage(t.Context(), tx, f.a, "fraction-message", "fraction-conversation", "", item)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page := f.inbox(f.a, f.clientA, f.recipient, "")
+	if len(page.Items) != 1 || page.Items[0].ID != "fraction-message" || !page.Items[0].Seen {
+		t.Fatalf("retained message missing: %+v", page)
+	}
+	item.CreatedAt = "0001-01-01T00:00:00.0000000000Z"
+	if _, err := inbox.NormalizePreparedMessage(item); err == nil {
+		t.Fatal("actual zero instant accepted")
+	}
+}

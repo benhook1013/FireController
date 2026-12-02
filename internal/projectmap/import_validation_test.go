@@ -305,3 +305,18 @@ func TestMapImportPreviewBindsSourceRevisionAndKeepsOriginalReplay(t *testing.T)
 		t.Fatal("stale preview changed history or broke original replay")
 	}
 }
+func TestMapImportPreviewNormalizesOnlyValidOffsets(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	for _, suffix := range []string{"+00:60", "+24:00", "-12:60"} {
+		doc.Source.CollectedAt = "2026-10-17T12:00:00" + suffix
+		expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusBadRequest)
+	}
+	doc.Source.CollectedAt = "2026-10-17T12:00:00+01:00"
+	valid := f.previewImport(doc)
+	doc.Source.CollectedAt = "2026-10-17T11:00:00Z"
+	equivalent := f.previewImport(doc)
+	if !valid.Ready || valid.Document.Source.CollectedAt != doc.Source.CollectedAt || valid.PreviewSHA256 != equivalent.PreviewSHA256 {
+		t.Fatalf("valid offset did not normalize to equivalent approved instant: %+v", valid)
+	}
+}

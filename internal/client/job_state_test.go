@@ -156,21 +156,39 @@ func TestUnifiedJobClientLocalPatchAndCancellation(t *testing.T) {
 	cancel()
 	_, err := (&client.Client{}).UpdateJob(canceled, "key", "job-one", client.UpdateJobRequest{ExpectedRevision: 0, Progress: valid.Progress})
 	checkError(t, err, "invalid_revision")
-	// The shared ordinary request budget remains a cancellable read budget.
+	// Prove cancellation after the request enters the real HTTP handler.
+	dispatched := make(chan struct{})
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/instance" {
 			handshake(w)
 			return
 		}
+		close(dispatched)
 		<-r.Context().Done()
 	}))
 	defer s.Close()
 	c := newClient(t, s)
-	ctx, stop := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	guard, guardCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer guardCancel()
+	ctx, stop := context.WithCancel(guard)
 	defer stop()
-	_, err = c.Job(ctx, "job-one")
+	done := make(chan error, 1)
+	go func() { _, err := c.Job(ctx, "job-one"); done <- err }()
+	select {
+	case <-dispatched:
+		stop()
+	case err := <-done:
+		t.Fatal("read ended before dispatch", err)
+	case <-guard.Done():
+		t.Fatal("handler did not receive the read")
+	}
+	select {
+	case err = <-done:
+	case <-guard.Done():
+		t.Fatal("in-flight read did not stop")
+	}
 	var ce *client.Error
-	if !errors.As(err, &ce) || ce.Code != "deadline_exceeded" || ce.OutcomeUnknown {
+	if !errors.As(err, &ce) || ce.Code != "canceled" || ce.OutcomeUnknown {
 		t.Fatal("read cancellation became uncertain", err)
 	}
 }
@@ -181,5 +199,45 @@ func TestUnifiedJobClientInvalidReceiptIsUnknown(t *testing.T) {
 	var ce *client.Error
 	if !errors.As(err, &ce) || ce.Code != "invalid_response" || !ce.OutcomeUnknown || n.Load() != 1 {
 		t.Fatal("invalid dispatched receipt not unknown", err)
+	}
+}
+
+func TestJobPartialProgressChecksMergedBudgetAtomically(t *testing.T) {
+	f := newMutationFixture(t)
+	s := httptest.NewServer(f.handler)
+	defer s.Close()
+	c := f.newClient(t, f.admin, f.sender, s.URL)
+	job, err := c.CreateJob(t.Context(), "budget-job", client.CreateJobRequest{Title: "Progress budget"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, blocker, next := strings.Repeat("s", 8<<10), strings.Repeat("b", 4<<10), strings.Repeat("n", 8<<10)
+	_, err = c.UpdateJob(t.Context(), "budget-base", job.ID, client.UpdateJobRequest{ExpectedRevision: 1, Progress: &client.ProgressPatch{Summary: &summary, Blocker: &blocker}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeEvents := f.eventCount(t)
+	beforeHistory, err := c.JobProgressHistory(t.Context(), job.ID, client.PageOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.UpdateJob(t.Context(), "budget-over", job.ID, client.UpdateJobRequest{ExpectedRevision: 2, Progress: &client.ProgressPatch{Next: &next}})
+	checkError(t, err, "validation_failed")
+	current, err := c.Job(t.Context(), job.ID)
+	if err != nil || current.Revision != 2 || current.Progress.Summary != summary || current.Progress.Blocker != blocker || current.Progress.Next != "" {
+		t.Fatal("rejected update changed current job", err)
+	}
+	history, err := c.JobProgressHistory(t.Context(), job.ID, client.PageOptions{})
+	if err != nil || !reflect.DeepEqual(history, beforeHistory) || f.eventCount(t) != beforeEvents {
+		t.Fatal("rejected update changed history or events", err)
+	}
+	clear := ""
+	good, err := c.UpdateJob(t.Context(), "budget-corrected", job.ID, client.UpdateJobRequest{ExpectedRevision: 2, Progress: &client.ProgressPatch{Next: &next, Blocker: &clear}})
+	if err != nil || good.Revision != 3 {
+		t.Fatal("corrected boundary update refused", good, err)
+	}
+	current, err = c.Job(t.Context(), job.ID)
+	if err != nil || current.Progress.Summary != summary || current.Progress.Next != next || current.Progress.Blocker != "" {
+		t.Fatal("corrected update changed omitted progress", err)
 	}
 }

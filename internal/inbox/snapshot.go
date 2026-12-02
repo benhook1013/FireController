@@ -62,15 +62,22 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		return invalid()
 	}
 	if version >= 2 {
+		// A legacy worker event with no stored recipient isn't replayable. A
+		// retained event that names a recipient must match the durable message.
 		err := q.QueryRowContext(ctx, `WITH sent AS MATERIALIZED (
  SELECT e.project_id,e.resource_id,count(*) AS total,
  sum(CASE WHEN e.actor_id<>'' AND json_extract(e.payload_json,'$.origin_kind')='controller' AND json_extract(e.payload_json,'$.sender_worker_id')='' AND json_extract(e.payload_json,'$.recipient_worker_id')=m.recipient_worker_id AND json_extract(e.payload_json,'$.conversation_id')=m.conversation_id THEN 1 ELSE 0 END) AS valid
  FROM events e CROSS JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
  WHERE e.event_type='message.sent' AND m.origin_kind='controller' GROUP BY e.project_id,e.resource_id)
  SELECT EXISTS(SELECT 1 FROM inbox_messages m LEFT JOIN sent s ON s.project_id=m.project_id AND s.resource_id=m.id WHERE m.origin_kind='controller' AND (coalesce(s.total,0)<>1 OR coalesce(s.valid,0)<>1))
- OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id WHERE e.event_type='message.sent' AND m.origin_kind='worker' AND json_type(e.payload_json,'$.origin_kind') IS NOT NULL)
+ OR EXISTS(SELECT 1 FROM events e LEFT JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+  WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged') AND json_extract(e.payload_json,'$.origin_kind')='controller' AND m.origin_kind IS NOT 'controller')
+ OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+  WHERE e.event_type='message.sent' AND m.origin_kind='worker' AND (json_type(e.payload_json,'$.origin_kind') IS NOT NULL
+   OR (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id)))
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id WHERE e.event_type IN ('message.seen','message.acknowledged')
-  AND ((m.origin_kind='worker' AND json_type(e.payload_json,'$.origin_kind') IS NOT NULL)
+  AND ((m.origin_kind='worker' AND (json_type(e.payload_json,'$.origin_kind') IS NOT NULL
+    OR (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id)))
    OR (m.origin_kind='controller' AND (json_extract(e.payload_json,'$.origin_kind') IS NOT 'controller'
     OR json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
     OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id))))

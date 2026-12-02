@@ -782,7 +782,7 @@ func TestWorkerPresenceRetainsElapsedClockAndProjectsUTC(t *testing.T) {
 	scope.clientSession = strings.Repeat("b", 32)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	s.observeWorkerContact(ctx, scope)
+	scope.workerContact = s.observeWorkerContact(ctx, scope)
 	s.touchWorkerContact(scope)
 
 	p := &s.workerContact
@@ -809,5 +809,60 @@ func TestWorkerPresenceRetainsElapsedClockAndProjectsUTC(t *testing.T) {
 	view := presenceRead(t, s, reader, presenceID(1))
 	if at := view.Items[0].LastSeenAt; at == nil || at.Location() != time.UTC || view.EvaluatedAt.Location() != time.UTC || view.ObservedSince.Location() != time.UTC {
 		t.Fatalf("presence timestamps were not projected in UTC: %+v", view)
+	}
+}
+
+func TestWorkerPresenceUnavailableAfterTrackerClose(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if _, err := s.Scope(presenceRequest(ctx, presenceID(1), strings.Repeat("c", 32)), "read"); err != nil {
+		t.Fatal(err)
+	}
+	if v := presenceRead(t, s, reader, presenceID(1)); !v.Complete || !v.Items[0].Attached {
+		t.Fatalf("expected complete live presence before teardown: %+v", v)
+	}
+
+	// Isolate the shutdown boundary after clearing ephemeral state, while
+	// durable membership remains readable.
+	s.closeWorkerContact()
+	v, err := s.ReadWorkerPresence(t.Context(), reader, []string{presenceID(1)})
+	browserCoreCode(t, err, "overloaded")
+	if v.Complete || len(v.Items) != 0 {
+		t.Fatalf("shutdown projected cleared presence as valid: %+v", v)
+	}
+}
+
+func TestWorkerPresenceDelayedDeliveryCannotTouchReplacement(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	const session = "cccccccccccccccccccccccccccccccc"
+	scope, err := s.Scope(presenceRequest(ctx, presenceID(1), session), "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitStreamEvent(t, s, scope, "first")
+	var replacementSeen time.Time
+	laterCtx, cancelLater := context.WithCancel(t.Context())
+	defer cancelLater()
+	err = s.StreamMessageEvents(ctx, scope, s.Cursor(scope, messageFeed+scope.WorkerID, "0"), 1, func(page EventPage) error {
+		if len(page.Items) != 1 {
+			t.Fatalf("unexpected backlog: %+v", page)
+		}
+		cancel()
+		presenceEventually(t, func() bool { return presenceAttached(s) == 0 })
+		if _, e := s.Scope(presenceRequest(laterCtx, presenceID(1), session), "read"); e != nil {
+			t.Fatal(e)
+		}
+		replacementSeen = *presenceRead(t, s, reader, presenceID(1)).Items[0].LastSeenAt
+		return nil
+	}, func() error { t.Fatal("unexpected heartbeat"); return nil })
+	if !errors.Is(err, context.Canceled) || replacementSeen.IsZero() {
+		t.Fatalf("first stream did not end after delayed delivery: %v", err)
+	}
+	v := presenceRead(t, s, reader, presenceID(1)).Items[0]
+	if !v.Attached || !v.LastSeenAt.Equal(replacementSeen) {
+		t.Fatalf("ended stream refreshed a different request: before=%v after=%+v", replacementSeen, v)
 	}
 }

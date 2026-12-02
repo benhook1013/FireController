@@ -99,17 +99,13 @@ func existingImportRecord(ctx context.Context, tx *sql.Tx, project, source strin
 	}
 	return record, err == nil, err
 }
-func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocument) ([]ImportPlanItem, int, error) {
+func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocument, retained ImportRecord, retainedExists bool) ([]ImportPlanItem, int, error) {
 	var repository int64
 	if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repository); err != nil {
 		return nil, 0, err
 	}
 	if repository != doc.Source.RepositoryID {
 		return nil, 0, invalid()
-	}
-	retained, retainedExists, err := existingImportRecord(ctx, tx, project, doc.Source.Key)
-	if err != nil {
-		return nil, 0, err
 	}
 	retainedTargetsMatch := retainedExists && sameImportDocument(retained.Document, doc)
 	retainedMappings := make(map[string]ImportMapping, len(retained.Mappings))
@@ -250,7 +246,7 @@ func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scop
 				return nil, previewMismatch()
 			}
 		}
-		plan, conflicts, err := planImport(ctx, tx, scope.ProjectID, doc)
+		plan, conflicts, err := planImport(ctx, tx, scope.ProjectID, doc, current, exists)
 		if err != nil {
 			return nil, err
 		}

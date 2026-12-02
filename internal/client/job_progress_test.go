@@ -159,3 +159,26 @@ func TestJobProgressClientChecklistAggregateAndEscapedReadBoundaries(t *testing.
 		t.Fatal("101 item plan accepted")
 	}
 }
+
+func TestJobReadOpenFilterStillRejectsCompletedRows(t *testing.T) {
+	for _, status := range []string{"blocked", "completed"} {
+		t.Run(status, func(t *testing.T) {
+			body := progressJSON(t, client.Page[client.JobSummary]{Items: []client.JobSummary{{ID: "job-one", Title: "Job", Status: status, Revision: 1}}})
+			c, calls := progressResponseClient(t, body)
+			result, err := c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{Status: "open"})
+			if calls.Load() != 1 {
+				t.Fatalf("open filter did not reach service once: %d", calls.Load())
+			}
+			if status == "completed" {
+				checkError(t, err, "invalid_response")
+				result, err = c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{Status: "completed"})
+				if calls.Load() != 2 {
+					t.Fatalf("completed control did not reach service: %d", calls.Load())
+				}
+			}
+			if err != nil || len(result.Items) != 1 || result.Items[0].Status != status {
+				t.Fatalf("valid row rejected for matching filter: status=%s rows=%d err=%v", status, len(result.Items), err)
+			}
+		})
+	}
+}

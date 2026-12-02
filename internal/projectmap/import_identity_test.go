@@ -211,3 +211,22 @@ func TestMapImportOmittedApprovalBackfillRejectsStaleLiveBinding(t *testing.T) {
 		t.Fatal("snapshot accepted stale independent approval")
 	}
 }
+
+func TestMapImportApprovalMigrationRefusesHistoryGap(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	for _, snapshot := range []string{"original", "second", "third"} {
+		doc.Source.Snapshot = snapshot
+		f.applyImport(f.previewImport(doc), snapshot)
+	}
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'; DELETE FROM project_map_import_history WHERE revision=2`); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("gapped v4 source history unexpectedly migrated")
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("migration refusal changed predecessor schema or data")
+	}
+}

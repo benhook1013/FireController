@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -50,6 +49,6 @@ func validStoredBody(body string) bool {
 }
 
 func validStoredInbox(item inboxItem, body, worker string) bool {
-	at, err := time.Parse(time.RFC3339Nano, item.CreatedAt)
-	return item.sequence > 0 && cleanID(item.ID) && utf8.ValidString(item.ID) && cleanID(item.ConversationID) && utf8.ValidString(item.ConversationID) && validMessageOrigin(item.OriginKind, item.SenderWorkerID) && item.RecipientWorkerID == worker && validStoredBody(body) && err == nil && !at.IsZero() && len(item.CreatedAt) <= 64 && (!item.Acknowledged || item.Seen)
+	_, validTime := preparedMessageTime(item.CreatedAt)
+	return item.sequence > 0 && cleanID(item.ID) && utf8.ValidString(item.ID) && cleanID(item.ConversationID) && utf8.ValidString(item.ConversationID) && validMessageOrigin(item.OriginKind, item.SenderWorkerID) && item.RecipientWorkerID == worker && validStoredBody(body) && validTime && (!item.Acknowledged || item.Seen)
 }

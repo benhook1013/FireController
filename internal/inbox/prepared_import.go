@@ -29,7 +29,20 @@ func preparedMessageKey(value string) bool {
 }
 func preparedMessageTime(value string) (time.Time, bool) {
 	at, err := time.Parse(time.RFC3339Nano, value)
-	return at, len(value) <= 64 && err == nil && !at.IsZero()
+	return at, len(value) <= 64 && err == nil && (!at.IsZero() || preparedMessageFraction(value) != "")
+}
+
+// preparedMessageFraction retains digits beyond Go's nanosecond precision.
+func preparedMessageFraction(raw string) string {
+	i := strings.IndexAny(raw, ".,")
+	if i < 0 {
+		return ""
+	}
+	end := i + 1
+	for end < len(raw) && raw[end] >= '0' && raw[end] <= '9' {
+		end++
+	}
+	return strings.TrimRight(raw[i+1:end], "0")
 }
 
 // time.Parse retains only nanoseconds. A tie still needs the full fraction of
@@ -38,18 +51,7 @@ func preparedMessageBefore(a time.Time, rawA string, b time.Time, rawB string) b
 	if !a.Equal(b) {
 		return a.Before(b)
 	}
-	fraction := func(raw string) string {
-		i := strings.IndexAny(raw, ".,")
-		if i < 0 {
-			return ""
-		}
-		end := i + 1
-		for end < len(raw) && raw[end] >= '0' && raw[end] <= '9' {
-			end++
-		}
-		return strings.TrimRight(raw[i+1:end], "0")
-	}
-	return fraction(rawA) < fraction(rawB)
+	return preparedMessageFraction(rawA) < preparedMessageFraction(rawB)
 }
 
 // NormalizePreparedMessage validates without changing original text or times.

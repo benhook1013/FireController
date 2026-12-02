@@ -22,6 +22,10 @@ const MaxImportRecordBytes = 512 << 10
 
 var importKey = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
+// Reject offsets outside the RFC3339 numeric range before Go's lenient
+// fallback parser can normalize them to a different valid instant.
+var importTimeZone = regexp.MustCompile(`(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$`)
+
 type ImportSource struct {
 	Key                   string `json:"key"`
 	RepositoryID          int64  `json:"repository_id"`
@@ -176,8 +180,11 @@ func NormalizeImportDocument(doc ImportDocument) (ImportDocument, error) {
 	if doc.Version != 1 || !importKey.MatchString(doc.Source.Key) || doc.Source.RepositoryID < 1 || doc.Source.Kind != "prepared" || doc.Source.TransformationVersion != 1 || !text(doc.Source.Snapshot, 512) || strings.TrimSpace(doc.Source.Snapshot) == "" || !text(doc.Source.Scope, 1024) || strings.TrimSpace(doc.Source.Scope) == "" || len(doc.Entries) < 1 || len(doc.Entries) > 100 {
 		return ImportDocument{}, invalid()
 	}
+	if len(doc.Source.CollectedAt) > 64 || !importTimeZone.MatchString(doc.Source.CollectedAt) {
+		return ImportDocument{}, invalid()
+	}
 	collected, err := time.Parse(time.RFC3339Nano, doc.Source.CollectedAt)
-	if err != nil || collected.IsZero() || len(doc.Source.CollectedAt) > 64 || collected.UTC().Year() < 1 || collected.UTC().Year() > 9999 {
+	if err != nil || collected.IsZero() || collected.UTC().Year() < 1 || collected.UTC().Year() > 9999 {
 		return ImportDocument{}, invalid()
 	}
 	doc.Source.CollectedAt = collected.UTC().Format(time.RFC3339Nano)

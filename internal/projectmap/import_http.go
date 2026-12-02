@@ -52,17 +52,16 @@ func previewPreparedImport(store *core.Store) http.HandlerFunc {
 		}
 		out := ImportPreview{Document: doc}
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-			var err error
-			out.Plan, out.Conflicts, err = planImport(ctx, tx, scope.ProjectID, doc)
+			current, exists, err := existingImportRecord(ctx, tx, scope.ProjectID, doc.Source.Key)
+			if err != nil {
+				return err
+			}
+			out.Plan, out.Conflicts, err = planImport(ctx, tx, scope.ProjectID, doc, current, exists)
 			if err != nil {
 				return err
 			}
 			out.Ready = out.Conflicts == 0
 			if out.Ready {
-				current, _, err := existingImportRecord(ctx, tx, scope.ProjectID, doc.Source.Key)
-				if err != nil {
-					return err
-				}
 				out.PreviewSHA256, err = importFingerprint(store.InstanceID(), scope, doc, current.Revision)
 				return err
 			}

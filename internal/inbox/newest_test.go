@@ -3,7 +3,10 @@ package inbox_test
 import (
 	"net/http"
 	"net/url"
+	"strconv"
 	"testing"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func TestNewestPendingInboxKeepsSeenWorkAndScopedContinuation(t *testing.T) {
@@ -49,6 +52,22 @@ func TestNewestPendingInboxKeepsSeenWorkAndScopedContinuation(t *testing.T) {
 	if len(oldest.Items) != 1 || oldest.Items[0].ID != first.ID {
 		t.Fatal("default ordering changed")
 	}
+	// Generate a token with the exact pre-newest filter and the first row's
+	// sequence, then let the public handler verify the original signed token.
+	var principal string
+	if err := f.store.DB().QueryRow(`SELECT principal_id FROM credentials WHERE id=?`, f.credentialA).Scan(&principal); err != nil {
+		t.Fatal(err)
+	}
+	var sequence int64
+	if err := f.store.DB().QueryRow(`SELECT sequence FROM inbox_messages WHERE project_id=? AND id=?`, f.a, first.ID).Scan(&sequence); err != nil {
+		t.Fatal(err)
+	}
+	legacy := f.store.Cursor(core.Scope{ProjectID: f.a, PrincipalID: principal}, "inbox:"+f.recipient+":unread=false:unacknowledged=true", strconv.FormatInt(sequence, 10))
+	next := f.inbox(f.a, f.clientA, f.recipient, "?unacknowledged=true&limit=1&cursor="+url.QueryEscape(legacy))
+	if len(next.Items) != 1 || next.Items[0].ID != second.ID || !next.HasMore {
+		t.Fatalf("legacy cursor returned wrong continuation: %+v", next)
+	}
+
 	var snapshot snapshotResponse
 	decode(t, f.request(http.MethodGet, base+"/snapshot"+query+"&cursor="+url.QueryEscape(page1.Cursor), f.clientA, f.recipient, "", nil), 200, &snapshot)
 	if snapshot.EventCursor == "" || len(snapshot.Inbox.Items) != 1 || snapshot.Inbox.Items[0].ID != second.ID {

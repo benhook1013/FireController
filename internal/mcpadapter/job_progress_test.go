@@ -21,15 +21,18 @@ func TestUnifiedJobToolsRecoverCLICommittedResponseAndPartialProgress(t *testing
 	f := mutationFixture(t)
 	var corrupt atomic.Bool
 	var writes atomic.Int64
+	committed := make(chan client.JobReceipt, 1)
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "PATCH" && strings.Contains(r.URL.Path, "/jobs/") {
 			writes.Add(1)
 			if corrupt.CompareAndSwap(true, false) {
 				rec := httptest.NewRecorder()
 				f.handler.ServeHTTP(rec, r)
-				if rec.Code != 200 {
-					t.Error("write did not commit")
+				var receipt client.JobReceipt
+				if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &receipt) != nil {
+					t.Error("write did not produce its committed receipt")
 				}
+				committed <- receipt
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(200)
 				_, _ = w.Write([]byte(`{"id":"incomplete"}`))
@@ -48,6 +51,15 @@ func TestUnifiedJobToolsRecoverCLICommittedResponseAndPartialProgress(t *testing
 	session := connect(t, adapter(t, path, "chosen"), "")
 	var job client.JobReceipt
 	decodeResult(t, call(t, session, "jobs_create", map[string]any{"idempotency_key": "setup-current", "title": "Job", "brief": "Standing brief"}), &job)
+	countEvents := func() int {
+		t.Helper()
+		var n int
+		if err := f.store.DB().QueryRow("SELECT count(*) FROM events WHERE project_id=?", f.project).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	beforeEvents := countEvents()
 	corrupt.Store(true)
 	var out, stderr bytes.Buffer
 	code := cli.Run([]string{"--profiles-file", path, "--profile", "chosen", "jobs", "update", job.ID, "--expect-revision", "1", "--key", "original-key", "--progress", "PRIVATE_PROGRESS", "--evidence", "proof:one"}, nil, &out, &stderr)
@@ -57,8 +69,14 @@ func TestUnifiedJobToolsRecoverCLICommittedResponseAndPartialProgress(t *testing
 	request := map[string]any{"job_id": job.ID, "idempotency_key": "original-key", "expected_revision": 1, "progress": map[string]any{"summary": "PRIVATE_PROGRESS", "evidence": []string{"proof:one"}}}
 	var original client.JobReceipt
 	decodeResult(t, call(t, session, "job_update", request), &original)
-	if original.Revision != 2 || original.Outcome != "updated" || writes.Load() != 2 {
+	first := <-committed
+	if original != first || original.Revision != 2 || original.Outcome != "updated" || writes.Load() != 2 || countEvents() != beforeEvents+1 {
 		t.Fatal("cross-adapter recovery retried or duplicated")
+	}
+	var recoveredHistory client.Page[client.ProgressHistoryEntry]
+	decodeResult(t, call(t, session, "job_progress_history", map[string]any{"job_id": job.ID}), &recoveredHistory)
+	if len(recoveredHistory.Items) != 1 || recoveredHistory.HasMore || recoveredHistory.Items[0].JobRevision != 2 {
+		t.Fatal("recovering committed receipt changed progress history", recoveredHistory)
 	}
 	var correction client.JobReceipt
 	decodeResult(t, call(t, session, "job_update", map[string]any{"job_id": job.ID, "idempotency_key": "correction", "expected_revision": 2, "status": "blocked", "progress": map[string]any{"next": "Next", "evidence": []string{}}}), &correction)

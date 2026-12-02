@@ -88,7 +88,7 @@ func (s *Store) ScopeWithLifetime(r *http.Request, permission string, lifetime c
 	if err = s.authorize(r.Context(), s.db, scope, permission); err != nil {
 		return Scope{}, err
 	}
-	s.observeWorkerContact(lifetime, scope)
+	scope.workerContact = s.observeWorkerContact(lifetime, scope)
 	return scope, nil
 }
 

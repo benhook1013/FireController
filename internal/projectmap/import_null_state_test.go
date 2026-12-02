@@ -1,6 +1,7 @@
 package projectmap_test
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -177,6 +178,17 @@ func TestMapImportOversizedCapturedEntryHistoryReturnsSafeUnavailableWithoutWrit
 	if err := f.validate(); !errors.As(err, &failure) || failure.Code != "storage_unavailable" || failure.Status != 503 {
 		t.Errorf("captured entry snapshot lost domain classification: %v", err)
 	}
+	tx, err := f.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = projectmap.ValidateImportSnapshotForTest(t.Context(), tx)
+	if rollbackErr := tx.Rollback(); rollbackErr != nil {
+		t.Fatal(rollbackErr)
+	}
+	if !errors.As(err, &failure) || failure.Code != "storage_unavailable" || failure.Status != 503 {
+		t.Errorf("direct import snapshot check did not classify captured projection: %v", err)
+	}
 	w := f.call("GET", f.base()+"/"+id+"/history/1", f.reader, "", nil)
 	want := fmt.Sprintf("{\"error\":{\"code\":\"storage_unavailable\",\"message\":\"Stored project-map state is unavailable.\"},\"request_id\":%q}\n", w.Header().Get("X-Request-ID"))
 	if w.Code != 503 || w.Body.String() != want {
@@ -186,5 +198,49 @@ func TestMapImportOversizedCapturedEntryHistoryReturnsSafeUnavailableWithoutWrit
 	expect(t, f.call("GET", f.importPath()+"s/selected-history", f.admin, "", nil), 200)
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("inspection/read changed retained entry/import rows, receipts or events")
+	}
+}
+
+func TestMapImportSnapshotRequiresActorOnlyForWrittenRevisions(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "actor-first")
+	id := f.importRecord(1).Mappings[0].EntryID
+	next := doc.Entries[0].Entry
+	next.Description = "Manual edit by the project writer."
+	expect(t, f.call("PUT", f.base()+"/"+id, f.token, "actor-manual", map[string]any{"expected_revision": 1, "entry": next}), 200)
+	doc.Source.Snapshot = "actor-provenance"
+	doc.Entries[0].ExpectedRevision = 2
+	doc.Entries[0].Entry = next
+	if receipt := f.applyImport(f.previewImport(doc), "actor-provenance"); receipt.Updated != 0 || receipt.Unchanged != 1 {
+		t.Fatalf("expected provenance-only import: %+v", receipt)
+	}
+	doc.Source.Snapshot = "actor-update"
+	doc.Entries[0].Entry.Description = "Later change written by the import."
+	if receipt := f.applyImport(f.previewImport(doc), "actor-update"); receipt.Updated != 1 {
+		t.Fatalf("expected import-written replacement: %+v", receipt)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatalf("provenance-only import should preserve a different entry author: %v", err)
+	}
+	var writer string
+	if err := f.store.DB().QueryRow(`SELECT actor_id FROM project_map_entry_history WHERE entry_id=? AND revision=2`, id).Scan(&writer); err != nil {
+		t.Fatal(err)
+	}
+	for _, revision := range []int{1, 3} {
+		var original string
+		if err := f.store.DB().QueryRow(`SELECT actor_id FROM project_map_entry_history WHERE entry_id=? AND revision=?`, id, revision).Scan(&original); err != nil || original == writer {
+			t.Fatalf("fixture missing distinct author on revision %d: %v", revision, err)
+		}
+		if _, err := f.store.DB().Exec(`UPDATE project_map_entry_history SET actor_id=? WHERE entry_id=? AND revision=?`, writer, id, revision); err != nil {
+			t.Fatal(err)
+		}
+		var failure *core.Error
+		if err := f.validate(); !errors.As(err, &failure) || failure.Code != "storage_unavailable" {
+			t.Errorf("inconsistent import attribution on revision %d: %v", revision, err)
+		}
+		if _, err := f.store.DB().Exec(`UPDATE project_map_entry_history SET actor_id=? WHERE entry_id=? AND revision=?`, original, id, revision); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
