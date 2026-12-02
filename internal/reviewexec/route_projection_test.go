@@ -177,7 +177,20 @@ func TestRouteProjectionReceiverFailureRollsBackWholeMutation(t *testing.T) {
 	// A genuine projection identity conflict occurs after the receiving ledger
 	// write in the same transaction; every staged effect must roll back.
 	runID, version := projectionNativeVersion(t, f, snapshot, evidence.ID)
-	if _, err := f.store.DB().Exec(`UPDATE review_finding_versions SET source_finding_id='synthetic-wrong-identity' WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, attemptProject, runID, version); err != nil {
+	const wrongIdentity = "synthetic-wrong-identity"
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		// Install the canonical text parent first so the synthetic identity
+		// disagreement is between projection and evidence, not between tables.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO review_finding_texts(project_id,run_id,source_finding_id,text_revision,title,detail,severity)
+SELECT t.project_id,t.run_id,?,t.text_revision,t.title,t.detail,t.severity
+FROM review_finding_versions v JOIN review_finding_texts t
+ON (t.project_id,t.run_id,t.source_finding_id,t.text_revision)=(v.project_id,v.run_id,v.source_finding_id,v.text_revision)
+WHERE v.project_id=? AND v.run_id=? AND v.run_version_revision=? AND v.position=0`, wrongIdentity, attemptProject, runID, version); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE review_finding_versions SET source_finding_id=? WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, wrongIdentity, attemptProject, runID, version)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	before := routeProjectionDurableState(t, f, a)
