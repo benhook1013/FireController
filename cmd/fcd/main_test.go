@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/server"
 )
@@ -38,6 +39,43 @@ func (o *output) Write(data []byte) (int, error) {
 }
 func (o *output) String() string { o.Lock(); defer o.Unlock(); return o.data.String() }
 
+// These tests start with real on-disk startup migrations, not a ready-made
+// fixture. A race-instrumented cold boot can spend several seconds there
+// before emitting anything; use the default single-domain migration budget as
+// the test's total startup watchdog. HTTP readiness and shutdown keep their
+// independent, tighter checks.
+func awaitDaemonListening(t *testing.T, cancel context.CancelFunc, stdout, stderr *output, done <-chan int) map[string]string {
+	t.Helper()
+	start := time.Now()
+	watchdog := time.NewTimer(core.DefaultSchemaMigrationTimeout)
+	defer watchdog.Stop()
+	select {
+	case <-stdout.ready:
+	case code := <-done:
+		cancel()
+		t.Fatalf("daemon stopped before listening: code=%d diagnostics=%s", code, stderr.String())
+	case <-watchdog.C:
+		cancel()
+		select {
+		case code := <-done:
+			t.Fatalf("daemon did not announce listening after %s: canceled with code=%d diagnostics=%s", time.Since(start), code, stderr.String())
+		case <-time.After(6 * time.Second):
+			t.Fatalf("daemon did not announce listening and did not stop after cancellation: diagnostics=%s", stderr.String())
+		}
+	}
+	var started map[string]string
+	if err := json.Unmarshal([]byte(stdout.String()), &started); err != nil {
+		cancel()
+		t.Fatalf("invalid daemon listening event: %v", err)
+	}
+	if started["event"] != "listening" || started["address"] == "" || started["instance_id"] == "" {
+		cancel()
+		t.Fatal("daemon did not announce listening with a bound address and instance identity")
+	}
+	t.Logf("daemon announced listening after %s", time.Since(start))
+	return started
+}
+
 func TestExecutableBootIdentityAndGracefulRestart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private")
 	instance := ""
@@ -47,20 +85,7 @@ func TestExecutableBootIdentityAndGracefulRestart(t *testing.T) {
 		stderr := &output{ready: make(chan struct{})}
 		done := make(chan int, 1)
 		go func() { done <- run(ctx, []string{"--data-dir", dir, "--listen", listen}, stdout, stderr) }()
-		select {
-		case <-stdout.ready:
-		case code := <-done:
-			cancel()
-			t.Fatalf("startup stopped: code=%d diagnostics=%s", code, stderr.String())
-		case <-time.After(5 * time.Second):
-			cancel()
-			t.Fatal("startup deadline")
-		}
-		var started map[string]string
-		if err := json.Unmarshal([]byte(stdout.String()), &started); err != nil {
-			cancel()
-			t.Fatal(err)
-		}
+		started := awaitDaemonListening(t, cancel, stdout, stderr, done)
 		host, _, err := net.SplitHostPort(started["address"])
 		if err != nil || host != "127.0.0.1" {
 			cancel()
