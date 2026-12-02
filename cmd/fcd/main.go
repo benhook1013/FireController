@@ -72,6 +72,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	})
 	tokenFile := flags.String("github-token-file", "", "optional private GitHub credential file")
 	githubWebhookSecretFile := flags.String("github-webhook-secret-file", "", "optional private GitHub webhook secret file; enables signed observation hints")
+	mergeGateConfigPath := flags.String("merge-gate-config", "", "optional private GitHub App configuration for the review merge gate")
 	historyEnabled := flags.Bool("history-collection", false, "enable explicitly requested GitHub history collection")
 	cliParallel := flags.Int("review-cli-parallel", 2, "most CLI reviews one provider account may run at once (1-16); the observed allowance can lower it")
 	queueSortingWrites := flags.Bool("queue-sorting-writes", false, "allow project sorting writes only after compatible backup and rollback readers are qualified")
@@ -178,6 +179,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	var resolver server.RepositoryResolver
 	var historyProvider historycollect.Provider
 	var historyFingerprint string
+	var mergeGate mergeGateConfig
 	if !recovery.ProvidersHeld {
 		webhookSecret, err = loadGitHubWebhookSecret(*githubWebhookSecretFile)
 		if err != nil {
@@ -185,6 +187,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 			return 3
 		}
 		catalog, err = reviewruntime.LoadCatalog(*reviewCatalog)
+		if err != nil {
+			diagnosticError(stderr, err)
+			return 3
+		}
+		mergeGate, err = loadMergeGateConfig(*mergeGateConfigPath, *dataDir)
 		if err != nil {
 			diagnosticError(stderr, err)
 			return 3
@@ -290,6 +297,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnosticError(stderr, err)
 		return 3
 	}
+	mergeGateDone := startMergeGate(reviewCtx, mergeGate, execution, drivers, stderr)
+	defer func() {
+		cancelReviews()
+		if mergeGateDone != nil {
+			select {
+			case <-mergeGateDone:
+			case <-time.After(12 * time.Second):
+				diagnostic(stderr, "shutdown_failed", "The GitHub merge gate did not settle within the shutdown budget.")
+				exitCode = 3
+			}
+		}
+	}()
 	var retentionDone <-chan struct{}
 	if !recovery.ProvidersHeld {
 		retentionDone = retention.Run(reviewCtx, store, retentionConfig, func(report retention.Report) {
