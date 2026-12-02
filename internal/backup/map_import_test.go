@@ -84,6 +84,7 @@ func TestMapImportBundlePreservesProvenanceOmissionsAndPrivateState(t *testing.T
 		"sources":               `SELECT * FROM project_map_import_sources ORDER BY project_id,source_key`,
 		"source-history":        `SELECT * FROM project_map_import_history ORDER BY project_id,source_key,revision`,
 		"all-retained-bindings": `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`,
+		"historical-identities": `SELECT * FROM project_map_import_identities ORDER BY project_id,source_key,item_key`,
 		"current-map":           `SELECT * FROM project_map_entries ORDER BY project_id,id`,
 		"map-history":           `SELECT * FROM project_map_entry_history ORDER BY project_id,entry_id,revision`,
 		"private-jobs":          `SELECT * FROM jobs ORDER BY project_id,id`,
@@ -124,7 +125,7 @@ func TestMapImportBundlePreservesProvenanceOmissionsAndPrivateState(t *testing.T
 		}
 	}
 	var version, state string
-	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "3" {
+	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "4" {
 		t.Fatal("map schema version changed", version, err)
 	}
 	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='restore:state'`).Scan(&state); err != nil || state != "inactive" {
