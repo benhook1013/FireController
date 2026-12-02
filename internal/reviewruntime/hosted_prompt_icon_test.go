@@ -103,7 +103,9 @@ func TestRecoverHostedPromptUnknownFinishedInventoryStaysUncertainThenRecovers(t
 		t.Fatal("decorated prompt fixture missing")
 	}
 	end := strings.Index(review.Body[start:], "</summary>") + start + len("</summary>")
-	review.Body = review.Body[:start] + "<summary>Unknown review instructions</summary>" + review.Body[end:]
+	// An unknown block alone is layout; one carrying a finding marker that
+	// cannot be placed is unsupported inventory.
+	review.Body = review.Body[:start] + "<summary>Unknown review instructions</summary>\nA finding without a location.\n<!-- cr-comment:v1:ffffffffffffffffffffffff -->" + review.Body[end:]
 	inventory, err := reviewprovider.ExtractHostedFindings(reader.record.Snapshot, reader.record.Intent, reader.record.PostingActor, reader.record.ProviderActor, reader.record.EarliestPosting)
 	if err != nil || inventory.Complete || inventory.Reason != "summary_format_unsupported" || inventory.Publication.State != "attributed" || inventory.Publication.FinishedAt.IsZero() {
 		t.Fatal("fixture must isolate decoder refusal of an attributable finished publication", inventory, err)

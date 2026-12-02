@@ -455,6 +455,11 @@ func resolveSubmittedReviewBound(snapshot HostedPublicationSnapshot, result Host
 			run, count, selected, valid = parseSubmittedReviewKind(reviews[0].Body, intent.HeadSHA, true, false, true)
 			additionalOnly = valid
 		}
+		if !valid {
+			// Unknown layout: read the same facts structurally. A missing
+			// count (-1) leaves the attached roots as the inventory.
+			run, count, selected, valid = parseSubmittedReviewLoose(reviews[0].Body, intent.HeadSHA)
+		}
 		if !valid || count == 0 && !additionalOnly {
 			return result, false
 		}
@@ -544,7 +549,7 @@ func resolveSubmittedReviewBound(snapshot HostedPublicationSnapshot, result Host
 		if !splitSubmittedInlineCount(roots, count) {
 			return result, false
 		}
-	} else if !hostedInlineCountMatches(roots, count) {
+	} else if count >= 0 && !hostedInlineCountMatches(roots, count) {
 		return result, false
 	}
 	sort.Slice(roots, func(i, j int) bool { return roots[i].ID < roots[j].ID })

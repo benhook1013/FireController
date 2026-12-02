@@ -36,6 +36,10 @@ func TestHostedAdditionalIconsCannotHideUnknownInventory(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := hfNew(t, []string{hfInline(1)}, bad)
+			if layoutOnly("wrong label", "unknown attribute", "nonempty alt", "unknown source", "extra picture", "unknown wrapper")[name] {
+				requireLayoutTolerated(t, f.extract(t))
+				return
+			}
 			if f.extract(t).Complete {
 				t.Fatal("unknown inventory accepted")
 			}

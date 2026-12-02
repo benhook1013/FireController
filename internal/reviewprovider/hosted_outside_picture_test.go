@@ -70,6 +70,10 @@ func TestHostedOutsidePictureKeepsUnknownIconsAndInventoryGuardsClosed(t *testin
 			f := hfNew(t, []string{hfInline(1), hfInline(2), hfInline(3), hfInline(4)}, hfOutsideCategory(1, change(base)))
 			before, _ := json.Marshal(f.snapshot)
 			got := f.extract(t)
+			if layoutOnly("unknown_wrapper", "repeated_picture", "nonempty_alt", "wrong_scheme", "extra_attribute", "missing_title", "unbalanced_blockquote", "unclosed_picture")[name] {
+				requireLayoutTolerated(t, got)
+				return
+			}
 			if got.Complete || got.Reason == "finding_inventory_complete" || got.Publication.State != "attributed" {
 				t.Fatal("picture support bypassed unknown markup or source inventory guard", got.Reason)
 			}

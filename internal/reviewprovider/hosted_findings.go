@@ -62,6 +62,7 @@ type findingLine struct {
 	text                    string
 	countText               string // Rendered, comment-excluded text for contradictory count refusal only.
 	hidden, footer          bool
+	code                    bool // Hidden as quoted, fenced, indented or preformatted text, not as an HTML comment.
 }
 
 // findingLines interprets quoting without changing source byte offsets. Hidden
@@ -98,9 +99,9 @@ func findingLines(body string) ([]findingLine, bool) {
 			preText = findingPreStructuralText(trimmed)
 		}
 		if quote > 1 {
-			l.hidden = true
+			l.hidden, l.code = true, true
 		} else if fence != 0 {
-			l.hidden = true
+			l.hidden, l.code = true, true
 			n := 0
 			for n < len(trimmed) && trimmed[n] == fence {
 				n++
@@ -109,12 +110,12 @@ func findingLines(body string) ([]findingLine, bool) {
 				fence = 0
 			}
 		} else if indent > 3 || strings.HasPrefix(trimmed, "\t") {
-			l.hidden = true
+			l.hidden, l.code = true, true
 			if pre > 0 {
 				l.countText = submittedCountComment.ReplaceAllString(l.text, "")
 			}
 		} else if pre > 0 || findingPre.MatchString(preText) {
-			l.hidden = true
+			l.hidden, l.code = true, true
 			// HTML preformatted text is still rendered; keep it for count refusal.
 			l.countText = submittedCountComment.ReplaceAllString(l.text, "")
 			for _, tag := range findingPre.FindAllString(preText, -1) {
@@ -148,7 +149,7 @@ func findingLines(body string) ([]findingLine, bool) {
 			}
 			if n >= 3 {
 				fence, fenceLength, fenceQuote = trimmed[0], n, quote
-				l.hidden = true
+				l.hidden, l.code = true, true
 			}
 		}
 		if !l.hidden {
@@ -913,10 +914,52 @@ func (d *findingDecoder) followupOutside(body string, lines []findingLine, start
 	}
 }
 
+// summary decodes one review body. Known CodeRabbit layouts get the strict
+// decoder. When that decoder rejects the layout, the body falls back to its
+// fingerprint markers: every visible cr-comment marker must become one finding
+// with a file and line range, and text without markers is ignored. A
+// recognised category count still has to match its items. A layout change
+// therefore never makes an import incomplete by itself; only a marked finding
+// that cannot be read, or a known count that disagrees, does.
 func (d *findingDecoder) summary(review HostedReview, selected bool) {
 	if !selected && !strings.Contains(review.Body, "cr-comment") && !strings.Contains(review.Body, "Outside diff range comments") && !strings.Contains(review.Body, "Duplicate comments") && !strings.Contains(review.Body, "Additional comments") {
 		return
 	}
+	if !d.inventory.Complete {
+		d.strictSummary(review, selected)
+		return
+	}
+	found := len(d.inventory.Findings)
+	seen := make(map[string]bool, len(d.seen))
+	for key, value := range d.seen {
+		seen[key] = value
+	}
+	d.strictSummary(review, selected)
+	if d.inventory.Complete || !findingLayoutReason[d.inventory.Reason] {
+		return
+	}
+	// Retry from the pre-summary state. If the marker reading also fails,
+	// keep the strict result: its reason and pieces say more.
+	strict, strictSeen := *d.inventory, d.seen
+	d.inventory.Complete, d.inventory.Reason = true, ""
+	d.inventory.Findings = append([]HostedFinding(nil), strict.Findings[:found]...)
+	d.seen = seen
+	d.markedSummary(review)
+	if !d.inventory.Complete {
+		*d.inventory, d.seen = strict, strictSeen
+	}
+}
+
+// Reasons that only say the strict decoder did not recognise the layout.
+var findingLayoutReason = map[string]bool{
+	"summary_format_unsupported":  true,
+	"finding_format_unsupported":  true,
+	"finding_trailer_unsupported": true,
+	"finding_count_mismatch":      true,
+	"finding_location_invalid":    true,
+}
+
+func (d *findingDecoder) strictSummary(review HostedReview, selected bool) {
 	lines, sound := findingLines(review.Body)
 	if !sound {
 		d.fail("summary_format_unsupported")

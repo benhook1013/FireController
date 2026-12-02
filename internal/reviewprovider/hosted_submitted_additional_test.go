@@ -317,6 +317,17 @@ func TestHostedSubmittedAdditionalOnlyRejectsUnprovenBody(t *testing.T) {
 				t.Fatal("mutation did not alter fixture")
 			}
 			got := f.extract(t)
+			if layoutOnly("duplicate run", "unknown category", "unknown h6", "mixed duplicate category", "mixed outside category", "missing h6", "unknown metadata", "group range mismatch", "duplicate bare break", "unbalanced wrappers", "misplaced break", "missing title")[name] {
+				requireLayoutTolerated(t, got)
+				return
+			}
+			// The envelope is attributed; the disagreeing count alone blocks.
+			if layoutOnly("zero category", "duplicate category", "category overflow")[name] {
+				if got.Complete {
+					t.Fatal("disagreeing category count credited", got.Reason)
+				}
+				return
+			}
 			if got.Complete || got.Publication.State == "attributed" || got.Publication.SubmittedReview != nil || len(got.Findings) != 0 || !got.Publication.FinishedAt.IsZero() {
 				t.Fatalf("unproven body credited: state=%s reason=%s complete=%t findings=%d", got.Publication.State, got.Reason, got.Complete, len(got.Findings))
 			}

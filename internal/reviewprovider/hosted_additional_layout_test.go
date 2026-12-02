@@ -38,7 +38,7 @@ func TestHostedAdditionalLayoutWithoutPromptPreservesSourceAndScope(t *testing.T
 	}
 }
 
-func TestHostedAdditionalLayoutRetainsRefusalBoundaries(t *testing.T) {
+func TestHostedAdditionalLayoutToleratesPresentationChanges(t *testing.T) {
 	for name, mutate := range map[string]func(string) string{
 		"missing heading close": func(s string) string { return strings.Replace(s, "</h6>", "", 1) },
 		"heading attributes":    func(s string) string { return strings.Replace(s, "<h6>", `<h6 class="metadata">`, 1) },
@@ -67,6 +67,10 @@ func TestHostedAdditionalLayoutRetainsRefusalBoundaries(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f, _, _ := currentAdditionalLayoutFixture(t)
 			f.snapshot.Reviews[0].Body = mutate(f.snapshot.Reviews[0].Body)
+			if name != "count mismatch" && name != "visible count" {
+				requireLayoutTolerated(t, f.extract(t)) // presentation only
+				return
+			}
 			if got := f.extract(t); got.Complete {
 				t.Fatal("unsupported presentation supplied completed inventory")
 			}

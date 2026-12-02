@@ -30,7 +30,7 @@ func TestHostedFindingReviewInfoIconPreservesExactInventory(t *testing.T) {
 	}
 }
 
-func TestHostedFindingReviewInfoIconRejectsUnknownStructures(t *testing.T) {
+func TestHostedFindingReviewInfoIconToleratesUnknownStructures(t *testing.T) {
 	valid := syntheticReviewInfoIcon()
 	for name, header := range map[string]string{
 		"other label":          strings.Replace(valid, " Review info", " Review findings", 1),
@@ -45,9 +45,8 @@ func TestHostedFindingReviewInfoIconRejectsUnknownStructures(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := hfNew(t, []string{hfInline(1)}, "<details>\n"+header+"\nUnclassified source content.\n</details>")
-			if got := f.extract(t); got.Complete {
-				t.Fatal("unknown summary became complete", got)
-			}
+			// An unknown block without finding markers is layout, not inventory.
+			requireLayoutTolerated(t, f.extract(t))
 		})
 	}
 }

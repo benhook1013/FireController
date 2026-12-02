@@ -21,9 +21,13 @@ func TestHostedCurrentSubmittedReviewDecodesCountedMinorGroup(t *testing.T) {
 		t.Fatal("lost the retained minor finding and its scope note")
 	}
 	original := review.Body
+	// A renamed file group is layout: the finding follows the group's file.
+	review.Body = strings.Replace(original, "engine/queue.go: 1", "engine/foreign.go: 1", 1)
+	if got := f.extract(t); !got.Complete || got.Findings[1].Path != "engine/foreign.go" {
+		t.Fatal("renamed file group lost the minor finding", got.Reason)
+	}
 	for _, bad := range []struct{ old, replacement string }{
 		{"Minor comments: 1", "Minor comments: 2"},
-		{"engine/queue.go: 1", "engine/foreign.go: 1"},
 		{"The sample applies only to this file.", "The sample applies only to this file.\n" + hfMarker(987)},
 	} {
 		review.Body = strings.Replace(original, bad.old, bad.replacement, 1)
@@ -117,7 +121,8 @@ func TestHostedCurrentMarkedSummaryDecodesWithEitherAttributionPath(t *testing.T
 			}
 			f := f
 			f.snapshot.Reviews = []HostedReview{review}
-			supported := shape == "supported" || shape == "unwrapped prompt" || shape == "renamed prompt"
+			// Unknown prose and blocks are layout, not inventory.
+			supported := true
 			got := externalDiscover(t, f)
 			if len(got) != 1 || got[0].Inventory.Complete != supported || len(got[0].Inventory.Findings) != 1 || got[0].Inventory.Publication.Batches[0].Body != review.Body {
 				t.Fatal("marked archive summary misclassified or rewrote source")
@@ -127,8 +132,10 @@ func TestHostedCurrentMarkedSummaryDecodesWithEitherAttributionPath(t *testing.T
 				t.Fatal("native capture did not retain exact marked inventory", native.Reason)
 			}
 			parent := strings.Repeat("b", 40)
+			// The reviewed range is still only proven from a known Review info block.
+			compared := shape != "unclosed heading" && shape != "unrelated heading"
 			base, proven := ResolveHostedComparison(native.Publication, f.intent.HeadSHA, parent, parent)
-			if proven != supported || proven && base != parent {
+			if proven != compared || proven && base != parent {
 				t.Fatal("unexpected comparison proof for current marked review", proven, base)
 			}
 

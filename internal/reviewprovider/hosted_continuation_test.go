@@ -106,6 +106,10 @@ func TestHostedContinuationCannotSupplyMissingInventory(t *testing.T) {
 				f.snapshot.Reviews[1].Body = strings.Replace(f.snapshot.Reviews[1].Body, "**Review continued", "> **Review continued", 1)
 			}
 			got := f.extract(t)
+			if layoutOnly("first-batch-heading", "repeated-heading", "unknown-prose", "quoted-heading")[mode] {
+				requireLayoutTolerated(t, got)
+				return
+			}
 			if got.Complete {
 				t.Fatalf("%s unexpectedly complete", mode)
 			}

@@ -33,7 +33,7 @@ func TestHostedFindingPromptIconPreservesFullInventory(t *testing.T) {
 	}
 }
 
-func TestHostedFindingPromptIconRejectsUnknownShapes(t *testing.T) {
+func TestHostedFindingPromptIconToleratesUnknownShapes(t *testing.T) {
 	header := "<summary>" + standingTestPicture(true) + " Prompt to fix review comments</summary>"
 	for name, bad := range map[string]string{
 		"other label":          strings.Replace(header, "Prompt to fix review comments", "Review findings", 1),
@@ -46,9 +46,8 @@ func TestHostedFindingPromptIconRejectsUnknownShapes(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := hfNew(t, []string{hfInline(1)}, "<details>\n"+bad+"\nUnclassified content.\n</details>")
-			if got := f.extract(t); got.Complete {
-				t.Fatal("unknown prompt became trusted metadata", got)
-			}
+			// An unknown block without finding markers is layout, not inventory.
+			requireLayoutTolerated(t, f.extract(t))
 		})
 	}
 }

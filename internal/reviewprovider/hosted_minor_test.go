@@ -50,6 +50,10 @@ func TestHostedMinorInventoryRejectsMalformed(t *testing.T) {
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
+			if layoutOnly("negative count", "unbalanced layout", "missing severity", "invalid metadata", "unknown group", "missing marker")[name] {
+				requireLayoutTolerated(t, hfNew(t, nil, body).extract(t))
+				return
+			}
 			if got := hfNew(t, nil, body).extract(t); got.Complete {
 				t.Fatalf("credited malformed inventory: %+v", got)
 			}

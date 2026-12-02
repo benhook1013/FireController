@@ -94,7 +94,8 @@ func TestRecoverHostedCurrentSubmissionRetainsNativeSourceAndFailsClosed(t *test
 			if err != nil {
 				t.Fatal(err)
 			}
-			if mode != "complete" {
+			// The ignored-files count is prose; a mismatch alone is layout.
+			if mode != "complete" && mode != "ignored count mismatch" {
 				if got.State == "completed" || got.EvidenceID != "" || recoveryRuntimeCount(t, f, "review_execution_evidence") != 0 || recoveryRuntimeCount(t, f, "review_execution_reservations") != 1 {
 					t.Fatal("unsupported current envelope granted native completion", got)
 				}

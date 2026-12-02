@@ -14,7 +14,23 @@ func splitSubmittedReviews(reviews []HostedReview, head string) ([]HostedReview,
 	var firstScope, latestScope string
 	run, firstCount, selected, firstValid := parseSubmittedReviewScope(first.Body, head, true, false, false, &firstScope)
 	latestRun, count, _, latestValid := parseSubmittedReviewScope(latest.Body, head, true, false, false, &latestScope)
-	if !firstValid || !latestValid || run != latestRun || firstCount == 0 || count == 0 || firstScope != latestScope {
+	if !firstValid || !latestValid {
+		// Unknown layout: both parts must name the same run and file set.
+		var latestSelected map[string]bool
+		run, firstCount, selected, firstValid = parseSubmittedReviewLoose(first.Body, head)
+		latestRun, count, latestSelected, latestValid = parseSubmittedReviewLoose(latest.Body, head)
+		if !firstValid || !latestValid || len(selected) != len(latestSelected) {
+			return nil, "", 0, nil, nil, false
+		}
+		for path := range selected {
+			if !latestSelected[path] {
+				return nil, "", 0, nil, nil, false
+			}
+		}
+	} else if firstScope != latestScope {
+		return nil, "", 0, nil, nil, false
+	}
+	if run != latestRun || firstCount == 0 || count == 0 {
 		return nil, "", 0, nil, nil, false
 	}
 	old, okOld := splitSubmittedOutside(first, selected)
@@ -53,5 +69,5 @@ func splitSubmittedInlineCount(roots []ReviewComment, count int) bool {
 	for _, root := range roots {
 		decoder.inline(root)
 	}
-	return inventory.Complete && len(inventory.Findings) == count
+	return inventory.Complete && (count < 0 || len(inventory.Findings) == count)
 }

@@ -319,6 +319,10 @@ func TestHostedFindingUnsupportedMarkersCountsContextsAndTrailers(t *testing.T) 
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
+			if layoutOnly("outsideMissingTitle", "unquotedOutside", "unclosedDetails", "outsideTrailer")[name] {
+				requireLayoutTolerated(t, hfNew(t, c.roots, c.summary).extract(t))
+				return
+			}
 			got := hfWant(t, hfNew(t, c.roots, c.summary), false, c.pieces)
 			for _, finding := range got.Findings {
 				if finding.Path != "" && !validRepoPath(finding.Path) {
