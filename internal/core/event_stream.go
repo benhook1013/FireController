@@ -19,7 +19,7 @@ func (s *Store) streamMessageEvents(ctx context.Context, scope Scope, cursor str
 		return Fail("validation_failed", "Use a selected worker, snapshot cursor, limit 1-100 and stream callbacks.", 400)
 	}
 	return s.streamEvents(ctx, scope, cursor, messageFeed+scope.WorkerID,
-		messageTopic{project: scope.ProjectID, worker: scope.WorkerID, feed: messageFeed},
+		messageNotificationTopic(scope, len(includeAssignments) > 0 && includeAssignments[0]),
 		func(after int64) (streamEventPage, error) {
 			page, err := s.readMessageEvents(ctx, scope, after, limit, len(includeAssignments) > 0 && includeAssignments[0])
 			return streamEventPage{page.Cursor, page.HasMore, len(page.Items), func() error { return deliver(page) }}, err

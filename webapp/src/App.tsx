@@ -16,7 +16,14 @@ import {
   useSearchParams,
 } from 'react-router';
 import { queryOptions, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Api, ApiError, type BrowserSessionView, type BrowserProjectOption } from './api';
+import {
+  Api,
+  ApiError,
+  withBrowserCookieLock,
+  type BrowserCookieLease,
+  type BrowserSessionView,
+  type BrowserProjectOption,
+} from './api';
 import { WorkspaceContext, useWorkspace, signalFor, usePaging, Pager, ReadState, errorText } from './workspace';
 import type { Session } from './workspace';
 import { canonicalProjectLocation, projectAddress, projectHome, projectMatches } from './project-address';
@@ -110,9 +117,29 @@ export function browserProjectSwitchSafe(unresolved: number, root: Document = do
   );
 }
 
-export async function verifyProjectSwitch(source: Api, target: Api, selector: string, signal: AbortSignal) {
+export function verifyProjectSwitch(
+  source: Api,
+  target: Api,
+  selector: string,
+  signal: AbortSignal,
+  lease?: BrowserCookieLease,
+) {
+  return withBrowserCookieLock(
+    signal,
+    (held) => verifyProjectSwitchLocked(source, target, selector, signal, held),
+    lease,
+  );
+}
+
+async function verifyProjectSwitchLocked(
+  source: Api,
+  target: Api,
+  selector: string,
+  signal: AbortSignal,
+  lease: BrowserCookieLease,
+) {
   try {
-    await source.switchBrowserSession(target.projectId, selector, signal);
+    await source.switchBrowserSession(target.projectId, selector, signal, lease);
   } catch (error) {
     // Set-Cookie can succeed before its body is lost. Only normal resume can
     // recover that result; a definite refusal never initiates target reads.
@@ -298,25 +325,39 @@ function PrivateApp() {
       return;
     }
     setRestoring(true);
-    let adopted: BrowserSessionView;
     try {
-      adopted = await Api.adoptBrowserSession(project);
+      await withBrowserCookieLock(undefined, async (lease) => {
+        if (route.current.key !== routeKey || current.current || pending.current || signedOut.current) return;
+        const adopted = await Api.adoptBrowserSession(project, undefined, lease);
+        const binding: BrowserSessionBinding = {
+          version: 1,
+          projectID: adopted.project_id,
+          instanceID: adopted.instance_id,
+          sessionID: adopted.session_id,
+          expiresAt: adopted.expires_at,
+          selectedworkerID: '',
+        };
+        try {
+          if (route.current.key !== routeKey || current.current || pending.current || signedOut.current) return;
+          saved.current = binding;
+          setResumable(binding);
+          await connect(binding.projectID, undefined, binding);
+        } finally {
+          if (saved.current?.sessionID !== binding.sessionID) {
+            const cleanup = Api.resume(binding.projectID, binding.sessionID, binding.instanceID);
+            try {
+              await cleanup.endBrowserSession(undefined, false, lease);
+            } catch {
+              /* best-effort */
+            } finally {
+              cleanup.close();
+            }
+          }
+        }
+      });
     } catch {
       if (route.current.key === routeKey && !current.current && !pending.current) setRestoring(false);
-      return;
     }
-    if (route.current.key !== routeKey || current.current || pending.current) return;
-    const binding: BrowserSessionBinding = {
-      version: 1,
-      projectID: adopted.project_id,
-      instanceID: adopted.instance_id,
-      sessionID: adopted.session_id,
-      expiresAt: adopted.expires_at,
-      selectedworkerID: '',
-    };
-    saved.current = binding;
-    setResumable(binding);
-    void connect(binding.projectID, undefined, binding);
   }
   async function connect(projectId: string, token?: string, restored?: BrowserSessionBinding) {
     if (!restored) clear();
@@ -339,81 +380,99 @@ function PrivateApp() {
     setNotice('');
     const active = () =>
       pending.current === attempt && !controller.signal.aborted && route.current.key === attempt.routeKey;
-    try {
-      const project = await api.connect(controller.signal);
-      if (!active()) return;
-      if (!api.instanceId) throw new ApiError('invalid_response', 'The service identity is unavailable.');
-      let binding = restored;
-      if (binding) {
-        const verified = api.browserSession;
-        const refreshed = verified && renewedBrowserSessionBinding(binding, verified);
-        if (!refreshed) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
-        binding = refreshed;
-      }
-      if (!binding) {
-        const started = await api.startBrowserSession(controller.signal, true);
+    const connectAndAdopt = async (lease?: BrowserCookieLease) => {
+      try {
+        const project = await api.connect(controller.signal);
+        if (!active()) return;
+        if (!api.instanceId) throw new ApiError('invalid_response', 'The service identity is unavailable.');
+        let binding = restored;
+        if (binding) {
+          const verified = api.browserSession;
+          const refreshed = verified && renewedBrowserSessionBinding(binding, verified);
+          if (!refreshed) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
+          binding = refreshed;
+        }
+        if (!binding) {
+          const started = await api.startBrowserSession(controller.signal, true, lease);
+          if (!active()) return;
+          binding = {
+            version: 1,
+            projectID: started.project_id,
+            instanceID: started.instance_id,
+            sessionID: started.session_id,
+            expiresAt: started.expires_at,
+            selectedworkerID: '',
+          };
+        }
+        const presentationSnapshot = await api.presentation(controller.signal);
+        if (!active()) return;
+        const worker = binding.selectedworkerID
+          ? await restoredWorker(api, binding.selectedworkerID, controller.signal)
+          : null;
         if (!active()) return;
         binding = {
-          version: 1,
-          projectID: started.project_id,
-          instanceID: started.instance_id,
-          sessionID: started.session_id,
-          expiresAt: started.expires_at,
-          selectedworkerID: '',
+          ...binding,
+          ...(project.handle ? { projectHandle: project.handle } : {}),
+          selectedworkerID: worker?.id ?? '',
         };
+        if (!saveBrowserSession(binding))
+          throw new ApiError('browser_storage_unavailable', 'The browser session could not be retained safely.');
+        saved.current = binding;
+        setResumable(binding);
+        const next: Session = {
+          api,
+          project,
+          instanceId: api.instanceId!,
+          nonce: nonce(),
+          controller: new AbortController(),
+          projectController: controller,
+          presentationSnapshot,
+          worker,
+          binding,
+          actions: new BrowserActionMemory(),
+          renewalAttemptAt: restored ? undefined : performance.now(),
+        };
+        pending.current = null;
+        current.current = next;
+        appearanceAcceptor.current = createAppearanceAcceptor(
+          project.id,
+          () =>
+            current.current?.api === api &&
+            current.current?.projectController === controller &&
+            !controller.signal.aborted,
+          setAppearance,
+        );
+        appearanceAcceptor.current(presentationSnapshot.presentation);
+        setMetadataStatus('connecting');
+        setSession(next);
+        setConnecting(false);
+        setRestoring(false);
+        const destination = canonicalProjectLocation(project, route.current, attempt.projectId);
+        if (`${route.current.pathname}${route.current.search}${route.current.hash}` !== destination)
+          navigate(destination, { replace: true });
+      } catch (error) {
+        api.close();
+        if (pending.current === attempt) {
+          if (terminal(error)) clear(errorText(error));
+          else {
+            pending.current = null;
+            setConnecting(false);
+            setRestoring(false);
+            setNotice(errorText(error));
+          }
+        }
+      } finally {
+        if (!restored && current.current?.api !== api)
+          await api.endBrowserSession(undefined, false, lease).catch(() => {});
       }
-      const presentationSnapshot = await api.presentation(controller.signal);
-      if (!active()) return;
-      const worker = binding.selectedworkerID
-        ? await restoredWorker(api, binding.selectedworkerID, controller.signal)
-        : null;
-      if (!active()) return;
-      binding = {
-        ...binding,
-        ...(project.handle ? { projectHandle: project.handle } : {}),
-        selectedworkerID: worker?.id ?? '',
-      };
-      if (!saveBrowserSession(binding))
-        throw new ApiError('browser_storage_unavailable', 'The browser session could not be retained safely.');
-      saved.current = binding;
-      setResumable(binding);
-      const next: Session = {
-        api,
-        project,
-        instanceId: api.instanceId!,
-        nonce: nonce(),
-        controller: new AbortController(),
-        projectController: controller,
-        presentationSnapshot,
-        worker,
-        binding,
-        actions: new BrowserActionMemory(),
-        renewalAttemptAt: restored ? undefined : performance.now(),
-      };
-      pending.current = null;
-      current.current = next;
-      appearanceAcceptor.current = createAppearanceAcceptor(
-        project.id,
-        () =>
-          current.current?.api === api &&
-          current.current?.projectController === controller &&
-          !controller.signal.aborted,
-        setAppearance,
-      );
-      appearanceAcceptor.current(presentationSnapshot.presentation);
-      setMetadataStatus('connecting');
-      setSession(next);
-      setConnecting(false);
-      setRestoring(false);
-      const destination = canonicalProjectLocation(project, route.current, attempt.projectId);
-      if (`${route.current.pathname}${route.current.search}${route.current.hash}` !== destination)
-        navigate(destination, { replace: true });
-    } catch (error) {
-      if (!restored) void api.endBrowserSession().catch(() => {});
-      api.close();
-      if (pending.current === attempt) {
-        if (terminal(error)) clear(errorText(error));
-        else {
+    };
+    if (restored) await connectAndAdopt();
+    else {
+      try {
+        await withBrowserCookieLock(controller.signal, connectAndAdopt);
+      } catch (error) {
+        api.close();
+        if (pending.current === attempt) {
           pending.current = null;
           setConnecting(false);
           setRestoring(false);
@@ -450,74 +509,91 @@ function PrivateApp() {
       route.current.key === attempt.routeKey;
     let adopted = false;
     try {
-      const { project, presentationSnapshot } = await verifyProjectSwitch(old.api, api, selector, controller.signal);
-      if (!active()) return;
-      const verified = api.browserSession;
-      if (!verified) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
-      const binding: BrowserSessionBinding = {
-        version: 1,
-        projectID: project.id,
-        ...(project.handle ? { projectHandle: project.handle } : {}),
-        instanceID: old.instanceId,
-        sessionID: selector,
-        expiresAt: verified.expires_at,
-        selectedworkerID: '',
-      };
-      if (!saveBrowserSession(binding))
-        throw new ApiError('browser_storage_unavailable', 'The browser session could not be retained safely.');
-      forgetBrowserSession(old.binding);
-      const next: Session = {
-        api,
-        project,
-        instanceId: old.instanceId,
-        nonce: nonce(),
-        controller: new AbortController(),
-        projectController: controller,
-        presentationSnapshot,
-        worker: null,
-        binding,
-        actions: new BrowserActionMemory(),
-        renewalAttemptAt: performance.now(),
-      };
-      // No source worker, draft, query identity, route suffix, search or hash
-      // crosses the handoff. Late source callbacks lose their current owner.
-      switching.current = null;
-      current.current = next;
-      adopted = true;
-      saved.current = binding;
-      setResumable(binding);
-      old.controller.abort();
-      old.projectController.abort();
-      old.api.close();
-      void old.api.endBrowserSession().catch(() => {});
-      void queryClient.cancelQueries({ queryKey: ['fc', old.nonce] });
-      queryClient.removeQueries({ queryKey: ['fc', old.nonce] });
-      appearanceAcceptor.current = createAppearanceAcceptor(
-        project.id,
-        () => current.current?.api === api && !controller.signal.aborted,
-        setAppearance,
-      );
-      appearanceAcceptor.current(presentationSnapshot.presentation);
-      setMetadataStatus('connecting');
-      setSession(next);
-      setSwitchBusy(false);
-      setNotice('');
-      navigate(projectHome(project), { replace: true });
+      await withBrowserCookieLock(controller.signal, async (lease) => {
+        try {
+          const { project, presentationSnapshot } = await verifyProjectSwitch(
+            old.api,
+            api,
+            selector,
+            controller.signal,
+            lease,
+          );
+          if (!active()) return;
+          const verified = api.browserSession;
+          if (!verified) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
+          const binding: BrowserSessionBinding = {
+            version: 1,
+            projectID: project.id,
+            ...(project.handle ? { projectHandle: project.handle } : {}),
+            instanceID: old.instanceId,
+            sessionID: selector,
+            expiresAt: verified.expires_at,
+            selectedworkerID: '',
+          };
+          if (!saveBrowserSession(binding))
+            throw new ApiError('browser_storage_unavailable', 'The browser session could not be retained safely.');
+          forgetBrowserSession(old.binding);
+          const next: Session = {
+            api,
+            project,
+            instanceId: old.instanceId,
+            nonce: nonce(),
+            controller: new AbortController(),
+            projectController: controller,
+            presentationSnapshot,
+            worker: null,
+            binding,
+            actions: new BrowserActionMemory(),
+            renewalAttemptAt: performance.now(),
+          };
+          // No source worker, draft, query identity, route suffix, search or hash
+          // crosses the handoff. Late source callbacks lose their current owner.
+          switching.current = null;
+          current.current = next;
+          adopted = true;
+          saved.current = binding;
+          setResumable(binding);
+          old.controller.abort();
+          old.projectController.abort();
+          old.api.close();
+          void queryClient.cancelQueries({ queryKey: ['fc', old.nonce] });
+          queryClient.removeQueries({ queryKey: ['fc', old.nonce] });
+          appearanceAcceptor.current = createAppearanceAcceptor(
+            project.id,
+            () => current.current?.api === api && !controller.signal.aborted,
+            setAppearance,
+          );
+          appearanceAcceptor.current(presentationSnapshot.presentation);
+          setMetadataStatus('connecting');
+          setSession(next);
+          setSwitchBusy(false);
+          setNotice('');
+          navigate(projectHome(project), { replace: true });
+          await old.api.endBrowserSession(undefined, false, lease).catch(() => {});
+        } catch (error) {
+          // Target refusal is not a source-session logout. Keep the readable
+          // source and its cookie; any uncertain target is cleaned up below.
+          if (active())
+            setSwitchNotice(
+              terminal(error) || (error instanceof ApiError && error.status === 404)
+                ? 'This project is no longer available to this connection.'
+                : errorText(error),
+            );
+        } finally {
+          if (!adopted) {
+            controller.abort();
+            api.close();
+            await api.endBrowserSession(undefined, false, lease).catch(() => {});
+          }
+          if (switching.current === attempt) {
+            switching.current = null;
+            setSwitchBusy(false);
+          }
+        }
+      });
     } catch (error) {
-      // Target refusal is not a source-session logout. Keep the readable
-      // source and its cookie; any uncertain target is cleaned up below.
-      if (active())
-        setSwitchNotice(
-          terminal(error) || (error instanceof ApiError && error.status === 404)
-            ? 'This project is no longer available to this connection.'
-            : errorText(error),
-        );
-    } finally {
-      if (!adopted) {
-        controller.abort();
-        api.close();
-        void api.endBrowserSession().catch(() => {});
-      }
+      api.close();
+      if (active()) setSwitchNotice(errorText(error));
       if (switching.current === attempt) {
         switching.current = null;
         setSwitchBusy(false);

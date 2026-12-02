@@ -35,5 +35,24 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
 			return Fail("schema_unsupported", "A domain schema is newer than this service; use a compatible binary.", 500)
 		}
 	}
+	// A version stamp is insufficient when the retirement table has been
+	// omitted or replaced. Keep runtime startup aligned with backup validation.
+	var definition sql.NullString
+	err := conn.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
+        FROM sqlite_schema WHERE type='table' AND name='worker_retirements'
+        AND EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements')`).Scan(&definition)
+	if errors.Is(err, sql.ErrNoRows) {
+		var stamped bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements')`).Scan(&stamped); err != nil {
+			return storageError(err)
+		}
+		if stamped {
+			return Fail("schema_invalid", "The worker retirement schema is missing.", 500)
+		}
+	} else if err != nil {
+		return storageError(err)
+	} else if !definition.Valid || definition.String != workerRetirementsV1Table {
+		return Fail("schema_invalid", "The worker retirement schema layout is invalid.", 500)
+	}
 	return nil
 }

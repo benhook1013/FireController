@@ -184,7 +184,11 @@ func (s *Store) RenewBrowserSession(r *http.Request) (BrowserSession, *http.Cook
 	if err != nil {
 		return BrowserSession{}, nil, err
 	}
-	expires := time.Now().UTC().Truncate(time.Second).Add(browserSessionLifetime)
+	now := time.Now().UTC()
+	if !browserSessionExpiryValid(claims.ExpiresAt, now) {
+		return BrowserSession{}, nil, Fail("unauthorized", "The browser session has expired; connect again.", 401)
+	}
+	expires := now.Truncate(time.Second).Add(browserSessionLifetime)
 	claims.ExpiresAt = expires.Unix()
 	cookie := browserSessionCookie(r, claims.SessionID)
 	cookie.Value, err = s.browserSessionCodec().Encode(cookie.Name, claims)

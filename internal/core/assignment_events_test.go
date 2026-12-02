@@ -79,3 +79,41 @@ func TestAssignmentEventsWakeActiveStreamAndReplayOnlySelectedSuffix(t *testing.
 		t.Fatal("enabling assignments credited an already-consumed suffix", advanced, err)
 	}
 }
+
+func TestAssignmentNotificationDoesNotWakeMessageOnlyWaiter(t *testing.T) {
+	s, scope, _ := streamFixture(t)
+	plain, releasePlain, err := s.addEventWaiter(scope, messageNotificationTopic(scope, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releasePlain()
+	opted, releaseOpted, err := s.addEventWaiter(scope, messageNotificationTopic(scope, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseOpted()
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "only-opted", false)
+	select {
+	case <-opted.ready:
+	default:
+		t.Fatal("assignment-aware subscription did not receive commit")
+	}
+	select {
+	case <-plain.ready:
+		t.Fatal("assignment woke the message-only stream")
+	default:
+	}
+	_, err = s.Mutate(t.Context(), scope, Mutation{Operation: "test.message", Target: "ordinary", Key: "ordinary", Request: "ordinary"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		return map[string]string{"id": "ordinary"}, AppendEvent(ctx, tx, scope, "message.sent", "ordinary", 1, map[string]string{"recipient_worker_id": scope.WorkerID})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []*messageWaiter{plain, opted} {
+		select {
+		case <-w.ready:
+		default:
+			t.Fatal("ordinary message failed to wake a recipient mode")
+		}
+	}
+}

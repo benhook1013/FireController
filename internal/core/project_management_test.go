@@ -149,3 +149,43 @@ func TestAdministrationMigrationChecksBothVersionsBeforeChangingSchema(t *testin
 		})
 	}
 }
+
+func TestCurrentAdministrationMigrationStillChecksCompanionVersion(t *testing.T) {
+	for _, target := range []string{"project_management", "worker_retirements"} {
+		t.Run(target, func(t *testing.T) {
+			s, err := Open(t.Context(), filepath.Join(t.TempDir(), "private"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			companion, ensure := "worker_retirements", s.ensureProjectManagement
+			if target == "worker_retirements" {
+				companion, ensure = "project_management", s.ensureWorkerRetirements
+			}
+			if _, err := s.DB().Exec("UPDATE metadata SET value='2' WHERE key=?", "schema:"+companion); err != nil {
+				t.Fatal(err)
+			}
+			browserCoreCode(t, ensure(t.Context()), "schema_unsupported")
+		})
+	}
+}
+
+func TestAdministrationStartupRejectsMissingRetirementTableAtCurrentVersion(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	s, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec("DROP TABLE worker_retirements"); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(t.Context(), dir)
+	if reopened != nil {
+		reopened.Close()
+	}
+	browserCoreCode(t, err, "schema_invalid")
+}

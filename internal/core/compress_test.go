@@ -124,3 +124,46 @@ func TestWriteJSONRefusesResponsesOverTheServiceCeiling(t *testing.T) {
 		t.Fatalf("response = %d %s", recorder.Code, recorder.Body.String()[:min(200, recorder.Body.Len())])
 	}
 }
+
+func TestCompressJSONPreservesRepresentationSemantics(t *testing.T) {
+	for _, test := range []struct {
+		name, method, tag, contentRange string
+		status                          int
+		compressed                      bool
+	}{
+		{"partial", http.MethodGet, "", "bytes 0-1/20", 206, false},
+		{"range-header", http.MethodGet, "", "bytes 0-1/20", 200, false},
+		{"strong", http.MethodGet, `"identity-tag"`, "", 200, false},
+		{"weak", http.MethodGet, `W/"logical-tag"`, "", 200, true},
+		{"head", http.MethodHead, "", "", 200, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := CompressJSON(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "2")
+				if test.tag != "" {
+					w.Header().Set("ETag", test.tag)
+				}
+				if test.contentRange != "" {
+					w.Header().Set("Content-Range", test.contentRange)
+				}
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, "{}")
+			}))
+			r := httptest.NewRequest(test.method, "/", nil)
+			r.Header.Set("Accept-Encoding", "gzip")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			headers := w.Result().Header
+			if (headers.Get("Content-Encoding") == "gzip") != test.compressed || (headers.Get("Vary") == "Accept-Encoding") != test.compressed || headers.Get("ETag") != test.tag || headers.Get("Content-Range") != test.contentRange {
+				t.Fatal(headers)
+			}
+			if test.method == http.MethodHead && w.Body.Len() != 0 {
+				t.Fatal("HEAD emitted a body")
+			}
+			if !test.compressed && (w.Body.String() != "{}" || headers.Get("Content-Length") != "2") {
+				t.Fatal("identity representation changed")
+			}
+		})
+	}
+}

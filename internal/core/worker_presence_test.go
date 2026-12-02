@@ -663,3 +663,39 @@ func TestWorkerPresenceSkipsUnboundedAttachment(t *testing.T) {
 		t.Fatal("recorded an attachment with no end")
 	}
 }
+
+func TestWorkerPresenceSameKeyRegistrationsAreBoundedAndStoppedOnClose(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scope, err := s.Scope(presenceRequest(ctx, presenceID(1), strings.Repeat("a", 32)), "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range workerContactRegistrationLimit + 25 {
+		s.observeWorkerContact(ctx, scope)
+	}
+	observed := presenceRead(t, s, reader, presenceID(1))
+	if observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactRegistrationLimit {
+		t.Fatal("same-key contacts bypassed registration cap or complete projection", observed)
+	}
+	p := &s.workerContact
+	p.mu.Lock()
+	var stops []func() bool
+	for reg := range p.registrations {
+		stops = append(stops, reg.stop)
+	}
+	if len(stops) != workerContactRegistrationLimit {
+		t.Error("outstanding registration cap was not applied", len(stops))
+	}
+	p.mu.Unlock()
+	s.closeWorkerContact()
+	for _, stop := range stops {
+		if stop() {
+			t.Fatal("shutdown retained a callback on a live caller context")
+		}
+	}
+	if len(p.registrations) != 0 || len(p.entries) != 0 {
+		t.Fatal("shutdown retained contact state")
+	}
+}

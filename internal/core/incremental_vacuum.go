@@ -32,8 +32,12 @@ func (s *Store) EnsureIncrementalVacuum(ctx context.Context) error {
 	if _, err = conn.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
 		return storageError(err)
 	}
-	if _, err = conn.ExecContext(ctx, "VACUUM"); err != nil {
-		return storageError(err)
+	// FULL already has the pointer maps that INCREMENTAL needs.
+	// Only NONE needs to rebuild the database to install them.
+	if mode == 0 {
+		if _, err = conn.ExecContext(ctx, "VACUUM"); err != nil {
+			return storageError(err)
+		}
 	}
 	if err = conn.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&mode); err != nil {
 		return storageError(err)

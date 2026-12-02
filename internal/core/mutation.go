@@ -196,12 +196,17 @@ func AppendEvent(ctx context.Context, tx *sql.Tx, scope Scope, eventType, resour
 		if projectEventType(eventType) {
 			changes.topics[messageTopic{project: scope.ProjectID, feed: projectFeed}] = struct{}{}
 		}
-		if eventType == "message.sent" || eventType == "message.seen" || eventType == "message.acknowledged" || eventType == "job.assigned" || eventType == "job.unassigned" {
+		assignment := eventType == "job.assigned" || eventType == "job.unassigned"
+		if assignment || eventType == "message.sent" || eventType == "message.seen" || eventType == "message.acknowledged" {
 			var recipient struct {
 				Worker string `json:"recipient_worker_id"`
 			}
 			if json.Unmarshal(data, &recipient) == nil && recipient.Worker != "" {
-				changes.topics[messageTopic{project: scope.ProjectID, worker: recipient.Worker, feed: messageFeed}] = struct{}{}
+				target := Scope{ProjectID: scope.ProjectID, WorkerID: recipient.Worker}
+				changes.topics[messageNotificationTopic(target, true)] = struct{}{}
+				if !assignment {
+					changes.topics[messageNotificationTopic(target, false)] = struct{}{}
+				}
 			}
 		}
 	}

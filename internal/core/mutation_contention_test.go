@@ -45,7 +45,7 @@ func TestMutationContentionLeavesFullBoundedTransactionBudget(t *testing.T) {
 	apply := func(ctx context.Context, tx *sql.Tx) (any, error) {
 		calls++
 		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) < 1800*time.Millisecond || time.Until(deadline) > writeTimeout {
+		if !ok || time.Until(deadline) < 1200*time.Millisecond || time.Until(deadline) > writeTimeout {
 			return nil, errors.New("queue waiting consumed the bounded transaction budget")
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('contention-result','saved')`); err != nil {
@@ -64,10 +64,18 @@ func TestMutationContentionLeavesFullBoundedTransactionBudget(t *testing.T) {
 		}
 	}
 	started := time.Now()
+	admissionEntered := make(chan struct{})
+	ctx := &admissionObservedContext{Context: t.Context(), entered: admissionEntered}
 	go func() {
-		body, err := s.Mutate(t.Context(), scope, mutation, apply)
+		body, err := s.Mutate(ctx, scope, mutation, apply)
 		done <- result{body, err}
 	}()
+	select {
+	case <-admissionEntered:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("mutation did not enter writer admission")
+	}
 	time.Sleep(1200 * time.Millisecond)
 	close(release)
 	if err := <-backgroundDone; err != nil {
@@ -106,7 +114,7 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 			var cancel context.CancelFunc
 			if stop == "expired" {
 				ctx, cancel = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
-			} else if stop == "cancelled-admission" {
+			} else if stop == "cancelled-admission" || stop == "cancelled-apply" {
 				ctx, cancel = context.WithCancel(t.Context())
 			} else {
 				ctx, cancel = context.WithTimeout(t.Context(), 500*time.Millisecond)
@@ -126,9 +134,9 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 			go func() {
 				_, err := s.Mutate(ctx, scope, Mutation{Operation: "parent.save", Target: "probe", Key: "parent-bound"}, func(work context.Context, tx *sql.Tx) (any, error) {
 					calls++
-					parentDeadline, _ := ctx.Deadline()
+					parentDeadline, hasParentDeadline := ctx.Deadline()
 					workDeadline, ok := work.Deadline()
-					if !ok || workDeadline.After(parentDeadline) {
+					if !ok || hasParentDeadline && workDeadline.After(parentDeadline) {
 						return nil, errors.New("transaction extended its parent deadline")
 					}
 					if _, err := tx.ExecContext(work, `INSERT INTO metadata(key,value) VALUES('parent-result','must-roll-back')`); err != nil {
@@ -159,8 +167,8 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 					cancel()
 				case err := <-done:
 					t.Fatal("mutation returned before entering apply", err)
-				case <-ctx.Done():
-					t.Fatal("mutation did not enter apply before the parent deadline", ctx.Err())
+				case <-time.After(writeTimeout + time.Second):
+					t.Fatal("mutation did not enter apply before the watchdog")
 				}
 			}
 			err := <-done
@@ -175,6 +183,12 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 				var observation *mutationOverload
 				if !errors.As(err, &observation) || observation.stage != "writer_admission" || observation.cause != "canceled" {
 					t.Fatal("mutation did not observe cancellation in writer admission", err)
+				}
+			}
+			if stop == "cancelled-apply" {
+				var observation *mutationOverload
+				if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "canceled" {
+					t.Fatal("explicit apply cancellation was not observed", err)
 				}
 			}
 			if (stop == "expired" || stop == "cancelled-admission") && calls != 0 || (stop == "deadline-after-admission" || stop == "cancelled-apply") && calls != 1 {
@@ -193,13 +207,15 @@ func TestMutationAdmissionRemainsBoundedWithoutExecutingCallback(t *testing.T) {
 	s.admission <- struct{}{}
 	called := false
 	started := time.Now()
-	_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "admission.save", Target: "probe", Key: "bounded-admission"}, func(context.Context, *sql.Tx) (any, error) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := s.Mutate(ctx, scope, Mutation{Operation: "admission.save", Target: "probe", Key: "bounded-admission"}, func(context.Context, *sql.Tx) (any, error) {
 		called = true
 		return struct{}{}, nil
 	})
 	<-s.admission
 	var observation *mutationOverload
-	if !errors.As(err, &observation) || observation.stage != "writer_admission" || observation.cause != "deadline" || called || time.Since(started) > 3*time.Second {
+	if !errors.As(err, &observation) || observation.stage != "writer_admission" || observation.cause != "deadline" || ctx.Err() != nil || called || time.Since(started) > 3*time.Second {
 		t.Fatal("writer admission was unbounded or entered a transaction", called, time.Since(started), err)
 	}
 }

@@ -153,6 +153,60 @@ export class ApiError extends Error {
   }
 }
 
+// The named lock is scoped by the browser to this origin, across documents.
+// An already-held lease is explicit: independent calls in the same tab must
+// wait just like calls from another tab.
+export interface BrowserCookieLease {
+  readonly browserCookieLease: unique symbol;
+}
+const activeCookieLeases = new WeakSet<BrowserCookieLease>();
+const cookieLockName = 'firecontroller:browser-session-cookie';
+
+export function withBrowserCookieLock<T>(
+  signal: AbortSignal | undefined,
+  callback: (lease: BrowserCookieLease) => Promise<T>,
+  lease?: BrowserCookieLease,
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(new ApiError('cancelled', 'The browser session operation was cancelled.'));
+  if (lease && activeCookieLeases.has(lease)) return callback(lease);
+  const operate = async () => {
+    const acquired = {} as BrowserCookieLease;
+    activeCookieLeases.add(acquired);
+    try {
+      return await callback(acquired);
+    } finally {
+      activeCookieLeases.delete(acquired);
+    }
+  };
+  // Node unit clients have no browser cookie jar. Every actual browser must
+  // coordinate through Web Locks; never substitute tab-local storage or a
+  // lock which other documents cannot see.
+  if (typeof window === 'undefined') return operate();
+  if (!navigator.locks?.request)
+    return Promise.reject(
+      new ApiError(
+        'browser_lock_unavailable',
+        'Open the service in a secure browser that supports Web Locks to change browser sign-in.',
+      ),
+    );
+  // Queue admission has its own bounded wait. It must not cancel a lease
+  // already held or truncate the running operation's own transport budget.
+  const queued = requestBudget([signal], 10000);
+  return navigator.locks
+    .request(cookieLockName, { mode: 'exclusive', signal: queued.signal }, () => {
+      queued.close();
+      return operate();
+    })
+    .catch((error: unknown) => {
+      if (signal?.aborted && !(error instanceof ApiError))
+        throw new ApiError('cancelled', 'The browser session operation was cancelled.');
+      if (queued.expired() && !(error instanceof ApiError))
+        throw new ApiError('timeout', 'Another tab is still changing browser sign-in.');
+      throw error;
+    })
+    .finally(queued.close);
+}
+
 export interface BrowserCapabilities {
   allow_writes: boolean;
   can_edit_presentation: boolean;
@@ -921,7 +975,16 @@ export class Api {
     }
   }
 
-  async startBrowserSession(signal?: AbortSignal, projectSwitching = false): Promise<BrowserSessionView> {
+  startBrowserSession(
+    signal?: AbortSignal,
+    projectSwitching = false,
+    lease?: BrowserCookieLease,
+  ): Promise<BrowserSessionView> {
+    const lifetime = signal ? AbortSignal.any([signal, this.session.signal]) : this.session.signal;
+    return withBrowserCookieLock(lifetime, () => this.startBrowserSessionLocked(signal, projectSwitching), lease);
+  }
+
+  private async startBrowserSessionLocked(signal?: AbortSignal, projectSwitching = false): Promise<BrowserSessionView> {
     this.ensureOpen();
     if (!this.verifiedInstanceId || !this.token || this.browserSessionID || this.pendingBrowserSessionID)
       throw new ApiError('not_connected', 'Verify the project credential before starting a browser session.');
@@ -968,7 +1031,12 @@ export class Api {
   // Issuing a target cookie never replaces this source binding. The caller
   // retains its fresh selector even after a lost response, then verifies the
   // cookie with Api.resume before handing off routes or removing the source.
-  async switchBrowserSession(projectID: string, sessionID: string, signal?: AbortSignal): Promise<BrowserSessionView> {
+  async switchBrowserSession(
+    projectID: string,
+    sessionID: string,
+    signal?: AbortSignal,
+    lease?: BrowserCookieLease,
+  ): Promise<BrowserSessionView> {
     this.ensureOpen();
     if (!this.browserSessionID || !this.verifiedInstanceId)
       throw new ApiError('not_connected', 'Verify the browser session before switching projects.');
@@ -981,7 +1049,25 @@ export class Api {
       throw new ApiError('invalid_request', 'Select a project from this connection.');
     if (this.switching) throw new ApiError('invalid_request', 'A project switch is already in progress.');
     this.switching = true;
-    const instance = this.verifiedInstanceId;
+    try {
+      const lifetime = signal ? AbortSignal.any([signal, this.session.signal]) : this.session.signal;
+      return await withBrowserCookieLock(
+        lifetime,
+        () => this.switchBrowserSessionLocked(projectID, sessionID, signal),
+        lease,
+      );
+    } finally {
+      this.switching = false;
+    }
+  }
+
+  private async switchBrowserSessionLocked(
+    projectID: string,
+    sessionID: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserSessionView> {
+    const instance = this.verifiedInstanceId!;
+    /* keep request and decode inside the same cookie lease */
     const budget = requestBudget([signal, this.session.signal], 5000);
     let dispatched = false,
       knownRefusal = false;
@@ -1011,13 +1097,23 @@ export class Api {
       throw new ApiError(failure.code, failure.message, failure.status, dispatched && !knownRefusal);
     } finally {
       budget.close();
-      this.switching = false;
     }
   }
 
   // Opens this tab from the browser-wide sign-in carried by existing session
   // cookies. The returned selector is new; expiry and access are copied.
-  static async adoptBrowserSession(project: string | undefined, signal?: AbortSignal): Promise<BrowserSessionView> {
+  static adoptBrowserSession(
+    project: string | undefined,
+    signal?: AbortSignal,
+    lease?: BrowserCookieLease,
+  ): Promise<BrowserSessionView> {
+    return withBrowserCookieLock(signal, () => this.adoptBrowserSessionLocked(project, signal), lease);
+  }
+
+  private static async adoptBrowserSessionLocked(
+    project: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<BrowserSessionView> {
     if (project !== undefined && !sessionIdentity(project))
       throw new ApiError('invalid_request', 'Select a valid project.');
     const selector = newSessionID();
@@ -1054,7 +1150,11 @@ export class Api {
     }
   }
 
-  async endBrowserSession(signal?: AbortSignal, everywhere = false): Promise<void> {
+  endBrowserSession(signal?: AbortSignal, everywhere = false, lease?: BrowserCookieLease): Promise<void> {
+    return withBrowserCookieLock(signal, () => this.endBrowserSessionLocked(signal, everywhere), lease);
+  }
+
+  private async endBrowserSessionLocked(signal?: AbortSignal, everywhere = false): Promise<void> {
     const selector = this.browserSessionID ?? this.pendingBrowserSessionID;
     if (!selector) return;
     const budget = requestBudget([signal], 5000);
@@ -1097,7 +1197,8 @@ export class Api {
     if (!this.browserSessionID || !this.verifiedInstanceId)
       return Promise.reject(new ApiError('not_connected', 'Verify the browser session before renewing it.'));
     if (this.renewal) return this.renewal;
-    const pending = this.renewSession(signal).finally(() => {
+    const lifetime = signal ? AbortSignal.any([signal, this.session.signal]) : this.session.signal;
+    const pending = withBrowserCookieLock(lifetime, () => this.renewSession(signal)).finally(() => {
       if (this.renewal === pending) this.renewal = undefined;
     });
     this.renewal = pending;

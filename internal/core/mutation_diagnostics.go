@@ -21,23 +21,48 @@ type mutationOverload struct {
 func (e *mutationOverload) Error() string { return e.err.Error() }
 func (e *mutationOverload) Unwrap() error { return e.err }
 
+type classifiedStorageOverload struct {
+	err   error
+	cause string
+}
+
+func (e *classifiedStorageOverload) Error() string { return e.err.Error() }
+func (e *classifiedStorageOverload) Unwrap() error { return e.err }
+
+func classifyStorageOverload(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	}
+	var stored *classifiedStorageOverload
+	if errors.As(err, &stored) {
+		return stored.cause
+	}
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) && (coded.Code()&255 == 5 || coded.Code()&255 == 6) {
+		return "sqlite_busy"
+	}
+	return "unknown"
+}
+
+var mutationOverloadLogs = make(chan string, 64)
+
+func init() {
+	go func() {
+		for entry := range mutationOverloadLogs {
+			log.Print(entry)
+		}
+	}()
+}
+
 func observeMutationOverload(err, cause error, stage string, elapsed, admission time.Duration) error {
 	var failure *Error
 	if !errors.As(err, &failure) || failure.Code != "overloaded" || failure.Status != 503 {
 		return err
 	}
-	class := "unknown"
-	switch {
-	case errors.Is(cause, context.DeadlineExceeded):
-		class = "deadline"
-	case errors.Is(cause, context.Canceled):
-		class = "canceled"
-	default:
-		var coded interface{ Code() int }
-		if errors.As(cause, &coded) && (coded.Code()&255 == 5 || coded.Code()&255 == 6) {
-			class = "sqlite_busy"
-		}
-	}
+	class := classifyStorageOverload(cause)
 	return &mutationOverload{err, stage, class, elapsed.Milliseconds(), admission.Milliseconds()}
 }
 
@@ -64,5 +89,9 @@ func logMutationOverload(err error, requestID string) {
 		AdmissionMS int64  `json:"admission_ms"`
 	}{"mutation_overloaded", requestID, observation.stage, observation.cause, observation.elapsed, observation.admission}
 	body, _ := json.Marshal(entry)
-	log.Print(string(body))
+	// Diagnostics are best-effort; a stalled sink cannot block refusal.
+	select {
+	case mutationOverloadLogs <- string(body):
+	default:
+	}
 }
