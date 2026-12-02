@@ -1,0 +1,121 @@
+package inbox
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/benhook1013/FireController/internal/core"
+)
+
+type preparedWorkReader struct {
+	tx                      *sql.Tx
+	graph, native, receipts int
+}
+
+func (r *preparedWorkReader) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	switch {
+	case strings.HasPrefix(query, "WITH RECURSIVE ancestry"):
+		r.graph++
+	case strings.HasPrefix(query, "SELECT sequence,conversation_id"):
+		r.native++
+	case strings.HasPrefix(query, "SELECT worker_id,seen"):
+		r.receipts++
+	}
+	return r.tx.QueryRowContext(ctx, query, args...)
+}
+
+func TestPreparedMessageBatchReusesAncestryAcrossOrdinaryChains(t *testing.T) {
+	ctx := t.Context()
+	store, err := core.Open(ctx, filepath.Join(t.TempDir(), "private"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := EnsureSchema(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		"INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p','Project',1,'example/project')",
+		"INSERT INTO workers(project_id,id,name) VALUES('p','alice','Alice'),('p','bob','Bob')",
+	} {
+		if _, err := store.DB().ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const n = 6
+	items := make([]PreparedMessage, n)
+	for i := range items {
+		items[i] = PreparedMessage{
+			SourceKey:      fmt.Sprintf("literal %d", i),
+			SenderWorkerID: "alice", RecipientWorkerID: "bob",
+			Body: "  Original <text> 雪\n", CreatedAt: "2024-02-03T04:05:06.123456789+13:00",
+		}
+		if i > 0 {
+			items[i].ReplyToSourceKey = items[i-1].SourceKey
+		}
+		if i%2 == 1 {
+			items[i].SenderWorkerID, items[i].RecipientWorkerID = items[i].RecipientWorkerID, items[i].SenderWorkerID
+		}
+	}
+	id := func(i int) (string, string) {
+		if i == 0 {
+			return "m0", ""
+		}
+		return fmt.Sprintf("m%d", i), fmt.Sprintf("m%d", i-1)
+	}
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	fresh := NewPreparedMessageBatch(tx, "p")
+	freshReads := &preparedWorkReader{tx: tx}
+	fresh.reader = freshReads
+	for i, item := range items {
+		message, parent := id(i)
+		if err := fresh.Insert(ctx, message, "conversation", parent, item); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+	if freshReads.graph != 1 {
+		t.Fatalf("fresh recursive proofs=%d, want 1", freshReads.graph)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err = store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	retained := NewPreparedMessageBatch(tx, "p")
+	retainedReads := &preparedWorkReader{tx: tx}
+	retained.reader = retainedReads
+	for i, item := range items {
+		message, parent := id(i)
+		if err := retained.ValidateSnapshot(ctx, message, "conversation", parent, item); err != nil {
+			t.Fatalf("retained %d: %v", i, err)
+		}
+	}
+	if retainedReads.graph != 1 || retainedReads.native != n || retainedReads.receipts != n {
+		t.Fatalf("retained graph/native/receipt reads=%d/%d/%d, want 1/%d/%d",
+			retainedReads.graph, retainedReads.native, retainedReads.receipts, n, n)
+	}
+	unshared := &preparedWorkReader{tx: tx}
+	for i, item := range items {
+		message, parent := id(i)
+		if err := ValidatePreparedMessageSnapshot(ctx, unshared, "p", message, "conversation", parent, item); err != nil {
+			t.Fatalf("unshared retained %d: %v", i, err)
+		}
+	}
+	if unshared.graph != n || unshared.native != n || unshared.receipts != n {
+		t.Fatalf("unshared graph/native/receipt reads=%d/%d/%d, want %d/%d/%d",
+			unshared.graph, unshared.native, unshared.receipts, n, n, n)
+	}
+
+}
