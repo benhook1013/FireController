@@ -526,19 +526,14 @@ func (e *Engine) ListFindingRoutes(ctx context.Context, scope core.Scope, target
 // indexed invalidation until that route is validated by its owning mutation.
 func pendingIncomingRoutes(ctx context.Context, tx *sql.Tx, project string, pull int64) (int64, error) {
 	var dirty bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_route_policy_invalidations WHERE project_id=? AND target_pull_number=?)`, project, pull).Scan(&dirty); err != nil {
-		return 0, err
-	}
-	if dirty {
-		return 0, &automaticProjectStateError{routeStorageError()}
-	}
 	var pending int64
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM review_route_policy_facts WHERE project_id=? AND target_pull_number=? AND active=1 AND pending=1`, project, pull).Scan(&pending); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_route_policy_invalidations WHERE project_id=?1 AND target_pull_number=?2),
+		(SELECT count(*) FROM review_route_policy_facts WHERE project_id=?1 AND target_pull_number=?2 AND active=1 AND pending=1)`, project, pull).Scan(&dirty, &pending); err != nil {
 		return 0, err
 	}
 	// Browser JSON must preserve the exact count; this is a wire precision
 	// invariant, not a practical retained-route capacity or page-size limit.
-	if pending < 0 || pending > 1<<53-1 {
+	if dirty || pending < 0 || pending > 1<<53-1 {
 		return 0, &automaticProjectStateError{routeStorageError()}
 	}
 	return pending, nil

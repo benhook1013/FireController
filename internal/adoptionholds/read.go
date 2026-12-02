@@ -326,13 +326,17 @@ func ReadFacts(ctx context.Context, q Query, project string, number int64) (Fact
 }
 
 func readFactsIfPresent(ctx context.Context, q Query, project string, number int64, stopAtFirstOpen bool) (result Facts, resultErr error) {
+	return readFactsInDomain(ctx, q, project, number, stopAtFirstOpen, func() (bool, error) { return domainPresent(ctx, q) })
+}
+
+func readFactsInDomain(ctx context.Context, q Query, project string, number int64, stopAtFirstOpen bool, domain func() (bool, error)) (result Facts, resultErr error) {
 	started := time.Now()
 	stats := readCost{}
 	defer func() { observeReadCost(started, stats, resultErr) }()
 	if !identifier.MatchString(project) || !pull(number) {
 		return Facts{}, invalid()
 	}
-	present, err := domainPresent(ctx, q)
+	present, err := domain()
 	if err != nil {
 		return Facts{}, err
 	}
@@ -361,6 +365,29 @@ func retainedSourceReadError(err error) error {
 func HasOpen(ctx context.Context, q Query, project string, number int64) (bool, error) {
 	facts, err := readFactsIfPresent(ctx, q, project, number, true)
 	return facts.Open > facts.Unassigned, err
+}
+
+// OpenInSnapshot returns a reader for multiple pulls in the same SQL snapshot.
+// Validate the optional schema once. Each pull still validates its own retained
+// records, and callers must discard the reader at the end of the transaction.
+func OpenInSnapshot(q *sql.Tx, project string) func(context.Context, int64) (bool, error) {
+	var checked, present bool
+	var schemaErr error
+	return func(ctx context.Context, number int64) (bool, error) {
+		facts, err := readFactsInDomain(ctx, q, project, number, true, func() (bool, error) {
+			if !checked {
+				present, schemaErr = domainPresent(ctx, q)
+				if schemaErr == nil && present {
+					// A project with no targets has no per-PR facts to
+					// load or validate in this snapshot.
+					schemaErr = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_adoption_targets WHERE project_id=?)`, project).Scan(&present)
+				}
+				checked = true
+			}
+			return present, schemaErr
+		})
+		return facts.Open > facts.Unassigned, err
+	}
 }
 func (s *Service) Detail(ctx context.Context, scope core.Scope, id string) (m.Detail, error) {
 	var out m.Detail

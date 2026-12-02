@@ -443,6 +443,10 @@ func automaticHostedPendingPullChannel(ctx context.Context, tx *sql.Tx, project 
 }
 
 func (e *Engine) automaticPullSuppressed(ctx context.Context, tx *sql.Tx, r Run, plan *SourcePlan) (bool, error) {
+	if r.ID == "" {
+		// Lane diagnostics deliberately have no selection identity.
+		return false, nil
+	}
 	pull := plan.Pull.Number
 	var automatic bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE selection_id=? AND project_id=?)`, r.ID, r.ProjectID).Scan(&automatic); err != nil {
@@ -854,7 +858,7 @@ func (e *Engine) generateAutomaticProject(ctx context.Context, project, channel 
 			slog.WarnContext(ctx, "automatic review planning failed", "project_id", project, "channel", channel, "stage", stage, "reason", reason, "candidate_count", len(trace.candidates), "elapsed_ms", time.Since(started).Milliseconds())
 		}
 		// A busy writer must not turn an idle scheduler pass into a work-stopping wait.
-		telemetryCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		telemetryCtx, cancel := e.decisionHistoryContext(ctx)
 		defer cancel()
 		// Observation failure never authorizes or cancels scheduler work.
 		err := e.store.BackgroundWrite(telemetryCtx, func(ctx context.Context, tx *sql.Tx) error {

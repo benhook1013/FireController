@@ -38,7 +38,11 @@ func (e *Engine) queuedResponseHeaderBefore(w http.ResponseWriter, r *http.Reque
 	if state != "queued" {
 		return
 	}
-	deadline := time.Now().Add(queuedDiagnosticBudget)
+	budget := e.queuedHintBudget
+	if budget <= 0 {
+		budget = queuedDiagnosticBudget
+	}
+	deadline := time.Now().Add(budget)
 	if !responseDeadline.IsZero() {
 		// SetWriteDeadline bounds the socket, not the request context.
 		// Leave a separate window for encoding and writing the retained result.

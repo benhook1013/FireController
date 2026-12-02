@@ -15,6 +15,9 @@ import (
 
 func TestQueuedDiagnosticPastDueReservationPauseAndPrivacy(t *testing.T) {
 	f, a, in, now := queuedCooldown(t)
+	// This test checks the policy and HTTP projection when the optional read
+	// completes. The production response may omit a hint on deadline.
+	f.e.queuedHintBudget = 2 * time.Second
 	*now = in.Observation.RetryNotBefore.Add(time.Second)
 	f.configure(t, otherAttemptProject, "test-capability", 0, false)
 	foreign := f.start(t, otherAttemptProject, f.enqueue(t, otherAttemptProject, "foreign-busy", "hosted", 4, 1))
@@ -66,7 +69,7 @@ func TestQueuedDiagnosticPastDueReservationPauseAndPrivacy(t *testing.T) {
 	read("cooldown")
 	laterStatus = statusHTTP(t, f, later.ID, "", "wait=0")
 	if laterStatus.Code != 200 || laterStatus.Header().Get(queuedDiagnosticHeader) != "queue_order" {
-		t.Fatal("future earlier timer lost queue priority")
+		t.Fatalf("future earlier timer lost queue priority: HTTP %d, hint %q", laterStatus.Code, laterStatus.Header().Get(queuedDiagnosticHeader))
 	}
 	timerControl(t, f, a.OperationID, "pause", "diag-pause")
 	read("operation_paused")
@@ -85,6 +88,19 @@ func TestQueuedDiagnosticPastDueReservationPauseAndPrivacy(t *testing.T) {
 	}
 	timerControl(t, f, a.OperationID, "cancel", "diag-cancel")
 	read("")
+}
+
+func TestQueuedDiagnosticExpiredOptionalReadPreservesStatusBody(t *testing.T) {
+	f, a, _, _ := queuedCooldown(t)
+	normal := statusHTTP(t, f, a.OperationID, "", "wait=0")
+	if normal.Code != http.StatusOK || normal.Header().Get(queuedDiagnosticHeader) == "" {
+		t.Fatal(normal.Code, normal.Header(), normal.Body.String())
+	}
+	f.e.queuedHintBudget = time.Nanosecond
+	expired := statusHTTP(t, f, a.OperationID, "", "wait=0")
+	if expired.Code != http.StatusOK || expired.Header().Get(queuedDiagnosticHeader) != "" || expired.Body.String() != normal.Body.String() {
+		t.Fatal(expired.Code, expired.Header(), expired.Body.String())
+	}
 }
 
 func TestQueuedReservationSameProjectVerifiedBindingAndUnchangedBody(t *testing.T) {

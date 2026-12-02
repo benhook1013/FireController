@@ -1114,7 +1114,7 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 	if err == nil {
 		// The scheduler result is already committed. Diagnostic storage failure
 		// cannot roll back admission, source settlement, or the child operation.
-		telemetryCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		telemetryCtx, cancel := e.decisionHistoryContext(ctx)
 		historyErr := e.store.BackgroundWrite(telemetryCtx, func(ctx context.Context, tx *sql.Tx) error {
 			var state, reason string
 			var selected int64

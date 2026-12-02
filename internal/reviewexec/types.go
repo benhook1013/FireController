@@ -131,6 +131,8 @@ type Engine struct {
 	restartEndsCLI             bool
 	cliParallelLimit           int64
 	decisionOmissions          decisionOmissionBuffer
+	decisionHistoryBudget      time.Duration
+	queuedHintBudget           time.Duration
 	selection                  selectionBudgets
 	hostedRetainedDecoder      HostedRetainedDecoder
 	sourceReadGroups           map[string]string

@@ -21,6 +21,12 @@ func (f evaluatedFront) holdsPull(number int64) bool {
 }
 
 func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, policy Policy) (evaluatedFront, error) {
+	return e.evaluateFrontPlanWithObligations(ctx, q, r, repo, plan, policy, func(ctx context.Context, number int64) error {
+		return requireSourceObligationsClear(ctx, q, r.ProjectID, number)
+	})
+}
+
+func (e *Engine) evaluateFrontPlanWithObligations(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, policy Policy, requireClear func(context.Context, int64) error) (evaluatedFront, error) {
 	if plan.schedulingPaused {
 		control, err := readPullScheduling(ctx, q, r.ProjectID, plan.Pull.Number)
 		if err != nil {
@@ -37,7 +43,7 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 	if plan.SourceReason != "" {
 		return evaluatedFront{state: "held", reason: plan.SourceReason, plan: plan}, nil
 	}
-	if err := requireSourceObligationsClear(ctx, q, r.ProjectID, plan.Pull.Number); err != nil {
+	if err := requireClear(ctx, plan.Pull.Number); err != nil {
 		var failure *core.Error
 		if errors.As(err, &failure) {
 			switch failure.Code {

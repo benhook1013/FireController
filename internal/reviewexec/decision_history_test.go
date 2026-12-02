@@ -78,6 +78,9 @@ func TestDecisionTraceCapturesRealCandidateReplacement(t *testing.T) {
 
 func TestSelectionDecisionHistoryRealSettlementAndReadIsolation(t *testing.T) {
 	f := selectionFixture(t)
+	// Best-effort telemetry may be dropped under load. This case exercises
+	// the committed record and its isolation, independent of the live budget.
+	f.e.decisionHistoryBudget = 2 * time.Second
 	receipt, _ := selectionEnqueue(t, f, "history-selected", "cli", nil)
 	selectionNext(t, f, &refreshTestReader{})
 	scope := selectionScope(t, f, attemptProject, f.reader, "read")
@@ -112,6 +115,7 @@ func TestDecisionOmissionBufferBoundedAndScoped(t *testing.T) {
 
 func TestDecisionHistoryStorageFailureDoesNotBlockSelection(t *testing.T) {
 	f := selectionFixture(t)
+	f.e.decisionHistoryBudget = 2 * time.Second // Exercise the trigger, not telemetry expiry.
 	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_decision_history BEFORE INSERT ON review_selection_decision_history BEGIN SELECT RAISE(ABORT,'history-only failure'); END`); err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/benhook1013/FireController/internal/adoptionholds"
 	"github.com/benhook1013/FireController/internal/core"
 )
 
@@ -132,20 +133,14 @@ func (e *Engine) readLaneDiagnostic(ctx context.Context, scope core.Scope, chann
 		// An empty selection identity deliberately does not impersonate an automatic
 		// intent. This diagnostic describes local evidence/dependency facts only.
 		r := Run{ProjectID: scope.ProjectID, Channel: channel}
-		// Every local fact belongs to this same read transaction. Reuse ancestor
-		// evaluations so a full queue of siblings does not repeat thousands of SQL
-		// reads under the bounded Store.Read deadline. This cache never survives the
-		// request and is not used by selection or admission.
-		local := map[int64]evaluatedFront{}
+		// Check the optional carried-obligation schema once in this snapshot.
+		// Candidate evaluation retains the same hold order and input validation.
+		openObligations := adoptionholds.OpenInSnapshot(tx, scope.ProjectID)
+		requireClear := func(ctx context.Context, number int64) error {
+			return requireNoSourceObligations(openObligations(ctx, number))
+		}
 		evaluate := func(plan *SourcePlan) (evaluatedFront, error) {
-			if state, ok := local[plan.Pull.Number]; ok {
-				return state, nil
-			}
-			state, err := e.evaluateFrontPlan(ctx, tx, r, repository, plan, policy.Policy)
-			if err == nil {
-				local[plan.Pull.Number] = state
-			}
-			return state, err
+			return e.evaluateFrontPlanWithObligations(ctx, tx, r, repository, plan, policy.Policy, requireClear)
 		}
 		for _, number := range c.Queue {
 			item := LaneCandidateDiagnostic{PullNumber: number, LocalState: "unknown", LocalReason: "source_not_observed"}

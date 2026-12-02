@@ -13,6 +13,10 @@ import (
 // changing comparison coverage. Imported bodies never enter compact outcomes.
 func requireSourceObligationsClear(ctx context.Context, tx *sql.Tx, project string, pull int64) error {
 	pending, err := adoptionholds.HasOpen(ctx, tx, project, pull)
+	return requireNoSourceObligations(pending, err)
+}
+
+func requireNoSourceObligations(pending bool, err error) error {
 	if err != nil {
 		return sourceObligationReadError(err)
 	}

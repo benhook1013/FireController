@@ -16,6 +16,16 @@ import (
 // This is bounded operational telemetry, never admission authority or review evidence.
 const decisionHistoryLimit = 256
 const decisionHistoryDays = 7
+const decisionHistoryWriteBudget = 10 * time.Millisecond
+
+func (e *Engine) decisionHistoryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	budget := e.decisionHistoryBudget
+	if budget <= 0 {
+		budget = decisionHistoryWriteBudget
+	}
+	return context.WithTimeout(ctx, budget)
+}
+
 const decisionCandidatesLimit = 100
 
 type SelectionCandidateDecision struct {
