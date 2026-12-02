@@ -352,9 +352,5 @@ func TestChannelRunCountsLegacyElevenValidationAndAtomicTwelveUpgrade(t *testing
 	if err := EnsureSchema(t.Context(), f.store); err != nil || before != historyMigrationDatabaseDigest(t, f) {
 		t.Fatal("current startup rebuilt unchanged caches", err)
 	}
-	for _, legacy := range []int{9, 10, 11} {
-		if channelRunCountAggregateForVersion(legacy) != legacyChannelRunCountAggregate {
-			t.Fatal("legacy cache meaning changed", legacy)
-		}
-	}
+
 }

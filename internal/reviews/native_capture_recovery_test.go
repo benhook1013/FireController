@@ -115,3 +115,40 @@ func TestNativeCLIProjectionRecoveryAbsentCurrentTargetConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeCLIProjectionRecoveryRetainsCurrentRunTotals(t *testing.T) {
+	f := newAPIFixture(t)
+	fallback := captureFallback()
+	complete := nativeRun("unrelated-complete")
+	mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Run: &fallback})
+	mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Run: &complete})
+	check := func(runs, incomplete int64, expected map[string]bool) {
+		t.Helper()
+		var detail PullResponse
+		nativeRead(t, f, "/pulls/1", &detail)
+		if detail.Pull.RunCount != runs || len(detail.Pull.RecentRuns) != len(expected) {
+			t.Fatalf("current summary has incorrect run count: %+v", detail.Pull)
+		}
+		for _, run := range detail.Pull.RecentRuns {
+			want, exists := expected[run.SourceRunID]
+			if !exists || run.Complete != want {
+				t.Fatalf("unexpected current run: %+v", run)
+			}
+			delete(expected, run.SourceRunID)
+		}
+		var recordedRuns, recordedIncomplete int64
+		err := f.store.DB().QueryRow(`SELECT run_count,incomplete_run_count FROM review_current_totals WHERE project_id=? AND pull_number=1`, f.project).Scan(&recordedRuns, &recordedIncomplete)
+		if err != nil || recordedRuns != runs || recordedIncomplete != incomplete {
+			t.Fatalf("stored totals runs=%d incomplete=%d, want %d/%d (%v)", recordedRuns, recordedIncomplete, runs, incomplete, err)
+		}
+	}
+	check(2, 1, map[string]bool{fallback.SourceRunID: false, complete.SourceRunID: true})
+	recovered := nativeUndecidedRun(fallback.SourceRunID, 1)
+	if _, err := applyCaptureRecovery(f, fallback, recovered); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 0, map[string]bool{fallback.SourceRunID: true, complete.SourceRunID: true})
+	added := nativeRun("distinct-append")
+	mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Run: &added})
+	check(3, 0, map[string]bool{fallback.SourceRunID: true, complete.SourceRunID: true, added.SourceRunID: true})
+}

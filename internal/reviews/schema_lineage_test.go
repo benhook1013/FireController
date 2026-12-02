@@ -3,11 +3,15 @@ package reviews
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"modernc.org/sqlite"
 )
 
 // Build each real predecessor from its migration sequence, not by merely
@@ -39,20 +43,7 @@ func lineageFixture(t *testing.T, lineage string, configureLegacy ...func(*apiFi
 	default:
 		t.Fatal("unknown fixture lineage")
 	}
-	backfill := func(ctx context.Context, conn *sql.Conn) error {
-		if err := backfillCurrentReviewIndexes(ctx, conn); err != nil {
-			return err
-		}
-		if lineage == "main10" || lineage == "slice11" {
-			for _, q := range completedChannelRunCountsMigrationSQL() {
-				if _, err := conn.ExecContext(ctx, q); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	if err := f.store.EnsureSchemaWithBackfill(t.Context(), "reviews", migrations, backfill); err != nil {
+	if err := f.store.EnsureSchemaWithBackfill(t.Context(), "reviews", migrations, backfillCurrentReviewIndexes); err != nil {
 		t.Fatal(err)
 	}
 	return f
@@ -139,16 +130,26 @@ func TestReviewSchemaLineagesConvergeWithoutChangingRetainedData(t *testing.T) {
 	}
 }
 
+var lineageFaultRegister sync.Once
+var lineageFaultReached atomic.Bool
+
 func TestReviewSchemaLineageRepairRollsBackWithPendingMigration(t *testing.T) {
+	lineageFaultRegister.Do(func() {
+		sqlite.MustRegisterScalarFunction("test_lineage_count_fault", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+			lineageFaultReached.Store(true)
+			return nil, nil
+		})
+	})
 	for _, lineage := range []string{"main10", "slice11"} {
 		t.Run(lineage, func(t *testing.T) {
 			f := lineageFixture(t, lineage)
-			if _, err := f.store.DB().Exec(`CREATE TRIGGER refuse_lineage_count_update BEFORE UPDATE ON review_current_totals BEGIN SELECT RAISE(ABORT,'fixture count migration failure'); END`); err != nil {
+			if _, err := f.store.DB().Exec(`CREATE TRIGGER refuse_lineage_count_update BEFORE UPDATE ON review_current_totals BEGIN SELECT test_lineage_count_fault(); SELECT RAISE(ABORT,'fixture count migration failure'); END`); err != nil {
 				t.Fatal(err)
 			}
 			before := historyMigrationDatabaseDigest(t, f)
-			if err := EnsureSchema(t.Context(), f.store); err == nil {
-				t.Fatal("expected pending migration failure")
+			lineageFaultReached.Store(false)
+			if err := EnsureSchema(t.Context(), f.store); err == nil || !lineageFaultReached.Load() {
+				t.Fatal("pending migration did not reach injected failure", err)
 			}
 			if historyMigrationDatabaseDigest(t, f) != before {
 				t.Fatal("compatibility repair or version metadata escaped rollback")
@@ -165,6 +166,10 @@ func TestReviewSchemaLineageUnknownShapesRefuseWithoutWrites(t *testing.T) {
 		{"changed-view", "main10", `DROP VIEW review_pulls; CREATE VIEW review_pulls AS SELECT 1 AS invalid`},
 		{"current-missing-discovery", "integrated12", `DROP INDEX review_run_versions_external_source`},
 		{"current-stamp-without-finding-text-split", "integrated13", `UPDATE metadata SET value='14' WHERE key='schema:reviews'`},
+		{"current-missing-run-view", "integrated14", `DROP VIEW review_runs`},
+		{"current-run-view-drift", "integrated14", `DROP VIEW review_runs; CREATE VIEW review_runs AS SELECT 1 AS invalid`},
+		{"v13-stamp-without-operational-proof", "integrated12", `UPDATE metadata SET value='13' WHERE key='schema:reviews'`},
+		{"v13-noncanonical-finding-view", "integrated13", `DROP VIEW review_findings; CREATE VIEW review_findings AS SELECT 1 AS invalid`},
 		{"current-finding-view-drift", "integrated14", `DROP VIEW review_findings; CREATE VIEW review_findings AS SELECT 1 AS invalid`},
 	}
 	for _, tc := range cases {
@@ -225,6 +230,10 @@ func TestReviewSchemaLineageUpgradesOriginalCompletedOnlyCounters(t *testing.T) 
 			}
 			if runs, completed := pullCounts(); runs != 1 || completed != 0 {
 				t.Fatal("legacy migration did not produce original completed-only counters", runs, completed)
+			}
+			digest := historyMigrationDatabaseDigest(t, f)
+			if err := ValidateCurrentSummaries(t.Context(), f.store.DB()); err != nil || historyMigrationDatabaseDigest(t, f) != digest {
+				t.Fatal("read-only validation rejected or changed original completed-only lineage", err)
 			}
 			before := metadataLegacyRows(t, f)
 			if err := EnsureSchema(t.Context(), f.store); err != nil {

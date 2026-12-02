@@ -9,6 +9,10 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
+func reviewSchemaDefinition(body string) string {
+	return strings.TrimSuffix(strings.TrimSpace(body), ";")
+}
+
 // Versions 10 and 11 were assigned independently by the released main/review
 // slices and the integrated development lineage. Recognize their exact physical
 // prerequisites before interpreting pending version numbers. Never rewind the
@@ -32,9 +36,8 @@ func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version i
 		if actualKind != kind {
 			return "", incompatible()
 		}
-		return strings.TrimSuffix(strings.TrimSpace(body), ";"), nil
+		return reviewSchemaDefinition(body), nil
 	}
-	canonical := func(body string) string { return strings.TrimSuffix(strings.TrimSpace(body), ";") }
 	pull, err := definition("review_pull_versions", "table")
 	if err != nil {
 		return err
@@ -43,8 +46,8 @@ func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version i
 	if err != nil {
 		return err
 	}
-	oldPull := pull == canonical(HistorySchemaSQLV10()[0]) && view == canonical(HistoryReadViewSQLV10()["review_pulls"])
-	selectedPull := pull == canonical(HistorySchemaSQL()[0]) && view == canonical(HistoryReadViewSQL()["review_pulls"])
+	oldPull := pull == reviewSchemaDefinition(HistorySchemaSQLV10()[0]) && view == reviewSchemaDefinition(HistoryReadViewSQLV10()["review_pulls"])
+	selectedPull := pull == reviewSchemaDefinition(HistorySchemaSQL()[0]) && view == reviewSchemaDefinition(HistoryReadViewSQL()["review_pulls"])
 	if !oldPull && !selectedPull {
 		return incompatible()
 	}
@@ -56,7 +59,7 @@ func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version i
 	if err != nil {
 		return err
 	}
-	frontier := table == canonical(ExternalHostedSchemaSQL()[0]) && index == canonical(ExternalHostedSchemaSQL()[1])
+	frontier := table == reviewSchemaDefinition(ExternalHostedSchemaSQL()[0]) && index == reviewSchemaDefinition(ExternalHostedSchemaSQL()[1])
 	absentFrontier := table == "" && index == ""
 	if !frontier && !absentFrontier {
 		return incompatible()
@@ -81,19 +84,36 @@ func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version i
 		if !frontier || !selectedPull {
 			return incompatible()
 		}
-		if version == 14 {
-			for _, object := range []struct{ name, kind, expected string }{
-				{"review_finding_texts", "table", findingTextTableSQL},
-				{"review_finding_versions", "table", findingVersionTableSQL},
-				{"review_findings", "view", HistoryReadViewSQL()["review_findings"]},
-			} {
-				actual, err := definition(object.name, object.kind)
-				if err != nil {
-					return err
+		type schemaObject struct{ name, kind, expected string }
+		var required []schemaObject
+		switch version {
+		case 13:
+			// The text split reads the retained operational proof column.
+			// Refuse a v12 shape stamped as v13 before applying any DDL.
+			for _, table := range HistorySchemaSQLV13() {
+				if strings.HasPrefix(table, "CREATE TABLE review_finding_versions ") {
+					required = append(required, schemaObject{"review_finding_versions", "table", table})
+					break
 				}
-				if actual != canonical(object.expected) {
-					return incompatible()
-				}
+			}
+			required = append(required, schemaObject{"review_findings", "view", HistoryReadViewSQLV13()["review_findings"]})
+		case 14:
+			required = append(required,
+				schemaObject{"review_finding_texts", "table", findingTextTableSQL},
+				schemaObject{"review_finding_versions", "table", findingVersionTableSQL},
+				schemaObject{"review_findings", "view", HistoryReadViewSQL()["review_findings"]},
+			)
+		}
+		if version >= 13 {
+			required = append(required, schemaObject{"review_runs", "view", HistoryReadViewSQL()["review_runs"]})
+		}
+		for _, object := range required {
+			actual, err := definition(object.name, object.kind)
+			if err != nil {
+				return err
+			}
+			if actual != reviewSchemaDefinition(object.expected) {
+				return incompatible()
 			}
 		}
 	default:

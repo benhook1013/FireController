@@ -3,9 +3,10 @@ package reviews
 import (
 	"context"
 	"database/sql"
-	"github.com/benhook1013/FireController/internal/core"
 	"strings"
 	"testing"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
@@ -36,19 +37,21 @@ func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
 			before := nativeSnapshotBytes(t, f, failed.ID)
 			run := nativeRun("recovered-evidence")
 			run.Channel = a.Channel
-			mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Run: &run})
+			requestedPull := nativePull(1)
+			if kind == "changed head" {
+				requestedPull.HeadSHA = strings.Repeat("f", 40)
+				run.HeadSHA, a.HeadSHA = requestedPull.HeadSHA, requestedPull.HeadSHA
+			}
+			mustNativePublish(t, f, NativePublication{Pull: requestedPull, Run: &run})
 			a.State = "completed"
 			a.Reason = ""
 			a.SourceRunID = run.SourceRunID
 			a.FinishedAt = "2026-01-01T00:03:00Z"
-			if kind == "changed head" {
-				a.HeadSHA = strings.Repeat("f", 40)
-			}
 			if kind == "changed trigger" {
 				a.TriggerID = "202"
 			}
 			err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-				p := NativePublication{Pull: nativePull(1), Attempt: &a}
+				p := NativePublication{Pull: requestedPull, Attempt: &a}
 				scope := core.Scope{ProjectID: f.project, PrincipalID: "synthetic-native-publisher"}
 				if kind == "ordinary" {
 					_, err := PublishNative(ctx, tx, scope, p)
@@ -57,11 +60,21 @@ func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
 				_, err := PublishRecoveredHostedAttempt(ctx, tx, scope, p)
 				return err
 			})
-			if kind == "qualified" && err != nil {
-				t.Fatal(err)
-			}
-			if kind != "qualified" && err == nil {
+			if kind == "qualified" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				var current AttemptsResponse
+				nativeRead(t, f, "/pulls/1/attempts", &current)
+				if len(current.Items) != 1 || current.Items[0].SourceAttemptID != a.SourceAttemptID ||
+					current.Items[0].State != "completed" || current.Items[0].SourceRunID != run.SourceRunID {
+					t.Fatalf("recovery did not publish the completed original attempt: %+v", current.Items)
+				}
+			} else if err == nil {
 				t.Fatal("unqualified terminal history reopened")
+			}
+			if kind == "changed head" {
+				nativeErrorCode(t, err, "observation_conflict")
 			}
 			if after := nativeSnapshotBytes(t, f, failed.ID); after != before {
 				t.Fatal("prior failed snapshot rewritten")
@@ -76,7 +89,7 @@ func TestRetainedHostedRecoveryTokenScope(t *testing.T) {
 	if !allowsRetainedHostedRecovery(ctx, "project", nativeSource, "failed", "hosted_finished_incomplete", "", a) {
 		t.Fatal("matching recovery denied")
 	}
-	for _, change := range []string{"project", "attempt", "evidence", "source", "old run", "state", "reason"} {
+	for _, change := range []string{"project", "attempt", "evidence", "source", "old run", "state", "reason", "channel", "new state"} {
 		project, source, state, reason, run := "project", nativeSource, "failed", "hosted_finished_incomplete", ""
 		copy := a
 		switch change {
@@ -94,6 +107,10 @@ func TestRetainedHostedRecoveryTokenScope(t *testing.T) {
 			state = "cancelled"
 		case "reason":
 			reason = "other_failure"
+		case "channel":
+			copy.Channel = "cli"
+		case "new state":
+			copy.State = "active"
 		}
 		if allowsRetainedHostedRecovery(ctx, project, source, state, reason, run, copy) {
 			t.Fatal("unscoped token", change)
