@@ -1,15 +1,19 @@
-.oauth-page .connect-card{max-width:640px}
+.oauth-page .connect-card{max-width:640px;padding:26px 32px 22px;border-left:1px solid var(--fc-surface_border,#d3c8bf)}
+.oauth-page .connect-card form{margin-top:0}
+.oauth-page .connect-card .eyebrow{margin-bottom:8px}
+.oauth-page .connect-card h2{margin-bottom:10px}
+.oauth-page .field-note{margin:14px 0 0}
 .oauth-page .connect-card h2{overflow-wrap:anywhere}
-.oauth-projects{border:0;padding:0;margin:22px 0 8px}
-.oauth-projects legend{font-size:.79rem;font-weight:700;color:var(--fc-surface_muted,#5e535d);margin-bottom:8px}
+.oauth-projects{border:0;padding:0;margin:18px 0 4px;min-width:0}
+.oauth-projects legend{padding:0;font-size:.79rem;font-weight:700;color:var(--fc-surface_muted,#5e535d);margin-bottom:8px}
 .oauth-project{padding:14px 0;border-top:1px solid var(--fc-surface_border,#ded8d0)}
 .oauth-page .oauth-project-name{display:flex;align-items:center;gap:10px;font-size:.95rem;margin:0;color:var(--fc-surface_text,#312c34)}
 .oauth-page .oauth-project-name input{width:auto;margin:0}
 .oauth-project-name small{font-size:.72rem}
-.oauth-project-options{display:flex;flex-wrap:wrap;gap:12px 18px;margin:10px 0 0 26px}
+.oauth-project-options{display:grid;grid-template-columns:repeat(2,minmax(0,220px));gap:12px 18px;margin:10px 0 0 26px}
 .oauth-page .oauth-project-options label{display:flex;flex-direction:column;gap:5px;margin:0;font-size:.74rem;font-weight:650;color:var(--fc-surface_muted,#5e535d)}
-.oauth-page .oauth-project-options select{min-width:170px;width:auto}
-.oauth-actions{display:flex;gap:8px;margin-top:20px}
+.oauth-page .oauth-project-options select{width:100%;min-width:0}
+.oauth-actions{display:flex;gap:8px;margin:16px 0 0}
 .oauth-actions button{margin:0}
 .oauth-button-link{display:inline-block;padding:9px 13px;margin-right:6px;border:1px solid var(--fc-canvas_border,#c8c7c4);border-radius:6px;font-size:.86rem;font-weight:650}
 .oauth-app-list>li{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;padding:16px 0;border-top:1px solid var(--fc-surface_border,#ded8d0)}
@@ -18,4 +22,4 @@
 .oauth-app-list ul li{padding:2px 0}
 .oauth-app-list>li>button{flex-shrink:0;margin:0}
 .header-utility-link{white-space:nowrap;font-size:.86rem;font-weight:650;color:var(--fc-header_text,#fff)}
-@media(max-width:650px){.oauth-project-options{margin-left:0}.oauth-page .oauth-project-options select{min-width:0;width:100%}.oauth-page .oauth-project-options label{flex:1 1 140px}.oauth-app-list>li{flex-direction:column}}
+@media(max-width:650px){.oauth-page .connect-card{padding:22px 20px 18px}.oauth-project-options{margin-left:0;grid-template-columns:repeat(2,minmax(0,1fr))}.oauth-app-list>li{flex-direction:column}}
