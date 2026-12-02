@@ -67,7 +67,7 @@ func TestControllerInboxBackupStillReadsWorkerOnlyVersionOne(t *testing.T) {
 	if _, err := Inspect(t.Context(), path); err != nil {
 		t.Fatal("historical inbox1 rejected", err)
 	}
-	if got := restoreRows(t, f.store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "2" {
+	if got := restoreRows(t, f.store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "3" {
 		t.Fatal("historical read migrated live source", got)
 	}
 	dest := filepath.Join(t.TempDir(), "old-restored")

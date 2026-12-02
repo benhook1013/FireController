@@ -124,6 +124,43 @@ func TestProjectMapVersionTwoBundleRemainsCanonical(t *testing.T) {
 	}
 }
 
+// Downgrade only the new additive table in this fixture to model an already
+// published v3 bundle. The sealed v3 state must not upgrade during inspection
+// or inactive restore, even though the installed map writer supports v4.
+func TestProjectMapVersionThreeBundleRemainsCanonicalWithoutIdentityTable(t *testing.T) {
+	f := mapImportRestoreFixture(t)
+	_, err := f.store.DB().Exec(`DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := restoreRows(t, f.store.DB(), `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`)
+	bundle := restoreBundle(t, f)
+	sealed := restoreTree(t, bundle.Path)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "restored")
+	if _, err := Restore(t.Context(), bundle.Path, target); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openSnapshot(t.Context(), filepath.Join(target, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version string
+	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "3" {
+		t.Fatal(version, err)
+	}
+	var count int
+	if err = db.QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_identities'`).Scan(&count); err != nil || count != 0 {
+		t.Fatal("v3 restore unexpectedly installed the identity table", count, err)
+	}
+	if !reflect.DeepEqual(before, restoreRows(t, db, `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`)) || !reflect.DeepEqual(sealed, restoreTree(t, bundle.Path)) {
+		t.Fatal("older backup changed")
+	}
+}
+
 func TestProjectMapEditorialBundleRetainsSectionsPositionsAndImportHistory(t *testing.T) {
 	f := mapImportRestoreFixture(t)
 	base := "/api/v1/projects/" + f.project + "/map/entries"
@@ -139,6 +176,7 @@ func TestProjectMapEditorialBundleRetainsSectionsPositionsAndImportHistory(t *te
 		"sources":    `SELECT * FROM project_map_import_sources ORDER BY project_id,source_key`,
 		"provenance": `SELECT * FROM project_map_import_history ORDER BY project_id,source_key,revision`,
 		"bindings":   `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`,
+		"identities": `SELECT * FROM project_map_import_identities ORDER BY project_id,source_key,item_key`,
 		"jobs":       `SELECT * FROM jobs ORDER BY project_id,id`,
 		"messages":   `SELECT * FROM inbox_messages ORDER BY sequence`,
 	}
@@ -166,7 +204,7 @@ func TestProjectMapEditorialBundleRetainsSectionsPositionsAndImportHistory(t *te
 		}
 	}
 	var version, state string
-	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "3" {
+	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "4" {
 		t.Fatal(version, err)
 	}
 	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='restore:state'`).Scan(&state); err != nil || state != "inactive" {
@@ -177,7 +215,7 @@ func TestProjectMapEditorialBundleRetainsSectionsPositionsAndImportHistory(t *te
 	}
 }
 
-func TestProjectMapEditorialBundleRejectsResealedVersionThreeSchemaDamage(t *testing.T) {
+func TestProjectMapEditorialBundleRejectsResealedEditorialSchemaDamage(t *testing.T) {
 	f, _, _ := mapRestoreFixture(t)
 	for name, change := range map[string]string{
 		"old-kind-check":          `PRAGMA writable_schema=ON;UPDATE sqlite_schema SET sql=replace(sql,'''workstream'',''return_point'',''section''','''workstream'',''return_point''') WHERE name='project_map_entries'`,
