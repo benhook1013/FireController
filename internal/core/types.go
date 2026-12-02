@@ -11,18 +11,19 @@ import (
 )
 
 type Scope struct {
-	connector      bool
-	PrincipalID    string
-	ProjectID      string
-	WorkerID       string
-	tokenHash      string
-	instanceID     string
-	admin          bool
-	readOnly       bool
-	expiresAt      time.Time
-	sessionProject string
-	sessionManage  bool
-	clientSession  string
+	connector        bool
+	activeAutomation bool
+	PrincipalID      string
+	ProjectID        string
+	WorkerID         string
+	tokenHash        string
+	instanceID       string
+	admin            bool
+	readOnly         bool
+	expiresAt        time.Time
+	sessionProject   string
+	sessionManage    bool
+	clientSession    string
 }
 
 type Mutation struct {
@@ -68,6 +69,11 @@ func WriteJSON(w http.ResponseWriter, status int, value any) {
 		WriteError(w, Fail("response_too_large", "The response exceeds the service response ceiling; request a smaller page.", 500))
 		return
 	}
+	writeJSONBytes(w, status, data)
+}
+
+// writeJSONBytes writes a pre-encoded response that its caller has bounded.
+func writeJSONBytes(w http.ResponseWriter, status int, data []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	if w.Header().Get("X-Request-ID") == "" {
@@ -88,9 +94,21 @@ func WriteError(w http.ResponseWriter, err error) {
 	if failure.bearerChallenge && w.Header().Get("WWW-Authenticate") == "" {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="FireController"`)
 	}
-	logMutationOverload(err, w.Header().Get("X-Request-ID"))
-	WriteJSON(w, failure.Status, struct {
+	type envelope struct {
 		Error     *Error `json:"error"`
 		RequestID string `json:"request_id"`
-	}{failure, w.Header().Get("X-Request-ID")})
+	}
+	requestID := w.Header().Get("X-Request-ID")
+	data, encodeErr := json.Marshal(envelope{failure, requestID})
+	status := failure.Status
+	if encodeErr != nil || len(data) >= MaxResponseBytes {
+		requestID = NewID("request")
+		w.Header().Set("X-Request-ID", requestID)
+		status = http.StatusInternalServerError
+		fallback := &Error{Code: "internal_error", Message: "The operation could not be completed.", Status: status}
+		// These values are fixed, apart from the fixed-length generated ID.
+		data, _ = json.Marshal(envelope{fallback, requestID})
+	}
+	logMutationOverload(err, requestID)
+	writeJSONBytes(w, status, data)
 }

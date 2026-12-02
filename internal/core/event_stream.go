@@ -67,6 +67,11 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 			if err != nil {
 				return err
 			}
+			// A busy stream may deliver pages without waiting for a heartbeat.
+			// Count successful non-empty deliveries, never attempted ones.
+			if page.count > 0 {
+				s.touchWorkerContact(scope)
+			}
 		}
 		initial = false
 		if page.hasMore {

@@ -10,9 +10,9 @@ import (
 )
 
 func (s *Store) ensureWorkerRetirements(ctx context.Context) error {
-	return s.EnsureSchema(ctx, "worker_retirements", []string{
+	return s.EnsureSchemaWithCompatibility(ctx, "worker_retirements", [][]string{{
 		`CREATE TABLE worker_retirements(project_id TEXT NOT NULL REFERENCES projects(id),worker_id TEXT NOT NULL,retired_at TEXT NOT NULL,actor_id TEXT NOT NULL,PRIMARY KEY(project_id,worker_id),FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id))`,
-	})
+	}}, checkAdministrationVersions, nil)
 }
 
 // CheckActiveWorker is for new coordination targets. CheckWorker and ordinary
@@ -21,8 +21,12 @@ func CheckActiveWorker(ctx context.Context, tx *sql.Tx, projectID, workerID stri
 	if err := CheckWorker(ctx, tx, projectID, workerID); err != nil {
 		return err
 	}
+	return checkWorkerNotRetired(ctx, tx, projectID, workerID)
+}
+
+func checkWorkerNotRetired(ctx context.Context, q querier, projectID, workerID string) error {
 	var retired bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM worker_retirements WHERE project_id=? AND worker_id=?)`, projectID, workerID).Scan(&retired); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM worker_retirements WHERE project_id=? AND worker_id=?)`, projectID, workerID).Scan(&retired); err != nil {
 		return storageError(err)
 	}
 	if retired {

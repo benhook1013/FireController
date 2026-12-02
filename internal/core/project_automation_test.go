@@ -194,6 +194,10 @@ func TestProjectAutomationScopeReauthorizesAtNormalStoreBoundaries(t *testing.T)
 		browserCoreCode(t, err, tc.code)
 		_, _, err = s.Replay(t.Context(), background, mutation)
 		browserCoreCode(t, err, tc.code)
+		fresh := mutation
+		fresh.Key = "fresh-automation-key"
+		_, err = s.Mutate(t.Context(), background, fresh, func(context.Context, *sql.Tx) (any, error) { called = true; return nil, nil })
+		browserCoreCode(t, err, tc.code)
 		if called {
 			t.Fatal("stale authorization entered a Store callback")
 		}

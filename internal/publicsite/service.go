@@ -292,7 +292,7 @@ func (s *Service) Apply(ctx context.Context, scope core.Scope, key string, input
 			return Receipt{r.revision, "unchanged"}, nil
 		}
 		var owner string
-		err = tx.QueryRowContext(ctx, `SELECT project_id FROM project_publications WHERE slug=? AND project_id<>?`, input.Manifest.Slug, scope.ProjectID).Scan(&owner)
+		err = tx.QueryRowContext(ctx, `SELECT project_id FROM project_publications WHERE slug=? AND project_id<>? UNION ALL SELECT project_id FROM project_handles WHERE handle=? AND project_id<>? LIMIT 1`, input.Manifest.Slug, scope.ProjectID, input.Manifest.Slug, scope.ProjectID).Scan(&owner)
 		if err == nil {
 			return nil, core.Fail("publication_slug_conflict", "The public slug is unavailable.", 409)
 		}

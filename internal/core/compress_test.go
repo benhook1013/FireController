@@ -49,17 +49,71 @@ func TestCompressJSONOnlyForGzipClientsAndJSON(t *testing.T) {
 
 	for _, encoding := range []string{"", "identity", "gzip;q=0", "*;q=0"} {
 		plain := get("/json", encoding)
-		if plain.Header().Get("Content-Encoding") != "" || !strings.Contains(plain.Body.String(), body) {
+		if plain.Result().Header.Get("Vary") != "Accept-Encoding" || plain.Header().Get("Content-Encoding") != "" || !strings.Contains(plain.Body.String(), body) {
 			t.Fatalf("%q: unexpected compression %v", encoding, plain.Header())
 		}
 	}
 	stream := get("/stream", "gzip")
-	if stream.Header().Get("Content-Encoding") != "" || stream.Body.String() != ": keepalive\n\n" || !stream.Flushed {
+	if stream.Header().Get("Vary") != "" || stream.Header().Get("Content-Encoding") != "" || stream.Body.String() != ": keepalive\n\n" || !stream.Flushed {
 		t.Fatalf("stream was altered: %v %q", stream.Header(), stream.Body.String())
 	}
 	failure := get("/error", "gzip")
 	if failure.Code != http.StatusNotFound || failure.Header().Get("Content-Encoding") != "gzip" {
 		t.Fatalf("error response = %d %v", failure.Code, failure.Header())
+	}
+}
+
+func TestCompressJSONCommitsFinalHeaders(t *testing.T) {
+	for _, step := range []string{"early hints", "flush first", "reset content"} {
+		t.Run(step, func(t *testing.T) {
+			const body = `{"ok":true}`
+			server := httptest.NewServer(CompressJSON(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch step {
+				case "early hints":
+					w.WriteHeader(http.StatusEarlyHints)
+				case "flush first":
+					if err := http.NewResponseController(w).Flush(); err != nil {
+						t.Error(err)
+						return
+					}
+				case "reset content":
+					w.WriteHeader(http.StatusResetContent)
+					return
+				}
+				_, _ = io.WriteString(w, body)
+			})))
+			defer server.Close()
+			request, err := http.NewRequest(http.MethodGet, server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Accept-Encoding", "gzip")
+			response, err := server.Client().Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if step == "reset content" {
+				raw, err := io.ReadAll(response.Body)
+				if err != nil || response.StatusCode != http.StatusResetContent || len(raw) != 0 || response.Header.Get("Content-Encoding") != "" {
+					t.Fatalf("reset response: status=%d headers=%v body=%q err=%v", response.StatusCode, response.Header, raw, err)
+				}
+				return
+			}
+			if response.StatusCode != http.StatusOK || response.Header.Get("Content-Encoding") != "gzip" {
+				t.Fatalf("response = %d %v", response.StatusCode, response.Header)
+			}
+			reader, err := gzip.NewReader(response.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			raw, err := io.ReadAll(reader)
+			if err != nil || string(raw) != body {
+				t.Fatalf("decoded JSON = %q, %v", raw, err)
+			}
+		})
 	}
 }
 

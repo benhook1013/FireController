@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -27,7 +28,13 @@ func TestMutationContentionLeavesFullBoundedTransactionBudget(t *testing.T) {
 			}
 		})
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case err := <-backgroundDone:
+		t.Fatal("background owner returned before entering", err)
+	case <-time.After(writeTimeout + time.Second):
+		t.Fatal("background owner did not enter")
+	}
 	type result struct {
 		body []byte
 		err  error
@@ -80,6 +87,17 @@ func TestMutationContentionLeavesFullBoundedTransactionBudget(t *testing.T) {
 	}
 }
 
+type admissionObservedContext struct {
+	context.Context
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (ctx *admissionObservedContext) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.entered) })
+	return ctx.Context.Done()
+}
+
 func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) {
 	for _, stop := range []string{"expired", "cancelled-admission", "deadline-after-admission", "cancelled-apply"} {
 		t.Run(stop, func(t *testing.T) {
@@ -88,12 +106,19 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 			var cancel context.CancelFunc
 			if stop == "expired" {
 				ctx, cancel = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+			} else if stop == "cancelled-admission" {
+				ctx, cancel = context.WithCancel(t.Context())
 			} else {
 				ctx, cancel = context.WithTimeout(t.Context(), 500*time.Millisecond)
 			}
 			defer cancel()
 			if stop == "cancelled-admission" || stop == "deadline-after-admission" {
 				s.admission <- struct{}{}
+			}
+			var admissionEntered chan struct{}
+			if stop == "cancelled-admission" {
+				admissionEntered = make(chan struct{})
+				ctx = &admissionObservedContext{Context: ctx, entered: admissionEntered}
 			}
 			entered := make(chan struct{})
 			var calls int
@@ -117,13 +142,26 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 			}()
 			switch stop {
 			case "cancelled-admission":
-				cancel()
+				select {
+				case <-admissionEntered:
+					cancel()
+				case err := <-done:
+					t.Fatal("mutation returned before setting up writer admission", err)
+				case <-time.After(time.Second):
+					t.Fatal("mutation did not reach writer admission")
+				}
 			case "deadline-after-admission":
 				time.Sleep(250 * time.Millisecond)
 				<-s.admission
 			case "cancelled-apply":
-				<-entered
-				cancel()
+				select {
+				case <-entered:
+					cancel()
+				case err := <-done:
+					t.Fatal("mutation returned before entering apply", err)
+				case <-ctx.Done():
+					t.Fatal("mutation did not enter apply before the parent deadline", ctx.Err())
+				}
 			}
 			err := <-done
 			if stop == "cancelled-admission" {
@@ -132,6 +170,12 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 			var failure *Error
 			if !errors.As(err, &failure) || failure.Code != "overloaded" {
 				t.Fatal("parent boundary lost its classified refusal", err)
+			}
+			if stop == "cancelled-admission" {
+				var observation *mutationOverload
+				if !errors.As(err, &observation) || observation.stage != "writer_admission" || observation.cause != "canceled" {
+					t.Fatal("mutation did not observe cancellation in writer admission", err)
+				}
 			}
 			if (stop == "expired" || stop == "cancelled-admission") && calls != 0 || (stop == "deadline-after-admission" || stop == "cancelled-apply") && calls != 1 {
 				t.Fatal("parent cancellation ran or skipped wrong transaction phase", stop, calls)

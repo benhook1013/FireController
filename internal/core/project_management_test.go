@@ -107,3 +107,45 @@ func TestProjectManagementMigrationPreservesExistingGrantsWithoutElevation(t *te
 		t.Fatal("management without read/write was stored")
 	}
 }
+
+func TestAdministrationMigrationChecksBothVersionsBeforeChangingSchema(t *testing.T) {
+	for _, first := range []string{"project_management", "worker_retirements"} {
+		t.Run(first, func(t *testing.T) {
+			s, err := Open(t.Context(), filepath.Join(t.TempDir(), "private"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			other, drop, table, ensure := "worker_retirements", "ALTER TABLE grants DROP COLUMN can_manage", "grants", s.ensureProjectManagement
+			if first == "worker_retirements" {
+				other, drop, table, ensure = "project_management", "DROP TABLE worker_retirements", "worker_retirements", s.ensureWorkerRetirements
+			}
+			if _, err := s.DB().Exec("DELETE FROM metadata WHERE key=?;"+drop, "schema:"+first); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.DB().Exec("UPDATE metadata SET value='2' WHERE key=?", "schema:"+other); err != nil {
+				t.Fatal(err)
+			}
+			count := func() int {
+				t.Helper()
+				var n int
+				query := "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name=?"
+				if first == "project_management" {
+					query = "SELECT count(*) FROM pragma_table_info(?) WHERE name='can_manage'"
+				}
+				if err := s.DB().QueryRow(query, table).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			if count() != 0 {
+				t.Fatal("fixture already has target schema")
+			}
+			browserCoreCode(t, ensure(t.Context()), "schema_unsupported")
+			var versionRows int
+			if err := s.DB().QueryRow("SELECT count(*) FROM metadata WHERE key=?", "schema:"+first).Scan(&versionRows); err != nil || versionRows != 0 || count() != 0 {
+				t.Fatalf("refusal changed the target schema or metadata: rows=%d err=%v", versionRows, err)
+			}
+		})
+	}
+}

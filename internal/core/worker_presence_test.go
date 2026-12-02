@@ -271,7 +271,7 @@ func TestWorkerPresenceReadBoundsAndCurrentMembership(t *testing.T) {
 
 func TestWorkerPresenceQuietStreamHeartbeatAndRevocation(t *testing.T) {
 	s, reader := workerPresenceFixture(t)
-	streamCtx, cancelStream := context.WithCancel(context.Background())
+	streamCtx, cancelStream := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelStream()
 	authCtx, cancelAuth := context.WithCancel(streamCtx)
 	scope, err := s.ScopeWithLifetime(presenceRequest(authCtx, presenceID(1), strings.Repeat("c", 32)), "read", streamCtx)
@@ -541,7 +541,7 @@ func TestWorkerPresenceGlobalCapacityAndShutdownRestart(t *testing.T) {
 
 func TestWorkerPresenceFailedTransportDoesNotTouch(t *testing.T) {
 	s, reader := workerPresenceFixture(t)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	scope, err := s.Scope(presenceRequest(ctx, presenceID(1), strings.Repeat("d", 32)), "read")
 	if err != nil {
@@ -604,5 +604,62 @@ func TestWorkerPresenceAuthenticatedPrincipalAndProjectKeys(t *testing.T) {
 	}
 	if before != presenceDurableHash(t, s) {
 		t.Fatal("principal/project observation changed durable state")
+	}
+}
+
+func TestWorkerPresenceBacklogDeliveryTouchesOnlyAfterSuccess(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	scope, err := s.Scope(presenceRequest(ctx, presenceID(1), strings.Repeat("d", 32)), "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"first", "second"} {
+		commitStreamEvent(t, s, scope, id)
+	}
+	before := presenceDurableHash(t, s)
+	initial := *presenceRead(t, s, reader, presenceID(1)).Items[0].LastSeenAt
+	rejected := errors.New("synthetic delivery failure")
+	var afterSuccess time.Time
+	count := 0
+	cursor := s.Cursor(scope, messageFeed+scope.WorkerID, "0")
+	err = s.streamMessageEvents(ctx, scope, cursor, 1, func(page EventPage) error {
+		count++
+		if len(page.Items) != 1 {
+			t.Fatalf("unexpected backlog page: %+v", page)
+		}
+		now := *presenceRead(t, s, reader, presenceID(1)).Items[0].LastSeenAt
+		if count == 1 {
+			if !now.Equal(initial) {
+				t.Fatal("first page counted before delivery")
+			}
+			return nil
+		}
+		afterSuccess = now
+		return rejected
+	}, func() error {
+		t.Error("backlog should not need a heartbeat")
+		return nil
+	}, time.Minute)
+	if !errors.Is(err, rejected) || count != 2 || !afterSuccess.After(initial) {
+		t.Fatalf("backlog failed to record exactly one successful delivery: %v, pages=%d", err, count)
+	}
+	if got := presenceRead(t, s, reader, presenceID(1)).Items[0]; !got.Attached || !got.LastSeenAt.Equal(afterSuccess) {
+		t.Fatal("failed delivery changed the latest contact")
+	}
+	if before != presenceDurableHash(t, s) {
+		t.Fatal("delivery contact changed durable state")
+	}
+}
+
+func TestWorkerPresenceSkipsUnboundedAttachment(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	request := presenceRequest(t.Context(), presenceID(1), strings.Repeat("d", 32))
+	if _, err := s.ScopeWithLifetime(request, "read", context.Background()); err != nil {
+		t.Fatal("unbounded lifetime changed coordination authorization", err)
+	}
+	if got := presenceRead(t, s, reader, presenceID(1)).Items[0]; got.Attached || got.LastSeenAt != nil {
+		t.Fatal("recorded an attachment with no end")
 	}
 }
