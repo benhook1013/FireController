@@ -80,16 +80,16 @@ func browserSessionCookie(r *http.Request, id string) *http.Cookie {
 }
 
 // CreateBrowserSession derives an attenuated encrypted transport session from a
-// current bearer credential, pinning its effective initial capabilities. It
+// current bearer credential with read-only capabilities. It
 // allocates no durable mutation or user receipt.
 func (s *Store) CreateBrowserSession(r *http.Request, id string) (BrowserSession, *http.Cookie, error) {
 	return s.CreateBrowserSessionWithProjectSwitching(r, id, false)
 }
 
 // CreateBrowserSessionWithProjectSwitching optionally freezes a bounded set of
-// currently readable projects and their independent initial browser ceilings.
+// currently readable projects without approving browser writes.
 func (s *Store) CreateBrowserSessionWithProjectSwitching(r *http.Request, id string, switching bool) (BrowserSession, *http.Cookie, error) {
-	return s.CreateBrowserSessionWithOptions(r, id, true, switching)
+	return s.CreateBrowserSessionWithOptions(r, id, false, switching)
 }
 
 // CreateBrowserSessionWithOptions pins explicitly requested browser capabilities.

@@ -52,7 +52,7 @@ func TestBrowserSessionRenewalOriginalCapabilityCeilingAndCurrentGrants(t *testi
 			r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 			r.Header.Set("X-FC-Instance", s.InstanceID())
 			id := strings.Repeat("a", 32)
-			_, cookie, err := s.CreateBrowserSession(r, id)
+			_, cookie, err := s.CreateBrowserSessionWithOptions(r, id, true, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -95,7 +95,7 @@ func TestBrowserSessionRenewalOriginalCapabilityCeilingAndCurrentGrants(t *testi
 				t.Fatal("renewed cookie cannot resume", current, err)
 			}
 			if kind != "admin-demoted" {
-				fresh, _, err := s.CreateBrowserSession(r, strings.Repeat("b", 32))
+				fresh, _, err := s.CreateBrowserSessionWithOptions(r, strings.Repeat("b", 32), true, false)
 				if err != nil || !fresh.AllowWrites || !fresh.CanEditPresentation {
 					t.Fatal("new login did not receive promoted credential authority", fresh, err)
 				}

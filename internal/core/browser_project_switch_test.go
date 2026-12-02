@@ -35,7 +35,7 @@ func browserSwitchLogin(t *testing.T, s *Store, project, id string, enabled bool
 	r.SetPathValue("project_id", project)
 	r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 	r.Header.Set("X-FC-Instance", s.InstanceID())
-	out, cookie, err := s.CreateBrowserSessionWithProjectSwitching(r, id, enabled)
+	out, cookie, err := s.CreateBrowserSessionWithOptions(r, id, true, enabled)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func TestBrowserProjectSwitchRetainsReadOnlyApproval(t *testing.T) {
 	r.SetPathValue("project_id", "project")
 	r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 	r.Header.Set("X-FC-Instance", s.InstanceID())
-	initial, cookie, err := s.CreateBrowserSessionWithOptions(r, id, false, true)
+	initial, cookie, err := s.CreateBrowserSessionWithProjectSwitching(r, id, true)
 	if err != nil || initial.AllowWrites || initial.CanEditPresentation {
 		t.Fatalf("read-only login: %+v %v", initial, err)
 	}

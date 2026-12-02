@@ -285,6 +285,31 @@ func TestMultiProjectConnectorNativeScopeAndBrowserIsolation(t *testing.T) {
 	}
 }
 
+func TestMultiProjectConnectorNativeMutationAfterUnrelatedGrantDowngrade(t *testing.T) {
+	s, _ := multiConnectorFixture(t, 2)
+	multiConnectorBind(t, s, 0, 1)
+	scope, err := s.Scope(multiConnectorRequest(s, "project-01", "worker"), "write")
+	if err != nil {
+		t.Fatal("acquire native write scope:", err)
+	}
+	// The other project remains readable. Downgrading it must not affect
+	// this already authorized project's legitimate native write.
+	multiConnectorExec(t, s, `UPDATE grants SET can_write=0,can_manage=0 WHERE credential_id='connector' AND project_id='project-00'`)
+	called := false
+	_, err = s.Mutate(t.Context(), scope, Mutation{
+		Operation: "test.native-connector-write",
+		Target:    "project-01",
+		Key:       "unaffected-native-write",
+		Request:   struct{}{},
+	}, func(context.Context, *sql.Tx) (any, error) {
+		called = true
+		return struct{}{}, nil
+	})
+	if err != nil || !called {
+		t.Fatalf("the unaffected project's native write did not commit: callback=%v, error=%v", called, err)
+	}
+}
+
 func TestMultiProjectConnectorReauthorizationIsSelectedAndPermissionPinned(t *testing.T) {
 	for _, tc := range []struct {
 		name, change       string
