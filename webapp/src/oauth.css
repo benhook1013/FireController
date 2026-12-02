@@ -16,9 +16,13 @@
 .oauth-actions{display:flex;gap:8px;margin:16px 0 0}
 .oauth-actions button{margin:0}
 .oauth-button-link{display:inline-block;padding:9px 13px;margin-right:6px;border:1px solid var(--fc-canvas_border,#c8c7c4);border-radius:6px;font-size:.86rem;font-weight:650}
-.oauth-app-list>li{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;padding:16px 0;border-top:1px solid var(--fc-surface_border,#ded8d0)}
+.oauth-app-list{border-bottom:1px solid var(--fc-surface_border,#ded8d0)}
+.oauth-app-list>li{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;padding:14px 0;border-top:1px solid var(--fc-surface_border,#ded8d0)}
 .oauth-app-list>li>div{min-width:0;overflow-wrap:anywhere}
-.oauth-app-list ul{margin:8px 0;font-size:.85rem}
+.oauth-app-list ul{margin:6px 0;font-size:.85rem}
+.oauth-app-list>li>div>small:last-child{display:block;line-height:1.4}
+.oauth-page .oauth-apps{padding-bottom:20px}
+.oauth-page .oauth-apps>p.muted:last-child{margin-bottom:0}
 .oauth-app-list ul li{padding:2px 0}
 .oauth-app-list>li>button{flex-shrink:0;margin:0}
 .header-utility-link{white-space:nowrap;font-size:.86rem;font-weight:650;color:var(--fc-header_text,#fff)}

@@ -278,7 +278,7 @@ export function OAuthConsent() {
 function when(value: string): string {
   const time = Date.parse(value);
   return Number.isFinite(time)
-    ? new Date(time).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+    ? new Date(time).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
     : 'unknown';
 }
 
