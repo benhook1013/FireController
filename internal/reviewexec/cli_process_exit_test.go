@@ -20,7 +20,18 @@ func TestCLIExitedUncertainRetainsPRButFreesAccount(t *testing.T) {
 			_, err = f.e.StartAttempt(t.Context(), otherAttemptProject, queued.ID)
 			attemptCode(t, err, "review_busy")
 			before := attemptState(t, f, a)
-			ended := time.Now().UTC()
+			var activeAt string
+			if err := f.store.DB().QueryRow(`SELECT created_at FROM review_execution_transitions WHERE attempt_id=? AND state='active' ORDER BY revision LIMIT 1`, a.ID).Scan(&activeAt); err != nil {
+				t.Fatal(err)
+			}
+			admitted, valid := attemptRecordedTime(activeAt)
+			if !valid {
+				t.Fatal("invalid fixture admission timestamp", activeAt)
+			}
+			// This case proves concurrent exit recording and reservation scope.
+			// Derive the synthetic exit from admission, independently of wall-clock corrections.
+			ended := admitted.Add(time.Second)
+			f.e.attemptNow = func() time.Time { return ended }
 			var wg sync.WaitGroup
 			for range 2 {
 				wg.Add(1)

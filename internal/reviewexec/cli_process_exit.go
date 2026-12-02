@@ -13,7 +13,7 @@ import (
 // settlement API. It frees only execution capacity. The reservation continues
 // to exclude another run on this PR until its unresolved result is settled.
 func (e *Engine) RecordCLIProcessExit(ctx context.Context, project, attemptID string, ended time.Time) error {
-	if ended.IsZero() || ended.After(time.Now().Add(5*time.Second)) {
+	if ended.IsZero() || ended.After(e.sampleAttemptTime().Add(5*time.Second)) {
 		return invalid()
 	}
 	return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {

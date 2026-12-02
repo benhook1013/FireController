@@ -18,7 +18,9 @@ func queryObservationFixture(t *testing.T) (*attemptFixture, Attempt, HostedAllo
 	if err != nil || !created {
 		t.Fatal("query setup", err)
 	}
-	at := time.Now().UTC().Format(time.RFC3339Nano)
+	// The synthetic capture belongs to the retained query window. Sample no
+	// second wall-clock value that could move back across its posting boundary.
+	at := query.EarliestPosting
 	checksum := strings.Repeat("a", 64)
 	in := HostedObservationInput{Kind: "allowance_query", CaptureID: "review_capture_" + checksum[:32], CaptureSHA256: checksum, CaptureBytes: 1024, StartedAt: at, FinishedAt: at, ObservedAt: at, ExpectedAnchor: anchor, Intent: query.Intent}
 	return f, a, query, in
@@ -177,7 +179,11 @@ func TestHostedQueryObservationRejectsCorruptCanonicalAndIndexedBinding(t *testi
 	} {
 		t.Run(name, func(t *testing.T) {
 			f, a, _, input := queryObservationFixture(t)
-			if _, err := f.e.RecordHostedObservation(t.Context(), attemptProject, a.ID, input); err != nil {
+			recorded, valid := hostedObservationTime(input.FinishedAt)
+			if !valid {
+				t.Fatal("invalid fixture capture timestamp", input.FinishedAt)
+			}
+			if _, err := f.e.recordHostedObservationAt(t.Context(), attemptProject, a.ID, input, recorded); err != nil {
 				t.Fatal(err)
 			}
 			damage(t, f, a)

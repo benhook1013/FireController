@@ -92,6 +92,7 @@ func TestQueuedDiagnosticPastDueReservationPauseAndPrivacy(t *testing.T) {
 
 func TestQueuedDiagnosticExpiredOptionalReadPreservesStatusBody(t *testing.T) {
 	f, a, _, _ := queuedCooldown(t)
+	f.e.queuedHintBudget = 2 * time.Second
 	normal := statusHTTP(t, f, a.OperationID, "", "wait=0")
 	if normal.Code != http.StatusOK || normal.Header().Get(queuedDiagnosticHeader) == "" {
 		t.Fatal(normal.Code, normal.Header(), normal.Body.String())
