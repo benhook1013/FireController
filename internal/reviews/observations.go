@@ -529,7 +529,7 @@ func validateFinalizedFindings(ctx context.Context, q HistoryQuery, projectID st
 	for _, finding := range current {
 		currentByID[finding.SourceFindingID] = finding
 	}
-	rows, err := q.QueryContext(ctx, `SELECT f.source_finding_id,t.title,t.detail FROM review_finding_versions f`+historyFindingTextJoin+`
+	rows, err := q.QueryContext(ctx, `SELECT f.source_finding_id,t.title,t.detail,f.operational_proof_json <> 'null' FROM review_finding_versions f`+historyFindingTextJoin+`
 		WHERE f.project_id=? AND f.run_version_revision=? AND f.pull_number=? AND f.run_id=?`, projectID, version, pullNumber, runID)
 	if err != nil {
 		return err
@@ -537,8 +537,14 @@ func validateFinalizedFindings(ctx context.Context, q HistoryQuery, projectID st
 	defer rows.Close()
 	for rows.Next() {
 		var id, title, detail string
-		if err := rows.Scan(&id, &title, &detail); err != nil {
+		var nativeProof bool
+		if err := rows.Scan(&id, &title, &detail, &nativeProof); err != nil {
 			return err
+		}
+		// Imported observations cannot author native proof or replace a
+		// finalized copy by silently dropping its retained proof.
+		if nativeProof {
+			return transferNativeConflict()
 		}
 		finding, exists := currentByID[id]
 		if !exists || finding.Title != title || finding.Detail != detail {
