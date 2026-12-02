@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"strconv"
@@ -147,5 +148,36 @@ func TestReaderPoolDeadlineDoesNotWaitForLogSink(t *testing.T) {
 	case <-out.written:
 	case <-time.After(time.Second):
 		t.Fatal("the reader diagnostic did not drain")
+	}
+}
+
+func TestReadForWriteGuardsAndRestoresPreviewConnection(t *testing.T) {
+	store, scope, _ := streamFixture(t)
+	store.DB().SetMaxOpenConns(1)
+	for _, cancelPreview := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		err := store.ReadForWrite(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+			var queryOnly int
+			if err := tx.QueryRowContext(ctx, "PRAGMA query_only").Scan(&queryOnly); err != nil || queryOnly != 1 {
+				t.Fatalf("preview query_only = %d, err = %v", queryOnly, err)
+			}
+			var value int
+			if err := tx.QueryRowContext(ctx, "SELECT 1").Scan(&value); err != nil || value != 1 {
+				t.Fatalf("preview SELECT = %d, err = %v", value, err)
+			}
+			if cancelPreview {
+				cancel()
+			}
+			return nil
+		})
+		cancel()
+		var failure *Error
+		if (cancelPreview && (!errors.As(err, &failure) || failure.Code != "overloaded")) || (!cancelPreview && err != nil) {
+			t.Fatalf("preview canceled=%v: %v", cancelPreview, err)
+		}
+		var queryOnly int
+		if err := store.DB().QueryRowContext(t.Context(), "PRAGMA query_only").Scan(&queryOnly); err != nil || queryOnly != 0 {
+			t.Fatalf("pooled query_only after preview = %d, err = %v", queryOnly, err)
+		}
 	}
 }

@@ -62,7 +62,12 @@ func observeMutationOverload(err, cause error, stage string, elapsed, admission 
 	if !errors.As(err, &failure) || failure.Code != "overloaded" || failure.Status != 503 {
 		return err
 	}
-	class := classifyStorageOverload(cause)
+	// Prefer the overload the caller actually received: cancellation can
+	// supersede a raw SQLite error while the mutation is being normalized.
+	class := classifyStorageOverload(err)
+	if class == "unknown" {
+		class = classifyStorageOverload(cause)
+	}
 	return &mutationOverload{err, stage, class, elapsed.Milliseconds(), admission.Milliseconds()}
 }
 

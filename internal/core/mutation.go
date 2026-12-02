@@ -26,9 +26,6 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	}()
 	normalize := func(err error) error {
 		cause = err
-		if ctx.Err() != nil {
-			cause = ctx.Err()
-		}
 		return mutationError(ctx, err)
 	}
 	if err := ctx.Err(); err != nil {

@@ -230,6 +230,10 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 }
 
 func TestMutationAdmissionRemainsBoundedWithoutExecutingCallback(t *testing.T) {
+	synctest.Test(t, testMutationAdmissionRemainsBoundedWithoutExecutingCallback)
+}
+
+func testMutationAdmissionRemainsBoundedWithoutExecutingCallback(t *testing.T) {
 	s, scope, _ := streamFixture(t)
 	s.admission <- struct{}{}
 	called := false
@@ -242,7 +246,7 @@ func TestMutationAdmissionRemainsBoundedWithoutExecutingCallback(t *testing.T) {
 	})
 	<-s.admission
 	var observation *mutationOverload
-	if !errors.As(err, &observation) || observation.stage != "writer_admission" || observation.cause != "deadline" || ctx.Err() != nil || called || time.Since(started) > 3*time.Second {
+	if !errors.As(err, &observation) || observation.stage != "writer_admission" || observation.cause != "deadline" || ctx.Err() != nil || called || time.Since(started) != writeTimeout {
 		t.Fatal("writer admission was unbounded or entered a transaction", called, time.Since(started), err)
 	}
 }

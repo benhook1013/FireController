@@ -189,3 +189,41 @@ func TestAdministrationStartupRejectsMissingRetirementTableAtCurrentVersion(t *t
 	}
 	browserCoreCode(t, err, "schema_invalid")
 }
+
+func TestAdministrationStartupRejectsStampedGrantsWithoutManagementColumn(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "private")
+	store, err := Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`DROP TABLE worker_retirements`,
+		`DELETE FROM metadata WHERE key='schema:worker_retirements'`,
+		`ALTER TABLE grants DROP COLUMN can_manage`,
+	} {
+		if _, err := store.DB().ExecContext(ctx, statement); err != nil {
+			_ = store.Close()
+			t.Fatalf("prepare malformed retained layout: %s: %v", statement, err)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, dir)
+	if reopened != nil {
+		reopened.Close()
+	}
+	browserCoreCode(t, err, "schema_invalid")
+	db, err := sql.Open("sqlite", filepath.Join(dir, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM sqlite_schema WHERE name='worker_retirements') +
+		(SELECT count(*) FROM metadata WHERE key='schema:worker_retirements')`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("companion migration advanced after schema refusal: count=%d, err=%v", count, err)
+	}
+}
