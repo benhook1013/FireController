@@ -399,7 +399,7 @@ describe('complete persisted current-state mapping in both review lanes', () => 
         { ...progress, channel, wait },
       );
       expect(html).toContain(`aria-label="${channel} current review state"`);
-      expect(html).toContain(channel === 'cli' ? 'Quota wait' : 'Check in ');
+      expect(html).toContain(channel === 'cli' ? 'Quota wait' : 'Rate limit · retry in ');
       expect(html).toContain('review-pill-status">Finished');
       if (channel === 'hosted') {
         const held = {
@@ -415,7 +415,7 @@ describe('complete persisted current-state mapping in both review lanes', () => 
         expect(old).toContain('Allowance unverified');
         expect(old).not.toContain('Check attempt');
         const observed = markup([{ ...completed, channel }], [held], { ...progress, channel, wait });
-        expect(observed).toContain('Check in ');
+        expect(observed).toContain('Rate limit · retry in ');
         expect(observed).not.toContain('Allowance unverified');
       }
     });
@@ -466,7 +466,7 @@ describe('terminal channel state stays in lane progress', () => {
     expect(html).toMatch(/Closed manually|Max reached|Clean streak met/u);
     expect(html).toContain('review-pill-status">Finished');
     expect(html).not.toContain(`aria-label="${channel} current review state"`);
-    expect(html).not.toMatch(/Check in |Quota wait/u);
+    expect(html).not.toMatch(/Rate limit · retry in |Quota wait/u);
   });
   it('preserves actionable pending adjudication despite closed rounds', () => {
     const html = markup([completed], [], { ...progress, closed: true, pending: 1, pending_adjudication: 1 });
@@ -657,7 +657,7 @@ it('preserves a proven uncertain review as one partial pill with its original st
   expect(markup([], [uncertain], progress)).not.toContain('dateTime="2026-11-15T05:35:10Z"');
 });
 
-it('keeps a pill for every unfinished attempt, even without a lane hold or with the round closed', () => {
+it('keeps a pill for every started attempt, even without a lane hold or with the round closed', () => {
   const pending = {
     ...attempt,
     channel: 'hosted' as const,
@@ -668,13 +668,22 @@ it('keeps a pill for every unfinished attempt, even without a lane hold or with 
   };
   const preparing = { ...attempt, channel: 'hosted' as const, source_run_id: '', state: 'preparing' as const };
   const current = { ...progress, channel: 'hosted' as const };
-  for (const unfinished of [pending, preparing])
+  const prepared = { ...preparing, state: 'prepared' as const };
+  for (const unfinished of [pending, prepared])
     for (const channelProgress of [current, { ...current, closed: true }]) {
       const html = markup([], [unfinished], channelProgress);
       expect(html).toMatch(
-        /<strong>\?\/\?\/\?<\/strong><span class="review-pill-status">(Requested|Preparing|Needs attention)/u,
+        /<strong>\?\/\?\/\?<\/strong><span class="review-pill-status">(Requested|Sending|Needs attention)/u,
       );
     }
+  // The limit check has requested nothing: a stable lane badge, never a pill
+  // that appears and then vanishes when the check finds a rate limit.
+  for (const channelProgress of [current, { ...current, closed: true }, { ...current, pending_execution: 1 }]) {
+    const html = markup([], [preparing], channelProgress);
+    expect(html).not.toContain('<strong>?/?/?</strong>');
+    expect(html).toContain('>Checking rate limit</span>');
+    expect(html).not.toContain('awaiting review result');
+  }
   const failed = { ...preparing, state: 'failed' as const, finished_at: stamp, reason: 'review_round_closed' };
   expect(markup([], [failed], { ...current, closed: true })).not.toContain('<strong>?/?/?</strong>');
 });

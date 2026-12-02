@@ -126,12 +126,19 @@ describe('attempt activity is separate from a PR review verdict', () => {
     ).toBeUndefined();
   });
   it('distinguishes preparation from active execution without using the current head as a cancellation signal', () => {
-    for (const state of ['preparing', 'prepared', 'posting', 'active'] as const) {
+    for (const state of ['prepared', 'posting', 'active'] as const) {
       expect(reviewAttemptStatus({ ...attempt, state, reason: undefined, finished_at: '' }, progress)).toMatchObject({
-        text: state === 'active' ? 'Reviewing' : 'Preparing',
+        text: state === 'active' ? 'Reviewing' : 'Starting',
         activity: { startedAt: attempt.started_at },
       });
     }
+    // Preparation runs the limit check; nothing is requested yet, so there is no activity.
+    const checking = reviewAttemptStatus(
+      { ...attempt, state: 'preparing', reason: undefined, finished_at: '' },
+      progress,
+    );
+    expect(checking?.activity).toBeUndefined();
+    expect(checking?.text).toBe(attempt.channel === 'hosted' ? 'Checking rate limit' : 'Checking quota');
     expect(reviewAttemptStatus({ ...attempt, state: 'active' }, progress)).toBeUndefined();
   });
   it('does not hide an uncertain provider outcome behind a new request, adjudication or closure', () => {
@@ -319,12 +326,22 @@ describe('activity timing describes evidence, not inferred provider start', () =
     expect(reviewAttemptStatus({ ...active, started_at })?.activity?.startedAt).toBe('');
   });
   it('distinguishes preparation and sending a request', () => {
-    for (const state of ['preparing', 'prepared', 'posting'] as const) {
+    for (const state of ['prepared', 'posting'] as const) {
       const result = reviewAttemptStatus({ ...active, state, channel: 'hosted' })!;
-      expect(result.text).toBe('Preparing');
+      expect(result.text).toBe('Starting');
+      expect(result.activity?.stage).toBe('Sending');
       expect(result.activity?.explanation).toBe(
-        state === 'posting' ? 'Sending the review request to CodeRabbit.' : 'Preparing the review.',
+        state === 'posting'
+          ? 'Sending the review request to CodeRabbit.'
+          : 'Limit confirmed. Sending the review request.',
       );
+    }
+    for (const channel of ['hosted', 'cli'] as const) {
+      const result = reviewAttemptStatus({ ...active, state: 'preparing', channel })!;
+      expect(result).toEqual({
+        text: channel === 'hosted' ? 'Checking rate limit' : 'Checking quota',
+        description: expect.stringContaining('No review has started.'),
+      });
     }
   });
   it('does not attach current-activity details to old or finished attempts', () => {
@@ -365,7 +382,7 @@ it('shows a GitHub preparation stop only when no current request supersedes it',
   expect(reviewAttemptStatus(held, { ...progress, source_retry, wait: { paused: true } })).toBeUndefined();
   expect(
     reviewAttemptStatus({ ...held, state: 'preparing', finished_at: '' }, { ...progress, source_retry }),
-  ).toMatchObject({ text: 'Preparing' });
+  ).toMatchObject({ text: 'Checking quota' });
   expect(
     reviewAttemptStatus({ ...held, state: 'active', finished_at: '' }, { ...progress, source_retry }),
   ).toMatchObject({ text: 'Reviewing' });

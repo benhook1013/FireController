@@ -123,12 +123,16 @@ function ReviewNotice({ history = false }: { history?: boolean }) {
       <h3>Review states</h3>
       <dl>
         <div>
-          <dt>Preparing / Review active</dt>
-          <dd>Current attempt state. Hover or focus for timing and details.</dd>
+          <dt>Checking rate limit / Checking quota</dt>
+          <dd>Checking the provider limit before requesting a review. No review has started yet.</dd>
         </div>
         <div>
-          <dt>Check in / Recheck due / Quota wait</dt>
-          <dd>Waiting for a provider allowance check.</dd>
+          <dt>Review active</dt>
+          <dd>A review was requested. Hover or focus the pill for timing and details.</dd>
+        </div>
+        <div>
+          <dt>Rate limit · retry in / Quota wait</dt>
+          <dd>The provider limit is used up. FireController checks again at the time shown.</dd>
         </div>
         <div>
           <dt>Last stop</dt>
@@ -1645,7 +1649,8 @@ const laneAttemptLabels: Partial<Record<string, { text?: string; tone?: 'active'
   'Not scheduled': { tone: 'alert' },
   'Queue position': { text: 'First in line' },
   'Source unverified': { tone: 'alert' },
-  Preparing: { tone: 'active' },
+  'Checking rate limit': { tone: 'active' },
+  'Checking quota': { tone: 'active' },
   Reviewing: { text: 'Review active', tone: 'active' },
   'Waiting for parent': { text: 'Parent changed', tone: 'alert' },
   'Dependency hold': { tone: 'alert' },
@@ -1771,9 +1776,13 @@ function ReviewLane({
     submission.trigger_id === attempt.trigger_id
       ? submission.submitted_at
       : undefined;
-  // Any unfinished attempt keeps a pill, whatever the round allowance says:
-  // a requested review stays visible until it returns or fails.
-  const liveAttempt = !historical && !returned && !!attempt && (!!activeAttempt || attempt.state === 'uncertain');
+  // Any started attempt keeps a pill, whatever the round allowance says: a
+  // requested review stays visible until it returns or fails. Preparation
+  // (source and limit checks) has requested nothing and often ends in a limit
+  // wait, so it stays a lane badge rather than a pill that appears and vanishes.
+  const checking = !!activeAttempt && attempt?.state === 'preparing';
+  const liveAttempt =
+    !historical && !returned && !!attempt && ((!!activeAttempt && !checking) || attempt.state === 'uncertain');
   const providerPill = !!holder || !!running || finishedUncaptured;
   const attemptPill = providerPill || liveAttempt;
   const attention =
@@ -1912,7 +1921,7 @@ function ReviewLane({
       metadata={`${completedTotal} ${completedTotal === 1 ? 'run' : 'runs'}`}
       metadataTitle="Past reviews stay in history when the PR changes."
     >
-      <ReviewProgressView value={progress} queued={badge?.text === 'Queued'} />
+      <ReviewProgressView value={progress} queued={badge?.text === 'Queued' || checking} />
       {placeholders > 0 && announcePreviewLoading && (
         <span className="visually-hidden" role="status">
           Loading retained rounds

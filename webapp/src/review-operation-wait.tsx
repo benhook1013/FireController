@@ -105,9 +105,9 @@ export function operationWaitLabel(wait: ReviewOperationWait, now = Date.now(), 
   if (!wait.retry_not_before) return 'Waiting';
   if (channel === 'cli') return 'Quota wait';
   const minutes = Math.ceil((Date.parse(wait.retry_not_before) - now) / 60000);
-  if (minutes <= 0) return 'Recheck due';
+  if (minutes <= 0) return 'Rate limit · retry due';
   const remaining = minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
-  return `Check in ${remaining}`;
+  return `Rate limit · retry in ${remaining}`;
 }
 
 export function reviewWaitExpandedForKey(key: string, expanded: boolean): boolean | undefined {
@@ -178,7 +178,7 @@ export function ReviewOperationWaitBadge({
     : channel === 'cli' && wait.retry_not_before
       ? 'The review is queued while CLI quota is exhausted.'
       : wait.retry_not_before
-        ? `Next automatic recheck at or after ${new Date(wait.retry_not_before).toLocaleString()}.`
+        ? `CodeRabbit’s rate limit is used up, so no review has started. FireController checks again at or after ${new Date(wait.retry_not_before).toLocaleString()}.`
         : undefined;
   const allowance = channel === 'cli' ? wait.cli_allowance : undefined;
   const estimate = allowance ? Date.parse(allowance.observed_at) + allowance.full_capacity_in_ms : undefined;

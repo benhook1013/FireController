@@ -19,6 +19,19 @@ export interface ReviewAttemptStatus {
 // not provider execution. In particular, CLI admission precedes process launch
 // and Hosted activity follows trigger delivery, not a provider start receipt.
 function activeAttemptStatus(attempt: ReviewAttemptSummary, progress?: ReviewRoundProgress): ReviewAttemptStatus {
+  // Preparation checks the source and the provider limit before anything is
+  // requested; it often ends in a limit wait. It is a lane state, not a run:
+  // no activity, so no pill appears and then vanishes.
+  if (attempt.state === 'preparing')
+    return attempt.channel === 'hosted'
+      ? {
+          text: 'Checking rate limit',
+          description: 'Checking CodeRabbit’s rate limit before requesting a review. No review has started.',
+        }
+      : {
+          text: 'Checking quota',
+          description: 'Checking CLI quota before starting a review. No review has started.',
+        };
   const startedAt = attempt.started_at && Number.isFinite(Date.parse(attempt.started_at)) ? attempt.started_at : '';
   const candidate = progress?.activity_evidence;
   const evidence =
@@ -42,7 +55,7 @@ function activeAttemptStatus(attempt: ReviewAttemptSummary, progress?: ReviewRou
             : 'Waiting for confirmation that the review started.'
           : attempt.state === 'posting'
             ? 'Sending the review request to CodeRabbit.'
-            : 'Preparing the review.';
+            : 'Limit confirmed. Sending the review request.';
   // One short line that moves with the attempt; the explanation stays in the title.
   const stage = evidence
     ? 'Running'
@@ -50,11 +63,9 @@ function activeAttemptStatus(attempt: ReviewAttemptSummary, progress?: ReviewRou
       ? attempt.channel === 'hosted' && attempt.trigger_id
         ? 'Requested'
         : 'Confirming'
-      : attempt.state === 'posting'
-        ? 'Sending'
-        : 'Preparing';
+      : 'Sending';
   return {
-    text: attempt.state === 'active' ? 'Reviewing' : 'Preparing',
+    text: attempt.state === 'active' ? 'Reviewing' : 'Starting',
     activity: { startedAt, explanation, stage, ...(evidence ? { evidence } : {}) },
   };
 }

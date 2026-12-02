@@ -489,12 +489,12 @@ it('shows the same-operation timer instead of a historical Held attempt or pendi
         />,
       );
     const future = render(pending);
-    expect(future).toContain('Check in 30m');
+    expect(future).toContain('Rate limit · retry in 30m');
     expect(future).toContain('1 run</span>');
     expect(future).not.toMatch(/>Held<|>Pending<|>Review active<|>Up next<|awaiting review result/u);
     expect(render({ ...pending, wait: { ...pending.wait!, paused: true } })).toContain('>Paused<');
     vi.setSystemTime('2026-10-30T12:30:01Z');
-    expect(render(pending)).toContain('>Recheck due<');
+    expect(render(pending)).toContain('>Rate limit · retry due<');
     const active = markup(
       false,
       [{ ...attempts[0], state: 'active', finished_at: '', reason: undefined }],
@@ -511,7 +511,7 @@ it('shows the same-operation timer instead of a historical Held attempt or pendi
       />,
     );
     expect(active).toMatch(/review-pill-status">(Confirming|Requested)<\/span>/u);
-    expect(active).not.toContain('Check in ');
+    expect(active).not.toContain('Rate limit · retry in ');
   } finally {
     vi.useRealTimers();
   }

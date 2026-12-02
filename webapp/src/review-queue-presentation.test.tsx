@@ -567,7 +567,7 @@ describe('truthful stored review presentation', () => {
     });
     expect(html).toContain('>Review front</span>');
     expect(html).not.toContain('review priority');
-    expect(html).toContain('Waiting');
+    expect(html).toContain('>Rate limit · retry due<');
     expect(html).not.toContain('>Up next</span>');
   });
 
@@ -1313,7 +1313,7 @@ describe('truthful stored review presentation', () => {
     );
     expect(held).toContain('>Last stop · Hosted allowance cooldown</span>');
     expect(held).toContain('held (hosted_allowance_cooldown)');
-    expect(held).not.toContain('>Check in ');
+    expect(held).not.toContain('>Rate limit · retry in ');
   });
   it('renders full finding Markdown safely while leaving titles and commit IDs literal', () => {
     const finding: ReviewFinding = {
