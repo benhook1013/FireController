@@ -20,6 +20,19 @@ const mapEntriesVersionOneDDL = `CREATE TABLE project_map_entries (
  PRIMARY KEY(project_id,id),
  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
  );`
+const mapImportItemsVersionTwoDDL = `CREATE TABLE project_map_import_items (
+ project_id TEXT NOT NULL,
+ source_key TEXT NOT NULL,
+ item_key TEXT NOT NULL,
+ entry_id TEXT NOT NULL,
+ entry_revision INTEGER NOT NULL CHECK(entry_revision>=1),
+ source_revision INTEGER NOT NULL CHECK(source_revision>=1),
+ PRIMARY KEY(project_id,source_key,item_key),
+ FOREIGN KEY(project_id,source_key) REFERENCES project_map_import_sources(project_id,source_key) ON DELETE CASCADE,
+ FOREIGN KEY(project_id,entry_id,entry_revision) REFERENCES project_map_entry_history(project_id,entry_id,revision),
+ FOREIGN KEY(project_id,source_key,source_revision) REFERENCES project_map_import_history(project_id,source_key,revision)
+ );`
+
 const editorialIndexDDL = `CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id);`
 
 func mapEntriesSectionDDL() string {
@@ -84,19 +97,8 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
  created_at TEXT NOT NULL,
  PRIMARY KEY(project_id,source_key,revision),
  FOREIGN KEY(project_id,source_key) REFERENCES project_map_import_sources(project_id,source_key) ON DELETE CASCADE
- );
- CREATE TABLE project_map_import_items (
- project_id TEXT NOT NULL,
- source_key TEXT NOT NULL,
- item_key TEXT NOT NULL,
- entry_id TEXT NOT NULL,
- entry_revision INTEGER NOT NULL CHECK(entry_revision>=1),
- source_revision INTEGER NOT NULL CHECK(source_revision>=1),
- PRIMARY KEY(project_id,source_key,item_key),
- FOREIGN KEY(project_id,source_key) REFERENCES project_map_import_sources(project_id,source_key) ON DELETE CASCADE,
- FOREIGN KEY(project_id,entry_id,entry_revision) REFERENCES project_map_entry_history(project_id,entry_id,revision),
- FOREIGN KEY(project_id,source_key,source_revision) REFERENCES project_map_import_history(project_id,source_key,revision)
  );`,
+		mapImportItemsVersionTwoDDL,
 	}}
 	migrations = append(migrations, sectionMigration(migrations[0]))
 	migrations = append(migrations, []string{ImportIdentitySchemaSQL()})
@@ -121,18 +123,7 @@ func sectionMigration(versionOne []string) []string {
 		}
 		statements = append(statements, statement)
 	}
-	statements = append(statements, `CREATE TABLE project_map_import_items (
- project_id TEXT NOT NULL,
- source_key TEXT NOT NULL,
- item_key TEXT NOT NULL,
- entry_id TEXT NOT NULL,
- entry_revision INTEGER NOT NULL CHECK(entry_revision>=1),
- source_revision INTEGER NOT NULL CHECK(source_revision>=1),
- PRIMARY KEY(project_id,source_key,item_key),
- FOREIGN KEY(project_id,source_key) REFERENCES project_map_import_sources(project_id,source_key) ON DELETE CASCADE,
- FOREIGN KEY(project_id,entry_id,entry_revision) REFERENCES project_map_entry_history(project_id,entry_id,revision),
- FOREIGN KEY(project_id,source_key,source_revision) REFERENCES project_map_import_history(project_id,source_key,revision)
- );`)
+	statements = append(statements, mapImportItemsVersionTwoDDL)
 	for _, table := range tables {
 		statements = append(statements, "INSERT INTO "+table+" SELECT * FROM section_copy_"+table, "DROP TABLE section_copy_"+table)
 	}

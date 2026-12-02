@@ -31,6 +31,26 @@ func preparedMessageTime(value string) (time.Time, bool) {
 	return at, len(value) <= 64 && err == nil && !at.IsZero()
 }
 
+// time.Parse retains only nanoseconds. A tie still needs the full fraction of
+// the original spelling, compared as digits with insignificant zeroes removed.
+func preparedMessageBefore(a time.Time, rawA string, b time.Time, rawB string) bool {
+	if !a.Equal(b) {
+		return a.Before(b)
+	}
+	fraction := func(raw string) string {
+		i := strings.IndexAny(raw, ".,")
+		if i < 0 {
+			return ""
+		}
+		end := i + 1
+		for end < len(raw) && raw[end] >= '0' && raw[end] <= '9' {
+			end++
+		}
+		return strings.TrimRight(raw[i+1:end], "0")
+	}
+	return fraction(rawA) < fraction(rawB)
+}
+
 // NormalizePreparedMessage validates without changing original text or times.
 // Missing authors must be explicitly mapped by the caller, never inferred here.
 func NormalizePreparedMessage(item PreparedMessage) (PreparedMessage, error) {
@@ -44,13 +64,13 @@ func NormalizePreparedMessage(item PreparedMessage) (PreparedMessage, error) {
 	var seen time.Time
 	if item.SeenAt != "" {
 		seen, ok = preparedMessageTime(item.SeenAt)
-		if !ok || seen.Before(created) {
+		if !ok || preparedMessageBefore(seen, item.SeenAt, created, item.CreatedAt) {
 			return PreparedMessage{}, preparedMessageInvalid()
 		}
 	}
 	if item.AcknowledgedAt != "" {
 		ack, valid := preparedMessageTime(item.AcknowledgedAt)
-		if item.SeenAt == "" || !valid || ack.Before(seen) {
+		if item.SeenAt == "" || !valid || preparedMessageBefore(ack, item.AcknowledgedAt, seen, item.SeenAt) {
 			return PreparedMessage{}, preparedMessageInvalid()
 		}
 	}

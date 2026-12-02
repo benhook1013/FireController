@@ -128,6 +128,7 @@ func Open(ctx context.Context, dataDir string, options ...OpenOption) (*Store, e
 		_ = s.Close()
 		return nil, storageError(err)
 	}
+	s.readerPool.observe(s.db, time.Now())
 	if err = s.ensureProjectHandles(ctx); err != nil {
 		_ = s.Close()
 		return nil, err
@@ -192,6 +193,9 @@ func (s *Store) initialize(ctx context.Context, dir string) (resultErr error) {
 	var version int
 	if err = conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return storageError(err)
+	}
+	if version < 0 {
+		return Fail("schema_unsupported", "The database schema has an invalid version.", 500)
 	}
 	if version > schemaVersion {
 		return Fail("schema_unsupported", "The database schema is newer than this service; use a compatible binary.", 500)

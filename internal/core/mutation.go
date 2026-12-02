@@ -54,7 +54,7 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	// If admission and its timer became ready together, select may have
 	// acquired the writer after expiry. Do not turn that expired admission
 	// into a fresh transaction budget.
-	if err := ctx.Err(); err != nil {
+	if err := mutationAdmissionError(ctx, time.Now()); err != nil {
 		return nil, normalize(err)
 	}
 	// Queue contention must not consume the transaction's execution budget.
@@ -112,6 +112,17 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	}
 	s.notifyEvents(changes)
 	return encoded, nil
+}
+
+// The timer callback may not have published cancellation when admission wins.
+func mutationAdmissionError(ctx context.Context, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // The transaction deadline is authoritative even when the driver reports an

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"log/slog"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -25,10 +26,11 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	report := &readerPoolReport{}
-	start := time.Now()
-	report.observe(store.db, start)
-	report.observe(store.db, start.Add(2*readerPoolReportWindow))
+	report := &store.readerPool
+	start := report.started
+	if start.IsZero() {
+		t.Fatal("reader baseline was not initialized before the store opened")
+	}
 	expectQuiet := func() {
 		t.Helper()
 		select {
@@ -37,18 +39,19 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	expectLog := func(want string) {
+	expectLog := func(want string) string {
 		t.Helper()
 		select {
 		case entry := <-logs:
 			if !strings.Contains(entry, want) {
 				t.Fatalf("wrong pool report: %s", entry)
 			}
+			return entry
 		case <-time.After(time.Second):
 			t.Fatal("reader pool report was not emitted")
 		}
+		return ""
 	}
-	expectQuiet()
 
 	// Hold every connection so one more read waits for a release.
 	conns := make([]interface{ Close() error }, 0, ReaderPoolSize)
@@ -86,9 +89,15 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 		t.Fatal(err)
 	}
 	report.observe(store.db, start.Add(6*readerPoolReportWindow))
-	expectLog("waits=0 wait_ms_total=")
-	if store.db.Stats().WaitDuration < time.Millisecond {
-		t.Fatal("completed wait did not have a duration")
+	entry := expectLog("waits=0 wait_ms_total=")
+	_, duration, _ := strings.Cut(entry, "wait_ms_total=")
+	fields := strings.Fields(duration)
+	if len(fields) == 0 {
+		t.Fatal("wait duration missing from report")
+	}
+	millis, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || millis < 1 {
+		t.Fatalf("completed wait report did not contain a positive duration: %s", entry)
 	}
 	report.observe(store.db, start.Add(8*readerPoolReportWindow))
 	expectQuiet()
@@ -112,7 +121,8 @@ func TestReaderPoolDeadlineDoesNotWaitForLogSink(t *testing.T) {
 		defer conn.Close()
 	}
 	// Seed a real rollover window without waiting a minute.
-	s.readerPool.observe(s.db, time.Now().Add(-2*readerPoolReportWindow))
+	// Age the open-time baseline without changing live clock semantics.
+	s.readerPool.started = s.readerPool.started.Add(-2 * readerPoolReportWindow)
 	result := make(chan error, 1)
 	go func() {
 		result <- s.Read(parent, scope, func(context.Context, *sql.Tx) error {

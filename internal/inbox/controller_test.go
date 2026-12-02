@@ -343,10 +343,10 @@ func TestControllerInboxProjectionPagingEventsAndOldCursorRecovery(t *testing.T)
 	}
 	old := controllerRead(t, f, path, false)
 	new := controllerRead(t, f, path, true)
-	if json.Unmarshal(old.Body.Bytes(), &oldPage) != nil || len(oldPage.Items) != 1 || oldPage.Items[0]["id"] != first.ID || !oldPage.HasMore {
+	if old.Code != http.StatusOK || json.Unmarshal(old.Body.Bytes(), &oldPage) != nil || len(oldPage.Items) != 1 || oldPage.Items[0]["id"] != first.ID || !oldPage.HasMore {
 		t.Fatal("old list filtered after LIMIT", old.Code, old.Body.String())
 	}
-	if json.Unmarshal(new.Body.Bytes(), &newPage) != nil || len(newPage.Items) != 1 || newPage.Items[0]["id"] != id || !newPage.HasMore {
+	if new.Code != http.StatusOK || json.Unmarshal(new.Body.Bytes(), &newPage) != nil || len(newPage.Items) != 1 || newPage.Items[0]["id"] != id || !newPage.HasMore {
 		t.Fatal(new.Code, new.Body.String())
 	}
 	if r := controllerRead(t, f, path+"&cursor="+url.QueryEscape(oldPage.Cursor), true); r.Code != 400 {

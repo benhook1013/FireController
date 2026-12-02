@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -28,17 +27,26 @@ func preparedMessageTx(t *testing.T, f *fixture, fn func(*sql.Tx) error) error {
 	}
 	return tx.Commit()
 }
-func preparedMessageCounts(t *testing.T, f *fixture) string {
+
+type preparedCounts struct {
+	conversations, messages, recipientStates, events, receipts int
+}
+
+func preparedMessageCounts(t *testing.T, f *fixture) preparedCounts {
 	t.Helper()
-	var n []int
-	for _, table := range []string{"inbox_conversations", "inbox_messages", "inbox_recipient_state", "events", "receipts"} {
-		var count int
-		if err := f.store.DB().QueryRow(`SELECT count(*) FROM ` + table).Scan(&count); err != nil {
+	var n preparedCounts
+	for table, count := range map[string]*int{
+		"inbox_conversations":   &n.conversations,
+		"inbox_messages":        &n.messages,
+		"inbox_recipient_state": &n.recipientStates,
+		"events":                &n.events,
+		"receipts":              &n.receipts,
+	} {
+		if err := f.store.DB().QueryRow(`SELECT count(*) FROM ` + table).Scan(count); err != nil {
 			t.Fatal(err)
 		}
-		n = append(n, count)
 	}
-	return fmt.Sprint(n)
+	return n
 }
 func preparedMessageValidate(t *testing.T, f *fixture, id, conversation, reply string, item inbox.PreparedMessage) {
 	t.Helper()
@@ -154,8 +162,9 @@ func TestPreparedMessageNativeReadsAndMonotoneReceipts(t *testing.T) {
 	before := preparedMessageCounts(t, f)
 	f.transition(f.a, f.clientA, f.recipient, "imported-handled", "ack", "")
 	preparedMessageValidate(t, f, "imported-handled", "handled-conversation", "", acknowledged)
-	if before == preparedMessageCounts(t, f) {
-		t.Fatal("ordinary noop receipt fixture not exercised")
+	before.receipts++
+	if got := preparedMessageCounts(t, f); got != before {
+		t.Fatalf("no-op acknowledgment must add one receipt and no other rows: got %+v, want %+v", got, before)
 	}
 	var revision int
 	if err = f.store.DB().QueryRow(`SELECT revision FROM inbox_recipient_state WHERE message_id='imported-handled'`).Scan(&revision); err != nil || revision != 1 {
@@ -315,5 +324,27 @@ func TestPreparedMessageCancellationAndDirectAcknowledgment(t *testing.T) {
 	}
 	if !time.Date(2024, 2, 3, 4, 5, 6, 123456789, time.FixedZone("source", 13*60*60)).Equal(func() time.Time { v, _ := time.Parse(time.RFC3339Nano, item.CreatedAt); return v }()) {
 		t.Fatal("time fixture invalid")
+	}
+}
+
+func TestPreparedMessageOrdersFullOriginalTimestampPrecision(t *testing.T) {
+	const exact = "2024-02-03T04:05:06.1234567892+13:00"
+	for _, tc := range []struct {
+		name, seen, ack string
+		valid           bool
+	}{
+		{"earlier seen", "2024-02-02T15:05:06.1234567891Z", "", false},
+		{"earlier ack", "2024-02-02T15:05:06.12345678920Z", "2024-02-02T15:05:06.1234567891Z", false},
+		{"equal offset and trailing zeros", "2024-02-02T15:05:06.123456789200Z", "2024-02-03T04:05:06.1234567892000+13:00", true},
+		{"ordered in same nanosecond", "2024-02-02T15:05:06.12345678921Z", "2024-02-02T15:05:06.1234567893Z", true},
+		{"later second", "2024-02-02T15:05:07Z", "2024-02-02T15:05:07.00000000001Z", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := inbox.PreparedMessage{SourceKey: "ordinary-key", SenderWorkerID: "sender", RecipientWorkerID: "recipient", Body: "Original item", CreatedAt: exact, SeenAt: tc.seen, AcknowledgedAt: tc.ack}
+			got, err := inbox.NormalizePreparedMessage(item)
+			if (err == nil) != tc.valid || tc.valid && got != item {
+				t.Fatalf("precision/retention: got %+v, err %v, want valid=%t", got, err, tc.valid)
+			}
+		})
 	}
 }

@@ -130,7 +130,7 @@ The bound project CLI is:
 fc reviews queue-edit --file /private/queue-edit.json --key retained-action-key
 ```
 
-It validates a bounded regular file before credentials or network access, retains the ordinary five-second budget and never generates a key or retries automatically. A lost or invalid mutation response requires recovery with the original request, key and binding. MCP `review_queue_edit` accepts the same native document and explicit key under the same project-management or instance-administration authority, including on original-key replay.
+It validates a bounded regular file before credentials or network access, retains the ordinary five-second budget and never generates a key or retries automatically. A lost or invalid mutation response requires recovery with the original request, key and binding. MCP `review_queue_edit` accepts the same native document and explicit key under the same current project write authority, including on original-key replay.
 
 ## Agent reads and restored review history
 

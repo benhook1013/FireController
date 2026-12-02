@@ -7,10 +7,15 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestSchemaMigrationAdmissionOutlivesOrdinaryWriteBudget(t *testing.T) {
+	synctest.Test(t, testSchemaMigrationAdmissionOutlivesOrdinaryWriteBudget)
+}
+
+func testSchemaMigrationAdmissionOutlivesOrdinaryWriteBudget(t *testing.T) {
 	s, err := Open(context.Background(), filepath.Join(t.TempDir(), "private"))
 	if err != nil {
 		t.Fatal(err)
@@ -26,15 +31,14 @@ func TestSchemaMigrationAdmissionOutlivesOrdinaryWriteBudget(t *testing.T) {
 	release := func() { once.Do(func() { <-s.admission }) }
 	defer release()
 	migration := make(chan error, 1)
-	started := make(chan struct{})
 	go func() {
-		close(started)
 		migration <- s.EnsureSchema(ctx, "deadline_probe", []string{
 			"CREATE TABLE schema_deadline_probe(value TEXT NOT NULL)",
 			"INSERT INTO schema_deadline_probe VALUES('committed')",
 		})
 	}()
-	<-started
+	// The held admission slot makes the migration durably blocked.
+	synctest.Wait()
 
 	type outcome struct {
 		err     error

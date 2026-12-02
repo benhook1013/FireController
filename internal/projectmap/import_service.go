@@ -81,6 +81,15 @@ func existingImportRecord(ctx context.Context, tx *sql.Tx, project, source strin
 	var exists int
 	err := tx.QueryRowContext(ctx, `SELECT 1 FROM project_map_import_sources WHERE project_id=? AND source_key=?`, project, source).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
+		// An absent current pointer can be new only if there is no retained
+		// history. Probe the indexed project/source prefix without scanning it.
+		var history bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=?)`, project, source).Scan(&history); err != nil {
+			return ImportRecord{}, false, err
+		}
+		if history {
+			return ImportRecord{}, false, unavailable()
+		}
 		return ImportRecord{}, false, nil
 	}
 	if err != nil {

@@ -89,10 +89,13 @@ func invalidBearer() error {
 
 func bearerToken(r *http.Request) (string, error) {
 	values := r.Header.Values("Authorization")
-	if len(values) != 1 || !strings.HasPrefix(values[0], "Bearer ") {
+	if len(values) != 1 {
 		return "", invalidBearer()
 	}
-	token := strings.TrimPrefix(values[0], "Bearer ")
+	scheme, token, ok := strings.Cut(values[0], " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return "", invalidBearer()
+	}
 	if token == "" || len(token) > 256 || strings.ContainsAny(token, " \t\r\n") {
 		return "", invalidBearer()
 	}
