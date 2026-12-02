@@ -68,7 +68,7 @@ type ReviewOperationControlReceipt struct {
 }
 
 func ValidateReviewOperationControl(id string, v ReviewOperationControl) error {
-	if ValidateReviewOperationID(id) != nil || v.ExpectedRevision < 1 || v.ExpectedRevision == math.MaxInt64 || !oneReviewOf(v.Action, "pause", "resume", "cancel") {
+	if ValidateReviewOperationID(id) != nil || v.ExpectedRevision < 1 || v.ExpectedRevision == math.MaxInt64 || !oneReviewOf(v.Action, "pause", "resume", "cancel", "abandon_reply_wait") {
 		return mutationValidation()
 	}
 	return nil
@@ -100,6 +100,9 @@ func (c *Client) ControlReviewOperation(ctx context.Context, key, id string, v R
 	}
 	valid := out.ID == id && out.Revision == v.ExpectedRevision+1 && (out.RetryNotBefore == "" || validAllowanceTime(out.RetryNotBefore))
 	switch v.Action {
+	case "abandon_reply_wait":
+		// Abandoning the reply wait changes neither the held operation nor its revision.
+		valid = out.ID == id && out.Revision == v.ExpectedRevision && out.State == "held" && !out.Paused && out.RetryNotBefore == ""
 	case "pause":
 		valid = valid && out.State == "queued" && out.Paused
 	case "resume":

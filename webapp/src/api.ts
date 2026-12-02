@@ -2223,6 +2223,7 @@ export class Api {
           view: 'stages',
           include_activity_evidence: 'true',
           include_source_retry: 'true',
+          include_reply_wait: 'true',
         }),
       ),
       signal,

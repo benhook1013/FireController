@@ -47,3 +47,29 @@ func (s *Store) ProjectAutomationScope(ctx context.Context, tx *sql.Tx, project,
 	}
 	return scope, nil
 }
+
+// ProjectRequesterScope revalidates a retained request's requester for a
+// follow-up the controller files on its behalf. It is ProjectAutomationScope
+// with an optional worker: the credential must still grant project write and a
+// named worker must still be active.
+func (s *Store) ProjectRequesterScope(ctx context.Context, tx *sql.Tx, project, principal, worker, credential string) (Scope, error) {
+	if worker != "" {
+		return s.ProjectAutomationScope(ctx, tx, project, principal, worker, credential)
+	}
+	if project == "" || principal == "" || credential == "" {
+		return Scope{}, Fail("forbidden", "Current project authorization is required.", 403)
+	}
+	var hash string
+	err := tx.QueryRowContext(ctx, `SELECT token_sha256 FROM credentials WHERE id=? AND principal_id=? AND revoked=0`, credential, principal).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Scope{}, Fail("forbidden", "The project authorization is no longer current.", 403)
+	}
+	if err != nil {
+		return Scope{}, storageError(err)
+	}
+	scope := Scope{ProjectID: project, PrincipalID: principal, tokenHash: hash, instanceID: s.instanceID}
+	if err := s.authorize(ctx, tx, scope, "write"); err != nil {
+		return Scope{}, err
+	}
+	return scope, nil
+}

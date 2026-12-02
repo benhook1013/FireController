@@ -18,6 +18,17 @@ export interface ReviewSourceRetry {
   retry_not_before: string;
   sequence: number;
 }
+// A bounded recheck of a CodeRabbit allowance query that got no reply in time.
+export interface ReviewReplyWait {
+  operation_id: string;
+  attempt_id: string;
+  state: 'waiting' | 'replied' | 'expired' | 'abandoned' | 'superseded';
+  checks: number;
+  next_check_at?: string;
+  deadline_at: string;
+  replacement_operation_id?: string;
+  outcome?: string;
+}
 export type ReviewActivityEvidence = ReviewActivityIdentity &
   (
     | { kind: 'cli_process_spawned'; process_started_at: string }
@@ -60,6 +71,7 @@ export interface ReviewRoundProgress {
   activity_evidence?: ReviewActivityEvidence;
   submission_evidence?: ReviewSubmissionEvidence;
   source_retry?: ReviewSourceRetry;
+  reply_wait?: ReviewReplyWait;
 }
 export interface HostedLaneHold {
   pull_number: number;
@@ -118,6 +130,24 @@ function validSourceRetry(value: unknown): value is ReviewSourceRetry {
     natural(value.sequence) &&
     value.sequence >= 1 &&
     value.sequence <= 3
+  );
+}
+function validReplyWait(value: unknown): value is ReviewReplyWait {
+  return (
+    object(value) &&
+    fields(value, ['operation_id', 'attempt_id', 'state', 'checks', 'deadline_at']) &&
+    typeof value.operation_id === 'string' &&
+    /^review_operation_[a-f0-9]{32}$/u.test(value.operation_id) &&
+    typeof value.attempt_id === 'string' &&
+    /^review_attempt_[a-f0-9]{32}$/u.test(value.attempt_id) &&
+    ['waiting', 'replied', 'expired', 'abandoned', 'superseded'].includes(String(value.state)) &&
+    natural(value.checks) &&
+    !!sessionExpiry(value.deadline_at) &&
+    (value.state === 'waiting' ? !!sessionExpiry(value.next_check_at) : value.next_check_at === undefined) &&
+    (value.replacement_operation_id === undefined ||
+      (typeof value.replacement_operation_id === 'string' &&
+        /^review_operation_[a-f0-9]{32}$/u.test(value.replacement_operation_id))) &&
+    (value.outcome === undefined || (typeof value.outcome === 'string' && /^[a-z0-9_]{1,64}$/u.test(value.outcome)))
   );
 }
 export function validCancelledWait(value: unknown): value is ReviewCancelledWait {
@@ -204,6 +234,7 @@ export function validRoundProgress(value: unknown, channel: string): value is Re
       ...(Object.hasOwn(value, 'activity_evidence') ? ['activity_evidence'] : []),
       ...(Object.hasOwn(value, 'submission_evidence') ? ['submission_evidence'] : []),
       ...(Object.hasOwn(value, 'source_retry') ? ['source_retry'] : []),
+      ...(Object.hasOwn(value, 'reply_wait') ? ['reply_wait'] : []),
     ]) ||
     (Object.hasOwn(value, 'maximum_unbounded') && typeof value.maximum_unbounded !== 'boolean') ||
     value.channel !== channel ||
@@ -243,6 +274,7 @@ export function validRoundProgress(value: unknown, channel: string): value is Re
   if (Object.hasOwn(value, 'activity_evidence') && !validActivityEvidence(value.activity_evidence, channel))
     return false;
   if (Object.hasOwn(value, 'source_retry') && !validSourceRetry(value.source_retry)) return false;
+  if (Object.hasOwn(value, 'reply_wait') && (channel !== 'hosted' || !validReplyWait(value.reply_wait))) return false;
   const numbers = ['revision', 'epoch', 'minimum', 'maximum', 'taper', 'used', 'dry', 'pending'] as const;
   if (!numbers.every((key) => natural(value[key]))) return false;
   if (

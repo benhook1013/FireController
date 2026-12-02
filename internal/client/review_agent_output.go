@@ -33,7 +33,7 @@ func AgentReviewOperationStatus(value ReviewOperationStatus) ReviewOperationStat
 		value.NextAction = "new_request_after_cooldown"
 	}
 	if value.Channel == "hosted" && value.State == "held" && value.Reason == "hosted_allowance_reply_pending" {
-		value.NextAction = "new_request_to_recheck_allowance"
+		value.NextAction = "wait_for_reply_recheck"
 	}
 	if value.Channel == "hosted" && value.State == "rate_limited" && value.Reason == "hosted_review_rate_limited" {
 		value.NextAction = "retry_later_with_new_request"
@@ -340,7 +340,7 @@ func agentReviewOperationDiagnostic(channel, state, reason string) *ReviewOperat
 		if channel != "hosted" {
 			return nil
 		}
-		return &ReviewOperationDiagnostic{"The original non-review rate-limit query was observed without an attributable reply during bounded preparation. No review trigger was posted. This hold is terminal: a late reply does not resume it.", "For the still-authorized planned review, use one later new review_request with a fresh idempotency key and current configuration/head. Normal preflight obtains fresh allowance and rechecks admission; no manual GitHub repair or extra round grant is required merely because preparation held. Respect any known provider cooldown and avoid rapid retries. An old available reply is not fresh permission. The original key replays this hold; do not repost its query or reset controls. An unknown action outcome must keep its original key instead."}
+		return &ReviewOperationDiagnostic{"The rate-limit query got no reply during preparation, so no review trigger was posted. FireController keeps rechecking that same query, without posting again, for up to two hours with backoff. When CodeRabbit answers, it files one fresh request for the same head under the original requester; that request gets fresh allowance and every normal admission check. A new commit, a closed PR or a newer Hosted request ends the wait.", "Wait; do not repost. A new Hosted review_request for this PR and head is refused with hosted_allowance_reply_waiting while the wait runs. To replace it now, call review_operation_control with action abandon_reply_wait (CLI reviews operation-control --action abandon_reply_wait) and then make one fresh request. If the wait ends without a reply, the lane needs attention: check CodeRabbit, then make one fresh request with a new key. An old available reply is never review permission."}
 	case "hosted_allowance_unproven":
 		return &ReviewOperationDiagnostic{"Hosted preparation could not establish included review availability from its retained query evidence. This is not proof of exhausted local review rounds or a started review.", "Read this same operation with diagnostics:true (CLI --diagnostics) for its original hosted_query link and retained source handles when available. Preserve the original request/key; do not reset limits or blindly repost."}
 	case "parent_moved":

@@ -256,6 +256,11 @@ func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Sc
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Receipt{}, err
 	}
+	if r.Channel == "hosted" {
+		if err := requireNoHostedReplyWait(ctx, tx, scope.ProjectID, r.PullNumber, r.HeadSHA); err != nil {
+			return Receipt{}, err
+		}
+	}
 	if err := requireSourceObligationsClear(ctx, tx, scope.ProjectID, r.PullNumber); err != nil {
 		return Receipt{}, err
 	}

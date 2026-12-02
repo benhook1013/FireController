@@ -317,7 +317,7 @@ func TestAgentAllowanceDiagnosticsKeepOriginalStatusAndDoNotAuthorizeRetry(t *te
 		full := ReviewOperation{ID: v.ID, Channel: v.Channel, State: v.State, Reason: v.Reason, AttemptID: v.AttemptID, Revision: v.Revision}
 		want := v
 		if reason == "hosted_allowance_reply_pending" {
-			want.NextAction = "new_request_to_recheck_allowance"
+			want.NextAction = "wait_for_reply_recheck"
 		}
 		fullOut := AgentReviewOperation(full)
 		if !reflect.DeepEqual(out.ReviewOperationStatus, want) || !reflect.DeepEqual(fullOut.ReviewOperation, full) || out.Diagnostic == nil || fullOut.Diagnostic == nil || !strings.Contains(strings.ToLower(out.Diagnostic.NextAction), "do not") || !strings.Contains(strings.ToLower(fullOut.Diagnostic.NextAction), "do not") {
@@ -388,7 +388,7 @@ func TestAgentLateHostedAllowanceRetryIsOnlyKnownTerminalPreparation(t *testing.
 		}
 		want := v
 		if change == nil {
-			want.NextAction = "new_request_to_recheck_allowance"
+			want.NextAction = "wait_for_reply_recheck"
 		}
 		out := AgentReviewOperationStatus(v)
 		if out.ReviewOperationStatus != want {
@@ -397,10 +397,10 @@ func TestAgentLateHostedAllowanceRetryIsOnlyKnownTerminalPreparation(t *testing.
 		if change != nil {
 			continue
 		}
-		if out.Diagnostic == nil || !strings.Contains(out.Diagnostic.Explanation, "hold is terminal") || !strings.Contains(out.Diagnostic.Explanation, "late reply does not resume") {
-			t.Fatal("invented automatic continuation", out)
+		if out.Diagnostic == nil || !strings.Contains(out.Diagnostic.Explanation, "without posting again") || !strings.Contains(out.Diagnostic.Explanation, "fresh allowance") {
+			t.Fatal("reply-wait explanation missing", out)
 		}
-		for _, phrase := range []string{"still-authorized planned review", "fresh idempotency key", "current configuration/head", "fresh allowance", "no manual GitHub repair", "known provider cooldown", "old available reply is not fresh permission", "unknown action outcome must keep its original key"} {
+		for _, phrase := range []string{"do not repost", "hosted_allowance_reply_waiting", "abandon_reply_wait", "one fresh request with a new key", "old available reply is never review permission"} {
 			if !strings.Contains(out.Diagnostic.NextAction, phrase) {
 				t.Fatal("missing safe continuation distinction", out)
 			}

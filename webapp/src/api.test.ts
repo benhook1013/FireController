@@ -1169,17 +1169,28 @@ describe('Api binding and bounded reads', () => {
     const client = api();
     await connect(client);
     const notes = {
-      items: Array.from({length: 5}, (_, i) => ({
-        id: `note_${i + 1}`, project_id: job.project_id, revision: 1, worker_id: '',
-        job_id: job.id, phase: '', kind: 'reminder', status: 'pending',
-        created_at: job.created_at, updated_at: job.updated_at,
-        body_preview: 'Pending note', body_truncated: false,
+      items: Array.from({ length: 5 }, (_, i) => ({
+        id: `note_${i + 1}`,
+        project_id: job.project_id,
+        revision: 1,
+        worker_id: '',
+        job_id: job.id,
+        phase: '',
+        kind: 'reminder',
+        status: 'pending',
+        created_at: job.created_at,
+        updated_at: job.updated_at,
+        body_preview: 'Pending note',
+        body_truncated: false,
       })),
       has_more: true,
       cursor: 'signed-next-notes',
     };
     const paged = { ...job, notes };
-    vi.stubGlobal('fetch', vi.fn(async () => json(paged)));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => json(paged)),
+    );
     await expect(client.job(job.id)).resolves.toEqual(paged);
     client.close();
   });

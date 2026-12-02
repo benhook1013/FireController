@@ -422,7 +422,7 @@ type OperationControlReceipt struct {
 }
 
 func (e *Engine) ControlOperation(ctx context.Context, scope core.Scope, key, id string, input OperationControl) (json.RawMessage, error) {
-	if !hostedObservationID(id, "review_operation_") || input.ExpectedRevision < 1 || input.Action != "pause" && input.Action != "resume" && input.Action != "cancel" {
+	if !hostedObservationID(id, "review_operation_") || input.ExpectedRevision < 1 || input.Action != "pause" && input.Action != "resume" && input.Action != "cancel" && input.Action != "abandon_reply_wait" {
 		return nil, invalid()
 	}
 	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.operation.control", Target: id, Key: key, Request: input}, func(ctx context.Context, tx *sql.Tx) (any, error) {
@@ -432,6 +432,9 @@ func (e *Engine) ControlOperation(ctx context.Context, scope core.Scope, key, id
 		}
 		if o.Revision != input.ExpectedRevision {
 			return nil, conflict()
+		}
+		if input.Action == "abandon_reply_wait" {
+			return e.abandonHostedReplyWait(ctx, tx, scope, o)
 		}
 		return e.applyQueuedOperationControl(ctx, tx, scope, o, input.Action, "")
 	})

@@ -20,6 +20,7 @@ type RoundProgressChannel struct {
 	Wait                        *OperationWait        `json:"wait,omitempty"`
 	Queue                       *QueuedReviewPosition `json:"queue,omitempty"`
 	SourceRetry                 *SourceRetry          `json:"source_retry,omitempty"`
+	ReplyWait                   *HostedReplyWait      `json:"reply_wait,omitempty"`
 	Channel                     string                `json:"channel"`
 	Configured                  bool                  `json:"configured"`
 	Revision                    int64                 `json:"revision"`
@@ -86,7 +87,7 @@ func (e *Engine) ReadRoundProgressStages(ctx context.Context, scope core.Scope, 
 }
 
 type roundProgressView struct {
-	stages, queuePriority, queueDetails, hostedLaneHold, activity, sourceRetry, sourceRetryTiming, fixes, incomingRoutes bool
+	stages, queuePriority, queueDetails, hostedLaneHold, activity, sourceRetry, sourceRetryTiming, replyWait, fixes, incomingRoutes bool
 }
 
 func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, numbers []int64, view roundProgressView) (RoundProgress, error) {
@@ -164,6 +165,12 @@ func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, number
 				}
 				if view.sourceRetry && !control.Closed {
 					progress.SourceRetry, err = readChannelSourceRetry(ctx, tx, scope.ProjectID, number, channel)
+					if err != nil {
+						return err
+					}
+				}
+				if view.replyWait && channel == "hosted" {
+					progress.ReplyWait, err = readChannelHostedReplyWait(ctx, tx, scope.ProjectID, number)
 					if err != nil {
 						return err
 					}

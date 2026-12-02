@@ -70,6 +70,43 @@ function activeAttemptStatus(attempt: ReviewAttemptSummary, progress?: ReviewRou
   };
 }
 
+// The reply wait belongs to this lane's latest Hosted request only.
+function replyWaitStatus(
+  attempt: ReviewAttemptSummary,
+  progress?: ReviewRoundProgress,
+  now = Date.now(),
+): ReviewAttemptStatus | undefined {
+  const wait = progress?.reply_wait;
+  if (!wait || wait.attempt_id !== attempt.source_attempt_id) return undefined;
+  if (wait.state === 'waiting') {
+    const minutes = Math.ceil((Date.parse(wait.next_check_at ?? '') - now) / 60000);
+    const when = !(minutes > 0)
+      ? 'recheck due'
+      : minutes >= 60
+        ? `recheck in ${Math.floor(minutes / 60)}h ${minutes % 60}m`
+        : `recheck in ${minutes}m`;
+    return {
+      text: `Waiting for CodeRabbit · ${when}`,
+      description:
+        'CodeRabbit has not answered the rate-limit check yet. FireController rechecks the same comment without posting again and requests the review when CodeRabbit answers. No review has started.',
+    };
+  }
+  if (wait.state === 'expired')
+    return {
+      text: 'CodeRabbit didn’t reply',
+      kind: 'attention',
+      description:
+        'CodeRabbit did not answer the rate-limit check within two hours. The review did not start. Check CodeRabbit, then request the review again.',
+    };
+  if (wait.state === 'replied' && !wait.replacement_operation_id)
+    return {
+      text: 'CodeRabbit replied · request refused',
+      kind: 'attention',
+      description: `CodeRabbit answered, but the follow-up review request was refused${wait.outcome ? ` (${wait.outcome})` : ''}. The review did not start.`,
+    };
+  return undefined;
+}
+
 const githubRateLimit = 'GitHub rate limit. The review did not start.';
 const sourceRateLimitWait = 'source_rate_limit_wait';
 function isGitHubPreparationHold(reason?: string): boolean {
@@ -298,12 +335,15 @@ export function reviewAttemptStatus(
       !attempt.provider_review_id &&
       !attempt.source_run_id
     ) {
-      if (attempt.reason === 'hosted_allowance_reply_pending')
+      if (attempt.reason === 'hosted_allowance_reply_pending') {
+        const replyWait = replyWaitStatus(attempt, progress);
+        if (replyWait) return replyWait;
         return {
           text: 'Allowance reply missing',
           kind: 'attention',
           description: 'The allowance check ended without a confirmed reply. The review did not start.',
         };
+      }
       if (attempt.reason === 'hosted_allowance_unproven')
         return {
           text: 'Allowance unverified',

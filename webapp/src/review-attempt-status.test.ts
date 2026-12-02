@@ -108,9 +108,27 @@ describe('attempt activity is separate from a PR review verdict', () => {
     };
     const hostedProgress = { ...progress, channel: 'hosted' as const };
     expect(reviewAttemptStatus(held, hostedProgress)).toMatchObject({ text: 'Allowance unverified' });
-    expect(reviewAttemptStatus({ ...held, reason: 'hosted_allowance_reply_pending' }, hostedProgress)).toMatchObject({
+    const pending = { ...held, reason: 'hosted_allowance_reply_pending' };
+    expect(reviewAttemptStatus(pending, hostedProgress)).toMatchObject({
       text: 'Allowance reply missing',
     });
+    const replyWait = {
+      operation_id: `review_operation_${'b'.repeat(32)}`,
+      attempt_id: pending.source_attempt_id,
+      state: 'waiting' as const,
+      checks: 1,
+      next_check_at: new Date(Date.now() + 4.5 * 60000).toISOString(),
+      deadline_at: new Date(Date.now() + 3600000).toISOString(),
+    };
+    expect(reviewAttemptStatus(pending, { ...hostedProgress, reply_wait: replyWait })).toMatchObject({
+      text: 'Waiting for CodeRabbit · recheck in 5m',
+    });
+    expect(
+      reviewAttemptStatus(pending, {
+        ...hostedProgress,
+        reply_wait: { ...replyWait, state: 'expired', next_check_at: undefined },
+      }),
+    ).toMatchObject({ text: 'CodeRabbit didn’t reply', kind: 'attention' });
     expect(reviewAttemptStatus({ ...held, trigger_id: '1234' }, hostedProgress)).toMatchObject({
       text: 'Last stop · Hosted allowance unproven',
     });

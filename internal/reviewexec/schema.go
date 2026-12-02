@@ -115,6 +115,9 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err := sourceRetrySchema(ctx, store); err != nil {
 		return err
 	}
+	if err := hostedReplyWaitSchema(ctx, store); err != nil {
+		return err
+	}
 	if err := EnsureSchedulingSchema(ctx, store); err != nil {
 		return err
 	}

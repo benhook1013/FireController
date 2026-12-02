@@ -165,6 +165,7 @@ var roots = []root{
 	{TS: "ReviewActivityEvidence", Pkg: "internal/reviewexec", Go: "ActivityEvidence"},
 	{TS: "ReviewSubmissionEvidence", Pkg: "internal/reviewexec", Go: "SubmissionEvidence"},
 	{TS: "ReviewSourceRetry", Pkg: "internal/reviewexec", Go: "SourceRetry"},
+	{TS: "ReviewReplyWait", Pkg: "internal/reviewexec", Go: "HostedReplyWait"},
 	{TS: "PublicLink", Pkg: "internal/publicsitemodel", Go: "Link"},
 	{TS: "PublicCard", Pkg: "internal/publicsitemodel", Go: "Card"},
 	{TS: "PublicLane", Pkg: "internal/publicsitemodel", Go: "WorkerLane"},

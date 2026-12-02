@@ -24,6 +24,7 @@ func (d *HostedDriver) StartRecovery(ctx context.Context) (<-chan error, error) 
 		return nil, core.Fail("validation_failed", "Start one recovery worker for the configured hosted capability.", 400)
 	}
 	done := make(chan error, 1)
+	go d.replyWaitLoop(ctx)
 	go func() {
 		err := d.recoveryLoop(ctx)
 		d.recovering.Store(false)
