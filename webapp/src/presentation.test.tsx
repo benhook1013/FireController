@@ -23,6 +23,35 @@ describe('project appearance and metadata boundary', () => {
     expect(validPresentationConfig({ ...config, theme: { surface_text: '#f7f6f3' } })).toBe(false);
     expect(validPresentationConfig({ ...config, headings: { jobs: 'Untrusted\nheading' } })).toBe(false);
   });
+  it('reads optional presentation fields in current and historical responses', async () => {
+    vi.stubGlobal('location', { origin: 'https://service.example' });
+    const updated = { ...presentation, revision: 1, updated_at: '2026-10-16T01:00:00Z', review_groups: [{ title: 'Checkpoint', pull_numbers: [135] }], worker_order: ['worker_one'], suggested_max_pr_files: 75 };
+    const revision = { revision: 1, actor_id: 'principal_one', created_at: updated.updated_at, state: updated };
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(json({ instance_id: 'instance_one' }))
+      .mockResolvedValueOnce(json(project))
+      .mockResolvedValueOnce(json({ presentation: updated, event_cursor: 'current_cursor' }))
+      .mockResolvedValueOnce(json(revision)));
+    const api = new Api('private-test-token', project.id);
+    try {
+      await api.connect();
+      expect((await api.presentation()).presentation).toEqual(updated);
+      expect(await api.presentationRevision(1)).toEqual(revision);
+    } finally { api.close(); }
+  });
+
+  it('keeps retained focus contrast valid unless the new merged roles are explicitly changed', () => {
+    const theme: Record<string, string> = { focus: '#808080', accent_background: '#ffffff', accent_text: '#000000', accent_soft_background: '#000000' };
+    for (const family of ['canvas', 'surface', 'header', 'hero', 'active', 'blocked', 'parked', 'completed']) {
+      theme[`${family}_background`] = '#000000'; theme[`${family}_text`] = '#ffffff';
+      if (['canvas', 'surface', 'header', 'hero'].includes(family)) theme[`${family}_muted`] = '#ffffff';
+    }
+    const config = { name: 'Project', brand_name: 'FireController', tagline: 'Project workspace', headings: {}, theme };
+    expect(validPresentationConfig(config)).toBe(true);
+    expect(validPresentationConfig({ ...config, theme: { ...theme, merged_background: '#808080', merged_text: '#000000' } })).toBe(false);
+    expect(validPresentationConfig({ ...config, theme: { ...theme, merged_rail: '#808080', merged_rail_text: '#000000' } })).toBe(false);
+  });
+
   it('keeps every original fallback color/layout byte and covers the shared token vocabulary', async () => {
     const fs = await vi.importActual<{ readFileSync(path: URL, encoding: 'utf8'): string }>('node:fs');
     const styles = fs.readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
