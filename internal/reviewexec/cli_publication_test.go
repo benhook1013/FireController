@@ -2,6 +2,7 @@ package reviewexec
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -366,9 +367,37 @@ func TestPublishEvidenceReplayRejectsChangedAndHistoricalOnlyNativeSources(t *te
 			var err error
 			switch mode {
 			case "text":
-				_, err = f.store.DB().Exec(`UPDATE review_finding_versions SET detail='replaced' WHERE project_id=? AND run_id=? AND run_version_revision=?`, attemptProject, runID, version)
+				// Payload bytes live in the normalized text parent, not the version row.
+				changed, updateErr := f.store.DB().Exec(`UPDATE review_finding_texts AS t SET detail='replaced'
+WHERE EXISTS (SELECT 1 FROM review_finding_versions v
+WHERE (v.project_id,v.run_id,v.source_finding_id,v.text_revision)=(t.project_id,t.run_id,t.source_finding_id,t.text_revision)
+AND v.project_id=? AND v.run_id=? AND v.run_version_revision=? AND v.position=0)`, attemptProject, runID, version)
+				if updateErr != nil {
+					t.Fatal(updateErr)
+				}
+				if n, err := changed.RowsAffected(); err != nil || n != 1 {
+					t.Fatal("native text mutation did not change exactly one parent", n, err)
+				}
 			case "finding-id":
-				_, err = f.store.DB().Exec(`UPDATE review_finding_versions SET source_finding_id='replaced' WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, attemptProject, runID, version)
+				err = f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+					// Keep the normalized FK intact while making the version
+					// disagree with the original evidence's source identity.
+					if _, err := tx.ExecContext(ctx, `INSERT INTO review_finding_texts(project_id,run_id,source_finding_id,text_revision,title,detail,severity)
+SELECT t.project_id,t.run_id,'replaced',t.text_revision,t.title,t.detail,t.severity
+FROM review_finding_versions v JOIN review_finding_texts t
+ON (t.project_id,t.run_id,t.source_finding_id,t.text_revision)=(v.project_id,v.run_id,v.source_finding_id,v.text_revision)
+WHERE v.project_id=? AND v.run_id=? AND v.run_version_revision=? AND v.position=0`, attemptProject, runID, version); err != nil {
+						return err
+					}
+					result, err := tx.ExecContext(ctx, `UPDATE review_finding_versions SET source_finding_id='replaced' WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, attemptProject, runID, version)
+					if err != nil {
+						return err
+					}
+					if n, err := result.RowsAffected(); err != nil || n != 1 {
+						return fmt.Errorf("native identity mutation affected %d rows: %v", n, err)
+					}
+					return nil
+				})
 			case "head":
 				_, err = f.store.DB().Exec(`UPDATE review_run_versions SET head_sha=? WHERE project_id=? AND id=? AND version_revision=?`, strings.Repeat("9", 40), attemptProject, runID, version)
 			case "counts":
