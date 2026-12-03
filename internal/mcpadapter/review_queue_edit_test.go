@@ -14,7 +14,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
-func TestReviewQueueEditMCPActualAPIAdminLostReceiptAndReplay(t *testing.T) {
+func TestReviewQueueEditMCPActualAPIWriterLostReceiptAndReplay(t *testing.T) {
 	f := mutationFixture(t)
 	if err := reviews.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
@@ -56,16 +56,25 @@ func TestReviewQueueEditMCPActualAPIAdminLostReceiptAndReplay(t *testing.T) {
 	for n := 1; n <= 100; n++ {
 		entries = append(entries, map[string]any{"number": n, "title": fmt.Sprintf("Merged retained %d ", n) + strings.Repeat("x", 200), "state": "merged", "ci_state": "not_required", "mergeability": "unknown"})
 	}
-	document := map[string]any{"expected_revision": 0, "repository_id": 1, "source": "selected admin queue editor", "queue": entries}
+	document := map[string]any{"expected_revision": 0, "repository_id": 1, "source": "selected project writer queue editor", "queue": entries}
 	input := map[string]any{"document": document, "idempotency_key": "original-queue-edit"}
 	encoded, _ := json.Marshal(input)
 	if len(encoded) <= 16<<10 {
 		t.Fatal("fixture did not exercise full native document budget")
 	}
-	diagnosticResult(t, call(t, session, "review_queue_edit", input), "forbidden", false)
-	if _, err := f.store.DB().Exec(`UPDATE credentials SET is_admin=1 WHERE is_admin=0`); err != nil {
-		t.Fatal(err)
+	setWrite := func(enabled bool) {
+		t.Helper()
+		result, err := f.store.DB().Exec(`UPDATE grants SET can_write=? WHERE project_id=? AND can_manage=0`, enabled, f.project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			t.Fatal("selected fixture grant not updated", n, err)
+		}
 	}
+	setWrite(false)
+	diagnosticResult(t, call(t, session, "review_queue_edit", input), "forbidden", false)
+	setWrite(true)
 	diagnosticResult(t, call(t, session, "review_queue_edit", input), "invalid_response", true)
 	var first, replay client.ReviewQueueEditReceipt
 	decodeResult(t, call(t, session, "review_queue_edit", input), &first)
@@ -89,6 +98,8 @@ func TestReviewQueueEditMCPActualAPIAdminLostReceiptAndReplay(t *testing.T) {
 			t.Fatal("retirement changed omitted metadata", p)
 		}
 	}
+	setWrite(false)
+	diagnosticResult(t, call(t, session, "review_queue_edit", input), "forbidden", false)
 	var snapshots, receipts int
 	if err := f.store.DB().QueryRow(`SELECT (SELECT count(*) FROM review_snapshots),(SELECT count(*) FROM receipts WHERE operation='reviews.queue.edit')`).Scan(&snapshots, &receipts); err != nil || snapshots != 2 || receipts != 2 || f.providers.Load() != 1 {
 		t.Fatal("replay or queue edit performed extra work", snapshots, receipts, err)
