@@ -77,7 +77,7 @@ func TestCancelledUnqueriedRetryHistoryRequiresExactProof(t *testing.T) {
 			case "missing-first":
 				admissionSQL(t, f, `DELETE FROM review_execution_transitions WHERE attempt_id=? AND revision=1`, retry.ID)
 			case "extra-journal":
-				admissionSQL(t, f, `INSERT INTO review_execution_transitions SELECT attempt_id,3,state,reason,external_id,created_at FROM review_execution_transitions WHERE attempt_id=? AND revision=2`, retry.ID)
+				admissionSQL(t, f, `INSERT INTO review_execution_transitions(attempt_id,revision,state,reason,external_id,created_at) SELECT attempt_id,3,state,reason,external_id,created_at FROM review_execution_transitions WHERE attempt_id=? AND revision=2`, retry.ID)
 			case "before-baseline":
 				admissionSQL(t, f, `UPDATE review_execution_transitions SET created_at=? WHERE attempt_id=? AND revision=1`, now.Add(-24*time.Hour).Format(time.RFC3339Nano), retry.ID)
 			case "external":
@@ -99,7 +99,7 @@ func TestCancelledUnqueriedRetryHistoryRequiresExactProof(t *testing.T) {
 			case "evidence":
 				admissionSQL(t, f, `INSERT INTO review_execution_evidence VALUES('bad-evidence',?,?,?,'{}','bad')`, attemptProject, retry.ID, o.ID)
 			case "reservation":
-				admissionSQL(t, f, `INSERT INTO review_execution_reservations VALUES(?,901,2,'hosted',?,?)`, retry.Provider, retry.Account, retry.ID)
+				admissionSQL(t, f, `INSERT INTO review_execution_reservations(provider,repository_id,pull_number,action_class,account,attempt_id) VALUES(?,901,2,'hosted',?,?)`, retry.Provider, retry.Account, retry.ID)
 			}
 			before := deadlineRuntimeState(t, f)
 			if wait, err := readOperationWait(t.Context(), f.store.DB(), o); wait != nil || err == nil {
