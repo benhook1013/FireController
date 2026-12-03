@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -62,12 +63,12 @@ func TestControllerInboxBackupStillReadsWorkerOnlyVersionOne(t *testing.T) {
 	bundle := restoreBundle(t, f)
 	old := inbox.SchemaSQL(1)
 	ddl := strings.Replace(old[1], "CREATE TABLE IF NOT EXISTS inbox_messages", "CREATE TABLE inbox_messages_old", 1)
-	query := `PRAGMA defer_foreign_keys=ON;` + ddl + `;INSERT INTO inbox_messages_old(sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at) SELECT sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at FROM inbox_messages;DROP TABLE inbox_messages;ALTER TABLE inbox_messages_old RENAME TO inbox_messages;` + old[3] + `;` + old[4] + `;UPDATE metadata SET value='1' WHERE key='schema:inbox';PRAGMA defer_foreign_keys=OFF`
+	query := removeInboxV4Projection + `PRAGMA defer_foreign_keys=ON;` + ddl + `;INSERT INTO inbox_messages_old(sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at) SELECT sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at FROM inbox_messages;DROP TABLE inbox_messages;ALTER TABLE inbox_messages_old RENAME TO inbox_messages;` + old[3] + `;` + old[4] + `;UPDATE metadata SET value='1' WHERE key='schema:inbox';PRAGMA defer_foreign_keys=OFF`
 	path := restoreModifiedBundle(t, bundle, query)
 	if _, err := Inspect(t.Context(), path); err != nil {
 		t.Fatal("historical inbox1 rejected", err)
 	}
-	if got := restoreRows(t, f.store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "3" {
+	if got := restoreRows(t, f.store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "4" {
 		t.Fatal("historical read migrated live source", got)
 	}
 	dest := filepath.Join(t.TempDir(), "old-restored")
@@ -77,4 +78,58 @@ func TestControllerInboxBackupStillReadsWorkerOnlyVersionOne(t *testing.T) {
 	if got := generationRead(t, dest, `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "1" {
 		t.Fatal("historical restore upgraded bundle", got)
 	}
+}
+
+// Remove only the additive v4 storage in disposable migration fixtures.
+const removeInboxV4Projection = `
+DROP TRIGGER inbox_outbox_receipt_insert;
+DROP TRIGGER inbox_outbox_receipt_update;
+DROP TRIGGER inbox_outbox_receipt_delete;
+DROP INDEX inbox_sender_unread_page;
+DROP INDEX inbox_sender_unacknowledged_page;
+ALTER TABLE inbox_messages DROP COLUMN outbox_state;
+`
+
+func TestInboxV4BackupPreservesProjectionAndFormerV3WithoutMigration(t *testing.T) {
+	f := newRestoreFixture(t)
+	message := f.request(t, "POST", "/api/v1/projects/"+f.project+"/messages", map[string]any{"recipient_worker_id": f.worker, "body": "Message retained for acknowledgement"})
+	f.request(t, "POST", "/api/v1/projects/"+f.project+"/messages/"+message["id"].(string)+"/ack", map[string]any{})
+	const query = `SELECT m.sequence,m.body,m.outbox_state FROM inbox_messages m ORDER BY m.sequence`
+	expected := restoreRows(t, f.store.DB(), query)
+	if len(expected) != 2 || expected[0][2] != int64(1) || expected[1][2] != int64(3) {
+		t.Fatalf("fixture did not preserve distinct genuine receipt states: %v", expected)
+	}
+	bundle := restoreBundle(t, f)
+	legacy := restoreModifiedBundle(t, bundle, removeInboxV4Projection+`UPDATE metadata SET value='3' WHERE key='schema:inbox'`)
+	legacyBefore := restoreTree(t, legacy)
+	if _, err := Inspect(t.Context(), legacy); err != nil {
+		t.Fatal("inspect populated Inbox v3", err)
+	}
+	oldDst := filepath.Join(t.TempDir(), "inactive-v3")
+	if _, err := Restore(t.Context(), legacy, oldDst); err != nil {
+		t.Fatal("restore populated Inbox v3", err)
+	}
+	if version := generationRead(t, oldDst, `SELECT value FROM metadata WHERE key='schema:inbox'`); !reflect.DeepEqual(version, [][]any{{"3"}}) {
+		t.Fatal("inspection or inactive restore migrated Inbox v3", version)
+	}
+	if !reflect.DeepEqual(restoreTree(t, legacy), legacyBefore) {
+		t.Fatal("legacy bundle was changed")
+	}
+	newDst := filepath.Join(t.TempDir(), "inactive-v4")
+	if _, err := Restore(t.Context(), bundle.Path, newDst); err != nil {
+		t.Fatal("restore populated Inbox v4", err)
+	}
+	if got := generationRead(t, newDst, query); !reflect.DeepEqual(got, expected) {
+		t.Fatal("inactive Inbox v4 changed the retained projection", got)
+	}
+	t.Run("refuse projection receipt mismatch", func(t *testing.T) {
+		modified := restoreModifiedBundle(t, bundle, `UPDATE inbox_messages SET outbox_state=3 WHERE outbox_state=1`)
+		_, err := Inspect(t.Context(), modified)
+		backupCode(t, err, "backup_invalid")
+	})
+	t.Run("refuse incomplete projection inventory", func(t *testing.T) {
+		modified := restoreModifiedBundle(t, bundle, `DROP TRIGGER inbox_outbox_receipt_update`)
+		_, err := Inspect(t.Context(), modified)
+		backupCode(t, err, "backup_invalid")
+	})
 }

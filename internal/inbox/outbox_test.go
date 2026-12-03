@@ -1,8 +1,11 @@
 package inbox_test
 
 import (
+	"github.com/benhook1013/FireController/internal/inbox"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -142,4 +145,97 @@ func TestOutgoingReadAuthorizationAdmissionAndMissingReceiptRefusal(t *testing.T
 	}
 	decode(t, f.request(http.MethodDelete, f.path(f.a, "credentials/"+f.credentialA), f.admin, "", "outbox-revoke", nil), http.StatusOK, nil)
 	errorCode(t, f.request(http.MethodGet, f.path(f.a, "outbox/"+f.sender), f.clientA, "", "", nil), http.StatusUnauthorized, "unauthorized")
+}
+
+func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
+	f := setup(t)
+	// Seed through ordinary entry points with the exact predecessor layout.
+	for _, ddl := range []string{
+		"DROP TRIGGER inbox_outbox_receipt_insert", "DROP TRIGGER inbox_outbox_receipt_update", "DROP TRIGGER inbox_outbox_receipt_delete",
+		"DROP INDEX inbox_sender_unread_page", "DROP INDEX inbox_sender_unacknowledged_page", "ALTER TABLE inbox_messages DROP COLUMN outbox_state",
+		"UPDATE metadata SET value='3' WHERE key='schema:inbox'",
+	} {
+		if _, err := f.store.DB().Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := f.send(f.a, f.clientA, f.sender, f.recipient, "first pending", "", "")
+	finished := f.send(f.a, f.clientA, f.sender, f.recipient, "handled", "", "")
+	f.transition(f.a, f.clientA, f.recipient, finished.ID, "ack", "")
+	last := f.send(f.a, f.clientA, f.sender, f.recipient, "remaining pending", "", "")
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 3); err != nil {
+		t.Fatal("exact predecessor", err)
+	}
+	path := f.path(f.a, "outbox/"+f.sender)
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.SetPathValue("project_id", f.a)
+	req.Header.Set("Authorization", "Bearer "+f.readonly)
+	scope, err := f.store.Scope(req, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seq int64
+	if err := f.store.DB().QueryRow(`SELECT m.sequence FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id WHERE m.project_id=? AND m.sender_worker_id=? AND m.origin_kind='worker' AND COALESCE(s.acknowledged,0)=0 ORDER BY m.sequence ASC LIMIT 1`, f.a, f.sender).Scan(&seq); err != nil {
+		t.Fatal(err)
+	}
+	cursor := f.store.Cursor(scope, "outbox:"+f.sender+":unread=false:unacknowledged=true", strconv.FormatInt(seq, 10))
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 4); err != nil {
+		t.Fatal("migrated snapshot", err)
+	}
+	for _, spec := range []struct{ predicate, index string }{
+		{"outbox_state<2", "inbox_sender_unread_page"}, {"outbox_state<3", "inbox_sender_unacknowledged_page"},
+	} {
+		for _, order := range []struct{ op, direction string }{{">", "ASC"}, {"<", "DESC"}} {
+			query := `EXPLAIN QUERY PLAN SELECT m.sequence,m.id,s.seen,s.acknowledged
+ FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id
+ WHERE m.project_id=? AND m.sender_worker_id=? AND m.origin_kind='worker' AND ` + spec.predicate + ` AND m.sequence` + order.op + `?
+ ORDER BY m.sequence ` + order.direction + ` LIMIT ?`
+			rows, err := f.store.DB().Query(query, f.a, f.sender, seq, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var plan string
+			for rows.Next() {
+				var id, parent, spare int
+				var detail string
+				if err = rows.Scan(&id, &parent, &spare, &detail); err != nil {
+					rows.Close()
+					t.Fatal(err)
+				}
+				plan += detail + "\n"
+			}
+			if err = rows.Err(); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			if err = rows.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(plan, spec.index) || strings.Contains(plan, "TEMP B-TREE") {
+				t.Fatalf("filtered %s plan does not seek the sparse %s index: %s", order.direction, spec.index, plan)
+			}
+		}
+	}
+
+	page := outbox(t, f, f.sender, "?limit=1&unacknowledged=true&cursor="+url.QueryEscape(cursor))
+	if len(page.Items) != 1 || page.Items[0].ID != last.ID || page.HasMore {
+		t.Fatal(page)
+	}
+	for _, msg := range []string{first.ID, last.ID} {
+		f.transition(f.a, f.clientA, f.recipient, msg, "ack", "")
+	}
+	page = outbox(t, f, f.sender, "?limit=1&unacknowledged=true")
+	if len(page.Items) != 0 || page.HasMore {
+		t.Fatal(page)
+	}
+	if _, err := f.store.DB().Exec("DELETE FROM inbox_recipient_state WHERE project_id=? AND message_id=?", f.a, finished.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, filter := range []string{"unread=true", "unacknowledged=true"} {
+		errorCode(t, f.request(http.MethodGet, path+"?"+filter, f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
+	}
 }

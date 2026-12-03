@@ -30,18 +30,36 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	invalid := func() error {
 		return core.Fail("storage_unavailable", "Stored inbox origins or conversation references are unavailable.", 500)
 	}
-	if version < 1 || version > 3 {
+	if version < 1 || version > 4 {
 		return invalid()
 	}
 	if version >= 2 {
 		var ddl string
-		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='table' AND name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(SchemaSQL(2)[1]) {
+		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='table' AND name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(SchemaSQL(version)[1]) {
 			return invalid()
 		}
 	}
-	if version == 3 {
+	if version >= 3 {
 		var ddl string
 		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_sender_page' AND tbl_name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(senderPageIndexSQL) {
+			return invalid()
+		}
+	}
+	if version >= 4 {
+		for _, obj := range []struct{ kind, name, table, sql string }{
+			{"index", "inbox_sender_unread_page", "inbox_messages", outboxUnreadIndexSQL},
+			{"index", "inbox_sender_unacknowledged_page", "inbox_messages", outboxUnacknowledgedIndexSQL},
+			{"trigger", "inbox_outbox_receipt_insert", "inbox_recipient_state", outboxInsertTriggerSQL},
+			{"trigger", "inbox_outbox_receipt_update", "inbox_recipient_state", outboxUpdateTriggerSQL},
+			{"trigger", "inbox_outbox_receipt_delete", "inbox_recipient_state", outboxDeleteTriggerSQL},
+		} {
+			var ddl string
+			if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type=? AND name=? AND tbl_name=?`, obj.kind, obj.name, obj.table).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(obj.sql) {
+				return invalid()
+			}
+		}
+		var bad bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM inbox_messages m WHERE m.outbox_state IS NOT `+outboxExpectedFromReceipt+`)`).Scan(&bad); err != nil || bad {
 			return invalid()
 		}
 	}

@@ -48,14 +48,46 @@ CREATE TABLE IF NOT EXISTS inbox_recipient_state (
 
 const senderPageIndexSQL = `CREATE INDEX inbox_sender_page ON inbox_messages(project_id,sender_worker_id,sequence)`
 
+// The retained value is a routing aid, never an independent receipt. Missing
+// receipt state stays selectable so a filtered page can refuse it.
+const outboxProjectionColumn = "outbox_state INTEGER NOT NULL DEFAULT 0 CHECK(outbox_state BETWEEN 0 AND 3)"
+
+const (
+	outboxUnreadWhere            = "origin_kind='worker' AND outbox_state<2"
+	outboxUnacknowledgedWhere    = "origin_kind='worker' AND outbox_state<3"
+	outboxUnreadIndexSQL         = "CREATE INDEX inbox_sender_unread_page ON inbox_messages(project_id,sender_worker_id,sequence) WHERE " + outboxUnreadWhere
+	outboxUnacknowledgedIndexSQL = "CREATE INDEX inbox_sender_unacknowledged_page ON inbox_messages(project_id,sender_worker_id,sequence) WHERE " + outboxUnacknowledgedWhere
+	outboxRefreshNew             = "UPDATE inbox_messages SET outbox_state=CASE WHEN NEW.acknowledged=1 THEN 3 WHEN NEW.seen=1 THEN 2 ELSE 1 END WHERE project_id=NEW.project_id AND id=NEW.message_id AND recipient_worker_id=NEW.worker_id;"
+	outboxClearOld               = "UPDATE inbox_messages SET outbox_state=0 WHERE project_id=OLD.project_id AND id=OLD.message_id AND recipient_worker_id=OLD.worker_id"
+	outboxInsertTriggerSQL       = "CREATE TRIGGER inbox_outbox_receipt_insert AFTER INSERT ON inbox_recipient_state BEGIN " + outboxRefreshNew + " END"
+	outboxUpdateTriggerSQL       = "CREATE TRIGGER inbox_outbox_receipt_update AFTER UPDATE OF project_id,message_id,worker_id,seen,acknowledged ON inbox_recipient_state BEGIN " + outboxClearOld + " AND (OLD.project_id<>NEW.project_id OR OLD.message_id<>NEW.message_id OR OLD.worker_id<>NEW.worker_id); " + outboxRefreshNew + " END"
+	outboxDeleteTriggerSQL       = "CREATE TRIGGER inbox_outbox_receipt_delete AFTER DELETE ON inbox_recipient_state BEGIN " + outboxClearOld + "; END"
+	outboxExpectedFromReceipt    = "COALESCE((SELECT CASE WHEN s.acknowledged=1 THEN 3 WHEN s.seen=1 THEN 2 ELSE 1 END FROM inbox_recipient_state s WHERE s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id),0)"
+)
+
+// OutboxProjectionTriggerSQL returns a fresh map of canonical v4 definitions for
+// independent backup inventory validation.
+func OutboxProjectionTriggerSQL() map[string]string {
+	return map[string]string{
+		"inbox_outbox_receipt_insert": outboxInsertTriggerSQL,
+		"inbox_outbox_receipt_update": outboxUpdateTriggerSQL,
+		"inbox_outbox_receipt_delete": outboxDeleteTriggerSQL,
+	}
+}
+
 // SchemaSQL retains the exact supported bundle layouts; reads never upgrade them.
 func SchemaSQL(version int) []string {
 	out := append([]string(nil), schemaOne...)
 	if version >= 2 {
 		out[1] = strings.Replace(out[1], "sender_worker_id TEXT NOT NULL,", "sender_worker_id TEXT,\n origin_kind TEXT NOT NULL DEFAULT 'worker' CHECK((origin_kind='worker' AND sender_worker_id IS NOT NULL) OR (origin_kind='controller' AND sender_worker_id IS NULL AND reply_to_message_id IS NULL)),", 1)
 	}
-	if version == 3 {
+	if version >= 3 {
 		out = append(out, senderPageIndexSQL)
+	}
+	if version >= 4 {
+		// SQLite inserts the appended column before the first table constraint.
+		out[1] = strings.Replace(out[1], "created_at TEXT NOT NULL,", "created_at TEXT NOT NULL, "+outboxProjectionColumn+",", 1)
+		out = append(out, outboxUnreadIndexSQL, outboxUnacknowledgedIndexSQL, outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL)
 	}
 	return out
 }
@@ -86,7 +118,12 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		"DROP INDEX inbox_migration_root_fk",
 		"DROP INDEX inbox_migration_next_reply_fk",
 	}
-	return store.EnsureSchemaWithBackfill(ctx, "inbox", [][]string{schemaOne, migration, {senderPageIndexSQL}}, func(ctx context.Context, conn *sql.Conn) error {
+	return store.EnsureSchemaWithBackfill(ctx, "inbox", [][]string{schemaOne, migration, {senderPageIndexSQL}, {
+		"ALTER TABLE inbox_messages ADD COLUMN " + outboxProjectionColumn,
+		"UPDATE inbox_messages AS m SET outbox_state=" + outboxExpectedFromReceipt,
+		outboxUnreadIndexSQL, outboxUnacknowledgedIndexSQL,
+		outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL,
+	}}, func(ctx context.Context, conn *sql.Conn) error {
 		// DROP/rebuild can leave SQLite's deferred violation counter pending
 		// even after all same-ID parents have been restored. Check the actual
 		// complete graph before restoring ordinary FK enforcement and commit.

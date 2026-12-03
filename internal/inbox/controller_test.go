@@ -111,7 +111,7 @@ func TestControllerInboxDurableDedupeOriginProjectionAndOneWay(t *testing.T) {
 	if delivery.Code != 200 || !strings.Contains(delivery.Body.String(), `"acknowledged":true`) {
 		t.Fatal(delivery.Code, delivery.Body.String())
 	}
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 3); err != nil {
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 4); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -275,7 +275,7 @@ VALUES('p','message.sent','m00001',1,'principal','{"id":"m00001"}','2026-11-02T0
 	if got := controllerRows(t, store.DB(), `SELECT name FROM sqlite_schema WHERE name LIKE 'inbox_migration_%'`); len(got) != 0 {
 		t.Fatal("migration leaked intermediate schema objects", got)
 	}
-	if err = inbox.ValidateSnapshot(t.Context(), store.DB(), 3); err != nil {
+	if err = inbox.ValidateSnapshot(t.Context(), store.DB(), 4); err != nil {
 		t.Fatal(err)
 	}
 	if err = inbox.EnsureSchema(t.Context(), store); err != nil {
@@ -435,18 +435,18 @@ func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
 		t.Fatal("original v2 snapshot", err)
 	}
 	if err := inbox.EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal("migrate v2 to v3", err)
+		t.Fatal("migrate v2 to v4", err)
 	}
-	if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "3" {
-		t.Fatal("missing v3 metadata", got)
+	if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "4" {
+		t.Fatal("missing v4 metadata", got)
 	}
 	var id, parent, unused int
 	var plan string
 	if err := store.DB().QueryRow(`EXPLAIN QUERY PLAN SELECT sequence,id FROM inbox_messages WHERE project_id=? AND sender_worker_id=? AND sequence<? ORDER BY sequence DESC LIMIT 20`, "p", "s", 100).Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "USING INDEX inbox_sender_page") {
 		t.Fatalf("outbox lookup misses sender index: %q (%v)", plan, err)
 	}
-	if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 3); err != nil {
-		t.Fatal("canonical v3 snapshot", err)
+	if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 4); err != nil {
+		t.Fatal("canonical v4 snapshot", err)
 	}
 	for _, ddl := range []string{
 		"DROP INDEX inbox_sender_page",
@@ -455,8 +455,8 @@ func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
 		if _, err := store.DB().Exec(ddl); err != nil {
 			t.Fatal(err)
 		}
-		if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 3); err == nil {
-			t.Fatalf("accepted a noncanonical v3 after %q", ddl)
+		if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 4); err == nil {
+			t.Fatalf("accepted a noncanonical v4 after %q", ddl)
 		}
 	}
 }

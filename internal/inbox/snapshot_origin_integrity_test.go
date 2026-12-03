@@ -58,7 +58,7 @@ func TestInboxSnapshotRequiresConsistentOriginOnRetainedHandling(t *testing.T) {
 			if w.Code != 200 {
 				t.Fatalf("handling: %d %s", w.Code, w.Body)
 			}
-			if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 3); err != nil {
+			if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 4); err != nil {
 				t.Fatal("valid snapshot:", err)
 			}
 			event := "message.seen"
@@ -78,7 +78,7 @@ func TestInboxSnapshotRequiresConsistentOriginOnRetainedHandling(t *testing.T) {
 			if count, err := result.RowsAffected(); err != nil || count != 1 {
 				t.Fatalf("handling event fixture count=%d err=%v", count, err)
 			}
-			if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 3); err == nil {
+			if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 4); err == nil {
 				t.Fatal("snapshot admitted an inconsistent retained handling origin")
 			}
 		})
@@ -115,7 +115,7 @@ func TestControllerOriginFirstSnapshotCursorSurvivesNewestContinuation(t *testin
 	for _, action := range []string{"seen", "ack"} {
 		decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+notice+"/"+action), f.clientA, f.recipient, "paging-notice-"+action, map[string]any{}), http.StatusOK, nil)
 	}
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 3); err != nil {
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 4); err != nil {
 		t.Fatal("valid retained Controller events:", err)
 	}
 	var replay core.EventPage

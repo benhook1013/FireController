@@ -279,9 +279,22 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 	if direction == outgoingMessages {
 		workerColumn = "m.sender_worker_id"
 	}
-	query := `SELECT m.sequence,m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,m.body,m.created_at,s.seen,s.acknowledged,m.origin_kind FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id WHERE m.project_id=? AND ` + workerColumn + `=?`
+	projected := direction == outgoingMessages && (unread || unacknowledged)
+	query := `SELECT m.sequence,m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,m.body,m.created_at,s.seen,s.acknowledged,m.origin_kind`
+	if projected {
+		query += ",m.outbox_state"
+	}
+	query += ` FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id WHERE m.project_id=? AND ` + workerColumn + `=?`
 	args := []any{scope.ProjectID, workerID}
-	if !core.IncludesControllerInbox(ctx) {
+	if projected {
+		// Sender-scoped pages cannot include Controller-origin messages, which
+		// have no sender. Match the partial index predicate literally.
+		if unread {
+			query += " AND " + outboxUnreadWhere
+		} else {
+			query += " AND " + outboxUnacknowledgedWhere
+		}
+	} else if !core.IncludesControllerInbox(ctx) {
 		query += " AND m.origin_kind='worker'"
 	}
 	if after > 0 {
@@ -292,10 +305,10 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 		}
 		args = append(args, after)
 	}
-	if unread {
+	if !projected && unread {
 		query += " AND COALESCE(s.seen,0)=0"
 	}
-	if unacknowledged {
+	if !projected && unacknowledged {
 		query += " AND COALESCE(s.acknowledged,0)=0"
 	}
 	if newest {
@@ -313,13 +326,27 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 	for rows.Next() {
 		var item inboxItem
 		var body string
-		if err := rows.Scan(&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &body, &item.CreatedAt, &item.Seen, &item.Acknowledged, &item.OriginKind); err != nil {
+		var projection int
+		fields := []any{&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &body, &item.CreatedAt, &item.Seen, &item.Acknowledged, &item.OriginKind}
+		if projected {
+			fields = append(fields, &projection)
+		}
+		if err := rows.Scan(fields...); err != nil {
 			return inboxPage{}, storedMessagesUnavailable(direction)
 		}
 		item.OriginKind = wireOrigin(item.OriginKind)
 		valid := validStoredInbox(item, body, workerID)
 		if direction == outgoingMessages {
 			valid = item.SenderWorkerID == workerID && cleanID(item.RecipientWorkerID) && utf8.ValidString(item.RecipientWorkerID) && validStoredInbox(item, body, item.RecipientWorkerID)
+		}
+		if projected {
+			expected := 1
+			if item.Acknowledged {
+				expected = 3
+			} else if item.Seen {
+				expected = 2
+			}
+			valid = valid && projection == expected
 		}
 		if !valid {
 			return inboxPage{}, storedMessagesUnavailable(direction)

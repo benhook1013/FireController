@@ -282,13 +282,19 @@ func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []strin
 		positions[id] = i
 		result.Items[i].WorkerID = id
 	}
+	// Cancellation precedes its asynchronous accounting callback. Only the
+	// owning registration's live lifetime can make a worker attached.
+	for reg := range p.registrations {
+		if index, selected := positions[reg.key.worker]; selected && reg.key.project == scope.ProjectID && !result.Items[index].Attached && reg.lifetime.Err() == nil {
+			result.Items[index].Attached = true
+		}
+	}
 	for key, entry := range p.entries {
 		index, selected := positions[key.worker]
 		if key.project != scope.ProjectID || !selected {
 			continue
 		}
 		item := &result.Items[index]
-		item.Attached = item.Attached || entry.attached > 0
 		if item.LastSeenAt == nil || entry.lastSeen.After(*item.LastSeenAt) {
 			at := entry.lastSeen
 			item.LastSeenAt = &at

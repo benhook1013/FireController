@@ -866,3 +866,36 @@ func TestWorkerPresenceDelayedDeliveryCannotTouchReplacement(t *testing.T) {
 		t.Fatalf("ended stream refreshed a different request: before=%v after=%+v", replacementSeen, v)
 	}
 }
+
+func TestWorkerPresenceExcludesCanceledRegistrationBeforeCleanup(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	const client = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	first, cancelFirst := context.WithCancel(t.Context())
+	defer cancelFirst()
+	second, cancelSecond := context.WithCancel(t.Context())
+	defer cancelSecond()
+	for _, ctx := range []context.Context{first, second} {
+		scope, err := s.Scope(presenceRequest(ctx, presenceID(1), client), "read")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep admitted registrations in the tracker to model the interval
+		// before asynchronous cancellation cleanup acquires the mutex.
+		if reg := scope.workerContact; reg == nil || !reg.stop() {
+			t.Fatal("failed to hold the pending cleanup")
+		}
+	}
+	live := presenceRead(t, s, reader, presenceID(1)).Items[0]
+	if !live.Attached || live.LastSeenAt == nil {
+		t.Fatalf("expected an attachment and recent contact: %+v", live)
+	}
+	cancelSecond()
+	if got := presenceRead(t, s, reader, presenceID(1)).Items[0]; !got.Attached {
+		t.Fatal("the other request still makes this worker attached")
+	}
+	cancelFirst()
+	got := presenceRead(t, s, reader, presenceID(1)).Items[0]
+	if presenceAttached(s) != 2 || got.Attached || got.LastSeenAt == nil || !got.LastSeenAt.Equal(*live.LastSeenAt) {
+		t.Fatalf("expected retained timestamp but no live attachment before cleanup: %+v", got)
+	}
+}
