@@ -73,6 +73,9 @@ func TestReviewSchemaLineagesConvergeWithoutChangingRetainedData(t *testing.T) {
 				}
 			}
 			if lineage == "integrated14" {
+				if err := f.store.EnsureSchemaWithCompatibility(t.Context(), ActivityIndexDomain, [][]string{ActivityIndexSchemaSQL()}, checkActivityIndex, backfillActivityIndex); err != nil {
+					t.Fatal(err)
+				}
 				if err := EnsureNotificationSchema(t.Context(), f.store); err != nil {
 					t.Fatal(err)
 				}

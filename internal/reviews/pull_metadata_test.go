@@ -235,7 +235,7 @@ func TestPullMetadataQueueEditAndAdditivePreserve(t *testing.T) {
 // no historical body or operational row may change.
 func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 	t.Helper()
-	names, err := f.store.DB().Query(`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('review_hosted_discovery_state','review_pr_followers') ORDER BY name`)
+	names, err := f.store.DB().Query(`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('review_hosted_discovery_state','review_pr_followers','review_activity_current','review_activity_undated') ORDER BY name`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,6 +251,17 @@ func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 		t.Fatal(err)
 	}
 	names.Close()
+	// The activity index is new derived state, not retained history. Verify
+	// the exact projection separately whenever the schema has been installed.
+	var activitySchema int
+	if err := f.store.DB().QueryRow(`SELECT EXISTS(SELECT 1 FROM metadata WHERE key=?)`, "schema:"+ActivityIndexDomain).Scan(&activitySchema); err != nil {
+		t.Fatal(err)
+	}
+	if activitySchema == 1 {
+		if err := ValidateActivityIndex(t.Context(), f.store.DB()); err != nil {
+			t.Fatal("migration produced an invalid review activity index", err)
+		}
+	}
 	result := map[string]string{}
 	split := false
 	for _, table := range tables {
@@ -285,7 +296,7 @@ func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 			if err = rows.Scan(targets...); err != nil {
 				t.Fatal(err)
 			}
-			if table == "metadata" && (values[0] == "schema:reviews" || values[0] == "schema:review_notifications" || values[0] == "schema:review_retention_indexes" || values[0] == "schema:review_hosted_request_times") {
+			if table == "metadata" && (values[0] == "schema:reviews" || values[0] == "schema:review_notifications" || values[0] == "schema:review_retention_indexes" || values[0] == "schema:review_hosted_request_times" || values[0] == "schema:"+ActivityIndexDomain) {
 				continue
 			}
 			var old []any
