@@ -46,7 +46,7 @@ func RecordExternalHostedRequestTime(ctx context.Context, tx *sql.Tx, project st
 	publication, publicationErr := time.Parse(time.RFC3339Nano, detail.Run.FinishedAt)
 	completed, completedErr := time.Parse(time.RFC3339Nano, completedAt)
 	if detail.Run.HeadSHA != head || detail.Run.SourceRunID != source ||
-		requestErr != nil || publicationErr != nil || completedErr != nil ||
+		requestErr != nil || request.IsZero() || publicationErr != nil || completedErr != nil ||
 		!request.Before(publication) || publication.After(completed) {
 		return "", nativeAdjudicationConflict()
 	}

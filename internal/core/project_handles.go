@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -193,6 +194,16 @@ func handleConstraint(err error) bool {
 // publication slug. It performs no authorization and must only be called after
 // credential authentication.
 func (s *Store) ResolveProjectID(ctx context.Context, reference string) (string, error) {
+	return s.resolveProjectID(ctx, reference, true)
+}
+
+// resolveRequestProjectID keeps durable request identity independent of mutable
+// publication aliases. Navigation may opt in through its read-only path.
+func (s *Store) resolveRequestProjectID(r *http.Request, reference string) (string, error) {
+	return s.resolveProjectID(r.Context(), reference, r.Method == http.MethodGet || r.Method == http.MethodHead)
+}
+
+func (s *Store) resolveProjectID(ctx context.Context, reference string, allowPublicationAlias bool) (string, error) {
 	if reference == "" {
 		return "", nil
 	}
@@ -211,6 +222,9 @@ func (s *Store) ResolveProjectID(ctx context.Context, reference string) (string,
 		}
 	} else {
 		return id, nil
+	}
+	if !allowPublicationAlias {
+		return reference, nil
 	}
 	var installed int
 	if err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_publications')`).Scan(&installed); err != nil {

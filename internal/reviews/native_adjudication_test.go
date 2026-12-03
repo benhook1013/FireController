@@ -611,6 +611,11 @@ func TestNativeAdjudicationGrowthCallerFailureAndExactMutationReplay(t *testing.
 
 func TestNativeOperationalProofProjectionAndRetention(t *testing.T) {
 	f, input, _ := nativeAdjudicationFixture(t)
+	pull := nativePull(1)
+	pull.Runs = []RunInput{nativeUndecidedRun(input.SourceRunID, 2)}
+	if err := guardNativeOperationalProofReplacement(t.Context(), f.store.DB(), f.project, []PullInput{pull}); err != nil {
+		t.Fatal("ordinary proof-free native history must remain compatible with observation", err)
+	}
 	decideNativeFinding(&input.Findings[0], "accepted")
 	decideNativeFinding(&input.Findings[1], "rejected")
 	note := "Verified external settings change without a code commit."
@@ -621,6 +626,7 @@ func TestNativeOperationalProofProjectionAndRetention(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatal("operational proof was not recorded", err)
 	}
+	nativeErrorCode(t, guardNativeOperationalProofReplacement(t.Context(), f.store.DB(), f.project, []PullInput{pull}), "observation_conflict")
 	var runs RunsResponse
 	nativeRead(t, f, "/pulls/1/runs", &runs)
 	if len(runs.Items) != 2 || runs.Items[0].Source != nativeSource || runs.Items[0].Fixed != 1 {

@@ -72,6 +72,29 @@ func historyFindingsEqual(ctx context.Context, tx HistoryQuery, project, id stri
 	return equal && position == len(findings), rows.Err()
 }
 
+// Manual observations cannot carry native operational proof. Refuse a
+// replacement that would strip it, including after a run was omitted from a
+// snapshot. Limit each lookup to the latest version of the submitted run.
+func guardNativeOperationalProofReplacement(ctx context.Context, q HistoryQuery, project string, queue []PullInput) error {
+	for _, pull := range queue {
+		for _, run := range pull.Runs {
+			id := runOpaqueID(project, nativeSource, run.SourceRunID)
+			var hasProof bool
+			err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_finding_versions
+ WHERE project_id=? AND run_id=? AND run_version_revision=(
+   SELECT max(version_revision) FROM review_run_versions WHERE project_id=? AND id=?
+ ) AND operational_proof_json<>'null')`, project, id, project, id).Scan(&hasProof)
+			if err != nil {
+				return err
+			}
+			if hasProof {
+				return core.Fail("observation_conflict", "A manual observation cannot replace a native run with retained operational proof.", 409)
+			}
+		}
+	}
+	return nil
+}
+
 // retainedRunState is SELECT-only so preview and immutable writes share identity checks.
 func retainedRunState(ctx context.Context, tx HistoryQuery, project, source string, number int64, run RunInput) (int64, bool, error) {
 	summary := summarizeRun(project, source, number, run)

@@ -114,7 +114,7 @@ func historyViewsSeed(t *testing.T, f *apiFixture, count int) string {
 func historyViewsDigest(t *testing.T, f *apiFixture) [32]byte {
 	t.Helper()
 	h := sha256.New()
-	tables := []string{"review_snapshots", "review_workspace", "review_finding_versions", "credentials", "grants", "receipts", "events", "metadata"}
+	tables := []string{"review_snapshots", "review_workspace", "review_finding_versions", "review_finding_texts", "credentials", "grants", "receipts", "events", "metadata"}
 	for _, spec := range []historyRecordSpec{historyPullRecord, historyRunRecord, historyAttemptRecord, historyRetiredRecord} {
 		tables = append(tables, spec.versions, spec.memberships, spec.current)
 	}
@@ -428,5 +428,21 @@ func TestHistoryViewsHTTPProjectCursorAndReadGuards(t *testing.T) {
 	}
 	if response := f.call(http.MethodGet, base+"/pulls/123/runs?cursor="+url.QueryEscape(runs.Cursor), f.readToken, "", nil); response.Code != 401 {
 		t.Fatal("old signed continuation bypassed revocation", response.Code)
+	}
+}
+
+func TestHistoryViewsDigestIncludesRetainedFindingText(t *testing.T) {
+	f := historyViewsFixture(t)
+	historyViewsSeed(t, f, 1)
+	before := historyViewsDigest(t, f)
+	res, err := f.store.DB().Exec(`UPDATE review_finding_texts SET detail='Changed retained detail' WHERE project_id=?`, f.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if before == historyViewsDigest(t, f) {
+		t.Fatal("digest did not detect a retained detail change")
 	}
 }

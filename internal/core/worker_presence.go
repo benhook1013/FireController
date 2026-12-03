@@ -93,15 +93,19 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 		p.mu.Unlock()
 		return nil
 	}
-	if len(p.registrations) >= workerContactRegistrationLimit {
-		// Cancellation can precede its asynchronous callback. Reclaim only
-		// ended lifetimes before deciding whether live capacity is exhausted.
+	now := time.Now()
+	p.expire(now)
+	// Cancellation can precede its asynchronous callback. Reclaim only
+	// ended lifetimes before refusing a registration or evicting a key.
+	if len(p.registrations) >= workerContactRegistrationLimit ||
+		p.entries[key] == nil && (len(p.entries) >= workerContactLimit || p.principals[key.principal] >= workerContactPrincipalLimit) {
 		for reg := range p.registrations {
 			if reg.lifetime.Err() != nil {
 				reg.stop()
 				p.retireRegistrationLocked(reg)
 			}
 		}
+		p.expire(now)
 	}
 	if ctx.Err() != nil {
 		p.mu.Unlock()
@@ -112,8 +116,6 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 		p.mu.Unlock()
 		return nil
 	}
-	now := time.Now()
-	p.expire(now)
 	entry := p.entries[key]
 	if entry == nil {
 		// An exhausted principal must reclaim one of its own inactive keys;
