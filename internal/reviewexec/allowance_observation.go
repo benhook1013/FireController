@@ -74,13 +74,15 @@ func readCLIAllowanceRecord(ctx context.Context, q EvidenceQuery, o Operation, a
 	if !body.Valid {
 		return record, allowanceUnavailable()
 	}
+	var historicalBusy bool
 	if o.AttemptID != a.ID {
-		var err error
-		var draft bool
-		var historical Operation
-		historical, draft, err = historicalCLIDraftOperation(ctx, q, o, a)
+		historical, unused, err := historicalCLICapacityBusyOperation(ctx, q, o, a)
+		historicalBusy = unused
+		if err == nil && !unused {
+			historical, unused, err = historicalCLIDraftOperation(ctx, q, o, a)
+		}
 		if err == nil {
-			if draft {
+			if unused {
 				o = historical
 			} else {
 				o, err = historicalCLIExhaustionOperation(ctx, q, o, a)
@@ -93,7 +95,7 @@ func readCLIAllowanceRecord(ctx context.Context, q EvidenceQuery, o Operation, a
 	if !validAllowanceOwners(o, a) {
 		return record, allowanceUnavailable()
 	}
-	if strictjson.Decode([]byte(body.String), &record) != nil || encoded(record) != body.String || !validCLIAllowanceObservation(record.Observation) || project != o.ProjectID || attempt != a.ID || record.ProjectID != project || record.AttemptID != attempt || record.OperationID != o.ID || a.OperationID != o.ID || a.ProjectID != project || o.AttemptID != a.ID || o.Channel != "cli" || record.ActorID != o.ActorID || record.WorkerID != o.WorkerID || record.ConfigurationRevision != o.ConfigurationRevision || record.PolicyRevision != o.PolicyRevision || record.CapabilityFingerprint != o.CapabilityFingerprint || !hash.MatchString(record.CapabilityFingerprint) || record.Provider != a.Provider || record.Account != a.Account || !identifier.MatchString(record.Provider) || !identifier.MatchString(record.Account) || record.AttemptRevision != 1 || record.AttemptRevision > a.Revision || record.Observation.Anchor.PullNumber != o.PullNumber || record.Observation.Anchor.CandidateSHA != o.HeadSHA {
+	if strictjson.Decode([]byte(body.String), &record) != nil || encoded(record) != body.String || !validCLIAllowanceObservation(record.Observation) || historicalBusy && record.Observation.Remaining <= 0 || project != o.ProjectID || attempt != a.ID || record.ProjectID != project || record.AttemptID != attempt || record.OperationID != o.ID || a.OperationID != o.ID || a.ProjectID != project || o.AttemptID != a.ID || o.Channel != "cli" || record.ActorID != o.ActorID || record.WorkerID != o.WorkerID || record.ConfigurationRevision != o.ConfigurationRevision || record.PolicyRevision != o.PolicyRevision || record.CapabilityFingerprint != o.CapabilityFingerprint || !hash.MatchString(record.CapabilityFingerprint) || record.Provider != a.Provider || record.Account != a.Account || !identifier.MatchString(record.Provider) || !identifier.MatchString(record.Account) || record.AttemptRevision != 1 || record.AttemptRevision > a.Revision || record.Observation.Anchor.PullNumber != o.PullNumber || record.Observation.Anchor.CandidateSHA != o.HeadSHA {
 		return record, allowanceUnavailable()
 	}
 	var repo int64
