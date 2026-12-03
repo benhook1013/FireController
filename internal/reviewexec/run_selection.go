@@ -191,6 +191,30 @@ func (e *Engine) enqueueRunTx(ctx context.Context, tx *sql.Tx, scope core.Scope,
 }
 
 func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configuration, int64, string, error) {
+	if err := e.requireAutomaticRun(ctx, tx, r); err != nil {
+		var failure *core.Error
+		if errors.As(err, &failure) && failure.Status == 403 {
+			return Configuration{}, 0, "automation_authorization_changed", nil
+		}
+		if errors.As(err, &failure) && failure.Code == "review_held" {
+			if details, ok := failure.Details.(map[string]string); ok {
+				switch details["reason"] {
+				case "hosted_continuation_changed", "hosted_continuation_superseded", "configuration_changed", "policy_changed":
+					return Configuration{}, 0, details["reason"], nil
+				}
+			}
+		}
+		return Configuration{}, 0, "", err
+	}
+	continuation, err := continuationForSelection(ctx, tx, r.ProjectID, r.ID)
+	if err != nil {
+		return Configuration{}, 0, "", err
+	}
+	if continuation == nil {
+		if reason, err := automaticSourceRecoveryFence(ctx, tx, r); err != nil || reason != "" {
+			return Configuration{}, 0, reason, err
+		}
+	}
 	c, revision, err := readConfiguration(ctx, tx, r.ProjectID)
 	if err != nil {
 		return c, 0, "", err
