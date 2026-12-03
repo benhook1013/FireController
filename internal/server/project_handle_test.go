@@ -17,6 +17,10 @@ func TestProjectHandlesCreationCollisionAndAuthenticatedResolution(t *testing.T)
 	if failure["error"].(map[string]any)["code"] != "project_handle_conflict" || f.calls.Load() != calls {
 		t.Fatalf("explicit collision reached provider or returned wrong error: %#v", failure)
 	}
+	changed := require(t, request(f.handler, "POST", "/api/v1/projects", f.admin, "first-handle", "", `{"name":"Changed Name","repository":"owner/one","handle":"chosen"}`), 409)
+	if changed["error"].(map[string]any)["code"] != "idempotency_conflict" || f.calls.Load() != calls {
+		t.Fatalf("changed request replayed or reached provider: %#v", changed)
+	}
 	second := require(t, request(f.handler, "POST", "/api/v1/projects", f.admin, "second-handle", "", `{"name":"Shared Project","repository":"owner/two"}`), 200)
 	secondHandle := second["handle"].(string)
 	if secondHandle == "chosen" || !strings.HasPrefix(secondHandle, "shared-project") {
