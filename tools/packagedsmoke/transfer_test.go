@@ -5,6 +5,9 @@ package packagedsmoke
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -318,11 +321,36 @@ func TestPackagedTransferSmoke(t *testing.T) {
 	}
 	daemon.stop(t)
 	retained := readUpgradeState(t, ctx, data)
+	if initial.counts["review_active_queue_snapshots"] != 0 || initial.counts["review_active_queue_versions"] != 0 {
+		t.Fatal("transfer did not start with an empty active queue projection")
+	}
+	assertPackagedActiveQueueProjection(t, ctx, data, project, retained, 3)
+	// Develop's canonical workspace queue retains the merged PR as display
+	// history, independently of the empty active projection qualified above.
+	if initial.counts["review_queue_versions"] != 0 || initial.counts["review_queue_snapshots"] != 0 ||
+		retained.counts["review_queue_versions"] != 1 || retained.counts["review_queue_snapshots"] != 3 {
+		t.Fatal("transfer did not retain one canonical queue version for its three snapshots")
+	}
+	dbURL := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")), RawQuery: "mode=ro"}
+	queueDB, err := sql.Open("sqlite", dbURL.String())
+	if err != nil {
+		t.Fatal("transfer canonical queue unavailable", err)
+	}
+	queueJSON := "[73]"
+	digest := sha256.Sum256([]byte(queueJSON))
+	var queueLinks int
+	linkErr := queueDB.QueryRowContext(ctx, `SELECT count(*) FROM review_snapshots s
+ JOIN review_queue_snapshots q USING(project_id,snapshot_id)
+ JOIN review_queue_versions v ON (v.project_id,v.id)=(q.project_id,q.queue_version)
+ WHERE s.project_id=? AND s.revision BETWEEN 1 AND 3 AND v.id=? AND v.queue_json=?`, project, hex.EncodeToString(digest[:]), queueJSON).Scan(&queueLinks)
+	if closeErr := queueDB.Close(); linkErr != nil || closeErr != nil || queueLinks != 3 {
+		t.Fatal("transfer snapshots lost their exact merged-history queue version", linkErr, closeErr)
+	}
 	// Transfers may change only the review read model and their own atomic
 	// events/receipts. In particular, executor/capture/coverage authority stays
 	// byte-identical, as do credentials, jobs, messages and public publication.
 	changed := map[string]bool{}
-	for _, name := range []string{"review_snapshots", "review_workspace", "review_pull_versions", "review_pull_memberships", "review_run_versions", "review_run_memberships", "review_attempt_versions", "review_attempt_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_totals", "review_current_attempt_order", "review_current_run_order", "events", "receipts", "sqlite_sequence"} {
+	for _, name := range []string{"review_snapshots", "review_workspace", "review_pull_versions", "review_pull_memberships", "review_run_versions", "review_run_memberships", "review_attempt_versions", "review_attempt_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_totals", "review_current_attempt_order", "review_current_run_order", "review_active_queue_snapshots", "review_active_queue_versions", "review_queue_snapshots", "review_queue_versions", "events", "receipts", "sqlite_sequence"} {
 		changed[name] = true
 	}
 	if initial.version != retained.version || !reflect.DeepEqual(initial.metadata, retained.metadata) || len(initial.tables) != len(retained.tables) {

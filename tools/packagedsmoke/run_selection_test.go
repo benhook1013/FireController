@@ -394,6 +394,10 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	daemon.stop(t)
 	firstObserver.awaitCancelled(t, ctx)
 	beforeRestart := readUpgradeState(t, ctx, data)
+	if initial.counts["review_active_queue_snapshots"] != 1 {
+		t.Fatal("selection did not start with one retained active queue link")
+	}
+	assertPackagedActiveQueueProjection(t, ctx, data, project, beforeRestart, 4, 2, 3)
 	if initial.counts["review_activity_current"] != 0 || beforeRestart.counts["review_activity_current"] != 1 {
 		t.Fatal("selection did not index exactly its one held attempt")
 	}
@@ -549,7 +553,7 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	for _, name := range []string{"inbox_conversations", "inbox_messages", "inbox_recipient_state"} {
 		changed[name] = true
 	}
-	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order", "review_activity_current"} {
+	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order", "review_activity_current", "review_active_queue_snapshots"} {
 		changed[name] = true
 	}
 	for name, h := range initial.tables {
@@ -587,6 +591,76 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 type runSelectionStoppedNotice struct {
 	messageID, conversationID, messageAt, eventAt, actor, payload string
 	messageSequence, eventSequence                                int64
+}
+
+// Check full scoped snapshot-to-version and active position correspondence
+// before allowing expected projection tables to differ. An empty projection
+// for retained merged history must still carry its authenticated link.
+func assertPackagedActiveQueueProjection(t *testing.T, ctx context.Context, data, project string, image upgradeState, snapshots int, pulls ...int64) {
+	t.Helper()
+	if image.metadata["schema:review_active_queue_projection"] != "1" ||
+		image.counts["review_snapshots"] != snapshots || image.counts["review_active_queue_snapshots"] != snapshots ||
+		image.counts["review_active_queue_versions"] != 1 || image.counts["review_active_queue_positions"] != len(pulls) {
+		t.Fatal("active queue projection has missing or unrelated snapshot, version or position rows")
+	}
+	type pair struct {
+		Position int
+		Number   int64
+	}
+	expected := make([]pair, len(pulls))
+	for i, pull := range pulls {
+		expected[i] = pair{i, pull}
+	}
+	wire, err := json.Marshal(expected)
+	if err != nil {
+		t.Fatal("synthetic active queue expectation unavailable", err)
+	}
+	digest := sha256.Sum256(wire)
+	versionID := hex.EncodeToString(digest[:])
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal("active queue projection unavailable", err)
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT s.revision,v.id,v.member_count,v.gc_pending,p.position,p.number
+ FROM review_snapshots s JOIN review_active_queue_snapshots a USING(project_id,snapshot_id)
+ JOIN review_active_queue_versions v ON (v.project_id,v.id)=(a.project_id,a.version_id)
+ LEFT JOIN review_active_queue_positions p USING(project_id,version_id)
+ WHERE s.project_id=? ORDER BY s.revision,p.position`, project)
+	if err != nil {
+		t.Fatal("active queue correspondence unreadable", err)
+	}
+	defer rows.Close()
+	perSnapshot := max(1, len(pulls))
+	seen := 0
+	for rows.Next() {
+		var revision, count, pending int
+		var position, pull sql.NullInt64
+		var id string
+		if err := rows.Scan(&revision, &id, &count, &pending, &position, &pull); err != nil {
+			t.Fatal("active queue projection row unreadable", err)
+		}
+		if id != versionID || revision != 1+seen/perSnapshot || count != len(pulls) || pending != 0 {
+			t.Fatal("snapshot lost its exact live active queue version")
+		}
+		if len(pulls) == 0 {
+			if position.Valid || pull.Valid {
+				t.Fatal("active queue invented eligibility for merged transfer history")
+			}
+		} else {
+			pos := seen % perSnapshot
+			if !position.Valid || position.Int64 != int64(pos) || !pull.Valid || pull.Int64 != pulls[pos] {
+				t.Fatal("active queue lost its exact enrolled position and pull")
+			}
+		}
+		seen++
+	}
+	if err := rows.Err(); err != nil || seen != snapshots*perSnapshot {
+		t.Fatal("active queue lost a retained snapshot or position", err)
+	}
 }
 
 // The deliberate source hold updates the canonical activity projection, not

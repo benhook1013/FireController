@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviewqueueprojection"
 )
 
 type historyKind struct {
@@ -351,6 +352,12 @@ func pruneHistoryProject(ctx context.Context, p *pass, refs historyReferences, p
 			return historyFailure("version_delete", err)
 		}
 	}
+	// After preserving the durable floor, remove its now-inert projection
+	// links before deleting snapshots. A restart between transactions leaves
+	// those links structurally valid, but no old cursor can read through them.
+	if err := pruneActiveQueueProjections(ctx, p, project, floor); err != nil {
+		return historyFailure("active_queue_projection", err)
+	}
 	// A finding text row lives while any retained version still names it. A
 	// dry run deletes no versions, so it reports only already orphaned text.
 	if err := p.delete(ctx, "review_finding_texts", findingTextOrphan, project); err != nil {
@@ -377,6 +384,29 @@ func pruneUnusedQueueVersions(ctx context.Context, p *pass, refs historyReferenc
 	return p.delete(ctx, "review_queue_versions", `review_queue_versions.project_id=? AND NOT EXISTS(
  SELECT 1 FROM review_queue_snapshots s WHERE s.project_id=review_queue_versions.project_id AND s.queue_version=review_queue_versions.id)
  AND review_queue_versions.id NOT IN (SELECT json_extract(body_json,'$.queue') FROM review_execution_config WHERE project_id=?)`, project, project)
+}
+
+func pruneActiveQueueProjections(ctx context.Context, p *pass, project string, floor int64) error {
+	if p.dryRun {
+		// A planned (not committed) visibility-floor advance cannot
+		// authorize removing projection links.
+		return nil
+	}
+	for {
+		var removed int
+		err := p.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			removed, err = reviewqueueprojection.PruneActiveQueueProjectionBelowFloor(ctx, tx, project, floor, BatchRows)
+			return err
+		})
+		if err != nil || removed == 0 {
+			return err
+		}
+		p.deleted["review_active_queue_projection"] += int64(removed)
+		if err = wait(ctx, p.yield); err != nil {
+			return err
+		}
+	}
 }
 
 func shiftHistoryMemberships(ctx context.Context, p *pass, k historyKind, project string, floor int64) error {

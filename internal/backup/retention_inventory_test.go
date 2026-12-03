@@ -13,6 +13,7 @@ import (
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/retention"
 	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 func TestReviewRetentionInspectAndInactiveRestore(t *testing.T) {
@@ -40,6 +41,25 @@ func TestReviewRetentionInspectAndInactiveRestore(t *testing.T) {
 		})
 		snapshots = append(snapshots, reply["id"].(string))
 	}
+	predecessor := restoreBundle(t, f)
+	if err := reviews.EnsureQueueMembershipSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	if err := reviews.MigrateQueueMembership(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	if err := reviews.EnsureActiveQueueProjectionSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	var links, versions int
+	if err := f.store.DB().QueryRow(`SELECT
+ (SELECT count(*) FROM review_active_queue_snapshots WHERE project_id=?),
+ (SELECT count(*) FROM review_active_queue_versions WHERE project_id=?)`, f.project, f.project).Scan(&links, &versions); err != nil || links != 3 || versions != 1 {
+		t.Fatal("backfill did not preserve three historical reads under one shared eligibility version", links, versions, err)
+	}
+	if _, err := Inspect(ctx, predecessor.Path); err != nil {
+		t.Fatal("preprojection signed backup no longer inspects", err)
+	}
 	now := time.Now().UTC()
 	if _, err := f.store.DB().Exec(`UPDATE review_snapshots SET recorded_at=? WHERE project_id=? AND revision<=2`, now.Add(-31*24*time.Hour).Format(time.RFC3339Nano), f.project); err != nil {
 		t.Fatal(err)
@@ -61,6 +81,10 @@ func TestReviewRetentionInspectAndInactiveRestore(t *testing.T) {
 	if _, err = Inspect(ctx, bundle.Path); err != nil {
 		t.Fatal(err)
 	}
+	missingReadableProjection := restoreModifiedBundle(t, bundle, `DELETE FROM review_active_queue_snapshots
+ WHERE snapshot_id=(SELECT snapshot_id FROM review_snapshots WHERE revision=3)`)
+	_, err = Inspect(ctx, missingReadableProjection)
+	backupCode(t, err, "backup_invalid")
 	destination := filepath.Join(t.TempDir(), "inactive")
 	result, err := Restore(ctx, bundle.Path, destination)
 	if err != nil || result.State != "inactive" {
@@ -70,6 +94,11 @@ func TestReviewRetentionInspectAndInactiveRestore(t *testing.T) {
 	got := generationRead(t, destination, `SELECT key,value FROM metadata WHERE key GLOB 'retention:*' ORDER BY key`)
 	if !reflect.DeepEqual(got, restoreRows(t, f.store.DB(), `SELECT key,value FROM metadata WHERE key GLOB 'retention:*' ORDER BY key`)) {
 		t.Fatal("retention metadata changed on inactive restore", got)
+	}
+	if got := generationRead(t, destination, `SELECT s.revision, p.number
+ FROM review_snapshots s JOIN review_active_queue_snapshots l ON (l.project_id,l.snapshot_id)=(s.project_id,s.snapshot_id)
+ JOIN review_active_queue_positions p ON (p.project_id,p.version_id)=(l.project_id,l.version_id) ORDER BY s.revision,p.position`); !reflect.DeepEqual(got, [][]any{{int64(2), int64(1)}, {int64(3), int64(1)}}) {
+		t.Fatal("projection did not follow historical floor or retain exact eligible rows on inactive restore", got)
 	}
 	if !reflect.DeepEqual(expected, backupRows(t, f.store.DB())) {
 		t.Fatal("Inspect/Restore altered original database")

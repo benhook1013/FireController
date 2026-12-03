@@ -446,5 +446,14 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 	if err := w.linkQueue(ctx, tx, snapshot, previousRevision); err != nil {
 		return err
 	}
+	enabled, err := activeQueueProjectionEnabled(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		if err := stageActiveQueueProjectionFromWriter(ctx, tx, w, snapshot, previousRevision); err != nil {
+			return err
+		}
+	}
 	return w.installCurrentSummaries(ctx, tx, totals)
 }
