@@ -22,6 +22,7 @@ import (
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/presentation"
+	"github.com/benhook1013/FireController/internal/presentationmodel"
 	"github.com/benhook1013/FireController/internal/server"
 )
 
@@ -55,6 +56,54 @@ func presentationClientError(t *testing.T, err error, code string, unknown bool)
 	}
 	return e
 }
+func TestPresentationClientReadModifyReplacePreservesOptionalSettings(t *testing.T) {
+	f := presentationClientFixture(t)
+	service := httptest.NewServer(f.handler)
+	defer service.Close()
+	c := f.newClient(t, f.admin, f.sender, service.URL)
+
+	want := client.PresentationConfig{
+		Name:                "Current project",
+		WorkerOrder:         []string{f.sender},
+		ReviewGroups:        []presentationmodel.ReviewGroup{{Title: "Foundation", PullNumbers: []int64{7, 2}}},
+		SuggestedMaxPRFiles: 80,
+	}
+	created, err := c.ReplacePresentation(t.Context(), "initial-presentation", client.ReplacePresentationRequest{Presentation: want})
+	if err != nil || created.Revision != 1 || created.Outcome != "updated" {
+		t.Fatal(created, err)
+	}
+	first, err := c.Presentation(t.Context())
+	if err != nil || first.Presentation.Revision != 1 {
+		t.Fatal(first, err)
+	}
+
+	edit := first.Presentation.Config()
+	edit.Tagline = "Only the tagline changed"
+	updated, err := c.ReplacePresentation(t.Context(), "edit-tagline", client.ReplacePresentationRequest{ExpectedRevision: first.Presentation.Revision, Presentation: edit})
+	if err != nil || updated.Revision != 2 || updated.Outcome != "updated" {
+		t.Fatal(updated, err)
+	}
+	second, err := c.Presentation(t.Context())
+	if err != nil || second.Presentation.Revision != 2 {
+		t.Fatal(second, err)
+	}
+	retained, err := c.PresentationRevision(t.Context(), updated.Revision)
+	if err != nil {
+		t.Fatal(retained, err)
+	}
+	want.Tagline = edit.Tagline
+	want, err = presentationmodel.Normalize(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := second.Presentation.Config(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("current presentation: got %#v, want %#v", got, want)
+	}
+	if got := retained.State.Config(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("retained presentation: got %#v, want %#v", got, want)
+	}
+}
+
 func TestPresentationClientActualAPIHistoryReplayRestartAndLostReceipt(t *testing.T) {
 	f := presentationClientFixture(t)
 	var lose atomic.Bool
@@ -148,7 +197,7 @@ func TestPresentationClientActualAPIHistoryReplayRestartAndLostReceipt(t *testin
 	if e != nil {
 		t.Fatal(e)
 	}
-	ordinary, e := c.JobContext(t.Context(), job.ID, 1)
+	ordinary, e := c.Job(t.Context(), job.ID)
 	raw, _ := json.Marshal(ordinary)
 	if e != nil || strings.Contains(string(raw), `"theme"`) || strings.Contains(string(raw), `"brand_name"`) {
 		t.Fatal("appearance leaked into ordinary context", e)
