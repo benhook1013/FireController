@@ -44,7 +44,9 @@ func validMessageOrigin(origin, sender string) bool {
 }
 
 // PublishControllerMessage is for trusted internal producers inside their owning
-// transaction. Empty ID with nil error means a retired recipient was skipped.
+// transaction. Keys must include a stable, producer-owned namespace; retries
+// retain the same key across acting credentials. Empty ID with nil error means
+// a retired recipient was skipped.
 // Scope retains the actual service actor; it does not impersonate a worker.
 func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipientWorkerID, body string) (string, error) {
 	if ctx == nil || tx == nil || !cleanID(scope.ProjectID) || !cleanID(scope.PrincipalID) || !cleanID(recipientWorkerID) || len(key) < 1 || len(key) > 512 || !utf8.ValidString(key) || strings.TrimSpace(key) != key || strings.TrimSpace(body) == "" || len(body) > MaxBodyBytes || !utf8.ValidString(body) {

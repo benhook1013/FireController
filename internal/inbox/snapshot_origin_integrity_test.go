@@ -298,35 +298,42 @@ INSERT INTO inbox_recipient_state(project_id,message_id,worker_id,seen,acknowled
 	}
 }
 
-func TestInboxSnapshotRequiresControllerHandlingReceipts(t *testing.T) {
-	for _, action := range []string{"seen", "ack"} {
-		t.Run(action, func(t *testing.T) {
-			f := setup(t)
-			id := controllerNotice(t, f, "handling-receipt", f.recipient, "Fixture controller notice")
-			w := f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/"+action), f.clientA, f.recipient, "fixture-handle-receipt", map[string]any{})
-			decode(t, w, http.StatusOK, nil)
-			db := f.store.DB()
-			if err := inbox.ValidateSnapshot(t.Context(), db, 4); err != nil {
-				t.Fatal("valid snapshot:", err)
-			}
-			// Simulate a stored receipt that regressed one transition. The
-			// receipt trigger updates the outbox cache, so only history
-			// still distinguishes the regressed snapshot.
-			seen := 0
-			if action == "ack" {
-				seen = 1
-			}
-			result, err := db.ExecContext(t.Context(), `UPDATE inbox_recipient_state SET seen=?, acknowledged=0 WHERE project_id=? AND message_id=? AND worker_id=?`, seen, f.a, id, f.recipient)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if count, err := result.RowsAffected(); err != nil || count != 1 {
-				t.Fatalf("handling receipt fixture count=%d err=%v", count, err)
-			}
-			if err := inbox.ValidateSnapshot(t.Context(), db, 4); err == nil {
-				t.Fatal("snapshot admitted a receipt behind retained Controller handling")
-			}
-		})
+func TestInboxSnapshotRequiresRetainedHandlingReceipts(t *testing.T) {
+	for _, origin := range []string{"controller", "worker"} {
+		for _, action := range []string{"seen", "ack"} {
+			t.Run(origin+"/"+action, func(t *testing.T) {
+				f := setup(t)
+				var id string
+				if origin == "controller" {
+					id = controllerNotice(t, f, "handling-receipt", f.recipient, "Fixture controller notice")
+				} else {
+					id = f.send(f.a, f.clientA, f.sender, f.recipient, "Fixture worker message", "", "handling-receipt").ID
+				}
+				w := f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/"+action), f.clientA, f.recipient, "fixture-handle-receipt", map[string]any{})
+				decode(t, w, http.StatusOK, nil)
+				db := f.store.DB()
+				if err := inbox.ValidateSnapshot(t.Context(), db, 4); err != nil {
+					t.Fatal("valid snapshot:", err)
+				}
+				// Simulate a stored receipt that regressed one transition. The
+				// receipt trigger updates the outbox cache, so only history
+				// still distinguishes the regressed snapshot.
+				seen := 0
+				if action == "ack" {
+					seen = 1
+				}
+				result, err := db.ExecContext(t.Context(), `UPDATE inbox_recipient_state SET seen=?, acknowledged=0 WHERE project_id=? AND message_id=? AND worker_id=?`, seen, f.a, id, f.recipient)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if count, err := result.RowsAffected(); err != nil || count != 1 {
+					t.Fatalf("handling receipt fixture count=%d err=%v", count, err)
+				}
+				if err := inbox.ValidateSnapshot(t.Context(), db, 4); err == nil {
+					t.Fatal("snapshot admitted a receipt behind retained handling")
+				}
+			})
+		}
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -149,18 +150,32 @@ func TestControllerInboxMigrationPreservesRowsReceiptsAndSequence(t *testing.T) 
 					}
 				}
 			}
+			var repair string
 			if strings.HasPrefix(mode, "bad_") {
 				conn, err := store.DB().Conn(t.Context())
 				if err != nil {
 					t.Fatal(err)
 				}
 				corrupt := `UPDATE inbox_messages SET recipient_worker_id='missing'`
+				repair = `UPDATE inbox_messages SET recipient_worker_id='r'`
+				child, parent := "inbox_messages", "workers"
 				if mode == "bad_root_reference" {
 					corrupt = `UPDATE inbox_conversations SET root_message_id='missing'`
+					repair = `UPDATE inbox_conversations SET root_message_id='m'`
+					child, parent = "inbox_conversations", "inbox_messages"
 				} else if mode == "bad_reply_reference" {
 					corrupt = `UPDATE inbox_messages SET reply_to_message_id='missing'`
+					repair = `UPDATE inbox_messages SET reply_to_message_id=NULL`
+					child, parent = "inbox_messages", "inbox_messages"
 				}
 				_, err = conn.ExecContext(t.Context(), `PRAGMA foreign_keys=OFF;`+corrupt+`;PRAGMA foreign_keys=ON`)
+				if err == nil {
+					var broken bool
+					err = conn.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check WHERE "table"=? AND parent=?)`, child, parent).Scan(&broken)
+					if err == nil && !broken {
+						err = fmt.Errorf("fixture has no broken reference from %s to %s", child, parent)
+					}
+				}
 				_ = conn.Close()
 				if err != nil {
 					t.Fatal(err)
@@ -172,8 +187,9 @@ func TestControllerInboxMigrationPreservesRowsReceiptsAndSequence(t *testing.T) 
 			seq := controllerRows(t, store.DB(), `SELECT seq FROM sqlite_sequence WHERE name='inbox_messages'`)
 			err = inbox.EnsureSchema(t.Context(), store)
 			if strings.HasPrefix(mode, "bad_") {
-				if err == nil {
-					t.Fatal("inconsistent old references migrated")
+				var failure *core.Error
+				if !errors.As(err, &failure) || failure.Code != "storage_unavailable" {
+					t.Fatalf("migration did not reject inconsistent old references: %v", err)
 				}
 				if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "1" {
 					t.Fatal("failed conversion advanced metadata", got)
@@ -187,10 +203,16 @@ func TestControllerInboxMigrationPreservesRowsReceiptsAndSequence(t *testing.T) 
 			if got := controllerRows(t, store.DB(), `SELECT name FROM sqlite_schema WHERE name LIKE 'inbox_migration_%'`); len(got) != 0 {
 				t.Fatal("migration leaked intermediate schema objects", got)
 			}
-			if !strings.HasPrefix(mode, "bad_") {
-				if err = inbox.EnsureSchema(t.Context(), store); err != nil {
+			if repair != "" {
+				// The public classification intentionally hides driver
+				// details. Correct only the proven bad reference and
+				// show the same migration now completes.
+				if _, err := store.DB().ExecContext(t.Context(), repair); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if err = inbox.EnsureSchema(t.Context(), store); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}
@@ -437,7 +459,7 @@ func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
 	if err := inbox.EnsureSchema(t.Context(), store); err != nil {
 		t.Fatal("migrate v2 to v5", err)
 	}
-	if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "5" {
+	if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "6" {
 		t.Fatal("missing v5 metadata", got)
 	}
 	var id, parent, unused int

@@ -101,6 +101,53 @@ func TestMapImportMissingLatestHistoryReturnsSafeUnavailableWithoutWrites(t *tes
 	}
 }
 
+func TestMapImportHistoryRejectsGapsAcrossPages(t *testing.T) {
+	for _, missing := range []int64{1, 2} {
+		t.Run(fmt.Sprintf("revision-%d", missing), func(t *testing.T) {
+			f := setup(t)
+			doc := importDocument()
+			for rev := 1; rev <= 3; rev++ {
+				doc.Source.Snapshot = fmt.Sprintf("snapshot-%d", rev)
+				receipt := f.applyImport(f.previewImport(doc), fmt.Sprintf("history-%d", rev))
+				if receipt.Revision != int64(rev) {
+					t.Fatal(receipt)
+				}
+			}
+			path := f.importPath() + "s/selected-history/history"
+			w := f.call("GET", path+"?limit=1", f.admin, "", nil)
+			expect(t, w, 200)
+			var first projectmap.Page[projectmap.ImportHistorySummary]
+			decode(t, w, &first)
+			if !first.HasMore || first.Cursor == "" {
+				t.Fatal(first)
+			}
+			continuation := path + "?limit=1&cursor=" + url.QueryEscape(first.Cursor)
+
+			// The source pointer and its newest history row remain intact.
+			// This fixture simulates retained storage loss, not a normal write.
+			if result, err := f.store.DB().ExecContext(t.Context(), `DELETE FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?`, f.project, doc.Source.Key, missing); err != nil {
+				t.Fatal(err)
+			} else if n, err := result.RowsAffected(); err != nil || n != 1 {
+				t.Fatal(n, err)
+			}
+			before := f.importState()
+			for _, p := range []string{path, continuation} {
+				w := f.call("GET", p, f.admin, "", nil)
+				if w.Code != 503 || !strings.Contains(w.Body.String(), `"code":"storage_unavailable"`) {
+					t.Errorf("gapped history at %s: %d %s", p, w.Code, w.Body.String())
+				}
+			}
+			// An explicit retained revision remains usable and a missing
+			// explicit revision retains its ordinary scoped 404.
+			expect(t, f.call("GET", path+"/3", f.admin, "", nil), 200)
+			expect(t, f.call("GET", fmt.Sprintf("%s/%d", path, missing), f.admin, "", nil), 404)
+			if !reflect.DeepEqual(before, f.importState()) {
+				t.Fatal("history reads changed durable state")
+			}
+		})
+	}
+}
+
 func TestMapImportStoredNullRecordReturnsSafeUnavailableWithoutWrites(t *testing.T) {
 	for _, mode := range []string{"current_pointer_mismatch", "oversized_current", "oversized_historical"} {
 		t.Run(mode, func(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -602,4 +603,64 @@ func TestPresentationSnapshotValidatesRetainedWorkerOrder(t *testing.T) {
 	if err := f.validate(); err == nil {
 		t.Fatal("retained presentation accepted a missing worker")
 	}
+}
+
+func TestPresentationWorkerOrderControlsWorkerPagesAndPreservesLegacyCursor(t *testing.T) {
+	f := setup(t)
+	list := "/api/v1/projects/" + f.project + "/workers"
+	makeWorker := func(name string) string {
+		w := f.call("POST", list, f.admin, "display-"+name, map[string]string{"name": name})
+		expect(t, w, 200)
+		var item struct{ ID string }
+		decode(t, w, &item)
+		return item.ID
+	}
+	alpha, zulu := makeWorker("Alpha"), makeWorker("Zulu")
+	// Obtain a genuine signed old-order cursor for the same project/reader
+	// from the existing cursor owner; the position is the lexical first ID.
+	legacyIDs := []string{f.worker, alpha, zulu}
+	sort.Strings(legacyIDs)
+	r := httptest.NewRequest("GET", list, nil)
+	r.SetPathValue("project_id", f.project)
+	r.Header.Set("Authorization", "Bearer "+f.reader)
+	r.Header.Set("X-FC-Instance", f.store.InstanceID())
+	r.Header.Set("X-FC-Worker", f.worker)
+	scope, err := f.store.Scope(r, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCursor := f.store.Cursor(scope, "workers", legacyIDs[0])
+	w := f.call("PUT", f.base(), f.admin, "display-pins", map[string]any{
+		"expected_revision": 0,
+		"presentation":      map[string]any{"name": "one", "worker_order": []string{zulu, f.worker}},
+	})
+	expect(t, w, 200)
+	readPage := func(cursor string, want string, more bool) string {
+		t.Helper()
+		path := list + "?limit=1"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		response := f.call("GET", path, f.reader, "", nil)
+		expect(t, response, 200)
+		var page struct {
+			Items   []struct{ ID string }
+			Cursor  string
+			HasMore bool `json:"has_more"`
+		}
+		decode(t, response, &page)
+		if len(page.Items) != 1 || page.Items[0].ID != want || page.HasMore != more || (page.Cursor != "") != more {
+			t.Fatalf("worker page %+v, want ID %q more=%v", page, want, more)
+		}
+		return page.Cursor
+	}
+	cursor := readPage("", zulu, true)
+	cursor = readPage(cursor, f.worker, true)
+	readPage(cursor, alpha, false)
+	legacyCursor = readPage(legacyCursor, legacyIDs[1], true)
+	readPage(legacyCursor, legacyIDs[2], false)
+	expect(t, f.replace("display-clear", 1, "one"), 200)
+	cursor = readPage("", alpha, true)
+	cursor = readPage(cursor, f.worker, true)
+	readPage(cursor, zulu, false)
 }
