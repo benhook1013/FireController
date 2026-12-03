@@ -248,7 +248,7 @@ type WorkerPresence struct {
 	Items         []WorkerPresenceItem `json:"items"`
 }
 
-// ValidateWorkerPresenceIDs is shared by HTTP admission and the owning read.
+// ValidateWorkerPresenceIDs validates the identity list used by the owning read.
 // IDs are local worker identities, never client/principal connection labels.
 func ValidateWorkerPresenceIDs(ids []string) error {
 	invalid := Fail("validation_failed", "Select 1-100 distinct valid worker identities.", 400)
@@ -266,13 +266,19 @@ func ValidateWorkerPresenceIDs(ids []string) error {
 }
 
 // ReadWorkerPresence resolves all requested memberships in one bounded query
-// inside one current-authorized read snapshot, before inspecting ephemeral data.
+// inside one current-authorized read snapshot, after sampling ephemeral data.
 func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []string) (WorkerPresence, error) {
 	if err := ValidateWorkerPresenceIDs(ids); err != nil {
 		return WorkerPresence{}, err
 	}
 	ids = append([]string(nil), ids...)
-	err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+	// The eventual authorization must cover the instant sampled. Release the
+	// tracker lock before requesting database admission.
+	result, err := s.sampleWorkerPresence(scope.ProjectID, ids)
+	if err != nil {
+		return WorkerPresence{}, err
+	}
+	err = s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
 		args := make([]any, 1, len(ids)+1)
 		args[0] = scope.ProjectID
 		for _, id := range ids {
@@ -302,6 +308,10 @@ func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []strin
 	if err != nil {
 		return WorkerPresence{}, err
 	}
+	return result, nil
+}
+
+func (s *Store) sampleWorkerPresence(projectID string, ids []string) (WorkerPresence, error) {
 	p := &s.workerContact
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -310,7 +320,7 @@ func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []strin
 	}
 	now := time.Now()
 	p.expire(now)
-	result := WorkerPresence{ProjectID: scope.ProjectID, EvaluatedAt: now.UTC(), ObservedSince: p.since.UTC(), Complete: !p.incomplete, Items: make([]WorkerPresenceItem, len(ids))}
+	result := WorkerPresence{ProjectID: projectID, EvaluatedAt: now.UTC(), ObservedSince: p.since.UTC(), Complete: !p.incomplete, Items: make([]WorkerPresenceItem, len(ids))}
 	positions := make(map[string]int, len(ids))
 	for i, id := range ids {
 		positions[id] = i
@@ -320,7 +330,7 @@ func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []strin
 	// owning registration's live lifetime can make a worker attached.
 	liveKeys := make(map[workerContactKey]struct{})
 	for reg := range p.registrations {
-		if index, selected := positions[reg.key.worker]; selected && reg.key.project == scope.ProjectID && reg.lifetime.Err() == nil {
+		if index, selected := positions[reg.key.worker]; selected && reg.key.project == projectID && reg.lifetime.Err() == nil {
 			liveKeys[reg.key] = struct{}{}
 			result.Items[index].Attached = true
 		}
@@ -328,7 +338,7 @@ func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []strin
 	cutoff := now.Add(-workerContactRetention)
 	for key, entry := range p.entries {
 		index, selected := positions[key.worker]
-		if key.project != scope.ProjectID || !selected {
+		if key.project != projectID || !selected {
 			continue
 		}
 		// Cleanup may still be pending for a canceled request. An old

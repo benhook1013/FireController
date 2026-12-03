@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -835,6 +836,43 @@ func TestWorkerPresenceRetainsElapsedClockAndProjectsUTC(t *testing.T) {
 	if at := view.Items[0].LastSeenAt; at == nil || at.Location() != time.UTC || view.EvaluatedAt.Location() != time.UTC || view.ObservedSince.Location() != time.UTC {
 		t.Fatalf("presence timestamps were not projected in UTC: %+v", view)
 	}
+}
+
+func TestWorkerPresenceSamplesBeforeReaderAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, reader := workerPresenceFixture(t)
+		s.db.SetMaxOpenConns(1)
+		conn, err := s.db.Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		waitCount := s.db.Stats().WaitCount
+		type outcome struct {
+			view WorkerPresence
+			err  error
+		}
+		result := make(chan outcome, 1)
+		go func() {
+			view, err := s.ReadWorkerPresence(t.Context(), reader, []string{presenceID(1)})
+			result <- outcome{view, err}
+		}()
+		synctest.Wait()
+		if s.db.Stats().WaitCount <= waitCount {
+			t.Fatal("presence read did not reach the held connection pool")
+		}
+		// An ordinary read must return the sample taken before its membership
+		// transaction, not newer tracker state observed after it.
+		time.Sleep(time.Millisecond)
+		beforeAdmission := time.Now()
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		got := <-result
+		if got.err != nil || len(got.view.Items) != 1 || got.view.Items[0].WorkerID != presenceID(1) || !got.view.EvaluatedAt.Before(beforeAdmission) {
+			t.Fatalf("authorized presence did not return its earlier sample: %+v, %v", got.view, got.err)
+		}
+	})
 }
 
 func TestWorkerPresenceUnavailableAfterTrackerClose(t *testing.T) {
