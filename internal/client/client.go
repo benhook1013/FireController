@@ -584,6 +584,11 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 	result := fail(value.Error.Code, "The service refused this scoped request.", "Check the selected instance, project, worker and current access.", status)
 	result.RequestID = value.RequestID
 	result.Details = c.safeDetails(value.Error.Details, result.Code)
+	if result.Code == "worker_retirement_blocked" {
+		if blockers, ok := result.Details.(WorkerRetirementBlockers); ok && blockers.Messages.Count > 0 {
+			result.Action = "Clear the listed blockers. For messages, select Controller notices using X-FC-Inbox-Origin: controller-v1 on HTTP reads and check origin_kind, then acknowledge as the recipient or a project manager."
+		}
+	}
 	if result.Code == "overloaded" || result.Code == "storage_unavailable" {
 		if details, ok := result.Details.(map[string]any); ok {
 			switch details["reason"] {

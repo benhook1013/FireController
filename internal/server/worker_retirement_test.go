@@ -73,6 +73,45 @@ func retirementStatus(t *testing.T, f *fixture, path, token string) retirementPr
 	return result
 }
 
+func TestWorkerRetirementExplainsControllerNoticeCleanup(t *testing.T) {
+	f, project, actor, target := retirementFixture(t)
+	base := "/api/v1/projects/" + project
+	retire := base + "/workers/" + target + "/retire"
+	writer := "retirement-notice-writer"
+	f.grant(t, project, writer, true)
+	var notice string
+	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		notice, err = inbox.PublishControllerMessage(ctx, tx, core.Scope{ProjectID: project, PrincipalID: "service-lifecycle-sync"}, "retirement-cleanup", target, "A Controller notice")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := require(t, request(f.handler, "POST", retire, writer, "retire-notice", actor, `{}`), 409)
+	failure := refused["error"].(map[string]any)
+	if failure["code"] != "worker_retirement_blocked" || !strings.Contains(failure["message"].(string), "X-FC-Inbox-Origin: controller-v1") {
+		t.Fatalf("missing Controller cleanup guidance: %#v", failure)
+	}
+	preview := retirementStatus(t, f, base+"/workers/"+target+"/retirement", writer)
+	if preview.CanRetire || preview.Blockers.Messages.Count != 1 || !slices.Equal(preview.Blockers.Messages.IDs, []string{notice}) {
+		t.Fatalf("Controller blocker missing from preview: %+v", preview)
+	}
+	messagePath := base + "/messages/" + notice
+	require(t, request(f.handler, "GET", messagePath, writer, "", target, ""), 404)
+	optIn := httptest.NewRequest("GET", messagePath, nil)
+	optIn.Header.Set("Authorization", "Bearer "+writer)
+	optIn.Header.Set("X-FC-Worker", target)
+	optIn.Header.Set(core.InboxOriginHeader, "controller-v1")
+	got := httptest.NewRecorder()
+	f.handler.ServeHTTP(got, optIn)
+	if require(t, got, 200)["origin_kind"] != "controller" {
+		t.Fatalf("selected read did not identify Controller origin: %s", got.Body.String())
+	}
+	require(t, request(f.handler, "POST", messagePath+"/ack", writer, "ack-retirement-notice", target, `{}`), 200)
+	require(t, request(f.handler, "POST", retire, writer, "retire-notice", actor, `{}`), 200)
+}
+
 func TestWorkerRetirementBlockersCleanupHistoryAndActiveTargets(t *testing.T) {
 	f, project, actor, target := retirementFixture(t)
 	base := "/api/v1/projects/" + project
