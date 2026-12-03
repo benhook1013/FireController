@@ -72,6 +72,12 @@ func validateHistory(ctx context.Context, tx *sql.Tx, current State) error {
 		if count == current.Revision || rev != count+1 || s.Revision != rev || s.ProjectID != current.ProjectID || !validID(actor) || at != s.UpdatedAt || rev > 1 && equalConfig(previous.Config(), s.Config()) {
 			return unavailable()
 		}
+		// The final revision is compared exactly with current below. Validate
+		// every retained order against project membership, including retired
+		// worker identities; retirement does not delete those members.
+		if err := validateWorkerOrder(ctx, tx, current.ProjectID, s.WorkerOrder); err != nil {
+			return err
+		}
 		previous = s
 		count = rev
 	}
