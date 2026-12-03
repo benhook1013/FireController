@@ -62,12 +62,12 @@ func TestControllerInboxBackupStillReadsWorkerOnlyVersionOne(t *testing.T) {
 	bundle := restoreBundle(t, f)
 	old := inbox.SchemaSQL(1)
 	ddl := strings.Replace(old[1], "CREATE TABLE IF NOT EXISTS inbox_messages", "CREATE TABLE inbox_messages_old", 1)
-	query := `PRAGMA defer_foreign_keys=ON;` + ddl + `;INSERT INTO inbox_messages_old(sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at) SELECT sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at FROM inbox_messages;DROP TABLE inbox_messages;ALTER TABLE inbox_messages_old RENAME TO inbox_messages;` + old[3] + `;` + old[4] + `;UPDATE metadata SET value='1' WHERE key='schema:inbox';PRAGMA defer_foreign_keys=OFF`
+	query := removeInboxV4Projection + `PRAGMA defer_foreign_keys=ON;` + ddl + `;INSERT INTO inbox_messages_old(sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at) SELECT sequence,project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at FROM inbox_messages;DROP TABLE inbox_messages;ALTER TABLE inbox_messages_old RENAME TO inbox_messages;` + old[3] + `;` + old[4] + `;UPDATE metadata SET value='1' WHERE key='schema:inbox';PRAGMA defer_foreign_keys=OFF`
 	path := restoreModifiedBundle(t, bundle, query)
 	if _, err := Inspect(t.Context(), path); err != nil {
 		t.Fatal("historical inbox1 rejected", err)
 	}
-	if got := restoreRows(t, f.store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "2" {
+	if got := restoreRows(t, f.store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "6" {
 		t.Fatal("historical read migrated live source", got)
 	}
 	dest := filepath.Join(t.TempDir(), "old-restored")
