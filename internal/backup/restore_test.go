@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/fixturestore"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/reviewexec"
@@ -39,16 +40,7 @@ func newRestoreFixture(t *testing.T) *restoreFixture {
 	t.Helper()
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "source")
-	s, err := core.Open(ctx, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	for _, init := range []func(context.Context, *core.Store) error{jobs.EnsureSchema, inbox.EnsureSchema, reviews.EnsureSchema, reviewexec.EnsureSchema} {
-		if err = init(ctx, s); err != nil {
-			t.Fatal(err)
-		}
-	}
+	s := fixturestore.Open(t, dir, "backup-restore", jobs.EnsureSchema, inbox.EnsureSchema, reviews.EnsureSchema, reviewexec.EnsureSchema)
 	f := &restoreFixture{dir: dir, store: s}
 	b, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
 	if err != nil {
@@ -98,10 +90,11 @@ func newRestoreFixture(t *testing.T) *restoreFixture {
 	imported.Queue[1].Title = "New metadata retains old snapshot"
 	f.request(t, "POST", "/api/v1/projects/"+f.project+"/reviews/observations", imported)
 
-	if _, err = seedPreRoundBackupConfiguration(t, f, scope, "restore-config", reviewexec.Configuration{ExpectedRevision: &zero, CapabilityID: "restore-cap", Mode: "independent", Queue: []int64{2}, Channels: []string{"hosted"}}); err != nil {
-		t.Fatal("configure", err)
-	}
-	if _, err = e.ConfigurePolicy(ctx, scope, "restore-policy", reviewexec.PolicyConfiguration{ExpectedRevision: &zero, RequiredChannels: []string{"hosted"}, PausedChannels: []string{}, MaxReviewFiles: 0}); err != nil {
+	// This recovery fixture models an installed predecessor, whose enrollment
+	// did not create round rules. Later ordinary Configure calls still exercise
+	// the current enrollment defaults.
+	seedPredecessorExecutionConfiguration(t, f, scope, "restore-config", reviewexec.Configuration{ExpectedRevision: &zero, CapabilityID: "restore-cap", Mode: "independent", Queue: []int64{2}, Channels: []string{"hosted"}})
+	if _, err = e.ConfigurePolicy(ctx, scope, "restore-policy", reviewexec.PolicyConfiguration{ExpectedRevision: &zero, RequiredChannels: []string{"hosted"}, MaxReviewFiles: 0}); err != nil {
 		t.Fatal("policy", err)
 	}
 	raw, err := e.Enqueue(ctx, scope, "restore-original-request", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: strings.Repeat("a", 40)})
@@ -465,7 +458,7 @@ func TestRestoreRejectsRehashedNewerSchemaAndInsideBundleWithoutMutation(t *test
 	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
 		t.Fatal("bundle changed after forbidden destination")
 	}
-	selected := restoreModifiedBundle(t, bundle, "PRAGMA user_version=3")
+	selected := restoreModifiedBundle(t, bundle, "PRAGMA user_version=7")
 	parent := t.TempDir()
 	destination := filepath.Join(parent, "newer-refused")
 	if _, err := Restore(t.Context(), selected, destination); err == nil {
@@ -571,32 +564,4 @@ func restoreModifiedBundle(t *testing.T, bundle Summary, statement string) strin
 		t.Fatal(err)
 	}
 	return selected
-}
-
-// seedPreRoundBackupConfiguration preserves the original configuration journal
-// for retained backup fixtures created before automatic round enrollment. It
-// never enrolls then removes controls, so no earned evidence is rewritten.
-func seedPreRoundBackupConfiguration(t *testing.T, f *restoreFixture, scope core.Scope, key string, c reviewexec.Configuration) (json.RawMessage, error) {
-	t.Helper()
-	return f.store.Mutate(t.Context(), scope, core.Mutation{Operation: "reviews.configure", Target: "configuration", Key: key, Request: c}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		var revision int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision),0) FROM review_execution_config WHERE project_id=?`, f.project).Scan(&revision); err != nil {
-			return nil, err
-		}
-		if c.ExpectedRevision == nil || revision != *c.ExpectedRevision {
-			return nil, core.Fail("fixture_revision_mismatch", "Pre-round fixture configuration revision mismatch.", 409)
-		}
-		body, err := json.Marshal(c)
-		if err != nil {
-			return nil, err
-		}
-		revision++
-		if _, err = tx.ExecContext(ctx, `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,?,?)`, f.project, revision, string(body)); err != nil {
-			return nil, err
-		}
-		if err = core.AppendEvent(ctx, tx, scope, "reviews.configured", f.project, revision, map[string]any{"revision": revision, "paused": c.Paused}); err != nil {
-			return nil, err
-		}
-		return reviewexec.Receipt{ID: f.project, State: "configured", Revision: revision}, nil
-	})
 }
