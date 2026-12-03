@@ -73,26 +73,26 @@ func (p *stepProvider) Repository(_ context.Context, id int64) (reviewprovider.R
 func (p *stepProvider) Pull(_ context.Context, repository string, number int64) (reviewprovider.Pull, error) {
 	return p.pulls[number], p.called(stepCall{resource: "pull", repository: repository, number: number})
 }
-func (p *stepProvider) ReviewsPage(_ context.Context, repository string, number, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
+func (p *stepProvider) ReviewsPageByRepositoryID(_ context.Context, repositoryID, number, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
 	items := p.reviews
 	if page > 1 && items != nil {
 		items = []reviewprovider.HostedReview{}
 	}
-	return reviewprovider.Page[reviewprovider.HostedReview]{Items: items, NextPage: p.next(number, page)}, p.called(stepCall{"reviews", repository, 0, number, page})
+	return reviewprovider.Page[reviewprovider.HostedReview]{Items: items, NextPage: p.next(number, page)}, p.called(stepCall{resource: "reviews", id: repositoryID, number: number, page: page})
 }
-func (p *stepProvider) ReviewCommentsPage(_ context.Context, repository string, number, page int64) (reviewprovider.Page[reviewprovider.ReviewComment], error) {
+func (p *stepProvider) ReviewCommentsPageByRepositoryID(_ context.Context, repositoryID, number, page int64) (reviewprovider.Page[reviewprovider.ReviewComment], error) {
 	items := p.comments
 	if page > 1 && items != nil {
 		items = []reviewprovider.ReviewComment{}
 	}
-	return reviewprovider.Page[reviewprovider.ReviewComment]{Items: items, NextPage: p.next(number, page)}, p.called(stepCall{"review_comments", repository, 0, number, page})
+	return reviewprovider.Page[reviewprovider.ReviewComment]{Items: items, NextPage: p.next(number, page)}, p.called(stepCall{resource: "review_comments", id: repositoryID, number: number, page: page})
 }
-func (p *stepProvider) IssueCommentsPage(_ context.Context, repository string, number, page int64) (reviewprovider.Page[reviewprovider.IssueComment], error) {
+func (p *stepProvider) IssueCommentsPageByRepositoryID(_ context.Context, repositoryID, number, page int64) (reviewprovider.Page[reviewprovider.IssueComment], error) {
 	items := p.issues
 	if page > 1 && items != nil {
 		items = []reviewprovider.IssueComment{}
 	}
-	return reviewprovider.Page[reviewprovider.IssueComment]{Items: items, NextPage: p.next(number, page)}, p.called(stepCall{"issue_comments", repository, 0, number, page})
+	return reviewprovider.Page[reviewprovider.IssueComment]{Items: items, NextPage: p.next(number, page)}, p.called(stepCall{resource: "issue_comments", id: repositoryID, number: number, page: page})
 }
 
 func stepCode(t *testing.T, got Capture, err error, code string) {
@@ -121,11 +121,15 @@ func TestStepSelectedClosedMergedResourcesPreserveSourceAndExplicitProgress(t *t
 			t.Fatal(err)
 		}
 		number := selection.PullNumbers[position.PullIndex]
-		if len(p.calls) != before+2 || p.calls[before] != (stepCall{resource: "repository", id: 123}) || p.calls[before+1].resource != position.Resource || p.calls[before+1].repository != p.repository.FullName || p.calls[before+1].number != number {
+		if len(p.calls) != before+2 || p.calls[before] != (stepCall{resource: "repository", id: 123}) || p.calls[before+1].resource != position.Resource || p.calls[before+1].number != number {
 			t.Fatal("step automatically drained or selected another source", p.calls[before:])
 		}
-		if position.Resource != "pull" && p.calls[before+1].page != position.Page {
-			t.Fatal("page selection changed")
+		if position.Resource == "pull" {
+			if p.calls[before+1].repository != p.repository.FullName {
+				t.Fatal("detail request did not use the current repository name")
+			}
+		} else if p.calls[before+1].id != 123 || p.calls[before+1].repository != "" || p.calls[before+1].page != position.Page {
+			t.Fatal("page did not retain the selected repository ID and page")
 		}
 		if capture.RepositoryID != 123 || capture.RepositoryName != p.repository.FullName || capture.PullNumber != number || capture.Resource != position.Resource || capture.Page != position.Page {
 			t.Fatal("capture lost selected ownership")
