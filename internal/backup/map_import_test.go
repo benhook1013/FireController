@@ -84,6 +84,8 @@ func TestMapImportBundlePreservesProvenanceOmissionsAndPrivateState(t *testing.T
 		"sources":               `SELECT * FROM project_map_import_sources ORDER BY project_id,source_key`,
 		"source-history":        `SELECT * FROM project_map_import_history ORDER BY project_id,source_key,revision`,
 		"all-retained-bindings": `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`,
+		"historical-identities": `SELECT * FROM project_map_import_identities ORDER BY project_id,source_key,item_key`,
+		"latest-approvals":      `SELECT * FROM project_map_import_approvals ORDER BY project_id,source_key,item_key`,
 		"current-map":           `SELECT * FROM project_map_entries ORDER BY project_id,id`,
 		"map-history":           `SELECT * FROM project_map_entry_history ORDER BY project_id,entry_id,revision`,
 		"private-jobs":          `SELECT * FROM jobs ORDER BY project_id,id`,
@@ -124,7 +126,7 @@ func TestMapImportBundlePreservesProvenanceOmissionsAndPrivateState(t *testing.T
 		}
 	}
 	var version, state string
-	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "3" {
+	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "7" {
 		t.Fatal("map schema version changed", version, err)
 	}
 	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='restore:state'`).Scan(&state); err != nil || state != "inactive" {
@@ -185,6 +187,10 @@ func TestMapImportBundleRejectsResealedMalformedProvenance(t *testing.T) {
 		"history-document-map-disagreement": `UPDATE project_map_import_history SET record_json=json_set(record_json,'$.document.entries[0].entry.title','Not the captured map revision') WHERE revision=1`,
 		"missing-history":                   `DELETE FROM project_map_import_history WHERE revision=1`,
 		"omitted-binding-lost":              `DELETE FROM project_map_import_items WHERE item_key='track-b'`,
+		"missing-approval-history":          `DELETE FROM project_map_import_approval_history WHERE source_revision=1 AND item_key='track-b'`,
+		"omitted-membership-lost":           `DELETE FROM project_map_import_membership WHERE item_key='track-b'`,
+		"omitted-approval-lost":             `DELETE FROM project_map_import_approvals WHERE item_key='track-b'`,
+		"omitted-approval-mismatch":         `UPDATE project_map_import_approvals SET source_revision=2 WHERE item_key='track-b'`,
 		"omitted-source-revision":           `UPDATE project_map_import_items SET source_revision=2 WHERE item_key='track-b'`,
 		"mapping-entry-revision":            `UPDATE project_map_import_items SET entry_revision=2 WHERE item_key='track-b'`,
 		"mapping-item-key":                  `UPDATE project_map_import_items SET item_key='unknown-item' WHERE item_key='track-b'`,
@@ -210,6 +216,7 @@ func TestMapImportBundleRejectsResealedSchemaDrift(t *testing.T) {
 		"source-key-order":    `UPDATE sqlite_schema SET sql=replace(sql,'PRIMARY KEY(project_id,source_key)','PRIMARY KEY(source_key,project_id)') WHERE name='project_map_import_sources'`,
 		"history-key-order":   `UPDATE sqlite_schema SET sql=replace(sql,'PRIMARY KEY(project_id,source_key,revision)','PRIMARY KEY(project_id,revision,source_key)') WHERE name='project_map_import_history'`,
 		"mapping-key-order":   `UPDATE sqlite_schema SET sql=replace(sql,'PRIMARY KEY(project_id,source_key,item_key)','PRIMARY KEY(project_id,item_key,source_key)') WHERE name='project_map_import_items'`,
+		"approval-key-order":  `UPDATE sqlite_schema SET sql=replace(sql,'PRIMARY KEY(project_id,source_key,item_key)','PRIMARY KEY(project_id,item_key,source_key)') WHERE name='project_map_import_approvals'`,
 		"nullable-document":   `UPDATE sqlite_schema SET sql=replace(sql,'record_json TEXT NOT NULL','record_json TEXT') WHERE name='project_map_import_sources'`,
 		"mapping-affinity":    `UPDATE sqlite_schema SET sql=replace(sql,'source_revision INTEGER NOT NULL','source_revision TEXT NOT NULL') WHERE name='project_map_import_items'`,
 		"unknown-default":     `UPDATE sqlite_schema SET sql=replace(sql,'record_json TEXT NOT NULL','record_json TEXT NOT NULL DEFAULT ''{}''') WHERE name='project_map_import_history'`,
