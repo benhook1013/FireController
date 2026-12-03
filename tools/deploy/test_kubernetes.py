@@ -315,6 +315,8 @@ class RolloutSequenceTests(unittest.TestCase):
                 self.assertNotIn("firecontroller.dev/binary-sha256", changed["spec"]["template"]["metadata"]["annotations"])
                 self.assertRegex(changed["spec"]["template"]["metadata"]["annotations"]["firecontroller.dev/rollout-id"], r"^[0-9a-f]{32}$")
                 self.assertEqual(changed["spec"]["template"]["spec"]["containers"][0].get("resources", {}).get("limits", {}).get("memory"), memory)
+                self.assertEqual(changed["spec"]["template"]["spec"]["containers"][0]["terminationMessagePolicy"], "FallbackToLogsOnError")
+                self.assertNotIn("terminationMessagePolicy", changed["spec"]["template"]["spec"]["containers"][1])
                 expected_args = controller_args or []
                 if remote_mode is not None:
                     expected_args = deployment.remote_mcp_args(expected_args, remote_mode, "https://controller.example")

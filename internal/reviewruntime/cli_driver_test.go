@@ -591,7 +591,7 @@ func TestCLIDriverStackAcceptsActualNativePredecessorCoverage(t *testing.T) {
 }
 
 func TestCLIDriverCancelledAndPartialExecutionRetainsHonestEvidence(t *testing.T) {
-	for _, mode := range []string{"partial", "cancelled", "no-start", "rate-limit"} {
+	for _, mode := range []string{"partial", "cancelled", "cancelled-exited", "no-start", "rate-limit"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newCLIDriverFixture(t)
 			op, a := f.prepareAdmit(t, 2, 1, "retained-driver")
@@ -606,6 +606,11 @@ func TestCLIDriverCancelledAndPartialExecutionRetainsHonestEvidence(t *testing.T
 				capture := makeIncompleteCLICapture(t, w)
 				if mode == "cancelled" {
 					<-ctx.Done()
+					return capture, &reviewprocess.Error{Code: "process_failed", OutcomeUnknown: true}
+				}
+				if mode == "cancelled-exited" {
+					<-ctx.Done()
+					capture.ExitCode, capture.Exited = -1, true
 					return capture, &reviewprocess.Error{Code: "process_failed", OutcomeUnknown: true}
 				}
 				if mode == "rate-limit" {
@@ -626,7 +631,7 @@ func TestCLIDriverCancelledAndPartialExecutionRetainsHonestEvidence(t *testing.T
 			case <-time.After(3 * time.Second):
 				t.Fatal("review seam not reached")
 			}
-			if mode == "cancelled" {
+			if mode == "cancelled" || mode == "cancelled-exited" {
 				cancel()
 			}
 			var got outcome
@@ -644,6 +649,12 @@ func TestCLIDriverCancelledAndPartialExecutionRetainsHonestEvidence(t *testing.T
 			}
 			if got.err != nil || got.result.State != want || runs.Load() != 1 {
 				t.Fatal("execution outcome was overclaimed", mode, got)
+			}
+			// Only a self-cancelled run with a proven process exit may take the
+			// automatic supervisor-interrupted settlement path.
+			wantReason := map[string]string{"cancelled": "execution_interrupted", "cancelled-exited": "supervisor_interrupted"}[mode]
+			if wantReason != "" && got.result.Reason != wantReason {
+				t.Fatal("interrupted run took the wrong recovery class", mode, got)
 			}
 			if cliCount(t, f.store, `SELECT count(*) FROM review_execution_evidence WHERE attempt_id=?`, a.ID) != 1 {
 				t.Fatal("cancellation/partial capture was lost")

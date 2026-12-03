@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"reflect"
@@ -728,6 +729,8 @@ func (e *Engine) StartReviewRuns(ctx context.Context, readers map[string]TargetR
 						if workerCtx.Err() != nil {
 							return
 						}
+						// The public failure is generic; keep its safe cause class.
+						slog.ErrorContext(workerCtx, "Review selection worker failed", "error_code", workerFailureCode(err), "automatic_plan", generated)
 						select {
 						case fail <- core.Fail("review_selection_persistence_failed", "Review selection stopped because local state could not be recorded; restart to recover pending reads.", 503):
 						default:
@@ -1187,4 +1190,19 @@ func nextFairSelection(ctx context.Context, tx *sql.Tx) *sql.Row {
  CASE WHEN manual.waiting THEN 0 ELSE julianday(s.updated_at) END,
  CASE WHEN manual.waiting THEN '' ELSE s.updated_at END,
  s.created_at,s.id LIMIT 1`, requestGlobalCapacity, requestProjectCapacity)
+}
+
+// workerFailureCode names an error's safe class without its message.
+func workerFailureCode(err error) string {
+	var failure *core.Error
+	switch {
+	case errors.As(err, &failure):
+		return failure.Code
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	default:
+		return fmt.Sprintf("%T", err)
+	}
 }

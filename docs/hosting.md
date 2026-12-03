@@ -47,7 +47,8 @@ A CLI attempt with unproven exit remains held after restart. Recorded exit proof
 continues to free account execution capacity, while the attempt retains its PR
 reservation until the result is settled. Preserve unreadable captures and inspect
 the original attempt; neither a restart nor a filesystem read failure establishes
-that it is safe to release the PR.
+that it is safe to release the PR. A CLI run that the daemon itself cancelled,
+with a recorded exit receipt, is settled automatically without credit.
 
 A container with a read-only root filesystem also needs writable temporary storage for SQLite operations, including startup migrations. Mount a bounded temporary volume at `/tmp`; keep it separate from persistent data and proxy scratch files. The verified container configuration uses a controller-only 64 MiB memory-backed temporary volume while retaining the read-only root filesystem and non-root identity. A health check on an empty database does not prove that migrations of retained data can run under those filesystem constraints.
 

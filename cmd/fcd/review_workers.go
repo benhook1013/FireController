@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewexec"
@@ -60,6 +63,11 @@ func startReviewWorkers(ctx context.Context, execution *reviewexec.Engine, drive
 		done             <-chan error
 		recoveryObserver bool
 		capabilityID     string
+		// name and restart mark a coordination worker that restarts in place
+		// with backoff instead of stopping the supervisor and every in-flight
+		// review. The supervisor itself has neither and remains fatal.
+		name    string
+		restart func(context.Context) (<-chan error, error)
 	}
 	channels := []worker{{done: supervisor}}
 	var startupErr error
@@ -74,7 +82,7 @@ func startReviewWorkers(ctx context.Context, execution *reviewexec.Engine, drive
 				cancel()
 				break
 			}
-			channels = append(channels, worker{done: done})
+			channels = append(channels, worker{done: done, name: "checkout maintenance", restart: starter.StartWorkspaceCleanup})
 		}
 		if starter, ok := driver.(cliRecoveryStarter); ok {
 			done, err := starter.StartCLIRecovery(workerCtx)
@@ -113,20 +121,22 @@ func startReviewWorkers(ctx context.Context, execution *reviewexec.Engine, drive
 				}
 			}
 		}
-		done, err := execution.StartReviewRuns(workerCtx, readers)
+		startRuns := func(ctx context.Context) (<-chan error, error) { return execution.StartReviewRuns(ctx, readers) }
+		done, err := startRuns(workerCtx)
 		if err != nil {
 			startupErr = err
 			cancel()
 		} else if done != nil {
-			channels = append(channels, worker{done: done})
+			channels = append(channels, worker{done: done, name: "review selection", restart: startRuns})
 		}
 		if startupErr == nil {
-			done, err = execution.StartSourceRefresh(workerCtx, readers)
+			startRefresh := func(ctx context.Context) (<-chan error, error) { return execution.StartSourceRefresh(ctx, readers) }
+			done, err = startRefresh(workerCtx)
 			if err != nil {
 				startupErr = err
 				cancel()
 			} else if done != nil {
-				channels = append(channels, worker{done: done})
+				channels = append(channels, worker{done: done, name: "source refresh", restart: startRefresh})
 			}
 		}
 		if startupErr == nil {
@@ -134,21 +144,27 @@ func startReviewWorkers(ctx context.Context, execution *reviewexec.Engine, drive
 			for id, reader := range readers {
 				lifecycleReaders[id] = lifecycleReader(drivers[id], reader)
 			}
-			done, err = execution.StartLifecycleSync(workerCtx, lifecycleReaders, lifecycleOptions...)
+			startLifecycle := func(ctx context.Context) (<-chan error, error) {
+				return execution.StartLifecycleSync(ctx, lifecycleReaders, lifecycleOptions...)
+			}
+			done, err = startLifecycle(workerCtx)
 			if err != nil {
 				startupErr = err
 				cancel()
 			} else if done != nil {
-				channels = append(channels, worker{done: done})
+				channels = append(channels, worker{done: done, name: "lifecycle sync", restart: startLifecycle})
 			}
 		}
 		if startupErr == nil {
-			done, err = execution.StartCheckpointPublications(workerCtx, publications)
+			startPublications := func(ctx context.Context) (<-chan error, error) {
+				return execution.StartCheckpointPublications(ctx, publications)
+			}
+			done, err = startPublications(workerCtx)
 			if err != nil {
 				startupErr = err
 				cancel()
 			} else if done != nil {
-				channels = append(channels, worker{done: done})
+				channels = append(channels, worker{done: done, name: "checkpoint publication", restart: startPublications})
 			}
 		}
 	}
@@ -159,6 +175,13 @@ func startReviewWorkers(ctx context.Context, execution *reviewexec.Engine, drive
 	for _, owned := range channels {
 		workers.Go(func() {
 			err := <-owned.done
+			if owned.restart != nil && startupErr == nil {
+				err = superviseRestarts(workerCtx, owned.name, owned.restart, err, func(code, message string) {
+					mu.Lock()
+					diagnostic(diagnostics, code, message)
+					mu.Unlock()
+				})
+			}
 			if owned.recoveryObserver {
 				// An observer has no authority to settle uncertain work or stop
 				// unrelated coordination. Report only its unexpected termination,
@@ -189,4 +212,69 @@ func startReviewWorkers(ctx context.Context, execution *reviewexec.Engine, drive
 		close(result)
 	}()
 	return result, startupErr
+}
+
+// Restart budget for a failing coordination worker. A worker that stays up
+// for workerHealthyAfter starts a fresh budget; maxWorkerRestarts consecutive
+// quick failures are returned as fatal, as before.
+var (
+	workerRestartDelay = 5 * time.Second
+	workerRestartLimit = 2 * time.Minute
+	workerHealthyAfter = 10 * time.Minute
+	maxWorkerRestarts  = 8
+)
+
+// superviseRestarts keeps one coordination worker running. Its startup
+// recovery requeues interrupted work, as a daemon restart would, without
+// cancelling the supervisor or in-flight CLI reviews. It returns only on
+// cancellation (nil) or when the restart budget is exhausted (the last error).
+func superviseRestarts(ctx context.Context, name string, start func(context.Context) (<-chan error, error), err error, report func(code, message string)) error {
+	delay, failures := workerRestartDelay, 0
+	var started time.Time // Zero until a restart succeeds; a failed start is never healthy.
+	for ctx.Err() == nil {
+		if !started.IsZero() && time.Since(started) >= workerHealthyAfter {
+			delay, failures = workerRestartDelay, 0
+		}
+		failures++
+		if failures > maxWorkerRestarts {
+			if err == nil {
+				err = core.Fail("review_worker_stopped", "The "+name+" review worker kept stopping.", 503)
+			}
+			return err
+		}
+		report("review_worker_restarting", "The "+name+" review worker stopped ("+workerErrorCode(err)+"); restarting it in "+delay.String()+".")
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		delay = min(delay*2, workerRestartLimit)
+		done, startErr := start(ctx)
+		if startErr != nil {
+			err, started = startErr, time.Time{}
+			continue
+		}
+		if done == nil {
+			return nil
+		}
+		started = time.Now()
+		err = <-done
+	}
+	return nil
+}
+
+func workerErrorCode(err error) string {
+	var failure *core.Error
+	switch {
+	case err == nil:
+		return "stopped"
+	case errors.As(err, &failure):
+		return failure.Code
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	default:
+		return fmt.Sprintf("%T", err)
+	}
 }

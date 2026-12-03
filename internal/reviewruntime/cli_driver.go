@@ -324,6 +324,13 @@ func (d *CLIDriver) Dispatch(ctx context.Context, operation reviewexec.Operation
 		return reviewexec.Result{State: state, Reason: failureReason}, nil
 	}
 	if executionErr != nil {
+		if ctx.Err() != nil && capture.Started && capture.Exited {
+			// The daemon cancelled its own dispatch (shutdown or a fatal worker)
+			// and the runner proved the owned process group ended. Mark it as
+			// supervisor-interrupted so CLI recovery settles it without credit
+			// from the recorded exit, instead of waiting for an operator.
+			return reviewexec.Result{State: "uncertain", Reason: "supervisor_interrupted"}, nil
+		}
 		if possibleStart {
 			return reviewexec.Result{State: "uncertain", Reason: "execution_interrupted"}, nil
 		}

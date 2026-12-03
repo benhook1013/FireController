@@ -10,9 +10,12 @@ import (
 const CLIRestartSettlementReason = "cli_restart_settled"
 
 // RestartedCLIAttempts lists uncertain CLI attempts interrupted by a restart
-// whose process is proven ended and whose result is not complete. The runtime
-// settles each one once no unrecorded raw capture remains for it. Callers
-// rotate after so skipped attempts cannot starve later ones.
+// or by the daemon cancelling its own dispatch, whose process is proven ended
+// and whose result is not complete. Proof is the reservation's recorded
+// execution end: the trusted runner's exit receipt, or startup recovery when
+// the daemon is configured so its own start proves the predecessor ended. The
+// runtime settles each one once no unrecorded raw capture remains for it.
+// Callers rotate after so skipped attempts cannot starve later ones.
 func (e *Engine) RestartedCLIAttempts(ctx context.Context, capabilityID, after string) ([]RestartedCLIAttempt, error) {
 	if ctx == nil || e == nil || e.store == nil || !identifier.MatchString(capabilityID) {
 		return nil, invalid()
@@ -20,9 +23,6 @@ func (e *Engine) RestartedCLIAttempts(ctx context.Context, capabilityID, after s
 	capability, ok := e.capabilities[capabilityID]
 	if !ok || !slices.Contains(capability.Channels, "cli") {
 		return nil, conflict()
-	}
-	if !e.restartEndsCLI {
-		return nil, nil
 	}
 	var result []RestartedCLIAttempt
 	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -59,13 +59,11 @@ type RestartedCLIAttempt struct {
 	HasEvidence bool
 }
 
-// SettleRestartedCLI fails one restart-interrupted CLI attempt: the restart is
-// the proof its process ended. Retained evidence stays, no credit is granted,
-// and the PR reservation is released so the PR can be reviewed again.
+// SettleRestartedCLI fails one supervisor-interrupted CLI attempt whose
+// process end is recorded on its reservation. Retained evidence stays, no
+// credit is granted, and the PR reservation is released so the PR can be
+// reviewed again.
 func (e *Engine) SettleRestartedCLI(ctx context.Context, x RestartedCLIAttempt) (Attempt, error) {
-	if !e.restartEndsCLI {
-		return Attempt{}, conflict()
-	}
 	return e.advanceGuarded(ctx, x.ProjectID, x.AttemptID, x.Revision, "failed", CLIRestartSettlementReason, "", nil, func(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) error {
 		var eligible bool
 		err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations r WHERE r.attempt_id=? AND r.action_class='cli' AND r.execution_ended_at<>'') AND NOT EXISTS(SELECT 1 FROM review_execution_evidence v WHERE v.attempt_id=? AND json_valid(v.body_json) AND json_extract(v.body_json,'$.capture.review.Complete')=1 AND json_extract(v.body_json,'$.capture.review.Outcome')='completed')`, a.ID, a.ID).Scan(&eligible)

@@ -533,6 +533,24 @@ results still follow their ordinary recovery paths. Unproven exits retain
 account capacity and the PR reservation; an unreadable capture stays held for
 inspection, without credit or redispatch.
 
+When the daemon cancels its own CLI dispatch (shutdown, or a fatal review
+worker taking the supervisor down) and the runner proves the owned process
+group exited, the attempt becomes `uncertain` / `supervisor_interrupted` rather
+than `execution_interrupted`. The retained CLI recovery worker then settles it
+as `failed` / `cli_restart_settled` from that recorded exit receipt, keeping
+evidence and granting no credit, and releases the PR reservation. Interruptions
+the daemon did not cause, and runs without exit proof, keep the operator
+settlement path.
+
+A coordination worker that stops on a persistence failure (review selection,
+source refresh, lifecycle sync, checkpoint publication or checkout
+maintenance) is restarted in place with backoff from five seconds to two
+minutes. Its startup recovery requeues the work it interrupted, as a daemon
+restart would, while the execution supervisor and in-flight CLI reviews keep
+running. Eight consecutive quick failures, or a supervisor failure, remain fatal
+to the daemon. Each restart logs `review_worker_restarting` with the worker and
+its safe error class.
+
 ### Parallel CLI runs
 
 One provider account may run several CLI reviews at once, up to the daemon's `--review-cli-parallel` limit (default 2, range 1–16). The provider's observed allowance can lower that number. Starting an attempt counts live preparations and runs against both the limit and the latest allowance observation, less runs admitted since that observation. Admission repeats the check atomically in the single-writer transaction against the attempt's own observation, treating still-live runs admitted up to five minutes before it as unreflected. A refusal returns the unused preparation to the queue as `cli_capacity_busy` without spending allowance. With nothing running, one preparation may always refresh a stale observation; its own allowance check still refuses an exhausted account. Each PR still has at most one unresolved attempt per channel.

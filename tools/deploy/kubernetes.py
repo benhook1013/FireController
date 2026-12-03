@@ -305,6 +305,9 @@ def main():
             if c["name"] == args.container:
                 c["image"] = args.image
                 c["imagePullPolicy"] = "IfNotPresent"
+                # Keep the daemon's last fatal diagnostic in the pod status after
+                # a crash restart; container logs go with the replaced container.
+                c["terminationMessagePolicy"] = "FallbackToLogsOnError"
                 if args.memory_limit:
                     c.setdefault("resources", {}).setdefault("limits", {})["memory"] = args.memory_limit
                 if args.retention_mode is not None or args.remote_mcp_mode is not None:
