@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/backup"
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
@@ -166,6 +168,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnosticError(stderr, err)
 		return 3
 	}
+	if err = reviews.EnsureActiveQueueProjectionSchema(ctx, store); err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
 	if err = publicsite.EnsureSchema(ctx, store); err != nil {
 		diagnosticError(stderr, err)
 		return 3
@@ -177,6 +183,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		}
 	}
 	if err = backup.EnsureManagedSchema(ctx, store); err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
+	if err = store.EnsureIncrementalVacuum(ctx); err != nil {
 		diagnosticError(stderr, err)
 		return 3
 	}
@@ -192,16 +202,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnosticError(stderr, err)
 		return 3
 	}
-	mux := server.New(store, server.WithRepositoryResolver(resolver), server.WithBrowser(webui.Handler()))
-	jobs.Register(mux, store)
-	projectmap.Register(mux, store)
-	presentation.Register(mux, store)
-	inbox.Register(mux, store)
-	reviews.Register(mux, store, execution.ObservationHealth)
-	publicsite.New(store, reviews.PublicSiteReviewFacts).Register(mux, ctx)
-	execution.Register(mux)
-	server.RegisterMessageStream(mux, store, ctx)
-	server.RegisterProjectStream(mux, store, ctx)
+	mux := newDaemonRoutes(ctx, store, execution, server.WithRepositoryResolver(resolver), server.WithBrowser(webui.Handler()))
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(ctx, "tcp", address)
 	if err != nil {
@@ -295,6 +296,25 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		}
 	}
 	return 0
+}
+
+// newDaemonRoutes composes the daemon's existing live routes and discovery index.
+func newDaemonRoutes(ctx context.Context, store *core.Store, execution *reviewexec.Engine, options ...server.Option) *apiroutes.Recorder {
+	mux := apiroutes.New()
+	server.Register(mux, store, options...)
+	apiroutes.RegisterIndex(mux, store)
+	jobs.Register(mux, store, jobs.WithPublicProjection(func(ctx context.Context, tx *sql.Tx, project, job string) error {
+		return publicsite.RefreshForJob(ctx, tx, project, job, reviews.PublicSiteReviewFacts)
+	}))
+	projectmap.Register(mux, store)
+	presentation.Register(mux, store)
+	inbox.Register(mux, store)
+	reviews.Register(mux, store, execution.ObservationHealth)
+	publicsite.New(store, reviews.PublicSiteReviewFacts).Register(mux, ctx)
+	execution.Register(mux)
+	server.RegisterMessageStream(mux, store, ctx)
+	server.RegisterProjectStream(mux, store, ctx)
+	return mux
 }
 
 func validateLoopbackListener(listener net.Listener) bool {
