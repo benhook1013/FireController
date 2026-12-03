@@ -85,7 +85,7 @@ func refreshEvidenceAttention(ctx context.Context, tx *sql.Tx, project string, p
 		if !terminal && !n.inactive {
 			continue
 		}
-		handled, err := handledAttentionEvidence(ctx, tx, project, n.id)
+		handled, err := handledAttentionEvidence(ctx, tx, project, pull, n.id)
 		if err != nil {
 			return err
 		}
@@ -130,7 +130,7 @@ func VerifiedPullState(ctx context.Context, tx *sql.Tx, project string, pull int
 	return matches, err
 }
 
-func handledAttentionEvidence(ctx context.Context, tx *sql.Tx, project, evidence string) (bool, error) {
+func handledAttentionEvidence(ctx context.Context, tx *sql.Tx, project string, pull int64, evidence string) (bool, error) {
 	var stored sql.NullString
 	var revision int64
 	var expected sql.NullInt64
@@ -161,21 +161,31 @@ func handledAttentionEvidence(ctx context.Context, tx *sql.Tx, project, evidence
 		return false, nil
 	}
 
+	// Once a finding is transferred, its receiving PR or the unassigned
+	// backlog owns the remaining action. The validated current route and
+	// exact backlink are required even if the receiving decision is finished.
 	routes := make(map[string]int64)
-	rows, err := tx.QueryContext(ctx, `SELECT id,finding_index,disposition,has_fix FROM review_finding_routes
- WHERE project_id=? AND source_evidence_id=? AND state='active' LIMIT 101`, project, evidence)
+	rows, err := tx.QueryContext(ctx, `SELECT r.id,r.finding_index,
+ EXISTS(SELECT 1 FROM review_route_policy_facts f
+  WHERE f.route_id=r.id AND f.project_id=r.project_id AND f.target_pull_number=r.target_pull_number
+   AND f.revision=r.revision AND f.active=1 AND r.source_pull_number=?
+   AND r.repository_id=p.github_repository_id
+   AND f.pending=(r.disposition='unadjudicated' OR (r.disposition='accepted' AND r.has_fix=0))
+   AND NOT EXISTS(SELECT 1 FROM review_route_policy_invalidations b WHERE b.route_id=r.id))
+ FROM review_finding_routes r JOIN projects p ON p.id=r.project_id
+ WHERE r.project_id=? AND r.source_evidence_id=? AND r.state='active' LIMIT 101`, pull, project, evidence)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, disposition string
+		var id string
 		var index int64
-		var fixed bool
-		if err = rows.Scan(&id, &index, &disposition, &fixed); err != nil {
+		var current bool
+		if err = rows.Scan(&id, &index, &current); err != nil {
 			return false, err
 		}
-		if len(routes) >= 100 || !cleanID(id) || !(disposition == "rejected" && !fixed || disposition == "accepted" && fixed) {
+		if len(routes) >= 100 || !cleanID(id) || !current {
 			return false, nil
 		}
 		routes[id] = index

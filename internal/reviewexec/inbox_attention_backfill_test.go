@@ -96,12 +96,12 @@ func TestBackfillInboxAttentionReconstructsExactRecoveredOperation(t *testing.T)
 	}
 }
 
-func TestBackfillInboxAttentionPreservesFinalizedEvidenceWithOpenRoute(t *testing.T) {
+func TestBackfillInboxAttentionRetiresFinalizedSourceWithVerifiedHandoff(t *testing.T) {
 	f, a, evidence := completionNoticeFixture(t, "hosted", true)
 	if _, err := f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, "completed", "capture_retained", ""); err != nil {
 		t.Fatal(err)
 	}
-	route := routeCreate(t, f, evidence.ID, "open-route-on-finalized-evidence", routeRequest(0, 0, 4))
+	route := routeCreate(t, f, evidence.ID, "unassigned-route-on-finalized-evidence", routeRequest(0, 0, 0))
 	adjudicationDecide(t, f, evidence.ID, "dismiss-middle", 1, 1, "rejected")
 	adjudicationDecide(t, f, evidence.ID, "dismiss-last", 2, 2, "rejected")
 	if state := adjudicationRead(t, f, evidence.ID); !state.Finalized {
@@ -120,31 +120,52 @@ func TestBackfillInboxAttentionPreservesFinalizedEvidenceWithOpenRoute(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
-	resetLegacyInboxProjection(t, f)
+	count := func(inactive int) int {
+		t.Helper()
+		return attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE evidence_id=? AND inactive=?`, evidence.ID, inactive)
+	}
+	if count(1) != 1 {
+		t.Fatal("verified merge did not retire the finalized source notice")
+	}
+
+	// Recreate a previously projected notice that stayed pending under the
+	// old rule. Existing messages and recipient receipts must remain intact.
+	admissionSQL(t, f, `UPDATE inbox_attention SET inactive=0 WHERE evidence_id=?`, evidence.ID)
+	admissionSQL(t, f, `INSERT INTO metadata(key,value) VALUES(?,'done'),(?,'done'),(?,'done')`,
+		inboxAttentionBackfillKey, captureAttentionBackfillKey, routineStopBackfillKey)
 	before := inboxBackfillHistory(t, f)
-	if err := BackfillInboxAttention(t.Context(), f.store); err != nil {
-		t.Fatal(err)
+	for range 2 {
+		if err := BackfillInboxAttention(t.Context(), f.store); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if inboxBackfillHistory(t, f) != before || attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE evidence_id=? AND inactive=0`, evidence.ID) != 1 {
-		t.Fatal("merged source hid a retained route action or changed notice history")
+	if count(1) != 1 || inboxBackfillHistory(t, f) != before {
+		t.Fatal("startup did not retire just the obsolete source notice")
 	}
-	// A locally edited report of a merge is insufficient by itself.
-	// Independently proving the state allows retirement once the route settles.
+	attention, err := f.e.ReadRoutedFindings(t.Context(), evidenceReadScope(t, f, a.ProjectID, f.reader), 0, 20, "")
+	if err != nil || attention.Counts.Open != 1 || len(attention.Items) != 1 || attention.Items[0].ID != route.ID || attention.Items[0].TargetState != "unassigned" {
+		t.Fatal("route was lost from the project attention list", attention, err)
+	}
+
+	refresh := func() {
+		t.Helper()
+		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			return inbox.RefreshEvidenceAttention(ctx, tx, a.ProjectID, evidence.ID)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	admissionSQL(t, f, `INSERT INTO review_route_policy_invalidations(project_id,target_pull_number,route_id) VALUES(?,0,?)`, a.ProjectID, route.ID)
+	refresh()
+	if count(0) != 1 {
+		t.Fatal("an unverified handoff hid the source notice")
+	}
+	admissionSQL(t, f, `DELETE FROM review_route_policy_invalidations WHERE project_id=? AND route_id=?`, a.ProjectID, route.ID)
 	admissionSQL(t, f, `UPDATE events SET payload_json=json_set(json_remove(payload_json,'$.source_status_verified'),'$.queue_edited',json('true'))
  WHERE project_id=? AND event_type='review.observed' AND json_type(payload_json,'$.source_status_verified')='true'`, a.ProjectID)
-	routeDecision(t, f, route.ID, "explicit-receiver-handled", 1, "rejected")
-	if attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE evidence_id=? AND inactive=0`, evidence.ID) != 1 {
-		t.Fatal("unverified merge retired a notice")
-	}
-	admissionSQL(t, f, `UPDATE events SET payload_json=json_set(json_remove(payload_json,'$.queue_edited'),'$.source_status_verified',json('true'))
- WHERE project_id=? AND event_type='review.observed' AND json_type(payload_json,'$.queue_edited')='true'`, a.ProjectID)
-	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		return inbox.RefreshEvidenceAttention(ctx, tx, a.ProjectID, evidence.ID)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE evidence_id=? AND inactive=1`, evidence.ID) != 1 {
-		t.Fatal("handled route did not retire the finalized evidence notice")
+	refresh()
+	if count(0) != 1 {
+		t.Fatal("unverified merge retired the source notice")
 	}
 }
 

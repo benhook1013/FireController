@@ -31,7 +31,10 @@ func BackfillInboxAttention(ctx context.Context, store *core.Store) error {
 	if err := BackfillCaptureAttention(ctx, store); err != nil {
 		return err
 	}
-	return backfillRoutineStopAttention(ctx, store)
+	if err := backfillRoutineStopAttention(ctx, store); err != nil {
+		return err
+	}
+	return backfillRoutedEvidenceAttention(ctx, store)
 }
 
 func backfillLegacyInboxAttention(ctx context.Context, store *core.Store) error {
