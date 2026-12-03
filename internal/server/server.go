@@ -11,7 +11,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/presentation"
 )
 
 type RepositoryIdentity struct {
@@ -36,11 +38,17 @@ func WithBrowser(handler http.Handler) Option {
 }
 
 func New(store *core.Store, options ...Option) *http.ServeMux {
+	mux := http.NewServeMux()
+	Register(mux, store, options...)
+	return mux
+}
+
+// Register mounts base services on an HTTP mux or discovery recorder.
+func Register(mux apiroutes.Registrar, store *core.Store, options ...Option) {
 	a := &api{store: store}
 	for _, option := range options {
 		option(a)
 	}
-	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		core.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	})
@@ -51,28 +59,28 @@ func New(store *core.Store, options ...Option) *http.ServeMux {
 		}
 		core.WriteJSON(w, 200, map[string]string{"status": "ready"})
 	})
-	mux.HandleFunc("GET /api/v1/instance", func(w http.ResponseWriter, r *http.Request) {
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/instance", func(w http.ResponseWriter, r *http.Request) {
 		if _, err := store.Authenticate(r); err != nil {
 			core.WriteError(w, err)
 			return
 		}
 		core.WriteJSON(w, 200, map[string]string{"instance_id": store.InstanceID()})
 	})
-	mux.HandleFunc("POST /api/v1/projects", a.createProject)
-	mux.HandleFunc("GET /api/v1/projects", a.listProjects)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}", a.project)
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/browser-session", a.createBrowserSession)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/browser-session", a.currentBrowserSession)
-	mux.HandleFunc("DELETE /api/v1/projects/{project_id}/browser-session", a.deleteBrowserSession)
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/workers", a.createWorker)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/workers", a.listWorkers)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}", a.worker)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/message-events", a.messageEvents)
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/credentials", a.grant)
-	mux.HandleFunc("DELETE /api/v1/projects/{project_id}/credentials/{credential_id}", a.revoke)
-	mux.HandleFunc("PUT /api/v1/projects/{project_id}/credentials/{credential_id}", a.replaceGrant)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/retirement", a.workerRetirement)
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/workers/{worker_id}/retire", a.retireWorker)
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects", a.createProject)
+	apiroutes.Private(mux).HandleFunc("GET /api/v1/projects", a.listProjects)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}", a.project)
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/browser-session", a.createBrowserSession)
+	apiroutes.Private(mux).HandleFunc("GET /api/v1/projects/{project_id}/browser-session", a.currentBrowserSession)
+	apiroutes.Private(mux).HandleFunc("DELETE /api/v1/projects/{project_id}/browser-session", a.deleteBrowserSession)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/workers", a.createWorker)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers", a.listWorkers)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}", a.worker)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/message-events", a.messageEvents)
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/credentials", a.grant)
+	apiroutes.Private(mux).HandleFunc("DELETE /api/v1/projects/{project_id}/credentials/{credential_id}", a.revoke)
+	apiroutes.Private(mux).HandleFunc("PUT /api/v1/projects/{project_id}/credentials/{credential_id}", a.replaceGrant)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/retirement", a.workerRetirement)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/workers/{worker_id}/retire", a.retireWorker)
 	if a.browser != nil {
 		mux.Handle("/", a.browser)
 	} else {
@@ -80,7 +88,6 @@ func New(store *core.Store, options ...Option) *http.ServeMux {
 			core.WriteError(w, core.Fail("not_found", "This API capability is unavailable.", 404))
 		})
 	}
-	return mux
 }
 
 func boundedText(value string, max int) bool {
@@ -316,41 +323,63 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	limit, err := core.PageLimit(r)
-	if err != nil {
-		core.WriteError(w, err)
-		return
-	}
 	includeRetired := query.Get("include_retired") == "true"
 	if _, exists := query["include_retired"]; exists && !includeRetired {
 		core.WriteError(w, core.Fail("validation_failed", "Use include_retired=true to include archived workers.", 400))
 		return
 	}
-	filter := "workers"
+	limit, err := core.PageLimit(r)
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	legacyFilter := "workers"
+	filter := presentation.WorkerOrderCursorKind(legacyFilter)
 	if includeRetired {
 		filter += ":include_retired"
+		legacyFilter += ":include_retired"
 	}
 	after, err := a.store.ParseCursor(scope, filter, query.Get("cursor"))
+	// Existing signed cursors continue their original ID-ordered walk. A new
+	// walk always uses presentation order and the distinct display cursor.
+	legacy := false
 	if err != nil {
-		core.WriteError(w, err)
-		return
-	}
-	rows, err := a.store.DB().QueryContext(r.Context(), "SELECT id,project_id,name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE project_id=? AND id>? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) ORDER BY id LIMIT ?", scope.ProjectID, after, includeRetired, limit+1)
-	if err != nil {
-		core.WriteError(w, err)
-		return
-	}
-	defer rows.Close()
-	values := make([]workerValue, 0, limit+1)
-	for rows.Next() {
-		var value workerValue
-		if err = rows.Scan(&value.ID, &value.ProjectID, &value.Name, &value.Retired); err != nil {
-			core.WriteError(w, err)
-			return
+		if oldAfter, oldErr := a.store.ParseCursor(scope, legacyFilter, query.Get("cursor")); oldErr == nil {
+			after, filter, legacy, err = oldAfter, legacyFilter, true, nil
 		}
-		values = append(values, value)
 	}
-	if err = rows.Err(); err != nil {
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	values := make([]workerValue, 0, limit+1)
+	err = a.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		var rows *sql.Rows
+		var err error
+		if legacy {
+			rows, err = tx.QueryContext(ctx, `SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND w.id>? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) ORDER BY w.id LIMIT ?`, scope.ProjectID, after, includeRetired, limit+1)
+		} else {
+			order, readErr := presentation.WorkerOrderJSON(ctx, tx, scope.ProjectID)
+			if readErr != nil {
+				return readErr
+			}
+			tail := strings.Replace(presentation.WorkerOrderTail, " WHERE ", " WHERE (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) AND ", 1)
+			rows, err = tx.QueryContext(ctx, presentation.WorkerOrderCTE+`SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM ordered_workers w`+tail, order, scope.ProjectID, includeRetired, after, after, limit+1)
+		}
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var value workerValue
+			if err := rows.Scan(&value.ID, &value.ProjectID, &value.Name, &value.Retired); err != nil {
+				return err
+			}
+			values = append(values, value)
+		}
+		return rows.Err()
+	})
+	if err != nil {
 		core.WriteError(w, err)
 		return
 	}
