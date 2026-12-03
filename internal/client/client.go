@@ -767,6 +767,9 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 		case "worker_retirement_blocked":
 			result.Message = "The worker still owns unfinished work or unacknowledged messages."
 			result.Action = "Read workers retirement WORKER_ID (MCP worker_retirement_read) for blockers. Reassign or finish jobs, reassign or resolve pending direct/assigned-job notes, and explicitly acknowledge messages before retrying retirement with a new key. Nothing is reassigned or acknowledged automatically."
+			if blockers, ok := result.Details.(WorkerRetirementBlockers); ok && blockers.Messages.Count > 0 {
+				result.Action += " Select Controller notices using X-FC-Inbox-Origin: controller-v1 on HTTP reads and check origin_kind."
+			}
 		case "worker_retired":
 			result.Message = "This worker is retired."
 			result.Action = "Select an active worker for new assignments or messages; retained historical records remain readable."

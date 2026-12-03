@@ -102,6 +102,13 @@ func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities b
 					return err
 				}
 			}
+			previous, approved, err := readImportApproval(ctx, c, nextProject, nextSource, m.SourceKey)
+			if err != nil {
+				return err
+			}
+			if !validImportCaptureTransition(previous, approved, m, record.Document.Entries[n].ExpectedRevision, actor, entryActor) {
+				return unavailable()
+			}
 			if err := advanceImportApproval(ctx, c, nextProject, nextSource, m); err != nil {
 				return err
 			}

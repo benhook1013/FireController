@@ -64,7 +64,7 @@ func TestMapImportMissingLatestHistoryReturnsSafeUnavailableWithoutWrites(t *tes
 			if w.Code != 503 || w.Header().Get("X-Request-ID") == "" || w.Body.String() != want {
 				t.Errorf("missing retained history lost safe classification: status%d body%s", w.Code, w.Body.String())
 			}
-			if !reflect.DeepEqual(before, f.importState()) {
+			if !reflect.DeepEqual(before, f.importStateFor(t)) {
 				t.Fatal("failed request changed retained rows, receipts or events")
 			}
 		})
@@ -222,6 +222,18 @@ func TestMapImportSnapshotRequiresActorOnlyForWrittenRevisions(t *testing.T) {
 	}
 	if err := f.validate(); err != nil {
 		t.Fatalf("provenance-only import should preserve a different entry author: %v", err)
+	}
+	// Replay the legitimate v4 history through the migration as well as
+	// snapshot validation. The manual actor on the provenance-only capture
+	// must not prevent reconstructing its approval.
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatalf("legitimate provenance and guarded update failed to migrate: %v", err)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatalf("migrated provenance and guarded update failed snapshot validation: %v", err)
 	}
 	var writer string
 	if err := f.store.DB().QueryRow(`SELECT actor_id FROM project_map_entry_history WHERE entry_id=? AND revision=2`, id).Scan(&writer); err != nil {

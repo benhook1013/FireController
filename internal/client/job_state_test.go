@@ -13,6 +13,48 @@ import (
 	"github.com/benhook1013/FireController/internal/client"
 )
 
+func TestUnifiedJobClientNilBlockerSliceClearsAndOmissionPreserves(t *testing.T) {
+	f := newMutationFixture(t)
+	s := httptest.NewServer(f.handler)
+	defer s.Close()
+	c := f.newClient(t, f.admin, f.sender, s.URL)
+	job, err := c.CreateJob(t.Context(), "subject", client.CreateJobRequest{Title: "Subject"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty, err := c.Job(t.Context(), job.ID)
+	if err != nil || empty.Progress.Evidence == nil || empty.Checklist.Remaining == nil || empty.Notes.Items == nil || empty.BlockedBy == nil {
+		t.Fatal("fresh native job omitted an empty context collection", empty, err)
+	}
+	blocker, err := c.CreateJob(t.Context(), "blocker", client.CreateJobRequest{Title: "Blocker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{blocker.ID}
+	bound, err := c.UpdateJob(t.Context(), "set", job.ID, client.UpdateJobRequest{ExpectedRevision: 1, BlockedBy: &ids})
+	if err != nil {
+		t.Fatal(err)
+	}
+	title := "Changed subject"
+	renamed, err := c.UpdateJob(t.Context(), "rename", job.ID, client.UpdateJobRequest{ExpectedRevision: bound.Revision, Title: &title})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := c.Job(t.Context(), job.ID)
+	if err != nil || current.Title != title || !reflect.DeepEqual(current.BlockedBy, ids) {
+		t.Fatal("omission did not preserve blocker", current.BlockedBy, err)
+	}
+	var clear []string
+	done, err := c.UpdateJob(t.Context(), "clear", job.ID, client.UpdateJobRequest{ExpectedRevision: renamed.Revision, BlockedBy: &clear})
+	if err != nil || done.Revision != renamed.Revision+1 || clear != nil {
+		t.Fatal("nil slice did not clear without modifying caller", done, err)
+	}
+	current, err = c.Job(t.Context(), job.ID)
+	if err != nil || current.BlockedBy == nil || len(current.BlockedBy) != 0 {
+		t.Fatal("expected empty blocker array", current.BlockedBy, err)
+	}
+}
+
 func TestUnifiedJobClientSnapshotPartialProgressNoopAndReplay(t *testing.T) {
 	f := newMutationFixture(t)
 	s := httptest.NewServer(f.handler)

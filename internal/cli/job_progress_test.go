@@ -76,6 +76,13 @@ func TestUnifiedJobCommandsPartialClearReplayAndExplicitArchive(t *testing.T) {
 	if json.Unmarshal([]byte(err), &conflict) != nil || conflict.Error.OutcomeUnknown || conflict.Error.Details.CurrentRevision != 4 || !strings.Contains(conflict.Error.Action, "preserve concurrent edits") || !strings.Contains(conflict.Error.Action, "current revision") || !strings.Contains(conflict.Error.Action, "new idempotency key") || strings.Contains(conflict.Error.Action, "current access") {
 		t.Fatal("guarded conflict lost safe edit recovery")
 	}
+	var closed client.JobReceipt
+	if json.Unmarshal([]byte(invoke("jobs", "update", job, "--expect-revision", "4", "--key", "complete", "--status", "completed")), &closed) != nil || closed.Revision != 5 || closed.Outcome != "updated" {
+		t.Fatal("status-only guarded update did not return revised receipt", closed)
+	}
+	if json.Unmarshal([]byte(invoke("jobs", "read", job)), &current) != nil || current.Status != "completed" || current.Progress.Blocker != "Blocked" {
+		t.Fatal("status-only update lost prior progress or did not complete", current)
+	}
 	if f.resolverHit.Load() != 1 {
 		t.Fatal("job operations contacted provider")
 	}
@@ -98,8 +105,10 @@ func TestUnifiedJobCommandSharedDeadlineAndPrecancel(t *testing.T) {
 	var reads atomic.Int64
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/instance" {
+			// Consume more than the elapsed-time assertion's slack to
+			// distinguish a shared deadline from a fresh read budget.
 			select {
-			case <-time.After(150 * time.Millisecond):
+			case <-time.After(1500 * time.Millisecond):
 			case <-r.Context().Done():
 				return
 			}
@@ -111,11 +120,17 @@ func TestUnifiedJobCommandSharedDeadlineAndPrecancel(t *testing.T) {
 	}))
 	defer service.Close()
 	path := mutationProfiles(t, f, service.URL, map[string][2]string{"bound": {project, worker}})
+	// The ordinary CLI allows a separate bounded bootstrap and read. An
+	// earlier caller deadline instead bounds the entire attempt.
+	budget, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	args := []string{"--profiles-file", path, "--profile", "bound", "jobs", "read", "job-one"}
+	var out, err bytes.Buffer
 	started := time.Now()
-	code, out, err := mutationInvoke(t, path, "bound", "jobs", "read", "job-one")
+	code := cli.RunContext(budget, args, nil, &out, &err)
 	elapsed := time.Since(started)
-	if code == cli.ExitSuccess || out != "" || !strings.Contains(err, "deadline_exceeded") || strings.Contains(err, "outcome_unknown") || reads.Load() != 1 || elapsed < 4500*time.Millisecond || elapsed > 6*time.Second {
-		t.Fatal(code, out, err, reads.Load(), elapsed)
+	if code != cli.ExitCancelled || out.Len() != 0 || !strings.Contains(err.String(), "deadline_exceeded") || strings.Contains(err.String(), "outcome_unknown") || reads.Load() != 1 || elapsed < 4500*time.Millisecond || elapsed > 6*time.Second {
+		t.Fatal(code, out.String(), err.String(), reads.Load(), elapsed)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

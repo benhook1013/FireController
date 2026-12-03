@@ -87,6 +87,10 @@ func normalizeJobPatch(p UpdateJobRequest) (UpdateJobRequest, error) {
 		p.WorkerID = &v
 	}
 	if p.BlockedBy != nil {
+		if *p.BlockedBy == nil {
+			empty := []string{}
+			p.BlockedBy = &empty
+		}
 		if len(*p.BlockedBy) > 20 {
 			return p, mutationValidation()
 		}

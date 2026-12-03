@@ -199,6 +199,7 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 				t.Fatal(err)
 			}
 			var plan string
+			var sequenceSeek bool
 			for rows.Next() {
 				var id, parent, spare int
 				var detail string
@@ -207,6 +208,11 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 					t.Fatal(err)
 				}
 				plan += detail + "\n"
+				if strings.HasPrefix(detail, "SEARCH m ") && strings.Contains(detail, "USING INDEX "+spec.index+" (") &&
+					strings.Contains(detail, "project_id=?") && strings.Contains(detail, "sender_worker_id=?") &&
+					strings.Contains(detail, "sequence"+order.op+"?") {
+					sequenceSeek = true
+				}
 			}
 			if err = rows.Err(); err != nil {
 				rows.Close()
@@ -215,7 +221,7 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 			if err = rows.Close(); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(plan, spec.index) || strings.Contains(plan, "TEMP B-TREE") {
+			if !sequenceSeek || strings.Contains(plan, "TEMP B-TREE") {
 				t.Fatalf("filtered %s plan does not seek the sparse %s index: %s", order.direction, spec.index, plan)
 			}
 		}

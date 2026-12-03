@@ -128,22 +128,6 @@ func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source stri
 		for n, m := range record.Mappings {
 			item := record.Document.Entries[n]
 			previous, existed := latest[m.SourceKey]
-			if !existed {
-				if item.ExpectedRevision != 0 || m.EntryRevision != 1 {
-					return unavailable()
-				}
-			} else {
-				if m.EntryID != previous.EntryID || m.EntryRevision < previous.EntryRevision {
-					return unavailable()
-				}
-				if item.ExpectedRevision == 0 {
-					if m.EntryRevision != previous.EntryRevision {
-						return unavailable()
-					}
-				} else if item.ExpectedRevision < previous.EntryRevision || m.EntryRevision != item.ExpectedRevision && m.EntryRevision != item.ExpectedRevision+1 {
-					return unavailable()
-				}
-			}
 			var captured sql.NullString
 			var entryActor string
 			err = importCapturedEntryRow(ctx, tx, project, m.EntryID, m.EntryRevision).Scan(&captured, &entryActor)
@@ -153,11 +137,7 @@ func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source stri
 			if err != nil {
 				return err
 			}
-			// First mappings create the target; a guarded revision increment
-			// writes an update. Provenance-only imports can instead capture a
-			// revision written by another actor.
-			wroteEntry := !existed || item.ExpectedRevision > 0 && m.EntryRevision == item.ExpectedRevision+1
-			if wroteEntry && entryActor != actor {
+			if !validImportCaptureTransition(previous, existed, m, item.ExpectedRevision, actor, entryActor) {
 				return unavailable()
 			}
 			e, err := decodeEntry(captured.String)
@@ -237,6 +217,21 @@ func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source stri
 	}
 
 	return nil
+}
+
+// An import-created entry and a guarded revision increment belong to the
+// import actor. An unchanged capture can retain another writer's provenance.
+func validImportCaptureTransition(previous ImportMapping, exists bool, current ImportMapping, expected int64, importActor, entryActor string) bool {
+	if !exists {
+		return expected == 0 && current.EntryRevision == 1 && importActor == entryActor
+	}
+	if current.EntryID != previous.EntryID || current.EntryRevision < previous.EntryRevision {
+		return false
+	}
+	if expected == 0 {
+		return current.EntryRevision == previous.EntryRevision
+	}
+	return expected >= previous.EntryRevision && (current.EntryRevision == expected || current.EntryRevision == expected+1 && importActor == entryActor)
 }
 
 func importCapturedEntryRow(ctx context.Context, tx importIdentityReader, project, entry string, revision int64) *sql.Row {

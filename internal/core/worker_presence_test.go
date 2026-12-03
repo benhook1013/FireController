@@ -923,3 +923,44 @@ func TestWorkerPresenceExcludesCanceledRegistrationBeforeCleanup(t *testing.T) {
 		t.Fatalf("expired detached contact survived cancellation: %+v", got)
 	}
 }
+
+func TestWorkerPresenceReclaimsCanceledRegistrationAtCapacity(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scope, err := s.Scope(presenceRequest(ctx, presenceID(1), strings.Repeat("a", 32)), "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := scope.workerContact
+	if stale == nil || !stale.stop() {
+		t.Fatal("failed to hold the pending cleanup")
+	}
+	lifetime, stop := context.WithCancel(t.Context())
+	defer stop()
+	for range workerContactRegistrationLimit - 1 {
+		if reg := s.observeWorkerContact(lifetime, scope); reg == nil {
+			t.Fatal("failed to fill the live registration capacity")
+		}
+	}
+	cancel()
+
+	replacement := s.observeWorkerContact(lifetime, scope)
+	if replacement == nil {
+		t.Fatal("canceled registration prevented a live replacement")
+	}
+	// An already queued callback may acquire the tracker lock after
+	// reclamation. It must not release a second attachment for this key.
+	p := &s.workerContact
+	p.mu.Lock()
+	_, stillTracked := p.registrations[stale]
+	p.retireRegistrationLocked(stale)
+	p.mu.Unlock()
+	observed := presenceRead(t, s, reader, presenceID(1))
+	if stillTracked || !observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactRegistrationLimit {
+		t.Fatalf("reclaim changed live accounting or marked presence incomplete: %+v", observed)
+	}
+	if s.observeWorkerContact(lifetime, scope) != nil {
+		t.Fatal("live registrations exceeded the capacity")
+	}
+}

@@ -53,31 +53,36 @@ func (f *fixture) importRecord(rev int64) projectmap.ImportRecord {
 // merely the domain currently under test. Synthetic fixture data only.
 func (f *fixture) importState() map[string]string {
 	f.t.Helper()
+	return f.importStateFor(f.t)
+}
+
+func (f *fixture) importStateFor(t *testing.T) map[string]string {
+	t.Helper()
 	tables, err := f.store.DB().Query(`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
 	if err != nil {
-		f.t.Fatal(err)
+		t.Fatal(err)
 	}
 	names := []string{}
 	for tables.Next() {
 		var name string
 		if err := tables.Scan(&name); err != nil {
-			f.t.Fatal(err)
+			t.Fatal(err)
 		}
 		names = append(names, name)
 	}
 	if err := tables.Err(); err != nil {
-		f.t.Fatal(err)
+		t.Fatal(err)
 	}
 	tables.Close()
 	state := map[string]string{}
 	for _, name := range names {
 		rows, err := f.store.DB().Query(`SELECT * FROM "` + strings.ReplaceAll(name, `"`, `""`) + `" ORDER BY rowid`)
 		if err != nil {
-			f.t.Fatal(err)
+			t.Fatal(err)
 		}
 		columns, err := rows.Columns()
 		if err != nil {
-			f.t.Fatal(err)
+			t.Fatal(err)
 		}
 		values := [][]any{}
 		for rows.Next() {
@@ -87,17 +92,17 @@ func (f *fixture) importState() map[string]string {
 				dest[n] = &row[n]
 			}
 			if err := rows.Scan(dest...); err != nil {
-				f.t.Fatal(err)
+				t.Fatal(err)
 			}
 			values = append(values, row)
 		}
 		if err := rows.Err(); err != nil {
-			f.t.Fatal(err)
+			t.Fatal(err)
 		}
 		rows.Close()
 		raw, err := json.Marshal(values)
 		if err != nil {
-			f.t.Fatal(err)
+			t.Fatal(err)
 		}
 		state[name] = string(raw)
 	}
