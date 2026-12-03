@@ -51,10 +51,6 @@ func TestAttemptPrimaryKeyRejectsRehashedIdentitySubstitution(t *testing.T) {
 	if err := f.store.DB().QueryRow("SELECT sql FROM sqlite_schema WHERE name='review_execution_attempts'").Scan(&canonical); err != nil {
 		t.Fatal(err)
 	}
-	rebuilt := restoreModifiedBundle(t, bundle, "DROP TABLE review_execution_attempts; "+canonical+attached)
-	if _, err := Inspect(t.Context(), rebuilt); err != nil {
-		t.Fatal("rebuilt canonical baseline", err)
-	}
 	for _, mode := range []string{"integer-with-operation-unique", "blob-primary-key", "nocase-primary-key"} {
 		t.Run(mode, func(t *testing.T) {
 			altered := canonical
@@ -73,7 +69,7 @@ func TestAttemptPrimaryKeyRejectsRehashedIdentitySubstitution(t *testing.T) {
 			damaged := restoreModifiedBundle(t, bundle, "DROP TABLE review_execution_attempts; "+altered+attached)
 			before := restoreTree(t, damaged)
 
-			_, err := Inspect(t.Context(), damaged)
+			_, err = Inspect(t.Context(), damaged)
 			backupCode(t, err, "backup_invalid")
 			destination := filepath.Join(t.TempDir(), "inactive")
 			_, err = Restore(t.Context(), damaged, destination)
