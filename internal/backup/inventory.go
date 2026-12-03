@@ -700,7 +700,11 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if err = validateRetentionMetadata(ctx, db, versions["reviews"]); err != nil {
 		return nil, err
 	}
-	if err = validateHistoryViews(ctx, db, versions["reviews"]); err != nil {
+	hasDeliverySelection, err := historyInventoryHasDeliverySelection(ctx, db, versions["reviews"])
+	if err != nil {
+		return nil, err
+	}
+	if err = validateHistoryViewsForLayout(ctx, db, versions["reviews"], hasDeliverySelection); err != nil {
 		return nil, err
 	}
 	hasSnapshotReferenceIndexes := versions["review_retention_indexes"] > 0
@@ -708,7 +712,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, invalid()
 	}
 	if versions["reviews"] >= 4 {
-		if err = validateHistoryPhysicalSchema(ctx, db, versions["reviews"], actual["review_hosted_discovery_state"], hasSnapshotReferenceIndexes); err != nil {
+		if err = validateHistoryPhysicalSchemaForLayout(ctx, db, versions["reviews"], actual["review_hosted_discovery_state"], hasSnapshotReferenceIndexes, hasDeliverySelection); err != nil {
 			return nil, err
 		}
 	}
@@ -945,11 +949,11 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		if name == "review_finding_versions" && versions["reviews"] >= 14 {
 			columns = "project_id run_id run_version_revision pull_number position source_finding_id text_revision disposition decision_reason actor decided_at fix_sha proof_note resolved_at route_json operational_proof_json"
 		}
-		if name == "review_pull_versions" && versions["reviews"] >= 11 {
-			columns += " metadata_json delivery_selected"
-		}
-		if name == "review_pull_versions" && versions["reviews"] >= 7 && versions["reviews"] < 11 {
+		if name == "review_pull_versions" && versions["reviews"] >= 7 {
 			columns += " metadata_json"
+			if hasDeliverySelection {
+				columns += " delivery_selected"
+			}
 		}
 		if name == "review_round_controls" && versions["review_rounds"] >= 2 {
 			columns += " initial_dry initially_tapered origin_source origin_key origin_sha256"
@@ -1067,6 +1071,10 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 				return nil, invalid()
 			}
 			if (name == "job_updates" || name == "job_checklists" || name == "job_checklist_history") && !jobProgressColumn(name, col, kind, notnull, pk, defaultValue) {
+				columnRows.Close()
+				return nil, invalid()
+			}
+			if name == "review_execution_reservations" && !reviewReservationColumn(col, kind, notnull, pk, defaultValue) {
 				columnRows.Close()
 				return nil, invalid()
 			}
@@ -1735,7 +1743,54 @@ func historyDefinitionSQL(definition string) string {
 	return strings.TrimSuffix(strings.TrimSpace(definition), ";")
 }
 
+func reviewReservationColumn(name, kind string, notnull, pk int, defaultValue any) bool {
+	if name == "execution_ended_at" {
+		return kind == "TEXT" && notnull == 1 && pk == 0 && defaultValue == "''"
+	}
+	expectedKind, expectedPK := "TEXT", 0
+	switch name {
+	case "provider":
+		expectedPK = 1
+	case "repository_id":
+		expectedKind, expectedPK = "INTEGER", 2
+	case "pull_number":
+		expectedKind, expectedPK = "INTEGER", 3
+	case "action_class":
+		expectedPK = 4
+	case "account", "attempt_id":
+	default:
+		return false
+	}
+	return kind == expectedKind && notnull == 1 && pk == expectedPK && defaultValue == nil
+}
+
+// Both integrated and slice lineage shipped a reviews v11. Select the exact
+// owning pull table once; independent view/FK/table checks must match the same
+// choice. A newer stamp cannot opt out of its required delivery column.
+func historyInventoryHasDeliverySelection(ctx context.Context, db sqlReader, version int) (bool, error) {
+	if version != 11 {
+		return version >= 12, nil
+	}
+	var definition sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE name='review_pull_versions' AND type='table'`).Scan(&definition); err != nil || !definition.Valid {
+		return false, invalid()
+	}
+	switch historyDefinitionSQL(definition.String) {
+	case historyDefinitionSQL(reviews.HistorySchemaSQLV10()[0]):
+		return false, nil
+	case historyDefinitionSQL(reviews.HistorySchemaSQLV12()[0]):
+		return true, nil
+	default:
+		return false, invalid()
+	}
+}
+
+// The canonical helper is also used by direct current-schema focused tests.
 func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) error {
+	return validateHistoryViewsForLayout(ctx, db, reviewVersion, reviewVersion >= 11)
+}
+
+func validateHistoryViewsForLayout(ctx context.Context, db sqlReader, reviewVersion int, hasDeliverySelection bool) error {
 	expected := map[string]string{}
 	if reviewVersion >= 4 {
 		expected = reviews.HistoryReadViewSQLV6()
@@ -1745,7 +1800,7 @@ func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) 
 		if reviewVersion >= 8 {
 			expected = reviews.HistoryReadViewSQLV10()
 		}
-		if reviewVersion >= 11 {
+		if hasDeliverySelection {
 			expected = reviews.HistoryReadViewSQLV12()
 		}
 		if reviewVersion >= 13 {
@@ -1812,6 +1867,10 @@ func validateWorkerNameSchema(ctx context.Context, db sqlReader, hasRetirements 
 // Exact canonical DDL binds CHECK, PK, UNIQUE, default and partial-index
 // semantics in addition to the independent column/FK inventory below.
 func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version int, hasHostedDiscovery, hasSnapshotReferenceIndexes bool) error {
+	return validateHistoryPhysicalSchemaForLayout(ctx, db, version, hasHostedDiscovery, hasSnapshotReferenceIndexes, version >= 11)
+}
+
+func validateHistoryPhysicalSchemaForLayout(ctx context.Context, db sqlReader, version int, hasHostedDiscovery, hasSnapshotReferenceIndexes, hasDeliverySelection bool) error {
 	expected := map[string]physicalSchemaObject{}
 	var names []string
 	definitions := reviews.HistorySchemaSQLV6()
@@ -1821,7 +1880,7 @@ func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version in
 	if version >= 8 {
 		definitions = reviews.HistorySchemaSQLV10()
 	}
-	if version >= 11 {
+	if hasDeliverySelection {
 		definitions = reviews.HistorySchemaSQLV12()
 	}
 	if version >= 13 {

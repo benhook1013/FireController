@@ -762,3 +762,85 @@ func TestHistoryInventoryV6LiveCacheCorruptionRefusesCreateAndRetries(t *testing
 		t.Fatal(err)
 	}
 }
+
+// A slice-v11 backup predates the Delivery column but includes Hosted
+// discovery; the integrated v11 variant includes both. Neither read migrates.
+func TestHistoryInventoryBothV11LineagesRetainExactTablesOnRestore(t *testing.T) {
+	for _, selected := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delivery=%t", selected), func(t *testing.T) {
+			store, dir := historyInventoryFixture(t)
+			historyInventorySeedPull(t, store)
+			removeOperationalProofForLegacyFixture(t, store)
+			if !selected {
+				for _, statement := range []string{`DROP VIEW review_pulls`, `ALTER TABLE review_pull_versions DROP COLUMN delivery_selected`, reviews.HistoryReadViewSQLV10()["review_pulls"]} {
+					if _, err := store.DB().Exec(statement); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if _, err := store.DB().Exec(`UPDATE metadata SET value='11' WHERE key='schema:reviews'`); err != nil {
+				t.Fatal(err)
+			}
+			before := backupRows(t, store.DB())
+			bundle, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			immutable := restoreTree(t, bundle.Path)
+			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+				t.Fatal(err)
+			}
+			destination := filepath.Join(t.TempDir(), "inactive")
+			restored, err := Restore(t.Context(), bundle.Path, destination)
+			if err != nil || restored.State != "inactive" {
+				t.Fatal(restored, err)
+			}
+			db, err := openSnapshot(t.Context(), filepath.Join(destination, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			after := backupRows(t, db)
+			for _, table := range []string{"review_pull_versions", "review_pull_memberships", "review_hosted_discovery_state"} {
+				if after[table] != before[table] {
+					t.Fatal("restored lineage changed", table)
+				}
+			}
+			var version, delivery int
+			err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version)
+			if err != nil || version != 11 {
+				t.Fatal("inactive restore changed version", version, err)
+			}
+			err = db.QueryRow(`SELECT count(*) FROM pragma_table_info('review_pull_versions') WHERE name='delivery_selected'`).Scan(&delivery)
+			if err != nil || (delivery == 1) != selected {
+				t.Fatal("inactive restore changed selected lineage", delivery, err)
+			}
+			if !reflect.DeepEqual(before, backupRows(t, store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
+				t.Fatal("source or bundle was modified")
+			}
+		})
+	}
+}
+
+func TestHistoryInventoryReservationIdentityColumnContract(t *testing.T) {
+	for _, spec := range []struct {
+		name, typ string
+		pk        int
+		def       any
+	}{
+		{"provider", "TEXT", 1, nil},
+		{"repository_id", "INTEGER", 2, nil},
+		{"pull_number", "INTEGER", 3, nil},
+		{"action_class", "TEXT", 4, nil},
+		{"account", "TEXT", 0, nil},
+		{"attempt_id", "TEXT", 0, nil},
+		{"execution_ended_at", "TEXT", 0, "''"},
+	} {
+		if !reviewReservationColumn(spec.name, spec.typ, 1, spec.pk, spec.def) {
+			t.Fatal("canonical column refused", spec.name)
+		}
+		if reviewReservationColumn(spec.name, spec.typ, 0, spec.pk, spec.def) {
+			t.Fatal("nullable column accepted", spec.name)
+		}
+	}
+}

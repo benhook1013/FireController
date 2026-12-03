@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"github.com/benhook1013/FireController/internal/core"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/backuphealth"
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func TestRetentionDeadlineAfterSettledDeleteIsDeferred(t *testing.T) {
@@ -213,6 +215,12 @@ func TestIncompleteMaintenanceDestinationChangePreservesOldFiles(t *testing.T) {
 
 func TestManagedResumesNilMaintenanceAfterSchedulerSettlesStartFailure(t *testing.T) {
 	f, m := newManagedFixture(t, 1)
+	cfg := m.config
+	cfg.Interval = time.Hour
+	m, err := NewManager(f.store, f.dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if reports := runManaged(t, m, 1); len(reports) != 0 {
 		t.Fatal(reports)
 	}
@@ -229,6 +237,7 @@ func TestManagedResumesNilMaintenanceAfterSchedulerSettlesStartFailure(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
+	m.next = time.Now().UTC()
 	if reports := runManaged(t, m, 1); len(reports) != 1 {
 		t.Fatal("expected exactly the interrupted start", reports)
 	}
@@ -243,10 +252,36 @@ func TestManagedResumesNilMaintenanceAfterSchedulerSettlesStartFailure(t *testin
 	}); err != nil {
 		t.Fatal(err)
 	}
+	finished, ok := canonicalTime(status.LastSuccess.SnapshotFinishedAt)
+	if !ok {
+		t.Fatal("invalid fixture snapshot time", status.LastSuccess)
+	}
+	m.next = finished.Add(m.config.Interval)
+	remove := m.remove
+	observedResume := false
+	m.remove = func(ctx context.Context, path string, manifest Manifest) error {
+		if !observedResume {
+			observedResume = true
+			tx, err := f.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, err := ReadHealthRecord(ctx, tx)
+			tx.Rollback()
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := backuphealth.Local(record, f.store.InstanceID(), m.now())
+			if row.State != "healthy" || row.LastAttemptAt != status.LastAttempt.FinishedAt || row.LastSuccessAt != status.LastSuccess.SnapshotFinishedAt {
+				t.Fatal("resumed maintenance obscured the last completed snapshot", row)
+			}
+		}
+		return remove(ctx, path, manifest)
+	}
 	create := m.create
 	m.create = func(c context.Context, s *core.Store, d, p string) (createdBundle, error) {
-		if got := len(retainedIntegrityBundles(t, m)); got != 1 {
-			t.Fatal("created before pending maintenance was completed", got)
+		if got := len(retainedIntegrityBundles(t, m)); got != 1 || !observedResume {
+			t.Fatal("created before pending maintenance was observed and completed", got, observedResume)
 		}
 		return create(c, s, d, p)
 	}

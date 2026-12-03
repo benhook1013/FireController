@@ -97,6 +97,8 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	if version >= 2 {
 		// Controller-origin messages and explicit origin markers first
 		// appeared in Inbox 2. Their own proof is additional to worker replay.
+		// Retained handling events imply monotonic receipt flags. Do not
+		// demand new handling history for imported worker receipts.
 		err := q.QueryRowContext(ctx, `WITH sent AS MATERIALIZED (
  SELECT e.project_id,e.resource_id,count(*) AS total,
  sum(CASE WHEN e.actor_id<>'' AND json_extract(e.payload_json,'$.origin_kind')='controller' AND json_extract(e.payload_json,'$.sender_worker_id')='' AND json_extract(e.payload_json,'$.recipient_worker_id')=m.recipient_worker_id AND json_extract(e.payload_json,'$.conversation_id')=m.conversation_id THEN 1 ELSE 0 END) AS valid
@@ -113,6 +115,10 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
   AND (json_extract(e.payload_json,'$.origin_kind') IS NOT 'controller'
    OR json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
    OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id))
+ OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+  JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
+  WHERE e.event_type IN ('message.seen','message.acknowledged') AND m.origin_kind='controller'
+  AND (r.seen IS NOT 1 OR (e.event_type='message.acknowledged' AND r.acknowledged IS NOT 1)))
  OR EXISTS(SELECT 1 FROM inbox_messages x JOIN inbox_messages p ON p.project_id=x.project_id AND p.id=x.reply_to_message_id WHERE p.origin_kind='controller')`).Scan(&bad)
 		if err != nil || bad {
 			return invalid()

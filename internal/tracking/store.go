@@ -167,7 +167,7 @@ func recordExists(ctx context.Context, tx *sql.Tx, table, project, id string) (b
 
 // checkTargets validates milestone, parent and every link target against the
 // store, normalizing link refs and order in place.
-func checkTargets(ctx context.Context, tx *sql.Tx, project, key string, f *ItemFields, repository string, parentChanged, linksChanged bool) error {
+func checkTargets(ctx context.Context, tx *sql.Tx, project, key string, f *ItemFields, repository string, parentChanged bool, retainedLinks []Link) error {
 	if f.Milestone != "" {
 		if _, ok, err := readMilestone(ctx, tx, project, f.Milestone); err != nil {
 			return err
@@ -181,20 +181,32 @@ func checkTargets(ctx context.Context, tx *sql.Tx, project, key string, f *ItemF
 		}
 	}
 	seen := map[[3]string]bool{}
+	seenExact := map[[3]string]bool{}
+	retained := make(map[Link]bool, len(retainedLinks))
+	for _, l := range retainedLinks {
+		retained[l] = true
+	}
 	links := make([]Link, 0, len(f.Links))
 	for _, l := range f.Links {
 		n, err := normalizeLinkShape(l, repository)
 		if err != nil {
 			return err
 		}
-		if linksChanged {
-			n.Ref = linkRefIdentity(n.Type, n.Ref)
+		// Historic snapshots may contain multiple spellings of one PR.
+		// Keep their exact rows and display text on an unrelated update, but
+		// never allow a new or changed row to introduce that ambiguity.
+		keep := retained[n]
+		ref := linkRefIdentity(n.Type, n.Ref)
+		if !keep {
+			n.Ref = ref
 		}
-		id := [3]string{n.Type, n.Ref, n.Role}
-		if seen[id] {
+		id := [3]string{n.Type, ref, n.Role}
+		exact := [3]string{n.Type, n.Ref, n.Role}
+		if allRetained, exists := seen[id]; seenExact[exact] || exists && !(allRetained && keep) {
 			return invalid("Each (type, ref, role) link appears once.")
 		}
-		seen[id] = true
+		seen[id] = keep
+		seenExact[exact] = true
 		if err := checkLinkTarget(ctx, tx, project, key, n); err != nil {
 			return err
 		}
@@ -292,7 +304,7 @@ func applyItem(ctx context.Context, tx *sql.Tx, scope core.Scope, repository, ke
 	if f, err = normalizeItem(f); err != nil {
 		return Receipt{}, err
 	}
-	if err = checkTargets(ctx, tx, scope.ProjectID, key, &f, repository, !exists || current.Parent != f.Parent, !exists || !slices.Equal(current.Links, f.Links)); err != nil {
+	if err = checkTargets(ctx, tx, scope.ProjectID, key, &f, repository, !exists || current.Parent != f.Parent, current.Links); err != nil {
 		return Receipt{}, err
 	}
 	// A create-only retry of an identical declaration converges instead of

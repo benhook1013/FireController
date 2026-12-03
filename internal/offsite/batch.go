@@ -291,6 +291,9 @@ func pushBatch(ctx context.Context, b BatchConfig, configs []Config, transports 
 
 func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, transports []transport, space func(string) (uint64, error)) (BatchResult, error) {
 	var result BatchResult
+	if space == nil {
+		space = availableBytes
+	}
 	if ctx == nil || ctx.Err() != nil {
 		return result, failure("offsite_cancelled")
 	}
@@ -395,10 +398,6 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 
 // Prospective phase admission, not an atomic reservation against unrelated
 // writers. Already allocated shared and pending archives are in available space.
-func batchHeadroom(path string, floor, bound int64) error {
-	return checkBatchHeadroom(availableBytes, path, floor, bound)
-}
-
 func checkBatchHeadroom(space func(string) (uint64, error), path string, floor, bound int64) error {
 	available, err := space(path)
 	if err != nil {

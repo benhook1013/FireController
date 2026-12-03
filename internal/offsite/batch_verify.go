@@ -11,7 +11,11 @@ import (
 )
 
 func (p *batchPreparation) admit(dir string, additional int64) error {
-	return batchHeadroom(dir, p.floor, additional)
+	probe := p.space
+	if probe == nil {
+		probe = availableBytes
+	}
+	return checkBatchHeadroom(probe, dir, p.floor, additional)
 }
 
 // Trust is process-local and exact-receipt only. Every destination still

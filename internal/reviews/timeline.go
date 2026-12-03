@@ -21,7 +21,7 @@ type timelinePosition struct {
 	ID       string `json:"id"`
 }
 
-var timelineKeyPattern = regexp.MustCompile(`^[0-9]{20}\.[0-9]{9}$`)
+var timelineKeyPattern = regexp.MustCompile(`^-?[0-9]{20}\.[0-9]{9}$`)
 
 func decodeTimelinePosition(value string) (timelinePosition, error) {
 	var p timelinePosition
@@ -46,11 +46,19 @@ func decodeTimelinePosition(value string) (timelinePosition, error) {
 const normalizedTimelineTimeSQL = `replace(CASE WHEN substr(raw_time,13,1)=':'
  THEN substr(raw_time,1,11)||'0'||substr(raw_time,12) ELSE raw_time END, ',', '.')`
 
-const timelineKeySQL = `CASE WHEN timeline_time='' THEN '' ELSE
- printf('%020d',CAST(strftime('%s',substr(timeline_time,1,19)||'Z') AS INTEGER)+62167305600-
+const timelineSecondsSQL = `CAST(strftime('%s',substr(timeline_time,1,19)||'Z') AS INTEGER)+62167305600-
  CASE WHEN substr(timeline_time,-1)='Z' THEN 0 ELSE
  (CASE substr(timeline_time,-6,1) WHEN '-' THEN -1 ELSE 1 END)*
- (CAST(substr(timeline_time,-5,2) AS INTEGER)*3600+CAST(substr(timeline_time,-2,2) AS INTEGER)*60) END)
+ (CAST(substr(timeline_time,-5,2) AS INTEGER)*3600+CAST(substr(timeline_time,-2,2) AS INTEGER)*60) END`
+
+// Preserve every existing valid key and signed cursor. The rare instants
+// below the old bias sort before zero but after the empty (unknown) key.
+// Go's largest accepted positive offset is 25 hours, so these keys are
+// within one hour below the old bias. Complement their magnitude so string
+// order follows chronological order across this additional key segment.
+const timelineKeySQL = `CASE WHEN timeline_time='' THEN '' ELSE
+ (CASE WHEN (` + timelineSecondsSQL + `)<0 THEN '-'||printf('%020d',86400+(` + timelineSecondsSQL + `))
+ ELSE printf('%020d',` + timelineSecondsSQL + `) END)
  ||'.'||substr((CASE WHEN substr(timeline_time,20,1)='.' THEN
  substr(timeline_time,21,length(timeline_time)-20-CASE WHEN substr(timeline_time,-1)='Z' THEN 1 ELSE 6 END)
  ELSE '' END)||'000000000',1,9) END`

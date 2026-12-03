@@ -296,6 +296,11 @@ func ReadHealthRecord(ctx context.Context, tx *sql.Tx) (backuphealth.LocalRecord
 		r.AttemptState, r.AttemptInstance, r.LastAttemptAt = a.State, a.SourceInstanceID, a.FinishedAt
 		if a.State == "running" {
 			r.LastAttemptAt = a.StartedAt
+		} else if r.State == "running" {
+			// A terminal creation under a running worker means maintenance is
+			// underway. Assess snapshot cadence and retained warnings without
+			// using the previous creation's time as a maintenance start time.
+			r.State = "scheduled"
 		}
 	}
 	return r, nil

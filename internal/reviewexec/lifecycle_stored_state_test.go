@@ -94,6 +94,43 @@ func TestLifecycleStoredMetadataIsolationAndRecovery(t *testing.T) {
 	}
 }
 
+func TestLifecycleOrdinaryObservationPublishesQueueBranchTopology(t *testing.T) {
+	f, schedule, _ := lifecycleFixture(t)
+	configureLifecycleTwoPulls(t, f)
+	r := &refreshTestReader{pull: func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
+		p := lifecyclePull(n)
+		p.HeadRepositoryID = p.RepositoryID
+		p.HeadRef = "feature/parent"
+		if n == 4 {
+			p.HeadRef = "feature/child"
+			p.HeadSHA = strings.Repeat("c", 40)
+			p.BaseRef = "feature/parent"
+			p.BaseSHA = lifecyclePull(2).HeadSHA
+		}
+		return p, nil
+	}}
+	readers := map[string]TargetReader{"test-capability": r}
+	observed := map[int64]bool{}
+	for range 2 {
+		target, err := f.e.claimLifecycleLane(t.Context(), readers, schedule, lifecycleMetadata)
+		if err != nil || target == nil || observed[target.number] {
+			t.Fatal("missing distinct scheduled pull", target, err)
+		}
+		if err = f.e.observeLifecycle(t.Context(), *target, schedule); err != nil {
+			t.Fatal(err)
+		}
+		observed[target.number] = true
+	}
+	if !observed[2] || !observed[4] {
+		t.Fatal("did not observe both stack members", observed)
+	}
+	var child reviews.PullResponse
+	projectionRead(t, f, "/pulls/4", &child)
+	if child.Pull.ParentPullNumber != 2 || child.Pull.ParentBaseMoved {
+		t.Fatal("ordinary source publication did not establish exact stack relationship", child.Pull)
+	}
+}
+
 func TestLifecycleInvalidConfigurationHoldsOnlyProject(t *testing.T) {
 	for _, body := range []any{`{"queue":"bad"}`, `{"unexpected":true}`, []byte(`{}`)} {
 		t.Run(stringifyLifecycleBody(body), func(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -54,23 +55,57 @@ func lockSession(c Config) (*session, error) {
 	return &session{c: c, lockFile: f}, nil
 }
 
-// Only an existing destination workspace can contribute reclaimable bytes.
-// Its owner and ledger are checked while holding that destination's lock.
+// Inspect only a destination with existing interruption artifacts. The
+// destination lock serializes the check of ledger custody and workspace ownership.
 func reclaimInterruptedDestination(c Config) error {
-	if _, err := os.Lstat(filepath.Join(c.StateDir, "work")); errors.Is(err, os.ErrNotExist) {
+	found := false
+	for _, name := range []string{"work", "prepare.tar.gz"} {
+		if _, err := os.Lstat(filepath.Join(c.StateDir, name)); err == nil {
+			found = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return failure("offsite_storage_unavailable")
+		}
+	}
+	if !found {
 		return nil
-	} else if err != nil {
-		return failure("offsite_storage_unavailable")
 	}
 	s, err := lockSession(c)
 	if err != nil {
 		return err
 	}
 	defer s.close()
-	if _, err := readState(c); err != nil {
+	s.state, err = readState(c)
+	if err != nil {
 		return err
 	}
-	return reclaimWork(c)
+	if err = reclaimWork(c); err != nil {
+		return err
+	}
+	return s.reclaimUncommittedPreparation()
+}
+
+// A persisted attempt precedes creation of this reserved path; pending intent
+// can own it until the spool rename. Absent or invalid ledger state never
+// establishes custody for pressure-driven removal.
+func (s *session) reclaimUncommittedPreparation() error {
+	if s.state.Pending != nil {
+		return nil
+	}
+	prepared := filepath.Join(s.c.StateDir, "prepare.tar.gz")
+	info, err := os.Lstat(prepared)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	if s.state.LastAttempt == nil || !info.Mode().IsRegular() || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		return failure("offsite_state_invalid")
+	}
+	if os.Remove(prepared) != nil || syncDir(s.c.StateDir) != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	return nil
 }
 
 func openSessionWithAdmission(c Config, t transport, admit func() error) (*session, error) {
@@ -88,6 +123,10 @@ func openSessionWithAdmission(c Config, t transport, admit func() error) (*sessi
 		return nil, err
 	}
 	if admit != nil {
+		if err = s.reclaimUncommittedPreparation(); err != nil {
+			s.close()
+			return nil, err
+		}
 		if err = admit(); err != nil {
 			s.close()
 			return nil, err
@@ -425,17 +464,17 @@ func pushPrepared(ctx context.Context, c Config, t transport, shared *batchPrepa
 	duration, _ := time.ParseDuration(c.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
-	var admit func() error
-	if shared != nil && shared.space != nil {
-		admit = func() error {
-			if ctx.Err() != nil {
-				return failure("offsite_cancelled")
-			}
-			if err := checkBatchHeadroom(shared.space, filepath.Dir(shared.work), shared.floor, 0); err != nil {
-				return err
-			}
-			return checkBatchHeadroom(shared.space, c.StateDir, shared.floor, 0)
+	admit := func() error {
+		if shared == nil {
+			return nil
 		}
+		if ctx.Err() != nil {
+			return failure("offsite_cancelled")
+		}
+		if err := shared.admit(filepath.Dir(shared.work), 0); err != nil {
+			return err
+		}
+		return shared.admit(c.StateDir, 0)
 	}
 	s, err := openSessionWithAdmission(c, t, admit)
 	if err != nil {
@@ -536,14 +575,6 @@ func pushPrepared(ctx context.Context, c Config, t transport, shared *batchPrepa
 		// Preparation uses a stable, separately owned path. No remote effect is
 		// possible before its receipt and complete archive are durable locally.
 		prepared := filepath.Join(c.StateDir, "prepare.tar.gz")
-		if info, e := os.Lstat(prepared); e == nil {
-			if !info.Mode().IsRegular() {
-				return result, failure("offsite_state_invalid")
-			}
-			if os.Remove(prepared) != nil {
-				return result, failure("offsite_storage_unavailable")
-			}
-		}
 		var r Receipt
 		if shared == nil {
 			r, e = packVerified(ctx, selected, prepared, c)

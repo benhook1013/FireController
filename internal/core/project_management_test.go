@@ -190,7 +190,22 @@ func TestAdministrationStartupRejectsMissingRetirementTableAtCurrentVersion(t *t
 	browserCoreCode(t, err, "schema_invalid")
 }
 
-func TestAdministrationStartupRejectsStampedGrantsWithoutManagementColumn(t *testing.T) {
+func TestAdministrationStartupRejectsIncompatibleStampedGrants(t *testing.T) {
+	for _, tt := range []struct {
+		name, addColumn string
+	}{
+		{name: "missing column"},
+		{name: "wrong type", addColumn: "can_manage TEXT NOT NULL DEFAULT 'invalid'"},
+		{name: "wrong default", addColumn: "can_manage INTEGER NOT NULL DEFAULT 1"},
+		{name: "missing constraint", addColumn: "can_manage INTEGER NOT NULL DEFAULT 0"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assertStartupRejectsStampedGrants(t, tt.addColumn)
+		})
+	}
+}
+
+func assertStartupRejectsStampedGrants(t *testing.T, addColumn string) {
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "private")
 	store, err := Open(ctx, dir)
@@ -205,6 +220,12 @@ func TestAdministrationStartupRejectsStampedGrantsWithoutManagementColumn(t *tes
 		if _, err := store.DB().ExecContext(ctx, statement); err != nil {
 			_ = store.Close()
 			t.Fatalf("prepare malformed retained layout: %s: %v", statement, err)
+		}
+	}
+	if addColumn != "" {
+		if _, err := store.DB().ExecContext(ctx, "ALTER TABLE grants ADD COLUMN "+addColumn); err != nil {
+			_ = store.Close()
+			t.Fatal(err)
 		}
 	}
 	if err := store.Close(); err != nil {

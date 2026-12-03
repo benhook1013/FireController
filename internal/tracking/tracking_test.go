@@ -538,3 +538,82 @@ func TestPatchStatusAndPRRepositoryIdentity(t *testing.T) {
 	}
 	f.snapshot()
 }
+
+func TestLegacyPRLinkMutationsPreserveExistingSpellings(t *testing.T) {
+	f := setup(t)
+	item := f.base() + "/items/A"
+	upper := tracking.Link{Type: "pr", Ref: "OWNER/ONE#42", Role: "delivers"}
+	lower := tracking.Link{Type: "pr", Ref: "owner/one#42", Role: "delivers"}
+	proof := tracking.Link{Type: "url", Ref: "https://ci.example/run/1", Role: "proof"}
+	other := tracking.Link{Type: "url", Ref: "https://ci.example/run/2", Role: "proof"}
+
+	// Model a canonical historical snapshot using the original exact-case
+	// identity and matching current/history/index data.
+	f.receipt(f.call("PUT", item, f.writer, map[string]any{"item": map[string]any{"title": "A"}}), 1, "created")
+	seed := func(links []tracking.Link) {
+		t.Helper()
+		state := f.item("A").Item
+		state.Links = links
+		body, err := json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := f.store.DB().BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		for _, statement := range []string{
+			"UPDATE tracking_items SET record_json=? WHERE project_id=? AND key='A' AND revision=1",
+			"UPDATE tracking_item_history SET record_json=? WHERE project_id=? AND item_key='A' AND revision=1",
+		} {
+			if _, err := tx.Exec(statement, string(body), f.project); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := tx.Exec("DELETE FROM tracking_item_links WHERE project_id=? AND item_key='A'", f.project); err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range links {
+			if _, err := tx.Exec("INSERT INTO tracking_item_links(project_id,item_key,target_type,target_ref,role) VALUES(?,'A',?,?,?)", f.project, l.Type, l.Ref, l.Role); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		f.snapshot()
+	}
+	add := func(l tracking.Link) *httptest.ResponseRecorder {
+		return f.call("POST", item+"/links", f.writer, map[string]any{"add": []tracking.Link{l}})
+	}
+	seed([]tracking.Link{upper, proof})
+	f.receipt(add(lower), 1, "unchanged")
+	if got := f.item("A").Item.Links; len(got) != 2 || got[0] != upper || got[1] != proof {
+		t.Fatalf("identical re-add should preserve historical spelling and order: %+v", got)
+	}
+
+	seed([]tracking.Link{upper, lower, proof})
+	f.receipt(add(other), 2, "updated")
+	got := f.item("A").Item.Links
+	if len(got) != 4 || got[0] != upper || got[1] != lower || got[2] != proof || got[3] != other {
+		t.Fatalf("adding unrelated proof rewrote historical links: %+v", got)
+	}
+	newVariant := tracking.Link{Type: "pr", Ref: "Owner/One#42", Role: "delivers", Label: "new variant"}
+	f.code(f.call("PUT", item, f.writer, map[string]any{"item": map[string]any{"title": "A", "links": []tracking.Link{upper, lower, newVariant, proof, other}}}), 400, "validation_failed")
+	f.snapshot()
+
+	// An explicit correction of the semantic identity can reconcile the
+	// current group without changing historical rows.
+	f.receipt(add(newVariant), 3, "updated")
+	got = f.item("A").Item.Links
+	if len(got) != 3 || got[0].Ref != lower.Ref || got[0].Label != newVariant.Label {
+		t.Fatalf("explicit replacement failed to reconcile legacy variants: %+v", got)
+	}
+	var old tracking.ItemRevision
+	f.decode(f.call("GET", item+"/history/1", f.reader, nil), 200, &old)
+	if len(old.State.Links) != 3 || old.State.Links[0] != upper || old.State.Links[1] != lower {
+		t.Fatalf("historical variants were rewritten: %+v", old.State.Links)
+	}
+	f.snapshot()
+}

@@ -315,7 +315,7 @@ func testBatchReclaimsInterruptedWorkspace(t *testing.T, share bool) {
 		if !os.IsNotExist(err) {
 			return 0, err
 		}
-		return 100, nil
+		return ^uint64(0), nil
 	}
 	got, err := pushBatchWithSpace(t.Context(), b, cs, ts, space)
 	if err != nil || len(got.Destinations) != 3 {
@@ -325,6 +325,109 @@ func testBatchReclaimsInterruptedWorkspace(t *testing.T, share bool) {
 		if len(tr.(*memoryTransport).puts) == 0 {
 			t.Fatalf("destination %d did not proceed after recovery", i)
 		}
+	}
+}
+
+func TestBatchArchiveAdmissionUsesConfiguredProbe(t *testing.T) {
+	_, b, cs, ts := batchFixture(t)
+	b.MinFreeBytes = 100
+	var archiveProbe bool
+	got, err := pushBatchWithSpace(t.Context(), b, cs, ts, func(path string) (uint64, error) {
+		if path == filepath.Join(b.StateDir, "work") {
+			archiveProbe = true
+			return 100, nil // startup floor met; archive bound is not
+		}
+		return ^uint64(0), nil
+	})
+	wantCode(t, err, "offsite_batch_failed")
+	if !archiveProbe || len(got.Destinations) != len(cs) {
+		t.Fatalf("archive preparation did not measure injected space: %+v", got)
+	}
+	for i, tr := range ts {
+		if len(tr.(*memoryTransport).puts) != 0 || got.Destinations[i].Reason != "offsite_storage_headroom" {
+			t.Fatalf("archive proceeded without admitted headroom: %+v", got.Destinations[i])
+		}
+	}
+}
+
+func TestBatchHeadroomPreservesPreparationCustody(t *testing.T) {
+	for _, name := range []string{"uncommitted", "pending", "unknown", "wrong_binding", "active"} {
+		t.Run(name, func(t *testing.T) {
+			f, b, cs, ts := batchFixture(t)
+			c := cs[0]
+			b.MinFreeBytes = 100
+			owner := batchWorkspaceOwner(b, c)
+			for _, dir := range []string{b.StateDir, c.StateDir} {
+				if err := privateDir(dir, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			work, err := prepareWork(owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shared := filepath.Join(work, "archive.tar.gz")
+			bundle, err := newest(t.Context(), f.c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt, err := pack(t.Context(), bundle.Path, shared, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prepared := filepath.Join(c.StateDir, "prepare.tar.gz")
+			if err := os.Link(shared, prepared); err != nil {
+				t.Fatal(err)
+			}
+			if name != "unknown" {
+				s := state(t, c)
+				s.LastAttempt = &Attempt{State: "running", StartedAt: receipt.SnapshotFinishedAt}
+				if name == "pending" {
+					s.Pending = &receipt
+				}
+				if name == "wrong_binding" {
+					s.Binding = "unrelated"
+				}
+				if err := writeJSON(filepath.Join(c.StateDir, "offsite.json"), s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if name == "active" {
+				s, err := lockSession(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.close()
+			}
+			_, err = pushBatchWithSpace(t.Context(), b, cs, ts, func(path string) (uint64, error) {
+				if path == b.StateDir {
+					if _, err := os.Lstat(prepared); err == nil {
+						return 99, nil
+					} else if !os.IsNotExist(err) {
+						return 0, err
+					}
+				}
+				return ^uint64(0), nil
+			})
+			if name == "uncommitted" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(ts[0].(*memoryTransport).puts) == 0 {
+					t.Fatal("no upload after owned hard link was reclaimed")
+				}
+				return
+			}
+			wantCode(t, err, "offsite_storage_headroom")
+			if got, n, err := fileHash(t.Context(), prepared, c.MaxBundleBytes); err != nil || got != receipt.ArchiveSHA256 || n != receipt.ArchiveBytes {
+				t.Fatalf("protected preparation changed: %s %d %v", got, n, err)
+			}
+			for _, tr := range ts {
+				if len(tr.(*memoryTransport).puts) != 0 {
+					t.Fatal("pressure refusal performed remote work")
+				}
+			}
+		})
 	}
 }
 
