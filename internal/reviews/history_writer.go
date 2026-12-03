@@ -348,5 +348,14 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return historyInconsistent()
 	}
+	enabled, err := activeQueueProjectionEnabled(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		if err := stageActiveQueueProjectionFromWriter(ctx, tx, w, snapshot, previousRevision); err != nil {
+			return err
+		}
+	}
 	return w.installCurrentSummaries(ctx, tx, totals)
 }

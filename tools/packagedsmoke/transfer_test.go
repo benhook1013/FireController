@@ -318,11 +318,15 @@ func TestPackagedTransferSmoke(t *testing.T) {
 	}
 	daemon.stop(t)
 	retained := readUpgradeState(t, ctx, data)
+	if initial.counts["review_active_queue_snapshots"] != 0 || initial.counts["review_active_queue_versions"] != 0 {
+		t.Fatal("transfer did not start with an empty active queue projection")
+	}
+	assertPackagedActiveQueueProjection(t, ctx, data, project, retained, 3)
 	// Transfers may change only the review read model and their own atomic
 	// events/receipts. In particular, executor/capture/coverage authority stays
 	// byte-identical, as do credentials, jobs, messages and public publication.
 	changed := map[string]bool{}
-	for _, name := range []string{"review_snapshots", "review_workspace", "review_pull_versions", "review_pull_memberships", "review_run_versions", "review_run_memberships", "review_attempt_versions", "review_attempt_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_totals", "review_current_attempt_order", "review_current_run_order", "events", "receipts", "sqlite_sequence"} {
+	for _, name := range []string{"review_snapshots", "review_workspace", "review_pull_versions", "review_pull_memberships", "review_run_versions", "review_run_memberships", "review_attempt_versions", "review_attempt_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_totals", "review_current_attempt_order", "review_current_run_order", "review_active_queue_snapshots", "review_active_queue_versions", "events", "receipts", "sqlite_sequence"} {
 		changed[name] = true
 	}
 	if initial.version != retained.version || !reflect.DeepEqual(initial.metadata, retained.metadata) || len(initial.tables) != len(retained.tables) {
