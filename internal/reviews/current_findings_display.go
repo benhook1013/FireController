@@ -17,11 +17,20 @@ func attachRunDisplay(ctx context.Context, tx *sql.Tx, project, snapshot string,
 	if err := attachHostedRequestTimes(ctx, tx, project, groups...); err != nil {
 		return err
 	}
+	return attachCurrentFindings(ctx, tx, project, snapshot, false, groups...)
+}
+
+// The ordinary timeline exposes the retained undecided count without opting
+// in to the full display metadata. Both paths use the same selected version.
+func attachCurrentFindings(ctx context.Context, tx *sql.Tx, project, snapshot string, partialOnly bool, groups ...[]RunSummary) error {
 	runs := map[string][]*RunSummary{}
 	ids := []string{}
 	for _, group := range groups {
 		for i := range group {
 			run := &group[i]
+			if partialOnly && !isPartialCLIResult(*run) {
+				continue
+			}
 			if _, exists := runs[run.ID]; !exists {
 				ids = append(ids, run.ID)
 			}
@@ -59,7 +68,7 @@ func attachRunDisplay(ctx context.Context, tx *sql.Tx, project, snapshot string,
 				retainedUndecided := undecided
 				run.RetainedUndecided = &retainedUndecided
 			}
-			if run.Complete && total == run.Found || partial {
+			if !partialOnly && (run.Complete && total == run.Found || partial) {
 				// Partial CLI projections describe retained findings only, not a completed round.
 				currentAccepted, currentPending := accepted, pending
 				run.CurrentAccepted, run.CurrentPendingFixes = &currentAccepted, &currentPending

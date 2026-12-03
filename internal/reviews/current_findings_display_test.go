@@ -217,6 +217,38 @@ func TestCurrentFindingsDisplayPartialRetainedInventory(t *testing.T) {
 	}
 }
 
+func TestCurrentFindingsDisplayPartialFinalizedTimelineUsesSelectedInventory(t *testing.T) {
+	f := newAPIFixture(t)
+	run := nativeUndecidedRun("partial-finalized-retained", 1)
+	run.Outcome, run.Complete, run.Attributable, run.Finalized = "failed", false, false, true
+	pinned := mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Run: &run})
+
+	input := nativeAdjudicationInput(run)
+	decideNativeFinding(&input.Findings[0], "rejected")
+	if _, changed, err := applyNativeAdjudication(f, input); err != nil || !changed {
+		t.Fatal("retained adjudication correction failed", changed, err)
+	}
+	for _, tc := range []struct {
+		query string
+		want  int64
+	}{
+		{"", 0},
+		{"&snapshot=" + pinned.ID, 1},
+	} {
+		var ordinary, optedIn RunsResponse
+		var detail RunDetailResponse
+		timeline := "/pulls/1/runs?view=timeline" + tc.query
+		nativeRead(t, f, timeline, &ordinary)
+		currentFindingsDisplayRead(t, f, timeline, &optedIn)
+		currentFindingsDisplayRead(t, f, "/runs/"+ordinary.Items[0].ID+"?view=display"+tc.query, &detail)
+		for _, got := range []RunSummary{ordinary.Items[0], optedIn.Items[0], detail.Run} {
+			if got.RetainedUndecided == nil || *got.RetainedUndecided != tc.want || got.Accepted != 0 || got.Complete || !got.Finalized {
+				t.Fatalf("selected inventory %q = %+v, want undecided=%d and unchanged frozen outcome", tc.query, got, tc.want)
+			}
+		}
+	}
+}
+
 func TestCurrentFindingsDisplayOperationalReceiptNotPending(t *testing.T) {
 	f := newAPIFixture(t)
 	run := nativeUndecidedRun("operational-proof-and-real-pending", 2)

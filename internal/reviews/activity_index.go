@@ -254,27 +254,52 @@ func ValidateActivityIndex(ctx context.Context, q HistoryQuery) error {
 	}
 	undated := map[scope]int64{}
 	var expected, actual int64
+	// Batch exact comparisons against the projection. Keep both the SQL size
+	// and transient argument storage bounded independently of archive size.
+	const batchRows = 64
+	const rowArgs = 9
+	const tuple = "(?,?,?,?,?,?,?,?,?),"
+	args := make([]any, 0, batchRows*rowArgs)
+	verifyBatch := func() error {
+		if len(args) == 0 {
+			return nil
+		}
+		var matches int
+		query := `WITH expected(project_id,kind,source,identity,pull_number,channel,classification,finish_seconds,finish_nanos) AS (VALUES ` +
+			strings.TrimSuffix(strings.Repeat(tuple, len(args)/rowArgs), ",") + `)
+ SELECT count(*) FROM expected e JOIN review_activity_current a
+ ON (a.project_id,a.kind,a.source,a.identity)=(e.project_id,e.kind,e.source,e.identity)
+ AND (a.pull_number,a.channel,a.classification)=(e.pull_number,e.channel,e.classification)
+ AND a.finish_seconds IS e.finish_seconds AND a.finish_nanos IS e.finish_nanos`
+		if err := q.QueryRowContext(ctx, query, args...).Scan(&matches); err != nil {
+			return err
+		}
+		if matches != len(args)/rowArgs {
+			return historyInconsistent()
+		}
+		clear(args)
+		args = args[:0]
+		return nil
+	}
 	if err := walkActivityIndexSource(ctx, q, func(r activityIndexRow) error {
 		class, sec, nano, err := r.fields()
 		if err != nil {
 			return err
 		}
-		var ok bool
-		err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_activity_current WHERE project_id=? AND kind=? AND source=? AND identity=?
- AND pull_number=? AND channel=? AND classification=? AND finish_seconds IS ? AND finish_nanos IS ?)`, r.project, r.kind, r.source, r.identity, r.pull, r.channel, class, sec, nano).Scan(&ok)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return historyInconsistent()
-		}
+		args = append(args, r.project, r.kind, r.source, r.identity, r.pull, r.channel, class, sec, nano)
 		expected++
 		if class == "undated" {
 			undated[scope{r.project, r.kind, r.pull}]++
 			undated[scope{r.project, r.kind, 0}]++
 		}
+		if len(args) == cap(args) {
+			return verifyBatch()
+		}
 		return nil
 	}); err != nil {
+		return err
+	}
+	if err := verifyBatch(); err != nil {
 		return err
 	}
 	if err := q.QueryRowContext(ctx, "SELECT count(*) FROM review_activity_current").Scan(&actual); err != nil {

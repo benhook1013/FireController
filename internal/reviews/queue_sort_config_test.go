@@ -110,7 +110,7 @@ func TestRecentMergeTiesRetainSnapshotOrderAcrossPages(t *testing.T) {
 	pulls = append(pulls, open)
 	f.observe(t, reviewRequest(0, pulls), "retained-order")
 	if _, err := f.store.DB().Exec(`CREATE TABLE review_execution_config(project_id TEXT,revision INTEGER,body_json TEXT);
-		INSERT INTO review_execution_config VALUES(?,1,?)`, f.project, `{"queue":[3,2,1,4],"queue_sort_mode":"manual"}`); err != nil {
+		INSERT INTO review_execution_config VALUES(?,1,?)`, f.project, `{"queue":[3,1,2,4],"queue_sort_mode":"manual"}`); err != nil {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodGet, importBase(f)+"/queue?view=recent&limit=1", nil)
@@ -155,7 +155,7 @@ func TestRecentMergeTiesRetainSnapshotOrderAcrossPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resume := read(f.store.Cursor(scope, filter, string(payload)), 2)
+	resume := read(f.store.Cursor(scope, filter, string(payload)), 1)
 	if last := read(resume.Cursor, 4); last.HasMore {
 		t.Fatal("legacy continuation repeated or skipped its remaining pages")
 	}

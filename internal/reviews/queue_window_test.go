@@ -268,9 +268,11 @@ func TestQueueWindowUnknownHeadAndHiddenCorruption(t *testing.T) {
 	merged.MergedAt = time.Now().UTC().Add(-100 * 24 * time.Hour).Format(time.RFC3339Nano)
 	newer := samplePull(4, "valid newer merge")
 	newer.MergedAt = time.Now().UTC().Add(-90 * 24 * time.Hour).Format(time.RFC3339Nano)
-	f.observe(t, reviewRequest(0, []PullInput{unknown, open, merged, newer}), "unknown-head")
-	if page := windowRead(t, f, "?view=merged&limit=1"); !page.HasMore || !reflect.DeepEqual(windowNumbers(page), []int64{4}) {
-		t.Fatal("corruption fixture must start outside the first merged page", page)
+	newest := samplePull(5, "valid newest merge")
+	newest.MergedAt = time.Now().UTC().Add(-80 * 24 * time.Hour).Format(time.RFC3339Nano)
+	f.observe(t, reviewRequest(0, []PullInput{unknown, open, merged, newer, newest}), "unknown-head")
+	if page := windowRead(t, f, "?view=merged&limit=2"); !page.HasMore || !reflect.DeepEqual(windowNumbers(page), []int64{5, 4}) {
+		t.Fatal("corruption fixture must start beyond the returned row and lookahead", page)
 	}
 	if page := windowRead(t, f, "?view=recent"); page.HeadPosition != nil {
 		t.Fatal("unknown predecessor invented open head")

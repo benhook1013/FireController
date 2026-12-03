@@ -131,6 +131,7 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	// selection counts and metadata conservation have a deterministic boundary.
 	firstObserver := provider.holdNextObserver(t)
 	daemon := startDaemon(t, ctx, binaries["fcd"], data, env, "--review-catalog", catalogPath)
+	daemon.acceptStderr = selectionCancelledObserverDiagnostics(project, 2, 2)
 	firstObserver.awaitStarted(t, ctx)
 	target, _ := url.Parse("http://" + daemon.address)
 	var targetMu sync.RWMutex
@@ -393,6 +394,10 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	daemon.stop(t)
 	firstObserver.awaitCancelled(t, ctx)
 	beforeRestart := readUpgradeState(t, ctx, data)
+	if initial.counts["review_activity_current"] != 0 || beforeRestart.counts["review_activity_current"] != 1 {
+		t.Fatal("selection did not index exactly its one held attempt")
+	}
+	assertRunSelectionActivity(t, ctx, data, project, selected.Operation.AttemptID)
 	if notice := readRunSelectionStoppedNotice(t, ctx, data, project, worker, selected.Operation.ID); notice != originalNotice {
 		t.Fatal("reads, exact replay or lost-output recovery changed the original stopped notice")
 	}
@@ -405,6 +410,34 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	followerDB, err := sql.Open("sqlite", followerURL.String())
 	if err != nil {
 		t.Fatal("selection follower snapshot unavailable")
+	}
+	// Source publication creates new workspace snapshots, but it must retain
+	// the exact enrolled order for every one. The canonical queue version
+	// must not be recreated, replaced or silently drift during those writes.
+	if initial.counts["review_queue_snapshots"] != 1 || beforeRestart.counts["review_queue_snapshots"] != 4 ||
+		beforeRestart.counts["review_snapshots"] != 4 ||
+		beforeRestart.counts["review_queue_versions"] != 1 ||
+		beforeRestart.tables["review_queue_versions"] != initial.tables["review_queue_versions"] {
+		t.Fatal("source publication did not preserve one canonical version across its retained snapshots")
+	}
+	queueJSON := "[2,3]"
+	queueHash := sha256.Sum256([]byte(queueJSON))
+	var matching int
+	if err := followerDB.QueryRowContext(ctx, `SELECT count(*) FROM review_snapshots s
+ JOIN review_queue_snapshots q ON q.project_id=s.project_id AND q.snapshot_id=s.snapshot_id
+ JOIN review_queue_versions v ON v.project_id=q.project_id AND v.id=q.queue_version
+ WHERE s.project_id=? AND v.id=? AND v.queue_json=?`, project, hex.EncodeToString(queueHash[:]), queueJSON).Scan(&matching); err != nil || matching != 4 {
+		t.Fatal("a retained snapshot lost its exact canonical queue order", err)
+	}
+	// The manual stopped notice also owns exactly one active attention row.
+	// Keep the original message, operation, project, subject and channel bound;
+	// no automatic/evidence attention is licensed by this synthetic hold.
+	if initial.counts["inbox_attention"] != 0 || beforeRestart.counts["inbox_attention"] != 1 {
+		t.Fatal("selection did not retain exactly one notice attention row")
+	}
+	if err := followerDB.QueryRowContext(ctx, `SELECT count(*) FROM inbox_attention
+ WHERE project_id=? AND message_id=? AND pull_number=3 AND lane='cli' AND kind='stop' AND operation_id=? AND evidence_id='' AND inactive=0`, project, originalNotice.messageID, selected.Operation.ID).Scan(&matching); err != nil || matching != 1 {
+		t.Fatal("stopped notice attention lost its exact active scope", err)
 	}
 	var followerProject, followerWorker, followerMode, followerUpdated string
 	var followerPull, followerRevision int64
@@ -458,8 +491,11 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	if notice := readRunSelectionStoppedNotice(t, ctx, data, project, worker, selected.Operation.ID); notice != originalNotice {
 		t.Fatal("configuration edit changed the original stopped-notice event")
 	}
-	secondObserver := provider.holdNextObserver(t)
+	// After reorder the metadata and enrichment workers begin at the
+	// new first enrolled target; hold both before they can perform further source reads.
+	secondObserver := provider.holdNextObserverFor(t, 3, 3)
 	restarted := startDaemon(t, ctx, binaries["fcd"], data, env, "--review-catalog", catalogPath)
+	restarted.acceptStderr = selectionCancelledObserverDiagnostics(project, 3, 3)
 	secondObserver.awaitStarted(t, ctx)
 	if restarted.instance != bootstrap.instance {
 		t.Fatal("restart changed instance")
@@ -502,6 +538,10 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	// The exact one-row follower delta was asserted above; final deep equality
 	// still protects it through configuration changes, replay, reads and restart.
 	changed["review_pr_followers"] = true
+	// Both derived stores were validated against their exact retained owners
+	// above and remain covered by the full restart/replay equality.
+	changed["review_queue_snapshots"] = true
+	changed["inbox_attention"] = true
 	// Exact two-row identities/outcomes verified above; final equality covers recovery.
 	changed["review_selection_decision_history"] = true
 	// Only the three exact one-row stopped-notice deltas proved above are
@@ -509,7 +549,7 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	for _, name := range []string{"inbox_conversations", "inbox_messages", "inbox_recipient_state"} {
 		changed[name] = true
 	}
-	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order"} {
+	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order", "review_activity_current"} {
 		changed[name] = true
 	}
 	for name, h := range initial.tables {
@@ -531,7 +571,7 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 			t.Fatal("private immutable fixture input changed")
 		}
 	}
-	expectedTotal := map[string]int{"GET /repositories/991": 3, "GET /repos/synthetic/packaged-smoke/pulls/2": 6, "GET /repos/synthetic/packaged-smoke/pulls/3": 2 + lookaheadGETs}
+	expectedTotal := map[string]int{"GET /repositories/991": 3, "GET /repos/synthetic/packaged-smoke/pulls/2": 4, "GET /repos/synthetic/packaged-smoke/pulls/3": 4 + lookaheadGETs}
 	if provider.observerRequests.Load() != 4 || !reflect.DeepEqual(provider.totalInventory(), expectedTotal) {
 		t.Fatalf("selection and held observer total inventory differs: %v", provider.totalInventory())
 	}
@@ -547,6 +587,59 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 type runSelectionStoppedNotice struct {
 	messageID, conversationID, messageAt, eventAt, actor, payload string
 	messageSequence, eventSequence                                int64
+}
+
+// The deliberate source hold updates the canonical activity projection, not
+// the undated totals or captured/finalized review history.
+func assertRunSelectionActivity(t *testing.T, ctx context.Context, data, project, attempt string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal("selection activity snapshot unavailable")
+	}
+	defer db.Close()
+	if err = reviews.ValidateActivityIndex(ctx, db); err != nil {
+		t.Fatal("selection retained an invalid activity projection", err)
+	}
+	var count int
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM review_activity_current
+ WHERE project_id=? AND kind='attempt' AND source='native-executor' AND identity=? AND pull_number=3
+ AND channel='cli' AND classification='held' AND finish_seconds IS NOT NULL AND finish_nanos IS NOT NULL`, project, attempt).Scan(&count)
+	if err != nil || attempt == "" || count != 1 {
+		t.Fatal("selection did not index its exact dated CLI hold", err)
+	}
+}
+
+// Develop logs intentional interrupted provider reads at shutdown. Require
+// exactly the owned canceled source gates; a timeout, cooldown or extra log is
+// a failed smoke, not a tolerated diagnostic.
+func selectionCancelledObserverDiagnostics(project string, first, second int) func([]byte) bool {
+	suffix := func(n int) string {
+		return fmt.Sprintf("INFO Controller observer check interrupted project_id=%s pull=%d reason=controller_canceled shared_cooldown_applied=false", project, n)
+	}
+	return func(body []byte) bool {
+		want := map[string]int{}
+		want[suffix(first)]++
+		want[suffix(second)]++
+		lines := strings.Split(string(body), "\n")
+		if len(lines) != 3 || lines[2] != "" {
+			return false
+		}
+		for _, line := range lines[:2] {
+			parts := strings.SplitN(line, " ", 3)
+			if len(parts) != 3 || want[parts[2]] == 0 {
+				return false
+			}
+			if _, err := time.Parse("2006/01/02 15:04:05", parts[0]+" "+parts[1]); err != nil {
+				return false
+			}
+			want[parts[2]]--
+		}
+		return true
+	}
 }
 
 func readRunSelectionStoppedNotice(t *testing.T, ctx context.Context, data, project, worker, operation string) runSelectionStoppedNotice {
@@ -653,6 +746,14 @@ func seedRunSelectionConfiguration(t *testing.T, ctx context.Context, data, cata
 	prefix := "/api/v1/projects/" + project + "/reviews"
 	if initial {
 		call(prefix+"/policy", "policy", map[string]any{"expected_revision": 0, "required_channels": []string{"cli"}, "max_review_files": 0})
+		// Seed display metadata before execution takes ownership of queue membership.
+		pulls := []reviews.PullInput{}
+		for _, n := range []int64{2, 3} {
+			draft := true
+			pulls = append(pulls, reviews.PullInput{Number: n, Title: "Before provider", State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", CIState: "unknown", Mergeability: "unknown", Diff: &reviews.PullDiff{Files: 17, Additions: 1, Deletions: 1}, IsDraft: &draft})
+		}
+		zero := int64(0)
+		call(prefix+"/observations", "initial-source-metadata", reviews.ObservationRequest{ExpectedRevision: &zero, RepositoryID: 991, Source: "synthetic-import", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: pulls})
 	}
 	call(prefix+"/execution/configuration", fmt.Sprintf("configuration-%d", previous), map[string]any{"expected_revision": previous, "capability_id": cap.ID, "mode": "independent", "queue": queue, "channels": []string{"cli"}, "paused": false})
 	if initial {
@@ -668,13 +769,6 @@ func seedRunSelectionConfiguration(t *testing.T, ctx context.Context, data, cata
 			t.Fatal("enrolled round control unavailable")
 		}
 		call(prefix+"/rounds/2/cli", "close-two", map[string]any{"expected_revision": control.Revision, "action": "close"})
-		pulls := []reviews.PullInput{}
-		for _, n := range []int64{2, 3} {
-			draft := true
-			pulls = append(pulls, reviews.PullInput{Number: n, Title: "Before provider", State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", CIState: "unknown", Mergeability: "unknown", Diff: &reviews.PullDiff{Files: 17, Additions: 1, Deletions: 1}, IsDraft: &draft})
-		}
-		zero := int64(0)
-		call(prefix+"/observations", "initial-source-metadata", reviews.ObservationRequest{ExpectedRevision: &zero, RepositoryID: 991, Source: "synthetic-import", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: pulls})
 	}
 	return originalSnapshot
 }
@@ -685,23 +779,33 @@ type runSelectionHTTPSFixture struct {
 	paths            map[string]int
 	forbidden        atomic.Int64
 	observerRequests atomic.Int64
+	observerPaths    map[string]int
 	nextObserver     *runSelectionObserverGate
 	stopObservers    chan struct{}
 }
 
 type runSelectionObserverGate struct {
+	remaining                              map[string]int
 	started, finished                      chan struct{}
 	startedCount, finishedCount, cancelled atomic.Int64
 }
 
 func (f *runSelectionHTTPSFixture) holdNextObserver(t *testing.T) *runSelectionObserverGate {
 	t.Helper()
+	return f.holdNextObserverFor(t, 2, 2)
+}
+
+func (f *runSelectionHTTPSFixture) holdNextObserverFor(t *testing.T, first, second int) *runSelectionObserverGate {
+	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.nextObserver != nil {
 		t.Fatal("previous observer gate was not consumed")
 	}
-	gate := &runSelectionObserverGate{started: make(chan struct{}), finished: make(chan struct{})}
+	gate := &runSelectionObserverGate{remaining: map[string]int{}, started: make(chan struct{}), finished: make(chan struct{})}
+	for _, n := range []int{first, second} {
+		gate.remaining[fmt.Sprintf("/repos/synthetic/packaged-smoke/pulls/%d", n)]++
+	}
 	f.nextObserver = gate
 	return gate
 }
@@ -732,14 +836,12 @@ func (g *runSelectionObserverGate) awaitCancelled(t *testing.T, ctx context.Cont
 }
 
 func (f *runSelectionHTTPSFixture) inventory() map[string]int {
-	out := f.totalInventory()
-	// Only explicitly armed startup requests can enter this separate inventory.
-	// The final total assertion still accounts for every provider request.
-	if observed := int(f.observerRequests.Load()); observed != 0 {
-		key := "GET /repos/synthetic/packaged-smoke/pulls/2"
-		out[key] -= observed
-		if out[key] == 0 {
-			delete(out, key)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.paths))
+	for k, v := range f.paths {
+		if explicit := v - f.observerPaths[k]; explicit != 0 {
+			out[k] = explicit
 		}
 	}
 	return out
@@ -756,7 +858,7 @@ func (f *runSelectionHTTPSFixture) totalInventory() map[string]int {
 }
 func newRunSelectionHTTPSFixture(t *testing.T, private, token string) *runSelectionHTTPSFixture {
 	t.Helper()
-	f := &runSelectionHTTPSFixture{paths: map[string]int{}, stopObservers: make(chan struct{})}
+	f := &runSelectionHTTPSFixture{paths: map[string]int{}, observerPaths: map[string]int{}, stopObservers: make(chan struct{})}
 	cert, ca := historyCollectionCertificate(t)
 	f.ca = filepath.Join(private, "fixture-ca.pem")
 	if os.WriteFile(f.ca, ca, 0600) != nil {
@@ -775,9 +877,11 @@ func newRunSelectionHTTPSFixture(t *testing.T, private, token string) *runSelect
 		f.mu.Lock()
 		gate := f.nextObserver
 		var started int64
-		if r.URL.Path != "/repos/synthetic/packaged-smoke/pulls/2" {
+		if gate == nil || gate.remaining[r.URL.Path] == 0 {
 			gate = nil
-		} else if gate != nil {
+		} else {
+			gate.remaining[r.URL.Path]--
+			f.observerPaths["GET "+r.URL.Path]++
 			// Metadata and enrichment reserve the account independently. Hold
 			// one current pull metadata request from each lane before permitting
 			// the explicit command. Repository identity is already bound locally.
