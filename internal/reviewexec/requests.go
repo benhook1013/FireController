@@ -17,7 +17,7 @@ func validateConfigurationShape(c Configuration) error {
 	if c.QueueSortMode != "" && c.QueueSortMode != "auto" && c.QueueSortMode != "manual" {
 		return invalid()
 	}
-	if !identifier.MatchString(c.CapabilityID) || c.ExpectedRevision == nil || *c.ExpectedRevision < 0 || c.Mode != "independent" && c.Mode != "stacked" || c.Queue == nil || len(c.Queue) > 100 || len(c.Channels) == 0 || len(c.Channels) > 2 {
+	if !identifier.MatchString(c.CapabilityID) || c.ExpectedRevision == nil || *c.ExpectedRevision < 0 || c.Mode != "independent" && c.Mode != "stacked" || c.Queue == nil || len(c.Channels) == 0 || len(c.Channels) > 2 {
 		return invalid()
 	}
 	numbers := map[int64]bool{}
@@ -123,9 +123,13 @@ func (e *Engine) persistConfiguration(ctx context.Context, tx *sql.Tx, scope cor
 	}
 	queries := newEnrollmentQueries(tx)
 	defer queries.close()
+	previouslyEnrolled := make(map[int64]bool, len(previous.Queue))
+	for _, pull := range previous.Queue {
+		previouslyEnrolled[pull] = true
+	}
 	for _, pull := range c.Queue {
 		for _, channel := range c.Channels {
-			if slices.Contains(previous.Queue, pull) && slices.Contains(previous.Channels, channel) {
+			if previouslyEnrolled[pull] && slices.Contains(previous.Channels, channel) {
 				continue
 			}
 			// Removing and re-adding a legacy pair must not grant new rounds
@@ -161,7 +165,7 @@ func (e *Engine) persistConfiguration(ctx context.Context, tx *sql.Tx, scope cor
 		return Receipt{ID: scope.ProjectID, State: "unchanged", Revision: revision}, nil
 	}
 	for _, number := range c.Queue {
-		if !slices.Contains(previous.Queue, number) {
+		if !previouslyEnrolled[number] {
 			if err := e.followExplicitWork(ctx, tx, scope, number); err != nil {
 				return Receipt{}, err
 			}
@@ -189,7 +193,7 @@ func readConfiguration(ctx context.Context, tx *sql.Tx, project string) (Configu
 	}
 	revision, revisionOK := rawRevision.(int64)
 	body, bodyOK := rawBody.(string)
-	if !revisionOK || revision < 1 || !bodyOK || len(body) > 8192 || strictjson.Decode([]byte(body), &c) != nil || validateConfigurationShape(c) != nil {
+	if !revisionOK || revision < 1 || !bodyOK || strictjson.Decode([]byte(body), &c) != nil || validateConfigurationShape(c) != nil {
 		return c, 0, &automaticProjectStateError{newStoredUnavailable(storedConfigurationHistory, "Stored review configuration is unavailable.")}
 	}
 	return c, revision, nil

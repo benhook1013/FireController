@@ -8,7 +8,7 @@ Each worker has one project/PR preference: automatic following, explicit followi
 
 A verified provider observation changing retained state from open to merged or closed creates one durable Controller inbox message for each following, non-retired worker. The plain message identifies the PR number, title, terminal state and GitHub URL. The new observation, message, recipient receipt and event commit atomically. Repeated observations and exact retries do not duplicate messages; a later observed reopening followed by closure is a new transition. Initial unknown/already-terminal observations and historical imports establish a baseline without replaying old closures. No future messages are delivered to retired workers.
 
-Controller messages use the ordinary inbox pending/unread discovery, selected-message reads and explicit seen/acknowledgment. They are one-way notification roots and have no worker reply destination. Receipt changes do not change PR state, grant authority or mark review work complete. The [incoming feed](message-events.md) owns delivery and wait semantics; host wakeup remains a separate capability.
+Controller messages use the ordinary inbox pending/unread discovery, selected-message reads and explicit seen/acknowledgment. Pending and unread views show the current attention projection described below. They are one-way notification roots and have no worker reply destination. Receipt changes do not change PR state, grant authority or mark review work complete. The [incoming feed](message-events.md) owns delivery and wait semantics; host wakeup remains a separate capability.
 
 ## Review results ready
 
@@ -20,7 +20,7 @@ The attempt transition, completion bookkeeping, notices and inbox events commit 
 
 A new native Hosted transition to `uncertain` with reason `hosted_finished_inventory_unproven` creates a durable inbox notice through the same participant, mute and retirement rules as ready results. The provider has finished, but the complete findings inventory cannot yet be verified. The notice identifies the original provider, admitted GitHub PR link and operation; it does not claim completion, supply findings/counts, free the reservation or grant another review.
 
-The capture-block transition and notice commit atomically. Original operation and reason identify the notice, so repeated observer passes, recovery reentry and restart cannot repeat it. A message failure rolls back the transition for normal original-action recovery. Ordinary waiting, cooldown, transient observation errors, CLI uncertainty and other reasons remain quiet. Deployment does not scan or notify historical blocks. If later recovery proves a complete result, its normal evidence-scoped ready notice still follows; the earlier attention message remains an immutable record of that earlier event.
+The capture-block transition and notice commit atomically. Original operation and reason identify the notice, so repeated observer passes, recovery reentry and restart cannot repeat it. A message failure rolls back the transition for normal original-action recovery. Ordinary waiting, cooldown, transient observation errors, CLI uncertainty and other reasons remain quiet. Deployment does not scan or notify historical blocks. If later recovery proves a complete result, its normal evidence-scoped ready notice still follows. The earlier attention message leaves pending and remains an immutable record of that earlier event.
 
 ## Review requests that stop
 
@@ -33,6 +33,16 @@ The terminal transition and notice commit together. The original operation and r
 An inbox insertion failure rolls back the terminal transition, so it can also prevent retaining the original preparation outcome. On restart, a newly recovered original `preparing` attempt with no admission anchor, trigger intent or external identifier becomes `cancelled` with `supervisor_interrupted`. That narrowly defined pre-dispatch interruption produces a truthful notice that the original preparation outcome is unavailable, without guessing its lost cause. Ordinary user cancellation, clean supervisor shutdown, and interrupted posting/active attempts do not use this fallback. A continuing inbox/storage failure can still prevent recovery until the underlying write problem is repaired. This is bounded interrupted-request recovery, not durable retention of an error that never committed.
 
 Focused local tests cover requester-only and automatic-follower routing, pre-attempt holds, draft stops, muted/retired/standalone cases, quiet outcomes, original-request replay, acknowledgment persistence, final-admission round closure, and an injected inbox failure followed by actual database reopen/recovery. No provider review is invoked by these tests. CI failure notifications remain separate; an active pinned CI wait continues to return its own result without creating an inbox notice.
+
+## Current inbox attention
+
+The incoming pending and unread views omit superseded Controller notices before pagination. Direct messages and all message bodies, conversation history, delivery events and recipient receipts retain their original meaning. Superseding a notice does not mark it seen or acknowledged. The unfiltered inbox and selected-message reads still expose the original notice.
+
+Terminal status is scoped to project, recipient and PR. The newer terminal observation replaces the older status. A verified reopen clears the previous terminal status from attention. Routine automatic review stops use that same scope plus their review channel. A newer routine stop replaces older ones, and verified closure retires routine stops for that PR. Explicit review stops, capture blocks and stops carrying evidence or obligations keep their original operation identity. An exact complete recovery or verified external-stop settlement clears only that operation's earlier stop and capture notices. Failure or ambiguous termination alone leaves them visible.
+
+A review result keeps its evidence identity. The controller retires evidence notices for terminal PRs only after exact finalized adjudication accounts for every finding and each accepted or routed finding has a disposition and any required fix proof. Later adjudication or route changes re-evaluate that evidence. A PR merge or finalization by itself does not clear pending findings, fixes or routes.
+
+The startup backfill recognizes previous notice formats by the original per-recipient delivery key and matching retained review identity. Unknown or unprovable notices stay visible. It processes the backlog in small restartable batches, writes only the attention projection and does not send new notices. Backup inspection validates the projection's Controller-only ownership and restores it with the original inbox.
 
 ## Optional preference controls
 

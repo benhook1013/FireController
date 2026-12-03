@@ -84,7 +84,7 @@ func (e *Engine) PendingHostedRecoveries(ctx context.Context, capabilityID strin
 				return err
 			}
 			var configuration Configuration
-			if !identifier.MatchString(candidate.ProjectID) || !hostedObservationID(candidate.AttemptID, "review_attempt_") || a.Revision < 2 || o.Revision < 1 || o.ConfigurationRevision < 1 || len(candidate.configuration) > 32<<10 || json.Unmarshal([]byte(candidate.configuration), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != candidate.configuration || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.CapabilityID != capabilityID || configuration.Paused || !slices.Contains(configuration.Channels, "hosted") || !slices.Contains(configuration.Queue, o.PullNumber) {
+			if !identifier.MatchString(candidate.ProjectID) || !hostedObservationID(candidate.AttemptID, "review_attempt_") || a.Revision < 2 || o.Revision < 1 || o.ConfigurationRevision < 1 || json.Unmarshal([]byte(candidate.configuration), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != candidate.configuration || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.CapabilityID != capabilityID || configuration.Paused || !slices.Contains(configuration.Channels, "hosted") || !slices.Contains(configuration.Queue, o.PullNumber) {
 				return hostedRecoveryUnavailable()
 			}
 			// Full anchor, intent and final-evidence checks remain owned by the

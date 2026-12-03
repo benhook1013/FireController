@@ -126,7 +126,7 @@ func ValidateConfigureReviewPolicy(r ConfigureReviewPolicyRequest) error {
 	return nil
 }
 func ValidateConfigureReviewExecution(r ConfigureReviewExecutionRequest) error {
-	if r.ExpectedRevision < 0 || r.ExpectedRevision == math.MaxInt64 || !validExecutionIdentifier(r.CapabilityID) || !oneReviewOf(r.Mode, "independent", "stacked") || !oneReviewOf(r.QueueSortMode, "", "auto", "manual") || r.Queue == nil || len(r.Queue) > 100 || !ownerChannels(r.Channels) {
+	if r.ExpectedRevision < 0 || r.ExpectedRevision == math.MaxInt64 || !validExecutionIdentifier(r.CapabilityID) || !oneReviewOf(r.Mode, "independent", "stacked") || !oneReviewOf(r.QueueSortMode, "", "auto", "manual") || r.Queue == nil || !ownerChannels(r.Channels) {
 		return mutationValidation()
 	}
 	seen := map[int64]bool{}

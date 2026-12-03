@@ -76,7 +76,7 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 			return err
 		}
 		var configuration Configuration
-		if len(configurationBody) > 32<<10 || json.Unmarshal([]byte(configurationBody), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != configurationBody || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.Paused || !slices.Contains(configuration.Channels, "cli") || !slices.Contains(configuration.Queue, o.PullNumber) {
+		if json.Unmarshal([]byte(configurationBody), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != configurationBody || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.Paused || !slices.Contains(configuration.Channels, "cli") || !slices.Contains(configuration.Queue, o.PullNumber) {
 			return conflict()
 		}
 		capability, ok := e.capabilities[configuration.CapabilityID]

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
 )
@@ -215,6 +216,11 @@ func (e *Engine) persistReviewAdjudicationChange(ctx context.Context, tx *sql.Tx
 			return nil, err
 		}
 		if err = completeRoundControl(ctx, tx, scope.ProjectID, operation); err != nil {
+			return nil, err
+		}
+	}
+	if e.publishAdjudication != nil {
+		if err := inbox.RefreshEvidenceAttention(ctx, tx, scope.ProjectID, state.EvidenceID); err != nil {
 			return nil, err
 		}
 	}

@@ -247,6 +247,28 @@ func TestReviewExecutionPublicAPIRequestReplayAndLostCommittedResponse(t *testin
 }
 
 func TestReviewExecutionStrictConfigurationWire(t *testing.T) {
+	t.Run("large configured order", func(t *testing.T) {
+		expected := sampleExecutionConfiguration()
+		expected.Queue = make([]int64, 102)
+		for i := range expected.Queue {
+			expected.Queue[i] = int64(i + 1)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/instance" {
+				handshake(w)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(expected)
+		}))
+		defer srv.Close()
+		c := newClient(t, srv)
+		defer c.Close()
+		got, err := c.ReviewExecution(t.Context())
+		if err != nil || len(got.Queue) != 102 || got.Queue[101] != 102 {
+			t.Fatal("configuration lost the enrolled tail", got, err)
+		}
+	})
 	valid, _ := json.Marshal(sampleExecutionConfiguration())
 	for name, change := range map[string]func(string) string{
 		"foreign-project": func(s string) string {

@@ -47,7 +47,7 @@ func (f frontFrame) plans() []SourcePlan {
 	return out
 }
 func validFrontFrame(f frontFrame, c Configuration, channel string) bool {
-	if f.repository < 1 || f.configuration < 1 || !roundTime(f.checkedAt) || validateConfigurationShape(c) != nil || c.Paused || !slices.Contains(c.Channels, channel) || *c.ExpectedRevision != f.configuration-1 || len(f.prefix) > len(c.Queue) || len(f.prefix) > 100 || f.prefix == nil || (f.sourceReason != "" && (!identifier.MatchString(f.sourceReason) || len(f.sourceReason) > 128)) {
+	if f.repository < 1 || f.configuration < 1 || !roundTime(f.checkedAt) || validateConfigurationShape(c) != nil || c.Paused || !slices.Contains(c.Channels, channel) || *c.ExpectedRevision != f.configuration-1 || len(f.prefix) > len(c.Queue) || f.prefix == nil || (f.sourceReason != "" && (!identifier.MatchString(f.sourceReason) || len(f.sourceReason) > 128)) {
 		return false
 	}
 	hasPaused := slices.ContainsFunc(f.prefix, func(p frontPull) bool { return p.SourceReason == "pull_scheduling_paused" })
@@ -62,13 +62,20 @@ func validFrontFrame(f frontFrame, c Configuration, channel string) bool {
 		if len(queue) != len(c.Queue) {
 			return false
 		}
-		seen := make(map[int64]bool, len(queue))
+		remaining := make(map[int64]bool, len(c.Queue))
+		for _, number := range c.Queue {
+			remaining[number] = true
+		}
 		for _, number := range queue {
-			if seen[number] || !slices.Contains(c.Queue, number) {
+			if !remaining[number] {
 				return false
 			}
-			seen[number] = true
+			delete(remaining, number)
 		}
+	}
+	byNumber := make(map[int64]frontPull, len(f.prefix))
+	for _, p := range f.prefix {
+		byNumber[p.Number] = p
 	}
 	for i, p := range f.prefix {
 		inOrder := p.Number == queue[i]
@@ -87,12 +94,8 @@ func validFrontFrame(f frontFrame, c Configuration, channel string) bool {
 		if p.ParentPullNumber < 0 || p.ParentPullNumber > 2147483647 || p.ParentPullNumber == p.Number || c.Mode == "independent" && p.ParentPullNumber != 0 {
 			return false
 		}
-		if p.ParentPullNumber != 0 {
-			for _, parent := range f.prefix {
-				if parent.Number == p.ParentPullNumber && (parent.State != "open" || parent.Merged || parent.HeadSHA != p.ParentSHA) {
-					return false
-				}
-			}
+		if parent, hasParent := byNumber[p.ParentPullNumber]; hasParent && (parent.State != "open" || parent.Merged || parent.HeadSHA != p.ParentSHA) {
+			return false
 		}
 
 		at, _ := time.Parse(time.RFC3339Nano, p.ObservedAt)
@@ -192,7 +195,7 @@ func validateRetainedFrontFrame(ctx context.Context, q EvidenceQuery, project, c
 		return runUnavailable()
 	}
 	var configBody sql.NullString
-	err = q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(body_json)='text' AND length(CAST(body_json AS BLOB))<=16384 THEN body_json END FROM review_execution_config WHERE project_id=? AND revision=?`, project, f.configuration).Scan(&configBody)
+	err = q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(body_json)='text' THEN body_json END FROM review_execution_config WHERE project_id=? AND revision=?`, project, f.configuration).Scan(&configBody)
 	if errors.Is(err, sql.ErrNoRows) {
 		return runUnavailable()
 	}

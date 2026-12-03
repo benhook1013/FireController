@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
@@ -562,7 +563,8 @@ func (e *Engine) publishCaptureAttentionNotice(ctx context.Context, tx *sql.Tx, 
 	const reason = "hosted_finished_inventory_unproven"
 	body := fmt.Sprintf("%s Hosted capture needs attention for PR #%d.\nThe provider has finished, but the complete findings inventory could not be verified. The review remains unresolved.\nGitHub: %s\nOperation: %s\nReason: %s", label, operation.PullNumber, link, operation.ID, reason)
 	scope := core.Scope{ProjectID: operation.ProjectID, PrincipalID: operation.ActorID, WorkerID: operation.WorkerID}
-	return reviews.PublishFollowerNotice(ctx, tx, scope, operation.PullNumber, "review-capture-attention:"+operation.ID+":"+reason, body)
+	attention := inbox.Attention{PullNumber: operation.PullNumber, Lane: operation.Channel, Kind: inbox.AttentionCapture, OperationID: operation.ID}
+	return reviews.PublishFollowerNotice(ctx, tx, scope, operation.PullNumber, "review-capture-attention:"+operation.ID+":"+reason, body, attention)
 }
 
 func allowedTransition(from, to string) bool {

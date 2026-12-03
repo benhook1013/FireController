@@ -158,7 +158,7 @@ func TestSupervisorKeepsOriginalRequestAcrossLaterQueueCleanup(t *testing.T) {
 
 func TestWaitingReviewRejectsDamagedConfigurationHistory(t *testing.T) {
 	for _, channel := range []string{"cli", "hosted"} {
-		for _, damage := range []string{"revision gap", "malformed JSON", "oversized JSON", "unknown field", "duplicate field", "invalid shape"} {
+		for _, damage := range []string{"revision gap", "malformed JSON", "large document with trailing JSON", "unknown field", "duplicate field", "invalid shape"} {
 			t.Run(channel+"/"+damage, func(t *testing.T) {
 				f := supervisorFixture(t)
 				request := f.enqueue(t, attemptProject, "queued-original", channel, 2, 1)
@@ -180,8 +180,8 @@ func TestWaitingReviewRejectsDamagedConfigurationHistory(t *testing.T) {
 					admissionSQL(t, f, `DELETE FROM review_execution_config WHERE project_id=? AND revision=2`, attemptProject)
 				case "malformed JSON":
 					body = `{`
-				case "oversized JSON":
-					body += strings.Repeat(" ", 8192)
+				case "large document with trailing JSON":
+					body += strings.Repeat(" ", 8192) + "null"
 				case "unknown field":
 					body = strings.TrimSuffix(body, "}") + `,"unknown":true}`
 				case "duplicate field":

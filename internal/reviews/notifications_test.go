@@ -136,6 +136,10 @@ func TestTerminalNoticesVerifiedTransitionReplayReopenAndRecipients(t *testing.T
 		t.Fatal("same terminal state notified again")
 	}
 	noticeState(t, f, "open")
+	var inactive bool
+	if err := f.store.DB().QueryRow(`SELECT inactive FROM inbox_attention WHERE kind=?`, inbox.AttentionTerminal).Scan(&inactive); err != nil || !inactive {
+		t.Fatal("reopening did not supersede old terminal notice", inactive, err)
+	}
 	noticeState(t, f, "closed")
 	if noticeCount(t, f) != 2 {
 		t.Fatal("reopened PR did not produce its new closure")

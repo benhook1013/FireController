@@ -94,7 +94,7 @@ func ResolveSourceObservation(ctx context.Context, reader TargetReader, reposito
 }
 
 func resolveSource(ctx context.Context, reader TargetReader, repositoryID int64, c Configuration, request Request, execution bool) (SourcePlan, error) {
-	if ctx == nil || reader == nil || repositoryID <= 0 || !sha.MatchString(request.HeadSHA) || execution && (!validChannel(request.Channel) || !slices.Contains(c.Channels, request.Channel) || c.Paused) || c.Mode != "independent" && c.Mode != "stacked" || len(c.Queue) == 0 || len(c.Queue) > 100 || len(c.Channels) == 0 || len(c.Channels) > 2 {
+	if ctx == nil || reader == nil || repositoryID <= 0 || !sha.MatchString(request.HeadSHA) || execution && (!validChannel(request.Channel) || !slices.Contains(c.Channels, request.Channel) || c.Paused) || c.Mode != "independent" && c.Mode != "stacked" || len(c.Queue) == 0 || len(c.Channels) == 0 || len(c.Channels) > 2 {
 		return SourcePlan{}, invalid()
 	}
 	seen := map[int64]bool{}

@@ -90,6 +90,12 @@ func readQueueEditJSON(w http.ResponseWriter, r *http.Request, dst *QueueEditReq
 }
 
 func validateQueueEdit(req *QueueEditRequest) error {
+	return validateQueueEditSelection(req, true)
+}
+
+// The public patch route caps each batch. The execution publisher already
+// owns the validated configuration and can project a larger saved order.
+func validateQueueEditSelection(req *QueueEditRequest, bounded bool) error {
 	if req.ExpectedRevision == nil || *req.ExpectedRevision < 0 || req.RepositoryID <= 0 || !validText(req.Source, 128, true) {
 		return validationError("Provide an expected revision, repository identity and bounded source label.")
 	}
@@ -99,7 +105,7 @@ func validateQueueEdit(req *QueueEditRequest) error {
 	if req.Retired == nil {
 		req.Retired = []RetiredPull{}
 	}
-	if (len(req.Queue)+len(req.Retired) < 1 && req.Order == nil) || len(req.Queue)+len(req.Retired) > maxQueuePulls {
+	if (len(req.Queue)+len(req.Retired) < 1 && req.Order == nil) || bounded && len(req.Queue)+len(req.Retired) > maxQueuePulls {
 		return validationError("Select between one and 100 queue entries and retirements.")
 	}
 	seen := make(map[int64]struct{}, len(req.Queue)+len(req.Retired))
@@ -129,7 +135,7 @@ func validateQueueEdit(req *QueueEditRequest) error {
 		seen[retired.Number] = struct{}{}
 	}
 	if req.Order != nil {
-		if len(req.Order) < 1 || len(req.Order) > maxQueuePulls {
+		if len(req.Order) < 1 || bounded && len(req.Order) > maxQueuePulls {
 			return validationError("Order must select between one and 100 visible pull requests.")
 		}
 		ordered := make(map[int64]bool, len(req.Order))

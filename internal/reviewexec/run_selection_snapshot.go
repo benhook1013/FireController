@@ -81,7 +81,7 @@ func ValidateSelectionSnapshot(ctx context.Context, q EvidenceQuery) error {
 				return err
 			}
 			var configurationBody, policyBody string
-			if err = q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(body_json)='text' AND length(CAST(body_json AS BLOB))<=16384 THEN body_json END FROM review_execution_config WHERE project_id=? AND revision=?`, r.ProjectID, r.ConfigurationRevision).Scan(&configurationBody); err != nil {
+			if err = q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(body_json)='text' THEN body_json END FROM review_execution_config WHERE project_id=? AND revision=?`, r.ProjectID, r.ConfigurationRevision).Scan(&configurationBody); err != nil {
 				return runUnavailable()
 			}
 			var c Configuration

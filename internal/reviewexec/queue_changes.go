@@ -202,9 +202,6 @@ func changedQueue(queue []int64, action string, r QueueChange) ([]int64, error) 
 	if (action == "move" || action == "remove") && index < 0 {
 		return nil, core.Fail("review_not_configured", "This PR is not enrolled; use queue add first.", 409)
 	}
-	if (action == "add" || action == "restore" && index < 0) && len(queue) >= 100 {
-		return nil, core.Fail("review_queue_full", "The configured queue already contains 100 PRs; retain completed history and deliberately update scheduling before adding another.", 409)
-	}
 	out := slices.Clone(queue)
 	if index >= 0 {
 		out = slices.Delete(out, index, index+1)
@@ -265,14 +262,7 @@ func (e *Engine) ChangeQueue(ctx context.Context, scope core.Scope, key, action 
 				return nil, err
 			}
 		}
-		baseQueue := previous.Queue
-		if (action == "add" || action == "restore") && len(baseQueue) >= 100 && !slices.Contains(baseQueue, r.PullNumber) {
-			baseQueue, err = compactMergedQueue(ctx, tx, scope.ProjectID, previous, r.Before, r.After)
-			if err != nil {
-				return nil, err
-			}
-		}
-		queue, err := changedQueue(baseQueue, action, r)
+		queue, err := changedQueue(previous.Queue, action, r)
 		if err != nil {
 			return nil, err
 		}

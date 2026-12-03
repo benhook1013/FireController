@@ -95,7 +95,7 @@ func migratePolicyChannelPauses(ctx context.Context, conn *sql.Conn) error {
 		if len(pauses) > 0 && executionExists {
 			var body string
 			var revision int64
-			err = conn.QueryRowContext(ctx, `SELECT revision,CASE WHEN typeof(body_json)='text' AND length(CAST(body_json AS BLOB))<=32768 THEN body_json END FROM review_execution_config WHERE project_id=? ORDER BY revision DESC LIMIT 1`, item.project).Scan(&revision, &body)
+			err = conn.QueryRowContext(ctx, `SELECT revision,CASE WHEN typeof(body_json)='text' THEN body_json END FROM review_execution_config WHERE project_id=? ORDER BY revision DESC LIMIT 1`, item.project).Scan(&revision, &body)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}

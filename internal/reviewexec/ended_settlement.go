@@ -120,7 +120,7 @@ func validateConfirmedHostedSettlement(ctx context.Context, tx *sql.Tx, a Attemp
 		return err
 	}
 	var original Configuration
-	if len(body) > 32<<10 || json.Unmarshal([]byte(body), &original) != nil || validateConfigurationShape(original) != nil || encoded(original) != body || *original.ExpectedRevision != o.ConfigurationRevision-1 || original.Paused || !slices.Contains(original.Channels, "hosted") || !slices.Contains(original.Queue, o.PullNumber) {
+	if json.Unmarshal([]byte(body), &original) != nil || validateConfigurationShape(original) != nil || encoded(original) != body || *original.ExpectedRevision != o.ConfigurationRevision-1 || original.Paused || !slices.Contains(original.Channels, "hosted") || !slices.Contains(original.Queue, o.PullNumber) {
 		return settlementUnavailable()
 	}
 	var revision int64

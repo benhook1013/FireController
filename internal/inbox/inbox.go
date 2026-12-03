@@ -311,6 +311,10 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 	if !projected && unacknowledged {
 		query += " AND COALESCE(s.acknowledged,0)=0"
 	}
+	if direction == incomingMessages && (unread || unacknowledged) && core.IncludesControllerInbox(ctx) {
+		query += ` AND (m.origin_kind='worker' OR NOT EXISTS (
+ SELECT 1 FROM inbox_attention a WHERE a.project_id=m.project_id AND a.message_id=m.id AND a.inactive=1))`
+	}
 	if newest {
 		query += " ORDER BY m.sequence DESC LIMIT ?"
 	} else {

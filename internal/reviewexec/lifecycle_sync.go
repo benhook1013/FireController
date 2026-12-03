@@ -377,13 +377,7 @@ func (e *Engine) claimLifecycleMember(ctx context.Context, readers map[string]Ta
 		}
 		var numbers []int64
 		err = e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			args := []any{p.id}
-			slots := make([]string, len(p.config.Queue))
-			for i, n := range p.config.Queue {
-				slots[i] = "?"
-				args = append(args, n)
-			}
-			rows, err := tx.QueryContext(ctx, `SELECT c.number FROM review_current_pulls c WHERE c.project_id=? AND c.number IN (`+strings.Join(slots, ",")+`) AND NOT EXISTS (SELECT 1 FROM review_current_retired r WHERE r.project_id=c.project_id AND r.number=c.number) ORDER BY c.position LIMIT 100`, args...)
+			rows, err := tx.QueryContext(ctx, `SELECT c.number FROM review_current_pulls c WHERE c.project_id=? AND c.number IN (SELECT value FROM json_each(?)) AND NOT EXISTS (SELECT 1 FROM review_current_retired r WHERE r.project_id=c.project_id AND r.number=c.number) ORDER BY c.position`, p.id, encoded(p.config.Queue))
 			if err != nil {
 				return err
 			}
@@ -403,8 +397,12 @@ func (e *Engine) claimLifecycleMember(ctx context.Context, readers map[string]Ta
 		s.mu.Lock()
 		// Preserve hint generations while either lane still owns a project claim.
 		if !s.lanes[lifecycleMetadata].projects[p.id] && !s.lanes[lifecycleEnrichment].projects[p.id] {
+			visible := make(map[int64]bool, len(numbers))
+			for _, number := range numbers {
+				visible[number] = true
+			}
 			for k := range s.due {
-				if k.project == p.id && !slices.Contains(numbers, k.number) {
+				if k.project == p.id && !visible[k.number] {
 					delete(s.due, k)
 				}
 			}

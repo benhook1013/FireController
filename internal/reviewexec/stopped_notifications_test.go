@@ -83,23 +83,34 @@ func TestStoppedNoticeExplicitRequesterOneAndDone(t *testing.T) {
 }
 
 func TestStoppedNoticeAutomaticUsesGenuineFollowers(t *testing.T) {
-	f := schedulingFixture(t)
-	completionNoticeSchema(t, f)
-	admissionSQL(t, f, `INSERT INTO workers VALUES(?, 'participant', 'Participant')`, attemptProject)
-	if _, err := f.e.ConfigureFollowing(t.Context(), followingScope(t, f, "participant"), "follow-front", 2, followingInput(0, true)); err != nil {
-		t.Fatal(err)
-	}
-	schedulingEnable(t, f, 0, true)
-	schedulingGenerate(t, f, true)
-	selectionNext(t, f, &refreshTestReader{})
-	selected := schedulingLatest(t, f)
-	a := f.start(t, attemptProject, Receipt{ID: selected.OperationID})
-	if _, err := f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, "held", "preparation_failed", ""); err != nil {
-		t.Fatal(err)
-	}
-	var recipient string
-	if err := f.store.DB().QueryRow(`SELECT recipient_worker_id FROM inbox_messages`).Scan(&recipient); err != nil || recipient != "participant" || completionNoticeCount(t, f) != 1 || followingPreference(t, f, "selection-worker", 2).Mode != "none" {
-		t.Fatal("automatic notice inferred authorizer or missed follower", err)
+	for _, test := range []struct{ reason, kind string }{
+		{"project_file_limit", inbox.AttentionAutomaticStop},
+		{"routed_findings_pending", inbox.AttentionStop},
+		{"source_obligations_pending", inbox.AttentionStop},
+	} {
+		t.Run(test.reason, func(t *testing.T) {
+			f := schedulingFixture(t)
+			completionNoticeSchema(t, f)
+			admissionSQL(t, f, `INSERT INTO workers VALUES(?, 'participant', 'Participant')`, attemptProject)
+			if _, err := f.e.ConfigureFollowing(t.Context(), followingScope(t, f, "participant"), "follow-front", 2, followingInput(0, true)); err != nil {
+				t.Fatal(err)
+			}
+			schedulingEnable(t, f, 0, true)
+			schedulingGenerate(t, f, true)
+			selectionNext(t, f, &refreshTestReader{})
+			selected := schedulingLatest(t, f)
+			a := f.start(t, attemptProject, Receipt{ID: selected.OperationID})
+			if _, err := f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, "held", test.reason, ""); err != nil {
+				t.Fatal(err)
+			}
+			var recipient string
+			if err := f.store.DB().QueryRow(`SELECT recipient_worker_id FROM inbox_messages`).Scan(&recipient); err != nil || recipient != "participant" || completionNoticeCount(t, f) != 1 || followingPreference(t, f, "selection-worker", 2).Mode != "none" {
+				t.Fatal("automatic notice inferred authorizer or missed follower", err)
+			}
+			if attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE kind=? AND operation_id=? AND inactive=0`, test.kind, a.OperationID) != 1 {
+				t.Fatal("stop did not record its subject with the expected protection")
+			}
+		})
 	}
 }
 

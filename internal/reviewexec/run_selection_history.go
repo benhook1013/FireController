@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -29,16 +28,12 @@ func readRunHistoryHints(ctx context.Context, tx *sql.Tx, project string, repo i
 	}
 	visible := map[int64]bool{}
 	if hasProjection && len(queue) > 0 {
-		args := []any{project, repo}
-		for _, n := range queue {
-			args = append(args, n)
-		}
 		rows, err := tx.QueryContext(ctx, `SELECT c.number,v.state,v.head_sha,v.base_sha,v.base_ref,s.observed_at,
    EXISTS(SELECT 1 FROM review_current_retired r WHERE r.project_id=c.project_id AND r.number=c.number)
    FROM review_current_pulls c CROSS JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision
    CROSS JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision
    CROSS JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=v.version_revision
-   WHERE c.project_id=? AND s.repository_id=? AND c.number IN (`+strings.TrimSuffix(strings.Repeat("?,", len(queue)), ",")+`)`, args...)
+   WHERE c.project_id=? AND s.repository_id=? AND c.number IN (SELECT value FROM json_each(?))`, project, repo, encoded(queue))
 		if err != nil {
 			return nil, err
 		}

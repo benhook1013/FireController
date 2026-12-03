@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -54,7 +53,7 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 				rows.Close()
 				return err
 			}
-			if len(projects) == 64 || len(body) > 8192 || strictjson.Decode([]byte(body), &p.c) != nil || validateConfigurationShape(p.c) != nil {
+			if len(projects) == 64 || strictjson.Decode([]byte(body), &p.c) != nil || validateConfigurationShape(p.c) != nil {
 				rows.Close()
 				return lifecycleHintUnavailable()
 			}
@@ -69,13 +68,7 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 			if len(p.c.Queue) == 0 {
 				continue
 			}
-			args := []any{p.id}
-			slots := make([]string, len(p.c.Queue))
-			for i, number := range p.c.Queue {
-				slots[i] = "?"
-				args = append(args, number)
-			}
-			rows, err := tx.QueryContext(ctx, `SELECT p.number,v.head_sha,v.base_sha,v.base_ref FROM review_current_pulls p JOIN review_pull_memberships m ON m.project_id=p.project_id AND m.number=p.number AND m.start_revision=p.start_revision JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision WHERE p.project_id=? AND p.number IN (`+strings.Join(slots, ",")+`) AND NOT EXISTS(SELECT 1 FROM review_current_retired r WHERE r.project_id=p.project_id AND r.number=p.number) ORDER BY p.position LIMIT 100`, args...)
+			rows, err := tx.QueryContext(ctx, `SELECT p.number,v.head_sha,v.base_sha,v.base_ref FROM review_current_pulls p JOIN review_pull_memberships m ON m.project_id=p.project_id AND m.number=p.number AND m.start_revision=p.start_revision JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision WHERE p.project_id=? AND p.number IN (SELECT value FROM json_each(?)) AND NOT EXISTS(SELECT 1 FROM review_current_retired r WHERE r.project_id=p.project_id AND r.number=p.number) ORDER BY p.position`, p.id, encoded(p.c.Queue))
 			if err != nil {
 				return err
 			}
@@ -85,9 +78,6 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 				if err = rows.Scan(&number, &head, &baseSHA, &base); err != nil {
 					rows.Close()
 					return err
-				}
-				if !slices.Contains(p.c.Queue, number) {
-					continue
 				}
 				sameHead := hint.HeadSHA != "" && hint.HeadSHA == head
 				knownCI := false

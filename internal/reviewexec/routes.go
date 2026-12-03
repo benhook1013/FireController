@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
@@ -389,6 +390,11 @@ func (e *Engine) mutateFindingRoute(ctx context.Context, scope core.Scope, key, 
 		}
 		if err = refreshEvidenceComparison(ctx, tx, scope.ProjectID, route.SourceEvidenceID); err != nil {
 			return nil, err
+		}
+		if e.publishAdjudication != nil {
+			if err := inbox.RefreshEvidenceAttention(ctx, tx, scope.ProjectID, route.SourceEvidenceID); err != nil {
+				return nil, err
+			}
 		}
 		return Receipt{ID: id, State: kind, Revision: route.Revision}, nil
 	})

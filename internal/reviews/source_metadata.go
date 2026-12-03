@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/publicsite"
 )
 
@@ -93,10 +94,11 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 		return SourcePublication{}, validationError("Source repository identity changed.")
 	}
 	type change struct {
-		number   int64
-		position int
-		body     []any
-		notice   bool
+		number          int64
+		position        int
+		body            []any
+		notice          bool
+		stateTransition string
 	}
 	changes := []change{}
 	invalid := []int64{}
@@ -176,7 +178,12 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 			body[7] = int64(0)
 		}
 		if !reflect.DeepEqual(old, body) {
-			changes = append(changes, change{pull.Number, position, body, statuses != nil && old[1] == "open" && (pull.State == "merged" || pull.State == "closed")})
+			c := change{number: pull.Number, position: position, body: body}
+			if statuses != nil && old[1] != pull.State {
+				c.stateTransition = pull.State
+				c.notice = old[1] == "open" && (pull.State == "merged" || pull.State == "closed") || old[1] == "closed" && pull.State == "merged"
+			}
+			changes = append(changes, c)
 		}
 	}
 	if len(changes) == 0 {
@@ -206,15 +213,31 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 	if err := write.applyCurrent(ctx, tx, id, revision); err != nil {
 		return SourcePublication{}, err
 	}
+	if err := core.AppendEvent(ctx, tx, scope, "review.observed", id, next, map[string]any{"snapshot_id": id, "source": nativeSource, "source_status_verified": true}); err != nil {
+		return SourcePublication{}, err
+	}
 	for _, c := range changes {
+		switch c.stateTransition {
+		case "closed", "merged":
+			if err := inbox.ClosePullAttention(ctx, tx, scope.ProjectID, c.number); err != nil {
+				return SourcePublication{}, err
+			}
+			if err := inbox.RefreshPullEvidenceAttention(ctx, tx, scope.ProjectID, c.number); err != nil {
+				return SourcePublication{}, err
+			}
+		case "open":
+			if err := inbox.ReopenPullAttention(ctx, tx, scope.ProjectID, c.number); err != nil {
+				return SourcePublication{}, err
+			}
+			if err := inbox.RefreshPullEvidenceAttention(ctx, tx, scope.ProjectID, c.number); err != nil {
+				return SourcePublication{}, err
+			}
+		}
 		if c.notice {
 			if err := publishTerminalNotices(ctx, tx, scope, id, c.number, c.body[1].(string), c.body[0].(string)); err != nil {
 				return SourcePublication{}, err
 			}
 		}
-	}
-	if err := core.AppendEvent(ctx, tx, scope, "review.observed", id, next, map[string]any{"snapshot_id": id, "source": nativeSource}); err != nil {
-		return SourcePublication{}, err
 	}
 	if err := publicsite.Refresh(ctx, tx, scope.ProjectID, PublicSiteReviewFacts); err != nil {
 		return SourcePublication{}, err

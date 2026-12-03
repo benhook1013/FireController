@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
@@ -156,13 +157,52 @@ func TestCaptureAttentionNoticeOnlyActionableHostedBlock(t *testing.T) {
 }
 
 func TestCaptureAttentionNoticeDoesNotSuppressCompletionReady(t *testing.T) {
-	f, a, _ := completionNoticeFixture(t, "hosted", true)
+	for _, mode := range []string{"following", "muted"} {
+		t.Run(mode, func(t *testing.T) {
+			f, a, evidence := completionNoticeFixture(t, "hosted", true)
+			blocked, err := f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, "uncertain", "hosted_finished_inventory_unproven", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 2
+			if mode == "muted" {
+				if _, err = f.e.ConfigureFollowing(t.Context(), followingScope(t, f, "requester"), "mute-after-block", 2, followingInput(1, false)); err != nil {
+					t.Fatal(err)
+				}
+				want = 1
+			}
+			if _, err = f.e.Advance(t.Context(), blocked.ProjectID, blocked.ID, blocked.Revision, "completed", "hosted_evidence_recovered", ""); err != nil || completionNoticeCount(t, f) != want {
+				t.Fatal("recovery changed immutable notice delivery", err)
+			}
+			if attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE kind=? AND operation_id=? AND inactive=1`, inbox.AttentionCapture, a.OperationID) != 1 ||
+				attemptCount(t, f.store, `SELECT count(*) FROM inbox_recipient_state WHERE acknowledged=0`) != want ||
+				attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE kind=? AND evidence_id=? AND inactive=0`, inbox.AttentionEvidence, evidence.ID) != want-1 {
+				t.Fatal("recovery did not clear just its capture notice")
+			}
+		})
+	}
+}
+
+func TestCaptureAttentionNoticeExactVerifiedStop(t *testing.T) {
+	f, a := captureAttentionFixture(t, "hosted")
 	blocked, err := f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, "uncertain", "hosted_finished_inventory_unproven", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.e.Advance(t.Context(), blocked.ProjectID, blocked.ID, blocked.Revision, "completed", "hosted_evidence_recovered", ""); err != nil || completionNoticeCount(t, f) != 2 {
-		t.Fatal("attention notice suppressed recovered completion notice", err)
+	digest := strings.Repeat("b", 64)
+	at := stamp()
+	input := HostedObservationInput{CaptureID: "review_capture_" + digest[:32], CaptureSHA256: digest, CaptureBytes: 1024,
+		StartedAt: at, FinishedAt: at, ObservedAt: at, ExpectedAnchor: *a.Anchor, Intent: a.Intent}
+	if _, err = f.e.RecordHostedObservation(t.Context(), a.ProjectID, a.ID, input); err != nil {
+		t.Fatal(err)
+	}
+	if got := hostedSettlementCall(t, f, blocked, "verify-capture-stop", hostedSettlementBody(blocked)); got.Code != 200 {
+		t.Fatalf("verified settlement: %d %s", got.Code, got.Body.String())
+	}
+	if completionNoticeCount(t, f) != 1 ||
+		attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE kind=? AND operation_id=? AND inactive=1`, inbox.AttentionCapture, a.OperationID) != 1 ||
+		attemptCount(t, f.store, `SELECT count(*) FROM inbox_recipient_state WHERE acknowledged=0`) != 1 {
+		t.Fatal("exact settlement did not retire the preserved capture notice")
 	}
 }
 

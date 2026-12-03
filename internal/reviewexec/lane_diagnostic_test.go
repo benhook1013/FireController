@@ -129,10 +129,10 @@ func TestLaneDiagnosticSourceBoundariesAndHTTP(t *testing.T) {
 	}
 }
 
-// Many ready siblings share one long completed ancestry. This exercises the
-// advertised 100-row bound inside the real two-second Store.Read deadline.
+// Many ready siblings share one long completed ancestry. The diagnostics
+// must cover the enrolled tail beyond the former 100-row boundary.
 func TestLaneDiagnosticMaximumSharedCompletedAncestry(t *testing.T) {
-	queue := make([]int64, 100)
+	queue := make([]int64, 102)
 	for i := range queue {
 		queue[i] = int64(i + 1)
 	}
@@ -164,8 +164,8 @@ func TestLaneDiagnosticMaximumSharedCompletedAncestry(t *testing.T) {
 	laneDiagnosticFrame(t, f, "cli", plans)
 	started := time.Now()
 	out, err := f.e.ReadLaneDiagnostic(t.Context(), selectionScope(t, f, attemptProject, f.reader, "read"), "cli")
-	t.Logf("100-row shared ancestry read: %s", time.Since(started))
-	if err != nil || !out.SourceComplete || len(out.Candidates) != 100 {
+	t.Logf("%d-row shared ancestry read: %s", len(queue), time.Since(started))
+	if err != nil || !out.SourceComplete || len(out.Candidates) != len(queue) {
 		t.Fatal(out, err)
 	}
 	for i, c := range out.Candidates {

@@ -56,7 +56,7 @@ func (e *Engine) ReadHostedRecovery(ctx context.Context, project, attemptID, cap
 			return err
 		}
 		var configuration Configuration
-		if len(configBody) > 32<<10 || json.Unmarshal([]byte(configBody), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != configBody || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.Paused || !slices.Contains(configuration.Channels, "hosted") || !slices.Contains(configuration.Queue, o.PullNumber) {
+		if json.Unmarshal([]byte(configBody), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != configBody || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.Paused || !slices.Contains(configuration.Channels, "hosted") || !slices.Contains(configuration.Queue, o.PullNumber) {
 			return hostedRecoveryUnavailable()
 		}
 		if configuration.CapabilityID != capabilityID || capability.ID != configuration.CapabilityID || capability.Fingerprint != o.CapabilityFingerprint || capability.Provider != a.Provider || capability.Account != a.Account {

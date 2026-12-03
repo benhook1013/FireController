@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
@@ -18,6 +19,9 @@ func (e *Engine) publishCompletionNotice(ctx context.Context, tx *sql.Tx, operat
 	}
 	facts, err := operationStatusEvidence(ctx, tx, operation)
 	if err != nil || !facts.Complete {
+		return err
+	}
+	if err := inbox.ResolveOperationAttention(ctx, tx, operation.ProjectID, operation.ID); err != nil {
 		return err
 	}
 	label, link, ok := completedReviewContext(provider, facts.Repository, operation.PullNumber)
@@ -32,7 +36,11 @@ func (e *Engine) publishCompletionNotice(ctx context.Context, tx *sql.Tx, operat
 	// body stable when project metadata, findings or the PR title later change.
 	body := fmt.Sprintf("%s %s review results ready for PR #%d.\nGitHub: %s\nEvidence: %s\nOperation: %s", label, channel, operation.PullNumber, link, facts.ID, operation.ID)
 	scope := core.Scope{ProjectID: operation.ProjectID, PrincipalID: operation.ActorID, WorkerID: operation.WorkerID}
-	return reviews.PublishFollowerNotice(ctx, tx, scope, operation.PullNumber, "review-ready:"+facts.ID, body)
+	attention := inbox.Attention{PullNumber: operation.PullNumber, Lane: operation.Channel, Kind: inbox.AttentionEvidence, OperationID: operation.ID, EvidenceID: facts.ID}
+	if err := reviews.PublishFollowerNotice(ctx, tx, scope, operation.PullNumber, "review-ready:"+facts.ID, body, attention); err != nil {
+		return err
+	}
+	return inbox.RefreshEvidenceAttention(ctx, tx, operation.ProjectID, facts.ID)
 }
 
 // completedReviewContext uses original retained identities, never current project
@@ -92,6 +100,10 @@ func (e *Engine) publishPartialFindingsNotice(ctx context.Context, tx *sql.Tx, o
 		}
 	}
 	scope := core.Scope{ProjectID: operation.ProjectID, PrincipalID: operation.ActorID, WorkerID: operation.WorkerID}
-	err = reviews.PublishFollowerNotice(ctx, tx, scope, operation.PullNumber, "review-partial-findings:"+facts.ID, body)
+	attention := inbox.Attention{PullNumber: operation.PullNumber, Lane: operation.Channel, Kind: inbox.AttentionEvidence, OperationID: operation.ID, EvidenceID: facts.ID}
+	if err := reviews.PublishFollowerNotice(ctx, tx, scope, operation.PullNumber, "review-partial-findings:"+facts.ID, body, attention); err != nil {
+		return false, err
+	}
+	err = inbox.RefreshEvidenceAttention(ctx, tx, operation.ProjectID, facts.ID)
 	return err == nil, err
 }

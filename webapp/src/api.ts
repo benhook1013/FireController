@@ -2281,7 +2281,7 @@ export class Api {
       this.projectRoute('reviews/fronts'),
       signal,
       undefined,
-      64 * 1024,
+      maxBytes,
       assessmentJSON,
     );
     if (

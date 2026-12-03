@@ -32,7 +32,7 @@ func ensureDaemonSchemas(ctx context.Context, store *core.Store) error {
 		opvars.EnsureSchema, inbox.EnsureSchema, coordimport.EnsureSchema, reviews.EnsureSchema,
 		publicsite.EnsureSchema, reviewexec.EnsureSchema, reviewexec.EnsureEvidenceSchema,
 		reviewexec.EnsureAdjudicationSchema, reviewexec.EnsurePolicySchema,
-		reviewexec.SeedNotificationFollowers, backup.EnsureManagedSchema, historycollect.EnsureSchema,
+		reviewexec.SeedNotificationFollowers, reviewexec.BackfillInboxAttention, backup.EnsureManagedSchema, historycollect.EnsureSchema,
 		func(ctx context.Context, store *core.Store) error { return store.EnsureOAuthSchema(ctx) },
 	}
 	for _, step := range steps {

@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 )
 
 type attemptSettlementRequest struct {
@@ -178,6 +179,11 @@ func (e *Engine) settleAttemptHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := core.AppendEvent(ctx, tx, scope, event, a.ID, a.Revision, audit); err != nil {
 			return nil, err
+		}
+		if e.publishQueue != nil && reason == "operator_verified_external_stop" {
+			if err := inbox.ResolveOperationAttention(ctx, tx, scope.ProjectID, o.ID); err != nil {
+				return nil, err
+			}
 		}
 		return attemptSettlementReceipt{AttemptID: a.ID, OperationID: o.ID, Revision: a.Revision, State: state, Outcome: "settled"}, nil
 	})

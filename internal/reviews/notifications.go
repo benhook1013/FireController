@@ -110,14 +110,14 @@ func publishTerminalNotices(ctx context.Context, tx *sql.Tx, scope core.Scope, s
 	}
 	body := fmt.Sprintf("PR #%d was %s: %s\nhttps://github.com/%s/pull/%d", number, state, title, repository, number)
 	key := fmt.Sprintf("pr-terminal:%s:%d:%s", snapshot, number, state)
-	return PublishFollowerNotice(ctx, tx, scope, number, key, body)
+	return PublishFollowerNotice(ctx, tx, scope, number, key, body, inbox.Attention{PullNumber: number, Kind: inbox.AttentionTerminal})
 }
 
 // PublishFollowerNotice delivers trusted transactional PR notices to actual
 // participants. Explicit mutes and retirement apply to every notice producer;
 // the scope's acting worker never becomes an inferred recipient.
-func PublishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, key, body string) error {
-	if number < 1 || number > 2147483647 {
+func PublishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, key, body string, attention ...inbox.Attention) error {
+	if number < 1 || number > 2147483647 || len(attention) > 1 || len(attention) == 1 && attention[0].PullNumber != number {
 		return validationError("Select a positive 32-bit PR number.")
 	}
 	project := scope.ProjectID
@@ -145,7 +145,12 @@ func PublishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, nu
 			return err
 		}
 		for _, worker := range workers {
-			if _, err := inbox.PublishControllerMessage(ctx, tx, scope, key, worker, body); err != nil {
+			if len(attention) == 1 {
+				_, err = inbox.PublishControllerAttention(ctx, tx, scope, key, worker, body, attention[0])
+			} else {
+				_, err = inbox.PublishControllerMessage(ctx, tx, scope, key, worker, body)
+			}
+			if err != nil {
 				return err
 			}
 			after = worker
