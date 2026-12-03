@@ -10,7 +10,7 @@ var historyPullRecordV4 = historyRecordSpec{
 
 var historyPullRecord = func() historyRecordSpec {
 	spec := historyPullRecordV4
-	spec.body = append(append([]string{}, spec.body...), "metadata_json")
+	spec.body = append(append([]string{}, spec.body...), "metadata_json", "delivery_selected")
 	return spec
 }()
 
@@ -97,6 +97,19 @@ func historyReadView(name string, spec historyRecordSpec, columns []string) stri
 // HistoryReadViewSQL returns independent canonical definitions for startup and
 // read-only backup inspection. These are read views, never writable adapters.
 func HistoryReadViewSQL() map[string]string {
+	result := HistoryReadViewSQLV13()
+	result["review_findings"] = `CREATE VIEW review_findings AS SELECT r.project_id,r.snapshot_id,r.pull_number,r.id AS run_id,f.position,f.source_finding_id,t.title,t.detail,t.severity,f.disposition,f.decision_reason,f.actor,f.decided_at,f.fix_sha,f.proof_note,f.resolved_at,f.route_json,f.operational_proof_json FROM review_runs r JOIN review_finding_versions f ON f.project_id=r.project_id AND f.run_id=r.id AND f.run_version_revision=r.version_revision AND f.pull_number=r.pull_number JOIN review_finding_texts t ON t.project_id=f.project_id AND t.run_id=f.run_id AND t.source_finding_id=f.source_finding_id AND t.text_revision=f.text_revision;`
+	return result
+}
+
+// HistoryReadViewSQLV13 preserves the copied-text finding view.
+func HistoryReadViewSQLV13() map[string]string {
+	result := HistoryReadViewSQLV12()
+	result["review_findings"] = strings.Replace(result["review_findings"], "f.route_json FROM", "f.route_json,f.operational_proof_json FROM", 1)
+	return result
+}
+
+func HistoryReadViewSQLV12() map[string]string {
 	result := HistoryReadViewSQLV10()
 	columns := append([]string{"project_id", "snapshot_id", "position", "number"}, historyPullRecord.body...)
 	result["review_pulls"] = historyReadView("review_pulls", historyPullRecord, columns)
