@@ -463,8 +463,11 @@ func TestPackagedOperationalAdoptionSmoke(t *testing.T) {
 	if enrolled.version != retained.version || !reflect.DeepEqual(enrolled.metadata, retained.metadata) || len(enrolled.tables) != len(retained.tables) {
 		t.Fatal("enrollment changed native identity/schema")
 	}
+	if enrolled.counts["review_queue_versions"] != retained.counts["review_queue_versions"]+1 {
+		t.Fatal("enrollment did not add exactly one canonical queue version")
+	}
 	for name, hash := range retained.tables {
-		if name != "review_execution_config" && name != "events" && name != "receipts" && name != "sqlite_sequence" && (enrolled.tables[name] != hash || enrolled.counts[name] != retained.counts[name]) {
+		if name != "review_execution_config" && name != "review_queue_versions" && name != "events" && name != "receipts" && name != "sqlite_sequence" && (enrolled.tables[name] != hash || enrolled.counts[name] != retained.counts[name]) {
 			t.Fatalf("enrollment changed adopted or unrelated table %s", name)
 		}
 	}
@@ -554,6 +557,12 @@ func seedOperationalAdoptionQueue(t *testing.T, ctx context.Context, data, proje
 	var receipt reviewexec.Receipt
 	if w.Code != http.StatusCreated || json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt.ID != project || receipt.State != "configured" || receipt.Revision != 1 {
 		t.Fatalf("trusted queue configuration receipt invalid status=%d", w.Code)
+	}
+	var order string
+	if err := store.DB().QueryRowContext(ctx, `SELECT q.queue_json
+ FROM review_execution_config c JOIN review_queue_versions q ON q.project_id=c.project_id AND q.id=json_extract(c.body_json,'$.queue')
+ WHERE c.project_id=? AND c.revision=?`, project, receipt.Revision).Scan(&order); err != nil || order != "[2,3]" {
+		t.Fatal("enrollment did not retain the requested canonical queue order", err)
 	}
 }
 
