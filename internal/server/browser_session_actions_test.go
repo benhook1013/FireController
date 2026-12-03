@@ -69,6 +69,7 @@ func TestBrowserSessionExplicitLoginCapabilitiesAndNoEffects(t *testing.T) {
 	reader, writer := "synthetic-auto-browser-read-token-1234567", "synthetic-auto-browser-write-token-1234567"
 	f.grant(t, project, reader, false)
 	f.grant(t, project, writer, true)
+	sender, recipient := f.worker(t, project, "Sender"), f.worker(t, project, "Recipient")
 	before := map[string]int{}
 	for _, table := range []string{"projects", "workers", "credentials", "grants", "receipts", "events", "inbox_messages", "project_presentations", "project_presentation_history"} {
 		before[table] = count(t, f.store, table)
@@ -99,6 +100,12 @@ func TestBrowserSessionExplicitLoginCapabilitiesAndNoEffects(t *testing.T) {
 			current := require(t, browserRequest(f, "GET", path, "", id, "", "localhost", cookies[0]), 200)
 			if current["allow_writes"] != test.writes || current["can_edit_presentation"] != test.settings {
 				t.Fatal("current session changed initial credential capabilities")
+			}
+			if test.token == writer && !test.approval {
+				// A live write grant does not replace the browser's explicit consent.
+				message := `{"recipient_worker_id":"` + recipient + `","body":"Synthetic unapproved message"}`
+				r := browserActionRequest(f, "POST", "/api/v1/projects/"+project+"/messages", id, cookies[0], sender, core.NewID("key"), message)
+				require(t, serveBrowserAction(f, r), http.StatusForbidden)
 			}
 		})
 	}

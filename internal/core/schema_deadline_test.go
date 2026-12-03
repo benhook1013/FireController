@@ -111,61 +111,79 @@ func TestSchemaMigrationParentCancellationReleasesAdmission(t *testing.T) {
 			name = "deadline"
 		}
 		t.Run(name, func(t *testing.T) {
-			s, err := Open(context.Background(), filepath.Join(t.TempDir(), "private"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
-			// Occupy the single real writer connection, so EnsureSchema takes
-			// admission and waits without publishing any DDL or version metadata.
-			conn, err := s.writer.Conn(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			ctx, cancel := context.WithCancel(context.Background())
-			if deadline {
-				cancel()
-				ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
-			}
-			defer cancel()
-			var timer *time.Timer
-			if !deadline {
-				timer = time.AfterFunc(50*time.Millisecond, cancel)
-				defer timer.Stop()
-			}
-			statements := []string{"CREATE TABLE canceled_schema_probe(value TEXT)", "INSERT INTO canceled_schema_probe VALUES('retained')"}
-			start := time.Now()
-			err = s.EnsureSchema(ctx, "canceled_probe", statements)
-			var failure *Error
-			if !errors.As(err, &failure) || failure.Code != "overloaded" || ctx.Err() == nil {
-				t.Fatalf("parent cancellation did not win: %v", err)
-			}
-			if time.Since(start) > time.Second {
-				t.Fatal("startup migration ignored its earlier parent cancellation")
-			}
-			var published int
-			if err := s.DB().QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='canceled_schema_probe'").Scan(&published); err != nil || published != 0 {
-				t.Fatalf("canceled migration published DDL: %d, %v", published, err)
-			}
-			if err := s.DB().QueryRow("SELECT count(*) FROM metadata WHERE key='schema:canceled_probe'").Scan(&published); err != nil || published != 0 {
-				t.Fatalf("canceled migration published its version: %d, %v", published, err)
-			}
-			if err := conn.Close(); err != nil {
-				t.Fatal(err)
-			}
-			retry, stop := context.WithTimeout(context.Background(), time.Second)
-			defer stop()
-			if err := s.EnsureSchema(retry, "canceled_probe", statements); err != nil {
-				t.Fatalf("canceled migration retained admission or blocked a safe retry: %v", err)
-			}
-			var value, version string
-			if err := s.DB().QueryRow("SELECT value FROM canceled_schema_probe").Scan(&value); err != nil || value != "retained" {
-				t.Fatalf("retry did not commit its SQL: %q, %v", value, err)
-			}
-			if err := s.DB().QueryRow("SELECT value FROM metadata WHERE key='schema:canceled_probe'").Scan(&version); err != nil || version != "1" {
-				t.Fatalf("retry did not commit its version: %q, %v", version, err)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				s, err := Open(context.Background(), filepath.Join(t.TempDir(), "private"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				// Occupy the single real writer connection, so EnsureSchema takes
+				// admission and waits without publishing any DDL or version metadata.
+				conn, err := s.writer.Conn(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				ctx, cancel := context.WithCancel(context.Background())
+				if deadline {
+					cancel()
+					ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+				}
+				defer cancel()
+				statements := []string{"CREATE TABLE canceled_schema_probe(value TEXT)", "INSERT INTO canceled_schema_probe VALUES('retained')"}
+				initialWaitCount := s.writer.Stats().WaitCount
+				migration := make(chan error, 1)
+				go func() {
+					migration <- s.EnsureSchema(ctx, "canceled_probe", statements)
+				}()
+				// The synthetic clock cannot move during Wait. Verify the actual
+				// database/sql pool wait, which occurs after admission, before
+				// releasing the migration by either parent cancellation mechanism.
+				synctest.Wait()
+				if s.writer.Stats().WaitCount <= initialWaitCount || ctx.Err() != nil {
+					t.Fatal("migration did not reach the writer connection wait before parent termination")
+				}
+				if deadline {
+					time.Sleep(50 * time.Millisecond)
+				} else {
+					cancel()
+				}
+				select {
+				case err := <-migration:
+					var failure *Error
+					want := context.Canceled
+					if deadline {
+						want = context.DeadlineExceeded
+					}
+					if !errors.As(err, &failure) || failure.Code != "overloaded" || !errors.Is(ctx.Err(), want) {
+						t.Fatalf("parent termination did not win: %v (context: %v)", err, ctx.Err())
+					}
+				case <-time.After(time.Second):
+					t.Fatal("startup migration ignored its earlier parent termination")
+				}
+				var published int
+				if err := s.DB().QueryRow("SELECT count(*) FROM sqlite_schema WHERE name='canceled_schema_probe'").Scan(&published); err != nil || published != 0 {
+					t.Fatalf("canceled migration published DDL: %d, %v", published, err)
+				}
+				if err := s.DB().QueryRow("SELECT count(*) FROM metadata WHERE key='schema:canceled_probe'").Scan(&published); err != nil || published != 0 {
+					t.Fatalf("canceled migration published its version: %d, %v", published, err)
+				}
+				if err := conn.Close(); err != nil {
+					t.Fatal(err)
+				}
+				retry, stop := context.WithTimeout(context.Background(), time.Second)
+				defer stop()
+				if err := s.EnsureSchema(retry, "canceled_probe", statements); err != nil {
+					t.Fatalf("canceled migration retained admission or blocked a safe retry: %v", err)
+				}
+				var value, version string
+				if err := s.DB().QueryRow("SELECT value FROM canceled_schema_probe").Scan(&value); err != nil || value != "retained" {
+					t.Fatalf("retry did not commit its SQL: %q, %v", value, err)
+				}
+				if err := s.DB().QueryRow("SELECT value FROM metadata WHERE key='schema:canceled_probe'").Scan(&version); err != nil || version != "1" {
+					t.Fatalf("retry did not commit its version: %q, %v", version, err)
+				}
+			})
 		})
 	}
 }

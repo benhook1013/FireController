@@ -407,6 +407,30 @@ func TestBrowserProjectSwitchBoundedAdminDiscoveryAndCookieAdmission(t *testing.
 	}
 }
 
+func TestBrowserProjectSwitchPrunesSignedExpiredCookieStillInHeader(t *testing.T) {
+	s := browserSwitchFixture(t)
+	id := strings.Repeat("a", 32)
+	_, source := browserSwitchLogin(t, s, "project", id, true)
+	_, stale := browserSwitchLogin(t, s, "project", strings.Repeat("c", 32), true)
+	claims := renewalClaims(t, s, stale)
+	// Transport Max-Age may keep the cookie briefly beyond the signed expiry.
+	claims.ExpiresAt = time.Now().Add(-time.Second).Unix()
+	stale = renewalCookie(t, s, stale, claims)
+	unknown := browserSessionCookie(browserSwitchRequest(s, "project", id, source), strings.Repeat("d", 32))
+	unknown.Value = "not-an-instance-cookie"
+	r := browserSwitchRequest(s, "project", id, source)
+	r.AddCookie(stale)
+	r.AddCookie(unknown)
+	_, next, err := s.SwitchBrowserSession(r, "manage", strings.Repeat("b", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pruned, err := s.PruneBrowserSwitchSessions(r, next)
+	if err != nil || len(pruned) != 1 || pruned[0].Name != stale.Name || pruned[0].MaxAge >= 0 || !pruned[0].Expires.Before(time.Now()) {
+		t.Fatalf("switch must expire only the verified stale cookie, got %v: %v", pruned, err)
+	}
+}
+
 func TestBrowserProjectSwitchRejectsMalformedFrozenGrantsAndConnector(t *testing.T) {
 	s := browserSwitchFixture(t)
 	id := strings.Repeat("a", 32)

@@ -82,9 +82,10 @@ func presenceAttached(s *Store) int {
 
 // Entire durable fixture snapshot, not just counters: contact must not create
 // receipts/events or alter identities, grants, messages or acknowledgments.
+// Include sequence state so inserting and deleting an event cannot look inert.
 func presenceDurableHash(t *testing.T, s *Store) [32]byte {
 	t.Helper()
-	rows, err := s.DB().Query("SELECT name,sql FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+	rows, err := s.DB().Query("SELECT name,sql FROM sqlite_schema WHERE type='table' AND (name NOT LIKE 'sqlite_%' OR name='sqlite_sequence') ORDER BY name")
 	if err != nil {
 		t.Fatal(err)
 	}
