@@ -483,6 +483,23 @@ func TestPendingExternalHostedRetainsOriginalCaptureAcrossSettlementHistory(t *t
 }
 
 func TestExternalHostedFinalizedRunAcceptedMixedProof(t *testing.T) {
+	for _, scenario := range []struct {
+		name          string
+		legacy        bool
+		missingColumn bool
+	}{
+		{name: "current mixed proof"},
+		{name: "version twelve", legacy: true, missingColumn: true},
+		{name: "current missing proof column", missingColumn: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			checkExternalHostedFinalizedRunProof(t, scenario.legacy, scenario.missingColumn)
+		})
+	}
+}
+
+func checkExternalHostedFinalizedRunProof(t *testing.T, legacy, missingColumn bool) {
+	t.Helper()
 	f := newAPIFixture(t)
 	historyObservationPost(t, f, reviewRequest(0, []PullInput{nativePull(1)}), "external-replay-initial")
 	externalInit(t, f)
@@ -501,8 +518,12 @@ func TestExternalHostedFinalizedRunAcceptedMixedProof(t *testing.T) {
 		updates = append(updates, NativeFindingUpdate{SourceFindingID: finding.SourceFindingID, Disposition: "accepted",
 			DecisionReason: "Fixture settled", Actor: scope.PrincipalID, DecidedAt: run.FinishedAt})
 	}
-	updates[0].OperationalProof = &OperationalProof{Note: note, Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(note))), ActorID: scope.PrincipalID, RecordedAt: run.FinishedAt}
 	updates[1].FixSHA, updates[1].ProofNote, updates[1].ResolvedAt = strings.Repeat("a", 40), "Synthetic commit proof", run.FinishedAt
+	if missingColumn {
+		updates[0].FixSHA, updates[0].ProofNote, updates[0].ResolvedAt = updates[1].FixSHA, updates[1].ProofNote, updates[1].ResolvedAt
+	} else {
+		updates[0].OperationalProof = &OperationalProof{Note: note, Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(note))), ActorID: scope.PrincipalID, RecordedAt: run.FinishedAt}
+	}
 	updates[2].Disposition = "rejected"
 	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 		return FinalizeExternalHostedRun(ctx, tx, scope, NativeAdjudication{SourceRunID: run.SourceRunID,
@@ -511,9 +532,26 @@ func TestExternalHostedFinalizedRunAcceptedMixedProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := ExternalHostedRunID(f.project, run.SourceRunID)
+	if missingColumn {
+		removeOperationalProofForLegacyFixture(t, f.store)
+	}
+	if legacy {
+		if _, err := f.store.DB().Exec(`UPDATE metadata SET value='12' WHERE key='schema:reviews'`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	got, err := ExternalHostedFinalizedRunAccepted(t.Context(), f.store.DB(), f.project, 1, id)
+	if missingColumn && !legacy {
+		if err == nil {
+			t.Fatal("maintenance replay accepted a damaged current schema")
+		}
+		return
+	}
 	if err != nil || got != 2 {
 		t.Fatalf("mixed settlement replay: accepted=%d, err=%v; want 2", got, err)
+	}
+	if legacy {
+		return
 	}
 	if _, err := f.store.DB().Exec(`UPDATE review_finding_versions
 		SET operational_proof_json=json_set(operational_proof_json,'$.digest','invalid digest')
