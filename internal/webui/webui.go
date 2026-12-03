@@ -13,7 +13,9 @@ import (
 	"github.com/benhook1013/FireController/internal/publicsitemodel"
 )
 
-//go:embed assets
+// Keep the placeholder embeddable when the browser has not been built.
+//
+//go:embed all:assets
 var assets embed.FS
 
 const contentSecurityPolicy = "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
