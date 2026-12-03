@@ -26,6 +26,9 @@ type Attention struct {
 	OperationID string
 	EvidenceID  string
 	Inactive    bool
+	// CaptureDuplicate applies only to a generic notice for a released
+	// Hosted review whose exact capture still represents the same action.
+	CaptureDuplicate bool
 }
 
 // AttentionObservationIndexSQL bounds the lookup of a retained native source
@@ -85,7 +88,8 @@ func registerAttention(ctx context.Context, tx *sql.Tx, project, id, recipient s
 	review := (a.Lane == "cli" || a.Lane == "hosted") && cleanID(a.OperationID) && strings.HasPrefix(a.OperationID, "review_operation_")
 	evidence := a.Kind == AttentionEvidence && cleanID(a.EvidenceID) && strings.HasPrefix(a.EvidenceID, "review_evidence_")
 	status := (a.Kind == AttentionAutomaticStop || a.Kind == AttentionStop || a.Kind == AttentionCapture) && a.EvidenceID == ""
-	if a.PullNumber < 1 || a.PullNumber > 2147483647 || !terminal && !(review && (status || evidence)) {
+	if a.PullNumber < 1 || a.PullNumber > 2147483647 || !terminal && !(review && (status || evidence)) ||
+		a.CaptureDuplicate && (a.Kind != AttentionStop || a.Lane != "hosted") {
 		return core.Fail("validation_failed", "Controller attention subject is invalid.", 400)
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO inbox_attention
@@ -94,6 +98,9 @@ func registerAttention(ctx context.Context, tx *sql.Tx, project, id, recipient s
  WHERE project_id=? AND id=? AND recipient_worker_id=? AND origin_kind='controller'
  ON CONFLICT(project_id,message_id) DO NOTHING`,
 		a.PullNumber, a.Lane, a.Kind, a.OperationID, a.EvidenceID, a.Inactive, project, id, recipient)
+	if err == nil && a.CaptureDuplicate {
+		return SupersedeDuplicateCaptureStop(ctx, tx, project, id, recipient, a.OperationID)
+	}
 	if err != nil || !rank || a.Inactive || !terminal && a.Kind != AttentionAutomaticStop {
 		return err
 	}

@@ -25,6 +25,16 @@ type legacyEvidenceSubject struct{ project, evidence string }
 // It runs after the review schemas are installed. Small committed batches and
 // a durable cursor let a restarted migration resume without touching receipts.
 func BackfillInboxAttention(ctx context.Context, store *core.Store) error {
+	if err := backfillLegacyInboxAttention(ctx, store); err != nil {
+		return err
+	}
+	if err := BackfillCaptureAttention(ctx, store); err != nil {
+		return err
+	}
+	return backfillRoutineStopAttention(ctx, store)
+}
+
+func backfillLegacyInboxAttention(ctx context.Context, store *core.Store) error {
 	var checkpoint string
 	err := store.DB().QueryRowContext(ctx, `SELECT value FROM metadata WHERE key=?`, inboxAttentionBackfillKey).Scan(&checkpoint)
 	if err == nil && checkpoint == "done" {
@@ -196,9 +206,13 @@ func readLegacyReviewAttention(ctx context.Context, tx *sql.Tx, project, operati
 	}
 	if exactEnded && (state == "completed" && complete || state == "cancelled" && reason == "operator_verified_external_stop") {
 		a.Inactive = true
-	} else if kind == inbox.AttentionStop && automatic && !hasEvidence && (state == "held" || state == "failed" || state == "rate_limited") && inbox.RoutineAutomaticReviewStop(reason) {
-		a.Kind = inbox.AttentionAutomaticStop
-		a.Inactive, err = inbox.VerifiedPullState(ctx, tx, project, a.PullNumber, "terminal")
+	} else if kind == inbox.AttentionStop && automatic && !hasEvidence && (state == "held" || state == "failed" || state == "rate_limited") {
+		var routine bool
+		routine, err = routineAutomaticStop(ctx, tx, project, operation, a.Lane, state, reason)
+		if err == nil && routine {
+			a.Kind = inbox.AttentionAutomaticStop
+			a.Inactive, err = inbox.VerifiedPullState(ctx, tx, project, a.PullNumber, "terminal")
+		}
 	}
 	return a, err == nil, err
 }

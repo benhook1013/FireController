@@ -148,6 +148,84 @@ func TestBackfillInboxAttentionPreservesFinalizedEvidenceWithOpenRoute(t *testin
 	}
 }
 
+func TestBackfillInboxAttentionSupersedesOnlyProvenPreDispatchStops(t *testing.T) {
+	for _, tc := range []struct {
+		name, lane, state, reason string
+		spawned, routine          bool
+	}{
+		{"cli-before-spawn", "cli", "failed", "source_changed", false, true},
+		{"cli-spawned", "cli", "failed", "source_changed", true, false},
+		{"hosted-before-trigger", "hosted", "held", "standing_baseline_unproven", false, true},
+		{"hosted-external-result", "hosted", "held", "external_hosted_pending", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := selectionHistoryFixture(t, []int64{2, 4}, 0)
+			completionNoticeSchema(t, f)
+			admissionSQL(t, f, `INSERT INTO workers VALUES(?, 'participant', 'Participant')`, attemptProject)
+			if _, err := f.e.ConfigureFollowing(t.Context(), followingScope(t, f, "participant"), "follow-front", 2, followingInput(0, true)); err != nil {
+				t.Fatal(err)
+			}
+			enable, generate := schedulingLaneHelpers(tc.lane)
+			enable(t, f, 0, true)
+			generate(t, f, true)
+			selectionNext(t, f, &refreshTestReader{})
+			a := f.start(t, attemptProject, Receipt{ID: schedulingLatest(t, f).OperationID})
+			if tc.lane == "cli" {
+				anchor := attemptAnchor(a.ProjectID, 2)
+				var err error
+				a, err = f.e.Admit(t.Context(), a.ProjectID, a.ID, a.Revision, anchor, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.spawned {
+					now := stamp()
+					if err = f.e.RecordActivityEvidence(t.Context(), a.ProjectID, a.ID, ActivityEvidence{
+						AttemptID: a.ID, HeadSHA: anchor.CandidateSHA, Kind: "cli_process_spawned", ObservedAt: now, ProcessStartedAt: now,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if _, err := f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, tc.state, tc.reason, ""); err != nil {
+				t.Fatal(err)
+			}
+			kind := inbox.AttentionStop
+			if tc.routine {
+				kind = inbox.AttentionAutomaticStop
+			}
+			if attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE operation_id=? AND kind=? AND inactive=0`, a.OperationID, kind) != 1 {
+				t.Fatal("live producer classified an open PR incorrectly")
+			}
+			pull := projectionPull(2)
+			pull.State, pull.MergedAt = "merged", stamp()
+			pull.Complete, pull.CIState, pull.Mergeability = false, "", ""
+			if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+				pins, err := reviews.PinSourceMetadata(ctx, tx, a.ProjectID, []int64{pull.Number})
+				if err != nil {
+					return err
+				}
+				_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: a.ProjectID, PrincipalID: "service-lifecycle-sync"}, 801, pins, []reviews.SourceStatus{{Pull: pull}})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			// Reproduce an already-migrated v1 projection that missed the reason.
+			admissionSQL(t, f, `UPDATE inbox_attention SET kind='stop',inactive=0 WHERE operation_id=?`, a.OperationID)
+			admissionSQL(t, f, `INSERT INTO metadata(key,value) VALUES(?,'done')`, inboxAttentionBackfillKey)
+			original := inboxBackfillHistory(t, f)
+			for range 2 {
+				if err := BackfillInboxAttention(t.Context(), f.store); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE operation_id=? AND kind=? AND inactive=?`, a.OperationID, kind, tc.routine) != 1 ||
+				inboxBackfillHistory(t, f) != original {
+				t.Fatal("v2 changed history or retired an unproven action")
+			}
+		})
+	}
+}
+
 func resetLegacyInboxProjection(t *testing.T, f *attemptFixture) {
 	t.Helper()
 	admissionSQL(t, f, `DELETE FROM inbox_attention`)
