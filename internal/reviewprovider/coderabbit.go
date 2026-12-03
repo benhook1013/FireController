@@ -43,7 +43,22 @@ const (
 
 // ParseCLIReview parses bounded structured JSONL without running commands or
 // consulting configuration, the filesystem, credentials or provider state.
+
+// MaxFindingTitleBytes retains full provider titles under a bounded shared budget.
+const MaxFindingTitleBytes = 4 << 10
+
 func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedReview, error) {
+	return parseCLIReview(capture, exitCode, expected, true)
+}
+
+// ParseCLIReviewArtifact verifies the structure and expected comparison ref
+// of an already-retained artifact. Unlike ParseCLIReview, it has no independent
+// workspace path; its reported working directory is shape-checked, not bound.
+func ParseCLIReviewArtifact(capture []byte, exitCode int, comparisonRef string) (ParsedReview, error) {
+	return parseCLIReview(capture, exitCode, CLIContext{BaseBranch: comparisonRef}, false)
+}
+
+func parseCLIReview(capture []byte, exitCode int, expected CLIContext, bindWorkspace bool) (ParsedReview, error) {
 	result := ParsedReview{Outcome: "uncertain", Findings: []ParsedFinding{}, ReviewedFiles: []string{}}
 	if exitCode != 0 {
 		result.Outcome = "failed"
@@ -122,7 +137,10 @@ func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedRe
 			if contexts > 1 || terminals != 0 || findingsBeforeContext {
 				return invalid()
 			}
-			contextValid = cliProse(expected.BaseBranch, cliLineMax, true) && cliProse(expected.WorkingDirectory, cliLineMax, true) && text["reviewType"] == "committed" && text["currentBranch"] == "HEAD" && text["baseBranch"] == expected.BaseBranch && text["workingDirectory"] == expected.WorkingDirectory
+			contextValid = cliProse(expected.BaseBranch, cliLineMax, true) &&
+				cliProse(text["workingDirectory"], cliLineMax, true) &&
+				(!bindWorkspace || text["workingDirectory"] == expected.WorkingDirectory) &&
+				text["reviewType"] == "committed" && text["currentBranch"] == "HEAD" && text["baseBranch"] == expected.BaseBranch
 		case "finding":
 			if terminals != 0 || len(result.Findings) == cliFindingMax {
 				return invalid()
