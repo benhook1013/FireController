@@ -146,24 +146,40 @@ func startMergeGate(ctx context.Context, config mergeGateConfig, execution *revi
 		defer close(done)
 		timer := time.NewTimer(0)
 		defer timer.Stop()
+		// A full proof pass runs every few minutes. Between passes a cheap
+		// inventory sweep revokes approvals whose group changed, so a lower
+		// slice does not keep a success for long after its stack top moves.
+		const fullEvery, sweepEvery = 3 * time.Minute, 30 * time.Second
+		var nextFull time.Time
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
 			}
+			full := !time.Now().Before(nextFull)
 			for _, p := range config.projects {
 				if ctx.Err() != nil {
 					return
 				}
-				pass, cancel := context.WithTimeout(ctx, 2*time.Minute)
-				err := p.gate.Reconcile(pass, execution, lookup, config.publisher, p.project)
-				cancel()
+				var err error
+				if full {
+					pass, cancel := context.WithTimeout(ctx, 2*time.Minute)
+					err = p.gate.Reconcile(pass, execution, lookup, config.publisher, p.project)
+					cancel()
+				} else {
+					pass, cancel := context.WithTimeout(ctx, time.Minute)
+					err = p.gate.Sweep(pass, execution, lookup, config.publisher, p.project)
+					cancel()
+				}
 				if err != nil && ctx.Err() == nil {
 					diagnostic(stderr, "merge_gate_unavailable", "GitHub merge gate reconciliation was incomplete. Check configured project, provider access and GitHub signal state.")
 				}
 			}
-			timer.Reset(3 * time.Minute)
+			if full {
+				nextFull = time.Now().Add(fullEvery)
+			}
+			timer.Reset(sweepEvery)
 		}
 	}()
 	return done

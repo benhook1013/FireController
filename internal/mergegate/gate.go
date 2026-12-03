@@ -199,50 +199,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, store ReviewStore, sources f
 	}()
 	readCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	project, err := store.MergeGateProject(readCtx, config.ID)
+	inv, err := readInventory(readCtx, store, sources, config)
 	if err != nil {
 		return err
 	}
-	if project.RepositoryID != config.RepositoryID {
-		return errors.New("merge gate project repository changed")
-	}
-	source := sources(project.Configuration.CapabilityID)
-	if source == nil {
-		return errors.New("merge gate source reader is unavailable")
-	}
-	repo, err := source.Repository(readCtx, project.RepositoryID)
-	if err != nil {
-		return err
-	}
-	if repo.ID != project.RepositoryID || repo.FullName != config.Repository || repo.DefaultBranch != config.Branch {
-		return errors.New("merge gate project repository or default branch changed")
-	}
-	pulls, err := source.OpenMergeGatePulls(readCtx, repo)
-	if err != nil {
-		return err
-	}
-	slices.SortFunc(pulls, comparePull)
-	groups := groupsFromInventory(repo, project.Configuration.Mode, project.Configuration.Queue, pulls)
-	queued := make(map[int64]bool, len(project.Configuration.Queue))
-	bases := make(map[string]bool)
-	for _, group := range groups {
-		if group.held == "" {
-			bases[groupBasis(project, config, group)] = true
-		}
-		for _, pull := range group.pulls {
-			queued[pull.Number] = true
-		}
-	}
-	knownHeads := make(map[string]bool)
-	for _, pull := range pulls {
-		knownHeads[pull.HeadSHA] = true
-	}
+	project, source, repo, pulls, groups, queued := inv.project, inv.source, inv.repo, inv.pulls, inv.groups, inv.queued
 	// Revoke old or colliding group approvals before spending time on new proofs.
-	keep := make(map[string]bool)
-	for sha := range r.ledger {
-		keep[sha] = !r.recovered && !knownHeads[sha] && bases[r.bases[sha]]
-	}
-	if err := r.revoke(ctx, publisher, repo.FullName, keep); err != nil {
+	if err := r.revoke(ctx, publisher, repo.FullName, r.current(inv)); err != nil {
 		return err
 	}
 	r.recovered = false
@@ -356,6 +319,88 @@ func (r *Reconciler) Reconcile(ctx context.Context, store ReviewStore, sources f
 		}
 	}
 	return nil
+}
+
+// inventory is one read of the open-PR source facts and the group bases they
+// currently support. It spends no proof, CI or review-state requests.
+type inventory struct {
+	project reviewexec.MergeGateProject
+	source  Source
+	repo    reviewprovider.Repository
+	pulls   []reviewprovider.MergeGatePull
+	groups  []group
+	queued  map[int64]bool
+	bases   map[string]bool
+	heads   map[string]bool
+}
+
+func readInventory(ctx context.Context, store ReviewStore, sources func(string) Source, config Project) (inventory, error) {
+	project, err := store.MergeGateProject(ctx, config.ID)
+	if err != nil {
+		return inventory{}, err
+	}
+	if project.RepositoryID != config.RepositoryID {
+		return inventory{}, errors.New("merge gate project repository changed")
+	}
+	source := sources(project.Configuration.CapabilityID)
+	if source == nil {
+		return inventory{}, errors.New("merge gate source reader is unavailable")
+	}
+	repo, err := source.Repository(ctx, project.RepositoryID)
+	if err != nil {
+		return inventory{}, err
+	}
+	if repo.ID != project.RepositoryID || repo.FullName != config.Repository || repo.DefaultBranch != config.Branch {
+		return inventory{}, errors.New("merge gate project repository or default branch changed")
+	}
+	pulls, err := source.OpenMergeGatePulls(ctx, repo)
+	if err != nil {
+		return inventory{}, err
+	}
+	slices.SortFunc(pulls, comparePull)
+	inv := inventory{project: project, source: source, repo: repo, pulls: pulls,
+		groups: groupsFromInventory(repo, project.Configuration.Mode, project.Configuration.Queue, pulls),
+		queued: make(map[int64]bool, len(project.Configuration.Queue)), bases: map[string]bool{}, heads: map[string]bool{}}
+	for _, group := range inv.groups {
+		if group.held == "" {
+			inv.bases[groupBasis(project, config, group)] = true
+		}
+		for _, pull := range group.pulls {
+			inv.queued[pull.Number] = true
+		}
+	}
+	for _, pull := range pulls {
+		inv.heads[pull.HeadSHA] = true
+	}
+	return inv, nil
+}
+
+// current marks journaled approvals whose exact group basis is still present.
+// Any member, CI-top or policy movement changes the basis of the whole group.
+func (r *Reconciler) current(inv inventory) map[string]bool {
+	keep := make(map[string]bool, len(r.ledger))
+	for sha := range r.ledger {
+		keep[sha] = !r.recovered && !inv.heads[sha] && inv.bases[r.bases[sha]]
+	}
+	return keep
+}
+
+// Sweep revokes approvals whose group changed since publication, such as a
+// lower slice whose stack top was force-pushed. It reads only the inventory,
+// so the daemon runs it between full proof passes to shorten the window in
+// which GitHub keeps a stale success. It spends nothing while no approval is
+// published.
+func (r *Reconciler) Sweep(ctx context.Context, store ReviewStore, sources func(string) Source, publisher Publisher, config Project) error {
+	if len(r.ledger) == 0 || r.recovered {
+		return nil
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	inv, err := readInventory(readCtx, store, sources, config)
+	if err != nil {
+		return errors.Join(err, r.revoke(ctx, publisher, config.Repository, nil))
+	}
+	return r.revoke(ctx, publisher, inv.repo.FullName, r.current(inv))
 }
 
 func (r *Reconciler) Revoke(ctx context.Context, publisher Publisher, repository string) error {

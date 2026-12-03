@@ -140,6 +140,24 @@ func TestMergeGateChecksOnlyStackTopAndRevokesBothMembers(t *testing.T) {
 		f.statuses[gateSHA("d")].Conclusion != "success" || f.statuses[gateSHA("e")].Conclusion != "success" {
 		t.Fatalf("expected only exact test-merge commits to pass: %+v", f.statuses)
 	}
+	// A top force-push leaves the lower comparison SHA unchanged. The sweep
+	// between full passes must still revoke the lower approval.
+	config := Project{ID: "project_a", Repository: f.repo.FullName, RepositoryID: f.repo.ID, Branch: "main",
+		NativeChecks: []reviewprovider.RequiredCheck{{Context: "Test", AppID: 1}}}
+	pushed := *f
+	pushed.pulls = slices.Clone(f.pulls)
+	pushed.pulls[1].HeadSHA, pushed.pulls[1].MergeHint = gateSHA("f"), gateSHA("9")
+	pushed.statuses = f.statuses
+	if err := gate.Sweep(t.Context(), &pushed, func(string) Source { return &pushed }, &pushed, config); err != nil {
+		t.Fatal(err)
+	}
+	if f.statuses[gateSHA("d")].Conclusion != "failure" || f.statuses[gateSHA("e")].Conclusion != "failure" || len(gate.ledger) != 0 {
+		t.Fatalf("top force-push left a stale group approval: %+v", f.statuses)
+	}
+	f.reconcile(t, gate)
+	if f.statuses[gateSHA("d")].Conclusion != "success" {
+		t.Fatal("unchanged group was not re-approved")
+	}
 	gate, err = NewReconciler(path, f.repo.ID)
 	if err != nil {
 		t.Fatal(err)
