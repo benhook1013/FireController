@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -119,8 +120,50 @@ func ensureComparisonSchema(ctx context.Context, store *core.Store) error {
 	if err := store.EnsureSchemaWithBackfill(ctx, "review_comparison", comparisonSchemaMigrations(), backfillComparisonProofs); err != nil {
 		return err
 	}
+	if err := ensureComparisonAttemptTriggers(ctx, store); err != nil {
+		return err
+	}
+	return store.EnsureSchema(ctx, "review_applicability", ApplicabilitySchemaSQL())
+}
+
+// Rebuilding the attempts parent removes its attached SQLite triggers. Restore
+// only these canonical invalidators after the table exists, including startup
+// after a previously committed rebuild. Existing differing definitions fail.
+func ensureComparisonAttemptTriggers(ctx context.Context, store *core.Store) error {
+	return store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return ensureComparisonAttemptTriggersTx(ctx, tx)
+	})
+}
+
+// Share canonical definition checks with the exclusive execution migration.
+// Existing differing definitions remain errors; only absent triggers are added.
+func ensureComparisonAttemptTriggersTx(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}) error {
+	for _, statement := range ComparisonSchemaSQL() {
+		if !strings.HasPrefix(statement, "CREATE TRIGGER review_comparison_dirty_review_execution_attempts_") {
+			continue
+		}
+		name := strings.Fields(statement)[2]
+		var kind, table, definition string
+		err := db.QueryRowContext(ctx, `SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?`, name).Scan(&kind, &table, &definition)
+		if errors.Is(err, sql.ErrNoRows) {
+			if _, err := db.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if kind != "trigger" || table != "review_execution_attempts" || strings.TrimSuffix(strings.TrimSpace(definition), ";") != strings.TrimSuffix(strings.TrimSpace(statement), ";") {
+			return core.Fail("schema_invalid", "Native comparison attempt invalidation is inconsistent.", 500)
+		}
+	}
 	return nil
 }
+
 func backfillComparisonProofs(ctx context.Context, conn *sql.Conn) error {
 	last := ""
 	for {
