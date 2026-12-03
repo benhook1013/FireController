@@ -775,6 +775,30 @@ func TestWorkerPresenceEntryCapacityWithRegistrationRoom(t *testing.T) {
 	}
 }
 
+func TestWorkerPresenceRefreshDiscardsSampleOnLifetimeEnd(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scope, err := s.Scope(presenceRequest(ctx, presenceID(1), strings.Repeat("e", 32)), "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := time.Now().Add(time.Nanosecond)
+	s.touchWorkerContactAt(scope, func() time.Time { return next })
+	current := presenceRead(t, s, reader, presenceID(1)).Items[0]
+	if !current.Attached || current.LastSeenAt == nil || !current.LastSeenAt.Equal(next) {
+		t.Fatalf("valid refresh not visible: %+v", current)
+	}
+	s.touchWorkerContactAt(scope, func() time.Time {
+		cancel()
+		return next.Add(time.Second)
+	})
+	after := presenceRead(t, s, reader, presenceID(1)).Items[0]
+	if after.Attached || after.LastSeenAt == nil || !after.LastSeenAt.Equal(next) {
+		t.Fatalf("canceled refresh changed last valid contact: %+v", after)
+	}
+}
+
 func TestWorkerPresenceRetainsElapsedClockAndProjectsUTC(t *testing.T) {
 	s, reader := workerPresenceFixture(t)
 	scope := reader
