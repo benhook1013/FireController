@@ -73,6 +73,32 @@ func TestLifecycleMetadataProgressesWhileEnrichmentBlocksAndRejectsMovedHead(t *
 	case <-time.After(2 * time.Second):
 		t.Fatal("enrichment did not start")
 	}
+	metadataTargets := []reviews.PullSummary{{Number: 2}, {Number: 4}}
+	waitForMetadata := func(failure string) {
+		t.Helper()
+		want := observationTime(clock.Now())
+		deadline := time.After(5 * time.Second)
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			_, health, err := f.e.ObservationHealth(t.Context(), attemptProject, metadataTargets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if health[2].LastSuccessAt == want && health[4].LastSuccessAt == want {
+				return
+			}
+			select {
+			case <-deadline:
+				t.Fatal(failure, health)
+			case <-tick.C:
+			}
+		}
+	}
+	// Drain the initial metadata polls before advancing the fake clock. An
+	// old poll that finishes after the jump schedules its next turn in the
+	// future, while the test holds that clock still.
+	waitForMetadata("initial metadata did not settle beside blocked enrichment")
 	r.mu.Lock()
 	p := r.pulls[2]
 	p.HeadSHA, p.Title = strings.Repeat("c", 40), "Moved during blocked enrichment"
@@ -82,18 +108,11 @@ func TestLifecycleMetadataProgressesWhileEnrichmentBlocksAndRejectsMovedHead(t *
 	r.pulls[4] = p
 	r.mu.Unlock()
 	clock.Add(time.Minute)
-	deadline := time.After(2 * time.Second)
-	for {
-		var fourth reviews.PullResponse
-		projectionRead(t, f, "/pulls/4", &fourth)
-		if lifecycleRead(t, f).HeadSHA == strings.Repeat("c", 40) && fourth.Pull.State == "merged" {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("blocked enrichment prevented head/merge observations")
-		case <-time.After(5 * time.Millisecond):
-		}
+	waitForMetadata("blocked enrichment prevented head/merge observations")
+	var fourth reviews.PullResponse
+	projectionRead(t, f, "/pulls/4", &fourth)
+	if lifecycleRead(t, f).HeadSHA != strings.Repeat("c", 40) || fourth.Pull.State != "merged" {
+		t.Fatal("metadata health advanced without publishing the changed head or merge")
 	}
 	_, health, err := f.e.ObservationHealth(t.Context(), attemptProject, []reviews.PullSummary{lifecycleRead(t, f)})
 	if err != nil || health[2].LastSuccessAt != observationTime(clock.Now()) || health[2].CICheckedAt != "" {
