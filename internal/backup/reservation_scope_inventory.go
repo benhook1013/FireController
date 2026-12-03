@@ -4,41 +4,37 @@ import (
 	"context"
 	"database/sql"
 	"strings"
+	"time"
 )
 
 // These guards preserve the reservation policy through backup and inactive
 // restore. Uniqueness must remain account-wide for CLI and repository-scoped
 // for Hosted, alongside the exact-target and attempt identities.
-func validateReservationScopeSchema(ctx context.Context, db sqlReader) error {
-	readError := func() error {
-		if checkContext(ctx) != nil {
-			return unavailable()
-		}
-		return invalid()
-	}
+func validateReservationScopeSchema(ctx context.Context, db sqlReader, version int) error {
 	type index struct {
 		name, origin string
 		partial      int
 	}
 	rows, err := db.QueryContext(ctx, `SELECT name,origin,partial FROM pragma_index_list('review_execution_reservations') WHERE "unique"=1`)
 	if err != nil {
-		return readError()
+		return err
 	}
 	var indexes []index
 	for rows.Next() {
 		var x index
 		if err = rows.Scan(&x.name, &x.origin, &x.partial); err != nil {
 			rows.Close()
-			return readError()
+			return err
 		}
 		indexes = append(indexes, x)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return readError()
+		return err
 	}
-	if len(indexes) != 4 {
+	// Schema twelve drops the one-live-CLI-run account guard.
+	if want := 4 - min(1, max(0, version-11)); len(indexes) != want {
 		return invalid()
 	}
 	seen := map[string]bool{}
@@ -49,7 +45,7 @@ func validateReservationScopeSchema(ctx context.Context, db sqlReader) error {
 			want, identity = "provider repository_id pull_number action_class", "target"
 		case x.origin == "u" && x.partial == 0:
 			want, identity = "attempt_id", "attempt"
-		case x.origin == "c" && x.partial == 1 && x.name == "review_reservations_cli_account":
+		case x.origin == "c" && x.partial == 1 && x.name == "review_reservations_cli_account" && version < 12:
 			want, identity = "provider account action_class", "cli"
 		case x.origin == "c" && x.partial == 1 && x.name == "review_reservations_hosted_account_repository":
 			want, identity = "provider account repository_id action_class", "hosted"
@@ -62,7 +58,7 @@ func validateReservationScopeSchema(ctx context.Context, db sqlReader) error {
 		seen[identity] = true
 		columns, err := db.QueryContext(ctx, `SELECT name,coll,cid FROM pragma_index_xinfo(?) WHERE key=1 ORDER BY seqno`, x.name)
 		if err != nil {
-			return readError()
+			return err
 		}
 		var names []string
 		for columns.Next() {
@@ -70,7 +66,7 @@ func validateReservationScopeSchema(ctx context.Context, db sqlReader) error {
 			var cid int
 			if err = columns.Scan(&name, &coll, &cid); err != nil {
 				columns.Close()
-				return readError()
+				return err
 			}
 			if !name.Valid || !coll.Valid || coll.String != "BINARY" || cid < 0 {
 				columns.Close()
@@ -81,7 +77,7 @@ func validateReservationScopeSchema(ctx context.Context, db sqlReader) error {
 		err = columns.Err()
 		columns.Close()
 		if err != nil {
-			return readError()
+			return err
 		}
 		if strings.Join(names, " ") != want {
 			return invalid()
@@ -89,12 +85,39 @@ func validateReservationScopeSchema(ctx context.Context, db sqlReader) error {
 		if x.partial == 1 {
 			var definition sql.NullString
 			if err = db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=4096 THEN sql END FROM sqlite_schema WHERE type='index' AND name=? AND tbl_name='review_execution_reservations'`, x.name).Scan(&definition); err != nil {
-				return readError()
+				return err
 			}
 			expected := "CREATE UNIQUE INDEX " + x.name + " ON review_execution_reservations(" + strings.ReplaceAll(want, " ", ",") + ") WHERE action_class='" + identity + "'"
+			if version >= 11 && identity == "cli" {
+				expected += " AND execution_ended_at=''"
+			}
 			if !definition.Valid || strings.Join(strings.Fields(definition.String), " ") != expected {
 				return invalid()
 			}
+		}
+	}
+	if version >= 11 {
+		var typ, def string
+		var required int
+		if err := db.QueryRowContext(ctx, `SELECT type,"notnull",dflt_value FROM pragma_table_info('review_execution_reservations') WHERE name='execution_ended_at'`).Scan(&typ, &required, &def); err != nil || typ != "TEXT" || required != 1 || def != "''" {
+			return invalid()
+		}
+		rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(r.execution_ended_at AS BLOB))<=64 THEN r.execution_ended_at END,r.action_class,a.state FROM review_execution_reservations r JOIN review_execution_attempts a ON a.id=r.attempt_id WHERE r.execution_ended_at<>''`)
+		if err != nil {
+			return invalid()
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var at, channel, state string
+			if rows.Scan(&at, &channel, &state) != nil || channel != "cli" || (state != "active" && state != "uncertain") {
+				return invalid()
+			}
+			if _, err := time.Parse(time.RFC3339Nano, at); err != nil {
+				return invalid()
+			}
+		}
+		if rows.Err() != nil {
+			return invalid()
 		}
 	}
 	return nil
