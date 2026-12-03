@@ -261,3 +261,35 @@ func TestCompressJSONHEADPreservesOrdinaryWireHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestAcceptsGzipQuality(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fields []string
+		want   bool
+	}{
+		{"identity preferred by default", []string{"gzip;q=0.500"}, false},
+		{"fractional tie prefers gzip", []string{"gzip;q=0.5, identity;q=0.50"}, true},
+		{"greater fractional gzip quality", []string{"gzip;q=0.51, identity;q=0.509"}, true},
+		{"smaller fractional gzip quality", []string{"gzip;q=0.50, identity;q=0.509"}, false},
+		{"quality above one invalid", []string{"gzip;q=1.5, identity;q=0"}, false},
+		{"missing leading zero invalid", []string{"gzip;q=.5, identity;q=0"}, false},
+		{"empty parameter invalid", []string{"gzip;, identity;q=0"}, false},
+		{"excess fractional precision invalid", []string{"gzip;q=0.5000, identity;q=0"}, false},
+		{"explicit identity exclusion", []string{"gzip, identity;q=0"}, true},
+		{"first exclusion survives duplicate", []string{"gzip;q=0, gzip"}, false},
+		{"later exclusion wins", []string{"gzip, gzip;q=0"}, false},
+		{"malformed duplicate cannot restore gzip", []string{"gzip, gzip;q=bogus"}, false},
+		{"quality improves across positive duplicates", []string{"gzip;q=0.2, GZIP;Q=0.6, identity;q=0.5"}, true},
+		{"wildcard uses explicit identity", []string{"*;q=0.8, identity;q=0.2"}, true},
+		{"explicit gzip overrides wildcard", []string{"*, gzip;q=0"}, false},
+		{"multiple header fields", []string{"br, gzip;q=0.7", "identity;q=0.4"}, true},
+		{"multiple header fields preserve exclusion", []string{"gzip;q=0", "gzip, identity;q=0"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AcceptsGzip(tc.fields); got != tc.want {
+				t.Errorf("AcceptsGzip(%q) = %t, want %t", tc.fields, got, tc.want)
+			}
+		})
+	}
+}

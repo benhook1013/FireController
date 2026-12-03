@@ -126,12 +126,25 @@ func TestBrowserSessionActionsSendReplyHandlingAndExactRetry(t *testing.T) {
 	body := `{"recipient_worker_id":"` + b + `","body":"Synthetic browser message"}`
 	key := "browser-message-key"
 	calls := f.calls.Load()
-	w := serveBrowserAction(f, browserActionRequest(f, "POST", base+"/messages", id, cookie, a, key, body))
+	// A stable project handle accepted by the browser route must bind the
+	// same project and idempotency namespace as the canonical ID.
+	var handle string
+	if err := f.store.DB().QueryRow(`SELECT handle FROM project_handles WHERE project_id=?`, p).Scan(&handle); err != nil || handle == "" || handle == p {
+		t.Fatalf("project fixture lacks a distinct canonical handle: %q, %v", handle, err)
+	}
+	handlePath := "/api/v1/projects/" + handle + "/messages"
+
+	w := serveBrowserAction(f, browserActionRequest(f, "POST", handlePath, id, cookie, a, key, body))
 	sent := require(t, w, 201)
 	msg, conv := sent["id"].(string), sent["conversation_id"].(string)
 	if sent["outcome"] != "sent" {
 		t.Fatal("send receipt mismatch")
 	}
+	var project string
+	if err := f.store.DB().QueryRow(`SELECT project_id FROM inbox_messages WHERE id=?`, msg).Scan(&project); err != nil || project != p {
+		t.Fatalf("handle send was not stored for the canonical project: %q, %v", project, err)
+	}
+
 	beforeEvents, beforeReceipts := count(t, f.store, "events"), count(t, f.store, "receipts")
 	retried := serveBrowserAction(f, browserActionRequest(f, "POST", base+"/messages", id, cookie, a, key, body))
 	require(t, retried, 201)
