@@ -26,6 +26,15 @@ type comparisonWriter interface {
 // Evaluate exactly one native operation using the same retained authority as
 // the former all-history comparison loop. Missing capture remains an obligation.
 func deriveComparisonProof(ctx context.Context, q EvidenceQuery, project, id string) (comparisonProof, error) {
+	return deriveComparisonProofWithOccupancy(ctx, q, project, id, nil)
+}
+
+// When requested, derive occupancy from the same fully validated capture and
+// adjudication already read in this transaction. Avoid a second decode.
+func deriveComparisonProofWithOccupancy(ctx context.Context, q EvidenceQuery, project, id string, occupied *bool) (comparisonProof, error) {
+	if occupied != nil {
+		*occupied = false
+	}
 	if !identifier.MatchString(project) || !identifier.MatchString(id) {
 		return comparisonProof{}, adjudicationStorageError()
 	}
@@ -90,6 +99,9 @@ func deriveComparisonProof(ctx context.Context, q EvidenceQuery, project, id str
 	}
 	a := evidence.Anchor
 	proof.repository, proof.candidate, proof.base, proof.parent, proof.parentNumber, proof.baseRef, proof.evidence = a.RepositoryID, a.CandidateSHA, a.BaseSHA, a.ParentSHA, a.ParentPullNumber, a.BaseRef, evidence.ID
+	if occupied != nil {
+		*occupied = !state.Finalized && evidence.Capture.Review.Complete && evidence.Capture.Review.Outcome == "completed"
+	}
 	return proof, nil
 }
 
