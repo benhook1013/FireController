@@ -1,5 +1,11 @@
 # Job Progress
 
+## Current compatibility
+
+Current clients record progress using the normal job PATCH. The legacy `POST /checkpoints` and `POST /updates` routes are available only to recover an original successful HTTP receipt with its same request body, key, and authorized project/worker binding. A matching receipt returns the original response; a valid request with no retained matching key returns `job_append_retired` (HTTP 410), without writing to an archive. Do not generate a new key to recover an uncertain append.
+
+Everything below describes the original source checkpoint, not an append feature of the current client.
+
 ## Implementation status
 
 The API, typed client, CLI, MCP and read-only browser implement separate narrative updates and a guarded checklist. Full repository checks/build, focused API/client/adapter race tests and actual packaged CLI/MCP/browser proof pass. Basic jobs and [checkpoints](job-checkpoints.md) remain available. [Optional primary-job focus](worker-focus.md) has a separate API and proof boundary. [Worker pause](worker-pause.md) is a separate coordination boundary. [Deferred notes](notes.md) have a separate API/client/CLI/MCP and backup boundary with validation status recorded at that owner. [Job resume context](job-context.md) combines explicit current state and selected pending coordination with its own completeness and proof boundary.
@@ -18,7 +24,7 @@ Routes are relative to `/api/v1/projects/{project_id}/jobs/{job_id}`.
 
 | Endpoint | Request or result |
 | --- | --- |
-| `POST /updates` | Required `expected_job_revision`, `body`; optional `evidence`. Returns HTTP 201 with `{id, sequence, job_revision, outcome:"created"}`. |
+| `POST /updates` | Exact retained-receipt replay only. Required `expected_job_revision`, `body`; optional `evidence`. Returns HTTP 201 with `{id, sequence, job_revision, outcome:"created"}`. |
 | `GET /updates` | Explicit newest-first page `{items, cursor?, has_more}` using `limit` and `cursor`. |
 
 Each retained update contains `id`, `project_id`, `job_id`, `job_revision`, `sequence`, `actor_id`, `worker_id`, `body`, `evidence` and `created_at`. The service captures attribution and the current job revision. An operator may have an empty worker ID. Evidence is always an array. Update sequences, rather than wall-clock ordering, define archive continuation. A later append does not duplicate or skip older entries behind a cursor.
