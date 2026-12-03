@@ -54,7 +54,7 @@ import './review-queue.css';
 import './review-history.css';
 import { useReviewProgress, ReviewProgressView } from './review-progress-view';
 import {
-  roundProgressStopReason,
+  roundProgressStop,
   type HostedLaneHold,
   type ReviewActivityEvidence,
   type ReviewProgressItem,
@@ -1826,8 +1826,9 @@ function ReviewLane({
       : status;
   const paused = !historical && pauseReason !== undefined;
   const pauseOnly = paused && !activeAttempt && attempt?.state !== 'uncertain';
+  const roundStop = roundProgressStop(progress);
   const waiting =
-    paused || historical || progress?.closed || (progress?.source_retry && !progress.wait?.paused)
+    paused || historical || roundStop || (progress?.source_retry && !progress.wait?.paused)
       ? undefined
       : progress?.wait;
   const waitingForParent =
@@ -1835,6 +1836,7 @@ function ReviewLane({
     !historical &&
     !activeAttempt &&
     !waiting &&
+    !roundStop &&
     !terminalStatus &&
     (!candidateBadge ||
       candidateBadge.kind === 'history' ||
@@ -1877,7 +1879,7 @@ function ReviewLane({
     !waiting &&
     !resultStatus &&
     progress?.configured &&
-    !roundProgressStopReason(progress) &&
+    !roundStop &&
     (!badge ||
       ['Queued', 'Up next', 'Not scheduled', 'Ready to request', 'Queue position', 'Source unverified'].includes(
         badge.text,

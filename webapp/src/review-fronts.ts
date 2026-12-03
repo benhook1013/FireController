@@ -1,5 +1,5 @@
 import type { ReviewPullSummary } from './types';
-import type { ReviewProgressItem } from './review-progress';
+import { roundProgressStop, type ReviewProgressItem } from './review-progress';
 
 export interface ReviewQueuePriority {
   pull_number: number;
@@ -113,11 +113,7 @@ export function reviewChannelPosition(
   ) {
     const rounds =
       progress?.pull_number === pull.number ? progress.channels.find((item) => item.channel === channel) : undefined;
-    if (
-      rounds?.configured &&
-      (rounds.closed || rounds.tapered || (!rounds.maximum_unbounded && rounds.used >= rounds.maximum))
-    )
-      return undefined;
+    if (roundProgressStop(rounds)) return undefined;
     if (front.state === 'unknown')
       return {
         text: 'Source unverified',
@@ -165,11 +161,7 @@ export function reviewChannelPosition(
   }
   const rounds =
     progress?.pull_number === pull.number ? progress.channels.find((item) => item.channel === channel) : undefined;
-  if (
-    rounds?.configured &&
-    (rounds.closed || rounds.tapered || (!rounds.maximum_unbounded && rounds.used >= rounds.maximum))
-  )
-    return undefined;
+  if (roundProgressStop(rounds)) return undefined;
   // Source eligibility is not selection. Only a front automatic planning will
   // actually pick is Up next; the shared-slot wait is shown by the lane itself.
   if (front.state === 'ready') {

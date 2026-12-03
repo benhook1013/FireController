@@ -345,7 +345,7 @@ describe('truthful stored review presentation', () => {
       );
     expect(html(1)).toContain('>1 incoming routed finding</a>');
     expect(html(2)).toContain('>2 incoming routed findings</a>');
-    expect(html(2)).toMatch(/Closed manually|Max reached|Clean streak met/u);
+    expect(html(2)).toMatch(/Closed manually|Rounds used up|Clean streak met/u);
     for (const out of [html(0), html(), html(2, 3), html(2, 2, 'merged')])
       expect(out).not.toContain('incoming routed finding');
   });

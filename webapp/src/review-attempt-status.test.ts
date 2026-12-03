@@ -449,6 +449,10 @@ it.each(['cli', 'hosted'] as const)(
     const completed = { ...attempt, channel, state: 'completed' as const };
     expect(reviewAttemptStatus(completed, { ...progress, channel, used: 7 })?.text).toBe('Cap reached');
     expect(
+      reviewAttemptStatus(completed, { ...progress, channel, used: 7, closed: true }, { text: 'Not scheduled' }),
+    ).toMatchObject({ text: 'Cap reached', description: 'Rounds used up (your limit). Add rounds to continue.' });
+    expect(reviewAttemptStatus(completed, { ...progress, channel, closed: true })?.text).toBe('Closed');
+    expect(
       reviewAttemptStatus(completed, { ...progress, channel, maximum_unbounded: true, maximum: 0 })?.text,
     ).not.toBe('Cap reached');
     expect(reviewAttemptStatus(completed, { ...progress, channel, configured: false, maximum: 0 })?.text).not.toBe(

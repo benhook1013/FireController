@@ -1,5 +1,6 @@
 import type { ReviewAttemptSummary } from './types';
 import {
+  roundProgressStop,
   validActivityEvidence,
   validCancelledWait,
   type ReviewActivityEvidence,
@@ -246,16 +247,18 @@ export function reviewAttemptStatus(
       text: 'Needs adjudication',
       description: 'Retained partial findings need decisions. No completed review round is claimed.',
     };
-  if (progress?.wait && !progress.closed && (!progress.source_retry || progress.wait.paused)) return undefined; // Render the actual retained wait badge.
+  const roundStop = roundProgressStop(progress);
+  if (progress?.wait && !roundStop && (!progress.source_retry || progress.wait.paused)) return undefined; // Render the actual retained wait badge.
   if (attempt && !attempt.finished_at && ['preparing', 'prepared', 'posting', 'active'].includes(attempt.state)) {
     return activeAttemptStatus(attempt, progress);
   }
   if (progress?.configured && progress.closed) {
     if ((progress.pending_adjudication ?? 0) > 0) return { text: 'Needs adjudication' };
     if (progress.fixes_pending) return reviewFixesPending;
+    if (roundStop === 'exhausted') return exhaustedRounds;
     return { text: 'Closed' };
   }
-  if (progress?.source_retry && !progress.wait?.paused) return { text: 'Queued' };
+  if (!roundStop && progress?.source_retry && !progress.wait?.paused) return { text: 'Queued' };
   const githubHold = stopped && isGitHubPreparationHold(attempt.reason);
   const priorSourceWait = stopped && attempt.reason === sourceRateLimitWait;
   if ((githubHold || priorSourceWait) && (progress?.pending_execution ?? 0) > 0) return { text: 'Queued' };
@@ -324,11 +327,12 @@ export function reviewAttemptStatus(
         : undefined;
     // An exact allowance hold or timed recheck explains a consumed selection
     // more accurately than a newer source check of the same comparison.
-    if (replyWait) return replyWait;
-    if (allowance && position?.text === 'Not scheduled') return allowance;
+    if (!roundStop && replyWait) return replyWait;
+    if (!roundStop && allowance && position?.text === 'Not scheduled') return allowance;
     // Only a newer check of this exact current comparison can explain what
     // happens next. A saved queue position can't resolve an old stop.
     if (
+      !roundStop &&
       attempt.state === 'held' &&
       noProviderResult &&
       position?.checkedAt &&
@@ -363,7 +367,7 @@ export function reviewAttemptStatus(
         cause: reviewAttemptCause(attempt),
         description: diagnostic,
       };
-    if (allowance) return allowance;
+    if (!roundStop && allowance) return allowance;
     const label =
       attempt.reason === 'predecessor_parent_moved'
         ? 'Stale ancestor base'
@@ -381,13 +385,8 @@ export function reviewAttemptStatus(
   }
   if (attempt?.state === 'unknown')
     return { text: 'Status unknown', kind: 'attention', cause: reviewAttemptCause(attempt), description: diagnostic };
-  if (progress?.configured && !progress.maximum_unbounded && progress.used >= progress.maximum)
-    return {
-      text: 'Cap reached',
-      description:
-        'The configured round cap is reached; this channel cannot start another review under the current grant.',
-    };
-  if (progress?.configured && progress.tapered)
+  if (roundStop === 'exhausted') return exhaustedRounds;
+  if (roundStop === 'tapered')
     return {
       text: 'Closed',
       description: 'The configured dry-round taper is satisfied; no further review is selected under this grant.',
@@ -396,3 +395,8 @@ export function reviewAttemptStatus(
   if (attempt?.state === 'cancelled') return { text: 'Attempt cancelled', kind: 'history', description: diagnostic };
   return undefined;
 }
+
+const exhaustedRounds: ReviewAttemptStatus = {
+  text: 'Cap reached',
+  description: 'Rounds used up (your limit). Add rounds to continue.',
+};

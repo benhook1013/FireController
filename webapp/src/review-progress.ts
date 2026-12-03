@@ -353,14 +353,25 @@ export function validReviewProgress(
   );
 }
 export function roundProgressState(c: ReviewRoundProgress): string {
-  return roundProgressStopReason(c) ? 'No reviews remaining' : 'More rounds allowed';
+  return roundProgressStop(c) ? 'No reviews remaining' : 'More rounds allowed';
+}
+
+export function roundProgressStop(c?: ReviewRoundProgress): 'tapered' | 'exhausted' | 'closed' | undefined {
+  if (!c?.configured) return undefined;
+  if (c.tapered && !c.closed) return 'tapered';
+  if (!c.maximum_unbounded && c.used >= c.maximum) return 'exhausted';
+  if (c.closed) return 'closed';
 }
 
 export function roundProgressStopReason(c: ReviewRoundProgress): string | undefined {
-  if (c.closed) return 'Closed manually';
-  if (c.tapered) return 'Clean streak met';
-  if (!c.maximum_unbounded && c.used >= c.maximum) return c.maximum > 0 ? `Max reached (${c.maximum})` : 'Max reached';
-  return undefined;
+  switch (roundProgressStop(c)) {
+    case 'tapered':
+      return 'Clean streak met';
+    case 'exhausted':
+      return 'Rounds used up (your limit) · add rounds to continue';
+    case 'closed':
+      return 'Closed manually';
+  }
 }
 
 const reviewsNoun = (n: number) => (n === 1 ? 'review' : 'reviews');
@@ -369,6 +380,7 @@ const reviewsNoun = (n: number) => (n === 1 ? 'review' : 'reviews');
 // completed review leaves the minimum met and the clean streak at the taper
 // target, so the earliest stop is whichever of those comes later.
 export function roundProgressAllowance(c: ReviewRoundProgress): string {
+  if (roundProgressStop(c)) return 'No reviews remaining';
   const earliest = Math.max(c.minimum - c.used, c.taper - c.dry, 1);
   if (c.maximum_unbounded) return `At least ${earliest} more ${reviewsNoun(earliest)}`;
   const most = c.maximum - c.used;

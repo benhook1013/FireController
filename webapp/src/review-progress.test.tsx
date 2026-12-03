@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { Api } from './api';
 import {
+  roundProgressAllowance,
   roundProgressState,
   roundProgressStopReason,
   validRoundProgress,
@@ -261,7 +262,7 @@ describe('current round progress', () => {
     const exhausted = renderToStaticMarkup(
       <ReviewProgressView value={{ ...current, maximum: 0, used: 0, pending: 0 }} />,
     );
-    expect(exhausted).toMatch(/Closed manually|Max reached|Clean streak met/u);
+    expect(exhausted).toMatch(/Closed manually|Rounds used up|Clean streak met/u);
     expect(exhausted).not.toMatch(/of 0|Clean streak 0\/1/u);
   });
   it('keeps an added minimum visible when the retained clean streak already meets its target', () => {
@@ -358,12 +359,13 @@ describe('current round progress', () => {
     const cases: [ReviewRoundProgress, string][] = [
       [{ ...current, closed: true }, 'Closed manually'],
       [{ ...current, tapered: true, dry: 1 }, 'Clean streak met'],
-      [{ ...current, used: 5 }, 'Max reached (5)'],
-      [{ ...current, closed: true, tapered: true, dry: 1, used: 5 }, 'Closed manually'],
+      [{ ...current, used: 5 }, 'Rounds used up (your limit) · add rounds to continue'],
+      [{ ...current, closed: true, used: 5 }, 'Rounds used up (your limit) · add rounds to continue'],
     ];
     for (const [value, reason] of cases) {
       const html = renderToStaticMarkup(<ReviewProgressView value={value} />);
       expect(roundProgressState(value)).toBe('No reviews remaining');
+      expect(roundProgressAllowance(value)).toBe('No reviews remaining');
       expect(roundProgressStopReason(value)).toBe(reason);
       expect(html).toContain(`<span class="review-progress-state">${reason}</span>`);
       expect(html).not.toMatch(/<details|No reviews remaining/u);

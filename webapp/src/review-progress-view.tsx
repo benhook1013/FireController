@@ -41,7 +41,6 @@ export function ReviewProgressView({ value, queued = false }: { value?: ReviewRo
   if (!value?.configured) return null;
   const stopReason = roundProgressStopReason(value);
   const finished = !!stopReason;
-  const remaining = value.maximum_unbounded || value.used < value.maximum;
   return (
     <div className="review-current-progress" aria-label={`Current ${value.channel} round limits`}>
       {finished ? (
@@ -49,7 +48,7 @@ export function ReviewProgressView({ value, queued = false }: { value?: ReviewRo
       ) : (
         <span className="review-progress-state">{roundProgressAllowance(value)}</span>
       )}
-      {!finished && remaining && (
+      {!finished && (
         <span
           title={`${value.dry} reviews in a row with no accepted findings. This can end reviews once the minimum is met.`}
         >

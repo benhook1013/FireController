@@ -551,7 +551,7 @@ it('shows closed native rounds instead of historical Held while preserving unfin
       />,
     );
   expect(render(closed)).not.toContain('>Closed<');
-  expect(render(closed)).toMatch(/Closed manually|Max reached|Clean streak met/u);
+  expect(render(closed)).toMatch(/Closed manually|Rounds used up|Clean streak met/u);
   expect(render(closed)).not.toContain('>Held<');
   expect(render(closed)).toContain('Closed manually');
   expect(render(undefined)).toContain('>Status unavailable<');
