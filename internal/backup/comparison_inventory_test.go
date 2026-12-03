@@ -20,7 +20,7 @@ import (
 // Complete actual locally captured native work; imported dashboard records in
 // the existing fixture cannot create an operation proof or supply its credit.
 // The pending branch retains a genuine undecided finding because a complete
-// zero-finding capture finalizes when its attempt settles.
+// zero-finding capture is explicitly finalized after the attempt settles.
 func comparisonInventoryFixture(t *testing.T, ready bool) *restoreFixture {
 	t.Helper()
 	f := newRestoreFixture(t)
@@ -39,10 +39,7 @@ func comparisonInventoryFixture(t *testing.T, ready bool) *restoreFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := e.ReadReviewAdjudication(t.Context(), scope, evidenceID)
-	if err != nil || !state.Finalized || state.Revision != 1 || state.FrozenCounts == nil || *state.FrozenCounts != (reviewexec.FindingCounts{}) {
-		t.Fatal("complete zero-finding capture did not finalize on settlement", state, err)
-	}
+	finalizeBackupFixtureReview(t, e, scope, "comparison-inventory-finalize", evidenceID, 0, reviewexec.FindingCounts{})
 	if !ready {
 		raw, err := e.Enqueue(t.Context(), scope, "comparison-inventory-pending-review", reviewexec.Request{ExpectedConfigurationRevision: 2, PullNumber: 4, Channel: "cli", HeadSHA: strings.Repeat("d", 40)})
 		if err != nil {
