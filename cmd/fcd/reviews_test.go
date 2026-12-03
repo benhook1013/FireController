@@ -158,17 +158,7 @@ func TestDaemonExplicitCLICatalogStartsAndStopsWithoutProviderWork(t *testing.T)
 	go func() {
 		done <- run(ctx, []string{"--data-dir", dir, "--listen", "127.0.0.1:0", "--review-catalog", path}, stdout, stderr)
 	}()
-	select {
-	case <-stdout.ready:
-	case code := <-done:
-		t.Fatalf("native startup failed: %d %s", code, stderr.String())
-	case <-time.After(5 * time.Second):
-		t.Fatal("native startup deadline")
-	}
-	var started map[string]string
-	if err := json.Unmarshal([]byte(stdout.String()), &started); err != nil {
-		t.Fatal(err)
-	}
+	started := awaitDaemonListening(t, cancel, stdout, stderr, done)
 	client := &http.Client{Timeout: time.Second}
 	response, err := client.Get("http://" + started["address"] + "/readyz")
 	if err != nil {
