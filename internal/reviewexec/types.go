@@ -27,6 +27,7 @@ type Capability struct {
 }
 
 type Configuration struct {
+	QueueSortMode    string   `json:"queue_sort_mode,omitempty"`
 	ExpectedRevision *int64   `json:"expected_revision"`
 	CapabilityID     string   `json:"capability_id"`
 	Mode             string   `json:"mode"`
@@ -36,6 +37,8 @@ type Configuration struct {
 }
 
 type Request struct {
+	AllowOutOfOrder               bool   `json:"allow_out_of_order,omitempty"`
+	OverrideFileLimit             bool   `json:"override_file_limit,omitempty"`
 	ExpectedConfigurationRevision int64  `json:"expected_configuration_revision"`
 	PullNumber                    int64  `json:"pull_number"`
 	Channel                       string `json:"channel"`
@@ -112,10 +115,21 @@ type Attempt struct {
 }
 
 type Engine struct {
+	restartEndsCLI             bool
+	automaticMu                sync.Mutex
+	automaticCursor            string
+	automaticCLICursor         string
+	automaticNext              time.Time
+	schedulingBasis            schedulingBasisCache
+	decisionOmissions          decisionOmissionBuffer
+	cliParallelLimit           int64
+	sourceReadGroups           map[string]string
 	cliExhaustionRecovery      CLIExhaustionRecoverySource
 	runSourceBudget            time.Duration
 	schedulingNow              func() time.Time
 	configurationFailureMu     sync.Mutex
+	retainedCLIMu              sync.Mutex
+	retainedCLICursor          map[string]string
 	configurationFailureNext   map[string]time.Time
 	draftProbePermit           atomic.Bool
 	draftProbeMu               sync.Mutex
@@ -258,4 +272,12 @@ func actorAllowed(ctx context.Context, tx *sql.Tx, project, actor, worker string
 // concurrent calls by supervisor workers and execution requests.
 func WithExecutionClock(now func() time.Time) EngineOption {
 	return func(e *Engine) { e.schedulingNow = now }
+}
+
+// WithRestartEndsCLIProcesses declares that this daemon's start proves every
+// CLI process of a previous instance has ended, for example because the daemon
+// is the init process of its own PID namespace. Startup recovery then releases
+// interrupted CLI capacity and later settles results that cannot complete.
+func WithRestartEndsCLIProcesses() EngineOption {
+	return func(e *Engine) { e.restartEndsCLI = true }
 }
