@@ -38,11 +38,14 @@ All paths below are relative to `/api/v1/projects/{project_id}`. Existing instan
 | `POST /reviews/import/apply` | Project write; prepared observation apply bound to its preview, with the existing observation receipt semantics. |
 | `POST /reviews/queue/edits` | Project write; bounded selected metadata, retirement and reactivation; preserves omitted history. |
 | `GET /reviews/fronts` | Provider-free current per-channel assessment over a bounded verified source frame; see [fronts](review-fronts.md). |
+| `GET /reviews/activity` | Scoped current Hosted/CLI completions, separately classified attempts and undated coverage in an exact bounded time window. |
 | `GET /reviews/queue` | Compact ordered PR summaries, including merged and closed history. |
 | `GET /reviews/pulls/{number}` | One compact PR summary, including latest attempt facts per channel. |
 | `GET /reviews/pulls/{number}/runs` | Newest-first run summaries with cursor pagination and optional channel selection. |
 | `GET /reviews/pulls/{number}/attempts` | Newest-first attempt archive with original producer and cursor pagination. |
 | `GET /reviews/runs/{run_id}` | One run with its recorded findings, decisions and fix evidence. |
+
+Review activity counts the original finish instant of each eligible current producer record, not its observation or start time. Windows are half-open; UTC-aligned elapsed buckets receive local time labels. Separate project and per-PR finish indexes seek the selected scope and time range before the candidate limit. Scoped undated counters are independent of the requested window. The signed snapshot retains exactly one derived tuple per eligible current record and the two corresponding count scopes for undated records, checked against canonical history; an inactive restore of an older artifact retains its original layout. Startup backfills the index without changing retained history.
 
 Queue, run and attempt lists default to 20 items and accept `limit` up to 100 and an optional signed `cursor`. Pull and run detail accept an optional `snapshot`; run and attempt lists accept it too. Each configured response identifies its project, revision, snapshot, source, observed time and recorded time. An unconfigured queue has `configured:false`, revision zero, empty metadata and an empty item list. No empty result implies passing coverage. PR detail never embeds the attempt archive; use its explicit page route. Each archive item includes its original producer in `source`, distinct from the snapshot publisher. Attempt identity is `(source, source_attempt_id)` within a project; external IDs may coincide across producers.
 

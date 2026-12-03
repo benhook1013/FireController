@@ -9,7 +9,7 @@ import (
 // validateImportSnapshot runs only during operator snapshot inspection. Runtime
 // reads and imports never scan all retained source revisions.
 func validateImportSnapshot(ctx context.Context, tx *sql.Tx) error {
-	return validateImportInventory(ctx, tx, nil)
+	return validateImportInventory(ctx, tx, nil, false)
 }
 
 type importInventoryReader interface {
@@ -17,8 +17,9 @@ type importInventoryReader interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-// seed is non-nil only during exclusive startup migration to v6.
-func validateImportInventory(ctx context.Context, tx importInventoryReader, seed *sql.Conn) error {
+// seed is non-nil only during the v7 migration; older predecessors may
+// also need their first-seen membership seeded.
+func validateImportInventory(ctx context.Context, tx importInventoryReader, seed *sql.Conn, seedMembership bool) error {
 	var version string
 	err := tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version)
 	if err != nil {
@@ -27,9 +28,11 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 	if version == "1" {
 		return nil
 	}
-	if version != "2" && version != "3" && version != "4" && version != "5" && version != "6" {
+	if version != "2" && version != "3" && version != "4" && version != "5" && version != "6" && version != "7" {
 		return unavailable()
 	}
+	requireMembership := version == "6" || version == "7"
+	requireApprovalHistory := version == "7"
 	var orphans int
 	if err = tx.QueryRowContext(ctx, `SELECT
  (SELECT count(*) FROM project_map_import_sources s LEFT JOIN projects p ON p.id=s.project_id WHERE p.id IS NULL)+
@@ -41,7 +44,7 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 		return unavailable()
 	}
 
-	if version == "4" || version == "5" || version == "6" {
+	if version == "4" || version == "5" || requireMembership {
 		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM project_map_import_identities i LEFT JOIN project_map_import_sources s ON s.project_id=i.project_id AND s.source_key=i.source_key WHERE s.source_key IS NULL`).Scan(&orphans); err != nil {
 			return err
 		}
@@ -50,7 +53,7 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 		}
 	}
 
-	if version == "5" || version == "6" {
+	if version == "5" || requireMembership {
 		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM project_map_import_approvals a LEFT JOIN project_map_import_identities i USING(project_id,source_key,item_key) WHERE i.item_key IS NULL`).Scan(&orphans); err != nil {
 			return err
 		}
@@ -59,9 +62,20 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 		}
 	}
 
-	if version == "6" && seed == nil {
+	if requireMembership && !seedMembership {
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_membership m
  LEFT JOIN project_map_import_history h ON h.project_id=m.project_id AND h.source_key=m.source_key AND h.revision=m.source_revision
+ WHERE h.project_id IS NULL)`).Scan(&orphans); err != nil {
+			return err
+		}
+		if orphans != 0 {
+			return unavailable()
+		}
+	}
+
+	if requireApprovalHistory && seed == nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_approval_history a
+ LEFT JOIN project_map_import_history h ON h.project_id=a.project_id AND h.source_key=a.source_key AND h.revision=a.source_revision
  WHERE h.project_id IS NULL)`).Scan(&orphans); err != nil {
 			return err
 		}
@@ -96,13 +110,13 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 		if !validID(project) || !importKey.MatchString(source) {
 			return unavailable()
 		}
-		if err = validateImportHistory(ctx, tx, project, source, version == "4" || version == "5" || version == "6", version == "5" || version == "6", version == "6", seed); err != nil {
+		if err = validateImportHistory(ctx, tx, project, source, version == "4" || version == "5" || requireMembership, version == "5" || requireMembership, requireMembership, requireApprovalHistory, seed, seedMembership); err != nil {
 			return err
 		}
 	}
 	return rows.Err()
 }
-func validateImportHistory(ctx context.Context, tx importInventoryReader, project, source string, requireIdentities, requireApprovals, requireMembership bool, seed *sql.Conn) error {
+func validateImportHistory(ctx context.Context, tx importInventoryReader, project, source string, requireIdentities, requireApprovals, requireMembership, requireApprovalHistory bool, seed *sql.Conn, seedMembership bool) error {
 	current, err := readImportRecord(ctx, tx, project, source, 0)
 	if err != nil {
 		return err
@@ -119,7 +133,7 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 	latest := map[string]ImportMapping{}
 	var firstOrder []ImportMapping
 	previousDoc := ImportDocument{}
-	var count int64
+	var count, expectedApprovals int64
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -165,6 +179,22 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 			if requireMembership && !existed {
 				firstOrder = append(firstOrder, m)
 			}
+			if requireApprovalHistory {
+				if seed != nil {
+					if err := recordImportApprovalHistory(ctx, seed, project, source, m); err != nil {
+						return err
+					}
+				} else {
+					got, exists, err := readImportApprovalHistory(ctx, tx, project, source, m.SourceKey, rev)
+					if err != nil {
+						return err
+					}
+					if !exists || got != m {
+						return unavailable()
+					}
+					expectedApprovals++
+				}
+			}
 			latest[m.SourceKey] = m
 		}
 		previousDoc = record.Document
@@ -178,6 +208,15 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 	}
 	if count != current.Revision {
 		return unavailable()
+	}
+	if requireApprovalHistory && seed == nil {
+		var actualApprovals int64
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM project_map_import_approval_history WHERE project_id=? AND source_key=?`, project, source).Scan(&actualApprovals); err != nil {
+			return err
+		}
+		if actualApprovals != expectedApprovals {
+			return unavailable()
+		}
 	}
 	bindings, err := tx.QueryContext(ctx, `SELECT item_key,entry_id,entry_revision,source_revision FROM project_map_import_items WHERE project_id=? AND source_key=? ORDER BY item_key`, project, source)
 	if err != nil {
@@ -238,7 +277,7 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 	}
 
 	if requireMembership {
-		if seed != nil {
+		if seedMembership {
 			for _, mapping := range firstOrder {
 				if _, err := seed.ExecContext(ctx, insertImportMembership, project, source, mapping.SourceKey, mapping.EntryID, mapping.SourceRevision); err != nil {
 					return err

@@ -158,11 +158,25 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 		}
 		out := Page[ImportHistorySummary]{Items: make([]ImportHistorySummary, 0, limit)}
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-			var exists int
-			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM project_map_import_sources WHERE project_id=? AND source_key=?`, scope.ProjectID, source).Scan(&exists); err == sql.ErrNoRows {
+			// A list cannot report a complete retained history when the current
+			// pointer and newest immutable revision disagree. Use one indexed
+			// revision lookup without reading any source record JSON, including
+			// on continuation when the missing revision is outside the page.
+			var current int64
+			var latest sql.NullInt64
+			err := tx.QueryRowContext(ctx, `SELECT s.revision, (
+ SELECT h.revision FROM project_map_import_history h
+ WHERE h.project_id=s.project_id AND h.source_key=s.source_key
+ ORDER BY h.revision DESC LIMIT 1)
+ FROM project_map_import_sources s WHERE s.project_id=? AND s.source_key=?`, scope.ProjectID, source).Scan(&current, &latest)
+			if err == sql.ErrNoRows {
 				return missingImportSource(ctx, tx, scope.ProjectID, source)
-			} else if err != nil {
+			}
+			if err != nil {
 				return err
+			}
+			if current < 1 || !latest.Valid || current != latest.Int64 {
+				return unavailable()
 			}
 			query := `SELECT revision,actor_id,worker_id,created_at FROM project_map_import_history WHERE project_id=? AND source_key=?`
 			args := []any{scope.ProjectID, source}
