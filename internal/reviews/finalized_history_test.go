@@ -248,19 +248,3 @@ func TestFinalizedHistoryLookupUsesOrderedSourceIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-func findingViewsForTest(findings []Finding) []FindingView {
-	result := make([]FindingView, len(findings))
-	for i, f := range findings {
-		result[i] = FindingView{Finding: f}
-	}
-	return result
-}
-
-func plainFindingsForTest(findings []FindingView) []Finding {
-	result := make([]Finding, len(findings))
-	for i, f := range findings {
-		result[i] = f.Finding
-	}
-	return result
-}
