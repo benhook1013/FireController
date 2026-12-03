@@ -323,6 +323,11 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 			}
 		}
 	}
+	for _, key := range keys {
+		if err := updateActivityIndex(ctx, w.reads, w.project, w.pending[key]); err != nil {
+			return err
+		}
+	}
 	var result sql.Result
 	if previousRevision == 0 {
 		result, err = w.exec(ctx, tx, "INSERT INTO review_workspace(project_id,revision,snapshot_id) VALUES(?,?,?)", w.project, w.revision, snapshot)
@@ -334,6 +339,15 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 	}
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return historyInconsistent()
+	}
+	enabled, err := activeQueueProjectionEnabled(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		if err := stageActiveQueueProjectionFromWriter(ctx, tx, w, snapshot, previousRevision); err != nil {
+			return err
+		}
 	}
 	return w.installCurrentSummaries(ctx, tx, totals)
 }
