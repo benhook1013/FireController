@@ -160,7 +160,7 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			var exists int
 			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM project_map_import_sources WHERE project_id=? AND source_key=?`, scope.ProjectID, source).Scan(&exists); err == sql.ErrNoRows {
-				return notFound()
+				return missingImportSource(ctx, tx, scope.ProjectID, source)
 			} else if err != nil {
 				return err
 			}

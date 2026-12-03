@@ -450,3 +450,61 @@ func TestMapImportRetainedRetryRequiresEveryCapturedTarget(t *testing.T) {
 		t.Fatal("one changed target partially widened stale guards")
 	}
 }
+
+func TestMapImportHistoryDistinguishesMissingCurrentPointer(t *testing.T) {
+	f := setup(t)
+	path := f.importPath() + "s/selected-history"
+	expect(t, f.call("GET", path+"/history", f.admin, "", nil), 404)
+	f.applyImport(f.previewImport(importDocument()), "history-pointer")
+	expect(t, f.call("GET", path+"/history", f.admin, "", nil), 200)
+	// Simulate a damaged retained database, not a normal cascading deletion.
+	conn, err := f.store.DB().Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=OFF`); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	result, damageErr := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_sources WHERE project_id=? AND source_key=?`, f.project, "selected-history")
+	_, restoreErr := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=ON`)
+	closeErr := conn.Close()
+	if damageErr != nil || restoreErr != nil || closeErr != nil {
+		t.Fatal("damage fixture and restore foreign-key enforcement", damageErr, restoreErr, closeErr)
+	}
+	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+		t.Fatal("fixture must remove exactly the source pointer", rows, err)
+	}
+	for _, suffix := range []string{"", "/history"} {
+		got := f.call("GET", path+suffix, f.admin, "", nil)
+		expect(t, got, 503)
+		if !strings.Contains(got.Body.String(), `"storage_unavailable"`) {
+			t.Fatalf("wrong error for %q: %s", suffix, got.Body)
+		}
+	}
+	expect(t, f.call("GET", path+"/history/1", f.admin, "", nil), 200)
+}
+
+func TestMapImportPreviewRejectsLossyCollectionTimestamp(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	doc.Source.CollectedAt = "2026-10-17T00:00:00.123456789Z"
+	want := f.previewImport(doc)
+	if want.Document.Source.CollectedAt != doc.Source.CollectedAt {
+		t.Fatalf("exact nanoseconds not retained: %q", want.Document.Source.CollectedAt)
+	}
+	for _, stamp := range []string{"2026-10-17T13:00:00.123456789+13:00", "2026-10-17T00:00:00.123456789000Z", "2026-10-17T13:00:00,123456789000+13:00"} {
+		doc.Source.CollectedAt = stamp
+		got := f.previewImport(doc)
+		if got.Document.Source.CollectedAt != want.Document.Source.CollectedAt || got.PreviewSHA256 != want.PreviewSHA256 {
+			t.Fatalf("equivalent timestamp changed preview: %s", stamp)
+		}
+	}
+	for _, stamp := range []string{"2026-10-17T00:00:00.1234567891Z", "2026-10-17T13:00:00,12345678901+13:00"} {
+		t.Run(stamp, func(t *testing.T) {
+			doc := doc
+			doc.Source.CollectedAt = stamp
+			expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), 400)
+		})
+	}
+}

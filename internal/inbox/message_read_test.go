@@ -50,3 +50,26 @@ func TestMessageReadScopesAndAdmission(t *testing.T) {
 	decode(t, f.request("DELETE", f.path(f.a, "credentials/"+f.credentialA), f.admin, "", "revoke-message-reader", nil), http.StatusOK, nil)
 	errorCode(t, f.request("GET", path, f.clientA, "", "", nil), http.StatusUnauthorized, "unauthorized")
 }
+
+func TestMessageReadRetainsValidHistoricalTimestampAndRejectsMalformedTimestamp(t *testing.T) {
+	f := setup(t)
+	sent := f.send(f.a, f.clientA, f.sender, f.recipient, "selected", "", "")
+	path := f.path(f.a, "messages/"+sent.ID)
+	changeTime := func(value string) {
+		t.Helper()
+		if _, err := f.store.DB().Exec("UPDATE inbox_messages SET created_at=? WHERE project_id=? AND id=?", value, f.a, sent.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const original = "2024-02-03T04:05:06.123456789123+13:00"
+	changeTime(original)
+	var selected struct {
+		CreatedAt string `json:"created_at"`
+	}
+	decode(t, f.request(http.MethodGet, path, f.readonly, "", "", nil), http.StatusOK, &selected)
+	if selected.CreatedAt != original {
+		t.Fatalf("timestamp got %q, want original %q", selected.CreatedAt, original)
+	}
+	changeTime("yesterday")
+	errorCode(t, f.request(http.MethodGet, path, f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
+}

@@ -64,15 +64,7 @@ func readImportRecord(ctx context.Context, tx *sql.Tx, project, source string, r
 	err := importRecordRow(ctx, tx, project, source, revision).Scan(&rowRevision, &raw, &actor, &worker, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		if revision == 0 {
-			// A missing current pointer is new only if no history remains.
-			// Use the indexed project/source prefix without scanning records.
-			var history bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=?)`, project, source).Scan(&history); err != nil {
-				return ImportRecord{}, err
-			}
-			if history {
-				return ImportRecord{}, unavailable()
-			}
+			return ImportRecord{}, missingImportSource(ctx, tx, project, source)
 		}
 		return ImportRecord{}, notFound()
 	}
@@ -91,6 +83,20 @@ func readImportRecord(ctx context.Context, tx *sql.Tx, project, source string, r
 	}
 	return record, nil
 }
+
+// A source without a current pointer is unknown only if no history remains.
+// This uses the indexed project/source prefix without decoding records.
+func missingImportSource(ctx context.Context, tx *sql.Tx, project, source string) error {
+	var history bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=?)`, project, source).Scan(&history); err != nil {
+		return err
+	}
+	if history {
+		return unavailable()
+	}
+	return notFound()
+}
+
 func existingImportRecord(ctx context.Context, tx *sql.Tx, project, source string) (ImportRecord, bool, error) {
 	record, err := readImportRecord(ctx, tx, project, source, 0)
 	var failure *core.Error
