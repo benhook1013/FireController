@@ -157,16 +157,33 @@ async function readFailure(response: Response, signal: AbortSignal): Promise<Api
 }
 
 function validProject(value: unknown, expected: string): value is Project {
-  return record(value) && keys(value, ['id', 'name', 'github_repository_id', 'repository']) && value.id === expected && contentText(value.name, 200) && Number.isSafeInteger(value.github_repository_id) && Number(value.github_repository_id) > 0 && text(value.repository, 300);
+  return record(value) && keys(value, ['id', 'name', 'github_repository_id', 'repository'], ['handle']) && value.id === expected && (!Object.hasOwn(value, 'handle') || typeof value.handle === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(value.handle)) && contentText(value.name, 200) && Number.isSafeInteger(value.github_repository_id) && Number(value.github_repository_id) > 0 && text(value.repository, 300);
 }
 function validWorker(value: unknown, projectId: string, historical = false): value is Worker {
   return record(value) && keys(value, ['id', 'project_id', 'name'], historical ? ['retired'] : []) && id(value.id) && value.project_id === projectId && displayName(value.name) && (!Object.hasOwn(value, 'retired') || typeof value.retired === 'boolean');
 }
+const compactPreviewKeys = ['progress_summary', 'blocker', 'progress_truncated', 'blocker_truncated'];
 function validSummary(value: unknown): value is JobSummary {
-  return record(value) && keys(value, ['id', 'title', 'worker_id', 'status', 'revision']) && id(value.id) && contentText(value.title, 240) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0;
+  return record(value) && keys(value, ['id', 'title', 'worker_id', 'status', 'revision'], compactPreviewKeys) && (!compactPreviewKeys.some(key => Object.hasOwn(value, key)) || checkpointText(value.progress_summary, 240, false) && checkpointText(value.blocker, 240, false) && typeof value.progress_truncated === 'boolean' && typeof value.blocker_truncated === 'boolean') && id(value.id) && contentText(value.title, 240) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0;
+}
+const jobContextKeys = ['progress', 'checklist', 'notes', 'blocked_by'];
+function validJobContext(value: Record<string, unknown>, projectId: string): boolean {
+  if (!jobContextKeys.some(key => Object.hasOwn(value, key))) return true;
+  const {progress, checklist, notes, blocked_by: blockers} = value;
+  return record(progress) && keys(progress, ['summary', 'next', 'blocker', 'evidence']) &&
+    checkpointText(progress.summary, 8 << 10, false) && checkpointText(progress.next, 8 << 10, false) &&
+    checkpointText(progress.blocker, 4 << 10, false) && Array.isArray(progress.evidence) && progress.evidence.length <= 10 &&
+    progress.evidence.every(ref => checkpointText(ref, 1024, true)) &&
+    [progress.summary, progress.next, progress.blocker, ...progress.evidence].reduce((size, field) => size + new TextEncoder().encode(field).length, 0) <= 16 << 10 &&
+    record(checklist) && keys(checklist, ['revision', 'remaining', 'completed', 'total']) &&
+    nonnegative(checklist.revision) && nonnegative(checklist.completed) && nonnegative(checklist.total) &&
+    validChecklistItems(checklist.remaining) && checklist.remaining.every(item => !item.done) &&
+    Number(checklist.completed) + checklist.remaining.length === Number(checklist.total) &&
+    validPage(notes, 5) && notes.items.every(note => validNoteSummary(note, projectId) && note.job_id === value.id) &&
+    Array.isArray(blockers) && blockers.length <= 20 && blockers.every(id) && new Set(blockers).size === blockers.length;
 }
 function validJob(value: unknown, projectId: string): value is Job {
-  return record(value) && keys(value, ['id', 'project_id', 'title', 'brief', 'worker_id', 'status', 'revision', 'created_at', 'updated_at']) && value.project_id === projectId && id(value.id) && contentText(value.title, 240) && contentText(value.brief, 32768, true) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && timestamp(value.created_at) && timestamp(value.updated_at);
+  return record(value) && keys(value, ['id', 'project_id', 'title', 'brief', 'worker_id', 'status', 'revision', 'created_at', 'updated_at'], jobContextKeys) && validJobContext(value, projectId) && value.project_id === projectId && id(value.id) && contentText(value.title, 240) && contentText(value.brief, 32768, true) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && timestamp(value.created_at) && timestamp(value.updated_at);
 }
 function checkpointText(value: unknown, max: number, required: boolean): value is string {
   if (!text(value, max, !required) || required && /^\p{White_Space}*$/u.test(value)) return false;
@@ -269,18 +286,19 @@ export function projectMapURL(value: unknown): value is string {
   catch { return false; }
 }
 function validMapSummary(value: unknown): value is ProjectMapSummary {
-  return record(value) && keys(value, ['id', 'kind', 'title', 'state', 'archived', 'revision']) && id(value.id) && (value.kind === 'workstream' || value.kind === 'return_point') && mapName(value.title, 240) && mapText(value.state, 240) && typeof value.archived === 'boolean' && positive(value.revision);
+  return record(value) && keys(value, ['id', 'kind', 'title', 'state', 'archived', 'revision']) && id(value.id) && (value.kind === 'workstream' || value.kind === 'return_point' || value.kind === 'section') && mapName(value.title, 240) && mapText(value.state, 240) && typeof value.archived === 'boolean' && positive(value.revision);
 }
 function validMapEntry(value: unknown, project: string, expected: string): value is ProjectMapEntry {
-  if (!record(value) || !keys(value, ['id', 'kind', 'title', 'state', 'archived', 'revision', 'project_id', 'description', 'where', 'next', 'trigger', 'phases', 'links', 'created_at', 'updated_at']) || value.id !== expected || !id(value.id) || value.project_id !== project || (value.kind !== 'workstream' && value.kind !== 'return_point') || !mapName(value.title, 240) || !mapText(value.state, 240) || typeof value.archived !== 'boolean' || !positive(value.revision) || !assessmentTime(value.created_at) || !assessmentTime(value.updated_at) || !mapText(value.description, 8192, true) || !mapText(value.where, 8192, true) || !mapText(value.next, 8192, true) || !mapText(value.trigger, 8192, true) || !Array.isArray(value.phases) || value.phases.length > 64 || !Array.isArray(value.links) || value.links.length > 12) return false;
+  if (!record(value) || !keys(value, ['id', 'kind', 'title', 'state', 'archived', 'revision', 'project_id', 'description', 'where', 'next', 'trigger', 'phases', 'links', 'created_at', 'updated_at'], ['position']) || value.id !== expected || !id(value.id) || value.project_id !== project || (value.kind !== 'workstream' && value.kind !== 'return_point' && value.kind !== 'section') || !mapName(value.title, 240) || !mapText(value.state, 240) || typeof value.archived !== 'boolean' || !positive(value.revision) || !assessmentTime(value.created_at) || !assessmentTime(value.updated_at) || !mapText(value.description, 8192, true) || !mapText(value.where, 8192, true) || !mapText(value.next, 8192, true) || !mapText(value.trigger, 8192, true) || !Array.isArray(value.phases) || value.phases.length > 64 || !Array.isArray(value.links) || value.links.length > 12) return false;
   const seen = new Set<string>();
   for (const phase of value.phases) {
     if (!record(phase) || !keys(phase, ['id', 'name', 'state', 'archived']) || typeof phase.id !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/u.test(phase.id) || seen.has(phase.id) || !mapName(phase.name, 160) || !mapText(phase.state, 240) || typeof phase.archived !== 'boolean') return false;
     seen.add(phase.id);
   }
   if (!value.links.every(link => record(link) && keys(link, ['label', 'url']) && mapName(link.label, 120) && projectMapLinkText(link.url))) return false;
-  if (value.kind === 'workstream' ? value.trigger !== '' : value.where !== '' || value.next !== '' || value.phases.length !== 0) return false;
-  const editable = { kind: value.kind, title: value.title, description: value.description, state: value.state, where: value.where, next: value.next, trigger: value.trigger, phases: value.phases, links: value.links, archived: value.archived };
+  if (value.kind === 'workstream' ? value.trigger !== '' : value.where !== '' || value.next !== '' || value.phases.length !== 0 || (value.kind === 'section' && value.trigger !== '')) return false;
+  if (Object.hasOwn(value, 'position') && (!Number.isSafeInteger(value.position) || Number(value.position) < 0 || Number(value.position) > 1000000)) return false;
+  const editable = { kind: value.kind, title: value.title, description: value.description, state: value.state, where: value.where, next: value.next, trigger: value.trigger, phases: value.phases, links: value.links, archived: value.archived, ...(value.position ? { position: value.position } : {}) };
   // Match the service's encoded editable budget, including Go's HTML escapes.
   return new TextEncoder().encode(JSON.stringify(editable).replace(/[<>&\u2028\u2029]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)).byteLength <= 64 << 10;
 }
@@ -740,7 +758,7 @@ export class Api {
   }
   async projectMapEntries(options: ProjectMapOptions = {}, signal?: AbortSignal): Promise<Page<ProjectMapSummary>> {
     const query = mapPageQuery(options);
-    if (options.kind !== undefined) { if (options.kind !== 'workstream' && options.kind !== 'return_point') throw new ApiError('invalid_request', 'The map kind filter is invalid.'); query.set('kind', options.kind); }
+    if (options.kind !== undefined) { if (options.kind !== 'workstream' && options.kind !== 'return_point' && options.kind !== 'section') throw new ApiError('invalid_request', 'The map kind filter is invalid.'); query.set('kind', options.kind); }
     if (options.archived !== undefined && typeof options.archived !== 'boolean') throw new ApiError('invalid_request', 'The map archive filter is invalid.');
     query.set('archived', String(options.archived ?? false));
     const value = await this.finiteGet(withQuery(this.projectRoute('map/entries'), query), signal, undefined, maxBytes, assessmentJSON);
