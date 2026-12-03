@@ -230,8 +230,7 @@ func TestPackagedExecutionQueueEnrollmentSmoke(t *testing.T) {
 	if !bytes.Equal(receipt, call("POST", "/execution/configuration", "queue-config-a", body)) || readQueue([]int64{3, 2}).SnapshotID != last.SnapshotID {
 		t.Fatal("configuration replay published another snapshot")
 	}
-	daemon.stop(t)
-	gate.awaitCancelled(t, ctx)
+	gate.stopDaemon(t, ctx, daemon, project)
 	if _, err := os.Stat(stubLog); !os.IsNotExist(err) {
 		t.Fatal("configuration launched provider process", err)
 	}

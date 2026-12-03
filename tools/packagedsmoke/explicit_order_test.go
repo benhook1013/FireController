@@ -314,8 +314,7 @@ func testPackagedExplicitRequestFlag(t *testing.T, cliFlag, wireFlag string) {
 		t.Fatal("MCP read changed operation identity")
 	}
 	closeMCP()
-	daemon.stop(t)
-	firstObserver.awaitCancelled(t, ctx)
+	firstObserver.stopDaemon(t, ctx, daemon, project)
 	retained := readUpgradeState(t, ctx, data)
 	if retained.counts["review_operations"] != 2 || retained.counts["review_execution_attempts"] != 2 || retained.counts["review_execution_reservations"] != 0 || retained.counts["review_selections"] != 0 || retained.counts["review_execution_evidence"] != 0 || retained.counts["review_round_completions"] != 0 || retained.tables["review_execution_config"] != initial.tables["review_execution_config"] || retained.tables["review_round_controls"] != initial.tables["review_round_controls"] {
 		t.Fatal("explicit request fabricated credit, selection or configuration changes")
@@ -330,8 +329,7 @@ func testPackagedExplicitRequestFlag(t *testing.T, cliFlag, wireFlag string) {
 	if restarted.instance != bootstrap.instance || read(defaultReceipt, false) != defaultOperation || read(explicitReceipt, true) != explicitOperation || !bytes.Equal(defaultDurable, explicitOrderDurableReceipt(t, call(requestArgs("default-order", false)...))) || !bytes.Equal(explicitDurable, explicitOrderDurableReceipt(t, call(requestArgs("explicit-order", true)...))) {
 		t.Fatal("restart changed retained intent or original replay")
 	}
-	restarted.stop(t)
-	secondObserver.awaitCancelled(t, ctx)
+	secondObserver.stopDaemon(t, ctx, restarted, project)
 	if !reflect.DeepEqual(retained, readUpgradeState(t, ctx, data)) || !reflect.DeepEqual(providerBefore, provider.inventory()) {
 		t.Fatal("replay/read/restart changed native state or reacquired source")
 	}
