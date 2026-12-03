@@ -2,6 +2,7 @@ package reviews
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -479,4 +480,47 @@ func TestPendingExternalHostedRetainsOriginalCaptureAcrossSettlementHistory(t *t
 		t.Fatal(err)
 	}
 	checkPending([]string{})
+}
+
+func TestExternalHostedFinalizedRunAcceptedMixedProof(t *testing.T) {
+	f := newAPIFixture(t)
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{nativePull(1)}), "external-replay-initial")
+	externalInit(t, f)
+	run := externalRun(1)
+	for _, id := range []string{"commit-proof", "rejected"} {
+		finding := run.Findings[0]
+		finding.SourceFindingID = id
+		run.Findings = append(run.Findings, finding)
+	}
+	run.Found = int64(len(run.Findings))
+	externalMustPublish(t, f, run)
+	scope := core.Scope{ProjectID: f.project, PrincipalID: "fixture"}
+	note := "Synthetic operator verified the external remediation"
+	updates := make([]NativeFindingUpdate, 0, len(run.Findings))
+	for _, finding := range run.Findings {
+		updates = append(updates, NativeFindingUpdate{SourceFindingID: finding.SourceFindingID, Disposition: "accepted",
+			DecisionReason: "Fixture settled", Actor: scope.PrincipalID, DecidedAt: run.FinishedAt})
+	}
+	updates[0].OperationalProof = &OperationalProof{Note: note, Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(note))), ActorID: scope.PrincipalID, RecordedAt: run.FinishedAt}
+	updates[1].FixSHA, updates[1].ProofNote, updates[1].ResolvedAt = strings.Repeat("a", 40), "Synthetic commit proof", run.FinishedAt
+	updates[2].Disposition = "rejected"
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return FinalizeExternalHostedRun(ctx, tx, scope, NativeAdjudication{SourceRunID: run.SourceRunID,
+			Findings: updates, Finalized: true, FrozenCounts: &NativeCounts{Found: run.Found, Accepted: 2}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id := ExternalHostedRunID(f.project, run.SourceRunID)
+	got, err := ExternalHostedFinalizedRunAccepted(t.Context(), f.store.DB(), f.project, 1, id)
+	if err != nil || got != 2 {
+		t.Fatalf("mixed settlement replay: accepted=%d, err=%v; want 2", got, err)
+	}
+	if _, err := f.store.DB().Exec(`UPDATE review_finding_versions
+		SET operational_proof_json=json_set(operational_proof_json,'$.digest','invalid digest')
+		WHERE project_id=? AND run_id=? AND operational_proof_json!='null'`, f.project, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExternalHostedFinalizedRunAccepted(t.Context(), f.store.DB(), f.project, 1, id); err == nil {
+		t.Fatal("maintenance replay accepted an invalid retained operational proof")
+	}
 }

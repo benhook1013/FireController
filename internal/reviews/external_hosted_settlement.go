@@ -132,12 +132,40 @@ func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, pro
 	if err != nil {
 		return 0, err
 	}
-	var findings, fixed, rejected int64
-	err = q.QueryRowContext(ctx, `SELECT count(*),
- coalesce(sum(disposition='accepted' AND length(fix_sha)=40 AND fix_sha NOT GLOB '*[^0-9a-f]*' AND trim(proof_note)!='' AND resolved_at!=''),0),
- coalesce(sum(disposition='rejected' AND fix_sha='' AND proof_note='' AND resolved_at=''),0)
- FROM review_finding_versions WHERE project_id=? AND run_id=? AND run_version_revision=?`, project, id, revision).Scan(&findings, &fixed, &rejected)
+	rows, err := q.QueryContext(ctx, `SELECT disposition,fix_sha,proof_note,resolved_at,
+ CASE WHEN length(CAST(operational_proof_json AS BLOB))<=16384 THEN operational_proof_json END,
+ disposition='accepted' AND length(fix_sha)=40 AND fix_sha NOT GLOB '*[^0-9a-f]*' AND trim(proof_note)!='' AND resolved_at!='',
+ disposition='rejected' AND fix_sha='' AND proof_note='' AND resolved_at=''
+ FROM review_finding_versions WHERE project_id=? AND run_id=? AND run_version_revision=? LIMIT ?`, project, id, revision, found+1)
 	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var findings, fixed, rejected int64
+	for rows.Next() {
+		var disposition, sha, note, at string
+		var raw sql.NullString
+		var commitFixed, isRejected bool
+		if err := rows.Scan(&disposition, &sha, &note, &at, &raw, &commitFixed, &isRejected); err != nil {
+			return 0, err
+		}
+		if !raw.Valid {
+			return 0, historyInconsistent()
+		}
+		findings++
+		if raw.String != "null" {
+			proof, err := decodeOperationalProof(raw.String, disposition, sha, note, at)
+			if err != nil || proof == nil {
+				return 0, historyInconsistent()
+			}
+			fixed++
+		} else if commitFixed {
+			fixed++
+		} else if isRejected {
+			rejected++
+		}
+	}
+	if err := rows.Err(); err != nil {
 		return 0, err
 	}
 	if findings != found || fixed != accepted || rejected != found-accepted {
