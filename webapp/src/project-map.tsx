@@ -15,14 +15,14 @@ export function ProjectMap() {
   const [kind, setKind] = useState<ProjectMapKind | ''>('');
   const [archived, setArchived] = useState(false);
   return <><div className="page-heading"><p className="eyebrow">Project direction</p><h2>{label}</h2><p>Workstreams and return points. States are editorial notes, not completion or readiness verdicts.</p></div>
-    <div className="filters"><label>Kind<select aria-label="Map entry kind" value={kind} onChange={event => setKind(event.target.value as ProjectMapKind | '')}><option value="">All kinds</option><option value="workstream">Workstreams</option><option value="return_point">Return points</option></select></label>
+    <div className="filters"><label>Kind<select aria-label="Map entry kind" value={kind} onChange={event => setKind(event.target.value as ProjectMapKind | '')}><option value="">All kinds</option><option value="workstream">Workstreams</option><option value="return_point">Return points</option><option value="section">Sections</option></select></label>
       <label className="checkbox-label"><input type="checkbox" checked={archived} onChange={event => setArchived(event.target.checked)} />Archived entries</label></div>
     <MapList key={`${kind}/${archived}`} kind={kind} archived={archived} />
   </>;
 }
 
 export function MapSummaryRows({ rows, home }: { rows: ProjectMapSummary[]; home: string }) {
-  return <ul className="job-list">{rows.map(entry => <li key={entry.id}><div><span className="badge neutral">{entry.kind === 'workstream' ? 'Workstream' : 'Return point'}{entry.archived ? ' · Archived' : ''}</span><Link className="job-title" to={entryPath(home, entry.id)}>{entry.title}</Link><p className="full-text">{entry.state || 'No state supplied.'}</p><p className="item-meta">Revision {entry.revision}</p></div><Link className="detail-link" to={entryPath(home, entry.id)}>Read entry <span aria-hidden="true">→</span></Link></li>)}</ul>;
+  return <ul className="job-list">{rows.map(entry => <li key={entry.id}><div><span className="badge neutral">{entry.kind === 'workstream' ? 'Workstream' : entry.kind === 'section' ? 'Section' : 'Return point'}{entry.archived ? ' · Archived' : ''}</span><Link className="job-title" to={entryPath(home, entry.id)}>{entry.title}</Link><p className="full-text">{entry.state || 'No state supplied.'}</p><p className="item-meta">Revision {entry.revision}</p></div><Link className="detail-link" to={entryPath(home, entry.id)}>Read entry <span aria-hidden="true">→</span></Link></li>)}</ul>;
 }
 
 function MapList({ kind, archived }: { kind: ProjectMapKind | ''; archived: boolean }) {
@@ -33,9 +33,9 @@ function MapList({ kind, archived }: { kind: ProjectMapKind | ''; archived: bool
 }
 
 export function MapEntryContent({ entry }: { entry: ProjectMapEntry }) {
-  return <section className="panel brief"><span className="badge neutral">{entry.kind === 'workstream' ? 'Workstream' : 'Return point'}{entry.archived ? ' · Archived' : ''}</span><h2 className="map-entry-title">{entry.title}</h2><p className="item-meta">Revision {entry.revision}</p>
+  return <section className="panel brief"><span className="badge neutral">{entry.kind === 'workstream' ? 'Workstream' : entry.kind === 'section' ? 'Section' : 'Return point'}{entry.archived ? ' · Archived' : ''}</span><h2 className="map-entry-title">{entry.title}</h2><p className="item-meta">Revision {entry.revision}</p>
     <dl><dt>State</dt><dd className="full-text">{entry.state || 'No state supplied.'}</dd><dt>Description</dt><dd className="full-text">{entry.description || 'No description supplied.'}</dd>
-      {entry.kind === 'workstream' ? <><dt>Where it stands</dt><dd className="full-text">{entry.where || 'Not supplied.'}</dd><dt>Next milestone</dt><dd className="full-text">{entry.next || 'Not supplied.'}</dd></> : <><dt>Reconsider when</dt><dd className="full-text">{entry.trigger || 'No trigger supplied.'}</dd></>}
+      {entry.kind === 'workstream' ? <><dt>Where it stands</dt><dd className="full-text">{entry.where || 'Not supplied.'}</dd><dt>Next milestone</dt><dd className="full-text">{entry.next || 'Not supplied.'}</dd></> : entry.kind === 'return_point' ? <><dt>Reconsider when</dt><dd className="full-text">{entry.trigger || 'No trigger supplied.'}</dd></> : null}
     </dl>
     {entry.kind === 'workstream' && <><h3>Phases</h3>{entry.phases.length ? <ol>{entry.phases.map(phase => <li key={phase.id}><strong>{phase.name}</strong>{phase.archived && <span className="badge neutral">Archived</span>}<p className="full-text">{phase.state || 'No state supplied.'}</p></li>)}</ol> : <p className="empty">No phases recorded.</p>}</>}
     <h3>Links</h3>{entry.links.length ? <ul>{entry.links.map((link, index) => <li key={`${index}-${link.url}`}>{projectMapURL(link.url) ? <a href={link.url} target="_blank" rel="noreferrer noopener">{link.label}</a> : <span>{link.label} (unavailable link)</span>}</li>)}</ul> : <p className="empty">No links recorded.</p>}

@@ -34,3 +34,7 @@
 .review-round.review-outcome-active .review-channel,.review-round.review-outcome-posting .review-channel,.review-round.review-outcome-prepared .review-channel{color:var(--fc-parked_text,#a25a4b)}
 .review-round.review-outcome-active .review-warning,.review-round.review-outcome-posting .review-warning,.review-round.review-outcome-prepared .review-warning{color:var(--fc-parked_text,#9d592d)}
 .review-round.review-outcome-active:hover,.review-round.review-outcome-posting:hover,.review-round.review-outcome-prepared:hover{background:var(--fc-parked_background,#f4dfd5)}
+
+/* Retained merged review roles, shared with the service palette. */
+.badge.review-merged-badge{background:var(--fc-merged_background,#f2ebf8);color:var(--fc-merged_text,#392451)}
+.review-merged-row .review-number{background:var(--fc-merged_rail,#7042a0);color:var(--fc-merged_rail_text,#ffffff)}
