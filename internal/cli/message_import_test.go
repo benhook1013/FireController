@@ -59,13 +59,18 @@ func TestMessageImportCLIHistoricalPendingStateAndReplay(t *testing.T) {
 	if code != 0 || stderr != "" || !strings.Contains(out, mapping.MessageID) || !strings.Contains(out, "original pending message") {
 		t.Fatal("imported pending message not discoverable", code, out, stderr)
 	}
-	// Only import metadata may be emitted, rather than replaying either historical send.
-	var newEvents, sends int
-	if e := f.store.DB().QueryRow(`SELECT count(*),coalesce(sum(CASE WHEN event_type='message.sent' THEN 1 ELSE 0 END),0) FROM events`).Scan(&newEvents, &sends); e != nil {
+	// Import metadata and the pending recipient's inbox resync are recorded
+	// without replaying either historical send.
+	var newEvents, sends, imports, resyncs int
+	if e := f.store.DB().QueryRow(`SELECT count(*),
+		coalesce(sum(CASE WHEN event_type='message.sent' THEN 1 ELSE 0 END),0),
+		coalesce(sum(CASE WHEN event_type='coordination.imported' AND resource_id=? THEN 1 ELSE 0 END),0),
+		coalesce(sum(CASE WHEN event_type='inbox.resync' AND resource_id=? THEN 1 ELSE 0 END),0)
+		FROM events`, project, recipient).Scan(&newEvents, &sends, &imports, &resyncs); e != nil {
 		t.Fatal(e)
 	}
-	if newEvents != eventsBefore+1 || sends != 0 {
-		t.Fatal("historical delivery was replayed", newEvents, sends)
+	if newEvents != eventsBefore+2 || sends != 0 || imports != 1 || resyncs != 1 {
+		t.Fatalf("unexpected import events: before=%d after=%d sends=%d imports=%d recipient resyncs=%d", eventsBefore, newEvents, sends, imports, resyncs)
 	}
 	mutationSuccess(t, profiles, "recipient", "inbox", "ack", mapping.MessageID, "--key", "handle-imported-pending")
 	code, out, stderr = mutationInvoke(t, profiles, "sender", args...)
