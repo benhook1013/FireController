@@ -28,6 +28,10 @@ type Attention struct {
 	Inactive    bool
 }
 
+// AttentionObservationIndexSQL bounds the lookup of a retained native source
+// observation by its snapshot identity, independent of unrelated event history.
+const AttentionObservationIndexSQL = `CREATE INDEX inbox_attention_observed_snapshot ON events(project_id,resource_id,revision) WHERE event_type='review.observed'`
+
 func AttentionSchemaSQL() []string {
 	return []string{`CREATE TABLE inbox_attention (
  project_id TEXT NOT NULL,

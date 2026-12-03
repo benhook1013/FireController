@@ -60,13 +60,14 @@ func TestControllerInboxBackupRetainsOriginsPreferencesAndInactiveRestore(t *tes
 		t.Fatal("notification preference not retained", got)
 	}
 	for name, query := range map[string]string{
-		"worker_impersonation":     `PRAGMA ignore_check_constraints=ON;UPDATE inbox_messages SET sender_worker_id=recipient_worker_id WHERE id='` + id + `'`,
-		"unknown_origin":           `PRAGMA ignore_check_constraints=ON;UPDATE inbox_messages SET origin_kind='other' WHERE id='` + id + `'`,
-		"missing_receipt":          `DELETE FROM inbox_recipient_state WHERE message_id='` + id + `'`,
-		"missing_actor":            `UPDATE events SET actor_id='' WHERE event_type='message.sent' AND resource_id='` + id + `'`,
-		"invalid_preference":       `PRAGMA ignore_check_constraints=ON;UPDATE review_pr_followers SET mode='other'`,
-		"attention_index_missing":  `DROP INDEX inbox_attention_subject`,
-		"attention_marker_missing": `DELETE FROM metadata WHERE key='schema:inbox_attention'`,
+		"worker_impersonation":      `PRAGMA ignore_check_constraints=ON;UPDATE inbox_messages SET sender_worker_id=recipient_worker_id WHERE id='` + id + `'`,
+		"unknown_origin":            `PRAGMA ignore_check_constraints=ON;UPDATE inbox_messages SET origin_kind='other' WHERE id='` + id + `'`,
+		"missing_receipt":           `DELETE FROM inbox_recipient_state WHERE message_id='` + id + `'`,
+		"missing_actor":             `UPDATE events SET actor_id='' WHERE event_type='message.sent' AND resource_id='` + id + `'`,
+		"invalid_preference":        `PRAGMA ignore_check_constraints=ON;UPDATE review_pr_followers SET mode='other'`,
+		"attention_index_missing":   `DROP INDEX inbox_attention_subject`,
+		"observation_index_missing": `DROP INDEX inbox_attention_observed_snapshot`,
+		"attention_marker_missing":  `DELETE FROM metadata WHERE key='schema:inbox_attention'`,
 		"attention_worker_message": `INSERT INTO inbox_attention(project_id,message_id,pull_number,lane,kind,operation_id,evidence_id,inactive)
  SELECT project_id,id,2,'','pull_terminal','','',1 FROM inbox_messages WHERE origin_kind='worker' LIMIT 1`,
 		"worker_reply_to_controller": fmt.Sprintf(`INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at) SELECT project_id,'msg_forbidden_reply',conversation_id,recipient_worker_id,recipient_worker_id,id,'reply','2026-11-02T00:00:00Z' FROM inbox_messages WHERE id='%s';INSERT INTO inbox_recipient_state SELECT project_id,id,recipient_worker_id,0,0,1 FROM inbox_messages WHERE id='msg_forbidden_reply'`, id),
@@ -101,7 +102,8 @@ func TestControllerInboxBackupStillReadsWorkerOnlyVersionOne(t *testing.T) {
 	}
 }
 
-const removeInboxAttentionProjection = `DROP TABLE inbox_attention; DELETE FROM metadata WHERE key='schema:inbox_attention';`
+const removeInboxAttentionObservationIndex = `DROP INDEX inbox_attention_observed_snapshot;`
+const removeInboxAttentionProjection = removeInboxAttentionObservationIndex + `DROP TABLE inbox_attention; DELETE FROM metadata WHERE key='schema:inbox_attention';`
 
 // Remove the additive v4 and v5 storage in disposable migration fixtures.
 const removeInboxV4Projection = removeInboxAttentionProjection + `
@@ -174,6 +176,16 @@ func TestInboxV5BackupPreservesProjectionAndPredecessorsWithoutMigration(t *test
 		}
 		if objects := generationRead(t, dst, `SELECT name FROM sqlite_schema WHERE name='inbox_attention'`); len(objects) != 0 {
 			t.Fatal("inactive restore installed attention projection", objects)
+		}
+	})
+	t.Run("restore attention v1 without observation index", func(t *testing.T) {
+		predecessor := restoreModifiedBundle(t, bundle, removeInboxAttentionObservationIndex+`UPDATE metadata SET value='1' WHERE key='schema:inbox_attention';`)
+		dst := filepath.Join(t.TempDir(), "inactive-attention-v1")
+		if _, err := Restore(t.Context(), predecessor, dst); err != nil {
+			t.Fatal("restore attention v1", err)
+		}
+		if objects := generationRead(t, dst, `SELECT name FROM sqlite_schema WHERE name='inbox_attention_observed_snapshot'`); len(objects) != 0 {
+			t.Fatal("inactive restore installed a new observation index", objects)
 		}
 	})
 	t.Run("refuse missing v5 root index", func(t *testing.T) {
