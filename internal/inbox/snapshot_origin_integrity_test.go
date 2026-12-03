@@ -214,3 +214,84 @@ func TestInboxSnapshotRequiresReplayableEventMessageAndWorkerSender(t *testing.T
 		})
 	}
 }
+
+func TestInboxVersionOneValidatesWorkerEventProjection(t *testing.T) {
+	ctx := t.Context()
+	store, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.EnsureSchema(ctx, "inbox", inbox.SchemaSQL(1)); err != nil {
+		t.Fatal(err)
+	}
+	db := store.DB()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p','Project',1,'owner/repo');
+INSERT INTO workers(project_id,id,name) VALUES('p','sender','Sender'),('p','recipient','Recipient');
+INSERT INTO inbox_conversations(project_id,id,root_message_id) VALUES('p','c','m');
+INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,body,created_at) VALUES('p','m','c','sender','recipient','message','2026-11-02T00:00:00Z');
+INSERT INTO inbox_recipient_state(project_id,message_id,worker_id,seen,acknowledged,revision) VALUES('p','m','recipient',1,1,3)`); err != nil {
+		t.Fatal(err)
+	}
+	kinds := []string{"message.sent", "message.seen", "message.acknowledged"}
+	sent := `{"conversation_id":"c","recipient_worker_id":"recipient","sender_worker_id":"sender"}`
+	handled := `{"conversation_id":"c","recipient_worker_id":"recipient"}`
+	for i, kind := range kinds {
+		actor := "recipient"
+		fields := map[string]string{"conversation_id": "c", "recipient_worker_id": "recipient"}
+		if i == 0 {
+			actor = "sender"
+			fields["sender_worker_id"] = "sender"
+		}
+		if err := core.AppendEvent(ctx, tx, core.Scope{ProjectID: "p", PrincipalID: actor}, kind, "m", int64(i+1), fields); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	validate := func() error { return inbox.ValidateSnapshot(ctx, db, 1) }
+	if err := validate(); err != nil {
+		t.Fatal("valid v1 projection:", err)
+	}
+	for i, kind := range kinds {
+		t.Run(kind, func(t *testing.T) {
+			original := handled
+			if i == 0 {
+				original = sent
+			}
+			set := func(payload string) {
+				t.Helper()
+				r, err := db.ExecContext(ctx, "UPDATE events SET payload_json=? WHERE project_id='p' AND resource_id='m' AND event_type=?", payload, kind)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := r.RowsAffected(); err != nil || n != 1 {
+					t.Fatalf("legacy event fixture: rows=%d err=%v", n, err)
+				}
+			}
+			defer set(original)
+			for _, payload := range []string{
+				strings.Replace(original, `"conversation_id":"c",`, "", 1),
+				strings.Replace(original, `"conversation_id":"c"`, `"conversation_id":"different"`, 1),
+				strings.Replace(original, `"recipient_worker_id":"recipient"`, `"recipient_worker_id":"sender"`, 1),
+			} {
+				set(payload)
+				if err := validate(); err == nil {
+					t.Error("v1 accepted inconsistent replayable worker metadata")
+				}
+			}
+			// Old events without a recipient are outside the replay feed.
+			set("{}")
+			if err := validate(); err != nil {
+				t.Fatal("recipient-less v1 legacy event rejected:", err)
+			}
+		})
+	}
+}

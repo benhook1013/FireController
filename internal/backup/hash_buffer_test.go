@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 )
 
@@ -38,11 +39,13 @@ func TestHashPrivateSequentialBufferPreservesChecks(t *testing.T) {
 	if _, err := hashPrivateBuffer(t.Context(), paths[0], 1, buffer); err == nil {
 		t.Fatal("size bound ignored")
 	}
-	if err := os.Chmod(paths[0], 0644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := hashPrivateBuffer(t.Context(), paths[0], 100, buffer); err == nil {
-		t.Fatal("public file accepted")
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(paths[0], 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hashPrivateBuffer(t.Context(), paths[0], 100, buffer); err == nil {
+			t.Fatal("public file accepted")
+		}
 	}
 }
 

@@ -317,3 +317,76 @@ func TestMapImportSnapshotRejectsOmittedItemWithoutCatalog(t *testing.T) {
 		t.Fatal("snapshot validation modified the damaged inventory")
 	}
 }
+
+func TestMapImportApprovalMigrationRefusesInvalidRetainedDocumentAndBinding(t *testing.T) {
+	for _, damage := range []string{"duplicate-document", "foreign-repository", "foreign-worker"} {
+		t.Run(damage, func(t *testing.T) {
+			f := setup(t)
+			doc := importDocument()
+			f.applyImport(f.previewImport(doc), "valid-initial")
+			first := f.importRecord(1)
+			doc.Source.Snapshot = "different provenance only"
+			f.applyImport(f.previewImport(doc), "valid-later")
+			latest := f.importRecord(2)
+			if latest.Mappings[0].EntryRevision != first.Mappings[0].EntryRevision {
+				t.Fatal("expected a provenance-only source revision")
+			}
+			selected := f.worker
+			f.worker = ""
+			w := f.call("POST", "/api/v1/projects/"+f.other+"/workers", f.admin, "foreign-worker", map[string]string{"name": "other"})
+			f.worker = selected
+			expect(t, w, 200)
+			var foreign struct{ ID string }
+			decode(t, w, &foreign)
+			writeLatest := func(record projectmap.ImportRecord) {
+				t.Helper()
+				raw, err := json.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, q := range []struct {
+					query string
+					args  []any
+				}{
+					{`UPDATE project_map_import_history SET record_json=?,worker_id=? WHERE project_id=? AND source_key=? AND revision=2`, []any{string(raw), record.WorkerID, f.project, doc.Source.Key}},
+					{`UPDATE project_map_import_sources SET record_json=? WHERE project_id=? AND source_key=?`, []any{string(raw), f.project, doc.Source.Key}},
+				} {
+					result, err := f.store.DB().ExecContext(t.Context(), q.query, q.args...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if n, err := result.RowsAffected(); err != nil || n != 1 {
+						t.Fatalf("fixture changed %d rows: %v", n, err)
+					}
+				}
+			}
+			if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+				t.Fatal(err)
+			}
+			corrupt := latest
+			switch damage {
+			case "duplicate-document":
+				corrupt.Document = first.Document
+			case "foreign-repository":
+				corrupt.Document.Source.RepositoryID = 2
+			case "foreign-worker":
+				corrupt.WorkerID = foreign.ID
+			}
+			writeLatest(corrupt)
+			before := f.importState()
+			if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+				t.Fatal("migration accepted invalid retained history")
+			}
+			if !reflect.DeepEqual(before, f.importState()) {
+				t.Fatal("migration failure changed predecessor data")
+			}
+			writeLatest(latest)
+			if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+				t.Fatal("valid predecessor refused", err)
+			}
+			if err := f.validate(); err != nil {
+				t.Fatal("restored predecessor snapshot failed", err)
+			}
+		})
+	}
+}

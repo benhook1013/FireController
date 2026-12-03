@@ -69,13 +69,11 @@ func TestAttemptPrimaryKeyRejectsRehashedIdentitySubstitution(t *testing.T) {
 			damaged := restoreModifiedBundle(t, bundle, "DROP TABLE review_execution_attempts; "+altered+attached)
 			before := restoreTree(t, damaged)
 
-			if _, err := Inspect(t.Context(), damaged); err == nil {
-				t.Error("Inspect accepted substituted attempt identity")
-			}
+			_, err = Inspect(t.Context(), damaged)
+			backupCode(t, err, "backup_invalid")
 			destination := filepath.Join(t.TempDir(), "inactive")
-			if _, err := Restore(t.Context(), damaged, destination); err == nil {
-				t.Error("Restore accepted substituted attempt identity")
-			}
+			_, err = Restore(t.Context(), damaged, destination)
+			backupCode(t, err, "backup_invalid")
 			if _, err := os.Stat(destination); !os.IsNotExist(err) {
 				t.Fatal("rejected restore created destination", err)
 			}

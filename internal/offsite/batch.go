@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -39,6 +40,7 @@ type BatchResult struct {
 type batchPreparation struct {
 	destination int
 	work        string
+	archive     string
 	selected    *backup.Summary
 	receipt     *Receipt
 	floor       int64
@@ -59,18 +61,30 @@ func (p *batchPreparation) selectSource(ctx context.Context, c Config) (backup.S
 	return s, nil
 }
 func (p *batchPreparation) linkArchive(ctx context.Context, s backup.Summary, target string, c Config) (Receipt, error) {
-	archive := filepath.Join(p.work, "shared.tar.gz")
+	archive := p.archive
 	if p.receipt == nil {
 		if err := p.admit(p.work, c.MaxBundleBytes); err != nil {
 			return Receipt{}, err
 		}
+		attempt, err := os.MkdirTemp(p.work, "archive-")
+		if err != nil {
+			return Receipt{}, failure("offsite_storage_unavailable")
+		}
+		// Use a new exclusive name for each attempt. Cleanup refusal cannot
+		// make the next eligible destination reuse the abandoned filename.
+		defer func() {
+			if p.receipt == nil {
+				_ = os.RemoveAll(attempt)
+			}
+		}()
+		archive = filepath.Join(attempt, "shared.tar.gz")
 		finishPack := beginBatchPhase(ctx, p.destination, "archive_pack")
 		r, err := packVerified(ctx, s, archive, c)
 		finishPack(err)
 		if err != nil {
 			return r, err
 		}
-		stage, err := os.MkdirTemp(p.work, "inspect-")
+		stage, err := os.MkdirTemp(attempt, "inspect-")
 		if err != nil {
 			return Receipt{}, failure("offsite_storage_unavailable")
 		}
@@ -79,13 +93,12 @@ func (p *batchPreparation) linkArchive(ctx context.Context, s backup.Summary, ta
 		finishValidation(err)
 		cleanup := os.RemoveAll(stage)
 		if err != nil {
-			os.Remove(archive)
 			return Receipt{}, err
 		}
 		if cleanup != nil {
 			return Receipt{}, failure("offsite_storage_unavailable")
 		}
-		p.receipt = &r
+		p.archive, p.receipt = archive, &r
 	}
 	if ctx.Err() != nil {
 		return Receipt{}, failure("offsite_cancelled")
@@ -99,8 +112,66 @@ func (p *batchPreparation) linkArchive(ctx context.Context, s backup.Summary, ta
 	return *p.receipt, nil
 }
 func pathsOverlap(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
 	a, b = resolvePrefix(a), resolvePrefix(b)
-	return a == b || strings.HasPrefix(a, b+string(filepath.Separator)) || strings.HasPrefix(b, a+string(filepath.Separator))
+	if pathWithin(a, b) || pathWithin(b, a) {
+		return true
+	}
+	// Existing case aliases (and other aliases to the same inode) can have
+	// different string spellings. Compare actual existing path ancestors.
+	aa, bb := pathAncestors(a), pathAncestors(b)
+	for _, x := range aa {
+		for _, y := range bb {
+			if !os.SameFile(x.info, y.info) {
+				continue
+			}
+			xt, yt := x.tail, y.tail
+			if (runtime.GOOS == "darwin" || runtime.GOOS == "windows") && (x.missing || y.missing) {
+				// Conservatively reject uncreated case aliases on platforms
+				// that may have case-insensitive volumes.
+				xt, yt = strings.ToLower(xt), strings.ToLower(yt)
+			}
+			if pathWithin(xt, yt) || pathWithin(yt, xt) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pathWithin(path, root string) bool {
+	if root == "." || path == root {
+		return true
+	}
+	if !strings.HasSuffix(root, string(filepath.Separator)) {
+		root += string(filepath.Separator)
+	}
+	return strings.HasPrefix(path, root)
+}
+
+type existingAncestor struct {
+	info    os.FileInfo
+	tail    string
+	missing bool
+}
+
+func pathAncestors(path string) []existingAncestor {
+	var out []existingAncestor
+	missing := false
+	for parent := path; ; parent = filepath.Dir(parent) {
+		if info, err := os.Stat(parent); err == nil {
+			// dir and path came from the same clean absolute path.
+			tail, _ := filepath.Rel(parent, path)
+			out = append(out, existingAncestor{info, tail, missing})
+		} else {
+			missing = true
+		}
+		if filepath.Dir(parent) == parent {
+			return out
+		}
+	}
 }
 
 // LoadBatchConfiguration reads the batch and its provider configurations using
@@ -193,8 +264,8 @@ func validateBatchConfiguration(b BatchConfig, configs []Config) error {
 		if !absolute(b.PhaseLease) {
 			return failure("offsite_configuration_invalid")
 		}
-		for _, dir := range append(mutable, configs[0].SourceRoot) {
-			if pathsOverlap(dir, b.PhaseLease) {
+		for _, input := range append(append(mutable, configs[0].SourceRoot), protected...) {
+			if pathsOverlap(input, b.PhaseLease) {
 				return failure("offsite_configuration_invalid")
 			}
 		}
@@ -202,6 +273,10 @@ func validateBatchConfiguration(b BatchConfig, configs []Config) error {
 	return nil
 }
 func pushBatch(ctx context.Context, b BatchConfig, configs []Config, transports []transport) (BatchResult, error) {
+	return pushBatchWithSpace(ctx, b, configs, transports, availableBytes)
+}
+
+func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, transports []transport, space func(string) (uint64, error)) (BatchResult, error) {
 	var result BatchResult
 	if ctx == nil || ctx.Err() != nil {
 		return result, failure("offsite_cancelled")
@@ -242,7 +317,7 @@ func pushBatch(ctx context.Context, b BatchConfig, configs []Config, transports 
 	encoded, _ := json.Marshal(b.Configs)
 	sum := sha256.Sum256(encoded)
 	marker.Remote = "batch:" + hex.EncodeToString(sum[:])
-	if err := batchHeadroom(b.StateDir, b.MinFreeBytes, 0); err != nil {
+	if err := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0); err != nil {
 		return result, err
 	}
 	work, err := prepareWork(marker)
@@ -261,9 +336,9 @@ func pushBatch(ctx context.Context, b BatchConfig, configs []Config, transports 
 			tr = transports[i]
 		}
 		r := Result{}
-		e := batchHeadroom(b.StateDir, b.MinFreeBytes, 0)
+		e := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0)
 		if e == nil {
-			e = batchHeadroom(existingParent(c.StateDir), b.MinFreeBytes, 0)
+			e = checkBatchHeadroom(space, existingParent(c.StateDir), b.MinFreeBytes, 0)
 		}
 		if e == nil {
 			shared.destination = i
@@ -291,7 +366,11 @@ func pushBatch(ctx context.Context, b BatchConfig, configs []Config, transports 
 // Prospective phase admission, not an atomic reservation against unrelated
 // writers. Already allocated shared and pending archives are in available space.
 func batchHeadroom(path string, floor, bound int64) error {
-	available, err := availableBytes(path)
+	return checkBatchHeadroom(availableBytes, path, floor, bound)
+}
+
+func checkBatchHeadroom(space func(string) (uint64, error), path string, floor, bound int64) error {
+	available, err := space(path)
 	if err != nil {
 		return failure("offsite_storage_unavailable")
 	}

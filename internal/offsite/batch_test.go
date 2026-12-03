@@ -106,8 +106,8 @@ func TestBatchRejectsOverlapsAndDuplicateDestinations(t *testing.T) {
 
 func TestBatchHeadroomRefusesBeforeRemoteEffects(t *testing.T) {
 	_, b, cs, ts := batchFixture(t)
-	b.MinFreeBytes = maxBundleBytes
-	_, err := pushBatch(t.Context(), b, cs, ts)
+	b.MinFreeBytes = 100
+	_, err := pushBatchWithSpace(t.Context(), b, cs, ts, func(string) (uint64, error) { return 99, nil })
 	wantCode(t, err, "offsite_storage_headroom")
 	for _, tr := range ts {
 		if len(tr.(*memoryTransport).puts) != 0 {
@@ -198,5 +198,58 @@ func TestBatchRejectsAllCrossProviderProtectedInputs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBatchPathContainmentAndLeaseInputs(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	volumeRoot := filepath.VolumeName(root) + string(filepath.Separator)
+	if !pathsOverlap(volumeRoot, root) || !pathsOverlap(root, volumeRoot) || pathsOverlap(filepath.Join(root, "state"), filepath.Join(root, "states")) {
+		t.Fatal("root or path-component containment is incorrect")
+	}
+	upper := filepath.Join(root, "CaseVariant")
+	if err := os.Mkdir(upper, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "casevariant")
+	if fi, err := os.Stat(alias); err == nil && fi.IsDir() {
+		if !pathsOverlap(upper, filepath.Join(alias, "work", "protected")) {
+			t.Fatal("existing case alias did not preserve containment of new descendant")
+		}
+	}
+	_, b, cs, ts := batchFixture(t)
+	b.PhaseLease = cs[1].RcloneConfig
+	_, err = pushBatch(t.Context(), b, cs, ts)
+	wantCode(t, err, "offsite_configuration_invalid")
+	if _, err := os.Stat(b.StateDir); !os.IsNotExist(err) {
+		t.Fatal("invalid batch setup created mutable state")
+	}
+}
+
+// An earlier local preparation failure can leave an archive name inaccessible
+// to cleanup. An independent retry must not reuse that name.
+func TestBatchArchivePreparationIgnoresAbandonedName(t *testing.T) {
+	f := newFixture(t)
+	s := f.bundle(t)
+	work := t.TempDir()
+	old := filepath.Join(work, "shared.tar.gz")
+	if err := os.WriteFile(old, []byte("abandoned attempt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := &batchPreparation{work: work}
+	dest := filepath.Join(t.TempDir(), "pending.tar.gz")
+	r, err := p.linkArchive(t.Context(), s, dest, f.c)
+	if err != nil {
+		t.Fatal("independent preparation was poisoned", err)
+	}
+	if first, err := os.ReadFile(old); err != nil || string(first) != "abandoned attempt" {
+		t.Fatal("independent preparation modified another attempt's data", err)
+	}
+	hash, n, err := fileHash(t.Context(), dest, f.c.MaxBundleBytes)
+	if err != nil || hash != r.ArchiveSHA256 || n != r.ArchiveBytes {
+		t.Fatal("linked archive is not the verified new attempt", err)
 	}
 }

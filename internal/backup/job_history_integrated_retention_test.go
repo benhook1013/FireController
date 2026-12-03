@@ -52,8 +52,12 @@ func TestJobHistoryIntegratedRetentionInspectAndInactiveRestore(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := f.store.DB().ExecContext(ctx, "UPDATE job_progress SET job_revision=5,summary='Archived progress 61' WHERE project_id=? AND job_id=?", f.project, job); err != nil {
+	updated, err := f.store.DB().ExecContext(ctx, "UPDATE job_progress SET job_revision=5,summary='Archived progress 61' WHERE project_id=? AND job_id=?", f.project, job)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if n, err := updated.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("fixture did not update its canonical progress row: rows=%d err=%v", n, err)
 	}
 	// Simulate age instead of passing a future worker clock, since the
 	// backup validator requires the actual worker report to finish after it starts.

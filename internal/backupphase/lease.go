@@ -53,7 +53,7 @@ func acquire(ctx context.Context, path string, block bool) (func(), error) {
 	valid := func() bool {
 		a, e := f.Stat()
 		b, e2 := os.Lstat(path)
-		return e == nil && e2 == nil && b.Mode().IsRegular() && os.SameFile(before, a) && os.SameFile(a, b)
+		return e == nil && e2 == nil && safeParents(path) && b.Mode().IsRegular() && os.SameFile(before, a) && os.SameFile(a, b)
 	}
 	if !valid() {
 		f.Close()
@@ -95,18 +95,23 @@ func acquire(ctx context.Context, path string, block bool) (func(), error) {
 }
 
 // Parent custody prevents an unrelated writer from replacing the shared inode
-// after acquisition. Sticky system ancestors are allowed, not symlink aliases.
+// after acquisition. On Unix, every ancestor must be owned by the effective
+// user or root. Sticky system ancestors are allowed, not symlink aliases.
 func safeParents(path string) bool {
 	for p := filepath.Dir(path); ; p = filepath.Dir(p) {
 		info, e := os.Lstat(p)
 		if e != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return false
 		}
-		if runtime.GOOS != "windows" && info.Mode().Perm()&0022 != 0 && info.Mode()&os.ModeSticky == 0 {
+		if !trustedParentOwner(info) || runtime.GOOS != "windows" && info.Mode().Perm()&0022 != 0 && info.Mode()&os.ModeSticky == 0 {
 			return false
 		}
 		if filepath.Dir(p) == p {
 			return true
 		}
 	}
+}
+
+func trustedUID(uid, effective uint32) bool {
+	return uid == 0 || uid == effective
 }

@@ -12,7 +12,10 @@ import (
 // one, no repeated consecutive state, a set first revision, known projects and
 // the per-scope set-variable bound.
 func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT project_id,key,revision,value,actor_id,created_at FROM operator_variable_history ORDER BY project_id,key,revision`)
+	rows, err := tx.QueryContext(ctx, `SELECT project_id,key,revision,
+        CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=? THEN value END,
+        value IS NULL,actor_id,created_at
+        FROM operator_variable_history ORDER BY project_id,key,revision`, opvarsmodel.MaxValueBytes)
 	if err != nil {
 		return err
 	}
@@ -34,10 +37,11 @@ func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
 		var p, k, actor, at string
 		var rev int64
 		var value sql.NullString
-		if err = rows.Scan(&p, &k, &rev, &value, &actor, &at); err != nil {
+		var unset bool
+		if err = rows.Scan(&p, &k, &rev, &value, &unset, &actor, &at); err != nil {
 			return err
 		}
-		if !opvarsmodel.ValidKey(k) {
+		if !opvarsmodel.ValidKey(k) || !value.Valid && !unset {
 			return unavailable()
 		}
 		if _, err = scanEntry(value, rev, actor, at); err != nil {

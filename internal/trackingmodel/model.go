@@ -68,10 +68,10 @@ type ItemFields struct {
 	Status      string   `json:"status"`
 	Milestone   string   `json:"milestone"`
 	Parent      string   `json:"parent"`
-	Labels      []string `json:"labels"`
+	Labels      []string `json:"labels,omitzero"`
 	RevisitWhen string   `json:"revisit_when"`
 	Position    int64    `json:"position"`
-	Links       []Link   `json:"links"`
+	Links       []Link   `json:"links,omitzero"`
 }
 
 // Counts are item totals by status, computed on read.

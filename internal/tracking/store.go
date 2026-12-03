@@ -209,6 +209,10 @@ func checkParent(ctx context.Context, tx *sql.Tx, project, key, parent string) e
 	if err := tx.QueryRowContext(ctx, `WITH RECURSIVE sub(key,depth) AS (SELECT ?,0 UNION ALL SELECT i.key,sub.depth+1 FROM tracking_items i JOIN sub ON i.project_id=? AND i.parent_key=sub.key WHERE sub.depth<=?) SELECT max(depth) FROM sub`, key, project, maxParentDepth).Scan(&height); err != nil {
 		return err
 	}
+	return checkParentChain(ctx, tx, project, key, parent, height)
+}
+
+func checkParentChain(ctx context.Context, tx *sql.Tx, project, key, parent string, height int) error {
 	current := parent
 	for depth := height; ; depth++ {
 		if current == key {

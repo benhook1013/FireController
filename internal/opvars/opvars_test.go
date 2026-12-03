@@ -154,6 +154,9 @@ func effective(t *testing.T, f *fixture, token, project string) map[string]opvar
 	decode(t, w, &list)
 	out := map[string]opvars.Variable{}
 	for _, v := range list.Variables {
+		if _, exists := out[v.Key]; exists {
+			t.Fatalf("duplicate effective key %q", v.Key)
+		}
 		out[v.Key] = v
 	}
 	if list.Variables == nil {
@@ -246,8 +249,13 @@ func TestWriteAuthorization(t *testing.T) {
 	}
 	// A project manager may set its own override but not the instance value.
 	expect(t, f.set(f.manager, f.project, "provider_mode", "instance", "x", nil), 403)
-	receipt(t, f.set(f.manager, f.project, "provider_mode", "project", "x", nil))
 	var n int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM operator_variable_history WHERE project_id=?`, f.project).Scan(&n); err != nil || n != 0 {
+		t.Fatal("denied write recorded project history", n, err)
+	}
+	if r := receipt(t, f.set(f.manager, f.project, "provider_mode", "project", "x", nil)); r.Outcome != "updated" || r.Revision != 1 {
+		t.Fatalf("first authorized write did not create revision one: %+v", r)
+	}
 	if err := f.store.DB().QueryRow(`SELECT count(*) FROM operator_variable_history WHERE project_id=''`).Scan(&n); err != nil || n != 0 {
 		t.Fatal("instance row written by manager", n, err)
 	}

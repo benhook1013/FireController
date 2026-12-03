@@ -67,9 +67,15 @@ func TestInstallationPathStateRefusals(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix mode/alias contract")
 	}
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	file := filepath.Join(root, "file")
 	if err := os.WriteFile(file, []byte("inert"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0644); err != nil {
 		t.Fatal(err)
 	}
 	if got := installationPathState(file, "file", true); got != "not_private" {

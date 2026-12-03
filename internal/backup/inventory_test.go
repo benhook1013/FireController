@@ -630,7 +630,24 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 					statements = append(statements, `DROP TABLE job_checkpoints`)
 				}
 			case "review_execution":
-				statements = []string{`DROP INDEX review_reservations_cli_live; ALTER TABLE review_execution_reservations DROP COLUMN execution_ended_at; CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli'`, `DROP TABLE review_hosted_continuations; DELETE FROM metadata WHERE key='schema:review_hosted_continuations'; DROP TABLE review_source_retries`, `DELETE FROM metadata WHERE key='schema:review_source_retries'`, `DROP TABLE review_operation_waits; DROP INDEX review_transitions_exhaustion_time; DROP INDEX review_transitions_exhaustion_attempt; UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'`}
+				statements = []string{`DROP TABLE review_hosted_continuations; DELETE FROM metadata WHERE key='schema:review_hosted_continuations'; DROP TABLE review_source_retries`, `DELETE FROM metadata WHERE key='schema:review_source_retries'`, `DROP TABLE review_operation_waits; DROP INDEX review_transitions_exhaustion_time; DROP INDEX review_transitions_exhaustion_attempt; UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'`}
+				// All fixtures start empty. Rebuild from the pre-v9/pre-v10
+				// owning definitions: lowering metadata alone leaves the
+				// newer attempt and reservation uniqueness rules behind.
+				assertEmptyExecutionPredecessorTables(t, store)
+				statements = append(statements,
+					`DROP TABLE review_execution_reservations`,
+					`DROP TABLE review_execution_attempts`,
+					`CREATE TABLE review_execution_attempts(id TEXT PRIMARY KEY,operation_id TEXT NOT NULL UNIQUE REFERENCES review_operations(id),project_id TEXT NOT NULL REFERENCES projects(id),provider TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL,anchor_json TEXT NOT NULL,intent TEXT NOT NULL,external_id TEXT NOT NULL)`,
+					`CREATE TABLE review_execution_reservations(provider TEXT NOT NULL,repository_id INTEGER NOT NULL,pull_number INTEGER NOT NULL,action_class TEXT NOT NULL,account TEXT NOT NULL,attempt_id TEXT NOT NULL UNIQUE REFERENCES review_execution_attempts(id),PRIMARY KEY(provider,repository_id,pull_number,action_class),UNIQUE(provider,account,action_class))`,
+				)
+				// This independently versioned domain still owns its active
+				// triggers; rebuilding the attempts table drops its triggers.
+				for _, statement := range reviewexec.ComparisonSchemaSQL() {
+					if strings.HasPrefix(statement, "CREATE TRIGGER ") && strings.Contains(statement, " ON review_execution_attempts ") {
+						statements = append(statements, statement)
+					}
+				}
 				if test.version < 8 {
 					statements = append(statements, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
 				}
@@ -724,6 +741,26 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 			}
 			if _, err = Inspect(t.Context(), created.Path); err != nil {
 				t.Fatal(err)
+			}
+			if test.domain == "review_execution" && test.version == 8 {
+				destination := filepath.Join(t.TempDir(), "inactive")
+				restored, err := Restore(t.Context(), created.Path, destination)
+				if err != nil || restored.State != "inactive" {
+					t.Fatalf("canonical execution v8 restore: %+v, %v", restored, err)
+				}
+				restoredDB, err := sql.Open("sqlite", filepath.Join(destination, "firecontroller.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { restoredDB.Close() })
+				var uniqueOperation, newerIndex int
+				if err := restoredDB.QueryRow(`SELECT
+					(SELECT count(*) FROM pragma_index_list('review_execution_attempts') i
+					WHERE i.origin='u' AND i."unique"=1 AND i.partial=0
+					AND (SELECT group_concat(name) FROM pragma_index_info(i.name))='operation_id'),
+					(SELECT count(*) FROM sqlite_schema WHERE name IN ('review_attempts_operation', 'review_attempts_live_operation'))`).Scan(&uniqueOperation, &newerIndex); err != nil || uniqueOperation != 1 || newerIndex != 0 {
+					t.Fatalf("restored attempt schema is not the v8 layout: unique=%d v9indexes=%d err=%v", uniqueOperation, newerIndex, err)
+				}
 			}
 			if !reflect.DeepEqual(before, backupRows(t, store.DB())) {
 				t.Fatal("old source migrated by validation")
@@ -1019,5 +1056,80 @@ func TestInventoryCLIExhaustionRestoredPreparingAttemptReplaysWithoutDriver(t *t
 	copied, err := os.ReadFile(filepath.Join(destination, path))
 	if err != nil || string(original) != string(copied) {
 		t.Fatal("replay changed retained artifact", err)
+	}
+}
+
+func assertEmptyExecutionPredecessorTables(t *testing.T, store *core.Store) {
+	t.Helper()
+	for _, table := range []string{"review_execution_attempts", "review_execution_reservations"} {
+		var count int
+		if err := store.DB().QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("expected empty predecessor fixture %s, rows=%d err=%v", table, count, err)
+		}
+	}
+}
+
+func TestInventoryRejectsExecutionIndexVersionWithoutWaitSchema(t *testing.T) {
+	f := newRestoreFixture(t)
+	bundle := restoreBundle(t, f)
+	damaged := restoreModifiedBundle(t, bundle, `UPDATE metadata SET value='8' WHERE key='schema:review_execution'`)
+	_, err := Inspect(t.Context(), damaged)
+	backupCode(t, err, "backup_invalid")
+	destination := filepath.Join(t.TempDir(), "inactive")
+	_, err = Restore(t.Context(), damaged, destination)
+	backupCode(t, err, "backup_invalid")
+	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+		t.Fatal("invalid predecessor created a destination", err)
+	}
+}
+
+// Trigger real context cancellation at the artifact entry check, after the
+// outer directory check has already passed.
+type cancelOnArtifactEntryContext struct {
+	context.Context
+	cancel context.CancelFunc
+	checks int
+}
+
+func (c *cancelOnArtifactEntryContext) Err() error {
+	c.checks++
+	if c.checks == 3 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestInventoryArtifactEntryCancellationIsRetryable(t *testing.T) {
+	root := t.TempDir()
+	const directory = "review-captures"
+	const artifact = "review_attempt_0123456789abcdef0123456789abcdef.json"
+	dir := filepath.Join(root, directory)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, artifact), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	expected := map[string]bool{directory + "/" + artifact: true}
+	if err := checkBundleFiles(t.Context(), root, expected); err != nil {
+		t.Fatal("baseline fixture inspection failed", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	backupCode(t, checkBundleFiles(&cancelOnArtifactEntryContext{Context: ctx, cancel: cancel}, root, expected), "backup_unavailable")
+}
+
+func TestInventoryAcceptsCanonicalExecutionV11ReservationScope(t *testing.T) {
+	f := newRestoreFixture(t)
+	bundle := restoreBundle(t, f)
+	// Migration twelve only replaces the CLI index. Reconstitute the
+	// exact owning v11 index without changing its execution-ended column.
+	predecessor := restoreModifiedBundle(t, bundle, `
+		DROP INDEX review_reservations_cli_live;
+		CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class)
+		WHERE action_class='cli' AND execution_ended_at='';
+		UPDATE metadata SET value='11' WHERE key='schema:review_execution';`)
+	if _, err := Inspect(t.Context(), predecessor); err != nil {
+		t.Fatal("canonical execution v11 bundle refused", err)
 	}
 }

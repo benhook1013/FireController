@@ -189,7 +189,7 @@ func (m *Manager) verifyKeepersObserved(ctx context.Context, keep int, verified 
 		return unavailable()
 	}
 	for _, b := range keepers {
-		if _, _, err := m.verifyOwnedBundle(ctx, b); err != nil {
+		if _, _, err := m.verifyOwnedBundleForRetention(ctx, b, true); err != nil {
 			return err
 		}
 		if verified != nil {
@@ -199,6 +199,10 @@ func (m *Manager) verifyKeepersObserved(ctx context.Context, keep int, verified 
 	return nil
 }
 func (m *Manager) verifyOwnedBundle(ctx context.Context, b ownedBundle) (Manifest, os.FileInfo, error) {
+	return m.verifyOwnedBundleForRetention(ctx, b, false)
+}
+
+func (m *Manager) verifyOwnedBundleForRetention(ctx context.Context, b ownedBundle, keeper bool) (Manifest, os.FileInfo, error) {
 	var zero Manifest
 	if !backupID.MatchString(b.id) || !digest.MatchString(b.hash) || b.destination != m.config.Destination || b.instance != m.store.InstanceID() || b.state != "retained" {
 		return zero, nil, invalid()
@@ -208,9 +212,14 @@ func (m *Manager) verifyOwnedBundle(ctx context.Context, b ownedBundle) (Manifes
 	if err != nil || !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
 		return zero, nil, invalid()
 	}
-	// The registered manifest binds bytes fully validated by createManaged.
-	// Rehash every file, but do not repeat domain scans for unchanged snapshots.
-	manifest, err := inspectBundleIntegrity(ctx, path)
+	// Physical integrity and retained ownership suffice to identify a deletion
+	// candidate. A protected keeper must also pass current restore validation:
+	// a historical registry entry does not bind the validator's semantics.
+	inspect := inspectBundleIntegrity
+	if keeper {
+		inspect = inspectManifest
+	}
+	manifest, err := inspect(ctx, path)
 	if err != nil {
 		// Inspection cannot unlink. Cancellation can obscure a validation
 		// failure inside hashing; defer that judgment, never deletion checks.

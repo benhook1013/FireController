@@ -1,8 +1,10 @@
 package backup
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -32,8 +34,16 @@ func TestManagedRetentionNeverRecursivelyDeletesUnknownCLIExhaustionBytes(t *tes
 	if err := os.WriteFile(file, []byte("preserve"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	before := restoreTree(t, filepath.Dir(path))
+	m.remove = func(context.Context, string, Manifest) error {
+		t.Fatal("unlisted artifact reached deletion")
+		return nil
+	}
 	if err := m.retain(t.Context()); err == nil {
 		t.Fatal("unexpected artifact was accepted")
+	}
+	if !reflect.DeepEqual(before, restoreTree(t, filepath.Dir(path))) {
+		t.Fatal("invalid bundle lost registered bytes")
 	}
 	if data, err := os.ReadFile(file); err != nil || string(data) != "preserve" {
 		t.Fatal("unknown bytes changed", err)

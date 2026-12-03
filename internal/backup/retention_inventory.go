@@ -13,34 +13,44 @@ import (
 func validateRetentionMetadata(ctx context.Context, db sqlReader, reviewsVersion int) error {
 	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(key AS BLOB))<=128 THEN key END,CASE WHEN length(CAST(value AS BLOB))<=4096 THEN value END FROM metadata WHERE key GLOB 'retention:*'`)
 	if err != nil {
-		return invalid()
+		return retentionMetadataError(ctx)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var key, value string
 		if rows.Scan(&key, &value) != nil {
-			return invalid()
+			return retentionMetadataError(ctx)
 		}
 		if key == "retention:last_pass" {
 			if !validRetentionReport(value) {
-				return invalid()
+				return retentionMetadataError(ctx)
 			}
 			continue
 		}
 		if reviewsVersion < 4 || !strings.HasPrefix(key, core.ReviewHistoryFloorPrefix) || len(key) == len(core.ReviewHistoryFloorPrefix) {
-			return invalid()
+			return retentionMetadataError(ctx)
 		}
 		floor, err := strconv.ParseInt(value, 10, 64)
 		if err != nil || floor < 1 || strconv.FormatInt(floor, 10) != value {
-			return invalid()
+			return retentionMetadataError(ctx)
 		}
 		// The review graph validator checks owner, floor snapshot, and the
 		// absence of gaps in the published history window in one transaction.
 	}
 	if rows.Err() != nil {
-		return invalid()
+		return retentionMetadataError(ctx)
+	}
+	if ctx.Err() != nil {
+		return unavailable()
 	}
 	return nil
+}
+
+func retentionMetadataError(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return unavailable()
+	}
+	return invalid()
 }
 
 func validRetentionReport(value string) bool {

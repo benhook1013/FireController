@@ -153,3 +153,41 @@ func TestManagedUnresolvedRetentionStopsGrowthOnlyAtBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedExactlyFullRetentionKeepsExistingAndRefusesGrowthDuringHold(t *testing.T) {
+	f, m := newManagedFixture(t, 24)
+	if reports := runManaged(t, m, 2); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+	status, err := ReadStatus(t.Context(), f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, err := bundleDiskBytes(t.Context(), status.LastSuccess.Path)
+	if err != nil || size < 1 {
+		t.Fatal(size, err)
+	}
+	if _, err := f.store.DB().Exec(`UPDATE managed_backup_bundles SET state='deleting' WHERE sequence=(SELECT min(sequence) FROM managed_backup_bundles)`); err != nil {
+		t.Fatal(err)
+	}
+	cfg := m.config
+	cfg.MaxBytes = size
+	m, err = NewManager(f.store, f.dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if keep, oversized, err := m.retentionCount(t.Context()); err != nil || keep != 1 || oversized {
+		t.Fatalf("exactly fitting keeper rejected: keep=%d oversized=%v err=%v", keep, oversized, err)
+	}
+	if err := m.admitSnapshotGrowth(t.Context()); err == nil {
+		t.Fatal("exactly exhausted byte budget admitted growth with outstanding custody")
+	}
+	cfg.MaxBytes++
+	m, err = NewManager(f.store, f.dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.admitSnapshotGrowth(t.Context()); err != nil {
+		t.Fatal("one byte of remaining budget should admit growth", err)
+	}
+}

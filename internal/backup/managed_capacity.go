@@ -11,48 +11,53 @@ import (
 // Count only this instance's registered copies. Stat sizes select a capacity
 // boundary; they never substitute for verified ownership and usable keepers.
 func (m *Manager) retentionCount(ctx context.Context) (int, bool, error) {
+	keep, oversized, _, err := m.retentionCapacity(ctx)
+	return keep, oversized, err
+}
+
+func (m *Manager) retentionCapacity(ctx context.Context) (int, bool, bool, error) {
 	budget := m.config.MaxBytes
 	if budget == 0 {
 		budget = DefaultMaxBytes
 	}
 	rows, err := m.store.DB().QueryContext(ctx, `SELECT id FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT ?`, m.config.Destination, m.store.InstanceID(), m.config.Keep)
 	if err != nil {
-		return 0, false, unavailable()
+		return 0, false, false, unavailable()
 	}
 	var ids []string
 	for rows.Next() {
 		var id string
 		if rows.Scan(&id) != nil {
 			rows.Close()
-			return 0, false, invalid()
+			return 0, false, false, invalid()
 		}
 		ids = append(ids, id)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return 0, false, unavailable()
+		return 0, false, false, unavailable()
 	}
 	var used int64
 	keep := 0
 	for _, id := range ids {
 		if !backupID.MatchString(id) {
-			return 0, false, invalid()
+			return 0, false, false, invalid()
 		}
 		size, err := bundleDiskBytes(ctx, filepath.Join(m.config.Destination, id))
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		if size > budget-used {
 			if keep == 0 {
-				return 1, true, nil
+				return 1, true, true, nil
 			} // Never delete the latest usable copy.
 			break
 		}
 		used += size
 		keep++
 	}
-	return keep, false, nil
+	return keep, false, used == budget, nil
 }
 
 func bundleDiskBytes(ctx context.Context, path string) (int64, error) {
@@ -95,7 +100,7 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 	if held == 0 {
 		return nil
 	}
-	keep, oversized, err := m.retentionCount(ctx)
+	keep, oversized, exhausted, err := m.retentionCapacity(ctx)
 	if err != nil {
 		return err
 	}
@@ -103,7 +108,7 @@ func (m *Manager) admitSnapshotGrowth(ctx context.Context) (result error) {
 	if err := m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1 OFFSET ?)`, m.config.Destination, m.store.InstanceID(), keep).Scan(&excess); err != nil {
 		return unavailable()
 	}
-	if oversized || excess != 0 {
+	if oversized || exhausted || excess != 0 {
 		return core.Fail("backup_retention_failed", "Snapshot deferred: unresolved retention custody and exhausted backup budget; existing backups are preserved.", 503)
 	}
 	return nil

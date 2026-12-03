@@ -12,7 +12,10 @@ import (
 
 func preflightConfigFixture(t *testing.T) (string, BatchConfig, Config) {
 	t.Helper()
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(root, "batch.json")
 	b := BatchConfig{Version: 1, StateDir: filepath.Join(root, "batch-state"), Configs: []string{filepath.Join(root, "provider.json")}, MinFreeBytes: 1}
 	c := Config{Version: 1, SourceRoot: filepath.Join(root, "source"), InstanceID: "instance_" + strings.Repeat("a", 32), StateDir: filepath.Join(root, "provider-state"), RcloneBinary: filepath.Join(root, "rclone"), RcloneConfig: filepath.Join(root, "credentials"), Remote: "remote:backups", Keep: 24, Timeout: "1h", MaxBundleBytes: 1 << 20}

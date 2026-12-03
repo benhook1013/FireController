@@ -262,7 +262,13 @@ func (c itemChanges) apply(f ItemFields) (ItemFields, error) {
 		f.Labels = slices.Clone(*c.Labels)
 	}
 	f.Labels = append(f.Labels, c.AddLabels...)
-	f.Labels = slices.DeleteFunc(f.Labels, func(l string) bool { return slices.Contains(c.RemoveLabels, l) })
+	if len(c.RemoveLabels) > 0 {
+		remove := make(map[string]struct{}, len(c.RemoveLabels))
+		for _, l := range c.RemoveLabels {
+			remove[l] = struct{}{}
+		}
+		f.Labels = slices.DeleteFunc(f.Labels, func(l string) bool { _, found := remove[l]; return found })
+	}
 	if c.RevisitWhen != nil {
 		f.RevisitWhen = *c.RevisitWhen
 	}
@@ -373,7 +379,7 @@ func changeLinks(store *core.Store) http.HandlerFunc {
 			return
 		}
 		if len(c.Add)+len(c.Remove) == 0 || len(c.Add) > maxLinks || len(c.Remove) > maxLinks {
-			core.WriteError(w, invalid("Supply 1-64 links to add and/or remove."))
+			core.WriteError(w, invalid("Supply at least one link change, with up to 64 additions and 64 removals."))
 			return
 		}
 		if c.ExpectedRevision != nil && *c.ExpectedRevision < 1 {
@@ -508,7 +514,9 @@ type batchRequest struct {
 }
 
 // batch declares milestones then items, in order, in one transaction. Each
-// record follows the single-record PUT rules, so reapplying a file is a no-op.
+// record follows the single-record PUT rules. Exact-key replay returns the original
+// receipt; fresh-key unguarded or identical create-only declarations converge.
+// A positive revision guard must still match on a fresh key.
 func batch(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scope, ok := scopeFor(store, w, r, "write")
@@ -521,7 +529,7 @@ func batch(store *core.Store) http.HandlerFunc {
 			return
 		}
 		if len(b.Items)+len(b.Milestones) == 0 || len(b.Items) > maxBatchItems || len(b.Milestones) > maxBatchMilestones {
-			core.WriteError(w, invalid("A batch holds 1-100 items and up to 20 milestones."))
+			core.WriteError(w, invalid("A batch requires at least one record and accepts up to 100 items and 20 milestones."))
 			return
 		}
 		milestones := make([]normalizedMilestone, 0, len(b.Milestones))
@@ -534,7 +542,7 @@ func batch(store *core.Store) http.HandlerFunc {
 			seen["m:"+m.Key] = true
 			n, err := milestoneDeclaration{m.ExpectedRevision, m.Milestone}.normalize(m.Key)
 			if err != nil {
-				core.WriteError(w, err)
+				core.WriteError(w, batchError(err, "milestone", m.Key))
 				return
 			}
 			milestones = append(milestones, n)
@@ -548,7 +556,7 @@ func batch(store *core.Store) http.HandlerFunc {
 			seen["i:"+i.Key] = true
 			n, err := itemDeclaration{i.ExpectedRevision, i.Item}.normalize(i.Key)
 			if err != nil {
-				core.WriteError(w, err)
+				core.WriteError(w, batchError(err, "item", i.Key))
 				return
 			}
 			items = append(items, n)
@@ -776,7 +784,7 @@ func getItem(store *core.Store) http.HandlerFunc {
 
 func listMilestones(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		scope, ok := scopeFor(store, w, r, "read", "state")
+		scope, ok := scopeFor(store, w, r, "read", "state", "cursor")
 		if !ok {
 			return
 		}
@@ -785,35 +793,45 @@ func listMilestones(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, invalid("state is open or closed."))
 			return
 		}
+		filter := "tracking.milestones:" + state
+		position, key, err := parseOrderCursor(store, scope, filter, r.URL.Query().Get("cursor"))
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		const limit = 200
+		const orderPosition = "COALESCE(json_extract(record_json,'$.position'),0)"
 		result := Page[MilestoneSummary]{Items: []MilestoneSummary{}}
-		err := store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			query := `SELECT key FROM tracking_milestones WHERE project_id=?`
 			args := []any{scope.ProjectID}
 			if state != "" {
 				query += ` AND state=?`
 				args = append(args, state)
 			}
-			// Milestones are few by design; the bounded list needs no cursor.
-			rows, err := tx.QueryContext(ctx, query+` ORDER BY COALESCE(json_extract(record_json,'$.position'),0),key LIMIT 201`, args...)
+			if position >= 0 {
+				query += " AND (" + orderPosition + ">? OR " + orderPosition + "=? AND key>?)"
+				args = append(args, position, position, key)
+			}
+			rows, err := tx.QueryContext(ctx, query+" ORDER BY "+orderPosition+",key LIMIT ?", append(args, limit+1)...)
 			if err != nil {
 				return err
 			}
 			var keys []string
 			for rows.Next() {
 				var k string
-				if err = rows.Scan(&k); err != nil {
+				if err := rows.Scan(&k); err != nil {
 					rows.Close()
 					return err
 				}
 				keys = append(keys, k)
 			}
 			rows.Close()
-			if err = rows.Err(); err != nil {
+			if err := rows.Err(); err != nil {
 				return err
 			}
-			positions := map[string]int64{}
-			if len(keys) > 200 {
-				keys, result.HasMore = keys[:200], true
+			if len(keys) > limit {
+				keys, result.HasMore = keys[:limit], true
 			}
 			for _, k := range keys {
 				m, exists, err := readMilestone(ctx, tx, scope.ProjectID, k)
@@ -824,10 +842,12 @@ func listMilestones(store *core.Store) http.HandlerFunc {
 				if err != nil {
 					return err
 				}
-				positions[k] = m.Position
 				result.Items = append(result.Items, MilestoneSummary{Key: m.Key, Title: m.Title, State: m.State, TargetDate: m.TargetDate, Revision: m.Revision, Counts: counts})
+				position, key = m.Position, m.Key
 			}
-			slices.SortStableFunc(result.Items, func(a, b MilestoneSummary) int { return int(positions[a.Key] - positions[b.Key]) })
+			if result.HasMore {
+				result.Cursor = store.Cursor(scope, filter, strconv.FormatInt(position, 10)+"/"+key)
+			}
 			return nil
 		})
 		respond(w, result, err, http.StatusOK)

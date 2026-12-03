@@ -81,7 +81,7 @@ func notFound() error {
 	return core.Fail("not_found", "The selected record is unavailable in this project.", 404)
 }
 func conflict(rev int64) error {
-	return &core.Error{Code: "revision_conflict", Message: "The record changed; reload it or omit expected_revision for a last-write-wins change.", Status: 409, Details: map[string]int64{"current_revision": rev}}
+	return &core.Error{Code: "revision_conflict", Message: "The record changed; reload it and retry with the current revision.", Status: 409, Details: map[string]int64{"current_revision": rev}}
 }
 
 func validKey(v string) bool    { return keyPattern.MatchString(v) }
@@ -146,17 +146,17 @@ func normalizeItem(f ItemFields) (ItemFields, error) {
 }
 
 func normalizeLabels(labels []string) ([]string, error) {
-	out := make([]string, 0, len(labels))
+	out := make([]string, 0, min(len(labels), maxLabels))
 	for _, l := range labels {
 		if !labelPattern.MatchString(l) {
 			return nil, invalid("Labels are 1-64 characters of letters, digits and ._:/+- starting with a letter or digit.")
 		}
 		if !slices.Contains(out, l) {
+			if len(out) == maxLabels {
+				return nil, invalid("An item holds at most 16 labels.")
+			}
 			out = append(out, l)
 		}
-	}
-	if len(out) > maxLabels {
-		return nil, invalid("An item holds at most 16 labels.")
 	}
 	slices.Sort(out)
 	return out, nil

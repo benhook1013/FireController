@@ -1,11 +1,9 @@
 package backup
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"testing"
 	"time"
 
@@ -33,55 +31,39 @@ func retainedIntegrityBundles(t *testing.T, m *Manager) []ownedBundle {
 	return bundles
 }
 
-func semanticValidationContext(t *testing.T) context.Context {
-	t.Helper()
-	base, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	return &retentionBoundaryContext{Context: base, cancel: cancel, boundary: func() bool {
-		var callers [32]uintptr
-		frames := runtime.CallersFrames(callers[:runtime.Callers(2, callers[:])])
-		for {
-			frame, more := frames.Next()
-			if frame.Function == "github.com/benhook1013/FireController/internal/backup.validateSnapshotContent" {
-				return true
-			}
-			if !more {
-				return false
-			}
-		}
-	}}
-}
-
-func TestManagedRetentionDoesNotRepeatRegisteredSemanticValidation(t *testing.T) {
-	_, m := newManagedFixture(t, 3)
-	if reports := runManaged(t, m, 3); len(reports) != 0 {
+func TestManagedRetentionRequiresKeeperCurrentRestoreValidation(t *testing.T) {
+	_, m := newManagedFixture(t, 2)
+	if reports := runManaged(t, m, 2); len(reports) != 0 {
 		t.Fatal(reports)
 	}
 	bundles := retainedIntegrityBundles(t, m)
-	cfg := m.config
-	cfg.Keep = 2
-	var err error
-	m, err = NewManager(m.store, m.dataDir, cfg)
+	keeper := filepath.Join(bundles[0].destination, bundles[0].id)
+	candidate := filepath.Join(bundles[1].destination, bundles[1].id)
+	mutateBundleSQL(t, keeper, `INSERT INTO metadata(key,value) VALUES('retention:last_pass','not a retained report')`)
+	manifest, err := inspectBundleIntegrity(t.Context(), keeper)
+	if err != nil {
+		t.Fatal("legacy keeper fixture must have valid physical integrity", err)
+	}
+	hash, err := manifestHash(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Deterministically exhaust the caller only if a redundant semantic SQL
-	// scan is entered. Real hashing, ownership checks and removal still run.
-	ctx := semanticValidationContext(t)
-	if err := m.retain(ctx); err != nil || ctx.Err() != nil {
-		t.Fatal("pruning repeated registered snapshot semantics", err, ctx.Err())
+	// Model an unchanged registered bundle from before retention report
+	// semantics were validated, rather than a replaced bundle.
+	if _, err := m.store.DB().Exec(`UPDATE managed_backup_bundles SET manifest_sha256=? WHERE id=?`, hash, bundles[0].id); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Lstat(filepath.Join(bundles[2].destination, bundles[2].id)); !os.IsNotExist(err) {
-		t.Fatal("excess verified bundle was not removed", err)
+	_, err = Inspect(t.Context(), keeper)
+	backupCode(t, err, "backup_invalid")
+	before := restoreTree(t, m.config.Destination)
+	m.config.Keep = 1
+	backupCode(t, m.retain(t.Context()), "backup_invalid")
+	if !reflect.DeepEqual(before, restoreTree(t, m.config.Destination)) ||
+		retentionBundleState(t, m, bundles[1]) != "retained" {
+		t.Fatal("invalid keeper changed managed history or the fallback copy")
 	}
-	for _, b := range bundles[:2] {
-		path := filepath.Join(b.destination, b.id)
-		if _, err := Inspect(t.Context(), path); err != nil {
-			t.Fatal("protected backup became invalid", err)
-		}
-		if _, err := Inspect(semanticValidationContext(t), path); err == nil {
-			t.Fatal("manual inspection skipped current semantic validation")
-		}
+	if _, err := Restore(t.Context(), candidate, filepath.Join(t.TempDir(), "fallback")); err != nil {
+		t.Fatal("older fallback was not restorable", err)
 	}
 }
 

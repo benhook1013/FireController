@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -323,9 +325,13 @@ func TestBatchIsAtomicAndReapplyable(t *testing.T) {
 	if len(out.Results) != 3 || out.Results[2].Outcome != "created" {
 		t.Fatalf("batch: %+v", out)
 	}
+	out = tracking.BatchReceipt{}
 	f.decode(f.call("POST", f.base()+"/batch", f.writer, doc), 200, &out)
-	for _, r := range out.Results {
-		if r.Outcome != "unchanged" {
+	if len(out.Results) != 3 {
+		t.Fatalf("missing ordered reapply receipts: %+v", out)
+	}
+	for i, r := range out.Results {
+		if r.Key != []string{"v1", "P", "P.1"}[i] || r.Revision != 1 || r.Outcome != "unchanged" {
 			t.Fatalf("reapply changed %+v", r)
 		}
 	}
@@ -378,4 +384,113 @@ func TestReviewRegressions(t *testing.T) {
 	f.receipt(f.call("PUT", f.base()+"/items/ONCE", f.writer, decl), 1, "unchanged")
 	f.code(f.call("PUT", f.base()+"/items/ONCE", f.writer, map[string]any{"expected_revision": 0, "item": map[string]any{"title": "Different"}}), 409, "revision_conflict")
 	f.snapshot()
+}
+
+func TestMilestoneListSignedContinuation(t *testing.T) {
+	f := setup(t)
+	for lo := 0; lo < 201; lo += 20 {
+		ms := make([]map[string]any, 0, 20)
+		for i := lo; i < min(lo+20, 201); i++ {
+			key := fmt.Sprintf("m-%03d", i)
+			ms = append(ms, map[string]any{"key": key, "milestone": map[string]any{"title": key, "position": i / 200}})
+		}
+		f.decode(f.call("POST", f.base()+"/batch", f.writer, map[string]any{"milestones": ms}), 200, nil)
+	}
+	var first, last tracking.Page[tracking.MilestoneSummary]
+	f.decode(f.call("GET", f.base()+"/milestones?state=open", f.reader, nil), 200, &first)
+	if len(first.Items) != 200 || first.Items[0].Key != "m-000" || first.Items[199].Key != "m-199" || !first.HasMore || first.Cursor == "" {
+		t.Fatalf("first milestone page: %d %v %q", len(first.Items), first.HasMore, first.Cursor)
+	}
+	cursor := "&cursor=" + url.QueryEscape(first.Cursor)
+	f.decode(f.call("GET", f.base()+"/milestones?state=open"+cursor, f.reader, nil), 200, &last)
+	if len(last.Items) != 1 || last.Items[0].Key != "m-200" || last.HasMore || last.Cursor != "" {
+		t.Fatalf("last milestone page: %+v", last)
+	}
+	if got := f.call("GET", f.base()+"/milestones?state=closed"+cursor, f.reader, nil); got.Code != 400 {
+		t.Fatalf("cursor crossed filter: %d %s", got.Code, got.Body)
+	}
+}
+
+func TestTrackingTypedDeclarationAndGuardedReplay(t *testing.T) {
+	f := setup(t)
+	put := func(fields tracking.ItemFields) *httptest.ResponseRecorder {
+		return f.call("PUT", f.base()+"/items/example", f.writer, map[string]any{"item": fields})
+	}
+	links := []tracking.Link{{Type: "url", Ref: "https://example.test/related", Role: "related"}}
+	f.receipt(put(tracking.ItemFields{Title: "Example", Links: links}), 1, "created")
+	f.receipt(put(tracking.ItemFields{Title: "Example"}), 1, "unchanged")
+	if len(f.item("example").Item.Links) != 1 {
+		t.Fatal("omitted links didn't retain links")
+	}
+	f.receipt(put(tracking.ItemFields{Title: "Example", Links: []tracking.Link{}, Labels: []string{}}), 2, "updated")
+	if len(f.item("example").Item.Links) != 0 {
+		t.Fatal("explicit empty links didn't clear links")
+	}
+	body := map[string]any{"items": []map[string]any{{"key": "example", "expected_revision": 2, "item": tracking.ItemFields{Title: "Updated"}}}}
+	f.decode(f.call("POST", f.base()+"/batch", f.writer, body), 200, nil)
+	f.code(f.call("POST", f.base()+"/batch", f.writer, body), 409, "revision_conflict")
+	bad := map[string]any{"items": []map[string]any{{"key": "bad-declaration", "item": tracking.ItemFields{}}}}
+	got := f.call("POST", f.base()+"/batch", f.writer, bad)
+	f.code(got, 400, "validation_failed")
+	if !strings.Contains(got.Body.String(), "item bad-declaration:") {
+		t.Fatalf("missing failing declaration identity: %s", got.Body)
+	}
+	f.snapshot()
+}
+
+func TestTrackingSnapshotDepthAndEmbeddedRevision(t *testing.T) {
+	f := setup(t)
+	for i := range 33 {
+		item := map[string]any{"title": fmt.Sprintf("Node %d", i)}
+		if i > 0 {
+			item["parent"] = fmt.Sprintf("n-%02d", i-1)
+		}
+		f.receipt(f.call("PUT", f.base()+fmt.Sprintf("/items/n-%02d", i), f.writer, map[string]any{"item": item}), 1, "created")
+	}
+	f.snapshot()
+	tooDeep := map[string]any{"item": map[string]any{"title": "Too deep", "parent": "n-32"}}
+	f.code(f.call("PUT", f.base()+"/items/n-33", f.writer, tooDeep), 400, "validation_failed")
+	// An imported retained snapshot can contain a coherent extra ancestor even
+	// though its SQL references and record histories are all structurally valid.
+	f.receipt(f.call("PUT", f.base()+"/items/extra", f.writer, map[string]any{"item": tracking.ItemFields{Title: "Extra root"}}), 1, "created")
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`UPDATE tracking_items SET parent_key='extra', record_json=json_set(record_json,'$.parent','extra') WHERE key='n-00'`,
+		`UPDATE tracking_item_history SET record_json=json_set(record_json,'$.parent','extra') WHERE item_key='n-00'`,
+	} {
+		if _, err := tx.ExecContext(t.Context(), query); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	err = tracking.ValidateSnapshot(t.Context(), tx)
+	tx.Rollback()
+	if err == nil {
+		t.Fatal("retained tree with 33 ancestors was accepted")
+	}
+	f.receipt(f.call("PATCH", f.base()+"/items/n-32", f.writer, map[string]any{"changes": map[string]any{"status": "done"}}), 2, "updated")
+	f.receipt(f.call("PUT", f.base()+"/milestones/history", f.writer, map[string]any{"milestone": map[string]any{"title": "Milestone"}}), 1, "created")
+	f.receipt(f.call("PATCH", f.base()+"/milestones/history", f.writer, map[string]any{"changes": map[string]any{"state": "closed"}}), 2, "updated")
+	f.snapshot()
+	for _, query := range []string{
+		`UPDATE tracking_item_history SET record_json=json_set(record_json,'$.revision',2) WHERE item_key='n-32' AND revision=1`,
+		`UPDATE tracking_milestone_history SET record_json=json_set(record_json,'$.revision',2) WHERE milestone_key='history' AND revision=1`,
+	} {
+		tx, err := f.store.DB().BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(t.Context(), query); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		err = tracking.ValidateSnapshot(t.Context(), tx)
+		tx.Rollback()
+		if err == nil {
+			t.Fatal("mismatched embedded revision accepted")
+		}
+	}
 }

@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"net/http"
 	"path/filepath"
 	"reflect"
@@ -76,4 +77,15 @@ func TestReviewRetentionInspectAndInactiveRestore(t *testing.T) {
 	if retained := generationRead(t, destination, `SELECT revision FROM review_snapshots ORDER BY revision`); !reflect.DeepEqual(retained, [][]any{{int64(2)}, {int64(3)}}) {
 		t.Fatal("unexpected restored history window", retained, snapshots)
 	}
+}
+
+func TestRetentionMetadataDistinguishesCancellationFromCorruption(t *testing.T) {
+	f := newRestoreFixture(t)
+	if _, err := f.store.DB().Exec(`INSERT INTO metadata(key,value) VALUES('retention:last_pass','invalid')`); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	backupCode(t, validateRetentionMetadata(cancelled, f.store.DB(), 0), "backup_unavailable")
+	backupCode(t, validateRetentionMetadata(t.Context(), f.store.DB(), 0), "backup_invalid")
 }

@@ -218,3 +218,47 @@ func TestIncompleteMaintenanceDestinationChangePreservesOldFiles(t *testing.T) {
 		t.Fatal(n, e)
 	}
 }
+
+func TestManagedResumesNilMaintenanceAfterSchedulerSettlesStartFailure(t *testing.T) {
+	f, m := newManagedFixture(t, 1)
+	if reports := runManaged(t, m, 1); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+	// Abort the maintenance-start update only, not the preceding successful
+	// registration or Run's ensuing scheduled-status settlement.
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TEMP TRIGGER fixture_refuse_retention_start BEFORE UPDATE ON main.managed_backup_state
+		WHEN json_extract(NEW.body_json,'$.status.state')='running'
+		AND json_extract(OLD.body_json,'$.status.last_attempt.state')='complete'
+		AND json_extract(NEW.body_json,'$.status.last_attempt.state')='complete'
+		AND json_type(NEW.body_json,'$.status.retention')='null'
+		BEGIN SELECT RAISE(ABORT,'fixture failed maintenance start'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reports := runManaged(t, m, 1); len(reports) != 1 {
+		t.Fatal("expected exactly the interrupted start", reports)
+	}
+	status, err := ReadStatus(t.Context(), f.dir)
+	if err != nil || status.State != "scheduled" || status.Retention != nil ||
+		status.LastAttempt == nil || status.LastAttempt.State != "complete" {
+		t.Fatal("fixture did not settle with pending maintenance", status, err)
+	}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DROP TRIGGER temp.fixture_refuse_retention_start`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	create := m.create
+	m.create = func(c context.Context, s *core.Store, d, p string) (createdBundle, error) {
+		if got := len(retainedIntegrityBundles(t, m)); got != 1 {
+			t.Fatal("created before pending maintenance was completed", got)
+		}
+		return create(c, s, d, p)
+	}
+	if reports := runManaged(t, m, 1); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+}

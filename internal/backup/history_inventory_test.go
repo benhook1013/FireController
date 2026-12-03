@@ -94,7 +94,7 @@ func TestHistoryInventoryV6RehashedSchemaViewsAndIndexesRefused(t *testing.T) {
 		{"extra-column", `ALTER TABLE review_run_versions ADD COLUMN ignored TEXT`},
 		{"missing-table", `DROP TABLE review_current_attempts`},
 		{"missing-run-order-table", `DROP TABLE review_current_run_order`},
-		{"missing-finding-text-table", `DROP VIEW review_findings; DROP TABLE review_finding_texts`},
+		{"missing-finding-text-table", `DROP TABLE review_finding_texts`},
 		{"missing-run-order-index", `DROP INDEX review_current_run_order_eligible`},
 		{"wrong-run-order-index", `DROP INDEX review_current_run_order_eligible; CREATE INDEX review_current_run_order_eligible ON review_current_run_order(project_id,pull_number,channel,run_order ASC) WHERE outcome='completed' AND finalized=1`},
 		{"wrong-run-order-predicate", `DROP INDEX review_current_run_order_eligible; CREATE INDEX review_current_run_order_eligible ON review_current_run_order(project_id,pull_number,channel,run_order DESC) WHERE outcome='completed'`},

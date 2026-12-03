@@ -342,6 +342,17 @@ func retentionSettledAfter(r *RetentionStatus, finished string) bool {
 	return aok && eok && !at.Before(end)
 }
 
+// Registration records a completed creation and clears retention in one
+// transaction. A failed maintenance-start write may leave exactly this state
+// even after Run settles the due time; nil is not proof that pruning finished.
+func maintenancePending(s Status, instance string) bool {
+	if s.Retention != nil {
+		return s.Retention.State != "complete"
+	}
+	return s.LastAttempt != nil && s.LastAttempt.State == "complete" &&
+		(s.LastAttempt.SourceInstanceID == "" || s.LastAttempt.SourceInstanceID == instance)
+}
+
 func (m *Manager) attempt(parent context.Context) error {
 	release, leaseErr := backupphase.Acquire(parent, m.phaseLease)
 	if leaseErr != nil {
@@ -358,7 +369,7 @@ func (m *Manager) attempt(parent context.Context) error {
 	if readErr != nil {
 		return readErr
 	}
-	if prior != nil && prior.SourceInstanceID == m.store.InstanceID() && prior.Status.Retention != nil && prior.Status.Retention.State != "complete" {
+	if prior != nil && prior.SourceInstanceID == m.store.InstanceID() && maintenancePending(prior.Status, m.store.InstanceID()) {
 		if prior.Status.LastAttempt == nil {
 			// Legacy retention-only history cannot be labelled as a running
 			// creation. With no owned files there is no maintenance to perform;

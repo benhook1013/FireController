@@ -41,17 +41,33 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 	var peak atomic.Int64
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	sample := func() {
-		out, e := exec.Command("du", "-s", "-B1", root).Output()
-		if e == nil {
-			fields := strings.Fields(string(out))
-			if len(fields) > 0 {
-				n, _ := strconv.ParseInt(fields[0], 10, 64)
-				for old := peak.Load(); n > old; old = peak.Load() {
-					if peak.CompareAndSwap(old, n) {
-						break
-					}
-				}
+	sample := func() error {
+		out, err := exec.Command("du", "-sk", root).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("du -sk: %w (%s)", err, out)
+		}
+		fields := strings.Fields(string(out))
+		if len(fields) == 0 {
+			return fmt.Errorf("du -sk returned no output")
+		}
+		n, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil || n < 0 || n > (1<<63-1)/1024 {
+			return fmt.Errorf("du -sk did not return a valid KiB count: %q", fields[0])
+		}
+		n *= 1024
+		for old := peak.Load(); n > old; old = peak.Load() {
+			if peak.CompareAndSwap(old, n) {
+				break
+			}
+		}
+		return nil
+	}
+	failures := make(chan error, 1)
+	sampleBackground := func() {
+		if err := sample(); err != nil {
+			select {
+			case failures <- err:
+			default:
 			}
 		}
 	}
@@ -62,14 +78,22 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 		for {
 			select {
 			case <-stop:
-				sample()
+				sampleBackground()
 				return
 			case <-tick.C:
-				sample()
+				sampleBackground()
 			}
 		}
 	}()
-	defer func() { close(stop); <-done }()
+	defer func() {
+		close(stop)
+		<-done
+		select {
+		case err := <-failures:
+			t.Error(err)
+		default:
+		}
+	}()
 	p := &batchPreparation{work: work}
 	archive := filepath.Join(root, "pending.tar.gz")
 	r, e := p.linkArchive(t.Context(), summary, archive, f.c)
@@ -90,6 +114,8 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	sample()
+	if err := sample(); err != nil {
+		t.Fatal(err)
+	}
 	t.Logf("captures=7926 payload=%d archive=%d sampled_allocated_staging_peak=%d interval=25ms; transient peak may be missed", int64(len(data))*7926, r.ArchiveBytes, peak.Load())
 }

@@ -35,7 +35,7 @@ func keys(ctx context.Context, tx *sql.Tx, table string) ([]recordKey, error) {
 	return out, rows.Err()
 }
 
-func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, key string, revision int64, current func(string) (string, error)) error {
+func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, key string, revision int64, current func(int64, string) (string, error)) error {
 	rows, err := tx.QueryContext(ctx, `SELECT revision,actor_id,created_at,`+recordColumn+` FROM `+table+` WHERE project_id=? AND `+column+`=? ORDER BY revision`, project, key)
 	if err != nil {
 		return err
@@ -52,7 +52,7 @@ func validateHistory(ctx context.Context, tx *sql.Tx, table, column, project, ke
 		if rev != want || actor == "" || !raw.Valid {
 			return unavailable()
 		}
-		stamp, err := current(raw.String)
+		stamp, err := current(rev, raw.String)
 		if err != nil || stamp != created {
 			return unavailable()
 		}
@@ -78,9 +78,9 @@ func validateMilestones(ctx context.Context, tx *sql.Tx) error {
 			return unavailable()
 		}
 		var last string
-		err = validateHistory(ctx, tx, "tracking_milestone_history", "milestone_key", k.project, k.key, m.Revision, func(raw string) (string, error) {
+		err = validateHistory(ctx, tx, "tracking_milestone_history", "milestone_key", k.project, k.key, m.Revision, func(rev int64, raw string) (string, error) {
 			h, err := decodeMilestone(raw)
-			if err != nil || h.Key != k.key || h.ProjectID != k.project || h.CreatedAt != m.CreatedAt {
+			if err != nil || h.Revision != rev || h.Key != k.key || h.ProjectID != k.project || h.CreatedAt != m.CreatedAt {
 				return "", unavailable()
 			}
 			last = raw
@@ -106,10 +106,15 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 		if err != nil || !ok {
 			return unavailable()
 		}
+		if item.Parent != "" {
+			if err := checkParentChain(ctx, tx, k.project, k.key, item.Parent, 0); err != nil {
+				return unavailable()
+			}
+		}
 		var last Item
-		err = validateHistory(ctx, tx, "tracking_item_history", "item_key", k.project, k.key, item.Revision, func(raw string) (string, error) {
+		err = validateHistory(ctx, tx, "tracking_item_history", "item_key", k.project, k.key, item.Revision, func(rev int64, raw string) (string, error) {
 			h, err := decodeItem(raw)
-			if err != nil || h.Key != k.key || h.ProjectID != k.project || h.CreatedAt != item.CreatedAt {
+			if err != nil || h.Revision != rev || h.Key != k.key || h.ProjectID != k.project || h.CreatedAt != item.CreatedAt {
 				return "", unavailable()
 			}
 			last = h
@@ -143,13 +148,8 @@ func validateItems(ctx context.Context, tx *sql.Tx) error {
 			return unavailable()
 		}
 	}
-	// Normal writes cannot create these, but a restored store must not carry a
-	// parent cycle, an over-deep tree or an item link to a missing item.
-	for _, k := range all {
-		if err := checkParent(ctx, tx, k.project, "\x00snapshot", k.key); err != nil {
-			return unavailable()
-		}
-	}
+	// The existing-item walk above applies the write depth limit without
+	// treating each item as the ancestor of a synthetic extra child.
 	var dangling int
 	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM tracking_item_links l WHERE l.target_type='item' AND NOT EXISTS(SELECT 1 FROM tracking_items i WHERE i.project_id=l.project_id AND i.key=l.target_ref)`).Scan(&dangling); err != nil {
 		return err

@@ -12,9 +12,18 @@ import (
 	"time"
 )
 
+func leaseRoot(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func leaseFile(t *testing.T) string {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), "phase.lock")
+	p := filepath.Join(leaseRoot(t), "phase.lock")
 	if e := os.WriteFile(p, nil, 0600); e != nil {
 		t.Fatal(e)
 	}
@@ -111,7 +120,7 @@ func TestLeaseRefusesReplaceableParent(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix directory custody")
 	}
-	dir := filepath.Join(t.TempDir(), "unsafe")
+	dir := filepath.Join(leaseRoot(t), "unsafe")
 	if e := os.Mkdir(dir, 0700); e != nil {
 		t.Fatal(e)
 	}
@@ -125,5 +134,11 @@ func TestLeaseRefusesReplaceableParent(t *testing.T) {
 	if r, e := Acquire(t.Context(), p); e == nil {
 		r()
 		t.Fatal("replaceable inode admitted")
+	}
+}
+
+func TestLeaseParentOwnerTrust(t *testing.T) {
+	if !trustedUID(0, 1300) || !trustedUID(1300, 1300) || trustedUID(1301, 1300) || trustedUID(1300, 0) {
+		t.Fatal("directory custody must trust only root and the service effective UID")
 	}
 }
