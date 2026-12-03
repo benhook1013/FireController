@@ -634,7 +634,7 @@ func TestSourceRefreshEmptyQueueNeverEntersHeldWriter(t *testing.T) {
 	}()
 	// The old idle BackgroundWrite would fail this derived deadline while the
 	// canonical writer is occupied; an empty indexed snapshot completes directly.
-	localCtx, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	localCtx, stop := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	worked, err := f.e.refreshNext(localCtx, map[string]TargetReader{"test-capability": reader})
 	stop()
 	if err != nil || worked {

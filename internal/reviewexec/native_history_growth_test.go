@@ -103,16 +103,17 @@ func TestNativeExecutionAfterTransferredHistoryGrowth(t *testing.T) {
 	var oldRuns, oldAttempts, oldNextRuns, oldNextAttempts []byte
 	var oldRunPage reviews.RunsResponse
 	var oldAttemptPage reviews.AttemptsResponse
-	for batch := 0; batch < 3; batch++ {
-		count := 50
-		if batch == 2 {
-			count = 1
-		}
+	// Keep cumulative growth above both history caps without turning this
+	// integration fixture into a maximum single-request write-budget test.
+	const recordsPerProducer = 101
+	const recordsPerBatch = 20
+	for start := 0; start < recordsPerProducer; start += recordsPerBatch {
+		end := min(start+recordsPerBatch, recordsPerProducer)
 		var groups []reviews.TransferGroup
 		for producer, channel := range []string{"cli", "hosted"} {
 			pull := projectionPull(2)
 			pull.Complete = false
-			for n := batch * 50; n < batch*50+count; n++ {
+			for n := start; n < end; n++ {
 				run := reviews.RunInput{SourceRunID: fmt.Sprintf("shared-growth-run-%03d", n), Channel: channel, HeadSHA: pull.HeadSHA, Scope: "prepared selected history", Outcome: "completed", Attributable: true, Complete: true, Finalized: true, StartedAt: "2026-01-01T00:00:00Z", FinishedAt: "2026-01-01T00:01:00.123456789Z", Found: 6}
 				for finding := 0; finding < 6; finding++ {
 					run.Findings = append(run.Findings, reviews.Finding{SourceFindingID: fmt.Sprintf("f-%d", finding), Title: "Retained source finding", Severity: "low", Disposition: "rejected"})
@@ -122,8 +123,8 @@ func TestNativeExecutionAfterTransferredHistoryGrowth(t *testing.T) {
 			}
 			groups = append(groups, reviews.TransferGroup{Source: fmt.Sprintf("original-producer-%d", producer), Pulls: []reviews.PullInput{pull}})
 		}
-		transferProjectionBatch(t, f, fmt.Sprintf("growth-batch-%d", batch), groups)
-		if batch == 0 {
+		transferProjectionBatch(t, f, fmt.Sprintf("growth-batch-%d", start), groups)
+		if start == 0 {
 			projectionRead(t, f, "/pulls/2", &old)
 			oldRuns = projectionRead(t, f, "/pulls/2/runs?snapshot="+old.SnapshotID, &oldRunPage)
 			oldAttempts = projectionRead(t, f, "/pulls/2/attempts?snapshot="+old.SnapshotID, &oldAttemptPage)
