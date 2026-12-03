@@ -180,6 +180,9 @@ func (a *api) createProject(w http.ResponseWriter, r *http.Request) {
 		if _, err = tx.ExecContext(ctx, "INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)", id, request.Name, identity.ID, identity.FullName); err != nil {
 			return nil, err
 		}
+		if _, err = core.AssignProjectHandle(ctx, tx, id, request.Name, ""); err != nil {
+			return nil, err
+		}
 		eventScope := scope
 		eventScope.ProjectID = id
 		if err = core.AppendEvent(ctx, tx, eventScope, "projects.created", id, 1, map[string]string{"id": id}); err != nil {
@@ -277,13 +280,14 @@ func (a *api) createWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := a.store.Mutate(r.Context(), scope, core.Mutation{Operation: "workers.create", Target: "workers", Key: k, Request: request}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		var exists int
-		err := tx.QueryRowContext(ctx, "SELECT 1 FROM workers WHERE project_id=? AND name=?", scope.ProjectID, request.Name).Scan(&exists)
-		if err == nil {
-			return nil, core.Fail("worker_already_configured", "A worker with this name already exists in the selected project.", 409)
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		var duplicate bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM workers w
+			WHERE w.project_id=? AND w.name=? AND NOT EXISTS(
+				SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id))`, scope.ProjectID, request.Name).Scan(&duplicate); err != nil {
 			return nil, err
+		}
+		if duplicate {
+			return nil, core.Fail("worker_already_configured", "An active worker with this name already exists in the selected project.", http.StatusConflict)
 		}
 		id := core.NewID("worker")
 		if _, err = tx.ExecContext(ctx, "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", scope.ProjectID, id, request.Name); err != nil {

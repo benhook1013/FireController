@@ -726,3 +726,65 @@ func TestCanceledCallbacksAndRealStorageFailureStayDistinct(t *testing.T) {
 	_, err = f.store.Mutate(context.Background(), scope, mutation, func(context.Context, *sql.Tx) (any, error) { return nil, sql.ErrTxDone })
 	assert(err, "storage_unavailable", 500)
 }
+
+func TestProjectCreationAssignsCanonicalHandleInSameMutation(t *testing.T) {
+	f := setup(t)
+	const body = `{"name":"Release Tools","repository":"owner/one"}`
+	path := "/api/v1/projects"
+	const key = "canonical-project-handle"
+	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_project_event BEFORE INSERT ON events WHEN NEW.event_type='projects.created' BEGIN SELECT RAISE(ABORT,'synthetic project event failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	require(t, request(f.handler, "POST", path, f.admin, key, "", body), 500)
+	if count(t, f.store, "projects") != 0 || count(t, f.store, "project_handles") != 0 {
+		t.Fatal("failed project mutation did not roll back its rows")
+	}
+	if _, err := f.store.DB().Exec(`DROP TRIGGER fail_project_event`); err != nil {
+		t.Fatal(err)
+	}
+	first := request(f.handler, "POST", path, f.admin, key, "", body)
+	id := require(t, first, 200)["id"].(string)
+	var handle string
+	if err := f.store.DB().QueryRow(`SELECT handle FROM project_handles WHERE project_id=?`, id).Scan(&handle); err != nil || handle != "release-tools" {
+		t.Fatal("new project did not receive its canonical handle", handle, err)
+	}
+	f.offline.Store(true)
+	replay := request(f.handler, "POST", path, f.admin, key, "", body)
+	if replay.Code != 200 || replay.Body.String() != first.Body.String() || count(t, f.store, "project_handles") != 1 {
+		t.Fatal("exact project creation replay changed handle or receipt", replay.Code, replay.Body.String())
+	}
+}
+
+func TestWorkerCreationReusesOnlyRetiredNames(t *testing.T) {
+	f, project, actor, target := retirementFixture(t)
+	path := "/api/v1/projects/" + project + "/workers"
+	writer := "worker-name-reuse-writer"
+	f.grant(t, project, writer, true)
+	const body = `{"name":"Retiring"}`
+	create := func(key string) *httptest.ResponseRecorder {
+		return request(f.handler, "POST", path, writer, key, actor, body)
+	}
+	checkConflict := func(key string) {
+		t.Helper()
+		got := require(t, create(key), 409)
+		if got["error"].(map[string]any)["code"] != "worker_already_configured" {
+			t.Fatal("wrong active-name conflict", got)
+		}
+	}
+	checkConflict("original-active")
+	require(t, request(f.handler, "POST", path+"/"+target+"/retire", writer, "retire-original", actor, `{}`), 200)
+	first := create("create-replacement")
+	id := require(t, first, 200)["id"].(string)
+	if id == target || id == "" {
+		t.Fatal("replacement must receive a different retained worker identity", id)
+	}
+	replay := create("create-replacement")
+	if replay.Code != 200 || replay.Body.String() != first.Body.String() {
+		t.Fatal("exact replacement replay changed receipt", replay.Code, replay.Body.String())
+	}
+	checkConflict("replacement-active")
+	var total, retired int
+	if err := f.store.DB().QueryRow(`SELECT count(*),count(r.worker_id) FROM workers w LEFT JOIN worker_retirements r ON r.project_id=w.project_id AND r.worker_id=w.id WHERE w.project_id=? AND w.name=?`, project, "Retiring").Scan(&total, &retired); err != nil || total != 2 || retired != 1 {
+		t.Fatal("worker identities were not retained independently", total, retired, err)
+	}
+}
