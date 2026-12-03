@@ -444,22 +444,41 @@ func TestMultiProjectConnectorRejectsNonConnectorAndMalformedBearers(t *testing.
 	multiConnectorBind(t, s, 0)
 	multiConnectorExec(t, s, `INSERT INTO credentials VALUES('ordinary','ordinary-principal',?,0,0),('admin','admin-principal',?,1,0)`, tokenHash("synthetic-ordinary-token"), tokenHash("synthetic-admin-token"))
 	multiConnectorExec(t, s, `INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('ordinary','project-00',1,1)`)
-	for _, headers := range [][]string{
-		nil, {"Bearer missing-token"}, {"Bearer"}, {"Basic " + multiConnectorToken},
-		{"Bearer " + multiConnectorToken, "Bearer " + multiConnectorToken},
-		{"Bearer " + multiConnectorToken + ","}, {"Bearer " + multiConnectorToken + " "},
-		{"Bearer synthetic-ordinary-token"}, {"Bearer synthetic-admin-token"},
+	// Model an opaque hash from a retained store. If the connector accidentally
+	// skips its grammar check, the malformed presentation is not rejected merely
+	// because its hash has no corresponding usable binding.
+	commaToken := multiConnectorToken + ","
+	multiConnectorExec(t, s, `INSERT INTO credentials VALUES('comma','comma-principal',?,0,0)`, tokenHash(commaToken))
+	multiConnectorExec(t, s, `INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('comma','project-00',1,1)`)
+	multiConnectorExec(t, s, `INSERT INTO connector_credentials(credential_id,project_id,worker_id) VALUES('comma','project-00','worker')`)
+
+	bearer := "Bearer " + multiConnectorToken
+	for _, tc := range []struct {
+		name    string
+		headers []string
+	}{
+		{"missing header", nil},
+		{"unknown credential", []string{"Bearer missing-token"}},
+		{"empty credential", []string{"Bearer"}},
+		{"wrong scheme", []string{"Basic " + multiConnectorToken}},
+		{"duplicate Authorization fields", []string{bearer, bearer}},
+		{"comma in retained credential", []string{"Bearer " + commaToken}},
+		{"trailing space", []string{bearer + " "}},
+		{"ordinary credential", []string{"Bearer synthetic-ordinary-token"}},
+		{"administrator credential", []string{"Bearer synthetic-admin-token"}},
 	} {
-		r := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-		for _, header := range headers {
-			r.Header.Add("Authorization", header)
-		}
-		access, token, err := s.AuthenticateConnector(r)
-		receiptCode(t, err, "unauthorized")
-		var failure *Error
-		if !errors.As(err, &failure) || !failure.bearerChallenge || token != "" || len(access.Bindings) != 0 {
-			t.Fatal("invalid connector did not fail closed with a bearer challenge")
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			for _, header := range tc.headers {
+				r.Header.Add("Authorization", header)
+			}
+			access, token, err := s.AuthenticateConnector(r)
+			var failure *Error
+			if !errors.As(err, &failure) || failure.Code != "unauthorized" || failure.Status != http.StatusUnauthorized ||
+				!failure.bearerChallenge || token != "" || len(access.Bindings) != 0 {
+				t.Fatal("invalid connector did not fail closed with a bearer challenge")
+			}
+		})
 	}
 	for _, scheme := range []string{"Bearer", "bearer", "bEaReR"} {
 		r := httptest.NewRequest(http.MethodPost, "/mcp", nil)
