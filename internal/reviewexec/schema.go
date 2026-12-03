@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"github.com/benhook1013/FireController/internal/adoptionholds"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 func EnsureSchema(ctx context.Context, store *core.Store) error {
@@ -52,7 +53,18 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		`ALTER TABLE review_execution_reservations_next RENAME TO review_execution_reservations`,
 		`CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli'`,
 		`CREATE UNIQUE INDEX review_reservations_hosted_account_repository ON review_execution_reservations(provider,account,repository_id,action_class) WHERE action_class='hosted'`,
+	}, {
+		`ALTER TABLE review_execution_reservations ADD COLUMN execution_ended_at TEXT NOT NULL DEFAULT ''`,
+		`DROP INDEX review_reservations_cli_account`,
+		`CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli' AND execution_ended_at=''`,
+	}, {
+		// Parallel CLI runs are bounded by admission accounting, not one slot.
+		`DROP INDEX review_reservations_cli_account`,
+		`CREATE INDEX review_reservations_cli_live ON review_execution_reservations(provider,account) WHERE action_class='cli' AND execution_ended_at=''`,
 	}}, backfillExecutionSchema); err != nil {
+		return err
+	}
+	if err := store.EnsureSchema(ctx, "review_source_refusals", []string{`ALTER TABLE review_execution_transitions ADD COLUMN source_refusal_json TEXT NOT NULL DEFAULT 'null' CHECK(length(CAST(source_refusal_json AS BLOB))<=512)`}, []string{`SELECT 1 /* source-refusal format: unavailable parent facts */`}, []string{`SELECT 1 /* source-refusal format: unfinished predecessor cause */`}, []string{`SELECT 1 /* source-refusal format: selected parent mismatch */`}); err != nil {
 		return err
 	}
 	// Index maintenance has its own version so newer execution-table
@@ -94,7 +106,25 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err := EnsureSelectionSchema(ctx, store); err != nil {
 		return err
 	}
-	return EnsureFrontSchema(ctx, store)
+	if err := EnsureFrontSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := sourceRetrySchema(ctx, store); err != nil {
+		return err
+	}
+	if err := ensureIntentRebindingSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := store.EnsureSchema(ctx, "review_queue_priority", []string{reviews.QueuePrioritySchema}); err != nil {
+		return err
+	}
+	if err := EnsureSchedulingSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := ensureDecisionHistorySchema(ctx, store); err != nil {
+		return err
+	}
+	return hostedContinuationSchema(ctx, store)
 }
 
 // Execution migration nine rebuilds attempts independently of the comparison
@@ -109,11 +139,7 @@ func backfillExecutionSchema(ctx context.Context, conn *sql.Conn) error {
 		return err
 	}
 	if comparisonExists {
-		for _, statement := range comparisonAttemptTriggerRepairSQL() {
-			if _, err := conn.ExecContext(ctx, statement); err != nil {
-				return err
-			}
-		}
+		return ensureComparisonAttemptTriggersTx(ctx, conn)
 	}
 	return nil
 }
