@@ -3,10 +3,12 @@ package reviewruntime
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -18,19 +20,23 @@ import (
 // CLIDriver composes one trusted operator capability. Runtime ownership of its
 // concrete manager, runner, engine and store is established by the caller.
 type CLIDriver struct {
-	store       *core.Store
-	engine      *reviewexec.Engine
-	capability  OperatorCapability
-	manager     *reviewworkspace.Manager
-	captures    *CaptureStore
-	exhaustions *CLIExhaustionStore
-	reader      reviewexec.TargetReader
-	fetch       func(context.Context, int64, string, string, string, string) error
-	verify      func(context.Context, reviewworkspace.Workspace) error
-	usage       func(context.Context, reviewworkspace.Workspace, string, string) (reviewprocess.Usage, error)
-	review      func(context.Context, reviewworkspace.Workspace) (reviewprocess.Capture, error)
-	mu          sync.Mutex
-	prepared    map[string]*cliPrepared
+	store             *core.Store
+	engine            *reviewexec.Engine
+	capability        OperatorCapability
+	manager           *reviewworkspace.Manager
+	captures          *CaptureStore
+	exhaustions       *CLIExhaustionStore
+	reader            reviewexec.TargetReader
+	fetch             func(context.Context, int64, string, string, string, string) error
+	verify            func(context.Context, reviewworkspace.Workspace) error
+	usage             func(context.Context, reviewworkspace.Workspace, string, string) (reviewprocess.Usage, error)
+	review            func(context.Context, reviewworkspace.Workspace) (reviewprocess.Capture, error)
+	mu                sync.Mutex
+	prepared          map[string]*cliPrepared
+	rawRecoveryCursor string
+	restartCursor     string
+	recovering        atomic.Bool
+	recoveryWait      func(context.Context, time.Duration) error
 }
 
 func (*CLIDriver) String() string     { return "CLIDriver{private}" }
@@ -123,7 +129,7 @@ func (d *CLIDriver) Prepare(ctx context.Context, operation reviewexec.Operation,
 	reads := newSourceReads(d.reader)
 	plan, _, err := resolveReviewSource(ctx, d.engine, reads, current.RepositoryID, current.Configuration, current.Operation)
 	if err != nil {
-		return preparation, err
+		return preparation, sourceResolutionError(err)
 	}
 	workspace, changedFiles, err := prepareReviewWorkspace(ctx, d.fetch, d.verify, d.manager, d.capability.GitHubCredential(), current, plan, attempt.ID)
 	if err != nil {
@@ -223,6 +229,13 @@ func (d *CLIDriver) Dispatch(ctx context.Context, operation reviewexec.Operation
 	started := time.Now().UTC()
 	capture, executionErr := d.review(ctx, prepared.workspace)
 	finished := time.Now().UTC()
+	if capture.Started && capture.Exited {
+		exitCtx, exitCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if err := d.engine.RecordCLIProcessExit(exitCtx, operation.ProjectID, attempt.ID, finished); err != nil {
+			slog.WarnContext(exitCtx, "CLI process exited but execution capacity release could not be retained", "attempt_id", attempt.ID)
+		}
+		exitCancel()
+	}
 	possibleStart := capture.Started
 	var processFailure *reviewprocess.Error
 	if errors.As(executionErr, &processFailure) && processFailure.OutcomeUnknown {
