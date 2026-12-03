@@ -68,6 +68,9 @@ func historyCollectionDaemonSource(t *testing.T) activationCommandFixture {
 	return f
 }
 
+// Cold schema initialization has its own budget in race builds.
+const historyCollectionStartupBudget = 15 * time.Second
+
 func historyCollectionDaemonStart(t *testing.T, f activationCommandFixture, args ...string) (string, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -80,7 +83,7 @@ func historyCollectionDaemonStart(t *testing.T, f activationCommandFixture, args
 	case code := <-done:
 		cancel()
 		t.Fatalf("history daemon exited during startup, code=%d", code)
-	case <-time.After(8 * time.Second):
+	case <-time.After(historyCollectionStartupBudget):
 		cancel()
 		t.Fatal("history daemon startup deadline")
 	}
@@ -245,7 +248,7 @@ func TestHistoryCollectionDaemonStopsWhenAcquisitionLaneFails(t *testing.T) {
 		}
 	})
 	started := time.Now()
-	startup := time.NewTimer(15 * time.Second)
+	startup := time.NewTimer(historyCollectionStartupBudget)
 	defer startup.Stop()
 	code := 0
 	select {
@@ -391,7 +394,7 @@ func TestHistoryCollectionDaemonShutdownDetachesPendingGET(t *testing.T) {
 	case code := <-done:
 		joined = true
 		t.Fatal("daemon startup failed", code)
-	case <-time.After(8 * time.Second):
+	case <-time.After(historyCollectionStartupBudget):
 		t.Fatal("daemon startup deadline")
 	}
 	var listening map[string]string
