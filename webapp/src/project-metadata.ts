@@ -19,11 +19,14 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
     add('reviews', 'current'); add('reviews', 'policy-assessment');
   }
   for (const { event_type: type, resource_id: id } of items) {
-    if (type.startsWith('map.')) {
+    if (type === 'coordination.imported') {
+      // Import emits a single project notification, not one event per retained record.
+      for (const domain of ['jobs', 'job', 'checklist-current', 'checklist-history', 'checkpoint-latest', 'checkpoints', 'job-updates']) add(domain);
+    } else if (type.startsWith('map.')) {
       add('map'); add('map-entry', id); add('map-history', id);
       // An entry rename/archive affects recorded references in current views.
       add('job-workstream');
-    } else if (type === 'job.created' || type === 'job.updated') {
+    } else if (type === 'job.created' || type === 'job.updated' || type === 'job.summary_replaced') {
       add('jobs'); add('job', id);
       // Captured revision labels must be compared with the new job revision.
       add('checklist-current', id); add('checkpoint-latest', id);
@@ -39,7 +42,7 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
       add('job-updates');
     } else if (type === 'job.checklist_replaced') {
       add('checklist-current', id); add('checklist-history', id);
-    } else if (type === 'workers.created' || type === 'workers.retired') {
+    } else if (type === 'workers.created' || type === 'workers.retired' || type === 'workers.renamed') {
       add('workers'); add('worker', id);
     } else if (type === 'worker.pause_changed') {
       add('worker-pause', id); add('worker-pause-history', id);
