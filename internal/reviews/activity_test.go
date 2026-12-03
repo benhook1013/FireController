@@ -302,6 +302,39 @@ func TestActivityIndexMigrationAndScopedSeeks(t *testing.T) {
 	}
 }
 
+type activityIndexQueryCounter struct {
+	HistoryQuery
+	pointReads int
+}
+
+func (c *activityIndexQueryCounter) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	c.pointReads++
+	return c.HistoryQuery.QueryRowContext(ctx, query, args...)
+}
+
+func TestActivityIndexChecksBoundedBatchesAndFinalPartialBatch(t *testing.T) {
+	f := newAPIFixture(t)
+	p := nativePull(7)
+	for i := 0; i < 65; i++ {
+		p.Runs = append(p.Runs, activityTestRun(fmt.Sprintf("batch-%03d", i), "hosted", "2025-11-02T04:15:00.000000001Z"))
+	}
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{p}), "activity-index-batches")
+	q := &activityIndexQueryCounter{HistoryQuery: f.store.DB()}
+	if err := ValidateActivityIndex(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	if q.pointReads != 3 {
+		t.Fatalf("expected two exact batches and one total count; got %d point queries", q.pointReads)
+	}
+	if _, err := f.store.DB().Exec(`UPDATE review_activity_current SET finish_nanos=0
+ WHERE identity=(SELECT max(identity) FROM review_activity_current)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateActivityIndex(t.Context(), f.store.DB()); err == nil {
+		t.Fatal("a valid-looking altered projection row passed verification")
+	}
+}
+
 func TestActivityIndexMovesCurrentCountsWithoutRewritingHistory(t *testing.T) {
 	f := newAPIFixture(t)
 	pull := nativePull(8)

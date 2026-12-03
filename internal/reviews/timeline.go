@@ -151,6 +151,8 @@ func serveTimelineRuns(w http.ResponseWriter, r *http.Request, store *core.Store
 			if err := attachRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Items); err != nil {
 				return err
 			}
+		} else if err := attachCurrentFindings(ctx, tx, scope.ProjectID, meta.SnapshotID, true, response.Items); err != nil {
+			return err
 		}
 		return enrichTimelineSeverity(ctx, tx, scope.ProjectID, meta.SnapshotID, number, response.Items)
 	})
@@ -251,7 +253,6 @@ func enrichTimelineSeverity(ctx context.Context, tx *sql.Tx, project, snapshot s
 	defer rows.Close()
 	totals := make([]int64, len(items))
 	accepted := make([]int64, len(items))
-	undecided := make([]int64, len(items))
 	buckets := make([]AcceptedSeverity, len(items))
 	for rows.Next() {
 		var id, severity, disposition string
@@ -261,9 +262,6 @@ func enrichTimelineSeverity(ctx context.Context, tx *sql.Tx, project, snapshot s
 		}
 		i := index[id]
 		totals[i]++
-		if disposition == "unadjudicated" {
-			undecided[i]++
-		}
 		if disposition != "accepted" {
 			continue
 		}
@@ -290,9 +288,6 @@ func enrichTimelineSeverity(ctx context.Context, tx *sql.Tx, project, snapshot s
 	}
 	for i := range items {
 		partial := isPartialCLIResult(items[i])
-		if partial {
-			items[i].RetainedUndecided = &undecided[i]
-		}
 		// A partial run can reconcile all recorded accepted findings even if
 		// the provider reported additional findings that were never retained.
 		if (partial || items[i].Complete && totals[i] == items[i].Found) && accepted[i] == items[i].Accepted {

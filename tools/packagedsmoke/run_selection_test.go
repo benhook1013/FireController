@@ -393,6 +393,10 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	daemon.stop(t)
 	firstObserver.awaitCancelled(t, ctx)
 	beforeRestart := readUpgradeState(t, ctx, data)
+	if initial.counts["review_activity_current"] != 0 || beforeRestart.counts["review_activity_current"] != 1 {
+		t.Fatal("selection did not index exactly its one held attempt")
+	}
+	assertRunSelectionActivity(t, ctx, data, project, selected.Operation.AttemptID)
 	if notice := readRunSelectionStoppedNotice(t, ctx, data, project, worker, selected.Operation.ID); notice != originalNotice {
 		t.Fatal("reads, exact replay or lost-output recovery changed the original stopped notice")
 	}
@@ -509,7 +513,7 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	for _, name := range []string{"inbox_conversations", "inbox_messages", "inbox_recipient_state"} {
 		changed[name] = true
 	}
-	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order"} {
+	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order", "review_activity_current"} {
 		changed[name] = true
 	}
 	for name, h := range initial.tables {
@@ -547,6 +551,30 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 type runSelectionStoppedNotice struct {
 	messageID, conversationID, messageAt, eventAt, actor, payload string
 	messageSequence, eventSequence                                int64
+}
+
+// The deliberate source hold updates the canonical activity projection, not
+// the undated totals or captured/finalized review history.
+func assertRunSelectionActivity(t *testing.T, ctx context.Context, data, project, attempt string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal("selection activity snapshot unavailable")
+	}
+	defer db.Close()
+	if err = reviews.ValidateActivityIndex(ctx, db); err != nil {
+		t.Fatal("selection retained an invalid activity projection", err)
+	}
+	var count int
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM review_activity_current
+ WHERE project_id=? AND kind='attempt' AND source='native-executor' AND identity=? AND pull_number=3
+ AND channel='cli' AND classification='held' AND finish_seconds IS NOT NULL AND finish_nanos IS NOT NULL`, project, attempt).Scan(&count)
+	if err != nil || attempt == "" || count != 1 {
+		t.Fatal("selection did not index its exact dated CLI hold", err)
+	}
 }
 
 func readRunSelectionStoppedNotice(t *testing.T, ctx context.Context, data, project, worker, operation string) runSelectionStoppedNotice {
