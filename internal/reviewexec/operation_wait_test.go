@@ -496,3 +496,39 @@ func TestOperationHTTPLifecycleCancellationDetachesPostAndGetWaits(t *testing.T)
 		}
 	})
 }
+
+func TestReviewOperationWaitPreferencePreservesRouteContract(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers []string
+		want    int
+		invalid bool
+	}{
+		{name: "default", want: 300},
+		{name: "explicit zero", headers: []string{"wait=0"}},
+		{name: "maximum", headers: []string{"wait=900"}, want: 900},
+		{name: "over maximum", headers: []string{"wait=901"}, invalid: true},
+		{name: "leading zero", headers: []string{"wait=01"}, invalid: true},
+		{name: "plus sign", headers: []string{"wait=+1"}, invalid: true},
+		{name: "duplicate", headers: []string{"wait=1", "wait=1"}, invalid: true},
+		{name: "comma list", headers: []string{"wait=1, wait=2"}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			for _, header := range tc.headers {
+				r.Header.Add("Prefer", header)
+			}
+			got, err := operationPreference(r, 300)
+			if tc.invalid {
+				var failure *core.Error
+				if !errors.As(err, &failure) || failure.Status != http.StatusBadRequest || failure.Code != "validation_failed" || failure.Message != "Use valid bounded review execution fields." {
+					t.Fatalf("wrong route error: %#v", err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("wait=%d error=%v; want %d", got, err, tc.want)
+			}
+		})
+	}
+}

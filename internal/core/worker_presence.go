@@ -266,19 +266,14 @@ func ValidateWorkerPresenceIDs(ids []string) error {
 }
 
 // ReadWorkerPresence resolves all requested memberships in one bounded query
-// inside one current-authorized read snapshot, after sampling ephemeral data.
+// inside one current-authorized read snapshot, then samples ephemeral data.
 func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []string) (WorkerPresence, error) {
 	if err := ValidateWorkerPresenceIDs(ids); err != nil {
 		return WorkerPresence{}, err
 	}
 	ids = append([]string(nil), ids...)
-	// The eventual authorization must cover the instant sampled. Release the
-	// tracker lock before requesting database admission.
-	result, err := s.sampleWorkerPresence(scope.ProjectID, ids)
-	if err != nil {
-		return WorkerPresence{}, err
-	}
-	err = s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+	var result WorkerPresence
+	err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
 		args := make([]any, 1, len(ids)+1)
 		args[0] = scope.ProjectID
 		for _, id := range ids {
@@ -303,7 +298,14 @@ func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []strin
 		if count != len(ids) {
 			return Fail("not_found", "A selected worker is unavailable in this project.", 404)
 		}
-		return nil
+		// Authorization and membership are established in this snapshot.
+		// Finish all SQL before taking the short-lived tracker lock.
+		if err := rows.Close(); err != nil {
+			return storageError(err)
+		}
+		view, err := s.sampleWorkerPresence(scope.ProjectID, ids)
+		result = view
+		return err
 	})
 	if err != nil {
 		return WorkerPresence{}, err
