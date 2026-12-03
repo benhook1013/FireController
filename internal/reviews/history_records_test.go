@@ -16,7 +16,7 @@ func TestHistoryRunDetailsVersionTogetherWithoutCopyingUnrelatedRecords(t *testi
 	run := RunInput{SourceRunID: "external-run", Channel: "cli", HeadSHA: "head", Scope: "full", Outcome: "completed", Complete: true, Attributable: true, Found: 1, Findings: []Finding{{SourceFindingID: "finding-1", Title: "Original title", Detail: "Original body", Disposition: "unadjudicated"}}}
 	first := historyWriterSnapshot(t, tx, f.project, 1)
 	one := newHistorySnapshotWrite(f.project, 1)
-	if err := one.pull(t.Context(), tx, 7, 0, []any{"Owning PR", "open", "head", "main", "base", "unknown", "unknown", false, 0, 0, "[]", "[]", "{}"}); err != nil {
+	if err := one.pull(t.Context(), tx, 7, 0, []any{"Owning PR", "open", "head", "main", "base", "unknown", "unknown", false, 0, 0, "[]", "[]", "{}", int64(1)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := one.run(t.Context(), tx, "imported", 7, 0, run); err != nil {
@@ -63,8 +63,48 @@ func TestHistoryRunDetailsVersionTogetherWithoutCopyingUnrelatedRecords(t *testi
 	if original != "" || corrected != run.Findings[0].DecisionReason {
 		t.Fatal("new decision overwrote retained detail")
 	}
+	// A decision-only version reuses the stored text instead of copying it.
+	historyFindingTextRows(t, tx, "Original body:1")
+	// Re-observed text gets its own row; the older version keeps its text.
+	fourth := historyWriterSnapshot(t, tx, f.project, 4)
+	four := newHistorySnapshotWrite(f.project, 4)
+	run.Findings[0].Detail = "Edited body"
+	if err := four.run(t.Context(), tx, "imported", 7, 1, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := four.applyCurrent(t.Context(), tx, fourth, 3); err != nil {
+		t.Fatal(err)
+	}
+	historyFindingTextRows(t, tx, "Original body:1", "Edited body:4")
+	for revision, want := range map[int]string{1: "Original body", 3: "Original body", 4: "Edited body"} {
+		var detail string
+		if err := tx.QueryRowContext(t.Context(), "SELECT t.detail FROM review_finding_versions f"+historyFindingTextJoin+" WHERE f.run_version_revision=?", revision).Scan(&detail); err != nil || detail != want {
+			t.Fatal("version lost its own text", revision, detail, err)
+		}
+	}
 	if err := ValidateHistoryReferences(t.Context(), tx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func historyFindingTextRows(t *testing.T, q HistoryQuery, want ...string) {
+	t.Helper()
+	rows, err := q.QueryContext(t.Context(), "SELECT detail,text_revision FROM review_finding_texts ORDER BY text_revision")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var detail string
+		var revision int
+		if err := rows.Scan(&detail, &revision); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, fmt.Sprintf("%s:%d", detail, revision))
+	}
+	if rows.Err() != nil || strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatal("stored finding texts", got, rows.Err())
 	}
 }
 
@@ -75,7 +115,7 @@ func TestHistoryRecordIdentitiesSurviveOmissionAndCannotBeRebound(t *testing.T) 
 	attempt := Attempt{SourceAttemptID: "same-id", Channel: "cli", HeadSHA: "old-head", State: "completed", TriggerID: "trigger-1"}
 	first := historyWriterSnapshot(t, tx, f.project, 1)
 	one := newHistorySnapshotWrite(f.project, 1)
-	if err := one.pull(t.Context(), tx, 7, 0, []any{"Owning PR", "open", "head", "main", "base", "unknown", "unknown", false, 0, 0, "[]", "[]", "{}"}); err != nil {
+	if err := one.pull(t.Context(), tx, 7, 0, []any{"Owning PR", "open", "head", "main", "base", "unknown", "unknown", false, 0, 0, "[]", "[]", "{}", int64(1)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := one.run(t.Context(), tx, "first-producer", 7, 0, run); err != nil {
