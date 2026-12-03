@@ -35,6 +35,8 @@ type historySnapshotWrite struct {
 	// counts, including unchanged records and excluding omitted membership.
 	replacementTotals map[int64]summaryTotals
 	reads             *historyReads
+	// Initial transfer proves current and historical rows absent in this transaction.
+	pristineTransfer bool
 }
 
 func newHistorySnapshotWrite(project string, revision int64) *historySnapshotWrite {
@@ -148,30 +150,32 @@ func (w *historySnapshotWrite) version(ctx context.Context, tx *sql.Tx, spec his
 		return 0, err
 	}
 	args := append([]any{w.project}, keys...)
-	var previous int64
-	stored := make([]any, len(body))
-	targets := []any{&previous}
-	for i := range stored {
-		targets = append(targets, &stored[i])
-	}
-	columns := append([]string{"version_revision"}, spec.body...)
-	err = w.scan(ctx, tx, "SELECT "+strings.Join(columns, ",")+" FROM "+spec.versions+" WHERE project_id=? AND "+historyPredicate(spec.keys)+" ORDER BY version_revision DESC LIMIT 1", args, targets...)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-	if err == nil {
-		if previous < 1 || previous > w.revision {
-			return 0, historyInconsistent()
+	if !w.pristineTransfer {
+		var previous int64
+		stored := make([]any, len(body))
+		targets := []any{&previous}
+		for i := range stored {
+			targets = append(targets, &stored[i])
 		}
-		if !changedDetail && reflect.DeepEqual(stored, body) {
-			return previous, nil
+		columns := append([]string{"version_revision"}, spec.body...)
+		err = w.scan(ctx, tx, "SELECT "+strings.Join(columns, ",")+" FROM "+spec.versions+" WHERE project_id=? AND "+historyPredicate(spec.keys)+" ORDER BY version_revision DESC LIMIT 1", args, targets...)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
 		}
-		if previous == w.revision {
-			// A staged immutable version may be retried exactly, never replaced.
-			return 0, historyInconsistent()
+		if err == nil {
+			if previous < 1 || previous > w.revision {
+				return 0, historyInconsistent()
+			}
+			if !changedDetail && reflect.DeepEqual(stored, body) {
+				return previous, nil
+			}
+			if previous == w.revision {
+				// A staged immutable version may be retried exactly, never replaced.
+				return 0, historyInconsistent()
+			}
 		}
 	}
-	columns = append([]string{"project_id"}, spec.keys...)
+	columns := append([]string{"project_id"}, spec.keys...)
 	columns = append(columns, "version_revision")
 	columns = append(columns, spec.body...)
 	values := append(args, w.revision)
@@ -195,37 +199,39 @@ func (w *historySnapshotWrite) membership(ctx context.Context, tx *sql.Tx, spec 
 		return err
 	}
 	args := append([]any{w.project}, keys...)
-	var previous, previousVersion int64
-	stored := make([]any, len(placement))
-	targets := []any{&previous, &previousVersion}
-	for i := range stored {
-		targets = append(targets, &stored[i])
-	}
-	columns := append([]string{"start_revision", "version_revision"}, spec.placement...)
-	where := "project_id=? AND " + historyPredicate(spec.keys) + " AND end_revision IS NULL"
-	err = w.scan(ctx, tx, "SELECT "+strings.Join(columns, ",")+" FROM "+spec.memberships+" WHERE "+where, args, targets...)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if err == nil {
-		if previous < 1 || previous > w.revision {
-			return historyInconsistent()
+	if !w.pristineTransfer {
+		var previous, previousVersion int64
+		stored := make([]any, len(placement))
+		targets := []any{&previous, &previousVersion}
+		for i := range stored {
+			targets = append(targets, &stored[i])
 		}
-		if previousVersion == version && reflect.DeepEqual(stored, placement) {
-			return nil
-		}
-		if previous == w.revision {
-			return historyInconsistent()
-		}
-		result, err := w.exec(ctx, tx, "UPDATE "+spec.memberships+" SET end_revision=? WHERE "+where+" AND start_revision=?", append(append([]any{w.revision}, args...), previous)...)
-		if err != nil {
+		columns := append([]string{"start_revision", "version_revision"}, spec.placement...)
+		where := "project_id=? AND " + historyPredicate(spec.keys) + " AND end_revision IS NULL"
+		err = w.scan(ctx, tx, "SELECT "+strings.Join(columns, ",")+" FROM "+spec.memberships+" WHERE "+where, args, targets...)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if count, err := result.RowsAffected(); err != nil || count != 1 {
-			return historyInconsistent()
+		if err == nil {
+			if previous < 1 || previous > w.revision {
+				return historyInconsistent()
+			}
+			if previousVersion == version && reflect.DeepEqual(stored, placement) {
+				return nil
+			}
+			if previous == w.revision {
+				return historyInconsistent()
+			}
+			result, err := w.exec(ctx, tx, "UPDATE "+spec.memberships+" SET end_revision=? WHERE "+where+" AND start_revision=?", append(append([]any{w.revision}, args...), previous)...)
+			if err != nil {
+				return err
+			}
+			if count, err := result.RowsAffected(); err != nil || count != 1 {
+				return historyInconsistent()
+			}
 		}
 	}
-	columns = append([]string{"project_id"}, spec.keys...)
+	columns := append([]string{"project_id"}, spec.keys...)
 	columns = append(columns, "start_revision", "version_revision")
 	columns = append(columns, spec.placement...)
 	values := append(append([]any{}, args...), w.revision, version)
@@ -293,11 +299,13 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 	sort.Strings(keys)
 	// Delete all touched references before inserting replacements so valid
 	// swaps of queue positions do not collide with the old unique ordering.
-	for _, key := range keys {
-		change := w.pending[key]
-		args := append([]any{w.project}, change.keys...)
-		if _, err := w.exec(ctx, tx, "DELETE FROM "+change.spec.current+" WHERE project_id=? AND "+historyPredicate(change.spec.keys), args...); err != nil {
-			return err
+	if !w.pristineTransfer {
+		for _, key := range keys {
+			change := w.pending[key]
+			args := append([]any{w.project}, change.keys...)
+			if _, err := w.exec(ctx, tx, "DELETE FROM "+change.spec.current+" WHERE project_id=? AND "+historyPredicate(change.spec.keys), args...); err != nil {
+				return err
+			}
 		}
 	}
 	for _, key := range keys {

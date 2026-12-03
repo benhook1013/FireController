@@ -41,6 +41,11 @@ func decodeTimelinePosition(value string) (timelinePosition, error) {
 // point/millisecond date conversion. Fractional precision is padded to 9 digits.
 // Subtract the RFC3339 offset separately so boundary offsets cannot overflow
 // SQLite's supported wall-clock year range. The bias covers RFC3339 year zero.
+// Go has historically accepted an unpadded hour and a comma fraction.
+// Normalize only the sorting input; preserve original retained evidence bytes.
+const normalizedTimelineTimeSQL = `replace(CASE WHEN substr(raw_time,13,1)=':'
+ THEN substr(raw_time,1,11)||'0'||substr(raw_time,12) ELSE raw_time END, ',', '.')`
+
 const timelineKeySQL = `CASE WHEN timeline_time='' THEN '' ELSE
  printf('%020d',CAST(strftime('%s',substr(timeline_time,1,19)||'Z') AS INTEGER)+62167305600-
  CASE WHEN substr(timeline_time,-1)='Z' THEN 0 ELSE
@@ -52,7 +57,7 @@ const timelineKeySQL = `CASE WHEN timeline_time='' THEN '' ELSE
 const timelineColumns = `id,pull_number,source,source_run_id,channel,head_sha,reviewer,scope,outcome,attributable,complete,started_at,finished_at,found,accepted,routed,finalized,fixed,coverage_limits_json,run_order`
 
 func serveTimelineRuns(w http.ResponseWriter, r *http.Request, store *core.Store, scope core.Scope, number int64, channel string, limit int, requested, cursor string) {
-	filter := fmt.Sprintf("reviews.runs:%d:timeline:v1:instant-desc:run-order-desc:id-desc:channel=%s", number, channel)
+	filter := fmt.Sprintf("reviews.runs:%d:timeline:v2:instant-desc:run-order-desc:id-desc:channel=%s", number, channel)
 	after, err := store.ParseCursor(scope, filter, cursor)
 	if err != nil {
 		core.WriteError(w, err)
@@ -83,13 +88,13 @@ func serveTimelineRuns(w http.ResponseWriter, r *http.Request, store *core.Store
 		if _, err = pullExists(ctx, tx, scope.ProjectID, meta.SnapshotID, number); err != nil {
 			return err
 		}
-		query := `WITH selected AS (SELECT ` + timelineColumns + `,coalesce(nullif(finished_at,''),started_at) AS timeline_time FROM review_runs WHERE project_id=? AND snapshot_id=? AND pull_number=?`
+		query := `WITH selected AS (SELECT ` + timelineColumns + `,coalesce(nullif(finished_at,''),started_at) AS raw_time FROM review_runs WHERE project_id=? AND snapshot_id=? AND pull_number=?`
 		args := []any{scope.ProjectID, meta.SnapshotID, number}
 		if channel != "" {
 			query += ` AND channel=?`
 			args = append(args, channel)
 		}
-		query += `),ordered AS (SELECT *,` + timelineKeySQL + ` AS timeline_key FROM selected) SELECT ` + timelineColumns + `,timeline_key FROM ordered`
+		query += `),normalized AS (SELECT *,` + normalizedTimelineTimeSQL + ` AS timeline_time FROM selected),ordered AS (SELECT *,` + timelineKeySQL + ` AS timeline_key FROM normalized) SELECT ` + timelineColumns + `,timeline_key FROM ordered`
 		if p.Snapshot != "" {
 			query += ` WHERE (timeline_key,run_order,id)<(?,?,?)`
 			args = append(args, p.Key, p.Order, p.ID)
