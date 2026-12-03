@@ -42,6 +42,8 @@ type CLIDriver struct {
 func (*CLIDriver) String() string     { return "CLIDriver{private}" }
 func (d *CLIDriver) GoString() string { return d.String() }
 
+type cliStartCallbackKey struct{}
+
 type cliPrepared struct {
 	operation     reviewexec.Operation
 	configuration reviewexec.Configuration
@@ -84,7 +86,10 @@ func NewCLIDriver(store *core.Store, engine *reviewexec.Engine, capability Opera
 	if err != nil {
 		return nil, err
 	}
-	return &CLIDriver{store: store, engine: engine, capability: capability, manager: manager, captures: captures, exhaustions: exhaustions, reader: reader, fetch: manager.Fetch, verify: manager.Verify, usage: runner.Usage, review: runner.Review, prepared: map[string]*cliPrepared{}}, nil
+	return &CLIDriver{store: store, engine: engine, capability: capability, manager: manager, captures: captures, exhaustions: exhaustions, reader: reader, fetch: manager.Fetch, verify: manager.Verify, usage: runner.Usage, review: func(ctx context.Context, workspace reviewworkspace.Workspace) (reviewprocess.Capture, error) {
+		onStart, _ := ctx.Value(cliStartCallbackKey{}).(func(time.Time))
+		return runner.ReviewWithStart(ctx, workspace, onStart)
+	}, prepared: map[string]*cliPrepared{}}, nil
 }
 
 // A successful preflight can be held by admission before Dispatch. Expire only
@@ -227,7 +232,25 @@ func (d *CLIDriver) Dispatch(ctx context.Context, operation reviewexec.Operation
 		return failed("admission_changed")
 	}
 	started := time.Now().UTC()
-	capture, executionErr := d.review(ctx, prepared.workspace)
+	// Keep an optional local diagnostic write off the runner's spawn path.
+	// Join after measuring the process window so the attempt remains active
+	// until the bounded write finishes; diagnostic failure never changes the
+	// execution or the original result.
+	var startRetained chan struct{}
+	onStart := func(at time.Time) {
+		startRetained = make(chan struct{})
+		go func(done chan struct{}) {
+			defer close(done)
+			evidenceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			timestamp := at.UTC().Format(time.RFC3339Nano)
+			evidence := reviewexec.ActivityEvidence{AttemptID: attempt.ID, HeadSHA: prepared.anchor.CandidateSHA, Kind: "cli_process_spawned", ObservedAt: timestamp, ProcessStartedAt: timestamp}
+			if err := d.engine.RecordActivityEvidence(evidenceCtx, operation.ProjectID, attempt.ID, evidence); err != nil {
+				slog.WarnContext(evidenceCtx, "CLI spawn diagnostic could not be retained", "attempt_id", attempt.ID)
+			}
+		}(startRetained)
+	}
+	capture, executionErr := d.review(context.WithValue(ctx, cliStartCallbackKey{}, onStart), prepared.workspace)
 	finished := time.Now().UTC()
 	if capture.Started && capture.Exited {
 		exitCtx, exitCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -235,6 +258,9 @@ func (d *CLIDriver) Dispatch(ctx context.Context, operation reviewexec.Operation
 			slog.WarnContext(exitCtx, "CLI process exited but execution capacity release could not be retained", "attempt_id", attempt.ID)
 		}
 		exitCancel()
+	}
+	if startRetained != nil {
+		<-startRetained
 	}
 	possibleStart := capture.Started
 	var processFailure *reviewprocess.Error

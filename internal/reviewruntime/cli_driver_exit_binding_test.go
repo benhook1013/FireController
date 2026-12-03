@@ -2,8 +2,11 @@ package reviewruntime
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
+	"time"
 
+	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewprocess"
 	"github.com/benhook1013/FireController/internal/reviewworkspace"
 )
@@ -25,9 +28,23 @@ func TestCLITrustedExitBindingUsesRunnerExitProof(t *testing.T) {
 					return capture, err
 				}
 			}
+			beforeDispatch := time.Now().UTC()
 			result, err := f.driver.Dispatch(t.Context(), operation, attempt, nil)
 			if err != nil || result.State != "completed" {
 				t.Fatal(result, err)
+			}
+			var body string
+			if err := f.store.DB().QueryRowContext(t.Context(), `SELECT body_json FROM review_activity_evidence WHERE project_id=? AND attempt_id=?`, operation.ProjectID, attempt.ID).Scan(&body); err != nil {
+				t.Fatal(err)
+			}
+			var evidence reviewexec.ActivityEvidence
+			if err := json.Unmarshal([]byte(body), &evidence); err != nil {
+				t.Fatal(err)
+			}
+			at, err := time.Parse(time.RFC3339Nano, evidence.ProcessStartedAt)
+			if err != nil || at.Before(beforeDispatch) || at.After(time.Now()) || evidence.ObservedAt != evidence.ProcessStartedAt ||
+				evidence.Kind != "cli_process_spawned" || evidence.AttemptID != attempt.ID || evidence.HeadSHA != f.headSHA {
+				t.Fatalf("spawn diagnostic is not bound to confirmed runner start: %+v %v", evidence, err)
 			}
 			var ended string
 			if err := f.store.DB().QueryRowContext(t.Context(), `SELECT execution_ended_at FROM review_execution_reservations WHERE attempt_id=?`, attempt.ID).Scan(&ended); err != nil {

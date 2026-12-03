@@ -94,8 +94,9 @@ func topologyOrders(nodes []queueNode, repository int64) ([]queueNode, map[int64
 		}
 		if len(matches) != 1 {
 			invalid[i] = true
-			for _, j := range matches {
-				join(i, j)
+			if len(matches) > 0 {
+				// Duplicate head claims already share a component.
+				join(i, matches[0])
 			}
 			continue
 		}

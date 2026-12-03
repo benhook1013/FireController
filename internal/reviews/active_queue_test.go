@@ -20,6 +20,13 @@ func TestActiveQueueFiltersBeforePagingPinsSnapshotAndConserves(t *testing.T) {
 	if _, err := f.store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('active-other-cursor','Other',702,'owner/other')`); err != nil {
 		t.Fatal(err)
 	}
+	otherProject := "/api/v1/projects/active-other-cursor/reviews/queue/active"
+	if _, err := f.store.DB().Exec(`INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('review-read-credential','active-other-cursor',1,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.call("GET", otherProject, f.readToken, "", nil); r.Code != http.StatusOK {
+		t.Fatalf("same reader must be authorized on both projects: %d %s", r.Code, r.Body.String())
+	}
 	empty := f.call("GET", base+"/queue/active", f.readToken, "", nil)
 	var initial ActiveQueueResponse
 	if empty.Code != 200 || json.Unmarshal(empty.Body.Bytes(), &initial) != nil || initial.Configured || initial.Items == nil || len(initial.Items) != 0 || initial.SnapshotID != "" || initial.Revision != 0 || initial.HasMore {
@@ -72,7 +79,7 @@ func TestActiveQueueFiltersBeforePagingPinsSnapshotAndConserves(t *testing.T) {
 	if !first.Configured || len(first.Items) != 5 || !first.HasMore || first.Cursor == "" || first.Items[0].Number != 11 || first.Items[0].Position != 10 || first.Items[0].RunCount != 1 {
 		t.Fatal("merged prefix consumed active page", first)
 	}
-	if r := f.call("GET", "/api/v1/projects/active-other-cursor/reviews/queue/active?cursor="+url.QueryEscape(first.Cursor), f.admin, "", nil); r.Code != 400 {
+	if r := f.call("GET", otherProject+"?cursor="+url.QueryEscape(first.Cursor), f.readToken, "", nil); r.Code != 400 {
 		t.Fatal("signed cursor crossed project scope", r.Code)
 	}
 	if !reflect.DeepEqual(before, importDatabaseState(t, f)) {
@@ -134,6 +141,12 @@ func TestActiveQueueScopeAndConfiguredEmpty(t *testing.T) {
 	base := importBase(f)
 	if r := f.call("GET", base+"/queue/active", "", "", nil); r.Code != 401 {
 		t.Fatal(r.Code)
+	}
+	// One byte beyond the existing input cap must fail before field parsing,
+	// even though the unknown field itself would otherwise fail validation.
+	query := "unknown=" + strings.Repeat("a", 4097-len("unknown="))
+	if r := f.call("GET", base+"/queue/active?"+query, f.readToken, "", nil); r.Code != 400 || !strings.Contains(r.Body.String(), "The query exceeds its bounded size.") {
+		t.Fatalf("bounded query did not reject before parsing fields: %d %s", r.Code, r.Body.String())
 	}
 	if _, err := f.store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('active-other','Other',702,'owner/other')`); err != nil {
 		t.Fatal(err)

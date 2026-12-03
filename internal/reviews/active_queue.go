@@ -38,13 +38,13 @@ func activeQueue(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
+		if len(r.URL.RawQuery) > 4096 {
+			core.WriteError(w, validationError("The query exceeds its bounded size."))
+			return
+		}
 		query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor")
 		if err != nil {
 			core.WriteError(w, err)
-			return
-		}
-		if len(r.URL.RawQuery) > 4096 {
-			core.WriteError(w, validationError("The query exceeds its bounded size."))
 			return
 		}
 		limit, err := core.PageLimit(r)

@@ -337,6 +337,10 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	firstObserver.awaitCancelled(t, ctx)
 	beforeRestart := readUpgradeState(t, ctx, data)
 	assertRunSelectionFrontFrame(t, ctx, data, project)
+	if initial.counts["review_activity_current"] != 0 || beforeRestart.counts["review_activity_current"] != 1 {
+		t.Fatal("selection did not index exactly its one held attempt")
+	}
+	assertRunSelectionActivity(t, ctx, data, project, selected.Operation.AttemptID)
 	if initial.counts["review_front_frames"] != 0 || beforeRestart.counts["review_front_frames"] != 1 {
 		t.Fatal("selection did not retain exactly its one channel source frame")
 	}
@@ -375,7 +379,7 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 		t.Fatal("restart/recovery/read altered retained tables")
 	}
 	changed := map[string]bool{"review_selections": true, "review_operations": true, "review_execution_attempts": true, "review_execution_transitions": true, "review_execution_reservations": true, "review_round_operation_bindings": true, "review_front_frames": true, "events": true, "receipts": true, "sqlite_sequence": true}
-	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order"} {
+	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order", "review_activity_current"} {
 		changed[name] = true
 	}
 	for name, h := range initial.tables {
@@ -405,6 +409,30 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 		t.Fatal("fixture observed unexpected method/route/origin")
 	}
 	t.Logf("packaged one-call selection passed: total=%s enqueue=%s cli_calls=%d mcp_calls=%d application_http=%d loopback_github_gets=%d selection_source_gets=%d lookahead_gets=%d held_observer_gets=4 git_stub_calls=1 cli_review_calls=0 native_operations=1 owned_processes=0", time.Since(started).Round(time.Millisecond), enqueueDuration.Round(time.Millisecond), calls, mcpCalls, appHTTP.Load(), 11+lookaheadGETs, 7+lookaheadGETs, lookaheadGETs)
+}
+
+// The deliberate source hold updates the canonical activity projection, not
+// the undated totals or captured/finalized review history.
+func assertRunSelectionActivity(t *testing.T, ctx context.Context, data, project, attempt string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal("selection activity snapshot unavailable")
+	}
+	defer db.Close()
+	if err = reviews.ValidateActivityIndex(ctx, db); err != nil {
+		t.Fatal("selection retained an invalid activity projection", err)
+	}
+	var count int
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM review_activity_current
+ WHERE project_id=? AND kind='attempt' AND source='native-executor' AND identity=? AND pull_number=3
+ AND channel='cli' AND classification='held' AND finish_seconds IS NOT NULL AND finish_nanos IS NOT NULL`, project, attempt).Scan(&count)
+	if err != nil || attempt == "" || count != 1 {
+		t.Fatal("selection did not index its exact dated CLI hold", err)
+	}
 }
 
 // Explicit selection retains only its bounded acquired prefix for provider-free
