@@ -222,7 +222,7 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 	return plan, conflicts, nil
 }
 func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scope, key, previewSHA string, doc ImportDocument) (json.RawMessage, error) {
-	return store.Mutate(ctx, scope, core.Mutation{Operation: "map.import.apply", Target: doc.Source.Key, Key: key, Request: doc}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+	return store.Mutate(ctx, scope, core.Mutation{Operation: "map.import.apply", Target: doc.Source.Key, Key: key, Request: ImportApplyRequest{Document: doc, PreviewSHA256: previewSHA}, LegacyReplayRequest: doc}, func(ctx context.Context, tx *sql.Tx) (any, error) {
 		current, exists, err := existingImportRecord(ctx, tx, scope.ProjectID, doc.Source.Key)
 		if err != nil {
 			return nil, err

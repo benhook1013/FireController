@@ -151,7 +151,7 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 	f := setup(t)
 	// Seed through ordinary entry points with the exact predecessor layout.
 	for _, ddl := range []string{
-		"DROP TRIGGER inbox_outbox_receipt_insert", "DROP TRIGGER inbox_outbox_receipt_update", "DROP TRIGGER inbox_outbox_receipt_delete",
+		"DROP INDEX inbox_conversation_roots", "DROP TRIGGER inbox_outbox_receipt_insert", "DROP TRIGGER inbox_outbox_receipt_update", "DROP TRIGGER inbox_outbox_receipt_delete",
 		"DROP INDEX inbox_sender_unread_page", "DROP INDEX inbox_sender_unacknowledged_page", "ALTER TABLE inbox_messages DROP COLUMN outbox_state",
 		"UPDATE metadata SET value='3' WHERE key='schema:inbox'",
 	} {
@@ -183,7 +183,7 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.open()
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 4); err != nil {
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 5); err != nil {
 		t.Fatal("migrated snapshot", err)
 	}
 	for _, spec := range []struct{ predicate, index string }{

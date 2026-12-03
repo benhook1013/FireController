@@ -30,6 +30,15 @@ func deriveComparisonProof(ctx context.Context, q EvidenceQuery, project, id str
 }
 
 func deriveComparisonProofForVersion(ctx context.Context, q EvidenceQuery, project, id, version string) (comparisonProof, error) {
+	return deriveComparisonProofWithOccupancy(ctx, q, project, id, version, nil)
+}
+
+// When requested, derive occupancy from the same fully validated capture and
+// adjudication already read in this transaction. Avoid a second decode.
+func deriveComparisonProofWithOccupancy(ctx context.Context, q EvidenceQuery, project, id, version string, occupied *bool) (comparisonProof, error) {
+	if occupied != nil {
+		*occupied = false
+	}
 	if !identifier.MatchString(project) || !identifier.MatchString(id) {
 		return comparisonProof{}, adjudicationStorageError()
 	}
@@ -37,7 +46,10 @@ func deriveComparisonProofForVersion(ctx context.Context, q EvidenceQuery, proje
 	if err != nil {
 		return comparisonProof{}, err
 	}
-	proof, _, _, err := deriveComparisonProofFromOperation(ctx, q, project, id, version, operation)
+	proof, evidence, state, err := deriveComparisonProofFromOperation(ctx, q, project, id, version, operation)
+	if err == nil && occupied != nil && proof.evidence != "" {
+		*occupied = !state.Finalized && evidence.Capture.Review.Complete && evidence.Capture.Review.Outcome == "completed"
+	}
 	return proof, err
 }
 

@@ -178,6 +178,16 @@ func (s *Store) replay(ctx context.Context, tx *sql.Tx, scope Scope, m Mutation,
 	err := tx.QueryRowContext(ctx, "SELECT fingerprint,response_json FROM receipts WHERE instance_id=? AND principal_id=? AND project_id=? AND operation=? AND target=? AND key=?", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key).Scan(&oldFingerprint, &response)
 	if err == nil {
 		if oldFingerprint != fingerprint {
+			if m.LegacyReplayRequest != nil {
+				m.Request = m.LegacyReplayRequest
+				legacy, err := mutationFingerprint(scope, m)
+				if err != nil {
+					return nil, false, err
+				}
+				if oldFingerprint == legacy {
+					return json.RawMessage(response), true, nil
+				}
+			}
 			return nil, false, Fail("idempotency_conflict", "The mutation key was already used for a different request.", 409)
 		}
 		return json.RawMessage(response), true, nil

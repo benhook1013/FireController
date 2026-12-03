@@ -171,3 +171,78 @@ func TestPreparedMessageBatchRechecksReceiptWithCachedParent(t *testing.T) {
 		t.Fatalf("graph/native/receipt reads=%d/%d/%d, want 1/2/2", reader.graph, reader.native, reader.receipts)
 	}
 }
+
+// Inspect the SQL the first selected reply actually runs, not just the number
+// of SQL statements. Sibling replies must not be visited to count roots.
+type preparedRootPlanReader struct {
+	tx   *sql.Tx
+	t    *testing.T
+	root bool
+}
+
+func (r *preparedRootPlanReader) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
+	if strings.HasPrefix(q, "WITH RECURSIVE ancestry") {
+		if proved, _ := args[6].(bool); proved {
+			r.t.Fatal("expected cold root proof")
+		}
+		rows, err := r.tx.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				r.t.Fatal(err)
+			}
+			if strings.Contains(detail, "SEARCH inbox_messages USING INDEX inbox_conversation_roots (project_id=? AND conversation_id=?)") {
+				r.root = true
+			}
+			if strings.Contains(detail, "inbox_conversation_page") {
+				r.t.Fatal("root proof scanned sibling range:", detail)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	return r.tx.QueryRowContext(ctx, q, args...)
+}
+
+func TestPreparedMessageColdRootProofSkipsSiblingRange(t *testing.T) {
+	ctx := t.Context()
+	store, items := preparedMessageWorkFixture(t)
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := InsertPreparedMessage(ctx, tx, "p", "m0", "conversation", "", items[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Seed ordinary sibling rows in one statement to keep fixture cost low.
+	if _, err := tx.ExecContext(ctx, `WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1024)
+ INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at)
+ SELECT 'p','sibling-'||x,'conversation','alice','bob','m0','fixture sibling','2024-02-02T15:05:06Z' FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	proof := NewPreparedMessageBatch(tx, "p")
+	reader := &preparedRootPlanReader{tx: tx, t: t}
+	proof.reader = reader
+	if err := proof.Insert(ctx, "selected", "conversation", "m0", items[1]); err != nil {
+		t.Fatal(err)
+	}
+	if !reader.root {
+		t.Fatal("cold root proof did not use the sparse index")
+	}
+	// The index stays non-unique so duplicate roots are still checked as
+	// retained corruption, rather than silently prevented only after upgrade.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,body,created_at)
+ VALUES('p','duplicate','conversation','alice','bob','fixture duplicate','2024-02-02T15:05:06Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewPreparedMessageBatch(tx, "p").Insert(ctx, "blocked", "conversation", "m0", items[1]); err == nil {
+		t.Fatal("cold proof accepted duplicate roots")
+	}
+}

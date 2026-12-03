@@ -239,6 +239,6 @@ func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source stri
 	return nil
 }
 
-func importCapturedEntryRow(ctx context.Context, tx *sql.Tx, project, entry string, revision int64) *sql.Row {
+func importCapturedEntryRow(ctx context.Context, tx importIdentityReader, project, entry string, revision int64) *sql.Row {
 	return tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END, actor_id FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, maxEntryBytes, project, entry, revision)
 }

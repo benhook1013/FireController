@@ -30,7 +30,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	invalid := func() error {
 		return core.Fail("storage_unavailable", "Stored inbox origins or conversation references are unavailable.", 500)
 	}
-	if version < 1 || version > 4 {
+	if version < 1 || version > 5 {
 		return invalid()
 	}
 	if version >= 2 {
@@ -63,6 +63,12 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 			return invalid()
 		}
 	}
+	if version >= 5 {
+		var ddl string
+		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_conversation_roots' AND tbl_name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(rootCountIndexSQL) {
+			return invalid()
+		}
+	}
 	origin := "'worker'"
 	if version >= 2 {
 		origin = "m.origin_kind"
@@ -92,10 +98,12 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
   WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged') AND json_extract(e.payload_json,'$.origin_kind')='controller' AND m.origin_kind IS NOT 'controller')
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   WHERE e.event_type='message.sent' AND m.origin_kind='worker' AND (json_type(e.payload_json,'$.origin_kind') IS NOT NULL
-   OR (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id)))
+   OR (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL AND (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
+    OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id))))
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id WHERE e.event_type IN ('message.seen','message.acknowledged')
   AND ((m.origin_kind='worker' AND (json_type(e.payload_json,'$.origin_kind') IS NOT NULL
-    OR (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id)))
+    OR (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL AND (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
+    OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id))))
    OR (m.origin_kind='controller' AND (json_extract(e.payload_json,'$.origin_kind') IS NOT 'controller'
     OR json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
     OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id))))

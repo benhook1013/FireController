@@ -2,6 +2,7 @@ package projectmap_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -234,10 +235,31 @@ func TestMapImportStableMappingProvenanceOmissionReplayAndHistory(t *testing.T) 
 	if replay != receipt {
 		t.Fatal("original replay changed receipt")
 	}
+	changedDigest := "a" + first.PreviewSHA256[1:]
+	if changedDigest == first.PreviewSHA256 {
+		changedDigest = "b" + first.PreviewSHA256[1:]
+	}
+	conflicted := f.call("POST", f.importPath(), f.admin, "initial-import", projectmap.ImportApplyRequest{Document: first.Document, PreviewSHA256: changedDigest})
+	expect(t, conflicted, 409)
+	if !strings.Contains(conflicted.Body.String(), `"code":"idempotency_conflict"`) {
+		t.Fatal(conflicted.Body.String())
+	}
+	legacyBytes, err := json.Marshal(struct {
+		Request projectmap.ImportDocument
+		Worker  string
+	}{first.Document, f.worker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), "UPDATE receipts SET fingerprint=? WHERE operation=? AND key=?", fmt.Sprintf("%x", sha256.Sum256(legacyBytes)), "map.import.apply", "initial-import"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.applyImport(first, "initial-import"); got != receipt {
+		t.Fatal("legacy document-only receipt was not replayable", got)
+	}
 	if err := f.store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	var err error
 	f.store, err = core.Open(context.Background(), f.dir)
 	if err != nil {
 		t.Fatal(err)

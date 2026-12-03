@@ -141,3 +141,41 @@ func TestControllerOriginFirstSnapshotCursorSurvivesNewestContinuation(t *testin
 		}
 	}
 }
+
+func TestInboxSnapshotRequiresConversationOnReplayableWorkerEvents(t *testing.T) {
+	for _, kind := range []string{"sent", "seen", "acknowledged"} {
+		t.Run(kind, func(t *testing.T) {
+			f := setup(t)
+			first := f.send(f.a, f.clientA, f.sender, f.recipient, "fixture first", "", "")
+			second := f.send(f.a, f.clientA, f.sender, f.recipient, "fixture second", "", "")
+			for _, action := range []string{"seen", "ack"} {
+				f.transition(f.a, f.clientA, f.recipient, first.ID, action, "")
+			}
+			ctx, db := t.Context(), f.store.DB()
+			var version int
+			if err := db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, version); err != nil {
+				t.Fatal("valid worker events:", err)
+			}
+			query := "UPDATE events SET payload_json=json_set(payload_json,'$.conversation_id',?) WHERE project_id=? AND resource_id=? AND event_type=?"
+			result, err := db.ExecContext(ctx, query, second.ConversationID, f.a, first.ID, "message."+kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+				t.Fatalf("event fixture: rows=%d, err=%v", rows, err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, version); err == nil {
+				t.Fatal("snapshot accepted wrong replay conversation")
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE events SET payload_json=json_remove(payload_json,'$.recipient_worker_id','$.conversation_id') WHERE project_id=? AND resource_id=? AND event_type=?", f.a, first.ID, "message."+kind); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, version); err != nil {
+				t.Fatal("non-replayable legacy event was rejected:", err)
+			}
+		})
+	}
+}

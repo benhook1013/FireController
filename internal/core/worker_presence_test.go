@@ -898,4 +898,28 @@ func TestWorkerPresenceExcludesCanceledRegistrationBeforeCleanup(t *testing.T) {
 	if presenceAttached(s) != 2 || got.Attached || got.LastSeenAt == nil || !got.LastSeenAt.Equal(*live.LastSeenAt) {
 		t.Fatalf("expected retained timestamp but no live attachment before cleanup: %+v", got)
 	}
+	// An expired timestamp remains meaningful while this exact contact still
+	// has a live registration, but not in the cleanup gap after cancellation.
+	third, cancelThird := context.WithCancel(t.Context())
+	defer cancelThird()
+	scope, err := s.Scope(presenceRequest(third, presenceID(1), client), "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg := scope.workerContact; reg == nil || !reg.stop() {
+		t.Fatal("failed to hold the pending cleanup")
+	}
+	key, _ := contactKey(scope)
+	p := &s.workerContact
+	p.mu.Lock()
+	expired := time.Now().Add(-workerContactRetention - time.Minute)
+	p.entries[key].lastSeen = expired
+	p.mu.Unlock()
+	if got := presenceRead(t, s, reader, presenceID(1)).Items[0]; !got.Attached || got.LastSeenAt == nil || !got.LastSeenAt.Equal(expired) {
+		t.Fatalf("expected the old timestamp from the live contact: %+v", got)
+	}
+	cancelThird()
+	if got := presenceRead(t, s, reader, presenceID(1)).Items[0]; got.Attached || got.LastSeenAt != nil {
+		t.Fatalf("expired detached contact survived cancellation: %+v", got)
+	}
 }

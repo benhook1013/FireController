@@ -46,6 +46,8 @@ CREATE TABLE IF NOT EXISTS inbox_recipient_state (
 	`CREATE INDEX IF NOT EXISTS inbox_recipient_page ON inbox_messages(project_id,recipient_worker_id,sequence)`,
 	`CREATE INDEX IF NOT EXISTS inbox_conversation_page ON inbox_messages(project_id,conversation_id,sequence)`}
 
+const rootCountIndexSQL = `CREATE INDEX inbox_conversation_roots ON inbox_messages(project_id,conversation_id) WHERE reply_to_message_id IS NULL`
+
 const senderPageIndexSQL = `CREATE INDEX inbox_sender_page ON inbox_messages(project_id,sender_worker_id,sequence)`
 
 // The retained value is a routing aid, never an independent receipt. Missing
@@ -89,6 +91,9 @@ func SchemaSQL(version int) []string {
 		out[1] = strings.Replace(out[1], "created_at TEXT NOT NULL,", "created_at TEXT NOT NULL, "+outboxProjectionColumn+",", 1)
 		out = append(out, outboxUnreadIndexSQL, outboxUnacknowledgedIndexSQL, outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL)
 	}
+	if version >= 5 {
+		out = append(out, rootCountIndexSQL)
+	}
 	return out
 }
 
@@ -123,7 +128,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		"UPDATE inbox_messages AS m SET outbox_state=" + outboxExpectedFromReceipt,
 		outboxUnreadIndexSQL, outboxUnacknowledgedIndexSQL,
 		outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL,
-	}}, func(ctx context.Context, conn *sql.Conn) error {
+	}, {rootCountIndexSQL}}, func(ctx context.Context, conn *sql.Conn) error {
 		// DROP/rebuild can leave SQLite's deferred violation counter pending
 		// even after all same-ID parents have been restored. Check the actual
 		// complete graph before restoring ordinary FK enforcement and commit.

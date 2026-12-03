@@ -94,7 +94,17 @@ func TestMapEditorialPagesFullBodiesAndReadConservation(t *testing.T) {
 	expect(t, f.call("GET", f.base()+"?cursor="+url.QueryEscape(first.Cursor), f.reader, "", nil), 400)
 	worker := f.worker
 	f.worker = ""
-	expect(t, f.call("GET", "/api/v1/projects/"+f.other+"/map/editorial?cursor="+url.QueryEscape(first.Cursor), f.admin, "", nil), 400)
+	adminPage := f.call("GET", endpoint+"?limit=2", f.admin, "", nil)
+	expect(t, adminPage, 200)
+	var adminFirst projectmap.Page[projectmap.Entry]
+	decode(t, adminPage, &adminFirst)
+	if adminFirst.Cursor == "" {
+		t.Fatal("administrator did not receive a project cursor")
+	}
+	query := "?cursor=" + url.QueryEscape(adminFirst.Cursor)
+	expect(t, f.call("GET", endpoint+query, f.admin, "", nil), 200)
+	expect(t, f.call("GET", "/api/v1/projects/"+f.other+"/map/editorial", f.admin, "", nil), 200)
+	expect(t, f.call("GET", "/api/v1/projects/"+f.other+"/map/editorial"+query, f.admin, "", nil), 400)
 	f.worker = worker
 	// Signed but malformed payloads must not silently become the first page.
 	req := httptest.NewRequest("GET", endpoint, nil)
@@ -152,7 +162,12 @@ func TestMapPositionCanonicalBytesHistoryAndExactReplay(t *testing.T) {
 		t.Fatal(noop)
 	}
 	before := f.counts()
-	expect(t, f.raw("POST", f.base(), f.token, "position-original", explicit), 201)
+	retry = f.raw("POST", f.base(), f.token, "position-original", explicit)
+	expect(t, retry, 201)
+	decode(t, retry, &replay)
+	if replay != original {
+		t.Fatal("old replay lost its original receipt", replay)
+	}
 	if !reflect.DeepEqual(before, f.counts()) || f.read(original.ID).Position != 1000000 {
 		t.Fatal("old replay altered moved entry")
 	}

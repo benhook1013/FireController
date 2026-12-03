@@ -73,7 +73,20 @@ func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities b
 		if err != nil || record.SourceKey != nextSource || record.Revision != nextRevision || record.ActorID != actor || record.WorkerID != worker || record.CreatedAt != at {
 			return unavailable()
 		}
-		for _, m := range record.Mappings {
+		for n, m := range record.Mappings {
+			var captured sql.NullString
+			var entryActor string
+			err := importCapturedEntryRow(ctx, c, nextProject, m.EntryID, m.EntryRevision).Scan(&captured, &entryActor)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && !captured.Valid {
+				return unavailable()
+			}
+			if err != nil {
+				return err
+			}
+			entry, err := decodeEntry(captured.String)
+			if err != nil || entry.ProjectID != nextProject || entry.ID != m.EntryID || entry.Revision != m.EntryRevision || !equalEditable(editable(entry), record.Document.Entries[n].Entry) {
+				return unavailable()
+			}
 			id, exists, err := readImportIdentity(ctx, c, nextProject, nextSource, m.SourceKey)
 			if err != nil {
 				return err

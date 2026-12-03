@@ -163,18 +163,11 @@ AND o.state='failed' AND o.reason=? AND COALESCE(json_extract(s.body_json,'$.fin
 				return 0, roundUnavailable()
 			}
 			for _, id := range ids {
-				proof, err := deriveComparisonProof(ctx, q, c.ProjectID, id)
-				if err != nil {
+				var occupied bool
+				if _, err := deriveComparisonProofWithOccupancy(ctx, q, c.ProjectID, id, "2", &occupied); err != nil {
 					return 0, err
 				}
-				if proof.evidence == "" {
-					return 0, roundUnavailable()
-				}
-				evidence, adjudication, err := loadReviewAdjudication(ctx, q, c.ProjectID, proof.evidence)
-				if err != nil {
-					return 0, err
-				}
-				if adjudication.Finalized || !evidence.Capture.Review.Complete || evidence.Capture.Review.Outcome != "completed" {
+				if !occupied {
 					return 0, roundUnavailable()
 				}
 				count++

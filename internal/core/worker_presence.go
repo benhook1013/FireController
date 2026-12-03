@@ -284,14 +284,22 @@ func (s *Store) ReadWorkerPresence(ctx context.Context, scope Scope, ids []strin
 	}
 	// Cancellation precedes its asynchronous accounting callback. Only the
 	// owning registration's live lifetime can make a worker attached.
+	liveKeys := make(map[workerContactKey]struct{})
 	for reg := range p.registrations {
-		if index, selected := positions[reg.key.worker]; selected && reg.key.project == scope.ProjectID && !result.Items[index].Attached && reg.lifetime.Err() == nil {
+		if index, selected := positions[reg.key.worker]; selected && reg.key.project == scope.ProjectID && reg.lifetime.Err() == nil {
+			liveKeys[reg.key] = struct{}{}
 			result.Items[index].Attached = true
 		}
 	}
+	cutoff := now.Add(-workerContactRetention)
 	for key, entry := range p.entries {
 		index, selected := positions[key.worker]
 		if key.project != scope.ProjectID || !selected {
+			continue
+		}
+		// Cleanup may still be pending for a canceled request. An old
+		// timestamp survives retention only while this contact key is live.
+		if _, live := liveKeys[key]; !live && !entry.lastSeen.After(cutoff) {
 			continue
 		}
 		item := &result.Items[index]

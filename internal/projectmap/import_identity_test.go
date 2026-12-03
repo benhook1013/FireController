@@ -1,6 +1,7 @@
 package projectmap_test
 
 import (
+	"encoding/json"
 	"net/http"
 	"reflect"
 	"testing"
@@ -228,5 +229,91 @@ func TestMapImportApprovalMigrationRefusesHistoryGap(t *testing.T) {
 	}
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("migration refusal changed predecessor schema or data")
+	}
+}
+
+func TestMapImportApprovalMigrationChecksPointerAndCapturedContent(t *testing.T) {
+	for _, damage := range []string{"stale-pointer", "unmatched-capture"} {
+		t.Run(damage, func(t *testing.T) {
+			f := setup(t)
+			doc := importDocument()
+			omitted := doc.Entries[0]
+			omitted.SourceKey = "retained-omission"
+			omitted.Entry.Title = "Retained source title"
+			doc.Entries = append(doc.Entries, omitted)
+			f.applyImport(f.previewImport(doc), "approved-initial")
+			first := f.importRecord(1)
+			doc.Entries = doc.Entries[:1]
+			doc.Source.Snapshot = "subsequent omission"
+			f.applyImport(f.previewImport(doc), "approved-next")
+			encode := func(record projectmap.ImportRecord) string {
+				t.Helper()
+				raw, err := json.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(raw)
+			}
+			firstRaw, latestRaw := encode(first), encode(f.importRecord(2))
+			exec := func(q string, args ...any) {
+				t.Helper()
+				if _, err := f.store.DB().ExecContext(t.Context(), q, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`)
+			switch damage {
+			case "stale-pointer":
+				exec(`UPDATE project_map_import_sources SET revision=1,record_json=? WHERE project_id=? AND source_key=?`, firstRaw, f.project, doc.Source.Key)
+			case "unmatched-capture":
+				first.Document.Entries[1].Entry.Title = "Does not match retained entry history"
+				exec(`UPDATE project_map_import_history SET record_json=? WHERE project_id=? AND source_key=? AND revision=1`, encode(first), f.project, doc.Source.Key)
+			}
+			before := f.importState()
+			if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+				t.Fatal("migration accepted inconsistent predecessor history")
+			}
+			if !reflect.DeepEqual(before, f.importState()) {
+				t.Fatal("refusal changed predecessor state or advanced schema")
+			}
+			exec(`UPDATE project_map_import_sources SET revision=2,record_json=? WHERE project_id=? AND source_key=?`, latestRaw, f.project, doc.Source.Key)
+			exec(`UPDATE project_map_import_history SET record_json=? WHERE project_id=? AND source_key=? AND revision=1`, firstRaw, f.project, doc.Source.Key)
+			if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+				t.Fatal("repaired predecessor did not migrate", err)
+			}
+			if err := f.validate(); err != nil {
+				t.Fatal("repaired predecessor snapshot failed", err)
+			}
+		})
+	}
+}
+
+func TestMapImportSnapshotRejectsOmittedItemWithoutCatalog(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	omitted := doc.Entries[0]
+	omitted.SourceKey = "prior-catalog-item"
+	omitted.Entry.Title = "Item retained only in prior source document"
+	doc.Entries = append(doc.Entries, omitted)
+	f.applyImport(f.previewImport(doc), "snapshot-catalog-initial")
+	doc.Entries = doc.Entries[:1]
+	doc.Source.Snapshot = "approved omission"
+	f.applyImport(f.previewImport(doc), "snapshot-catalog-omission")
+	if err := f.validate(); err != nil {
+		t.Fatal("valid omitted-item inventory rejected", err)
+	}
+	// Backup inventory calls this validator before recovered state can be used.
+	// Model a damaged archived database, without exercising any live mutation.
+	for _, table := range []string{"project_map_import_approvals", "project_map_import_items", "project_map_import_identities"} {
+		if _, err := f.store.DB().ExecContext(t.Context(), "DELETE FROM "+table+" WHERE project_id=? AND source_key=? AND item_key=?", f.project, doc.Source.Key, omitted.SourceKey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := f.importState()
+	if err := f.validate(); err == nil {
+		t.Fatal("backup validation accepted missing historical-item catalog")
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("snapshot validation modified the damaged inventory")
 	}
 }

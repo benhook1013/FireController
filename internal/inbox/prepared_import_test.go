@@ -34,6 +34,13 @@ type preparedCounts struct {
 
 func preparedMessageCounts(t *testing.T, f *fixture) preparedCounts {
 	t.Helper()
+	return preparedMessageCountsOn(t, f.store.DB())
+}
+
+func preparedMessageCountsOn(t *testing.T, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) preparedCounts {
+	t.Helper()
 	var n preparedCounts
 	for table, count := range map[string]*int{
 		"inbox_conversations":   &n.conversations,
@@ -42,7 +49,7 @@ func preparedMessageCounts(t *testing.T, f *fixture) preparedCounts {
 		"events":                &n.events,
 		"receipts":              &n.receipts,
 	} {
-		if err := f.store.DB().QueryRow(`SELECT count(*) FROM ` + table).Scan(count); err != nil {
+		if err := q.QueryRowContext(t.Context(), `SELECT count(*) FROM `+table).Scan(count); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -302,8 +309,14 @@ func TestPreparedMessageCancellationAndDirectAcknowledgment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback()
 	err = inbox.InsertPreparedMessage(ctx, tx, f.a, "canceled", "canceled-conversation", "", item)
-	tx.Rollback()
+	if pending := preparedMessageCountsOn(t, tx); pending != before {
+		t.Fatalf("canceled import changed the caller transaction: before=%+v pending=%+v", before, pending)
+	}
+	if rollbackErr := tx.Rollback(); rollbackErr != nil {
+		t.Fatal(rollbackErr)
+	}
 	if err == nil || before != preparedMessageCounts(t, f) {
 		t.Fatal("canceled import wrote rows", err)
 	}
