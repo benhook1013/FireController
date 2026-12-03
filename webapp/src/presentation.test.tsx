@@ -5,6 +5,7 @@ import { Api } from './api';
 import { applyPresentationRoot, heading, presentationDefaults, validMetadataPage, validPresentationSnapshot, validPresentationConfig } from './presentation';
 import { PresentationContext, useProjectHeading } from './presentation-context';
 import { isCurrentProjectView, refreshProjectMetadata } from './project-metadata';
+import { decodePresentationDraft, presentationDraft } from './project-settings';
 import type { Presentation, PresentationSnapshot, ProjectMetadataPage } from './types';
 
 const project = { id: 'project_one', name: 'Project one', github_repository_id: 1, repository: 'owner/repo' };
@@ -15,6 +16,37 @@ const flush = async () => { for (let i = 0; i < 60; i++) await Promise.resolve()
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('project appearance and metadata boundary', () => {
+  it('accepts explicit merged defaults without changing real focus or text requirements', () => {
+    const config = {
+      name: 'Project',
+      brand_name: 'FireController',
+      tagline: 'Project workspace',
+      headings: {},
+    };
+    const palette = presentationDefaults.theme;
+    for (const [background, text] of [
+      ['merged_background', 'merged_text'],
+      ['merged_rail', 'merged_rail_text'],
+    ] as const) {
+      expect(validPresentationConfig({ ...config, theme: { [background]: palette[background] } })).toBe(true);
+      expect(
+        validPresentationConfig({ ...config, theme: { [background]: palette[background], [text]: palette[text] } }),
+      ).toBe(true);
+      expect(validPresentationConfig({ ...config, theme: { [background]: palette.focus, [text]: '#000000' } })).toBe(
+        true,
+      );
+      expect(
+        validPresentationConfig({
+          ...config,
+          theme: { [background]: palette[background], [text]: palette[background] },
+        }),
+      ).toBe(false);
+    }
+    expect(validPresentationConfig({ ...config, theme: { canvas_background: palette.canvas_background } })).toBe(
+      false,
+    );
+  });
+
   it('validates editable configuration without fabricated state identity or timestamps', () => {
     const config = { name: 'Project title', brand_name: 'Project brand', tagline: 'Project tagline', headings: { jobs: 'Current work' }, theme: { accent_text: '#fffffe' } };
     expect(validPresentationConfig(config)).toBe(true);
@@ -23,6 +55,35 @@ describe('project appearance and metadata boundary', () => {
     expect(validPresentationConfig({ ...config, theme: { surface_text: '#f7f6f3' } })).toBe(false);
     expect(validPresentationConfig({ ...config, headings: { jobs: 'Untrusted\nheading' } })).toBe(false);
   });
+  it('reads optional presentation fields in current and historical responses', async () => {
+    vi.stubGlobal('location', { origin: 'https://service.example' });
+    const updated = { ...presentation, revision: 1, updated_at: '2026-10-16T01:00:00Z', review_groups: [{ title: 'Checkpoint', pull_numbers: [135] }], worker_order: ['worker_one'], suggested_max_pr_files: 75 };
+    const revision = { revision: 1, actor_id: 'principal_one', created_at: updated.updated_at, state: updated };
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(json({ instance_id: 'instance_one' }))
+      .mockResolvedValueOnce(json(project))
+      .mockResolvedValueOnce(json({ presentation: updated, event_cursor: 'current_cursor' }))
+      .mockResolvedValueOnce(json(revision)));
+    const api = new Api('private-test-token', project.id);
+    try {
+      await api.connect();
+      expect((await api.presentation()).presentation).toEqual(updated);
+      expect(await api.presentationRevision(1)).toEqual(revision);
+    } finally { api.close(); }
+  });
+
+  it('keeps non-appearance settings in a full replacement and its exact retry', () => {
+    const retained = { review_groups: [{ title: 'Checkpoint', pull_numbers: [135] }], worker_order: ['worker_one'], suggested_max_pr_files: 75 };
+    const initial = { ...presentation, ...retained };
+    const drafted = presentationDraft(initial);
+    initial.worker_order.push('worker_two');
+    initial.review_groups[0].pull_numbers.push(999);
+    const updated = decodePresentationDraft({ ...drafted, tagline: 'New appearance' });
+    expect(updated).toMatchObject({ review_groups: [{ title: 'Checkpoint', pull_numbers: [135] }], worker_order: ['worker_one'], suggested_max_pr_files: 75, tagline: 'New appearance' });
+    expect(decodePresentationDraft(presentationDraft(updated))).toEqual(updated);
+    expect(decodePresentationDraft(presentationDraft(presentation))).not.toHaveProperty('worker_order');
+  });
+
   it('keeps every original fallback color/layout byte and covers the shared token vocabulary', async () => {
     const fs = await vi.importActual<{ readFileSync(path: URL, encoding: 'utf8'): string }>('node:fs');
     const styles = fs.readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
@@ -196,6 +257,34 @@ describe('project appearance and metadata boundary', () => {
       body = invalid; await expect(api.presentation()).rejects.toMatchObject({ code: 'invalid_response' });
     }
     api.close();
+  });
+
+  it('refreshes warmed worker pages after presentation changes without fetching unrelated views', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } });
+    const key = ['fc', 'session', 'instance', project.id, 'worker'];
+    const workers = [...key, 'workers', ''];
+    const continuation = [...key, 'workers', 'later'];
+    const notes = [...key, 'notes'];
+    const cached = ['worker_alpha', 'worker_zulu'];
+    const reordered = ['worker_zulu', 'worker_alpha'];
+    client.setQueryData(workers, cached);
+    client.setQueryData(continuation, ['worker_beta']);
+    client.setQueryData(notes, 'untouched');
+    const read = vi.fn(async () => reordered);
+    const observer = new QueryObserver(client, { queryKey: workers, queryFn: read });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      expect(client.getQueryData(workers)).toEqual(cached);
+      expect(read).not.toHaveBeenCalled();
+      await refreshProjectMetadata(client, key, {
+        items: [{ event_type: 'project.presentation_changed', resource_id: project.id, revision: 2, event_cursor: 'cursor' }],
+        event_cursor: 'cursor', has_more: false,
+      }, new AbortController().signal);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(client.getQueryData(workers)).toEqual(reordered);
+      expect(client.getQueryState(continuation)?.isInvalidated).toBe(true);
+      expect(client.getQueryState(notes)?.isInvalidated).toBe(false);
+    } finally { unsubscribe(); client.clear(); }
   });
 
   it('cancels pre-event map reads, marks inactive pages stale and never fetches unrelated bodies', async () => {
