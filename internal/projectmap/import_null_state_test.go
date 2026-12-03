@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
@@ -24,6 +25,23 @@ func TestMapImportMissingLatestHistoryReturnsSafeUnavailableWithoutWrites(t *tes
 	latest := f.importRecord(0)
 	if latest.Revision != 2 {
 		t.Fatal("fixture needs independently retained older history")
+	}
+	path := f.importPath() + "s/selected-history"
+	firstPageRequest := path + "/history?limit=1"
+	var firstPage projectmap.Page[projectmap.ImportHistorySummary]
+	w := f.call("GET", firstPageRequest, f.admin, "", nil)
+	expect(t, w, 200)
+	decode(t, w, &firstPage)
+	if len(firstPage.Items) != 1 || firstPage.Items[0].Revision != latest.Revision || !firstPage.HasMore || firstPage.Cursor == "" {
+		t.Fatal(firstPage)
+	}
+	nextPageRequest := firstPageRequest + "&cursor=" + url.QueryEscape(firstPage.Cursor)
+	w = f.call("GET", nextPageRequest, f.admin, "", nil)
+	expect(t, w, 200)
+	var nextPage projectmap.Page[projectmap.ImportHistorySummary]
+	decode(t, w, &nextPage)
+	if len(nextPage.Items) != 1 || nextPage.Items[0].Revision != 1 || nextPage.HasMore || nextPage.Cursor != "" {
+		t.Fatal(nextPage)
 	}
 	// Prepare a valid, unused apply before damaging storage, so both write
 	// planning and preview must consult the retained source pointer.
@@ -49,12 +67,13 @@ func TestMapImportMissingLatestHistoryReturnsSafeUnavailableWithoutWrites(t *tes
 		t.Fatal("fixture must remove exactly the latest history record", rows, err)
 	}
 	before := f.importState()
-	path := f.importPath() + "s/selected-history"
 	for _, request := range []struct {
 		name, method, path, key string
 		body                    any
 	}{
 		{"latest", "GET", path, "", nil},
+		{"history-first", "GET", firstPageRequest, "", nil},
+		{"history-continuation", "GET", nextPageRequest, "", nil},
 		{"preview", "POST", f.importPath() + "/preview", "", prepared.Document},
 		{"apply", "POST", f.importPath(), "import-after-corruption", projectmap.ImportApplyRequest{Document: prepared.Document, PreviewSHA256: prepared.PreviewSHA256}},
 	} {
@@ -76,6 +95,7 @@ func TestMapImportMissingLatestHistoryReturnsSafeUnavailableWithoutWrites(t *tes
 	expect(t, f.call("GET", path+"/history/1", f.admin, "", nil), 200)
 	expect(t, f.call("GET", path+"/history/99", f.admin, "", nil), 404)
 	expect(t, f.call("GET", f.importPath()+"s/unknown-source", f.admin, "", nil), 404)
+	expect(t, f.call("GET", f.importPath()+"s/unknown-source/history", f.admin, "", nil), 404)
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("failed reads/planning or validation changed retained rows, receipts or events")
 	}
@@ -226,7 +246,7 @@ func TestMapImportSnapshotRequiresActorOnlyForWrittenRevisions(t *testing.T) {
 	// Replay the legitimate v4 history through the migration as well as
 	// snapshot validation. The manual actor on the provenance-only capture
 	// must not prevent reconstructing its approval.
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {

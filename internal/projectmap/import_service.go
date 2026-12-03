@@ -118,9 +118,6 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 	for _, mapping := range retained.Mappings {
 		retainedMappings[mapping.SourceKey] = mapping
 	}
-	// For requested items omitted from the current source, cache one bounded
-	// exact history lookup per referenced revision. Never scan source history.
-	historicalMappings := make(map[int64]map[string]ImportMapping)
 	plan := make([]ImportPlanItem, 0, len(doc.Entries))
 	conflicts := 0
 	for n, item := range doc.Entries {
@@ -146,33 +143,22 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		if known != exists || approved != exists || (exists && (identity != m.EntryID || approval != m)) {
 			return nil, 0, unavailable()
 		}
+		// The v7 projection is append-only and bound to exact source and entry
+		// history by foreign keys. Each requested key uses one indexed seek,
+		// independent of the size or number of historical source documents.
+		historical, hasHistory, err := readImportApprovalHistory(ctx, tx, project, doc.Source.Key, item.SourceKey, 0)
+		if err != nil {
+			return nil, 0, err
+		}
+		if hasHistory != exists || (exists && historical != m) {
+			return nil, 0, unavailable()
+		}
 		if expected, inLatest := retainedMappings[item.SourceKey]; inLatest {
 			if !exists || m != expected {
 				return nil, 0, unavailable()
 			}
-		} else if exists {
-			if !retainedExists || m.SourceRevision >= retained.Revision {
-				return nil, 0, unavailable()
-			}
-			bindings, loaded := historicalMappings[m.SourceRevision]
-			if !loaded {
-				approved, err := readImportRecord(ctx, tx, project, doc.Source.Key, m.SourceRevision)
-				if err != nil {
-					var failure *core.Error
-					if errors.As(err, &failure) && failure.Code == "not_found" {
-						return nil, 0, unavailable()
-					}
-					return nil, 0, err
-				}
-				bindings = make(map[string]ImportMapping, len(approved.Mappings))
-				for _, mapping := range approved.Mappings {
-					bindings[mapping.SourceKey] = mapping
-				}
-				historicalMappings[m.SourceRevision] = bindings
-			}
-			if approved, ok := bindings[item.SourceKey]; !ok || m != approved {
-				return nil, 0, unavailable()
-			}
+		} else if exists && (!retainedExists || m.SourceRevision >= retained.Revision) {
+			return nil, 0, unavailable()
 		}
 		p := ImportPlanItem{SourceKey: item.SourceKey, Action: "create", Reason: "new_source_item"}
 		if !exists {
@@ -318,6 +304,9 @@ func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scop
 			return nil, err
 		}
 		for n, m := range record.Mappings {
+			if err = recordImportApprovalHistory(ctx, tx, scope.ProjectID, record.SourceKey, m); err != nil {
+				return nil, err
+			}
 			if plan[n].Action == "create" {
 				if _, err = tx.ExecContext(ctx, insertImportMembership, scope.ProjectID, record.SourceKey, m.SourceKey, m.EntryID, record.Revision); err != nil {
 					return nil, err

@@ -245,3 +245,91 @@ func TestActivityUsesProvenNativeObserverReconciliationNotGuessedImportAliases(t
 		t.Fatal("distinct imported provenance was guessed away", got)
 	}
 }
+
+func TestActivityIndexMigrationAndScopedSeeks(t *testing.T) {
+	f := newAPIFixture(t)
+	p := nativePull(7)
+	p.Runs = []RunInput{
+		activityTestRun("dated", "hosted", "2025-11-02T04:15:00.000000001Z"),
+		{SourceRunID: "undated", Channel: "cli", Scope: "Missing provider date", Outcome: "unknown"},
+	}
+	p.Attempts = []Attempt{
+		activityTestAttempt("dated", "held", "source_unavailable", "2025-11-02T04:16:00.000000001Z"),
+		{SourceAttemptID: "undated", Channel: "cli", State: "held"},
+	}
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{p}), "activity-index-predecessor")
+	// Only the derived schema is absent on a canonical predecessor.
+	if _, err := f.store.DB().Exec(`DROP TABLE review_activity_current; DROP TABLE review_activity_undated;
+ DELETE FROM metadata WHERE key='schema:review_activity_index'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateActivityIndex(t.Context(), f.store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	for _, pull := range []int64{0, 7} {
+		suffix := ""
+		if pull != 0 {
+			suffix = "&pull_number=7"
+		}
+		got := activityHTTP(t, f, "?since=2025-11-02T04:15:00.000000001Z&until=2025-11-02T04:17:00Z"+suffix)
+		if got.Totals.Hosted != 1 || got.Diagnostics.Held != 1 || got.Coverage.UndatedResults != 1 || got.Coverage.UndatedAttempts != 1 {
+			t.Fatal(got)
+		}
+		expected := "review_activity_project_time"
+		if pull != 0 {
+			expected = "review_activity_pull_time"
+		}
+		query, args := activityRange(f.project, "attempt", activityWindow{since: time.Unix(0, 0), until: time.Unix(60, 1), pull: pull})
+		var id, parent, unused int
+		var detail string
+		err := f.store.DB().QueryRow(`EXPLAIN QUERY PLAN SELECT classification`+query, args...).Scan(&id, &parent, &unused, &detail)
+		if err != nil || !strings.Contains(detail, "SEARCH") || !strings.Contains(detail, expected) || !strings.Contains(detail, "finish_seconds") {
+			t.Fatal(detail, err)
+		}
+	}
+	// Compare from retained authority, not just the cache's aggregate agreement.
+	if _, err := f.store.DB().Exec(`UPDATE review_activity_current SET finish_nanos=0 WHERE kind='run' AND classification='complete'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateActivityIndex(t.Context(), f.store.DB()); err == nil {
+		t.Fatal("projection accepted an altered original finish")
+	}
+	if err := EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("startup accepted an altered projection")
+	}
+}
+
+func TestActivityIndexMovesCurrentCountsWithoutRewritingHistory(t *testing.T) {
+	f := newAPIFixture(t)
+	pull := nativePull(8)
+	pull.Runs = []RunInput{{SourceRunID: "later-finished", Channel: "cli", Scope: "Original retained comparison", Outcome: "unknown"}}
+	pull.Attempts = []Attempt{{SourceAttemptID: "later-finished", Channel: "cli", State: "unknown"}}
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{pull}), "activity-index-before")
+	const query = "?since=2025-11-02T04:15:00Z&until=2025-11-02T04:17:00Z"
+	before := activityHTTP(t, f, query)
+	if before.Coverage.UndatedResults != 1 || before.Coverage.UndatedAttempts != 1 {
+		t.Fatal(before)
+	}
+	pull.Runs[0] = activityTestRun("later-finished", "cli", "2025-11-02T04:16:00Z")
+	pull.Attempts[0] = activityTestAttempt("later-finished", "failed", "", "2025-11-02T04:16:00Z")
+	historyObservationPost(t, f, reviewRequest(1, []PullInput{pull}), "activity-index-after")
+	for _, suffix := range []string{"", "&pull_number=8"} {
+		after := activityHTTP(t, f, query+suffix)
+		if after.Coverage.UndatedResults != 0 || after.Coverage.UndatedAttempts != 0 || after.Totals.CLI != 1 || after.Diagnostics.Failed != 1 {
+			t.Fatal(after)
+		}
+	}
+	var originalRun, originalAttempt int
+	err := f.store.DB().QueryRow(`SELECT
+ (SELECT count(*) FROM review_run_versions WHERE version_revision=1 AND finished_at=''),
+ (SELECT count(*) FROM review_attempt_versions WHERE version_revision=1 AND finished_at='')`).Scan(&originalRun, &originalAttempt)
+	if err != nil || originalRun != 1 || originalAttempt != 1 {
+		t.Fatal(originalRun, originalAttempt, err)
+	}
+	if err := ValidateActivityIndex(t.Context(), f.store.DB()); err != nil {
+		t.Fatal(err)
+	}
+}

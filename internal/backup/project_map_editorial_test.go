@@ -126,18 +126,19 @@ func TestProjectMapVersionTwoBundleRemainsCanonical(t *testing.T) {
 
 // Historical bundles stay byte-identical during inspection and inactive restore;
 // opening an older artifact does not start the live approval backfill.
-func TestProjectMapPreMembershipBundlesRemainCanonical(t *testing.T) {
+func TestProjectMapPreApprovalHistoryBundlesRemainCanonical(t *testing.T) {
 	for _, predecessor := range []struct {
-		version, downgrade    string
-		identities, approvals int
+		version, downgrade                string
+		identities, approvals, membership int
 	}{
-		{"3", `DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities;`, 0, 0},
-		{"4", `DROP TABLE project_map_import_approvals;`, 1, 0},
-		{"5", "", 1, 1},
+		{"3", `DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities;`, 0, 0, 0},
+		{"4", `DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals;`, 1, 0, 0},
+		{"5", `DROP TABLE project_map_import_membership;`, 1, 1, 0},
+		{"6", "", 1, 1, 1},
 	} {
 		t.Run(predecessor.version, func(t *testing.T) {
 			f := mapImportRestoreFixture(t)
-			_, err := f.store.DB().Exec(`DROP TABLE project_map_import_membership;`+predecessor.downgrade+`UPDATE metadata SET value=? WHERE key='schema:project_map'`, predecessor.version)
+			_, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history;`+predecessor.downgrade+`UPDATE metadata SET value=? WHERE key='schema:project_map'`, predecessor.version)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -161,13 +162,14 @@ func TestProjectMapPreMembershipBundlesRemainCanonical(t *testing.T) {
 			if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != predecessor.version {
 				t.Fatal(version, err)
 			}
-			var identities, approvals, membership int
+			var identities, approvals, membership, approvalHistory int
 			asyncInventory := `SELECT
 			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_identities'),
 			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_approvals'),
-			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_membership')`
-			if err = db.QueryRow(asyncInventory).Scan(&identities, &approvals, &membership); err != nil || identities != predecessor.identities || approvals != predecessor.approvals || membership != 0 {
-				t.Fatal("historical restore installed a successor schema", identities, approvals, membership, err)
+			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_membership'),
+			  (SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_approval_history')`
+			if err = db.QueryRow(asyncInventory).Scan(&identities, &approvals, &membership, &approvalHistory); err != nil || identities != predecessor.identities || approvals != predecessor.approvals || membership != predecessor.membership || approvalHistory != 0 {
+				t.Fatal("historical restore installed a successor schema", identities, approvals, membership, approvalHistory, err)
 			}
 			if !reflect.DeepEqual(before, restoreRows(t, db, query)) || !reflect.DeepEqual(sealed, restoreTree(t, bundle.Path)) {
 				t.Fatal("older backup changed")
@@ -186,15 +188,16 @@ func TestProjectMapEditorialBundleRetainsSectionsPositionsAndImportHistory(t *te
 	section.Description = "Updated **Markdown**"
 	f.request(t, "PUT", base+"/"+id, map[string]any{"expected_revision": 1, "entry": section})
 	queries := map[string]string{
-		"entries":    `SELECT * FROM project_map_entries ORDER BY project_id,id`,
-		"history":    `SELECT * FROM project_map_entry_history ORDER BY project_id,entry_id,revision`,
-		"sources":    `SELECT * FROM project_map_import_sources ORDER BY project_id,source_key`,
-		"provenance": `SELECT * FROM project_map_import_history ORDER BY project_id,source_key,revision`,
-		"bindings":   `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`,
-		"identities": `SELECT * FROM project_map_import_identities ORDER BY project_id,source_key,item_key`,
-		"membership": `SELECT * FROM project_map_import_membership ORDER BY project_id,source_key,item_key`,
-		"jobs":       `SELECT * FROM jobs ORDER BY project_id,id`,
-		"messages":   `SELECT * FROM inbox_messages ORDER BY sequence`,
+		"entries":         `SELECT * FROM project_map_entries ORDER BY project_id,id`,
+		"history":         `SELECT * FROM project_map_entry_history ORDER BY project_id,entry_id,revision`,
+		"sources":         `SELECT * FROM project_map_import_sources ORDER BY project_id,source_key`,
+		"provenance":      `SELECT * FROM project_map_import_history ORDER BY project_id,source_key,revision`,
+		"bindings":        `SELECT * FROM project_map_import_items ORDER BY project_id,source_key,item_key`,
+		"identities":      `SELECT * FROM project_map_import_identities ORDER BY project_id,source_key,item_key`,
+		"approvalHistory": `SELECT * FROM project_map_import_approval_history ORDER BY project_id,source_key,item_key,source_revision`,
+		"membership":      `SELECT * FROM project_map_import_membership ORDER BY project_id,source_key,item_key`,
+		"jobs":            `SELECT * FROM jobs ORDER BY project_id,id`,
+		"messages":        `SELECT * FROM inbox_messages ORDER BY sequence`,
 	}
 	before := map[string][][]any{}
 	for name, query := range queries {
@@ -220,7 +223,7 @@ func TestProjectMapEditorialBundleRetainsSectionsPositionsAndImportHistory(t *te
 		}
 	}
 	var version, state string
-	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "6" {
+	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "7" {
 		t.Fatal(version, err)
 	}
 	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='restore:state'`).Scan(&state); err != nil || state != "inactive" {

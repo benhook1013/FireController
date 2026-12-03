@@ -126,7 +126,7 @@ func TestMapImportBundlePreservesProvenanceOmissionsAndPrivateState(t *testing.T
 		}
 	}
 	var version, state string
-	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "6" {
+	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "7" {
 		t.Fatal("map schema version changed", version, err)
 	}
 	if err = db.QueryRow(`SELECT value FROM metadata WHERE key='restore:state'`).Scan(&state); err != nil || state != "inactive" {
@@ -187,6 +187,7 @@ func TestMapImportBundleRejectsResealedMalformedProvenance(t *testing.T) {
 		"history-document-map-disagreement": `UPDATE project_map_import_history SET record_json=json_set(record_json,'$.document.entries[0].entry.title','Not the captured map revision') WHERE revision=1`,
 		"missing-history":                   `DELETE FROM project_map_import_history WHERE revision=1`,
 		"omitted-binding-lost":              `DELETE FROM project_map_import_items WHERE item_key='track-b'`,
+		"missing-approval-history":          `DELETE FROM project_map_import_approval_history WHERE source_revision=1 AND item_key='track-b'`,
 		"omitted-membership-lost":           `DELETE FROM project_map_import_membership WHERE item_key='track-b'`,
 		"omitted-approval-lost":             `DELETE FROM project_map_import_approvals WHERE item_key='track-b'`,
 		"omitted-approval-mismatch":         `UPDATE project_map_import_approvals SET source_revision=2 WHERE item_key='track-b'`,

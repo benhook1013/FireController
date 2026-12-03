@@ -844,3 +844,73 @@ func TestHistoryInventoryReservationIdentityColumnContract(t *testing.T) {
 		}
 	}
 }
+
+func TestActivityIndexSignedSnapshotPreservesLegacyAndRejectsDrift(t *testing.T) {
+	f := historyInventoryAPIFixture(t)
+	const finish = "2026-01-01T00:01:00.000000001Z"
+	pull := reviews.PullInput{Number: 7, Title: "Review activity fixture", State: "open", HeadSHA: strings.Repeat("a", 40), BaseRef: "main", BaseSHA: strings.Repeat("b", 40), CIState: "unknown", Mergeability: "unknown", Complete: true,
+		Runs: []reviews.RunInput{
+			{SourceRunID: "dated-run", Channel: "cli", Scope: "Exact retained comparison", Outcome: "completed", Complete: true, Attributable: true, StartedAt: "2026-01-01T00:00:00Z", FinishedAt: finish},
+			{SourceRunID: "undated-run", Channel: "hosted", Scope: "Unknown finish", Outcome: "unknown"}},
+		Attempts: []reviews.Attempt{{SourceAttemptID: "undated-attempt", Channel: "hosted", State: "held"}},
+	}
+	revision := int64(0)
+	f.request(t, http.MethodPost, "/api/v1/projects/"+f.project+"/reviews/observations", reviews.ObservationRequest{ExpectedRevision: &revision, RepositoryID: 991, Source: "synthetic-review", ObservedAt: "2026-01-01T00:02:00Z", Queue: []reviews.PullInput{pull}})
+	snapshotDir := filepath.Join(t.TempDir(), "bundles")
+	bundle, err := Create(t.Context(), f.store, f.dir, snapshotDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	restoredPath := filepath.Join(t.TempDir(), "current-inactive")
+	if _, err := Restore(t.Context(), bundle.Path, restoredPath); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openSnapshot(t.Context(), filepath.Join(restoredPath, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	err = reviews.ValidateActivityIndex(t.Context(), tx)
+	tx.Rollback()
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutateBundleSQL(t, bundle.Path, `UPDATE review_activity_undated SET count=count+1 WHERE pull_number=0 AND kind='run'`)
+	if _, err := Inspect(t.Context(), bundle.Path); err == nil {
+		t.Fatal("inspection trusted inaccurate undated count")
+	} else {
+		backupCode(t, err, "backup_invalid")
+	}
+	if _, err := f.store.DB().Exec(`DROP TABLE review_activity_current; DROP TABLE review_activity_undated; DELETE FROM metadata WHERE key='schema:review_activity_index'`); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := Create(t.Context(), f.store, f.dir, snapshotDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyBefore := restoreTree(t, legacy.Path)
+	legacyPath := filepath.Join(t.TempDir(), "legacy-inactive")
+	if _, err := Restore(t.Context(), legacy.Path, legacyPath); err != nil {
+		t.Fatal(err)
+	}
+	old, err := openSnapshot(t.Context(), filepath.Join(legacyPath, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	var installed bool
+	if err := old.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='review_activity_current')`).Scan(&installed); err != nil || installed {
+		t.Fatal("inactive restore migrated the legacy index", installed, err)
+	}
+	if !reflect.DeepEqual(legacyBefore, restoreTree(t, legacy.Path)) {
+		t.Fatal("restore modified the legacy artifact")
+	}
+}

@@ -184,48 +184,34 @@ func activity(store *core.Store) http.HandlerFunc {
 	}
 }
 
-const activityRunsFrom = ` FROM review_current_runs c
- CROSS JOIN review_run_memberships m ON m.project_id=c.project_id AND m.id=c.id AND m.start_revision=c.start_revision AND m.pull_number=c.pull_number AND m.run_order=c.run_order
- CROSS JOIN review_run_versions v ON v.project_id=m.project_id AND v.id=m.id AND v.version_revision=m.version_revision AND v.pull_number=m.pull_number
- WHERE c.project_id=? AND v.channel IN('hosted','cli') AND v.outcome='completed'`
-const activityAttemptsFrom = ` FROM review_current_attempts c
- CROSS JOIN review_attempt_memberships m ON m.project_id=c.project_id AND m.source=c.source AND m.source_attempt_id=c.source_attempt_id AND m.start_revision=c.start_revision AND m.pull_number=c.pull_number AND m.position=c.position
- CROSS JOIN review_attempt_versions v ON v.project_id=m.project_id AND v.source=m.source AND v.source_attempt_id=m.source_attempt_id AND v.version_revision=m.version_revision AND v.pull_number=m.pull_number
- WHERE c.project_id=? AND v.channel IN('hosted','cli') AND v.state IN('failed','held','rate_limited','uncertain','unknown','skipped','cancelled')`
-
-func activitySelection(from, project string, w activityWindow) (string, []any) {
-	args := []any{project}
-	if w.pull != 0 {
-		from += " AND c.pull_number=?"
-		args = append(args, w.pull)
-	}
-	return from, args
+func activityUndated(ctx context.Context, tx *sql.Tx, project, kind string, pull int64, count *int64) error {
+	return tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT count FROM review_activity_undated WHERE project_id=? AND kind=? AND pull_number=?),0)`, project, kind, pull).Scan(count)
 }
 
-// Normalize numeric offsets explicitly: the retained Go parser accepts
-// offsets outside SQLite's timezone parser. NULL remains a candidate for
-// the normal fail-closed retained timestamp validation.
-const activityFinishedJulian = `(CASE WHEN substr(v.finished_at,-6,1) IN ('+','-') AND substr(v.finished_at,-5) GLOB '[0-9][0-9]:[0-9][0-9]'
- THEN julianday(replace(substr(v.finished_at,1,length(v.finished_at)-6),',','.'))
-  - CASE substr(v.finished_at,-6,1) WHEN '+' THEN 1 ELSE -1 END * (CAST(substr(v.finished_at,-5,2) AS INTEGER)*60+CAST(substr(v.finished_at,-2) AS INTEGER))/1440.0
- ELSE julianday(replace(v.finished_at,',','.')) END)`
-
-func activityRange(from string, args []any, w activityWindow) (string, []any) {
-	// Use numeric bounds even near the RFC3339 year edges. Broad bounds
-	// accommodate SQLite millisecond rounding; Go checks exact instants.
-	julianSecond := func(t time.Time) float64 { return float64(t.Unix())/86400 + 2440587.5 }
-	return from + ` AND v.finished_at<>'' AND (` + activityFinishedJulian + ` IS NULL OR (` + activityFinishedJulian + `>=? AND ` + activityFinishedJulian + `<?)) LIMIT 10001`, append(args, julianSecond(w.since)-1.0/86400, julianSecond(w.until)+2.0/86400)
+// The partial compound indexes keep both queries bounded by the selected time
+// range and candidate limit, independent of older current or historical rows.
+func activityRange(project, kind string, w activityWindow) (string, []any) {
+	table := "review_activity_current INDEXED BY review_activity_project_time"
+	filter := " WHERE project_id=? AND kind=?"
+	args := []any{project, kind}
+	if w.pull != 0 {
+		table = "review_activity_current INDEXED BY review_activity_pull_time"
+		filter += " AND pull_number=?"
+		args = append(args, w.pull)
+	}
+	args = append(args, w.since.Unix(), w.since.Nanosecond(), w.until.Unix(), w.until.Nanosecond())
+	return " FROM " + table + filter + ` AND finish_seconds IS NOT NULL
+ AND (finish_seconds,finish_nanos)>=(?,?) AND (finish_seconds,finish_nanos)<(?,?) LIMIT 10001`, args
 }
 func activityLimit() error {
 	return core.Fail("review_activity_limit", "This activity window contains too many retained result or attempt candidates. Narrow the time window or select pull_number.", http.StatusConflict)
 }
 func activityRuns(ctx context.Context, tx *sql.Tx, project string, w activityWindow, result *ActivityResponse) error {
-	from, args := activitySelection(activityRunsFrom, project, w)
-	if err := tx.QueryRowContext(ctx, "SELECT count(*)"+strings.Replace(from, " AND v.outcome='completed'", "", 1)+` AND v.finished_at=''`, args...).Scan(&result.Coverage.UndatedResults); err != nil {
+	if err := activityUndated(ctx, tx, project, "run", w.pull, &result.Coverage.UndatedResults); err != nil {
 		return err
 	}
-	query, rangeArgs := activityRange(from, args, w)
-	rows, err := tx.QueryContext(ctx, `SELECT v.channel,v.complete,CASE WHEN length(CAST(v.finished_at AS BLOB))<=64 THEN v.finished_at END`+query, rangeArgs...)
+	query, args := activityRange(project, "run", w)
+	rows, err := tx.QueryContext(ctx, `SELECT channel,classification,finish_seconds,finish_nanos`+query, args...)
 	if err != nil {
 		return err
 	}
@@ -236,40 +222,41 @@ func activityRuns(ctx context.Context, tx *sql.Tx, project string, w activityWin
 		if count > activityRowLimit {
 			return activityLimit()
 		}
-		var channel, finished string
-		var complete bool
-		if err := rows.Scan(&channel, &complete, &finished); err != nil {
+		var channel, class string
+		var sec, nano int64
+		if err := rows.Scan(&channel, &class, &sec, &nano); err != nil {
 			return err
 		}
-		at, err := parseTimestamp(finished, true)
-		if err != nil {
+		at := time.Unix(sec, nano).UTC()
+		if at.Before(w.since) || !at.Before(w.until) {
 			return historyInconsistent()
 		}
-		if at.Before(w.since) || !at.Before(w.until) {
-			continue
-		}
-		if !complete {
+		if class == "incomplete" {
 			result.Coverage.ExcludedIncompleteResults++
 			continue
 		}
-		index := int(at.UTC().Sub(w.since.Truncate(time.Hour)) / time.Hour)
+		if class != "complete" {
+			return historyInconsistent()
+		}
+		index := int(at.Sub(w.since.Truncate(time.Hour)) / time.Hour)
 		if channel == "hosted" {
 			result.Totals.Hosted++
 			result.Buckets[index].Hosted++
-		} else {
+		} else if channel == "cli" {
 			result.Totals.CLI++
 			result.Buckets[index].CLI++
+		} else {
+			return historyInconsistent()
 		}
 	}
 	return rows.Err()
 }
 func activityAttempts(ctx context.Context, tx *sql.Tx, project string, w activityWindow, result *ActivityResponse) error {
-	from, args := activitySelection(activityAttemptsFrom, project, w)
-	if err := tx.QueryRowContext(ctx, "SELECT count(*)"+from+` AND v.finished_at=''`, args...).Scan(&result.Coverage.UndatedAttempts); err != nil {
+	if err := activityUndated(ctx, tx, project, "attempt", w.pull, &result.Coverage.UndatedAttempts); err != nil {
 		return err
 	}
-	query, rangeArgs := activityRange(from, args, w)
-	rows, err := tx.QueryContext(ctx, `SELECT v.state,v.reason,CASE WHEN length(CAST(v.finished_at AS BLOB))<=64 THEN v.finished_at END`+query, rangeArgs...)
+	query, args := activityRange(project, "attempt", w)
+	rows, err := tx.QueryContext(ctx, `SELECT classification`+query, args...)
 	if err != nil {
 		return err
 	}
@@ -280,26 +267,21 @@ func activityAttempts(ctx context.Context, tx *sql.Tx, project string, w activit
 		if count > activityRowLimit {
 			return activityLimit()
 		}
-		var state, reason, finished string
-		if err := rows.Scan(&state, &reason, &finished); err != nil {
+		var class string
+		if err := rows.Scan(&class); err != nil {
 			return err
 		}
-		at, err := parseTimestamp(finished, true)
-		if err != nil {
-			return historyInconsistent()
-		}
-		if at.Before(w.since) || !at.Before(w.until) {
-			continue
-		}
-		switch {
-		case reason == "execution_interrupted":
+		switch class {
+		case "interrupted":
 			result.Diagnostics.Interrupted++
-		case state == "failed":
+		case "failed":
 			result.Diagnostics.Failed++
-		case state == "held" || state == "rate_limited":
+		case "held":
 			result.Diagnostics.Held++
-		default:
+		case "unproven":
 			result.Diagnostics.Unproven++
+		default:
+			return historyInconsistent()
 		}
 	}
 	return rows.Err()

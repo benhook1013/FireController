@@ -102,7 +102,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		mapImportItemsVersionTwoDDL,
 	}}
 	migrations = append(migrations, sectionMigration(migrations[0]))
-	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()})
+	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()}, []string{ImportApprovalHistorySchemaSQL()})
 	var predecessor int
 	return store.EnsureSchemaWithCompatibility(ctx, "project_map", migrations, func(_ context.Context, _ *sql.Conn, version int) error {
 		predecessor = version
@@ -113,7 +113,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 				return err
 			}
 		}
-		return validateImportInventory(ctx, c, c)
+		return validateImportInventory(ctx, c, c, predecessor < 6)
 	})
 }
 
