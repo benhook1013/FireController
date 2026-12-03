@@ -24,6 +24,20 @@ func (w *historySnapshotWrite) retired(ctx context.Context, tx *sql.Tx, number i
 // A full observation is an explicit complete bounded replacement of current
 // membership. Immutable bodies remain retained across omissions and returns.
 func (w *historySnapshotWrite) observation(ctx context.Context, tx *sql.Tx, req ObservationRequest) error {
+	// A Delivery observation cannot itself introduce worker reports. Use the
+	// indexed incoming pull set to identify whether any prior current report
+	// requires the worker-preservation read. All writes remain in this snapshot.
+	var hasWorkerReports bool
+	if len(req.Queue) != 0 {
+		args := []any{w.project, subagentSource}
+		for _, pull := range req.Queue {
+			args = append(args, pull.Number)
+		}
+		in := strings.TrimSuffix(strings.Repeat("?,", len(req.Queue)), ",")
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1`+currentRecentRunFrom+` WHERE c.project_id=? AND v.source=? AND c.pull_number IN (`+in+`))`, args...).Scan(&hasWorkerReports); err != nil {
+			return err
+		}
+	}
 	selected := map[string]map[string]bool{}
 	totals := make(map[int64]summaryTotals, len(req.Queue))
 	for _, spec := range []historyRecordSpec{historyPullRecord, historyRunRecord, historyAttemptRecord, historyRetiredRecord} {
@@ -42,16 +56,11 @@ func (w *historySnapshotWrite) observation(ctx context.Context, tx *sql.Tx, req 
 				total.incomplete++
 			}
 		}
-		totals[pull.Number] = total
 		recent := make([]RunSummary, 0, 3)
 		for i := len(pull.Runs) - 1; i >= 0 && len(recent) < 3; i-- {
 			recent = append(recent, summarizeRun(w.project, req.Source, pull.Number, pull.Runs[i]))
 		}
-		body := []any{pull.Title, pull.State, pull.HeadSHA, pull.BaseRef, pull.BaseSHA, pull.CIState, pull.Mergeability, pull.Complete, len(pull.Runs), len(pull.Attempts), mustJSON(recent), mustJSON(latestAttempts(pull.Attempts)), mustJSON(pullMetadata(pull))}
-		if err := w.pull(ctx, tx, pull.Number, position, body); err != nil {
-			return err
-		}
-		keep(historyPullRecord, pull.Number)
+		body := []any{pull.Title, pull.State, pull.HeadSHA, pull.BaseRef, pull.BaseSHA, pull.CIState, pull.Mergeability, pull.Complete, len(pull.Runs), len(pull.Attempts), mustJSON(recent), mustJSON(latestAttempts(pull.Attempts)), mustJSON(pullMetadata(pull)), int64(1)}
 		for order, run := range pull.Runs {
 			if err := w.run(ctx, tx, req.Source, pull.Number, order, run); err != nil {
 				return err
@@ -64,12 +73,28 @@ func (w *historySnapshotWrite) observation(ctx context.Context, tx *sql.Tx, req 
 			}
 			keep(historyAttemptRecord, req.Source, attempt.SourceAttemptID)
 		}
+		if hasWorkerReports {
+			var err error
+			recent, err = w.preserveWorkerReviewRuns(ctx, tx, pull.Number, len(pull.Runs), selected[historyRunRecord.memberships], &total, recent)
+			if err != nil {
+				return err
+			}
+		}
+		body[8], body[10] = total.runs, mustJSON(recent)
+		if err := w.pull(ctx, tx, pull.Number, position, body); err != nil {
+			return err
+		}
+		keep(historyPullRecord, pull.Number)
+		totals[pull.Number] = total
 	}
 	for position, retired := range req.Retired {
 		if err := w.retired(ctx, tx, retired.Number, position, retired.Reason); err != nil {
 			return err
 		}
 		keep(historyRetiredRecord, retired.Number)
+	}
+	if err := w.preserveReviewOnly(ctx, tx, req, selected, totals); err != nil {
+		return err
 	}
 	for _, spec := range []historyRecordSpec{historyPullRecord, historyRunRecord, historyAttemptRecord, historyRetiredRecord} {
 		if err := w.closeOmitted(ctx, tx, spec, selected[spec.memberships]); err != nil {
