@@ -36,6 +36,15 @@ Replace the example hostname with the operator's configured hostname. Existing i
 
 Use an owner-private persistent data directory and one controller writer. A deployment update must stop the predecessor before starting its replacement; a one-replica rolling deployment can still overlap writers, so use a replacement strategy that prevents that overlap. Readiness checks use `/readyz`; provider outages do not make local coordination unready.
 
+Before reusing or moving a data directory, stop the predecessor and verify its
+locally owned review processes have stopped as well. A replacement running as
+PID 1 does not prove termination in the predecessor's process namespace.
+A CLI attempt with unproven exit remains held after restart. Recorded exit proof
+continues to free account execution capacity, while the attempt retains its PR
+reservation until the result is settled. Preserve unreadable captures and inspect
+the original attempt; neither a restart nor a filesystem read failure establishes
+that it is safe to release the PR.
+
 A container with a read-only root filesystem also needs writable temporary storage for SQLite operations, including startup migrations. Mount a bounded temporary volume at `/tmp`; keep it separate from persistent data and proxy scratch files. The verified container configuration uses a controller-only 64 MiB memory-backed temporary volume while retaining the read-only root filesystem and non-root identity. A health check on an empty database does not prove that migrations of retained data can run under those filesystem constraints.
 
 The implemented browser feed uses SSE over HTTPS. Disable response buffering and allow idle intervals longer than its fifteen-second transport keepalive at every proxy. Verify actual frame delivery through the deployed route; a successful page load alone does not prove streaming. WebSocket transport and remote MCP endpoints remain separate, unimplemented capabilities.
