@@ -445,7 +445,8 @@ describe('truthful stored review presentation', () => {
     expect(requested.match(/>Review queue<\/span>/gu)).toHaveLength(1);
     expect(requested.match(/>Queued<\/span>/gu)).toHaveLength(1);
     expect(requested).toContain('aria-label="hosted current review state"');
-    expect(requested).not.toContain('aria-label="cli current review state"');
+    // Its own results need decisions, but the lane still names the PR it waits on.
+    expect(requested).toMatch(/aria-label="cli current review state">.*>Waiting on #2<\/span>/u);
     for (const incoming of [0, undefined]) {
       expect(
         markup(

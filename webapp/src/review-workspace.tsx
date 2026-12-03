@@ -1854,7 +1854,11 @@ function ReviewLane({
     : waitingForParent
       ? { text: 'Waiting for parent', description: parentBaseMovedDescription(parentPullNumber) }
       : resultStatus
-        ? undefined
+        ? // Result statuses stay on their cards, but a lane still owing
+          // reviews behind another PR names it rather than looking finished.
+          historical || !positionHint?.waitingOn
+          ? undefined
+          : positionHint
         : candidateBadge;
   const waitingOnHosted =
     !paused &&
@@ -1870,7 +1874,7 @@ function ReviewLane({
         badge.text,
       ));
   const label = badge && laneAttemptLabels[badge.text];
-  const waitingOn = badge === candidateBadge ? candidateBadge?.waitingOn : undefined;
+  const waitingOn = badge === candidateBadge || badge === positionHint ? badge?.waitingOn : undefined;
   const queueDetails = !historical && badge?.text === 'Queued' ? reviewQueueDescription(progress?.queue) : undefined;
   const currentStatus = (paused || (!providerPill && (waiting || badge || waitingOnHosted))) && (
     <span className="review-lane-current-state" aria-label={`${channel} current review state`}>
