@@ -12,7 +12,10 @@ import (
 // Request handlers never perform DDL or compatibility migrations.
 func EnsureSchema(ctx context.Context, store *core.Store) error {
 	migrations := append(reviewSchemaMigrations(), historyMigrationSQL(), CurrentSummarySchemaSQLV8(), CurrentRunOrderSchemaSQL(), pullMetadataMigrationSQL(), attemptReasonMigrationSQL(), channelRunCountsMigrationSQL(), completedChannelRunCountsMigrationSQL(), ExternalHostedSchemaSQL())
-	return store.EnsureSchemaWithBackfill(ctx, "reviews", migrations, ensureCurrentReviewIndexes)
+	if err := store.EnsureSchemaWithBackfill(ctx, "reviews", migrations, ensureCurrentReviewIndexes); err != nil {
+		return err
+	}
+	return store.EnsureSchemaWithCompatibility(ctx, ActivityIndexDomain, [][]string{ActivityIndexSchemaSQL()}, checkActivityIndex, backfillActivityIndex)
 }
 
 // ensureCurrentReviewIndexes runs after pending DDL, in the same exclusive
