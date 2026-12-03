@@ -566,6 +566,16 @@ func (e *Engine) scanRun(ctx context.Context, r Run, repo int64, c Configuration
 			windowWidth = 1
 		}
 		choice.prefix = append(choice.prefix, plan)
+		if plan.retainedMerged && !neededParent && plan.ParentPullNumber == 0 && n != r.ExpectedPullNumber && i+1 < len(queue) {
+			next := queue[i+1]
+			nextPlan := history[next]
+			if nextPlan.retainedMerged && nextPlan.ParentPullNumber == 0 && !slices.ContainsFunc(choice.prefix, func(p SourcePlan) bool { return p.ParentPullNumber == next }) {
+				// This next entry needs no source read. At the end of the
+				// retained block, evaluate obligations for the whole ordered
+				// prefix before reading the next live or required-parent entry.
+				continue
+			}
+		}
 		if err = e.resolveRunParents(ctx, &source, reads, repo, c, r.Channel, choice.prefix); err != nil {
 			return sourceFailure(runReason(err)), nil
 		}

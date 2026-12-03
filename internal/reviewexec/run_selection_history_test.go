@@ -67,9 +67,11 @@ func TestLargeQueueUsesSchedulerAndPagedReviewReads(t *testing.T) {
 		return selectionSnapshotReader{}.Pull(ctx, repo, n)
 	}}
 	readers := map[string]TargetReader{"test-capability": reader}
+	planningStarted := time.Now()
 	if worked, err := f.e.generateAutomaticHosted(t.Context(), readers); err != nil || !worked {
 		t.Fatal("automatic scheduling did not queue the large project", worked, err)
 	}
+	t.Logf("automatic planning and acceptance for %d queue members took %s", total, time.Since(planningStarted))
 	receipt := schedulingLatest(t, f)
 	selectionNext(t, f, reader)
 	selection := selectionRead(t, f, receipt.ID)
@@ -415,8 +417,32 @@ func TestRunSelectionPausedActualParentsStillAcquired(t *testing.T) {
 }
 
 func TestRunSelectionRetainedMergedStillChecksSourceObligations(t *testing.T) {
-	f := selectionHistoryFixture(t, []int64{2}, 2)
-	integrationImportHold(t, f, 2)
+	f := selectionHistoryFixture(t, []int64{1, 2}, 2)
+	if err := reviews.MigrateQueueMembership(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	schedulingCLIEnable(t, f, 0, true)
+	planningBasis := func() string {
+		t.Helper()
+		var basis string
+		err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			c, _, err := readConfiguration(ctx, tx, attemptProject)
+			if err != nil {
+				return err
+			}
+			basis, _, err = automaticPlanningBasisChannel(ctx, tx, attemptProject, c, "", "cli")
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return basis
+	}
+	before := planningBasis()
+	integrationImportHold(t, f, 1)
+	if after := planningBasis(); before == after {
+		t.Fatal("a new source obligation on a merged member did not invalidate automatic planning")
+	}
 	receipt, _ := selectionEnqueue(t, f, "merged-obligations", "cli", nil)
 	reader := &refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) {
 		t.Error("merged obligation caused provider refresh")

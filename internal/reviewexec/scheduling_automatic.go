@@ -376,9 +376,40 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 			heads[p.Pull.Number] = p.Pull.HeadSHA
 		}
 	}
+	var merged map[int64]SourcePlan
+	var mergedBasis string
+	if readErr == nil && len(c.Queue) != 0 {
+		merged, mergedBasis, err = automaticMergedPlanningBasis(ctx, tx, project, c.Queue)
+		if err != nil {
+			return "", false, err
+		}
+	}
 	values := make([]any, 0, len(c.Queue))
 	remaining := []int64{}
 	for position, pull := range c.Queue {
+		if plan, knownMerged := merged[pull]; knownMerged {
+			control, err := readPullScheduling(ctx, tx, project, pull)
+			if err != nil {
+				return "", false, err
+			}
+			var pending bool
+			if position < limit && !control.Paused {
+				pending, err = automaticHostedPendingPullChannel(ctx, tx, project, pull, channel)
+				if err != nil {
+					return "", false, err
+				}
+			}
+			values = append(values, []any{pull, "verified_merged", control.Revision, control.Paused, control.Reason, pending})
+			switch {
+			case position >= limit:
+				traceDecision(ctx, pull, plan.Pull.HeadSHA, "held", "queued_prefix", 0)
+			case control.Paused:
+				traceDecision(ctx, pull, plan.Pull.HeadSHA, "held", "pull_scheduling_paused", 0)
+			case pending:
+				traceDecision(ctx, pull, plan.Pull.HeadSHA, "held", "operation_pending", 0)
+			}
+			continue
+		}
 		basis, err := automaticPullBasisAtRevision(ctx, tx, project, pull, channel, revision)
 		if err != nil {
 			return "", false, err
@@ -415,7 +446,11 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 			traceDecision(ctx, pull, heads[pull], "held", "automatic_intent_retained", 0)
 		}
 	}
-	sum := sha256.Sum256([]byte(encoded([]any{values, remaining})))
+	facts := []any{values, remaining}
+	if mergedBasis != "" {
+		facts = append(facts, mergedBasis)
+	}
+	sum := sha256.Sum256([]byte(encoded(facts)))
 	return hex.EncodeToString(sum[:]), len(remaining) > 0, nil
 }
 
