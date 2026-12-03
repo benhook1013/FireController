@@ -34,7 +34,9 @@ try {
  phase='anonymous same url'; await page.goto(config.origin+home);
  await expect(page.getByRole('heading',{name:'Audit published project',exact:true})).toBeVisible();
  await publicPrivacy();
- if(requests.some(r=>!r.path.startsWith('/api/v1/public/')))throw new Error('anonymous private read');
+ // The only private request allowed is the tab's refused sign-in adoption probe.
+ const adoption=/^\/api\/v1\/(?:projects\/[^/]+\/)?browser-session\/adopt$/u;
+ if(requests.some(r=>!r.path.startsWith('/api/v1/public/')&&!(r.method==='POST'&&adoption.test(r.path))))throw new Error('anonymous private read');
  checks.push('Anonymous shared route renders publication without private API reads');
  const deliveryPage = (predicate) => page.waitForResponse(response => {
   const url = new URL(response.url());

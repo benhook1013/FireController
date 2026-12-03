@@ -44,9 +44,20 @@ try {
   await context.addCookies([{ name: 'private-fixture-cookie', value: 'PRIVATE_COOKIE_SENTINEL', url: config.origin, httpOnly: true, sameSite: 'Strict' }]);
   await context.addInitScript(() => { const original = Storage.prototype.getItem; Storage.prototype.getItem = function(key) { if (key === 'firecontroller.browser-session.v1') throw new Error('PRIVATE_SESSION_READ'); return original.call(this, key); }; });
   await context.route('**/*', async route => { if (new URL(route.request().url()).origin !== config.origin) { external++; await route.abort(); } else await route.continue(); });
+  // A private project URL without a tab session first asks to adopt the
+  // browser-wide sign-in. This visitor has none, so each such probe must carry
+  // only a new selector and be refused; nothing else private may be requested.
+  const adoption = /^\/api\/v1\/(?:projects\/[^/]+\/)?browser-session\/adopt$/u;
+  context.on('response', response => { const url = new URL(response.url()); if (url.origin === config.origin && adoption.test(url.pathname) && response.status() !== 401) privateRequests++; });
   context.on('request', request => {
     const url = new URL(request.url());
     if (url.origin !== config.origin) return;
+    if (request.method() === 'POST' && adoption.test(url.pathname)) {
+      const headers = request.headers();
+      try { const body = JSON.parse(request.postData()); if (Object.keys(body).length !== 1 || typeof body.session_id !== 'string' || !body.session_id || headers.authorization || headers['x-fc-browser-session'] || headers['x-fc-worker'] || headers['x-fc-instance']) privateRequests++; }
+      catch { privateRequests++; }
+      return;
+    }
     if (request.method() !== 'GET') pageWrites++;
     if (url.pathname.startsWith('/api/') && !url.pathname.startsWith('/api/v1/public/')) privateRequests++;
     if (url.pathname.startsWith('/api/v1/public/')) { publicReads++; if (url.pathname === publicPath + '/history') historyReads++; const headers = request.headers(); if (headers.authorization || headers.cookie || headers['x-fc-browser-session'] || headers['x-fc-worker'] || headers['x-fc-instance']) privateRequests++; }

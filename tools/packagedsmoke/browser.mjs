@@ -187,6 +187,7 @@ try {
   await seedDelivery('PATCH', '/jobs/' + deliveryFixture.jobs.inspectorActive, {expected_revision:2, progress:{summary:'Latest progress is visible.', next:'Continue from the latest progress.'}});
   await seedDelivery('PUT', '/workers/' + config.other_worker + '/pause', {expected_revision:0, paused:true, reason:'Paused for synthetic dependency review.'});
   await seedDelivery('PUT', '/workers/' + config.worker + '/primary-job', {expected_revision:0, job_id:deliveryFixture.jobs.builderActive});
+  let sessionAdoptions = 0, signedOutAdoptions = 0;
   let sessionPosts = 0, sessionDeletes = 0, sessionRenewals = 0, terminalResponses = 0, forbiddenWrites = 0, actionWrites = 0, errors = 0, external = 0;
  let explicitActions = false;
  let controlledMessageFailure = false;
@@ -207,6 +208,9 @@ try {
  };
  let controlledProgressAccessFailure = false, progressAccessFailures = 0;
  const expectedMissingSessionRoute = url => { if ((!controlledAccessFailure && !controlledProgressAccessFailure) || !url) return false; try { const value = new URL(url); return value.origin === config.origin && ((controlledAccessFailure && ['/api/v1/instance', prefix + '/browser-session'].includes(value.pathname)) || (controlledProgressAccessFailure && value.pathname === prefix + '/reviews/rounds/progress')); } catch { return false; } };
+ // A tab without its own session first asks to adopt the browser-wide sign-in;
+ // a context that never signed in is refused with 401 (the signed-out state).
+ const sessionAdoption = url => { try { const value = new URL(url); return value.origin === config.origin && /^\/api\/v1\/(?:projects\/[^/]+\/)?browser-session\/adopt$/u.test(value.pathname); } catch { return false; } };
  const unpublishedLocation = url => { try { const value = new URL(url); return value.origin === config.origin && value.pathname === '/api/v1/public/project-locations/' + handle && value.search === ''; } catch { return false; } };
   counters = () => ({session_posts:sessionPosts, session_deletes:sessionDeletes, session_renewals:sessionRenewals, terminal_responses:terminalResponses, errors, forbidden_writes:forbiddenWrites, action_writes:actionWrites, external});
   let presentationReads = 0, metadataStreams = 0, inboxStreams = 0, injectedResponses = 0, injectedConsoleErrors = 0, noteArchiveReads = 0;
@@ -247,7 +251,7 @@ try {
   diagnostics = () => ({ presentation_reads:presentationReads, metadata_streams:metadataStreams, inbox_streams:inboxStreams, injected_metadata_failures:injectedResponses, injected_console_errors:injectedConsoleErrors, errors, external, ...presenceDiagnostics(), delivery_reads:deliveryReads, job_brief_reads:jobBriefReads, job_archive_reads:jobArchiveReads, contact_history_reads:contactHistoryReads });
   page.on('pageerror', () => errors++);
   page.on('console', value => {
-    if (value.type() !== 'error' || expectedMissingSessionRoute(value.location().url) || (controlledMessageFailure && value.location().url === config.origin + prefix + '/messages') || (unpublishedLocation(value.location().url) && /^Failed to load resource: the server responded with a status of 404 \(Not Found\)$/u.test(value.text()))) return;
+    if (value.type() !== 'error' || expectedMissingSessionRoute(value.location().url) || (sessionAdoption(value.location().url) && /status of 401 \(Unauthorized\)$/u.test(value.text())) || (controlledMessageFailure && value.location().url === config.origin + prefix + '/messages') || (unpublishedLocation(value.location().url) && /^Failed to load resource: the server responded with a status of 404 \(Not Found\)$/u.test(value.text()))) return;
     if (injectedRequest && injectedConsoleErrors === 0 && value.location().url === injectedRequest.url() && /^Failed to load resource: the server responded with a status of 400 \(Bad Request\)$/u.test(value.text())) injectedConsoleErrors++;
     else errors++;
   });
@@ -263,7 +267,7 @@ try {
       missingCookieStatuses[kind]=value.status();
     }
     if (value.request().method()==='GET' && url.origin===config.origin && url.pathname===prefix+'/workers/presence') { presenceResponses++; presenceHTTPStatus=value.status(); const timing=presenceTimings.get(value.request()); if(timing) timing.headers=performance.now(); }
-    if (value.status() >= 400) { if (value.status() === 401 && expectedMissingSessionRoute(value.url())) terminalResponses++; else if (value.request() === injectedRequest && value.status() === 400) injectedResponses++; else if (!(value.status() === 404 && value.request().method() === 'GET' && unpublishedLocation(value.url()))) errors++; } });
+    if (value.status() >= 400) { if (value.status() === 401 && expectedMissingSessionRoute(value.url())) terminalResponses++; else if (value.status() === 401 && sessionAdoption(value.url())) signedOutAdoptions++; else if (value.request() === injectedRequest && value.status() === 400) injectedResponses++; else if (!(value.status() === 404 && value.request().method() === 'GET' && unpublishedLocation(value.url()))) errors++; } });
   page.on('request', request => {
     const url = new URL(request.url());
     if (url.origin !== config.origin) { external++; return; }
@@ -291,6 +295,11 @@ try {
     if (url.pathname === prefix + '/browser-session' && request.method() === 'POST') {
       sessionPosts++;
       try { const body=JSON.parse(request.postData()); if (Object.keys(body).length!==2 || typeof body.session_id!=='string' || !body.session_id || body.project_switching!==true) forbiddenWrites++; }
+      catch { forbiddenWrites++; }
+    }
+    else if (sessionAdoption(request.url()) && request.method() === 'POST') {
+      sessionAdoptions++;
+      try { const body=JSON.parse(request.postData()); if (Object.keys(body).length!==1 || typeof body.session_id!=='string' || !body.session_id || request.headers()['authorization']) forbiddenWrites++; }
       catch { forbiddenWrites++; }
     }
     else if (url.pathname === prefix + '/browser-session/renew' && request.method() === 'POST') { sessionRenewals++; if (request.postData() !== '{}' || request.headers()['authorization'] || request.headers()['x-fc-instance'] !== config.instance) forbiddenWrites++; }
@@ -376,6 +385,8 @@ try {
   await page.getByRole('button', {name:'Connect to project', exact:true}).click();
   checkpoint = 'session-response';
   const readOnlyResponse=await readOnlyLogin; lastHTTPStatus=readOnlyResponse.status();
+  // The fresh context's only adoption probe was the refused signed-out one.
+  need(sessionAdoptions===1 && signedOutAdoptions===1);
   checkpoint = 'session-status';
   need(lastHTTPStatus===200);
   checkpoint = 'heading';
@@ -1792,6 +1803,8 @@ try {
   await page.getByRole('button',{name:'Sign out',exact:true}).click();
   await page.getByRole('button',{name:'Connect to project',exact:true}).waitFor();
   checkpoint = 'action-counters';
+  // Sign-out clears the tab first; its session DELETE follows under the cookie lock.
+  await expect.poll(() => sessionDeletes, {timeout:5000}).toBe(2);
   need(sessionPosts===2 && sessionDeletes===2 && sessionRenewals===3 && actionWrites===7 && forbiddenWrites===0 && errors===0 && external===0);
 
   phase = 'renewal-missing-cookie'; checkpoint = 'root-form';

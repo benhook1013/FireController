@@ -100,6 +100,9 @@ func TestPackagedReviewArchiveSmoke(t *testing.T) {
 	if os.WriteFile(newObservationFile, newer, 0600) != nil {
 		t.Fatal("private newer observation unavailable")
 	}
+	// One owned start rebuilds the retired activity index from the seeded
+	// rows; read-only archive proof then begins from that settled state.
+	startDaemon(t, ctx, binaries["fcd"], data, env).stop(t)
 	before := readUpgradeState(t, ctx, data)
 	oldSnapshot := packagedArchiveSnapshotHash(t, ctx, data, project, snapshot)
 	daemon := startDaemon(t, ctx, binaries["fcd"], data, env)
@@ -384,6 +387,8 @@ func TestPackagedReviewArchiveSmoke(t *testing.T) {
 		"review_run_versions": 2, "review_run_memberships": 2, "review_current_runs": -121, "review_finding_versions": 2, "review_finding_texts": 2,
 		"review_attempt_versions": 1, "review_attempt_memberships": 1, "review_current_attempts": -122,
 		"review_current_totals": 6, "review_current_attempt_order": -122, "review_current_run_order": -121,
+		// The derived activity index follows the current run set.
+		"review_activity_current": -121,
 		"events": 1, "receipts": 1, "sqlite_sequence": 0,
 	}
 	if len(before.tables) != len(after.tables) || !reflect.DeepEqual(before.metadata, after.metadata) || oldSnapshot != packagedArchiveSnapshotHash(t, ctx, data, project, snapshot) {
@@ -558,6 +563,19 @@ func seedPackagedReviewArchive(t *testing.T, ctx context.Context, data, project,
 	}
 	if err = reviews.ValidateCurrentRunOrder(ctx, tx); err != nil {
 		t.Fatal("synthetic archive current run order disagrees with retained references")
+	}
+	// These rows bypass the history writer, so retire the derived activity
+	// index: the next startup rebuilds and validates it from them, exactly as
+	// when a retained database first gains that index.
+	for _, definition := range reviews.ActivityIndexSchemaSQL() {
+		if parts := strings.Fields(definition); strings.EqualFold(parts[1], "TABLE") {
+			if _, err = tx.ExecContext(ctx, "DROP TABLE "+parts[2]); err != nil {
+				t.Fatal("synthetic archive activity index could not be retired")
+			}
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM metadata WHERE key=?`, "schema:"+reviews.ActivityIndexDomain); err != nil {
+		t.Fatal("synthetic archive activity index version could not be retired")
 	}
 	if err = tx.Commit(); err != nil {
 		t.Fatalf("synthetic archive transaction failed: %v", err)

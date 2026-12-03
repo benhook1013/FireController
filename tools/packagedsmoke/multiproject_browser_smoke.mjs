@@ -51,18 +51,19 @@ try {
  phase='tab switching and private scopes';
  for(const [item,other] of [[a,b],[b,a]]){await item.page.bringToFront();await item.page.getByRole('navigation',{name:'Project navigation'}).getByRole('link',{name:'Jobs',exact:true}).click();await item.page.getByRole('link',{name:item.tag+' private job',exact:true}).click();await expect(item.page.getByText(item.tag+' private brief',{exact:true})).toBeVisible();await expect(item.page.getByText(item.tag+' private note',{exact:true})).toBeVisible();await privateScope(item,other);}
  checks.push('Switching tabs and navigating job detail retain own private job and note context');
- phase='one tab logout';
- const remaining=await binding(b),remainingCookie=(await context.cookies()).find(c=>c.name.endsWith(remaining.sessionID));
+ phase='sign out ends every tab';
  const ended=a.page.waitForResponse(r=>r.request().method()==='DELETE'&&new URL(r.url()).pathname===a.prefix+'/browser-session');await a.page.getByRole('button',{name:'Sign out',exact:true}).click();need((await ended).status()===200);await expect(a.page.getByRole('heading',{name:a.tag+' approved public',exact:true})).toBeVisible();await publicScope(a);
- need(!(await context.cookies()).some(c=>c.name.endsWith(aBinding.sessionID)));need((await context.cookies()).find(c=>c.name===remainingCookie.name)?.value===remainingCookie.value);need(JSON.stringify(await binding(b))===JSON.stringify(remaining));
- await b.page.reload();await expect(b.page.getByText(b.tag+' private brief',{exact:true})).toBeVisible();await privateScope(b,a);const authority=await current(b);need(authority.status===200&&authority.value.project_id===b.id);
- checks.push('Signing out one project expires only its cookie; the other tab reloads authenticated with its selection');
- phase='anonymous reload and final logout';
- await a.page.reload();await expect(a.page.getByRole('heading',{name:a.tag+' approved public',exact:true})).toBeVisible();await publicScope(a);
- const endedB=b.page.waitForResponse(r=>r.request().method()==='DELETE'&&new URL(r.url()).pathname===b.prefix+'/browser-session');await b.page.getByRole('button',{name:'Sign out',exact:true}).click();need((await endedB).status()===200);await expect(b.page.getByRole('heading',{name:b.tag+' approved public',exact:true})).toBeVisible();await publicScope(b);
  need(!(await context.cookies()).some(c=>[aBinding.sessionID,bBinding.sessionID].some(id=>c.name.endsWith(id))));
- checks.push('Anonymous reloads and both final public routes exclude all former private content and bindings');
- Object.assign(facts,{requests,fixture_writes:writes,page_errors:errors,external_requests:external,browser_domain_writes:domainWrites,foreign_project_requests:foreignReads,renewals,logouts});need(!errors&&!external&&!domainWrites&&!foreignReads&&renewals>=3&&logouts===2);
+ // The other tab is still on its private job route: reload asks it to sign in.
+ await b.page.reload();await expect(b.page.getByRole('button',{name:'Connect to project',exact:true})).toBeVisible();await publicScope(b);
+ await b.page.goto(config.origin+b.home);await expect(b.page.getByRole('heading',{name:b.tag+' approved public',exact:true})).toBeVisible();await publicScope(b);
+ checks.push('Signing out in one tab expires every session cookie; the other tab reloads signed out');
+ phase='anonymous reloads';
+ for(const item of [a,b]){await item.page.reload();await expect(item.page.getByRole('heading',{name:item.tag+' approved public',exact:true})).toBeVisible();await publicScope(item);}
+ need(!(await context.cookies()).some(c=>[aBinding.sessionID,bBinding.sessionID].some(id=>c.name.endsWith(id))));
+ checks.push('Anonymous reloads of both public routes exclude all former private content and bindings');
+ Object.assign(facts,{requests,fixture_writes:writes,page_errors:errors,external_requests:external,browser_domain_writes:domainWrites,foreign_project_requests:foreignReads,renewals,logouts});// One Sign out ends both sessions; the signed-out tab may also end its own stale selector.
+ need(!errors&&!external&&!domainWrites&&!foreignReads&&renewals>=2&&logouts>=1&&logouts<=2);
  console.log(JSON.stringify({state:'PASS',checks,facts}));
 }catch{console.log(JSON.stringify({state:'FAIL',phase,checks,facts,reason:'assertion or browser operation failed'}));process.exitCode=1;}
 finally{await browser?.close().catch(()=>{});await server?.close().catch(()=>{});}

@@ -41,6 +41,8 @@ try{
     let ready,done;heldReady=new Promise(resolve=>{ready=resolve;});heldDone=new Promise(resolve=>{done=resolve;});
     let release;const gate=new Promise(resolve=>{release=resolve;});releaseHeld=release;holdNext={ready,done,gate};
   };
+  let sessionAdoptions=0,signedOutAdoptions=0;
+  const sessionAdoption=value=>{try{const url=new URL(value);return url.origin===config.origin&&/^\/api\/v1\/(?:projects\/[^/]+\/)?browser-session\/adopt$/u.test(url.pathname);}catch{return false;}};
   context.on('request',request=>{
     const url=new URL(request.url());if(url.origin!==config.origin){external++;return;}
     if(url.pathname===prefix+'/project-events/stream')metadataA++;
@@ -49,12 +51,14 @@ try{
     if(['GET','HEAD'].includes(request.method()))return;
     if([prefix+'/browser-session',targetPrefix+'/browser-session'].includes(url.pathname)&&request.method()==='POST')sessionPosts++;
     else if([prefix+'/browser-session',targetPrefix+'/browser-session'].includes(url.pathname)&&request.method()==='DELETE')sessionDeletes++;
+    // A fresh tab first asks to adopt the browser-wide sign-in; it has none.
+    else if(sessionAdoption(request.url())&&request.method()==='POST'){sessionAdoptions++;try{const body=JSON.parse(request.postData());if(Object.keys(body).length!==1||typeof body.session_id!=='string'||!body.session_id||request.headers()['authorization'])domainWrites++;}catch{domainWrites++;}}
     else domainWrites++;
   });
   await context.route('**/*',async route=>{
     const request=route.request(),url=new URL(request.url());
     if(url.origin!==config.origin){await route.abort();return;}
-    const ownSession=[prefix+'/browser-session',targetPrefix+'/browser-session'].includes(url.pathname)&&['POST','DELETE'].includes(request.method());
+    const ownSession=[prefix+'/browser-session',targetPrefix+'/browser-session'].includes(url.pathname)&&['POST','DELETE'].includes(request.method())||sessionAdoption(request.url())&&request.method()==='POST';
     if(!['GET','HEAD'].includes(request.method())&&!ownSession){await route.abort();return;}
     // Capture this same real response before browser delivery. Login navigation
     // may retire the CDP response-body handle before a response.json() reader.
@@ -81,8 +85,8 @@ try{
     await route.continue();
   });
   page.on('pageerror',()=>errors++);
-  page.on('console',message=>{if(message.type()!=='error')return;const location=message.location().url;if(injectedRequest&&injectedConsole===0&&location===injectedRequest.url()&&/^Failed to load resource: the server responded with a status of 400 \(Bad Request\)$/u.test(message.text()))injectedConsole++;else if(unpublishedLocation(location)&&/^Failed to load resource: the server responded with a status of 404 \(Not Found\)$/u.test(message.text()))unpublishedConsole++;else errors++;});
-  page.on('response',response=>{if(response.status()===404&&response.request().method()==='GET'&&unpublishedLocation(response.url()))unpublishedReads++;else if(response.status()>=400&&!(response.status()===400&&new URL(response.url()).pathname===prefix+'/project-events/stream'))errors++;});
+  page.on('console',message=>{if(message.type()!=='error')return;const location=message.location().url;if(injectedRequest&&injectedConsole===0&&location===injectedRequest.url()&&/^Failed to load resource: the server responded with a status of 400 \(Bad Request\)$/u.test(message.text()))injectedConsole++;else if(unpublishedLocation(location)&&/^Failed to load resource: the server responded with a status of 404 \(Not Found\)$/u.test(message.text()))unpublishedConsole++;else if(sessionAdoption(location)&&/status of 401 \(Unauthorized\)$/u.test(message.text()))return;else errors++;});
+  page.on('response',response=>{if(response.status()===404&&response.request().method()==='GET'&&unpublishedLocation(response.url()))unpublishedReads++;else if(response.status()===401&&sessionAdoption(response.url()))signedOutAdoptions++;else if(response.status()>=400&&!(response.status()===400&&new URL(response.url()).pathname===prefix+'/project-events/stream'))errors++;});
   const paint=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const screenshot=async name=>{if(config.diagnostic_directory){await fs.mkdir(config.diagnostic_directory,{recursive:true,mode:0o700});await page.screenshot({path:config.diagnostic_directory+'/'+name+'.png',fullPage:false,mask:[page.locator('input,textarea')],timeout:2000});}};
   const connect=async(project,credential,name)=>{
@@ -141,7 +145,7 @@ try{
   need(new URL(page.url()).pathname==='/projects/'+targetHandle&&metadataA===1&&presentationA===3&&await page.evaluate(()=>window.refreshProofDocument===true));
   await page.setViewportSize({width:320,height:900});need(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await screenshot('refresh-isolated-b-320');
   phase='logout';await disconnect(config.target_project);
-  need(fixtureCalls===6&&sessionPosts===2&&sessionDeletes===2&&domainWrites===0&&errors===0&&external===0&&injectedFailures===1&&injectedConsole<=1&&unpublishedReads===2&&unpublishedConsole<=2);
+  need(sessionAdoptions===1&&signedOutAdoptions===1&&fixtureCalls===6&&sessionPosts===2&&sessionDeletes===2&&domainWrites===0&&errors===0&&external===0&&injectedFailures===1&&injectedConsole<=1&&unpublishedReads===2&&unpublishedConsole<=2);
   await context.close();await browser.close();browser=undefined;await server.close();server=undefined;
   console.log(JSON.stringify({state:'PASS',fixture_calls:fixtureCalls,session_posts:sessionPosts,session_deletes:sessionDeletes,domain_writes:domainWrites,errors,external,injected_failures:injectedFailures,injected_console:injectedConsole,metadata_a:metadataA,presentation_a:presentationA,late_result:lateResult}));
 }catch(error){
