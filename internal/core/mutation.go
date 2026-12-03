@@ -215,7 +215,7 @@ func AppendEvent(ctx context.Context, tx *sql.Tx, scope Scope, eventType, resour
 			changes.topics[messageTopic{project: scope.ProjectID, feed: projectFeed}] = struct{}{}
 		}
 		assignment := eventType == "job.assigned" || eventType == "job.unassigned"
-		if assignment || eventType == "message.sent" || eventType == "message.seen" || eventType == "message.acknowledged" {
+		if assignment || eventType == inboxResyncEvent || eventType == "message.sent" || eventType == "message.seen" || eventType == "message.acknowledged" {
 			var recipient struct {
 				Worker string `json:"recipient_worker_id"`
 			}

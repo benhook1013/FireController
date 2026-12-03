@@ -216,3 +216,51 @@ func TestStreamHeartbeatRejectsRevokedAccessWithoutReplayScan(t *testing.T) {
 		t.Fatalf("heartbeat authorization/release: %v deliveries=%d beats=%d", err, deliveries, heartbeats)
 	}
 }
+
+func TestInboxResyncMarkerWakesBothMessageModesAndStopsPageBeforeMarker(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	plain, releasePlain, err := s.addEventWaiter(scope, messageNotificationTopic(scope, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releasePlain()
+	opted, releaseOpted, err := s.addEventWaiter(scope, messageNotificationTopic(scope, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseOpted()
+	hints := []*messageWaiter{plain, opted}
+	commitStreamEvent(t, s, scope, "ordinary")
+	for _, hint := range hints {
+		select {
+		case <-hint.ready:
+		default:
+			t.Fatal("ordinary send failed to notify selected recipient")
+		}
+	}
+	_, err = s.Mutate(t.Context(), scope, Mutation{Operation: "test.import", Target: "batch", Key: "batch", Request: "batch"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		return map[string]string{"id": "batch"}, AppendInboxResync(ctx, tx, scope, scope.WorkerID, 1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for mode, hint := range hints {
+		select {
+		case <-hint.ready:
+		default:
+			t.Fatal("import marker did not notify selected recipient mode", mode)
+		}
+		ctx := WithControllerInbox(t.Context(), mode == 1)
+		page, err := s.MessageEvents(ctx, scope, cursor, 1, 0, mode == 1)
+		if err != nil || !page.HasMore || len(page.Items) != 1 || page.Items[0].ResourceID != "ordinary" {
+			t.Fatalf("valid page before opaque recovery marker: %+v, %v", page, err)
+		}
+		for _, before := range []string{cursor, page.Cursor} {
+			refused, err := s.MessageEvents(ctx, scope, before, 2, 0, mode == 1)
+			var failure *Error
+			if !errors.As(err, &failure) || failure.Code != "resync_required" || refused.Cursor != "" || len(refused.Items) != 0 {
+				t.Fatalf("marker was passed through or advanced: %+v, %v", refused, err)
+			}
+		}
+	}
+}

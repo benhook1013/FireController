@@ -9,6 +9,16 @@ import (
 )
 
 const messageFeed = "events:incoming-messages:"
+const inboxResyncEvent = "inbox.resync"
+
+// AppendInboxResync invalidates pre-import cursors without representing
+// retained historical inbox items as live sends. The marker is never sent as
+// an event; it reuses the selected worker's existing snapshot recovery.
+func AppendInboxResync(ctx context.Context, tx *sql.Tx, scope Scope, recipient string, importRevision int64) error {
+	return AppendEvent(ctx, tx, scope, inboxResyncEvent, recipient, importRevision, struct {
+		Recipient string `json:"recipient_worker_id"`
+	}{recipient})
+}
 
 // MessageEventCursor is taken in the caller's already-authorized snapshot.
 // It covers all project changes, including gaps filtered from this worker feed.
@@ -63,7 +73,7 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 		if expired {
 			return Fail("resync_required", "The event replay window expired; obtain a new scoped snapshot.", 409)
 		}
-		kinds := "'message.sent','message.seen','message.acknowledged'"
+		kinds := "'message.sent','message.seen','message.acknowledged','" + inboxResyncEvent + "'"
 		if includeAssignments {
 			kinds += ",'job.assigned','job.unassigned'"
 		}
@@ -82,6 +92,15 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 			if err := rows.Scan(&event.Sequence, &event.ProjectID, &event.Type, &event.ResourceID, &event.Revision, &event.ActorID, &payload, &event.CreatedAt); err != nil {
 				return err
 			}
+			if event.Type == inboxResyncEvent {
+				if len(page.Items) == limit {
+					// The extra row is a pagination probe; do not cross it.
+					page.HasMore = true
+					break
+				}
+				page = EventPage{}
+				return Fail("resync_required", "Pending inbox history was imported; obtain a new scoped snapshot.", 409)
+			}
 			event.Payload, err = messageFeedPayload(event.Type, payload, IncludesControllerInbox(ctx))
 			if err != nil {
 				return err
@@ -91,7 +110,7 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		page.HasMore = len(page.Items) > limit
+		page.HasMore = page.HasMore || len(page.Items) > limit
 		if page.HasMore {
 			page.Items = page.Items[:limit]
 			head = page.Items[len(page.Items)-1].Sequence
