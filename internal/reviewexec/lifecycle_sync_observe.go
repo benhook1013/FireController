@@ -178,6 +178,9 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 		ciCtx, ciCancel := context.WithTimeout(ctx, reviewprovider.CIObservationTimeout)
 		ciCtx = reviewprovider.WithGitHubDispatchBudget(ciCtx, ctx)
 		observation, reason, readErr := observeLifecycleCIGateWithCohort(ciCtx, target.reader, plan, target.cohort)
+		if target.cohort == nil {
+			reviewprovider.LogGitHubCollectionTiming(ciCtx, "single", 1, readErr)
+		}
 		if readErr != nil {
 			providerErr = readErr
 			ciReason = sourceCIErrorReason(ciCtx, readErr)

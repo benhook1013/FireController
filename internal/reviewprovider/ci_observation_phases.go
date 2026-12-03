@@ -1,6 +1,9 @@
 package reviewprovider
 
-import "context"
+import (
+	"context"
+	"sync"
+)
 
 // collectCIBody collects the existing per-target inventories and provisional
 // assessment. It neither finalizes green proof nor changes the read order.
@@ -58,32 +61,13 @@ func (g *GitHub) collectCIBodyWithResults(ctx context.Context, candidate CICandi
 			out.Reason = "ci_workflow_capacity"
 			return nil
 		}
-		out.Attempts = []ActionsAttempt{}
-		for _, run := range latest.Runs {
-			if !relevant[run.WorkflowID] {
-				continue
-			}
-			*stage = "attempt"
-			// Only seed an exact attempt from this complete fresh head inventory.
-			// The mandatory final direct run read rejects stale or moved identity.
-			var discovered *ActionsHeadRun
-			matches := 0
-			for i := range actions.Runs {
-				if actions.Runs[i].CheckSuiteID == run.CheckSuiteID {
-					matches++
-					discovered = &actions.Runs[i]
-				}
-			}
-			if matches != 1 {
-				discovered = nil
-			}
-			attempt, readErr := g.collectActionsAttempt(ctx, target.Repository, out.SelectedCommitSHA, run.CheckSuiteID, discovered, true)
-			if readErr != nil {
-				out.Reason = "ci_attempt_unavailable"
-				return readErr
-			}
-			out.Attempts = append(out.Attempts, attempt)
+		*stage = "attempt"
+		attempts, readErr := g.collectRelevantAttempts(ctx, target.Repository, out.SelectedCommitSHA, actions, latest, relevant)
+		if readErr != nil {
+			out.Reason = "ci_attempt_unavailable"
+			return readErr
 		}
+		out.Attempts = attempts
 		*stage = "assessment"
 		assessment, assessErr := AssessRequiredCI(out.Authority, *out.Results, actions, out.Attempts)
 		if assessErr != nil {
@@ -153,4 +137,72 @@ func (g *GitHub) finishCIResultsWithReader(ctx context.Context, candidate CICand
 		out.State = "not_required"
 	}
 	return nil
+}
+
+// ciAttemptReadConcurrency bounds parallel attempt collection within one
+// observation. Attempts are independent; results keep inventory order. The
+// first failure cancels the remaining reads and is the error returned, so a
+// sibling's resulting cancellation never masks it.
+const ciAttemptReadConcurrency = 4
+
+func (g *GitHub) collectRelevantAttempts(ctx context.Context, repository, sha string, actions ActionsHeadInventory, latest ActionsHeadInventory, relevant map[int64]bool) ([]ActionsAttempt, error) {
+	var runs []ActionsHeadRun
+	for _, run := range latest.Runs {
+		if relevant[run.WorkflowID] {
+			runs = append(runs, run)
+		}
+	}
+	attempts := make([]ActionsAttempt, len(runs))
+	var failMu sync.Mutex
+	var failure error
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	slots := make(chan struct{}, ciAttemptReadConcurrency)
+	var wg sync.WaitGroup
+	dispatched := 0
+	for i, run := range runs {
+		// Only seed an exact attempt from this complete fresh head inventory.
+		// The mandatory final direct run read rejects stale or moved identity.
+		var discovered *ActionsHeadRun
+		matches := 0
+		for j := range actions.Runs {
+			if actions.Runs[j].CheckSuiteID == run.CheckSuiteID {
+				matches++
+				discovered = &actions.Runs[j]
+			}
+		}
+		if matches != 1 {
+			discovered = nil
+		}
+		slots <- struct{}{}
+		if ctx.Err() != nil {
+			<-slots
+			break
+		}
+		dispatched++
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			attempt, err := g.collectActionsAttempt(ctx, repository, sha, run.CheckSuiteID, discovered, true)
+			attempts[i] = attempt
+			if err != nil {
+				failMu.Lock()
+				if failure == nil {
+					failure = err
+					cancel()
+				}
+				failMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if failure == nil && dispatched < len(runs) {
+		// The caller's context ended before every attempt was dispatched.
+		failure = providerTransportError(ctx, nil, false)
+	}
+	if failure != nil {
+		return nil, failure
+	}
+	return attempts, nil
 }

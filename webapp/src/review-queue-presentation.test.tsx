@@ -1502,7 +1502,7 @@ describe('retained CI explanation', () => {
   });
 
   it.each(['head_sha', 'base_sha', 'base_ref'] as const)(
-    'does not treat an earlier CI timestamp as verification after exact %s movement',
+    'keeps the stored comparison-bound verdict after exact %s movement by another writer',
     (field) => {
       const value: ReviewPullSummary = {
         ...pull(7),
@@ -1511,9 +1511,8 @@ describe('retained CI explanation', () => {
         observation: { state: 'comparison_changed' },
       };
       const html = markup(<ReviewPullFacts pull={value} />);
-      expect(html).toContain('>Checking CI</span>');
-      expect(html).not.toContain('>CI pending');
-      expect(html).not.toContain('>CI unverified');
+      expect(html).toContain('>Required CI: Success</span>');
+      expect(html).not.toContain('>Checking CI');
       // A CI attempt can match even when the broader observer still reports movement.
       value.observation = { state: 'comparison_changed', ci_error: 'ci_provider_unavailable' };
       expect(markup(<ReviewPullFacts pull={value} />)).toContain('>CI unverified</span>');

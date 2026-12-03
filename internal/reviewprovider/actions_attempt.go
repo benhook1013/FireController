@@ -113,6 +113,20 @@ func (g *GitHub) actionsReadWithClient(ctx context.Context, client *http.Client,
 	return headers, nil
 }
 
+func (g *GitHub) settledActionsRead(path string, query url.Values, settledAfter time.Time, budget *actionsBudget, dst any) (http.Header, error) {
+	data, headers, ok := g.settledConditional(path, query, settledAfter)
+	if !ok {
+		return nil, errActionsNotRetained
+	}
+	budget.bytes += len(data)
+	if budget.bytes > githubMaxAggregate || decodeProviderJSON(data, dst) != nil {
+		return nil, invalidResponse(false, http.StatusOK)
+	}
+	return headers, nil
+}
+
+var errActionsNotRetained = errors.New("actions response not retained")
+
 func actionsState(status string, conclusion *string) (string, bool) {
 	if status == "completed" {
 		if conclusion == nil {
@@ -297,7 +311,26 @@ func (g *GitHub) actionsJobs(ctx context.Context, path, repository string, run g
 	return g.actionsJobsBounded(ctx, path, repository, run, budget, githubMaxPages, githubMaxItems)
 }
 
+// A numbered attempt stops changing once its run completes: a rerun gets a new
+// attempt number and therefore a different jobs path. Jobs retained from a
+// response GitHub served at least this long after completion are reused
+// without a request. The caller's direct final run read still runs.
+const actionsSettledAttemptMargin = time.Minute
+
 func (g *GitHub) actionsJobsBounded(ctx context.Context, path, repository string, run githubActionsRun, budget *actionsBudget, maxPages, maxItems int) ([]ActionsJob, error) {
+	if updated, ok := actionsTime(run.UpdatedAt); ok && run.Status == "completed" {
+		retained := *budget
+		if rows, err := g.actionsJobPages(ctx, path, repository, run, &retained, maxPages, maxItems, updated.Add(actionsSettledAttemptMargin)); err == nil {
+			*budget = retained
+			return rows, nil
+		}
+	}
+	return g.actionsJobPages(ctx, path, repository, run, budget, maxPages, maxItems, time.Time{})
+}
+
+// A non-zero settledAfter reads only retained pages and fails unless every
+// page is retained and every job is completed.
+func (g *GitHub) actionsJobPages(ctx context.Context, path, repository string, run githubActionsRun, budget *actionsBudget, maxPages, maxItems int, settledAfter time.Time) ([]ActionsJob, error) {
 	// GitHub's attempt jobs endpoint can take longer for large partial reruns.
 	// Keep the caller's aggregate attempt deadline and all inventory bounds.
 	client := *g.httpClient
@@ -317,7 +350,13 @@ func (g *GitHub) actionsJobsBounded(ctx context.Context, path, repository string
 			TotalCount int64              `json:"total_count,required"`
 			Jobs       []githubActionsJob `json:"jobs,required"`
 		}
-		headers, err := g.actionsReadWithClient(ctx, &client, path, query, budget, &envelope)
+		var headers http.Header
+		var err error
+		if settledAfter.IsZero() {
+			headers, err = g.actionsReadWithClient(ctx, &client, path, query, budget, &envelope)
+		} else {
+			headers, err = g.settledActionsRead(path, query, settledAfter, budget, &envelope)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -328,7 +367,7 @@ func (g *GitHub) actionsJobsBounded(ctx context.Context, path, repository string
 		total = envelope.TotalCount
 		for _, raw := range envelope.Jobs {
 			job, valid := normalizeActionsJob(raw, repository, run)
-			if !valid || seen[job.ID] || checks[job.CheckRunID] {
+			if !valid || seen[job.ID] || checks[job.CheckRunID] || !settledAfter.IsZero() && job.Status != "completed" {
 				return nil, invalidResponse(false, http.StatusOK)
 			}
 			seen[job.ID], checks[job.CheckRunID] = true, true

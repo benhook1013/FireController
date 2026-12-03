@@ -630,3 +630,52 @@ func TestCurrentActionsAttemptGivesOnlyJobPagesTheLongerRequestBudget(t *testing
 		t.Fatal("attempt collection or shared client changed", got, err)
 	}
 }
+
+// A completed attempt's jobs are reused without a request only once a response
+// (fresh or revalidated) was served after the settle margin; the final run
+// witness is always read.
+func TestCurrentActionsAttemptReusesSettledCompletedJobs(t *testing.T) {
+	updated := time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC)
+	var mu sync.Mutex
+	served := updated.Add(30 * time.Second)
+	jobs, runs := 0, 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Date", served.Format(http.TimeFormat))
+		switch r.URL.Path {
+		case actionsRunsPath:
+			_ = json.NewEncoder(w).Encode(actionsEnvelope("workflow_runs", []map[string]any{actionsRunFixture()}, 1))
+		case actionsCurrentPath:
+			runs++
+			_ = json.NewEncoder(w).Encode(actionsRunFixture())
+		case actionsJobsPath:
+			jobs++
+			w.Header().Set("ETag", `"jobs"`)
+			if r.Header.Get("If-None-Match") == `"jobs"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(actionsEnvelope("jobs", []map[string]any{actionsJobFixture(70)}, 1))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	g := testGitHub(server, "synthetic-secret")
+	observe := func(wantJobs, wantRuns int) {
+		t.Helper()
+		got, err := g.CurrentActionsAttempt(t.Context(), "owner/repo", actionsHead, 40)
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil || got.State != "complete" || len(got.Jobs) != 1 || got.Jobs[0].CheckRunID != 1070 || jobs != wantJobs || runs != wantRuns {
+			t.Fatal("settled jobs reuse", got, err, jobs, runs)
+		}
+	}
+	observe(1, 2) // fresh 200 inside the settle margin
+	mu.Lock()
+	served = updated.Add(2 * time.Minute)
+	mu.Unlock()
+	observe(2, 4) // revalidated by 304, which refreshes the retained Date
+	observe(2, 6) // reused without a jobs request; current-run reads remain
+}

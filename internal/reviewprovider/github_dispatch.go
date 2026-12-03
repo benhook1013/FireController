@@ -28,6 +28,20 @@ func WithGitHubDispatchBudget(ctx, lifetime context.Context) context.Context {
 	return context.WithValue(ctx, githubDispatchKey{}, &githubDispatchBudget{lifetime: lifetime, started: time.Now()})
 }
 
+// LogGitHubCollectionTiming reports one finished budgeted collection: wall
+// time, completed reads and their summed in-flight time (which exceeds wall
+// time when reads overlap). It is a no-op without a dispatch budget.
+func LogGitHubCollectionTiming(ctx context.Context, scope string, members int, err error) {
+	budget, _ := ctx.Value(githubDispatchKey{}).(*githubDispatchBudget)
+	if budget == nil {
+		return
+	}
+	caller, _ := ctx.Value(githubCallerKey{}).(string)
+	slog.InfoContext(ctx, "GitHub CI collection timing", "caller", caller, "scope", scope, "members", members, "failed", err != nil,
+		"elapsed_ms", time.Since(budget.started).Milliseconds(), "requests", budget.completedRequests.Load(),
+		"http_ms", time.Duration(budget.httpNanos.Load()).Milliseconds(), "source_gate_ms", time.Duration(budget.gateNanos.Load()).Milliseconds())
+}
+
 type githubDispatchContext struct {
 	context.Context
 	values context.Context

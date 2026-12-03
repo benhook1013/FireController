@@ -150,7 +150,9 @@ func (e *Engine) observeLifecycleCohort(ctx context.Context, first lifecycleTarg
 			}
 			if batch {
 				batchCtx := reviewprovider.WithGitHubCaller(bounded, "lifecycle_enrichment_periodic")
-				if err := cohort.PrepareBatched(batchCtx); err != nil {
+				err := cohort.PrepareBatched(batchCtx)
+				reviewprovider.LogGitHubCollectionTiming(batchCtx, "cohort", len(members), err)
+				if err != nil {
 					var accountFailure *reviewprovider.CIBatchAccountFailure
 					if errors.As(err, &accountFailure) {
 						// The batch stops before publication. Apply its account-wide

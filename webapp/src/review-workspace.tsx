@@ -473,7 +473,10 @@ function reviewCIDisplay(pull: ReviewPullSummary) {
     return { state: 'unknown', label: 'Checking CI', detail: movingCIReasons[reason] };
   }
   const attempted = Boolean(observation?.ci_error || observation?.ci_checked_at);
-  const retained = attempted || observation?.state === 'comparison_changed' ? 'unknown' : pull.ci_state;
+  // Stored ci_state is reset whenever the stored head/base moves, so it always
+  // belongs to this card's comparison. comparison_changed only means another
+  // writer published newer facts than the observer's last poll.
+  const retained = attempted ? 'unknown' : pull.ci_state;
   const state = observation?.ci_gate_state ?? retained;
   const verdict = reviewCIVerdict(state);
   if (verdict) return verdict;

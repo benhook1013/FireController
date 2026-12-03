@@ -3,8 +3,10 @@ package reviewprovider
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
@@ -62,6 +64,53 @@ func (g *GitHub) conditionalRequest(request *http.Request) (conditionalEntry, bo
 		request.Header.Set("If-None-Match", entry.etag)
 	}
 	return entry, ok
+}
+
+// settledConditional returns a retained 200 body without revalidation. Only a
+// caller holding an immutable identity may use it, and only for a response
+// whose provider Date is not before notBefore (fetched after that identity
+// stopped changing). Any doubt returns false so the caller reads normally.
+func (g *GitHub) settledConditional(path string, query url.Values, notBefore time.Time) ([]byte, http.Header, bool) {
+	if g.token == "" {
+		return nil, nil, false
+	}
+	key := strings.TrimRight(g.baseURL, "/") + path + "?" + query.Encode()
+	g.cacheMu.Lock()
+	entry, ok := g.cache[key]
+	if ok {
+		g.cacheClock++
+		entry.used = g.cacheClock
+		g.cache[key] = entry
+	}
+	g.cacheMu.Unlock()
+	if !ok || entry.body == nil {
+		return nil, nil, false
+	}
+	served, err := http.ParseTime(entry.headers.Get("Date"))
+	if err != nil || served.Before(notBefore) {
+		return nil, nil, false
+	}
+	data, err := entry.decodedBody()
+	if err != nil {
+		return nil, nil, false
+	}
+	return data, entry.headers.Clone(), true
+}
+
+// A matching 304 proves the retained body is current as of its Date, as HTTP
+// caches update stored headers on revalidation. Only Date is refreshed.
+func (g *GitHub) revalidatedConditional(request *http.Request, date string) {
+	if _, err := http.ParseTime(date); err != nil {
+		return
+	}
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	key := request.URL.String()
+	if entry, ok := g.cache[key]; ok && entry.etag == request.Header.Get("If-None-Match") {
+		entry.headers = entry.headers.Clone()
+		entry.headers.Set("Date", date)
+		g.cache[key] = entry
+	}
 }
 
 func conditionalSize(entry conditionalEntry) int {

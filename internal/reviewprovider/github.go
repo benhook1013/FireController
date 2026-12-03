@@ -475,6 +475,7 @@ func (g *GitHub) requestBytesWithClient(ctx context.Context, client *http.Client
 		if err != nil {
 			return nil, nil, 0, invalidResponse(false, response.StatusCode)
 		}
+		g.revalidatedConditional(request, response.Header.Get("Date"))
 		return data, cached.headers.Clone(), http.StatusOK, nil
 	}
 	if response.StatusCode != http.StatusOK {
