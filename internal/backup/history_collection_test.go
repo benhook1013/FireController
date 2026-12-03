@@ -31,18 +31,18 @@ func (p *historyCollectionBackupProvider) Pull(context.Context, string, int64) (
 	p.calls.Add(1)
 	return reviewprovider.Pull{Number: 47, RepositoryID: 991, Title: "Retained selected merged history", State: "closed", Merged: true, HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", ChangedFiles: 2}, nil
 }
-func (p *historyCollectionBackupProvider) ReviewsPage(_ context.Context, _ string, _ int64, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
+func (p *historyCollectionBackupProvider) ReviewsPageByRepositoryID(_ context.Context, _ int64, _ int64, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
 	p.calls.Add(1)
 	if page == 2 {
 		return reviewprovider.Page[reviewprovider.HostedReview]{}, &reviewprovider.Error{Code: "provider_rate_limited", Message: "Controlled provider limit", Status: 429}
 	}
 	return reviewprovider.Page[reviewprovider.HostedReview]{Items: []reviewprovider.HostedReview{{ID: 201, Body: "Untrusted original <script>literal</script> source", State: "commented", HeadSHA: strings.Repeat("a", 40), Author: reviewprovider.Author{ID: 31, Login: "synthetic-reviewer", Kind: "Bot"}, SubmittedAt: time.Date(2026, 10, 1, 1, 2, 3, 123456789, time.UTC)}}, NextPage: 2}, nil
 }
-func (p *historyCollectionBackupProvider) ReviewCommentsPage(context.Context, string, int64, int64) (reviewprovider.Page[reviewprovider.ReviewComment], error) {
+func (p *historyCollectionBackupProvider) ReviewCommentsPageByRepositoryID(context.Context, int64, int64, int64) (reviewprovider.Page[reviewprovider.ReviewComment], error) {
 	p.calls.Add(1)
 	return reviewprovider.Page[reviewprovider.ReviewComment]{Items: []reviewprovider.ReviewComment{}}, nil
 }
-func (p *historyCollectionBackupProvider) IssueCommentsPage(context.Context, string, int64, int64) (reviewprovider.Page[reviewprovider.IssueComment], error) {
+func (p *historyCollectionBackupProvider) IssueCommentsPageByRepositoryID(context.Context, int64, int64, int64) (reviewprovider.Page[reviewprovider.IssueComment], error) {
 	p.calls.Add(1)
 	return reviewprovider.Page[reviewprovider.IssueComment]{Items: []reviewprovider.IssueComment{}}, nil
 }

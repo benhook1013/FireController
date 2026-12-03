@@ -20,14 +20,14 @@ import (
 // provider work or replacing the real SQLite claim/commit path.
 type collectionWorkerProvider struct {
 	*stepProvider
-	reviewsPage func(context.Context, string, int64, int64) (reviewprovider.Page[reviewprovider.HostedReview], error)
+	reviewsPage func(context.Context, int64, int64, int64) (reviewprovider.Page[reviewprovider.HostedReview], error)
 }
 
-func (p *collectionWorkerProvider) ReviewsPage(ctx context.Context, repo string, n, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
+func (p *collectionWorkerProvider) ReviewsPageByRepositoryID(ctx context.Context, id, n, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
 	if p.reviewsPage != nil {
-		return p.reviewsPage(ctx, repo, n, page)
+		return p.reviewsPage(ctx, id, n, page)
 	}
-	return p.stepProvider.ReviewsPage(ctx, repo, n, page)
+	return p.stepProvider.ReviewsPageByRepositoryID(ctx, id, n, page)
 }
 
 func observeCollectionWrite(t *testing.T, e *Engine, phase string) <-chan struct{} {
@@ -240,8 +240,8 @@ func TestCollectionWorkerCaptureCheckpointSeenAndEventRollbackTogether(t *testin
 func TestCollectionWorkerDuplicateAcrossPagesPausesAndResumeRestartsResource(t *testing.T) {
 	f, e, scope, r := collectionWorkerSetup(t, Selection{[]int64{47}})
 	p := &collectionWorkerProvider{stepProvider: f.provider}
-	p.reviewsPage = func(ctx context.Context, repo string, n, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
-		err := p.called(stepCall{"reviews", repo, 0, n, page})
+	p.reviewsPage = func(ctx context.Context, id, n, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
+		err := p.called(stepCall{resource: "reviews", id: id, number: n, page: page})
 		next := int64(0)
 		if page == 1 {
 			next = 2
@@ -273,8 +273,8 @@ func TestCollectionWorkerDuplicateAcrossPagesPausesAndResumeRestartsResource(t *
 	shifted := p.reviews[0]
 	shifted.ID = 901
 	shifted.Body = "shifted source on explicit new pass"
-	p.reviewsPage = func(ctx context.Context, repo string, n, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
-		return reviewprovider.Page[reviewprovider.HostedReview]{Items: []reviewprovider.HostedReview{shifted}}, p.called(stepCall{"reviews", repo, 0, n, page})
+	p.reviewsPage = func(ctx context.Context, id, n, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
+		return reviewprovider.Page[reviewprovider.HostedReview]{Items: []reviewprovider.HostedReview{shifted}}, p.called(stepCall{resource: "reviews", id: id, number: n, page: page})
 	}
 	collectionAdvance(t, e)
 	after := collectionPageBodies(t, f.store, r.ID)
@@ -448,8 +448,8 @@ func TestCollectionWorkerRunCancelJoinRestartNewPass(t *testing.T) {
 	}
 	entered := make(chan struct{})
 	p := &collectionWorkerProvider{stepProvider: f.provider}
-	p.reviewsPage = func(ctx context.Context, repo string, n, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
-		if err := p.called(stepCall{"reviews", repo, 0, n, page}); err != nil {
+	p.reviewsPage = func(ctx context.Context, id, n, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
+		if err := p.called(stepCall{resource: "reviews", id: id, number: n, page: page}); err != nil {
 			return reviewprovider.Page[reviewprovider.HostedReview]{}, err
 		}
 		close(entered)
