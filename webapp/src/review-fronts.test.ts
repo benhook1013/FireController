@@ -456,7 +456,7 @@ it.each(['hosted', 'cli'] as const)(
     expect(reviewChannelPosition(pull(4), snapshot, channel, v)).toMatchObject({
       text: 'Queued',
       waitingOn: 2,
-      description: expect.stringContaining('#2 is first. It is up next.'),
+      description: expect.stringContaining('#2 is first. This PR'),
     });
     expect(reviewChannelPosition(pull(4), 'stale', channel, v)).toBeUndefined();
     v.channels[0].queued_priority = undefined;

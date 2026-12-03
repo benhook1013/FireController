@@ -145,11 +145,7 @@ export function reviewChannelPosition(
         front.state === 'held' && !['reviews_paused', 'local_queue_position'].includes(front.reason ?? '')
           ? (frontHolds.get(front.reason ?? '')?.text ?? (front.reason ? formatReviewReason(front.reason) : 'Held'))
           : undefined;
-      const state = hold
-        ? ` It is held: ${hold.charAt(0).toLowerCase()}${hold.slice(1)}.`
-        : front.state === 'ready'
-          ? ' It is up next.'
-          : '';
+      const state = hold ? ` It is held: ${hold.charAt(0).toLowerCase()}${hold.slice(1)}.` : '';
       return {
         text: 'Queued',
         waitingOn: front.pull_number,
