@@ -124,9 +124,11 @@ func TestPackagedReviewArchiveSmoke(t *testing.T) {
 		}
 		if r.Method != http.MethodGet {
 			writes.Add(1)
+			sessionAdopt := r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/projects/") &&
+				strings.HasSuffix(r.URL.Path, "/browser-session/adopt") && strings.Count(r.URL.Path, "/") == 6
 			if r.Method == http.MethodPost && r.URL.Path == prefix+"/reviews/observations" {
 				observations.Add(1)
-			} else if !(r.URL.Path == prefix+"/browser-session" && (r.Method == http.MethodPost || r.Method == http.MethodDelete) || r.URL.Path == prefix+"/browser-session/renew" && r.Method == http.MethodPost) {
+			} else if !(r.URL.Path == prefix+"/browser-session" && (r.Method == http.MethodPost || r.Method == http.MethodDelete) || r.URL.Path == prefix+"/browser-session/renew" && r.Method == http.MethodPost || sessionAdopt) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -377,6 +379,7 @@ func TestPackagedReviewArchiveSmoke(t *testing.T) {
 	// old resolved snapshot must remain intact; native ledgers stay unchanged.
 	changed := map[string]int{
 		"review_snapshots": 1, "review_workspace": 0,
+		"review_queue_versions": 1, "review_queue_snapshots": 1,
 		"review_pull_versions": 7, "review_pull_memberships": 7, "review_current_pulls": 6,
 		"review_run_versions": 2, "review_run_memberships": 2, "review_current_runs": -121, "review_finding_versions": 2, "review_finding_texts": 2,
 		"review_attempt_versions": 1, "review_attempt_memberships": 1, "review_current_attempts": -122,
@@ -538,6 +541,17 @@ func seedPackagedReviewArchive(t *testing.T, ctx context.Context, data, project,
 		if _, err = tx.ExecContext(ctx, statement.sql, statement.args...); err != nil {
 			t.Fatalf("synthetic compact archive version/reference failed: %v", err)
 		}
+	}
+	queueVersion, err := reviews.RetainQueueMembership(ctx, tx, project, []int64{pull.Number})
+	if err != nil {
+		t.Fatal("synthetic archive queue membership unavailable", err)
+	}
+	link, err := tx.ExecContext(ctx, "UPDATE review_queue_snapshots SET queue_version=? WHERE project_id=? AND snapshot_id=?", queueVersion, project, receipt.ID)
+	if err != nil {
+		t.Fatal("synthetic archive queue snapshot unavailable", err)
+	}
+	if count, err := link.RowsAffected(); err != nil || count != 1 {
+		t.Fatal("synthetic archive snapshot did not retain its selected PR")
 	}
 	if err = reviews.ValidateCurrentSummaries(ctx, tx); err != nil {
 		t.Fatal("synthetic archive current summaries disagree with retained references")

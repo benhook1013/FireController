@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"slices"
 	"strings"
 )
@@ -80,6 +81,10 @@ func (e *Engine) PendingHostedRecoveries(ctx context.Context, capabilityID strin
 				return err
 			}
 			o, err := readOperation(ctx, tx, candidate.ProjectID, a.OperationID)
+			if err != nil {
+				return err
+			}
+			candidate.configuration, err = reviews.ResolveQueueConfiguration(ctx, tx, candidate.ProjectID, candidate.configuration)
 			if err != nil {
 				return err
 			}

@@ -234,7 +234,7 @@ func resolveReviewSource(ctx context.Context, engine *reviewexec.Engine, reads *
 	seen := map[int64]bool{operation.PullNumber: true}
 	number := plan.ParentPullNumber
 	for number != 0 {
-		if seen[number] || len(predecessors) >= 100 {
+		if seen[number] {
 			return plan, nil, reviewHold("predecessor_identity_changed")
 		}
 		seen[number] = true

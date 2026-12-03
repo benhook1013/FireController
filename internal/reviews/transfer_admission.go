@@ -206,6 +206,18 @@ func retainedTransferPullBody(ctx context.Context, tx HistoryQuery, project stri
 	for i, column := range historyPullRecord.body {
 		columns[i] = "v." + column
 	}
-	err := tx.QueryRowContext(ctx, "SELECT "+strings.Join(columns, ",")+`,c.position FROM review_current_pulls c CROSS JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision AND m.position=c.position CROSS JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision WHERE c.project_id=? AND c.number=?`, project, number).Scan(targets...)
+	active, err := workspaceUsesCanonicalQueue(ctx, tx)
+	if err != nil {
+		return nil, 0, err
+	}
+	if active {
+		columns[len(columns)-1] = currentQueueContainsCatalogPullSQL
+	}
+	err = tx.QueryRowContext(ctx, "SELECT "+strings.Join(columns, ",")+`,c.position FROM review_current_pulls c CROSS JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision AND m.position=c.position CROSS JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision WHERE c.project_id=? AND c.number=?`, project, number).Scan(targets...)
 	return body, position, err
 }
+
+const currentQueueContainsCatalogPullSQL = `EXISTS(SELECT 1 FROM review_workspace w
+ CROSS JOIN review_queue_snapshots qs ON qs.project_id=w.project_id AND qs.snapshot_id=w.snapshot_id
+ CROSS JOIN review_queue_versions qv ON qv.project_id=qs.project_id AND qv.id=qs.queue_version
+ CROSS JOIN json_each(qv.queue_json) q WHERE w.project_id=c.project_id AND q.value=c.number)`

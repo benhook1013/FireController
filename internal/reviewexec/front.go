@@ -251,40 +251,64 @@ func frontVisibleMatches(ctx context.Context, tx *sql.Tx, project, snapshot stri
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_current_pulls')`).Scan(&hasProjection); err != nil {
 		return false, nil, err
 	}
+	pulls := make([]int64, 0, len(prefix))
 	for _, p := range prefix {
 		if p.SourceReason == "pull_scheduling_paused" {
 			continue
 		}
-		if !hasProjection {
-			if p.VisibleAtAcquisition {
-				return false, nil, nil
-			}
-			continue
-		}
-		var retired bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_current_retired WHERE project_id=? AND number=?)`, project, p.Number).Scan(&retired); err != nil {
-			return false, nil, err
-		}
-		if retired {
+		if !hasProjection && p.VisibleAtAcquisition {
 			return false, nil, nil
 		}
-		var state, head, base, ref string
-		err := tx.QueryRowContext(ctx, `SELECT state,head_sha,base_sha,base_ref FROM review_pulls WHERE project_id=? AND snapshot_id=? AND delivery_selected=1 AND number=?`, project, snapshot, p.Number).Scan(&state, &head, &base, &ref)
-		if errors.Is(err, sql.ErrNoRows) {
+		pulls = append(pulls, p.Number)
+	}
+	if !hasProjection || len(pulls) == 0 {
+		return true, visible, nil
+	}
+	var retired bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_current_retired WHERE project_id=? AND number IN (SELECT value FROM json_each(?)))`, project, encoded(pulls)).Scan(&retired); err != nil {
+		return false, nil, err
+	}
+	if retired {
+		return false, nil, nil
+	}
+	relation, err := reviews.QueuePullReadRelation(ctx, tx)
+	if err != nil {
+		return false, nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT number,state,head_sha,base_sha,base_ref FROM `+relation+` WHERE project_id=? AND snapshot_id=? AND number IN (SELECT value FROM json_each(?))`, project, snapshot, encoded(pulls))
+	if err != nil {
+		return false, nil, err
+	}
+	defer rows.Close()
+	facts := make(map[int64]localFrontPull, len(pulls))
+	for rows.Next() {
+		var number int64
+		var item localFrontPull
+		if err := rows.Scan(&number, &item.state, &item.head, &item.base, &item.ref); err != nil {
+			return false, nil, err
+		}
+		facts[number] = item
+	}
+	if err := rows.Err(); err != nil {
+		return false, nil, err
+	}
+	for _, p := range prefix {
+		if p.SourceReason == "pull_scheduling_paused" {
+			continue
+		}
+		item, found := facts[p.Number]
+		if !found {
 			if p.VisibleAtAcquisition {
 				return false, nil, nil
 			}
 			continue
-		}
-		if err != nil {
-			return false, nil, err
 		}
 		visible[p.Number] = true
 		expected := p.State
 		if p.Merged {
 			expected = "merged"
 		}
-		if state != expected || head != p.HeadSHA || base != p.BaseSHA || ref != p.BaseRef {
+		if item.state != expected || item.head != p.HeadSHA || item.base != p.BaseSHA || item.ref != p.BaseRef {
 			return false, nil, nil
 		}
 	}

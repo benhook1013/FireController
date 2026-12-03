@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"math"
 
 	"github.com/benhook1013/FireController/internal/strictjson"
@@ -100,6 +101,10 @@ func migratePolicyChannelPauses(ctx context.Context, conn *sql.Conn) error {
 				return err
 			}
 			if err == nil {
+				body, err = reviews.ResolveQueueConfiguration(ctx, conn, item.project, body)
+				if err != nil {
+					return err
+				}
 				var configuration Configuration
 				if strictjson.Decode([]byte(body), &configuration) != nil || validateConfigurationShape(configuration) != nil || *configuration.ExpectedRevision != revision-1 {
 					return errors.New("execution migration configuration unavailable")
@@ -110,7 +115,7 @@ func migratePolicyChannelPauses(ctx context.Context, conn *sql.Conn) error {
 					}
 					configuration.ExpectedRevision = &revision
 					configuration.Paused = true
-					if _, err = conn.ExecContext(ctx, `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,?,?)`, item.project, revision+1, encoded(configuration)); err != nil {
+					if err = insertExecutionConfiguration(ctx, conn, item.project, revision+1, configuration); err != nil {
 						return err
 					}
 					if _, err = conn.ExecContext(ctx, `INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at) VALUES(?,'reviews.configured',?,?,?,?,?)`, item.project, item.project, revision+1, actor, encoded(map[string]any{"revision": revision + 1, "paused": true}), at); err != nil {

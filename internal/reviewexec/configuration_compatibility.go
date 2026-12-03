@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"slices"
 
 	"github.com/benhook1013/FireController/internal/strictjson"
@@ -37,6 +38,13 @@ func compatibleQueuedConfiguration(ctx context.Context, tx *sql.Tx, o Operation,
 		}
 		n, revisionOK := rawRevision.(int64)
 		body, bodyOK := rawBody.(string)
+		if bodyOK {
+			var err error
+			body, err = reviews.ResolveQueueConfiguration(ctx, tx, o.ProjectID, body)
+			if err != nil {
+				return false, err
+			}
+		}
 		if !revisionOK || !bodyOK || n != expected || strictjson.Decode([]byte(body), &c) != nil || validateConfigurationShape(c) != nil {
 			return false, newStoredUnavailable(storedConfigurationHistory, "Stored source refresh is unavailable.")
 		}

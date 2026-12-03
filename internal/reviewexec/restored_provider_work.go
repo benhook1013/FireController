@@ -392,7 +392,7 @@ func pauseRestoredConfigurations(ctx context.Context, tx *sql.Tx, summary *Resto
 		}
 		c.Paused = true
 		c.ExpectedRevision = &revision
-		if _, err = tx.ExecContext(ctx, `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,?,?)`, p.project, revision+1, encoded(c)); err != nil {
+		if err = insertExecutionConfiguration(ctx, tx, p.project, revision+1, c); err != nil {
 			return err
 		}
 		if err = core.AppendEvent(ctx, tx, core.Scope{ProjectID: p.project, PrincipalID: principal}, "reviews.configured", p.project, revision+1, map[string]any{"revision": revision + 1, "paused": true}); err != nil {

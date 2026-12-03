@@ -29,6 +29,10 @@ func queueSortingConfiguration(ctx context.Context, tx *sql.Tx, project string) 
 	if err != nil {
 		return "", 0, nil, err
 	}
+	raw, err = ResolveQueueConfiguration(ctx, tx, project, raw)
+	if err != nil {
+		return "", 0, nil, err
+	}
 	var c struct {
 		Mode  string  `json:"queue_sort_mode"`
 		Queue []int64 `json:"queue"`

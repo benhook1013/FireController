@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"slices"
 	"time"
 
@@ -85,6 +86,10 @@ AND json_valid(c.body_json) AND json_extract(c.body_json,'$.capability_id')=? OR
 			return err
 		}
 		o, err := readOperation(ctx, tx, c.project, a.OperationID)
+		if err != nil {
+			return err
+		}
+		c.configuration, err = reviews.ResolveQueueConfiguration(ctx, tx, c.project, c.configuration)
 		if err != nil {
 			return err
 		}

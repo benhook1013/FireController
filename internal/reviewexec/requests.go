@@ -100,6 +100,23 @@ func (e *Engine) Configure(ctx context.Context, scope core.Scope, key string, c 
 		if revision != *c.ExpectedRevision {
 			return nil, conflict()
 		}
+		canonical, err := reviews.QueueMembershipActive(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		if canonical {
+			var operation string
+			err = tx.QueryRowContext(ctx, `SELECT o.id FROM json_each(?2) old
+ JOIN review_operations o ON o.project_id=?1 AND o.pull_number=old.value
+ WHERE o.state NOT IN ('completed','held','failed','cancelled','rate_limited')
+ AND old.value NOT IN (SELECT value FROM json_each(?3)) ORDER BY o.created_at,o.id LIMIT 1`, scope.ProjectID, encoded(previous.Queue), encoded(c.Queue)).Scan(&operation)
+			if err == nil {
+				return nil, queueOperationPending(operation)
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+		}
 		return e.persistConfiguration(ctx, tx, scope, previous, c, revision, 0, nil)
 	})
 }
@@ -151,9 +168,19 @@ func (e *Engine) persistConfiguration(ctx context.Context, tx *sql.Tx, scope cor
 		}
 	}
 	projectionChanged := false
+	canonical, err := reviews.QueueMembershipActive(ctx, tx)
+	if err != nil {
+		return Receipt{}, err
+	}
+	written := canonical && (order == nil || !slices.Equal(previous.Queue, c.Queue))
+	if written {
+		if err := insertExecutionConfiguration(ctx, tx, scope.ProjectID, revision+1, c); err != nil {
+			return Receipt{}, err
+		}
+	}
 	if e.publishQueue != nil {
 		publishedQueue := c.Queue
-		if order != nil {
+		if order != nil && !canonical {
 			publishedQueue = order
 		}
 		projectionChanged, err = e.publishQueue(ctx, tx, scope, previous.Queue, publishedQueue, restore)
@@ -172,13 +199,29 @@ func (e *Engine) persistConfiguration(ctx context.Context, tx *sql.Tx, scope cor
 		}
 	}
 	revision++
-	if _, err := tx.ExecContext(ctx, `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,?,?)`, scope.ProjectID, revision, encoded(c)); err != nil {
-		return Receipt{}, err
+	if !written {
+		if err := insertExecutionConfiguration(ctx, tx, scope.ProjectID, revision, c); err != nil {
+			return Receipt{}, err
+		}
 	}
 	if err := core.AppendEvent(ctx, tx, scope, "reviews.configured", scope.ProjectID, revision, map[string]any{"revision": revision, "paused": c.Paused}); err != nil {
 		return Receipt{}, err
 	}
 	return Receipt{ID: scope.ProjectID, State: "configured", Revision: revision}, nil
+}
+
+type configurationWriter interface {
+	reviews.HistoryQuery
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func insertExecutionConfiguration(ctx context.Context, q configurationWriter, project string, revision int64, config Configuration) error {
+	body, err := reviews.StoredQueueConfiguration(ctx, q, project, encoded(config), config.Queue)
+	if err != nil {
+		return err
+	}
+	_, err = q.ExecContext(ctx, `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,?,?)`, project, revision, body)
+	return err
 }
 
 func readConfiguration(ctx context.Context, tx *sql.Tx, project string) (Configuration, int64, error) {
@@ -193,6 +236,12 @@ func readConfiguration(ctx context.Context, tx *sql.Tx, project string) (Configu
 	}
 	revision, revisionOK := rawRevision.(int64)
 	body, bodyOK := rawBody.(string)
+	if bodyOK {
+		body, err = reviews.ResolveQueueConfiguration(ctx, tx, project, body)
+		if err != nil {
+			return c, 0, err
+		}
+	}
 	if !revisionOK || revision < 1 || !bodyOK || strictjson.Decode([]byte(body), &c) != nil || validateConfigurationShape(c) != nil {
 		return c, 0, &automaticProjectStateError{newStoredUnavailable(storedConfigurationHistory, "Stored review configuration is unavailable.")}
 	}

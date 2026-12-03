@@ -266,6 +266,7 @@ func appendAutomaticBasisFact(ctx context.Context, tx *sql.Tx, h stdhash.Hash, f
 	for rows.Next() {
 		count++
 		if count > 10000 {
+			slog.WarnContext(ctx, "Automatic review planning exceeded a per-PR fact budget", "fact", fact.label, "limit", 10000)
 			return automaticProjectStateFailure("overloaded", "Automatic scheduling needs a narrower retained review scope.", 503)
 		}
 		values := make([]any, len(cols))
@@ -319,7 +320,7 @@ func automaticDependenciesChannel(ctx context.Context, tx *sql.Tx, project strin
 	}
 	seen := map[int64]bool{pull: true}
 	for parent := current.ParentPullNumber; parent != 0; {
-		if seen[parent] || len(seen) > 100 {
+		if seen[parent] {
 			return nil, errors.Join(errAutomaticParentCycle, schedulingUnavailable())
 		}
 		seen[parent] = true

@@ -28,9 +28,17 @@ try {
     contexts.push(context);
     await context.route('**/*',async route => { if (new URL(route.request().url()).origin !== config.origin) { await route.abort(); return; } await route.continue(); });
     const page = await context.newPage(); page.setDefaultTimeout(5000); page.setDefaultNavigationTimeout(5000);
+    const projectAdoption = /^\/api\/v1\/projects\/[^/]+\/browser-session\/adopt$/u;
+    let connected = false;
     page.on('pageerror',() => errors++);
-    page.on('console',message => { if (message.type() === 'error') errors++; });
-    page.on('response',response => { if (response.status() >= 400) errors++; });
+    page.on('console', message => {
+      if (message.type() === 'error' && (connected || !message.text().includes('status of 401'))) errors++;
+    });
+    page.on('response', response => {
+      // A fresh private browser context has no shared sign-in to adopt.
+      if (!connected && response.status() === 401 && projectAdoption.test(new URL(response.url()).pathname)) return;
+      if (response.status() >= 400) errors++;
+    });
     page.on('request',request => {
       const url = new URL(request.url());
       if (url.origin !== config.origin) { external++; return; }
@@ -38,7 +46,9 @@ try {
       if (url.pathname === prefix+'/reviews/fronts' || url.pathname === prefix+'/reviews/rounds/progress') controlReads.push(url.pathname);
       if (request.method() !== 'GET') {
         if (url.pathname === prefix+'/browser-session' && request.method() === 'POST') sessionPosts++;
-        else if (!(url.pathname === prefix+'/browser-session' && request.method() === 'DELETE') && !(url.pathname === prefix+'/browser-session/renew' && request.method() === 'POST')) forbiddenWrites++;
+        else if (!(url.pathname === prefix+'/browser-session' && request.method() === 'DELETE') &&
+                 !(url.pathname === prefix+'/browser-session/renew' && request.method() === 'POST') &&
+                 !(request.method() === 'POST' && projectAdoption.test(url.pathname))) forbiddenWrites++;
       }
       const detail = url.pathname.match(/\/reviews\/runs\/(review_run_[a-f0-9]{32})$/u);
       if (detail) {
@@ -73,6 +83,7 @@ try {
     }, {times:1});
     await page.getByRole('button',{name:'Connect to project',exact:true}).click();
     await expect.poll(() => identityStatus).toBe(200);
+    connected = true;
     selectedProjectStatus=identityStatus;
     need(identity.id === config.project && typeof identity.handle === 'string' && identity.handle.length > 0);
     const home = `/projects/${encodeURIComponent(identity.handle)}`, canonicalPath = `${home}/reviews/pulls/${number}`;

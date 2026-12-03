@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -34,27 +35,38 @@ func sourceMetadataFingerprint(body []any) string {
 // are deliberately omitted; a provider read cannot reactivate queue entries.
 func PinSourceMetadata(ctx context.Context, tx *sql.Tx, project string, numbers []int64) (map[int64]SourceMetadataPin, error) {
 	pins := make(map[int64]SourceMetadataPin, len(numbers))
-	for _, n := range numbers {
-		var retired bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_current_retired WHERE project_id=? AND number=?)`, project, n).Scan(&retired); err != nil {
-			return nil, err
-		}
-		if retired {
-			continue
-		}
-		body, _, err := retainedTransferPullBody(ctx, tx, project, n)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if err := validateSourceMetadataBody(project, n, body); err != nil {
-			return nil, err
-		}
-		pins[n] = SourceMetadataPin{project, n, sourceMetadataFingerprint(body)}
+	if len(numbers) == 0 {
+		return pins, nil
 	}
-	return pins, nil
+	columns := make([]string, len(historyPullFactsRecord.body))
+	body := make([]any, len(columns))
+	targets := make([]any, 1, len(columns)+1)
+	var number int64
+	targets[0] = &number
+	for i, column := range historyPullFactsRecord.body {
+		columns[i] = "v." + column
+		targets = append(targets, &body[i])
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT c.number,"+strings.Join(columns, ",")+`
+ FROM json_each(?) q
+ CROSS JOIN review_current_pulls c ON c.project_id=? AND c.number=q.value
+ CROSS JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision AND m.position=c.position
+ CROSS JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision
+ WHERE NOT EXISTS(SELECT 1 FROM review_current_retired r WHERE r.project_id=c.project_id AND r.number=c.number)`, mustJSON(numbers), project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := rows.Scan(targets...); err != nil {
+			return nil, err
+		}
+		if err := validateSourceMetadataBody(project, number, body); err != nil {
+			return nil, err
+		}
+		pins[number] = SourceMetadataPin{project, number, sourceMetadataFingerprint(body)}
+	}
+	return pins, rows.Err()
 }
 
 // SourcePublication reports invalid provider display records separately from

@@ -261,7 +261,7 @@ func verifyPredecessors(ctx context.Context, tx *sql.Tx, project string, current
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(configuration.Queue, current.Operation.PullNumber) || len(predecessors) > 100 {
+	if !slices.Contains(configuration.Queue, current.Operation.PullNumber) {
 		return invalid()
 	}
 	parents := []int64{target.ParentPullNumber}

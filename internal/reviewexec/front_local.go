@@ -3,6 +3,8 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 // Local positions explain remaining queue work, never source readiness. Read
@@ -28,8 +30,12 @@ func localFrontFallback(value FrontChannel) bool {
 }
 
 func readLocalFrontPulls(ctx context.Context, tx *sql.Tx, project, snapshot string, queue []int64) (map[int64]localFrontPull, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT p.number,p.state,p.head_sha,p.base_sha,p.base_ref,json_type(p.metadata_json,'$.is_draft') IS 'true' FROM review_pulls p
- WHERE p.project_id=? AND p.snapshot_id=? AND p.delivery_selected=1 AND p.number IN (SELECT value FROM json_each(?))
+	relation, err := reviews.QueuePullReadRelation(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT p.number,p.state,p.head_sha,p.base_sha,p.base_ref,json_type(p.metadata_json,'$.is_draft') IS 'true' FROM `+relation+` p
+ WHERE p.project_id=? AND p.snapshot_id=? AND p.number IN (SELECT value FROM json_each(?))
  AND EXISTS(SELECT 1 FROM review_snapshots s JOIN projects project ON project.id=s.project_id WHERE s.project_id=p.project_id AND s.snapshot_id=p.snapshot_id AND s.repository_id=project.github_repository_id)
  AND NOT EXISTS(SELECT 1 FROM review_current_retired r WHERE r.project_id=p.project_id AND r.number=p.number)`, project, snapshot, encoded(queue))
 	if err != nil {

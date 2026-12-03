@@ -256,7 +256,7 @@ func (e *Engine) ChangeQueue(ctx context.Context, scope core.Scope, key, action 
 			var operation string
 			err := tx.QueryRowContext(ctx, `SELECT id FROM review_operations WHERE project_id=? AND pull_number=? AND state NOT IN ('completed','held','failed','cancelled','rate_limited') ORDER BY created_at,id LIMIT 1`, scope.ProjectID, r.PullNumber).Scan(&operation)
 			if err == nil {
-				return nil, &core.Error{Code: "review_queue_operation_pending", Message: "This PR has a pending review operation; removal does not cancel it.", Status: 409, Details: map[string]string{"operation_id": operation}}
+				return nil, queueOperationPending(operation)
 			}
 			if err != sql.ErrNoRows {
 				return nil, err
@@ -301,6 +301,11 @@ func (e *Engine) ChangeQueue(ctx context.Context, scope core.Scope, key, action 
 	}
 	return result, err
 }
+
+func queueOperationPending(operation string) *core.Error {
+	return &core.Error{Code: "review_queue_operation_pending", Message: "This PR has a pending review operation; removal does not cancel it.", Status: 409, Details: map[string]string{"operation_id": operation}}
+}
+
 func (e *Engine) changeQueueHTTP(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scope, err := e.store.Scope(r, "write")

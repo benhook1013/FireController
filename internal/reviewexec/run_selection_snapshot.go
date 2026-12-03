@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"context"
 	"fmt"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"slices"
 	"strings"
 
@@ -83,6 +84,10 @@ func ValidateSelectionSnapshot(ctx context.Context, q EvidenceQuery) error {
 			var configurationBody, policyBody string
 			if err = q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(body_json)='text' THEN body_json END FROM review_execution_config WHERE project_id=? AND revision=?`, r.ProjectID, r.ConfigurationRevision).Scan(&configurationBody); err != nil {
 				return runUnavailable()
+			}
+			configurationBody, err = reviews.ResolveQueueConfiguration(ctx, q, r.ProjectID, configurationBody)
+			if err != nil {
+				return err
 			}
 			var c Configuration
 			if strictjson.Decode([]byte(configurationBody), &c) != nil || validateConfigurationShape(c) != nil || *c.ExpectedRevision != r.ConfigurationRevision-1 || c.Paused || !slices.Contains(c.Channels, r.Channel) {

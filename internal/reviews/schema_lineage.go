@@ -48,6 +48,19 @@ func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version i
 	}
 	oldPull := pull == reviewSchemaDefinition(HistorySchemaSQLV10()[0]) && view == reviewSchemaDefinition(HistoryReadViewSQLV10()["review_pulls"])
 	selectedPull := pull == reviewSchemaDefinition(HistorySchemaSQL()[0]) && view == reviewSchemaDefinition(HistoryReadViewSQL()["review_pulls"])
+	canonical, err := QueueMembershipActive(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if canonical {
+		members, err := definition("review_queue_pulls", "view")
+		if err != nil {
+			return err
+		}
+		selectedPull = version == 14 && pull == reviewSchemaDefinition(CanonicalQueuePullVersionTableSQL()) &&
+			view == reviewSchemaDefinition(CanonicalQueuePullViewSQL()) && members == reviewSchemaDefinition(CanonicalQueueMembersViewSQL())
+		oldPull = false
+	}
 	if !oldPull && !selectedPull {
 		return incompatible()
 	}

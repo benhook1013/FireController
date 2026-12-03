@@ -175,6 +175,10 @@ func (e *Engine) recoverHostedRetainedTx(ctx context.Context, tx *sql.Tx, scope 
 	if err = tx.QueryRowContext(ctx, `SELECT body_json FROM review_execution_config WHERE project_id=? AND revision=?`, scope.ProjectID, o.ConfigurationRevision).Scan(&configBody); err != nil {
 		return empty, err
 	}
+	configBody, err = reviews.ResolveQueueConfiguration(ctx, tx, scope.ProjectID, configBody)
+	if err != nil {
+		return empty, err
+	}
 	var config Configuration
 	if !ok || !slices.Contains(cap.Channels, "hosted") || cap.Fingerprint != o.CapabilityFingerprint || cap.Provider != a.Provider || cap.Account != a.Account || json.Unmarshal([]byte(configBody), &config) != nil || validateConfigurationShape(config) != nil || encoded(config) != configBody || config.CapabilityID != cap.ID {
 		return empty, retainedRecoveryUnavailable()

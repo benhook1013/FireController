@@ -44,7 +44,7 @@ func sourcePull(number int64, title string) PullInput {
 func TestSourceMetadataForExecutionQueuePastLegacyLimit(t *testing.T) {
 	f := newAPIFixture(t)
 	scope := core.Scope{ProjectID: f.project, PrincipalID: "source-fixture"}
-	queue := make([]int64, maxQueuePulls+2)
+	queue := make([]int64, 102)
 	observations := make([]SourceStatus, len(queue))
 	for i := range queue {
 		queue[i] = int64(i + 1)

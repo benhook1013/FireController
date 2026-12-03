@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"slices"
 	"strconv"
 
@@ -120,6 +121,10 @@ func validateConfirmedHostedSettlement(ctx context.Context, tx *sql.Tx, a Attemp
 		return err
 	}
 	var original Configuration
+	body, err = reviews.ResolveQueueConfiguration(ctx, tx, o.ProjectID, body)
+	if err != nil {
+		return err
+	}
 	if json.Unmarshal([]byte(body), &original) != nil || validateConfigurationShape(original) != nil || encoded(original) != body || *original.ExpectedRevision != o.ConfigurationRevision-1 || original.Paused || !slices.Contains(original.Channels, "hosted") || !slices.Contains(original.Queue, o.PullNumber) {
 		return settlementUnavailable()
 	}

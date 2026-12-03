@@ -35,6 +35,13 @@ func PublishExecutionQueue(ctx context.Context, tx *sql.Tx, scope core.Scope, pr
 			return false, core.Fail("review_target_not_retired", "This PR is not currently retired.", 409)
 		}
 	}
+	canonical, err := QueueMembershipActive(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	if canonical {
+		return publishCanonicalExecutionQueue(ctx, tx, scope, queue, restore)
+	}
 	if len(queue) == 0 {
 		return false, nil
 	}
@@ -88,6 +95,62 @@ func PublishExecutionQueue(ctx context.Context, tx *sql.Tx, scope core.Scope, pr
 		return false, err
 	}
 	_, err = publishQueueEdit(ctx, tx, scope, req, body)
+	return err == nil, err
+}
+
+func publishCanonicalExecutionQueue(ctx context.Context, tx *sql.Tx, scope core.Scope, queue []int64, restore int64) (bool, error) {
+	version, err := currentExecutionQueueVersion(ctx, tx, scope.ProjectID)
+	if err != nil {
+		return false, err
+	}
+	if version == "" {
+		return false, historyInconsistent()
+	}
+	var revision, repository int64
+	var prior sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(w.revision,0),p.github_repository_id,q.queue_version FROM projects p
+ LEFT JOIN review_workspace w ON w.project_id=p.id
+ LEFT JOIN review_queue_snapshots q ON q.project_id=w.project_id AND q.snapshot_id=w.snapshot_id
+ WHERE p.id=?`, scope.ProjectID).Scan(&revision, &repository, &prior)
+	if err != nil {
+		return false, err
+	}
+	if revision != 0 && !prior.Valid {
+		return false, historyInconsistent()
+	}
+	if prior.String == version && restore == 0 {
+		return false, nil
+	}
+	req := QueueEditRequest{ExpectedRevision: &revision, RepositoryID: repository, Source: "execution-queue", Queue: []QueuePullInput{}, Retired: []RetiredPull{}}
+	rows, err := tx.QueryContext(ctx, `SELECT q.value,c.number IS NOT NULL,
+ EXISTS(SELECT 1 FROM review_current_retired r WHERE r.project_id=?1 AND r.number=q.value)
+ OR (c.number IS NULL AND EXISTS(SELECT 1 FROM review_retired_versions r WHERE r.project_id=?1 AND r.number=q.value))
+ FROM json_each(?2) q LEFT JOIN review_current_pulls c ON c.project_id=?1 AND c.number=q.value ORDER BY q.key`, scope.ProjectID, mustJSON(queue))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var number int64
+		var exists, retired bool
+		if err := rows.Scan(&number, &exists, &retired); err != nil {
+			return false, err
+		}
+		if retired && number != restore {
+			return false, core.Fail("review_target_retired", "An explicitly retired PR must be reactivated before execution enrollment.", 409)
+		}
+		if !exists {
+			req.Queue = append(req.Queue, QueuePullInput{Number: number, Title: fmt.Sprintf("PR #%d", number), State: "unknown", CIState: "unknown", Mergeability: "unknown"})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return false, err
+	}
+	_, err = publishQueueEditMode(ctx, tx, scope, req, body, true, restore)
 	return err == nil, err
 }
 

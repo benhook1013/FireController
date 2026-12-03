@@ -238,11 +238,13 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 6, "project_tracking": 1, "jobs": 9, "inbox": 5, "inbox_attention": 2, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1}
+var supportedDomains = map[string]int{"review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_queue_membership": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 6, "project_tracking": 1, "jobs": 9, "inbox": 5, "inbox_attention": 2, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1}
 var tables = map[string]tableVersion{
 	"review_hosted_submission_evidence": {"review_hosted_submission_evidence", 1, "attempt_id project_id head_sha trigger_id submitted_at observed_at"},
 
 	"review_queue_priority":             {"review_queue_priority", 1, "project_id revision pulls_json"},
+	"review_queue_versions":             {"review_queue_membership", 1, "project_id id queue_json"},
+	"review_queue_snapshots":            {"review_queue_membership", 1, "project_id snapshot_id queue_version"},
 	"review_hosted_reply_waits":         {"review_hosted_reply_waits", 1, "operation_id project_id attempt_id pull_number head_sha capability_fingerprint generation state checks next_check_at deadline_at replacement_operation_id outcome updated_at"},
 	"connector_credentials":             {"", 4, "credential_id project_id worker_id"},
 	"oauth_clients":                     {"oauth", 1, "client_id secret_sha256 auth_method client_name redirect_uris_json created_at"},
@@ -700,11 +702,16 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if err = validateRetentionMetadata(ctx, db, versions["reviews"]); err != nil {
 		return nil, err
 	}
+	canonicalQueue, err := validateQueueMembershipSchema(ctx, db, versions)
+	if err != nil {
+		return nil, err
+	}
 	hasDeliverySelection, err := historyInventoryHasDeliverySelection(ctx, db, versions["reviews"])
 	if err != nil {
 		return nil, err
 	}
-	if err = validateHistoryViewsForLayout(ctx, db, versions["reviews"], hasDeliverySelection); err != nil {
+	hasDeliverySelection = hasDeliverySelection && !canonicalQueue
+	if err = validateHistoryViewsForLayout(ctx, db, versions["reviews"], hasDeliverySelection, canonicalQueue); err != nil {
 		return nil, err
 	}
 	hasSnapshotReferenceIndexes := versions["review_retention_indexes"] > 0
@@ -712,7 +719,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, invalid()
 	}
 	if versions["reviews"] >= 4 {
-		if err = validateHistoryPhysicalSchemaForLayout(ctx, db, versions["reviews"], actual["review_hosted_discovery_state"], hasSnapshotReferenceIndexes, hasDeliverySelection); err != nil {
+		if err = validateHistoryPhysicalSchemaForLayout(ctx, db, versions["reviews"], actual["review_hosted_discovery_state"], hasSnapshotReferenceIndexes, hasDeliverySelection, canonicalQueue); err != nil {
 			return nil, err
 		}
 	}
@@ -1552,6 +1559,12 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return classifySnapshotCheck(ctx)
 		}
 	}
+	if versions["review_queue_membership"] > 0 {
+		diagnostics.next(validationQueueMembership)
+		if err = validateQueueMembershipContent(ctx, tx, versions["review_execution"] > 0); err != nil {
+			return classifySnapshotCheck(ctx)
+		}
+	}
 	diagnostics.next(validationFronts)
 	if versions["review_fronts"] > 0 {
 		if err = reviewexec.ValidateFrontSnapshot(ctx, tx); err != nil {
@@ -1786,11 +1799,11 @@ func historyInventoryHasDeliverySelection(ctx context.Context, db sqlReader, ver
 }
 
 // The canonical helper is also used by direct current-schema focused tests.
-func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) error {
-	return validateHistoryViewsForLayout(ctx, db, reviewVersion, reviewVersion >= 11)
+func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int, canonicalQueue bool) error {
+	return validateHistoryViewsForLayout(ctx, db, reviewVersion, reviewVersion >= 11 && !canonicalQueue, canonicalQueue)
 }
 
-func validateHistoryViewsForLayout(ctx context.Context, db sqlReader, reviewVersion int, hasDeliverySelection bool) error {
+func validateHistoryViewsForLayout(ctx context.Context, db sqlReader, reviewVersion int, hasDeliverySelection, canonicalQueue bool) error {
 	expected := map[string]string{}
 	if reviewVersion >= 4 {
 		expected = reviews.HistoryReadViewSQLV6()
@@ -1810,7 +1823,11 @@ func validateHistoryViewsForLayout(ctx context.Context, db sqlReader, reviewVers
 			expected = reviews.HistoryReadViewSQL()
 		}
 	}
-	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='view' LIMIT 6`)
+	if canonicalQueue {
+		expected["review_pulls"] = reviews.CanonicalQueuePullViewSQL()
+		expected["review_queue_pulls"] = reviews.CanonicalQueueMembersViewSQL()
+	}
+	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='view' LIMIT ?`, len(expected)+1)
 	if err != nil {
 		return invalid()
 	}
@@ -1866,11 +1883,11 @@ func validateWorkerNameSchema(ctx context.Context, db sqlReader, hasRetirements 
 
 // Exact canonical DDL binds CHECK, PK, UNIQUE, default and partial-index
 // semantics in addition to the independent column/FK inventory below.
-func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version int, hasHostedDiscovery, hasSnapshotReferenceIndexes bool) error {
-	return validateHistoryPhysicalSchemaForLayout(ctx, db, version, hasHostedDiscovery, hasSnapshotReferenceIndexes, version >= 11)
+func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version int, hasHostedDiscovery, hasSnapshotReferenceIndexes, canonicalQueue bool) error {
+	return validateHistoryPhysicalSchemaForLayout(ctx, db, version, hasHostedDiscovery, hasSnapshotReferenceIndexes, version >= 11 && !canonicalQueue, canonicalQueue)
 }
 
-func validateHistoryPhysicalSchemaForLayout(ctx context.Context, db sqlReader, version int, hasHostedDiscovery, hasSnapshotReferenceIndexes, hasDeliverySelection bool) error {
+func validateHistoryPhysicalSchemaForLayout(ctx context.Context, db sqlReader, version int, hasHostedDiscovery, hasSnapshotReferenceIndexes, hasDeliverySelection, canonicalQueue bool) error {
 	expected := map[string]physicalSchemaObject{}
 	var names []string
 	definitions := reviews.HistorySchemaSQLV6()
@@ -1914,6 +1931,9 @@ func validateHistoryPhysicalSchemaForLayout(ctx context.Context, db sqlReader, v
 		expectedObjects += 12
 	}
 	for _, definition := range definitions {
+		if canonicalQueue && strings.HasPrefix(definition, "CREATE TABLE review_pull_versions ") {
+			definition = reviews.CanonicalQueuePullVersionTableSQL()
+		}
 		fields := strings.Fields(definition)
 		if len(fields) < 4 || fields[0] != "CREATE" {
 			return invalid()
@@ -2185,6 +2205,8 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"inbox_recipient_state":           {canonicalFK("inbox_messages", "project_id,message_id", "project_id,id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"review_snapshots":                {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"review_workspace":                {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "NO ACTION")},
+	"review_queue_versions":           {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"review_queue_snapshots":          {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE"), canonicalFK("review_queue_versions", "project_id,queue_version", "project_id,id", "NO ACTION")},
 	"review_pulls":                    {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE")},
 	"review_runs":                     {canonicalFK("review_pulls", "project_id,snapshot_id,pull_number", "project_id,snapshot_id,number", "CASCADE")},
 	"review_findings":                 {canonicalFK("review_runs", "project_id,snapshot_id,pull_number,run_id", "project_id,snapshot_id,pull_number,id", "CASCADE")},

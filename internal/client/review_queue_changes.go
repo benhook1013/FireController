@@ -154,8 +154,8 @@ func queueChangeError(err error) error {
 		e.Message = "The selected destination PR is not in the configured queue."
 		e.Action = "Read reviews execution (MCP review_execution_read), then select an existing before/after anchor or first/last with its current revision. No queue change was made."
 	case "review_queue_full":
-		e.Message = "The configured scheduling queue already contains 100 PRs."
-		e.Action = "Deliberately remove a defunct or superseded PR with reviews queue-remove (MCP review_queue_remove) before adding another; retain completed review history. No queue change was made."
+		e.Message = "This Controller version enforces a scheduling enrollment limit."
+		e.Action = "Use a current Controller release to enroll additional PRs while retaining review history. No queue change was made."
 	case "review_queue_operation_pending":
 		e.Message = "This PR has a pending review operation; queue removal does not cancel it."
 		e.Action = "Read the retained operation identified by operation_id and let it finish or use its supported deliberate recovery. Then retry removal with the current configuration revision and a new key. No queue change was made."

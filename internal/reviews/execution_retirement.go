@@ -46,6 +46,6 @@ func RetireExecutionPull(ctx context.Context, tx *sql.Tx, scope core.Scope, pull
 	if err != nil {
 		return err
 	}
-	_, err = publishQueueEdit(ctx, tx, scope, req, encoded)
+	_, err = publishQueueEditMode(ctx, tx, scope, req, encoded, true, 0)
 	return err
 }

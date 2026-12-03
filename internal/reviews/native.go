@@ -198,7 +198,17 @@ func retainedPullBody(ctx context.Context, tx *sql.Tx, project, previous string,
 	}
 	var position int
 	targets = append(targets, &position)
-	err := tx.QueryRowContext(ctx, "SELECT "+strings.Join(historyPullRecord.body, ",")+",position FROM review_pulls WHERE project_id=? AND snapshot_id=? AND number=?", project, previous, number).Scan(targets...)
+	active, err := QueueMembershipActive(ctx, tx)
+	if err != nil {
+		return nil, 0, err
+	}
+	columns := strings.Join(historyPullRecord.body, ",")
+	if active {
+		columns = strings.Join(historyPullFactsRecord.body, ",") + `,EXISTS(SELECT 1 FROM review_queue_snapshots qs
+ CROSS JOIN review_queue_versions qv ON qv.project_id=qs.project_id AND qv.id=qs.queue_version
+ CROSS JOIN json_each(qv.queue_json) q WHERE qs.project_id=p.project_id AND qs.snapshot_id=p.snapshot_id AND q.value=p.number)`
+	}
+	err = tx.QueryRowContext(ctx, "SELECT "+columns+",position FROM review_pulls p WHERE project_id=? AND snapshot_id=? AND number=?", project, previous, number).Scan(targets...)
 	return body, position, err
 }
 

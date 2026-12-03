@@ -14,6 +14,44 @@ var historyPullRecord = func() historyRecordSpec {
 	return spec
 }()
 
+var historyPullFactsRecord = func() historyRecordSpec {
+	spec := historyPullRecord
+	spec.body = spec.body[:len(spec.body)-1]
+	return spec
+}()
+
+// CanonicalQueuePullViewSQL keeps direct retained PR lookups available for
+// review-only and retired records.
+func CanonicalQueuePullViewSQL() string {
+	columns := append([]string{"project_id", "snapshot_id", "position", "number"}, historyPullFactsRecord.body...)
+	return historyReadView("review_pulls", historyPullFactsRecord, columns)
+}
+
+const queueLegacyPositionsPrefix = "review_queue_membership:legacy_positions:"
+
+// CanonicalQueueMembersViewSQL visits only the selected snapshot's members,
+// looking up bounded catalog facts by project and PR number.
+func CanonicalQueueMembersViewSQL() string {
+	columns := append([]string{"project_id", "snapshot_id", "position", "number"}, historyPullFactsRecord.body...)
+	view := historyReadView("review_queue_pulls", historyPullFactsRecord, columns)
+	queue := ` CROSS JOIN review_queue_snapshots qs ON qs.project_id=s.project_id AND qs.snapshot_id=s.snapshot_id` +
+		` CROSS JOIN review_queue_versions qv ON qv.project_id=qs.project_id AND qv.id=qs.queue_version` +
+		` CROSS JOIN json_each(qv.queue_json) q` +
+		` LEFT JOIN metadata legacy ON legacy.key='` + queueLegacyPositionsPrefix + `'||s.project_id`
+	view = strings.Replace(view, ` CROSS JOIN review_current_pulls c ON c.project_id=s.project_id`, queue+` CROSS JOIN review_current_pulls c ON c.project_id=s.project_id AND c.number=q.value`, 1)
+	view = strings.Replace(view, ` FROM review_snapshots s CROSS JOIN review_pull_memberships m ON m.project_id=s.project_id`, ` FROM review_snapshots s`+queue+` CROSS JOIN review_pull_memberships m ON m.project_id=s.project_id AND m.number=q.value`, 1)
+	// Previously issued cursors encode catalog placements, including gaps
+	// from retained records outside Delivery. New ones encode member rank.
+	view = strings.Replace(view, `c.position AS position`, `CASE WHEN s.revision<=CAST(legacy.value AS INTEGER) THEN c.position ELSE q.key END AS position`, 1)
+	return strings.Replace(view, `m.position AS position`, `CASE WHEN s.revision<=CAST(legacy.value AS INTEGER) THEN m.position ELSE q.key END AS position`, 1)
+}
+
+// CanonicalQueuePullVersionTableSQL is the physical DDL after dropping the
+// former stored Delivery selection flag.
+func CanonicalQueuePullVersionTableSQL() string {
+	return strings.Replace(HistorySchemaSQL()[0], ", delivery_selected INTEGER NOT NULL DEFAULT 1 CHECK (delivery_selected IN (0,1))", "", 1)
+}
+
 var historyRunRecord = historyRecordSpec{
 	versions: "review_run_versions", memberships: "review_run_memberships", current: "review_current_runs",
 	keys: []string{"id"}, placement: []string{"pull_number", "run_order"},

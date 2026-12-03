@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 // HostedRecoveryContext identifies already-authorized hosted work for trusted
@@ -52,6 +53,10 @@ func (e *Engine) ReadHostedRecovery(ctx context.Context, project, attemptID, cap
 		if errors.Is(err, sql.ErrNoRows) {
 			return hostedRecoveryUnavailable()
 		}
+		if err != nil {
+			return err
+		}
+		configBody, err = reviews.ResolveQueueConfiguration(ctx, tx, project, configBody)
 		if err != nil {
 			return err
 		}

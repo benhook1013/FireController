@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/benhook1013/FireController/internal/reviews"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -143,6 +145,10 @@ func writeFrontFrame(ctx context.Context, tx *sql.Tx, r Run, repo int64, c Confi
 	}
 	// Malformed/overbudget source can replace only with explicit unavailable;
 	// never make an otherwise valid admission depend on retaining rich facts.
+	if len(body) > maxFrontPrefixBytes {
+		slog.WarnContext(ctx, "Review front display exceeded its retention budget", "project_id", r.ProjectID,
+			"selection_id", r.ID, "channel", r.Channel, "bytes", len(body), "limit", maxFrontPrefixBytes)
+	}
 	if len(body) > maxFrontPrefixBytes || !validFrontFrame(f, c, r.Channel) {
 		f.prefix = []frontPull{}
 		f.complete = false
@@ -201,6 +207,12 @@ func validateRetainedFrontFrame(ctx context.Context, q EvidenceQuery, project, c
 	}
 	if err != nil {
 		return err
+	}
+	if configBody.Valid {
+		configBody.String, err = reviews.ResolveQueueConfiguration(ctx, q, project, configBody.String)
+		if err != nil {
+			return err
+		}
 	}
 	var c Configuration
 	if !configBody.Valid || strictjson.Decode([]byte(configBody.String), &c) != nil || !validFrontFrame(f, c, channel) {

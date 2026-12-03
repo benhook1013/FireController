@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 const queuedDiagnosticHeader = "X-FC-Review-Queued"
@@ -97,6 +98,18 @@ func (e *Engine) queuedDiagnosticDetails(ctx context.Context, scope core.Scope, 
 		err = tx.QueryRowContext(ctx, `SELECT c.body_json,latest.body_json,p.github_repository_id,latest.revision FROM review_execution_config c JOIN projects p ON p.id=c.project_id JOIN review_execution_config latest ON latest.project_id=c.project_id AND latest.revision=(SELECT MAX(revision) FROM review_execution_config WHERE project_id=c.project_id) WHERE c.project_id=? AND c.revision=?`, op.ProjectID, op.ConfigurationRevision).Scan(&originalJSON, &latestJSON, &repositoryID, &latestRevision)
 		if err != nil {
 			return err
+		}
+		if originalJSON.Valid {
+			originalJSON.String, err = reviews.ResolveQueueConfiguration(ctx, tx, op.ProjectID, originalJSON.String)
+			if err != nil {
+				return err
+			}
+		}
+		if latestJSON.Valid {
+			latestJSON.String, err = reviews.ResolveQueueConfiguration(ctx, tx, op.ProjectID, latestJSON.String)
+			if err != nil {
+				return err
+			}
 		}
 		var original, latest Configuration
 		if !originalJSON.Valid || !latestJSON.Valid || json.Unmarshal([]byte(originalJSON.String), &original) != nil || json.Unmarshal([]byte(latestJSON.String), &latest) != nil {

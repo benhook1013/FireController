@@ -122,6 +122,9 @@ func publishTransfer(ctx context.Context, tx *sql.Tx, scope core.Scope, req Tran
 	reads := newHistoryReads(tx)
 	defer reads.close()
 	write.reads = reads
+	if _, err := write.useCanonicalQueue(ctx, tx); err != nil {
+		return Receipt{}, err
+	}
 
 	var totals map[int64]summaryTotals
 	var initial map[int64]initialTransferSummary

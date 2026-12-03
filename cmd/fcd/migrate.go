@@ -32,6 +32,7 @@ func ensureDaemonSchemas(ctx context.Context, store *core.Store) error {
 		opvars.EnsureSchema, inbox.EnsureSchema, coordimport.EnsureSchema, reviews.EnsureSchema,
 		publicsite.EnsureSchema, reviewexec.EnsureSchema, reviewexec.EnsureEvidenceSchema,
 		reviewexec.EnsureAdjudicationSchema, reviewexec.EnsurePolicySchema,
+		reviews.MigrateQueueMembership,
 		reviewexec.SeedNotificationFollowers, reviewexec.BackfillInboxAttention, backup.EnsureManagedSchema, historycollect.EnsureSchema,
 		func(ctx context.Context, store *core.Store) error { return store.EnsureOAuthSchema(ctx) },
 	}

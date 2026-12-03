@@ -331,6 +331,12 @@ func retryRunSelectionRead(ctx context.Context, local func() error) error {
 	})
 }
 
+func selectionActionRefused(err error) bool {
+	var failure *core.Error
+	return automaticProjectRefused(err) || errors.As(err, &failure) &&
+		(failure.Code == "local_read_unavailable" || failure.Code == "validation_failed")
+}
+
 func (e *Engine) chooseRun(ctx context.Context, r Run, repo int64, c Configuration, reader TargetReader) (runChoice, error) {
 	var automatic bool
 	var basisRevision int64
@@ -815,8 +821,8 @@ func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (
 			return nil
 		})
 	})
-	if automaticProjectRefused(err) {
-		return e.holdRunLocalRefusal(ctx, Run{ProjectID: project, ID: id, Revision: expected, State: "queued"})
+	if selectionActionRefused(err) {
+		return e.refuseSelectionAction(ctx, Run{ProjectID: project, ID: id, Revision: expected, State: "queued"}, err)
 	}
 	if err == nil && changed != "" {
 		e.notifyOperation(changed)
@@ -834,18 +840,17 @@ func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (
 	if ctx.Err() != nil {
 		return true, nil
 	}
-	var readFailure *core.Error
-	if automaticProjectRefused(readErr) || errors.As(readErr, &readFailure) && readFailure.Code == "local_read_unavailable" {
+	if selectionActionRefused(readErr) {
 		// Earlier history/pause reads have no complete source prefix to publish.
 		// Retain the exact selecting revision as a local hold, not a worker error.
-		return e.holdRunLocalRefusal(ctx, r)
+		return e.refuseSelectionAction(ctx, r, readErr)
 	}
 	if readErr != nil {
 		return true, readErr
 	}
 	worked, err := e.finishRunChoice(ctx, r, repo, metadataPins, choice)
-	if automaticProjectRefused(err) {
-		return e.holdRunLocalRefusal(ctx, r)
+	if selectionActionRefused(err) {
+		return e.refuseSelectionAction(ctx, r, err)
 	}
 	return worked, err
 }
@@ -872,6 +877,17 @@ func logSlowRunSelection(ctx context.Context, r Run, choice runChoice, queueSize
 			"accepted_to_claim_ms", claimedAt.Sub(created).Milliseconds())
 	}
 	slog.WarnContext(ctx, "Review selection was slow", fields...)
+}
+
+func (e *Engine) refuseSelectionAction(ctx context.Context, r Run, cause error) (bool, error) {
+	var failure *core.Error
+	code := "local_refusal"
+	if errors.As(cause, &failure) {
+		code = failure.Code
+	}
+	slog.WarnContext(ctx, "Review selection refused locally", "project_id", r.ProjectID,
+		"selection_id", r.ID, "channel", r.Channel, "code", code)
+	return e.holdRunLocalRefusal(ctx, r)
 }
 
 // A validated retained-data refusal belongs to this selection, not the worker

@@ -295,6 +295,10 @@ func sourceConfiguration(ctx context.Context, tx *sql.Tx, project string, revisi
 	if err := tx.QueryRowContext(ctx, `SELECT body_json FROM review_execution_config WHERE project_id=? AND revision=?`, project, revision).Scan(&body); err != nil {
 		return c, err
 	}
+	body, err := reviews.ResolveQueueConfiguration(ctx, tx, project, body)
+	if err != nil {
+		return c, err
+	}
 	if strictjson.Decode([]byte(body), &c) != nil || validateConfigurationShape(c) != nil {
 		return c, newStoredUnavailable(storedConfigurationHistory, "Stored source refresh is unavailable.")
 	}

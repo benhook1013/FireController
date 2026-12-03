@@ -331,7 +331,7 @@ func (e *Engine) claimLifecycleMember(ctx context.Context, readers map[string]Ta
 			if err = rows.Scan(&p.id, &p.revision, &body, &p.repository, &p.repositoryName); err != nil {
 				return err
 			}
-			p.config, err = decodeLifecycleConfiguration(p.id, body)
+			p.config, err = readLifecycleConfigurationBody(ctx, tx, p.id, body)
 			p.invalid = err != nil
 			projects = append(projects, p)
 		}
@@ -377,7 +377,10 @@ func (e *Engine) claimLifecycleMember(ctx context.Context, readers map[string]Ta
 		}
 		var numbers []int64
 		err = e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			rows, err := tx.QueryContext(ctx, `SELECT c.number FROM review_current_pulls c WHERE c.project_id=? AND c.number IN (SELECT value FROM json_each(?)) AND NOT EXISTS (SELECT 1 FROM review_current_retired r WHERE r.project_id=c.project_id AND r.number=c.number) ORDER BY c.position`, p.id, encoded(p.config.Queue))
+			rows, err := tx.QueryContext(ctx, `SELECT c.number FROM json_each(?2) q
+ JOIN review_current_pulls c ON c.project_id=?1 AND c.number=q.value
+ WHERE NOT EXISTS (SELECT 1 FROM review_current_retired r WHERE r.project_id=c.project_id AND r.number=c.number)
+ ORDER BY q.key`, p.id, encoded(p.config.Queue))
 			if err != nil {
 				return err
 			}
