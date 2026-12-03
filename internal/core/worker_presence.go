@@ -22,6 +22,7 @@ type workerContactEntry struct {
 }
 type workerContactRegistration struct {
 	key      workerContactKey
+	entry    *workerContactEntry
 	lifetime context.Context
 	stop     func() bool
 }
@@ -93,6 +94,20 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 		return nil
 	}
 	if len(p.registrations) >= workerContactRegistrationLimit {
+		// Cancellation can precede its asynchronous callback. Reclaim only
+		// ended lifetimes before deciding whether live capacity is exhausted.
+		for reg := range p.registrations {
+			if reg.lifetime.Err() != nil {
+				reg.stop()
+				p.retireRegistrationLocked(reg)
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		p.mu.Unlock()
+		return nil
+	}
+	if len(p.registrations) >= workerContactRegistrationLimit {
 		p.incomplete = true
 		p.mu.Unlock()
 		return nil
@@ -142,16 +157,24 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 	}
 	entry.lastSeen = now
 	entry.attached++
-	reg := &workerContactRegistration{key: key, lifetime: ctx}
+	reg := &workerContactRegistration{key: key, entry: entry, lifetime: ctx}
 	p.registrations[reg] = struct{}{}
 	reg.stop = context.AfterFunc(ctx, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		delete(p.registrations, reg)
-		p.releaseLocked(key, entry)
+		p.retireRegistrationLocked(reg)
 	})
 	p.mu.Unlock()
 	return reg
+}
+
+// The callback and admission-time sweep share this one-time release.
+func (p *workerContactState) retireRegistrationLocked(reg *workerContactRegistration) {
+	if _, tracked := p.registrations[reg]; !tracked {
+		return
+	}
+	delete(p.registrations, reg)
+	p.releaseLocked(reg.key, reg.entry)
 }
 
 func (p *workerContactState) release(key workerContactKey, entry *workerContactEntry) {
