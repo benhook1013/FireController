@@ -624,8 +624,7 @@ function validNoteSummary(value: unknown, project: string, history = false): val
   );
 }
 function noteTimeKey(value: string): string | undefined {
-  if (!timestamp(value) || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u.test(value))
-    return undefined;
+  if (!timestamp(value) || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u.test(value)) return undefined;
   const [seconds, fraction = ''] = value.slice(0, -1).split('.');
   return `${seconds}.${fraction.padEnd(9, '0')}`;
 }

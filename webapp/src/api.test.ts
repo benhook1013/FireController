@@ -1194,7 +1194,9 @@ describe('Api binding and bounded reads', () => {
     try {
       const loaded = await client.job(job.id);
       expect(loaded).toEqual(paged);
-      await expect(client.notes({ job_id: job.id, worker_id: 'worker_one', cursor: loaded.notes.cursor })).resolves.toEqual(continued);
+      await expect(
+        client.notes({ job_id: job.id, worker_id: 'worker_one', cursor: loaded.notes.cursor }),
+      ).resolves.toEqual(continued);
       expect(new URL(String(fetch.mock.calls[1][0])).searchParams.get('cursor')).toBe(notes.cursor);
     } finally {
       client.close();
@@ -1212,7 +1214,13 @@ describe('Api binding and bounded reads', () => {
     setupLocation();
     const client = api();
     await connect(client);
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ ...job, notes })).mockResolvedValueOnce(json(notes)));
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(json({ ...job, notes }))
+        .mockResolvedValueOnce(json(notes)),
+    );
     try {
       await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
       await expect(client.notes({ job_id: job.id })).rejects.toMatchObject({ code: 'invalid_response' });

@@ -64,9 +64,7 @@ describe('project appearance and metadata boundary', () => {
         }),
       ).toBe(false);
     }
-    expect(validPresentationConfig({ ...config, theme: { canvas_background: palette.canvas_background } })).toBe(
-      false,
-    );
+    expect(validPresentationConfig({ ...config, theme: { canvas_background: palette.canvas_background } })).toBe(false);
   });
 
   it('validates editable configuration without fabricated state identity or timestamps', () => {
