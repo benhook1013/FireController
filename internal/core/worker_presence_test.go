@@ -964,3 +964,45 @@ func TestWorkerPresenceReclaimsCanceledRegistrationAtCapacity(t *testing.T) {
 		t.Fatal("live registrations exceeded the capacity")
 	}
 }
+
+func TestWorkerPresenceReclaimsCanceledKeyAtPrincipalCapacity(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	scope := reader
+	scope.WorkerID = presenceID(1)
+	staleCtx, cancelStale := context.WithCancel(t.Context())
+	defer cancelStale()
+	scope.clientSession = fmt.Sprintf("%032x", 0)
+	stale := s.observeWorkerContact(staleCtx, scope)
+	if stale == nil || !stale.stop() {
+		t.Fatal("failed to hold the pending cleanup")
+	}
+	liveCtx, cancelLive := context.WithCancel(t.Context())
+	defer cancelLive()
+	for i := 1; i < workerContactPrincipalLimit; i++ {
+		scope.clientSession = fmt.Sprintf("%032x", i)
+		if s.observeWorkerContact(liveCtx, scope) == nil {
+			t.Fatal("failed to fill the principal's contact capacity")
+		}
+	}
+
+	cancelStale()
+	scope.clientSession = fmt.Sprintf("%032x", workerContactPrincipalLimit)
+	if s.observeWorkerContact(liveCtx, scope) == nil {
+		t.Fatal("an ended registration prevented a new contact key")
+	}
+	p := &s.workerContact
+	p.mu.Lock()
+	_, stillTracked := p.entries[stale.key]
+	p.retireRegistrationLocked(stale)
+	principalKeys := p.principals[reader.PrincipalID]
+	p.mu.Unlock()
+	if v := presenceRead(t, s, reader, presenceID(1)); stillTracked || !v.Complete ||
+		principalKeys != workerContactPrincipalLimit || presenceAttached(s) != workerContactPrincipalLimit {
+		t.Fatalf("reclamation changed live accounting or lost worker presence: %+v", v)
+	}
+
+	scope.clientSession = fmt.Sprintf("%032x", workerContactPrincipalLimit+1)
+	if s.observeWorkerContact(liveCtx, scope) != nil {
+		t.Fatal("live contact keys exceeded the principal's limit")
+	}
+}

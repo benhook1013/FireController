@@ -426,6 +426,11 @@ func admitObservation(ctx context.Context, tx *sql.Tx, projectID string, req Obs
 	if err := guardSubagentImport(ctx, reads, projectID, req.Source, req.Queue); err != nil {
 		return 0, err
 	}
+	if req.Source == nativeSource {
+		if err := guardNativeOperationalProofReplacement(ctx, reads, projectID, req.Queue); err != nil {
+			return 0, err
+		}
+	}
 	if err := validateFinalizedCounts(ctx, reads, projectID, req.Source, req.Queue); err != nil {
 		return 0, err
 	}

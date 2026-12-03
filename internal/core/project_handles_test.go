@@ -11,12 +11,16 @@ import (
 )
 
 func TestProjectHandleStartupBackfillStableAndIdempotent(t *testing.T) {
+	registerCleanup := func(store *Store) {
+		t.Cleanup(func() { _ = store.Close() })
+	}
 	ctx := context.Background()
 	dir := filepath.Join(t.TempDir(), "private")
 	s, err := Open(ctx, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	registerCleanup(s)
 	if _, err = s.DB().Exec(`DROP TABLE project_handles; DELETE FROM metadata WHERE key='schema:project_handles';
 		INSERT INTO projects(id,name,github_repository_id,repository) VALUES
 		('project_a','FireMUD',1,'owner/one'),('project_b','FireController',2,'owner/two'),('project_c','FireMUD',3,'owner/three'),('project_d','雪',4,'owner/four');
@@ -31,6 +35,7 @@ func TestProjectHandleStartupBackfillStableAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registerCleanup(s)
 	read := func() [][2]string {
 		rows, err := s.DB().Query(`SELECT project_id,handle FROM project_handles ORDER BY project_id`)
 		if err != nil {

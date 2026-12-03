@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 )
@@ -450,6 +451,12 @@ func TestPendingExternalHostedRetainsOriginalCaptureAcrossSettlementHistory(t *t
 			t.Fatalf("pending original capture: got %v want %v, err=%v", got, want, err)
 		}
 	}
+	if got, err := PendingExternalHosted(t.Context(), f.store.DB(), f.project, 701, 1, -1); got != nil || err == nil {
+		t.Fatal("negative limit must fail before reading an unbounded result", got, err)
+	}
+	if got, err := PendingExternalHosted(t.Context(), f.store.DB(), f.project, 701, 1, 0); len(got) != 0 || err != nil {
+		t.Fatal("zero limit must remain empty", got, err)
+	}
 	checkPending([]string{id})
 	partial := NativeAdjudication{SourceRunID: run.SourceRunID, Findings: []NativeFindingUpdate{{
 		SourceFindingID: run.Findings[0].SourceFindingID, Disposition: "rejected", DecisionReason: "Fixture settled", Actor: scope.PrincipalID, DecidedAt: run.FinishedAt,
@@ -560,5 +567,32 @@ func checkExternalHostedFinalizedRunProof(t *testing.T, legacy, missingColumn bo
 	}
 	if _, err := ExternalHostedFinalizedRunAccepted(t.Context(), f.store.DB(), f.project, 1, id); err == nil {
 		t.Fatal("maintenance replay accepted an invalid retained operational proof")
+	}
+}
+
+func TestExternalHostedRequestTimeRejectsZeroWithoutAnnotation(t *testing.T) {
+	f := newAPIFixture(t)
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{nativePull(1)}), "external-request-time-initial")
+	externalInit(t, f)
+	run := externalRun(1)
+	externalMustPublish(t, f, run)
+	record := func(requested string) error {
+		return f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			_, err := RecordExternalHostedRequestTime(ctx, tx, f.project, 701, 1, run.HeadSHA, run.SourceRunID, requested, run.FinishedAt)
+			return err
+		})
+	}
+	err := record("0001-01-01T00:00:00Z")
+	nativeErrorCode(t, err, "observation_conflict")
+	var count int
+	if err := f.store.DB().QueryRow("SELECT count(*) FROM review_hosted_request_times").Scan(&count); err != nil || count != 0 {
+		t.Fatal(count, err)
+	}
+	finish, err := time.Parse(time.RFC3339Nano, run.FinishedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := record(finish.Add(-time.Second).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
 	}
 }
