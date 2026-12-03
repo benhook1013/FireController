@@ -149,7 +149,7 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 			t.Fatalf("jobs4 fixture reconstruction requires empty %s", table)
 		}
 	}
-	if _, err = store.DB().ExecContext(ctx, `DROP TABLE job_progress_history;DROP TABLE job_progress;DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE job_blockers; UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
+	if _, err = store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE job_progress_history;DROP TABLE job_progress;DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE job_blockers; UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal("jobs4 fixture reconstruction failed")
 	}
 	if err = store.Close(); err != nil {
@@ -418,7 +418,7 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
 	t.Helper()
 	expected := maps.Clone(before.metadata)
-	expected["schema:jobs"] = "9"
+	expected["schema:jobs"] = "10"
 	if before.version != jobsFourFixtureBaseVersion || after.version != jobsFourFixtureBaseVersion || !reflect.DeepEqual(expected, after.metadata) {
 		t.Fatal("upgrade changed undeclared metadata/base")
 	}

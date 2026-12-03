@@ -1,8 +1,10 @@
 package reviewprocess
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,5 +113,51 @@ func TestIsolatedHomeRetainsNewMachineIDWithoutReplacingNewerFile(t *testing.T) 
 				t.Fatal("finished run home was not removed", err)
 			}
 		})
+	}
+}
+
+func TestIsolatedHomeWritebackDiagnosticDoesNotChangeReviewCapture(t *testing.T) {
+	f := newProcessFixture(t)
+	shared := filepath.Join(f.dir, "private-shared-home")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The two private refreshes are valid. The shared directory becomes
+	// unwritable as a directory only after preparation, so both publications fail.
+	script := fmt.Sprintf(`set -e
+if [ "$1" = usage ]; then printf '%%s' %q; exit 0; fi
+mkdir "$HOME/.coderabbit"
+printf '{"token":"private-refreshed-token"}' > "$HOME/.coderabbit/auth.json"
+printf 'private-machine-id' > "$HOME/.coderabbit/machine-id"
+printf 'occupied' > %q
+printf 'retained stdout'
+printf 'retained stderr' >&2
+exit 7`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), filepath.Join(shared, ".coderabbit"))
+	root := filepath.Join(f.dir, "homes")
+	r, err := New(f.manager, f.executable(t, script), map[string]string{"HOME": shared}, WithIsolatedHomes(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+
+	if _, err := r.Usage(context.Background(), f.workspace, "owner/repo", "owner"); err != nil {
+		t.Fatal("usage fixture did not establish a review permit", err)
+	}
+	capture, err := r.Review(context.Background(), f.workspace)
+	if err != nil || !capture.Started || !capture.Exited || capture.ExitCode != 7 ||
+		string(capture.Stdout) != "retained stdout" || string(capture.Stderr) != "retained stderr" {
+		t.Fatal("local persistence failure changed the provider capture", err)
+	}
+	if got := logs.String(); strings.Count(got, "reason=login_writeback_failed") != 1 ||
+		strings.Contains(got, shared) || strings.Contains(got, "private-refreshed-token") ||
+		strings.Contains(got, "private-machine-id") || strings.Contains(got, ".coderabbit") {
+		t.Fatal("expected one sanitized writeback warning")
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatal("private run home was not released", err)
 	}
 }

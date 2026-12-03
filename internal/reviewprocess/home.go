@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,10 +37,16 @@ func WithIsolatedHomes(root string) Option {
 		if err != nil {
 			return processError("configuration_invalid", false)
 		}
+		cleanupFailed := false
 		for _, entry := range entries {
 			if strings.HasPrefix(entry.Name(), "run-") {
-				_ = os.RemoveAll(filepath.Join(root, entry.Name()))
+				if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
+					cleanupFailed = true
+				}
 			}
+		}
+		if cleanupFailed {
+			slog.Warn("Isolated review home startup cleanup failed", "reason", "startup_cleanup_failed")
 		}
 		r.homeRoot = root
 		return nil
@@ -68,7 +75,11 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 	if err := os.Mkdir(h.dir, 0o700); err != nil {
 		return nil, nil, err
 	}
-	cleanup := func() { _ = os.RemoveAll(h.dir) }
+	cleanup := func() {
+		if err := os.RemoveAll(h.dir); err != nil {
+			slog.Warn("Isolated review home cleanup failed", "reason", "run_cleanup_failed")
+		}
+	}
 	for _, name := range sharedHomeFiles {
 		// The shared login may be a mounted symlink; read its target.
 		data, err := readShared(filepath.Join(h.shared, name))
@@ -105,6 +116,14 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 		}
 		// Keep a login the CLI refreshed during this run, but only when no
 		// other run changed the shared copy meanwhile. Never delete one.
+		// Report once after releasing the lock. Raw filesystem errors may
+		// include private paths, so only record a bounded fixed classification.
+		persistenceFailed := false
+		defer func() {
+			if persistenceFailed {
+				slog.Warn("Isolated review home login writeback failed", "reason", "login_writeback_failed")
+			}
+		}()
 		r.homeMu.Lock()
 		defer r.homeMu.Unlock()
 		for _, name := range sharedHomeFiles {
@@ -116,13 +135,24 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 			if h.absent[name] {
 				// Publish a newly created login only if the shared directory
 				// entry is still absent. A concurrent writer or symlink wins.
-				_ = writeHomeFile(target, data, false)
+				if err := writeHomeFile(target, data, false); err != nil && !errors.Is(err, fs.ErrExist) {
+					persistenceFailed = true
+				}
 				continue
 			}
-			if current, err := readShared(target); err != nil || !bytes.Equal(current, h.copied[name]) {
+			current, err := readShared(target)
+			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					persistenceFailed = true
+				}
 				continue
 			}
-			_ = writeAtomic(target, data)
+			if !bytes.Equal(current, h.copied[name]) {
+				continue
+			}
+			if err := writeAtomic(target, data); err != nil {
+				persistenceFailed = true
+			}
 		}
 	}, nil
 }

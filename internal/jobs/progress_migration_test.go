@@ -207,7 +207,7 @@ func TestUnifiedProgressSnapshotRejectsMalformedJobKeyBeforePaging(t *testing.T)
 	}
 }
 
-func TestJobsV8ToV9PreservesAuthoredProgressAndHistory(t *testing.T) {
+func TestJobsV8ToCurrentPreservesAuthoredProgressAndHistory(t *testing.T) {
 	s := oldProgressStore(t)
 	seedLegacyCheckpoint(t, s, "legacy-checkpoint", "legacy summary", "legacy next", "legacy blocker", "2026-01-01T00:00:02Z")
 	if err := s.EnsureSchemaWithBackfill(t.Context(), "jobs", schemaMigrations()[:8], migrateProgress); err != nil {
@@ -259,7 +259,7 @@ func TestJobsV8ToV9PreservesAuthoredProgressAndHistory(t *testing.T) {
 		validateProgressStore(t, s)
 	}
 	var version string
-	if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil || version != "9" {
+	if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil || version != "10" {
 		t.Fatal(version, err)
 	}
 	var blockers int
@@ -296,5 +296,78 @@ func TestPreparedProgressKeepsChronologyAcrossUTCYearBoundary(t *testing.T) {
 	}
 	if err := ValidatePreparedSnapshot(t.Context(), tx, "project_old", "job_imported", snapshot, ids); err != nil {
 		t.Fatal("the prepared original and its archive order must validate", err)
+	}
+}
+
+func TestJobsV9ToV10AddsOnlyCombinedListIndex(t *testing.T) {
+	s := oldProgressStore(t)
+	seedLegacyCheckpoint(t, s, "job-v9-checkpoint", "old summary", "next", "", "2026-01-01T00:00:01Z")
+	if err := s.EnsureSchemaWithBackfill(t.Context(), "jobs", schemaMigrations()[:9], migrateProgress); err != nil {
+		t.Fatal(err)
+	}
+	before := progressSourceRows(t, s)
+	original, found, err := readProgress(t.Context(), s.DB(), "project_old", "job_old", 4)
+	if err != nil || found <= 0 {
+		t.Fatal("missing progress in canonical v9 predecessor", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := EnsureSchema(t.Context(), s); err != nil {
+			t.Fatal("v9 upgrade/restart", err)
+		}
+		actual, found, err := readProgress(t.Context(), s.DB(), "project_old", "job_old", 4)
+		if err != nil || found <= 0 || !reflect.DeepEqual(original, actual) || !reflect.DeepEqual(before, progressSourceRows(t, s)) {
+			t.Fatal("index-only migration rewrote predecessor job or progress", err)
+		}
+	}
+	var version, ddl string
+	if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil || version != "10" {
+		t.Fatal(version, err)
+	}
+	if err := s.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name=?`, workerStatusIndexName).Scan(&ddl); err != nil || ddl != WorkerStatusIndexSQL {
+		t.Fatal("canonical combined index missing after migration", ddl, err)
+	}
+}
+
+func TestCombinedJobListSeeksWorkerStatusAndContinuation(t *testing.T) {
+	s := oldProgressStore(t)
+	if err := EnsureSchema(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	source := jobsListSource("worker", "blocked")
+	if jobsListSource("", "blocked") != "jobs" || jobsListSource("worker", "") != "jobs" {
+		t.Fatal("single-filter lists unexpectedly require the combined index")
+	}
+	for _, continuation := range []bool{false, true} {
+		query := `EXPLAIN QUERY PLAN SELECT id,title FROM ` + source + ` WHERE project_id=? AND status=? AND worker_id=?`
+		args := []any{"project", "blocked", "worker"}
+		if continuation {
+			query += ` AND id>?`
+			args = append(args, "job_cursor")
+		}
+		query += ` ORDER BY id LIMIT 3`
+		rows, err := s.DB().Query(query, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		err = rows.Err()
+		rows.Close()
+		want := "SEARCH jobs USING INDEX " + workerStatusIndexName + " (project_id=? AND worker_id=? AND status=?"
+		if continuation {
+			want += " AND id>?"
+		}
+		want += ")"
+		if err != nil || len(plan) != 1 || plan[0] != want {
+			t.Fatalf("combined filters did not use one ordered index seek: %v (want %q): %v", plan, want, err)
+		}
 	}
 }

@@ -87,7 +87,7 @@ func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
 	if err = jobs.EnsureSchema(t.Context(), store); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = store.DB().Exec(`DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE worker_primary_job_history; DROP TABLE worker_primary_jobs; DROP TABLE job_updates; DROP TABLE job_checklists; DROP TABLE job_checklist_history; DROP TABLE job_checkpoints; UPDATE metadata SET value='1' WHERE key='schema:jobs'`); err != nil {
+	if _, err = store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE worker_primary_job_history; DROP TABLE worker_primary_jobs; DROP TABLE job_updates; DROP TABLE job_checklists; DROP TABLE job_checklist_history; DROP TABLE job_checkpoints; UPDATE metadata SET value='1' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal(err)
 	}
 	created, err = Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
@@ -616,7 +616,7 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 			var statements []string
 			switch test.domain {
 			case "jobs":
-				statements = []string{`DROP TABLE IF EXISTS job_blockers`, `DROP TABLE job_progress_history`, `DROP TABLE job_progress`, `DROP TABLE job_summary_history`, `DROP TABLE job_summaries`, `DROP TABLE note_revisions`, `DROP TABLE notes`}
+				statements = []string{`DROP INDEX IF EXISTS jobs_project_worker_status_order`, `DROP TABLE IF EXISTS job_blockers`, `DROP TABLE job_progress_history`, `DROP TABLE job_progress`, `DROP TABLE job_summary_history`, `DROP TABLE job_summaries`, `DROP TABLE note_revisions`, `DROP TABLE notes`}
 				if test.version < 5 {
 					statements = append(statements, `DROP TABLE worker_pause_history`, `DROP TABLE worker_pause_state`)
 				}
@@ -1158,5 +1158,51 @@ func TestReviewInventoryControlCancellationIsRetryable(t *testing.T) {
 	}
 	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
 		t.Fatal("ordinary inspection failed", err)
+	}
+}
+
+func TestJobsWorkerStatusIndexSignedLayoutAndPredecessor(t *testing.T) {
+	f := newRestoreFixture(t)
+	const index = "jobs_project_worker_status_order"
+	current := restoreBundle(t, f)
+	target := filepath.Join(t.TempDir(), "current")
+	if _, err := Restore(t.Context(), current.Path, target); err != nil {
+		t.Fatal(err)
+	}
+	ddl := generationRead(t, target, `SELECT sql FROM sqlite_schema WHERE name='`+index+`'`)
+	if len(ddl) != 1 || ddl[0][0] != jobs.WorkerStatusIndexSQL {
+		t.Fatal("current restore did not retain the exact owning index", ddl)
+	}
+	for _, change := range []string{
+		`DROP INDEX jobs_project_worker_status_order`,
+		`DROP INDEX jobs_project_worker_status_order; CREATE INDEX jobs_project_worker_status_order ON jobs(project_id,worker_id,id,status)`,
+		`UPDATE metadata SET value='9' WHERE key='schema:jobs'`,
+	} {
+		damaged := restoreBundle(t, f)
+		mutateBundleSQL(t, damaged.Path, change)
+		_, err := Inspect(t.Context(), damaged.Path)
+		backupCode(t, err, "backup_invalid")
+	}
+
+	if _, err := f.store.DB().Exec(`DROP INDEX jobs_project_worker_status_order; UPDATE metadata SET value='9' WHERE key='schema:jobs'`); err != nil {
+		t.Fatal(err)
+	}
+	legacy := restoreBundle(t, f)
+	before := restoreTree(t, legacy.Path)
+	target = filepath.Join(t.TempDir(), "legacy")
+	if _, err := Inspect(t.Context(), legacy.Path); err != nil {
+		t.Fatal("valid jobs v9 inspection failed", err)
+	}
+	if _, err := Restore(t.Context(), legacy.Path, target); err != nil {
+		t.Fatal("valid jobs v9 inactive restore failed", err)
+	}
+	if rows := generationRead(t, target, `SELECT sql FROM sqlite_schema WHERE name='`+index+`'`); len(rows) != 0 {
+		t.Fatal("inactive restore installed an index from a newer layout", rows)
+	}
+	if version := generationRead(t, target, `SELECT value FROM metadata WHERE key='schema:jobs'`); len(version) != 1 || version[0][0] != "9" {
+		t.Fatal("inactive restore advanced the jobs domain", version)
+	}
+	if !reflect.DeepEqual(before, restoreTree(t, legacy.Path)) {
+		t.Fatal("inspect/restore modified the predecessor bundle")
 	}
 }

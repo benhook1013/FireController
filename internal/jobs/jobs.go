@@ -221,6 +221,13 @@ func createJob(store *core.Store) http.HandlerFunc {
 	}
 }
 
+func jobsListSource(workerID, status string) string {
+	if workerID != "" && status != "" {
+		return "jobs INDEXED BY " + workerStatusIndexName
+	}
+	return "jobs"
+}
+
 func listJobs(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scope, err := store.Scope(r, "read")
@@ -274,7 +281,7 @@ func listJobs(store *core.Store) http.HandlerFunc {
 				if selectedStatus < afterStatus {
 					continue
 				}
-				branch := `SELECT id,title,COALESCE(worker_id,'') AS worker_id,status,revision,project_id FROM jobs WHERE project_id=? AND status=?`
+				branch := `SELECT id,title,COALESCE(worker_id,'') AS worker_id,status,revision,project_id FROM ` + jobsListSource(workerID, selectedStatus) + ` WHERE project_id=? AND status=?`
 				args = append(args, scope.ProjectID, selectedStatus)
 				if selectedStatus == afterStatus {
 					branch += ` AND id>?`
@@ -293,7 +300,7 @@ func listJobs(store *core.Store) http.HandlerFunc {
 			query = `SELECT * FROM (` + strings.Join(branches, ` UNION ALL `) + `) ORDER BY status,id LIMIT ?`
 			args = append(args, limit+1)
 		} else {
-			query = `SELECT id,title,COALESCE(worker_id,'') AS worker_id,status,revision,project_id FROM jobs WHERE project_id=? AND id>?`
+			query = `SELECT id,title,COALESCE(worker_id,'') AS worker_id,status,revision,project_id FROM ` + jobsListSource(workerID, status) + ` WHERE project_id=? AND id>?`
 			args = []any{scope.ProjectID, after}
 			if workerID != "" {
 				query += ` AND worker_id=?`

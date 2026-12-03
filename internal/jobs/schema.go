@@ -7,6 +7,12 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
+// WorkerStatusIndexSQL is the canonical jobs v10 index. Equality selectors
+// precede the continuation key so a page never walks another worker or status.
+const WorkerStatusIndexSQL = `CREATE INDEX jobs_project_worker_status_order ON jobs(project_id,worker_id,status,id)`
+
+const workerStatusIndexName = "jobs_project_worker_status_order"
+
 // EnsureSchema installs the jobs tables during exclusive startup, before the
 // API begins serving requests. Runtime handlers never perform schema changes.
 func EnsureSchema(ctx context.Context, store *core.Store) error {
@@ -238,5 +244,5 @@ func schemaMigrations() [][]string {
  FOREIGN KEY (project_id,blocker_job_id) REFERENCES jobs(project_id,id) ON DELETE CASCADE
 );`,
 			`CREATE INDEX job_blockers_project_blocker ON job_blockers(project_id,blocker_job_id);`,
-		}}
+		}, {WorkerStatusIndexSQL}}
 }

@@ -238,7 +238,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{reviews.ActivityIndexDomain: 1, "review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_queue_membership": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 9, "inbox": 5, "inbox_attention": 2, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1}
+var supportedDomains = map[string]int{reviews.ActivityIndexDomain: 1, "review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_queue_membership": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 10, "inbox": 5, "inbox_attention": 2, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1}
 var tables = map[string]tableVersion{
 	"review_hosted_submission_evidence": {"review_hosted_submission_evidence", 1, "attempt_id project_id head_sha trigger_id submitted_at observed_at"},
 
@@ -917,6 +917,9 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		if err = validateCoordinationMessagesPhysicalSchema(ctx, db); err != nil {
 			return nil, err
 		}
+	}
+	if err = validateJobsWorkerStatusIndex(ctx, db, versions["jobs"]); err != nil {
+		return nil, err
 	}
 	if err = validateSharedProjectPhysicalSchema(ctx, db, versions); err != nil {
 		return nil, err
@@ -2426,6 +2429,24 @@ func validateExternalHostedEvidenceIndexes(ctx context.Context, db sqlReader, ve
 		seen[name] = true
 	}
 	if rows.Err() != nil || len(seen) != len(expected) {
+		return invalid()
+	}
+	return nil
+}
+
+// Jobs v10 owns exactly this index. Earlier layouts are inspected and
+// restored unchanged, without installing the index during backup operations.
+func validateJobsWorkerStatusIndex(ctx context.Context, db sqlReader, version int) error {
+	var table, kind string
+	var definition sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT tbl_name,type,CASE WHEN length(CAST(sql AS BLOB))<=4096 THEN sql END FROM sqlite_schema WHERE name='jobs_project_worker_status_order'`).Scan(&table, &kind, &definition)
+	if ctx.Err() != nil {
+		return unavailable()
+	}
+	if version < 10 && errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || version < 10 || table != "jobs" || kind != "index" || !definition.Valid || historyDefinitionSQL(definition.String) != historyDefinitionSQL(jobs.WorkerStatusIndexSQL) {
 		return invalid()
 	}
 	return nil

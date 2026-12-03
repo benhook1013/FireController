@@ -489,25 +489,6 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan.Close()
-	workerPlan, err := a.store.DB().Query(`EXPLAIN QUERY PLAN SELECT id,title,COALESCE(worker_id,''),status,revision FROM jobs WHERE project_id=? AND status=? AND id>? AND worker_id=? ORDER BY id LIMIT ?`, project, "blocked", "job_cursor", worker, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for workerPlan.Next() {
-		var id, parent, unused int
-		var detail string
-		if err := workerPlan.Scan(&id, &parent, &unused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		t.Log("assigned open continuation branch:", detail)
-		if strings.Contains(detail, "SCAN jobs") || !strings.Contains(detail, "id>?") {
-			t.Fatal("assigned continuation scanned the prior ID prefix", detail)
-		}
-	}
-	if err := workerPlan.Err(); err != nil {
-		t.Fatal(err)
-	}
-	workerPlan.Close()
 	before := digest()
 	read := func(path, credential string) (items []jobValue, cursor string, more bool) {
 		t.Helper()
@@ -587,6 +568,36 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 	}
 	if !terminal || !reflect.DeepEqual(selected, assigned) {
 		t.Fatal("assigned open pages differ")
+	}
+
+	// An exact status uses the same combined worker/status range through its
+	// ordinary ID cursor (not the status+ID cursor for the open union).
+	var wantBlocked []jobValue
+	for _, item := range assigned {
+		if item.Status == "blocked" {
+			wantBlocked = append(wantBlocked, item)
+		}
+	}
+	var blocked []jobValue
+	cursor = ""
+	for page := 0; page <= len(wantBlocked); page++ {
+		items, next, more := read(prefix+"?status=blocked&worker_id="+worker+"&limit=1&cursor="+url.QueryEscape(cursor), token)
+		for _, item := range items {
+			blocked = append(blocked, jobValue{ID: item.ID, Status: item.Status, WorkerID: item.WorkerID})
+		}
+		if !more {
+			if next != "" {
+				t.Fatal("terminal exact page retained a cursor")
+			}
+			break
+		}
+		if next == "" || next == cursor {
+			t.Fatal("invalid exact continuation")
+		}
+		cursor = next
+	}
+	if !reflect.DeepEqual(blocked, wantBlocked) {
+		t.Fatal("assigned exact status pages differ", blocked, wantBlocked)
 	}
 	items, cursor, more := read("/api/v1/projects/"+other+"/jobs?status=open", otherToken)
 	if len(items) != 0 || cursor != "" || more {
