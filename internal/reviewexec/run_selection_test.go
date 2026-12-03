@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
 	"net/http/httptest"
@@ -845,5 +846,41 @@ func TestRunSelectionReaderlessRecoveryOwnsLifetimeAndReleasesAfterFailure(t *te
 	done, err := f.e.StartReviewRuns(t.Context(), nil)
 	if err != nil || done != nil || f.e.runRunning.Load() || selectionRead(t, f, receipt.ID).State != "queued" {
 		t.Fatal("reader-less recovery did not release successful ownership", err)
+	}
+}
+
+func TestSelectionVerifiedTerminalMetadataNotifiesOnce(t *testing.T) {
+	f := attemptProjectionFixture(t, true)
+	if err := inbox.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`INSERT INTO workers(project_id,id,name) VALUES(?,'notice-follower','Follower')`, attemptProject); err != nil {
+		t.Fatal(err)
+	}
+	scope := f.scope(t, attemptProject, f.admin, true)
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return reviews.AutoFollow(ctx, tx, core.Scope{ProjectID: attemptProject, WorkerID: "notice-follower"}, 2)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pull := lifecyclePull(2)
+	pull.State = "closed"
+	plan := SourcePlan{Repository: reviewprovider.Repository{ID: 801}, Pull: pull, ObservedAt: stamp()}
+	for range 2 {
+		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			pins, err := reviews.PinSourceMetadata(ctx, tx, attemptProject, []int64{2})
+			if err != nil {
+				return err
+			}
+			return publishSourcePlans(ctx, tx, scope, 801, pins, []SourcePlan{plan})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := lifecycleRead(t, f); got.State != "closed" {
+		t.Fatal("source observation did not retain closure", got.State)
+	}
+	if n := attemptCount(t, f.store, `SELECT count(*) FROM inbox_messages WHERE recipient_worker_id='notice-follower' AND origin_kind='controller'`); n != 1 {
+		t.Fatal("terminal selection observation must notify its follower once", n)
 	}
 }
