@@ -27,6 +27,10 @@ func (h *handler) readMessage(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, missing(err))
 		return
 	}
+	if !cleanID(value.ConversationID) || !utf8.ValidString(value.ConversationID) {
+		core.WriteError(w, core.Fail("storage_unavailable", "Stored message conversation is unavailable.", http.StatusInternalServerError))
+		return
+	}
 	value.OriginKind = wireOrigin(value.OriginKind)
 	if !validMessageOrigin(value.OriginKind, value.SenderWorkerID) {
 		core.WriteError(w, core.Fail("storage_unavailable", "Stored message origin is unavailable.", 500))

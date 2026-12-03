@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -103,18 +104,32 @@ func TestMutationOverloadAdmissionAndApplyTimingPreserveRollbackAndReplay(t *tes
 		}
 		return map[string]string{"outcome": "saved"}, nil
 	}
-	// Occupy the actual writer admission token. The callback must never start.
-	s.admission <- struct{}{}
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	_, err := s.Mutate(ctx, scope, m, apply)
-	cancel()
-	<-s.admission
-	assertMutationOverloadLog(t, err, "writer_admission", "deadline")
+	// Fake time cannot advance while Mutate is still runnable. Wait for it
+	// to block behind the occupied writer token before expiring its deadline.
+	var admissionErr error
+	synctest.Test(t, func(t *testing.T) {
+		// Both select channels must belong to the bubble for the wait to be durable.
+		original := s.admission
+		s.admission = make(chan struct{}, cap(original))
+		s.admission <- struct{}{}
+		defer func() { s.admission = original }()
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.Mutate(ctx, scope, m, apply)
+			done <- err
+		}()
+		synctest.Wait()
+		time.Sleep(100 * time.Millisecond)
+		admissionErr = <-done
+	})
+	assertMutationOverloadLog(t, admissionErr, "writer_admission", "deadline")
 	if calls != 0 {
 		t.Fatal("callback ran without writer admission")
 	}
-	ctx, cancel = context.WithCancel(t.Context())
-	_, err = s.Mutate(ctx, scope, m, func(ctx context.Context, tx *sql.Tx) (any, error) {
+	ctx, cancel := context.WithCancel(t.Context())
+	_, err := s.Mutate(ctx, scope, m, func(ctx context.Context, tx *sql.Tx) (any, error) {
 		value, err := apply(ctx, tx)
 		if err != nil {
 			return nil, err
@@ -193,8 +208,38 @@ func (out blockedMutationLog) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+type requestBoundMutationLog struct {
+	entered, written chan string
+	release          chan struct{}
+	expected         map[string]bool
+}
+
+func (out requestBoundMutationLog) Write(b []byte) (int, error) {
+	var entry struct {
+		RequestID string `json:"request_id"`
+	}
+	start := bytes.IndexByte(b, '{')
+	if start < 0 || json.Unmarshal(b[start:], &entry) != nil || !out.expected[entry.RequestID] {
+		return len(b), nil
+	}
+	select {
+	case out.entered <- entry.RequestID:
+	default:
+	}
+	<-out.release
+	select {
+	case out.written <- entry.RequestID:
+	default:
+	}
+	return len(b), nil
+}
+
 func TestMutationOverloadResponseDoesNotWaitForLogSink(t *testing.T) {
-	out := blockedMutationLog{make(chan struct{}, 1), make(chan struct{}), make(chan struct{}, 2)}
+	firstID, secondID := NewID("request"), NewID("request")
+	out := requestBoundMutationLog{
+		entered: make(chan string, 2), written: make(chan string, 2),
+		release: make(chan struct{}), expected: map[string]bool{firstID: true, secondID: true},
+	}
 	prior := log.Writer()
 	log.SetOutput(out)
 	var release sync.Once
@@ -202,18 +247,22 @@ func TestMutationOverloadResponseDoesNotWaitForLogSink(t *testing.T) {
 	defer func() { unblock(); log.SetOutput(prior) }()
 	err := observeMutationOverload(Fail("overloaded", "Paused synthetic sink.", 503), context.Canceled, "apply", time.Second, 0)
 	requests := make(chan int, 2)
-	call := func() {
+	call := func(id string) {
 		w := httptest.NewRecorder()
+		w.Header().Set("X-Request-ID", id)
 		WriteError(w, err)
 		requests <- w.Code
 	}
-	go call()
+	go call(firstID)
 	select {
-	case <-out.entered:
+	case id := <-out.entered:
+		if id != firstID {
+			t.Fatal("unexpected diagnostic reached sink", id)
+		}
 	case <-time.After(time.Second):
-		t.Fatal("diagnostic did not reach sink")
+		t.Fatal("first request diagnostic did not reach sink")
 	}
-	go call()
+	go call(secondID)
 	for range 2 {
 		select {
 		case status := <-requests:
@@ -225,11 +274,16 @@ func TestMutationOverloadResponseDoesNotWaitForLogSink(t *testing.T) {
 		}
 	}
 	unblock()
-	for range 2 {
+	pending := map[string]bool{firstID: true, secondID: true}
+	for len(pending) > 0 {
 		select {
-		case <-out.written:
+		case id := <-out.written:
+			if !pending[id] {
+				t.Fatal("duplicate diagnostic drained through test sink", id)
+			}
+			delete(pending, id)
 		case <-time.After(time.Second):
-			t.Fatal("queued diagnostic did not drain through this logger")
+			t.Fatal("request diagnostics did not drain through test sink", pending)
 		}
 	}
 }

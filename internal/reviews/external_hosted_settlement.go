@@ -31,6 +31,9 @@ func ExternalHostedRunID(project, sourceID string) string {
 // PendingExternalHosted reads bounded IDs from the current membership of one
 // PR. Superseded observer copies of native captures do not become obligations.
 func PendingExternalHosted(ctx context.Context, q HistoryQuery, project string, repository, pull int64, limit int) ([]string, error) {
+	if limit < 0 {
+		return nil, validationError("Pending Hosted run limit must not be negative.")
+	}
 	condition := ""
 	args := []any{project, externalHostedSource, repository}
 	if pull != 0 {
@@ -107,6 +110,28 @@ func externalHostedArchiveRun(ctx context.Context, tx *sql.Tx, project string, r
 func FinalizeExternalHostedRun(ctx context.Context, tx *sql.Tx, scope core.Scope, input NativeAdjudication) error {
 	if !input.Finalized {
 		return validationError("External Hosted settlement must finalize the original capture.")
+	}
+	// Bind the same current source row the adjudication writer will mutate
+	// to its first, observer-owned publication, inside this writer transaction.
+	id := ExternalHostedRunID(scope.ProjectID, input.SourceRunID)
+	if id == "" {
+		return validationError("External Hosted settlement requires an original capture identity.")
+	}
+	var proven bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_workspace w
+ JOIN review_snapshots current ON current.project_id=w.project_id AND current.snapshot_id=w.snapshot_id
+ JOIN review_runs v ON v.project_id=w.project_id AND v.snapshot_id=w.snapshot_id
+ JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=(
+   SELECT min(initial.version_revision) FROM review_run_versions initial WHERE initial.project_id=v.project_id AND initial.id=v.id)
+ WHERE w.project_id=? AND v.id=? AND v.source=? AND v.source_run_id=?
+ AND v.channel='hosted' AND v.complete=1 AND v.attributable=1 AND v.outcome='completed'
+ AND s.repository_id=current.repository_id AND `+externalHostedCaptureProof+`) `,
+		scope.ProjectID, id, externalHostedSource, input.SourceRunID).Scan(&proven)
+	if err != nil {
+		return err
+	}
+	if !proven {
+		return notFound("The completed external Hosted run is unavailable for settlement on this PR.")
 	}
 	_, changed, err := updateSourceAdjudication(ctx, tx, scope, externalHostedSource, input)
 	if err == nil && !changed {

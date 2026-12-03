@@ -77,14 +77,18 @@ func TestMergeStatusProjectionIsExplicitPinnedAndReadOnly(t *testing.T) {
 			t.Fatal(value)
 		}
 	}
-	pins := sourcePins(t, f, 1)
-	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		_, err := PublishSourceStatus(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "service-test"}, 701, pins, []SourceStatus{{Pull: sourcePull(1, p.Title), CIState: "failure", Mergeability: "mergeable", MergeStateStatus: "BLOCKED"}})
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
+	publishMergeState := func(ci, state string) {
+		t.Helper()
+		pins := sourcePins(t, f, 1)
+		err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			_, err := PublishSourceStatus(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "service-test"}, 701, pins, []SourceStatus{{Pull: sourcePull(1, p.Title), CIState: ci, Mergeability: "mergeable", MergeStateStatus: state}})
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
+	publishMergeState("failure", "BLOCKED")
 	var current PullResponse
 	nativeRead(t, f, "/pulls/1?include_merge_status=true", &current)
 	if current.Pull.MergeStatus.State != "blocked" || current.Pull.MergeStatus.Reason != "github_blocked" {
@@ -102,13 +106,21 @@ func TestMergeStatusProjectionIsExplicitPinnedAndReadOnly(t *testing.T) {
 		}
 	}
 	// A base move cannot carry a formerly clear merge gate to a different comparison.
+	publishMergeState("success", "CLEAN")
+	nativeRead(t, f, "/pulls/1?include_merge_status=true", &current)
+	if current.Pull.HeadSHA != p.HeadSHA || current.Pull.BaseRef != p.BaseRef || current.Pull.BaseSHA != p.BaseSHA ||
+		current.Pull.MergeStatus == nil || current.Pull.MergeStatus.State != "ready" || current.Pull.MergeStatus.Reason != "github_clean" {
+		t.Fatalf("current comparison was not CLEAN before the base move: %+v, merge status %+v", current.Pull, current.Pull.MergeStatus)
+	}
+
 	moved := sourcePull(1, p.Title)
 	moved.BaseSHA = strings.Repeat("c", 40)
 	if _, err := publishStatus(t, f, sourcePins(t, f, 1), moved, "success", "mergeable"); err != nil {
 		t.Fatal(err)
 	}
 	nativeRead(t, f, "/pulls/1?include_merge_status=true", &current)
-	if current.Pull.MergeStatus.State != "unknown" {
-		t.Fatal("old branch restrictions crossed comparison", current.Pull.MergeStatus)
+	if current.Pull.HeadSHA != p.HeadSHA || current.Pull.BaseRef != p.BaseRef || current.Pull.BaseSHA != moved.BaseSHA ||
+		current.Pull.MergeStatus == nil || current.Pull.MergeStatus.State != "unknown" || current.Pull.MergeStatus.Reason != "merge_state_unknown" {
+		t.Fatalf("new comparison retained the previous merge status: %+v, merge status %+v", current.Pull, current.Pull.MergeStatus)
 	}
 }
