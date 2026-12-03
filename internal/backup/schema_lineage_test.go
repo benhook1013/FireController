@@ -14,6 +14,14 @@ import (
 // finding table from the split representation.
 func removeFindingTextsForLegacyFixture(t *testing.T, store *core.Store) {
 	t.Helper()
+	// The independently versioned activity projection depends on reviews
+	// schema fourteen. Reconstructed predecessors never had it; leave no
+	// future derived tables or stamp behind after downgrading this fixture.
+	if _, err := store.DB().Exec(`DROP TABLE IF EXISTS review_activity_current;
+		DROP TABLE IF EXISTS review_activity_undated;
+		DELETE FROM metadata WHERE key=?`, "schema:"+reviews.ActivityIndexDomain); err != nil {
+		t.Fatal("remove future activity projection from legacy fixture", err)
+	}
 	var split int
 	if err := store.DB().QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='review_finding_texts'").Scan(&split); err != nil {
 		t.Fatal(err)
