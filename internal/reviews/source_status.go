@@ -24,9 +24,6 @@ type SourceStatus struct {
 // and public publication boundary. The ordinary metadata API still refuses
 // caller-supplied CI and mergeability; only this internal path can replace them.
 func PublishSourceStatus(ctx context.Context, tx *sql.Tx, scope core.Scope, repositoryID int64, pins map[int64]SourceMetadataPin, observations []SourceStatus) (SourcePublication, error) {
-	if len(observations) > maxQueuePulls {
-		return SourcePublication{}, validationError("Select bounded source observations.")
-	}
 	pulls := make([]PullInput, 0, len(observations))
 	statuses := make(map[int64]SourceStatus, len(observations))
 	for _, observation := range observations {

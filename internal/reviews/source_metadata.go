@@ -33,9 +33,6 @@ func sourceMetadataFingerprint(body []any) string {
 // PinSourceMetadata uses indexed current references only. Missing/retired PRs
 // are deliberately omitted; a provider read cannot reactivate queue entries.
 func PinSourceMetadata(ctx context.Context, tx *sql.Tx, project string, numbers []int64) (map[int64]SourceMetadataPin, error) {
-	if len(numbers) > maxQueuePulls {
-		return nil, validationError("Select a bounded source prefix.")
-	}
 	pins := make(map[int64]SourceMetadataPin, len(numbers))
 	for _, n := range numbers {
 		var retired bool
@@ -83,9 +80,6 @@ func PublishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 }
 
 func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, repositoryID int64, pins map[int64]SourceMetadataPin, pulls []PullInput, statuses map[int64]SourceStatus) (SourcePublication, error) {
-	if len(pulls) > maxQueuePulls {
-		return SourcePublication{}, validationError("Select a bounded source prefix.")
-	}
 	var actualRepo int64
 	if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, scope.ProjectID).Scan(&actualRepo); err != nil {
 		return SourcePublication{}, err
