@@ -248,3 +248,58 @@ func assertStartupRejectsStampedGrants(t *testing.T, addColumn string) {
 		t.Fatalf("companion migration advanced after schema refusal: count=%d, err=%v", count, err)
 	}
 }
+
+func TestAdministrationStartupRefusalLeavesLegacyBaseUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name, change, code string
+	}{
+		{"newer retirements", "UPDATE metadata SET value='2' WHERE key='schema:worker_retirements'", "schema_unsupported"},
+		{"missing stamped retirement table", "DROP TABLE worker_retirements", "schema_invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "private")
+			ctx := t.Context()
+			store, err := Open(ctx, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, statement := range []string{
+				"ALTER TABLE receipts DROP COLUMN created_at",
+				"DROP TABLE connector_credentials",
+				"PRAGMA user_version=2",
+				tc.change,
+			} {
+				if _, err := store.DB().ExecContext(ctx, statement); err != nil {
+					_ = store.Close()
+					t.Fatalf("prepare predecessor: %s: %v", statement, err)
+				}
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(ctx, dir)
+			if reopened != nil {
+				_ = reopened.Close()
+			}
+			browserCoreCode(t, err, tc.code)
+
+			db, err := sql.Open("sqlite", filepath.Join(dir, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var version, upgradedObjects int
+			if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT
+       (SELECT count(*) FROM pragma_table_info('receipts') WHERE name='created_at') +
+       (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='connector_credentials')`).Scan(&upgradedObjects); err != nil {
+				t.Fatal(err)
+			}
+			if version != 2 || upgradedObjects != 0 {
+				t.Fatalf("refused open changed the base schema: version=%d upgrade objects=%d", version, upgradedObjects)
+			}
+		})
+	}
+}

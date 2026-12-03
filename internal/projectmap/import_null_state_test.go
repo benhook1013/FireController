@@ -114,14 +114,18 @@ func TestMapImportHistoryRejectsGapsAcrossPages(t *testing.T) {
 				}
 			}
 			path := f.importPath() + "s/selected-history/history"
-			w := f.call("GET", path+"?limit=1", f.admin, "", nil)
-			expect(t, w, 200)
-			var first projectmap.Page[projectmap.ImportHistorySummary]
-			decode(t, w, &first)
-			if !first.HasMore || first.Cursor == "" {
-				t.Fatal(first)
+			firstPage := path + "?limit=1"
+			readFirst := func() string {
+				w := f.call("GET", firstPage, f.admin, "", nil)
+				expect(t, w, 200)
+				var first projectmap.Page[projectmap.ImportHistorySummary]
+				decode(t, w, &first)
+				if len(first.Items) != 1 || first.Items[0].Revision != 3 || !first.HasMore || first.Cursor == "" {
+					t.Fatal(first)
+				}
+				return firstPage + "&cursor=" + url.QueryEscape(first.Cursor)
 			}
-			continuation := path + "?limit=1&cursor=" + url.QueryEscape(first.Cursor)
+			continuation := readFirst()
 
 			// The source pointer and its newest history row remain intact.
 			// This fixture simulates retained storage loss, not a normal write.
@@ -131,12 +135,21 @@ func TestMapImportHistoryRejectsGapsAcrossPages(t *testing.T) {
 				t.Fatal(n, err)
 			}
 			before := f.importState()
-			for _, p := range []string{path, continuation} {
+			expectUnavailable := func(p string) {
 				w := f.call("GET", p, f.admin, "", nil)
 				if w.Code != 503 || !strings.Contains(w.Body.String(), `"code":"storage_unavailable"`) {
 					t.Errorf("gapped history at %s: %d %s", p, w.Code, w.Body.String())
 				}
 			}
+			// The default page reaches both kinds of gap. The one-item page
+			// validates only revision 3 and its single lookahead, revision 2.
+			expectUnavailable(path)
+			if missing == 1 {
+				expectUnavailable(readFirst())
+			} else {
+				expectUnavailable(firstPage)
+			}
+			expectUnavailable(continuation)
 			// An explicit retained revision remains usable and a missing
 			// explicit revision retains its ordinary scoped 404.
 			expect(t, f.call("GET", path+"/3", f.admin, "", nil), 200)
