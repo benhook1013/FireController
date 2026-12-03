@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/core"
 )
 
@@ -18,18 +19,18 @@ const maxMessageStreamFrame = 1 << 20
 // RegisterMessageStream registers only the selected-worker incoming feed.
 // The shutdown signal cancels persistent streams without interrupting ordinary
 // requests that are draining gracefully.
-func RegisterMessageStream(mux *http.ServeMux, store *core.Store, shutdownContext context.Context) {
+func RegisterMessageStream(mux apiroutes.Registrar, store *core.Store, shutdownContext context.Context) {
 	registerEventStream(mux, store, shutdownContext, "GET /api/v1/projects/{project_id}/message-events/stream", false)
 }
 
 // RegisterProjectStream registers the worker-independent project metadata feed.
-func RegisterProjectStream(mux *http.ServeMux, store *core.Store, shutdownContext context.Context) {
+func RegisterProjectStream(mux apiroutes.Registrar, store *core.Store, shutdownContext context.Context) {
 	registerEventStream(mux, store, shutdownContext, "GET /api/v1/projects/{project_id}/project-events/stream", true)
 }
 
-func registerEventStream(mux *http.ServeMux, store *core.Store, shutdownContext context.Context, pattern string, project bool) {
+func registerEventStream(mux apiroutes.Registrar, store *core.Store, shutdownContext context.Context, pattern string, project bool) {
 	a := &api{store: store}
-	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+	apiroutes.Client(mux).HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 		streamContext, cancel := context.WithCancel(r.Context())
 		stop := context.AfterFunc(shutdownContext, cancel)
 		if shutdownContext.Err() != nil {
@@ -44,6 +45,10 @@ func registerEventStream(mux *http.ServeMux, store *core.Store, shutdownContext 
 }
 
 func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) {
+	if !project {
+		w.Header().Add("Vary", core.InboxOriginHeader)
+		r = r.WithContext(core.WithControllerInbox(r.Context(), core.RequestsControllerInbox(r)))
+	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		message := "Use GET for the message event stream."
@@ -60,7 +65,7 @@ func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) 
 		core.WriteError(w, err)
 		return
 	}
-	invalid := core.Fail("validation_failed", "Use one snapshot cursor and optional limit 1-100 for the selected worker's stream.", 400)
+	invalid := core.Fail("validation_failed", "Use one snapshot cursor, optional limit 1-100 and include_assignments true|false for the selected worker's stream.", 400)
 	if project {
 		invalid = core.Fail("validation_failed", "Use one project snapshot cursor and optional limit 1-100.", 400)
 	}
@@ -74,10 +79,15 @@ func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) 
 		return
 	}
 	for name, values := range query {
-		if len(values) != 1 || name != "cursor" && name != "limit" {
+		if len(values) != 1 || name != "cursor" && name != "limit" && (project || name != "include_assignments") {
 			core.WriteError(w, invalid)
 			return
 		}
+	}
+	includeAssignments, err := assignmentSelection(query)
+	if err != nil {
+		core.WriteError(w, err)
+		return
 	}
 	if query.Get("cursor") == "" {
 		core.WriteError(w, invalid)
@@ -161,7 +171,7 @@ func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) 
 				return core.Fail("stream_failed", "The event batch could not be encoded.", 500)
 			}
 			return frame("message-events", page.Cursor, data)
-		}, heartbeat)
+		}, heartbeat, includeAssignments)
 	}
 	if err == nil || r.Context().Err() != nil || transportFailed {
 		return
