@@ -287,6 +287,22 @@ printf '%%s\n' "$*" >> %q; printf '%%s' %q; exit %d`, log, log, test.second, log
 	}
 }
 
+func TestUsageDeadlineDuringLookupRetryWaitIsTimeout(t *testing.T) {
+	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
+	f := newProcessFixture(t)
+	log := filepath.Join(f.dir, "usage-invocations")
+	r := f.runner(t, fmt.Sprintf("printf '%%s\\n' \"$*\" >> %q; printf '%%s' %q; exit 1", log, unavailable))
+	r.usageTimeout = 600 * time.Millisecond
+	got, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+	var failure *Error
+	if !errors.As(err, &failure) || failure.FailureStage != FailureStageTimeout || got != (Usage{}) {
+		t.Fatal("retry wait did not retain deadline classification", got, err)
+	}
+	if raw, err := os.ReadFile(log); err != nil || string(raw) != "usage --agent\n" {
+		t.Fatal("deadline during backoff should not start a second command", string(raw), err)
+	}
+}
+
 func TestUsageParserRequiresAvailableInactiveBilling(t *testing.T) {
 	valid := usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)
 	const safeBilling = `"billingPeriod":{"state":"available","usageBillingStatus":"inactive"}`
@@ -831,6 +847,28 @@ func TestUsagePrecommandContextKeepsUnclassifiedFailure(t *testing.T) {
 		if got := (&Error{Code: "usage_unavailable", FailureStage: stage}).Error(); got != "Included review allowance could not be verified." {
 			t.Fatal("stage exposed error details")
 		}
+	}
+}
+
+func TestUsageGenerationDoesNotRestartAfterPermitConsumption(t *testing.T) {
+	f := newProcessFixture(t)
+	r := f.runner(t, fmt.Sprintf("if [ \"$1\" = usage ]; then printf '%%s' %q; else printf review; fi", usageJSON("owner/repo", "owner", 2, 3, 0, 3600000)))
+	key := keyFor(f.workspace)
+	if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	first := r.usageGeneration[key]
+	if _, err := r.Review(t.Context(), f.workspace); err != nil {
+		t.Fatal(err)
+	}
+	if _, retained := r.usageGeneration[key]; retained {
+		t.Fatal("consumed permit retained a generation entry")
+	}
+	if _, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if after := r.usageGeneration[key]; after <= first {
+		t.Fatalf("generation reused after workspace entry cleanup: first %d, next %d", first, after)
 	}
 }
 

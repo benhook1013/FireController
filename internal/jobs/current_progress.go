@@ -207,13 +207,13 @@ func currentProgressHistory(store *core.Store) http.HandlerFunc {
 			}
 			defer rows.Close()
 			for rows.Next() {
-				v, err := scanProgressEntry(rows, j.Revision)
-				if err != nil {
-					return err
-				}
 				if len(result.Items) == limit {
 					result.HasMore = true
 					break
+				}
+				v, err := scanProgressEntry(rows, j.Revision)
+				if err != nil {
+					return err
 				}
 				result.Items = append(result.Items, v)
 			}

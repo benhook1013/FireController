@@ -529,6 +529,7 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 	var got []jobValue
 	cursor := ""
 	firstCursor := ""
+	terminal := false
 	for page := 0; page < 10; page++ {
 		items, next, more := read(prefix+"?status=open&limit=2&cursor="+url.QueryEscape(cursor), token)
 		if len(items) > 2 {
@@ -541,6 +542,10 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 			firstCursor = next
 		}
 		if !more {
+			if next != "" {
+				t.Fatal("terminal global page retained a cursor")
+			}
+			terminal = true
 			break
 		}
 		if next == "" || next == cursor {
@@ -548,7 +553,7 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 		}
 		cursor = next
 	}
-	if !reflect.DeepEqual(got, expected) {
+	if !terminal || !reflect.DeepEqual(got, expected) {
 		t.Fatalf("open global order/coverage mismatch: got %v want %v", got, expected)
 	}
 	var assigned []jobValue
@@ -559,17 +564,28 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 	}
 	var selected []jobValue
 	cursor = ""
+	terminal = false
 	for page := 0; page < 10; page++ {
 		items, next, more := read(prefix+"?status=open&worker_id="+worker+"&limit=2&cursor="+url.QueryEscape(cursor), token)
+		if len(items) > 2 {
+			t.Fatal("unbounded assigned page")
+		}
 		for _, item := range items {
 			selected = append(selected, jobValue{ID: item.ID, Status: item.Status, WorkerID: item.WorkerID})
 		}
 		if !more {
+			if next != "" {
+				t.Fatal("terminal assigned page retained a cursor")
+			}
+			terminal = true
 			break
+		}
+		if next == "" || next == cursor {
+			t.Fatal("invalid assigned continuation")
 		}
 		cursor = next
 	}
-	if !reflect.DeepEqual(selected, assigned) {
+	if !terminal || !reflect.DeepEqual(selected, assigned) {
 		t.Fatal("assigned open pages differ")
 	}
 	items, cursor, more := read("/api/v1/projects/"+other+"/jobs?status=open", otherToken)
@@ -602,19 +618,25 @@ func TestOpenJobsGlobalPagingAndIsolation(t *testing.T) {
 	}
 	// Existing no-filter and exact-state lists keep their original global ID order.
 	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
-	items, _, _ = read(prefix, token)
-	for i, item := range items {
-		if item.ID != all[i].ID {
-			t.Fatal("old ID ordering changed")
+	allIDs, blockedIDs := []string{}, []string{}
+	for _, item := range all {
+		allIDs = append(allIDs, item.ID)
+		if item.Status == "blocked" {
+			blockedIDs = append(blockedIDs, item.ID)
 		}
 	}
-	items, _, _ = read(prefix+"?status=blocked", token)
-	last := ""
-	for _, item := range items {
-		if item.Status != "blocked" || item.ID <= last {
-			t.Fatal("specific-status ordering changed")
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{{"?limit=50", allIDs}, {"?status=blocked&limit=50", blockedIDs}} {
+		items, next, more := read(prefix+tc.query, token)
+		ids := []string{}
+		for _, item := range items {
+			ids = append(ids, item.ID)
 		}
-		last = item.ID
+		if more || next != "" || !reflect.DeepEqual(ids, tc.want) {
+			t.Fatalf("list %s: got %v, want %v", tc.query, ids, tc.want)
+		}
 	}
 	if digest() != before {
 		t.Fatal("job reads changed retained rows")

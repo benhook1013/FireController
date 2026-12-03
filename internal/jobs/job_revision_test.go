@@ -52,17 +52,18 @@ func TestJobRevisionReadsOnlySelectedHistoricalState(t *testing.T) {
 	if got := a.call(http.MethodGet, base+"/history/2", "", "", nil); got.Code != 401 {
 		t.Fatal("anonymous history exposed", got.Code)
 	}
+	if !reflect.DeepEqual(before, progressState(t, a)) {
+		t.Fatal("selected and missing historical reads changed job state")
+	}
 	other := a.createProject("other-revision-project", "example/other-revision-project")
 	otherToken := a.grant(other, "other-reader", "read")
+	beforeForeign := progressState(t, a)
 	// Both the principal and SQL lookup remain scoped to the requested project.
 	if got := a.call(http.MethodGet, "/api/v1/projects/"+other+"/jobs/"+jobID+"/history/2", otherToken, "", nil); got.Code != 404 {
 		t.Fatal("foreign historical state exposed", got.Code)
 	}
-	// Compare before creating the separate scope by excluding its setup writes.
-	beforeForeign := progressState(t, a)
-	_ = a.call(http.MethodGet, base+"/history/2", token, "", nil)
-	if !reflect.DeepEqual(beforeForeign, progressState(t, a)) || before["job_history"] != beforeForeign["job_history"] {
-		t.Fatal("exact read changed job history")
+	if !reflect.DeepEqual(beforeForeign, progressState(t, a)) {
+		t.Fatal("foreign historical read changed job state")
 	}
 }
 

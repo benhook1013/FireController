@@ -50,6 +50,7 @@ type runHome struct {
 	dir    string
 	shared string
 	copied map[string][]byte
+	absent map[string]bool
 }
 
 // prepareHome returns the child environment for one run and its release.
@@ -63,7 +64,7 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 	if _, err := rand.Read(suffix); err != nil {
 		return nil, nil, err
 	}
-	h := runHome{dir: filepath.Join(r.homeRoot, "run-"+hex.EncodeToString(suffix)), shared: r.home, copied: map[string][]byte{}}
+	h := runHome{dir: filepath.Join(r.homeRoot, "run-"+hex.EncodeToString(suffix)), shared: r.home, copied: map[string][]byte{}, absent: map[string]bool{}}
 	if err := os.Mkdir(h.dir, 0o700); err != nil {
 		return nil, nil, err
 	}
@@ -72,6 +73,9 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 		// The shared login may be a mounted symlink; read its target.
 		data, err := readShared(filepath.Join(h.shared, name))
 		if errors.Is(err, fs.ErrNotExist) {
+			// Distinguish absence from an existing, dangling operator link.
+			_, entryErr := os.Lstat(filepath.Join(h.shared, name))
+			h.absent[name] = errors.Is(entryErr, fs.ErrNotExist)
 			continue
 		}
 		if err == nil {
@@ -109,6 +113,12 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 				continue
 			}
 			target := filepath.Join(h.shared, name)
+			if h.absent[name] {
+				// Publish a newly created login only if the shared directory
+				// entry is still absent. A concurrent writer or symlink wins.
+				_ = writeHomeFile(target, data, false)
+				continue
+			}
 			if current, err := readShared(target); err != nil || !bytes.Equal(current, h.copied[name]) {
 				continue
 			}
@@ -140,6 +150,10 @@ func readSmall(path string) ([]byte, error) {
 }
 
 func writeAtomic(path string, data []byte) error {
+	return writeHomeFile(path, data, true)
+}
+
+func writeHomeFile(path string, data []byte, replace bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -154,6 +168,10 @@ func writeAtomic(path string, data []byte) error {
 	if err := errors.Join(writeErr, syncErr, closeErr, os.Chmod(name, 0o600)); err != nil {
 		_ = os.Remove(name)
 		return err
+	}
+	if !replace {
+		defer os.Remove(name)
+		return os.Link(name, path)
 	}
 	if err := os.Rename(name, path); err != nil {
 		_ = os.Remove(name)

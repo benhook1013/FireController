@@ -3,12 +3,10 @@ package jobs_test
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/client"
 )
@@ -62,16 +60,20 @@ func TestJobStatusBoundedAuthorizedReadAndConservation(t *testing.T) {
 	progressOK(t, a.call("PATCH", base, token, "status-unicode", map[string]any{"expected_revision": 2, "progress": map[string]any{"summary": strings.Repeat("a", 1023) + "雪", "next": strings.Repeat("雪", 171), "blocker": ""}}), 200)
 	response = a.call("GET", base+"/status", token, "", nil)
 	progressOK(t, response, 200)
-	decodeResponse(t, response, &status)
-	if len(status.ProgressSummary) != 1023 || len(status.Next) != 510 || !utf8.ValidString(status.ProgressSummary+status.Next) || !status.ProgressTruncated || !status.NextTruncated || status.BlockerTruncated {
-		t.Fatal("split UTF-8 prefix or inaccurate truncation", status)
+	var unicodeStatus client.JobStatus
+	decodeResponse(t, response, &unicodeStatus)
+	if unicodeStatus.ProgressSummary != strings.Repeat("a", 1023) || unicodeStatus.Next != strings.Repeat("雪", 170) || unicodeStatus.Blocker != "" ||
+		!unicodeStatus.ProgressTruncated || !unicodeStatus.NextTruncated || unicodeStatus.BlockerTruncated {
+		t.Fatal("split UTF-8 prefix, incorrect content or inaccurate truncation", unicodeStatus)
 	}
 	// A later brief-only revision legitimately retains the previous progress.
 	progressOK(t, a.call("PATCH", base, token, "status-private", map[string]any{"expected_revision": 3, "brief": "Changed private definition"}), 200)
 	response = a.call("GET", base+"/status", token, "", nil)
 	progressOK(t, response, 200)
-	decodeResponse(t, response, &status)
-	if status.Revision != 4 || len(status.ProgressSummary) != 1023 {
+	var metadataStatus client.JobStatus
+	decodeResponse(t, response, &metadataStatus)
+	if metadataStatus.Revision != 4 || metadataStatus.ProgressSummary != unicodeStatus.ProgressSummary ||
+		metadataStatus.Next != unicodeStatus.Next || metadataStatus.Blocker != unicodeStatus.Blocker {
 		t.Fatal("metadata edit invalidated current progress")
 	}
 }
@@ -80,18 +82,25 @@ func TestJobStatusCoherentDuringAtomicUpdates(t *testing.T) {
 	a, _, token, _, base := progressFixture(t)
 	var wg sync.WaitGroup
 	done := make(chan struct{})
+	started := make(chan bool, 1)
 	wg.Go(func() {
 		defer close(done)
 		for revision := int64(1); revision <= 20; revision++ {
 			marker := fmt.Sprintf("state-%d", revision+1)
 			r := a.call("PATCH", base, token, marker, map[string]any{"expected_revision": revision, "title": marker, "progress": map[string]any{"summary": marker, "next": marker, "blocker": marker}})
+			if revision == 1 {
+				started <- r.Code == 200
+			}
 			if r.Code != 200 {
 				t.Errorf("atomic update failed: %d", r.Code)
 				return
 			}
 		}
 	})
-	reads := 0
+	defer wg.Wait()
+	if !<-started {
+		t.Fatal("first update did not commit")
+	}
 	for {
 		r := a.call("GET", base+"/status", token, "", nil)
 		progressOK(t, r, 200)
@@ -99,19 +108,12 @@ func TestJobStatusCoherentDuringAtomicUpdates(t *testing.T) {
 		if json.Unmarshal(r.Body.Bytes(), &out) != nil {
 			t.Fatal("invalid status JSON")
 		}
-		if out.Revision > 1 {
-			marker := fmt.Sprintf("state-%d", out.Revision)
-			if out.Title != marker || out.ProgressSummary != marker || out.Next != marker || out.Blocker != marker {
-				t.Fatal("mixed job/progress snapshot", out)
-			}
+		marker := fmt.Sprintf("state-%d", out.Revision)
+		if out.Revision < 2 || out.Title != marker || out.ProgressSummary != marker || out.Next != marker || out.Blocker != marker {
+			t.Fatal("mixed or stale job/progress snapshot", out)
 		}
-		reads++
 		select {
 		case <-done:
-			wg.Wait()
-			if reads == 0 {
-				t.Fatal("no reads")
-			}
 			return
 		default:
 		}
@@ -135,12 +137,19 @@ func TestJobStatusRefusesCorruptCurrentProgress(t *testing.T) {
 }
 
 func TestJobStatusWorstEscapedEnvelope(t *testing.T) {
-	// '<' has the largest JSON expansion per permitted ASCII byte. Give both
-	// identifiers their maximum length as well as every text preview and title.
-	out := client.JobStatus{ID: strings.Repeat("<", 128), WorkerID: strings.Repeat("<", 128), Title: strings.Repeat("<", 240), Status: "completed", Revision: math.MaxInt64, UpdatedAt: strings.Repeat("0", 64), ProgressSummary: strings.Repeat("<", 1024), Next: strings.Repeat("<", 512), Blocker: strings.Repeat("<", 512), EvidenceCount: 10}
-	body, err := json.Marshal(out)
-	if err != nil || len(body)+1 >= 16<<10 {
-		t.Fatal("maximum escaped envelope exceeds budget", len(body)+1, err)
+	a, _, token, worker, base := progressFixture(t)
+	// Drive the real response serializer with maximal escaped title and
+	// previews. The legitimate identifiers do not need escaping.
+	progress := map[string]any{"summary": strings.Repeat("<", 1025), "next": strings.Repeat("<", 513), "blocker": strings.Repeat("<", 513)}
+	progressOK(t, a.call("PATCH", base, token, "max-escaped", map[string]any{"expected_revision": 1, "title": strings.Repeat("<", 240), "worker_id": worker, "status": "completed", "progress": progress}), 200)
+	response := a.call("GET", base+"/status", token, "", nil)
+	progressOK(t, response, 200)
+	var status client.JobStatus
+	decodeResponse(t, response, &status)
+	if status.Title != strings.Repeat("<", 240) || strings.Count(response.Body.String(), `\u003c`) != 240+1024+512+512 {
+		t.Fatal("fixture did not produce maximum escaped text fields")
 	}
-	t.Logf("maximum escaped envelope: %d bytes including newline", len(body)+1)
+	if response.Body.Len() >= 16<<10 {
+		t.Fatal("maximum escaped server envelope exceeds budget", response.Body.Len())
+	}
 }

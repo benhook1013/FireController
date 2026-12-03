@@ -26,12 +26,17 @@ func ValidatePreparedSnapshot(ctx context.Context, db PreparedSnapshotReader, pr
 	if len(checkpointIDs) != len(item.Checkpoints) {
 		return preparedJobInvalid()
 	}
-	var actor, body, recorded string
-	if err = db.QueryRowContext(ctx, `SELECT actor_id,state_json,created_at FROM job_history WHERE project_id=? AND job_id=? AND revision=1`, project, id).Scan(&actor, &body, &recorded); err != nil {
+	originalEntry := historyEntry{Revision: 1}
+	var state sql.NullString
+	if err = db.QueryRowContext(ctx, `SELECT actor_id,CASE WHEN typeof(state_json)='text' AND length(CAST(state_json AS BLOB))<=? THEN state_json END,created_at FROM job_history WHERE project_id=? AND job_id=? AND revision=1`, maxJobContext, project, id).Scan(&originalEntry.ActorID, &state, &originalEntry.CreatedAt); err != nil {
 		return err
 	}
+	originalEntry.State = []byte(state.String)
+	if !state.Valid || !validStoredJobHistory(originalEntry, project, id) {
+		return preparedJobInvalid()
+	}
 	var fields map[string]json.RawMessage
-	if strictjson.Decode([]byte(body), &fields) != nil {
+	if strictjson.Decode(originalEntry.State, &fields) != nil {
 		return preparedJobInvalid()
 	}
 	rawProgress, provided := fields["progress"]
@@ -41,7 +46,7 @@ func ValidatePreparedSnapshot(ctx context.Context, db PreparedSnapshotReader, pr
 		return preparedJobInvalid()
 	}
 	var original job
-	if strictjson.Decode(baseBody, &original) != nil || actor != "imported-history" || recorded != item.UpdatedAt || original != (job{ID: id, ProjectID: project, Title: item.Title, Brief: item.Brief, WorkerID: item.WorkerID, Status: item.Status, Revision: 1, CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt}) {
+	if strictjson.Decode(baseBody, &original) != nil || originalEntry.ActorID != "imported-history" || originalEntry.CreatedAt != item.UpdatedAt || original != (job{ID: id, ProjectID: project, Title: item.Title, Brief: item.Brief, WorkerID: item.WorkerID, Status: item.Status, Revision: 1, CreatedAt: item.CreatedAt, UpdatedAt: item.UpdatedAt}) {
 		return preparedJobInvalid()
 	}
 	var importedProgress progress

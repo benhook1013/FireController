@@ -98,14 +98,29 @@ func TestChecklistItemStrictAuthorizationAndAtomicRollback(t *testing.T) {
 	if _, err := a.store.DB().Exec(`CREATE TRIGGER fail_item_history BEFORE INSERT ON job_checklist_history BEGIN SELECT RAISE(ABORT,'synthetic failure'); END`); err != nil {
 		t.Fatal(err)
 	}
+	var unchanged progressChecklist
+	initial := a.call("GET", base+"/checklist", token, "", nil)
+	progressOK(t, initial, 200)
+	decodeResponse(t, initial, &unchanged)
 	progressOK(t, a.call("PATCH", path, token, "rollback", itemPatch(1, true)), 500)
+	var afterFailure progressChecklist
+	current := a.call("GET", base+"/checklist", token, "", nil)
+	progressOK(t, current, 200)
+	decodeResponse(t, current, &afterFailure)
+	if !reflect.DeepEqual(afterFailure, unchanged) || unchanged.Revision != 1 || !reflect.DeepEqual(unchanged.Items, []progressItem{{ID: "one", Text: "Task"}}) {
+		t.Fatal("history failure changed existing checklist", afterFailure)
+	}
 	if !reflect.DeepEqual(state, progressState(t, a)) {
 		t.Fatal("history failure left partial checklist/event/receipt")
 	}
 	if _, err := a.store.DB().Exec(`DROP TRIGGER fail_item_history`); err != nil {
 		t.Fatal(err)
 	}
-	progressOK(t, a.call("PATCH", path, token, "rollback", itemPatch(1, true)), 200)
+	retry := a.call("PATCH", path, token, "rollback", itemPatch(1, true))
+	progressOK(t, retry, 200)
+	if !strings.Contains(retry.Body.String(), `"outcome":"updated"`) {
+		t.Fatal("same-key retry did not update the rolled-back item", retry.Body.String())
+	}
 	progressOK(t, a.call("PATCH", path, readonly, "rollback", itemPatch(1, true)), 403)
 }
 

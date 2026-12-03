@@ -110,8 +110,8 @@ func delivery(store *core.Store) http.HandlerFunc {
 		}
 		collection := query.Get("collection")
 		if query.Has("collection") && collection != "workers" && collection != "jobs" ||
-			collection == "workers" && (query.Has("job_cursor") || query.Has("job_limit")) ||
-			collection == "jobs" && (query.Has("worker_cursor") || query.Has("worker_limit")) {
+			collection == "workers" && (query.Get("job_cursor") != "" || query.Has("job_limit")) ||
+			collection == "jobs" && (query.Get("worker_cursor") != "" || query.Has("worker_limit")) {
 			core.WriteError(w, core.Fail("invalid_query", "Select workers or jobs and supply page options for the selected collection.", http.StatusBadRequest))
 			return
 		}
@@ -254,7 +254,7 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 	query := `WITH candidates AS (` + strings.Join(branches, ` UNION ALL `) + `),
 		selected AS (SELECT id,status FROM candidates ORDER BY status,id LIMIT ?)
 		SELECT j.id,j.title,COALESCE(j.worker_id,''),COALESCE(w.name,''),j.status,j.revision,j.brief,j.updated_at,
-		p.job_revision,CASE WHEN typeof(p.summary)='text' AND length(CAST(p.summary AS BLOB))<=8192 THEN substr(p.summary,1,244) END,CASE WHEN typeof(p.next)='text' AND length(CAST(p.next AS BLOB))<=8192 THEN substr(p.next,1,244) END,CASE WHEN typeof(p.blocker)='text' AND length(CAST(p.blocker AS BLOB))<=4096 THEN substr(p.blocker,1,244) END,
+		p.job_revision,CASE WHEN typeof(p.summary)='text' AND length(CAST(p.summary AS BLOB))<=8192 THEN p.summary END,CASE WHEN typeof(p.next)='text' AND length(CAST(p.next AS BLOB))<=8192 THEN p.next END,CASE WHEN typeof(p.blocker)='text' AND length(CAST(p.blocker AS BLOB))<=4096 THEN p.blocker END,
 		l.revision,l.job_revision,l.items_json,l.created_at,
 		s.revision,s.title,s.body
 		FROM selected x JOIN jobs j ON j.project_id=? AND j.id=x.id
@@ -293,7 +293,7 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 			return core.Fail("storage_unavailable", "Stored delivery job state is unavailable.", http.StatusInternalServerError)
 		}
 		item.BriefPreview, item.BriefPreviewTruncated = deliveryPreview(brief)
-		if !progressRevision.Valid || progressRevision.Int64 < 1 || progressRevision.Int64 > item.Revision || !summary.Valid || !next.Valid || !blocker.Valid || !utf8.ValidString(summary.String) || !utf8.ValidString(next.String) || !utf8.ValidString(blocker.String) {
+		if !progressRevision.Valid || progressRevision.Int64 < 1 || progressRevision.Int64 > item.Revision || !summary.Valid || !next.Valid || !blocker.Valid || !validCheckpointText(summary.String, 8<<10, false) || !validCheckpointText(next.String, 8<<10, false) || !validCheckpointText(blocker.String, 4<<10, false) {
 			return progressUnavailable()
 		}
 		item.Progress.Summary, item.Progress.SummaryTruncated = deliveryPreview(summary.String)

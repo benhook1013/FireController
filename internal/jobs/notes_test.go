@@ -283,6 +283,25 @@ func TestNotesRequireWorkerOrJobAndRetainLegacyPhaseOnly(t *testing.T) {
 	if err = tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
+	for _, step := range []struct {
+		revision  int
+		wantValid bool
+	}{{2, true}, {1, false}} {
+		if _, err := a.store.DB().Exec(`DELETE FROM note_revisions WHERE note_id=? AND revision=?`, "note-legacybody", step.revision); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := a.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		validation := jobs.ValidateNotesSnapshot(t.Context(), tx)
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if (validation == nil) != step.wantValid {
+			t.Fatalf("snapshot after compacting revision %d: valid=%t, want %t (%v)", step.revision, validation == nil, step.wantValid, validation)
+		}
+	}
 }
 
 func TestNotesLifecycleExactTextHistoryReplayAndAtomicity(t *testing.T) {

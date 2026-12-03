@@ -65,7 +65,11 @@ func TestAssignmentEventsOnlyNotifyOtherAffectedWorkers(t *testing.T) {
 		if err := json.Unmarshal(event.Payload, &payload); err != nil {
 			t.Fatal(err)
 		}
-		if event.Type != wantKinds[i] || event.ResourceID != strings.TrimPrefix(path, "/api/v1/projects/"+project+"/jobs/") || payload["recipient_worker_id"] != wantRecipients[i] || payload["sender_worker_id"] != wantSenders[i] || len(payload) != 2 && !(i == 3 && len(payload) == 1) {
+		wantKeys := 2
+		if wantSenders[i] == "" {
+			wantKeys = 1
+		}
+		if event.Type != wantKinds[i] || event.ResourceID != strings.TrimPrefix(path, "/api/v1/projects/"+project+"/jobs/") || payload["recipient_worker_id"] != wantRecipients[i] || payload["sender_worker_id"] != wantSenders[i] || len(payload) != wantKeys {
 			t.Fatal("assignment payload has wrong ownership or private fields", event, payload)
 		}
 	}
@@ -87,8 +91,10 @@ func TestAssignmentEventFailureRollsBackJobHistoryAndReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := contextState(t, a)
-	failed := a.callWorker("PATCH", path, token, other, "atomic-assign", map[string]any{"expected_revision": 1, "worker_id": worker})
-	if failed.Code < 500 || readWorking(t, a, path, token).WorkerID != "" {
+	assign := map[string]any{"expected_revision": 1, "worker_id": worker}
+	create := map[string]any{"title": "Atomic", "worker_id": worker}
+	failed := a.callWorker("PATCH", path, token, other, "atomic-assign", assign)
+	if failed.Code != 500 || readWorking(t, a, path, token).WorkerID != "" {
 		t.Fatal("assignment failure committed ownership", failed.Code)
 	}
 	for table, count := range before {
@@ -96,13 +102,22 @@ func TestAssignmentEventFailureRollsBackJobHistoryAndReceipt(t *testing.T) {
 			t.Fatal("assignment failure committed partial state", table)
 		}
 	}
-	failed = a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, other, "atomic-create", map[string]any{"title": "Atomic", "worker_id": worker})
-	if failed.Code < 500 || len(assignmentEvents(t, a)) != 0 {
+	failed = a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, other, "atomic-create", create)
+	if failed.Code != 500 || len(assignmentEvents(t, a)) != 0 {
 		t.Fatal("failed job create committed attention", failed.Code)
 	}
 	for table, count := range before {
 		if contextState(t, a)[table] != count {
 			t.Fatal("job-create attention failure committed partial state", table)
 		}
+	}
+	if _, err := a.store.DB().Exec(`DROP TRIGGER fail_assignment`); err != nil {
+		t.Fatal(err)
+	}
+	noteOK(t, a.callWorker("PATCH", path, token, other, "atomic-assign", assign), 200)
+	noteOK(t, a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, other, "atomic-create", create), 201)
+	events := assignmentEvents(t, a)
+	if len(events) != 2 || events[0].Revision != 2 || events[1].Revision != 1 || events[0].ResourceID == events[1].ResourceID {
+		t.Fatal("same-key retries did not reach both assignment event inserts", events)
 	}
 }
