@@ -123,6 +123,12 @@ describe('attempt activity is separate from a PR review verdict', () => {
     expect(reviewAttemptStatus(pending, { ...hostedProgress, reply_wait: replyWait })).toMatchObject({
       text: 'Waiting for CodeRabbit · recheck in 5m',
     });
+    const retained = { text: 'Not scheduled', checkedAt: '2026-11-01T00:00:21Z' };
+    const waiting = { ...hostedProgress, reply_wait: replyWait };
+    expect(reviewAttemptStatus(pending, waiting, retained, false, pending.head_sha)?.text).toMatch(
+      /^Waiting for CodeRabbit/u,
+    );
+    expect(reviewAttemptStatus(pending, waiting, retained, false, 'b'.repeat(40))?.text).toBe('Not scheduled');
     expect(
       reviewAttemptStatus(pending, {
         ...hostedProgress,
@@ -142,6 +148,18 @@ describe('attempt activity is separate from a PR review verdict', () => {
         },
       }),
     ).toBeUndefined();
+  });
+  it('shows an exact failed CLI quota lookup before an already selected comparison', () => {
+    const held = { ...attempt, state: 'held' as const, reason: 'allowance_provider_lookup_failed' };
+    const retained = { text: 'Not scheduled', checkedAt: '2026-11-01T00:00:21Z' };
+    expect(reviewAttemptStatus(held, progress, retained, false, held.head_sha)).toMatchObject({
+      text: 'CLI quota check failed',
+      description: 'CodeRabbit’s quota lookup failed. The review did not start.',
+    });
+    expect(reviewAttemptStatus(held, progress, retained, false, 'b'.repeat(40))?.text).toBe('Not scheduled');
+    expect(reviewAttemptStatus(held, { ...progress, closed: true }, retained, false, held.head_sha)?.text).toBe(
+      'Closed',
+    );
   });
   it('distinguishes preparation from active execution without using the current head as a cancellation signal', () => {
     for (const state of ['prepared', 'posting', 'active'] as const) {

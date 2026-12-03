@@ -1,23 +1,35 @@
 import { useEffect, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { signalFor, useWorkspace } from './workspace';
+import { signalFor, useWorkspace, type Session } from './workspace';
 import { roundProgressAllowance, roundProgressStopReason, type ReviewRoundProgress } from './review-progress';
 import { useRetainedRead } from './retained-read';
+import type { ReviewPullSummary } from './types';
 
-export function useReviewProgress(pulls: number[]) {
-  const { session, key, fail } = useWorkspace();
-  // Stable membership shares one read between the hero and queue.
-  const selected = [...pulls].sort((left, right) => left - right);
-  const query = useQuery({
-    queryKey: [...key, 'reviews', 'current', 'round-progress', selected],
-    queryFn: ({ signal }) => session.api.reviewProgress(selected, signalFor(session, signal)),
+type ReviewProgressPull = Pick<ReviewPullSummary, 'number' | 'head_sha' | 'base_sha' | 'base_ref'>;
+
+export function reviewProgressQuery(session: Session, key: readonly string[], pulls: readonly ReviewProgressPull[]) {
+  // Share the hero and queue read for the same comparisons. A new source
+  // comparison must not show cached closure or wait details while it loads.
+  const comparisons = pulls
+    .map(({ number, head_sha, base_sha, base_ref }) => [number, head_sha, base_sha, base_ref] as const)
+    .sort((left, right) => left[0] - right[0]);
+  const selected = comparisons.map(([number]) => number);
+  return {
+    queryKey: [...key, 'reviews', 'current', 'round-progress', comparisons],
+    queryFn: ({ signal }: { signal: AbortSignal }) => session.api.reviewProgress(selected, signalFor(session, signal)),
     enabled: selected.length > 0,
     staleTime: Infinity,
-  });
+  };
+}
+
+export function useReviewProgress(pulls: readonly ReviewProgressPull[]) {
+  const { session, key, fail } = useWorkspace();
+  const options = reviewProgressQuery(session, key, pulls);
+  const query = useQuery(options);
   useEffect(() => {
     if (query.error) fail(query.error);
   }, [query.error, fail]);
-  const retained = useRetainedRead(JSON.stringify(key), query.data, selected.length > 0);
+  const retained = useRetainedRead(JSON.stringify(options.queryKey), query.data, options.enabled);
   const data = useMemo(() => {
     if (!retained?.hosted_lane_hold) return retained;
     const hold = retained.hosted_lane_hold;

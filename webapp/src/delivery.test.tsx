@@ -709,6 +709,61 @@ describe('stored merge head and review summaries', () => {
     expect(html).not.toContain('Review queue ↗');
     expect(html).not.toContain('No open pull requests');
   });
+  it('does not render the previous comparison’s closed controls on a new head', () => {
+    const session = {
+      project: { id: 'project_one', repository: 'example/project' },
+      controller: new AbortController(),
+      api: {},
+    } as Session;
+    const client = new QueryClient();
+    const progressKey = [...key, 'reviews', 'current', 'round-progress'];
+    const next = { ...pull(2, 'open'), head_sha: 'new-head' };
+    const closed = {
+      project_id: 'project_one',
+      evaluated_at: '2026-10-18T00:00:00Z',
+      items: [
+        {
+          pull_number: 2,
+          channels: ['hosted', 'cli'].map((channel) => ({
+            channel,
+            configured: true,
+            closed: true,
+            minimum: 1,
+            maximum: 3,
+            taper: 2,
+            used: 2,
+            dry: 0,
+            tapered: false,
+            pending: 0,
+          })),
+        },
+      ],
+    };
+    client.setQueryData(deliveryReviewQuery(session, key).queryKey, queue([next]));
+    client.setQueryData([...progressKey, [2]], closed);
+    client.setQueryData([...progressKey, [[2, 'head', next.base_sha, next.base_ref]]], closed);
+    const render = () =>
+      markup(
+        <QueryClientProvider client={client}>
+          <WorkspaceContext.Provider
+            value={{ session, key, home, selectWorker: () => {}, fail: () => {}, ready: false }}
+          >
+            <DeliveryHero>
+              <h1>Project name</h1>
+            </DeliveryHero>
+          </WorkspaceContext.Provider>
+        </QueryClientProvider>,
+      );
+    try {
+      const beforeRefresh = render();
+      expect(beforeRefresh).toContain('Change 2');
+      expect(beforeRefresh).not.toContain('Closed manually');
+      client.setQueryData([...progressKey, [[2, next.head_sha, next.base_sha, next.base_ref]]], closed);
+      expect(render().match(/Closed manually/gu)).toHaveLength(2);
+    } finally {
+      client.clear();
+    }
+  });
   it('keeps only project identity in the hero when no open or configured queue exists', () => {
     for (const value of [queue([pull(1, 'merged')]), { ...queue([]), configured: false }]) {
       const session = {

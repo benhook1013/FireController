@@ -307,7 +307,7 @@ export function DeliveryHero({ children }: { children: ReactNode }) {
   const fronts = useReviewFronts(!!query.data?.configured);
   const frame = useReviewQueueFrame(JSON.stringify([...key, 'delivery-head']), query, fronts);
   const queue = frame?.queue;
-  const progress = useReviewProgress(queue?.items.map((pull) => pull.number) ?? []);
+  const progress = useReviewProgress(queue?.items ?? []);
   const head = queue && selectMergeHead(queue);
   const showHead = Boolean(
     query.isPending ||

@@ -108,6 +108,28 @@ function replyWaitStatus(
   return undefined;
 }
 
+function stoppedAllowanceStatus(attempt: ReviewAttemptSummary): ReviewAttemptStatus | undefined {
+  if (attempt.channel === 'cli' && attempt.reason === 'allowance_provider_lookup_failed')
+    return {
+      text: 'CLI quota check failed',
+      kind: 'attention',
+      description: 'CodeRabbit’s quota lookup failed. The review did not start.',
+    };
+  if (attempt.channel === 'hosted' && attempt.reason === 'hosted_allowance_reply_pending')
+    return {
+      text: 'Allowance reply missing',
+      kind: 'attention',
+      description: 'The allowance check ended without a confirmed reply. The review did not start.',
+    };
+  if (attempt.channel === 'hosted' && attempt.reason === 'hosted_allowance_unproven')
+    return {
+      text: 'Allowance unverified',
+      kind: 'attention',
+      description: 'FireController could not verify CodeRabbit’s allowance reply. The review did not start.',
+    };
+  return undefined;
+}
+
 const githubRateLimit = 'GitHub rate limit. The review did not start.';
 const sourceRateLimitWait = 'source_rate_limit_wait';
 function isGitHubPreparationHold(reason?: string): boolean {
@@ -168,6 +190,7 @@ export function reviewAttemptStatus(
   progress?: ReviewRoundProgress,
   position?: ReviewChannelPosition,
   historical = false,
+  currentHead?: string,
 ): ReviewAttemptStatus | undefined {
   const diagnostic = attempt
     ? `Retained attempt: ${attempt.state}${attempt.reason ? ` (${attempt.reason})` : ''}. See Attempts in review details.`
@@ -292,6 +315,17 @@ export function reviewAttemptStatus(
   }
   if (stopped && !settled && !priorSourceWait) {
     const noProviderResult = !attempt.source_run_id && !attempt.trigger_id && !attempt.provider_review_id;
+    const currentPreflight =
+      attempt.state === 'held' && noProviderResult && (currentHead === undefined || attempt.head_sha === currentHead);
+    const allowance = currentPreflight ? stoppedAllowanceStatus(attempt) : undefined;
+    const replyWait =
+      currentPreflight && attempt.channel === 'hosted' && attempt.reason === 'hosted_allowance_reply_pending'
+        ? replyWaitStatus(attempt, progress)
+        : undefined;
+    // An exact allowance hold or timed recheck explains a consumed selection
+    // more accurately than a newer source check of the same comparison.
+    if (replyWait) return replyWait;
+    if (allowance && position?.text === 'Not scheduled') return allowance;
     // Only a newer check of this exact current comparison can explain what
     // happens next. A saved queue position can't resolve an old stop.
     if (
@@ -329,29 +363,7 @@ export function reviewAttemptStatus(
         cause: reviewAttemptCause(attempt),
         description: diagnostic,
       };
-    if (
-      attempt.channel === 'hosted' &&
-      attempt.state === 'held' &&
-      !attempt.trigger_id &&
-      !attempt.provider_review_id &&
-      !attempt.source_run_id
-    ) {
-      if (attempt.reason === 'hosted_allowance_reply_pending') {
-        const replyWait = replyWaitStatus(attempt, progress);
-        if (replyWait) return replyWait;
-        return {
-          text: 'Allowance reply missing',
-          kind: 'attention',
-          description: 'The allowance check ended without a confirmed reply. The review did not start.',
-        };
-      }
-      if (attempt.reason === 'hosted_allowance_unproven')
-        return {
-          text: 'Allowance unverified',
-          kind: 'attention',
-          description: 'FireController could not verify CodeRabbit’s allowance reply. The review did not start.',
-        };
-    }
+    if (allowance) return allowance;
     const label =
       attempt.reason === 'predecessor_parent_moved'
         ? 'Stale ancestor base'

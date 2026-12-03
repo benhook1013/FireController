@@ -913,7 +913,7 @@ function ReviewQueueWindow({
     !history && !paging.cursor,
   );
   const page = history ? query.data : frame?.queue;
-  const progress = useReviewProgress(history ? [] : (page?.items.map((pull) => pull.number) ?? []));
+  const progress = useReviewProgress(history ? [] : (page?.items ?? []));
   const currentFronts = !history && page ? currentReviewFronts(page.snapshot_id, page.items, frame?.fronts) : undefined;
   const channels =
     !history && frame?.fronts?.configured ? frame.fronts.channels.map((channel) => channel.channel) : undefined;
@@ -1366,7 +1366,7 @@ export function ReviewPullView() {
   const value = query.data;
   useReviewScheduling(value?.pull.state === 'open');
   const fronts = useReviewFronts(!!value);
-  const progress = useReviewProgress(value ? [value.pull.number] : []);
+  const progress = useReviewProgress(value ? [value.pull] : []);
   const currentProgress = progress.data?.items.find((item) => item.pull_number === number);
   const sourceRetries = currentProgress?.channels.flatMap((channel) =>
     channel.source_retry && !channel.wait?.paused ? [channel.source_retry] : [],
@@ -1769,7 +1769,7 @@ function ReviewLane({
     attempt?.state === 'failed'
       ? { ...attempt, reason: 'cli_partial_settled' }
       : attempt;
-  const status = reviewAttemptStatus(statusAttempt, progress, positionHint, historical);
+  const status = reviewAttemptStatus(statusAttempt, progress, positionHint, historical, head);
   const running = returned ? undefined : status?.activity?.evidence;
   // This capture-stage reason proves a finished Hosted response was observed.
   // A posted trigger alone does not prove a review ran. Never substitute the

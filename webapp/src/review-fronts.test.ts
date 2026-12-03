@@ -156,6 +156,7 @@ describe('current review position badges', () => {
     expect(reviewChannelPosition(pull(3), snapshot, 'cli', v)).toMatchObject({
       text: 'Not scheduled',
       checkedAt: time,
+      description: expect.stringContaining('may have stopped before a review started'),
     });
     v.channels = [{ ...front('cli', 3), selection: 'manual' }];
     expect(reviewChannelPosition(pull(3), snapshot, 'cli', v)?.text).toBe('Ready to request');

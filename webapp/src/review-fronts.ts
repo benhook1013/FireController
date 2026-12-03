@@ -178,7 +178,7 @@ export function reviewChannelPosition(
       return {
         text: 'Not scheduled',
         description:
-          'Checks pass, but automatic scheduling already handled this exact PR state and will not start it again by itself. A new commit, review result, finding decision or round change schedules it. Request a review to run it now.',
+          'Automatic scheduling already selected this PR state. The attempt may have stopped before a review started. Automatic scheduling reconsiders when the comparison or review state changes.',
         ...checked,
       };
     if (front.selection === 'manual')

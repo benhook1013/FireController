@@ -19,6 +19,7 @@ import {
 } from './review-workspace';
 import type { ReviewFronts } from './review-fronts';
 import type { ReviewProgressItem } from './review-progress';
+import { reviewProgressQuery } from './review-progress-view';
 import type {
   Presentation,
   ReviewAttemptSummary,
@@ -61,10 +62,7 @@ function markup(
   if (queue) client.setQueryData(reviewQueueQuery(session, key, options.history ? 'merged' : 'recent').queryKey, queue);
   if (options.fronts) client.setQueryData([...key, 'reviews', 'current', 'fronts'], options.fronts);
   if (options.progress && queue)
-    client.setQueryData(
-      [...key, 'reviews', 'current', 'round-progress', queue.items.map((item) => item.number).sort((a, b) => a - b)],
-      { items: options.progress },
-    );
+    client.setQueryData(reviewProgressQuery(session, key, queue.items).queryKey, { items: options.progress });
   try {
     const html = renderToStaticMarkup(
       <MemoryRouter>

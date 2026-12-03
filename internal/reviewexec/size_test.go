@@ -72,7 +72,7 @@ func TestSuggestedPRSizeViewsAndEnqueueNeverAlterReviewControls(t *testing.T) {
 			if w.Code != 200 {
 				t.Fatal(w.Code, w.Body.String())
 			}
-			assertSize := func(a *reviewsize.Assessment, completed int64) {
+			assertSize := func(a *reviewsize.Assessment, number, completed int64) {
 				t.Helper()
 				if tc.suggested == 0 && tc.maximum == 0 {
 					if a != nil {
@@ -80,15 +80,27 @@ func TestSuggestedPRSizeViewsAndEnqueueNeverAlterReviewControls(t *testing.T) {
 					}
 					return
 				}
-				if a == nil || !reviewsize.Valid(*a, a.PullNumber) || a.Files == nil || *a.Files != 96 || a.SuggestedMaxPRFiles != tc.suggested || a.MaxReviewFiles != tc.maximum || a.AboveSuggested != (tc.suggested > 0) || a.CompletedReviews == nil || *a.CompletedReviews != completed {
+				if a == nil || !reviewsize.Valid(*a, number) || a.Files == nil || *a.Files != 96 || a.SuggestedMaxPRFiles != tc.suggested || a.MaxReviewFiles != tc.maximum || a.AboveSuggested != (tc.suggested > 0) || a.CompletedReviews == nil || *a.CompletedReviews != completed {
 					t.Fatalf("size=%+v", a)
 				}
 			}
+			// Receipts limit the optional read to 50 ms to protect the write.
+			// The stored queue and front reads below still require actual sizing.
+			receiptSizeUnavailable := func(a *reviewsize.Assessment, number int64) bool {
+				t.Helper()
+				if a == nil || !a.Unavailable {
+					return false
+				}
+				if !reviewsize.Valid(*a, number) {
+					t.Fatalf("invalid unavailable receipt size: %+v", a)
+				}
+				return true
+			}
 			q := configuredQueue(t, f)
-			assertSize(q.Items[0].ReviewSize, 2)
+			assertSize(q.Items[0].ReviewSize, 2, 2)
 			var active reviews.ActiveQueueResponse
 			projectionRead(t, f, "/queue/active?limit=100", &active)
-			assertSize(active.Items[0].ReviewSize, 2)
+			assertSize(active.Items[0].ReviewSize, 2, 2)
 			fronts, err := f.e.ReadFronts(ctx, admin)
 			if err != nil {
 				t.Fatal(err)
@@ -97,14 +109,16 @@ func TestSuggestedPRSizeViewsAndEnqueueNeverAlterReviewControls(t *testing.T) {
 			for _, front := range fronts.Channels {
 				if front.PullNumber == 2 {
 					sawFront = true
-					assertSize(front.ReviewSize, 2)
+					assertSize(front.ReviewSize, 2, 2)
 				}
 			}
 			if !sawFront {
 				t.Fatal("missing next-target context", fronts)
 			}
 			first := queueChangeHTTP(t, f, f.writer, "size-add", "add", QueueChange{ExpectedConfigurationRevision: 1, PullNumber: 9})
-			assertSize(first.ReviewSize, 0)
+			if !receiptSizeUnavailable(first.ReviewSize, 9) {
+				assertSize(first.ReviewSize, 9, 0)
+			}
 			replay := queueChangeHTTP(t, f, f.writer, "size-add", "add", QueueChange{ExpectedConfigurationRevision: 1, PullNumber: 9})
 			if !reflect.DeepEqual(first, replay) {
 				t.Fatal("enqueue replay changed", first, replay)
@@ -117,7 +131,9 @@ func TestSuggestedPRSizeViewsAndEnqueueNeverAlterReviewControls(t *testing.T) {
 			if json.Unmarshal(out, &receipt) != nil || receipt.State != "queued" {
 				t.Fatal(string(out))
 			}
-			assertSize(receipt.ReviewSize, 0)
+			if !receiptSizeUnavailable(receipt.ReviewSize, 9) {
+				assertSize(receipt.ReviewSize, 9, 0)
+			}
 			// A successful request for a newer head must not reuse this earlier
 			// observation's count or derived headroom as candidate-specific facts.
 			moved := Request{ExpectedConfigurationRevision: 2, PullNumber: 2, Channel: "cli", HeadSHA: strings.Repeat("e", 40)}
@@ -126,13 +142,12 @@ func TestSuggestedPRSizeViewsAndEnqueueNeverAlterReviewControls(t *testing.T) {
 			if err != nil || json.Unmarshal(out, &receipt) != nil || receipt.State != "queued" {
 				t.Fatal("size context blocked a new-head request", err)
 			}
-			if tc.name == "disabled" {
-				if receipt.ReviewSize != nil {
-					t.Fatal("disabled sizing manufactured context")
-				}
-			} else {
-				a := receipt.ReviewSize
-				if a == nil || !reviewsize.Valid(*a, 2) || a.Files != nil || a.RemainingFiles != nil || a.ExcessFiles != nil || a.AboveSuggested || a.CompletedReviews == nil || *a.CompletedReviews != 2 || a.SuggestedMaxPRFiles != tc.suggested || a.MaxReviewFiles != tc.maximum {
+			if a := receipt.ReviewSize; !receiptSizeUnavailable(a, 2) {
+				if tc.name == "disabled" {
+					if a != nil {
+						t.Fatal("disabled sizing manufactured context")
+					}
+				} else if a == nil || !reviewsize.Valid(*a, 2) || a.Files != nil || a.RemainingFiles != nil || a.ExcessFiles != nil || a.AboveSuggested || a.CompletedReviews == nil || *a.CompletedReviews != 2 || a.SuggestedMaxPRFiles != tc.suggested || a.MaxReviewFiles != tc.maximum {
 					t.Fatalf("new candidate reused stale count or lost settings/history: %+v", a)
 				}
 			}
@@ -141,7 +156,7 @@ func TestSuggestedPRSizeViewsAndEnqueueNeverAlterReviewControls(t *testing.T) {
 				t.Fatal("request replay replaced its original size context", err)
 			}
 			// The queue is still a stored observation with its own observed head.
-			assertSize(configuredQueue(t, f).Items[0].ReviewSize, 2)
+			assertSize(configuredQueue(t, f).Items[0].ReviewSize, 2, 2)
 			afterPolicy, err := f.e.ReadPolicy(ctx, admin)
 			if err != nil || !reflect.DeepEqual(beforePolicy, afterPolicy) || !reflect.DeepEqual(beforeRound, roundRead(t, f, 2, "cli")) {
 				t.Fatal("advisory changed policy or earned review controls", err)

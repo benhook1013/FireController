@@ -218,8 +218,8 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 	}
 	stopped := scheduling && reason == "supervisor_stopping"
 	draft := reason == cliDraftWait
-	transient := scheduling && transientCLISourceReason(reason) && o.Channel == "cli"
-	if !draft && !transient && !stopped && !(scheduling && (reason == "pull_scheduling_paused" || reason == "automation_authorization_changed")) {
+	retryableCLI := scheduling && o.Channel == "cli" && retryableUnusedCLIPreparationReason(reason)
+	if !draft && !retryableCLI && !stopped && !(scheduling && (reason == "pull_scheduling_paused" || reason == "automation_authorization_changed")) {
 		return Operation{}, false, nil
 	}
 	expectedState := "held"
@@ -229,7 +229,7 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 	if draft && o.Channel != "cli" || a.OperationID != o.ID || a.ProjectID != o.ProjectID || a.ID == o.AttemptID || a.State != expectedState || a.Revision != 2 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" {
 		return Operation{}, false, waitUnavailable()
 	}
-	if transient || stopped {
+	if retryableCLI || stopped {
 		var automatic bool
 		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections s
 			JOIN review_automatic_selections r ON r.selection_id=s.id AND r.project_id=s.project_id
@@ -253,7 +253,7 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 		FROM review_execution_transitions first
 		JOIN review_execution_transitions last ON last.attempt_id=first.attempt_id AND last.revision=2
 		WHERE first.attempt_id=? AND first.revision=1 AND first.state='preparing' AND first.reason='preparing'
-		AND last.state=? AND first.external_id='' AND last.external_id=''`, transient || stopped, a.ID, a.State).Scan(&startedAt, &heldAt, &occupied)
+		AND last.state=? AND first.external_id='' AND last.external_id=''`, retryableCLI || stopped, a.ID, a.State).Scan(&startedAt, &heldAt, &occupied)
 	if err != nil {
 		return Operation{}, false, err
 	}

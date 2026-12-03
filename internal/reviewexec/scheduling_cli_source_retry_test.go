@@ -19,7 +19,7 @@ func holdAutomaticCLISource(t *testing.T, f *attemptFixture, o Operation, reason
 }
 
 func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) {
-	for _, reason := range []string{transientCLISourceHold, legacyCLISourceHold} {
+	for _, reason := range []string{transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold} {
 		t.Run(reason, func(t *testing.T) {
 			f := schedulingFixture(t)
 			schedulingCLIEnable(t, f, 0, true)
@@ -76,6 +76,14 @@ func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) 
 			}); err != nil {
 				t.Fatal("historical attempt failed backup validation", err)
 			}
+			if reason == cliAllowanceLookupHold {
+				var action, attempt string
+				err := f.store.DB().QueryRow(`SELECT json_extract(payload_json,'$.action'),json_extract(payload_json,'$.attempt_id')
+				 FROM events WHERE project_id=? AND event_type='review.operation_updated' AND resource_id=? AND revision=?`, attemptProject, retried.ID, retried.Revision).Scan(&action, &attempt)
+				if err != nil || action != "retry_allowance_lookup" || attempt != held.ID {
+					t.Fatal("allowance retry lost its original attempt attribution", action, attempt, err)
+				}
+			}
 			a, err := f.e.StartAttempt(t.Context(), attemptProject, successor.ID)
 			if err != nil || a.ID != "" {
 				t.Fatal("successor bypassed earlier eligible request", a, err)
@@ -92,19 +100,23 @@ func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) 
 }
 
 func TestAutomaticCLITransientSourceRetryRefusesAttemptWithAllowance(t *testing.T) {
-	f := schedulingFixtureWithQueue(t, []int64{2})
-	schedulingCLIEnable(t, f, 0, true)
-	schedulingCLIGenerate(t, f, true)
-	selectionNext(t, f, &refreshTestReader{})
-	o := cliWaitRead(t, f, schedulingLatest(t, f).OperationID)
-	a := f.start(t, attemptProject, Receipt{ID: o.ID})
-	input := CLIAllowanceObservation{Anchor: attemptAnchor(attemptProject, 2), ObservedAt: stamp(), Remaining: 0, Limit: 3, FullCapacityInMS: 86400000, RollingWindowMS: 86400000, ChangedFiles: 2}
-	if err := f.e.RecordCLIExhaustion(t.Context(), attemptProject, a.ID, a.Revision, input); err != nil {
-		t.Fatal(err)
+	for _, reason := range []string{transientCLISourceHold, cliAllowanceLookupHold} {
+		t.Run(reason, func(t *testing.T) {
+			f := schedulingFixtureWithQueue(t, []int64{2})
+			schedulingCLIEnable(t, f, 0, true)
+			schedulingCLIGenerate(t, f, true)
+			selectionNext(t, f, &refreshTestReader{})
+			o := cliWaitRead(t, f, schedulingLatest(t, f).OperationID)
+			a := f.start(t, attemptProject, Receipt{ID: o.ID})
+			input := CLIAllowanceObservation{Anchor: attemptAnchor(attemptProject, 2), ObservedAt: stamp(), Remaining: 0, Limit: 3, FullCapacityInMS: 86400000, RollingWindowMS: 86400000, ChangedFiles: 2}
+			if err := f.e.RecordCLIExhaustion(t.Context(), attemptProject, a.ID, a.Revision, input); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", reason, ""); err != nil {
+				t.Fatal(err)
+			}
+			f.e.schedulingNow = func() time.Time { return time.Now().Add(time.Minute) }
+			schedulingCLIGenerate(t, f, false)
+		})
 	}
-	if _, err := f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", transientCLISourceHold, ""); err != nil {
-		t.Fatal(err)
-	}
-	f.e.schedulingNow = func() time.Time { return time.Now().Add(time.Minute) }
-	schedulingCLIGenerate(t, f, false)
 }

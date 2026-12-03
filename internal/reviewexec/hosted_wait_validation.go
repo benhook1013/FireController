@@ -14,8 +14,8 @@ func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT coalesce(o.project_id,''),w.operation_id FROM review_operation_waits w LEFT JOIN review_operations o ON o.id=w.operation_id
 		UNION SELECT project_id,id FROM review_operations WHERE reason IN (?,?)
 		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason IN (?,?)
-		UNION SELECT o.project_id,o.id FROM review_operations o JOIN review_execution_attempts a ON a.operation_id=o.id JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE a.id<>o.attempt_id AND t.reason IN ('pull_scheduling_paused','automation_authorization_changed','intent_source_changed','supervisor_stopping',?,?)
-		ORDER BY 2`, cliDraftWait, CLICapacityBusyReason, cliDraftWait, CLICapacityBusyReason, transientCLISourceHold, legacyCLISourceHold)
+		UNION SELECT o.project_id,o.id FROM review_operations o JOIN review_execution_attempts a ON a.operation_id=o.id JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE a.id<>o.attempt_id AND t.reason IN ('pull_scheduling_paused','automation_authorization_changed','intent_source_changed','supervisor_stopping',?,?,?)
+		ORDER BY 2`, cliDraftWait, CLICapacityBusyReason, cliDraftWait, CLICapacityBusyReason, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold)
 	if err != nil {
 		return err
 	}
@@ -76,7 +76,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 	foundDraft := o.Reason == cliDraftWait
 	foundBusy := false
 	foundSource := false
-	foundTransient := false
+	foundUnusedRetry := false
 	foundIntent := false
 	for _, id := range ids {
 		a, err := readAttempt(ctx, tx, o.ProjectID, id)
@@ -129,11 +129,11 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return err
 		}
 		if unused {
-			if transientCLISourceReason(original.Reason) || original.Reason == "supervisor_stopping" {
-				if foundTransient {
+			if retryableUnusedCLIPreparationReason(original.Reason) || original.Reason == "supervisor_stopping" {
+				if foundUnusedRetry {
 					return waitUnavailable()
 				}
-				foundTransient = true
+				foundUnusedRetry = true
 			} else {
 				foundDraft = true
 			}
@@ -208,7 +208,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return waitUnavailable()
 		}
 	}
-	if !foundCurrent || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundBusy && !foundDraft && !foundSource && !foundTransient && !foundIntent {
+	if !foundCurrent || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundBusy && !foundDraft && !foundSource && !foundUnusedRetry && !foundIntent {
 		return waitUnavailable()
 	}
 	if hasBaseline && (baselineDeadline.IsZero() || !baselineDeadline.Equal(firstDeadline) || lastDeadline.UTC().Format(time.RFC3339Nano) != o.Wait.RetryNotBefore) {
