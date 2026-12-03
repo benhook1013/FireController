@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,7 +26,7 @@ func (out mutationTestLog) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func assertMutationOverloadLog(t *testing.T, err error, stage, cause string) {
+func assertMutationOverloadLog(t *testing.T, err, expected error, stage, cause string) {
 	t.Helper()
 	var failure *Error
 	var observation *mutationOverload
@@ -35,9 +34,9 @@ func assertMutationOverloadLog(t *testing.T, err error, stage, cause string) {
 		t.Fatal("original overload class or private metadata lost", err)
 	}
 	output := make(mutationTestLog, cap(mutationOverloadLogs)+2)
-	prior := log.Writer()
-	log.SetOutput(output)
-	defer log.SetOutput(prior)
+	prior := mutationOverloadLogger.Writer()
+	mutationOverloadLogger.SetOutput(output)
+	defer mutationOverloadLogger.SetOutput(prior)
 	w := httptest.NewRecorder()
 	WriteError(w, fmt.Errorf("PRIVATE wrapper SQL: %w", err))
 	// A normal classified error must produce the same response without a
@@ -45,7 +44,7 @@ func assertMutationOverloadLog(t *testing.T, err error, stage, cause string) {
 	plain := httptest.NewRecorder()
 	requestID := w.Header().Get("X-Request-ID")
 	plain.Header().Set("X-Request-ID", requestID)
-	WriteError(plain, failure)
+	WriteError(plain, expected)
 	barrier := "mutation diagnostic drain " + requestID
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
@@ -74,8 +73,7 @@ drain:
 	}
 	lines := matches[0]
 	var entry map[string]any
-	start := strings.IndexByte(lines, '{')
-	if start < 0 || json.Unmarshal([]byte(lines[start:]), &entry) != nil || len(entry) != 6 || entry["event"] != "mutation_overloaded" || entry["request_id"] != w.Header().Get("X-Request-ID") || entry["stage"] != stage || entry["cause"] != cause || strings.Contains(lines, "PRIVATE") || strings.Contains(lines, "private") {
+	if json.Unmarshal([]byte(lines), &entry) != nil || len(entry) != 6 || entry["event"] != "mutation_overloaded" || entry["request_id"] != w.Header().Get("X-Request-ID") || entry["stage"] != stage || entry["cause"] != cause || strings.Contains(lines, "PRIVATE") || strings.Contains(lines, "private") {
 		t.Fatal("unsafe, missing or duplicate structured overload log", lines)
 	}
 	elapsed, ok := entry["elapsed_ms"].(float64)
@@ -124,7 +122,7 @@ func TestMutationOverloadAdmissionAndApplyTimingPreserveRollbackAndReplay(t *tes
 		time.Sleep(100 * time.Millisecond)
 		admissionErr = <-done
 	})
-	assertMutationOverloadLog(t, admissionErr, "writer_admission", "deadline")
+	assertMutationOverloadLog(t, admissionErr, NormalizeStorageError(context.DeadlineExceeded), "writer_admission", "deadline")
 	if calls != 0 {
 		t.Fatal("callback ran without writer admission")
 	}
@@ -138,7 +136,7 @@ func TestMutationOverloadAdmissionAndApplyTimingPreserveRollbackAndReplay(t *tes
 		return value, ctx.Err()
 	})
 	cancel()
-	assertMutationOverloadLog(t, err, "apply", "canceled")
+	assertMutationOverloadLog(t, err, NormalizeStorageError(context.Canceled), "apply", "canceled")
 	var changes int
 	if err := s.DB().QueryRow(`SELECT (SELECT count(*) FROM metadata WHERE key='mutation-diagnostic-probe')+(SELECT count(*) FROM receipts)+(SELECT count(*) FROM events)`).Scan(&changes); err != nil || changes != 0 || calls != 1 {
 		t.Fatal("timed-out transaction partially committed", changes, calls, err)
@@ -163,7 +161,7 @@ func TestMutationOverloadReportsReturnedCancellationOverRawBusy(t *testing.T) {
 	raw := storageTestCode(5)
 	returned := mutationError(ctx, raw)
 	err := observeMutationOverload(returned, raw, "apply", time.Second, 0)
-	assertMutationOverloadLog(t, err, "apply", "canceled")
+	assertMutationOverloadLog(t, err, NormalizeStorageError(context.Canceled), "apply", "canceled")
 }
 
 func TestMutationOverloadKeepsProvenBusyAndUnknownCauseDistinct(t *testing.T) {
@@ -181,7 +179,7 @@ func TestMutationOverloadKeepsProvenBusyAndUnknownCauseDistinct(t *testing.T) {
 			_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "PRIVATE-operation", Target: "PRIVATE-target", Key: "PRIVATE-" + tc.name}, func(context.Context, *sql.Tx) (any, error) {
 				return nil, tc.failure
 			})
-			assertMutationOverloadLog(t, err, "apply", tc.cause)
+			assertMutationOverloadLog(t, err, NormalizeStorageError(tc.failure), "apply", tc.cause)
 		})
 	}
 	for _, failure := range []error{Fail("forbidden", "Current access refused.", 403), errors.New("PRIVATE SQL token")} {
@@ -218,8 +216,7 @@ func (out requestBoundMutationLog) Write(b []byte) (int, error) {
 	var entry struct {
 		RequestID string `json:"request_id"`
 	}
-	start := bytes.IndexByte(b, '{')
-	if start < 0 || json.Unmarshal(b[start:], &entry) != nil || !out.expected[entry.RequestID] {
+	if json.Unmarshal(b, &entry) != nil || !out.expected[entry.RequestID] {
 		return len(b), nil
 	}
 	select {
@@ -240,11 +237,11 @@ func TestMutationOverloadResponseDoesNotWaitForLogSink(t *testing.T) {
 		entered: make(chan string, 2), written: make(chan string, 2),
 		release: make(chan struct{}), expected: map[string]bool{firstID: true, secondID: true},
 	}
-	prior := log.Writer()
-	log.SetOutput(out)
+	prior := mutationOverloadLogger.Writer()
+	mutationOverloadLogger.SetOutput(out)
 	var release sync.Once
 	unblock := func() { release.Do(func() { close(out.release) }) }
-	defer func() { unblock(); log.SetOutput(prior) }()
+	defer func() { unblock(); mutationOverloadLogger.SetOutput(prior) }()
 	err := observeMutationOverload(Fail("overloaded", "Paused synthetic sink.", 503), context.Canceled, "apply", time.Second, 0)
 	requests := make(chan int, 2)
 	call := func(id string) {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"os"
 	"strings"
 	"time"
 )
@@ -47,12 +48,15 @@ func classifyStorageOverload(err error) string {
 	return "unknown"
 }
 
-var mutationOverloadLogs = make(chan string, 64)
+var (
+	mutationOverloadLogs   = make(chan string, 64)
+	mutationOverloadLogger = log.New(os.Stderr, "", 0)
+)
 
 func init() {
 	go func() {
 		for entry := range mutationOverloadLogs {
-			log.Print(entry)
+			mutationOverloadLogger.Print(entry)
 		}
 	}()
 }
