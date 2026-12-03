@@ -19,11 +19,20 @@ const MaxConfigBytes = 16 << 10
 
 // Config retains explicit overrides only; missing map keys use reference defaults.
 type Config struct {
-	Name      string            `json:"name"`
-	BrandName string            `json:"brand_name"`
-	Tagline   string            `json:"tagline"`
-	Headings  map[string]string `json:"headings"`
-	Theme     map[string]string `json:"theme"`
+	Name                string            `json:"name"`
+	BrandName           string            `json:"brand_name"`
+	Tagline             string            `json:"tagline"`
+	Headings            map[string]string `json:"headings"`
+	Theme               map[string]string `json:"theme"`
+	ReviewGroups        []ReviewGroup     `json:"review_groups,omitempty"`
+	SuggestedMaxPRFiles int64             `json:"suggested_max_pr_files,omitempty"`
+	WorkerOrder         []string          `json:"worker_order,omitempty"`
+}
+
+// ReviewGroup labels explicitly selected PRs without changing review order or policy.
+type ReviewGroup struct {
+	Title       string  `json:"title"`
+	PullNumbers []int64 `json:"pull_numbers"`
 }
 
 type Reference struct {
@@ -72,6 +81,45 @@ func Normalize(in Config) (Config, error) {
 		}
 	}
 	out := Config{Name: strings.TrimSpace(in.Name), BrandName: strings.TrimSpace(in.BrandName), Tagline: strings.TrimSpace(in.Tagline), Headings: copyMap(in.Headings), Theme: copyMap(in.Theme)}
+	if in.SuggestedMaxPRFiles < 0 || in.SuggestedMaxPRFiles > 100000 {
+		return Config{}, invalid()
+	}
+	out.SuggestedMaxPRFiles = in.SuggestedMaxPRFiles
+	if len(in.WorkerOrder) > 100 {
+		return Config{}, invalid()
+	}
+	seenWorkers := map[string]bool{}
+	for _, id := range in.WorkerOrder {
+		if len(id) == 0 || len(id) > 128 || seenWorkers[id] || strings.IndexFunc(id, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-')
+		}) >= 0 {
+			return Config{}, invalid()
+		}
+		seenWorkers[id] = true
+		out.WorkerOrder = append(out.WorkerOrder, id)
+	}
+	if len(in.ReviewGroups) > 40 {
+		return Config{}, invalid()
+	}
+	titles, pulls := map[string]bool{}, map[int64]bool{}
+	for _, group := range in.ReviewGroups {
+		title := strings.TrimSpace(group.Title)
+		if !named(title, 160) || titles[title] || len(group.PullNumbers) == 0 {
+			return Config{}, invalid()
+		}
+		titles[title] = true
+		copy := ReviewGroup{Title: title, PullNumbers: append([]int64(nil), group.PullNumbers...)}
+		for _, number := range copy.PullNumbers {
+			if number < 1 || number > 2147483647 || pulls[number] {
+				return Config{}, invalid()
+			}
+			pulls[number] = true
+			if len(pulls) > 1000 {
+				return Config{}, invalid()
+			}
+		}
+		out.ReviewGroups = append(out.ReviewGroups, copy)
+	}
 	if out.BrandName == "" {
 		out.BrandName = reference.BrandName
 	}
@@ -127,10 +175,13 @@ func Normalize(in Config) (Config, error) {
 			}
 		}
 	}
-	for _, family := range []string{"active", "blocked", "parked", "completed"} {
+	for _, family := range []string{"active", "blocked", "parked", "completed", "merged"} {
 		if !pair(family+"_text", family+"_background", 4.5) {
 			return Config{}, invalid()
 		}
+	}
+	if !pair("merged_rail_text", "merged_rail", 4.5) {
+		return Config{}, invalid()
 	}
 	if !pair("accent_text", "accent_background", 4.5) || !pair("accent_background", "canvas_background", 4.5) || !pair("accent_background", "surface_background", 4.5) {
 		return Config{}, invalid()
@@ -145,6 +196,9 @@ func Normalize(in Config) (Config, error) {
 			return Config{}, invalid()
 		}
 	}
+	// Merged colors are not paired with global focus: inert badges and rails
+	// do not take focus, and focus rings inside a merged row use merged_text
+	// against the surrounding merged_background.
 	raw, err := json.Marshal(out)
 	if err != nil || len(raw) > MaxConfigBytes {
 		return Config{}, invalid()
@@ -183,6 +237,11 @@ func Decode(raw []byte) (Config, error) {
 	}
 	if _, ok := fields["name"]; !ok {
 		return Config{}, invalid()
+	}
+	for _, key := range []string{"review_groups", "worker_order", "suggested_max_pr_files"} {
+		if value, ok := fields[key]; ok && bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return Config{}, invalid()
+		}
 	}
 	for _, key := range []string{"name", "brand_name", "tagline"} {
 		if v, ok := fields[key]; ok {
