@@ -260,7 +260,14 @@ func TestFrontsMalformedAndHistoricalPrefixValidation(t *testing.T) {
 		t.Run(test.query[:min(55, len(test.query))], func(t *testing.T) {
 			f := frontFixture(t)
 			frontSelect(t, f, "front-valid", "cli", &refreshTestReader{})
-			admissionSQL(t, f, test.query)
+			// Use the same writer as selection diagnostics so a timed-out
+			// diagnostic transaction can finish rolling back before this write.
+			if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, test.query)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
 			if err := ValidateFrontSnapshot(t.Context(), f.store.DB()); err == nil {
 				t.Fatal("corrupt source cache accepted")
 			}

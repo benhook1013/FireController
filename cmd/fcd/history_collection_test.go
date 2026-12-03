@@ -225,9 +225,8 @@ func TestHistoryCollectionDaemonStopsWhenAcquisitionLaneFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Cold schema initialization has the same independent startup budget as
-	// the other daemon fixtures. The lane's failure must not be mistaken for
-	// expiration of an owner context before the service even starts listening.
+	// Give cold schema initialization its own startup budget, including for
+	// race builds. The acquisition failure budget starts after listening.
 	ctx, cancel := context.WithCancel(t.Context())
 	out, diagnostics := &output{ready: make(chan struct{})}, &output{ready: make(chan struct{})}
 	done := make(chan int, 1)
@@ -246,7 +245,7 @@ func TestHistoryCollectionDaemonStopsWhenAcquisitionLaneFails(t *testing.T) {
 		}
 	})
 	started := time.Now()
-	startup := time.NewTimer(8 * time.Second)
+	startup := time.NewTimer(15 * time.Second)
 	defer startup.Stop()
 	code := 0
 	select {
