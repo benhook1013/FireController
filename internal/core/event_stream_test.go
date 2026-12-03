@@ -255,8 +255,17 @@ func TestInboxResyncMarkerWakesBothMessageModesAndStopsPageBeforeMarker(t *testi
 		if err != nil || !page.HasMore || len(page.Items) != 1 || page.Items[0].ResourceID != "ordinary" {
 			t.Fatalf("valid page before opaque recovery marker: %+v, %v", page, err)
 		}
-		for _, before := range []string{cursor, page.Cursor} {
-			refused, err := s.MessageEvents(ctx, scope, before, 2, 0, mode == 1)
+		position, err := s.messageEventPosition(scope, page.Cursor)
+		if err != nil || page.Cursor == cursor || position != page.Items[0].Sequence {
+			t.Fatalf("cursor did not advance to the delivered event: position=%d sequence=%d err=%v", position, page.Items[0].Sequence, err)
+		}
+		for _, read := range []struct {
+			cursor string
+			limit  int
+		}{{page.Cursor, 1}, {cursor, 2}} {
+			// The one-item continuation must land on the marker, not
+			// silently repeat the ordinary event from the first page.
+			refused, err := s.MessageEvents(ctx, scope, read.cursor, read.limit, 0, mode == 1)
 			var failure *Error
 			if !errors.As(err, &failure) || failure.Code != "resync_required" || refused.Cursor != "" || len(refused.Items) != 0 {
 				t.Fatalf("marker was passed through or advanced: %+v, %v", refused, err)

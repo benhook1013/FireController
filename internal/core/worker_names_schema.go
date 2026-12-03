@@ -40,10 +40,26 @@ func migrateWorkerNames(ctx context.Context, conn *sql.Conn) error {
 	var keyID int
 	err := conn.QueryRowContext(ctx, "PRAGMA foreign_key_check").Scan(&table, &rowID, &parent, &keyID)
 	if err == nil {
-		return Fail("schema_invalid", "Worker name migration would leave an invalid retained reference.", 500)
+		return Fail("schema_invalid", "Worker name migration would leave an invalid retained reference. (table="+workerMigrationTableClass(table)+", parent="+workerMigrationTableClass(parent)+")", 500)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return storageError(err)
 	}
 	return nil
+}
+
+// The foreign-key check can report unexpected schema names from a retained
+// database. Only disclose bounded, canonical table classes, never arbitrary
+// identifiers, row locations, or data from the failing relationship.
+func workerMigrationTableClass(name string) string {
+	switch name {
+	case "projects", "workers", "credentials", "grants", "connector_credentials",
+		"worker_retirements", "events", "receipts",
+		"jobs", "job_history", "job_checkpoints", "job_updates", "job_checklists", "job_checklist_history",
+		"worker_primary_jobs", "worker_primary_job_history", "worker_pause_state", "worker_pause_history",
+		"notes", "note_revisions", "inbox_conversations", "inbox_messages", "inbox_recipient_state":
+		return name
+	default:
+		return "unknown"
+	}
 }

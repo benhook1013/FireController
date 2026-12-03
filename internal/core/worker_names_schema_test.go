@@ -14,12 +14,24 @@ const predecessorWorkerTable = `CREATE TABLE "workers"` + predecessorWorkerColum
 const predecessorWorkerColumns = `(project_id TEXT NOT NULL REFERENCES projects(id),id TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(project_id,id),UNIQUE(project_id,name))`
 
 func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
-	for _, orphaned := range []bool{false, true} {
-		label := "preserves history"
-		if orphaned {
-			label = "rolls back on orphan"
-		}
-		t.Run(label, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, corrupt, want string
+	}{
+		{name: "preserves history"},
+		{
+			name: "known relationship",
+			corrupt: workerRetirementsV1Table + `; INSERT INTO worker_retirements
+				VALUES('project-a','private-missing-worker','2026-12-01T00:00:00Z','fixture-actor')`,
+			want: "table=worker_retirements, parent=workers",
+		},
+		{
+			name: "unknown relationship",
+			corrupt: `ALTER TABLE worker_reference RENAME TO "private fixture table";
+				UPDATE "private fixture table" SET worker_id='private-missing-worker'`,
+			want: "table=unknown, parent=workers",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			if err := os.Chmod(dir, 0700); err != nil {
 				t.Fatal(err)
@@ -64,8 +76,8 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 				PRAGMA user_version=5`, strings.Repeat("ab", 32)); err != nil {
 				t.Fatal(err)
 			}
-			if orphaned {
-				if _, err := db.Exec(`UPDATE worker_reference SET worker_id='missing'`); err != nil {
+			if tc.corrupt != "" {
+				if _, err := db.Exec(tc.corrupt); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -73,13 +85,14 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 				t.Fatal(err)
 			}
 			store, err := Open(t.Context(), dir)
-			if orphaned {
+			if tc.corrupt != "" {
 				if err == nil {
 					store.Close()
 					t.Fatal("migration accepted a reference with no worker")
 				}
 				var schemaErr *Error
-				if !errors.As(err, &schemaErr) || schemaErr.Code != "schema_invalid" || !strings.Contains(schemaErr.Message, "invalid retained reference") {
+				if !errors.As(err, &schemaErr) || schemaErr.Code != "schema_invalid" || schemaErr.Status != 500 ||
+					schemaErr.Message != "Worker name migration would leave an invalid retained reference. ("+tc.want+")" {
 					t.Fatalf("expected worker migration foreign-key refusal, got %v", err)
 				}
 				db, err = sql.Open("sqlite", path)

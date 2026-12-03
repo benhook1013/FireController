@@ -195,6 +195,10 @@ func (p *workerContactState) releaseLocked(key workerContactKey, entry *workerCo
 }
 
 func (s *Store) touchWorkerContact(scope Scope) {
+	s.touchWorkerContactAt(scope, time.Now)
+}
+
+func (s *Store) touchWorkerContactAt(scope Scope, clock func() time.Time) {
 	reg := scope.workerContact
 	key, ok := contactKey(scope)
 	if !ok || reg == nil || reg.key != key {
@@ -205,11 +209,16 @@ func (s *Store) touchWorkerContact(scope Scope) {
 	defer p.mu.Unlock()
 	// Sharing a contact key does not share a request lifetime. In particular,
 	// a replacement request cannot make a delayed delivery from an old one live.
-	if _, live := p.registrations[reg]; !live || reg.lifetime.Err() != nil {
+	if _, live := p.registrations[reg]; !live {
 		return
 	}
 	if entry := p.entries[key]; entry != nil && entry.attached > 0 {
-		entry.lastSeen = time.Now()
+		// Sample before the final lifetime check, so cancellation cannot
+		// leave a post-lifetime timestamp in the presence record.
+		at := clock()
+		if reg.lifetime.Err() == nil {
+			entry.lastSeen = at
+		}
 	}
 }
 
