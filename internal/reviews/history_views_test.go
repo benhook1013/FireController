@@ -51,7 +51,7 @@ func historyViewsAttempt(index int) (string, string) {
 	return source, external
 }
 func historyViewsPullBody(title string, count int) []any {
-	return []any{title, "merged", strings.Repeat("a", 40), "main", strings.Repeat("b", 40), "unknown", "unknown", true, count, count, "[]", "[]", "{}"}
+	return []any{title, "merged", strings.Repeat("a", 40), "main", strings.Repeat("b", 40), "unknown", "unknown", true, count, count, "[]", "[]", "{}", int64(1)}
 }
 func historyViewsRunBody(source, external string, index int, fixed int) []any {
 	found := 0
@@ -74,7 +74,11 @@ func historyViewsAttemptBody(index int, completed bool) []any {
 }
 func historyViewsFinding(t *testing.T, tx *sql.Tx, project, id string, revision int64, proof string) {
 	t.Helper()
-	_, err := tx.ExecContext(t.Context(), `INSERT INTO review_finding_versions VALUES(?,?,?,123,0,'finding-one','Retained title','Private retained finding body','medium','accepted','Confirmed','Builder','2026-10-01T00:01:00Z',?,?,'2026-10-01T00:01:00Z','null')`, project, id, revision, strings.Repeat("c", 40), proof)
+	_, err := tx.ExecContext(t.Context(), `INSERT INTO review_finding_texts VALUES(?,?,'finding-one',?,'Retained title','Private retained finding body','medium')`, project, id, revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tx.ExecContext(t.Context(), `INSERT INTO review_finding_versions VALUES(?,?,?,123,0,'finding-one',?,'accepted','Confirmed','Builder','2026-10-01T00:01:00Z',?,?,'2026-10-01T00:01:00Z','null','null')`, project, id, revision, revision, strings.Repeat("c", 40), proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +114,7 @@ func historyViewsSeed(t *testing.T, f *apiFixture, count int) string {
 func historyViewsDigest(t *testing.T, f *apiFixture) [32]byte {
 	t.Helper()
 	h := sha256.New()
-	tables := []string{"review_snapshots", "review_workspace", "review_finding_versions", "credentials", "grants", "receipts", "events", "metadata"}
+	tables := []string{"review_snapshots", "review_workspace", "review_finding_versions", "review_finding_texts", "credentials", "grants", "receipts", "events", "metadata"}
 	for _, spec := range []historyRecordSpec{historyPullRecord, historyRunRecord, historyAttemptRecord, historyRetiredRecord} {
 		tables = append(tables, spec.versions, spec.memberships, spec.current)
 	}
@@ -424,5 +428,21 @@ func TestHistoryViewsHTTPProjectCursorAndReadGuards(t *testing.T) {
 	}
 	if response := f.call(http.MethodGet, base+"/pulls/123/runs?cursor="+url.QueryEscape(runs.Cursor), f.readToken, "", nil); response.Code != 401 {
 		t.Fatal("old signed continuation bypassed revocation", response.Code)
+	}
+}
+
+func TestHistoryViewsDigestIncludesRetainedFindingText(t *testing.T) {
+	f := historyViewsFixture(t)
+	historyViewsSeed(t, f, 1)
+	before := historyViewsDigest(t, f)
+	res, err := f.store.DB().Exec(`UPDATE review_finding_texts SET detail='Changed retained detail' WHERE project_id=?`, f.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if before == historyViewsDigest(t, f) {
+		t.Fatal("digest did not detect a retained detail change")
 	}
 }
