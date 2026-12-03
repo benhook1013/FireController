@@ -58,7 +58,6 @@ func primaryWorker(ctx context.Context, tx *sql.Tx, project, worker string) erro
 	}
 	return err
 }
-
 func activePrimaryWorker(ctx context.Context, tx *sql.Tx, project, worker string) error {
 	err := core.CheckActiveWorker(ctx, tx, project, worker)
 	var failure *core.Error
@@ -172,7 +171,7 @@ func replacePrimaryJob(store *core.Store) http.HandlerFunc {
 			return
 		}
 		result, err := store.Mutate(r.Context(), scope, core.Mutation{Operation: "workers.primary-job", Target: worker, Key: key, Request: req}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-			if err := activePrimaryWorker(ctx, tx, scope.ProjectID, worker); err != nil {
+			if err := primaryWorker(ctx, tx, scope.ProjectID, worker); err != nil {
 				return nil, err
 			}
 			current, err := readPrimaryJob(ctx, tx, scope.ProjectID, worker)
