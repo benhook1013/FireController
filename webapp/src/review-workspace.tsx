@@ -420,17 +420,26 @@ function ReviewObservationBadge({ value }: { value: ReviewPullSummary['observati
     value.state === 'retrying' &&
     value.error === 'external_hosted_identity_unproven' &&
     value.hosted_error === value.error;
+  const localChecks: Record<string, [string, string]> = {
+    controller_timeout: ['Controller: Timed out', 'FireController reached its check deadline for this PR.'],
+    controller_canceled: ['Controller: Check canceled', 'FireController canceled this PR’s check.'],
+    controller_overloaded: ['Controller: Busy', 'FireController could not complete the local check for this PR.'],
+    controller_unavailable: ['Controller: Check unavailable', 'FireController could not read local state for this PR.'],
+  };
+  const local = localChecks[value.error ?? ''];
   const checked = value.last_success_at ? `Last successful PR check: ${time(value.last_success_at)}.` : '';
   const reasons: Record<string, string> = {
     provider_unavailable: 'Couldn’t read GitHub.',
     provider_rate_limited: 'GitHub’s request limit was reached.',
     ci_refresh_unavailable: 'Couldn’t refresh CI.',
   };
-  const reason = hostedOnly ? 'See CodeRabbit on GitHub for the full review history.' : reasons[value.error ?? ''];
+  const reason = hostedOnly
+    ? 'See CodeRabbit on GitHub for the full review history.'
+    : (local?.[1] ?? reasons[value.error ?? '']);
   const title = [reason, checked].filter(Boolean).join(' ') || undefined;
   return (
     <span className="badge neutral" title={title}>
-      {hostedOnly ? 'Hosted history: Incomplete' : `GitHub: ${reviewLabel(value.state)}`}
+      {hostedOnly ? 'Hosted history: Incomplete' : (local?.[0] ?? `GitHub: ${reviewLabel(value.state)}`)}
     </span>
   );
 }

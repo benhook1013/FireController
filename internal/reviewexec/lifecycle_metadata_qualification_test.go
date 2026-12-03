@@ -36,7 +36,7 @@ func TestLifecycleMetadataQualificationPreservesOrdinaryPublication(t *testing.T
 			r := &metadataQualificationReader{t: t, supported: mode != "unsupported", sourceCITestReader: &sourceCITestReader{refreshTestReader: refreshTestReader{pull: func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
 				ordinary++
 				if mode == "ordinary_limit" {
-					return reviewprovider.Pull{}, &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 17}
+					return reviewprovider.Pull{}, &reviewprovider.Error{Code: "provider_rate_limited", Status: 429, RetryAfterSeconds: 17}
 				}
 				return lifecyclePull(n), nil
 			}}}}
@@ -56,7 +56,7 @@ func TestLifecycleMetadataQualificationPreservesOrdinaryPublication(t *testing.T
 					s.due[key] = d
 				}
 				if mode == "probe_limit" {
-					return result, &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 17}
+					return result, &reviewprovider.Error{Code: "provider_rate_limited", Status: 429, RetryAfterSeconds: 17}
 				}
 				if mode == "cancel" {
 					cancel()

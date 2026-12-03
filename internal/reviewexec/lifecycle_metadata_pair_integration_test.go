@@ -118,9 +118,16 @@ func TestLifecycleMetadataPairActualProviderPublication(t *testing.T) {
 					}
 					continue
 				}
-				if mode == "rate_limit" || mode == "canceled" {
+				if mode == "rate_limit" {
 					if !d.next.IsZero() || !d.checkedAt.IsZero() {
-						t.Fatal("failure changed per-target due", d)
+						t.Fatal("account refusal changed per-target due", d)
+					}
+					continue
+				}
+				if mode == "canceled" {
+					if d.lastErrorCode != "controller_canceled" || !d.next.Equal(clock.Now().Add(time.Minute)) ||
+						!d.successAt.IsZero() || !d.ci.IsZero() || !s.accounts[first.account].until.IsZero() {
+						t.Fatal("cancellation lost its local diagnostic or changed shared backoff", d)
 					}
 					continue
 				}

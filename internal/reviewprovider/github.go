@@ -330,10 +330,15 @@ func (g *GitHub) requestJSON(ctx context.Context, method, path string, query url
 	if g.token != "" {
 		request.Header.Set("Authorization", "Bearer "+g.token)
 	}
-	response, err := g.httpClient.Do(request)
+	requestCtx, finish, err := beginGitHubRead(ctx, path, time.Now(), g.httpClient.Timeout)
+	if err != nil {
+		return err
+	}
+	defer finish(nil)
+	response, err := doGitHubRead(g.httpClient, request, requestCtx)
 	g.quota.observe(ctx, time.Now(), path, response, false, false)
 	if err != nil {
-		return providerTransportError(ctx, err, method == http.MethodPost)
+		return providerTransportError(requestCtx, err, method == http.MethodPost)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != expectedStatus {
@@ -344,7 +349,7 @@ func (g *GitHub) requestJSON(ctx context.Context, method, path string, query url
 		return invalidResponse(method == http.MethodPost, response.StatusCode)
 	}
 	if err != nil {
-		return providerTransportError(ctx, err, method == http.MethodPost)
+		return providerTransportError(requestCtx, err, method == http.MethodPost)
 	}
 	if err := decodeProviderJSON(data, dst); err != nil {
 		return invalidResponse(method == http.MethodPost, response.StatusCode)
@@ -412,14 +417,15 @@ func (g *GitHub) requestBytes(ctx context.Context, method, path string, query ur
 }
 
 func (g *GitHub) requestBytesWithClient(ctx context.Context, client *http.Client, method, path string, query url.Values, body []byte) (_ []byte, _ http.Header, _ int, resultErr error) {
-	if ctx == nil || ctx.Err() != nil {
+	if ctx == nil {
 		return nil, nil, 0, providerTransportError(ctx, nil, false)
 	}
-	if g.readGate != nil {
-		if err := g.readGate(ctx); err != nil {
-			g.quota.observe(ctx, time.Now(), path, nil, false, true)
-			return nil, nil, 0, err
-		}
+	if ctx.Err() != nil {
+		_, _, err := beginGitHubRead(ctx, path, time.Now(), client.Timeout)
+		return nil, nil, 0, err
+	}
+	if err := g.checkSourceReadGate(ctx, path); err != nil {
+		return nil, nil, 0, err
 	}
 	if err := g.quota.primaryReadGate(time.Now(), method, path); err != nil {
 		g.quota.observe(ctx, time.Now(), path, nil, false, true)
@@ -449,11 +455,16 @@ func (g *GitHub) requestBytesWithClient(ctx context.Context, client *http.Client
 	started := time.Now()
 	defer func() { g.reportConditional(ctx, time.Now()) }()
 	phase := "headers"
+	requestCtx, finish, err := beginGitHubRead(ctx, path, started, client.Timeout)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer func() { finish(resultErr) }()
 	defer func() { g.quota.observeReadCompletion(ctx, time.Now(), path, started, phase, resultErr) }()
-	response, err := client.Do(request)
+	response, err := doGitHubRead(client, request, requestCtx)
 	g.quota.observe(ctx, time.Now(), path, response, conditional, false)
 	if err != nil {
-		return nil, nil, 0, providerTransportError(ctx, err, false)
+		return nil, nil, 0, providerTransportError(requestCtx, err, false)
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotModified {
@@ -475,7 +486,7 @@ func (g *GitHub) requestBytesWithClient(ctx context.Context, client *http.Client
 		return nil, nil, 0, invalidResponse(false, response.StatusCode)
 	}
 	if err != nil {
-		return nil, nil, 0, providerTransportError(ctx, err, false)
+		return nil, nil, 0, providerTransportError(requestCtx, err, false)
 	}
 	g.rememberConditional(request, response, data)
 	return data, response.Header.Clone(), response.StatusCode, nil
@@ -487,6 +498,7 @@ func providerTransportError(ctx context.Context, err error, unknown bool) *Error
 	failure := providerError("provider_unavailable", "The provider request failed.", 0, 0, unknown)
 	if ctx != nil {
 		failure.cause = ctx.Err()
+		failure.requestDeadline = errors.Is(context.Cause(ctx), githubDispatchDeadline)
 	}
 	failure.transport = ctx != nil && failure.cause == nil && err != nil
 	switch {

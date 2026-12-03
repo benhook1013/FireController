@@ -157,7 +157,7 @@ func TestLifecycleLanesShareCooldownAndMergeHealthFields(t *testing.T) {
 	if err != nil || enrichment == nil {
 		t.Fatal(enrichment, err)
 	}
-	s.finish(*metadata, "open", "", false, false, &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 120})
+	s.finish(*metadata, "open", "", false, false, &reviewprovider.Error{Code: "provider_rate_limited", Status: 429, RetryAfterSeconds: 120})
 	s.finish(*enrichment, "open", strings.Repeat("a", 40), false, true, nil)
 	for _, account := range s.accounts {
 		if account.until != clock.Now().Add(2*time.Minute) || account.lastErrorCode != "provider_rate_limited" {

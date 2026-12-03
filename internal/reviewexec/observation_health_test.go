@@ -2,7 +2,7 @@ package reviewexec
 
 import (
 	"context"
-	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +19,7 @@ func TestObservationHealthUnchangedPollFailureRecoveryAndRestart(t *testing.T) {
 	fail := false
 	r := &sourceCITestReader{refreshTestReader: refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) {
 		if fail {
-			return reviewprovider.Pull{}, errors.New("PRIVATE provider failure")
+			return reviewprovider.Pull{}, &reviewprovider.Error{Code: "provider_unavailable", Status: http.StatusServiceUnavailable, Message: "PRIVATE provider failure"}
 		}
 		return pull, nil
 	}}}
@@ -109,7 +109,7 @@ func TestObservationHealthSeparatesCIHostedFailureAndSkippedCollection(t *testin
 		}
 	}
 	clock.Add(5 * time.Minute)
-	ciErr = &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 120}
+	ciErr = &reviewprovider.Error{Code: "provider_rate_limited", Status: http.StatusTooManyRequests, RetryAfterSeconds: 120}
 	lifecycleTick(t, f, s, r)
 	limited := read()
 	if limited.CIError != "ci_provider_rate_limited" || limited.HostedCheckedAt != first.HostedCheckedAt || limited.HostedError != first.HostedError || r.archiveCalls != 1 {
@@ -131,8 +131,13 @@ func TestObservationHealthSeparatesCIHostedFailureAndSkippedCollection(t *testin
 			t.Fatal("malformed Hosted inventory delayed unrelated account targets", account)
 		}
 	}
-	if delay := lifecycleProviderDelay(&reviewprovider.Error{Code: "provider_invalid_response", RetryAfterSeconds: 120}, 0); delay != 2*time.Minute {
-		t.Fatal("explicit provider cooldown ignored", delay)
+	failure := &reviewprovider.Error{Code: "provider_invalid_response", Status: http.StatusOK, RetryAfterSeconds: 120}
+	if delay := lifecycleProviderDelay(failure, 0); delay != 0 {
+		t.Fatal("malformed successful response imposed a provider cooldown", delay)
+	}
+	failure.Status = http.StatusServiceUnavailable
+	if delay := lifecycleProviderDelay(failure, 0); delay != 2*time.Minute {
+		t.Fatal("retry hint from an HTTP failure did not bound provider cooldown", delay)
 	}
 }
 
@@ -164,7 +169,7 @@ func TestObservationHealthEnrichmentPreCollectionFailurePreservesMetadataEvidenc
 	metadata := read()
 	clock.Add(5 * time.Second)
 	r.repository = func(context.Context, int64) (reviewprovider.Repository, error) {
-		return reviewprovider.Repository{}, &reviewprovider.Error{Code: "provider_unavailable", Message: "PRIVATE provider details"}
+		return reviewprovider.Repository{}, &reviewprovider.Error{Code: "provider_unavailable", Status: http.StatusServiceUnavailable, Message: "PRIVATE provider details"}
 	}
 	tick(lifecycleEnrichment)
 	failed := read()

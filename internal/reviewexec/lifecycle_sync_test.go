@@ -231,7 +231,7 @@ func TestLifecycleSyncCIUnknownNotRequiredAndComparisonChanges(t *testing.T) {
 func TestLifecycleSyncAccountCooldownAndConfigurationRetirementHolds(t *testing.T) {
 	f, s, clock := lifecycleFixture(t)
 	r := &refreshTestReader{repository: func(context.Context, int64) (reviewprovider.Repository, error) {
-		return reviewprovider.Repository{}, &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 120}
+		return reviewprovider.Repository{}, &reviewprovider.Error{Code: "provider_rate_limited", Status: 429, RetryAfterSeconds: 120}
 	}, pull: func(context.Context, string, int64) (reviewprovider.Pull, error) { return lifecyclePull(2), nil }}
 	lifecycleTick(t, f, s, r)
 	clock.Add(time.Minute)
@@ -257,7 +257,7 @@ func TestLifecycleSyncAccountCooldownAndConfigurationRetirementHolds(t *testing.
 	if r.calls.Load() != before {
 		t.Fatal("retired target fetched")
 	}
-	if delay := lifecycleProviderDelay(&reviewprovider.Error{RetryAfterSeconds: 1 << 62}, time.Minute); delay != 24*time.Hour {
+	if delay := lifecycleProviderDelay(&reviewprovider.Error{Status: 429, RetryAfterSeconds: 1 << 62}, time.Minute); delay != 24*time.Hour {
 		t.Fatal("unbounded retry", delay)
 	}
 }

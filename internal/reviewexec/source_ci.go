@@ -128,10 +128,11 @@ func sourceCIErrorReason(ctx context.Context, err error) string {
 }
 
 func sourceCIErrorClass(ctx context.Context, err error) string {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+	providerFailure := reviewprovider.GitHubBackoffEligible(err)
+	if reviewprovider.IsGitHubRequestDeadline(err) || errors.Is(err, context.DeadlineExceeded) || !providerFailure && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return "ci_collection_deadline"
 	}
-	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || !providerFailure && errors.Is(ctx.Err(), context.Canceled) {
 		return "ci_collection_canceled"
 	}
 	var failure *reviewprovider.Error

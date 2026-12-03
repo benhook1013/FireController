@@ -128,7 +128,7 @@ func (e *Engine) observeMetadataCohort(ctx context.Context, first lifecycleTarge
 	// normal failed-observation cadence, account errors use ordinary cooldown.
 	for _, row := range rows {
 		if row.Err != nil {
-			if lifecycleInventoryInconclusive(row.Err) {
+			if !reviewprovider.GitHubBackoffEligible(row.Err) {
 				// Malformed evidence is not an account outage. Record an ordinary
 				// failed observation for each member so it cannot hot-loop while
 				// preserving source success and any later hint generation.

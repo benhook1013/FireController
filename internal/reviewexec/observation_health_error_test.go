@@ -70,8 +70,12 @@ func TestObservationHealthSanitizesProviderCodesForTypedQueue(t *testing.T) {
 				f, s, clock := lifecycleFixture(t)
 				f.e.lifecycleSchedule = s
 				f.e.lifecycleRunning.Store(true)
+				status := http.StatusServiceUnavailable
+				if code == "provider_rate_limited" {
+					status = http.StatusTooManyRequests
+				}
 				r := &sourceCITestReader{refreshTestReader: refreshTestReader{repository: func(context.Context, int64) (reviewprovider.Repository, error) {
-					return reviewprovider.Repository{}, fmt.Errorf("wrapped: %w", &reviewprovider.Error{Code: code, RetryAfterSeconds: 120})
+					return reviewprovider.Repository{}, fmt.Errorf("wrapped: %w", &reviewprovider.Error{Code: code, Status: status, RetryAfterSeconds: 120})
 				}}}
 				target, err := f.e.claimLifecycleLane(t.Context(), map[string]TargetReader{"test-capability": r}, s, lane)
 				if err != nil || target == nil {

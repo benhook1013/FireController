@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"net/http"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -187,7 +186,7 @@ func (e *Engine) SourceReadGate(ctx context.Context, group string) error {
 	var timingState string
 	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		retry, err = sourceGroupRetry(ctx, tx, group)
+		retry, err = sourceGroupRetry(ctx, tx, group, e.sampleExecutionTime())
 		if err == nil && retry != nil {
 			timingState, err = sourceRetryTimingState(ctx, tx, retry.AttemptID)
 		}
@@ -201,23 +200,28 @@ func (e *Engine) SourceReadGate(ctx context.Context, group string) error {
 		if timingState == "conservative" {
 			timing.State, timing.NotBefore = "unknown", time.Time{}
 		}
-		return &reviewprovider.Error{Code: "provider_rate_limited", Message: "Source reads are waiting for a retained retry deadline; availability is not established.", Status: http.StatusTooManyRequests, RetryTiming: timing}
+		return reviewprovider.RetainedGitHubRateLimit("Source reads are waiting for a retained retry deadline; availability is not established.", 0, timing)
 	}
 	return nil
 }
 
-func sourceGroupRetry(ctx context.Context, q EvidenceQuery, group string) (*SourceRetry, error) {
+func sourceGroupRetry(ctx context.Context, q EvidenceQuery, group string, now time.Time) (*SourceRetry, error) {
 	present, err := sourceRetriesPresent(ctx, q)
 	if err != nil || !present {
 		return nil, err
 	}
-	var project, id string
-	err = q.QueryRowContext(ctx, `SELECT o.project_id,o.id FROM review_source_retries r JOIN review_operations o ON o.id=r.operation_id WHERE r.source_group=? ORDER BY `+sourceRetryOrder+` LIMIT 1`, group).Scan(&project, &id)
+	var project, id, latestDeadline string
+	err = q.QueryRowContext(ctx, `SELECT o.project_id,o.id,r.retry_not_before FROM review_source_retries r JOIN review_operations o ON o.id=r.operation_id WHERE r.source_group=? ORDER BY `+sourceRetryOrder+` LIMIT 1`, group).Scan(&project, &id, &latestDeadline)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	// An expired group floor cannot inhibit reads. Only a potentially active
+	// floor needs to join and validate its operation and attempt history.
+	if deadline, valid := attemptRecordedTime(latestDeadline); valid && !now.Before(deadline) {
+		return nil, nil
 	}
 	o, err := readOperationBase(ctx, q, project, id)
 	if err != nil {
@@ -234,7 +238,7 @@ func (e *Engine) sourceCandidateDue(ctx context.Context, q EvidenceQuery, o Oper
 	if group == "" {
 		return true, nil
 	}
-	retry, err := sourceGroupRetry(ctx, q, group)
+	retry, err := sourceGroupRetry(ctx, q, group, e.sampleExecutionTime())
 	if err != nil {
 		return false, err
 	}

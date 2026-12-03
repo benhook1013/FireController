@@ -93,9 +93,9 @@ func TestLifecycleCIObservationDiagnostics(t *testing.T) {
 				case "future-time":
 					o.ObservedAt = o.ObservedAt.Add(time.Minute)
 				case "provider-error":
-					return reviewprovider.CIObservation{}, &reviewprovider.Error{Code: "provider_unavailable"}
+					return reviewprovider.CIObservation{}, &reviewprovider.Error{Code: "provider_unavailable", Status: 502}
 				case "provider-unauthorized":
-					return reviewprovider.CIObservation{}, &reviewprovider.Error{Code: "provider_unauthorized"}
+					return reviewprovider.CIObservation{}, &reviewprovider.Error{Code: "provider_unauthorized", Status: 403}
 				case "provider-timeout":
 					return reviewprovider.CIObservation{}, &reviewprovider.Error{Code: "provider_unavailable", Status: 408}
 				case "unproven":
@@ -132,7 +132,7 @@ func TestLifecycleCIObservationDiagnostics(t *testing.T) {
 			case "missing-reader":
 				wantReason = "ci_gate_reader_unavailable"
 			case "provider-error":
-				wantReason = "ci_provider_unavailable"
+				wantReason = "ci_provider_server_error"
 			case "provider-unauthorized":
 				wantReason = "ci_provider_unauthorized"
 			case "provider-timeout":
@@ -162,7 +162,7 @@ func TestLifecycleCIObservationDiagnostics(t *testing.T) {
 				}
 			}
 			for _, account := range s.accounts {
-				if mode == "provider-error" || mode == "provider-unauthorized" || mode == "provider-timeout" {
+				if mode == "provider-error" || mode == "provider-unauthorized" {
 					if account.backoff <= 0 {
 						t.Fatal("lost genuine provider backoff")
 					}

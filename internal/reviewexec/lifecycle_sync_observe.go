@@ -39,6 +39,9 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 			// this PR's display metadata, never arbitrary history corruption.
 			published = false
 		}
+		if providerErr == nil && lifecycleLocalErrorCode(result) != "" {
+			providerErr = result
+		}
 		s.finish(target, state, head, ciCollected, published, providerErr)
 		if target.ciPreparedBatch {
 			outcome := batchDiscardedMember
@@ -173,6 +176,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 		ciReason = "ci_reader_unavailable"
 		target.due.ciGateRef, target.due.ciGateState = "", ""
 		ciCtx, ciCancel := context.WithTimeout(ctx, reviewprovider.CIObservationTimeout)
+		ciCtx = reviewprovider.WithGitHubDispatchBudget(ciCtx, ctx)
 		observation, reason, readErr := observeLifecycleCIGateWithCohort(ciCtx, target.reader, plan, target.cohort)
 		if readErr != nil {
 			providerErr = readErr

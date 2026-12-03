@@ -16,12 +16,33 @@ func lifecycleErrorCode(err error) string {
 	if err == nil {
 		return ""
 	}
+	if code := lifecycleLocalErrorCode(err); code != "" {
+		return code
+	}
 	var failure *reviewprovider.Error
 	if errors.As(err, &failure) && identifier.MatchString(failure.Code) {
 		return failure.Code
 	}
 	return "provider_unavailable"
 }
+func lifecycleLocalErrorCode(err error) string {
+	var local *core.Error
+	switch {
+	case reviewprovider.IsGitHubRequestDeadline(err), errors.Is(err, context.DeadlineExceeded):
+		return "controller_timeout"
+	case errors.Is(err, context.Canceled):
+		return "controller_canceled"
+	case errors.As(err, &local):
+		switch local.Code {
+		case "overloaded", "local_planning_overloaded":
+			return "controller_overloaded"
+		case "storage_unavailable":
+			return "controller_unavailable"
+		}
+	}
+	return ""
+}
+
 func observationTime(at time.Time) string {
 	if at.IsZero() {
 		return ""

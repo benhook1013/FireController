@@ -22,7 +22,7 @@ func (g *GitHub) suiteCountPage(ctx context.Context, body []byte) ([]byte, http.
 // metadata selects a fixed diagnostic kind and a smaller body bound. Both kinds
 // share the credential quota reset floor, source read gate and transport policy.
 func (g *GitHub) boundedWitnessGraphQLPage(ctx context.Context, body []byte, metadata bool) (_ []byte, _ http.Header, _ int, resultErr error) {
-	if ctx == nil || ctx.Err() != nil {
+	if ctx == nil {
 		return nil, nil, 0, providerTransportError(ctx, nil, false)
 	}
 	if metadata {
@@ -30,11 +30,12 @@ func (g *GitHub) boundedWitnessGraphQLPage(ctx context.Context, body []byte, met
 	} else {
 		ctx = context.WithValue(ctx, suiteQueryMetricsKey{}, true)
 	}
-	if g.readGate != nil {
-		if err := g.readGate(ctx); err != nil {
-			g.quota.observe(ctx, time.Now(), "/graphql", nil, false, true)
-			return nil, nil, 0, err
-		}
+	if ctx.Err() != nil {
+		_, _, err := beginGitHubRead(ctx, "/graphql", time.Now(), g.httpClient.Timeout)
+		return nil, nil, 0, err
+	}
+	if err := g.checkSourceReadGate(ctx, "/graphql"); err != nil {
+		return nil, nil, 0, err
 	}
 	if err := g.quota.suiteGraphQLReadGate(time.Now()); err != nil {
 		g.quota.observe(ctx, time.Now(), "/graphql", nil, false, true)
@@ -52,9 +53,14 @@ func (g *GitHub) boundedWitnessGraphQLPage(ctx context.Context, body []byte, met
 		request.Header.Set("Authorization", "Bearer "+g.token)
 	}
 	started := time.Now()
+	requestCtx, finish, err := beginGitHubRead(ctx, "/graphql", started, g.httpClient.Timeout)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer func() { finish(resultErr) }()
 	phase := "headers"
 	defer func() { g.quota.observeReadCompletion(ctx, time.Now(), "/graphql", started, phase, resultErr) }()
-	response, err := g.httpClient.Do(request)
+	response, err := doGitHubRead(g.httpClient, request, requestCtx)
 	g.quota.observe(ctx, time.Now(), "/graphql", response, false, false)
 	var costHeader http.Header
 	var costBody []byte
@@ -63,7 +69,7 @@ func (g *GitHub) boundedWitnessGraphQLPage(ctx context.Context, body []byte, met
 	}
 	defer func() { g.quota.observeSuiteQueryCost(ctx, costHeader, costBody) }()
 	if err != nil {
-		return nil, nil, 0, providerTransportError(ctx, err, false)
+		return nil, nil, 0, providerTransportError(requestCtx, err, false)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
@@ -84,7 +90,7 @@ func (g *GitHub) boundedWitnessGraphQLPage(ctx context.Context, body []byte, met
 		return nil, nil, 0, invalidResponse(false, response.StatusCode)
 	}
 	if err != nil {
-		return nil, nil, 0, providerTransportError(ctx, err, false)
+		return nil, nil, 0, providerTransportError(requestCtx, err, false)
 	}
 	costBody = data
 	return data, response.Header.Clone(), response.StatusCode, nil
@@ -106,7 +112,7 @@ func (q *GitHubQuota) suiteGraphQLReadGate(now time.Time) error {
 	local := floor
 	local.ObservedAt = now.UTC()
 	seconds := int64((floor.NotBefore.Sub(now) + time.Second - 1) / time.Second)
-	return &Error{Code: "provider_rate_limited", Message: "Local observation of a retained bounded GraphQL reset floor; no provider request or availability is established.", Status: http.StatusTooManyRequests, RetryAfterSeconds: seconds, RetryTiming: local, retryDirected: true}
+	return RetainedGitHubRateLimit("Local observation of a retained bounded GraphQL reset floor; no provider request or availability is established.", seconds, local)
 }
 
 // This is an outcome-only hook: it never adds requests, target observations or

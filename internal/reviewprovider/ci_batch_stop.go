@@ -2,7 +2,6 @@ package reviewprovider
 
 import (
 	"context"
-	"errors"
 	"sync"
 )
 
@@ -22,14 +21,10 @@ type ciBatchStop struct {
 	cancel context.CancelFunc
 }
 
-// Mirrors lifecycleInventoryInconclusive. Default provider calls have no scope.
+// Default provider calls have no batch scope.
 func noteCIBatchFailure(ctx context.Context, err error) {
 	s, _ := ctx.Value(ciBatchStopKey{}).(*ciBatchStop)
-	if s == nil || err == nil {
-		return
-	}
-	var failure *Error
-	if errors.As(err, &failure) && (failure.Code == "provider_invalid_response" || failure.Code == "external_hosted_identity_unproven") && failure.RetryAfterSeconds <= 0 {
+	if s == nil || !GitHubBackoffEligible(err) {
 		return
 	}
 	s.mu.Lock()

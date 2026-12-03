@@ -2,6 +2,7 @@ package reviewprovider
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -55,6 +56,24 @@ func (c *CIGateCohort) Close() {
 	}
 }
 
+func (c *CIGateCohort) memberContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, _ := c.ctx.Deadline()
+	member, cancel := context.WithDeadline(ctx, deadline)
+	forwardClose := func() {
+		// The member already knows the shared deadline. Only forward an
+		// explicit close as cancellation of an already dispatched read.
+		if errors.Is(c.ctx.Err(), context.Canceled) {
+			cancel()
+		}
+	}
+	stop := context.AfterFunc(c.ctx, forwardClose)
+	forwardClose()
+	return member, func() {
+		stop()
+		cancel()
+	}
+}
+
 // ObserveCIGate refuses late enrollment, repeated consumption and concurrent
 // use. The caller must use an ordinary independent collector for changed targets.
 func (c *CIGateCohort) ObserveCIGate(ctx context.Context, target CITarget, gateRef string) (CIObservation, error) {
@@ -67,15 +86,10 @@ func (c *CIGateCohort) ObserveCIGate(ctx context.Context, target CITarget, gateR
 		return CIObservation{}, invalidSelector()
 	}
 	c.members[target] = true
-	deadline, _ := c.ctx.Deadline()
-	readCtx, cancel := context.WithDeadline(ctx, deadline)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer func() { stop(); cancel() }()
-	if c.ctx.Err() != nil {
-		cancel()
-	}
+	readCtx, cancel := c.memberContext(ctx)
+	defer cancel()
 	if readCtx.Err() != nil {
-		return CIObservation{}, providerError("provider_unavailable", "The provider request was canceled.", 0, 0, false)
+		return CIObservation{}, providerTransportError(readCtx, nil, false)
 	}
 	if c.batched != nil {
 		row, exists := c.batched[target]

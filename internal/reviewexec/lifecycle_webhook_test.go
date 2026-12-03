@@ -190,7 +190,7 @@ func TestLifecycleWebhookKeepsCooldownAndRejectsUnavailableOrStaleCI(t *testing.
 	if err != nil || target == nil {
 		t.Fatal(target, err)
 	}
-	s.finish(*target, "open", "", false, false, &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 120})
+	s.finish(*target, "open", "", false, false, &reviewprovider.Error{Code: "provider_rate_limited", Status: 429, RetryAfterSeconds: 120})
 	hintLifecycle(t, f, hint)
 	clock.Add(5 * time.Second)
 	for _, lane := range []lifecycleLane{lifecycleMetadata, lifecycleEnrichment} {

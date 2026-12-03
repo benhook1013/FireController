@@ -112,6 +112,7 @@ func (e *Engine) observeLifecycleCohort(ctx context.Context, first lifecycleTarg
 	if eligible {
 		bounded, closeCohort := context.WithTimeout(ctx, reviewprovider.CIObservationTimeout)
 		defer closeCohort()
+		bounded = reviewprovider.WithGitHubDispatchBudget(bounded, ctx)
 		cohort, err := factory.NewCIGateCohort(bounded, members, gate)
 		if err == nil {
 			defer cohort.Close()
@@ -161,6 +162,12 @@ func (e *Engine) observeLifecycleCohort(ctx context.Context, first lifecycleTarg
 						return nil
 					}
 					s.batching.record(s.options.Now(), batchPrepareRefused)
+					if ctx.Err() == nil && lifecycleLocalErrorCode(err) != "" {
+						for _, target := range targets {
+							s.finish(target, target.comparison.state, "", false, false, err)
+						}
+						return nil
+					}
 					return err
 				}
 				s.batching.record(s.options.Now(), batchPrepared)
@@ -172,11 +179,17 @@ func (e *Engine) observeLifecycleCohort(ctx context.Context, first lifecycleTarg
 			}
 		}
 	}
-	for _, t := range targets {
+	for i, t := range targets {
 		s.mu.Lock()
 		cooling := s.options.Now().Before(s.accounts[t.account].until)
 		s.mu.Unlock()
-		if ctx.Err() != nil || cooling || cohortCtx != nil && cohortCtx.Err() != nil {
+		if ctx.Err() != nil || cooling {
+			return nil
+		}
+		if cohortCtx != nil && cohortCtx.Err() != nil {
+			for _, pending := range targets[i:] {
+				s.finish(pending, pending.comparison.state, "", false, false, cohortCtx.Err())
+			}
 			return nil
 		}
 		if err := e.observeLifecycle(ctx, t, s); err != nil {

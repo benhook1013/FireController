@@ -100,7 +100,7 @@ func TestLifecycleLocalValidationDoesNotCoolAccount(t *testing.T) {
 						case "repository-name":
 							repo.FullName = "invalid"
 						case "outage":
-							return repo, &reviewprovider.Error{Code: "provider_unavailable"}
+							return repo, &reviewprovider.Error{Code: "provider_unavailable", Status: 502}
 						}
 					}
 					return repo, nil

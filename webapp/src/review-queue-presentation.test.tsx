@@ -647,6 +647,18 @@ describe('truthful stored review presentation', () => {
     ).not.toContain('GitHub:');
   });
 
+  it.each([
+    ['controller_timeout', 'Controller: Timed out'],
+    ['controller_canceled', 'Controller: Check canceled'],
+    ['controller_overloaded', 'Controller: Busy'],
+    ['controller_unavailable', 'Controller: Check unavailable'],
+  ])('reports %s without suggesting a GitHub outage', (error, label) => {
+    const observation = { state: 'retrying' as const, error };
+    const html = markup(<ReviewPullFacts pull={{ ...pull(2), observation }} />);
+    expect(html).toContain(label);
+    expect(html).not.toContain('GitHub: Retrying');
+  });
+
   it('keeps the row front concise and places independent front markers beside channel headings', () => {
     const both = fronts();
     both.channels.push({ ...both.channels[0], channel: 'cli' });

@@ -51,7 +51,7 @@ func TestLifecycleUnpublishedEnrichmentDoesNotRepeatProviderReads(t *testing.T) 
 			case "inconclusive":
 				failure = &reviewprovider.Error{Code: "provider_invalid_response"}
 			case "throttled":
-				failure = &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 120}
+				failure = &reviewprovider.Error{Code: "provider_rate_limited", Status: 429, RetryAfterSeconds: 120}
 			}
 			before := calls
 			if !observe(lifecycleEnrichment) {

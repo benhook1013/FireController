@@ -59,23 +59,35 @@ func TestCIPreparedAccountFailureStopsPhysicalReads(t *testing.T) {
 }
 func TestCIBatchFailureScopeAndExemptions(t *testing.T) {
 	for _, tc := range []struct {
-		code  string
-		retry int64
+		name  string
+		cause error
 		stop  bool
-	}{{"provider_invalid_response", 0, false}, {"external_hosted_identity_unproven", 0, false}, {"provider_invalid_response", 1, true}, {"provider_unavailable", 0, true}, {"provider_observation_changed", 0, true}} {
-		t.Run(tc.code+fmt.Sprint(tc.retry), func(t *testing.T) {
+	}{
+		{"invalid", &Error{Code: "provider_invalid_response", RetryAfterSeconds: 1}, false},
+		{"unproven", &Error{Code: "external_hosted_identity_unproven"}, false},
+		{"unavailable", &Error{Code: "provider_unavailable"}, false},
+		{"observation_changed", &Error{Code: "provider_observation_changed"}, false},
+		{"deadline", context.DeadlineExceeded, false},
+		{"canceled", context.Canceled, false},
+		{"request_deadline", &Error{Code: "provider_unavailable", Status: 408, requestDeadline: true}, false},
+		{"retained_limit", RetainedGitHubRateLimit("retained", 120, RetryTimingEvidence{}), false},
+		{"rate_limit", &Error{Code: "provider_rate_limited", Status: 429, RetryAfterSeconds: 120}, true},
+		{"forbidden", &Error{Code: "provider_unauthorized", Status: 403}, true},
+		{"server_error", &Error{Code: "provider_unavailable", Status: 503}, true},
+		{"network_error", providerTransportError(t.Context(), io.EOF, false), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			s := &ciBatchStop{cancel: cancel}
 			ctx = context.WithValue(ctx, ciBatchStopKey{}, s)
-			cause := &Error{Code: tc.code, RetryAfterSeconds: tc.retry}
-			noteCIBatchFailure(ctx, cause)
+			noteCIBatchFailure(ctx, tc.cause)
 			if (ctx.Err() != nil) != tc.stop || (s.failure() != nil) != tc.stop {
 				t.Fatal("wrong exception")
 			}
 			if tc.stop {
 				noteCIBatchFailure(ctx, io.EOF)
-				if s.failure() != cause {
+				if s.failure() != tc.cause {
 					t.Fatal("first cause replaced")
 				}
 			}

@@ -19,13 +19,8 @@ func (c *CIGateCohort) PrepareBatched(ctx context.Context) error {
 			return invalidSelector()
 		}
 	}
-	deadline, _ := c.ctx.Deadline()
-	bounded, cancel := context.WithDeadline(ctx, deadline)
-	stop := context.AfterFunc(c.ctx, cancel)
-	defer func() { stop(); cancel() }()
-	if c.ctx.Err() != nil {
-		cancel()
-	}
+	bounded, cancel := c.memberContext(ctx)
+	defer cancel()
 	if bounded.Err() != nil {
 		return providerTransportError(bounded, bounded.Err(), false)
 	}

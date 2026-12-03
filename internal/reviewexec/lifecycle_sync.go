@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
@@ -440,35 +441,48 @@ func (e *Engine) claimLifecycleMember(ctx context.Context, readers map[string]Ta
 		}
 		var pins map[int64]reviews.SourceMetadataPin
 		var comparison lifecycleComparison
-		var frontierRefusal *core.Error
-		err = e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, hosted := readers[p.config.CapabilityID].(ExternalHostedReader)
+		checkFrontier := hosted && lane == lifecycleEnrichment && !(hinted && !ordinaryDue)
+		pin := func(ctx context.Context, tx *sql.Tx) error {
 			var err error
 			pins, err = reviews.PinSourceMetadata(ctx, tx, p.id, []int64{number})
 			if err == nil && len(pins) > 0 {
 				comparison, err = readLifecycleComparison(ctx, tx, p.id, number)
-				if _, ok := readers[p.config.CapabilityID].(ExternalHostedReader); err == nil && ok && lane == lifecycleEnrichment && !(hinted && !ordinaryDue) {
-					_, err = reviews.InitializeExternalHostedFrontier(ctx, tx, p.id, p.repository, number)
-					var refusal *core.Error
-					if errors.As(err, &refusal) && (refusal.Code == "observation_conflict" || refusal.Code == "validation_failed") {
-						frontierRefusal = refusal
-					}
-				}
+			}
+			return err
+		}
+		hostedRefusal := ""
+		refuseFrontier := func(err error) bool {
+			var failure *core.Error
+			if errors.As(err, &failure) && (failure.Code == "observation_conflict" || failure.Code == "validation_failed") {
+				hostedRefusal = failure.Code
+				return true
+			}
+			return false
+		}
+		var frontierReady bool
+		err = e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			if err := pin(ctx, tx); err != nil || len(pins) == 0 || !checkFrontier {
+				return err
+			}
+			var err error
+			frontierReady, err = reviews.ExternalHostedFrontierReady(ctx, tx, p.id, p.repository, number)
+			if refuseFrontier(err) {
+				return nil
 			}
 			return err
 		})
-		hostedRefusal := ""
-		if frontierRefusal != nil && errors.Is(err, frontierRefusal) {
-			// The frontier transaction rolled back. Re-pin the current comparison
-			// without Hosted initialization so independent CI remains available.
-			hostedRefusal = frontierRefusal.Code
-			err = e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
-				var err error
-				pins, err = reviews.PinSourceMetadata(ctx, tx, p.id, []int64{number})
-				if err == nil && len(pins) > 0 {
-					comparison, err = readLifecycleComparison(ctx, tx, p.id, number)
+		if err == nil && len(pins) > 0 && checkFrontier && !frontierReady && hostedRefusal == "" {
+			err = e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				if err := pin(ctx, tx); err != nil || len(pins) == 0 {
+					return err
 				}
+				_, err := reviews.InitializeExternalHostedFrontier(ctx, tx, p.id, p.repository, number)
 				return err
 			})
+			if refuseFrontier(err) {
+				err = e.readAdmission(ctx, pin)
+			}
 		}
 		if err != nil {
 			if ctx.Err() == nil && lifecycleStoredStateCode(err, p.id, number) != "" {
@@ -544,13 +558,8 @@ func (e *Engine) claimLifecycleMember(ctx context.Context, readers map[string]Ta
 	return nil, nil
 }
 
-func lifecycleInventoryInconclusive(err error) bool {
-	var failure *reviewprovider.Error
-	return errors.As(err, &failure) && (failure.Code == "external_hosted_identity_unproven" || failure.Code == "provider_invalid_response") && failure.RetryAfterSeconds <= 0
-}
-
 func lifecycleProviderDelay(err error, previous time.Duration) time.Duration {
-	if err == nil || lifecycleInventoryInconclusive(err) {
+	if !reviewprovider.GitHubBackoffEligible(err) {
 		return 0
 	}
 	delay := min(max(previous*2, 30*time.Second), 5*time.Minute)
@@ -595,6 +604,8 @@ func (s *lifecycleSchedule) finish(target lifecycleTarget, state, head string, c
 	} else {
 		if !target.ciOnly {
 			due.enrichmentNext = now.Add(interval)
+			due.enrichmentError = errorCode
+		} else if lifecycleLocalErrorCode(providerErr) != "" || published && ci && strings.HasPrefix(due.enrichmentError, "controller_") {
 			due.enrichmentError = errorCode
 		}
 		// Consume only the scheduler comparison that caused this claim,
@@ -642,24 +653,21 @@ func (s *lifecycleSchedule) finishAccountLocked(target lifecycleTarget, provider
 		delete(s.lanes[target.lane].accounts, target.account)
 	}
 	errorCode := lifecycleErrorCode(providerErr)
-	if lifecycleInventoryInconclusive(providerErr) {
-		// Unsupported or malformed inventory is retried at this PR's normal cadence. It is
-		// not evidence that the provider account should stop serving other targets.
-		// An independently established provider cooldown still takes precedence.
-		if !now.Before(a.until) {
-			a.lastErrorCode = ""
-			a.backoff = 0
-			a.until = time.Time{}
-		}
-	} else if providerErr != nil {
+	if reviewprovider.GitHubBackoffEligible(providerErr) {
 		a.lastErrorCode = errorCode
 		a.backoff = lifecycleProviderDelay(providerErr, a.backoff)
 		a.until = maxObservationTime(a.until, now.Add(a.backoff))
 		delay = a.backoff
-	} else if !now.Before(a.until) {
-		a.lastErrorCode = ""
-		a.backoff = 0
-		a.until = time.Time{}
+		slog.Warn("GitHub observer account cooldown", "project_id", target.project, "pull", target.number,
+			"reason", errorCode, "delay_ms", delay.Milliseconds())
+	} else {
+		if code := lifecycleLocalErrorCode(providerErr); code != "" {
+			slog.Info("Controller observer check interrupted", "project_id", target.project, "pull", target.number,
+				"reason", code, "shared_cooldown_applied", false)
+		}
+		if !now.Before(a.until) {
+			a = lifecycleAccount{}
+		}
 	}
 	s.accounts[target.account] = a
 	return errorCode, delay

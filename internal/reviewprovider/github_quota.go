@@ -77,7 +77,7 @@ func (q *GitHubQuota) primaryReadGate(now time.Time, method, path string) error 
 	local := floor
 	local.ObservedAt = now.UTC()
 	seconds := int64((floor.NotBefore.Sub(now) + time.Second - 1) / time.Second)
-	return &Error{Code: "provider_rate_limited", Message: "Local observation of a retained GitHub primary-core reset floor; no provider request or availability is established.", Status: http.StatusTooManyRequests, RetryAfterSeconds: seconds, RetryTiming: local, retryDirected: true}
+	return RetainedGitHubRateLimit("Local observation of a retained GitHub primary-core reset floor; no provider request or availability is established.", seconds, local)
 }
 
 func githubEndpoint(path string) string {
