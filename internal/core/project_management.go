@@ -7,11 +7,15 @@ import (
 	"strconv"
 )
 
+const projectManageGrantColumnV1 = `can_manage INTEGER NOT NULL DEFAULT 0 CHECK(can_manage IN(0,1) AND (can_manage=0 OR (can_read=1 AND can_write=1)))`
+
+const projectManageGrantsTableV1 = `CREATE TABLE grants(credential_id TEXT NOT NULL REFERENCES credentials(id),project_id TEXT NOT NULL REFERENCES projects(id),can_read INTEGER NOT NULL CHECK(can_read IN(0,1)),can_write INTEGER NOT NULL CHECK(can_write IN(0,1)), ` + projectManageGrantColumnV1 + `,PRIMARY KEY(credential_id,project_id))`
+
 // Project management is an explicit grant alongside read/write, never an
 // instance-administrator credential or an automatic upgrade of existing writers.
 func (s *Store) ensureProjectManagement(ctx context.Context) error {
 	return s.EnsureSchemaWithCompatibility(ctx, "project_management", [][]string{{
-		`ALTER TABLE grants ADD COLUMN can_manage INTEGER NOT NULL DEFAULT 0 CHECK(can_manage IN(0,1) AND (can_manage=0 OR (can_read=1 AND can_write=1)))`,
+		`ALTER TABLE grants ADD COLUMN ` + projectManageGrantColumnV1,
 	}}, checkAdministrationVersions, nil)
 }
 
@@ -35,17 +39,18 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
 			return Fail("schema_unsupported", "A domain schema is newer than this service; use a compatible binary.", 500)
 		}
 	}
-	// Do not advance the companion domain when an existing management stamp
-	// no longer has the column installed by its migration.
-	var missingManagementColumn bool
+	// Check the installed table definition, not just column presence. The
+	// startup and backup paths accept the same shipped v1 layout.
+	var validManagementLayout bool
 	err := conn.QueryRowContext(ctx, `SELECT
-        EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_management')
-        AND NOT EXISTS(SELECT 1 FROM pragma_table_xinfo('grants') WHERE name='can_manage' AND hidden=0)`).Scan(&missingManagementColumn)
+        NOT EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_management')
+        OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grants'
+          AND length(CAST(sql AS BLOB))<=16384 AND sql=?)`, projectManageGrantsTableV1).Scan(&validManagementLayout)
 	if err != nil {
 		return storageError(err)
 	}
-	if missingManagementColumn {
-		return Fail("schema_invalid", "The project management schema is missing.", 500)
+	if !validManagementLayout {
+		return Fail("schema_invalid", "The project management schema layout is invalid.", 500)
 	}
 	// A version stamp is insufficient when the retirement table has been
 	// omitted or replaced. Keep runtime startup aligned with backup validation.

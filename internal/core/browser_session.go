@@ -103,7 +103,11 @@ func (s *Store) CreateBrowserSessionWithOptions(r *http.Request, id string, allo
 	if len(r.Header.Values("X-FC-Instance")) != 1 {
 		return BrowserSession{}, nil, Fail("validation_failed", "Provide one expected instance identity.", 400)
 	}
-	scope, err := s.Scope(r, "read")
+	// Session creation is navigation: reads resolve the public alias and
+	// the resulting cookie binds the canonical project, never the alias.
+	readRequest := r.Clone(r.Context())
+	readRequest.Method = http.MethodGet
+	scope, err := s.Scope(readRequest, "read")
 	if err != nil {
 		return BrowserSession{}, nil, err
 	}
@@ -303,7 +307,7 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 			return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session permits only its project reads.", 403)
 		}
 		project = claims.ProjectID
-	} else if resolved, resolveErr := s.ResolveProjectID(r.Context(), project); resolveErr != nil {
+	} else if resolved, resolveErr := s.resolveRequestProjectID(r, project); resolveErr != nil {
 		return Scope{}, browserSessionClaims{}, resolveErr
 	} else {
 		project = resolved

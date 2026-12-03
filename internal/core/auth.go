@@ -140,7 +140,7 @@ func (s *Store) authenticate(r *http.Request) (Scope, error) {
 	if len(r.Header.Values("X-FC-Worker")) > 1 || len(scope.WorkerID) > 128 {
 		return Scope{}, Fail("validation_failed", "Select at most one valid worker identity.", 400)
 	}
-	if scope.ProjectID, err = s.ResolveProjectID(r.Context(), scope.ProjectID); err != nil {
+	if scope.ProjectID, err = s.resolveRequestProjectID(r, scope.ProjectID); err != nil {
 		return Scope{}, err
 	}
 	return scope, nil
