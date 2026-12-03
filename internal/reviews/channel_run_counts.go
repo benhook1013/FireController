@@ -75,17 +75,51 @@ const legacyChannelRunCountAggregate = `SELECT coalesce(sum(v.channel='hosted'),
  CROSS JOIN review_run_versions v ON v.project_id=m.project_id AND v.id=m.id AND v.version_revision=m.version_revision AND v.pull_number=m.pull_number
  WHERE r.project_id=t.project_id AND r.pull_number=t.pull_number`
 
-// Schema ten changes only derived cache meaning, not retained run records.
+// Schema twelve changes only derived cache meaning, not retained run records.
 const channelRunCountAggregate = legacyChannelRunCountAggregate + " AND v.outcome='completed'"
 
 func completedChannelRunCountsMigrationSQL() []string {
 	return []string{"UPDATE review_current_totals AS t SET (" + channelRunCountColumns + ")=(" + channelRunCountAggregate + ")"}
 }
-func channelRunCountAggregateForVersion(version int) string {
-	if version < 10 {
-		return legacyChannelRunCountAggregate
+
+// Versions ten and eleven overlap across two released migration lineages.
+// The discovery frontier distinguished integrated v10 from main v10; the
+// Delivery-aware pull view distinguished integrated v11 from review-slice v11.
+// Never infer counter semantics from the cached values being validated.
+func completedChannelCountsForSchema(ctx context.Context, q HistoryQuery, version int) (bool, error) {
+	switch version {
+	case 10:
+		var table, index string
+		if err := q.QueryRowContext(ctx, `SELECT
+			coalesce((SELECT sql FROM sqlite_schema WHERE name='review_hosted_discovery_state' AND type='table'),''),
+			coalesce((SELECT sql FROM sqlite_schema WHERE name='review_run_versions_external_source' AND type='index'),'')`).Scan(&table, &index); err != nil {
+			return false, err
+		}
+		if table == "" && index == "" {
+			return true, nil
+		}
+		definitions := ExternalHostedSchemaSQL()
+		if reviewSchemaDefinition(table) != reviewSchemaDefinition(definitions[0]) ||
+			reviewSchemaDefinition(index) != reviewSchemaDefinition(definitions[1]) {
+			return false, historyInconsistent()
+		}
+		return false, nil
+	case 11:
+		var view string
+		if err := q.QueryRowContext(ctx, `SELECT coalesce((SELECT sql FROM sqlite_schema WHERE name='review_pulls' AND type='view'),'')`).Scan(&view); err != nil {
+			return false, err
+		}
+		switch reviewSchemaDefinition(view) {
+		case reviewSchemaDefinition(HistoryReadViewSQLV10()["review_pulls"]):
+			return true, nil
+		case reviewSchemaDefinition(HistoryReadViewSQLV12()["review_pulls"]):
+			return false, nil
+		default:
+			return false, historyInconsistent()
+		}
+	default:
+		return version >= 12, nil
 	}
-	return channelRunCountAggregate
 }
 
 func backfillChannelRunCounts(ctx context.Context, q currentSummarySQL) error {
@@ -96,17 +130,28 @@ func backfillChannelRunCounts(ctx context.Context, q currentSummarySQL) error {
 	if version < 9 {
 		return nil
 	}
-	_, err := q.ExecContext(ctx, "UPDATE review_current_totals AS t SET ("+channelRunCountColumns+")=("+channelRunCountAggregateForVersion(version)+")")
+	completedOnly, err := completedChannelCountsForSchema(ctx, q, version)
+	if err != nil {
+		return err
+	}
+	aggregate := legacyChannelRunCountAggregate
+	if completedOnly {
+		aggregate = channelRunCountAggregate
+	}
+	_, err = q.ExecContext(ctx, "UPDATE review_current_totals AS t SET ("+channelRunCountColumns+")=("+aggregate+")")
 	return err
 }
 func validateChannelRunCounts(ctx context.Context, q HistoryQuery, version int) error {
-	aggregate := channelRunCountAggregateForVersion(version)
-	comparison := "<"
-	if version < 10 {
-		comparison = "!="
+	completedOnly, err := completedChannelCountsForSchema(ctx, q, version)
+	if err != nil {
+		return err
+	}
+	aggregate, comparison := legacyChannelRunCountAggregate, "!="
+	if completedOnly {
+		aggregate, comparison = channelRunCountAggregate, "<"
 	}
 	var bad bool
-	err := q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM review_current_totals t WHERE typeof(hosted_run_count)!='integer' OR typeof(cli_run_count)!='integer' OR typeof(subagent_run_count)!='integer' OR typeof(manual_run_count)!='integer' OR hosted_run_count<0 OR cli_run_count<0 OR subagent_run_count<0 OR manual_run_count<0 OR run_count"+comparison+"hosted_run_count+cli_run_count+subagent_run_count+manual_run_count OR ("+channelRunCountColumns+")!=("+aggregate+"))").Scan(&bad)
+	err = q.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM review_current_totals t WHERE typeof(hosted_run_count)!='integer' OR typeof(cli_run_count)!='integer' OR typeof(subagent_run_count)!='integer' OR typeof(manual_run_count)!='integer' OR hosted_run_count<0 OR cli_run_count<0 OR subagent_run_count<0 OR manual_run_count<0 OR run_count"+comparison+"hosted_run_count+cli_run_count+subagent_run_count+manual_run_count OR ("+channelRunCountColumns+")!=("+aggregate+"))").Scan(&bad)
 	if err != nil {
 		return err
 	}
