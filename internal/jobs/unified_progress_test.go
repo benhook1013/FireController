@@ -64,7 +64,8 @@ func TestUnifiedProgressPartialClearNoopReplayAndSingleJobRevision(t *testing.T)
 	first := a.callWorker("PATCH", base, token, worker, "one-working-write", req)
 	progressOK(t, first, 200)
 	current := readWorking(t, a, base, token)
-	if current.Revision != 2 || current.Status != "blocked" || current.WorkerID != worker || current.Progress.Next != "continue" || current.Progress.Summary != "  Current <literal> 雪\n" {
+	if current.Revision != 2 || current.Status != "blocked" || current.WorkerID != worker || current.Progress.Next != "continue" || current.Progress.Summary != "  Current <literal> 雪\n" ||
+		current.Progress.Blocker != "waiting" || !reflect.DeepEqual(current.Progress.Evidence, []string{"ref-one"}) {
 		t.Fatal("atomic job/progress update changed supplied bytes")
 	}
 	if bytes.Contains(first.Body.Bytes(), []byte("literal")) {
@@ -187,12 +188,10 @@ func TestUnifiedDefaultJobReadsExactPendingNotesChecklistAndNoArchives(t *testin
 			t.Fatal("normal read expanded archive")
 		}
 	}
-	// The old context and separate everyday mutation routes are absent.
-	for _, route := range []struct{ method, suffix string }{{"GET", "/context"}, {"POST", "/updates"}, {"POST", "/checkpoints"}} {
-		r := a.call(route.method, base+route.suffix, token, "removed", map[string]any{})
-		if r.Code != 404 && r.Code != 405 {
-			t.Fatal("retired route still registered", route, r.Code)
-		}
+	// The old context read is absent; the default read is its replacement.
+	r := a.call("GET", base+"/context", token, "", nil)
+	if r.Code != 404 && r.Code != 405 {
+		t.Fatal("retired context read still registered", r.Code)
 	}
 	after := contextState(t, a)
 	delete(before, "job_updates")
@@ -437,15 +436,25 @@ func TestUnifiedProgressMaximumCombinedEscapedPatchAndEncodedLimit(t *testing.T)
 	if current.Brief != brief || current.Progress.Summary != summary || current.Progress.Next != next {
 		t.Fatal("maximal combined PATCH shortened content")
 	}
+	body := `{"expected_revision":2,"status":"parked"}`
+	callAtSize := func(size int, key string) *httptest.ResponseRecorder {
+		t.Helper()
+		padded := strings.Repeat(" ", size-len(body)) + body
+		r := httptest.NewRequest("PATCH", base, strings.NewReader(padded))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Idempotency-Key", key)
+		w := httptest.NewRecorder()
+		a.mux.ServeHTTP(w, r)
+		return w
+	}
 	before := contextState(t, a)
-	oversized := strings.Repeat(" ", 384<<10) + `{"expected_revision":2,"status":"parked"}`
-	r := httptest.NewRequest("PATCH", base, strings.NewReader(oversized))
-	r.Header.Set("Authorization", "Bearer "+token)
-	r.Header.Set("Idempotency-Key", "encoded-overflow")
-	w := httptest.NewRecorder()
-	a.mux.ServeHTTP(w, r)
-	progressOK(t, w, 400)
-	if !reflect.DeepEqual(before, contextState(t, a)) {
-		t.Fatal("above-limit encoded PATCH mutated state")
+	overflow := callAtSize((384<<10)+1, "encoded-overflow")
+	progressOK(t, overflow, 400)
+	if !strings.Contains(overflow.Body.String(), "exceeds 384 KiB") || !reflect.DeepEqual(before, contextState(t, a)) {
+		t.Fatal("above-limit PATCH had wrong error or mutated state", overflow.Body.String())
+	}
+	progressOK(t, callAtSize(384<<10, "encoded-exact"), 200)
+	if got := readWorking(t, a, base, token); got.Revision != 3 || got.Status != "parked" {
+		t.Fatal("valid PATCH at the encoded limit did not apply")
 	}
 }

@@ -89,6 +89,7 @@ type Runner struct {
 	mu              sync.Mutex
 	permits         map[workspaceKey]*usagePermit
 	usageGeneration map[workspaceKey]uint64
+	nextGeneration  uint64
 	usageTimeout    time.Duration
 	now             func() time.Time
 	home            string // configured HOME, the source of login files
@@ -179,8 +180,12 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 			delete(r.usageGeneration, other)
 		}
 	}
-	r.usageGeneration[key]++
-	generation := r.usageGeneration[key]
+	// Use a runner-wide sequence even after a workspace entry has been
+	// evicted or its permit consumed. An older in-flight query must never
+	// match a newly created entry for the same exact workspace.
+	r.nextGeneration++
+	generation := r.nextGeneration
+	r.usageGeneration[key] = generation
 	delete(r.permits, key)
 	r.mu.Unlock()
 	defer func() {
@@ -216,6 +221,9 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 				usage, err = r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization)
 			}
 		case <-commandCtx.Done():
+		}
+		if errors.Is(commandCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			return Usage{}, &Error{Code: "usage_unavailable", FailureStage: FailureStageTimeout}
 		}
 	}
 	if err != nil {

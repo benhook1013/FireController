@@ -267,3 +267,34 @@ func TestJobsV8ToV9PreservesAuthoredProgressAndHistory(t *testing.T) {
 		t.Fatal("v9 schema missing", blockers, err)
 	}
 }
+
+func TestPreparedProgressKeepsChronologyAcrossUTCYearBoundary(t *testing.T) {
+	s := oldProgressStore(t)
+	if err := EnsureSchema(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := PreparedJob{
+		SourceKey: "chronological import", SourceRevision: 2, Title: "Historical job", Status: "parked",
+		CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:01Z",
+		Checkpoints: []PreparedCheckpoint{
+			{SourceKey: "later", ActorID: "original-actor", Done: "Later", Next: "latest next", CreatedAt: "9999-12-31T23:59:59-01:00"},
+			{SourceKey: "earlier", ActorID: "original-actor", Done: "Earlier", Next: "older next", CreatedAt: "9999-12-31T23:00:00Z"},
+		},
+	}
+	ids := []string{"cp-z-later", "cp-a-earlier"}
+	tx, err := s.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := InsertPreparedJob(t.Context(), tx, "project_old", "job_imported", snapshot, ids); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := readProgress(t.Context(), tx, "project_old", "job_imported", 1)
+	if err != nil || got.Summary != "Later" || got.Next != "latest next" {
+		t.Fatalf("prepared import derived progress from the wrong instant: %+v, %v", got, err)
+	}
+	if err := ValidatePreparedSnapshot(t.Context(), tx, "project_old", "job_imported", snapshot, ids); err != nil {
+		t.Fatal("the prepared original and its archive order must validate", err)
+	}
+}

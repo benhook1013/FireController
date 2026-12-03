@@ -225,8 +225,12 @@ func TestFetchCancellationTerminatesOwnedBackgroundDescendants(t *testing.T) {
 	}
 	for _, deadline := range []bool{true, false} {
 		t.Run(fmt.Sprint(deadline), func(t *testing.T) {
-			marker := filepath.Join(t.TempDir(), "descendant-survived")
-			behavior := fmt.Sprintf("sh -c 'sleep 0.5; echo survived > %s' </dev/null >/dev/null 2>&1 & :", strconv.Quote(marker))
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "descendant-survived")
+			started := filepath.Join(dir, "descendant-started")
+			release := filepath.Join(dir, "release-descendant")
+			behavior := fmt.Sprintf(`sh -c 'touch "$1"; n=0; while [ ! -e "$2" ] && [ "$n" -lt 300 ]; do sleep 0.01; n=$((n+1)); done; [ -e "$2" ] && echo survived > "$3"' sh %s %s %s </dev/null >/dev/null 2>&1 &
+while [ ! -e %s ]; do sleep 0.01; done`, strconv.Quote(started), strconv.Quote(release), strconv.Quote(marker), strconv.Quote(started))
 			if deadline {
 				behavior += "; sleep 30"
 			}
@@ -234,7 +238,7 @@ func TestFetchCancellationTerminatesOwnedBackgroundDescendants(t *testing.T) {
 			ctx := context.Background()
 			cancel := func() {}
 			if deadline {
-				ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+				ctx, cancel = context.WithTimeout(ctx, time.Second)
 			}
 			defer cancel()
 			err := f.fetch(ctx, 88, "owner/repo", f.candidate, f.base, "")
@@ -245,7 +249,13 @@ func TestFetchCancellationTerminatesOwnedBackgroundDescendants(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(650 * time.Millisecond)
+			if _, err := os.Stat(started); err != nil {
+				t.Fatalf("the owned descendant never started: %v", err)
+			}
+			if err := os.WriteFile(release, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(150 * time.Millisecond)
 			if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("owned descendant survived Git command: %v", err)
 			}

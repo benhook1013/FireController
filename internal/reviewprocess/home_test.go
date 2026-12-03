@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -66,5 +67,49 @@ func TestIsolatedHomesRequireConfiguredHome(t *testing.T) {
 	f := newProcessFixture(t)
 	if _, err := New(f.manager, f.executable(t, "exit 0"), nil, WithIsolatedHomes(filepath.Join(f.dir, "homes"))); !errorCode(err, "configuration_invalid") {
 		t.Fatal("isolation without a HOME accepted", err)
+	}
+}
+
+func TestIsolatedHomeRetainsNewMachineIDWithoutReplacingNewerFile(t *testing.T) {
+	for _, concurrent := range []bool{false, true} {
+		t.Run(fmt.Sprint(concurrent), func(t *testing.T) {
+			f := newProcessFixture(t)
+			shared := filepath.Join(f.dir, "empty-profile")
+			r, err := New(f.manager, f.executable(t, "exit 0"), map[string]string{"HOME": shared}, WithIsolatedHomes(filepath.Join(f.dir, "homes")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, release, err := r.prepareHome()
+			if err != nil {
+				t.Fatal(err)
+			}
+			home := ""
+			for _, e := range env {
+				if value, ok := strings.CutPrefix(e, "HOME="); ok {
+					home = value
+				}
+			}
+			if home == "" {
+				t.Fatal("missing isolated home")
+			}
+			name := ".coderabbit/machine-id"
+			if err := writeAtomic(filepath.Join(home, name), []byte("local-machine")); err != nil {
+				t.Fatal(err)
+			}
+			want := "local-machine"
+			if concurrent {
+				want = "other-machine"
+				if err := writeAtomic(filepath.Join(shared, name), []byte(want)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			release(true)
+			if data, err := os.ReadFile(filepath.Join(shared, name)); err != nil || string(data) != want {
+				t.Fatalf("shared machine ID: got %q, %v; want %q", data, err, want)
+			}
+			if _, err := os.Stat(home); !os.IsNotExist(err) {
+				t.Fatal("finished run home was not removed", err)
+			}
+		})
 	}
 }

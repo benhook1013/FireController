@@ -109,7 +109,7 @@ func TestPreparedJobInsertPreservesNativeReadsWithoutReplayEffects(t *testing.T)
 		t.Fatal(err)
 	}
 	inbox.Register(a.mux, a.store)
-	before := contextState(t, a)
+	before := contextState(t, a, "inbox_conversations", "inbox_messages", "inbox_recipient_state")
 	item := preparedJobSnapshot()
 	item.WorkerID = worker
 	item.Checkpoints[0].WorkerID = worker
@@ -180,7 +180,7 @@ func TestPreparedJobInsertPreservesNativeReadsWithoutReplayEffects(t *testing.T)
 		t.Fatal("default read did not seed imported progress in time order")
 	}
 
-	after := contextState(t, a)
+	after := contextState(t, a, "inbox_conversations", "inbox_messages", "inbox_recipient_state")
 	for _, table := range []string{"jobs", "job_history", "job_checkpoints", "job_progress", "job_progress_history"} {
 		delete(before, table)
 		delete(after, table)

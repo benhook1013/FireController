@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"slices"
 
@@ -59,7 +60,11 @@ func normalizeBlockers(ctx context.Context, tx *sql.Tx, projectID, jobID string,
 			return nil, invalidBlockers("a job cannot block itself")
 		}
 		if _, err := readJob(ctx, tx, projectID, id); err != nil {
-			return nil, invalidBlockers("blocked_by names a job that does not exist in this project")
+			var failure *core.Error
+			if errors.As(err, &failure) && failure.Code == "not_found" {
+				return nil, invalidBlockers("blocked_by names a job that does not exist in this project")
+			}
+			return nil, err
 		}
 	}
 	// A cycle exists when jobID is reachable from one of its new blockers.

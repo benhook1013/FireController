@@ -188,16 +188,23 @@ func seedPreparedProgress(ctx context.Context, tx *sql.Tx, j job, ids []string, 
 	if err := seedEmptyProgress(ctx, tx, j); err != nil {
 		return err
 	}
-	keys := make([]legacyProgressKey, len(ids))
-	for i, id := range ids {
-		at, _ := time.Parse(time.RFC3339Nano, checkpoints[i].CreatedAt)
-		keys[i] = legacyProgressKey{time: at.UTC().Format(noteTimeFormat), id: id}
+	type checkpointKey struct {
+		at time.Time
+		id string
 	}
-	sort.Slice(keys, func(i, k int) bool {
-		if keys[i].time != keys[k].time {
-			return keys[i].time < keys[k].time
+	keys := make([]checkpointKey, len(ids))
+	for i, id := range ids {
+		at, err := time.Parse(time.RFC3339Nano, checkpoints[i].CreatedAt)
+		if err != nil {
+			return preparedJobInvalid()
 		}
-		return keys[i].id < keys[k].id
+		keys[i] = checkpointKey{at: at, id: id}
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if !keys[i].at.Equal(keys[j].at) {
+			return keys[i].at.Before(keys[j].at)
+		}
+		return keys[i].id < keys[j].id
 	})
 	current := emptyProgress()
 	for _, k := range keys {
