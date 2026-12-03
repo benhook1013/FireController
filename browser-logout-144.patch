@@ -1,0 +1,20 @@
+--- a/tools/packagedsmoke/browser.mjs
++++ b/tools/packagedsmoke/browser.mjs
+@@ -545,7 +545,17 @@
+   need(await page.getByText('Uncertain browser message',{exact:true}).count()===1);
+   checkpoint = 'uncertain-disconnect';
+   controlledMessageFailure=false;
++  // Local teardown renders the connect button before the cross-tab cookie
++  // lock admits the asynchronous logout. Prove the server's response before
++  // counting the request or closing the browser context.
++  const disconnectResponse = page.waitForResponse(response =>
++    response.request().method() === 'DELETE' &&
++    new URL(response.url()).origin === config.origin &&
++    new URL(response.url()).pathname === prefix + '/browser-session',
++  );
+   await page.getByRole('button',{name:'Disconnect',exact:true}).click();
++  const disconnected = await disconnectResponse;
++  need(disconnected.status() === 200 && (await disconnected.json()).logged_out === true);
+   await page.getByRole('button',{name:'Connect to project',exact:true}).waitFor();
+   need(sessionPosts===2 && sessionDeletes===2 && actionWrites===7 && forbiddenWrites===0 && errors===0 && external===0);
+   await context.close();
