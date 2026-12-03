@@ -289,7 +289,26 @@ INSERT INTO inbox_recipient_state(project_id,message_id,worker_id,seen,acknowled
 					t.Error("v1 accepted inconsistent replayable worker metadata")
 				}
 			}
-			// Old events without a recipient are outside the replay feed.
+			set(original)
+			setRevision := func(revision int64) {
+				t.Helper()
+				r, err := db.ExecContext(ctx, "UPDATE events SET revision=? WHERE project_id='p' AND resource_id='m' AND event_type=?", revision, kind)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := r.RowsAffected(); err != nil || n != 1 {
+					t.Fatalf("legacy event revision fixture: rows=%d err=%v", n, err)
+				}
+			}
+			defer setRevision(int64(i + 1))
+			for _, r := range []int64{0, -1} {
+				setRevision(r)
+				if err := validate(); err == nil {
+					t.Errorf("v1 accepted replayable worker event revision %d", r)
+				}
+			}
+			// Old events without a recipient are outside the replay feed,
+			// including records without a positive revision.
 			set("{}")
 			if err := validate(); err != nil {
 				t.Fatal("recipient-less v1 legacy event rejected:", err)

@@ -94,28 +94,49 @@ func TestMapImportStrictInputAuthorityAndNormalizedWireBounds(t *testing.T) {
 	if err != nil || normalized.Entries[0].Provenance.Confidence != "unknown" || normalized.Entries[0].Provenance.References == nil || !normalized.Entries[0].Provenance.Inferred {
 		t.Fatal("safe defaults", err)
 	}
-	// Raw legal '<' bytes fit, but Go's canonical encoding expands them. The
-	// future apply wrapper must fit before any preview can approve it.
-	large := importDocument()
+	// Both the raw preview and its canonical document fit. Only adding
+	// the future apply envelope makes the canonical request oversized.
+	large, err := projectmap.NormalizeImportDocument(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := large.Entries[0]
 	large.Entries = nil
 	for n := 0; n < 11; n++ {
-		item := doc.Entries[0]
 		item.SourceKey = fmt.Sprintf("item-%d", n)
 		item.Provenance.Uncertainty = strings.Repeat("<", 4096)
+		if n == 10 {
+			item.Provenance.Uncertainty = ""
+		}
 		large.Entries = append(large.Entries, item)
 	}
-	raw, _ := json.Marshal(large)
-	raw = []byte(strings.ReplaceAll(string(raw), `\u003c`, `<`))
-	if len(raw) > projectmap.MaxImportBytes {
-		t.Fatal("invalid boundary fixture")
+	marshal := func(v any) []byte {
+		t.Helper()
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	last := &large.Entries[10].Provenance
+	remaining := projectmap.MaxImportBytes - len(marshal(large))
+	if remaining < 128 || remaining > 6*4096 {
+		t.Fatalf("invalid padding budget: %d bytes", remaining)
+	}
+	last.Uncertainty = strings.Repeat("<", remaining/6) + strings.Repeat("x", remaining%6)
+	canonical := marshal(large)
+	raw := []byte(strings.ReplaceAll(string(canonical), "\\u003c", "<"))
+	envelope := marshal(projectmap.ImportApplyRequest{Document: large, PreviewSHA256: strings.Repeat("0", sha256.Size*2)})
+	if len(raw) > projectmap.MaxImportBytes || len(canonical) != projectmap.MaxImportBytes || len(envelope) <= projectmap.MaxImportBytes {
+		t.Fatalf("invalid boundary fixture: raw=%d canonical=%d envelope=%d", len(raw), len(canonical), len(envelope))
 	}
 	expect(t, f.raw("POST", f.importPath()+"/preview", f.admin, "", raw), 400)
-	large.Entries = large.Entries[:9]
+	last.Uncertainty = last.Uncertainty[:len(last.Uncertainty)-32]
 	preview := f.previewImport(large)
 	if !preview.Ready {
 		t.Fatal("nearby valid input rejected")
 	}
-	if r := f.applyImport(preview, "nearby-valid"); r.Created != 9 {
+	if r := f.applyImport(preview, "nearby-valid"); r.Created != len(large.Entries) {
 		t.Fatal(r)
 	}
 }

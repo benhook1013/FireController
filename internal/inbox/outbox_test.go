@@ -187,11 +187,15 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 6); err != nil {
 		t.Fatal("migrated snapshot", err)
 	}
-	for _, spec := range []struct{ predicate, index string }{
-		{"outbox_state<2", "inbox_sender_unread_page"}, {"outbox_state<3", "inbox_sender_unacknowledged_page"},
+	for _, spec := range []struct {
+		unread, pending bool
+		index           string
+	}{
+		{true, false, "inbox_sender_unread_page"},
+		{false, true, "inbox_sender_unacknowledged_page"},
 	} {
 		for _, order := range []struct{ op, direction string }{{">", "ASC"}, {"<", "DESC"}} {
-			query, args := inbox.OutboxPageSQLForTest(t.Context(), f.a, f.sender, spec.predicate == "outbox_state<2", true, order.op == "<", 1, seq)
+			query, args := inbox.OutboxPageSQLForTest(t.Context(), f.a, f.sender, spec.unread, spec.pending, order.op == "<", 1, seq)
 			rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
 			if err != nil {
 				t.Fatal(err)

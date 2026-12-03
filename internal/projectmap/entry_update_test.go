@@ -117,10 +117,19 @@ func TestMapPartialUpdateStrictRefusalsScopeAndPhaseRetention(t *testing.T) {
 	foreignResponse := f.call("PATCH", foreign, f.admin, "foreign", body)
 	f.worker = oldWorker
 	expect(t, foreignResponse, 404)
-	if !strings.Contains(foreignResponse.Body.String(), "The selected record is unavailable in this project.") {
-		t.Fatal(foreignResponse.Body.String())
+	absentResponse := f.call("PATCH", f.base()+"/map_entry_"+strings.Repeat("a", 32), f.token, "absent", body)
+	expect(t, absentResponse, 404)
+	type publicError struct {
+		Code    string
+		Message string
 	}
-	expect(t, f.call("PATCH", f.base()+"/map_entry_"+strings.Repeat("a", 32), f.token, "absent", body), 404)
+	var foreignBody, absentBody struct{ Error publicError }
+	decode(t, foreignResponse, &foreignBody)
+	decode(t, absentResponse, &absentBody)
+	want := publicError{"not_found", "The selected record is unavailable in this project."}
+	if foreignBody.Error != want || absentBody.Error != want {
+		t.Fatalf("both responses must use the same scoped error: foreign=%+v absent=%+v", foreignBody.Error, absentBody.Error)
+	}
 	if !reflect.DeepEqual(before, f.counts()) {
 		t.Fatal("refusals mutated state")
 	}

@@ -30,6 +30,7 @@ func TestEditorialPageUsesPositionIndexWithoutSortingBodies(t *testing.T) {
 		name, sql, seek string
 		args            []any
 	}{
+		{"first page", editorialFirstPageQuery, "", []any{maxEntryBytes, "project", 6}},
 		{"same position", editorialSamePositionQuery, "id>?", []any{maxEntryBytes, "project", 7, "map_entry_00000000000000000000000000000000", 6}},
 		{"later positions", editorialLaterPositionQuery, "<expr>>?", []any{maxEntryBytes, "project", 7, 6}},
 	} {
@@ -53,8 +54,8 @@ func TestEditorialPageUsesPositionIndexWithoutSortingBodies(t *testing.T) {
 			}
 			plan := strings.Join(plans, "\n")
 			t.Log(plan)
-			if !strings.Contains(plan, "project_map_entries_editorial_order") || !strings.Contains(plan, query.seek) || strings.Contains(plan, "TEMP B-TREE") {
-				t.Fatal("editorial continuation lacks an indexed position/ID seek", plan)
+			if !strings.Contains(plan, "project_map_entries_editorial_order") || (query.seek != "" && !strings.Contains(plan, query.seek)) || strings.Contains(plan, "TEMP B-TREE") {
+				t.Fatal("editorial page lacks an index, required seek, or sort-free plan", plan)
 			}
 		})
 	}
