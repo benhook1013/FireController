@@ -426,8 +426,9 @@ func standingSections(body string, historical *standingHistoricalParser) (recent
 }
 
 type standingRecentParser struct {
-	lines []string
-	at    int
+	lines         []string
+	at            int
+	bareSummaries bool
 }
 
 func (p *standingRecentParser) take(want ...string) bool {
@@ -446,11 +447,27 @@ var standingDecoratedBlocks = map[string]*regexp.Regexp{
 	"📥 Commits":             regexp.MustCompile(`^<summary><strong>` + standingPicture + ` Commits</strong></summary>$`),
 }
 
+// A generated summary may present its picture and label directly or wrap
+// them in strong. Compare the same closed label and picture patterns in both
+// cases. Do not strip arbitrary tags or modify the retained provider body.
+func (p *standingRecentParser) summary(at int) string {
+	line := p.lines[at]
+	if !p.bareSummaries || strings.HasPrefix(line, "<summary><strong>") {
+		return line
+	}
+	if content, open := strings.CutPrefix(line, "<summary>"); open {
+		if content, closed := strings.CutSuffix(content, "</summary>"); closed {
+			return "<summary><strong>" + content + "</strong></summary>"
+		}
+	}
+	return line
+}
+
 func (p *standingRecentParser) block(label string) bool {
 	if !p.take("<details>") || p.at >= len(p.lines) {
 		return false
 	}
-	line := p.lines[p.at]
+	line := p.summary(p.at)
 	decorated := standingDecoratedBlocks[label]
 	if line != "<summary><strong>"+label+"</strong></summary>" && (decorated == nil || !decorated.MatchString(line)) {
 		return false
@@ -474,7 +491,7 @@ func (p *standingRecentParser) files(pattern *regexp.Regexp, ignored bool, seen 
 	if !p.take("<details>") || p.at >= len(p.lines) {
 		return 0, false
 	}
-	match := pattern.FindStringSubmatch(p.lines[p.at])
+	match := pattern.FindStringSubmatch(p.summary(p.at))
 	if match == nil {
 		return 0, false
 	}
@@ -506,7 +523,7 @@ func (p *standingRecentParser) noReviewableFiles(selected map[string]bool) bool 
 	if !p.take("<details>") || p.at >= len(p.lines) {
 		return false
 	}
-	match := standingNoReviewable.FindStringSubmatch(p.lines[p.at])
+	match := standingNoReviewable.FindStringSubmatch(p.summary(p.at))
 	if match == nil {
 		return false
 	}
@@ -578,12 +595,17 @@ func parseStandingMetadata(body string, requireZero bool) (zero HostedStandingZe
 	if !valid {
 		return zero, false
 	}
-	for index, line := range lines {
-		if requireZero && !line.hidden && (strings.Contains(line.text, "cr-comment") || strings.Contains(line.text, "Actionable comments posted") || standingFindingClaim.MatchString(line.text) && !historical.allows(index)) {
-			return zero, false
+	if requireZero {
+		for index, line := range lines {
+			findingClaim := !line.hidden && (strings.Contains(line.text, "cr-comment") ||
+				strings.Contains(line.text, "Actionable comments posted") ||
+				standingFindingClaim.MatchString(line.text) && !historical.allows(index))
+			if findingClaim || standingActionableLayout(line) {
+				return zero, false
+			}
 		}
 	}
-	p := standingRecentParser{}
+	p := standingRecentParser{bareSummaries: requireZero}
 	for _, line := range recent {
 		if line == "" {
 			continue
@@ -678,7 +700,7 @@ func parseStandingMetadata(body string, requireZero bool) (zero HostedStandingZe
 	// CodeRabbit omits the ignored-files block when there are no excluded
 	// paths. Only the exact next selected header permits that omission; any
 	// present or malformed ignored block still goes through strict validation.
-	if p.at+1 >= len(p.lines) || p.lines[p.at] != "<details>" || !standingSelected.MatchString(p.lines[p.at+1]) {
+	if p.at+1 >= len(p.lines) || p.lines[p.at] != "<details>" || !standingSelected.MatchString(p.summary(p.at+1)) {
 		if zero.IgnoredFiles, valid = p.files(standingIgnored, true, ignored); !valid {
 			return zero, false
 		}
@@ -693,7 +715,7 @@ func parseStandingMetadata(body string, requireZero bool) (zero HostedStandingZe
 			return zero, false
 		}
 	}
-	if p.at+1 < len(p.lines) && p.lines[p.at] == "<details>" && standingNoReviewable.MatchString(p.lines[p.at+1]) {
+	if p.at+1 < len(p.lines) && p.lines[p.at] == "<details>" && standingNoReviewable.MatchString(p.summary(p.at+1)) {
 		if !p.noReviewableFiles(selected) {
 			return zero, false
 		}
@@ -706,6 +728,14 @@ func parseStandingMetadata(body string, requireZero bool) (zero HostedStandingZe
 	}
 	proof := standingCoverage.FindStringSubmatch(coverage)
 	return zero, proof != nil && proof[1] == zero.HeadSHA && proof[2] == zero.HeadSHA
+}
+
+func standingActionableLayout(line findingLine) bool {
+	if line.code || line.quote != 0 {
+		return false
+	}
+	return line.text == "<!-- actionable-findings-layout:v1 -->" ||
+		!line.hidden && line.text == "## Actionable comments"
 }
 
 func standingFinishedAck(body string) bool {
