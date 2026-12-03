@@ -439,6 +439,7 @@ func providerTransportError(ctx context.Context, err error, unknown bool) *Error
 		failure.Status = http.StatusRequestTimeout
 		failure.Message = "The provider request timed out."
 	}
+	failure.transport = true
 	return failure
 }
 
@@ -455,27 +456,40 @@ func providerTransportTimeout(err error) bool {
 
 func statusError(response *http.Response, mutation bool) error {
 	status := response.StatusCode
-	retry := retryAfter(response.Header, time.Now())
+	now := time.Now()
+	retry := retryAfter(response.Header, now)
+	failure := func(code, message string, status int, retry int64, unknown bool) *Error {
+		result := providerError(code, message, status, retry, unknown)
+		result.RetryTiming = retryTiming(response.Header, now)
+		result.retryDirected = len(response.Header.Values("Retry-After")) > 0
+		for _, remaining := range response.Header.Values("X-RateLimit-Remaining") {
+			result.retryDirected = result.retryDirected || strings.TrimSpace(remaining) == "0"
+		}
+		if code == "provider_rate_limited" && !mutation {
+			result.RetryTiming = sourceRetryTiming(response.Header, now)
+		}
+		return result
+	}
 	unknown := mutation && (status == http.StatusRequestTimeout || status >= 200 && status < 300 || status >= 300 && status < 400 || status >= 500)
 	switch {
 	case status == http.StatusNotFound:
-		return providerError("provider_not_found", "The requested provider resource was not found.", status, retry, false)
+		return failure("provider_not_found", "The requested provider resource was not found.", status, retry, false)
 	case status == http.StatusTooManyRequests:
-		return providerError("provider_rate_limited", "The provider rate limit was reached.", status, retry, unknown)
+		return failure("provider_rate_limited", "The provider rate limit was reached.", status, retry, unknown)
 	case status == http.StatusForbidden && (response.Header.Get("X-RateLimit-Remaining") == "0" || response.Header.Get("Retry-After") != ""):
-		return providerError("provider_rate_limited", "The provider rate limit was reached.", status, retry, unknown)
+		return failure("provider_rate_limited", "The provider rate limit was reached.", status, retry, unknown)
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
-		return providerError("provider_unauthorized", "The provider rejected authorization.", status, retry, false)
+		return failure("provider_unauthorized", "The provider rejected authorization.", status, retry, false)
 	case status >= 500:
-		return providerError("provider_unavailable", "The provider is temporarily unavailable.", status, retry, unknown)
+		return failure("provider_unavailable", "The provider is temporarily unavailable.", status, retry, unknown)
 	case status == http.StatusRequestTimeout:
-		return providerError("provider_unavailable", "The provider request timed out.", status, retry, unknown)
+		return failure("provider_unavailable", "The provider request timed out.", status, retry, unknown)
 	case status >= 300 && status < 400:
-		return providerError("provider_unavailable", "The provider returned an unsupported redirect.", status, retry, unknown)
+		return failure("provider_unavailable", "The provider returned an unsupported redirect.", status, retry, unknown)
 	case status >= 200 && status < 300:
-		return providerError("provider_invalid_response", "The provider returned an unexpected success response.", status, retry, unknown)
+		return failure("provider_invalid_response", "The provider returned an unexpected success response.", status, retry, unknown)
 	default:
-		return providerError("provider_unavailable", "The provider request was rejected.", status, retry, false)
+		return failure("provider_unavailable", "The provider request was rejected.", status, retry, false)
 	}
 }
 
@@ -979,10 +993,12 @@ func normalizePull(raw githubPull, expectedNumber int64) (Pull, error) {
 	if _, err := normalizeRepository(raw.Base.Repo, 0); err != nil {
 		return Pull{}, errors.New("invalid base repository")
 	}
+	var headRepositoryID int64
 	if raw.Head.Repo != nil {
 		if _, err := normalizeRepository(*raw.Head.Repo, 0); err != nil {
 			return Pull{}, errors.New("invalid head repository")
 		}
+		headRepositoryID = raw.Head.Repo.ID
 	}
 	mergedAt := ""
 	if raw.MergedAt != nil {
@@ -1017,7 +1033,7 @@ func normalizePull(raw githubPull, expectedNumber int64) (Pull, error) {
 	default:
 		mergeState = "UNKNOWN"
 	}
-	return Pull{Title: raw.Title, Number: raw.Number, RepositoryID: raw.Base.Repo.ID, State: raw.State, Merged: raw.Merged, HeadSHA: raw.Head.SHA, HeadRef: headRef, BaseSHA: raw.Base.SHA, BaseRef: raw.Base.Ref, ChangedFiles: raw.ChangedFiles, Additions: raw.Additions, Deletions: raw.Deletions, IsDraft: raw.Draft, MergedAt: mergedAt, Mergeability: mergeability, MergeStateStatus: mergeState}, nil
+	return Pull{Title: raw.Title, Number: raw.Number, RepositoryID: raw.Base.Repo.ID, State: raw.State, Merged: raw.Merged, HeadSHA: raw.Head.SHA, HeadRef: headRef, HeadRepositoryID: headRepositoryID, BaseSHA: raw.Base.SHA, BaseRef: raw.Base.Ref, ChangedFiles: raw.ChangedFiles, Additions: raw.Additions, Deletions: raw.Deletions, IsDraft: raw.Draft, MergedAt: mergedAt, Mergeability: mergeability, MergeStateStatus: mergeState}, nil
 }
 
 func normalizeIssueComment(raw githubIssueComment) (IssueComment, error) {
