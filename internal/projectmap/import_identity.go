@@ -45,7 +45,8 @@ func readImportIdentity(ctx context.Context, q importIdentityReader, project, so
 // row at a time using its indexed key; live preview/apply never scan history.
 func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities bool) error {
 	var project, source string
-	var revision int64
+	var revision, repository int64
+	var previousDoc ImportDocument
 	for {
 		var nextProject, nextSource, actor, worker, at string
 		var nextRevision int64
@@ -63,7 +64,8 @@ func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities b
 		// A source starts at revision one, and every subsequent retained
 		// revision must follow it without gaps, as in snapshot inspection.
 		expected := int64(1)
-		if project == nextProject && source == nextSource {
+		sameSource := project == nextProject && source == nextSource
+		if sameSource {
 			expected = revision + 1
 		}
 		if nextRevision != expected {
@@ -72,6 +74,21 @@ func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities b
 		record, err := decodeImportRecord(raw.String)
 		if err != nil || record.SourceKey != nextSource || record.Revision != nextRevision || record.ActorID != actor || record.WorkerID != worker || record.CreatedAt != at {
 			return unavailable()
+		}
+		if project != nextProject {
+			err = c.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, nextProject).Scan(&repository)
+			if errors.Is(err, sql.ErrNoRows) {
+				return unavailable()
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if record.Document.Source.RepositoryID != repository || sameSource && sameImportDocument(previousDoc, record.Document) {
+			return unavailable()
+		}
+		if err := requireImportHistoryWorker(ctx, c, nextProject, worker); err != nil {
+			return err
 		}
 		for n, m := range record.Mappings {
 			var captured sql.NullString
@@ -114,5 +131,6 @@ func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities b
 			}
 		}
 		project, source, revision = nextProject, nextSource, nextRevision
+		previousDoc = record.Document
 	}
 }

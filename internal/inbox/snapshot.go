@@ -73,6 +73,8 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	if version >= 2 {
 		origin = "m.origin_kind"
 	}
+	// The feed selects events by a retained recipient, even in Inbox 1.
+	// Recipient-less legacy worker events are intentionally not replayable.
 	query := `SELECT EXISTS(SELECT 1 FROM inbox_conversations c LEFT JOIN inbox_messages r ON r.project_id=c.project_id AND r.id=c.root_message_id WHERE r.id IS NULL OR r.conversation_id<>c.id OR r.reply_to_message_id IS NOT NULL)
  OR EXISTS(SELECT 1 FROM inbox_messages m LEFT JOIN inbox_conversations c ON c.project_id=m.project_id AND c.id=m.conversation_id WHERE c.id IS NULL OR NOT EXISTS(SELECT 1 FROM inbox_recipient_state s WHERE s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id)
  OR EXISTS(SELECT 1 FROM inbox_recipient_state s WHERE s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id<>m.recipient_worker_id)
@@ -84,15 +86,17 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  OR EXISTS(SELECT 1 FROM events e LEFT JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
  WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged')
   AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
-  AND (m.id IS NULL OR (e.event_type='message.sent' AND ` + origin + `='worker'
-   AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id)))`
+  AND (m.id IS NULL OR (` + origin + `='worker'
+   AND (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
+    OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id
+    OR (e.event_type='message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id)))))`
 	var bad bool
 	if err := q.QueryRowContext(ctx, query).Scan(&bad); err != nil || bad {
 		return invalid()
 	}
 	if version >= 2 {
-		// A legacy worker event with no stored recipient isn't replayable. A
-		// retained event that names a recipient must match the durable message.
+		// Controller-origin messages and explicit origin markers first
+		// appeared in Inbox 2. Their own proof is additional to worker replay.
 		err := q.QueryRowContext(ctx, `WITH sent AS MATERIALIZED (
  SELECT e.project_id,e.resource_id,count(*) AS total,
  sum(CASE WHEN e.actor_id<>'' AND json_extract(e.payload_json,'$.origin_kind')='controller' AND json_extract(e.payload_json,'$.sender_worker_id')='' AND json_extract(e.payload_json,'$.recipient_worker_id')=m.recipient_worker_id AND json_extract(e.payload_json,'$.conversation_id')=m.conversation_id THEN 1 ELSE 0 END) AS valid
@@ -102,16 +106,13 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  OR EXISTS(SELECT 1 FROM events e LEFT JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged') AND json_extract(e.payload_json,'$.origin_kind')='controller' AND m.origin_kind IS NOT 'controller')
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
-  WHERE e.event_type='message.sent' AND m.origin_kind='worker' AND (json_type(e.payload_json,'$.origin_kind') IS NOT NULL
-   OR (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL AND (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
-    OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id))))
- OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id WHERE e.event_type IN ('message.seen','message.acknowledged')
-  AND ((m.origin_kind='worker' AND (json_type(e.payload_json,'$.origin_kind') IS NOT NULL
-    OR (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL AND (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
-    OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id))))
-   OR (m.origin_kind='controller' AND (json_extract(e.payload_json,'$.origin_kind') IS NOT 'controller'
-    OR json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
-    OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id))))
+  WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged')
+  AND m.origin_kind='worker' AND json_type(e.payload_json,'$.origin_kind') IS NOT NULL)
+ OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+  WHERE e.event_type IN ('message.seen','message.acknowledged') AND m.origin_kind='controller'
+  AND (json_extract(e.payload_json,'$.origin_kind') IS NOT 'controller'
+   OR json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
+   OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id))
  OR EXISTS(SELECT 1 FROM inbox_messages x JOIN inbox_messages p ON p.project_id=x.project_id AND p.id=x.reply_to_message_id WHERE p.origin_kind='controller')`).Scan(&bad)
 		if err != nil || bad {
 			return invalid()

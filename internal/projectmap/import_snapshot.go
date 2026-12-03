@@ -118,11 +118,7 @@ func validateImportHistory(ctx context.Context, tx *sql.Tx, project, source stri
 		if count == current.Revision || rev != count+1 || record.Revision != rev || record.SourceKey != source || record.ActorID != actor || record.WorkerID != worker || record.CreatedAt != at || record.Document.Source.RepositoryID != repository || count > 0 && sameImportDocument(previousDoc, record.Document) {
 			return unavailable()
 		}
-		var exists int
-		if err = tx.QueryRowContext(ctx, `SELECT 1 FROM workers WHERE project_id=? AND id=?`, project, worker).Scan(&exists); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return unavailable()
-			}
+		if err := requireImportHistoryWorker(ctx, tx, project, worker); err != nil {
 			return err
 		}
 		for n, m := range record.Mappings {
@@ -236,4 +232,15 @@ func validImportCaptureTransition(previous ImportMapping, exists bool, current I
 
 func importCapturedEntryRow(ctx context.Context, tx importIdentityReader, project, entry string, revision int64) *sql.Row {
 	return tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END, actor_id FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, maxEntryBytes, project, entry, revision)
+}
+
+// Retained attribution must refer to a worker in the recorded project; retired
+// workers remain valid historical identities.
+func requireImportHistoryWorker(ctx context.Context, q importIdentityReader, project, worker string) error {
+	var exists int
+	err := q.QueryRowContext(ctx, `SELECT 1 FROM workers WHERE project_id=? AND id=?`, project, worker).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return unavailable()
+	}
+	return err
 }
