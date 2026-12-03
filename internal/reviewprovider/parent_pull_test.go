@@ -284,6 +284,7 @@ func TestParentPullSelectorsAndCancellation(t *testing.T) {
 
 func TestPullHeadRefOptionalLegacyCaptureAndValidation(t *testing.T) {
 	raw := parentFreshFixture("feature/parent+phase")
+	parentObject(parentObject(raw, "head"), "repo")["id"] = int64(8)
 	pullWire := func() githubPull {
 		data, _ := json.Marshal(raw)
 		var wire githubPull
@@ -293,7 +294,7 @@ func TestPullHeadRefOptionalLegacyCaptureAndValidation(t *testing.T) {
 		return wire
 	}
 	withRef, err := normalizePull(pullWire(), 2)
-	if err != nil || withRef.HeadRef != "feature/parent+phase" {
+	if err != nil || withRef.HeadRef != "feature/parent+phase" || withRef.RepositoryID != 7 || withRef.HeadRepositoryID != 8 {
 		t.Fatal(withRef, err)
 	}
 	data, _ := json.Marshal(withRef)
@@ -301,13 +302,14 @@ func TestPullHeadRefOptionalLegacyCaptureAndValidation(t *testing.T) {
 		t.Fatal("new retained head ref rejected", err)
 	}
 	delete(parentObject(raw, "head"), "ref")
+	parentObject(raw, "head")["repo"] = nil
 	legacy, err := normalizePull(pullWire(), 2)
-	if err != nil || legacy.HeadRef != "" {
+	if err != nil || legacy.HeadRef != "" || legacy.HeadRepositoryID != 0 {
 		t.Fatal("missing legacy ref rejected", legacy, err)
 	}
 	old, _ := json.Marshal(legacy)
-	if strings.Contains(string(old), "HeadRef") {
-		t.Fatal("optional unknown ref changed old capture bytes")
+	if strings.Contains(string(old), "HeadRef") || strings.Contains(string(old), "HeadRepositoryID") {
+		t.Fatal("optional unknown branch identity changed old capture bytes")
 	}
 	if _, err = ValidateHistoryFacts("pull", old); err != nil {
 		t.Fatal("old retained capture rejected", err)
