@@ -132,6 +132,28 @@ func TestUnifiedJobClientStrictResponsesAndReadOnlyArchive(t *testing.T) {
 	_, err = c.Job(t.Context(), "job-one")
 	checkError(t, err, "invalid_response")
 }
+func TestUnifiedJobClientChecklistCountBounds(t *testing.T) {
+	good := validCurrentJob()
+	good.Checklist.Revision = 1
+	good.Checklist.Completed = 100
+	good.Checklist.Total = 100
+	c, _ := progressResponseClient(t, progressJSON(t, good))
+	if got, err := c.Job(t.Context(), good.ID); err != nil || !reflect.DeepEqual(got, good) {
+		t.Fatal("maximum valid checklist refused", err)
+	}
+
+	for _, check := range []client.JobChecklistSummary{
+		{Revision: 1, Completed: 101, Total: 100, Remaining: []client.ChecklistItem{}},
+		{Revision: 1, Completed: 0, Total: -1, Remaining: []client.ChecklistItem{}},
+	} {
+		bad := good
+		bad.Checklist = check
+		c, _ := progressResponseClient(t, progressJSON(t, bad))
+		_, err := c.Job(t.Context(), bad.ID)
+		checkError(t, err, "invalid_response")
+	}
+}
+
 func TestUnifiedJobClientLocalPatchAndCancellation(t *testing.T) {
 	cases := []string{`{"expected_revision":1}`, `{"expected_revision":0,"brief":"x"}`, `{"expected_revision":1,"progress":{}}`, `{"expected_revision":1,"progress":null}`, `{"expected_revision":1,"progress":{"summary":null}}`, `{"expected_revision":1,"progress":{"evidence":[null]}}`, `{"expected_revision":1,"progress":{"summary":"one","summary":"two"}}`, `{"expected_revision":1,"progress":{"summary":"bad\ud800"}}`, `{"expected_revision":1,"progress":{"unexpected":"x"}}`, `{"expected_revision":1,"worker_id":null}`}
 	for _, raw := range cases {

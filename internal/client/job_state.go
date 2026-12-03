@@ -197,7 +197,7 @@ func (c *Client) validJobCurrent(v Job) bool {
 		return false
 	}
 	check := v.Checklist
-	if check.Revision < 0 || check.Completed < 0 || check.Total > 100 || check.Total != check.Completed+len(check.Remaining) || !validChecklistItems(check.Remaining) || check.Revision == 0 && check.Total != 0 {
+	if check.Revision < 0 || check.Completed < 0 || check.Completed > 100 || check.Total < 0 || check.Total > 100 || !validChecklistItems(check.Remaining) || check.Total != check.Completed+len(check.Remaining) || check.Revision == 0 && check.Total != 0 {
 		return false
 	}
 	for _, item := range check.Remaining {
