@@ -203,6 +203,14 @@ func (s *Store) initialize(ctx context.Context, dir string) (resultErr error) {
 	if openedVersion != version {
 		return Fail("schema_unsupported", "The database schema changed while the service was opening it.", 500)
 	}
+	if version > 0 {
+		// Refuse incompatible retained administration layouts before committing
+		// any base upgrade. Observe the version and physical layout together
+		// under the same exclusive transaction as the migration.
+		if err = checkAdministrationVersions(ctx, conn, version); err != nil {
+			return err
+		}
+	}
 	if version == 0 {
 		// A fresh schema must not adopt an unrelated unversioned database.
 		var tables int

@@ -579,13 +579,25 @@ func TestWorkerPresenceGlobalCapacityAndShutdownRestart(t *testing.T) {
 	if len(s.workerContact.entries) != 0 {
 		t.Fatal("closed store accepts observation")
 	}
-	fresh, err := Open(context.Background(), filepath.Join(t.TempDir(), "new-private"))
+	var path string
+	if err := s.DB().QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	instance := s.InstanceID()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := Open(t.Context(), filepath.Dir(path))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer fresh.Close()
-	if !fresh.workerContact.since.After(since) || fresh.workerContact.incomplete || len(fresh.workerContact.entries) != 0 {
-		t.Fatal("restart observation boundary")
+	if fresh.InstanceID() != instance {
+		t.Fatal("reopened a different database instance")
+	}
+	view := presenceRead(t, fresh, reader, presenceID(1))
+	if !view.ObservedSince.After(since) || !view.Complete || view.Items[0].Attached || view.Items[0].LastSeenAt != nil {
+		t.Fatalf("restart retained process-local presence: %+v", view)
 	}
 }
 
@@ -838,9 +850,18 @@ func TestWorkerPresenceRetainsElapsedClockAndProjectsUTC(t *testing.T) {
 	}
 }
 
-func TestWorkerPresenceSamplesBeforeReaderAdmission(t *testing.T) {
+func TestWorkerPresenceSamplesAfterReaderAdmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, reader := workerPresenceFixture(t)
+		live, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if _, err := s.Scope(presenceRequest(live, presenceID(1), strings.Repeat("a", 32)), "read"); err != nil {
+			t.Fatal(err)
+		}
+		initial := presenceRead(t, s, reader, presenceID(1)).Items[0]
+		if !initial.Attached || initial.LastSeenAt == nil {
+			t.Fatalf("contact fixture not attached: %+v", initial)
+		}
 		s.db.SetMaxOpenConns(1)
 		conn, err := s.db.Conn(t.Context())
 		if err != nil {
@@ -861,16 +882,22 @@ func TestWorkerPresenceSamplesBeforeReaderAdmission(t *testing.T) {
 		if s.db.Stats().WaitCount <= waitCount {
 			t.Fatal("presence read did not reach the held connection pool")
 		}
-		// An ordinary read must return the sample taken before its membership
-		// transaction, not newer tracker state observed after it.
+		// Cancel a valid attachment while reader admission is still held.
+		// The authorized sample must see it detached but retain its last contact.
+		cancel()
+		synctest.Wait()
 		time.Sleep(time.Millisecond)
 		beforeAdmission := time.Now()
 		if err := conn.Close(); err != nil {
 			t.Fatal(err)
 		}
 		got := <-result
-		if got.err != nil || len(got.view.Items) != 1 || got.view.Items[0].WorkerID != presenceID(1) || !got.view.EvaluatedAt.Before(beforeAdmission) {
-			t.Fatalf("authorized presence did not return its earlier sample: %+v, %v", got.view, got.err)
+		if got.err != nil || len(got.view.Items) != 1 || got.view.Items[0].WorkerID != presenceID(1) || got.view.EvaluatedAt.Before(beforeAdmission) {
+			t.Fatalf("presence sample preceded authorized reader admission: %+v, %v", got.view, got.err)
+		}
+		item := got.view.Items[0]
+		if item.Attached || item.LastSeenAt == nil || !item.LastSeenAt.Equal(*initial.LastSeenAt) {
+			t.Fatalf("authorized sample did not see detached contact with retained timestamp: %+v", item)
 		}
 	})
 }
