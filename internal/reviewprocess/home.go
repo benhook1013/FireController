@@ -21,7 +21,11 @@ const maxHomeFile = 1 << 20
 
 // WithIsolatedHomes gives every CLI run its own HOME and XDG directories under
 // root, so parallel runs never share caches, logs or statistics. Only the login
-// files are copied from the configured HOME. Leftover run homes are removed.
+// files are copied from the configured HOME. A runner releases its own home
+// only if no child started or owned-process cleanup succeeded. Startup does
+// not sweep leftover names: neither a name nor an absent creator proves its
+// provider group has stopped. An authorized operator may inspect and remove
+// crash leftovers offline after verifying no process can still use them.
 func WithIsolatedHomes(root string) Option {
 	return func(r *Runner) error {
 		if !filepath.IsAbs(root) || r.home == "" {
@@ -33,21 +37,7 @@ func WithIsolatedHomes(root string) Option {
 		if err := os.Chmod(root, 0o700); err != nil {
 			return processError("configuration_invalid", false)
 		}
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			return processError("configuration_invalid", false)
-		}
-		cleanupFailed := false
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), "run-") {
-				if err := os.RemoveAll(filepath.Join(root, entry.Name())); err != nil {
-					cleanupFailed = true
-				}
-			}
-		}
-		if cleanupFailed {
-			slog.Warn("Isolated review home startup cleanup failed", "reason", "startup_cleanup_failed")
-		}
+
 		r.homeRoot = root
 		return nil
 	}
@@ -58,20 +48,21 @@ type runHome struct {
 	shared string
 	copied map[string][]byte
 	absent map[string]bool
+	linked map[string]bool
 }
 
 // prepareHome returns the child environment for one run and its release.
 // Release keeps a changed login only after a clean exit.
-func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
+func (r *Runner) prepareHome() ([]string, func(clean, removable bool), error) {
 	env := append([]string(nil), r.env...)
 	if r.homeRoot == "" {
-		return env, func(bool) {}, nil
+		return env, func(bool, bool) {}, nil
 	}
 	suffix := make([]byte, 12)
 	if _, err := rand.Read(suffix); err != nil {
 		return nil, nil, err
 	}
-	h := runHome{dir: filepath.Join(r.homeRoot, "run-"+hex.EncodeToString(suffix)), shared: r.home, copied: map[string][]byte{}, absent: map[string]bool{}}
+	h := runHome{dir: filepath.Join(r.homeRoot, "run-"+hex.EncodeToString(suffix)), shared: r.home, copied: map[string][]byte{}, absent: map[string]bool{}, linked: map[string]bool{}}
 	if err := os.Mkdir(h.dir, 0o700); err != nil {
 		return nil, nil, err
 	}
@@ -81,11 +72,19 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 		}
 	}
 	for _, name := range sharedHomeFiles {
-		// The shared login may be a mounted symlink; read its target.
-		data, err := readShared(filepath.Join(h.shared, name))
+		// Operator-configured login links can supply input, but they do
+		// not confer permission to replace the link or write its target.
+		target := filepath.Join(h.shared, name)
+		linked, err := sharedLoginLink(target)
+		if err != nil {
+			cleanup()
+			return nil, nil, err
+		}
+		h.linked[name] = linked
+		data, err := readShared(target)
 		if errors.Is(err, fs.ErrNotExist) {
 			// Distinguish absence from an existing, dangling operator link.
-			_, entryErr := os.Lstat(filepath.Join(h.shared, name))
+			_, entryErr := os.Lstat(target)
 			h.absent[name] = errors.Is(entryErr, fs.ErrNotExist)
 			continue
 		}
@@ -109,7 +108,11 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 	for key, value := range overrides {
 		out = append(out, key+"="+value)
 	}
-	return out, func(clean bool) {
+	return out, func(clean, removable bool) {
+		if !removable {
+			slog.Warn("Isolated review home retained after uncertain process exit", "reason", "run_cleanup_unproven")
+			return
+		}
 		defer cleanup()
 		if !clean {
 			return
@@ -118,10 +121,13 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 		// other run changed the shared copy meanwhile. Never delete one.
 		// Report once after releasing the lock. Raw filesystem errors may
 		// include private paths, so only record a bounded fixed classification.
-		persistenceFailed := false
+		persistenceFailed, linkedRefresh := false, false
 		defer func() {
 			if persistenceFailed {
 				slog.Warn("Isolated review home login writeback failed", "reason", "login_writeback_failed")
+			}
+			if linkedRefresh {
+				slog.Warn("Isolated review home login refresh cannot update a read-only link", "reason", "login_writeback_link_read_only")
 			}
 		}()
 		r.homeMu.Lock()
@@ -132,6 +138,19 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 				continue
 			}
 			target := filepath.Join(h.shared, name)
+			if h.linked[name] {
+				linkedRefresh = true
+				continue
+			}
+			linked, err := sharedLoginLink(target)
+			if err != nil {
+				persistenceFailed = true
+				continue
+			}
+			if linked {
+				linkedRefresh = true
+				continue
+			}
 			if h.absent[name] {
 				// Publish a newly created login only if the shared directory
 				// entry is still absent. A concurrent writer or symlink wins.
@@ -155,6 +174,26 @@ func (r *Runner) prepareHome() ([]string, func(clean bool), error) {
 			}
 		}
 	}, nil
+}
+
+// Treat the login name and its immediate application directory as read-only
+// when linked. HOME itself remains the trusted operator-selected location.
+// These checks detect observed links; they are not an atomic pathname fence
+// against concurrent external renames between a check and an ordinary write.
+func sharedLoginLink(path string) (bool, error) {
+	for _, name := range []string{filepath.Dir(path), path} {
+		info, err := os.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func readShared(path string) ([]byte, error) {

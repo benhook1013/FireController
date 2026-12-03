@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/coordimport"
 	"github.com/benhook1013/FireController/internal/coordimportmodel"
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func messageBatch(sender, recipient string, revision int64) coordimport.Batch {
@@ -625,5 +629,105 @@ func TestPreparedImportSupportsImmediateBatchForeignKey(t *testing.T) {
 	if got.Counts.NewJobs != 1 || got.Counts.NewMessages != 1 {
 		t.Fatalf("new mappings did not commit: %+v", got.Counts)
 	}
+	assertImportSnapshot(t, f)
+}
+
+func TestPreparedPendingMessagesRequireOnlyTheirRecipientsToResync(t *testing.T) {
+	f := newImportFixture(t)
+	recipient := f.workerFor(f.project, "Pending recipient")
+	other := f.workerFor(f.project, "Acknowledged recipient")
+	base := "/api/v1/projects/" + f.project
+	type snapshot struct {
+		Cursor string `json:"event_cursor"`
+		Inbox  struct {
+			Items []struct {
+				ID           string `json:"id"`
+				Seen         bool   `json:"seen"`
+				Acknowledged bool   `json:"acknowledged"`
+			} `json:"items"`
+		} `json:"inbox"`
+	}
+	snap := func(worker string) snapshot {
+		t.Helper()
+		res := checked[snapshot](t, f.call("GET", base+"/inbox/"+worker+"/snapshot", f.admin, worker, "", nil), 200)
+		if res.Cursor == "" {
+			t.Fatal("missing snapshot cursor")
+		}
+		return res
+	}
+	getEvents := func(worker, cursor, options string) *httptest.ResponseRecorder {
+		t.Helper()
+		return f.call("GET", base+"/message-events?cursor="+url.QueryEscape(cursor)+options, f.admin, worker, "", nil)
+	}
+	saved, previousOther := snap(recipient), snap(other)
+	if len(saved.Inbox.Items) != 0 || len(previousOther.Inbox.Items) != 0 {
+		t.Fatal("fixture must start with an empty inbox")
+	}
+	batch := messageBatch(f.worker, recipient, 0)
+	seen := batch.Messages[0]
+	seen.SourceKey, seen.SeenAt = "seen", "2024-02-01T02:00:00Z"
+	archived := seen
+	archived.SourceKey, archived.RecipientWorkerID = "acknowledged", other
+	archived.AcknowledgedAt = "2024-02-01T03:00:00Z"
+	batch.Messages = append(batch.Messages, seen, archived)
+	preview := f.preview(batch)
+	receipt := checked[coordimport.Receipt](t, f.apply(batch, preview, "pending"), 200)
+
+	requireResync := func(w *httptest.ResponseRecorder) {
+		t.Helper()
+		var envelope struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+			Cursor string `json:"cursor"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil || w.Code != http.StatusConflict ||
+			envelope.Error.Code != "resync_required" || envelope.Cursor != "" {
+			t.Fatalf("expected explicit resync without cursor advancement: %d %s", w.Code, w.Body)
+		}
+	}
+	requireResync(getEvents(recipient, saved.Cursor, ""))
+	unaffected := checked[core.EventPage](t, getEvents(other, previousOther.Cursor, ""), 200)
+	if len(unaffected.Items) != 0 || unaffected.Cursor == "" || unaffected.Cursor == previousOther.Cursor {
+		t.Fatalf("acknowledged-only recipient feed did not skip silently: %+v", unaffected)
+	}
+	fresh := snap(recipient)
+	want := map[string]bool{
+		receipt.MessageMappings[0].MessageID: false,
+		receipt.MessageMappings[1].MessageID: true,
+	}
+	if len(fresh.Inbox.Items) != len(want) {
+		t.Fatalf("scoped snapshot failed to expose both pending imports: %+v", fresh.Inbox.Items)
+	}
+	for _, item := range fresh.Inbox.Items {
+		if state, ok := want[item.ID]; !ok || state != item.Seen || item.Acknowledged {
+			t.Fatalf("unexpected pending item %v", item)
+		}
+		delete(want, item.ID)
+	}
+	replayBefore := f.snapshot(false)
+	checked[coordimport.Receipt](t, f.apply(batch, preview, "pending"), 200)
+	conserved(t, replayBefore, f.snapshot(false))
+	batch.ExpectedRevision = &receipt.Revision
+	unchanged := checked[coordimport.Receipt](t, f.apply(batch, f.preview(batch), "no-new-items"), 200)
+	if unchanged.Outcome != "unchanged" {
+		t.Fatal("no-op import was not retained as unchanged")
+	}
+	continued := checked[core.EventPage](t, getEvents(recipient, fresh.Cursor, ""), 200)
+	if len(continued.Items) != 0 || continued.Cursor != fresh.Cursor {
+		t.Fatalf("same-key or unchanged replay manufactured more event history: %+v", continued)
+	}
+	var historicalEvents, markers int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM events WHERE event_type LIKE 'message.%'`).Scan(&historicalEvents); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM events WHERE event_type='inbox.resync'`).Scan(&markers); err != nil {
+		t.Fatal(err)
+	}
+	if historicalEvents != 0 || markers != 1 {
+		t.Fatalf("historical sends=%d, recipient markers=%d", historicalEvents, markers)
+	}
+	f.restart()
+	requireResync(getEvents(recipient, saved.Cursor, ""))
 	assertImportSnapshot(t, f)
 }

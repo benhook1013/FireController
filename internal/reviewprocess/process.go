@@ -335,8 +335,8 @@ func (r *Runner) run(ctx context.Context, directory string, args []string, stdou
 	if err != nil {
 		return runResult{capture: Capture{ExitCode: -1}, err: err}
 	}
-	clean := false
-	defer func() { releaseHome(clean) }()
+	clean, removable := false, true // No child has started yet.
+	defer func() { releaseHome(clean, removable) }()
 	command.Env = env
 	command.WaitDelay = time.Second
 	cleanup, err := configureOwnedProcess(command)
@@ -350,6 +350,7 @@ func (r *Runner) run(ctx context.Context, directory string, args []string, stdou
 	if err := command.Start(); err != nil {
 		return runResult{capture: Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: -1}, err: err}
 	}
+	removable = false
 	started := true
 	startedAt := r.now().UTC()
 	if len(onStart) > 0 && onStart[0] != nil {
@@ -367,6 +368,7 @@ func (r *Runner) run(ctx context.Context, directory string, args []string, stdou
 		}
 	}
 	capture := Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: code, Started: started, Exited: command.ProcessState != nil && (cleanupErr == nil || errors.Is(cleanupErr, os.ErrProcessDone))}
+	removable = capture.Exited
 	if cleanupErr != nil && !errors.Is(cleanupErr, os.ErrProcessDone) || out.overflow || stderr.overflow || commandCtx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) || err != nil && code < 0 {
 		return runResult{capture: capture, err: errOutputOrProcess}
 	}

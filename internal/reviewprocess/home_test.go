@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsolatedHomesKeepRunsApartAndKeepLogin(t *testing.T) {
@@ -105,7 +106,7 @@ func TestIsolatedHomeRetainsNewMachineIDWithoutReplacingNewerFile(t *testing.T) 
 					t.Fatal(err)
 				}
 			}
-			release(true)
+			release(true, true)
 			if data, err := os.ReadFile(filepath.Join(shared, name)); err != nil || string(data) != want {
 				t.Fatalf("shared machine ID: got %q, %v; want %q", data, err, want)
 			}
@@ -159,5 +160,213 @@ exit 7`, usageJSON("owner/repo", "owner", 4, 5, 12000, 3600000), filepath.Join(s
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
 		t.Fatal("private run home was not released", err)
+	}
+}
+
+func TestIsolatedHomesPreservePeerAndUnprovenHomesAcrossStartup(t *testing.T) {
+	f := newProcessFixture(t)
+	shared, root := filepath.Join(f.dir, "shared-home"), filepath.Join(f.dir, "homes")
+	executable := f.executable(t, "exit 0")
+	newRunner := func() *Runner {
+		t.Helper()
+		r, err := New(f.manager, executable, map[string]string{"HOME": shared}, WithIsolatedHomes(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	homeFromEnv := func(env []string) string {
+		t.Helper()
+		for _, e := range env {
+			if home, ok := strings.CutPrefix(e, "HOME="); ok && home != "" {
+				return home
+			}
+		}
+		t.Fatal("missing isolated home")
+		return ""
+	}
+	first := newRunner()
+	firstEnv, firstRelease, err := first.prepareHome()
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstHome := homeFromEnv(firstEnv)
+	peerFile := filepath.Join(firstHome, "owned-state")
+	if err := os.WriteFile(peerFile, []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	second := newRunner()
+	secondEnv, secondRelease, err := second.prepareHome()
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondHome := homeFromEnv(secondEnv)
+	if secondHome == firstHome {
+		t.Fatal("runners shared an owned home")
+	}
+	if data, err := os.ReadFile(peerFile); err != nil || string(data) != "first" {
+		t.Fatal("second runner startup removed the first runner's owned state", err)
+	}
+	secondRelease(false, false)
+	firstRelease(true, true)
+	if _, err := os.Stat(firstHome); !os.IsNotExist(err) {
+		t.Fatal("first runner did not release its own exited home", err)
+	}
+
+	_ = newRunner()
+	if _, err := os.Stat(secondHome); err != nil {
+		t.Fatal("a new runner reclaimed a home without process exit proof", err)
+	}
+}
+
+func TestIsolatedHomePeerStartupLeavesRunningChildHome(t *testing.T) {
+	f := newProcessFixture(t)
+	root, shared := filepath.Join(f.dir, "homes"), filepath.Join(f.dir, "shared")
+	if err := writeAtomic(filepath.Join(shared, ".coderabbit", "machine-id"), []byte("existing")); err != nil {
+		t.Fatal(err)
+	}
+	release := filepath.Join(f.dir, "release-child")
+	executable := f.executable(t, fmt.Sprintf(`set -e
+while [ ! -f %q ]; do sleep 0.01; done
+cat "$HOME/.coderabbit/machine-id"`, release))
+	newRunner := func() (*Runner, error) {
+		return New(f.manager, executable, map[string]string{"HOME": shared}, WithIsolatedHomes(root))
+	}
+	first, err := newRunner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := first.run(ctx, f.dir, nil, 128, 128, func(time.Time) {
+		if _, err := newRunner(); err != nil {
+			t.Error(err)
+		}
+		if err := os.WriteFile(release, nil, 0o600); err != nil {
+			t.Error(err)
+		}
+	})
+	if result.err != nil || !result.capture.Started || !result.capture.Exited ||
+		result.capture.ExitCode != 0 || string(result.capture.Stdout) != "existing" {
+		t.Fatal("peer startup disturbed the running child's private home", result.err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatal("the exited child's owned home was not released", err)
+	}
+}
+
+func TestIsolatedHomeTreatsObservedSharedLoginLinksAsReadOnly(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		atCopy  bool
+		parent  bool
+		changed bool
+		removed bool
+	}{
+		{name: "linked-file", atCopy: true, changed: true},
+		{name: "linked-parent", atCopy: true, parent: true, changed: true},
+		{name: "link-appears", changed: true},
+		{name: "link-becomes-regular", atCopy: true, changed: true, removed: true},
+		{name: "unchanged-link", atCopy: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newProcessFixture(t)
+			shared := filepath.Join(f.dir, "shared-private")
+			configDir := filepath.Join(shared, ".coderabbit")
+			configPath := filepath.Join(configDir, "auth.json")
+			externalDir := filepath.Join(f.dir, "external-private")
+			externalPath := filepath.Join(externalDir, "auth.json")
+			const original = `{"token":"private-existing"}`
+			const refreshed = `{"token":"private-refresh"}`
+			if err := writeAtomic(externalPath, []byte(original)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(shared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if !test.parent {
+				if err := os.MkdirAll(configDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link, bound := configPath, externalPath
+			if test.parent {
+				link, bound = configDir, externalDir
+			}
+			if test.atCopy {
+				if err := os.Symlink(bound, link); err != nil {
+					t.Skip("symbolic links unavailable")
+				}
+			} else if err := writeAtomic(configPath, []byte(original)); err != nil {
+				t.Fatal(err)
+			}
+			r, err := New(f.manager, f.executable(t, "exit 0"), map[string]string{"HOME": shared}, WithIsolatedHomes(filepath.Join(f.dir, "homes")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, done, err := r.prepareHome()
+			if err != nil {
+				t.Fatal(err)
+			}
+			home := ""
+			for _, value := range env {
+				if path, ok := strings.CutPrefix(value, "HOME="); ok {
+					home = path
+				}
+			}
+			if home == "" {
+				t.Fatal("private copy missing")
+			}
+			runPath := filepath.Join(home, ".coderabbit", "auth.json")
+			if data, err := os.ReadFile(runPath); err != nil || string(data) != original {
+				t.Fatal("existing input was not copied into the private home", err)
+			}
+			if test.changed {
+				if err := writeAtomic(runPath, []byte(refreshed)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !test.atCopy || test.removed {
+				if err := os.Remove(configPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if test.removed {
+				if err := writeAtomic(configPath, []byte(original)); err != nil {
+					t.Fatal(err)
+				}
+			} else if !test.atCopy {
+				if err := os.Symlink(bound, link); err != nil {
+					t.Skip("symbolic links unavailable")
+				}
+			}
+
+			var logs bytes.Buffer
+			prior := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			defer slog.SetDefault(prior)
+			done(true, true)
+			if !test.removed {
+				if current, err := os.Readlink(link); err != nil || current != bound {
+					t.Fatal("configured symlink was not preserved", err)
+				}
+			}
+			for _, path := range []string{configPath, externalPath} {
+				if data, err := os.ReadFile(path); err != nil || string(data) != original {
+					t.Fatal("shared input was unexpectedly rewritten", err)
+				}
+			}
+			want := 0
+			if test.changed {
+				want = 1
+			}
+			got := logs.String()
+			if strings.Count(got, "reason=login_writeback_link_read_only") != want ||
+				strings.Contains(got, filepath.Base(shared)) || strings.Contains(got, filepath.Base(externalDir)) ||
+				strings.Contains(got, "private-existing") || strings.Contains(got, "private-refresh") {
+				t.Fatal("unexpected or unsafe linked-input diagnostic")
+			}
+		})
 	}
 }
