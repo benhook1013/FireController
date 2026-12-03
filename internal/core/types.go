@@ -30,6 +30,9 @@ type Scope struct {
 type Mutation struct {
 	Operation, Target, Key string
 	Request                any
+	// LegacyReplayRequest optionally recognizes receipts written before an
+	// operation added request fields. Only Request fingerprints new receipts.
+	LegacyReplayRequest any
 }
 
 type Error struct {
