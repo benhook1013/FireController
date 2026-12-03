@@ -70,7 +70,7 @@ func TestReviewRunSerializedResponseIncludesNewlineInBudget(t *testing.T) {
 		if len(finding.Detail) > 16<<10 {
 			t.Fatal("source fixture exceeds finding limit")
 		}
-		if _, err := tx.Exec(`UPDATE review_finding_versions SET detail=? WHERE project_id=? AND run_version_revision=? AND run_id=? AND source_finding_id=?`, finding.Detail, f.project, findingVersion, expected.Run.ID, finding.SourceFindingID); err != nil {
+		if _, err := tx.Exec(`UPDATE review_finding_texts SET detail=? WHERE project_id=? AND text_revision=(SELECT v.text_revision FROM review_finding_versions v WHERE v.project_id=review_finding_texts.project_id AND v.run_version_revision=? AND v.run_id=review_finding_texts.run_id AND v.source_finding_id=review_finding_texts.source_finding_id) AND run_id=? AND source_finding_id=?`, finding.Detail, f.project, findingVersion, expected.Run.ID, finding.SourceFindingID); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -128,7 +128,7 @@ func TestReviewRunSerializedResponseIncludesNewlineInBudget(t *testing.T) {
 	}
 	for _, extra := range []string{"x", "<"} {
 		expected.Findings[index].Detail += extra
-		if _, err := f.store.DB().Exec(`UPDATE review_finding_versions SET detail=? WHERE project_id=? AND run_version_revision=? AND run_id=? AND source_finding_id=?`, expected.Findings[index].Detail, f.project, findingVersion, expected.Run.ID, expected.Findings[index].SourceFindingID); err != nil {
+		if _, err := f.store.DB().Exec(`UPDATE review_finding_texts SET detail=? WHERE project_id=? AND text_revision=(SELECT v.text_revision FROM review_finding_versions v WHERE v.project_id=review_finding_texts.project_id AND v.run_version_revision=? AND v.run_id=review_finding_texts.run_id AND v.source_finding_id=review_finding_texts.source_finding_id) AND run_id=? AND source_finding_id=?`, expected.Findings[index].Detail, f.project, findingVersion, expected.Run.ID, expected.Findings[index].SourceFindingID); err != nil {
 			t.Fatal(err)
 		}
 		rejected := read()
