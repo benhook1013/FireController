@@ -3,11 +3,14 @@ package adoptionholds_test
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	m "github.com/benhook1013/FireController/internal/adoptionholdsmodel"
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func TestOrdinaryWriterImportsAndResolvesButRevokedReplayRefuses(t *testing.T) {
@@ -92,11 +95,17 @@ func TestOrdinaryWriterImportsAndResolvesButRevokedReplayRefuses(t *testing.T) {
 	response := httptest.NewRecorder()
 	f.mux.ServeHTTP(response, r)
 	decode[map[string]any](t, response, 403)
+	currentBatch := batch()
+	currentBatch.ExpectedRevision = &one
+	if preview, err := f.service.Preview(t.Context(), scope, currentBatch); err != nil || preview.SourceRevision != one {
+		t.Fatalf("current preview before revocation: %+v, %v", preview, err)
+	}
 	before := f.count("receipts")
 	f.exec(`UPDATE grants SET can_write=0 WHERE credential_id='ordinary_writer'`)
 	decode[map[string]any](t, f.call("POST", applyPath, token, "worker_one", "writer-import", input), 403)
-	if _, err = f.service.Preview(t.Context(), scope, batch()); err == nil {
-		t.Fatal("cached scope preview bypassed revoked write grant")
+	var forbidden *core.Error
+	if _, err = f.service.Preview(t.Context(), scope, currentBatch); !errors.As(err, &forbidden) || forbidden.Code != "forbidden" || forbidden.Status != http.StatusForbidden {
+		t.Fatalf("cached scope preview must reject revoked write grant with forbidden, got %v", err)
 	}
 	if _, err = f.service.Apply(t.Context(), scope, "writer-import", input); err == nil {
 		t.Fatal("cached scope import replay bypassed revoked write grant")

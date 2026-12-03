@@ -180,10 +180,24 @@ func NormalizeImportDocument(doc ImportDocument) (ImportDocument, error) {
 	if doc.Version != 1 || !importKey.MatchString(doc.Source.Key) || doc.Source.RepositoryID < 1 || doc.Source.Kind != "prepared" || doc.Source.TransformationVersion != 1 || !text(doc.Source.Snapshot, 512) || strings.TrimSpace(doc.Source.Snapshot) == "" || !text(doc.Source.Scope, 1024) || strings.TrimSpace(doc.Source.Scope) == "" || len(doc.Entries) < 1 || len(doc.Entries) > 100 {
 		return ImportDocument{}, invalid()
 	}
-	if len(doc.Source.CollectedAt) > 64 || !importTimeZone.MatchString(doc.Source.CollectedAt) {
+	stamp := doc.Source.CollectedAt
+	if len(stamp) > 64 {
 		return ImportDocument{}, invalid()
 	}
-	collected, err := time.Parse(time.RFC3339Nano, doc.Source.CollectedAt)
+	zone := importTimeZone.FindStringIndex(stamp)
+	if zone == nil {
+		return ImportDocument{}, invalid()
+	}
+	// time.Parse accepts dot or comma and silently truncates beyond the
+	// ninth fractional digit. Accept only precision representable exactly.
+	local := stamp[:zone[0]]
+	if separator := strings.IndexAny(local, ".,"); separator >= 0 {
+		fraction := local[separator+1:]
+		if len(fraction) > 9 && strings.Trim(fraction[9:], "0") != "" {
+			return ImportDocument{}, invalid()
+		}
+	}
+	collected, err := time.Parse(time.RFC3339Nano, stamp)
 	if err != nil || collected.IsZero() || collected.UTC().Year() < 1 || collected.UTC().Year() > 9999 {
 		return ImportDocument{}, invalid()
 	}

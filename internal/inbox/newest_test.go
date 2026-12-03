@@ -29,7 +29,20 @@ func TestNewestPendingInboxKeepsSeenWorkAndScopedContinuation(t *testing.T) {
 	}
 	// An arrival after the first page belongs to a fresh read/event feed, not an
 	// overlapping or reversed continuation through older pending work.
-	f.send(f.a, f.clientA, f.sender, f.recipient, "later arrival", "", "")
+	base := f.path(f.a, "inbox/"+f.recipient)
+	var initial snapshotResponse
+	decode(t, f.request(http.MethodGet, base+"/snapshot"+query, f.clientA, f.recipient, "", nil), http.StatusOK, &initial)
+	if initial.Inbox.Cursor == "" || len(initial.Inbox.Items) != 1 || initial.Inbox.Items[0].ID != third.ID {
+		t.Fatalf("expected first snapshot with inbox continuation: %+v", initial)
+	}
+	later := f.send(f.a, f.clientA, f.sender, f.recipient, "later arrival", "", "")
+	eventPath := f.path(f.a, "message-events") + "?cursor="
+	var replay struct{ Items []core.Event }
+	decode(t, f.request(http.MethodGet, eventPath+url.QueryEscape(initial.EventCursor), f.clientA, f.recipient, "", nil), http.StatusOK, &replay)
+	if len(replay.Items) != 1 || replay.Items[0].Type != "message.sent" || replay.Items[0].ResourceID != later.ID {
+		t.Fatalf("first snapshot cursor did not replay only the later arrival: %+v", replay)
+	}
+	decode(t, f.request(http.MethodGet, eventPath+url.QueryEscape(initial.Inbox.Cursor), f.clientA, f.recipient, "", nil), http.StatusBadRequest, nil)
 	page2 := f.inbox(f.a, f.clientA, f.recipient, query+"&cursor="+url.QueryEscape(page1.Cursor))
 	if len(page2.Items) != 1 || page2.Items[0].ID != second.ID || !page2.Items[0].Seen || page2.Items[0].Acknowledged || !page2.HasMore {
 		t.Fatal("seen-but-unhandled work lost from continuation")
@@ -38,7 +51,6 @@ func TestNewestPendingInboxKeepsSeenWorkAndScopedContinuation(t *testing.T) {
 	if len(page3.Items) != 1 || page3.Items[0].ID != first.ID || page3.HasMore {
 		t.Fatal("oldest pending work lost")
 	}
-	base := f.path(f.a, "inbox/"+f.recipient)
 	for _, suffix := range []string{
 		"?unacknowledged=true&cursor=" + url.QueryEscape(page1.Cursor),
 		"?newest=false&unacknowledged=true&cursor=" + url.QueryEscape(page1.Cursor),

@@ -80,7 +80,12 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  OR (` + origin + `='controller' AND (m.sender_worker_id IS NOT NULL OR m.reply_to_message_id IS NOT NULL OR c.root_message_id<>m.id OR EXISTS(SELECT 1 FROM inbox_messages x WHERE x.project_id=m.project_id AND x.conversation_id=m.conversation_id AND x.id<>m.id)))
  OR (` + origin + ` NOT IN ('worker','controller'))
  OR (m.reply_to_message_id IS NULL AND m.id<>c.root_message_id)
- OR (m.reply_to_message_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM inbox_messages p WHERE p.project_id=m.project_id AND p.id=m.reply_to_message_id AND p.conversation_id=m.conversation_id AND p.sequence<m.sequence)))`
+ OR (m.reply_to_message_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM inbox_messages p WHERE p.project_id=m.project_id AND p.id=m.reply_to_message_id AND p.conversation_id=m.conversation_id AND p.sequence<m.sequence)))
+ OR EXISTS(SELECT 1 FROM events e LEFT JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+ WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged')
+  AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
+  AND (m.id IS NULL OR (e.event_type='message.sent' AND ` + origin + `='worker'
+   AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id)))`
 	var bad bool
 	if err := q.QueryRowContext(ctx, query).Scan(&bad); err != nil || bad {
 		return invalid()

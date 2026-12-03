@@ -179,3 +179,38 @@ func TestInboxSnapshotRequiresConversationOnReplayableWorkerEvents(t *testing.T)
 		})
 	}
 }
+
+func TestInboxSnapshotRequiresReplayableEventMessageAndWorkerSender(t *testing.T) {
+	for _, tc := range []struct{ name, kind, change string }{
+		{"orphan sent", "sent", "resource_id='missing'"},
+		{"orphan seen", "seen", "resource_id='missing'"},
+		{"orphan acknowledgment", "acknowledged", "resource_id='missing'"},
+		{"absent worker sender", "sent", "payload_json=json_remove(payload_json,'$.sender_worker_id')"},
+		{"wrong worker sender", "sent", "payload_json=json_set(payload_json,'$.sender_worker_id','unexpected')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			message := f.send(f.a, f.clientA, f.sender, f.recipient, "fixture", "", "")
+			f.transition(f.a, f.clientA, f.recipient, message.ID, "seen", "")
+			f.transition(f.a, f.clientA, f.recipient, message.ID, "ack", "")
+			ctx, db := t.Context(), f.store.DB()
+			if err := inbox.ValidateSnapshot(ctx, db, 5); err != nil {
+				t.Fatal("valid history:", err)
+			}
+			if result, err := db.ExecContext(ctx, "UPDATE events SET "+tc.change+" WHERE project_id=? AND resource_id=? AND event_type=?", f.a, message.ID, "message."+tc.kind); err != nil {
+				t.Fatal(err)
+			} else if n, err := result.RowsAffected(); err != nil || n != 1 {
+				t.Fatalf("event fixture: rows=%d, err=%v", n, err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, 5); err == nil {
+				t.Fatal("damaged replayable history passed snapshot validation")
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE events SET payload_json=json_remove(payload_json,'$.recipient_worker_id') WHERE project_id=? AND event_type=?", f.a, "message."+tc.kind); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, 5); err != nil {
+				t.Fatal("non-replayable legacy history was rejected:", err)
+			}
+		})
+	}
+}
