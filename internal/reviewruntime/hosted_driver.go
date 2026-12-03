@@ -172,11 +172,15 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 	reads := newSourceReads(d.provider)
 	plan, _, err := resolveReviewSource(ctx, d.engine, reads, current.RepositoryID, current.Configuration, current.Operation)
 	if err != nil {
+		var provider *reviewprovider.Error
+		if errors.As(err, &provider) && provider.Code == "provider_rate_limited" && !provider.OutcomeUnknown {
+			return preparation, sourceResolutionError(err)
+		}
 		var refusal *core.Error
 		if baseline != nil && ctx.Err() == nil && !errors.As(err, &refusal) {
 			return preparation, reviewHold("source_unavailable")
 		}
-		return preparation, err
+		return preparation, sourceResolutionError(err)
 	}
 	if err := d.checkIdle(ctx, plan); err != nil {
 		return preparation, err
