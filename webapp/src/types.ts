@@ -1,8 +1,8 @@
 export interface PageOptions {limit?: number; cursor?: string}
 export interface Page<T> {items: T[]; cursor?: string; has_more: boolean}
-export interface Project {id: string; name: string; github_repository_id: number; repository: string}
+export interface Project {id: string; handle?: string; name: string; github_repository_id: number; repository: string}
 export interface Worker {id: string; project_id: string; name: string; retired?: boolean}
-export interface JobSummary {id: string; title: string; worker_id: string; status: 'active'|'parked'|'blocked'|'completed'; revision: number}
+export interface JobSummary {id: string; title: string; worker_id: string; status: 'active'|'parked'|'blocked'|'completed'; revision: number; progress_summary?: string; blocker?: string; progress_truncated?: boolean; blocker_truncated?: boolean}
 export interface Job extends JobSummary {project_id: string; brief: string; created_at: string; updated_at: string}
 export interface Checkpoint {id: string; project_id: string; job_id: string; job_revision: number; sequence: number; actor_id: string; worker_id: string; done: string; next: string; blocker: string; evidence: string[]; created_at: string}
 export interface LatestCheckpoint {job_id: string; job_revision: number; checkpoint: Checkpoint|null}
@@ -10,11 +10,11 @@ export interface JobUpdate {id: string; project_id: string; job_id: string; job_
 export interface ChecklistItem {id: string; text: string; done: boolean}
 export interface JobChecklist {job_id: string; job_revision: number; revision: number; items: ChecklistItem[]}
 export interface ChecklistHistoryEntry {revision: number; job_revision: number; actor_id: string; worker_id: string; items: ChecklistItem[]; created_at: string}
-export type ProjectMapKind = 'workstream'|'return_point';
+export type ProjectMapKind = 'workstream'|'return_point'|'section';
 export interface ProjectMapPhase {id: string; name: string; state: string; archived: boolean}
 export interface ProjectMapLink {label: string; url: string}
 export interface ProjectMapSummary {id: string; kind: ProjectMapKind; title: string; state: string; archived: boolean; revision: number}
-export interface ProjectMapEntry extends ProjectMapSummary {project_id: string; description: string; where: string; next: string; trigger: string; phases: ProjectMapPhase[]; links: ProjectMapLink[]; created_at: string; updated_at: string}
+export interface ProjectMapEntry extends ProjectMapSummary {position?: number; project_id: string; description: string; where: string; next: string; trigger: string; phases: ProjectMapPhase[]; links: ProjectMapLink[]; created_at: string; updated_at: string}
 export interface ProjectMapHistorySummary {revision: number; actor_id: string; created_at: string}
 export interface ProjectMapRevision extends ProjectMapHistorySummary {state: ProjectMapEntry}
 export interface ProjectMapOptions extends PageOptions {kind?: ProjectMapKind; archived?: boolean}
@@ -52,7 +52,7 @@ export interface ReviewAnchor {repository_id: number; repository: string; pull_n
 export interface ReviewPolicyAssessmentChannel {rounds_configured?: boolean; rounds_complete?: boolean; channel: 'cli'|'hosted'; covered: boolean; pending: boolean}
 export interface ReviewPolicyAssessment {source_obligations_pending?:number;incoming_routes_pending?:number;incoming_routes_capacity?:boolean;reason?:string;project_id: string; evidence_id: string; anchor: ReviewAnchor; source: 'captured_comparison'; policy_revision: number; evaluated_at: string; state: 'sufficient'|'held'|'unconfigured'; channels: ReviewPolicyAssessmentChannel[]}
 
-export interface Presentation {project_id: string; revision: number; name: string; brand_name: string; tagline: string; headings: Partial<Record<import('./presentation').HeadingKey, string>>; theme: Partial<Record<import('./presentation').ThemeToken, string>>; updated_at: string}
+export interface Presentation {project_id: string; revision: number; name: string; brand_name: string; tagline: string; headings: Partial<Record<import('./presentation').HeadingKey, string>>; theme: Partial<Record<import('./presentation').ThemeToken, string>>; updated_at: string; review_groups?: {title: string; pull_numbers: number[]}[]; worker_order?: string[]; suggested_max_pr_files?: number}
 export interface PresentationSnapshot {presentation: Presentation; event_cursor: string}
 export interface PresentationRevision {revision: number; actor_id: string; created_at: string; state: Presentation}
 export interface ProjectMetadataEvent {event_type: import('./project-event-types').ProjectEventType; resource_id: string; revision: number; event_cursor: string}
