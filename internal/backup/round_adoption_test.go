@@ -70,8 +70,9 @@ func roundAdoptionInventoryFixture(t *testing.T, replace bool) *restoreFixture {
 	if _, err = e.Advance(t.Context(), f.project, a.ID, a.Revision, "completed", "captured_native_result", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = e.FinalizeReviewEvidence(t.Context(), scope, "finalize-native", evidence.ID, reviewexec.FinalizeReviewRequest{ExpectedRevision: &zero}); err != nil {
-		t.Fatal(err)
+	state, err := e.ReadReviewAdjudication(t.Context(), scope, evidence.ID)
+	if err != nil || !state.Finalized || state.Revision != 1 || state.FrozenCounts == nil || *state.FrozenCounts != (reviewexec.FindingCounts{}) {
+		t.Fatal("complete zero-finding capture did not finalize on settlement", state, err)
 	}
 	c, err := e.ReadRoundControl(t.Context(), scope, 4, "cli")
 	if err != nil || c.Used != 1 || c.InitialDry != 2 || c.Dry != 3 || !c.Tapered {
@@ -153,7 +154,7 @@ func TestRoundAdoptionInventoryResealedCorruptionRefused(t *testing.T) {
 }
 func TestRoundAdoptionInventoryVersionOnePredecessor(t *testing.T) {
 	f := newRestoreFixture(t)
-	for _, query := range []string{`DROP TABLE review_round_adoptions`, `DELETE FROM metadata WHERE key='schema:review_round_adoption'`, `DROP TABLE review_round_controls`, reviewexec.RoundSchemaV1SQL()[0], `DROP TABLE review_round_changes`, reviewexec.RoundSchemaV1SQL()[1], `DROP TABLE review_round_completions`, reviewexec.RoundSchemaV1SQL()[4], `UPDATE metadata SET value='1' WHERE key='schema:review_rounds'`} {
+	for _, query := range []string{`DROP TABLE review_round_external_members`, `DROP TABLE review_round_external_credits`, `DROP TABLE review_round_adoptions`, `DELETE FROM metadata WHERE key='schema:review_round_adoption'`, `DROP TABLE review_round_controls`, reviewexec.RoundSchemaV1SQL()[0], `DROP TABLE review_round_changes`, reviewexec.RoundSchemaV1SQL()[1], `DROP TABLE review_round_completions`, reviewexec.RoundSchemaV1SQL()[4], `UPDATE metadata SET value='1' WHERE key='schema:review_rounds'`} {
 		if _, err := f.store.DB().Exec(query); err != nil {
 			t.Fatal(err)
 		}
