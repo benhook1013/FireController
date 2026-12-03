@@ -1460,7 +1460,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		}
 	}
 	if versions["review_evidence"] >= 6 {
-		if err = validateCLIEvidenceRecovery(ctx, tx); err != nil {
+		if err = validateCLIEvidenceRecovery(ctx, tx, dataDir, refs); err != nil {
 			return err
 		}
 	}

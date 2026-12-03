@@ -1,49 +1,27 @@
 package backup
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"path/filepath"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/core"
-	"github.com/benhook1013/FireController/internal/reviewexec"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
 func seedRecoveredCLI(t *testing.T, f *restoreFixture) {
 	t.Helper()
-	bundleNativeReferences(t, f)
-	var body string
-	if err := f.store.DB().QueryRow(`SELECT body_json FROM review_execution_evidence`).Scan(&body); err != nil {
-		t.Fatal(err)
-	}
-	var next reviewexec.ReviewEvidence
-	if err := json.Unmarshal([]byte(body), &next); err != nil {
-		t.Fatal(err)
-	}
-	old := next
-	old.Capture.Review = reviewprovider.ParsedReview{Outcome: "uncertain", Findings: []reviewprovider.ParsedFinding{}, ReviewedFiles: []string{}}
-	ob, _ := json.Marshal(old)
-	oc, _ := json.Marshal(old.Capture)
-	nc, _ := json.Marshal(next.Capture)
-	a := sha256.Sum256(oc)
-	z := sha256.Sum256(nc)
-	prior, current := hex.EncodeToString(a[:]), hex.EncodeToString(z[:])
-	at := "2026-01-02T00:00:00Z"
-	next.Recovery = &reviewexec.EvidenceRecovery{PriorFingerprint: prior, RecoveredAt: at, Reason: "cli_capture_reparsed"}
-	nb, _ := json.Marshal(next)
-	if _, err := f.store.DB().Exec(`UPDATE review_execution_evidence SET body_json=?,fingerprint=? WHERE id=?`, string(nb), current, next.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`INSERT INTO review_cli_evidence_recovery VALUES(?,?,?,?,?,?)`, next.ID, next.ProjectID, string(ob), prior, current, at); err != nil {
-		t.Fatal(err)
-	}
+	bundleNativeReferencesWithCLIRecovery(t, f, 3)
 }
 func TestCLIRecoveryArchiveBackupRestore(t *testing.T) {
+	for version, label := range map[int]string{2: "v2", 3: "v3"} {
+		t.Run(label, func(t *testing.T) {
+			verifyCLIRecoveryArchiveBackupRestore(t, version)
+		})
+	}
+}
+func verifyCLIRecoveryArchiveBackupRestore(t *testing.T, version int) {
+	t.Helper()
 	f := newRestoreFixture(t)
-	seedRecoveredCLI(t, f)
+	bundleNativeReferencesWithCLIRecovery(t, f, version)
 	bundle := restoreBundle(t, f)
 	if _, e := Inspect(t.Context(), bundle.Path); e != nil {
 		t.Fatal(e)

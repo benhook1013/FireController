@@ -275,31 +275,58 @@ func (s *CaptureStore) readCapture(ctx context.Context, attemptID string) ([]byt
 		return nil, empty, captureError("capture_unavailable")
 	}
 	data, _, err := readPrivateFile(path, maxCaptureFile)
-	var envelope captureEnvelope
-	if err != nil || strictjson.Decode(data, &envelope) != nil || (envelope.Version != 2 && envelope.Version != 3) || envelope.AttemptID != attemptID || !requiredNonNullObject(data, "version", "attempt_id", "started_at", "finished_at", "capture") {
+	if err != nil {
 		return nil, empty, captureError("capture_unavailable")
 	}
-	var root map[string]json.RawMessage
-	_ = json.Unmarshal(data, &root)
-	if !requiredNonNullObject(root["capture"], "stdout", "stderr", "exit_code", "started") {
-		return nil, empty, captureError("capture_unavailable")
-	}
-	if envelope.Version == 2 && envelope.Capture.Exited || envelope.Version == 3 && (!requiredNonNullObject(root["capture"], "exited") || !envelope.Capture.Exited) {
-		return nil, empty, captureError("capture_unavailable")
-	}
-	stdout, outErr := base64.StdEncoding.Strict().DecodeString(envelope.Capture.Stdout)
-	stderr, errErr := base64.StdEncoding.Strict().DecodeString(envelope.Capture.Stderr)
-	capture := reviewprocess.Capture{Stdout: stdout, Stderr: stderr, ExitCode: envelope.Capture.ExitCode, Started: envelope.Capture.Started, Exited: envelope.Capture.Exited}
-	start, startErr := time.Parse(time.RFC3339Nano, envelope.StartedAt)
-	finish, finishErr := time.Parse(time.RFC3339Nano, envelope.FinishedAt)
-	if outErr != nil || errErr != nil || !validCapture(capture) || startErr != nil || finishErr != nil || !validCaptureTiming(start, finish) || envelope.StartedAt != start.UTC().Format(time.RFC3339Nano) || envelope.FinishedAt != finish.UTC().Format(time.RFC3339Nano) || ctx.Err() != nil || captureDirectories(s.root, false) != nil {
+	record, err := decodeCaptureArtifact(attemptID, data, false)
+	if err != nil || ctx.Err() != nil || captureDirectories(s.root, false) != nil {
 		return nil, empty, captureError("capture_unavailable")
 	}
 	after, err := os.Lstat(path)
 	if err != nil || !privateRegular(after) || !captureMode(after, 0600) || !os.SameFile(info, after) || ctx.Err() != nil {
 		return nil, empty, captureError("capture_unavailable")
 	}
-	return data, CaptureRecord{Capture: capture, StartedAt: start.UTC(), FinishedAt: finish.UTC()}, nil
+	return data, record, nil
+}
+
+// DecodeCaptureArtifact validates the ordinary bounded v2/v3 wire envelope
+// without opening or modifying a capture store. Callers own file custody and
+// independent reference/digest checks.
+func DecodeCaptureArtifact(attemptID string, data []byte) (CaptureRecord, error) {
+	return decodeCaptureArtifact(attemptID, data, true)
+}
+
+func decodeCaptureArtifact(attemptID string, data []byte, strictV2 bool) (CaptureRecord, error) {
+	var empty CaptureRecord
+	if !validIdentifier(attemptID) || len(data) > maxCaptureFile {
+		return empty, captureError("capture_unavailable")
+	}
+	var envelope captureEnvelope
+	if strictjson.Decode(data, &envelope) != nil || (envelope.Version != 2 && envelope.Version != 3) || envelope.AttemptID != attemptID || !requiredNonNullObject(data, "version", "attempt_id", "started_at", "finished_at", "capture") {
+		return empty, captureError("capture_unavailable")
+	}
+	var root map[string]json.RawMessage
+	_ = json.Unmarshal(data, &root)
+	if !requiredNonNullObject(root["capture"], "stdout", "stderr", "exit_code", "started") {
+		return empty, captureError("capture_unavailable")
+	}
+	var captureFields map[string]json.RawMessage
+	if json.Unmarshal(root["capture"], &captureFields) != nil {
+		return empty, captureError("capture_unavailable")
+	}
+	_, mentionsExit := captureFields["exited"]
+	if envelope.Version == 2 && (envelope.Capture.Exited || strictV2 && mentionsExit) || envelope.Version == 3 && (!requiredNonNullObject(root["capture"], "exited") || !envelope.Capture.Exited) {
+		return empty, captureError("capture_unavailable")
+	}
+	stdout, outErr := base64.StdEncoding.Strict().DecodeString(envelope.Capture.Stdout)
+	stderr, errErr := base64.StdEncoding.Strict().DecodeString(envelope.Capture.Stderr)
+	capture := reviewprocess.Capture{Stdout: stdout, Stderr: stderr, ExitCode: envelope.Capture.ExitCode, Started: envelope.Capture.Started, Exited: envelope.Capture.Exited}
+	start, startErr := time.Parse(time.RFC3339Nano, envelope.StartedAt)
+	finish, finishErr := time.Parse(time.RFC3339Nano, envelope.FinishedAt)
+	if outErr != nil || errErr != nil || !validCapture(capture) || startErr != nil || finishErr != nil || !validCaptureTiming(start, finish) || envelope.StartedAt != start.UTC().Format(time.RFC3339Nano) || envelope.FinishedAt != finish.UTC().Format(time.RFC3339Nano) {
+		return empty, captureError("capture_unavailable")
+	}
+	return CaptureRecord{Capture: capture, StartedAt: start.UTC(), FinishedAt: finish.UTC()}, nil
 }
 
 func validCaptureTiming(start, finish time.Time) bool {
