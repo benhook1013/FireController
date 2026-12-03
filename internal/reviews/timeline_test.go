@@ -19,8 +19,8 @@ func TestTimelineChronologySnapshotAndScope(t *testing.T) {
 	p.Runs = []RunInput{
 		timelineFixtureRun("whole", "hosted", "", "2026-10-01T00:00:00Z"),
 		timelineFixtureRun("nano", "cli", "", "2026-10-01T00:00:00.000000001Z"),
-		timelineFixtureRun("offset", "manual", "", "2026-10-01T01:00:00.5+01:00"),
-		timelineFixtureRun("started", "subagent", "2026-10-01T00:00:01Z", ""),
+		timelineFixtureRun("offset", "manual", "", "2026-10-01T1:00:00.5+01:00"),
+		timelineFixtureRun("started", "subagent", "2026-10-01T0:00:01Z", ""),
 		timelineFixtureRun("late-ingested-old", "hosted", "", "2026-09-01T00:00:00Z"),
 		timelineFixtureRun("unknown", "hosted", "", ""),
 		timelineFixtureRun("same-instant-later-order", "cli", "", "2026-10-01T00:00:00.000Z"),
@@ -224,17 +224,48 @@ func TestTimelineAcceptedSeverityAndDetailPresentation(t *testing.T) {
 
 func TestTimelineSQLNanosecondsAndOffsets(t *testing.T) {
 	f := newAPIFixture(t)
-	for _, value := range []string{"2026-10-01T00:00:00Z", "2026-10-01T00:00:00.000000001Z", "2026-10-01T00:00:00.1Z", "2026-10-01T00:00:00.100Z", "2026-10-01T00:00:00.999999999Z", "2026-10-01T23:59:59.123456789-05:30", "0000-01-01T00:00:00+01:00", "9999-12-31T23:59:59.999999999-01:00"} {
+	for _, value := range []string{"2026-10-01T00:00:00Z", "2026-10-01T1:00:00Z", "2026-10-01T1:00:00,123456789+01:00", "2026-10-01T00:00:00.000000001Z", "2026-10-01T00:00:00.1Z", "2026-10-01T00:00:00.100Z", "2026-10-01T00:00:00.999999999Z", "2026-10-01T23:59:59.123456789-05:30", "0000-01-01T00:00:00+01:00", "0000-01-01T0:00:00+24:01", "0000-01-01T00:00:00+24:60", "9999-12-31T23:59:59.999999999-01:00"} {
 		t.Run(value, func(t *testing.T) {
 			parsed, e := time.Parse(time.RFC3339Nano, value)
 			if e != nil {
 				t.Fatal(e)
 			}
 			want := fmt.Sprintf("%020d.%09d", parsed.Unix()+62167305600, parsed.Nanosecond())
+			if seconds := parsed.Unix() + 62167305600; seconds < 0 {
+				want = fmt.Sprintf("-%020d.%09d", 86400+seconds, parsed.Nanosecond())
+			}
 			var key string
-			if e = f.store.DB().QueryRow(`WITH selected(timeline_time) AS (VALUES(?)) SELECT `+timelineKeySQL+` FROM selected`, value).Scan(&key); e != nil || key != want {
+			if e = f.store.DB().QueryRow(`WITH selected(raw_time) AS (VALUES(?)), normalized AS (SELECT `+normalizedTimelineTimeSQL+` AS timeline_time FROM selected) SELECT `+timelineKeySQL+` FROM normalized`, value).Scan(&key); e != nil || key != want {
 				t.Fatal(value, key, want, e)
 			}
 		})
+	}
+}
+
+func TestTimelinePaginatesBeforeLegacyTimeBias(t *testing.T) {
+	f := newAPIFixture(t)
+	p := samplePull(12, "Timeline bias boundary")
+	p.Runs = []RunInput{
+		timelineFixtureRun("ordinary", "cli", "", "2026-10-01T00:00:00Z"),
+		timelineFixtureRun("older", "cli", "", "0000-01-01T00:00:00+24:60"),
+		timelineFixtureRun("younger", "cli", "", "0000-01-01T0:00:00+24:01"),
+		timelineFixtureRun("legacy-zero-key", "cli", "", "0000-01-01T00:00:00+24:00"),
+		timelineFixtureRun("unknown", "cli", "", ""),
+	}
+	f.observe(t, reviewRequest(0, []PullInput{p}), "timeline-bias-boundary")
+	path := "/pulls/12/runs?view=timeline&limit=1"
+	var page RunsResponse
+	nativeRead(t, f, path, &page)
+	want := []string{"ordinary", "legacy-zero-key", "younger", "older", "unknown"}
+	for i, id := range want {
+		if len(page.Items) != 1 || page.Items[0].SourceRunID != id || page.HasMore != (i != len(want)-1) {
+			t.Fatal(id, page)
+		}
+		if !page.HasMore {
+			break
+		}
+		cursor := page.Cursor
+		page = RunsResponse{}
+		nativeRead(t, f, path+"&cursor="+url.QueryEscape(cursor), &page)
 	}
 }
