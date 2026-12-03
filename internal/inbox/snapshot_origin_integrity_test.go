@@ -1,0 +1,393 @@
+package inbox_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
+)
+
+func TestInboxSnapshotPreservesLiteralDefaults(t *testing.T) {
+	for _, defaultValue := range []string{"worker", "worker rewritten", "IF NOT EXISTS worker"} {
+		t.Run(defaultValue, func(t *testing.T) {
+			ctx := t.Context()
+			store, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			d := inbox.SchemaSQL(2)
+			d[1] = strings.Replace(d[1], "DEFAULT 'worker'", "DEFAULT '"+defaultValue+"'", 1)
+			if err := store.EnsureSchema(ctx, "inbox", inbox.SchemaSQL(1), []string{"DROP TABLE inbox_messages", d[1], d[3], d[4]}); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, store.DB(), 2); (err == nil) != (defaultValue == "worker") {
+				t.Fatalf("unexpected snapshot decision for %q: %v", defaultValue, err)
+			}
+		})
+	}
+}
+
+func TestInboxSnapshotRequiresConsistentOriginOnRetainedHandling(t *testing.T) {
+	for _, tc := range []struct{ origin, action, stored string }{
+		{"controller", "seen", "{}"},
+		{"controller", "ack", "null"},
+		{"worker", "seen", `"controller"`},
+		{"worker", "ack", "null"},
+	} {
+		t.Run(tc.origin+"_"+tc.action, func(t *testing.T) {
+			f := setup(t)
+			var id string
+			if tc.origin == "controller" {
+				id = controllerNotice(t, f, "handling-test", f.recipient, "Fixture controller notice")
+			} else {
+				w := f.request(http.MethodPost, f.path(f.a, "messages"), f.clientA, f.sender, "fixture-send", map[string]any{"recipient_worker_id": f.recipient, "body": "Fixture worker message"})
+				if w.Code != http.StatusCreated {
+					t.Fatalf("send: %d %s", w.Code, w.Body)
+				}
+				if err := f.store.DB().QueryRow(`SELECT id FROM inbox_messages WHERE body='Fixture worker message'`).Scan(&id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w := f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/"+tc.action), f.clientA, f.recipient, "fixture-handle", map[string]any{})
+			if w.Code != 200 {
+				t.Fatalf("handling: %d %s", w.Code, w.Body)
+			}
+			if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 4); err != nil {
+				t.Fatal("valid snapshot:", err)
+			}
+			event := "message.seen"
+			if tc.action == "ack" {
+				event = "message.acknowledged"
+			}
+			set := `json_set(payload_json,'$.origin_kind',json(?))`
+			arg := tc.stored
+			if tc.stored == "{}" {
+				set = `json_remove(payload_json,?)`
+				arg = "$.origin_kind"
+			}
+			result, err := f.store.DB().Exec("UPDATE events SET payload_json="+set+" WHERE project_id=? AND resource_id=? AND event_type=?", arg, f.a, id, event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if count, err := result.RowsAffected(); err != nil || count != 1 {
+				t.Fatalf("handling event fixture count=%d err=%v", count, err)
+			}
+			if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 4); err == nil {
+				t.Fatal("snapshot admitted an inconsistent retained handling origin")
+			}
+		})
+	}
+}
+
+// Establish the watermark from the first selected snapshot while paging the
+// older inbox suffix; the later notice is delivered only by event replay.
+func TestControllerOriginFirstSnapshotCursorSurvivesNewestContinuation(t *testing.T) {
+	f := setup(t)
+	firstMessage := f.send(f.a, f.clientA, f.sender, f.recipient, "older", "", "")
+	secondMessage := f.send(f.a, f.clientA, f.sender, f.recipient, "latest", "", "")
+	path := f.path(f.a, "inbox/"+f.recipient+"/snapshot") + "?newest=true&limit=1"
+	type selectedSnapshot struct {
+		Inbox struct {
+			Items   []struct{ ID string }
+			Cursor  string
+			HasMore bool `json:"has_more"`
+		}
+		EventCursor string `json:"event_cursor"`
+	}
+	var first, continuation selectedSnapshot
+	decode(t, controllerRead(t, f, path, true), 200, &first)
+	if len(first.Inbox.Items) != 1 || first.Inbox.Items[0].ID != secondMessage.ID || !first.Inbox.HasMore || first.EventCursor == "" {
+		t.Fatalf("first selected snapshot: %+v", first)
+	}
+	notice := controllerNotice(t, f, "paging-notice", f.recipient, "Fixture notice while paging")
+	decode(t, controllerRead(t, f, path+"&cursor="+url.QueryEscape(first.Inbox.Cursor), true), 200, &continuation)
+	if len(continuation.Inbox.Items) != 1 || continuation.Inbox.Items[0].ID != firstMessage.ID || continuation.EventCursor == "" || continuation.EventCursor == first.EventCursor {
+		t.Fatalf("continuation selected wrong suffix or watermark: %+v", continuation)
+	}
+	// Exercise the actual sender-less handling event as well as the sent
+	// event with an explicitly empty worker sender.
+	for _, action := range []string{"seen", "ack"} {
+		decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+notice+"/"+action), f.clientA, f.recipient, "paging-notice-"+action, map[string]any{}), http.StatusOK, nil)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 4); err != nil {
+		t.Fatal("valid retained Controller events:", err)
+	}
+	var replay core.EventPage
+	decode(t, controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(first.EventCursor), true), 200, &replay)
+	wantKinds := []string{"message.sent", "message.seen", "message.acknowledged"}
+	if len(replay.Items) != len(wantKinds) {
+		t.Fatalf("first selected cursor missed Controller events: %+v", replay)
+	}
+	var conversation string
+	for i, item := range replay.Items {
+		var payload map[string]string
+		if err := json.Unmarshal(item.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			conversation = payload["conversation_id"]
+		}
+		sender, hasSender := payload["sender_worker_id"]
+		if item.Type != wantKinds[i] || item.ResourceID != notice || payload["origin_kind"] != "controller" ||
+			payload["recipient_worker_id"] != f.recipient || conversation == "" || payload["conversation_id"] != conversation ||
+			hasSender != (i == 0) || sender != "" {
+			t.Fatalf("invalid Controller event projection: %+v, fields: %+v", item, payload)
+		}
+	}
+}
+
+func TestInboxSnapshotRequiresConversationOnReplayableWorkerEvents(t *testing.T) {
+	for _, kind := range []string{"sent", "seen", "acknowledged"} {
+		t.Run(kind, func(t *testing.T) {
+			f := setup(t)
+			first := f.send(f.a, f.clientA, f.sender, f.recipient, "fixture first", "", "")
+			second := f.send(f.a, f.clientA, f.sender, f.recipient, "fixture second", "", "")
+			for _, action := range []string{"seen", "ack"} {
+				f.transition(f.a, f.clientA, f.recipient, first.ID, action, "")
+			}
+			ctx, db := t.Context(), f.store.DB()
+			var version int
+			if err := db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, version); err != nil {
+				t.Fatal("valid worker events:", err)
+			}
+			query := "UPDATE events SET payload_json=json_set(payload_json,'$.conversation_id',?) WHERE project_id=? AND resource_id=? AND event_type=?"
+			result, err := db.ExecContext(ctx, query, second.ConversationID, f.a, first.ID, "message."+kind)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+				t.Fatalf("event fixture: rows=%d, err=%v", rows, err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, version); err == nil {
+				t.Fatal("snapshot accepted wrong replay conversation")
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE events SET payload_json=json_remove(payload_json,'$.recipient_worker_id','$.conversation_id') WHERE project_id=? AND resource_id=? AND event_type=?", f.a, first.ID, "message."+kind); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, version); err != nil {
+				t.Fatal("non-replayable legacy event was rejected:", err)
+			}
+		})
+	}
+}
+
+func TestInboxSnapshotRequiresReplayableEventMessageAndWorkerSender(t *testing.T) {
+	for _, tc := range []struct{ name, kind, change string }{
+		{"orphan sent", "sent", "resource_id='missing'"},
+		{"orphan seen", "seen", "resource_id='missing'"},
+		{"orphan acknowledgment", "acknowledged", "resource_id='missing'"},
+		{"absent worker sender", "sent", "payload_json=json_remove(payload_json,'$.sender_worker_id')"},
+		{"wrong worker sender", "sent", "payload_json=json_set(payload_json,'$.sender_worker_id','unexpected')"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			message := f.send(f.a, f.clientA, f.sender, f.recipient, "fixture", "", "")
+			f.transition(f.a, f.clientA, f.recipient, message.ID, "seen", "")
+			f.transition(f.a, f.clientA, f.recipient, message.ID, "ack", "")
+			ctx, db := t.Context(), f.store.DB()
+			if err := inbox.ValidateSnapshot(ctx, db, 5); err != nil {
+				t.Fatal("valid history:", err)
+			}
+			if result, err := db.ExecContext(ctx, "UPDATE events SET "+tc.change+" WHERE project_id=? AND resource_id=? AND event_type=?", f.a, message.ID, "message."+tc.kind); err != nil {
+				t.Fatal(err)
+			} else if n, err := result.RowsAffected(); err != nil || n != 1 {
+				t.Fatalf("event fixture: rows=%d, err=%v", n, err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, 5); err == nil {
+				t.Fatal("damaged replayable history passed snapshot validation")
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE events SET payload_json=json_remove(payload_json,'$.recipient_worker_id') WHERE project_id=? AND event_type=?", f.a, "message."+tc.kind); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, 5); err != nil {
+				t.Fatal("non-replayable legacy history was rejected:", err)
+			}
+		})
+	}
+}
+
+func TestInboxVersionOneValidatesWorkerEventProjection(t *testing.T) {
+	ctx := t.Context()
+	store, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.EnsureSchema(ctx, "inbox", inbox.SchemaSQL(1)); err != nil {
+		t.Fatal(err)
+	}
+	db := store.DB()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p','Project',1,'owner/repo');
+INSERT INTO workers(project_id,id,name) VALUES('p','sender','Sender'),('p','recipient','Recipient');
+INSERT INTO inbox_conversations(project_id,id,root_message_id) VALUES('p','c','m');
+INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,body,created_at) VALUES('p','m','c','sender','recipient','message','2026-11-02T00:00:00Z');
+INSERT INTO inbox_recipient_state(project_id,message_id,worker_id,seen,acknowledged,revision) VALUES('p','m','recipient',1,1,3)`); err != nil {
+		t.Fatal(err)
+	}
+	kinds := []string{"message.sent", "message.seen", "message.acknowledged"}
+	sent := `{"conversation_id":"c","recipient_worker_id":"recipient","sender_worker_id":"sender"}`
+	handled := `{"conversation_id":"c","recipient_worker_id":"recipient"}`
+	for i, kind := range kinds {
+		actor := "recipient"
+		fields := map[string]string{"conversation_id": "c", "recipient_worker_id": "recipient"}
+		if i == 0 {
+			actor = "sender"
+			fields["sender_worker_id"] = "sender"
+		}
+		if err := core.AppendEvent(ctx, tx, core.Scope{ProjectID: "p", PrincipalID: actor}, kind, "m", int64(i+1), fields); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	validate := func() error { return inbox.ValidateSnapshot(ctx, db, 1) }
+	if err := validate(); err != nil {
+		t.Fatal("valid v1 projection:", err)
+	}
+	for i, kind := range kinds {
+		t.Run(kind, func(t *testing.T) {
+			original := handled
+			if i == 0 {
+				original = sent
+			}
+			set := func(payload string) {
+				t.Helper()
+				r, err := db.ExecContext(ctx, "UPDATE events SET payload_json=? WHERE project_id='p' AND resource_id='m' AND event_type=?", payload, kind)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := r.RowsAffected(); err != nil || n != 1 {
+					t.Fatalf("legacy event fixture: rows=%d err=%v", n, err)
+				}
+			}
+			defer set(original)
+			for _, payload := range []string{
+				strings.Replace(original, `"conversation_id":"c",`, "", 1),
+				strings.Replace(original, `"conversation_id":"c"`, `"conversation_id":"different"`, 1),
+				strings.Replace(original, `"recipient_worker_id":"recipient"`, `"recipient_worker_id":"sender"`, 1),
+				strings.TrimSuffix(original, "}") + `,"origin_kind":"controller"}`,
+				strings.TrimSuffix(original, "}") + `,"origin_kind":null}`,
+			} {
+				set(payload)
+				if err := validate(); err == nil {
+					t.Error("v1 accepted inconsistent replayable worker metadata")
+				}
+			}
+			// Old events without a recipient are outside the replay feed.
+			set("{}")
+			if err := validate(); err != nil {
+				t.Fatal("recipient-less v1 legacy event rejected:", err)
+			}
+		})
+	}
+}
+
+func TestInboxSnapshotRequiresRetainedHandlingReceipts(t *testing.T) {
+	for _, origin := range []string{"controller", "worker"} {
+		for _, action := range []string{"seen", "ack"} {
+			t.Run(origin+"/"+action, func(t *testing.T) {
+				f := setup(t)
+				var id string
+				if origin == "controller" {
+					id = controllerNotice(t, f, "handling-receipt", f.recipient, "Fixture controller notice")
+				} else {
+					id = f.send(f.a, f.clientA, f.sender, f.recipient, "Fixture worker message", "", "handling-receipt").ID
+				}
+				w := f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/"+action), f.clientA, f.recipient, "fixture-handle-receipt", map[string]any{})
+				decode(t, w, http.StatusOK, nil)
+				db := f.store.DB()
+				if err := inbox.ValidateSnapshot(t.Context(), db, 4); err != nil {
+					t.Fatal("valid snapshot:", err)
+				}
+				// Simulate a stored receipt that regressed one transition. The
+				// receipt trigger updates the outbox cache, so only history
+				// still distinguishes the regressed snapshot.
+				seen := 0
+				if action == "ack" {
+					seen = 1
+				}
+				result, err := db.ExecContext(t.Context(), `UPDATE inbox_recipient_state SET seen=?, acknowledged=0 WHERE project_id=? AND message_id=? AND worker_id=?`, seen, f.a, id, f.recipient)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if count, err := result.RowsAffected(); err != nil || count != 1 {
+					t.Fatalf("handling receipt fixture count=%d err=%v", count, err)
+				}
+				if err := inbox.ValidateSnapshot(t.Context(), db, 4); err == nil {
+					t.Fatal("snapshot admitted a receipt behind retained handling")
+				}
+			})
+		}
+	}
+}
+
+func TestInboxSnapshotRequiresSenderlessControllerHandling(t *testing.T) {
+	for _, action := range []string{"seen", "ack"} {
+		t.Run(action, func(t *testing.T) {
+			f := setup(t)
+			var initial struct {
+				EventCursor string `json:"event_cursor"`
+			}
+			decode(t, controllerRead(t, f, f.path(f.a, "inbox/"+f.recipient+"/snapshot"), true), http.StatusOK, &initial)
+			id := controllerNotice(t, f, "senderless-handling", f.recipient, "Fixture controller notice")
+			decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/"+action), f.clientA, f.recipient, "fixture-senderless", map[string]any{}), http.StatusOK, nil)
+			db := f.store.DB()
+			if err := inbox.ValidateSnapshot(t.Context(), db, 4); err != nil {
+				t.Fatal("senderless handling rejected:", err)
+			}
+			event := "message.seen"
+			if action == "ack" {
+				event = "message.acknowledged"
+			}
+			// A sent notice intentionally has an explicit empty sender;
+			// handling events have no sender (omitted or JSON null).
+			for _, invalid := range []string{`""`, `"unexpected"`, `123`} {
+				res, err := db.ExecContext(t.Context(), `UPDATE events SET payload_json=json_set(payload_json,'$.sender_worker_id',json(?)) WHERE project_id=? AND resource_id=? AND event_type=?`, invalid, f.a, id, event)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := res.RowsAffected(); err != nil || n != 1 {
+					t.Fatalf("handling sender fixture: rows=%d err=%v", n, err)
+				}
+				if err := inbox.ValidateSnapshot(t.Context(), db, 4); err == nil {
+					t.Errorf("snapshot accepted present Controller handling sender %s", invalid)
+				}
+				if _, err := db.ExecContext(t.Context(), `UPDATE events SET payload_json=json_set(payload_json,'$.sender_worker_id',json('null')) WHERE project_id=? AND resource_id=? AND event_type=?`, f.a, id, event); err != nil {
+					t.Fatal(err)
+				}
+				if err := inbox.ValidateSnapshot(t.Context(), db, 4); err != nil {
+					t.Fatal("null Controller handling sender rejected:", err)
+				}
+				var replay core.EventPage
+				decode(t, controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(initial.EventCursor), true), http.StatusOK, &replay)
+				if len(replay.Items) != 2 || replay.Items[1].Type != event {
+					t.Fatalf("null handling sender prevented replay: %+v", replay)
+				}
+				var payload map[string]json.RawMessage
+				if err := json.Unmarshal(replay.Items[1].Payload, &payload); err != nil {
+					t.Fatal(err)
+				}
+				if _, exists := payload["sender_worker_id"]; exists {
+					t.Fatal("handling replay exposed a sender")
+				}
+
+			}
+		})
+	}
+}
