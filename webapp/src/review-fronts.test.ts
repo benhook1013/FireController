@@ -120,7 +120,24 @@ describe('current review position badges', () => {
     expect(reviewChannelPosition(pull(3), snapshot, 'cli', ready, { ...progress, pull_number: 3 })?.text).toBe(
       'Up next',
     );
-    expect(reviewChannelPosition(pull(4), snapshot, 'cli', ready, progress)?.text).toBe('Queued');
+    expect(reviewChannelPosition(pull(4), snapshot, 'cli', ready, progress)).toMatchObject({
+      text: 'Queued',
+      waitingOn: 3,
+    });
+  });
+  it('names the earlier PR and its hold for a lane queued behind it', () => {
+    const v = value();
+    v.channels = [
+      { ...front('cli', 2), queued_priority: priority(2), state: 'held', reason: 'review_evidence_pending' },
+    ];
+    const position = reviewChannelPosition(pull(4), snapshot, 'cli', v);
+    expect(position).toMatchObject({ text: 'Queued', waitingOn: 2 });
+    expect(position?.description).toContain('#2 is first. It is held: results pending.');
+    v.channels = [{ channel: 'cli', state: 'unknown', queued_priority: priority(2) }];
+    expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)).toEqual({
+      text: 'Queued',
+      description: 'An earlier PR goes first. Source checks are still outstanding.',
+    });
   });
   it('shows an unlisted reason from an exact current source check', () => {
     const v = value();
@@ -438,7 +455,8 @@ it.each(['hosted', 'cli'] as const)(
     v.channels = [{ ...front(channel, 2), queued_priority: priority(2) }];
     expect(reviewChannelPosition(pull(4), snapshot, channel, v)).toMatchObject({
       text: 'Queued',
-      description: expect.stringContaining('Source checks are still outstanding.'),
+      waitingOn: 2,
+      description: expect.stringContaining('#2 is first. It is up next.'),
     });
     expect(reviewChannelPosition(pull(4), 'stale', channel, v)).toBeUndefined();
     v.channels[0].queued_priority = undefined;

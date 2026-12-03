@@ -12,6 +12,7 @@ export interface ReviewAttemptStatus {
   description?: string;
   cause?: string;
   kind?: 'attention' | 'history';
+  waitingOn?: number;
   activity?: { startedAt: string; explanation: string; stage?: string; evidence?: ReviewActivityEvidence };
 }
 

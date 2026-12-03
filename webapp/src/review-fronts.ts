@@ -42,6 +42,8 @@ export interface ReviewChannelPosition {
   text: string;
   description?: string;
   checkedAt?: string;
+  // The earlier PR this lane waits behind; the lane names it.
+  waitingOn?: number;
 }
 
 export function formatReviewReason(reason: string): string {
@@ -54,6 +56,31 @@ export const reviewFixesPending: ReviewChannelPosition = {
   text: 'Fixes pending',
   description: 'See the accepted findings in Review history.',
 };
+const frontHolds = new Map<string, ReviewChannelPosition>([
+  [
+    'source_obligations_pending',
+    { text: 'Carried work', description: 'Work from an earlier review holds new reviews. See Review history.' },
+  ],
+  [
+    'source_obligations_unavailable',
+    { text: 'Held', description: 'FireController could not check earlier review work.' },
+  ],
+  ['routed_findings_pending', { text: 'Findings pending', description: 'Open Routed findings in Review history.' }],
+  [
+    'external_hosted_pending',
+    { text: 'Manual results pending', description: 'Finish the captured manual review in Review history.' },
+  ],
+  [
+    'review_evidence_pending',
+    { text: 'Results pending', description: 'Check for captured results or decisions in Review history.' },
+  ],
+  ['review_fixes_pending', reviewFixesPending],
+  [
+    'predecessor_unfinished',
+    { text: 'Dependency hold', description: 'Check the parent PR’s remaining reviews and fixes.' },
+  ],
+]);
+
 export function parentBaseMovedDescription(parentPullNumber?: number): string {
   return parentPullNumber
     ? `Parent PR #${parentPullNumber} changed; this child still targets its earlier base.`
@@ -108,38 +135,33 @@ export function reviewChannelPosition(
     const ahead = priority ? fronts.queue.indexOf(priority.pull_number) : -1;
     const here = fronts.queue.indexOf(pull.number);
     // Stored order establishes only queue position, never source admission.
-    if (ahead >= 0 && here > ahead)
-      return { text: 'Queued', description: 'An earlier PR goes first. Source checks are still outstanding.' };
-    return undefined;
+    if (!(ahead >= 0 && here > ahead)) return undefined;
+    // A lane owing reviews behind another PR's lane names that PR and its
+    // state, so it never reads as finished.
+    const lead = front.pull_number ? fronts.queue.indexOf(front.pull_number) : -1;
+    if (front.pull_number && lead >= 0 && lead < here) {
+      const name = channel === 'cli' ? 'CLI' : 'Hosted';
+      const hold =
+        front.state === 'held' && !['reviews_paused', 'local_queue_position'].includes(front.reason ?? '')
+          ? (frontHolds.get(front.reason ?? '')?.text ?? (front.reason ? formatReviewReason(front.reason) : 'Held'))
+          : undefined;
+      const state = hold
+        ? ` It is held: ${hold.charAt(0).toLowerCase()}${hold.slice(1)}.`
+        : front.state === 'ready'
+          ? ' It is up next.'
+          : '';
+      return {
+        text: 'Queued',
+        waitingOn: front.pull_number,
+        description: `${name} reviews go one PR at a time in queue order, and #${front.pull_number} is first.${state} This PR's ${name} review starts when #${front.pull_number}'s ${name} rounds are done.`,
+      };
+    }
+    return { text: 'Queued', description: 'An earlier PR goes first. Source checks are still outstanding.' };
   }
   if (front.head_sha !== pull.head_sha || front.base_sha !== pull.base_sha || front.base_ref !== pull.base_ref)
     return undefined;
   if (front.state === 'held' && !['reviews_paused', 'local_queue_position'].includes(front.reason ?? '')) {
-    const held = new Map<string, ReviewChannelPosition>([
-      [
-        'source_obligations_pending',
-        { text: 'Carried work', description: 'Work from an earlier review holds new reviews. See Review history.' },
-      ],
-      [
-        'source_obligations_unavailable',
-        { text: 'Held', description: 'FireController could not check earlier review work.' },
-      ],
-      ['routed_findings_pending', { text: 'Findings pending', description: 'Open Routed findings in Review history.' }],
-      [
-        'external_hosted_pending',
-        { text: 'Manual results pending', description: 'Finish the captured manual review in Review history.' },
-      ],
-      [
-        'review_evidence_pending',
-        { text: 'Results pending', description: 'Check for captured results or decisions in Review history.' },
-      ],
-      ['review_fixes_pending', reviewFixesPending],
-      [
-        'predecessor_unfinished',
-        { text: 'Dependency hold', description: 'Check the parent PR’s remaining reviews and fixes.' },
-      ],
-    ]);
-    const label = held.get(front.reason ?? '') ?? {
+    const label = frontHolds.get(front.reason ?? '') ?? {
       text: front.reason ? formatReviewReason(front.reason) : 'Held',
       description: 'The latest source check held this lane. See Review history for details.',
     };

@@ -135,6 +135,10 @@ function ReviewNotice({ history = false }: { history?: boolean }) {
           <dd>The provider limit is used up. FireController checks again at the time shown.</dd>
         </div>
         <div>
+          <dt>Waiting on #N</dt>
+          <dd>This channel reviews one PR at a time in queue order; it starts here once that PR’s rounds are done.</dd>
+        </div>
+        <div>
           <dt>Last stop</dt>
           <dd>The last attempt stopped for the reason shown. See Attempts in Review history for details.</dd>
           <dt>Check attempt</dt>
@@ -738,8 +742,11 @@ export function ReviewQueueRow({
   const channelPosition = (channel: 'hosted' | 'cli') => {
     const position = reviewChannelPosition(pull, snapshot, channel, fronts, progress);
     // A recorded request can still say Queued through the lane's own progress.
-    // Suppress only the redundant position inferred from the overall order.
-    return badge?.kind === 'queued' && !pull.is_draft && position?.text === 'Queued' ? undefined : position;
+    // Suppress only the redundant position inferred from the overall order;
+    // naming the PR this lane waits on is not redundant.
+    return badge?.kind === 'queued' && !pull.is_draft && position?.text === 'Queued' && !position.waitingOn
+      ? undefined
+      : position;
   };
   const pauseReason = useReviewPullPause(pull.number);
   const incoming =
@@ -1863,6 +1870,7 @@ function ReviewLane({
         badge.text,
       ));
   const label = badge && laneAttemptLabels[badge.text];
+  const waitingOn = badge === candidateBadge ? candidateBadge?.waitingOn : undefined;
   const queueDetails = !historical && badge?.text === 'Queued' ? reviewQueueDescription(progress?.queue) : undefined;
   const currentStatus = (paused || (!providerPill && (waiting || badge || waitingOnHosted))) && (
     <span className="review-lane-current-state" aria-label={`${channel} current review state`}>
@@ -1890,7 +1898,7 @@ function ReviewLane({
             ) : (
               <ReviewAttemptBadge
                 channel={channel}
-                status={{ ...badge, text: label?.text ?? badge.text }}
+                status={{ ...badge, text: label?.text ?? (waitingOn ? `Waiting on #${waitingOn}` : badge.text) }}
                 submittedAt={badge.text === 'Import incomplete' ? submittedAt : undefined}
               />
             )}
