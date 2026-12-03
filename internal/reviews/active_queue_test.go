@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
@@ -76,6 +77,17 @@ func TestActiveQueueFiltersBeforePagingPinsSnapshotAndConserves(t *testing.T) {
 	}
 	if !reflect.DeepEqual(before, importDatabaseState(t, f)) {
 		t.Fatal("active read wrote state")
+	}
+	var fullBeforeAdvance QueueResponse
+	w := f.call("GET", base+"/queue?limit=100", f.readToken, "", nil)
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &fullBeforeAdvance) != nil ||
+		fullBeforeAdvance.SnapshotID != first.SnapshotID || fullBeforeAdvance.HasMore || len(fullBeforeAdvance.Items) != len(pulls)-1 {
+		t.Fatalf("full queue did not cover the same retained snapshot: %d %s", w.Code, w.Body.String())
+	}
+	for _, item := range fullBeforeAdvance.Items {
+		if item.Number == 15 {
+			t.Fatal("full queue exposed retained retired pull")
+		}
 	}
 	// Publish new current display facts; the old continuation must retain its
 	// snapshot and every original open entry exactly once.
@@ -163,12 +175,28 @@ func TestActiveQueueReviewSizeProjectsLimitsAndPullFacts(t *testing.T) {
 			t.Fatalf("wrong assessment for pull %d: %+v", item.Number, a)
 		}
 	}
-	if _, err := f.store.DB().Exec(`UPDATE project_presentations SET state_json='{"suggested_max_pr_files":null}' WHERE project_id=?`, f.project); err != nil {
+	for _, raw := range []string{`{"suggested_max_pr_files":null}`, `null`, `{}`} {
+		if _, err := f.store.DB().Exec(`UPDATE project_presentations SET state_json=? WHERE project_id=?`, raw, f.project); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range read() {
+			if raw == `{}` {
+				if item.ReviewSize != nil {
+					t.Fatalf("an empty object should omit review size for pull %d: %+v", item.Number, item.ReviewSize)
+				}
+				continue
+			}
+			if item.ReviewSize == nil || !item.ReviewSize.Unavailable || item.ReviewSize.PullNumber != item.Number {
+				t.Fatalf("invalid stored size %s did not preserve the page for pull %d: %+v", raw, item.Number, item.ReviewSize)
+			}
+		}
+	}
+	if _, err := f.store.DB().Exec(`DELETE FROM project_presentations WHERE project_id=?`, f.project); err != nil {
 		t.Fatal(err)
 	}
 	for _, item := range read() {
-		if item.ReviewSize == nil || !item.ReviewSize.Unavailable || item.ReviewSize.PullNumber != item.Number {
-			t.Fatalf("size read failure did not preserve the page for pull %d: %+v", item.Number, item.ReviewSize)
+		if item.ReviewSize != nil {
+			t.Fatalf("a missing row should omit review size for pull %d: %+v", item.Number, item.ReviewSize)
 		}
 	}
 }

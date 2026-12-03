@@ -90,7 +90,7 @@ func TestControllerInboxBackupStillReadsWorkerOnlyVersionOne(t *testing.T) {
 	if _, err := Inspect(t.Context(), path); err != nil {
 		t.Fatal("historical inbox1 rejected", err)
 	}
-	if got := restoreRows(t, f.store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "5" {
+	if got := restoreRows(t, f.store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "6" {
 		t.Fatal("historical read migrated live source", got)
 	}
 	dest := filepath.Join(t.TempDir(), "old-restored")
@@ -107,6 +107,7 @@ const removeInboxAttentionProjection = removeInboxAttentionObservationIndex + `D
 
 // Remove the additive v4 and v5 storage in disposable migration fixtures.
 const removeInboxV4Projection = removeInboxAttentionProjection + `
+DROP INDEX inbox_recipient_worker_page;
 DROP INDEX inbox_conversation_roots;
 DROP TRIGGER inbox_outbox_receipt_insert;
 DROP TRIGGER inbox_outbox_receipt_update;
@@ -141,15 +142,16 @@ func TestInboxV5BackupPreservesProjectionAndPredecessorsWithoutMigration(t *test
 	if !reflect.DeepEqual(restoreTree(t, legacy), legacyBefore) {
 		t.Fatal("legacy bundle was changed")
 	}
-	newDst := filepath.Join(t.TempDir(), "inactive-v5")
+	newDst := filepath.Join(t.TempDir(), "inactive-v6")
 	if _, err := Restore(t.Context(), bundle.Path, newDst); err != nil {
-		t.Fatal("restore populated Inbox v5", err)
+		t.Fatal("restore populated Inbox v6", err)
 	}
 	if got := generationRead(t, newDst, query); !reflect.DeepEqual(got, expected) {
-		t.Fatal("inactive Inbox v5 changed the retained projection", got)
+		t.Fatal("inactive Inbox v6 changed the retained projection", got)
 	}
 	t.Run("inspect and restore populated v4 without adding root index", func(t *testing.T) {
-		predecessor := restoreModifiedBundle(t, bundle, removeInboxAttentionProjection+`DROP INDEX inbox_conversation_roots; UPDATE metadata SET value='4' WHERE key='schema:inbox'`)
+		predecessor := restoreModifiedBundle(t, bundle, removeInboxAttentionProjection+`DROP INDEX inbox_recipient_worker_page;
+DROP INDEX inbox_conversation_roots; UPDATE metadata SET value='4' WHERE key='schema:inbox'`)
 		before := restoreTree(t, predecessor)
 		if _, err := Inspect(t.Context(), predecessor); err != nil {
 			t.Fatal("inspect populated Inbox v4", err)
@@ -188,6 +190,34 @@ func TestInboxV5BackupPreservesProjectionAndPredecessorsWithoutMigration(t *test
 			t.Fatal("inactive restore installed a new observation index", objects)
 		}
 	})
+	t.Run("preserve populated predecessor v5 without adding worker inbox index", func(t *testing.T) {
+		prior := restoreModifiedBundle(t, bundle, `DROP INDEX inbox_recipient_worker_page; UPDATE metadata SET value='5' WHERE key='schema:inbox'`)
+		before := restoreTree(t, prior)
+		dst := filepath.Join(t.TempDir(), "inactive-v5")
+		if _, err := Inspect(t.Context(), prior); err != nil {
+			t.Fatal("inspect populated Inbox v5", err)
+		}
+		if _, err := Restore(t.Context(), prior, dst); err != nil {
+			t.Fatal("restore populated Inbox v5", err)
+		}
+		if version := generationRead(t, dst, `SELECT value FROM metadata WHERE key='schema:inbox'`); !reflect.DeepEqual(version, [][]any{{"5"}}) {
+			t.Fatal("inactive restore migrated Inbox v5", version)
+		}
+		if indexes := generationRead(t, dst, `SELECT name FROM sqlite_schema WHERE name='inbox_recipient_worker_page'`); len(indexes) != 0 {
+			t.Fatal("inactive Inbox v5 restore added worker inbox index", indexes)
+		}
+		if !reflect.DeepEqual(restoreTree(t, prior), before) {
+			t.Fatal("legacy Inbox v5 bundle was changed")
+		}
+	})
+	t.Run("refuse missing or changed v6 worker inbox index", func(t *testing.T) {
+		for _, ddl := range []string{"", `CREATE INDEX inbox_recipient_worker_page ON inbox_messages(project_id,recipient_worker_id,sequence)`} {
+			modified := restoreModifiedBundle(t, bundle, `DROP INDEX inbox_recipient_worker_page;`+ddl)
+			_, err := Inspect(t.Context(), modified)
+			backupCode(t, err, "backup_invalid")
+		}
+	})
+
 	t.Run("refuse missing v5 root index", func(t *testing.T) {
 		modified := restoreModifiedBundle(t, bundle, `DROP INDEX inbox_conversation_roots`)
 		_, err := Inspect(t.Context(), modified)

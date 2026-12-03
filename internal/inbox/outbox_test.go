@@ -151,7 +151,8 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 	f := setup(t)
 	// Seed through ordinary entry points with the exact predecessor layout.
 	for _, ddl := range []string{
-		"DROP INDEX inbox_conversation_roots", "DROP TRIGGER inbox_outbox_receipt_insert", "DROP TRIGGER inbox_outbox_receipt_update", "DROP TRIGGER inbox_outbox_receipt_delete",
+		"DROP INDEX inbox_conversation_roots",
+		"DROP INDEX inbox_recipient_worker_page", "DROP TRIGGER inbox_outbox_receipt_insert", "DROP TRIGGER inbox_outbox_receipt_update", "DROP TRIGGER inbox_outbox_receipt_delete",
 		"DROP INDEX inbox_sender_unread_page", "DROP INDEX inbox_sender_unacknowledged_page", "ALTER TABLE inbox_messages DROP COLUMN outbox_state",
 		"UPDATE metadata SET value='3' WHERE key='schema:inbox'",
 	} {
@@ -183,18 +184,15 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.open()
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 5); err != nil {
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 6); err != nil {
 		t.Fatal("migrated snapshot", err)
 	}
 	for _, spec := range []struct{ predicate, index string }{
 		{"outbox_state<2", "inbox_sender_unread_page"}, {"outbox_state<3", "inbox_sender_unacknowledged_page"},
 	} {
 		for _, order := range []struct{ op, direction string }{{">", "ASC"}, {"<", "DESC"}} {
-			query := `EXPLAIN QUERY PLAN SELECT m.sequence,m.id,s.seen,s.acknowledged
- FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id
- WHERE m.project_id=? AND m.sender_worker_id=? AND m.origin_kind='worker' AND ` + spec.predicate + ` AND m.sequence` + order.op + `?
- ORDER BY m.sequence ` + order.direction + ` LIMIT ?`
-			rows, err := f.store.DB().Query(query, f.a, f.sender, seq, 2)
+			query, args := inbox.OutboxPageSQLForTest(t.Context(), f.a, f.sender, spec.predicate == "outbox_state<2", true, order.op == "<", 1, seq)
+			rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, args...)
 			if err != nil {
 				t.Fatal(err)
 			}

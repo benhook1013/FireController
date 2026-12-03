@@ -333,3 +333,15 @@ func TestActivityIndexMovesCurrentCountsWithoutRewritingHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestActivityHistoricalLocalLabelKeepsOffsetSeconds(t *testing.T) {
+	f := newAPIFixture(t)
+	got := activityHTTP(t, f, "?since=1900-01-01T00:00:00Z&until=1900-01-01T01:00:00Z&timezone=Europe%2FParis")
+	if len(got.Buckets) != 1 {
+		t.Fatal(got.Buckets)
+	}
+	b := got.Buckets[0]
+	if b.Label != "1900-01-01T00:09:21+00:09:21" || b.Since != "1900-01-01T00:00:00Z" || b.Until != "1900-01-01T01:00:00Z" {
+		t.Fatal("local label or UTC boundaries lost precision", b)
+	}
+}

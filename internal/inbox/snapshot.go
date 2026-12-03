@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
 func inboxDefinition(sql string) string {
@@ -30,7 +31,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	invalid := func() error {
 		return core.Fail("storage_unavailable", "Stored inbox origins or conversation references are unavailable.", 500)
 	}
-	if version < 1 || version > 5 {
+	if version < 1 || version > 6 {
 		return invalid()
 	}
 	if version >= 2 {
@@ -69,6 +70,19 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 			return invalid()
 		}
 	}
+	if version >= 6 {
+		var ddl string
+		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_recipient_worker_page' AND tbl_name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(recipientWorkerPageIndexSQL) {
+			return invalid()
+		}
+	}
+
+	// Check canonical JSON before asking SQLite to compare members. The
+	// producer emits bounded, unique-key objects; replay decodes them in Go.
+	// An ambiguous document cannot supply integrity evidence in either view.
+	if err := validateRetainedInboxEventJSON(ctx, q); err != nil {
+		return invalid()
+	}
 	origin := "'worker'"
 	if version >= 2 {
 		origin = "m.origin_kind"
@@ -90,7 +104,12 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
    AND (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
     OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id
     OR json_type(e.payload_json,'$.origin_kind') IS NOT NULL
-    OR (e.event_type='message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id)))))`
+    OR (e.event_type='message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id)))))
+ OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+  JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
+  WHERE e.event_type IN ('message.seen','message.acknowledged') AND ` + origin + `='worker'
+  AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
+  AND (r.seen IS NOT 1 OR (e.event_type='message.acknowledged' AND r.acknowledged IS NOT 1)))`
 	var bad bool
 	if err := q.QueryRowContext(ctx, query).Scan(&bad); err != nil || bad {
 		return invalid()
@@ -127,4 +146,30 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		}
 	}
 	return nil
+}
+
+// Each retained payload remains within the event producer's byte bound.
+// Read one row at a time, including recipient-less legacy audit records;
+// these need not have replay fields but still require unambiguous JSON.
+func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
+	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 THEN payload_json END
+ FROM events WHERE event_type IN ('message.sent','message.seen','message.acknowledged')`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			return err
+		}
+		object := strings.TrimSpace(payload)
+		if len(object) == 0 || object[0] != '{' {
+			return strictjson.ErrSyntax
+		}
+		if err := strictjson.Validate([]byte(payload)); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }

@@ -100,12 +100,57 @@ func TestSubagentWorkerLifecycleStableRevisionAndFrozenCounts(t *testing.T) {
 	}
 	// Original pinned history remains the original unadjudicated report.
 	var detail RunDetailResponse
-	_ = json.Unmarshal(oldSnapshot.Body.Bytes(), &detail)
+	if oldSnapshot.Code != http.StatusOK || json.Unmarshal(oldSnapshot.Body.Bytes(), &detail) != nil || detail.Run.ID != first.ID {
+		t.Fatal("initial detail did not return its snapshot and run identity", oldSnapshot.Code, oldSnapshot.Body.String())
+	}
+	suffix, ok := strings.CutPrefix(detail.SnapshotID, "review_snapshot_")
+	if decoded, err := hex.DecodeString(suffix); !ok || err != nil || len(decoded) != 16 {
+		t.Fatal("initial detail returned invalid snapshot", detail.SnapshotID)
+	}
 	old := f.call("GET", "/api/v1/projects/"+f.project+"/reviews/runs/"+first.ID+"?snapshot="+detail.SnapshotID, f.readToken, "", nil)
 	if old.Code != 200 || !strings.Contains(old.Body.String(), `"disposition":"unadjudicated"`) {
 		t.Fatal("historical source changed")
 	}
 }
+func TestSubagentTimelinePreservesOriginalFinalizedSeverity(t *testing.T) {
+	f, token, base := subagentFixture(t)
+	in := subagentInput()
+	first := subagentRecord(t, f, token, base, "severity-report", in)
+	reportPath := base + "/" + first.ID
+	readTimeline := func() RunSummary {
+		t.Helper()
+		var response RunsResponse
+		nativeRead(t, f, "/pulls/7/runs?view=timeline&channel=subagent", &response)
+		if len(response.Items) != 1 || response.Items[0].ID != first.ID {
+			t.Fatal("wrong timeline report", response.Items)
+		}
+		return response.Items[0]
+	}
+	if before := readTimeline(); before.Finalized || before.Accepted != 0 {
+		t.Fatal("unfinalized run already counted", before)
+	}
+	update := func(key, disposition string, finalize bool) SubagentReport {
+		t.Helper()
+		version := subagentRead(t, f, f.readToken, reportPath).Revision
+		req := SubagentUpdateRequest{ExpectedRevision: &version, Decisions: []SubagentDecisionInput{{Finding: 0, Disposition: disposition, Reason: "Reviewed ordinary source evidence"}}, Finalize: finalize}
+		resp := f.call(http.MethodPost, reportPath+"/updates", token, key, req)
+		if resp.Code != http.StatusOK {
+			t.Fatal(resp.Code, resp.Body.String())
+		}
+		return subagentRead(t, f, f.readToken, reportPath)
+	}
+	update("severity-finalize", "accepted", true)
+	firstFinalized := readTimeline()
+	current := update("severity-correction", "rejected", false)
+	if current.Findings[0].Disposition != "rejected" || current.Run.Accepted != 1 || !current.Run.Finalized {
+		t.Fatal("expected a corrected decision and unchanged frozen accepted inventory", current)
+	}
+	want := AcceptedSeverity{Major: 1, Complete: true}
+	if corrected := readTimeline(); corrected.Accepted != 1 || corrected.AcceptedSeverity == nil || *corrected.AcceptedSeverity != want || firstFinalized.AcceptedSeverity == nil || *firstFinalized.AcceptedSeverity != want {
+		t.Fatal("timeline did not retain the severity at first finalization", firstFinalized, corrected)
+	}
+}
+
 func TestSubagentZeroAndAtomicValidationAuth(t *testing.T) {
 	f, token, base := subagentFixture(t)
 	zero := subagentInput()

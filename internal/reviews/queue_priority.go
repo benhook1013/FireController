@@ -30,13 +30,24 @@ func ValidPriorityPulls(pulls []int64) bool {
 	return true
 }
 
-func decodeQueuePriority(result *QueuePriority, raw string) error {
+func unavailableQueuePriority() error {
+	return core.Fail("storage_unavailable", "Stored review queue priority is unavailable.", 503)
+}
+
+func decodeQueuePriority(result *QueuePriority, raw sql.NullString) error {
+	if !raw.Valid {
+		return unavailableQueuePriority()
+	}
+	return decodeQueuePriorityJSON(result, raw.String)
+}
+
+func decodeQueuePriorityJSON(result *QueuePriority, raw string) error {
 	if result.Revision < 1 || len(raw) > 1200 || json.Unmarshal([]byte(raw), &result.PriorityPulls) != nil || !ValidPriorityPulls(result.PriorityPulls) {
-		return core.Fail("storage_unavailable", "Stored review queue priority is unavailable.", 503)
+		return unavailableQueuePriority()
 	}
 	canonical, _ := json.Marshal(result.PriorityPulls)
 	if string(canonical) != raw {
-		return core.Fail("storage_unavailable", "Stored review queue priority is unavailable.", 503)
+		return unavailableQueuePriority()
 	}
 	return nil
 }
@@ -47,7 +58,7 @@ func ReadQueuePriority(ctx context.Context, tx *sql.Tx, project string) (QueuePr
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_queue_priority')`).Scan(&exists); err != nil || !exists {
 		return result, err
 	}
-	var raw string
+	var raw sql.NullString
 	err := tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN typeof(pulls_json)='text' AND length(CAST(pulls_json AS BLOB))<=1200 THEN pulls_json END FROM review_queue_priority WHERE project_id=?`, project).Scan(&result.Revision, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, nil
@@ -67,7 +78,7 @@ func ValidateQueuePrioritySnapshot(ctx context.Context, tx *sql.Tx) error {
 	defer rows.Close()
 	for rows.Next() {
 		var result QueuePriority
-		var raw string
+		var raw sql.NullString
 		if err := rows.Scan(&result.ProjectID, &result.Revision, &raw); err != nil {
 			return err
 		}

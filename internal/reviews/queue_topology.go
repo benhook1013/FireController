@@ -230,6 +230,10 @@ func readQueueNodes(ctx context.Context, tx *sql.Tx, project, snapshot string) (
 }
 
 func mergedQueueNodes(nodes []queueNode) []queueNode {
+	return mergedQueueNodesMode(nodes, true)
+}
+
+func mergedQueueNodesMode(nodes []queueNode, retainedOrder bool) []queueNode {
 	merged := make([]queueNode, 0)
 	for _, n := range nodes {
 		if n.state == "merged" {
@@ -247,7 +251,10 @@ func mergedQueueNodes(nodes []queueNode) []queueNode {
 		}
 		at, _ := time.Parse(time.RFC3339Nano, a.metadata.MergedAt)
 		bt, _ := time.Parse(time.RFC3339Nano, b.metadata.MergedAt)
-		return bt.Compare(at)
+		if order := bt.Compare(at); order != 0 || !retainedOrder {
+			return order
+		}
+		return a.position - b.position
 	})
 	return merged
 }
@@ -328,6 +335,10 @@ func orderedRecentNodes(nodes []queueNode, repository int64, cutoff time.Time) (
 	return orderedRecentNodesMode(nodes, repository, cutoff, "auto")
 }
 func orderedRecentNodesMode(nodes []queueNode, repository int64, cutoff time.Time, mode string) ([]queueNode, map[int64]int64) {
+	return orderedRecentNodesWithTie(nodes, repository, cutoff, mode, true)
+}
+
+func orderedRecentNodesWithTie(nodes []queueNode, repository int64, cutoff time.Time, mode string, retainedOrder bool) ([]queueNode, map[int64]int64) {
 	if mode == "auto" {
 		// Keep terminal metadata available until active ordering is resolved.
 		// topologyOrders pins terminal slots; the browser separates history below.
@@ -343,7 +354,7 @@ func orderedRecentNodesMode(nodes []queueNode, repository int64, cutoff time.Tim
 			other = append(other, n)
 		}
 	}
-	merged := mergedQueueNodes(nodes)
+	merged := mergedQueueNodesMode(nodes, retainedOrder)
 	recent := merged[:0]
 	for i, n := range merged {
 		at, _ := time.Parse(time.RFC3339Nano, n.metadata.MergedAt)

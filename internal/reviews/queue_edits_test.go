@@ -750,6 +750,11 @@ func TestQueueOrderRequiresEnrolledPull(t *testing.T) {
 	f.observe(t, reviewRequest(0, []PullInput{first, second}), "order-visible")
 	token := subagentWriter(t, f)
 	report := subagentRecord(t, f, token, importBase(f)+"/subagent-reports", "report-outside-queue", subagentInput())
+	var beforeEnrollment QueueResponse
+	nativeRead(t, f, "/queue?limit=5", &beforeEnrollment)
+	if len(beforeEnrollment.Items) != 2 || beforeEnrollment.Items[0].Number != 1 || beforeEnrollment.Items[1].Number != 2 {
+		t.Fatalf("non-enrolled report changed delivery membership: %+v", beforeEnrollment.Items)
+	}
 
 	req := queueEditRequest(report.Revision, nil, nil)
 	req.Order = []int64{7, 1}

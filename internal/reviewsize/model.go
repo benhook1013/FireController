@@ -9,6 +9,11 @@ import (
 
 type Limits struct{ Suggested, Maximum int64 }
 
+func (l Limits) valid() bool {
+	return l.Suggested >= 0 && l.Suggested <= 100000 &&
+		l.Maximum >= 0 && l.Maximum <= 100000
+}
+
 type Assessment struct {
 	PullNumber          int64  `json:"pull_number"`
 	SuggestedMaxPRFiles int64  `json:"suggested_max_pr_files,omitempty"`
@@ -24,7 +29,7 @@ type Assessment struct {
 }
 
 func Assess(number int64, limits Limits, files, completed *int64, retained int64) *Assessment {
-	if limits.Suggested == 0 && limits.Maximum == 0 {
+	if !limits.valid() || limits == (Limits{}) {
 		return nil
 	}
 	a := &Assessment{PullNumber: number, SuggestedMaxPRFiles: limits.Suggested, MaxReviewFiles: limits.Maximum, Files: files, CompletedReviews: completed, RetainedReviews: retained}
@@ -97,10 +102,11 @@ func Valid(a Assessment, number int64) bool {
 	if a.Unavailable {
 		return a.SuggestedMaxPRFiles == 0 && a.MaxReviewFiles == 0 && a.Files == nil && a.RemainingFiles == nil && a.ExcessFiles == nil && a.CompletedReviews == nil && a.RetainedReviews == 0 && !a.AboveSuggested && a.Message == Message(a)
 	}
-	if a.SuggestedMaxPRFiles < 0 || a.SuggestedMaxPRFiles > 100000 || a.MaxReviewFiles < 0 || a.MaxReviewFiles > 100000 || a.SuggestedMaxPRFiles == 0 && a.MaxReviewFiles == 0 || a.RetainedReviews < 0 || a.Files != nil && (*a.Files < 0 || *a.Files > 2147483647) || a.CompletedReviews != nil && (*a.CompletedReviews < 0 || *a.CompletedReviews > a.RetainedReviews) {
+	limits := Limits{a.SuggestedMaxPRFiles, a.MaxReviewFiles}
+	if !limits.valid() || limits == (Limits{}) || a.RetainedReviews < 0 || a.Files != nil && (*a.Files < 0 || *a.Files > 2147483647) || a.CompletedReviews != nil && (*a.CompletedReviews < 0 || *a.CompletedReviews > a.RetainedReviews) {
 		return false
 	}
-	expected := Assess(number, Limits{a.SuggestedMaxPRFiles, a.MaxReviewFiles}, a.Files, a.CompletedReviews, a.RetainedReviews)
+	expected := Assess(number, limits, a.Files, a.CompletedReviews, a.RetainedReviews)
 	equal := func(a, b *int64) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
 	return a.AboveSuggested == expected.AboveSuggested && equal(a.RemainingFiles, expected.RemainingFiles) && equal(a.ExcessFiles, expected.ExcessFiles) && a.Message == expected.Message
 }

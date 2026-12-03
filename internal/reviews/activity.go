@@ -139,9 +139,19 @@ func newActivity(project string, asOf time.Time, w activityWindow) ActivityRespo
 		if until.After(w.until) {
 			until = w.until
 		}
-		result.Buckets = append(result.Buckets, ActivityBucket{Since: since.Format(time.RFC3339Nano), Until: until.Format(time.RFC3339Nano), Label: start.In(w.location).Format(time.RFC3339), Partial: !since.Equal(start) || !until.Equal(start.Add(time.Hour))})
+		result.Buckets = append(result.Buckets, ActivityBucket{Since: since.Format(time.RFC3339Nano), Until: until.Format(time.RFC3339Nano), Label: activityBucketLabel(start.In(w.location)), Partial: !since.Equal(start) || !until.Equal(start.Add(time.Hour))})
 	}
 	return result
+}
+
+// Preserve historical IANA offsets with a seconds component. Labels are
+// presentation only; bucket bounds remain RFC3339 UTC instants.
+func activityBucketLabel(at time.Time) string {
+	_, offset := at.Zone()
+	if offset%60 != 0 {
+		return at.Format("2006-01-02T15:04:05Z07:00:00")
+	}
+	return at.Format(time.RFC3339)
 }
 
 func activity(store *core.Store) http.HandlerFunc {

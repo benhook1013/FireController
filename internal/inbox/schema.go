@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS inbox_recipient_state (
 
 const rootCountIndexSQL = `CREATE INDEX inbox_conversation_roots ON inbox_messages(project_id,conversation_id) WHERE reply_to_message_id IS NULL`
 
+const recipientWorkerPageIndexSQL = `CREATE INDEX inbox_recipient_worker_page ON inbox_messages(project_id,recipient_worker_id,sequence) WHERE origin_kind='worker'`
+
 const senderPageIndexSQL = `CREATE INDEX inbox_sender_page ON inbox_messages(project_id,sender_worker_id,sequence)`
 
 // The retained value is a routing aid, never an independent receipt. Missing
@@ -94,6 +96,9 @@ func SchemaSQL(version int) []string {
 	if version >= 5 {
 		out = append(out, rootCountIndexSQL)
 	}
+	if version >= 6 {
+		out = append(out, recipientWorkerPageIndexSQL)
+	}
 	return out
 }
 
@@ -123,12 +128,19 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		"DROP INDEX inbox_migration_root_fk",
 		"DROP INDEX inbox_migration_next_reply_fk",
 	}
-	err := store.EnsureSchemaWithBackfill(ctx, "inbox", [][]string{schemaOne, migration, {senderPageIndexSQL}, {
+	rebuilt := false
+	err := store.EnsureSchemaWithCompatibility(ctx, "inbox", [][]string{schemaOne, migration, {senderPageIndexSQL}, {
 		"ALTER TABLE inbox_messages ADD COLUMN " + outboxProjectionColumn,
 		"UPDATE inbox_messages AS m SET outbox_state=" + outboxExpectedFromReceipt,
 		outboxUnreadIndexSQL, outboxUnacknowledgedIndexSQL,
 		outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL,
-	}, {rootCountIndexSQL}}, func(ctx context.Context, conn *sql.Conn) error {
+	}, {rootCountIndexSQL}, {recipientWorkerPageIndexSQL}}, func(_ context.Context, _ *sql.Conn, version int) error {
+		rebuilt = version < 2
+		return nil
+	}, func(ctx context.Context, conn *sql.Conn) error {
+		if !rebuilt {
+			return nil
+		}
 		// DROP/rebuild can leave SQLite's deferred violation counter pending
 		// even after all same-ID parents have been restored. Check the actual
 		// complete graph before restoring ordinary FK enforcement and commit.

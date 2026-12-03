@@ -199,11 +199,11 @@ func addFindingDisplaySeverity(response *RunDetailResponse) {
 	}
 }
 
-// Native finalization freezes accepted counts. Its original retained inventory
+// Native and worker-subagent finalization freeze accepted counts. Its original retained inventory
 // must supply the matching partition even after a finding is routed or rejected.
 // The source/version index bounds this lookup and the selected run version keeps
 // pinned history from observing a future finalization.
-const timelineFindingRevisionSQL = `CASE WHEN r.source='native-executor' AND r.finalized=1 THEN
+const timelineFindingRevisionSQL = `CASE WHEN r.source IN ('native-executor','worker-subagent') AND r.finalized=1 THEN
  (SELECT v.version_revision FROM review_run_versions v
  WHERE v.project_id=r.project_id AND v.source=r.source AND v.source_run_id=r.source_run_id
  AND v.finalized=1 AND v.version_revision<=r.version_revision

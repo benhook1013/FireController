@@ -14,12 +14,13 @@ import (
 )
 
 type queueWindowCursor struct {
-	View             string `json:"view"`
-	Snapshot         string `json:"snapshot"`
-	Position         int    `json:"position"`
-	Cutoff           string `json:"cutoff,omitempty"`
-	SortingRevision  int64  `json:"sorting_revision,omitempty"`
-	PriorityRevision int64  `json:"priority_revision,omitempty"`
+	View               string `json:"view"`
+	Snapshot           string `json:"snapshot"`
+	Position           int    `json:"position"`
+	Cutoff             string `json:"cutoff,omitempty"`
+	SortingRevision    int64  `json:"sorting_revision,omitempty"`
+	PriorityRevision   int64  `json:"priority_revision,omitempty"`
+	RetainedMergeOrder bool   `json:"retained_merge_order,omitempty"`
 }
 
 func queueWindowAfter(view, after string, now time.Time) (queueWindowCursor, error) {
@@ -167,6 +168,12 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 	if err != nil {
 		return QueueResponse{}, err
 	}
+	// Existing signed topology cursors retain their original display-order
+	// tie-break. Fresh pages select retained order and keep it for all
+	// continuations, so a service upgrade cannot skip or repeat rows.
+	if topology && token == "" {
+		cursor.RetainedMergeOrder = true
+	}
 	response := QueueResponse{ProjectID: scope.ProjectID, Items: make([]PullSummary, 0, limit)}
 	err = store.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
 		meta, found, err := selectSnapshot(ctx, tx, scope.ProjectID, cursor.Snapshot)
@@ -232,7 +239,7 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 				cutoff, _ := time.Parse(time.RFC3339Nano, cursor.Cutoff)
 				nodes = savedQueueNodes(nodes, configured)
 				markPriorityNodes(nodes, priority)
-				ordered, parents = orderedRecentNodesMode(nodes, repository, cutoff, sortMode)
+				ordered, parents = orderedRecentNodesWithTie(nodes, repository, cutoff, sortMode, cursor.RetainedMergeOrder)
 				if mergeProjection {
 					movedBases = parentBaseMovedFromParents(nodes, repository, parents)
 				}

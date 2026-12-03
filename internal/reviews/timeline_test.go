@@ -39,11 +39,19 @@ func TestTimelineChronologySnapshotAndScope(t *testing.T) {
 	cursor := first.Cursor
 	var oldSecond RunsResponse
 	oldSecondBody := nativeRead(t, f, "/pulls/12/runs?view=timeline&limit=2&cursor="+url.QueryEscape(cursor), &oldSecond)
+	seenCursors := map[string]bool{}
 	for cursor != "" {
+		if seenCursors[cursor] || len(seenCursors) >= len(p.Runs) {
+			t.Fatal("timeline cursors did not advance")
+		}
+		seenCursors[cursor] = true
 		var page RunsResponse
 		nativeRead(t, f, "/pulls/12/runs?view=timeline&limit=2&cursor="+url.QueryEscape(cursor), &page)
 		for _, r := range page.Items {
 			ids = append(ids, r.SourceRunID)
+		}
+		if page.HasMore != (page.Cursor != "") {
+			t.Fatal("inconsistent timeline continuation", page)
 		}
 		cursor = page.Cursor
 	}

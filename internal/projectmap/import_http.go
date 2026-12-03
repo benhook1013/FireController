@@ -178,6 +178,10 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 			if current < 1 || !latest.Valid || current != latest.Int64 {
 				return unavailable()
 			}
+			expected := current
+			if before > 0 {
+				expected = before - 1
+			}
 			query := `SELECT revision,actor_id,worker_id,created_at FROM project_map_import_history WHERE project_id=? AND source_key=?`
 			args := []any{scope.ProjectID, source}
 			if before > 0 {
@@ -196,7 +200,7 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 				if err := rows.Scan(&item.Revision, &item.ActorID, &item.WorkerID, &item.CreatedAt); err != nil {
 					return err
 				}
-				if item.Revision < 1 || !validID(item.ActorID) || !validID(item.WorkerID) || !validStamp(item.CreatedAt) {
+				if item.Revision < 1 || item.Revision != expected || !validID(item.ActorID) || !validID(item.WorkerID) || !validStamp(item.CreatedAt) {
 					return unavailable()
 				}
 				if len(out.Items) == limit {
@@ -204,9 +208,16 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 					break
 				}
 				out.Items = append(out.Items, item)
+				expected--
 			}
 			if err := rows.Err(); err != nil {
 				return err
+			}
+			// A terminal page must reach revision one, even if a
+			// missing suffix leaves no rows to scan. Work remains bounded
+			// by the indexed page and its single lookahead row.
+			if !out.HasMore && expected != 0 {
+				return unavailable()
 			}
 			if out.HasMore {
 				out.Cursor = store.Cursor(scope, filter, strconv.FormatInt(out.Items[len(out.Items)-1].Revision, 10))

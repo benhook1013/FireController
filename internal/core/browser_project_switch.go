@@ -255,6 +255,12 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 		expires int64
 	}
 	var candidates []retained
+	var expired []*http.Cookie
+	expireCookie := func(name string) {
+		cookie := browserSessionCookie(r, "")
+		cookie.Name, cookie.MaxAge, cookie.Expires = name, -1, time.Unix(1, 0).UTC()
+		expired = append(expired, cookie)
+	}
 	count, bytes := 1, len(current.Name)+len(current.Value)+1
 	seen := map[string]bool{current.Name: true}
 	now := time.Now()
@@ -277,10 +283,18 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 		var claims browserSessionClaims
 		if !strings.HasPrefix(cookie.Name, prefix) || !browserSessionID.MatchString(id) ||
 			codec.Decode(cookie.Name, cookie.Value, &claims) != nil || claims.SessionID != id || claims.InstanceID != s.instanceID ||
-			!browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || !browserSessionExpiryValid(claims.ExpiresAt, now) {
+			!browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) {
 			continue
 		}
-		candidates = append(candidates, retained{cookie, claims.ExpiresAt})
+		// An authenticated cookie may remain in the browser briefly beyond its
+		// signed expiry. Remove it instead of silently leaving it in the jar.
+		if claims.ExpiresAt <= now.Unix() {
+			expireCookie(cookie.Name)
+			continue
+		}
+		if browserSessionExpiryValid(claims.ExpiresAt, now) {
+			candidates = append(candidates, retained{cookie, claims.ExpiresAt})
+		}
 	}
 	if bytes > browserSessionCookieBudget || count != 2 {
 		return nil, Fail("conflict", "The browser session cookie budget cannot preserve this switch; connect again.", 409)
@@ -294,7 +308,6 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 		}
 		return strings.Compare(a.cookie.Name, b.cookie.Name)
 	})
-	var expired []*http.Cookie
 	for _, candidate := range candidates {
 		size := len(candidate.cookie.Name) + len(candidate.cookie.Value) + 3
 		if count < browserSessionCookieLimit && bytes+size <= browserSessionCookieBudget {
@@ -302,9 +315,7 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 			bytes += size
 			continue
 		}
-		cookie := browserSessionCookie(r, "")
-		cookie.Name, cookie.MaxAge, cookie.Expires = candidate.cookie.Name, -1, time.Unix(1, 0).UTC()
-		expired = append(expired, cookie)
+		expireCookie(candidate.cookie.Name)
 	}
 	return expired, nil
 }

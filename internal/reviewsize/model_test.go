@@ -73,3 +73,63 @@ func TestUnknownCountsAndHistoricalContext(t *testing.T) {
 		t.Fatal("unavailable information must remain representable")
 	}
 }
+
+func TestAssessRejectsOutOfRangeLimits(t *testing.T) {
+	const max = 100000
+	count := int64(8)
+	for _, limits := range []Limits{{Suggested: -1}, {Maximum: -1}, {Suggested: max + 1}, {Maximum: max + 1}, {Suggested: -1, Maximum: max}, {Suggested: max, Maximum: max + 1}} {
+		if got := Assess(7, limits, &count, nil, 0); got != nil {
+			t.Errorf("Assess accepted out-of-range limits %+v: %+v", limits, got)
+		}
+	}
+	for _, limits := range []Limits{{Suggested: max}, {Maximum: max}, {Suggested: max, Maximum: max}} {
+		got := Assess(7, limits, &count, nil, 0)
+		if got == nil || !Valid(*got, 7) {
+			t.Errorf("Assess rejected boundary limits %+v: %+v", limits, got)
+		}
+	}
+}
+
+func TestValidRejectsInvalidAssessments(t *testing.T) {
+	n := func(v int64) *int64 { return &v }
+	valid := *Assess(7, Limits{80, 100}, n(96), n(1), 2)
+	for _, tc := range []struct {
+		name string
+		edit func(*Assessment)
+	}{
+		{"wrong pull", func(a *Assessment) { a.PullNumber = 8 }},
+		{"negative suggestion", func(a *Assessment) { a.SuggestedMaxPRFiles = -1 }},
+		{"negative maximum", func(a *Assessment) { a.MaxReviewFiles = -1 }},
+		{"oversized maximum", func(a *Assessment) { a.MaxReviewFiles = 100001 }},
+		{"both limits disabled", func(a *Assessment) { a.SuggestedMaxPRFiles, a.MaxReviewFiles = 0, 0 }},
+		{"negative file count", func(a *Assessment) { a.Files = n(-1) }},
+		{"oversized file count", func(a *Assessment) { a.Files = n(2147483648) }},
+		{"negative retained count", func(a *Assessment) { a.RetainedReviews = -1 }},
+		{"more completed than retained", func(a *Assessment) { a.CompletedReviews = n(3) }},
+		{"negative completed count", func(a *Assessment) { a.CompletedReviews = n(-1) }},
+		{"tampered message", func(a *Assessment) { a.Message = "Different contextual advice." }},
+		{"incorrect suggestion warning", func(a *Assessment) { a.AboveSuggested = false }},
+		{"unexpected overage", func(a *Assessment) { a.ExcessFiles = n(1) }},
+		{"unavailable plus data", func(a *Assessment) { *a = *Unavailable(7); a.Files = n(0) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := valid
+			tc.edit(&got)
+			if Valid(got, 7) {
+				t.Fatalf("Valid accepted inconsistent assessment: %+v", got)
+			}
+		})
+	}
+}
+
+func TestRetainedButNotCompletedReviewsKeepHistoricalAdvice(t *testing.T) {
+	files, zero := int64(96), int64(0)
+	got := Assess(7, Limits{80, 100}, &files, &zero, 2)
+	if got == nil || !Valid(*got, 7) || got.RetainedReviews != 2 {
+		t.Fatal(got)
+	}
+	const want = "96 files; suggested maximum PR size 80; maximum review size 100; 4 files remaining. 0 completed reviews (historical). Leave space for further fixes."
+	if got.Message != want {
+		t.Fatalf("message = %q, want %q", got.Message, want)
+	}
+}

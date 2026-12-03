@@ -55,7 +55,7 @@ func readSizeLimits(ctx context.Context, tx *sql.Tx, project string) (reviewsize
 			return limits, historyInconsistent()
 		}
 		var fields map[string]json.RawMessage
-		if strictjson.Decode([]byte(raw), &fields) != nil {
+		if strictjson.Decode([]byte(raw), &fields) != nil || fields == nil {
 			return limits, historyInconsistent()
 		}
 		if value, found := fields[spec.field]; found {

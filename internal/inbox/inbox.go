@@ -274,7 +274,7 @@ func (h *handler) inboxPage(ctx context.Context, db queryer, scope core.Scope, w
 	return h.messagePage(ctx, db, scope, workerID, unread, unacknowledged, newest, filter, limit, after, incomingMessages)
 }
 
-func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope, workerID string, unread, unacknowledged, newest bool, filter string, limit int, after int64, direction messageDirection) (inboxPage, error) {
+func messagePageSQL(ctx context.Context, projectID, workerID string, unread, unacknowledged, newest bool, limit int, after int64, direction messageDirection) (string, []any) {
 	workerColumn := "m.recipient_worker_id"
 	if direction == outgoingMessages {
 		workerColumn = "m.sender_worker_id"
@@ -285,7 +285,7 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 		query += ",m.outbox_state"
 	}
 	query += ` FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id WHERE m.project_id=? AND ` + workerColumn + `=?`
-	args := []any{scope.ProjectID, workerID}
+	args := []any{projectID, workerID}
 	if projected {
 		// Sender-scoped pages cannot include Controller-origin messages, which
 		// have no sender. Match the partial index predicate literally.
@@ -321,6 +321,12 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 		query += " ORDER BY m.sequence ASC LIMIT ?"
 	}
 	args = append(args, limit+1)
+	return query, args
+}
+
+func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope, workerID string, unread, unacknowledged, newest bool, filter string, limit int, after int64, direction messageDirection) (inboxPage, error) {
+	projected := direction == outgoingMessages && (unread || unacknowledged)
+	query, args := messagePageSQL(ctx, scope.ProjectID, workerID, unread, unacknowledged, newest, limit, after, direction)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return inboxPage{}, err
