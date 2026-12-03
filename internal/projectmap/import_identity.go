@@ -1,0 +1,111 @@
+package projectmap
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+)
+
+// ImportIdentitySchemaSQL is the canonical project_map v4 identity index.
+func ImportIdentitySchemaSQL() string {
+	return `CREATE TABLE project_map_import_identities (
+ project_id TEXT NOT NULL,
+ source_key TEXT NOT NULL,
+ item_key TEXT NOT NULL,
+ entry_id TEXT NOT NULL,
+ PRIMARY KEY(project_id,source_key,item_key),
+ UNIQUE(project_id,entry_id),
+ FOREIGN KEY(project_id,source_key) REFERENCES project_map_import_sources(project_id,source_key) ON DELETE CASCADE,
+ FOREIGN KEY(project_id,entry_id) REFERENCES project_map_entries(project_id,id) ON DELETE CASCADE
+ );`
+}
+
+const insertImportIdentity = `INSERT INTO project_map_import_identities(project_id,source_key,item_key,entry_id) VALUES(?,?,?,?)`
+
+type importIdentityReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func readImportIdentity(ctx context.Context, q importIdentityReader, project, source, key string) (string, bool, error) {
+	var id string
+	err := q.QueryRowContext(ctx, `SELECT entry_id FROM project_map_import_identities WHERE project_id=? AND source_key=? AND item_key=?`, project, source, key).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if !entryID.MatchString(id) {
+		return "", false, unavailable()
+	}
+	return id, true, nil
+}
+
+// Only the exclusive migration reads history. Process one bounded canonical
+// row at a time using its indexed key; live preview/apply never scan history.
+func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities bool) error {
+	var project, source string
+	var revision int64
+	for {
+		var nextProject, nextSource, actor, worker, at string
+		var nextRevision int64
+		var raw sql.NullString
+		err := c.QueryRowContext(ctx, `SELECT project_id,source_key,revision,actor_id,worker_id,created_at,
+ CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json END
+ FROM project_map_import_history WHERE (project_id,source_key,revision)>(?,?,?)
+ ORDER BY project_id,source_key,revision LIMIT 1`, MaxImportRecordBytes, project, source, revision).Scan(&nextProject, &nextSource, &nextRevision, &actor, &worker, &at, &raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return verifyImportApprovalBackfill(ctx, c)
+		}
+		if err != nil {
+			return err
+		}
+		// A source starts at revision one, and every subsequent retained
+		// revision must follow it without gaps, as in snapshot inspection.
+		expected := int64(1)
+		if project == nextProject && source == nextSource {
+			expected = revision + 1
+		}
+		if nextRevision != expected {
+			return unavailable()
+		}
+		record, err := decodeImportRecord(raw.String)
+		if err != nil || record.SourceKey != nextSource || record.Revision != nextRevision || record.ActorID != actor || record.WorkerID != worker || record.CreatedAt != at {
+			return unavailable()
+		}
+		for n, m := range record.Mappings {
+			var captured sql.NullString
+			var entryActor string
+			err := importCapturedEntryRow(ctx, c, nextProject, m.EntryID, m.EntryRevision).Scan(&captured, &entryActor)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && !captured.Valid {
+				return unavailable()
+			}
+			if err != nil {
+				return err
+			}
+			entry, err := decodeEntry(captured.String)
+			if err != nil || entry.ProjectID != nextProject || entry.ID != m.EntryID || entry.Revision != m.EntryRevision || !equalEditable(editable(entry), record.Document.Entries[n].Entry) {
+				return unavailable()
+			}
+			id, exists, err := readImportIdentity(ctx, c, nextProject, nextSource, m.SourceKey)
+			if err != nil {
+				return err
+			}
+			if exists && id != m.EntryID {
+				return unavailable()
+			}
+			if !exists {
+				if requireIdentities {
+					return unavailable()
+				}
+				if _, err := c.ExecContext(ctx, insertImportIdentity, nextProject, nextSource, m.SourceKey, m.EntryID); err != nil {
+					return err
+				}
+			}
+			if err := advanceImportApproval(ctx, c, nextProject, nextSource, m); err != nil {
+				return err
+			}
+		}
+		project, source, revision = nextProject, nextSource, nextRevision
+	}
+}
