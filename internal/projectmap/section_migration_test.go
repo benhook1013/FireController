@@ -105,6 +105,9 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	if _, err := f.store.DB().Exec(projectmap.ImportApprovalSchemaSQL()); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.DB().Exec(projectmap.ImportMembershipSchemaSQL()); err != nil {
+		t.Fatal(err)
+	}
 	doc := importDocument()
 	preview := f.previewImport(doc)
 	receipt := f.applyImport(preview, "pre-section-import")
@@ -120,7 +123,7 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	}
 	decode(t, w, &job)
 	expect(t, f.call("PUT", "/api/v1/projects/"+f.project+"/jobs/"+job.ID+"/workstream", f.token, "pre-section-link", map[string]any{"expected_revision": 0, "workstream_id": id}), 200)
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities`); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.validate(); err != nil {
@@ -136,11 +139,12 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	delete(after, "metadata")
 	delete(after, "project_map_import_identities")
 	delete(after, "project_map_import_approvals")
+	delete(after, "project_map_import_membership")
 	if !reflect.DeepEqual(before, after) {
 		t.Fatal("section migration changed retained data")
 	}
 	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "5" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "6" {
 		t.Fatal(version, err)
 	}
 	if err := f.validate(); err != nil {

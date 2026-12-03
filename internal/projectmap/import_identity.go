@@ -134,3 +134,36 @@ func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities b
 		previousDoc = record.Document
 	}
 }
+
+// ImportMembershipSchemaSQL is the v6 witness derived from the first canonical
+// source-history occurrence. It has no dependency on the mutable import catalog.
+func ImportMembershipSchemaSQL() string {
+	return `CREATE TABLE project_map_import_membership (
+ project_id TEXT NOT NULL,
+ source_key TEXT NOT NULL,
+ item_key TEXT NOT NULL,
+ entry_id TEXT NOT NULL,
+ source_revision INTEGER NOT NULL CHECK(source_revision>=1),
+ PRIMARY KEY(project_id,source_key,item_key),
+ UNIQUE(project_id,entry_id),
+ FOREIGN KEY(project_id,source_key,source_revision) REFERENCES project_map_import_history(project_id,source_key,revision) ON DELETE CASCADE
+ );`
+}
+
+const insertImportMembership = `INSERT INTO project_map_import_membership(project_id,source_key,item_key,entry_id,source_revision) VALUES(?,?,?,?,?)`
+
+func readImportMembership(ctx context.Context, q importIdentityReader, project, source, key string) (string, int64, bool, error) {
+	var id string
+	var revision int64
+	err := q.QueryRowContext(ctx, `SELECT entry_id,source_revision FROM project_map_import_membership WHERE project_id=? AND source_key=? AND item_key=?`, project, source, key).Scan(&id, &revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, err
+	}
+	if !entryID.MatchString(id) || revision < 1 {
+		return "", 0, false, unavailable()
+	}
+	return id, revision, true, nil
+}

@@ -25,7 +25,7 @@ func TestMapImportIdentitySurvivesOmissionAndMigration(t *testing.T) {
 
 	// Reconstruct the exact additive predecessor layout; approved history
 	// and live mappings are not rewritten by this fixture conversion.
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.validate(); err != nil {
@@ -77,7 +77,7 @@ func TestMapImportIdentityMigrationRollsBackOnInvalidHistory(t *testing.T) {
 	if err := f.store.DB().QueryRow(`SELECT record_json FROM project_map_import_history WHERE revision=2`).Scan(&retained); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'; UPDATE project_map_import_history SET record_json='{}' WHERE revision=2`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'; UPDATE project_map_import_history SET record_json='{}' WHERE revision=2`); err != nil {
 		t.Fatal(err)
 	}
 	before := f.importState()
@@ -157,7 +157,7 @@ func TestMapImportOmittedApprovalBackfillRejectsStaleLiveBinding(t *testing.T) {
 	doc.Entries = doc.Entries[:1]
 	doc.Source.Snapshot = "omitted"
 	f.applyImport(f.previewImport(doc), "approval-omission")
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.validate(); err != nil {
@@ -220,7 +220,7 @@ func TestMapImportApprovalMigrationRefusesHistoryGap(t *testing.T) {
 		doc.Source.Snapshot = snapshot
 		f.applyImport(f.previewImport(doc), snapshot)
 	}
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'; DELETE FROM project_map_import_history WHERE revision=2`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'; DELETE FROM project_map_import_history WHERE revision=2`); err != nil {
 		t.Fatal(err)
 	}
 	before := f.importState()
@@ -261,7 +261,7 @@ func TestMapImportApprovalMigrationChecksPointerAndCapturedContent(t *testing.T)
 					t.Fatal(err)
 				}
 			}
-			exec(`DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`)
+			exec(`DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`)
 			switch damage {
 			case "stale-pointer":
 				exec(`UPDATE project_map_import_sources SET revision=1,record_json=? WHERE project_id=? AND source_key=?`, firstRaw, f.project, doc.Source.Key)
@@ -360,7 +360,7 @@ func TestMapImportApprovalMigrationRefusesInvalidRetainedDocumentAndBinding(t *t
 					}
 				}
 			}
-			if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+			if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
 				t.Fatal(err)
 			}
 			corrupt := latest
@@ -388,5 +388,99 @@ func TestMapImportApprovalMigrationRefusesInvalidRetainedDocumentAndBinding(t *t
 				t.Fatal("restored predecessor snapshot failed", err)
 			}
 		})
+	}
+}
+
+// v6 derives an independent witness from the original first appearance, not
+// the latest source document or live catalog. Retention never changes it.
+func TestMapImportMembershipBackfillAndMissingCatalog(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	omitted := doc.Entries[0]
+	omitted.SourceKey = "omitted-track"
+	doc.Entries = append(doc.Entries, omitted)
+	f.applyImport(f.previewImport(doc), "membership-first")
+	initial := f.importRecord(1).Mappings[1]
+	doc.Entries = doc.Entries[:1]
+	doc.Source.Snapshot = "omitted-from-current"
+	f.applyImport(f.previewImport(doc), "membership-second")
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_membership; UPDATE metadata SET value='5' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	if err := f.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	after := f.importState()
+	delete(before, "metadata")
+	delete(after, "metadata")
+	delete(after, "project_map_import_membership")
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("v6 rewrote predecessor rows")
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	var revision int64
+	if err := f.store.DB().QueryRow(`SELECT entry_id,source_revision FROM project_map_import_membership WHERE project_id=? AND source_key=? AND item_key=?`, f.project, doc.Source.Key, omitted.SourceKey).Scan(&id, &revision); err != nil || id != initial.EntryID || revision != 1 {
+		t.Fatalf("incorrect first membership %q/%d: %v", id, revision, err)
+	}
+
+	selected := doc
+	selected.Source.Snapshot = "returning"
+	selected.Entries = []projectmap.ImportItem{omitted}
+	ready := f.previewImport(selected)
+	if !ready.Ready || ready.Plan[0].EntryID != initial.EntryID {
+		t.Fatal(ready)
+	}
+	for _, table := range []string{"project_map_import_items", "project_map_import_approvals", "project_map_import_identities"} {
+		if _, err := f.store.DB().Exec(`DELETE FROM `+table+` WHERE project_id=? AND source_key=? AND item_key=?`, f.project, doc.Source.Key, omitted.SourceKey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", selected), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "missing-catalog", projectmap.ImportApplyRequest{Document: ready.Document, PreviewSHA256: ready.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(state, f.importState()) {
+		t.Fatal("returning item changed durable state")
+	}
+	if err := f.validate(); err == nil {
+		t.Fatal("snapshot accepted incomplete catalogs")
+	}
+
+	selected.Entries[0].SourceKey = "genuinely-new-track"
+	selected.Source.Snapshot = "genuinely-new"
+	if receipt := f.applyImport(f.previewImport(selected), "genuinely-new"); receipt.Created != 1 {
+		t.Fatal(receipt)
+	}
+}
+
+func TestMapImportMembershipRefusesMissingSourceProofDuringUpgrade(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "first")
+	doc.Source.Snapshot = "retained-revision-two"
+	f.applyImport(f.previewImport(doc), "second")
+	if _, err := f.store.DB().Exec(`UPDATE project_map_import_membership SET source_revision=2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err == nil {
+		t.Fatal("accepted a retained but non-first witness")
+	}
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_membership;
+		UPDATE metadata SET value='5' WHERE key='schema:project_map';
+		DELETE FROM project_map_import_items;`); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("upgraded a database with inconsistent retained catalog")
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("failed upgrade changed the predecessor database")
 	}
 }

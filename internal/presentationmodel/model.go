@@ -196,12 +196,9 @@ func Normalize(in Config) (Config, error) {
 			return Config{}, invalid()
 		}
 	}
-	// New palette roles must not invalidate retained themes that predate them.
-	for _, background := range []string{"merged_background", "merged_rail"} {
-		if _, explicit := out.Theme[background]; explicit && !pair("focus", background, 3) {
-			return Config{}, invalid()
-		}
-	}
+	// Merged colors are not paired with global focus: inert badges and rails
+	// do not take focus, and focus rings inside a merged row use merged_text
+	// against the surrounding merged_background.
 	raw, err := json.Marshal(out)
 	if err != nil || len(raw) > MaxConfigBytes {
 		return Config{}, invalid()
