@@ -39,13 +39,79 @@ export class ApiError extends Error {
   }
 }
 
+// The named lock is scoped by the browser to this origin, across documents.
+// An already-held lease is explicit: independent calls in the same tab must
+// wait just like calls from another tab.
+export interface BrowserCookieLease {
+  readonly browserCookieLease: unique symbol;
+}
+const activeCookieLeases = new WeakSet<BrowserCookieLease>();
+const cookieLockName = 'firecontroller:browser-session-cookie';
+
+export function withBrowserCookieLock<T>(
+  signal: AbortSignal | undefined,
+  callback: (lease: BrowserCookieLease) => Promise<T>,
+  lease?: BrowserCookieLease,
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(new ApiError('cancelled', 'The browser session operation was cancelled.'));
+  if (lease && activeCookieLeases.has(lease)) return callback(lease);
+  const operate = async () => {
+    const acquired = {} as BrowserCookieLease;
+    activeCookieLeases.add(acquired);
+    try {
+      return await callback(acquired);
+    } finally {
+      activeCookieLeases.delete(acquired);
+    }
+  };
+  // Node unit clients have no browser cookie jar. Every actual browser must
+  // coordinate through Web Locks; never substitute tab-local storage or a
+  // lock which other documents cannot see.
+  if (typeof window === 'undefined') return operate();
+  if (!navigator.locks?.request)
+    return Promise.reject(
+      new ApiError(
+        'browser_lock_unavailable',
+        'Open the service in a secure browser that supports Web Locks to change browser sign-in.',
+      ),
+    );
+  // Queue admission has its own bounded wait. It must not cancel a lease
+  // already held or truncate the running operation's own transport budget.
+  const queued = requestBudget([signal], 10000);
+  return navigator.locks
+    .request(cookieLockName, { mode: 'exclusive', signal: queued.signal }, () => {
+      queued.close();
+      return operate();
+    })
+    .catch((error: unknown) => {
+      if (signal?.aborted && !(error instanceof ApiError))
+        throw new ApiError('cancelled', 'The browser session operation was cancelled.');
+      if (queued.expired() && !(error instanceof ApiError))
+        throw new ApiError('timeout', 'Another tab is still changing browser sign-in.');
+      throw error;
+    })
+    .finally(queued.close);
+}
+
 export interface BrowserCapabilities { allow_writes: boolean; can_edit_presentation: boolean }
-export interface BrowserSessionView extends BrowserCapabilities { session_id: string; instance_id: string; project_id: string; expires_at: string }
+export interface BrowserProjectOption { id: string; handle: string; name: string }
+export interface BrowserSessionView extends BrowserCapabilities { projects?: BrowserProjectOption[]; session_id: string; instance_id: string; project_id: string; expires_at: string }
 export type BrowserPresentationConfig = PresentationConfig;
 export interface BrowserMessageReceipt { id: string; conversation_id: string; outcome: 'sent' | 'seen' | 'acknowledged' | 'unchanged' }
 export interface BrowserPresentationReceipt { project_id: string; revision: number; outcome: 'updated' | 'unchanged' }
 function browserSessionView(value: unknown, selector: string, instance: string, project: string): value is BrowserSessionView {
-  return record(value) && keys(value, ['session_id', 'instance_id', 'project_id', 'expires_at', 'allow_writes', 'can_edit_presentation']) && value.session_id === selector && value.instance_id === instance && value.project_id === project && sessionExpiry(value.expires_at) && Date.parse(value.expires_at) > Date.now() && typeof value.allow_writes === 'boolean' && typeof value.can_edit_presentation === 'boolean' && (!value.can_edit_presentation || value.allow_writes);
+  return record(value) && keys(value, ['session_id', 'instance_id', 'project_id', 'expires_at', 'allow_writes', 'can_edit_presentation'], ['projects']) && validBrowserProjects(value.projects, project) && value.session_id === selector && value.instance_id === instance && value.project_id === project && sessionExpiry(value.expires_at) && Date.parse(value.expires_at) > Date.now() && typeof value.allow_writes === 'boolean' && typeof value.can_edit_presentation === 'boolean' && (!value.can_edit_presentation || value.allow_writes);
+}
+function validBrowserProjects(value: unknown, current: string): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value) || value.length < 1 || value.length > 8) return false;
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!record(item) || !keys(item, ['id', 'handle', 'name']) || !sessionIdentity(item.id) ||
+        !sessionIdentity(item.handle) || !text(item.name, 200) || seen.has(item.id)) return false;
+    seen.add(item.id);
+  }
+  return seen.has(current);
 }
 function mutationKey(value: unknown): value is string { return typeof value === 'string' && value.length > 0 && value.length <= 128 && value.trim() === value && !/[^\x20-\x7e]/u.test(value); }
 
@@ -157,16 +223,33 @@ async function readFailure(response: Response, signal: AbortSignal): Promise<Api
 }
 
 function validProject(value: unknown, expected: string): value is Project {
-  return record(value) && keys(value, ['id', 'name', 'github_repository_id', 'repository']) && value.id === expected && contentText(value.name, 200) && Number.isSafeInteger(value.github_repository_id) && Number(value.github_repository_id) > 0 && text(value.repository, 300);
+  return record(value) && keys(value, ['id', 'name', 'github_repository_id', 'repository'], ['handle']) && value.id === expected && (!Object.hasOwn(value, 'handle') || typeof value.handle === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(value.handle)) && contentText(value.name, 200) && Number.isSafeInteger(value.github_repository_id) && Number(value.github_repository_id) > 0 && text(value.repository, 300);
 }
 function validWorker(value: unknown, projectId: string, historical = false): value is Worker {
   return record(value) && keys(value, ['id', 'project_id', 'name'], historical ? ['retired'] : []) && id(value.id) && value.project_id === projectId && displayName(value.name) && (!Object.hasOwn(value, 'retired') || typeof value.retired === 'boolean');
 }
+const compactPreviewKeys = ['progress_summary', 'blocker', 'progress_truncated', 'blocker_truncated'];
 function validSummary(value: unknown): value is JobSummary {
-  return record(value) && keys(value, ['id', 'title', 'worker_id', 'status', 'revision']) && id(value.id) && contentText(value.title, 240) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0;
+  return record(value) && keys(value, ['id', 'title', 'worker_id', 'status', 'revision'], compactPreviewKeys) && (!compactPreviewKeys.some(key => Object.hasOwn(value, key)) || checkpointText(value.progress_summary, 240, false) && checkpointText(value.blocker, 240, false) && typeof value.progress_truncated === 'boolean' && typeof value.blocker_truncated === 'boolean') && id(value.id) && contentText(value.title, 240) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0;
+}
+const jobContextKeys = ['progress', 'checklist', 'notes', 'blocked_by'];
+function validJobContext(value: Record<string, unknown>, projectId: string): boolean {
+  if (!jobContextKeys.some(key => Object.hasOwn(value, key))) return true;
+  const {progress, checklist, notes, blocked_by: blockers} = value;
+  return record(progress) && keys(progress, ['summary', 'next', 'blocker', 'evidence']) &&
+    checkpointText(progress.summary, 8 << 10, false) && checkpointText(progress.next, 8 << 10, false) &&
+    checkpointText(progress.blocker, 4 << 10, false) && Array.isArray(progress.evidence) && progress.evidence.length <= 10 &&
+    progress.evidence.every(ref => checkpointText(ref, 1024, true)) &&
+    [progress.summary, progress.next, progress.blocker, ...progress.evidence].reduce((size, field) => size + new TextEncoder().encode(field).length, 0) <= 16 << 10 &&
+    record(checklist) && keys(checklist, ['revision', 'remaining', 'completed', 'total']) &&
+    nonnegative(checklist.revision) && nonnegative(checklist.completed) && nonnegative(checklist.total) &&
+    validChecklistItems(checklist.remaining) && checklist.remaining.every(item => !item.done) &&
+    Number(checklist.completed) + checklist.remaining.length === Number(checklist.total) &&
+    typeof value.id === 'string' && validNotePage(notes, 5, projectId, {job_id: value.id}) &&
+    Array.isArray(blockers) && blockers.length <= 20 && blockers.every(id) && new Set(blockers).size === blockers.length;
 }
 function validJob(value: unknown, projectId: string): value is Job {
-  return record(value) && keys(value, ['id', 'project_id', 'title', 'brief', 'worker_id', 'status', 'revision', 'created_at', 'updated_at']) && value.project_id === projectId && id(value.id) && contentText(value.title, 240) && contentText(value.brief, 32768, true) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && timestamp(value.created_at) && timestamp(value.updated_at);
+  return record(value) && keys(value, ['id', 'project_id', 'title', 'brief', 'worker_id', 'status', 'revision', 'created_at', 'updated_at'], jobContextKeys) && validJobContext(value, projectId) && value.project_id === projectId && id(value.id) && contentText(value.title, 240) && contentText(value.brief, 32768, true) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && timestamp(value.created_at) && timestamp(value.updated_at);
 }
 function checkpointText(value: unknown, max: number, required: boolean): value is string {
   if (!text(value, max, !required) || required && /^\p{White_Space}*$/u.test(value)) return false;
@@ -224,6 +307,25 @@ function validNoteSummary(value: unknown, project: string, history = false): val
   const bytes = new TextEncoder().encode(value.body_preview).length;
   return value.body_truncated ? bytes >= 237 : !/^\p{White_Space}*$/u.test(value.body_preview);
 }
+function validNotePage(value: unknown, limit: number, project: string, options: NoteOptions): value is Page<NoteSummary> {
+  if (!coordinationPage(value, limit)) return false;
+  const seen = new Set<string>();
+  let previous: NoteSummary | undefined;
+  for (const item of value.items) {
+    if (!validNoteSummary(item, project) || seen.has(item.id) ||
+        options.job_id !== undefined && item.job_id !== options.job_id ||
+        options.phase !== undefined && item.phase !== options.phase ||
+        options.kind !== undefined && item.kind !== options.kind ||
+        options.status !== 'all' && item.status !== (options.status ?? 'pending') ||
+        options.job_id === undefined && options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) return false;
+    const time = coordinationTimeKey(item.created_at);
+    const previousTime = previous && coordinationTimeKey(previous.created_at);
+    if (previous && previousTime && (time > previousTime || time === previousTime && item.id >= previous.id)) return false;
+    seen.add(item.id);
+    previous = item;
+  }
+  return true;
+}
 function validNote(value: unknown, project: string, expected: string, history = false): value is Note | NoteRevision {
   return record(value) && keys(value, [...noteFields, 'body', 'status_reason', ...(history ? noteActors : [])]) && value.id === expected && validNoteFields(value, project) && coordinationText(value.body, 16 << 10, true, true) && coordinationText(value.status_reason, 1024, value.status === 'dismissed', true) && (value.status === 'dismissed' || value.status_reason === '') && (!history || validNoteActor(value));
 }
@@ -269,18 +371,19 @@ export function projectMapURL(value: unknown): value is string {
   catch { return false; }
 }
 function validMapSummary(value: unknown): value is ProjectMapSummary {
-  return record(value) && keys(value, ['id', 'kind', 'title', 'state', 'archived', 'revision']) && id(value.id) && (value.kind === 'workstream' || value.kind === 'return_point') && mapName(value.title, 240) && mapText(value.state, 240) && typeof value.archived === 'boolean' && positive(value.revision);
+  return record(value) && keys(value, ['id', 'kind', 'title', 'state', 'archived', 'revision']) && id(value.id) && (value.kind === 'workstream' || value.kind === 'return_point' || value.kind === 'section') && mapName(value.title, 240) && mapText(value.state, 240) && typeof value.archived === 'boolean' && positive(value.revision);
 }
 function validMapEntry(value: unknown, project: string, expected: string): value is ProjectMapEntry {
-  if (!record(value) || !keys(value, ['id', 'kind', 'title', 'state', 'archived', 'revision', 'project_id', 'description', 'where', 'next', 'trigger', 'phases', 'links', 'created_at', 'updated_at']) || value.id !== expected || !id(value.id) || value.project_id !== project || (value.kind !== 'workstream' && value.kind !== 'return_point') || !mapName(value.title, 240) || !mapText(value.state, 240) || typeof value.archived !== 'boolean' || !positive(value.revision) || !assessmentTime(value.created_at) || !assessmentTime(value.updated_at) || !mapText(value.description, 8192, true) || !mapText(value.where, 8192, true) || !mapText(value.next, 8192, true) || !mapText(value.trigger, 8192, true) || !Array.isArray(value.phases) || value.phases.length > 64 || !Array.isArray(value.links) || value.links.length > 12) return false;
+  if (!record(value) || !keys(value, ['id', 'kind', 'title', 'state', 'archived', 'revision', 'project_id', 'description', 'where', 'next', 'trigger', 'phases', 'links', 'created_at', 'updated_at'], ['position']) || value.id !== expected || !id(value.id) || value.project_id !== project || (value.kind !== 'workstream' && value.kind !== 'return_point' && value.kind !== 'section') || !mapName(value.title, 240) || !mapText(value.state, 240) || typeof value.archived !== 'boolean' || !positive(value.revision) || !assessmentTime(value.created_at) || !assessmentTime(value.updated_at) || !mapText(value.description, 8192, true) || !mapText(value.where, 8192, true) || !mapText(value.next, 8192, true) || !mapText(value.trigger, 8192, true) || !Array.isArray(value.phases) || value.phases.length > 64 || !Array.isArray(value.links) || value.links.length > 12) return false;
   const seen = new Set<string>();
   for (const phase of value.phases) {
     if (!record(phase) || !keys(phase, ['id', 'name', 'state', 'archived']) || typeof phase.id !== 'string' || !/^[a-z][a-z0-9_-]{0,63}$/u.test(phase.id) || seen.has(phase.id) || !mapName(phase.name, 160) || !mapText(phase.state, 240) || typeof phase.archived !== 'boolean') return false;
     seen.add(phase.id);
   }
   if (!value.links.every(link => record(link) && keys(link, ['label', 'url']) && mapName(link.label, 120) && projectMapLinkText(link.url))) return false;
-  if (value.kind === 'workstream' ? value.trigger !== '' : value.where !== '' || value.next !== '' || value.phases.length !== 0) return false;
-  const editable = { kind: value.kind, title: value.title, description: value.description, state: value.state, where: value.where, next: value.next, trigger: value.trigger, phases: value.phases, links: value.links, archived: value.archived };
+  if (value.kind === 'workstream' ? value.trigger !== '' : value.where !== '' || value.next !== '' || value.phases.length !== 0 || (value.kind === 'section' && value.trigger !== '')) return false;
+  if (Object.hasOwn(value, 'position') && (!Number.isSafeInteger(value.position) || Number(value.position) < 0 || Number(value.position) > 1000000)) return false;
+  const editable = { kind: value.kind, title: value.title, description: value.description, state: value.state, where: value.where, next: value.next, trigger: value.trigger, phases: value.phases, links: value.links, archived: value.archived, ...(value.position ? { position: value.position } : {}) };
   // Match the service's encoded editable budget, including Go's HTML escapes.
   return new TextEncoder().encode(JSON.stringify(editable).replace(/[<>&\u2028\u2029]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)).byteLength <= 64 << 10;
 }
@@ -443,6 +546,8 @@ export class Api {
   private browserSessionID?: string;
   private pendingBrowserSessionID?: string;
   private expectedInstanceID?: string;
+  private currentSession?: BrowserSessionView;
+  private switching = false;
   private capabilities: BrowserCapabilities = { allow_writes: false, can_edit_presentation: false };
 
   constructor(token: string, projectId: string) {
@@ -451,6 +556,7 @@ export class Api {
     this.projectId = projectId;
   }
   get instanceId(): string | undefined { return this.verifiedInstanceId; }
+  get browserSession(): BrowserSessionView | undefined { return this.currentSession; }
   get browserCapabilities(): BrowserCapabilities { return { ...this.capabilities }; }
 
   static resume(projectID: string, sessionID: string, expectedInstanceID: string): Api {
@@ -468,6 +574,7 @@ export class Api {
     if (this.closed) return;
     this.closed = true;
     this.verifiedInstanceId = undefined;
+    this.currentSession = undefined;
     this.capabilities = { allow_writes: false, can_edit_presentation: false };
     this.token = '';
     this.session.abort();
@@ -479,6 +586,7 @@ export class Api {
     this.ensureOpen();
     const budget = requestBudget([signal, this.session.signal], 5000);
     this.verifiedInstanceId = undefined;
+    this.currentSession = undefined;
     this.capabilities = { allow_writes: false, can_edit_presentation: false };
     try {
       const value = await this.getJson('/api/v1/instance', this.expectedInstanceID, budget.signal);
@@ -488,8 +596,9 @@ export class Api {
       if (!validProject(project, this.projectId)) throw new ApiError('invalid_response', 'The service returned a project outside this binding.');
       let capabilities: BrowserCapabilities = { allow_writes: false, can_edit_presentation: false };
       if (this.browserSessionID) {
-        const current = await this.getJson(this.projectRoute('browser-session'), value.instance_id, budget.signal, undefined, 4096, assessmentJSON);
+        const current = await this.getJson(this.projectRoute('browser-session'), value.instance_id, budget.signal, undefined, 16 << 10, assessmentJSON);
         if (!browserSessionView(current, this.browserSessionID, value.instance_id, this.projectId)) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
+        this.currentSession = current;
         capabilities = { allow_writes: current.allow_writes, can_edit_presentation: current.can_edit_presentation };
       }
       if (budget.signal.aborted) throw new ApiError('cancelled', 'The browser connection was cancelled.');
@@ -500,7 +609,12 @@ export class Api {
     finally { budget.close(); }
   }
 
-  async startBrowserSession(signal?: AbortSignal, allowWrites = false): Promise<BrowserSessionView> {
+  startBrowserSession(signal?: AbortSignal, allowWrites = false, switching = false, lease?: BrowserCookieLease): Promise<BrowserSessionView> {
+    const lifetime = signal ? AbortSignal.any([signal, this.session.signal]) : this.session.signal;
+    return withBrowserCookieLock(lifetime, () => this.startBrowserSessionLocked(signal, allowWrites, switching), lease);
+  }
+
+  private async startBrowserSessionLocked(signal: AbortSignal | undefined, allowWrites: boolean, switching: boolean): Promise<BrowserSessionView> {
     this.ensureOpen();
     if (typeof allowWrites !== 'boolean') throw new ApiError('invalid_request', 'Choose whether browser changes are enabled.');
     if (!this.verifiedInstanceId || !this.token || this.browserSessionID || this.pendingBrowserSessionID) throw new ApiError('not_connected', 'Verify the project credential before starting a browser session.');
@@ -512,21 +626,96 @@ export class Api {
     this.expectedInstanceID = instance;
     try {
       const headers = new Headers({ Authorization: `Bearer ${this.token}`, Accept: 'application/json', 'Content-Type': 'application/json', 'X-FC-Instance': instance });
-      const response = await fetch(urlFor(this.projectRoute('browser-session')), { method: 'POST', headers, body: JSON.stringify({ session_id: selector, allow_writes: allowWrites }), redirect: 'error', credentials: 'same-origin', cache: 'no-store', signal: budget.signal });
+      const response = await fetch(urlFor(this.projectRoute('browser-session')), { method: 'POST', headers, body: JSON.stringify({ session_id: selector, allow_writes: allowWrites, ...(switching ? { project_switching: true } : {}) }), redirect: 'error', credentials: 'same-origin', cache: 'no-store', signal: budget.signal });
       if (!response.ok) throw await readFailure(response, budget.signal);
-      const value = await readJson(response, budget.signal, 4096, assessmentJSON);
+      const value = await readJson(response, budget.signal, switching ? 16 << 10 : 4096, assessmentJSON);
       if (!browserSessionView(value, selector, instance, this.projectId) || !allowWrites && value.allow_writes) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
       if (budget.signal.aborted) throw new ApiError('cancelled', 'The browser connection was cancelled.');
       this.browserSessionID = selector;
       this.pendingBrowserSessionID = undefined;
       this.token = '';
+      this.currentSession = value;
       this.capabilities = { allow_writes: value.allow_writes, can_edit_presentation: value.can_edit_presentation };
       return value;
     } catch (error) { throw this.transportError(error, budget.expired(), budget.signal); }
     finally { budget.close(); }
   }
 
-  async endBrowserSession(signal?: AbortSignal): Promise<void> {
+  async switchBrowserSession(
+    projectID: string,
+    sessionID: string,
+    signal?: AbortSignal,
+    lease?: BrowserCookieLease,
+  ): Promise<BrowserSessionView> {
+    this.ensureOpen();
+    if (!this.browserSessionID || !this.verifiedInstanceId)
+      throw new ApiError('not_connected', 'Verify the browser session before switching projects.');
+    if (
+      !sessionSelector(sessionID) ||
+      sessionID === this.browserSessionID ||
+      projectID === this.projectId ||
+      !this.currentSession?.projects?.some((option) => option.id === projectID)
+    )
+      throw new ApiError('invalid_request', 'Select a project from this connection.');
+    if (this.switching) throw new ApiError('invalid_request', 'A project switch is already in progress.');
+    this.switching = true;
+    try {
+      const lifetime = signal ? AbortSignal.any([signal, this.session.signal]) : this.session.signal;
+      return await withBrowserCookieLock(
+        lifetime,
+        () => this.switchBrowserSessionLocked(projectID, sessionID, signal),
+        lease,
+      );
+    } finally {
+      this.switching = false;
+    }
+  }
+
+  private async switchBrowserSessionLocked(
+    projectID: string,
+    sessionID: string,
+    signal?: AbortSignal,
+  ): Promise<BrowserSessionView> {
+    const instance = this.verifiedInstanceId!;
+    /* keep request and decode inside the same cookie lease */
+    const budget = requestBudget([signal, this.session.signal], 5000);
+    let dispatched = false,
+      knownRefusal = false;
+    try {
+      const headers = this.headers(instance);
+      headers.set('Content-Type', 'application/json');
+      if (budget.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      dispatched = true;
+      const response = await fetch(urlFor(this.projectRoute('browser-session/switch')), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ project_id: projectID, session_id: sessionID }),
+        redirect: 'error',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: budget.signal,
+      });
+      knownRefusal = !response.ok && response.status < 500;
+      if (!response.ok) throw await readFailure(response, budget.signal);
+      const value = await readJson(response, budget.signal, 16 << 10, assessmentJSON);
+      if (!browserSessionView(value, sessionID, instance, projectID))
+        throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
+      if (budget.signal.aborted || this.closed) throw new DOMException('Aborted', 'AbortError');
+      return value;
+    } catch (error) {
+      const failure = this.transportError(error, budget.expired(), budget.signal);
+      throw new ApiError(failure.code, failure.message, failure.status, dispatched && !knownRefusal);
+    } finally {
+      budget.close();
+    }
+  }
+
+  endBrowserSession(signal?: AbortSignal, lease?: BrowserCookieLease): Promise<void> {
+    if (!this.browserSessionID && !this.pendingBrowserSessionID) return Promise.resolve();
+    return withBrowserCookieLock(signal, () => this.endBrowserSessionLocked(signal), lease);
+  }
+
+  private async endBrowserSessionLocked(signal?: AbortSignal): Promise<void> {
     const selector = this.browserSessionID ?? this.pendingBrowserSessionID;
     if (!selector) return;
     const budget = requestBudget([signal], 5000);
@@ -537,6 +726,7 @@ export class Api {
       if (!response.ok) throw await readFailure(response, budget.signal);
       const value = await readJson(response, budget.signal, 4096);
       if (!record(value) || !keys(value, ['session_id', 'logged_out']) || value.session_id !== selector || value.logged_out !== true) throw new ApiError('invalid_response', 'The service returned an invalid logout response.');
+      this.currentSession = undefined;
       this.capabilities = { allow_writes: false, can_edit_presentation: false };
     } catch (error) { throw this.transportError(error, budget.expired(), budget.signal); }
     finally { budget.close(); }
@@ -649,14 +839,8 @@ export class Api {
     if (options.status !== undefined) { if (!['pending', 'consumed', 'dismissed', 'all'].includes(options.status)) throw new ApiError('invalid_request', 'The note status filter is invalid.'); query.set('status', options.status); }
     if (options.include_assigned_jobs !== undefined) { if (typeof options.include_assigned_jobs !== 'boolean' || options.include_assigned_jobs && options.worker_id === undefined) throw new ApiError('invalid_request', 'Assigned-job notes require a worker filter.'); query.set('include_assigned_jobs', String(options.include_assigned_jobs)); }
     const value = await this.finiteGet(withQuery(this.projectRoute('notes'), query), signal, undefined, 512 << 10, assessmentJSON);
-    if (!coordinationPage(value, defaultLimit(options))) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
-    const seen = new Set<string>(); let previous: NoteSummary | undefined;
-    for (const item of value.items) {
-      if (!validNoteSummary(item, this.projectId) || seen.has(item.id) || options.job_id !== undefined && item.job_id !== options.job_id || options.phase !== undefined && item.phase !== options.phase || options.kind !== undefined && item.kind !== options.kind || options.status !== 'all' && item.status !== (options.status ?? 'pending') || options.worker_id !== undefined && !options.include_assigned_jobs && item.worker_id !== options.worker_id) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
-      if (previous && (coordinationTimeKey(item.created_at) > coordinationTimeKey(previous.created_at) || coordinationTimeKey(item.created_at) === coordinationTimeKey(previous.created_at) && item.id >= previous.id)) throw new ApiError('invalid_response', 'The service returned an unordered note page.');
-      seen.add(item.id); previous = item;
-    }
-    return value as Page<NoteSummary>;
+    if (!validNotePage(value, defaultLimit(options), this.projectId, options)) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
+    return value;
   }
   async note(noteId: string, signal?: AbortSignal): Promise<Note> {
     if (!id(noteId)) throw new ApiError('invalid_request', 'The note identifier is invalid.');
@@ -740,7 +924,7 @@ export class Api {
   }
   async projectMapEntries(options: ProjectMapOptions = {}, signal?: AbortSignal): Promise<Page<ProjectMapSummary>> {
     const query = mapPageQuery(options);
-    if (options.kind !== undefined) { if (options.kind !== 'workstream' && options.kind !== 'return_point') throw new ApiError('invalid_request', 'The map kind filter is invalid.'); query.set('kind', options.kind); }
+    if (options.kind !== undefined) { if (options.kind !== 'workstream' && options.kind !== 'return_point' && options.kind !== 'section') throw new ApiError('invalid_request', 'The map kind filter is invalid.'); query.set('kind', options.kind); }
     if (options.archived !== undefined && typeof options.archived !== 'boolean') throw new ApiError('invalid_request', 'The map archive filter is invalid.');
     query.set('archived', String(options.archived ?? false));
     const value = await this.finiteGet(withQuery(this.projectRoute('map/entries'), query), signal, undefined, maxBytes, assessmentJSON);
