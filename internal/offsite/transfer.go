@@ -28,9 +28,14 @@ type session struct {
 	transport transport
 	lockFile  *os.File
 	work      string
+	batch     *batchPreparation
 }
 
 func openSession(c Config, t transport) (*session, error) {
+	return openSessionWithAdmission(c, t, nil)
+}
+
+func lockSession(c Config) (*session, error) {
 	if err := privateDir(c.StateDir, true); err != nil {
 		return nil, err
 	}
@@ -46,13 +51,49 @@ func openSession(c Config, t transport) (*session, error) {
 		f.Close()
 		return nil, failure("offsite_busy")
 	}
-	s := &session{c: c, lockFile: f}
+	return &session{c: c, lockFile: f}, nil
+}
+
+// Only an existing destination workspace can contribute reclaimable bytes.
+// Its owner and ledger are checked while holding that destination's lock.
+func reclaimInterruptedDestination(c Config) error {
+	if _, err := os.Lstat(filepath.Join(c.StateDir, "work")); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	s, err := lockSession(c)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	if _, err := readState(c); err != nil {
+		return err
+	}
+	return reclaimWork(c)
+}
+
+func openSessionWithAdmission(c Config, t transport, admit func() error) (*session, error) {
+	s, err := lockSession(c)
+	if err != nil {
+		return nil, err
+	}
 	s.state, err = readState(c)
 	if err != nil {
 		s.close()
 		return nil, err
 	}
-	s.work, err = prepareWork(c)
+	if err = reclaimWork(c); err != nil {
+		s.close()
+		return nil, err
+	}
+	if admit != nil {
+		if err = admit(); err != nil {
+			s.close()
+			return nil, err
+		}
+	}
+	s.work, err = createWork(c)
 	if err != nil {
 		s.close()
 		return nil, err
@@ -71,28 +112,40 @@ func openSession(c Config, t transport) (*session, error) {
 // A single reserved workspace bounds disk use across hard kills. Reclaim only
 // this connection's published marker or its narrowly recognized creation remnant.
 func prepareWork(c Config) (string, error) {
+	if err := reclaimWork(c); err != nil {
+		return "", err
+	}
+	return createWork(c)
+}
+
+func reclaimWork(c Config) error {
 	dir := filepath.Join(c.StateDir, "work")
 	if _, err := os.Lstat(dir); err == nil {
 		if err = privateDir(dir, false); err != nil {
-			return "", err
+			return err
 		}
 		marker := filepath.Join(dir, ".owner")
 		if _, err := os.Lstat(marker); errors.Is(err, os.ErrNotExist) {
 			if err := removeUnpublishedMarkerWork(dir, binding(c)); err != nil {
-				return "", err
+				return err
 			}
 		} else {
 			b, err := privateRead(marker, 128)
 			if err != nil || string(b) != binding(c) {
-				return "", failure("offsite_state_invalid")
+				return failure("offsite_state_invalid")
 			}
 			if os.RemoveAll(dir) != nil {
-				return "", failure("offsite_storage_unavailable")
+				return failure("offsite_storage_unavailable")
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", failure("offsite_storage_unavailable")
+		return failure("offsite_storage_unavailable")
 	}
+	return nil
+}
+
+func createWork(c Config) (string, error) {
+	dir := filepath.Join(c.StateDir, "work")
 	if os.Mkdir(dir, 0700) != nil {
 		return "", failure("offsite_storage_unavailable")
 	}
@@ -217,15 +270,27 @@ func (s *session) verifyRemote(ctx context.Context, r Receipt) error {
 		return err
 	}
 	download := filepath.Join(s.work, "verify.tar.gz")
-	if err := s.transport.get(ctx, s.object(r, "archive.tar.gz"), download); err != nil {
+	if err := s.downloadArchive(ctx, r, download); err != nil {
 		return err
 	}
 	defer os.Remove(download)
+	if s.batch != nil {
+		h, n, e := fileHash(ctx, download, r.ArchiveBytes)
+		if e != nil || h != r.ArchiveSHA256 || n != r.ArchiveBytes {
+			return cancelOrFailure(ctx, "offsite_archive_invalid")
+		}
+		if s.batch.verified[r] {
+			return nil
+		}
+	}
 	stage, err := os.MkdirTemp(s.work, "verify-")
 	if err != nil {
 		return failure("offsite_storage_unavailable")
 	}
 	defer os.RemoveAll(stage)
+	if s.batch != nil {
+		return s.batch.validateArchive(ctx, download, stage, r, s.c)
+	}
 	_, err = unpack(ctx, download, stage, r, s.c)
 	return err
 }
@@ -349,18 +414,40 @@ func Push(ctx context.Context, configPath string) (Result, error) {
 	return result, publicFailure(err)
 }
 
-func push(ctx context.Context, c Config, t transport) (result Result, err error) {
+func push(ctx context.Context, c Config, t transport) (Result, error) {
+	return pushPrepared(ctx, c, t, nil)
+}
+
+func pushPrepared(ctx context.Context, c Config, t transport, shared *batchPreparation) (result Result, err error) {
 	if ctx == nil || ctx.Err() != nil {
 		return result, failure("offsite_cancelled")
 	}
 	duration, _ := time.ParseDuration(c.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
-	s, err := openSession(c, t)
+	var admit func() error
+	if shared != nil && shared.space != nil {
+		admit = func() error {
+			if ctx.Err() != nil {
+				return failure("offsite_cancelled")
+			}
+			if err := checkBatchHeadroom(shared.space, filepath.Dir(shared.work), shared.floor, 0); err != nil {
+				return err
+			}
+			return checkBatchHeadroom(shared.space, c.StateDir, shared.floor, 0)
+		}
+	}
+	s, err := openSessionWithAdmission(c, t, admit)
 	if err != nil {
 		return result, err
 	}
 	defer s.close()
+	s.batch = shared
+	if shared != nil {
+		timed := &batchTimedTransport{transport: s.transport}
+		s.transport = timed
+		defer timed.report(ctx, shared.destination)
+	}
 	s.state.LastAttempt = &Attempt{State: "running", StartedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 	if err = s.save(); err != nil {
 		return result, err
@@ -419,7 +506,13 @@ func push(ctx context.Context, c Config, t transport) (result Result, err error)
 				}
 			}
 		}
-		selected, e := newest(ctx, c)
+		var selected backup.Summary
+		var e error
+		if shared == nil {
+			selected, e = newest(ctx, c)
+		} else {
+			selected, e = shared.selectSource(ctx, c)
+		}
 		if e != nil {
 			return result, e
 		}
@@ -451,23 +544,30 @@ func push(ctx context.Context, c Config, t transport) (result Result, err error)
 				return result, failure("offsite_storage_unavailable")
 			}
 		}
-		r, e := packVerified(ctx, selected, prepared, c)
+		var r Receipt
+		if shared == nil {
+			r, e = packVerified(ctx, selected, prepared, c)
+		} else {
+			r, e = shared.linkArchive(ctx, selected, prepared, c)
+		}
 		if e != nil {
 			return result, e
 		}
 		// Inspect the captured archive, not the source again: local retention
 		// can remove the original after it was selected.
-		check, e := os.MkdirTemp(s.work, "prepared-")
-		if e != nil {
-			return result, failure("offsite_storage_unavailable")
-		}
-		_, e = unpack(ctx, prepared, check, r, c)
-		cleanupErr := os.RemoveAll(check)
-		if e != nil {
-			return result, e
-		}
-		if cleanupErr != nil {
-			return result, failure("offsite_storage_unavailable")
+		if shared == nil {
+			check, e := os.MkdirTemp(s.work, "prepared-")
+			if e != nil {
+				return result, failure("offsite_storage_unavailable")
+			}
+			_, e = unpack(ctx, prepared, check, r, c)
+			cleanupErr := os.RemoveAll(check)
+			if e != nil {
+				return result, e
+			}
+			if cleanupErr != nil {
+				return result, failure("offsite_storage_unavailable")
+			}
 		}
 		// Persist the intent before moving the complete spool. Recovery can
 		// finish either side of that rename without needing the source bundle.
@@ -622,7 +722,7 @@ func (s *session) prune(ctx context.Context, newestVerified bool) (err error) {
 			return err
 		}
 		archive := filepath.Join(s.work, "prune.tar.gz")
-		e = s.transport.get(ctx, s.object(r, "archive.tar.gz"), archive)
+		e = s.downloadArchive(ctx, r, archive)
 		if e != nil && !errors.Is(e, notFound) {
 			return e
 		}
@@ -730,7 +830,7 @@ func (s *session) fetch(ctx context.Context, id, destination string) (result bac
 		}
 	}()
 	archive := filepath.Join(s.work, "fetch.tar.gz")
-	if err = s.transport.get(ctx, s.object(r, "archive.tar.gz"), archive); err != nil {
+	if err = s.downloadArchive(ctx, r, archive); err != nil {
 		return result, err
 	}
 	if result, err = unpack(ctx, archive, destination, r, s.c); err != nil {
@@ -753,4 +853,13 @@ func publicFailure(err error) error {
 		return failure("offsite_backup_not_found")
 	}
 	return err
+}
+
+func (s *session) downloadArchive(ctx context.Context, r Receipt, path string) error {
+	if s.batch != nil {
+		if err := s.batch.admit(filepath.Dir(path), r.ArchiveBytes); err != nil {
+			return err
+		}
+	}
+	return s.transport.get(ctx, s.object(r, "archive.tar.gz"), path, r.ArchiveBytes)
 }
