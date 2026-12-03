@@ -38,6 +38,37 @@ afterEach(() => {
 });
 
 describe('project appearance and metadata boundary', () => {
+  it('accepts explicit merged defaults without changing real focus or text requirements', () => {
+    const config = {
+      name: 'Project',
+      brand_name: 'FireController',
+      tagline: 'Project workspace',
+      headings: {},
+    };
+    const palette = presentationDefaults.theme;
+    for (const [background, text] of [
+      ['merged_background', 'merged_text'],
+      ['merged_rail', 'merged_rail_text'],
+    ] as const) {
+      expect(validPresentationConfig({ ...config, theme: { [background]: palette[background] } })).toBe(true);
+      expect(
+        validPresentationConfig({ ...config, theme: { [background]: palette[background], [text]: palette[text] } }),
+      ).toBe(true);
+      expect(validPresentationConfig({ ...config, theme: { [background]: palette.focus, [text]: '#000000' } })).toBe(
+        true,
+      );
+      expect(
+        validPresentationConfig({
+          ...config,
+          theme: { [background]: palette[background], [text]: palette[background] },
+        }),
+      ).toBe(false);
+    }
+    expect(validPresentationConfig({ ...config, theme: { canvas_background: palette.canvas_background } })).toBe(
+      false,
+    );
+  });
+
   it('validates editable configuration without fabricated state identity or timestamps', () => {
     const config = {
       name: 'Project title',

@@ -3,6 +3,7 @@ package backup
 import (
 	"net/http"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/tracking"
@@ -39,6 +40,18 @@ func TestTrackingBundleRestoresRecordsAndHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	for _, query := range []string{
+		`SELECT * FROM tracking_items ORDER BY project_id,key`,
+		`SELECT * FROM tracking_milestones ORDER BY project_id,key`,
+		`SELECT * FROM tracking_item_history ORDER BY project_id,item_key,revision`,
+		`SELECT * FROM tracking_milestone_history ORDER BY rowid`,
+		`SELECT * FROM tracking_item_links ORDER BY project_id,item_key,target_type,target_ref,role`,
+	} {
+		before := restoreRows(t, f.store.DB(), query)
+		if len(before) == 0 || !reflect.DeepEqual(before, restoreRows(t, db, query)) {
+			t.Fatal("tracking record changed", query)
+		}
+	}
 	var revisions, links int
 	if err = db.QueryRow(`SELECT count(*) FROM tracking_item_history WHERE project_id=? AND item_key='P.1'`, f.project).Scan(&revisions); err != nil {
 		t.Fatal(err)

@@ -34,6 +34,32 @@ func collectionWaitCount(t *testing.T, e *Engine, want int) {
 	}
 }
 
+func collectionWaitPending(t *testing.T, e *Engine) {
+	t.Helper()
+	until := time.NewTimer(2 * time.Second)
+	defer until.Stop()
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		e.waitMu.Lock()
+		observed := false
+		for _, waiters := range e.waiters {
+			for w := range waiters {
+				observed = observed || w.observed
+			}
+		}
+		e.waitMu.Unlock()
+		if observed {
+			return
+		}
+		select {
+		case <-until.C:
+			t.Fatal("waiter did not finish its pending read")
+		case <-tick.C:
+		}
+	}
+}
+
 type collectionWaitResult struct {
 	operation Operation
 	err       error
@@ -194,7 +220,7 @@ func TestCollectionHTTPExplicitWaitExtendsWriteBudgetAndCallerCancellationDetach
 		body   []byte
 		err    error
 	}, 1)
-	request := h.request(t, "GET", h.path()+"/"+id, "", "", "wait=1")
+	request := h.request(t, "GET", h.path()+"/"+id, "", "", "wait=30")
 	go func() {
 		response, err := (&http.Client{Timeout: 3 * time.Second}).Do(request)
 		if err != nil {
@@ -213,7 +239,7 @@ func TestCollectionHTTPExplicitWaitExtendsWriteBudgetAndCallerCancellationDetach
 			err    error
 		}{response.StatusCode, body, err}
 	}()
-	collectionWaitCount(t, h.e, 1)
+	collectionWaitPending(t, h.e)
 	timer := time.NewTimer(70 * time.Millisecond)
 	<-timer.C
 	if _, err := h.e.Change(t.Context(), scope, id, "finish-held", "cancel", 1); err != nil {

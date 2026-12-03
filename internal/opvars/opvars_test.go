@@ -314,3 +314,19 @@ func TestValidationGuardAndBound(t *testing.T) {
 		t.Fatal("effective set", len(got))
 	}
 }
+
+func TestEffectiveIgnoresRetiredLatestRevisions(t *testing.T) {
+	f := setup(t)
+	for n := 0; n < 40; n++ {
+		key := fmt.Sprintf("retired-%d", n)
+		receipt(t, f.set(f.admin, f.project, key, "instance", "old", nil))
+		receipt(t, f.set(f.admin, f.project, key, "instance", nil, nil))
+	}
+	receipt(t, f.set(f.admin, f.project, "keep", "instance", "fallback", nil))
+	receipt(t, f.set(f.manager, f.project, "keep", "project", "override", nil))
+	receipt(t, f.set(f.manager, f.project, "keep", "project", nil, nil))
+	got := effective(t, f, f.reader, f.project)
+	if len(got) != 1 || got["keep"].Value != "fallback" || got["keep"].Scope != "instance" {
+		t.Fatalf("unexpected effective values: %+v", got)
+	}
+}

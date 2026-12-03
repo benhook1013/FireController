@@ -44,6 +44,7 @@ type batchPreparation struct {
 	selected    *backup.Summary
 	receipt     *Receipt
 	floor       int64
+	space       func(string) (uint64, error)
 	verified    map[Receipt]bool
 }
 
@@ -236,7 +237,7 @@ func validateBatchConfiguration(b BatchConfig, configs []Config) error {
 			return failure("offsite_configuration_invalid")
 		}
 		for j := 0; j < i; j++ {
-			if pathsOverlap(c.StateDir, configs[j].StateDir) || binding(c) == binding(configs[j]) {
+			if pathsOverlap(c.StateDir, configs[j].StateDir) || binding(c) == binding(configs[j]) || sameRemoteCredential(c, configs[j]) {
 				return failure("offsite_configuration_invalid")
 			}
 		}
@@ -261,7 +262,7 @@ func validateBatchConfiguration(b BatchConfig, configs []Config) error {
 		}
 	}
 	if b.PhaseLease != "" {
-		if !absolute(b.PhaseLease) {
+		if backupphase.ValidatePath(b.PhaseLease) != nil {
 			return failure("offsite_configuration_invalid")
 		}
 		for _, input := range append(append(mutable, configs[0].SourceRoot), protected...) {
@@ -272,6 +273,18 @@ func validateBatchConfiguration(b BatchConfig, configs []Config) error {
 	}
 	return nil
 }
+
+// A credential-file alias must not create a second ownership ledger for the
+// same selector. Keep the persisted binding keyed by its original path.
+func sameRemoteCredential(a, b Config) bool {
+	if a.Remote != b.Remote {
+		return false
+	}
+	ai, ae := os.Stat(a.RcloneConfig)
+	bi, be := os.Stat(b.RcloneConfig)
+	return ae == nil && be == nil && ai.Mode().IsRegular() && bi.Mode().IsRegular() && os.SameFile(ai, bi)
+}
+
 func pushBatch(ctx context.Context, b BatchConfig, configs []Config, transports []transport) (BatchResult, error) {
 	return pushBatchWithSpace(ctx, b, configs, transports, availableBytes)
 }
@@ -317,15 +330,36 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 	encoded, _ := json.Marshal(b.Configs)
 	sum := sha256.Sum256(encoded)
 	marker.Remote = "batch:" + hex.EncodeToString(sum[:])
-	if err := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0); err != nil {
+	if ctx.Err() != nil {
+		return result, failure("offsite_cancelled")
+	}
+	if err := reclaimWork(marker); err != nil {
 		return result, err
 	}
-	work, err := prepareWork(marker)
+	if err := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0); err != nil {
+		var ce *core.Error
+		if !errors.As(err, &ce) || ce.Code != "offsite_storage_headroom" {
+			return result, err
+		}
+		// A crashed destination may share this volume. Reclaim only owned
+		// interrupted work under one destination lock at a time. Busy or
+		// unrecognized work stays intact and will be reported when visited.
+		for _, c := range configs {
+			if ctx.Err() != nil {
+				return result, failure("offsite_cancelled")
+			}
+			_ = reclaimInterruptedDestination(c)
+		}
+		if err := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0); err != nil {
+			return result, err
+		}
+	}
+	work, err := createWork(marker)
 	if err != nil {
 		return result, err
 	}
 	defer os.RemoveAll(work)
-	shared := &batchPreparation{work: work, floor: b.MinFreeBytes}
+	shared := &batchPreparation{work: work, floor: b.MinFreeBytes, space: space}
 	failed := false
 	for i, c := range configs {
 		if ctx.Err() != nil {
@@ -335,17 +369,10 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 		if transports != nil {
 			tr = transports[i]
 		}
-		r := Result{}
-		e := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0)
-		if e == nil {
-			e = checkBatchHeadroom(space, existingParent(c.StateDir), b.MinFreeBytes, 0)
-		}
-		if e == nil {
-			shared.destination = i
-			finish := beginBatchPhase(ctx, i, "destination")
-			r, e = pushPrepared(ctx, c, tr, shared)
-			finish(e)
-		}
+		shared.destination = i
+		finish := beginBatchPhase(ctx, i, "destination")
+		r, e := pushPrepared(ctx, c, tr, shared)
+		finish(e)
 		item := BatchDestinationResult{Index: i, Result: r}
 		if e != nil {
 			failed = true
@@ -356,6 +383,9 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 			}
 		}
 		result.Destinations = append(result.Destinations, item)
+		if ctx.Err() != nil {
+			return result, failure("offsite_cancelled")
+		}
 	}
 	if failed {
 		return result, failure("offsite_batch_failed")
@@ -378,19 +408,4 @@ func checkBatchHeadroom(space func(string) (uint64, error), path string, floor, 
 		return failure("offsite_storage_headroom")
 	}
 	return nil
-}
-
-// New destination state directories may not exist yet. Inspect the filesystem
-// of their nearest existing parent without creating or reclaiming any work.
-func existingParent(path string) string {
-	for {
-		if _, err := os.Stat(path); err == nil {
-			return path
-		}
-		parent := filepath.Dir(path)
-		if parent == path {
-			return path
-		}
-		path = parent
-	}
 }

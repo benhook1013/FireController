@@ -6,6 +6,7 @@ import (
 	"fmt"
 	_ "modernc.org/sqlite"
 	"testing"
+	"time"
 )
 
 func TestSnapshotQueriesProgramsNotValuesAndLifetime(t *testing.T) {
@@ -72,5 +73,65 @@ func TestSnapshotQueriesProgramsNotValuesAndLifetime(t *testing.T) {
 		if err = tx.Rollback(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestSnapshotRetainedRowsCancelAfterIterationStarts(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec("CREATE TABLE retained_rows(value INTEGER); INSERT INTO retained_rows VALUES(1),(2),(3)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
+			tx, err := db.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			var reader SnapshotReader = tx
+			q := newSnapshotQueries(tx)
+			defer q.close()
+			const query = "SELECT value FROM retained_rows"
+			if cached {
+				reader = q
+				var first int
+				if err := reader.QueryRowContext(t.Context(), query).Scan(&first); err != nil || first != 1 {
+					t.Fatal(first, err)
+				}
+				if q.statements[query] == nil {
+					t.Fatal("retained statement was not prepared")
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			rows, err := reader.QueryContext(ctx, query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rows.Next() {
+				rows.Close()
+				t.Fatal("retained read did not start")
+			}
+			cancel()
+			// database/sql closes cancelled rows asynchronously. Do not
+			// exhaust the finite fixture before its cancellation watcher runs.
+			deadline := time.Now().Add(time.Second)
+			for rows.Err() == nil && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if err := rows.Err(); err != context.Canceled {
+				t.Fatalf("retained read after cancellation: %v", err)
+			}
+			rows.Close()
+			var got int
+			if err := reader.QueryRowContext(t.Context(), query).Scan(&got); err != nil || got != 1 {
+				t.Fatal("canceled read failed to release query resources", got, err)
+			}
+		})
 	}
 }

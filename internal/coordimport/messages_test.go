@@ -56,8 +56,17 @@ func TestPreparedMessagesMixedGraphReadsAndRetainedParentReplay(t *testing.T) {
 	if receipt.Revision != 1 || receipt.Counts != p.Counts || len(receipt.MessageMappings) != 2 || receipt.MessageMappings[0].SourceKey != "reply" || receipt.MessageMappings[1].SourceKey != "root" {
 		t.Fatal("mixed receipt order/counts")
 	}
-	if strings.Contains(w.Body.String(), root.Body) || strings.Contains(w.Body.String(), reply.Body) {
-		t.Fatal("receipt exposed bodies")
+	var receiptWire map[string]json.RawMessage
+	if err := json.Unmarshal(w.Body.Bytes(), &receiptWire); err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal(receipt)
+	if err != nil || !json.Valid(want) {
+		t.Fatal(err)
+	}
+	var canonicalWire map[string]json.RawMessage
+	if err := json.Unmarshal(want, &canonicalWire); err != nil || !reflect.DeepEqual(receiptWire, canonicalWire) {
+		t.Fatal("receipt contains fields beyond its declared wire contract", err)
 	}
 	rm, cm := receipt.MessageMappings[1], receipt.MessageMappings[0]
 	if rm.ConversationID != cm.ConversationID {
@@ -194,6 +203,7 @@ func TestPreparedMessagesGraphAuthorityAndAtomicRefusals(t *testing.T) {
 	f.grant(f.project, token, false)
 	before := f.snapshot(false)
 	errorIs(t, f.call("POST", f.base()+"/apply", token, f.worker, "denied", coordimport.ApplyRequest{PreviewSHA256: p.PreviewSHA256, Batch: b}), 403, "forbidden")
+	conserved(t, before, f.snapshot(false))
 	other := f.workerFor(f.project, "Other importer")
 	before = f.snapshot(false)
 	errorIs(t, f.call("POST", f.base()+"/apply", f.admin, other, "wrong-worker", coordimport.ApplyRequest{PreviewSHA256: p.PreviewSHA256, Batch: b}), 409, "import_preview_mismatch")
@@ -246,11 +256,9 @@ func TestPreparedMessagesBoundsAndLegacyCanonicalBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldRaw, err := json.Marshal(old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(raw) != string(oldRaw) || strings.Contains(string(raw), "messages") {
+	// Pinned v1 predecessor wire bytes (2c609aa6; before message support).
+	const oldRaw = `{"version":1,"repository_id":991,"expected_revision":0,"source":"selected-legacy-export","source_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","jobs":[{"source_key":"original-job-17","title":"Retained \u003cliteral\u003e work","brief":"Original brief\nExact historical text \u003cscript\u003einert\u003c/script\u003e","worker_id":"worker_one","status":"blocked","created_at":"2024-03-01T01:02:03.123456789Z","updated_at":"2024-03-07T04:05:06+01:00","source_revision":9,"checkpoints":[{"source_key":"checkpoint-41","actor_id":"original-author","worker_id":"worker_one","done":"Original done\nline two","next":"Original next","blocker":"Original blocker","created_at":"2024-03-05T05:06:07Z","evidence":["source:old-proof-41"]},{"source_key":"checkpoint-55","actor_id":"second-author","worker_id":"","done":"Later source checkpoint","next":"Continue selected work","blocker":"","created_at":"2024-03-06T05:06:07.8Z","evidence":[]}]}]}`
+	if string(raw) != oldRaw || strings.Contains(string(raw), "messages") {
 		t.Fatal("jobs-only canonical wire changed")
 	}
 	oldReceipt := coordimport.Receipt{Mappings: []coordimport.Mapping{}, Counts: coordimport.Counts{Jobs: 1, Checkpoints: 2, NewJobs: 1}}
@@ -499,4 +507,123 @@ func TestPreparedMessagesReadSparseRetainedAncestorsInEitherOrder(t *testing.T) 
 			}
 		}
 	}
+}
+
+func TestPreparedMixedSnapshotRequiresStandaloneMessageMapping(t *testing.T) {
+	f := newImportFixture(t)
+	recipient := f.workerFor(f.project, "Recipient")
+	b := messageBatch(f.worker, recipient, 0)
+	b.Jobs = preparedBatch(f.worker, 0).Jobs
+	checked[coordimport.Receipt](t, f.apply(b, f.preview(b), "mixed-originals"), 200)
+	assertImportSnapshot(t, f)
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(t.Context(), "DELETE FROM coordination_import_messages WHERE project_id=?", f.project); err != nil {
+		t.Fatal(err)
+	}
+	if err = coordimport.ValidateSnapshot(t.Context(), tx); err == nil {
+		t.Fatal("job mapping obscured the missing standalone message mapping")
+	}
+}
+
+func TestPreparedSnapshotRefusesLaterRevisionParent(t *testing.T) {
+	f := newImportFixture(t)
+	recipient := f.workerFor(f.project, "Recipient")
+	b := messageBatch(f.worker, recipient, 0)
+	checked[coordimport.Receipt](t, f.apply(b, f.preview(b), "original-parent"), 200)
+	b = messageBatch(f.worker, recipient, 1)
+	b.Messages[0].SourceKey = "reply"
+	b.Messages[0].ReplyToSourceKey = "root"
+	checked[coordimport.Receipt](t, f.apply(b, f.preview(b), "later-reply"), 200)
+	assertImportSnapshot(t, f)
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// Simulate a damaged historical import order while leaving both revisions
+	// nonempty and preserving the related batch date and native thread graph.
+	_, err = tx.ExecContext(t.Context(), `UPDATE coordination_import_messages SET import_revision=3-import_revision,
+		created_at=(SELECT created_at FROM coordination_import_batches WHERE project_id=? AND revision=3-coordination_import_messages.import_revision)
+		WHERE project_id=?`, f.project, f.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = coordimport.ValidateSnapshot(t.Context(), tx); err == nil {
+		t.Fatal("accepted a parent first imported after its reply")
+	}
+}
+
+// Keep the native names, columns, indexes and foreign-key bindings. Only the
+// relevant schema declaration differs in each disposable compatibility fixture.
+func redeclareMapping(t *testing.T, f *importFixture, table string, change func(string) string) {
+	t.Helper()
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var ddl string
+	if err := tx.QueryRowContext(t.Context(), "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", table).Scan(&ddl); err != nil {
+		t.Fatal(err)
+	}
+	next := change(ddl)
+	if next == ddl {
+		t.Fatal("fixture did not change its schema declaration")
+	}
+	for _, query := range []string{
+		"ALTER TABLE " + table + " RENAME TO saved_mapping",
+		next,
+		"INSERT INTO " + table + " SELECT * FROM saved_mapping",
+		"DROP TABLE saved_mapping",
+	} {
+		if _, err := tx.ExecContext(t.Context(), query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPreparedImportUsesExplicitBinaryMappingIdentity(t *testing.T) {
+	f := newImportFixture(t)
+	recipient := f.workerFor(f.project, "Recipient")
+	for _, table := range []string{"coordination_import_records", "coordination_import_messages"} {
+		redeclareMapping(t, f, table, func(ddl string) string {
+			ddl = strings.Replace(ddl, "source_key TEXT NOT NULL", "source_key TEXT NOT NULL COLLATE NOCASE", 1)
+			return strings.Replace(ddl, "PRIMARY KEY(project_id,source,source_key)", "PRIMARY KEY(project_id,source,source_key COLLATE BINARY)", 1)
+		})
+	}
+	for i, key := range []string{"Root", "root"} {
+		b := messageBatch(f.worker, recipient, int64(i))
+		b.Messages[0].SourceKey = key
+		b.Jobs = preparedBatch(f.worker, int64(i)).Jobs
+		b.Jobs[0].SourceKey = key
+		got := checked[coordimport.Receipt](t, f.apply(b, f.preview(b), "separate-"+key), 200)
+		if got.Counts.NewJobs != 1 || got.Counts.NewMessages != 1 {
+			t.Fatalf("case-distinct mapping identity collapsed: %+v", got.Counts)
+		}
+	}
+	assertImportSnapshot(t, f)
+}
+
+func TestPreparedImportSupportsImmediateBatchForeignKey(t *testing.T) {
+	f := newImportFixture(t)
+	recipient := f.workerFor(f.project, "Recipient")
+	for _, table := range []string{"coordination_import_records", "coordination_import_messages"} {
+		redeclareMapping(t, f, table, func(ddl string) string {
+			return strings.Replace(ddl, " DEFERRABLE INITIALLY DEFERRED", "", 1)
+		})
+	}
+	b := messageBatch(f.worker, recipient, 0)
+	b.Jobs = preparedBatch(f.worker, 0).Jobs
+	got := checked[coordimport.Receipt](t, f.apply(b, f.preview(b), "immediate-batch"), 200)
+	if got.Counts.NewJobs != 1 || got.Counts.NewMessages != 1 {
+		t.Fatalf("new mappings did not commit: %+v", got.Counts)
+	}
+	assertImportSnapshot(t, f)
 }

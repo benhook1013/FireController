@@ -12,10 +12,8 @@ import (
 // one, no repeated consecutive state, a set first revision, known projects and
 // the per-scope set-variable bound.
 func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT project_id,key,revision,
-        CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=? THEN value END,
-        value IS NULL,actor_id,created_at
-        FROM operator_variable_history ORDER BY project_id,key,revision`, opvarsmodel.MaxValueBytes)
+	rows, err := tx.QueryContext(ctx, `SELECT project_id,key,revision,`+storedValue+`,actor_id,created_at
+        FROM operator_variable_history ORDER BY project_id,key,revision`)
 	if err != nil {
 		return err
 	}

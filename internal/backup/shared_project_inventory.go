@@ -44,13 +44,20 @@ const jobSummaryHistoryDDL = `CREATE TABLE job_summary_history (
 )`
 
 func validateSharedProjectPhysicalSchema(ctx context.Context, db sqlReader, versions map[string]int) error {
+	mismatch := func() error {
+		if ctx.Err() != nil {
+			return unavailable()
+		}
+		return invalid()
+	}
+
 	definitions := map[string]string{}
 	if versions["project_handles"] > 0 {
 		definitions["project_handles"] = projectHandleDDL
 	}
 	if versions["jobs"] > 0 {
 		if err := jobs.ValidateHistorySnapshot(ctx, db); err != nil {
-			return invalid()
+			return mismatch()
 		}
 	}
 	if versions["jobs"] >= 7 {
@@ -64,7 +71,7 @@ func validateSharedProjectPhysicalSchema(ctx context.Context, db sqlReader, vers
 	// binds their exact checks, keys, affinity, collation and foreign-key actions.
 	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=4096 THEN sql ELSE NULL END FROM sqlite_schema WHERE tbl_name IN ('project_handles','job_summaries','job_summary_history') AND (type='table' OR (type='index' AND sql IS NOT NULL)) LIMIT 4`)
 	if err != nil {
-		return invalid()
+		return mismatch()
 	}
 	defer rows.Close()
 	seen := map[string]bool{}
@@ -72,12 +79,12 @@ func validateSharedProjectPhysicalSchema(ctx context.Context, db sqlReader, vers
 		var kind, name string
 		var definition sql.NullString
 		if rows.Scan(&kind, &name, &definition) != nil || kind != "table" || !definition.Valid || seen[name] || definitions[name] == "" || historyDefinitionSQL(definition.String) != definitions[name] {
-			return invalid()
+			return mismatch()
 		}
 		seen[name] = true
 	}
 	if rows.Err() != nil || len(seen) != len(definitions) {
-		return invalid()
+		return mismatch()
 	}
 	return nil
 }

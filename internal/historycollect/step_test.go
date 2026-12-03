@@ -247,7 +247,7 @@ func TestStepCancellationBeforeAndAfterProviderWork(t *testing.T) {
 				return nil
 			}
 			got, err := Step(ctx, p, 123, Selection{[]int64{47}}, Position{0, "reviews", 1})
-			if !errors.Is(err, context.Canceled) || !reflect.DeepEqual(got, Capture{}) || cancelAt == "before" && len(p.calls) != 0 || len(p.calls) > 2 {
+			if !errors.Is(err, context.Canceled) || !reflect.DeepEqual(got, Capture{}) || len(p.calls) != map[string]int{"before": 0, "repository": 1, "reviews": 2}[cancelAt] {
 				t.Fatal("cancellation reported successful progress or drained provider", cancelAt, err, p.calls)
 			}
 		})

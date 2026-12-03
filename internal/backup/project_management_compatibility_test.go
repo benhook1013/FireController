@@ -22,13 +22,11 @@ func TestProjectManagementBackupRejectsResealedAuthorityCorruption(t *testing.T)
 			f := newRestoreFixture(t)
 			bundle := restoreBundle(t, f)
 			mutateBundleSQL(t, bundle.Path, statement)
-			if _, err := Inspect(t.Context(), bundle.Path); err == nil {
-				t.Fatal("corrupt management accepted")
-			}
+			_, err := Inspect(t.Context(), bundle.Path)
+			backupCode(t, err, "backup_invalid")
 			dest := filepath.Join(t.TempDir(), "must-not-exist")
-			if _, err := Restore(t.Context(), bundle.Path, dest); err == nil {
-				t.Fatal("corrupt management restored")
-			}
+			_, err = Restore(t.Context(), bundle.Path, dest)
+			backupCode(t, err, "backup_invalid")
 			if _, err := os.Stat(dest); !os.IsNotExist(err) {
 				t.Fatal("target written before validation", err)
 			}

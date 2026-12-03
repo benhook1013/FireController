@@ -25,7 +25,9 @@ func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {
 	if m.config.PhaseLease != "" || m.phaseLease != p {
 		t.Fatal("runtime lease persisted as restore authority")
 	}
-	release, e := backupphase.Acquire(t.Context(), p)
+	phaseCtx, cancelPhase := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancelPhase()
+	release, e := backupphase.Acquire(phaseCtx, p)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -41,7 +43,7 @@ func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {
 		t.Fatal("lease permitted growth", e, called)
 	}
 	release()
-	if e = m.attempt(t.Context()); e != nil {
+	if e = m.attempt(phaseCtx); e != nil {
 		t.Fatal(e)
 	}
 	removed := false
@@ -56,7 +58,7 @@ func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {
 		removed = true
 		return originalRemove(ctx, path, manifest)
 	}
-	if e = m.attempt(t.Context()); e != nil {
+	if e = m.attempt(phaseCtx); e != nil {
 		t.Fatal(e)
 	}
 	if !removed {
@@ -65,7 +67,9 @@ func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {
 	if !called {
 		t.Fatal("worker failed to resume")
 	}
-	r, e := backupphase.Acquire(t.Context(), p)
+	verifyCtx, cancelVerify := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelVerify()
+	r, e := backupphase.Acquire(verifyCtx, p)
 	if e != nil {
 		t.Fatal(e)
 	}

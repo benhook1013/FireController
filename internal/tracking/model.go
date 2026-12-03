@@ -183,6 +183,14 @@ func normalizeLinkShape(l Link, repository string) (Link, error) {
 	return l, nil
 }
 
+// linkRefIdentity folds only GitHub repository refs; legacy stored spelling remains readable.
+func linkRefIdentity(kind, ref string) string {
+	if kind == "pr" {
+		return strings.ToLower(ref)
+	}
+	return ref
+}
+
 // normalizeRef returns the canonical stored reference for one link target.
 func normalizeRef(kind, ref, repository string) (string, error) {
 	switch kind {

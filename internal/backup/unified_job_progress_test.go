@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -60,11 +61,13 @@ func TestUnifiedJobProgressBackupRefusesResealedCorruption(t *testing.T) {
 			f := newRestoreFixture(t)
 			seedUnifiedJobProgress(t, f)
 			bundle := restoreBundle(t, f)
+			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+				t.Fatal("valid baseline", err)
+			}
 			mutateBundleSQL(t, bundle.Path, test.sql)
 			immutable := restoreTree(t, bundle.Path)
-			if _, err := Inspect(t.Context(), bundle.Path); err == nil {
-				t.Fatal("resealed job corruption accepted")
-			}
+			_, err := Inspect(t.Context(), bundle.Path)
+			backupCode(t, err, "backup_invalid")
 			if !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
 				t.Fatal("failed inspection changed bundle")
 			}
@@ -91,5 +94,27 @@ func TestUnifiedJobProgressPredecessorBackupStaysUnmodified(t *testing.T) {
 	}
 	if !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
 		t.Fatal("historical bundle modified")
+	}
+}
+
+func TestRetainedJobSchemaCanceledReadIsUnavailable(t *testing.T) {
+	f := newRestoreFixture(t)
+	for _, check := range []struct {
+		name     string
+		validate func(context.Context) error
+	}{
+		{"progress", func(ctx context.Context) error { return validateUnifiedJobProgressPhysicalSchema(ctx, f.store.DB()) }},
+		{"shared", func(ctx context.Context) error {
+			return validateSharedProjectPhysicalSchema(ctx, f.store.DB(), map[string]int{"jobs": 8, "project_handles": 1})
+		}},
+	} {
+		t.Run(check.name, func(t *testing.T) {
+			if err := check.validate(t.Context()); err != nil {
+				t.Fatal("valid schema must pass", err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			backupCode(t, check.validate(ctx), "backup_unavailable")
+		})
 	}
 }

@@ -8,6 +8,9 @@
 @media(max-width:900px){.review-queue-group{grid-template-columns:minmax(0,1fr);gap:7px}.review-queue-group>.review-queue{grid-column:1}.review-queue-group-title{margin:3px 0 3px 42px}}@media(max-width:650px){.review-queue-content{padding:4px 12px}.review-queue>li.review-queue-row{grid-template-columns:35px minmax(0,1fr)}.review-queue-position{font-size:.72rem}.review-queue-group{padding:8px}.review-guide{font-size:.68rem}.review-queue-group-title{margin-left:35px}}
 
 .review-row-merged .review-pull-heading h3 a,.review-row-merged .review-pull-heading h3 a:hover,.review-row-merged .review-pull-facts{color:var(--fc-merged_text,#392451)}
+/* The offset puts the ring outside the rail-colored pills, on the row's
+   merged background. Popovers have a separate surface and keep global focus. */
+.review-row-merged .review-queue-content :is(a,button,summary):not(.review-attention-detail *):focus-visible{outline:3px solid var(--fc-merged_text,#392451);outline-offset:3px}
 .review-row-merged .review-round-pill,.review-row-merged .review-round-pill:hover{background:var(--fc-merged_background,#f2ebf8);border-color:var(--fc-merged_rail,#7042a0);color:var(--fc-merged_text,#392451)}.review-row-merged .review-round-pill time,.review-row-merged .review-pill-age,.review-row-merged .review-pill-state{color:var(--fc-merged_text,#392451)}
 .review-row-merged .review-pill-completed.review-pill-zero,.review-row-merged .review-pill-completed.review-pill-zero:hover{background:var(--fc-merged_rail,#7042a0);border-color:var(--fc-merged_rail,#7042a0);color:var(--fc-merged_rail_text,#fff)}.review-row-merged .review-pill-zero time,.review-row-merged .review-pill-zero .review-pill-age{color:var(--fc-merged_rail_text,#fff)}
 

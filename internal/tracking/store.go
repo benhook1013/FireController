@@ -167,7 +167,7 @@ func recordExists(ctx context.Context, tx *sql.Tx, table, project, id string) (b
 
 // checkTargets validates milestone, parent and every link target against the
 // store, normalizing link refs and order in place.
-func checkTargets(ctx context.Context, tx *sql.Tx, project, key string, f *ItemFields, repository string, parentChanged bool) error {
+func checkTargets(ctx context.Context, tx *sql.Tx, project, key string, f *ItemFields, repository string, parentChanged, linksChanged bool) error {
 	if f.Milestone != "" {
 		if _, ok, err := readMilestone(ctx, tx, project, f.Milestone); err != nil {
 			return err
@@ -186,6 +186,9 @@ func checkTargets(ctx context.Context, tx *sql.Tx, project, key string, f *ItemF
 		n, err := normalizeLinkShape(l, repository)
 		if err != nil {
 			return err
+		}
+		if linksChanged {
+			n.Ref = linkRefIdentity(n.Type, n.Ref)
 		}
 		id := [3]string{n.Type, n.Ref, n.Role}
 		if seen[id] {
@@ -289,7 +292,7 @@ func applyItem(ctx context.Context, tx *sql.Tx, scope core.Scope, repository, ke
 	if f, err = normalizeItem(f); err != nil {
 		return Receipt{}, err
 	}
-	if err = checkTargets(ctx, tx, scope.ProjectID, key, &f, repository, !exists || current.Parent != f.Parent); err != nil {
+	if err = checkTargets(ctx, tx, scope.ProjectID, key, &f, repository, !exists || current.Parent != f.Parent, !exists || !slices.Equal(current.Links, f.Links)); err != nil {
 		return Receipt{}, err
 	}
 	// A create-only retry of an identical declaration converges instead of

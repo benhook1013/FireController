@@ -13,6 +13,8 @@ import (
 
 const maxPage = 2147483647
 
+func validRepositoryID(id int64) bool { return id >= 1 && id <= 9007199254740991 }
+
 // Selection is deliberately finite. More operations may select more history;
 // this bound is not a retained project-history quota.
 type Selection struct {
@@ -93,7 +95,7 @@ func validPosition(s Selection, p Position) bool {
 // have no import, source-finalization or native-coverage side effect.
 func Step(ctx context.Context, provider Provider, repositoryID int64, selection Selection, position Position) (Capture, error) {
 	s, err := Normalize(selection)
-	if err != nil || ctx == nil || provider == nil || repositoryID < 1 || repositoryID > 9007199254740991 || !validPosition(s, position) {
+	if err != nil || ctx == nil || provider == nil || !validRepositoryID(repositoryID) || !validPosition(s, position) {
 		return Capture{}, invalid()
 	}
 	if err := ctx.Err(); err != nil {

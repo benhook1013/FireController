@@ -99,13 +99,13 @@ func TestActiveQueueFiltersBeforePagingPinsSnapshotAndConserves(t *testing.T) {
 		t.Fatal("missing/duplicate/inactive entries", seen)
 	}
 	current := read(base + "/queue/active?limit=100")
-	if current.SnapshotID == first.SnapshotID || current.Items[len(current.Items)-1].Number != 21 {
+	if current.SnapshotID == first.SnapshotID || len(current.Items) == 0 || current.Items[len(current.Items)-1].Number != 21 {
 		t.Fatal("current view failed to advance", current)
 	}
 	full := f.call("GET", base+"/queue?limit=1", f.readToken, "", nil)
 	var legacy QueueResponse
-	if full.Code != 200 || json.Unmarshal(full.Body.Bytes(), &legacy) != nil || legacy.Items[0].State != "merged" {
-		t.Fatal("full queue changed")
+	if full.Code != 200 || json.Unmarshal(full.Body.Bytes(), &legacy) != nil || len(legacy.Items) == 0 || legacy.Items[0].State != "merged" {
+		t.Fatalf("full queue changed: %d %s", full.Code, full.Body.String())
 	}
 	for _, path := range []string{base + "/queue/active?cursor=" + url.QueryEscape(legacy.Cursor), base + "/queue?cursor=" + url.QueryEscape(first.Cursor), base + "/queue/active?cursor=forged", base + "/queue/active?limit=0", base + "/queue/active?limit=101", base + "/queue/active?limit=1&limit=2", base + "/queue/active?cursor=x&cursor=y", base + "/queue/active?view=recent"} {
 		if r := f.call("GET", path, f.readToken, "", nil); r.Code != 400 {

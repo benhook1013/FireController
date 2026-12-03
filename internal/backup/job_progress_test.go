@@ -19,6 +19,13 @@ func TestJobProgressBackupRoundTripPreservesIndependentHistory(t *testing.T) {
 	if edges := restoreRows(t, f.store.DB(), `SELECT 1 FROM job_blockers`); len(edges) != 1 {
 		t.Fatal("round trip requires a real persisted dependency")
 	}
+	for _, table := range []string{"job_progress", "job_progress_history"} {
+		var summary, evidence string
+		err := f.store.DB().QueryRow(`SELECT summary,evidence_json FROM `+table+` WHERE project_id=? AND job_id=?`, f.project, jobID).Scan(&summary, &evidence)
+		if err != nil || summary != "Independent retained progress <literal> 雪" || evidence != `["ref-first","ref-second"]` {
+			t.Fatal("expected retained progress missing", table, err)
+		}
+	}
 	tables := []string{"jobs", "job_blockers", "job_history", "job_progress", "job_progress_history", "job_checkpoints", "job_updates", "job_checklists", "job_checklist_history", "events", "receipts"}
 	original := map[string][][]any{}
 	for _, name := range tables {

@@ -142,3 +142,19 @@ func TestLeaseParentOwnerTrust(t *testing.T) {
 		t.Fatal("directory custody must trust only root and the service effective UID")
 	}
 }
+
+func TestValidatePathMatchesLeaseConfigurationSyntax(t *testing.T) {
+	dir := leaseRoot(t)
+	valid := filepath.Join(dir, "not-yet-provisioned")
+	if err := ValidatePath(""); err != nil {
+		t.Fatal("optional lease", err)
+	}
+	if err := ValidatePath(valid); err != nil {
+		t.Fatal("lexical validation must not require a file", err)
+	}
+	for _, bad := range []string{"relative", valid + string(filepath.Separator), valid + "\n"} {
+		if err := ValidatePath(bad); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("invalid lease path: %q: %v", bad, err)
+		}
+	}
+}

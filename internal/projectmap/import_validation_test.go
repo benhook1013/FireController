@@ -218,7 +218,7 @@ func TestMapImportMigratesActualVersionOneWithoutChangingExistingMap(t *testing.
 		t.Fatal(err)
 	}
 	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "5" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "6" {
 		t.Fatal("migration version", version, err)
 	}
 	if !reflect.DeepEqual(before, f.read(created.ID)) {

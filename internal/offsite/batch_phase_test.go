@@ -9,9 +9,18 @@ import (
 	"time"
 )
 
+func batchTestLeasePath(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "phase.lock")
+}
+
 func TestBatchPhaseLeaseBlocksStagingAndResumes(t *testing.T) {
 	_, b, cs, ts := batchFixture(t)
-	b.PhaseLease = filepath.Join(t.TempDir(), "phase.lock")
+	b.PhaseLease = batchTestLeasePath(t)
 	if e := os.WriteFile(b.PhaseLease, nil, 0600); e != nil {
 		t.Fatal(e)
 	}
@@ -39,7 +48,7 @@ func TestBatchPhaseLeaseBlocksStagingAndResumes(t *testing.T) {
 }
 func TestBatchPhaseLeaseSurvivesSourceLoss(t *testing.T) {
 	_, b, cs, ts := batchFixture(t)
-	b.PhaseLease = filepath.Join(t.TempDir(), "phase.lock")
+	b.PhaseLease = batchTestLeasePath(t)
 	if e := os.WriteFile(b.PhaseLease, nil, 0600); e != nil {
 		t.Fatal(e)
 	}
@@ -63,7 +72,7 @@ func TestBatchPhaseLeaseSurvivesSourceLoss(t *testing.T) {
 
 func TestBatchPhaseLeasePreservesBusyRefusal(t *testing.T) {
 	_, b, cs, ts := batchFixture(t)
-	b.PhaseLease = filepath.Join(t.TempDir(), "phase.lock")
+	b.PhaseLease = batchTestLeasePath(t)
 	if e := os.WriteFile(b.PhaseLease, nil, 0600); e != nil {
 		t.Fatal(e)
 	}

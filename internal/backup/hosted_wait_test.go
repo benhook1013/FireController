@@ -102,9 +102,8 @@ func testHostedWaitCanonicalBackupRestore(t *testing.T, duration string) {
 		`UPDATE review_operations SET attempt_id=(SELECT baseline_attempt_id FROM review_operation_waits LIMIT 1) WHERE id=(SELECT operation_id FROM review_operation_waits LIMIT 1)`,
 	} {
 		invalid := restoreModifiedBundle(t, bundle, statement)
-		if _, err := Inspect(t.Context(), invalid); err == nil {
-			t.Fatal("rehashed malformed timer accepted", statement)
-		}
+		_, err := Inspect(t.Context(), invalid)
+		backupCode(t, err, "backup_invalid")
 	}
 	if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
 		t.Fatal("timer proof altered source or bundle")

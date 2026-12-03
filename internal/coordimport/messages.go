@@ -34,7 +34,7 @@ func readMessage(ctx context.Context, q SnapshotReader, project, source, key str
 func readPreparedMessage(ctx context.Context, q SnapshotReader, project, source, key string, proof *inbox.PreparedMessageBatch) (retainedMessage, error) {
 	var v retainedMessage
 	var body, hash string
-	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(message_id AS BLOB))<=128 THEN message_id END,CASE WHEN length(CAST(conversation_id AS BLOB))<=128 THEN conversation_id END,CASE WHEN length(CAST(reply_message_id AS BLOB))<=128 THEN reply_message_id END,CASE WHEN length(CAST(item_json AS BLOB))<=262144 THEN item_json END,item_sha256 FROM coordination_import_messages WHERE project_id=? AND source=? AND source_key=?`, project, source, key).Scan(&v.id, &v.conversation, &v.reply, &body, &hash)
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(message_id AS BLOB))<=128 THEN message_id END,CASE WHEN length(CAST(conversation_id AS BLOB))<=128 THEN conversation_id END,CASE WHEN length(CAST(reply_message_id AS BLOB))<=128 THEN reply_message_id END,CASE WHEN length(CAST(item_json AS BLOB))<=262144 THEN item_json END,CASE WHEN length(CAST(item_sha256 AS BLOB))=64 THEN item_sha256 END FROM coordination_import_messages WHERE project_id COLLATE BINARY=? AND source COLLATE BINARY=? AND source_key COLLATE BINARY=?`, project, source, key).Scan(&v.id, &v.conversation, &v.reply, &body, &hash)
 	if err != nil {
 		return v, err
 	}

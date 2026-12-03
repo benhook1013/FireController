@@ -283,6 +283,9 @@ func publishQueueEdit(ctx context.Context, tx *sql.Tx, scope core.Scope, req Que
 			if err != nil {
 				return Receipt{}, err
 			}
+			if pull.body[13] != int64(1) { // A retained report-only pull is not enrolled.
+				return Receipt{}, validationError("Order must select currently visible pull requests.")
+			}
 			pulls[number] = pull
 			pullNumbers = append(pullNumbers, number)
 		}

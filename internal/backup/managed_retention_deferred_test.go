@@ -8,30 +8,22 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sync/atomic"
 	"testing"
+	"time"
 )
-
-type settledDeadlineContext struct {
-	context.Context
-	expired atomic.Bool
-}
-
-func (c *settledDeadlineContext) Err() error {
-	if c.expired.Load() {
-		return context.DeadlineExceeded
-	}
-	return c.Context.Err()
-}
 
 func TestRetentionDeadlineAfterSettledDeleteIsDeferred(t *testing.T) {
 	m, b, _ := retentionCancellationFixture(t)
-	ctx := &settledDeadlineContext{Context: t.Context()}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	m.remove = func(c context.Context, p string, v Manifest) error {
 		if e := removeManagedBundle(c, p, v); e != nil {
 			return e
 		}
-		ctx.expired.Store(true)
+		<-ctx.Done()
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatal(ctx.Err())
+		}
 		return nil
 	}
 	if e := m.retain(ctx); !errors.Is(e, errManagedRetentionDeferred) {

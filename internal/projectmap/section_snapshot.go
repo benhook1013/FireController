@@ -18,7 +18,7 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 	if version == "1" || version == "2" {
 		return nil
 	}
-	if version != "3" && version != "4" && version != "5" {
+	if version != "3" && version != "4" && version != "5" && version != "6" {
 		return unavailable()
 	}
 	normalize := func(sql string) string {

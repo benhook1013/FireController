@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -37,9 +38,10 @@ func TestDecisionHistoryExportInspectRestoreAndCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	var n int
-	if err = db.QueryRow("SELECT count(*) FROM review_selection_decision_history").Scan(&n); err != nil || n != 1 {
-		t.Fatal(n, err)
+	got := restoreRows(t, db, `SELECT project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences FROM review_selection_decision_history`)
+	want := [][]any{{f.project, "cli", "automatic_plan", hex.EncodeToString(sum[:]), string(body), at, at, int64(1)}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("decision record changed: %v", got)
 	}
 	for _, mutation := range []string{
 		`UPDATE review_selection_decision_history SET fingerprint='bad'`,
@@ -48,8 +50,7 @@ func TestDecisionHistoryExportInspectRestoreAndCorruption(t *testing.T) {
 		`DROP INDEX review_selection_decision_lane`,
 	} {
 		bad := restoreModifiedBundle(t, bundle, mutation)
-		if _, err := Inspect(t.Context(), bad); err == nil {
-			t.Fatal("accepted corrupt history", mutation)
-		}
+		_, err := Inspect(t.Context(), bad)
+		backupCode(t, err, "backup_invalid")
 	}
 }

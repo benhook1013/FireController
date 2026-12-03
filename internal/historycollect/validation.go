@@ -7,8 +7,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"slices"
-	"sort"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewprovider"
@@ -123,11 +121,18 @@ func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
 }
 
 func validateOperationPages(ctx context.Context, tx *sql.Tx, r retainedOperation) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id,sequence,pass_number,reader_fingerprint,pull_number,resource,page_number,record_count,body_sha256,body_json,created_at FROM history_collection_pages WHERE project_id=? AND collection_id=? ORDER BY sequence`, r.ProjectID, r.ID)
+	rows, err := tx.QueryContext(ctx, `SELECT id,sequence,pass_number,reader_fingerprint,pull_number,resource,page_number,record_count,body_sha256,CASE WHEN typeof(body_json)='text' AND length(CAST(body_json AS BLOB))<=? THEN body_json END,created_at FROM history_collection_pages WHERE project_id=? AND collection_id=? ORDER BY sequence`, maxCaptureBytes, r.ProjectID, r.ID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	// Use the retained primary key for each expected fact. The total count
+	// below also rejects surplus bindings without scanning the pass per page.
+	seen, err := tx.PrepareContext(ctx, `SELECT project_id,page_id FROM history_collection_seen WHERE collection_id=? AND pass_number=? AND record_id=?`)
+	if err != nil {
+		return err
+	}
+	defer seen.Close()
 	var pages, records, pass int64
 	var previous *Capture
 	var previousPosition Position
@@ -137,13 +142,18 @@ func validateOperationPages(ctx context.Context, tx *sql.Tx, r retainedOperation
 			return err
 		}
 		var item PageSummary
-		var reader, body string
-		if err := rows.Scan(&item.ID, &item.Sequence, &item.PassNumber, &reader, &item.PullNumber, &item.Resource, &item.Page, &item.Count, &item.SHA256, &body, &item.CreatedAt); err != nil {
+		var reader string
+		var stored sql.NullString
+		if err := rows.Scan(&item.ID, &item.Sequence, &item.PassNumber, &reader, &item.PullNumber, &item.Resource, &item.Page, &item.Count, &item.SHA256, &stored, &item.CreatedAt); err != nil {
 			return err
 		}
-		hash := sha256.Sum256([]byte(body))
+		if !stored.Valid {
+			return storageError()
+		}
+		body := []byte(stored.String)
+		hash := sha256.Sum256(body)
 		var c Capture
-		if !pagePattern.MatchString(item.ID) || item.Sequence != pages+1 || item.PassNumber < 1 || item.PassNumber < pass || !digestPattern.MatchString(reader) || !validTime(item.CreatedAt) || len(body) > (8<<20)+16384 || hex.EncodeToString(hash[:]) != item.SHA256 || strictjson.Decode([]byte(body), &c) != nil {
+		if !pagePattern.MatchString(item.ID) || item.Sequence != pages+1 || item.PassNumber < 1 || item.PassNumber < pass || !digestPattern.MatchString(reader) || !validTime(item.CreatedAt) || hex.EncodeToString(hash[:]) != item.SHA256 || strictjson.Decode(body, &c) != nil {
 			return storageError()
 		}
 		position, ids, err := validateCapture(r, c)
@@ -151,7 +161,7 @@ func validateOperationPages(ctx context.Context, tx *sql.Tx, r retainedOperation
 			return storageError()
 		}
 		canonical, err := json.Marshal(c)
-		if err != nil || !bytes.Equal(canonical, []byte(body)) {
+		if err != nil || !bytes.Equal(canonical, body) {
 			return storageError()
 		}
 		if previous == nil {
@@ -174,27 +184,15 @@ func validateOperationPages(ctx context.Context, tx *sql.Tx, r retainedOperation
 				}
 			}
 		}
-		seen, err := tx.QueryContext(ctx, `SELECT record_id FROM history_collection_seen WHERE project_id=? AND collection_id=? AND pass_number=? AND page_id=? ORDER BY record_id`, r.ProjectID, r.ID, item.PassNumber, item.ID)
-		if err != nil {
-			return err
-		}
-		actual := []string{}
-		for seen.Next() {
-			var id string
-			if err := seen.Scan(&id); err != nil {
-				seen.Close()
-				return err
+		for _, id := range ids {
+			var project, page string
+			err := seen.QueryRowContext(ctx, r.ID, item.PassNumber, id).Scan(&project, &page)
+			if err != nil || project != r.ProjectID || page != item.ID {
+				if err != nil && err != sql.ErrNoRows {
+					return err
+				}
+				return storageError()
 			}
-			actual = append(actual, id)
-		}
-		err = seen.Err()
-		seen.Close()
-		if err != nil {
-			return err
-		}
-		sort.Strings(ids)
-		if !slices.Equal(ids, actual) {
-			return storageError()
 		}
 		pages, records, pass = pages+1, records+item.Count, item.PassNumber
 		previous, previousPosition, previousReader = &c, position, reader
@@ -216,7 +214,7 @@ func validateOperationPages(ctx context.Context, tx *sql.Tx, r retainedOperation
 		return nil
 	}
 	if r.State == "completed" {
-		if previous.Next != nil || r.Position != previousPosition || r.PassNumber != pass {
+		if previous.Next != nil || r.Position != previousPosition || r.PassNumber != pass || r.fingerprint != previousReader {
 			return storageError()
 		}
 		return nil
@@ -227,6 +225,8 @@ func validateOperationPages(ctx context.Context, tx *sql.Tx, r retainedOperation
 	expected := *previous.Next
 	if r.PassNumber > pass {
 		expected.Page = 1
+	} else if expected.Resource != previousPosition.Resource || expected.PullIndex != previousPosition.PullIndex || r.fingerprint != previousReader {
+		return storageError()
 	}
 	if r.Position != expected {
 		return storageError()

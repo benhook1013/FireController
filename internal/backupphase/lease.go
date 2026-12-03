@@ -29,6 +29,20 @@ func TryAcquire(ctx context.Context, path string) (func(), error) {
 	return acquire(ctx, path, false)
 }
 
+// ValidatePath applies lease configuration's lexical contract without
+// accessing the filesystem. An empty path disables the optional lease.
+func ValidatePath(path string) error {
+	if path != "" && (!filepath.IsAbs(path) || filepath.Clean(path) != path || len(path) > 2048 || strings.IndexFunc(path, unicode.IsControl) >= 0) {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func safeLeaseFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && trustedParentOwner(info) &&
+		(runtime.GOOS == "windows" || info.Mode().Perm()&0077 == 0)
+}
+
 func acquire(ctx context.Context, path string, block bool) (func(), error) {
 	if ctx == nil {
 		return nil, ErrInvalid
@@ -36,14 +50,14 @@ func acquire(ctx context.Context, path string, block bool) (func(), error) {
 	if path == "" {
 		return func() {}, nil
 	}
-	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(path) > 2048 || strings.IndexFunc(path, unicode.IsControl) >= 0 {
-		return nil, ErrInvalid
+	if err := ValidatePath(path); err != nil {
+		return nil, err
 	}
 	if !safeParents(path) {
 		return nil, ErrInvalid
 	}
 	before, err := os.Lstat(path)
-	if err != nil || !before.Mode().IsRegular() || runtime.GOOS != "windows" && before.Mode().Perm()&0077 != 0 {
+	if err != nil || !safeLeaseFile(before) {
 		return nil, ErrInvalid
 	}
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
@@ -53,7 +67,7 @@ func acquire(ctx context.Context, path string, block bool) (func(), error) {
 	valid := func() bool {
 		a, e := f.Stat()
 		b, e2 := os.Lstat(path)
-		return e == nil && e2 == nil && safeParents(path) && b.Mode().IsRegular() && os.SameFile(before, a) && os.SameFile(a, b)
+		return e == nil && e2 == nil && safeParents(path) && safeLeaseFile(a) && safeLeaseFile(b) && os.SameFile(before, a) && os.SameFile(a, b)
 	}
 	if !valid() {
 		f.Close()

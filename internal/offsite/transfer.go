@@ -32,6 +32,10 @@ type session struct {
 }
 
 func openSession(c Config, t transport) (*session, error) {
+	return openSessionWithAdmission(c, t, nil)
+}
+
+func lockSession(c Config) (*session, error) {
 	if err := privateDir(c.StateDir, true); err != nil {
 		return nil, err
 	}
@@ -47,13 +51,49 @@ func openSession(c Config, t transport) (*session, error) {
 		f.Close()
 		return nil, failure("offsite_busy")
 	}
-	s := &session{c: c, lockFile: f}
+	return &session{c: c, lockFile: f}, nil
+}
+
+// Only an existing destination workspace can contribute reclaimable bytes.
+// Its owner and ledger are checked while holding that destination's lock.
+func reclaimInterruptedDestination(c Config) error {
+	if _, err := os.Lstat(filepath.Join(c.StateDir, "work")); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	s, err := lockSession(c)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	if _, err := readState(c); err != nil {
+		return err
+	}
+	return reclaimWork(c)
+}
+
+func openSessionWithAdmission(c Config, t transport, admit func() error) (*session, error) {
+	s, err := lockSession(c)
+	if err != nil {
+		return nil, err
+	}
 	s.state, err = readState(c)
 	if err != nil {
 		s.close()
 		return nil, err
 	}
-	s.work, err = prepareWork(c)
+	if err = reclaimWork(c); err != nil {
+		s.close()
+		return nil, err
+	}
+	if admit != nil {
+		if err = admit(); err != nil {
+			s.close()
+			return nil, err
+		}
+	}
+	s.work, err = createWork(c)
 	if err != nil {
 		s.close()
 		return nil, err
@@ -72,28 +112,40 @@ func openSession(c Config, t transport) (*session, error) {
 // A single reserved workspace bounds disk use across hard kills. Reclaim only
 // this connection's published marker or its narrowly recognized creation remnant.
 func prepareWork(c Config) (string, error) {
+	if err := reclaimWork(c); err != nil {
+		return "", err
+	}
+	return createWork(c)
+}
+
+func reclaimWork(c Config) error {
 	dir := filepath.Join(c.StateDir, "work")
 	if _, err := os.Lstat(dir); err == nil {
 		if err = privateDir(dir, false); err != nil {
-			return "", err
+			return err
 		}
 		marker := filepath.Join(dir, ".owner")
 		if _, err := os.Lstat(marker); errors.Is(err, os.ErrNotExist) {
 			if err := removeUnpublishedMarkerWork(dir, binding(c)); err != nil {
-				return "", err
+				return err
 			}
 		} else {
 			b, err := privateRead(marker, 128)
 			if err != nil || string(b) != binding(c) {
-				return "", failure("offsite_state_invalid")
+				return failure("offsite_state_invalid")
 			}
 			if os.RemoveAll(dir) != nil {
-				return "", failure("offsite_storage_unavailable")
+				return failure("offsite_storage_unavailable")
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", failure("offsite_storage_unavailable")
+		return failure("offsite_storage_unavailable")
 	}
+	return nil
+}
+
+func createWork(c Config) (string, error) {
+	dir := filepath.Join(c.StateDir, "work")
 	if os.Mkdir(dir, 0700) != nil {
 		return "", failure("offsite_storage_unavailable")
 	}
@@ -373,7 +425,19 @@ func pushPrepared(ctx context.Context, c Config, t transport, shared *batchPrepa
 	duration, _ := time.ParseDuration(c.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
-	s, err := openSession(c, t)
+	var admit func() error
+	if shared != nil && shared.space != nil {
+		admit = func() error {
+			if ctx.Err() != nil {
+				return failure("offsite_cancelled")
+			}
+			if err := checkBatchHeadroom(shared.space, filepath.Dir(shared.work), shared.floor, 0); err != nil {
+				return err
+			}
+			return checkBatchHeadroom(shared.space, c.StateDir, shared.floor, 0)
+		}
+	}
+	s, err := openSessionWithAdmission(c, t, admit)
 	if err != nil {
 		return result, err
 	}

@@ -34,6 +34,13 @@ type importFixture struct {
 func newImportFixture(t *testing.T) *importFixture {
 	t.Helper()
 	f := &importFixture{t: t, dir: filepath.Join(t.TempDir(), "private")}
+	t.Cleanup(func() {
+		if f.store != nil {
+			if err := f.store.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	})
 	f.open()
 	token, err := os.ReadFile(filepath.Join(f.dir, "bootstrap-admin.token"))
 	if err != nil {
@@ -42,13 +49,6 @@ func newImportFixture(t *testing.T) *importFixture {
 	f.admin = strings.TrimSpace(string(token))
 	f.project = f.projectFor("owner/one")
 	f.worker = f.workerFor(f.project, "Importer")
-	t.Cleanup(func() {
-		if f.store != nil {
-			if err := f.store.Close(); err != nil {
-				t.Error(err)
-			}
-		}
-	})
 	return f
 }
 func (f *importFixture) open() {
@@ -654,5 +654,66 @@ func TestPreparedCoordinationImportPreviewFitsApplyByteBudget(t *testing.T) {
 	receipt := checked[coordimport.Receipt](t, f.apply(batch, p, "near-byte-budget"), 200)
 	if receipt.Counts.NewJobs != 8 || len(receipt.Mappings) != 8 {
 		t.Fatal("near-limit approved batch was not fully applied")
+	}
+}
+
+func TestPreparedSnapshotRefusesImpossibleBatchTotals(t *testing.T) {
+	for _, dimensions := range []struct {
+		name              string
+		jobs, checkpoints int
+	}{
+		{"jobs", 25, 0},
+		{"checkpoints", 2, 26},
+	} {
+		t.Run(dimensions.name, func(t *testing.T) {
+			f := newImportFixture(t)
+			build := func(rev int64, count int, stem string) coordimport.Batch {
+				b := preparedBatch(f.worker, rev)
+				original := b.Jobs[0]
+				b.Jobs = nil
+				for j := 0; j < count; j++ {
+					item := original
+					item.SourceKey = fmt.Sprintf("%s-%02d", stem, j)
+					item.Checkpoints = nil
+					for i := 0; i < dimensions.checkpoints; i++ {
+						cp := original.Checkpoints[0]
+						cp.SourceKey = fmt.Sprintf("checkpoint-%02d", i)
+						item.Checkpoints = append(item.Checkpoints, cp)
+					}
+					b.Jobs = append(b.Jobs, item)
+				}
+				return b
+			}
+			first := build(0, dimensions.jobs, "first")
+			checked[coordimport.Receipt](t, f.apply(first, f.preview(first), "first-batch"), 200)
+			second := build(1, dimensions.jobs-1, "second")
+			if dimensions.checkpoints > 0 {
+				second = build(1, 3, "second")
+			}
+			checked[coordimport.Receipt](t, f.apply(second, f.preview(second), "second-batch"), 200)
+			assertImportSnapshot(t, f)
+			tx, err := f.store.DB().BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			limit := 1
+			if dimensions.checkpoints > 0 {
+				limit = 2
+			}
+			res, err := tx.ExecContext(t.Context(), `UPDATE coordination_import_records SET import_revision=1,
+				created_at=(SELECT created_at FROM coordination_import_batches WHERE project_id=? AND revision=1)
+				WHERE project_id=? AND source_key IN(SELECT source_key FROM coordination_import_records
+					WHERE project_id=? AND import_revision=2 ORDER BY source_key LIMIT ?)`, f.project, f.project, f.project, limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := res.RowsAffected(); err != nil || n != int64(limit) {
+				t.Fatal("batch corruption fixture did not move expected mappings", n, err)
+			}
+			if err := coordimport.ValidateSnapshot(t.Context(), tx); err == nil {
+				t.Fatal("accepted impossible per-batch totals")
+			}
+		})
 	}
 }

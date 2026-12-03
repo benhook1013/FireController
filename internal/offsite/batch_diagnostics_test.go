@@ -71,3 +71,22 @@ func TestBatchTimingPreservesTransportErrorAndCancellation(t *testing.T) {
 		t.Fatal(logs.String())
 	}
 }
+
+func TestBatchDiagnosticsReportDestinationCancellationWithParentStillLive(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(old)
+	beginBatchPhase(t.Context(), 1, "destination")(failure("offsite_cancelled"))
+	beginBatchPhase(t.Context(), 2, "destination")(failure("offsite_transport_failed"))
+	dec := json.NewDecoder(&logs)
+	for i := 0; i < 4; i++ {
+		var row map[string]any
+		if err := dec.Decode(&row); err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 1 && (row["msg"] != "Offsite batch phase outcome" || row["cancelled"] != (i == 1)) {
+			t.Fatal(row)
+		}
+	}
+}

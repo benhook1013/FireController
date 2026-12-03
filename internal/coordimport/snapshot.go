@@ -62,7 +62,7 @@ func ValidateSnapshot(ctx context.Context, db SnapshotReader) error {
 			return conflict()
 		}
 	}
-	rows, err = db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(project_id AS BLOB))<=128 THEN project_id END,revision,CASE WHEN length(CAST(source AS BLOB))<=200 THEN source END,CASE WHEN length(source_sha256)=64 THEN source_sha256 END,CASE WHEN length(payload_sha256)=64 THEN payload_sha256 END,CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id END,CASE WHEN length(CAST(worker_id AS BLOB))<=128 THEN worker_id END,CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at END FROM coordination_import_batches`)
+	rows, err = db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(project_id AS BLOB))<=128 THEN project_id END,revision,CASE WHEN length(CAST(source AS BLOB))<=200 THEN source END,CASE WHEN length(CAST(source_sha256 AS BLOB))=64 THEN source_sha256 END,CASE WHEN length(CAST(payload_sha256 AS BLOB))=64 THEN payload_sha256 END,CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id END,CASE WHEN length(CAST(worker_id AS BLOB))<=128 THEN worker_id END,CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at END FROM coordination_import_batches`)
 	if err != nil {
 		return err
 	}
@@ -93,7 +93,7 @@ func ValidateSnapshot(ctx context.Context, db SnapshotReader) error {
 	}
 	lastProject, lastSource, lastKey := "", "", ""
 	for {
-		rows, err = db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(project_id AS BLOB))<=128 THEN project_id END,CASE WHEN length(CAST(source AS BLOB))<=200 THEN source END,CASE WHEN length(CAST(source_key AS BLOB))<=200 THEN source_key END,CASE WHEN length(CAST(job_id AS BLOB))<=128 THEN job_id END,import_revision,CASE WHEN length(item_sha256)=64 THEN item_sha256 END,CASE WHEN length(source_sha256)=64 THEN source_sha256 END,CASE WHEN length(CAST(item_json AS BLOB))<=262144 THEN item_json END,CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at END FROM coordination_import_records WHERE (project_id,source,source_key)>(?,?,?) ORDER BY project_id,source,source_key LIMIT 25`, lastProject, lastSource, lastKey)
+		rows, err = db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(project_id AS BLOB))<=128 THEN project_id END,CASE WHEN length(CAST(source AS BLOB))<=200 THEN source END,CASE WHEN length(CAST(source_key AS BLOB))<=200 THEN source_key END,CASE WHEN length(CAST(job_id AS BLOB))<=128 THEN job_id END,import_revision,CASE WHEN length(CAST(item_sha256 AS BLOB))=64 THEN item_sha256 END,CASE WHEN length(CAST(source_sha256 AS BLOB))=64 THEN source_sha256 END,CASE WHEN length(CAST(item_json AS BLOB))<=262144 THEN item_json END,CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at END FROM coordination_import_records WHERE (project_id COLLATE BINARY,source COLLATE BINARY,source_key COLLATE BINARY)>(?,?,?) ORDER BY project_id COLLATE BINARY,source COLLATE BINARY,source_key COLLATE BINARY LIMIT 25`, lastProject, lastSource, lastKey)
 		if err != nil {
 			return err
 		}
@@ -157,16 +157,26 @@ func ValidateSnapshot(ctx context.Context, db SnapshotReader) error {
 			return err
 		}
 	}
-	var emptyBatch bool
-	emptyQuery := `SELECT EXISTS(SELECT 1 FROM coordination_import_batches b WHERE NOT EXISTS(SELECT 1 FROM coordination_import_records r WHERE r.project_id=b.project_id AND r.import_revision=b.revision)`
+	// Every retained mapping has already been matched to its exact batch.
+	// Count occupied groups once instead of scanning a project's mappings
+	// from the beginning for each of its revisions.
+	query := `SELECT project_id COLLATE BINARY,import_revision FROM coordination_import_records GROUP BY project_id COLLATE BINARY,import_revision`
 	if version == 2 {
-		emptyQuery += ` AND NOT EXISTS(SELECT 1 FROM coordination_import_messages m WHERE m.project_id=b.project_id AND m.import_revision=b.revision)`
+		query += ` UNION SELECT project_id COLLATE BINARY,import_revision FROM coordination_import_messages GROUP BY project_id COLLATE BINARY,import_revision`
 	}
-	emptyQuery += `)`
-	if err = db.QueryRowContext(ctx, emptyQuery).Scan(&emptyBatch); err != nil {
+	var incomplete bool
+	if err = db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM coordination_import_batches)<>(SELECT count(*) FROM (`+query+`))`).Scan(&incomplete); err != nil {
 		return err
 	}
-	if emptyBatch {
+	if incomplete {
+		return conflict()
+	}
+	// The preceding canonical row checks make the JSON array lengths safe to
+	// aggregate. Live admission uses the same limits per source revision.
+	if err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM coordination_import_records GROUP BY project_id COLLATE BINARY,import_revision HAVING count(*)>25 OR sum(json_array_length(item_json,'$.checkpoints'))>100)`).Scan(&incomplete); err != nil {
+		return err
+	}
+	if incomplete {
 		return conflict()
 	}
 	return nil

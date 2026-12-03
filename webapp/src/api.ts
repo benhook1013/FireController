@@ -565,8 +565,7 @@ function validJob(value: unknown, projectId: string): value is Job {
     conforms(value, 'Job') &&
     value.project_id === projectId &&
     jobStatuses.has(value.status) &&
-    validPage(value.notes) &&
-    value.notes.items.every((note) => validNoteSummary(note, projectId) && note.job_id === value.id)
+    validNotePage(value.notes, 5, projectId, { job_id: value.id })
   );
 }
 function validProgressEntry(value: unknown, project: string, job: string): value is JobProgressEntry {
@@ -623,6 +622,49 @@ function validNoteSummary(value: unknown, project: string, history = false): val
     noteKinds.includes((value as NoteSummary).kind) &&
     noteStatuses.includes((value as NoteSummary).status)
   );
+}
+function noteTimeKey(value: string): string | undefined {
+  if (!timestamp(value) || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u.test(value))
+    return undefined;
+  const [seconds, fraction = ''] = value.slice(0, -1).split('.');
+  return `${seconds}.${fraction.padEnd(9, '0')}`;
+}
+function validNotePage(
+  value: unknown,
+  limit: number,
+  project: string,
+  options: NoteOptions,
+): value is Page<NoteSummary> {
+  if (
+    !validPage(value) ||
+    value.items.length > limit ||
+    (value.cursor !== undefined &&
+      (!cursor(value.cursor) || !withinBytes(value.cursor, 4096) || /\s/u.test(value.cursor))) ||
+    (value.has_more ? value.items.length === 0 : value.cursor !== undefined)
+  )
+    return false;
+  const seen = new Set<string>();
+  let previous: { time: string; id: string } | undefined;
+  for (const item of value.items) {
+    if (
+      !validNoteSummary(item, project) ||
+      seen.has(item.id) ||
+      (options.job_id !== undefined && item.job_id !== options.job_id) ||
+      (options.phase !== undefined && item.phase !== options.phase) ||
+      (options.kind !== undefined && item.kind !== options.kind) ||
+      (options.status !== 'all' && item.status !== (options.status ?? 'pending')) ||
+      (options.job_id === undefined &&
+        options.worker_id !== undefined &&
+        !options.include_assigned_jobs &&
+        item.worker_id !== options.worker_id)
+    )
+      return false;
+    const at = noteTimeKey(item.created_at);
+    if (!at || (previous && (at > previous.time || (at === previous.time && item.id >= previous.id)))) return false;
+    seen.add(item.id);
+    previous = { time: at, id: item.id };
+  }
+  return true;
 }
 function validNote(value: unknown, project: string, expected: string, history = false): value is Note | NoteRevision {
   return (
@@ -1853,10 +1895,9 @@ export class Api {
       maxBytes,
       assessmentJSON,
     );
-    if (!validPage(value)) throw new ApiError('invalid_response', 'The service returned an invalid note page.');
-    if (!value.items.every((item) => validNoteSummary(item, this.projectId)))
+    if (!validNotePage(value, options.limit ?? 20, this.projectId, options))
       throw new ApiError('invalid_response', 'The service returned an invalid note page.');
-    return value as Page<NoteSummary>;
+    return value;
   }
   async note(noteId: string, signal?: AbortSignal): Promise<Note> {
     if (!id(noteId)) throw new ApiError('invalid_request', 'The note identifier is invalid.');

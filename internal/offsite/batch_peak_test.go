@@ -1,6 +1,7 @@
 package offsite
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"os"
@@ -38,13 +39,20 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 	root := t.TempDir()
 	work := filepath.Join(root, "shared")
 	os.Mkdir(work, 0700)
-	var peak atomic.Int64
+	var peak, samples atomic.Int64
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	sample := func() error {
-		out, err := exec.Command("du", "-sk", root).CombinedOutput()
+		cmd := exec.Command("du", "-sk", root)
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
 		if err != nil {
-			return fmt.Errorf("du -sk: %w (%s)", err, out)
+			if transientDUSample(err, stderr.String()) {
+				return nil
+			}
+			return fmt.Errorf("du -sk: %w (%s)", err, stderr.String())
 		}
 		fields := strings.Fields(string(out))
 		if len(fields) == 0 {
@@ -55,6 +63,7 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 			return fmt.Errorf("du -sk did not return a valid KiB count: %q", fields[0])
 		}
 		n *= 1024
+		samples.Add(1)
 		for old := peak.Load(); n > old; old = peak.Load() {
 			if peak.CompareAndSwap(old, n) {
 				break
@@ -117,5 +126,44 @@ func TestBatchRepresentativeStagingPeak(t *testing.T) {
 	if err := sample(); err != nil {
 		t.Fatal(err)
 	}
+	if samples.Load() == 0 {
+		t.Fatal("no successful staging sample")
+	}
 	t.Logf("captures=7926 payload=%d archive=%d sampled_allocated_staging_peak=%d interval=25ms; transient peak may be missed", int64(len(data))*7926, r.ArchiveBytes, peak.Load())
+}
+
+// GNU and BSD du can emit an ENOENT per vanished child while scanning a live
+// workspace. Never consume a partial total or overlook concurrent tool errors.
+func transientDUSample(err error, stderr string) bool {
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 1 || strings.TrimSpace(stderr) == "" {
+		return false
+	}
+	for _, line := range strings.Split(strings.TrimSpace(stderr), "\n") {
+		if !strings.HasPrefix(line, "du: ") || !strings.HasSuffix(line, ": No such file or directory") {
+			return false
+		}
+	}
+	return true
+}
+
+func TestBatchPeakDropsOnlyVanishedEntrySamples(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix du fixture")
+	}
+	exitOne := exec.Command("sh", "-c", "exit 1").Run()
+	exitTwo := exec.Command("sh", "-c", "exit 2").Run()
+	gnu := "du: cannot access 'fixture/inspect': No such file or directory\n"
+	bsd := "du: fixture/archive: No such file or directory\n"
+	if !transientDUSample(exitOne, gnu+bsd) {
+		t.Fatal("normal cleanup interrupted the sample")
+	}
+	for _, stderr := range []string{"", "du: invalid option\n", gnu + "du: fixture: Permission denied\n"} {
+		if transientDUSample(exitOne, stderr) {
+			t.Fatalf("unrelated tool failure discarded: %q", stderr)
+		}
+	}
+	if transientDUSample(exitTwo, gnu) || transientDUSample(os.ErrNotExist, gnu) {
+		t.Fatal("unrelated tool failure discarded")
+	}
 }

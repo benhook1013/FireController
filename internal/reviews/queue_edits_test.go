@@ -742,3 +742,30 @@ func TestNativeDoesNotResurfaceHistoricallyRetiredMissingParent(t *testing.T) {
 }
 
 func int64Pointer(value int64) *int64 { return &value }
+
+// A review report creates a retained pull, not a slot in the delivery queue.
+func TestQueueOrderRequiresEnrolledPull(t *testing.T) {
+	f := newAPIFixture(t)
+	first, second := samplePull(1, "First"), samplePull(2, "Second")
+	f.observe(t, reviewRequest(0, []PullInput{first, second}), "order-visible")
+	token := subagentWriter(t, f)
+	report := subagentRecord(t, f, token, importBase(f)+"/subagent-reports", "report-outside-queue", subagentInput())
+
+	req := queueEditRequest(report.Revision, nil, nil)
+	req.Order = []int64{7, 1}
+	before := historyViewsDigest(t, f)
+	w := queueEditHTTP(f, req, "reject-order-only-report")
+	requireImportResponse(t, w, 400, "validation_failed")
+	if before != historyViewsDigest(t, f) {
+		t.Fatal("refused order changed retained state")
+	}
+
+	req.Queue = []QueuePullInput{{Number: 7, Title: "New delivery entry", State: "open", BaseRef: "main", CIState: "pending", Mergeability: "unknown"}}
+	w = queueEditHTTP(f, req, "enroll-and-order-report")
+	requireImportResponse(t, w, 201, "")
+	var page QueueResponse
+	nativeRead(t, f, "/queue?limit=5", &page)
+	if len(page.Items) != 3 || page.Items[0].Number != 7 || page.Items[1].Number != 2 || page.Items[2].Number != 1 {
+		t.Fatalf("explicitly enrolled pull did not exchange selected positions: %+v", page.Items)
+	}
+}

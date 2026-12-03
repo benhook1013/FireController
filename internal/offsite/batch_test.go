@@ -2,6 +2,10 @@ package offsite
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -128,8 +132,19 @@ func TestBatchBusyDoesNotReclaimActiveWorkspace(t *testing.T) {
 	if err := lock(f); err != nil {
 		t.Fatal(err)
 	}
+	work, err := prepareWork(batchWorkspaceOwner(b, cs[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(work, "active")
+	if err := os.WriteFile(sentinel, []byte("active-owner"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	_, err = pushBatch(t.Context(), b, cs, ts)
 	wantCode(t, err, "offsite_busy")
+	if got, err := os.ReadFile(sentinel); err != nil || string(got) != "active-owner" {
+		t.Fatal("active workspace changed on refusal", err)
+	}
 }
 func TestBatchRejectsCredentialAndExecutableOverlap(t *testing.T) {
 	for _, field := range []string{"credential", "executable"} {
@@ -251,5 +266,114 @@ func TestBatchArchivePreparationIgnoresAbandonedName(t *testing.T) {
 	hash, n, err := fileHash(t.Context(), dest, f.c.MaxBundleBytes)
 	if err != nil || hash != r.ArchiveSHA256 || n != r.ArchiveBytes {
 		t.Fatal("linked archive is not the verified new attempt", err)
+	}
+}
+
+func batchWorkspaceOwner(b BatchConfig, c Config) Config {
+	c.StateDir = b.StateDir
+	data, _ := json.Marshal(b.Configs)
+	sum := sha256.Sum256(data)
+	c.Remote = "batch:" + hex.EncodeToString(sum[:])
+	return c
+}
+
+func TestBatchReclaimsInterruptedWorkspaceBeforeHeadroom(t *testing.T) {
+	for _, share := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shared_volume=%v", share), func(t *testing.T) {
+			testBatchReclaimsInterruptedWorkspace(t, share)
+		})
+	}
+}
+
+func testBatchReclaimsInterruptedWorkspace(t *testing.T, share bool) {
+	_, b, cs, ts := batchFixture(t)
+	b.MinFreeBytes = 100
+	for _, c := range []Config{batchWorkspaceOwner(b, cs[0]), cs[1]} {
+		if err := privateDir(c.StateDir, true); err != nil {
+			t.Fatal(err)
+		}
+		work, err := prepareWork(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, "old.inspection"), []byte("interrupted"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	space := func(path string) (uint64, error) {
+		if share && path == b.StateDir {
+			if _, err := os.Lstat(filepath.Join(cs[1].StateDir, "work", "old.inspection")); err == nil {
+				return 99, nil
+			} else if !os.IsNotExist(err) {
+				return 0, err
+			}
+		}
+		_, err := os.Lstat(filepath.Join(path, "work", "old.inspection"))
+		if err == nil {
+			return 99, nil
+		}
+		if !os.IsNotExist(err) {
+			return 0, err
+		}
+		return 100, nil
+	}
+	got, err := pushBatchWithSpace(t.Context(), b, cs, ts, space)
+	if err != nil || len(got.Destinations) != 3 {
+		t.Fatal(got, err)
+	}
+	for i, tr := range ts {
+		if len(tr.(*memoryTransport).puts) == 0 {
+			t.Fatalf("destination %d did not proceed after recovery", i)
+		}
+	}
+}
+
+func TestBatchRejectsCredentialFileAliasForSameRemote(t *testing.T) {
+	_, b, cs, ts := batchFixture(t)
+	files := t.TempDir()
+	config := filepath.Join(files, "rclone.conf")
+	alias := filepath.Join(files, "alias.conf")
+	if err := os.WriteFile(config, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(config, alias); err != nil {
+		t.Fatal(err)
+	}
+	cs[0].RcloneConfig, cs[1].RcloneConfig = config, alias
+	cs[1].Remote = cs[0].Remote
+	_, err := pushBatch(t.Context(), b, cs, ts)
+	wantCode(t, err, "offsite_configuration_invalid")
+	if _, err := os.Lstat(b.StateDir); !os.IsNotExist(err) {
+		t.Fatal("alias failure created batch state", err)
+	}
+	cs[1].Remote = "another:backup"
+	if err := validateBatchConfiguration(b, cs); err != nil {
+		t.Fatal("a distinct selector may share the file", err)
+	}
+}
+
+type finalUploadCancellation struct {
+	transport
+	cancel context.CancelFunc
+}
+
+func (r finalUploadCancellation) put(ctx context.Context, _, _ string) error {
+	r.cancel()
+	<-ctx.Done()
+	return failure("offsite_cancelled")
+}
+
+func TestBatchCancellationAtLastDestination(t *testing.T) {
+	_, b, cs, ts := batchFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ts[2] = finalUploadCancellation{transport: ts[2], cancel: cancel}
+	got, err := pushBatch(ctx, b, cs, ts)
+	wantCode(t, err, "offsite_cancelled")
+	if len(got.Destinations) != 3 || got.Destinations[0].Reason != "" || got.Destinations[1].Reason != "" || got.Destinations[2].Reason != "offsite_cancelled" {
+		t.Fatal(got)
+	}
+	if s := state(t, cs[2]); s.Pending == nil || s.LastSuccess != nil {
+		t.Fatal("cancellation did not preserve retryable pending transfer")
 	}
 }

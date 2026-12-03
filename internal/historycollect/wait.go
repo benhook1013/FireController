@@ -11,6 +11,7 @@ import (
 type waiter struct {
 	principal string
 	changed   chan struct{}
+	observed  bool // protected by waitMu; subscribed readers may not yet be waiting
 }
 
 func (e *Engine) notify(id string) {
@@ -76,12 +77,12 @@ func (e *Engine) Wait(ctx context.Context, scope core.Scope, id string, duration
 	deadline := time.Now().Add(duration)
 	waitCtx, cleanup := e.waitContext(ctx)
 	defer cleanup()
-	read := func() (Operation, error) {
+	read := func(retryUntil time.Time) (Operation, error) {
 		if waitCtx.Err() != nil {
 			return Operation{}, waitCanceled(waitCtx)
 		}
 		var value Operation
-		err := core.RetryReadAdmission(waitCtx, deadline, func(readCtx context.Context) error {
+		err := core.RetryReadAdmission(waitCtx, retryUntil, func(readCtx context.Context) error {
 			var readErr error
 			value, readErr = e.Read(readCtx, scope, id)
 			return readErr
@@ -92,7 +93,7 @@ func (e *Engine) Wait(ctx context.Context, scope core.Scope, id string, duration
 		return value, err
 	}
 	if duration == 0 {
-		return read()
+		return read(time.Time{})
 	}
 	if waitCtx.Err() != nil {
 		return Operation{}, waitCanceled(waitCtx)
@@ -126,18 +127,24 @@ func (e *Engine) Wait(ctx context.Context, scope core.Scope, id string, duration
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 	for {
-		value, err := read()
+		value, err := read(deadline)
 		if err != nil {
+			if core.IsReadAdmissionOverload(err) && !time.Now().Before(deadline) {
+				return read(time.Time{})
+			}
 			return Operation{}, err
 		}
 		if value.State == "completed" || value.State == "paused" || value.State == "canceled" {
 			return value, nil
 		}
+		e.waitMu.Lock()
+		w.observed = true
+		e.waitMu.Unlock()
 		select {
 		case <-waitCtx.Done():
 			return Operation{}, waitCanceled(waitCtx)
 		case <-timer.C:
-			return read()
+			return read(time.Time{})
 		case <-w.changed:
 		}
 	}

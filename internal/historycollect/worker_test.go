@@ -30,6 +30,20 @@ func (p *collectionWorkerProvider) ReviewsPage(ctx context.Context, repo string,
 	return p.stepProvider.ReviewsPage(ctx, repo, n, page)
 }
 
+func observeCollectionWrite(t *testing.T, e *Engine, phase string) <-chan struct{} {
+	t.Helper()
+	observed := make(chan struct{}, 1)
+	e.onWriteContention = func(current string) {
+		if current == phase {
+			select {
+			case observed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	return observed
+}
+
 func collectionWorkerSetup(t *testing.T, selection Selection) (*collectionStoreFixture, *Engine, core.Scope, Receipt) {
 	t.Helper()
 	f := newCollectionStoreFixture(t)
@@ -169,6 +183,8 @@ func TestCollectionWorkerCommitsSelectedClosedMergedPages(t *testing.T) {
 func TestCollectionWorkerProviderWaitLeavesCoordinationWriterFree(t *testing.T) {
 	f, e, scope, r := collectionWorkerSetup(t, Selection{[]int64{47}})
 	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	releaseGate := func() { once.Do(func() { close(release) }) }
 	f.provider.after = func(c stepCall) error {
 		if c.resource == "pull" {
 			close(entered)
@@ -177,7 +193,8 @@ func TestCollectionWorkerProviderWaitLeavesCoordinationWriterFree(t *testing.T) 
 		return nil
 	}
 	done := make(chan error, 1)
-	go func() { _, err := e.advance(t.Context()); done <- err }()
+	go func() { defer close(done); _, err := e.advance(t.Context()); done <- err }()
+	defer func() { releaseGate(); collectionJoin(t, done) }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -191,7 +208,7 @@ func TestCollectionWorkerProviderWaitLeavesCoordinationWriterFree(t *testing.T) 
 			Saved bool `json:"saved"`
 		}{true}, err
 	})
-	close(release)
+	releaseGate()
 	collectionJoin(t, done)
 	if err != nil {
 		t.Fatalf("provider held coordination writer: %v", err)
@@ -314,6 +331,8 @@ func TestCollectionWorkerCancellationDiscardsUncommittedResponse(t *testing.T) {
 			collectionAdvance(t, e)
 			original := collectionPageBodies(t, f.store, r.ID)
 			entered, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			releaseGate := func() { once.Do(func() { close(release) }) }
 			f.provider.after = func(c stepCall) error {
 				if c.resource == "reviews" {
 					close(entered)
@@ -324,7 +343,8 @@ func TestCollectionWorkerCancellationDiscardsUncommittedResponse(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { _, err := e.advance(ctx); done <- err }()
+			go func() { defer close(done); _, err := e.advance(ctx); done <- err }()
+			defer func() { releaseGate(); collectionJoin(t, done) }()
 			select {
 			case <-entered:
 			case <-time.After(time.Second):
@@ -338,7 +358,7 @@ func TestCollectionWorkerCancellationDiscardsUncommittedResponse(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			close(release)
+			releaseGate()
 			collectionJoin(t, done)
 			o := collectionWorkerRead(t, e, scope, r.ID)
 			want := "running"
@@ -498,6 +518,8 @@ func TestCollectionWorkerWriterContentionRetainsCapturedPageWithoutRefetch(t *te
 	// A separate SQLite writer acquires the actual WAL write lock only after
 	// the worker has claimed its page and entered provider work.
 	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	releaseGate := func() { once.Do(func() { close(release) }) }
 	f.provider.after = func(c stepCall) error {
 		if c.resource == "pull" {
 			close(entered)
@@ -505,8 +527,10 @@ func TestCollectionWorkerWriterContentionRetainsCapturedPageWithoutRefetch(t *te
 		}
 		return nil
 	}
+	retry := observeCollectionWrite(t, e, "commit")
 	done := make(chan error, 1)
-	go func() { _, err := e.advance(t.Context()); done <- err }()
+	go func() { defer close(done); _, err := e.advance(t.Context()); done <- err }()
+	defer func() { releaseGate(); collectionJoin(t, done) }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -514,22 +538,25 @@ func TestCollectionWorkerWriterContentionRetainsCapturedPageWithoutRefetch(t *te
 	}
 	lock, err := f.store.DB().BeginTx(t.Context(), nil)
 	if err != nil {
-		close(release)
+		releaseGate()
 		t.Fatal(err)
 	}
+	defer lock.Rollback()
 	if _, err = lock.Exec(`UPDATE workers SET name=name WHERE project_id=? AND id=?`, scope.ProjectID, scope.WorkerID); err != nil {
 		lock.Rollback()
-		close(release)
+		releaseGate()
 		t.Fatal(err)
 	}
-	close(release)
+	releaseGate()
 	// The independent lock is real, not a mocked overload. The response must
 	// stay in memory until the bounded local retry can acquire the writer.
 	select {
 	case err := <-done:
 		lock.Rollback()
 		t.Fatalf("worker abandoned captured response under writer contention: %v", err)
-	case <-time.After(75 * time.Millisecond):
+	case <-retry:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not attempt a contended commit")
 	}
 	if err := lock.Rollback(); err != nil {
 		t.Fatal(err)
@@ -552,6 +579,7 @@ func TestCollectionWorkerRunRetriesTransientClaimContention(t *testing.T) {
 		t.Fatal("fixture did not complete its initial pass")
 	}
 	firstPassCalls := len(f.provider.calls)
+	retry := observeCollectionWrite(t, e, "claim")
 
 	ctx, cancel := context.WithCancel(t.Context())
 	done, err := e.Run(ctx)
@@ -601,7 +629,9 @@ func TestCollectionWorkerRunRetriesTransientClaimContention(t *testing.T) {
 	select {
 	case workerErr := <-done:
 		t.Fatalf("worker exited on transient claim contention: %v", workerErr)
-	case <-time.After(150 * time.Millisecond):
+	case <-retry:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker did not attempt a contended claim")
 	}
 	if err := lock.Commit(); err != nil {
 		t.Fatal(err)
@@ -650,6 +680,7 @@ func TestCollectionWorkerRunRetainsCapturedPageBeyondCommitRetryWindow(t *testin
 		}
 		return nil
 	}
+	secondRetry := observeCollectionWrite(t, e, "commit")
 	ctx, cancel := context.WithCancel(t.Context())
 	done, err := e.Run(ctx)
 	if err != nil {
@@ -715,8 +746,22 @@ func TestCollectionWorkerRunRetainsCapturedPageBeyondCommitRetryWindow(t *testin
 	if _, err := shutdownLock.ExecContext(ctx, `UPDATE workers SET name=name WHERE project_id=? AND id=?`, scope.ProjectID, scope.WorkerID); err != nil {
 		t.Fatal(err)
 	}
+	// Drain refused first-page attempts now that the second provider step is
+	// gated. A new signal must come from its own contended commit.
+drain:
+	for {
+		select {
+		case <-secondRetry:
+		default:
+			break drain
+		}
+	}
 	nextReleaseOnce.Do(func() { close(releaseNextProvider) })
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-secondRetry:
+	case <-time.After(3 * time.Second):
+		t.Fatal("second page did not attempt a contended commit")
+	}
 	cancel()
 	releaseProviders()
 	select {
@@ -751,6 +796,8 @@ func TestCollectionWorkerQueuedContinuationRestartStartsNewPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	releaseGate := func() { once.Do(func() { close(release) }) }
 	var first stepCall
 	f.provider.after = func(call stepCall) error {
 		if call.resource == "reviews" && first.resource == "" {
@@ -766,6 +813,7 @@ func TestCollectionWorkerQueuedContinuationRestartStartsNewPass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { cancel(); releaseGate(); collectionJoin(t, done) }()
 	select {
 	case <-entered:
 	case <-time.After(time.Second):
@@ -774,18 +822,18 @@ func TestCollectionWorkerQueuedContinuationRestartStartsNewPass(t *testing.T) {
 	}
 	current := collectionWorkerRead(t, restarted, scope, r.ID)
 	if first.page != 1 || current.Position != (Position{0, "reviews", 1}) || current.PassNumber != before.PassNumber+1 || current.Revision <= before.Revision || current.PageCount != before.PageCount {
-		close(release)
+		releaseGate()
 		cancel()
 		collectionJoin(t, done)
 		t.Fatal("queued provider continuation was reused after restart")
 	}
 	if !collectionEventRevision(t, f.store, r.ID, before.Revision+1) {
-		close(release)
+		releaseGate()
 		cancel()
 		collectionJoin(t, done)
 		t.Fatal("restart recovery changed the operation without a matching durable event")
 	}
-	close(release)
+	releaseGate()
 	deadline := time.After(2 * time.Second)
 	for {
 		o := collectionWorkerRead(t, restarted, scope, r.ID)
@@ -924,5 +972,136 @@ func TestCollectionWorkerPageOneStartupHasOnlyClaimEvent(t *testing.T) {
 	}
 	if events != 2 {
 		t.Fatal("ordinary page-one startup emitted an extra recovery event")
+	}
+}
+
+func TestCollectionSnapshotChecksContinuationIdentity(t *testing.T) {
+	for _, kind := range []string{"resource-transition", "reader-mismatch", "capture-storage-type"} {
+		t.Run(kind, func(t *testing.T) {
+			f, e, scope, receipt := collectionWorkerSetup(t, Selection{[]int64{47}})
+			collectionAdvance(t, e)
+			if kind == "reader-mismatch" {
+				collectionAdvance(t, e)
+			}
+			check := func() error {
+				tx, err := f.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				return ValidateSnapshot(t.Context(), tx)
+			}
+			if err := check(); err != nil {
+				t.Fatal("original checkpoint should validate", err)
+			}
+			if kind == "capture-storage-type" {
+				var page string
+				err := f.store.DB().QueryRow(`SELECT id FROM history_collection_pages WHERE collection_id=?`, receipt.ID).Scan(&page)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.Capture(t.Context(), scope, receipt.ID, page); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.store.DB().Exec(`UPDATE history_collection_pages SET body_json=CAST(body_json AS BLOB) WHERE id=?`, page); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.Capture(t.Context(), scope, receipt.ID, page); err == nil {
+					t.Fatal("capture read admitted malformed stored type")
+				}
+			} else if kind == "resource-transition" {
+				if _, err := f.store.DB().Exec(`UPDATE history_collections SET pass_number=1 WHERE id=?`, receipt.ID); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := f.store.DB().Exec(`UPDATE history_collections SET reader_fingerprint=? WHERE id=?`, strings.Repeat("b", 64), receipt.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var failure *core.Error
+			if err := check(); !errors.As(err, &failure) || failure.Code != "storage_unavailable" {
+				t.Fatalf("malformed retained continuation or capture was accepted: %v", err)
+			}
+		})
+	}
+}
+
+func TestCollectionWorkerClaimsChronologicalMixedTimestampQueue(t *testing.T) {
+	f, e, scope, older := collectionWorkerSetup(t, Selection{[]int64{47}})
+	newer := f.enqueue(t, scope, "newer-queue-record", Selection{[]int64{47}})
+	for id, value := range map[string]string{older.ID: "2026-12-03T00:00:00.1Z", newer.ID: "2026-12-03T00:00:00.100000001Z"} {
+		if _, err := f.store.DB().Exec(`UPDATE history_collections SET updated_at=? WHERE id=?`, value, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	collectionAdvance(t, e)
+	if current := collectionWorkerRead(t, e, scope, older.ID); current.PageCount != 1 {
+		t.Fatalf("older retained timestamp did not win: %+v", current)
+	}
+	if current := collectionWorkerRead(t, e, scope, newer.ID); current.PageCount != 0 {
+		t.Fatalf("newer retained timestamp was processed first: %+v", current)
+	}
+}
+
+func TestCollectionWorkerRetriesTransientStartupRecovery(t *testing.T) {
+	f, e, scope, first := collectionWorkerSetup(t, Selection{[]int64{47}})
+	collectionAdvance(t, e)
+	collectionAdvance(t, e)
+	previous := collectionWorkerRead(t, e, scope, first.ID)
+	if previous.Position != (Position{0, "reviews", 2}) {
+		t.Fatal("fixture did not reach a retained continuation", previous)
+	}
+	lock, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	if _, err := lock.Exec(`UPDATE workers SET name=name WHERE project_id=? AND id=?`, scope.ProjectID, scope.WorkerID); err != nil {
+		t.Fatal(err)
+	}
+	observed := observeCollectionWrite(t, e, "startup")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	type started struct {
+		done <-chan error
+		err  error
+	}
+	result := make(chan started, 1)
+	go func() { done, err := e.Run(ctx); result <- started{done, err} }()
+	select {
+	case early := <-result:
+		if early.done != nil {
+			cancel()
+			collectionJoin(t, early.done)
+		}
+		t.Fatalf("startup did not retry the contended recovery: %v", early.err)
+	case <-observed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("startup recovery did not reach the held writer")
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case started := <-result:
+		if started.err != nil {
+			t.Fatal(started.err)
+		}
+		defer func() { cancel(); collectionJoin(t, started.done) }()
+	case <-time.After(3 * time.Second):
+		t.Fatal("startup recovery did not resume")
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		current := collectionWorkerRead(t, e, scope, first.ID)
+		if current.State == "completed" && current.PassNumber > previous.PassNumber {
+			return
+		}
+		select {
+		case <-timer.C:
+			t.Fatalf("recovered work did not finish: %+v", current)
+		case <-time.After(time.Millisecond):
+		}
 	}
 }

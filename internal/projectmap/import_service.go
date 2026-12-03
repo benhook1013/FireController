@@ -49,7 +49,7 @@ func decodeImportRecord(raw string) (ImportRecord, error) {
 }
 
 // importRecordRow projects the bounded raw columns before Go receives JSON.
-func importRecordRow(ctx context.Context, tx *sql.Tx, project, source string, revision int64) *sql.Row {
+func importRecordRow(ctx context.Context, tx importIdentityReader, project, source string, revision int64) *sql.Row {
 	if revision == 0 {
 		// Scalar pointer and latest immutable source record must agree even on
 		// ordinary reads. This stays bounded to one record, not its whole history.
@@ -57,7 +57,7 @@ func importRecordRow(ctx context.Context, tx *sql.Tx, project, source string, re
 	}
 	return tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json ELSE NULL END,actor_id,worker_id,created_at FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?`, MaxImportRecordBytes, project, source, revision)
 }
-func readImportRecord(ctx context.Context, tx *sql.Tx, project, source string, revision int64) (ImportRecord, error) {
+func readImportRecord(ctx context.Context, tx importIdentityReader, project, source string, revision int64) (ImportRecord, error) {
 	var raw sql.NullString
 	var rowRevision int64
 	var actor, worker, at sql.NullString
@@ -86,7 +86,7 @@ func readImportRecord(ctx context.Context, tx *sql.Tx, project, source string, r
 
 // A source without a current pointer is unknown only if no history remains.
 // This uses the indexed project/source prefix without decoding records.
-func missingImportSource(ctx context.Context, tx *sql.Tx, project, source string) error {
+func missingImportSource(ctx context.Context, tx importIdentityReader, project, source string) error {
 	var history bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=?)`, project, source).Scan(&history); err != nil {
 		return err
@@ -135,6 +135,13 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		approval, approved, err := readImportApproval(ctx, tx, project, doc.Source.Key, item.SourceKey)
 		if err != nil {
 			return nil, 0, err
+		}
+		memberID, firstRevision, member, err := readImportMembership(ctx, tx, project, doc.Source.Key, item.SourceKey)
+		if err != nil {
+			return nil, 0, err
+		}
+		if member != exists || (member && (memberID != m.EntryID || firstRevision > m.SourceRevision)) {
+			return nil, 0, unavailable()
 		}
 		if known != exists || approved != exists || (exists && (identity != m.EntryID || approval != m)) {
 			return nil, 0, unavailable()
@@ -312,6 +319,9 @@ func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scop
 		}
 		for n, m := range record.Mappings {
 			if plan[n].Action == "create" {
+				if _, err = tx.ExecContext(ctx, insertImportMembership, scope.ProjectID, record.SourceKey, m.SourceKey, m.EntryID, record.Revision); err != nil {
+					return nil, err
+				}
 				if _, err = tx.ExecContext(ctx, insertImportIdentity, scope.ProjectID, record.SourceKey, m.SourceKey, m.EntryID); err != nil {
 					return nil, err
 				}

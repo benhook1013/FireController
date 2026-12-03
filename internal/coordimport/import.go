@@ -151,7 +151,7 @@ func admit(ctx context.Context, tx *sql.Tx, scope core.Scope, batch Batch) (Coun
 		body, _ := json.Marshal(item)
 		id := resourceID(scope.ProjectID, batch.Source, "job", "", item.SourceKey)
 		var oldID, oldHash string
-		err := tx.QueryRowContext(ctx, `SELECT job_id,item_sha256 FROM coordination_import_records WHERE project_id=? AND source=? AND source_key=?`, scope.ProjectID, batch.Source, item.SourceKey).Scan(&oldID, &oldHash)
+		err := tx.QueryRowContext(ctx, `SELECT job_id,CASE WHEN length(CAST(item_sha256 AS BLOB))=64 THEN item_sha256 END FROM coordination_import_records WHERE project_id COLLATE BINARY=? AND source COLLATE BINARY=? AND source_key COLLATE BINARY=?`, scope.ProjectID, batch.Source, item.SourceKey).Scan(&oldID, &oldHash)
 		if err == nil {
 			if oldID != id || oldHash != digest(body) {
 				return Counts{}, nil, conflict()
@@ -307,6 +307,13 @@ func apply(store *core.Store) http.HandlerFunc {
 			countMessages(&counts, plans)
 			receipt := Receipt{Revision: *batch.ExpectedRevision, Outcome: "unchanged", Counts: counts, Mappings: make([]Mapping, 0, len(batch.Jobs))}
 			now := time.Now().UTC().Format(time.RFC3339Nano)
+			// Insert the owning batch before its mappings, including on restores
+			// whose equivalent foreign key checks immediately.
+			if counts.NewJobs+counts.NewMessages > 0 {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO coordination_import_batches(project_id,revision,source,source_sha256,payload_sha256,actor_id,worker_id,created_at) VALUES(?,?,?,?,?,?,?,?)`, scope.ProjectID, receipt.Revision+1, batch.Source, batch.SourceSHA256, digest(body), scope.PrincipalID, scope.WorkerID, now); err != nil {
+					return nil, err
+				}
+			}
 			for i, item := range batch.Jobs {
 				id := resourceID(scope.ProjectID, batch.Source, "job", "", item.SourceKey)
 				receipt.Mappings = append(receipt.Mappings, Mapping{SourceKey: item.SourceKey, JobID: id})
@@ -332,9 +339,6 @@ func apply(store *core.Store) http.HandlerFunc {
 				receipt.Revision++
 				receipt.Outcome = "imported"
 				if _, err := tx.ExecContext(ctx, `INSERT INTO coordination_import_state(project_id,revision) VALUES(?,?) ON CONFLICT(project_id) DO UPDATE SET revision=excluded.revision`, scope.ProjectID, receipt.Revision); err != nil {
-					return nil, err
-				}
-				if _, err := tx.ExecContext(ctx, `INSERT INTO coordination_import_batches(project_id,revision,source,source_sha256,payload_sha256,actor_id,worker_id,created_at) VALUES(?,?,?,?,?,?,?,?)`, scope.ProjectID, receipt.Revision, batch.Source, batch.SourceSHA256, digest(body), scope.PrincipalID, scope.WorkerID, now); err != nil {
 					return nil, err
 				}
 				eventCounts := map[string]int{"jobs": counts.NewJobs}

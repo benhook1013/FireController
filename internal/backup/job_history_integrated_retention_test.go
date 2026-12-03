@@ -138,6 +138,16 @@ func TestJobHistoryIntegratedRetentionInspectAndInactiveRestore(t *testing.T) {
 	if got := generationRead(t, destination, "SELECT job_revision, summary FROM job_progress"); !reflect.DeepEqual(got, current) {
 		t.Fatalf("restored current progress changed: %v", got)
 	}
+	for _, query := range []string{
+		"SELECT * FROM job_history ORDER BY job_id, revision",
+		"SELECT * FROM job_summary_history ORDER BY job_id, revision",
+		"SELECT * FROM note_revisions ORDER BY note_id, revision",
+	} {
+		want := restoreRows(t, f.store.DB(), query)
+		if got := generationRead(t, destination, query); !reflect.DeepEqual(got, want) {
+			t.Fatalf("restored archive differs from retained source: %s", query)
+		}
+	}
 	if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
 		t.Fatal("source changed during Inspect or Restore")
 	}

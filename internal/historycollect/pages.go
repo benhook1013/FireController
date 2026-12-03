@@ -15,6 +15,8 @@ import (
 )
 
 // Kept separate from source page numbers: these are immutable local captures.
+const maxCaptureBytes = (8 << 20) + 16384
+
 var pagePattern = regexp.MustCompile(`^history_page_[0-9a-f]{32}$`)
 
 type PageSummary struct {
@@ -107,18 +109,22 @@ func (e *Engine) Capture(ctx context.Context, scope core.Scope, id, pageID strin
 		if err != nil {
 			return err
 		}
-		var body, digest string
+		var body sql.NullString
+		var digest string
 		var number, page, count int64
 		var resource string
-		err = tx.QueryRowContext(ctx, `SELECT body_json,body_sha256,pull_number,resource,page_number,record_count FROM history_collection_pages WHERE project_id=? AND collection_id=? AND id=?`, scope.ProjectID, id, pageID).Scan(&body, &digest, &number, &resource, &page, &count)
+		err = tx.QueryRowContext(ctx, `SELECT CASE WHEN typeof(body_json)='text' AND length(CAST(body_json AS BLOB))<=? THEN body_json END,body_sha256,pull_number,resource,page_number,record_count FROM history_collection_pages WHERE project_id=? AND collection_id=? AND id=?`, maxCaptureBytes, scope.ProjectID, id, pageID).Scan(&body, &digest, &number, &resource, &page, &count)
 		if errors.Is(err, sql.ErrNoRows) {
 			return missing()
 		}
 		if err != nil {
 			return err
 		}
-		hash := sha256.Sum256([]byte(body))
-		if len(body) > (8<<20)+16384 || hex.EncodeToString(hash[:]) != digest || strictjson.Decode([]byte(body), &out) != nil || out.Version != 1 {
+		if !body.Valid {
+			return storageError()
+		}
+		hash := sha256.Sum256([]byte(body.String))
+		if hex.EncodeToString(hash[:]) != digest || strictjson.Decode([]byte(body.String), &out) != nil || out.Version != 1 {
 			return storageError()
 		}
 		if _, _, err := validateCapture(r, out); err != nil || out.PullNumber != number || out.Resource != resource || out.Page != page || int64(out.Count) != count {

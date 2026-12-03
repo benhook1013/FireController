@@ -2,11 +2,14 @@ package client_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -303,5 +306,149 @@ func TestJobPartialProgressChecksMergedBudgetAtomically(t *testing.T) {
 	current, err = c.Job(t.Context(), job.ID)
 	if err != nil || current.Progress.Summary != summary || current.Progress.Next != next || current.Progress.Blocker != "" {
 		t.Fatal("corrected update changed omitted progress", err)
+	}
+}
+
+func TestUnifiedJobClientUpdateRecoversLostCommittedResponse(t *testing.T) {
+	f := newMutationFixture(t)
+	var requests atomic.Int64
+	committed := make(chan client.JobReceipt, 1)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch {
+			f.handler.ServeHTTP(w, r)
+			return
+		}
+		if requests.Add(1) != 1 {
+			f.handler.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		f.handler.ServeHTTP(rec, r)
+		var original client.JobReceipt
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &original) != nil {
+			t.Error("first mutation did not commit with a receipt")
+		}
+		committed <- original
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error("could not discard the committed response")
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer s.Close()
+	c := f.newClient(t, f.admin, f.sender, s.URL)
+	job, err := c.CreateJob(t.Context(), "job-for-lost-response", client.CreateJobRequest{Title: "Job"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := f.eventCount(t)
+	brief, summary := "new brief", "new summary"
+	patch := client.UpdateJobRequest{ExpectedRevision: job.Revision, Brief: &brief, Progress: &client.ProgressPatch{Summary: &summary}}
+	_, err = c.UpdateJob(t.Context(), "same-update-key", job.ID, patch)
+	var failure *client.Error
+	if !errors.As(err, &failure) || failure.Code != "connection_failed" || !failure.OutcomeUnknown || requests.Load() != 1 {
+		t.Fatal("lost response must be uncertain and must not retry", err, requests.Load())
+	}
+	first := <-committed
+	if first.ID != job.ID || first.Revision != job.Revision+1 || first.Outcome != "updated" || f.eventCount(t) != before+1 {
+		t.Fatal("expected one committed change", first)
+	}
+	recovered, err := c.UpdateJob(t.Context(), "same-update-key", job.ID, patch)
+	if err != nil || recovered != first || requests.Load() != 2 || f.eventCount(t) != before+1 {
+		t.Fatal("original-key retry did not recover the unchanged receipt", recovered, err)
+	}
+	got, err := c.Job(t.Context(), job.ID)
+	history, historyErr := c.JobProgressHistory(t.Context(), job.ID, client.PageOptions{})
+	if err != nil || historyErr != nil || got.Revision != first.Revision || got.Brief != brief || got.Progress.Summary != summary ||
+		len(history.Items) != 1 || history.Items[0].JobRevision != first.Revision {
+		t.Fatal("job progress was not applied exactly once", got.Revision, len(history.Items), err, historyErr)
+	}
+}
+
+func TestUnifiedJobClientDispatchedMutationCancellationIsUnknown(t *testing.T) {
+	text := "more progress"
+	for _, tc := range []struct {
+		name, method, path string
+		mutate             func(context.Context, *client.Client) error
+	}{
+		{"update", http.MethodPatch, "/api/v1/projects/project-one/jobs/job-one", func(ctx context.Context, c *client.Client) error {
+			_, err := c.UpdateJob(ctx, "original-key", "job-one", client.UpdateJobRequest{ExpectedRevision: 1, Progress: &client.ProgressPatch{Summary: &text}})
+			return err
+		}},
+		{"replace checklist", http.MethodPut, "/api/v1/projects/project-one/jobs/job-one/checklist", func(ctx context.Context, c *client.Client) error {
+			_, err := c.ReplaceJobChecklist(ctx, "original-key", "job-one", client.ReplaceChecklistRequest{ExpectedJobRevision: 1, Items: []client.ChecklistItem{{ID: "item", Text: text}}})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes atomic.Int64
+			dispatched := make(chan struct{}, 1)
+			handlerDone := make(chan struct{})
+			release := make(chan struct{})
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/instance" {
+					handshake(w)
+					return
+				}
+				if writes.Add(1) != 1 {
+					t.Error("client retried an uncertain write")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				defer close(handlerDone)
+				if r.Method != tc.method || r.URL.Path != tc.path || r.Header.Get("Idempotency-Key") != "original-key" {
+					t.Error("mutation lost its exact request identity")
+				}
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error("mutation body was not dispatched")
+				}
+				dispatched <- struct{}{}
+				select {
+				case <-r.Context().Done():
+				case <-release:
+				}
+			}))
+			defer s.Close()
+			defer close(release)
+			c := newClient(t, s)
+			guard, cancelGuard := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancelGuard()
+			ctx, cancel := context.WithCancel(guard)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- tc.mutate(ctx, c) }()
+			select {
+			case <-dispatched:
+				cancel()
+			case err := <-result:
+				t.Fatal("operation ended before dispatch", err)
+			case <-guard.Done():
+				t.Fatal("operation did not reach the handler")
+			}
+			select {
+			case err := <-result:
+				var failure *client.Error
+				if !errors.As(err, &failure) || failure.Code != "canceled" || !failure.OutcomeUnknown || writes.Load() != 1 {
+					t.Fatal("canceled dispatched write must be uncertain", err, writes.Load())
+				}
+			case <-guard.Done():
+				t.Fatal("canceled mutation did not return")
+			}
+			select {
+			case <-handlerDone:
+			case <-guard.Done():
+				t.Fatal("canceled handler did not terminate")
+			}
+		})
+	}
+}
+
+func TestUnifiedJobClientMalformedChecklistReceiptIsUnknown(t *testing.T) {
+	c, calls := progressResponseClient(t, `{"id":"job-one","revision":1,"job_revision":1,"outcome":"unexpected"}`)
+	_, err := c.ReplaceJobChecklist(t.Context(), "key", "job-one", client.ReplaceChecklistRequest{ExpectedJobRevision: 1, Items: []client.ChecklistItem{}})
+	var failure *client.Error
+	if !errors.As(err, &failure) || failure.Code != "invalid_response" || !failure.OutcomeUnknown || calls.Load() != 1 {
+		t.Fatal("malformed dispatched checklist receipt must be uncertain", err, calls.Load())
 	}
 }

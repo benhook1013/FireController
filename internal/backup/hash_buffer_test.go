@@ -2,9 +2,10 @@ package backup
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"testing"
 )
@@ -15,19 +16,20 @@ func TestHashPrivateSequentialBufferPreservesChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	paths := []string{filepath.Join(dir, "first"), filepath.Join(dir, "second")}
+	inputs := [][]byte{make([]byte, 91), {2, 3, 5}}
+	for i := range inputs[0] {
+		inputs[0][i] = byte(i + 1)
+	}
 	for i, p := range paths {
-		if err := os.WriteFile(p, []byte{byte(i), 1, 2, 3}, 0600); err != nil {
+		if err := os.WriteFile(p, inputs[i], 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	buffer := make([]byte, 64<<10)
-	for _, p := range paths {
-		want, err := hashPrivate(t.Context(), p, 100)
-		if err != nil {
-			t.Fatal(err)
-		}
+	for i, p := range paths {
+		want := Artifact{Path: filepath.Base(p), SHA256: fmt.Sprintf("%x", sha256.Sum256(inputs[i])), Bytes: int64(len(inputs[i]))}
 		got, err := hashPrivateBuffer(t.Context(), p, 100, buffer)
-		if err != nil || !reflect.DeepEqual(want, got) {
+		if err != nil || want != got {
 			t.Fatal(got, want, err)
 		}
 	}

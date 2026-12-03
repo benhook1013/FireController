@@ -2,8 +2,11 @@ package offsite
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 // Fixed phase names and numeric indices only. No paths, remote names, receipt
@@ -12,7 +15,9 @@ func beginBatchPhase(ctx context.Context, destination int, phase string) func(er
 	started := time.Now()
 	slog.InfoContext(context.WithoutCancel(ctx), "Offsite batch phase started", "destination", destination, "phase", phase)
 	return func(err error) {
-		slog.InfoContext(context.WithoutCancel(ctx), "Offsite batch phase outcome", "destination", destination, "phase", phase, "duration_ms", time.Since(started).Milliseconds(), "failed", err != nil, "cancelled", ctx.Err() != nil)
+		var outcome *core.Error
+		cancelled := ctx.Err() != nil || errors.As(err, &outcome) && outcome.Code == "offsite_cancelled"
+		slog.InfoContext(context.WithoutCancel(ctx), "Offsite batch phase outcome", "destination", destination, "phase", phase, "duration_ms", time.Since(started).Milliseconds(), "failed", err != nil, "cancelled", cancelled)
 	}
 }
 

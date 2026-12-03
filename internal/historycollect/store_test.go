@@ -499,3 +499,22 @@ func TestCollectionStoreEventFailureRollsBackMutationAndReceipt(t *testing.T) {
 		t.Fatal("storage rollback invoked provider")
 	}
 }
+
+func TestCollectionAdmissionMatchesAcquisitionRepositoryRange(t *testing.T) {
+	f := newCollectionStoreFixture(t)
+	project, worker := f.project(t, "selected/repository")
+	scope := f.scope(t, project, worker, f.admin)
+	e := f.engine(t)
+	before := f.enqueue(t, scope, "before-repository-bound", Selection{[]int64{47}})
+	if _, err := f.store.DB().Exec(`UPDATE projects SET github_repository_id=9007199254740992 WHERE id=?`, project); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := collectionStoreRows(t, f)
+	var failure *core.Error
+	if _, err := e.Enqueue(t.Context(), scope, "outside-repository-bound", Selection{[]int64{47}}); !errors.As(err, &failure) || failure.Code != "validation_failed" {
+		t.Fatalf("admitted repository ID the acquisition step cannot read: %v", err)
+	}
+	if replay := f.enqueue(t, scope, "before-repository-bound", Selection{[]int64{47}}); replay != before || snapshot != collectionStoreRows(t, f) || len(f.provider.calls) != 0 {
+		t.Fatal("validation should not mutate state, contact a provider or invalidate exact receipts")
+	}
+}

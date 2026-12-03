@@ -1164,35 +1164,61 @@ describe('Api stored review workspace', () => {
 });
 
 describe('Api binding and bounded reads', () => {
-  it('accepts a full five-note preview with a continuation cursor', async () => {
+  const note = {
+    id: 'note_2',
+    project_id: job.project_id,
+    revision: 1,
+    worker_id: '',
+    job_id: job.id,
+    phase: '',
+    kind: 'reminder',
+    status: 'pending',
+    created_at: job.created_at,
+    updated_at: job.updated_at,
+    body_preview: 'Pending note',
+    body_truncated: false,
+  };
+  it('accepts a full five-note preview with a continuation accepted by the notes endpoint', async () => {
     setupLocation();
     const client = api();
     await connect(client);
     const notes = {
-      items: Array.from({ length: 5 }, (_, i) => ({
-        id: `note_${i + 1}`,
-        project_id: job.project_id,
-        revision: 1,
-        worker_id: '',
-        job_id: job.id,
-        phase: '',
-        kind: 'reminder',
-        status: 'pending',
-        created_at: job.created_at,
-        updated_at: job.updated_at,
-        body_preview: 'Pending note',
-        body_truncated: false,
-      })),
+      items: Array.from({ length: 5 }, (_, i) => ({ ...note, id: `note_${5 - i}` })),
       has_more: true,
       cursor: 'signed-next-notes',
     };
     const paged = { ...job, notes };
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => json(paged)),
-    );
-    await expect(client.job(job.id)).resolves.toEqual(paged);
-    client.close();
+    const continued = { items: [{ ...note, id: 'note_0' }], has_more: false };
+    const fetch = vi.fn().mockResolvedValueOnce(json(paged)).mockResolvedValueOnce(json(continued));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const loaded = await client.job(job.id);
+      expect(loaded).toEqual(paged);
+      await expect(client.notes({ job_id: job.id, worker_id: 'worker_one', cursor: loaded.notes.cursor })).resolves.toEqual(continued);
+      expect(new URL(String(fetch.mock.calls[1][0])).searchParams.get('cursor')).toBe(notes.cursor);
+    } finally {
+      client.close();
+    }
+  });
+  it.each([
+    { items: [note, note], has_more: false },
+    { items: [{ ...note, id: 'note_1' }, note], has_more: false },
+    { items: [note, { ...note, id: 'note_1', created_at: '2026-10-15T12:00:00.000000001Z' }], has_more: false },
+    { items: [note], has_more: true, cursor: 'signed next' },
+    { items: [note], has_more: false, cursor: 'signed-next' },
+    { items: [{ ...note, revision: 2, status: 'consumed' }], has_more: false },
+    { items: [{ ...note, job_id: 'other_job' }], has_more: false },
+  ])('rejects invalid job note previews like standalone pages', async (notes) => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ ...job, notes })).mockResolvedValueOnce(json(notes)));
+    try {
+      await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+      await expect(client.notes({ job_id: job.id })).rejects.toMatchObject({ code: 'invalid_response' });
+    } finally {
+      client.close();
+    }
   });
   it('accepts job details with native blocker IDs and older results without them', async () => {
     setupLocation();

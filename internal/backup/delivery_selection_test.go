@@ -13,7 +13,7 @@ func TestReviewOnlyIdentityBackupRestorePreservesSelectionAndEvidence(t *testing
 	f := historyInventoryAPIFixture(t)
 	input := reviews.SubagentRecordRequest{PullNumber: 99, HeadSHA: strings.Repeat("a", 40), Reviewer: "Independent worker", Scope: "Maintenance", StartedAt: "2026-01-01T01:00:00Z", FinishedAt: "2026-01-01T01:01:00Z", Findings: []reviews.SubagentFindingInput{}, Finalized: true}
 	receipt := f.request(t, http.MethodPost, "/api/v1/projects/"+f.project+"/reviews/subagent-reports", input)
-	if receipt["id"] == "" {
+	if id, ok := receipt["id"].(string); !ok || id == "" {
 		t.Fatal("no receipt")
 	}
 	before := backupRows(t, f.store.DB())

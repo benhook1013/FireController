@@ -74,6 +74,31 @@ func TestChangedPairContrast(t *testing.T) {
 	}
 }
 
+func TestMergedColorsUseTheirOwnForeground(t *testing.T) {
+	defaults := Defaults().Theme
+	for _, roles := range [][2]string{{"merged_background", "merged_text"}, {"merged_rail", "merged_rail_text"}} {
+		background, text := roles[0], roles[1]
+		t.Run(background, func(t *testing.T) {
+			for _, theme := range []map[string]string{
+				{background: defaults[background]},
+				{background: defaults[background], text: defaults[text]},
+				{background: defaults["focus"], text: "#000000"},
+			} {
+				got, err := Normalize(Config{Name: "Project", Theme: theme})
+				if err != nil || !reflect.DeepEqual(got.Theme, theme) {
+					t.Fatalf("valid override changed or refused: %#v, %v", got.Theme, err)
+				}
+			}
+			if _, err := Normalize(Config{Name: "Project", Theme: map[string]string{background: defaults[background], text: defaults[background]}}); err == nil {
+				t.Fatal("accepted unreadable merged text")
+			}
+		})
+	}
+	if _, err := Normalize(Config{Name: "Project", Theme: map[string]string{"canvas_background": defaults["canvas_background"]}}); err == nil {
+		t.Fatal("accepted an actual low-contrast focus background")
+	}
+}
+
 func TestSoftAccentSurfaceRequiresReadableTextAndLinks(t *testing.T) {
 	for _, theme := range []map[string]string{
 		{"accent_soft_background": "#000000"},

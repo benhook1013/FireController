@@ -113,7 +113,7 @@ func messageBackupFixture(t *testing.T, mixed bool) (*restoreFixture, coordimpor
 	}
 	batch.ExpectedRevision = &receipt.Revision
 	unchanged, raw := messageBackupApply(t, f, batch, "unchanged-after-native")
-	if unchanged.Outcome != "unchanged" || unchanged.Counts.UnchangedMessages != 2 || unchanged.Counts.NewMessages != 0 || unchanged.Revision != 1 || bytes.Contains(raw, []byte(root.Body)) {
+	if unchanged.Outcome != "unchanged" || unchanged.Counts.UnchangedMessages != 2 || unchanged.Counts.NewMessages != 0 || unchanged.Revision != 1 || receiptContainsString(t, raw, root.Body) {
 		t.Fatal("evolved selection changed or leaked original state")
 	}
 	if err := coordimport.ValidateSnapshot(t.Context(), f.store.DB()); err != nil {
@@ -297,4 +297,33 @@ func TestCoordinationMessagesBackupRetainedBatchCardinalityRefused(t *testing.T)
 	bundle := restoreBundle(t, f)
 	mutateBundleSQL(t, bundle.Path, `UPDATE coordination_import_messages SET import_revision=1,created_at=(SELECT created_at FROM coordination_import_batches WHERE project_id=? AND revision=1) WHERE project_id=? AND source_key='additional'`, f.project, f.project)
 	assertCurrentSummaryInventoryRefused(t, bundle, true)
+}
+
+func receiptContainsString(t *testing.T, raw []byte, body string) bool {
+	t.Helper()
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatal(err)
+	}
+	var contains func(any) bool
+	contains = func(v any) bool {
+		switch x := v.(type) {
+		case string:
+			return strings.Contains(x, body)
+		case []any:
+			for _, child := range x {
+				if contains(child) {
+					return true
+				}
+			}
+		case map[string]any:
+			for _, child := range x {
+				if contains(child) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return contains(value)
 }

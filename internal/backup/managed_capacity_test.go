@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -189,5 +190,71 @@ func TestManagedExactlyFullRetentionKeepsExistingAndRefusesGrowthDuringHold(t *t
 	}
 	if err := m.admitSnapshotGrowth(t.Context()); err != nil {
 		t.Fatal("one byte of remaining budget should admit growth", err)
+	}
+}
+
+func TestManagedHeldGrowthCountsAllRetainedBytesNotKeep(t *testing.T) {
+	f, m := newManagedFixture(t, 3)
+	if reports := runManaged(t, m, 3); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+	bundles := retainedIntegrityBundles(t, m)
+	if len(bundles) != 3 {
+		t.Fatalf("fixture retained %d bundles", len(bundles))
+	}
+	var total int64
+	for _, b := range bundles[:2] {
+		size, err := bundleDiskBytes(t.Context(), filepath.Join(b.destination, b.id))
+		if err != nil || size == 0 {
+			t.Fatal(size, err)
+		}
+		total += size
+	}
+	if _, err := f.store.DB().Exec(`UPDATE managed_backup_bundles SET state='cleanup_failed' WHERE id=?`, bundles[2].id); err != nil {
+		t.Fatal(err)
+	}
+	cfg := m.config
+	cfg.Keep, cfg.MaxBytes = 1, total+1
+	m, err := NewManager(f.store, f.dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.admitSnapshotGrowth(t.Context()); err != nil {
+		t.Fatal("count overflow is not exhaustion with remaining bytes", err)
+	}
+	cfg.MaxBytes = total
+	m, err = NewManager(f.store, f.dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.admitSnapshotGrowth(t.Context()); err == nil {
+		t.Fatal("over-count retained bytes must still exhaust the exact byte budget")
+	}
+}
+
+func TestManagedBundleCapacityCountsAcrossDirectoryBatches(t *testing.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "nested")
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const files = 140
+	var want int64
+	for i := range files {
+		path := dir
+		if i >= 132 {
+			path = nested
+		}
+		body := make([]byte, i+1)
+		if err := os.WriteFile(filepath.Join(path, fmt.Sprintf("%d.bin", i)), body, 0600); err != nil {
+			t.Fatal(err)
+		}
+		want += int64(len(body))
+	}
+	if size, err := boundedBundleDiskBytes(t.Context(), dir, files+2); err != nil || size != want {
+		t.Fatalf("at limit: size=%d want=%d error=%v", size, want, err)
+	}
+	if _, err := boundedBundleDiskBytes(t.Context(), dir, files+1); err == nil {
+		t.Fatal("accepted directory entries beyond the aggregate bound")
 	}
 }

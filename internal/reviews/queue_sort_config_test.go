@@ -73,6 +73,9 @@ func TestQueueSortingInvalidStoredConfigurationIsStorageError(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, raw := range []string{`{`, `{"queue":[1],"queue_sort_mode":"unsupported"}`, `{"queue":[1,1],"queue_sort_mode":"manual"}`, `{"queue":null,"queue_sort_mode":"auto"}`} {
+		if _, err := f.store.DB().Exec(`DELETE FROM review_execution_config WHERE project_id=?`, f.project); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := f.store.DB().Exec(`INSERT INTO review_execution_config VALUES(?,?,?)`, f.project, i+1, raw); err != nil {
 			t.Fatal(err)
 		}

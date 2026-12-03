@@ -280,7 +280,7 @@ func TestCollectionHTTPLifetimePOSTPreservesReceiptOnlyWithCurrentAuthority(t *t
 				response, err := (&http.Client{Timeout: 4 * time.Second}).Do(request)
 				done <- result{response, err}
 			}()
-			collectionWaitCount(t, h.e, 1)
+			collectionWaitPending(t, h.e)
 			var original string
 			if err := h.f.store.DB().QueryRow(`SELECT response_json FROM receipts WHERE operation='history.collect' AND key='shutdown-receipt'`).Scan(&original); err != nil {
 				t.Fatal(err)

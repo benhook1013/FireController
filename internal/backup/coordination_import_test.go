@@ -155,13 +155,15 @@ func TestCoordinationImportBackupRejectsResealedLogicalCorruption(t *testing.T) 
 				mutateBundleSQL(t, bundle.Path, `UPDATE job_checkpoints SET done='Changed historical checkpoint' WHERE job_id=?`, id)
 			}
 			before := restoreTree(t, bundle.Path)
-			ctx := t.Context()
-			if kind == "blob_source" {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
+			newContext := func() (context.Context, context.CancelFunc) {
+				if kind == "blob_source" {
+					return context.WithTimeout(t.Context(), 5*time.Second)
+				}
+				return context.WithCancel(t.Context())
 			}
+			ctx, cancel := newContext()
 			_, err := Inspect(ctx, bundle.Path)
+			cancel()
 			// A canceled/timed-out keyset loop is not a successful refusal.
 			backupCode(t, err, "backup_invalid")
 			parent := t.TempDir()
@@ -170,7 +172,9 @@ func TestCoordinationImportBackupRejectsResealedLogicalCorruption(t *testing.T) 
 				t.Fatal(err)
 			}
 			target := filepath.Join(parent, "must-not-exist")
+			ctx, cancel = newContext()
 			_, err = Restore(ctx, bundle.Path, target)
+			cancel()
 			backupCode(t, err, "backup_invalid")
 			if _, err = os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("logical corruption created a restore destination", err)

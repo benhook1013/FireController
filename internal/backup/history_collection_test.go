@@ -309,8 +309,12 @@ func historyCollectionRefuseBundle(t *testing.T, path string) {
 func TestHistoryCollectionBundleCancellationIsUnavailable(t *testing.T) {
 	f, _, _, _ := historyCollectionRestoreFixture(t)
 	bundle := restoreBundle(t, f)
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
+	base, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx := &historyScanCancellation{Context: base, cancel: cancel, phase: "github.com/benhook1013/FireController/internal/historycollect.ValidateSnapshot"}
 	_, err := Inspect(ctx, bundle.Path)
+	if !ctx.fired.Load() {
+		t.Fatal("collection validator was not interrupted", err)
+	}
 	backupCode(t, err, "backup_unavailable")
 }

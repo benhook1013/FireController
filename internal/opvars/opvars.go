@@ -187,15 +187,20 @@ func scanEntry(value sql.NullString, rev int64, actor, at string) (Entry, error)
 	return e, nil
 }
 
-const currentQuery = `SELECT h.project_id,h.key,h.revision,h.value,h.actor_id,h.created_at FROM operator_variable_history h
+var storedValue = `CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=` + strconv.Itoa(opvarsmodel.MaxValueBytes) + ` THEN value END, value IS NULL`
+
+var currentQuery = `SELECT h.project_id,h.key,h.revision,` + storedValue + `,h.actor_id,h.created_at FROM operator_variable_history h
  WHERE h.project_id IN ('',?) AND h.revision=(SELECT max(revision) FROM operator_variable_history m WHERE m.project_id=h.project_id AND m.key=h.key)`
 
 // current returns the latest entry per key for the instance and the project.
-func current(ctx context.Context, tx *sql.Tx, project, key string) (instance, overrides map[string]Entry, err error) {
+func current(ctx context.Context, tx *sql.Tx, project, key string, setOnly bool) (instance, overrides map[string]Entry, err error) {
 	q, args := currentQuery, []any{project}
 	if key != "" {
 		q += ` AND h.key=?`
 		args = append(args, key)
+	}
+	if setOnly {
+		q += ` AND h.value IS NOT NULL`
 	}
 	rows, err := tx.QueryContext(ctx, q+` ORDER BY h.key,h.project_id`, args...)
 	if err != nil {
@@ -207,10 +212,11 @@ func current(ctx context.Context, tx *sql.Tx, project, key string) (instance, ov
 		var p, k, actor, at string
 		var rev int64
 		var value sql.NullString
-		if err = rows.Scan(&p, &k, &rev, &value, &actor, &at); err != nil {
+		var unset bool
+		if err = rows.Scan(&p, &k, &rev, &value, &unset, &actor, &at); err != nil {
 			return nil, nil, err
 		}
-		if !opvarsmodel.ValidKey(k) {
+		if !opvarsmodel.ValidKey(k) || !value.Valid && !unset {
 			return nil, nil, unavailable()
 		}
 		e, err := scanEntry(value, rev, actor, at)
@@ -229,7 +235,7 @@ func current(ctx context.Context, tx *sql.Tx, project, key string) (instance, ov
 // Effective resolves the complete variable set for a project inside the
 // caller's read transaction.
 func Effective(ctx context.Context, tx *sql.Tx, project string) ([]Variable, error) {
-	instance, overrides, err := current(ctx, tx, project, "")
+	instance, overrides, err := current(ctx, tx, project, "", true)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +277,7 @@ func list(store *core.Store) http.HandlerFunc {
 }
 
 func readDetail(ctx context.Context, tx *sql.Tx, project, key string) (Detail, error) {
-	instance, overrides, err := current(ctx, tx, project, key)
+	instance, overrides, err := current(ctx, tx, project, key, false)
 	if err != nil {
 		return Detail{}, err
 	}
@@ -379,9 +385,13 @@ func write(store *core.Store) http.HandlerFunc {
 			}
 			var rev int64
 			var value sql.NullString
-			err := tx.QueryRowContext(ctx, `SELECT revision,value FROM operator_variable_history WHERE project_id=? AND key=? ORDER BY revision DESC LIMIT 1`, target, key).Scan(&rev, &value)
+			var unset bool
+			err := tx.QueryRowContext(ctx, `SELECT revision,`+storedValue+` FROM operator_variable_history WHERE project_id=? AND key=? ORDER BY revision DESC LIMIT 1`, target, key).Scan(&rev, &value, &unset)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return nil, err
+			}
+			if err == nil && ((!value.Valid && !unset) || (value.Valid && !opvarsmodel.ValidValue(value.String))) {
+				return nil, unavailable()
 			}
 			if req.ExpectedRevision != nil && *req.ExpectedRevision != rev {
 				return nil, conflict(rev)
@@ -458,7 +468,7 @@ func history(store *core.Store) http.HandlerFunc {
 		target := storageProject(selected, scope.ProjectID)
 		out := Page{Items: make([]HistoryItem, 0, limit)}
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-			query, args := `SELECT revision,value,actor_id,created_at FROM operator_variable_history WHERE project_id=? AND key=?`, []any{target, key}
+			query, args := `SELECT revision,`+storedValue+`,actor_id,created_at FROM operator_variable_history WHERE project_id=? AND key=?`, []any{target, key}
 			if before > 0 {
 				query += ` AND revision<?`
 				args = append(args, before)
@@ -472,8 +482,12 @@ func history(store *core.Store) http.HandlerFunc {
 				var rev int64
 				var value sql.NullString
 				var actor, at string
-				if err = rows.Scan(&rev, &value, &actor, &at); err != nil {
+				var unset bool
+				if err = rows.Scan(&rev, &value, &unset, &actor, &at); err != nil {
 					return err
+				}
+				if !value.Valid && !unset {
+					return unavailable()
 				}
 				e, err := scanEntry(value, rev, actor, at)
 				if err != nil {

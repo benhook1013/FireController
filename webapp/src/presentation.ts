@@ -64,17 +64,13 @@ function validContrast(theme: Record<string, unknown>): boolean {
     const family = key.slice(0, -'_background'.length);
     const foreground = `${family}_text` as ThemeToken;
     if (!Object.hasOwn(defaults.theme, foreground)) continue;
-    if (
-      !pair(foreground, key, 4.5) ||
-      ((key !== 'merged_background' || Object.hasOwn(theme, key)) && !pair('focus', key, 3))
-    )
-      return false;
+    // Global focus does not outline either merged color; validate their text pairs.
+    if (!pair(foreground, key, 4.5) || (family !== 'merged' && !pair('focus', key, 3))) return false;
     const muted = `${family}_muted` as ThemeToken;
     if (Object.hasOwn(defaults.theme, muted) && !pair(muted, key, 4.5)) return false;
   }
   return (
     pair('merged_rail_text', 'merged_rail', 4.5) &&
-    (!Object.hasOwn(theme, 'merged_rail') || pair('focus', 'merged_rail', 3)) &&
     pair('accent_background', 'canvas_background', 4.5) &&
     pair('accent_background', 'surface_background', 4.5) &&
     pair('surface_text', 'accent_soft_background', 4.5) &&

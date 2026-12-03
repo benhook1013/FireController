@@ -13,6 +13,12 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
+func (e *Engine) observeWriteContention(phase string) {
+	if observe := e.onWriteContention; observe != nil {
+		observe(phase)
+	}
+}
+
 func (e *Engine) signal() {
 	select {
 	case e.wake <- struct{}{}:
@@ -35,10 +41,25 @@ func (e *Engine) Run(ctx context.Context) (<-chan error, error) {
 	// Running rows may have observed an uncommitted page before interruption;
 	// queued continuations may also outlive the provider pagination they follow.
 	// Restart either unfinished pass at page one, preserving committed captures.
-	if err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		return recoverInterrupted(ctx, tx)
-	}); err != nil {
-		return nil, err
+	recoveryCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	for {
+		err := e.store.BackgroundWrite(recoveryCtx, recoverInterrupted)
+		if err == nil {
+			break
+		}
+		var failure *core.Error
+		if !errors.As(err, &failure) || failure.Code != "overloaded" || recoveryCtx.Err() != nil {
+			return nil, err
+		}
+		e.observeWriteContention("startup")
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-recoveryCtx.Done():
+			timer.Stop()
+			return nil, err
+		case <-timer.C:
+		}
 	}
 	e.running = true
 	done := make(chan error, 1)
@@ -54,6 +75,7 @@ func (e *Engine) Run(ctx context.Context) (<-chan error, error) {
 			if err != nil {
 				var failure *core.Error
 				if errors.As(err, &failure) && failure.Code == "overloaded" {
+					e.observeWriteContention("claim")
 					timer := time.NewTimer(retryDelay)
 					select {
 					case <-ctx.Done():
@@ -200,7 +222,7 @@ func (e *Engine) advance(ctx context.Context) (bool, error) {
 	worked := false
 	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var project, id string
-		err := tx.QueryRowContext(ctx, `SELECT project_id,id FROM history_collections WHERE state='queued' ORDER BY updated_at,id LIMIT 1`).Scan(&project, &id)
+		err := tx.QueryRowContext(ctx, `SELECT project_id,id FROM history_collections WHERE state='queued' ORDER BY substr(updated_at,1,19),substr(substr(updated_at,21,max(length(updated_at)-21,0)) || '000000000',1,9),id LIMIT 1`).Scan(&project, &id)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -270,16 +292,18 @@ func (e *Engine) advance(ctx context.Context) (bool, error) {
 			}
 			return commitCapture(ctx, tx, current, capture, body, ids)
 		})
+		if err == nil {
+			e.notify(r.ID)
+			return true, nil
+		}
 		if ctx.Err() != nil {
 			return true, nil
 		}
 		var failure *core.Error
 		if !errors.As(err, &failure) || failure.Code != "overloaded" {
-			if err == nil {
-				e.notify(r.ID)
-			}
 			return true, err
 		}
+		e.observeWriteContention("commit")
 		timer := time.NewTimer(commitRetryDelay)
 		select {
 		case <-ctx.Done():

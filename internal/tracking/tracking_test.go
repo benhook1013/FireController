@@ -494,3 +494,47 @@ func TestTrackingSnapshotDepthAndEmbeddedRevision(t *testing.T) {
 		}
 	}
 }
+
+func TestLongLinkFilterContinuation(t *testing.T) {
+	f := setup(t)
+	target := "https://example.test/?x=" + strings.Repeat("&", 800)
+	for _, key := range []string{"A", "B"} {
+		f.receipt(f.call("PUT", f.base()+"/items/"+key, f.writer, map[string]any{
+			"item": map[string]any{"title": key, "links": []map[string]string{{"type": "url", "ref": target, "role": "proof"}}},
+		}), 1, "created")
+	}
+	path := f.base() + "/items?limit=1&link=" + url.QueryEscape("url:"+target)
+	var first, second tracking.Page[tracking.ItemSummary]
+	f.decode(f.call("GET", path, f.reader, nil), 200, &first)
+	if !first.HasMore || first.Cursor == "" || len(first.Items) != 1 || first.Items[0].Key != "A" {
+		t.Fatalf("first page: %+v", first)
+	}
+	f.decode(f.call("GET", path+"&cursor="+url.QueryEscape(first.Cursor), f.reader, nil), 200, &second)
+	if second.HasMore || len(second.Items) != 1 || second.Items[0].Key != "B" {
+		t.Fatalf("second page: %+v", second)
+	}
+	f.code(f.call("GET", path+"x&cursor="+url.QueryEscape(first.Cursor), f.reader, nil), 400, "validation_failed")
+}
+
+func TestPatchStatusAndPRRepositoryIdentity(t *testing.T) {
+	f := setup(t)
+	item := f.base() + "/items/A"
+	f.receipt(f.call("PUT", item, f.writer, map[string]any{"item": map[string]any{"title": "A", "status": "done"}}), 1, "created")
+	f.code(f.call("PATCH", item, f.writer, map[string]any{"changes": map[string]string{"status": ""}}), 400, "validation_failed")
+	if got := f.item("A").Item; got.Status != "done" || got.Revision != 1 {
+		t.Fatalf("unexpected patch effect: %+v", got)
+	}
+	add := func(ref string) *httptest.ResponseRecorder {
+		return f.call("POST", item+"/links", f.writer, map[string]any{"add": []map[string]string{{"type": "pr", "ref": ref, "role": "delivers"}}})
+	}
+	f.receipt(add("42"), 2, "updated")
+	f.receipt(add("OWNER/ONE#42"), 2, "unchanged")
+	if got := f.list("?link=" + url.QueryEscape("pr:OWNER/ONE#42")); len(got) != 1 || got[0] != "A" {
+		t.Fatalf("lookup returned %v", got)
+	}
+	f.receipt(f.call("POST", item+"/links", f.writer, map[string]any{"remove": []map[string]string{{"type": "pr", "ref": "OWNER/ONE#42"}}}), 3, "updated")
+	if got := f.item("A").Item; len(got.Links) != 0 {
+		t.Fatalf("link remains: %+v", got.Links)
+	}
+	f.snapshot()
+}

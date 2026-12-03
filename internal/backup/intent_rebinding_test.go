@@ -5,6 +5,7 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -42,9 +43,11 @@ func TestIntentLineageExportInspectRestoreAndCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	var count int
-	if err = db.QueryRow(`SELECT count(*) FROM review_intent_rebindings WHERE successor_operation_id=?`, next).Scan(&count); err != nil || count != 1 {
-		t.Fatal(count, err)
+	for _, query := range []string{`SELECT * FROM review_intent_rebindings ORDER BY successor_operation_id`, `SELECT id,intent_predecessor_id FROM review_operations WHERE intent_predecessor_id IS NOT NULL ORDER BY id`} {
+		before := restoreRows(t, f.store.DB(), query)
+		if len(before) != 1 || !reflect.DeepEqual(before, restoreRows(t, db, query)) {
+			t.Fatal("intent lineage changed on restore")
+		}
 	}
 	for _, mutation := range []string{`DELETE FROM review_intent_rebindings`, `UPDATE review_intent_rebindings SET cli_exhaustions=1`, `UPDATE review_operations SET intent_predecessor_id=NULL`, `DROP INDEX review_intent_root`} {
 		bad := restoreModifiedBundle(t, bundle, mutation)

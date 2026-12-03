@@ -69,6 +69,8 @@ type Engine struct {
 	waitCount    int
 	principals   map[string]int
 	waitLifetime context.Context
+	// Optional in-process observation of a refused worker write attempt.
+	onWriteContention func(string)
 }
 
 var digestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -97,7 +99,7 @@ func New(store *core.Store, provider Provider, fingerprint string, options ...En
 	return e, nil
 }
 
-func stamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+func stamp() string { return core.ReceiptTimestamp(time.Now()) }
 func storageError() error {
 	return core.Fail("storage_unavailable", "Stored history collection is unavailable.", 500)
 }
@@ -152,6 +154,9 @@ func (e *Engine) Enqueue(ctx context.Context, scope core.Scope, key string, sele
 		}
 		if repositoryID <= 0 {
 			return nil, storageError()
+		}
+		if !validRepositoryID(repositoryID) {
+			return nil, invalid()
 		}
 		id, at := core.NewID("history_collection"), stamp()
 		body, _ := json.Marshal(s)

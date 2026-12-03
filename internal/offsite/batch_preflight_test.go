@@ -41,8 +41,10 @@ func TestLoadBatchConfigurationReadOnlyAndExplicitLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	b.PhaseLease = filepath.Join(filepath.Dir(path), "not-provisioned.lock")
+	savePreflightJSON(t, path, b)
 	got, cs, err := LoadBatchConfiguration(path)
-	if err != nil || got.StateDir != b.StateDir || len(cs) != 1 || cs[0] != c {
+	if err != nil || got.StateDir != b.StateDir || got.PhaseLease != b.PhaseLease || len(cs) != 1 || cs[0] != c {
 		t.Fatalf("unexpected configuration: %v", err)
 	}
 	// Source, state, transport and credential files deliberately do not exist.
@@ -51,7 +53,7 @@ func TestLoadBatchConfigurationReadOnlyAndExplicitLimits(t *testing.T) {
 	if err != nil || len(after) != len(before) {
 		t.Fatal("inspection wrote artifacts", err)
 	}
-	for _, p := range []string{b.StateDir, c.StateDir, c.SourceRoot, c.RcloneBinary, c.RcloneConfig} {
+	for _, p := range []string{b.StateDir, b.PhaseLease, c.StateDir, c.SourceRoot, c.RcloneBinary, c.RcloneConfig} {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {
 			t.Fatal("inspection created dependency", err)
 		}
@@ -59,7 +61,7 @@ func TestLoadBatchConfigurationReadOnlyAndExplicitLimits(t *testing.T) {
 }
 
 func TestLoadBatchConfigurationRejectsTransitiveInvalidity(t *testing.T) {
-	for _, variant := range []string{"provider-unknown", "provider-duplicate", "missing-provider", "batch-unknown", "credential-overlap", "lease-overlap", "source-mismatch"} {
+	for _, variant := range []string{"provider-unknown", "provider-duplicate", "missing-provider", "batch-unknown", "credential-overlap", "lease-overlap", "lease-control", "lease-length", "source-mismatch"} {
 		t.Run(variant, func(t *testing.T) {
 			path, b, c := preflightConfigFixture(t)
 			switch variant {
@@ -85,6 +87,12 @@ func TestLoadBatchConfigurationRejectsTransitiveInvalidity(t *testing.T) {
 				savePreflightJSON(t, b.Configs[0], c)
 			case "lease-overlap":
 				b.PhaseLease = filepath.Join(c.SourceRoot, "phase.lock")
+				savePreflightJSON(t, path, b)
+			case "lease-control", "lease-length":
+				b.PhaseLease = filepath.Join(filepath.Dir(path), "phase\tlease")
+				if variant == "lease-length" {
+					b.PhaseLease = filepath.Join(filepath.Dir(path), strings.Repeat("x", 2048))
+				}
 				savePreflightJSON(t, path, b)
 			case "source-mismatch":
 				other := c

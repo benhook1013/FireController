@@ -238,7 +238,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 5, "project_tracking": 1, "jobs": 9, "inbox": 5, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1}
+var supportedDomains = map[string]int{"review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 6, "project_tracking": 1, "jobs": 9, "inbox": 5, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1}
 var tables = map[string]tableVersion{
 	"review_hosted_submission_evidence": {"review_hosted_submission_evidence", 1, "attempt_id project_id head_sha trigger_id submitted_at observed_at"},
 
@@ -303,6 +303,7 @@ var tables = map[string]tableVersion{
 	"project_map_import_items":          {"project_map", 2, "project_id source_key item_key entry_id entry_revision source_revision"},
 	"project_map_import_identities":     {"project_map", 4, "project_id source_key item_key entry_id"},
 	"project_map_import_approvals":      {"project_map", 5, "project_id source_key item_key entry_id entry_revision source_revision"},
+	"project_map_import_membership":     {"project_map", 6, "project_id source_key item_key entry_id source_revision"},
 	"tracking_milestones":               {"project_tracking", 1, "project_id key state revision record_json"},
 	"tracking_milestone_history":        {"project_tracking", 1, "project_id milestone_key revision actor_id record_json created_at"},
 	"tracking_items":                    {"project_tracking", 1, "project_id key status milestone_key parent_key position revision record_json"},
@@ -433,7 +434,7 @@ func projectMapColumn(table, column, kind string, notnull, pk int, defaultValue 
 	case "project_id":
 		expectedPK = 1
 	case "id", "entry_id", "job_id":
-		if table != "project_map_import_items" && table != "project_map_import_identities" && table != "project_map_import_approvals" {
+		if table != "project_map_import_items" && table != "project_map_import_identities" && table != "project_map_import_approvals" && table != "project_map_import_membership" {
 			expectedPK = 2
 		}
 	case "source_key":
@@ -752,9 +753,8 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 	}
 	if versions["review_notifications"] > 0 {
-		var ddl string
-		if db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='table' AND name='review_pr_followers'`).Scan(&ddl) != nil || historyDefinitionSQL(ddl) != historyDefinitionSQL(reviews.NotificationSchemaSQL()[0]) {
-			return nil, invalid()
+		if err := validateReviewNotificationSchema(ctx, db); err != nil {
+			return nil, err
 		}
 	}
 	if versions["review_hosted_reply_waits"] > 0 {
@@ -794,6 +794,14 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	if versions["project_map"] >= 5 {
 		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportApprovalSchemaSQL()}, "project_map_import_approvals"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+	if versions["project_map"] >= 6 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportMembershipSchemaSQL()}, "project_map_import_membership"); err != nil {
 			if contextErr := checkContext(ctx); contextErr != nil {
 				return nil, contextErr
 			}
@@ -1277,9 +1285,9 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		}
 	}
 	if versions["reviews"] >= 10 {
-		var hasHostedDiscovery bool
-		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_discovery_state')`).Scan(&hasHostedDiscovery); err != nil {
-			return invalid()
+		hasHostedDiscovery, err := hostedDiscoveryPresent(ctx, tx)
+		if err != nil {
+			return err
 		}
 		if hasHostedDiscovery {
 			if err = reviews.ValidateExternalHostedFrontiers(ctx, tx); err != nil {
@@ -1402,7 +1410,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 		if err := reviewexec.ValidateHostedContinuationsSnapshot(ctx, tx); err != nil {
-			return invalid()
+			return classifySnapshotCheck(ctx)
 		}
 	}
 	if versions["review_source_retries"] > 0 {
@@ -1410,7 +1418,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 		if err := reviewexec.ValidateSourceRetriesSnapshot(ctx, tx); err != nil {
-			return invalid()
+			return classifySnapshotCheck(ctx)
 		}
 	}
 	if versions["review_execution"] >= 9 {
@@ -1492,10 +1500,10 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			objects[name] = physicalSchemaObject{strings.ToLower(fields[1]), historyDefinitionSQL(statement)}
 		}
 		if err = validatePhysicalSchemaObjects(ctx, tx, objects, []string{"review_intent_rebindings", "review_intent_root"}); err != nil {
-			return invalid()
+			return classifySnapshotCheck(ctx)
 		}
 		if err = reviewexec.ValidateIntentRebindingSnapshot(ctx, tx); err != nil {
-			return invalid()
+			return classifySnapshotCheck(ctx)
 		}
 	}
 	diagnostics.next(validationDecisionHistory)
@@ -1510,10 +1518,10 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			objects[name] = physicalSchemaObject{strings.ToLower(fields[1]), historyDefinitionSQL(statement)}
 		}
 		if err = validatePhysicalSchemaObjects(ctx, tx, objects, []string{"review_selection_decision_history", "review_selection_decision_lane"}); err != nil {
-			return invalid()
+			return classifySnapshotCheck(ctx)
 		}
 		if err = reviewexec.ValidateDecisionHistorySnapshot(ctx, tx); err != nil {
-			return invalid()
+			return classifySnapshotCheck(ctx)
 		}
 	}
 	diagnostics.next(validationFronts)
@@ -1579,6 +1587,30 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	}
 	return checkContext(ctx)
 }
+func hostedDiscoveryPresent(ctx context.Context, db sqlReader) (bool, error) {
+	var present bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_discovery_state')`).Scan(&present); err != nil {
+		return false, classifySnapshotCheck(ctx)
+	}
+	return present, nil
+}
+
+func validateReviewNotificationSchema(ctx context.Context, db sqlReader) error {
+	var ddl string
+	err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='table' AND name='review_pr_followers'`).Scan(&ddl)
+	if err != nil || historyDefinitionSQL(ddl) != historyDefinitionSQL(reviews.NotificationSchemaSQL()[0]) {
+		return classifySnapshotCheck(ctx)
+	}
+	return nil
+}
+
+func classifySnapshotCheck(ctx context.Context) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	return invalid()
+}
+
 func reference(refs map[string]Artifact, attempt, captureID, hash string, size int64, hosted bool) bool {
 	if !attemptID.MatchString(attempt) || !digest.MatchString(hash) || captureID != "review_capture_"+hash[:32] || size <= 0 {
 		return false
@@ -2043,6 +2075,7 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"project_map_import_history":        {canonicalFK("project_map_import_sources", "project_id,source_key", "project_id,source_key", "CASCADE")},
 	"project_map_import_identities":     {canonicalFK("project_map_import_sources", "project_id,source_key", "project_id,source_key", "CASCADE"), canonicalFK("project_map_entries", "project_id,entry_id", "project_id,id", "CASCADE")},
 	"project_map_import_approvals":      {canonicalFK("project_map_import_identities", "project_id,source_key,item_key", "project_id,source_key,item_key", "CASCADE"), canonicalFK("project_map_entry_history", "project_id,entry_id,entry_revision", "project_id,entry_id,revision", "NO ACTION"), canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "NO ACTION")},
+	"project_map_import_membership":     {canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "CASCADE")},
 	"tracking_milestones":               {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"tracking_milestone_history":        {canonicalFK("tracking_milestones", "project_id,milestone_key", "project_id,key", "CASCADE")},
 	"tracking_items":                    {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("tracking_milestones", "project_id,milestone_key", "project_id,key", "NO ACTION"), canonicalFK("tracking_items", "project_id,parent_key", "project_id,key", "NO ACTION")},

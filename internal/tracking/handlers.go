@@ -2,6 +2,7 @@ package tracking
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -250,6 +251,9 @@ func (c itemChanges) apply(f ItemFields) (ItemFields, error) {
 		f.Description = *c.Description
 	}
 	if c.Status != nil {
+		if !validStatus(*c.Status) {
+			return ItemFields{}, invalid("Use a valid status when patching an item.")
+		}
 		f.Status = *c.Status
 	}
 	if c.Milestone != nil {
@@ -350,14 +354,27 @@ func (c linkChange) apply(links []Link, repository string) ([]Link, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = slices.DeleteFunc(out, func(l Link) bool { return l.Type == t.Type && l.Ref == ref && (t.Role == "" || l.Role == t.Role) })
+		out = slices.DeleteFunc(out, func(l Link) bool {
+			return l.Type == t.Type && linkRefIdentity(l.Type, l.Ref) == linkRefIdentity(t.Type, ref) && (t.Role == "" || l.Role == t.Role)
+		})
 	}
 	for _, a := range c.Add {
 		n, err := normalizeLinkShape(a, repository)
 		if err != nil {
 			return nil, err
 		}
-		out = slices.DeleteFunc(out, func(l Link) bool { return l.Type == n.Type && l.Ref == n.Ref && l.Role == n.Role })
+		n.Ref = linkRefIdentity(n.Type, n.Ref)
+		identity := n.Ref
+		// Keep the old display spelling on an otherwise identical re-add.
+		for _, l := range out {
+			if l.Type == n.Type && l.Role == n.Role && linkRefIdentity(l.Type, l.Ref) == identity && l.Label == n.Label {
+				n.Ref = l.Ref
+				break
+			}
+		}
+		out = slices.DeleteFunc(out, func(l Link) bool {
+			return l.Type == n.Type && linkRefIdentity(l.Type, l.Ref) == identity && l.Role == n.Role
+		})
 		out = append(out, n)
 	}
 	return out, nil
@@ -654,7 +671,9 @@ func scanSummaries(rows *sql.Rows, project string, limit int) ([]ItemSummary, bo
 	more := false
 	for rows.Next() {
 		var raw sql.NullString
-		if err := rows.Scan(&raw); err != nil {
+		var key string
+		var position int64
+		if err := rows.Scan(&raw, &key, &position); err != nil {
 			return nil, false, 0, err
 		}
 		if !raw.Valid {
@@ -664,7 +683,7 @@ func scanSummaries(rows *sql.Rows, project string, limit int) ([]ItemSummary, bo
 		if err != nil {
 			return nil, false, 0, err
 		}
-		if item.ProjectID != project {
+		if item.ProjectID != project || item.Key != key || item.Position != position {
 			return nil, false, 0, unavailable()
 		}
 		if len(out) == limit {
@@ -695,14 +714,21 @@ func listItems(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		afterPos, afterKey, err := parseOrderCursor(store, scope, q.filter(), r.URL.Query().Get("cursor"))
+		legacyFilter := q.filter()
+		filter := fmt.Sprintf("tracking.items.v2:%x", sha256.Sum256([]byte(legacyFilter)))
+		cursor := r.URL.Query().Get("cursor")
+		afterPos, afterKey, err := parseOrderCursor(store, scope, filter, cursor)
+		if err != nil {
+			// Continue pages that were issued before digest-bound filters.
+			afterPos, afterKey, err = parseOrderCursor(store, scope, legacyFilter, cursor)
+		}
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
 		result := Page[ItemSummary]{}
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-			query := `SELECT ` + recordColumn + ` FROM tracking_items WHERE project_id=?`
+			query := `SELECT ` + recordColumn + `,key,position FROM tracking_items WHERE project_id=?`
 			args := []any{scope.ProjectID}
 			if q.milestone != "" {
 				query += ` AND milestone_key=?`
@@ -731,7 +757,11 @@ func listItems(store *core.Store) http.HandlerFunc {
 				if err != nil {
 					return err
 				}
-				query += ` AND EXISTS(SELECT 1 FROM tracking_item_links l WHERE l.project_id=tracking_items.project_id AND l.item_key=tracking_items.key AND l.target_type=? AND l.target_ref=?)`
+				collation := ""
+				if q.linkType == "pr" {
+					collation = " COLLATE NOCASE"
+				}
+				query += ` AND EXISTS(SELECT 1 FROM tracking_item_links l WHERE l.project_id=tracking_items.project_id AND l.item_key=tracking_items.key AND l.target_type=? AND l.target_ref=?` + collation + `)`
 				args = append(args, q.linkType, ref)
 			}
 			if afterPos >= 0 {
@@ -747,7 +777,7 @@ func listItems(store *core.Store) http.HandlerFunc {
 			var last int64
 			result.Items, result.HasMore, last, err = scanSummaries(rows, scope.ProjectID, limit)
 			if err == nil && result.HasMore {
-				result.Cursor = store.Cursor(scope, q.filter(), strconv.FormatInt(last, 10)+"/"+result.Items[len(result.Items)-1].Key)
+				result.Cursor = store.Cursor(scope, filter, strconv.FormatInt(last, 10)+"/"+result.Items[len(result.Items)-1].Key)
 			}
 			return err
 		})
@@ -877,7 +907,7 @@ func getMilestone(store *core.Store) http.HandlerFunc {
 			if view.Counts, err = countBy(ctx, tx, `SELECT status,count(*) FROM tracking_items WHERE project_id=? AND milestone_key=? GROUP BY status`, scope.ProjectID, key); err != nil {
 				return err
 			}
-			rows, err := tx.QueryContext(ctx, `SELECT `+recordColumn+` FROM tracking_items WHERE project_id=? AND milestone_key=? AND status IN ('planned','active','blocked','deferred') ORDER BY position,key LIMIT 101`, scope.ProjectID, key)
+			rows, err := tx.QueryContext(ctx, `SELECT `+recordColumn+`,key,position FROM tracking_items WHERE project_id=? AND milestone_key=? AND status IN ('planned','active','blocked','deferred') ORDER BY position,key LIMIT 101`, scope.ProjectID, key)
 			if err != nil {
 				return err
 			}

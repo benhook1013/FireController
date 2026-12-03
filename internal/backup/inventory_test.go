@@ -1133,3 +1133,30 @@ func TestInventoryAcceptsCanonicalExecutionV11ReservationScope(t *testing.T) {
 		t.Fatal("canonical execution v11 bundle refused", err)
 	}
 }
+
+func TestReviewInventoryControlCancellationIsRetryable(t *testing.T) {
+	f := newRestoreFixture(t)
+	bundle := restoreBundle(t, f)
+	for _, phase := range []string{
+		"backup.validateReviewNotificationSchema",
+		"backup.hostedDiscoveryPresent",
+		"reviewexec.ValidateHostedContinuationsSnapshot",
+		"reviewexec.ValidateSourceRetriesSnapshot",
+		"reviewexec.ValidateIntentRebindingSnapshot",
+		"reviewexec.ValidateDecisionHistorySnapshot",
+	} {
+		t.Run(phase, func(t *testing.T) {
+			base, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := &historyScanCancellation{Context: base, cancel: cancel, phase: "github.com/benhook1013/FireController/internal/" + phase}
+			_, err := Inspect(ctx, bundle.Path)
+			if !ctx.fired.Load() {
+				t.Fatal("selected validator was not interrupted", err)
+			}
+			backupCode(t, err, "backup_unavailable")
+		})
+	}
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal("ordinary inspection failed", err)
+	}
+}

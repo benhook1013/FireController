@@ -58,7 +58,23 @@ func schedulingBackupFixture(t *testing.T) (*restoreFixture, *reviewexec.Engine,
 		cancel()
 		t.Fatal(err)
 	}
-	t.Cleanup(cancel)
+	joined := false
+	stop := func() {
+		if joined {
+			return
+		}
+		cancel()
+		select {
+		case workerErr := <-done:
+			joined = true
+			if workerErr != nil {
+				t.Error(workerErr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("selection worker did not join")
+		}
+	}
+	t.Cleanup(stop)
 	select {
 	case <-reader.entered:
 	case <-time.After(3 * time.Second):
@@ -71,14 +87,9 @@ func schedulingBackupFixture(t *testing.T) (*restoreFixture, *reviewexec.Engine,
 		t.Fatal(err)
 	}
 	run, terminal, err := e.WaitRun(t.Context(), scope, selection, 3)
-	cancel()
-	select {
-	case workerErr := <-done:
-		if workerErr != nil {
-			t.Fatal(workerErr)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("selection worker did not join")
+	stop()
+	if t.Failed() {
+		t.FailNow()
 	}
 	if err != nil || !terminal || run.State != "selected" || run.OperationID == "" {
 		t.Fatal("automatic selection did not retain a native child", run, err)
@@ -146,6 +157,15 @@ func TestSchedulingBackupHistoricalAuthorizersRemainHistory(t *testing.T) {
 	f, _, credential := schedulingBackupFixture(t)
 	for _, kind := range []string{"revoked", "demoted", "retired"} {
 		t.Run(kind, func(t *testing.T) {
+			pre, err := f.store.DB().BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, preErr := f.store.ProjectAutomationScope(t.Context(), pre, f.project, f.principal, f.worker, credential)
+			_ = pre.Rollback()
+			if preErr != nil {
+				t.Fatal("fixture must authorize automation before mutation", preErr)
+			}
 			var query string
 			switch kind {
 			case "revoked":
@@ -173,9 +193,11 @@ func TestSchedulingBackupHistoricalAuthorizersRemainHistory(t *testing.T) {
 			}
 			_, err = f.store.ProjectAutomationScope(t.Context(), tx, f.project, f.principal, f.worker, credential)
 			_ = tx.Rollback()
-			if err == nil {
-				t.Fatal("historical authorizer still authorized new automation")
+			code := "forbidden"
+			if kind == "retired" {
+				code = "worker_retired"
 			}
+			backupCode(t, err, code)
 			before := schedulingBackupRows(t, f.store.DB())
 			bundle := restoreBundle(t, f)
 			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
