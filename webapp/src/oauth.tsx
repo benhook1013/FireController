@@ -300,27 +300,31 @@ function WorkerPicker({
   onChange: (all: boolean, workers: string[]) => void;
 }) {
   return (
-    <fieldset className="oauth-also" disabled={disabled}>
+    <fieldset className="oauth-workers" disabled={disabled}>
       <legend>Acts as</legend>
-      <label className="checkbox-label">
+      <label className="oauth-check oauth-all">
         <input type="checkbox" checked={all} onChange={(event) => onChange(event.target.checked, chosen)} />
         <span>All workers, including new ones</span>
       </label>
-      {workers.map((worker) => (
-        <label className="checkbox-label" key={worker.id}>
-          <input
-            type="checkbox"
-            disabled={all}
-            checked={all || chosen.includes(worker.id)}
-            onChange={(event) =>
-              onChange(false, event.target.checked ? [...chosen, worker.id] : chosen.filter((id) => id !== worker.id))
-            }
-          />
-          <span>{worker.name}</span>
-        </label>
-      ))}
+      <div className="oauth-worker-grid" aria-disabled={all}>
+        {workers.map((worker) => (
+          <label className="oauth-check" key={worker.id}>
+            <input
+              type="checkbox"
+              disabled={all}
+              checked={all || chosen.includes(worker.id)}
+              onChange={(event) =>
+                onChange(false, event.target.checked ? [...chosen, worker.id] : chosen.filter((id) => id !== worker.id))
+              }
+            />
+            <span>{worker.name}</span>
+          </label>
+        ))}
+      </div>
       {(all || chosen.length > 1) && (
-        <small className="muted">Each chat then says which of these workers it is on every call.</small>
+        <small className="muted oauth-workers-note">
+          Each chat then says which of these workers it is on every call.
+        </small>
       )}
     </fieldset>
   );
