@@ -483,3 +483,39 @@ func TestSnapshotReplayableEventActorAndTimestamp(t *testing.T) {
 		}
 	}
 }
+
+func TestInboxSnapshotRequiresReplayableTimestampAndFieldTypes(t *testing.T) {
+	for _, tc := range []struct {
+		name, event, change string
+	}{
+		{"unusable timestamp", "message.sent", "created_at='2026-11-02T00:00:00,123Z'"},
+		{"non-text recipient", "message.sent", "payload_json=json_set(payload_json,'$.recipient_worker_id',1)"},
+		{"non-null handling sender", "message.seen", "payload_json=json_set(payload_json,'$.sender_worker_id',json('{}'))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			item := f.send(f.a, f.clientA, f.sender, f.recipient, "fixture message", "", "")
+			f.transition(f.a, f.clientA, f.recipient, item.ID, "seen", "")
+			db := f.store.DB()
+			if err := inbox.ValidateSnapshot(t.Context(), db, 6); err != nil {
+				t.Fatal("ordinary snapshot:", err)
+			}
+			result, err := db.Exec("UPDATE events SET "+tc.change+" WHERE project_id=? AND resource_id=? AND event_type=?", f.a, item.ID, tc.event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := result.RowsAffected(); n != 1 || err != nil {
+				t.Fatal(n, err)
+			}
+			if err := inbox.ValidateSnapshot(t.Context(), db, 6); err == nil {
+				t.Fatal("snapshot accepted non-replayable field")
+			}
+			if _, err := db.Exec("UPDATE events SET payload_json=json_remove(payload_json,'$.recipient_worker_id') WHERE project_id=? AND resource_id=? AND event_type=?", f.a, item.ID, tc.event); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(t.Context(), db, 6); err != nil {
+				t.Fatal("recipient-less legacy row:", err)
+			}
+		})
+	}
+}

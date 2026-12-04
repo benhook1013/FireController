@@ -166,7 +166,11 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 THEN payload_json END,
  CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 AND json_valid(payload_json) THEN json_extract(payload_json,'$.recipient_worker_id') IS NOT NULL ELSE 0 END,
  CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id ELSE '' END,
- CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at ELSE '' END
+ CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at ELSE '' END,
+ julianday(created_at) IS NOT NULL,
+ CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 AND json_valid(payload_json) THEN json_type(payload_json,'$.recipient_worker_id') IS 'text' ELSE 0 END,
+ CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 AND json_valid(payload_json) THEN json_extract(payload_json,'$.sender_worker_id') IS NOT NULL ELSE 0 END,
+ event_type='message.sent'
  FROM events WHERE event_type IN ('message.sent','message.seen','message.acknowledged')`)
 	if err != nil {
 		return err
@@ -174,8 +178,8 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 	defer rows.Close()
 	for rows.Next() {
 		var payload, actor, timestamp string
-		var replayable bool
-		if err := rows.Scan(&payload, &replayable, &actor, &timestamp); err != nil {
+		var replayable, expiryCompatible, textRecipient, hasSender, sent bool
+		if err := rows.Scan(&payload, &replayable, &actor, &timestamp, &expiryCompatible, &textRecipient, &hasSender, &sent); err != nil {
 			return err
 		}
 		object := strings.TrimSpace(payload)
@@ -186,7 +190,7 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 			return err
 		}
 		if replayable {
-			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || !validReplayActor(actor) {
+			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || !expiryCompatible || !textRecipient || (!sent && hasSender) || !validReplayActor(actor) {
 				return strictjson.ErrSyntax
 			}
 		}
