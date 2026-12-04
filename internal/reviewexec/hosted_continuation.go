@@ -252,7 +252,8 @@ func validateConfirmedHostedSettlement(ctx context.Context, tx *sql.Tx, a Attemp
 		return hostedSettlementUnavailable()
 	}
 	var revision int64
-	var reason, confirmedExternal, recorded, admittedAt string
+	var reason, confirmedExternal, recorded string
+	var admittedAt sql.NullString
 	// The first active transition must confirm this exact trigger; a later
 	// arbitrary active transition cannot repair an earlier unconfirmed action.
 	err = tx.QueryRowContext(ctx, `SELECT revision,reason,external_id,created_at,(SELECT created_at FROM review_execution_transitions WHERE attempt_id=? AND revision=2) FROM review_execution_transitions WHERE attempt_id=? AND state='active' ORDER BY revision LIMIT 1`, a.ID, a.ID).Scan(&revision, &reason, &confirmedExternal, &recorded, &admittedAt)
@@ -268,9 +269,9 @@ func validateConfirmedHostedSettlement(ctx context.Context, tx *sql.Tx, a Attemp
 		return hostedSettlementUnavailable()
 	}
 	at, valid := attemptRecordedTime(recorded)
-	created, createdOK := attemptRecordedTime(admittedAt)
+	created, createdOK := attemptRecordedTime(admittedAt.String)
 	current, currentOK := attemptRecordedTime(o.UpdatedAt)
-	if !valid || !createdOK || !currentOK || at.Before(created) || at.After(current) {
+	if !admittedAt.Valid || !valid || !createdOK || !currentOK || at.Before(created) || at.After(current) {
 		return hostedSettlementUnavailable()
 	}
 	return nil
@@ -298,7 +299,13 @@ func validateHostedContinuationObservations(ctx context.Context, tx *sql.Tx, a A
 			return hostedSettlementUnavailable()
 		}
 		if err := hostedObservationQueryBinding(ctx, tx, a, o, record.Input); err != nil {
-			return hostedSettlementUnavailable()
+			var missing *core.Error
+			if errors.Is(err, sql.ErrNoRows) || isWaitUnavailable(err) ||
+				isStoredUnavailable(err, storedHostedObservation) || isStoredUnavailable(err, storedHostedQuery) ||
+				errors.As(err, &missing) && missing.Code == "not_found" {
+				return hostedSettlementUnavailable()
+			}
+			return err
 		}
 		ordinary = ordinary || record.Input.Kind == ""
 	}

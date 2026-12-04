@@ -150,18 +150,30 @@ func readIntentLineage(ctx context.Context, q EvidenceQuery, project, successor 
 
 // ValidateIntentRebindingSnapshot checks durable lineage rather than trusting a copied deadline.
 func ValidateIntentRebindingSnapshot(ctx context.Context, q EvidenceQuery) error {
-	rows, err := q.QueryContext(ctx, `SELECT project_id,successor_operation_id FROM review_intent_rebindings UNION SELECT project_id,id FROM review_operations WHERE intent_predecessor_id IS NOT NULL`)
+	rows, err := q.QueryContext(ctx, `SELECT project_id,successor_operation_id FROM review_intent_rebindings
+		UNION SELECT project_id,id FROM review_operations WHERE intent_predecessor_id IS NOT NULL
+		UNION SELECT o.project_id,(SELECT l.successor_operation_id FROM review_intent_rebindings l
+			WHERE l.project_id=o.project_id AND l.predecessor_operation_id=o.id)
+		FROM review_operations o WHERE o.reason='source_superseded'`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var project, id string
+		var project string
+		var id sql.NullString
 		if err = rows.Scan(&project, &id); err != nil {
 			return err
 		}
-		if _, err = readIntentLineage(ctx, q, project, id); err != nil {
+		if !id.Valid {
+			return waitUnavailable()
+		}
+		lineage, err := readIntentLineage(ctx, q, project, id.String)
+		if err != nil {
 			return err
+		}
+		if lineage == nil {
+			return waitUnavailable()
 		}
 	}
 	return rows.Err()

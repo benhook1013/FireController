@@ -6,7 +6,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"github.com/benhook1013/FireController/internal/core"
+	"strings"
 	"testing"
 	"time"
 )
@@ -130,5 +133,96 @@ func TestRetainedHostedContinuationSnapshotChecksLegacyReleaseTime(t *testing.T)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestConfirmedHostedSettlementTypesMissingAdmission(t *testing.T) {
+	f, a, _ := hostedObservationFixture(t)
+	ctx := t.Context()
+	a, err := f.e.Advance(ctx, a.ProjectID, a.ID, a.Revision, "active", "trigger_recorded", "101")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	o, err := readOperationBase(ctx, tx, a.ProjectID, a.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateConfirmedHostedSettlement(ctx, tx, a, o); err != nil {
+		t.Fatalf("valid trigger refused: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM review_execution_transitions WHERE attempt_id=? AND revision=2`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	var failure *core.Error
+	if err := validateConfirmedHostedSettlement(ctx, tx, a, o); !errors.As(err, &failure) || failure.Code != "review_settlement_unavailable" {
+		t.Fatalf("missing admission got unclassified error: %v", err)
+	}
+}
+
+func TestHostedContinuationObservationsPreserveStorageFailure(t *testing.T) {
+	for _, absent := range []bool{true, false} {
+		t.Run(fmt.Sprint(absent), func(t *testing.T) {
+			f, a, _, input := queryObservationFixture(t)
+			ctx := t.Context()
+			if _, err := f.e.RecordHostedObservation(ctx, a.ProjectID, a.ID, input); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := f.store.DB().BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			o, err := readOperationBase(ctx, tx, a.ProjectID, a.OperationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			statement := "ALTER TABLE review_hosted_allowance_queries RENAME TO fixture_temporarily_unavailable"
+			if absent {
+				statement = "DELETE FROM review_hosted_allowance_queries"
+			}
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				t.Fatal(err)
+			}
+			err = validateHostedContinuationObservations(ctx, tx, a, o)
+			var failure *core.Error
+			unavailable := errors.As(err, &failure) && failure.Code == "review_settlement_unavailable"
+			if absent && !unavailable || !absent && (err == nil || unavailable || !strings.Contains(err.Error(), "no such table")) {
+				t.Fatalf("wrong classification: %v", err)
+			}
+		})
+	}
+}
+
+func TestDecisionHistoryExactFractionCutoffForReadAndPrune(t *testing.T) {
+	f := newAttemptFixture(t)
+	ctx := t.Context()
+	if err := f.store.EnsureSchema(ctx, "review_selection_decision_history", DecisionHistorySchemaStatements()); err != nil {
+		t.Fatal(err)
+	}
+	scope := f.scope(t, attemptProject, f.writer, false)
+	cutoff := time.Date(2026, 11, 1, 12, 0, 0, 100000000, time.UTC)
+	now := cutoff.Add(decisionHistoryDays * 24 * time.Hour)
+	for i, at := range []string{"2026-11-01T12:00:00.099999999Z", "2026-11-01T12:00:00.1Z", "2026-11-01T13:00:00.11+01:00", "2026-11-01T12:00:00.11Z"} {
+		if _, err := f.store.DB().ExecContext(ctx, `INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,?,?,?,?,?,?,1)`, scope.ProjectID, "hosted", "automatic_plan", fmt.Sprint(i), `{"phase":"automatic_plan","outcome":"unavailable","candidates":[]}`, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := f.e.readSelectionDecisionHistoryAt(ctx, scope, "hosted", 0, 10, now)
+	if err != nil || len(before.Items) != 3 || before.Items[2].LastSeenAt != "2026-11-01T12:00:00.1Z" {
+		t.Fatalf("incorrect chronological read: %+v %v", before.Items, err)
+	}
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return writeSelectionDecision(ctx, tx, scope.ProjectID, "hosted", SelectionDecision{Phase: "automatic_plan", Outcome: "unavailable"}, now)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM review_selection_decision_history WHERE project_id=? AND channel='hosted' AND last_seen_at!=?`, scope.ProjectID, now.Format(time.RFC3339Nano)).Scan(&count); err != nil || count != 3 {
+		t.Fatalf("incorrect chronological pruning: %d %v", count, err)
 	}
 }
