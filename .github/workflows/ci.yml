@@ -129,6 +129,9 @@ jobs:
       queue: max
       cancel-in-progress: false
     runs-on: ubuntu-latest
+    # A shard normally takes 11-19 minutes. Each lane is shared by every run in
+    # FIFO order, so a stuck shard must not hold its lane for hours.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       # Shared job lanes bound admission, including selector and publication.
