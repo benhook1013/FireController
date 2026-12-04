@@ -195,7 +195,13 @@ function PrivateApp() {
   const disconnecting = useRef(false);
   const [disconnectBusy, setDisconnectBusy] = useState(false);
   const [switchNotice, setSwitchNotice] = useState('');
-  useEffect(() => guardBrowserUpdate(() => Boolean(current.current?.actions.unresolved || switching.current || disconnecting.current)), []);
+  useEffect(
+    () =>
+      guardBrowserUpdate(() =>
+        Boolean(current.current?.actions.unresolved || switching.current || disconnecting.current),
+      ),
+    [],
+  );
   useEffect(() => {
     notifyBrowserUpdateSafety();
   }, [switchBusy, disconnectBusy]);
@@ -773,8 +779,13 @@ function PrivateApp() {
   }
   async function disconnect() {
     const live = current.current;
-    if (!live || disconnecting.current || switching.current ||
-      (live.actions.unresolved > 0 && !window.confirm(discardActionWarning))) return;
+    if (
+      !live ||
+      disconnecting.current ||
+      switching.current ||
+      (live.actions.unresolved > 0 && !window.confirm(discardActionWarning))
+    )
+      return;
     disconnecting.current = true;
     setDisconnectBusy(true);
     setSwitchNotice('');
