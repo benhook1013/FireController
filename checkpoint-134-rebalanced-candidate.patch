@@ -39,8 +39,20 @@ index 6d9eead..ad8ab7f 100644
  		{"missing-proof", `DROP TRIGGER review_comparison_proofs_retain; DELETE FROM review_comparison_proofs; ` + retain, false},
  		// Finalization also records summary delivery. Remove its dependent
  		// journal so this still tests missing native proof with valid FKs,
+diff --git a/internal/backup/history_inventory_test.go b/internal/backup/history_inventory_test.go
+index 35bd3a2..d8dc3fe 100644
+--- a/internal/backup/history_inventory_test.go
++++ b/internal/backup/history_inventory_test.go
+@@ -174,6 +174,7 @@ func TestHistoryInventoryLegacyVersionsRejectViews(t *testing.T) {
+ func historyInventorySeedPull(t *testing.T, store *core.Store) {
+ 	t.Helper()
+ 	if _, err := store.DB().Exec(`INSERT INTO projects VALUES('history-private','Private sentinel',701,'owner/history');
++ INSERT INTO project_handles(project_id,handle) VALUES('history-private','private-sentinel');
+  INSERT INTO review_snapshots VALUES('history-private','review_snapshot_11111111111111111111111111111111',1,701,'synthetic-import','','','');
+  INSERT INTO review_workspace VALUES('history-private',1,'review_snapshot_11111111111111111111111111111111');
+  INSERT INTO review_pull_versions VALUES('history-private',7,1,'Retained merged PR','merged','','main','','success','mergeable',1,0,0,'[]','[]','{}');
 diff --git a/internal/backup/inventory.go b/internal/backup/inventory.go
-index 5915d4b..95f01f3 100644
+index 5915d4b..66cf9ff 100644
 --- a/internal/backup/inventory.go
 +++ b/internal/backup/inventory.go
 @@ -13,6 +13,8 @@ import (
@@ -78,7 +90,7 @@ index 5915d4b..95f01f3 100644
  		return nil, invalid()
  	}
  	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 129`)
-@@ -585,7 +588,35 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
+@@ -585,7 +588,38 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
  	if err != nil {
  		return nil, invalid()
  	}
@@ -106,6 +118,9 @@ index 5915d4b..95f01f3 100644
 +		if err := db.QueryRowContext(ctx, `SELECT
 +			EXISTS(SELECT 1 FROM connector_credentials b JOIN credentials c ON c.id=b.credential_id WHERE c.is_admin<>0)
 +			OR EXISTS(SELECT 1 FROM connector_credentials GROUP BY credential_id HAVING count(*)>?)`, core.MaxConnectorProjects).Scan(&invalidBindings); err != nil || invalidBindings {
++			if contextErr := checkContext(ctx); contextErr != nil {
++				return nil, contextErr
++			}
 +			return nil, invalid()
 +		}
 +		// This table has just been checked against the exact versioned DDL.
@@ -115,7 +130,7 @@ index 5915d4b..95f01f3 100644
  		return nil, err
  	}
  	if err = validateHistoryViews(ctx, db, versions["reviews"]); err != nil {
-@@ -709,10 +740,13 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
+@@ -709,10 +743,13 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
  		receiptPK := map[string]int{}
  		if name == "receipts" {
  			keys := []string{"principal_id", "project_id", "operation", "target", "key"}
@@ -130,7 +145,7 @@ index 5915d4b..95f01f3 100644
  			for i, key := range keys {
  				receiptPK[key] = i + 1
  			}
-@@ -762,9 +796,15 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
+@@ -762,9 +799,15 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
  				columnRows.Close()
  				return nil, invalid()
  			}
@@ -149,7 +164,7 @@ index 5915d4b..95f01f3 100644
  			}
  			if name == "restore_history" && !recoveryHistoryColumn(col, kind, notnull, pk, hidden, defaultValue) {
  				columnRows.Close()
-@@ -850,7 +890,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
+@@ -850,7 +893,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
  			}
  		}
  	}
@@ -158,7 +173,7 @@ index 5915d4b..95f01f3 100644
  		var empty int
  		err = db.QueryRowContext(ctx, `SELECT 1 FROM receipts WHERE instance_id='' LIMIT 1`).Scan(&empty)
  		if !errors.Is(err, sql.ErrNoRows) {
-@@ -1210,7 +1250,7 @@ func validateObservationReferences(ctx context.Context, db sqlReader, refs map[s
+@@ -1210,7 +1253,7 @@ func validateObservationReferences(ctx context.Context, db sqlReader, refs map[s
  // Historical reviews and the two native derived domains own exact triggers.
  // Exact text and table binding are required; inspection never executes custom
  // trigger programs, and restore must reject them before rotating credentials.
@@ -167,7 +182,7 @@ index 5915d4b..95f01f3 100644
  	expected := map[string]string{}
  	expectedTables := map[string]string{}
  	if reviewVersion >= 2 && reviewVersion <= 3 {
-@@ -1220,7 +1260,7 @@ func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparis
+@@ -1220,7 +1263,7 @@ func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparis
  			expectedTables[name] = "review_runs"
  		}
  	}
@@ -176,7 +191,7 @@ index 5915d4b..95f01f3 100644
  	if comparisonVersion > 0 {
  		nativeDefinitions = append(nativeDefinitions, reviewexec.ComparisonSchemaSQL()...)
  	}
-@@ -1320,6 +1360,7 @@ var canonicalForeignKeys = map[string][]foreignKey{
+@@ -1320,6 +1363,7 @@ var canonicalForeignKeys = map[string][]foreignKey{
  	"job_checklists":                    {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
  	"job_checklist_history":             {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
  	"restore_history":                   {},
@@ -184,14 +199,40 @@ index 5915d4b..95f01f3 100644
  	"workers":                           {canonicalFK("projects", "project_id", "id", "NO ACTION")},
  	"worker_retirements":                {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
  	"grants":                            {canonicalFK("credentials", "credential_id", "id", "NO ACTION"), canonicalFK("projects", "project_id", "id", "NO ACTION")},
-@@ -1718,3 +1759,45 @@ func validateCLIExhaustionArtifact(ctx context.Context, root string, a Artifact)
+@@ -1548,6 +1592,9 @@ func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected m
+ 	}
+ 	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE (type='table' OR (type='index' AND sql IS NOT NULL)) AND tbl_name IN (`+strings.Join(placeholders, ",")+`) LIMIT `+strconv.Itoa(len(expected)+1), args...)
+ 	if err != nil {
++		if contextErr := checkContext(ctx); contextErr != nil {
++			return contextErr
++		}
+ 		return invalid()
+ 	}
+ 	defer rows.Close()
+@@ -1564,6 +1611,9 @@ func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected m
+ 		}
+ 		seen[name] = true
+ 	}
++	if contextErr := checkContext(ctx); contextErr != nil {
++		return contextErr
++	}
+ 	if rows.Err() != nil || len(seen) != len(expected) {
+ 		return invalid()
+ 	}
+@@ -1718,3 +1768,51 @@ func validateCLIExhaustionArtifact(ctx context.Context, root string, a Artifact)
  	}
  	return checkContext(ctx)
  }
 +
 +const projectHandleDDL = `CREATE TABLE project_handles(project_id TEXT PRIMARY KEY REFERENCES projects(id),handle TEXT NOT NULL UNIQUE CHECK(length(handle) BETWEEN 1 AND 63 AND handle=lower(handle) AND handle NOT GLOB '*[^a-z0-9-]*' AND substr(handle,1,1)<>'-' AND substr(handle,-1,1)<>'-'))`
 +
-+func validateProjectHandleRows(ctx context.Context, db sqlReader, publications bool) error {
++func validateProjectHandleRows(ctx context.Context, db sqlReader, publications bool) (resultErr error) {
++	defer func() {
++		if contextErr := checkContext(ctx); contextErr != nil {
++			resultErr = contextErr
++		}
++	}()
++
 +	var bad int
 +	err := db.QueryRowContext(ctx, `SELECT 1 FROM projects p LEFT JOIN project_handles h ON h.project_id=p.id WHERE h.project_id IS NULL LIMIT 1`).Scan(&bad)
 +	if !errors.Is(err, sql.ErrNoRows) {
