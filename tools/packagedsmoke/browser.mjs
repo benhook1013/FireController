@@ -16,7 +16,7 @@ const need = (value) => { if (!value) throw new Error('assertion'); };
 // The ordinary delayed target read proves lock custody through UI handoff.
 async function proveSharedCookieSwitch(browser, daemonOrigin) {
   const projects = ['project_one', 'project_two', 'project_three'].map((id, i) => ({
-    id, handle: id, name: ['Project one', 'Project two', 'Project three'][i],
+    id, handle: id, name: ['Shared project', 'Shared project', 'Project three'][i],
   }));
   const cssTypes = { css: 'text/css', js: 'application/javascript', svg: 'image/svg+xml' };
   const sessions = new Map();
@@ -25,6 +25,7 @@ async function proveSharedCookieSwitch(browser, daemonOrigin) {
   let releaseFirst;
   const held = new Promise(resolve => { releaseFirst = resolve; });
   let firstPresentation = false;
+  let denyTarget = false;
   const originServer = createServer((req, res) => {
     handle(req, res).catch(() => {
       if (!res.headersSent) res.writeHead(500);
@@ -94,6 +95,7 @@ async function proveSharedCookieSwitch(browser, daemonOrigin) {
       return json({ session_id: selected, logged_out: true });
     }
     if (rest === 'presentation') {
+      if (id === 'project_three' && denyTarget) return json({error:{code:'forbidden'}}, 403);
       if (id === 'project_two') { firstPresentation = true; await held; }
       return json({ presentation: { project_id: id, revision: 0, name: item.name, brand_name: 'FireController', tagline: 'Project workspace', headings: {}, theme: {}, updated_at: '' }, event_cursor: 'event_cursor' });
     }
@@ -142,7 +144,41 @@ async function proveSharedCookieSwitch(browser, daemonOrigin) {
       ['switch', a, 'project_two'], ['cleanup', a], ['switch', b, 'project_three'], ['cleanup', b],
     ]);
     const selectors = [await binding(first), await binding(second)].map(selector => 'test_' + selector).sort();
-    assert.deepEqual((await context.cookies()).filter(cookie => cookie.name.startsWith('test_')).map(cookie => cookie.name).sort(), selectors);
+    await expect.poll(async () => (await context.cookies()).filter(cookie => cookie.name.startsWith('test_')).map(cookie => cookie.name).sort()).toEqual(selectors);
+
+    await first.bringToFront();
+    const chooser = first.getByRole('combobox', { name: 'Switch project' });
+    await expect(chooser.locator('option[value=project_one]')).toHaveText('Shared project · project_one');
+    await expect(chooser.locator('option[value=project_two]')).toHaveText('Shared project · project_two');
+    denyTarget = true;
+    const sourceSelector = await binding(first);
+    await chooser.selectOption('project_three');
+    await expect(first.getByText('The target project is unavailable. Your current project is still open.')).toBeVisible();
+    await expect(first).toHaveURL(origin + '/projects/project_two');
+    assert.equal(await binding(first), sourceSelector);
+    await expect.poll(async () => (await context.cookies()).filter(cookie => cookie.name.startsWith('test_')).map(cookie => cookie.name).sort()).toEqual(selectors);
+    denyTarget = false;
+
+    // Force the lock's admission timeout without waiting in wall-clock time.
+    // The tab must retain its selector and offer retry rather than claiming logout.
+    await second.evaluate(() => {
+      void navigator.locks.request('firecontroller:browser-session-cookie', () => new Promise(resolve => {
+        globalThis.releaseTestLogoutLease = resolve;
+      }));
+    });
+    await expect.poll(() => second.evaluate(() => typeof globalThis.releaseTestLogoutLease)).toBe('function');
+    await first.clock.install();
+    await first.getByRole('button', {name:'Disconnect',exact:true}).click();
+    await expect.poll(() => first.evaluate(async () => (await navigator.locks.query()).pending?.length)).toBe(1);
+    await first.clock.fastForward(11000);
+    await expect(first.getByText('Sign-out could not be confirmed. Try Disconnect again.')).toBeVisible();
+    await expect(first).toHaveURL(origin + '/projects/project_two');
+    assert.equal(await binding(first), sourceSelector);
+    assert((await context.cookies()).some(cookie => cookie.name === 'test_' + sourceSelector));
+    await second.evaluate(() => globalThis.releaseTestLogoutLease());
+    await first.getByRole('button', {name:'Disconnect',exact:true}).click();
+    await expect(first).toHaveURL(origin + '/');
+    await expect.poll(async () => (await context.cookies()).some(cookie => cookie.name === 'test_' + sourceSelector)).toBe(false);
   } finally {
     releaseFirst();
     try {

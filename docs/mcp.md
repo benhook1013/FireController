@@ -125,7 +125,7 @@ Startup validates configuration without opening the credential or contacting the
 | `review_checkpoint_recover` | Required idempotency_key/publication_id/expected_revision; optional retry_unposted (default false) and wait_seconds. Observation-only recovery by default; uncertain posts are never blindly repeated. |
 | `review_source_readiness` | Required pull_number; compact retained observations evaluated with current local policy, without provider work or merge authorization. |
 | `jobs_create` | Required idempotency_key/title; optional brief/worker_id/status; compact job receipt. |
-| `job_update` | Required job_id/expected_revision/idempotency_key and at least one of title, brief, worker_id, status or progress. Progress may include summary, next, blocker and evidence. One guarded atomic update and compact receipt. |
+| `job_update` | Required job_id/expected_revision/idempotency_key and at least one of title, brief, worker_id, status, blocked_by or progress. Progress may include summary, next, blocker and evidence. One guarded atomic update and compact receipt. |
 | `worker_pause_replace` | Required idempotency_key/expected_revision/paused/reason; guarded bound-worker pause, with empty reason required for resume. |
 | `job_primary_replace` | Required idempotency_key/expected_revision/job_id; bound worker’s guarded focus replacement, empty job ID clears. |
 | `job_checklist_replace` | Required idempotency_key/job_id/expected_job_revision/expected_revision/items; guarded ordered replacement and compact changed/unchanged receipt. |

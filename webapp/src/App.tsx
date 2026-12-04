@@ -49,6 +49,8 @@ function PrivateApp() {
   const pending = useRef<{ api: Api; controller: AbortController; projectId: string; routeKey: string } | null>(null);
   const switching = useRef<{ controller: AbortController; routeKey: string } | null>(null);
   const [switchBusy, setSwitchBusy] = useState(false);
+  const disconnecting = useRef(false);
+  const [disconnectBusy, setDisconnectBusy] = useState(false);
   const [switchNotice, setSwitchNotice] = useState('');
   const saved = useRef<BrowserSessionBinding | null>(null);
   const [resumable, setResumable] = useState<BrowserSessionBinding | null>(null);
@@ -58,12 +60,14 @@ function PrivateApp() {
   const [appearance, setAppearance] = useState<Presentation>();
   const [metadataStatus, setMetadataStatus] = useState<LiveStatus>('connecting');
   const [metadataRetry, setMetadataRetry] = useState<{ lifetime: AbortController; attempt: number }>();
-  const clear = useCallback((message = '') => {
+  const clear = useCallback((message = '', revoke = true) => {
     switching.current?.controller.abort();
     switching.current = null; setSwitchBusy(false); setSwitchNotice('');
     const expiring = current.current?.api;
-    if (expiring) void expiring.endBrowserSession().catch(() => {});
-    else if (saved.current) expireBinding(saved.current);
+    if (revoke) {
+      if (expiring) void expiring.endBrowserSession().catch(() => {});
+      else if (saved.current) expireBinding(saved.current);
+    }
     clearBrowserSession(); saved.current = null; setResumable(null);
     pending.current?.controller.abort(); pending.current?.api.close(); pending.current = null;
     const old = current.current;
@@ -154,7 +158,7 @@ function PrivateApp() {
   }
   async function switchProject(target: string) {
     const old = current.current;
-    if (!old || pending.current || switching.current || old.project.id === target ||
+    if (!old || pending.current || switching.current || disconnecting.current || old.project.id === target ||
         !old.api.browserSession?.projects?.some(project => project.id === target)) return;
     if (old.actions.unresolved || document.visibilityState !== 'visible') {
       setSwitchNotice('Resolve pending actions before switching projects.');
@@ -215,10 +219,34 @@ function PrivateApp() {
         }
       });
     } catch (error) {
-      if (active()) setSwitchNotice(errorText(error));
+      if (active()) setSwitchNotice(terminal(error)
+        ? 'The target project is unavailable. Your current project is still open.'
+        : errorText(error));
     } finally {
       if (current.current?.api !== api) { controller.abort(); api.close(); }
       if (switching.current === attempt) { switching.current = null; setSwitchBusy(false); }
+    }
+  }
+  async function disconnectProject() {
+    const live = current.current;
+    if (!live || disconnecting.current || switching.current) return;
+    if (live.actions.unresolved > 0 && !window.confirm(discardActionWarning)) return;
+    disconnecting.current = true;
+    setDisconnectBusy(true);
+    setSwitchNotice('');
+    try {
+      await live.api.endBrowserSession();
+      if (current.current?.api === live.api) {
+        clear('', false);
+        navigate('/');
+      }
+    } catch {
+      if (current.current?.api === live.api) {
+        setSwitchNotice('Sign-out could not be confirmed. Try Disconnect again.');
+      }
+    } finally {
+      disconnecting.current = false;
+      setDisconnectBusy(false);
     }
   }
   function selectWorker(worker: Worker) {
@@ -277,11 +305,11 @@ function PrivateApp() {
   useLayoutEffect(() => { applyPresentationRoot(document.documentElement, document, visibleAppearance); }, [visibleAppearance]);
   return <PresentationContext.Provider value={visibleAppearance}>
     <header className="mast"><div className="mast-inner"><Link className="brand" to={connected ? `/projects/${encodeURIComponent(session.project.id)}` : '/'}><Flame />{visibleAppearance?.brand_name ?? 'FireController'}</Link><span className="mast-label">{visibleAppearance?.tagline ?? 'Project workspace'}</span>
-      {connected && projects.length > 1 && <label>Project <select aria-label="Switch project" value={session.project.id} disabled={switchBusy} onChange={event => void switchProject(event.target.value)}>
-        {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+      {connected && projects.length > 1 && <label>Project <select aria-label="Switch project" value={session.project.id} disabled={switchBusy || disconnectBusy} onChange={event => void switchProject(event.target.value)}>
+        {projects.map(project => <option key={project.id} value={project.id}>{projects.some(other => other.id !== project.id && other.name === project.name) ? `${project.name} · ${project.handle}` : project.name}</option>)}
       </select></label>}</div></header>
     {switchNotice && <p className="notice" role="alert">{switchNotice}</p>}
-    {connected ? <div inert={switchBusy}><Workspace key={session.nonce} session={session} metadataStatus={metadataStatus} reconnectProjectUpdates={reconnectProjectUpdates} selectWorker={selectWorker} disconnect={() => { if (session.actions.unresolved > 0 && !window.confirm(discardActionWarning)) return; clear(); navigate('/'); }} fail={error => { if (terminal(error)) clear(errorText(error)); }} /></div>
+    {connected ? <div inert={switchBusy || disconnectBusy}><Workspace key={session.nonce} session={session} metadataStatus={metadataStatus} reconnectProjectUpdates={reconnectProjectUpdates} selectWorker={selectWorker} disconnect={() => void disconnectProject()} fail={error => { if (terminal(error)) clear(errorText(error)); }} /></div>
       : <Connect key={routeProject ?? 'root'} projectId={routeProject ?? ''} busy={connecting} notice={notice} onConnect={(project, token, allowWrites, allowProjectSwitching) => void connect(project, token, undefined, allowWrites, allowProjectSwitching)} reconnect={resumable ? () => setReconnect(value => value + 1) : undefined} cancel={() => clear('Connection cancelled.')} />}
     <footer className="footer"><span className="attribution">Powered by <a href="https://github.com/benhook1013/FireController" target="_blank" rel="noreferrer noopener">FireController</a></span></footer>
   </PresentationContext.Provider>;
