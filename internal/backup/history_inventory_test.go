@@ -35,8 +35,8 @@ func historyInventoryFixture(t *testing.T) (*core.Store, string) {
 		t.Fatal(err)
 	}
 	var version string
-	if err = store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "11" {
-		t.Fatal("owning startup must install reviews v11", version, err)
+	if err = store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "14" {
+		t.Fatal("owning startup must install reviews v14", version, err)
 	}
 	return store, dir
 }
@@ -45,7 +45,7 @@ func TestHistoryInventoryV6CanonicalEmptySchemaIsReadOnly(t *testing.T) {
 	store, dir := historyInventoryFixture(t)
 	before := backupRows(t, store.DB())
 	versions, err := validateSchema(t.Context(), store.DB(), false)
-	if err != nil || versions["reviews"] != 11 {
+	if err != nil || versions["reviews"] != 14 {
 		t.Fatal("canonical v6 refused", versions, err)
 	}
 	// The five/six-column groups are checked independently of exact DDL too.
@@ -97,7 +97,7 @@ func TestHistoryInventoryV6RehashedSchemaViewsAndIndexesRefused(t *testing.T) {
 		{"wrong-run-order-index", `DROP INDEX review_current_run_order_eligible; CREATE INDEX review_current_run_order_eligible ON review_current_run_order(project_id,pull_number,channel,run_order ASC) WHERE outcome='completed' AND finalized=1`},
 		{"wrong-run-order-predicate", `DROP INDEX review_current_run_order_eligible; CREATE INDEX review_current_run_order_eligible ON review_current_run_order(project_id,pull_number,channel,run_order DESC) WHERE outcome='completed'`},
 		{"wrong-version", `UPDATE metadata SET value='3' WHERE key='schema:reviews'`},
-		{"future-version", `UPDATE metadata SET value='13' WHERE key='schema:reviews'`},
+		{"future-version", `UPDATE metadata SET value='15' WHERE key='schema:reviews'`},
 	}
 	for _, test := range []struct{ name, table, old, new string }{
 		{"missing-order-check", "review_current_pulls", "CHECK (position >= 0)", "CHECK (position >= -1)"},
@@ -177,7 +177,7 @@ func historyInventorySeedPull(t *testing.T, store *core.Store) {
  INSERT INTO project_handles(project_id,handle) VALUES('history-private','private-sentinel');
  INSERT INTO review_snapshots VALUES('history-private','review_snapshot_11111111111111111111111111111111',1,701,'synthetic-import','','','');
  INSERT INTO review_workspace VALUES('history-private',1,'review_snapshot_11111111111111111111111111111111');
- INSERT INTO review_pull_versions VALUES('history-private',7,1,'Retained merged PR','merged','','main','','success','mergeable',1,0,0,'[]','[]','{}');
+ INSERT INTO review_pull_versions(project_id,number,version_revision,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json) VALUES('history-private',7,1,'Retained merged PR','merged','','main','','success','mergeable',1,0,0,'[]','[]','{}');
  INSERT INTO review_pull_memberships VALUES('history-private',7,1,NULL,1,0);
  INSERT INTO review_current_pulls VALUES('history-private',7,1,0);
  INSERT INTO review_current_totals(project_id,pull_number,run_count,attempt_count,incomplete_run_count) VALUES('history-private',7,0,0,0)`); err != nil {
@@ -546,6 +546,8 @@ func TestHistoryInventoryV4ThroughV9RemainSupportedWithoutFutureMetadata(t *test
 	for _, version := range []int{4, 5, 6, 7, 8, 9} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			f := historyInventoryRunOrderFixture(t)
+			reconstructReviewVersionElevenForFixture(t, f.store)
+
 			if _, err := f.store.DB().Exec(`DROP INDEX review_run_versions_external_source; DROP TABLE review_hosted_discovery_state`); err != nil {
 				t.Fatal(err)
 			}
@@ -662,7 +664,7 @@ func TestHistoryInventoryV6RehashedCurrentRunOrderDamageRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			versions, err := validateSchema(t.Context(), db, false)
-			if err != nil || versions["reviews"] != 11 {
+			if err != nil || versions["reviews"] != 14 {
 				t.Fatal("logical fixture changed canonical physical layout", versions, err)
 			}
 			fk, err := db.QueryContext(t.Context(), `PRAGMA foreign_key_check`)
@@ -905,6 +907,97 @@ func removeChannelRunCountsForLegacyFixture(t *testing.T, store *core.Store) {
 	for _, name := range []string{"hosted_run_count", "cli_run_count", "subagent_run_count", "manual_run_count"} {
 		if _, err := store.DB().Exec(`ALTER TABLE review_current_totals DROP COLUMN ` + name); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func removeFindingTextsForLegacyFixture(t *testing.T, store *core.Store) {
+	t.Helper()
+	// The independently versioned activity projection depends on reviews
+	// schema fourteen. Reconstructed predecessors never had it; leave no
+	// future derived tables or stamp behind after downgrading this fixture.
+	if _, err := store.DB().Exec(`DROP TABLE IF EXISTS review_activity_current;
+		DROP TABLE IF EXISTS review_activity_undated;
+		DELETE FROM metadata WHERE key=?`, "schema:"+reviews.ActivityIndexDomain); err != nil {
+		t.Fatal("remove future activity projection from legacy fixture", err)
+	}
+	var split int
+	if err := store.DB().QueryRow("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='review_finding_texts'").Scan(&split); err != nil {
+		t.Fatal(err)
+	}
+	if split == 0 {
+		return
+	}
+	var legacy string
+	for _, statement := range reviews.HistorySchemaSQLV13() {
+		if strings.HasPrefix(statement, "CREATE TABLE review_finding_versions ") {
+			legacy = statement
+		}
+	}
+	for _, statement := range []string{`DROP VIEW review_findings`, `ALTER TABLE review_finding_versions RENAME TO split_review_finding_versions`, legacy,
+		`INSERT INTO review_finding_versions(project_id,run_id,run_version_revision,pull_number,position,source_finding_id,title,detail,severity,disposition,decision_reason,actor,decided_at,fix_sha,proof_note,resolved_at,route_json,operational_proof_json)
+ SELECT f.project_id,f.run_id,f.run_version_revision,f.pull_number,f.position,f.source_finding_id,t.title,t.detail,t.severity,f.disposition,f.decision_reason,f.actor,f.decided_at,f.fix_sha,f.proof_note,f.resolved_at,f.route_json,f.operational_proof_json
+ FROM split_review_finding_versions f JOIN review_finding_texts t ON t.project_id=f.project_id AND t.run_id=f.run_id AND t.source_finding_id=f.source_finding_id AND t.text_revision=f.text_revision ORDER BY f.rowid`,
+		`DROP TABLE split_review_finding_versions`, `DROP TABLE review_finding_texts`, reviews.HistoryReadViewSQLV13()["review_findings"]} {
+		if _, err := store.DB().Exec(statement); err != nil {
+			t.Fatal("finding text legacy fixture", err)
+		}
+	}
+}
+
+func removeOperationalProofForLegacyFixture(t *testing.T, store *core.Store) {
+	t.Helper()
+	removeFindingTextsForLegacyFixture(t, store)
+	var columns int
+	if err := store.DB().QueryRow("SELECT count(*) FROM pragma_table_info('review_finding_versions') WHERE name='operational_proof_json'").Scan(&columns); err != nil {
+		t.Fatal(err)
+	}
+	if columns == 0 {
+		return
+	}
+	for _, stmt := range []string{`DROP VIEW review_findings`, `ALTER TABLE review_finding_versions DROP COLUMN operational_proof_json`, reviews.HistoryReadViewSQLV12()["review_findings"]} {
+		if _, err := store.DB().Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func reconstructReviewVersionElevenForFixture(t *testing.T, store *core.Store) {
+	t.Helper()
+	removeOperationalProofForLegacyFixture(t, store)
+	for _, q := range []string{`DROP VIEW review_pulls`, `ALTER TABLE review_pull_versions DROP COLUMN delivery_selected`, reviews.HistoryReadViewSQLV10()["review_pulls"],
+		`DROP TABLE IF EXISTS review_activity_current; DROP TABLE IF EXISTS review_activity_undated; DROP TABLE IF EXISTS review_pr_followers; DROP TABLE IF EXISTS review_hosted_request_times`,
+		`DELETE FROM metadata WHERE key IN ('schema:review_activity_index','schema:review_pr_followers','schema:review_notifications','schema:review_hosted_request_times','schema:review_retention_indexes')`} {
+		if _, err := store.DB().Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ddl := range reviews.SnapshotReferenceIndexSchemaSQL() {
+		fields := strings.Fields(ddl)
+		if len(fields) < 3 || fields[0] != "CREATE" || fields[1] != "INDEX" {
+			t.Fatal("unexpected index DDL", ddl)
+		}
+		if _, err := store.DB().Exec("DROP INDEX " + fields[2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestSignedReviewBackupRequiresIndexedProjectionRevision(t *testing.T) {
+	f := historyInventoryRunOrderFixture(t)
+	ctx := t.Context()
+	if err := reviews.EnsureActiveQueueProjectionSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("canonical indexed projection refused", err)
+	}
+	for _, statement := range []string{`DROP INDEX review_active_queue_snapshot_revision`, `UPDATE review_active_queue_snapshots SET snapshot_revision=snapshot_revision+1`} {
+		candidate := restoreBundle(t, f)
+		mutateBundleSQL(t, candidate.Path, statement)
+		if _, err := Inspect(ctx, candidate.Path); err == nil {
+			t.Fatal("accepted noncanonical projection revision", statement)
 		}
 	}
 }

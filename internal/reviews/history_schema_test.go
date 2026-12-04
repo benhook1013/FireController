@@ -2,6 +2,7 @@ package reviews
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -32,9 +33,9 @@ func historyPhysicalFixture(t *testing.T) *apiFixture {
 		t.Fatal(err)
 	}
 	for _, number := range []int{1, 2} {
-		historyPhysicalExec(t, f, `INSERT INTO review_pull_versions VALUES(?,?,1,'Retained','','','','','','',1,0,0,'[]','[]','{}')`, f.project, number)
+		historyPhysicalExec(t, f, `INSERT INTO review_pull_versions VALUES(?,?,1,'Retained','','','','','','',1,0,0,'[]','[]','{}',1)`, f.project, number)
 	}
-	historyPhysicalExec(t, f, `INSERT INTO review_pull_versions VALUES(?,1,3,'Changed','','','','','','',1,0,0,'[]','[]','{}')`, f.project)
+	historyPhysicalExec(t, f, `INSERT INTO review_pull_versions VALUES(?,1,3,'Changed','','','','','','',1,0,0,'[]','[]','{}',1)`, f.project)
 	for _, run := range []struct {
 		id, source    string
 		version, pull int
@@ -56,7 +57,8 @@ func historyPhysicalFixture(t *testing.T) *apiFixture {
 		if version == 3 {
 			pull = 2
 		}
-		historyPhysicalExec(t, f, `INSERT INTO review_finding_versions VALUES(?,'run-one',?,?,0,'finding-one','Title',?,'medium','accepted','','','','','','','null')`, f.project, version, pull, fmt.Sprintf("Detail at version %d", version))
+		historyPhysicalExec(t, f, `INSERT INTO review_finding_texts VALUES(?,'run-one','finding-one',?,'Title',?,'medium')`, f.project, version, fmt.Sprintf("Detail at version %d", version))
+		historyPhysicalExec(t, f, `INSERT INTO review_finding_versions VALUES(?,'run-one',?,?,0,'finding-one',?,'accepted','','','','','','','null','null')`, f.project, version, pull, version)
 	}
 	return f
 }
@@ -94,7 +96,7 @@ func TestHistoryPhysicalSchemaExactVersionsAndHistoricalMembership(t *testing.T)
 	f := historyPhysicalFixture(t)
 	historyPhysicalMemberships(t, f)
 	var schema string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&schema); err != nil || schema != "11" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&schema); err != nil || schema != "14" {
 		t.Fatal("physical declarations changed legacy schema version", schema, err)
 	}
 	var tables int
@@ -131,7 +133,7 @@ func TestHistoryPhysicalSchemaExactVersionsAndHistoricalMembership(t *testing.T)
 		detail        string
 	}{{1, 1, "Detail at version 1"}, {3, 2, "Detail at version 3"}} {
 		var detail string
-		err := f.store.DB().QueryRow(`SELECT f.detail FROM review_run_versions r JOIN review_finding_versions f ON f.project_id=r.project_id AND f.run_id=r.id AND f.run_version_revision=r.version_revision AND f.pull_number=r.pull_number WHERE r.project_id=? AND r.id='run-one' AND r.version_revision=? AND r.pull_number=?`, f.project, test.version, test.pull).Scan(&detail)
+		err := f.store.DB().QueryRow(`SELECT t.detail FROM review_run_versions r JOIN review_finding_versions f ON f.project_id=r.project_id AND f.run_id=r.id AND f.run_version_revision=r.version_revision AND f.pull_number=r.pull_number`+historyFindingTextJoin+` WHERE r.project_id=? AND r.id='run-one' AND r.version_revision=? AND r.pull_number=?`, f.project, test.version, test.pull).Scan(&detail)
 		if err != nil || detail != test.detail {
 			t.Fatal("exact historical finding version lost", detail, err)
 		}
@@ -152,7 +154,7 @@ func TestHistoryPhysicalSchemaRejectsForeignAndFutureReferences(t *testing.T) {
 		name, sql string
 		args      []any
 	}{
-		{"version-owner-project", `INSERT INTO review_pull_versions SELECT 'history-other',number,version_revision,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json FROM review_pull_versions WHERE project_id=? AND number=1 AND version_revision=1`, []any{f.project}},
+		{"version-owner-project", `INSERT INTO review_pull_versions SELECT 'history-other',number,version_revision,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json,delivery_selected FROM review_pull_versions WHERE project_id=? AND number=1 AND version_revision=1`, []any{f.project}},
 		{"version-owning-snapshot", `INSERT INTO review_retired_versions VALUES(?,10,9,'defunct')`, []any{f.project}},
 		{"finding-owner-pr", `UPDATE review_finding_versions SET pull_number=2 WHERE project_id=? AND run_id='run-one' AND run_version_revision=1`, []any{f.project}},
 		{"finding-exact-version", `UPDATE review_finding_versions SET run_version_revision=2 WHERE project_id=? AND run_id='run-one' AND run_version_revision=1`, []any{f.project}},
@@ -332,6 +334,125 @@ func TestHistoryPhysicalSchemaPageIndexes(t *testing.T) {
 			plan := strings.Join(details, "\n")
 			if !strings.Contains(plan, "USING INDEX") && !strings.Contains(plan, "USING COVERING INDEX") || strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "SCAN ") {
 				t.Fatalf("page lacks indexed ordered access: %s", plan)
+			}
+		})
+	}
+}
+
+func TestReviewSnapshotReferenceIndexes(t *testing.T) {
+	type probe struct {
+		table, column, index string
+	}
+	var probes []probe
+	for _, prefix := range []string{"pull", "run", "attempt", "retired"} {
+		versions := "review_" + prefix + "_versions"
+		memberships := "review_" + prefix + "_memberships"
+		probes = append(probes,
+			probe{versions, "version_revision", versions + "_snapshot"},
+			probe{memberships, "start_revision", memberships + "_snapshot_start"},
+			probe{memberships, "end_revision", memberships + "_snapshot_end"},
+		)
+	}
+
+	for _, existing := range []bool{false, true} {
+		name := "fresh"
+		if existing {
+			name = "existing-v13"
+		}
+		t.Run(name, func(t *testing.T) {
+			var f *apiFixture
+			retained := map[string]historyMigrationWire{}
+			if existing {
+				// Build the genuine pre-index v13 migration sequence with retained
+				// versions and closed/open intervals, rather than rewind a stamp.
+				f = lineageFixture(t, "integrated13")
+				if err := EnsureNotificationSchema(t.Context(), f.store); err != nil {
+					t.Fatal(err)
+				}
+				var count int
+				if err := f.store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM metadata WHERE key='schema:review_retention_indexes'`).Scan(&count); err != nil || count != 0 {
+					t.Fatal("pre-index fixture already has the additive domain", count, err)
+				}
+				for _, p := range probes {
+					if err := f.store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM sqlite_schema WHERE type='index' AND name=?`, p.index).Scan(&count); err != nil || count != 0 {
+						t.Fatal("pre-index fixture already has index", p.index, count, err)
+					}
+				}
+				for _, route := range []string{
+					"/queue?limit=1",
+					"/pulls/7?snapshot=legacy-one",
+					"/pulls/8?snapshot=legacy-four",
+					"/pulls/7?snapshot=legacy-nine",
+					"/runs/" + runOpaqueID(f.project, "producer-a", "shared-run") + "?snapshot=legacy-one",
+				} {
+					wire := historyMigrationRead(t, f, route)
+					if wire.Status != 200 {
+						t.Fatalf("retained fixture read %s: %d %s", route, wire.Status, wire.Body)
+					}
+					retained[route] = wire
+				}
+				var version string
+				if err := f.store.DB().QueryRowContext(t.Context(), `SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "13" {
+					t.Fatal("pre-index fixture is not reviews v13", version, err)
+				}
+				if err := EnsureSchema(t.Context(), f.store); err != nil {
+					t.Fatal("add indexes to existing reviews v13", err)
+				}
+			} else {
+				f = newAPIFixture(t)
+			}
+
+			for key, want := range map[string]string{"schema:reviews": "14", "schema:review_retention_indexes": "1"} {
+				var got string
+				if err := f.store.DB().QueryRowContext(t.Context(), `SELECT value FROM metadata WHERE key=?`, key).Scan(&got); err != nil || got != want {
+					t.Fatalf("%s = %q, want %q: %v", key, got, want, err)
+				}
+			}
+			for _, p := range probes {
+				t.Run(p.index, func(t *testing.T) {
+					var columns string
+					if err := f.store.DB().QueryRowContext(t.Context(), `SELECT group_concat(name,',') FROM (SELECT name FROM pragma_index_info(?) ORDER BY seqno)`, p.index).Scan(&columns); err != nil || columns != "project_id,"+p.column {
+						t.Fatalf("index columns = %q, want project_id,%s: %v", columns, p.column, err)
+					}
+					// Do not force INDEXED BY: the ordinary child-FK probe must
+					// naturally constrain both columns, not scan a project's history.
+					rows, err := f.store.DB().QueryContext(t.Context(), `EXPLAIN QUERY PLAN SELECT rowid FROM `+p.table+` WHERE project_id=? AND `+p.column+`=?`, f.project, 1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer rows.Close()
+					var plan []string
+					for rows.Next() {
+						var id, parent, unused int
+						var detail string
+						if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+							t.Fatal(err)
+						}
+						plan = append(plan, detail)
+					}
+					if err := rows.Err(); err != nil {
+						t.Fatal(err)
+					}
+					if len(plan) != 1 || !strings.HasPrefix(plan[0], "SEARCH "+p.table+" ") || !strings.Contains(plan[0], "INDEX "+p.index+" (") || !strings.Contains(plan[0], "(project_id=? AND "+p.column+"=?)") {
+						t.Fatalf("expected full composite child-FK lookup, got %v", plan)
+					}
+				})
+			}
+			var workspaceIndexes int
+			if err := f.store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name='review_workspace' AND sql IS NOT NULL`).Scan(&workspaceIndexes); err != nil || workspaceIndexes != 0 {
+				t.Fatal("workspace needs no additional index beyond its project primary key", workspaceIndexes, err)
+			}
+			for route, want := range retained {
+				if got := historyMigrationRead(t, f, route); !reflect.DeepEqual(got, want) {
+					t.Fatalf("additive indexes changed retained read %s\nbefore=%+v\nafter=%+v", route, want, got)
+				}
+			}
+			before := historyMigrationDatabaseDigest(t, f)
+			if err := EnsureSchema(t.Context(), f.store); err != nil {
+				t.Fatal("repeat startup", err)
+			}
+			if after := historyMigrationDatabaseDigest(t, f); after != before {
+				t.Fatal("repeat startup changed schema or persisted rows")
 			}
 		})
 	}
