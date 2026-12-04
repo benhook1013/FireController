@@ -80,14 +80,24 @@ func (q *GitHubQuota) primaryReadGate(now time.Time, method, path string) error 
 	return RetainedGitHubRateLimit("Local observation of a retained GitHub primary-core reset floor; no provider request or availability is established.", seconds, local)
 }
 
+// githubPathParts classifies /repositories/{id}/... like /repos/{owner}/{repo}/...
+// so a repository-ID page read keeps its endpoint label.
+func githubPathParts(path string) []string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) > 2 && parts[0] == "repositories" {
+		return append([]string{"repos", "", parts[1]}, parts[2:]...)
+	}
+	return parts
+}
+
 func githubEndpoint(path string) string {
 	if path == "/graphql" {
 		return "pull_graphql"
 	}
-	if strings.HasPrefix(path, "/repositories/") || path == "/user" {
+	parts := githubPathParts(path)
+	if len(parts) == 2 && parts[0] == "repositories" || path == "/user" {
 		return "identity"
 	}
-	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	if len(parts) < 4 || parts[0] != "repos" {
 		return "other"
 	}

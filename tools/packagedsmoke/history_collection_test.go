@@ -383,7 +383,7 @@ func newHistoryCollectionHTTPSFixture(t *testing.T, ctx context.Context, private
 				return
 			}
 			write(map[string]any{"title": "Selected merged history", "number": 47, "state": "closed", "merged": true, "head": map[string]any{"sha": strings.Repeat("a", 40), "repo": repository}, "base": map[string]any{"sha": strings.Repeat("b", 40), "ref": "main", "repo": repository}, "changed_files": 2})
-		case "/repos/synthetic/packaged-smoke/pulls/47/reviews":
+		case "/repositories/991/pulls/47/reviews":
 			query := r.URL.Query()
 			page := query.Get("page")
 			if len(query) != 2 || len(query["page"]) != 1 || len(query["per_page"]) != 1 || query.Get("per_page") != "100" || (page != "1" && page != "2") {
@@ -392,7 +392,7 @@ func newHistoryCollectionHTTPSFixture(t *testing.T, ctx context.Context, private
 			}
 			if page == "1" {
 				f.reviewFirst.Add(1)
-				w.Header().Set("Link", `<https://api.github.com/repos/synthetic/packaged-smoke/pulls/47/reviews?page=2&per_page=100>; rel="next"`)
+				w.Header().Set("Link", `<https://api.github.com/repositories/991/pulls/47/reviews?page=2&per_page=100>; rel="next"`)
 				write([]any{map[string]any{"id": 201, "body": historyCollectionReviewText, "state": "COMMENTED", "commit_id": strings.Repeat("a", 40), "user": actor, "submitted_at": historyCollectionOriginalTime}})
 				return
 			}
@@ -412,7 +412,7 @@ func newHistoryCollectionHTTPSFixture(t *testing.T, ctx context.Context, private
 				return
 			}
 			write([]any{map[string]any{"id": 202, "body": "Second selected historical review", "state": "APPROVED", "commit_id": strings.Repeat("a", 40), "user": actor, "submitted_at": historyCollectionOriginalTime}})
-		case "/repos/synthetic/packaged-smoke/pulls/47/comments", "/repos/synthetic/packaged-smoke/issues/47/comments":
+		case "/repositories/991/pulls/47/comments", "/repositories/991/issues/47/comments":
 			query := r.URL.Query()
 			if len(query) != 2 || len(query["page"]) != 1 || len(query["per_page"]) != 1 || query.Get("page") != "1" || query.Get("per_page") != "100" {
 				refuse()

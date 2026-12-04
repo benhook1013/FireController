@@ -2,7 +2,6 @@ package reviewprovider
 
 import (
 	"net/http"
-	"strings"
 )
 
 // Fixed labels only: never retain provider paths, selectors or response bodies.
@@ -36,7 +35,7 @@ func (d *githubRequestDetail) add(status int, conditional, gated, noResponse boo
 	}
 }
 func githubEndpointDetail(path string) string {
-	p := strings.Split(strings.Trim(path, "/"), "/")
+	p := githubPathParts(path)
 	if path == "/graphql" {
 		return "graphql"
 	}
