@@ -35,7 +35,7 @@ Quiet hours use the machine's local time zone. Several workers can share one tar
 ## Run
 
 ```sh
-tools/wake/install.sh                         # build, install and (re)start the user service
+GO=/path/to/go tools/wake/install.sh          # build, install and (re)start the user service
 journalctl --user -u fc-wake -f               # watch wakes
 ~/.local/lib/firecontroller/wake/fc-wake -check            # validate config and profiles
 ~/.local/lib/firecontroller/wake/fc-wake -test-wake NAME   # deliver one wake to NAME's target now
