@@ -133,6 +133,9 @@ describe('current review position badges', () => {
     const position = reviewChannelPosition(pull(4), snapshot, 'cli', v);
     expect(position).toMatchObject({ text: 'Queued', waitingOn: 2 });
     expect(position?.description).toContain('#2 is first. It is held: results pending.');
+    // A closed lane owes no reviews, so it waits on nobody.
+    const closedCLI = { pull_number: 4, channels: [{ ...control('cli', true), fixes_pending: true }] };
+    expect(reviewChannelPosition(pull(4), snapshot, 'cli', v, closedCLI)).toBeUndefined();
     v.channels = [{ channel: 'cli', state: 'unknown', queued_priority: priority(2) }];
     expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)).toEqual({
       text: 'Queued',

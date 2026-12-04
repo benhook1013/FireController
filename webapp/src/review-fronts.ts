@@ -126,6 +126,10 @@ export function reviewChannelPosition(
     return { text: 'Queue position', description: 'First in line. Source checks are still outstanding.' };
   }
   if (!front) return undefined;
+  const rounds =
+    progress?.pull_number === pull.number ? progress.channels.find((item) => item.channel === channel) : undefined;
+  // A lane with no rounds left waits on nobody; its findings show on its cards.
+  if (roundProgressStop(rounds)) return undefined;
   if (front.pull_number !== pull.number) {
     const priority = front.queued_priority;
     const ahead = priority ? fronts.queue.indexOf(priority.pull_number) : -1;
@@ -159,9 +163,6 @@ export function reviewChannelPosition(
     };
     return front.checked_at ? { ...label, checkedAt: front.checked_at } : label;
   }
-  const rounds =
-    progress?.pull_number === pull.number ? progress.channels.find((item) => item.channel === channel) : undefined;
-  if (roundProgressStop(rounds)) return undefined;
   // Source eligibility is not selection. Only a front automatic planning will
   // actually pick is Up next; the shared-slot wait is shown by the lane itself.
   if (front.state === 'ready') {
