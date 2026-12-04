@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"sync"
 	"time"
@@ -105,21 +106,30 @@ func (n *notifier) run(ctx context.Context) {
 
 func (n *notifier) fire(ctx context.Context) {
 	w := n.worker
-	if paused, known := n.paused(ctx); paused {
-		n.take()
+	messages, jobs := n.take()
+	c := w.client.Load()
+	if c == nil {
+		log.Printf("worker %s: not connected, wake dropped", w.Name)
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	pause, pauseErr := c.WorkerPause(readCtx)
+	location, err := c.WakeLocation(readCtx)
+	cancel()
+	if pauseErr == nil && pause.Paused {
 		log.Printf("worker %s: paused, wake skipped", w.Name)
 		return
-	} else if !known {
-		log.Printf("worker %s: pause state unknown, waking anyway", w.Name)
 	}
-	messages, jobs := n.take()
+	if err != nil {
+		log.Printf("worker %s: wake location unreadable, wake dropped: %v", w.Name, describe(err))
+		return
+	}
 	text := n.config.wakeText(w, messages, jobs)
-	var err error
 	for attempt, delay := 1, 5*time.Second; attempt <= 3; attempt, delay = attempt+1, delay*4 {
 		callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		err = deliver(callCtx, w, text)
+		err = deliver(callCtx, n.config, location, text)
 		cancel()
-		if err == nil || permanent(err) {
+		if err == nil || permanent(err) || errors.Is(err, errElsewhere) {
 			break
 		}
 		select {
@@ -128,25 +138,14 @@ func (n *notifier) fire(ctx context.Context) {
 		case <-time.After(delay):
 		}
 	}
-	if err != nil {
+	switch {
+	case errors.Is(err, errElsewhere):
+		log.Printf("worker %s: not woken here: %v", w.Name, err)
+	case err != nil:
 		log.Printf("worker %s: wake not delivered: %v", w.Name, err)
-		return
+	default:
+		log.Printf("worker %s: woke %s %s (%d messages, %d jobs)", w.Name, location.Kind, location.Target, messages, jobs)
 	}
-	log.Printf("worker %s: woke (%d messages, %d jobs)", w.Name, messages, jobs)
-}
-
-func (n *notifier) paused(ctx context.Context) (paused, known bool) {
-	c := n.worker.client.Load()
-	if c == nil {
-		return false, false
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	state, err := c.WorkerPause(callCtx)
-	if err != nil {
-		return false, false
-	}
-	return state.Paused, true
 }
 
 func maxTime(a, b time.Time) time.Time {

@@ -6,14 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
+	"github.com/benhook1013/FireController/internal/profile"
 )
 
-// Config is the single store of the worker-to-session mapping.
+// Config holds only local settings and secrets. Which chat each worker lives
+// in is stored in FireController (the worker's wake location), and the workers
+// to watch are the profiles already on this machine.
 type Config struct {
 	// QuietHours holds wakes between Start and End (local "HH:MM"); one
 	// coalesced wake is delivered when quiet hours end.
@@ -21,8 +26,15 @@ type Config struct {
 	// SettleSeconds waits for a burst to go quiet before waking (default 20).
 	SettleSeconds int `json:"settle_seconds,omitempty"`
 	// MinIntervalSeconds is the least time between two wakes of one worker (default 120).
-	MinIntervalSeconds int      `json:"min_interval_seconds,omitempty"`
-	Workers            []Worker `json:"workers"`
+	MinIntervalSeconds int `json:"min_interval_seconds,omitempty"`
+	// Host names this machine in wake locations (default: the hostname).
+	Host string `json:"host,omitempty"`
+	// RoutineTokens maps a claude.ai routine id (trig_...) to its API token file.
+	RoutineTokens map[string]string `json:"routine_tokens,omitempty"`
+	// Skip lists profile names not to watch.
+	Skip []string `json:"skip,omitempty"`
+
+	Workers []*Worker `json:"-"`
 }
 
 type QuietHours struct {
@@ -30,45 +42,31 @@ type QuietHours struct {
 	End   string `json:"end"`
 }
 
+// Worker is one FireController worker found in a local profile.
 type Worker struct {
-	// Name labels the worker in logs and wake text, such as "firemud-dispatch".
-	Name         string `json:"name"`
-	ProfilesFile string `json:"profiles_file"`
-	Profile      string `json:"profile"`
-
-	// Exactly one delivery target.
-	CodexThread   string         `json:"codex_thread,omitempty"`
-	ClaudeSession *ClaudeSession `json:"claude_session,omitempty"`
-	Routine       *Routine       `json:"routine,omitempty"`
+	Name         string // profile name, used in logs and wake text
+	ProfilesFile string
+	Profile      string
+	key          string // instance/project/worker identity, for de-duplication
 
 	client atomic.Pointer[client.Client]
 }
 
-// ClaudeSession selects a running local Claude Code session by its session id
-// (stable across resume) or by its display name.
-type ClaudeSession struct {
-	SessionID string `json:"session_id,omitempty"`
-	Name      string `json:"name,omitempty"`
-}
-
-// Routine is a claude.ai routine pinned to a session, fired with its API token.
-type Routine struct {
-	ID        string `json:"id"`
-	TokenFile string `json:"token_file"`
-}
-
 func loadConfig(path string) (*Config, error) {
+	c := &Config{}
 	data, err := os.ReadFile(path)
-	if err != nil {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
 		return nil, err
+	default:
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(c); err != nil {
+			return nil, err
+		}
 	}
-	var c Config
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&c); err != nil {
-		return nil, err
-	}
-	return &c, c.validate()
+	return c, c.validate()
 }
 
 func (c *Config) validate() error {
@@ -89,38 +87,68 @@ func (c *Config) validate() error {
 			return fmt.Errorf("quiet_hours.end: %w", err)
 		}
 	}
-	if len(c.Workers) == 0 {
-		return errors.New("no workers configured")
+	for id, file := range c.RoutineTokens {
+		if !strings.HasPrefix(id, "trig_") || file == "" {
+			return fmt.Errorf("routine_tokens: %q needs a trig_ id and a token file", id)
+		}
+	}
+	if c.Host == "" {
+		host, err := os.Hostname()
+		if err != nil {
+			return fmt.Errorf("host: %w", err)
+		}
+		c.Host = host
+	}
+	return nil
+}
+
+// discover finds every worker profile under the FireController config
+// directory (<dir>/<name>/profiles.json and <dir>/<project>/<role>/profiles.json),
+// once per worker identity.
+func (c *Config) discover(dir string) error {
+	files, _ := filepath.Glob(filepath.Join(dir, "*", "profiles.json"))
+	deeper, _ := filepath.Glob(filepath.Join(dir, "*", "*", "profiles.json"))
+	files = append(files, deeper...)
+	sort.Strings(files)
+	skip := map[string]bool{}
+	for _, name := range c.Skip {
+		skip[name] = true
 	}
 	seen := map[string]bool{}
-	for i := range c.Workers {
-		w := &c.Workers[i]
-		if w.Name == "" || seen[w.Name] {
-			return fmt.Errorf("worker %d: name missing or repeated", i)
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			continue
 		}
-		seen[w.Name] = true
-		if w.ProfilesFile == "" || w.Profile == "" {
-			return fmt.Errorf("worker %s: profiles_file and profile are required", w.Name)
+		var parsed struct {
+			Profiles map[string]json.RawMessage `json:"profiles"`
 		}
-		targets := 0
-		if w.CodexThread != "" {
-			targets++
+		if json.Unmarshal(data, &parsed) != nil {
+			continue
 		}
-		if w.ClaudeSession != nil {
-			targets++
-			if (w.ClaudeSession.SessionID == "") == (w.ClaudeSession.Name == "") {
-				return fmt.Errorf("worker %s: claude_session needs exactly one of session_id or name", w.Name)
+		names := make([]string, 0, len(parsed.Profiles))
+		for name := range parsed.Profiles {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if skip[name] {
+				continue
 			}
-		}
-		if w.Routine != nil {
-			targets++
-			if !strings.HasPrefix(w.Routine.ID, "trig_") || w.Routine.TokenFile == "" {
-				return fmt.Errorf("worker %s: routine needs a trig_ id and token_file", w.Name)
+			binding, perr := profile.LoadBinding(file, name)
+			if perr != nil {
+				continue
 			}
+			key := binding.Context.InstanceID + "/" + binding.Context.ProjectID + "/" + binding.Context.WorkerID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			c.Workers = append(c.Workers, &Worker{Name: name, ProfilesFile: file, Profile: name, key: key})
 		}
-		if targets != 1 {
-			return fmt.Errorf("worker %s: configure exactly one of codex_thread, claude_session or routine", w.Name)
-		}
+	}
+	if len(c.Workers) == 0 {
+		return fmt.Errorf("no worker profiles found under %s", dir)
 	}
 	return nil
 }

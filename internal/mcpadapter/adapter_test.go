@@ -211,6 +211,7 @@ func TestDiscoveryAndLocalContextAcrossSDKProtocolVersions(t *testing.T) {
 			}
 			expected["note_create"], expected["note_update"], expected["note_read"], expected["note_list"], expected["note_history"], expected["note_revision_read"] = true, true, true, true, true, true
 			expected["worker_pause_read"], expected["worker_pause_replace"], expected["worker_pause_history"] = true, true, true
+			expected["worker_wake_location_read"], expected["worker_wake_location_claim"] = true, true
 			expected["job_primary_read"], expected["job_primary_replace"], expected["job_primary_history"] = true, true, true
 			expected["job_summary_read"], expected["job_summary_set"] = true, true
 			expected["job_update"], expected["job_progress_history"], expected["job_checklist_read"], expected["job_checklist_replace"], expected["job_checklist_history"] = true, true, true, true, true
@@ -244,7 +245,7 @@ func TestDiscoveryAndLocalContextAcrossSDKProtocolVersions(t *testing.T) {
 			writes["review_rounds_configure"], writes["review_start"] = true, true
 			writes["review_following_update"] = true
 			writes["map_entry_create"], writes["map_entry_replace"], writes["map_entry_update"], writes["job_workstream_replace"] = true, true, true, true
-			writes["worker_pause_replace"] = true
+			writes["worker_pause_replace"], writes["worker_wake_location_claim"] = true, true
 			writes["review_scheduling_configure"], writes["review_pull_scheduling_update"] = true, true
 			writes["note_create"], writes["note_update"] = true, true
 			writes["job_summary_set"] = true

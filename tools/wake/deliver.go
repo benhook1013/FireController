@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/client"
 )
 
 // errPermanent marks a failure that a retry cannot fix, such as a session
@@ -24,15 +26,31 @@ var errPermanent = errors.New("permanent")
 
 func permanent(err error) bool { return errors.Is(err, errPermanent) }
 
-func deliver(ctx context.Context, w *Worker, text string) error {
-	switch {
-	case w.CodexThread != "":
-		return deliverCodex(ctx, w.CodexThread, text)
-	case w.ClaudeSession != nil:
-		return deliverClaude(ctx, w.ClaudeSession, text)
-	default:
-		return deliverRoutine(ctx, w.Routine, text)
+// errElsewhere marks a worker whose chat lives on another machine, or whose
+// routine token this machine does not hold: another helper owns that wake.
+var errElsewhere = errors.New("elsewhere")
+
+// deliver wakes the chat the worker last claimed in FireController.
+func deliver(ctx context.Context, config *Config, location client.WakeLocation, text string) error {
+	switch location.Kind {
+	case "":
+		return fmt.Errorf("%w: the worker has not said which chat it lives in (worker_wake_location_claim)", errPermanent)
+	case "codex", "claude":
+		if !strings.EqualFold(location.Host, config.Host) {
+			return fmt.Errorf("%w: chat is on %s", errElsewhere, location.Host)
+		}
+		if location.Kind == "codex" {
+			return deliverCodex(ctx, location.Target, text)
+		}
+		return deliverClaude(ctx, location.Target, text)
+	case "routine":
+		file, ok := config.RoutineTokens[location.Target]
+		if !ok {
+			return fmt.Errorf("%w: no token for routine %s", errElsewhere, location.Target)
+		}
+		return deliverRoutine(ctx, location.Target, file, text)
 	}
+	return fmt.Errorf("%w: unknown location kind %q", errPermanent, location.Kind)
 }
 
 // deliverCodex queues the text on an existing Codex thread. Whichever Codex
@@ -62,9 +80,9 @@ func claudeSessionsDir() string {
 	return filepath.Join(home, ".claude", "sessions")
 }
 
-// findClaudeSession returns the most recently updated live session matching
-// the selector, with its messaging key.
-func findClaudeSession(selector *ClaudeSession) (claudeRegistration, string, error) {
+// findClaudeSession returns the live session with this id, with its
+// messaging key. A resumed session keeps its id under a new process.
+func findClaudeSession(sessionID string) (claudeRegistration, string, error) {
 	dir := claudeSessionsDir()
 	files, _ := filepath.Glob(filepath.Join(dir, "*.json"))
 	var best claudeRegistration
@@ -77,7 +95,7 @@ func findClaudeSession(selector *ClaudeSession) (claudeRegistration, string, err
 		if json.Unmarshal(data, &r) != nil || r.PID <= 0 || r.MessagingSocketPath == "" {
 			continue
 		}
-		if selector.SessionID != "" && r.SessionID != selector.SessionID || selector.Name != "" && r.Name != selector.Name {
+		if r.SessionID != sessionID {
 			continue
 		}
 		if syscall.Kill(r.PID, 0) != nil {
@@ -88,7 +106,7 @@ func findClaudeSession(selector *ClaudeSession) (claudeRegistration, string, err
 		}
 	}
 	if best.PID == 0 {
-		return best, "", fmt.Errorf("%w: no running Claude Code session matches %+v", errPermanent, *selector)
+		return best, "", fmt.Errorf("%w: no running Claude Code session %s", errPermanent, sessionID)
 	}
 	keys, _ := filepath.Glob(filepath.Join(dir, fmt.Sprintf("%d.*.key", best.PID)))
 	if len(keys) != 1 {
@@ -105,8 +123,8 @@ func findClaudeSession(selector *ClaudeSession) (claudeRegistration, string, err
 // local messaging socket. The session shows it as an incoming message and runs
 // it when idle; crossSessionInbound=accept in settings avoids a Deliver/Deny
 // prompt in sessions that ask.
-func deliverClaude(ctx context.Context, selector *ClaudeSession, text string) error {
-	session, key, err := findClaudeSession(selector)
+func deliverClaude(ctx context.Context, sessionID, text string) error {
+	session, key, err := findClaudeSession(sessionID)
 	if err != nil {
 		return err
 	}
@@ -137,13 +155,13 @@ func deliverClaude(ctx context.Context, selector *ClaudeSession, text string) er
 }
 
 // deliverRoutine fires a claude.ai routine pinned to a session.
-func deliverRoutine(ctx context.Context, routine *Routine, text string) error {
-	token, err := os.ReadFile(routine.TokenFile)
+func deliverRoutine(ctx context.Context, id, tokenFile, text string) error {
+	token, err := os.ReadFile(tokenFile)
 	if err != nil {
 		return fmt.Errorf("%w: routine token: %v", errPermanent, err)
 	}
 	body, _ := json.Marshal(map[string]string{"text": text})
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.anthropic.com/v1/claude_code/routines/"+routine.ID+"/fire", bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.anthropic.com/v1/claude_code/routines/"+id+"/fire", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

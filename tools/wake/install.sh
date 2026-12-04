@@ -8,7 +8,7 @@ config="$HOME/.config/firecontroller/wake/config.json"
 mkdir -p "$lib" "$HOME/.config/systemd/user"
 CGO_ENABLED=0 "${GO:-go}" build -trimpath -o "$lib/fc-wake.new" ./tools/wake
 mv "$lib/fc-wake.new" "$lib/fc-wake"
-"$lib/fc-wake" -config "$config" -check
+"$lib/fc-wake" -config "$config" -check || echo "(some workers could not be read; see above)"
 
 # codex is a Node script, so the service needs node on PATH too.
 path="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"

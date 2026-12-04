@@ -58,6 +58,7 @@ type arguments struct {
 	itemID                     string
 	primary                    client.ReplacePrimaryJobRequest
 	pause                      client.ReplaceWorkerPauseRequest
+	wakeLocation               client.WakeLocationClaim
 	reviewRoute                client.ReviewRouteRequest
 	reviewRouteDecision        client.ReviewRouteDecisionRequest
 	reviewRouteFix             client.ReviewRouteFixRequest
@@ -113,6 +114,7 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 	definitions = append(definitions, jobSummaryDefinitions()...)
 	definitions = append(definitions, primaryJobDefinitions()...)
 	definitions = append(definitions, workerPauseDefinitions()...)
+	definitions = append(definitions, wakeLocationDefinitions()...)
 	definitions = append(definitions, noteDefinitions()...)
 	definitions = append(definitions, projectMapDefinitions()...)
 	definitions = append(definitions, trackingDefinitions()...)
@@ -142,7 +144,7 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 	updates := newClientUpdateNotice()
 	for _, tool := range definitions {
 		known[tool.name] = true
-		write := reviewSchedulingWrite(tool.name) || projectMapWrite(tool.name) || trackingWrite(tool.name) || noteWrite(tool.name) || tool.name == "worker_pause_replace" || checkpointWrite(tool.name) || mutationTool(tool.name) || tool.name == "review_request" || tool.name == "review_source_refresh"
+		write := reviewSchedulingWrite(tool.name) || projectMapWrite(tool.name) || trackingWrite(tool.name) || noteWrite(tool.name) || tool.name == "worker_pause_replace" || tool.name == "worker_wake_location_claim" || checkpointWrite(tool.name) || mutationTool(tool.name) || tool.name == "review_request" || tool.name == "review_source_refresh"
 		openWorld := tool.name == "review_pull_scheduling_update" || tool.name == "review_scheduling_configure" || existingManagementExternal(tool.name) || checkpointWrite(tool.name) || tool.name == "review_start" || tool.name == "review_request" || tool.name == "review_source_refresh" || tool.name == "actions_liveness_read" || tool.name == "actions_run_read" || tool.name == "wait_for_ci"
 		destructive := trackingWrite(tool.name) || reviewSchedulingWrite(tool.name) || existingManagementDestructive(tool.name) || ownerManagementDestructive(tool.name) || tool.name == "review_queue_move" || tool.name == "review_queue_remove" || tool.name == "review_subagent_update" || tool.name == "review_rounds_configure" || tool.name == "worker_pause_replace" || tool.name == "job_primary_replace" || tool.name == "map_entry_replace" || tool.name == "map_entry_update" || tool.name == "job_workstream_replace" || tool.name == "note_update" || tool.name == "job_update" || tool.name == "job_summary_set" || tool.name == "job_checklist_replace" || tool.name == "job_checklist_item_update" || reviewBatchTool(tool.name) || tool.name == externalHostedSettlementTool || tool.name == "review_finding_decide" || tool.name == "review_finding_fix" || tool.name == "review_finding_operational_fix" || tool.name == "review_finding_route" || tool.name == "review_route_decide" || tool.name == "review_route_fix"
 		destructive = destructive || tool.name == "review_queue_reorder" || tool.name == "review_finding_correct_fix"
@@ -171,6 +173,8 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 				args, err = noteArguments(tool.name, raw)
 			} else if workerPauseTool(tool.name) {
 				args, err = workerPauseArguments(tool.name, raw)
+			} else if wakeLocationTool(tool.name) {
+				args, err = wakeLocationArguments(tool.name, raw)
 			} else {
 				args, err = parseArguments(tool.name, raw)
 			}
@@ -405,6 +409,10 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 					value, err = service.ReplaceWorkerPause(ctx, args.key, args.pause, args.worker)
 				case "worker_pause_history":
 					value, err = service.WorkerPauseHistory(ctx, options, args.worker)
+				case "worker_wake_location_read":
+					value, err = service.WakeLocation(ctx, args.worker)
+				case "worker_wake_location_claim":
+					value, err = service.ClaimWakeLocation(ctx, args.key, args.wakeLocation, args.worker)
 				case "workers_list":
 					value, err = service.WorkersWithRetired(ctx, options, args.includeRetired)
 				case "jobs_list":

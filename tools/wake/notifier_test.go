@@ -1,8 +1,11 @@
 package main
 
 import (
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/client"
 )
 
 func TestQuietUntil(t *testing.T) {
@@ -57,21 +60,19 @@ func TestNotifierCoalescesAndSpacesWakes(t *testing.T) {
 	}
 }
 
-func TestConfigNeedsExactlyOneTarget(t *testing.T) {
+func TestDeliverOnlyWakesChatsThisHelperOwns(t *testing.T) {
+	config := &Config{Host: "BENDESKTOP", RoutineTokens: map[string]string{}}
 	for _, tc := range []struct {
-		name string
-		edit func(*Worker)
-		ok   bool
+		name     string
+		location client.WakeLocation
+		want     error
 	}{
-		{"none", func(*Worker) {}, false},
-		{"two", func(w *Worker) { w.CodexThread = "t"; w.Routine = &Routine{ID: "trig_x", TokenFile: "f"} }, false},
-		{"one", func(w *Worker) { w.ClaudeSession = &ClaudeSession{Name: "s"} }, true},
+		{"unclaimed", client.WakeLocation{}, errPermanent},
+		{"other machine", client.WakeLocation{Revision: 1, Kind: "codex", Host: "LAPTOP", Target: "t"}, errElsewhere},
+		{"routine without token", client.WakeLocation{Revision: 1, Kind: "routine", Target: "trig_x"}, errElsewhere},
 	} {
-		c := &Config{Workers: make([]Worker, 1)}
-		c.Workers[0] = Worker{Name: "w", ProfilesFile: "p.json", Profile: "p"}
-		tc.edit(&c.Workers[0])
-		if err := c.validate(); (err == nil) != tc.ok {
-			t.Errorf("%s: err=%v, want ok=%v", tc.name, err, tc.ok)
+		if err := deliver(t.Context(), config, tc.location, "wake"); !errors.Is(err, tc.want) {
+			t.Errorf("%s: err=%v, want %v", tc.name, err, tc.want)
 		}
 	}
 }

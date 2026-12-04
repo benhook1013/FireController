@@ -1,0 +1,23 @@
+# Worker wake-ups
+
+## Implementation status
+
+The wake location store, its API, typed client and MCP tools are implemented. The local helper `fc-wake` in [tools/wake](../tools/wake/README.md) wakes Codex chats, Claude Code sessions and claude.ai sessions. Sharing one plugin login across several workers is not implemented yet.
+
+## Wake location
+
+A worker's wake location says which chat its agent lives in now. It holds `kind`, `host` and `target`:
+
+| Kind | Host | Target |
+| --- | --- | --- |
+| `codex` | the machine (`hostname`) | the Codex thread id (`$CODEX_THREAD_ID`) |
+| `claude` | the machine (`hostname`) | the Claude Code session id (`$CLAUDE_CODE_SESSION_ID`) |
+| `routine` | none | the id (`trig_...`) of a claude.ai routine that posts into the session |
+
+Values use letters, digits and `. _ - :` only. The agent claims its location itself, usually once at chat start, with MCP `worker_wake_location_claim` or `PUT /api/v1/projects/{project_id}/workers/{worker_id}/wake-location` (body `{kind, host, target}`, `Idempotency-Key` required, write access). The newest claim wins and replaces any other chat; repeating the current claim returns `unchanged`. `GET` on the same path (read access) returns `{worker_id, revision, kind, host, target, claimed_at}`; revision 0 means no claim. Claims keep the current value only, in `worker_wake_locations` (jobs schema 11), and record the acting principal and worker. Nothing is shown in the browser.
+
+## Waking
+
+A wake helper on a machine watches the workers whose profiles it holds, through each worker's own [incoming-message stream](message-events.md#persistent-transport). On a message or job assignment it reads the worker's pause state and wake location. It wakes a `codex` or `claude` chat only when the host is its own machine, and a `routine` only when it holds that routine's token, so helpers on several machines never compete for one worker. A paused worker is not woken. The wake text only asks the agent to read its inbox and assigned jobs; it carries no instructions and changes no message state.
+
+A chat that has never claimed its location is not woken. A worker used from several chats wakes only the chat that claimed last.

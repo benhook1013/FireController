@@ -1,11 +1,11 @@
-// Command fc-wake nudges idle agent sessions on this machine when one of their
+// Command fc-wake wakes agent chats on this machine when one of their
 // FireController workers receives a message or a job assignment.
 //
-// It is not a worker and holds no credential of its own. For each configured
-// worker it loads that worker's existing private profile and holds the worker's
-// own incoming-message stream, so it sees only what that worker can see. The
-// wake text only asks the agent to read its inbox and assigned jobs; message
-// state stays in FireController. See README.md.
+// It is not a worker and holds no credential of its own. It watches every
+// worker profile already on this machine with that worker's own incoming-message
+// stream, and wakes the chat the worker last claimed in FireController
+// (worker_wake_location_claim) when that chat lives here. The wake text only
+// asks the agent to read its inbox and assigned jobs. See docs/worker-wake.md.
 package main
 
 import (
@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -27,9 +28,10 @@ import (
 
 func main() {
 	home, _ := os.UserHomeDir()
-	configPath := flag.String("config", filepath.Join(home, ".config", "firecontroller", "wake", "config.json"), "helper configuration")
-	check := flag.Bool("check", false, "validate the configuration and worker profiles, then exit")
-	testWake := flag.String("test-wake", "", "deliver one wake to the named worker's target now, then exit")
+	configPath := flag.String("config", filepath.Join(home, ".config", "firecontroller", "wake", "config.json"), "local settings (optional)")
+	profilesDir := flag.String("profiles", filepath.Join(profile.ConfigDirectory(environ()), "firecontroller"), "directory holding worker profiles")
+	check := flag.Bool("check", false, "list the workers found and where each lives, then exit")
+	testWake := flag.String("test-wake", "", "deliver one wake to the named worker's chat now, then exit")
 	flag.Parse()
 	log.SetFlags(log.LstdFlags)
 
@@ -37,41 +39,84 @@ func main() {
 	if err != nil {
 		log.Fatalf("config: %v", err)
 	}
-	for i := range config.Workers {
-		if _, err := profile.LoadBinding(config.Workers[i].ProfilesFile, config.Workers[i].Profile); err != nil {
-			log.Fatalf("worker %s: profile: %v", config.Workers[i].Name, err.Message)
-		}
+	if err := config.discover(*profilesDir); err != nil {
+		log.Fatal(err)
 	}
-	if *check {
-		fmt.Printf("ok: %d workers\n", len(config.Workers))
-		return
-	}
-	if *testWake != "" {
-		for i := range config.Workers {
-			if config.Workers[i].Name == *testWake {
-				w := &config.Workers[i]
-				if err := deliver(context.Background(), w, config.wakeText(w, 0, 0)); err != nil {
-					log.Fatalf("worker %s: %v", w.Name, err)
-				}
-				fmt.Println("delivered")
-				return
-			}
-		}
-		log.Fatalf("no worker named %q", *testWake)
+	if *check || *testWake != "" {
+		os.Exit(oneShot(config, *check, *testWake))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var wg sync.WaitGroup
-	for i := range config.Workers {
-		w := &config.Workers[i]
+	for _, w := range config.Workers {
 		n := newNotifier(config, w)
 		wg.Add(2)
 		go func() { defer wg.Done(); listen(ctx, w, n) }()
 		go func() { defer wg.Done(); n.run(ctx) }()
 	}
-	log.Printf("watching %d workers", len(config.Workers))
+	log.Printf("watching %d workers as host %s", len(config.Workers), config.Host)
 	wg.Wait()
+}
+
+func environ() map[string]string {
+	env := map[string]string{}
+	for _, kv := range os.Environ() {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			env[k] = v
+		}
+	}
+	return env
+}
+
+// oneShot connects each selected worker once to show its location or send a
+// test wake. It returns the process exit code.
+func oneShot(config *Config, check bool, name string) int {
+	code := 0
+	found := false
+	for _, w := range config.Workers {
+		if !check && w.Name != name {
+			continue
+		}
+		found = true
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		location, err := readLocation(ctx, w)
+		switch {
+		case err != nil:
+			fmt.Printf("%-28s error: %s\n", w.Name, describe(err))
+			code = 1
+		case check && location.Kind == "":
+			fmt.Printf("%-28s no chat claimed\n", w.Name)
+		case check:
+			fmt.Printf("%-28s %s %s %s (claimed %s)\n", w.Name, location.Kind, location.Host, location.Target, location.ClaimedAt)
+		default:
+			if err := deliver(ctx, config, location, config.wakeText(w, 0, 0)); err != nil {
+				fmt.Printf("%s: %v\n", w.Name, err)
+				code = 1
+			} else {
+				fmt.Printf("%s: woke %s %s\n", w.Name, location.Kind, location.Target)
+			}
+		}
+		cancel()
+	}
+	if !found {
+		fmt.Printf("no worker profile named %q\n", name)
+		return 1
+	}
+	return code
+}
+
+func readLocation(ctx context.Context, w *Worker) (client.WakeLocation, error) {
+	binding, perr := profile.LoadBinding(w.ProfilesFile, w.Profile)
+	if perr != nil {
+		return client.WakeLocation{}, perr
+	}
+	c, err := client.New(ctx, binding)
+	if err != nil {
+		return client.WakeLocation{}, err
+	}
+	defer c.Close()
+	return c.WakeLocation(ctx)
 }
 
 // listen holds one worker's incoming stream for the life of the helper,

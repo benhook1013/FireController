@@ -77,7 +77,7 @@ func TestUnifiedJobProgressBackupRefusesResealedCorruption(t *testing.T) {
 
 func TestUnifiedJobProgressPredecessorBackupStaysUnmodified(t *testing.T) {
 	f := newRestoreFixture(t)
-	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history;DROP TABLE job_progress;UPDATE metadata SET value='7' WHERE key='schema:jobs'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS worker_wake_locations; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history;DROP TABLE job_progress;UPDATE metadata SET value='7' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal(err)
 	}
 	bundle := restoreBundle(t, f)
