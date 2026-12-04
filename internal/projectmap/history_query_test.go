@@ -199,6 +199,7 @@ func TestEditorialPageSQLProjectionBoundsBodiesBeforeDecoding(t *testing.T) {
 		t.Fatal(err)
 	}
 	const normal = `{"position":7,"description":"retained intact"}`
+	exact := `{"position":7,"description":"` + strings.Repeat("x", maxEntryBytes-len(`{"position":7,"description":""}`)) + `"}`
 	oversized := `{"position":7,"description":"` + strings.Repeat("界", maxEntryBytes/3) + `"}`
 	if len(oversized) <= maxEntryBytes || len([]rune(oversized)) >= maxEntryBytes {
 		t.Fatal("fixture must distinguish a byte bound from a character bound")
@@ -208,7 +209,7 @@ func TestEditorialPageSQLProjectionBoundsBodiesBeforeDecoding(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	for _, v := range []struct{ id, body string }{{"normal", normal}, {"oversized", oversized}} {
+	for _, v := range []struct{ id, body string }{{"exact", exact}, {"normal", normal}, {"oversized", oversized}} {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO project_map_entries VALUES('project',?,'workstream','title','',0,1,?)`, v.id, v.body); err != nil {
 			t.Fatal(err)
 		}
@@ -231,6 +232,7 @@ func TestEditorialPageSQLProjectionBoundsBodiesBeforeDecoding(t *testing.T) {
 				id   string
 				body sql.NullString
 			}{
+				{"exact", sql.NullString{String: exact, Valid: true}},
 				{"normal", sql.NullString{String: normal, Valid: true}},
 				{"oversized", sql.NullString{}},
 			} {

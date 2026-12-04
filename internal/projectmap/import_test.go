@@ -131,6 +131,30 @@ func (f *fixture) importSchemaState(t *testing.T) map[string]string {
 	return result
 }
 
+func TestMapImportCompactPreviewBindsOriginalInputWithoutEcho(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	expanded := f.previewImport(doc)
+	path := f.importPath() + "/preview?compact=true"
+	before := f.importState()
+	response := f.call("POST", path, f.admin, "", doc)
+	expect(t, response, 200)
+	var raw map[string]json.RawMessage
+	decode(t, response, &raw)
+	var compact projectmap.ImportPreview
+	decode(t, response, &compact)
+	if _, leaked := raw["document"]; leaked || strings.Contains(response.Body.String(), doc.Entries[0].Provenance.Uncertainty) ||
+		compact.PreviewSHA256 != expanded.PreviewSHA256 || compact.Ready != expanded.Ready || !reflect.DeepEqual(compact.Plan, expanded.Plan) || compact.Conflicts != expanded.Conflicts {
+		t.Fatal("compact preview altered the binding or exposed source text")
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("preview mutated application state")
+	}
+	applied := f.call("POST", f.importPath(), f.admin, "compact-apply", projectmap.ImportApplyRequest{Document: doc, PreviewSHA256: compact.PreviewSHA256})
+	expect(t, applied, 200)
+	expect(t, f.call("POST", path+"&compact=true", f.admin, "", doc), 400)
+}
+
 func TestMapImportPreviewConservationNormalizationAndBinding(t *testing.T) {
 	f := setup(t)
 	doc := importDocument()
@@ -272,6 +296,19 @@ func TestMapImportStableMappingProvenanceOmissionReplayAndHistory(t *testing.T) 
 	if !strings.Contains(conflicted.Body.String(), `"code":"idempotency_conflict"`) {
 		t.Fatal(conflicted.Body.String())
 	}
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	f.store, err = core.Open(context.Background(), f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.store.Close() })
+	f.mount()
+	if replay := f.applyImport(first, "initial-import"); replay != receipt {
+		t.Fatal("restart lost current wrapped receipt")
+	}
 	legacyBytes, err := json.Marshal(struct {
 		Request projectmap.ImportDocument
 		Worker  string
@@ -284,18 +321,6 @@ func TestMapImportStableMappingProvenanceOmissionReplayAndHistory(t *testing.T) 
 	}
 	if got := f.applyImport(first, "initial-import"); got != receipt {
 		t.Fatal("legacy document-only receipt was not replayable", got)
-	}
-	if err := f.store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	f.store, err = core.Open(context.Background(), f.dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { f.store.Close() })
-	f.mount()
-	if replay := f.applyImport(first, "initial-import"); replay != receipt {
-		t.Fatal("restart lost exact recovery")
 	}
 }
 func TestMapImportApplyRechecksConflictsAndRollsBackAllWrites(t *testing.T) {
@@ -312,7 +337,27 @@ func TestMapImportApplyRechecksConflictsAndRollsBackAllWrites(t *testing.T) {
 	id := f.importRecord(0).Mappings[0].EntryID
 	expect(t, f.replace(id, "concurrent", 1, manual), 200)
 	before := f.importState()
-	expect(t, f.call("POST", f.importPath(), f.admin, "stale-import", projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}), 409)
+	stale := f.call("POST", f.importPath(), f.admin, "stale-import", projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256})
+	expect(t, stale, 409)
+	var failure struct {
+		Error struct {
+			Code    string
+			Details struct {
+				Conflicts int
+				Items     []struct {
+					SourceKey       string `json:"source_key"`
+					Reason          string
+					CurrentRevision int64 `json:"current_revision"`
+				}
+				HasMore bool `json:"has_more"`
+			}
+		}
+	}
+	decode(t, stale, &failure)
+	details := failure.Error.Details
+	if failure.Error.Code != "map_import_conflict" || details.Conflicts != 1 || details.HasMore || len(details.Items) != 1 || details.Items[0].SourceKey != changed.Entries[0].SourceKey || details.Items[0].Reason != "revision_changed" || details.Items[0].CurrentRevision != 2 || strings.Contains(stale.Body.String(), "Concurrent edit") {
+		t.Fatal("stale apply did not publish bounded conflict metadata", stale.Body.String())
+	}
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("stale import partially wrote")
 	}

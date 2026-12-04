@@ -36,8 +36,13 @@ func importScope(store *core.Store, w http.ResponseWriter, r *http.Request, writ
 }
 func previewPreparedImport(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		scope, ok := importScope(store, w, r, true)
+		scope, ok := importScope(store, w, r, true, "compact")
 		if !ok {
+			return
+		}
+		compact := r.URL.Query().Get("compact")
+		if r.URL.Query().Has("compact") && compact != "true" {
+			core.WriteError(w, invalid())
 			return
 		}
 		var doc ImportDocument
@@ -67,6 +72,17 @@ func previewPreparedImport(store *core.Store) http.HandlerFunc {
 			}
 			return err
 		})
+		if compact == "true" {
+			// Compact callers already hold the submitted input and can resend
+			// it unchanged. Keep the established full response for older callers.
+			respond(w, struct {
+				Plan          []ImportPlanItem `json:"plan"`
+				Ready         bool             `json:"ready"`
+				Conflicts     int              `json:"conflicts"`
+				PreviewSHA256 string           `json:"preview_sha256,omitempty"`
+			}{out.Plan, out.Ready, out.Conflicts, out.PreviewSHA256}, err, 200)
+			return
+		}
 		respond(w, out, err, 200)
 	}
 }

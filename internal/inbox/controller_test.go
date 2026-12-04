@@ -44,6 +44,44 @@ func controllerRead(t *testing.T, f *fixture, path string, optin bool) *httptest
 	return w
 }
 
+func TestOptedInPendingContextReadsMixedOrigins(t *testing.T) {
+	f := setup(t)
+	sent := f.send(f.a, f.clientA, f.sender, f.recipient, "worker message", "", "")
+	notice := controllerNotice(t, f, "notice", f.recipient, "controller message")
+	scope := pendingContextScope(t, f)
+	err := f.store.Read(t.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		page, cursor, err := inbox.ReadPendingContext(core.WithControllerInbox(ctx, true), tx, f.store, scope, 10)
+		if err != nil {
+			return err
+		}
+		if cursor == "" || page.HasMore || len(page.Items) != 2 ||
+			page.Items[0].ID != sent.ID || page.Items[0].SenderWorkerID != f.sender || page.Items[0].OriginKind != "" ||
+			page.Items[1].ID != notice || page.Items[1].SenderWorkerID != "" || page.Items[1].OriginKind != "controller" {
+			t.Fatalf("unexpected mixed pending projection: %+v", page)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestControllerInboxRejectsMismatchedConversationRoot(t *testing.T) {
+	f := setup(t)
+	selected := f.send(f.a, f.clientA, f.sender, f.recipient, "selected thread", "", "")
+	controllerRoot := controllerNotice(t, f, "unrelated", f.recipient, "independent thread")
+	path := f.path(f.a, "conversations/"+selected.ConversationID)
+	if response := controllerRead(t, f, path, true); response.Code != http.StatusOK {
+		t.Fatal("valid conversation unavailable", response.Code)
+	}
+	if _, err := f.store.DB().Exec(`UPDATE inbox_conversations SET root_message_id=? WHERE project_id=? AND id=?`, controllerRoot, f.a, selected.ConversationID); err != nil {
+		t.Fatal(err)
+	}
+	if response := controllerRead(t, f, path, true); response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), controllerRoot) {
+		t.Fatal("read did not safely reject an inconsistent root", response.Code)
+	}
+}
+
 func TestControllerInboxDurableDedupeOriginProjectionAndOneWay(t *testing.T) {
 	f := setup(t)
 	id := controllerNotice(t, f, "terminal-pr-2", f.recipient, "PR #2 merged")
@@ -457,18 +495,27 @@ func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
 		t.Fatal("original v2 snapshot", err)
 	}
 	if err := inbox.EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal("migrate v2 to v5", err)
+		t.Fatal("migrate v2 to v7", err)
 	}
-	if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "6" {
-		t.Fatal("missing v5 metadata", got)
+	if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "7" {
+		t.Fatal("missing v7 metadata", got)
 	}
 	var id, parent, unused int
 	var plan string
 	if err := store.DB().QueryRow(`EXPLAIN QUERY PLAN SELECT sequence,id FROM inbox_messages WHERE project_id=? AND sender_worker_id=? AND sequence<? ORDER BY sequence DESC LIMIT 20`, "p", "s", 100).Scan(&id, &parent, &unused, &plan); err != nil || !strings.Contains(plan, "USING INDEX inbox_sender_page") {
 		t.Fatalf("outbox lookup misses sender index: %q (%v)", plan, err)
 	}
-	if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 5); err != nil {
-		t.Fatal("canonical v5 snapshot", err)
+	if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 6); err != nil {
+		t.Fatal("canonical v6 snapshot", err)
+	}
+	if _, err := store.DB().Exec("DROP INDEX inbox_recipient_worker_page"); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 6); err == nil {
+		t.Fatal("accepted v6 snapshot missing worker recipient index")
+	}
+	if _, err := store.DB().Exec(inbox.SchemaSQL(6)[len(inbox.SchemaSQL(6))-1]); err != nil {
+		t.Fatal(err)
 	}
 	for _, ddl := range []string{
 		"DROP INDEX inbox_sender_page",
@@ -477,8 +524,8 @@ func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
 		if _, err := store.DB().Exec(ddl); err != nil {
 			t.Fatal(err)
 		}
-		if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 5); err == nil {
-			t.Fatalf("accepted a noncanonical v5 after %q", ddl)
+		if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 6); err == nil {
+			t.Fatalf("accepted a noncanonical v6 after %q", ddl)
 		}
 	}
 }

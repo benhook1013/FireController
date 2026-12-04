@@ -165,6 +165,8 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 	f := setup(t)
 	// Seed through ordinary entry points with the exact predecessor layout.
 	for _, ddl := range []string{
+		"DROP INDEX inbox_recipient_unread_page", "DROP INDEX inbox_recipient_pending_page",
+		"DROP INDEX inbox_recipient_worker_unread_page", "DROP INDEX inbox_recipient_worker_pending_page",
 		"DROP INDEX inbox_conversation_roots",
 		"DROP INDEX inbox_recipient_worker_page", "DROP TRIGGER inbox_outbox_receipt_insert", "DROP TRIGGER inbox_outbox_receipt_update", "DROP TRIGGER inbox_outbox_receipt_delete",
 		"DROP INDEX inbox_sender_unread_page", "DROP INDEX inbox_sender_unacknowledged_page", "ALTER TABLE inbox_messages DROP COLUMN outbox_state",
@@ -476,7 +478,7 @@ func TestWorkerOnlyInboxMigrationUsesPartialSequenceSeek(t *testing.T) {
 	f := setup(t)
 	oldest := f.send(f.a, f.clientA, f.sender, f.recipient, "ordinary worker message", "", "")
 	f.send(f.a, f.clientA, f.sender, f.recipient, "another ordinary worker message", "", "")
-	if _, err := f.store.DB().Exec("DROP INDEX inbox_recipient_worker_page; UPDATE metadata SET value='5' WHERE key='schema:inbox'"); err != nil {
+	if _, err := f.store.DB().Exec("DROP INDEX inbox_recipient_unread_page; DROP INDEX inbox_recipient_pending_page; DROP INDEX inbox_recipient_worker_unread_page; DROP INDEX inbox_recipient_worker_pending_page; DROP INDEX inbox_recipient_worker_page; UPDATE metadata SET value='5' WHERE key='schema:inbox'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.store.Close(); err != nil {
@@ -522,6 +524,74 @@ func TestWorkerOnlyInboxMigrationUsesPartialSequenceSeek(t *testing.T) {
 	page := f.inbox(f.a, f.clientA, f.recipient, "?limit=1")
 	if len(page.Items) != 1 || page.Items[0].ID != oldest.ID || !page.HasMore {
 		t.Fatal("index migration changed worker-only message order")
+	}
+}
+
+func TestInboxPendingNewestSkipsAcknowledgedHistory(t *testing.T) {
+	f := setup(t)
+	oldest := f.send(f.a, f.clientA, f.sender, f.recipient, "first pending", "", "")
+	second := f.send(f.a, f.clientA, f.sender, f.recipient, "second pending", "", "")
+	err := preparedMessageTx(t, f, func(tx *sql.Tx) error {
+		item := preparedMessage(f)
+		item.SeenAt, item.AcknowledgedAt = item.CreatedAt, item.CreatedAt
+		for n := 0; n < 120; n++ {
+			key := strconv.Itoa(n)
+			if err := inbox.InsertPreparedMessage(t.Context(), tx, f.a, "history-"+key, "thread-"+key, "", item); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, check := range []struct {
+		allOrigins, unread bool
+		index              string
+	}{
+		{false, false, "inbox_recipient_worker_pending_page"},
+		{false, true, "inbox_recipient_worker_unread_page"},
+		{true, false, "inbox_recipient_pending_page"},
+		{true, true, "inbox_recipient_unread_page"},
+	} {
+		ctx := core.WithControllerInbox(t.Context(), check.allOrigins)
+		query, args := inbox.FilteredInboxPageSQLForTest(ctx, f.a, f.recipient, check.unread, true, true, 1, 10000)
+		rows, err := f.store.DB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var details []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			details = append(details, detail)
+		}
+		err = rows.Err()
+		rows.Close()
+		plan := strings.Join(details, " ")
+		if err != nil || !strings.Contains(plan, "USING INDEX "+check.index+" (project_id=? AND recipient_worker_id=? AND sequence<?)") || strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("filtered page lacked a bounded seek: %s (%v)", plan, err)
+		}
+	}
+	path := "?unacknowledged=true&newest=true&limit=1"
+	first := f.inbox(f.a, f.clientA, f.recipient, path)
+	if len(first.Items) != 1 || first.Items[0].ID != second.ID || !first.HasMore || first.Cursor == "" {
+		t.Fatal(first)
+	}
+	last := f.inbox(f.a, f.clientA, f.recipient, path+"&cursor="+url.QueryEscape(first.Cursor))
+	if len(last.Items) != 1 || last.Items[0].ID != oldest.ID || last.HasMore {
+		t.Fatal(last)
+	}
+	if _, err := f.store.DB().Exec(`DELETE FROM inbox_recipient_state WHERE project_id=? AND message_id=?`, f.a, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	response := f.request("GET", f.path(f.a, "inbox/"+f.recipient)+path, f.clientA, f.recipient, "", nil)
+	if response.Code < 500 || !strings.Contains(response.Body.String(), "storage_unavailable") {
+		t.Fatal("missing recipient receipt disappeared from a filtered page", response.Code)
 	}
 }
 
@@ -752,7 +822,15 @@ func TestPreparedMessageCallerRollbackAndSnapshotCorruption(t *testing.T) {
 		}
 		item := preparedMessage(f)
 		err := preparedMessageTx(t, f, func(tx *sql.Tx) error {
-			return inbox.InsertPreparedMessage(t.Context(), tx, f.a, "root", "conversation", "", item)
+			err := inbox.InsertPreparedMessage(t.Context(), tx, f.a, "root", "conversation", "", item)
+			if err == nil || !strings.Contains(err.Error(), "synthetic failure") {
+				t.Fatalf("expected the injected recipient write failure, got %v", err)
+			}
+			var roots, conversations int
+			if readErr := tx.QueryRow(`SELECT (SELECT count(*) FROM inbox_messages WHERE project_id=? AND id='root'),(SELECT count(*) FROM inbox_conversations WHERE project_id=? AND id='conversation')`, f.a, f.a).Scan(&roots, &conversations); readErr != nil || roots != 1 || conversations != 1 {
+				t.Fatalf("pre-rollback writes: roots=%d conversations=%d err=%v", roots, conversations, readErr)
+			}
+			return err
 		})
 		if err == nil || before != preparedMessageCounts(t, f) {
 			t.Fatal("failure was not caller-atomic", err)

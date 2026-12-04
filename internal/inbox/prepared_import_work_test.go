@@ -346,3 +346,7 @@ func OutboxPageSQLForTest(ctx context.Context, project, worker string, unread, p
 func InboxPageSQLForTest(ctx context.Context, project, worker string, newest bool, limit int, after int64) (string, []any) {
 	return messagePageSQL(ctx, project, worker, false, false, newest, limit, after, incomingMessages)
 }
+
+func FilteredInboxPageSQLForTest(ctx context.Context, project, worker string, unread, pending, newest bool, limit int, after int64) (string, []any) {
+	return messagePageSQL(ctx, project, worker, unread, pending, newest, limit, after, incomingMessages)
+}

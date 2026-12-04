@@ -50,6 +50,27 @@ const rootCountIndexSQL = `CREATE INDEX inbox_conversation_roots ON inbox_messag
 
 const recipientWorkerPageIndexSQL = `CREATE INDEX inbox_recipient_worker_page ON inbox_messages(project_id,recipient_worker_id,sequence) WHERE origin_kind='worker'`
 
+const (
+	recipientUnreadWhere     = "outbox_state<2"
+	recipientPendingWhere    = "outbox_state<3"
+	recipientWorkerOnlyWhere = "origin_kind='worker'"
+)
+
+var recipientFilterIndexes = []struct{ name, predicate string }{
+	{"inbox_recipient_unread_page", recipientUnreadWhere},
+	{"inbox_recipient_pending_page", recipientPendingWhere},
+	{"inbox_recipient_worker_unread_page", recipientUnreadWhere + " AND " + recipientWorkerOnlyWhere},
+	{"inbox_recipient_worker_pending_page", recipientPendingWhere + " AND " + recipientWorkerOnlyWhere},
+}
+
+func recipientFilterIndexSQL() []string {
+	ddl := make([]string, 0, len(recipientFilterIndexes))
+	for _, index := range recipientFilterIndexes {
+		ddl = append(ddl, "CREATE INDEX "+index.name+" ON inbox_messages(project_id,recipient_worker_id,sequence) WHERE "+index.predicate)
+	}
+	return ddl
+}
+
 const senderPageIndexSQL = `CREATE INDEX inbox_sender_page ON inbox_messages(project_id,sender_worker_id,sequence)`
 
 // The retained value is a routing aid, never an independent receipt. Missing
@@ -99,6 +120,9 @@ func SchemaSQL(version int) []string {
 	if version >= 6 {
 		out = append(out, recipientWorkerPageIndexSQL)
 	}
+	if version >= 7 {
+		out = append(out, recipientFilterIndexSQL()...)
+	}
 	return out
 }
 
@@ -134,7 +158,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		"UPDATE inbox_messages AS m SET outbox_state=" + outboxExpectedFromReceipt,
 		outboxUnreadIndexSQL, outboxUnacknowledgedIndexSQL,
 		outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL,
-	}, {rootCountIndexSQL}, {recipientWorkerPageIndexSQL}}, func(ctx context.Context, conn *sql.Conn, version int) error {
+	}, {rootCountIndexSQL}, {recipientWorkerPageIndexSQL}, recipientFilterIndexSQL()}, func(ctx context.Context, conn *sql.Conn, version int) error {
 		rebuilt = version < 2
 		// The partial indexes can hide mismatched rows before any reader sees them.
 		// Validate existing projections in the exclusive startup transaction.

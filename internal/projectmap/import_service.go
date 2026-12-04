@@ -126,6 +126,17 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 	for _, mapping := range retained.Mappings {
 		retainedMappings[mapping.SourceKey] = mapping
 	}
+	sourceProofs := make(map[int64]bool)
+	verifySource := func(rev int64) error {
+		if sourceProofs[rev] {
+			return nil
+		}
+		if err := verifyImportSourceProof(ctx, tx, project, doc.Source.Key, rev); err != nil {
+			return err
+		}
+		sourceProofs[rev] = true
+		return nil
+	}
 	plan := make([]ImportPlanItem, 0, len(doc.Entries))
 	conflicts := 0
 	for n, item := range doc.Entries {
@@ -167,17 +178,11 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 			return nil, 0, unavailable()
 		}
 		if member {
-			var bindingValid bool
-			err := tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?
- ) AND EXISTS(
- SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?
- )`, project, doc.Source.Key, firstRevision, project, doc.Source.Key, historical.SourceRevision).Scan(&bindingValid)
-			if err != nil {
+			if err := verifySource(firstRevision); err != nil {
 				return nil, 0, err
 			}
-			if !bindingValid {
-				return nil, 0, unavailable()
+			if err := verifySource(historical.SourceRevision); err != nil {
+				return nil, 0, err
 			}
 		}
 		if expected, inLatest := retainedMappings[item.SourceKey]; inLatest {
@@ -328,7 +333,22 @@ func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scop
 			return nil, err
 		}
 		if conflicts != 0 {
-			return nil, &core.Error{Code: "map_import_conflict", Message: "Resolve the map import conflicts and preview again.", Status: 409, Details: map[string]any{"conflicts": conflicts}}
+			const maxConflictDetails = 20
+			type conflictItem struct {
+				SourceKey       string `json:"source_key"`
+				Reason          string `json:"reason"`
+				CurrentRevision int64  `json:"current_revision,omitempty"`
+			}
+			items := make([]conflictItem, 0, min(conflicts, maxConflictDetails))
+			for _, item := range plan {
+				if item.Action == "conflict" {
+					items = append(items, conflictItem{item.SourceKey, item.Reason, item.CurrentRevision})
+					if len(items) == maxConflictDetails {
+						break
+					}
+				}
+			}
+			return nil, &core.Error{Code: "map_import_conflict", Message: "Resolve the map import conflicts and preview again.", Status: 409, Details: map[string]any{"conflicts": conflicts, "items": items, "has_more": len(items) < conflicts}}
 		}
 		receipt := ImportReceipt{SourceKey: doc.Source.Key, Revision: current.Revision, Outcome: "unchanged"}
 		for _, p := range plan {
@@ -381,6 +401,10 @@ func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scop
 		if _, err = tx.ExecContext(ctx, `INSERT INTO project_map_import_history(project_id,source_key,revision,actor_id,worker_id,record_json,created_at) VALUES(?,?,?,?,?,?,?)`, scope.ProjectID, record.SourceKey, record.Revision, record.ActorID, record.WorkerID, string(raw), record.CreatedAt); err != nil {
 			return nil, err
 		}
+		if err = insertImportSourceProof(ctx, tx, scope.ProjectID, record.SourceKey, record.Revision, importSourceProof(string(raw), record.ActorID, record.WorkerID, record.CreatedAt)); err != nil {
+			return nil, err
+		}
+
 		for n, m := range record.Mappings {
 			if err = recordImportApprovalHistory(ctx, tx, scope.ProjectID, record.SourceKey, m); err != nil {
 				return nil, err

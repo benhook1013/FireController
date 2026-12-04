@@ -34,7 +34,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	invalid := func() error {
 		return core.Fail("storage_unavailable", "Stored inbox origins or conversation references are unavailable.", 500)
 	}
-	if version < 1 || version > 6 {
+	if version < 1 || version > 7 {
 		return invalid()
 	}
 	if version >= 2 {
@@ -64,6 +64,16 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		var ddl string
 		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_recipient_worker_page' AND tbl_name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(recipientWorkerPageIndexSQL) {
 			return invalid()
+		}
+	}
+
+	if version >= 7 {
+		definitions := recipientFilterIndexSQL()
+		for i, index := range recipientFilterIndexes {
+			var ddl string
+			if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name=? AND tbl_name='inbox_messages'`, index.name).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(definitions[i]) {
+				return invalid()
+			}
 		}
 	}
 

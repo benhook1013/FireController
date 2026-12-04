@@ -647,7 +647,8 @@ func TestMapPartialUpdateStrictRefusalsScopeAndPhaseRetention(t *testing.T) {
 	good := f.call("PATCH", path, f.token, "phases", map[string]any{"expected_revision": 1, "changes": map[string]any{"phases": phases}})
 	expect(t, good, 200)
 	result := f.read(created.ID)
-	if result.Phases[0].Name != "Renamed" || !result.Phases[0].Archived || result.Phases[1].ID != "phase_one" || result.Description == "" {
+	wantPhases := []projectmap.Phase{{ID: "phase_two", Name: "Renamed", Archived: true}, {ID: "phase_one", Name: "One"}}
+	if !reflect.DeepEqual(result.Phases, wantPhases) || result.Description == "" {
 		t.Fatal(result)
 	}
 }
@@ -872,6 +873,60 @@ func TestMapEditorialPagesFullBodiesAndReadConservation(t *testing.T) {
 	}
 	if !reflect.DeepEqual(before, f.counts()) {
 		t.Fatal("refused read added durable effects")
+	}
+}
+
+// Raw legacy create, state, receipt and digest captured from the actual
+// a2e860f predecessor. Do not regenerate them with current codecs.
+func TestMapPositionReplaysActualPredecessorReceipt(t *testing.T) {
+	const rawRequest = `{"kind":"workstream","title":"  Named stream  ","description":"private description\n\t\u003cliteral\u003e","state":"editorial custom state","where":"where","next":"next","trigger":"","phases":[{"id":"phase_one","name":"Phase One","state":"in progress","archived":false},{"id":"phase_two","name":"Phase Two","state":"","archived":false}],"links":[{"label":"reference","url":"https://example.test/private?q=1\u0026x=2"}],"archived":false}`
+	const rawState = `{"id":"map_entry_09f3c592b6a2610b039645fcf095894c","project_id":"project_90349bcd873d8ecaef1b4ecd87e90056","revision":1,"kind":"workstream","title":"Named stream","description":"private description\n\t\u003cliteral\u003e","state":"editorial custom state","where":"where","next":"next","trigger":"","phases":[{"id":"phase_one","name":"Phase One","state":"in progress","archived":false},{"id":"phase_two","name":"Phase Two","state":"","archived":false}],"links":[{"label":"reference","url":"https://example.test/private?q=1\u0026x=2"}],"archived":false,"created_at":"2026-12-04T19:30:47.890564481Z","updated_at":"2026-12-04T19:30:47.890564481Z"}`
+	const rawReceipt = `{"id":"map_entry_09f3c592b6a2610b039645fcf095894c","revision":1,"outcome":"created"}`
+	const fingerprint = "b552418c17c39df45b55dec43f1317a1739c935ff2939d63622adf9524342be8"
+	const createdBy = "principal_85d9437bb99c8b02c43d28426d7d4707"
+	f := setupWithMapSchema(t, func(ctx context.Context, s *core.Store) error {
+		return s.EnsureSchema(ctx, "project_map", preSectionMigrations[:1]...)
+	})
+	f.project, f.worker = "project_90349bcd873d8ecaef1b4ecd87e90056", "worker_c9b8f5b8f0ea5c9aebbba274836087bb"
+	var entry projectmap.Entry
+	if err := json.Unmarshal([]byte(rawState), &entry); err != nil {
+		t.Fatal(err)
+	}
+	var principal string
+	if err := f.store.DB().QueryRow(`SELECT principal_id FROM credentials WHERE is_admin=1`).Scan(&principal); err != nil {
+		t.Fatal(err)
+	}
+	for _, setup := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,3,'owner/predecessor-fixture')`, []any{f.project, "Predecessor project"}},
+		{`INSERT INTO workers(project_id,id,name) VALUES(?,?,'Predecessor worker')`, []any{f.project, f.worker}},
+		{`INSERT INTO project_map_entries(project_id,id,kind,title,state,archived,revision,state_json) VALUES(?,?,?,?,?,0,1,?)`, []any{f.project, entry.ID, entry.Kind, entry.Title, entry.State, rawState}},
+		{`INSERT INTO project_map_entry_history(project_id,entry_id,revision,actor_id,state_json,created_at) VALUES(?,?,1,?,?,?)`, []any{f.project, entry.ID, createdBy, rawState, entry.CreatedAt}},
+		{`INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json,created_at) VALUES(?,?,?,'map.entries.create','map.entries','position-original',?,?,?)`, []any{f.store.InstanceID(), principal, f.project, fingerprint, rawReceipt, entry.CreatedAt}},
+	} {
+		if _, err := f.store.DB().ExecContext(t.Context(), setup.sql, setup.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	for _, body := range []string{rawRequest, strings.TrimSuffix(rawRequest, "}") + `,"position":0}`} {
+		replay := f.raw("POST", f.base(), f.admin, "position-original", []byte(body))
+		expect(t, replay, 201)
+		if strings.TrimSpace(replay.Body.String()) != rawReceipt {
+			t.Fatal("predecessor receipt bytes changed")
+		}
+	}
+	var retained string
+	if err := f.store.DB().QueryRow(`SELECT state_json FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=1`, f.project, entry.ID).Scan(&retained); err != nil || retained != rawState {
+		t.Fatal("predecessor row changed", err)
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("legacy replay wrote durable state")
 	}
 }
 

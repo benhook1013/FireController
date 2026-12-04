@@ -279,23 +279,33 @@ func messagePageSQL(ctx context.Context, projectID, workerID string, unread, una
 	if direction == outgoingMessages {
 		workerColumn = "m.sender_worker_id"
 	}
-	projected := direction == outgoingMessages && (unread || unacknowledged)
+	projected := unread || unacknowledged
 	query := `SELECT m.sequence,m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,m.body,m.created_at,s.seen,s.acknowledged,m.origin_kind`
 	if projected {
 		query += ",m.outbox_state"
 	}
 	query += ` FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id WHERE m.project_id=? AND ` + workerColumn + `=?`
 	args := []any{projectID, workerID}
-	if projected {
-		// Sender-scoped pages cannot include Controller-origin messages, which
-		// have no sender. Match the partial index predicate literally.
+	if direction == outgoingMessages && projected {
+		// Sender-scoped pages cannot include Controller-origin messages.
 		if unread {
 			query += " AND " + outboxUnreadWhere
 		} else {
 			query += " AND " + outboxUnacknowledgedWhere
 		}
-	} else if !core.IncludesControllerInbox(ctx) {
-		query += " AND m.origin_kind='worker'"
+	} else {
+		if projected {
+			// Keep projection 0 selectable: the join below refuses missing
+			// receipt state instead of making those messages disappear.
+			if unread {
+				query += " AND " + recipientUnreadWhere
+			} else {
+				query += " AND " + recipientPendingWhere
+			}
+		}
+		if !core.IncludesControllerInbox(ctx) {
+			query += " AND " + recipientWorkerOnlyWhere
+		}
 	}
 	if after > 0 {
 		if newest {
@@ -304,12 +314,6 @@ func messagePageSQL(ctx context.Context, projectID, workerID string, unread, una
 			query += " AND m.sequence>?"
 		}
 		args = append(args, after)
-	}
-	if !projected && unread {
-		query += " AND COALESCE(s.seen,0)=0"
-	}
-	if !projected && unacknowledged {
-		query += " AND COALESCE(s.acknowledged,0)=0"
 	}
 	if newest {
 		query += " ORDER BY m.sequence DESC LIMIT ?"
@@ -321,7 +325,7 @@ func messagePageSQL(ctx context.Context, projectID, workerID string, unread, una
 }
 
 func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope, workerID string, unread, unacknowledged, newest bool, filter string, limit int, after int64, direction messageDirection) (inboxPage, error) {
-	projected := direction == outgoingMessages && (unread || unacknowledged)
+	projected := unread || unacknowledged
 	query, args := messagePageSQL(ctx, scope.ProjectID, workerID, unread, unacknowledged, newest, limit, after, direction)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -409,7 +413,7 @@ func (h *handler) conversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page := conversationPage{ConversationID: id, Items: make([]message, 0, limit)}
-	if err := h.store.DB().QueryRowContext(r.Context(), "SELECT c.root_message_id FROM inbox_conversations c JOIN inbox_messages m ON m.project_id=c.project_id AND m.id=c.root_message_id WHERE c.project_id=? AND c.id=?"+originSQL(r.Context(), "m."), scope.ProjectID, id).Scan(&page.RootMessageID); err != nil {
+	if err := h.store.DB().QueryRowContext(r.Context(), "SELECT c.root_message_id FROM inbox_conversations c JOIN inbox_messages m ON m.project_id=c.project_id AND m.id=c.root_message_id AND m.conversation_id=c.id AND m.reply_to_message_id IS NULL WHERE c.project_id=? AND c.id=?"+originSQL(r.Context(), "m."), scope.ProjectID, id).Scan(&page.RootMessageID); err != nil {
 		core.WriteError(w, missing(err))
 		return
 	}

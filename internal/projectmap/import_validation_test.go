@@ -248,7 +248,7 @@ func TestMapImportMigratesActualVersionOneWithoutChangingExistingMap(t *testing.
 		t.Fatal(err)
 	}
 	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "8" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "9" {
 		t.Fatal("migration version", version, err)
 	}
 	if !reflect.DeepEqual(before, f.read(created.ID)) {
@@ -643,7 +643,7 @@ func TestMapImportSnapshotRequiresActorOnlyForWrittenRevisions(t *testing.T) {
 	// Replay the legitimate v4 history through the migration as well as
 	// snapshot validation. The manual actor on the provenance-only capture
 	// must not prevent reconstructing its approval.
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {

@@ -49,6 +49,9 @@ func validateWorkerOrder(ctx context.Context, tx *sql.Tx, project string, ids []
 	return nil
 }
 
+// WorkerDisplayNameIndexSQL retains SQLite's existing lower(name) ordering.
+const WorkerDisplayNameIndexSQL = `CREATE INDEX workers_project_display_name ON workers(project_id,lower(name),id)`
+
 // WorkerOrderCTE accepts ordered IDs and project ID. The tail accepts the last
 // worker ID twice and limit+1. IDs remain the scoped cursor anchors; an explicit
 // reorder is a live collection change, rather than an immutable list snapshot.
@@ -64,3 +67,14 @@ const WorkerOrderTail = ` WHERE (?='' OR (w.worker_rank,lower(w.name),w.id) >
 // WorkerOrderCursorKind keeps the selected display ordering distinct from
 // other collections while leaving project/principal binding to core cursors.
 func WorkerOrderCursorKind(collection string) string { return collection + ":display:v1" }
+
+// DefaultWorkerPageSQL binds the original display order to an index range.
+func DefaultWorkerPageSQL(project string, includeRetired bool, anchorName, after string, limit int) (string, []any) {
+	statement := `SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id))`
+	args := []any{project, includeRetired}
+	if after != "" {
+		statement += ` AND lower(w.name)>=? AND (lower(w.name),w.id)>(?,?)`
+		args = append(args, anchorName, anchorName, after)
+	}
+	return statement + ` ORDER BY lower(w.name),w.id LIMIT ?`, append(args, limit)
+}

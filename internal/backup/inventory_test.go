@@ -925,12 +925,14 @@ func TestInventoryCurrentInboxMapAndResealedSchema(t *testing.T) {
 	}
 	bundle := restoreBundle(t, f)
 	if _, err := Inspect(ctx, bundle.Path); err != nil {
-		t.Fatal("canonical inbox6/map7 bundle rejected", err)
+		t.Fatal("canonical inbox7/map9 bundle rejected", err)
 	}
 	for _, mutation := range []struct{ name, ddl string }{
 		{"outbox-trigger", `DROP TRIGGER inbox_outbox_receipt_update`},
 		{"inbox-recipient-index", `DROP INDEX inbox_recipient_worker_page`},
+		{"inbox-filter-index", `DROP INDEX inbox_recipient_worker_pending_page`},
 		{"map-membership-shape", `ALTER TABLE project_map_import_membership ADD COLUMN unrelated TEXT`},
+		{"map-source-proof-shape", `ALTER TABLE project_map_import_source_proofs ADD COLUMN unrelated TEXT`},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
 			candidate := restoreBundle(t, f)
@@ -939,5 +941,29 @@ func TestInventoryCurrentInboxMapAndResealedSchema(t *testing.T) {
 				t.Fatal("resealed noncanonical schema accepted")
 			}
 		})
+	}
+}
+
+func TestInventoryCanonicalInboxOneRemainsReadableWithoutOutbox(t *testing.T) {
+	ctx := t.Context()
+	source := filepath.Join(t.TempDir(), "inbox-one")
+	store, err := core.Open(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.EnsureSchema(ctx, "inbox", inbox.SchemaSQL(1)); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Create(ctx, store, source, filepath.Join(t.TempDir(), "bundles"))
+	if err != nil {
+		t.Fatal("canonical Inbox 1 creation", err)
+	}
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("canonical Inbox 1 inspection", err)
+	}
+	var version string
+	if err := store.DB().QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil || version != "1" {
+		t.Fatalf("inspection migrated original Inbox 1: %q, %v", version, err)
 	}
 }

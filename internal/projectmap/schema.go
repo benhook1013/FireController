@@ -103,21 +103,25 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		mapImportItemsVersionTwoDDL,
 	}}
 	migrations = append(migrations, sectionMigration(migrations[0]))
-	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()}, []string{ImportApprovalHistorySchemaSQL()}, []string{"DROP INDEX project_map_entries_editorial_order", editorialIndexDDL})
+	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()}, []string{ImportApprovalHistorySchemaSQL()}, []string{"DROP INDEX project_map_entries_editorial_order", editorialIndexDDL}, []string{ImportSourceProofSchemaSQL()})
 	var predecessor int
 	return store.EnsureSchemaWithCompatibility(ctx, "project_map", migrations, func(_ context.Context, _ *sql.Conn, version int) error {
 		predecessor = version
 		return nil
 	}, func(ctx context.Context, c *sql.Conn) error {
-		if predecessor >= 7 {
-			return nil // The index-only v8 migration does not reseed v7 history.
+		if predecessor >= 9 {
+			return nil
 		}
 		if predecessor < 5 {
 			if err := backfillImportIndexes(ctx, c, predecessor >= 4); err != nil {
 				return err
 			}
 		}
-		return validateImportInventory(ctx, c, c, predecessor < 6)
+		var seedApprovals *sql.Conn
+		if predecessor < 7 {
+			seedApprovals = c
+		}
+		return validateImportInventory(ctx, c, seedApprovals, predecessor < 6, c)
 	})
 }
 

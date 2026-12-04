@@ -9,7 +9,7 @@ import (
 // validateImportSnapshot runs only during operator snapshot inspection. Runtime
 // reads and imports never scan all retained source revisions.
 func validateImportSnapshot(ctx context.Context, tx *sql.Tx) error {
-	return validateImportInventory(ctx, tx, nil, false)
+	return validateImportInventory(ctx, tx, nil, false, nil)
 }
 
 type importInventoryReader interface {
@@ -19,7 +19,7 @@ type importInventoryReader interface {
 
 // seed is non-nil only during the v7 migration; older predecessors may
 // also need their first-seen membership seeded.
-func validateImportInventory(ctx context.Context, tx importInventoryReader, seed *sql.Conn, seedMembership bool) error {
+func validateImportInventory(ctx context.Context, tx importInventoryReader, seed *sql.Conn, seedMembership bool, seedProofs *sql.Conn) error {
 	var version string
 	err := tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version)
 	if err != nil {
@@ -28,11 +28,11 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 	if version == "1" {
 		return nil
 	}
-	if version != "2" && version != "3" && version != "4" && version != "5" && version != "6" && version != "7" && version != "8" {
+	if version != "2" && version != "3" && version != "4" && version != "5" && version != "6" && version != "7" && version != "8" && version != "9" {
 		return unavailable()
 	}
-	requireMembership := version == "6" || version == "7" || version == "8"
-	requireApprovalHistory := version == "7" || version == "8"
+	requireMembership := version == "6" || version == "7" || version == "8" || version == "9"
+	requireApprovalHistory := version == "7" || version == "8" || version == "9"
 	var orphans int
 	if seed != nil {
 		// The newly installed projection is an exact transaction-local
@@ -97,6 +97,19 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 		}
 	}
 
+	requireSourceProofs := version == "9"
+	if requireSourceProofs {
+		check := `SELECT count(*) FROM project_map_import_source_proofs p LEFT JOIN project_map_import_history h USING(project_id,source_key,revision) WHERE h.source_key IS NULL`
+		if seedProofs != nil {
+			check = `SELECT count(*) FROM project_map_import_source_proofs`
+		}
+		if err := tx.QueryRowContext(ctx, check).Scan(&orphans); err != nil {
+			return err
+		}
+		if orphans != 0 {
+			return unavailable()
+		}
+	}
 	// A destination entry is created for one source item, never rebound to a
 	// second identity. Check this once across the inventory, not per source.
 	var duplicate int
@@ -123,13 +136,13 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 		if !validID(project) || !importKey.MatchString(source) {
 			return unavailable()
 		}
-		if err = validateImportHistory(ctx, tx, project, source, version == "4" || version == "5" || requireMembership, version == "5" || requireMembership, requireMembership, requireApprovalHistory, seed, seedMembership); err != nil {
+		if err = validateImportHistory(ctx, tx, project, source, version == "4" || version == "5" || requireMembership, version == "5" || requireMembership, requireMembership, requireApprovalHistory, seed, seedMembership, requireSourceProofs, seedProofs); err != nil {
 			return err
 		}
 	}
 	return rows.Err()
 }
-func validateImportHistory(ctx context.Context, tx importInventoryReader, project, source string, requireIdentities, requireApprovals, requireMembership, requireApprovalHistory bool, seed *sql.Conn, seedMembership bool) error {
+func validateImportHistory(ctx context.Context, tx importInventoryReader, project, source string, requireIdentities, requireApprovals, requireMembership, requireApprovalHistory bool, seed *sql.Conn, seedMembership, requireSourceProofs bool, seedProofs *sql.Conn) error {
 	current, err := readImportRecord(ctx, tx, project, source, 0)
 	if err != nil {
 		return err
@@ -219,6 +232,26 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 			}
 			if seed == nil {
 				latest[m.SourceKey] = m
+			}
+		}
+		if requireSourceProofs {
+			proof := importSourceProof(raw.String, actor, worker, at)
+			if seedProofs != nil {
+				if err := insertImportSourceProof(ctx, seedProofs, project, source, rev, proof); err != nil {
+					return err
+				}
+			} else {
+				var digest sql.NullString
+				err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(record_sha256)=64 THEN record_sha256 END FROM project_map_import_source_proofs WHERE project_id=? AND source_key=? AND revision=?`, project, source, rev).Scan(&digest)
+				if errors.Is(err, sql.ErrNoRows) {
+					return unavailable()
+				}
+				if err != nil {
+					return err
+				}
+				if !digest.Valid || digest.String != proof {
+					return unavailable()
+				}
 			}
 		}
 		previousDoc = record.Document

@@ -664,3 +664,33 @@ func TestPresentationWorkerOrderControlsWorkerPagesAndPreservesLegacyCursor(t *t
 	cursor = readPage(cursor, f.worker, true)
 	readPage(cursor, zulu, false)
 }
+
+func TestDefaultWorkerOrderUsesDisplayNameIndexRange(t *testing.T) {
+	f := setup(t)
+	for _, anchor := range []string{"", "worker-anchor"} {
+		statement, args := presentation.DefaultWorkerPageSQL(f.project, false, "alpha", anchor, 2)
+		rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+statement, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan strings.Builder
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			plan.WriteString(detail + "\n")
+		}
+		err = rows.Err()
+		rows.Close()
+		want := "workers_project_display_name (project_id=?"
+		if anchor != "" {
+			want += " AND <expr>>?"
+		}
+		if err != nil || !strings.Contains(plan.String(), want) || strings.Contains(plan.String(), "TEMP B-TREE") {
+			t.Fatalf("default worker display plan cannot stop at its range and lookahead: %s (%v)", plan.String(), err)
+		}
+	}
+}

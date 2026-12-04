@@ -373,6 +373,18 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 		}
 		if legacy {
 			rows, err = tx.QueryContext(ctx, `SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND w.id>? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) ORDER BY w.id LIMIT ?`, scope.ProjectID, after, includeRetired, limit+1)
+		} else if order == "[]" {
+			var anchorName string
+			if after != "" {
+				if err := tx.QueryRowContext(ctx, `SELECT lower(name) FROM workers WHERE project_id=? AND id=?`, scope.ProjectID, after).Scan(&anchorName); errors.Is(err, sql.ErrNoRows) {
+					// Match ranked pagination's result for a missing cursor anchor.
+					return nil
+				} else if err != nil {
+					return err
+				}
+			}
+			statement, args := presentation.DefaultWorkerPageSQL(scope.ProjectID, includeRetired, anchorName, after, limit+1)
+			rows, err = tx.QueryContext(ctx, statement, args...)
 		} else {
 			tail := strings.Replace(presentation.WorkerOrderTail, " WHERE ", " WHERE (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) AND ", 1)
 			rows, err = tx.QueryContext(ctx, presentation.WorkerOrderCTE+`SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM ordered_workers w`+tail, order, scope.ProjectID, includeRetired, after, after, limit+1)
