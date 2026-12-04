@@ -339,6 +339,23 @@ class DropIns(unittest.TestCase):
         self.assertEqual({path.name for path in self.releases.iterdir()},
                          {OLD, NEW, HEALTH_SOURCE})
 
+    def test_prune_staging_keeps_current_and_newest_two(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = [c * 40 + ".Abc12345" for c in "abcde"] + ["f" * 40]
+            for index, name in enumerate(names):
+                (root / name / "payload").mkdir(parents=True)
+                os.utime(root / name, (1000 + index, 1000 + index))
+            (root / "deploy.lock").write_text("")
+            (root / "unrelated").mkdir()
+            current = root / names[0]  # oldest by time, but running now
+            result = h.prune_staging(current)
+            self.assertEqual(result["staging_removed"], 3)
+            self.assertEqual({p.name for p in root.iterdir()},
+                             {names[0], names[4], names[5], "deploy.lock", "unrelated"})
+            with self.assertRaises(h.DeployError):
+                h.prune_staging(root / "unrelated")
+
     def test_prune_only_removes_images_in_the_controller_repository(self):
         listing = Mock(stdout=("REF TYPE DIGEST\n"
                                "localhost/firecontroller:old application sha256:old\n"

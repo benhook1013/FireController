@@ -538,6 +538,30 @@ def prune_after_deploy(keep_images, releases=HELPER_RELEASES, dropins=None, keep
     return {"images_removed": removed_images, "helper_releases_removed": len(removed_releases)}
 
 
+STAGING_NAME = re.compile(r"[0-9a-f]{40}(?:\.[A-Za-z0-9]{8})?")
+
+
+def prune_staging(current, keep_recent=2):
+    """Remove old deploy staging directories beside this one.
+
+    Each deploy uploads a ~240 MB staging directory that nothing removed; 80 of
+    them filled 18 GB and starved the offsite batch of its disk headroom. Keep
+    the running deploy's own directory and the newest `keep_recent`.
+    """
+    current = Path(current).resolve()
+    root = current.parent
+    if not STAGING_NAME.fullmatch(current.name):
+        raise DeployError("unexpected staging directory layout")
+    dirs = sorted((d for d in root.iterdir()
+                   if d.is_dir() and not d.is_symlink() and STAGING_NAME.fullmatch(d.name)),
+                  key=lambda d: d.stat().st_mtime)
+    keep = {current.name} | {d.name for d in (dirs[-keep_recent:] if keep_recent else [])}
+    removed = [d for d in dirs if d.name not in keep]
+    for d in removed:
+        shutil.rmtree(d)
+    return {"staging_removed": len(removed)}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source", required=True)
@@ -638,6 +662,11 @@ def main(argv=None):
             log("pruned", **prune_after_deploy({a.image.split("@", 1)[1], old_image.split("@", 1)[1]}))
         except (DeployError, OSError, subprocess.SubprocessError) as e:
             log("prune_skipped", error=str(e)[:200])  # the deploy itself already succeeded
+        try:
+            # This script runs from <staging>/payload/deploy_host.py.
+            log("staging_pruned", **prune_staging(Path(__file__).resolve().parent.parent))
+        except (DeployError, OSError) as e:
+            log("staging_prune_skipped", error=str(e)[:200])
     return 0
 
 
