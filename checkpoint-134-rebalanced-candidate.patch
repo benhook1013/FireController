@@ -316,6 +316,19 @@ index 71e5044..18ab398 100644
  	parent := t.TempDir()
  	destination := filepath.Join(parent, "newer-refused")
  	if _, err := Restore(t.Context(), selected, destination); err == nil {
+diff --git a/internal/backup/route_policy_inventory_test.go b/internal/backup/route_policy_inventory_test.go
+index 1f32230..cf16155 100644
+--- a/internal/backup/route_policy_inventory_test.go
++++ b/internal/backup/route_policy_inventory_test.go
+@@ -165,7 +165,7 @@ func TestRoutePolicyInventoryRehashedFactAndInvalidationDamageRefused(t *testing
+ 		{"forged-inactive", `UPDATE review_route_policy_facts SET active=0,pending=0`, true, false},
+ 		{"stale-revision", `UPDATE review_route_policy_facts SET revision=revision+1`, true, false},
+ 		{"wrong-target", `UPDATE review_route_policy_facts SET target_pull_number=target_pull_number+1`, true, false},
+-		{"wrong-project", `INSERT INTO projects VALUES('unrelated-route-project','Other',992,'synthetic/other'); UPDATE review_route_policy_facts SET project_id='unrelated-route-project'`, true, false},
++		{"wrong-project", `INSERT INTO projects VALUES('unrelated-route-project','Other',992,'synthetic/other'); INSERT INTO project_handles(project_id,handle) VALUES('unrelated-route-project','other'); UPDATE review_route_policy_facts SET project_id='unrelated-route-project'`, true, false},
+ 		{"missing-fact", `DROP TRIGGER review_route_policy_facts_retain; DELETE FROM review_route_policy_facts; ` + retain, true, false},
+ 		{"orphan-fact", `INSERT INTO review_route_policy_facts SELECT 'review_route_00000000000000000000000000000000',project_id,target_pull_number,revision,active,pending FROM review_route_policy_facts`, true, true},
+ 		{"dirty-apparently-resolved", `UPDATE review_finding_routes SET body_json=replace(body_json,'Resolved at receiver','Raw changed receiver'); UPDATE review_finding_route_revisions SET body_json=replace(body_json,'Resolved at receiver','Raw changed receiver') WHERE revision=2`, true, false},
 diff --git a/internal/core/compress.go b/internal/core/compress.go
 deleted file mode 100644
 index 45a2611..0000000
@@ -937,6 +950,17 @@ index cc75427..0000000
 -		})
 -	}
 -}
+diff --git a/internal/core/retention_metadata.go b/internal/core/retention_metadata.go
+deleted file mode 100644
+index fe3d800..0000000
+--- a/internal/core/retention_metadata.go
++++ /dev/null
+@@ -1,5 +0,0 @@
+-package core
+-
+-// ReviewHistoryFloorPrefix is the durable visibility fence for archived
+-// snapshots. Older physical snapshots may survive for proof references.
+-const ReviewHistoryFloorPrefix = "retention:review_history_floor:"
 diff --git a/internal/core/wait_preference.go b/internal/core/wait_preference.go
 deleted file mode 100644
 index 13bc299..0000000
