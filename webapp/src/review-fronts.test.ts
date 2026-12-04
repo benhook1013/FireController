@@ -247,6 +247,20 @@ describe('current review position badges', () => {
     expect(reviewQueueBadges(pull(2), snapshot, value(), { ...progress, incoming_routes_pending: 3 })[0]).toMatchObject(
       { kind: 'incoming', text: '3 incoming findings' },
     );
+    // Closed lanes stop rounds; unsettled findings keep the review open.
+    const fixes = {
+      ...progress,
+      channels: [control('hosted', true), { ...control('cli', true), fixes_pending: true }],
+    };
+    expect(reviewQueueBadges(pull(2), snapshot, value(), fixes)[0]).toMatchObject({
+      kind: 'pending',
+      text: 'Fixes pending',
+    });
+    const undecided = {
+      ...progress,
+      channels: [{ ...control('hosted', true), pending_adjudication: 1 }, control('cli', true)],
+    };
+    expect(reviewQueueBadges(pull(2), snapshot, value(), undecided)[0]?.text).toBe('Needs adjudication');
     progress.channels[1] = { ...control('cli'), configured: false, revision: 0, epoch: 0, maximum: 0, taper: 0 };
     expect(reviewQueueBadges(pull(2), snapshot, value(), progress)).toEqual([]);
   });

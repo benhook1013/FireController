@@ -33,7 +33,7 @@ export interface ReviewFronts {
   channels: ReviewFrontChannel[];
 }
 export interface ReviewQueueBadge {
-  kind: 'front' | 'closed' | 'queued' | 'incoming';
+  kind: 'front' | 'closed' | 'queued' | 'incoming' | 'pending';
   text: string;
   description: string;
   channels?: ('hosted' | 'cli')[];
@@ -247,9 +247,10 @@ export function reviewQueueBadges(
   if (pull.state !== 'open') return [];
   const names = (channels: string[]) =>
     channels.map((channel) => (channel === 'hosted' ? 'Hosted' : 'CLI')).join(' + ');
+  const control = (channel: string) =>
+    progress?.pull_number === pull.number ? progress.channels.find((item) => item.channel === channel) : undefined;
   const closed = (channel: string) => {
-    const value =
-      progress?.pull_number === pull.number ? progress.channels.find((item) => item.channel === channel) : undefined;
+    const value = control(channel);
     return (
       !!value?.configured &&
       (value.closed || value.tapered || (!value.maximum_unbounded && value.used >= value.maximum))
@@ -258,22 +259,44 @@ export function reviewQueueBadges(
   const selected = channels ?? (fronts?.configured ? fronts.channels.map((channel) => channel.channel) : []);
   // Closure is retained PR/channel control state, independent of the source
   // snapshot that happens to be loading. Missing controls never mean closed.
-  const incoming = progress?.pull_number === pull.number ? (progress.incoming_routes_pending ?? 0) : 0;
-  if (selected.length > 0 && selected.every(closed))
+  // Closed lanes only stop new rounds: the review is not closed while any
+  // finding still needs a decision or an accepted fix.
+  if (selected.length > 0 && selected.every(closed)) {
+    const lanes = selected.map(control);
+    const incoming = progress?.incoming_routes_pending ?? 0;
+    if (lanes.some((lane) => (lane?.pending_adjudication ?? 0) > 0 || lane?.retained_adjudication_pending))
+      return [
+        {
+          kind: 'pending',
+          text: 'Needs adjudication',
+          description: 'Review rounds are used up, but findings still need a decision.',
+        },
+      ];
+    if (incoming > 0)
+      return [
+        {
+          kind: 'incoming',
+          text: `${incoming} incoming ${incoming === 1 ? 'finding' : 'findings'}`,
+          description:
+            'Review rounds are used up, but findings routed here from other PRs still need a decision, and a fix if accepted.',
+        },
+      ];
+    if (lanes.some((lane) => lane?.fixes_pending))
+      return [
+        {
+          kind: 'pending',
+          text: reviewFixesPending.text,
+          description: `Review rounds are used up, but accepted findings are not fixed yet. ${reviewFixesPending.description}`,
+        },
+      ];
     return [
-      incoming > 0
-        ? {
-            kind: 'incoming',
-            text: `${incoming} incoming ${incoming === 1 ? 'finding' : 'findings'}`,
-            description:
-              'Review rounds are used up, but findings routed here from other PRs still need a decision, and a fix if accepted.',
-          }
-        : {
-            kind: 'closed',
-            text: 'Review closed',
-            description: 'Current configured channels allow no further rounds; this is not a merge-readiness verdict.',
-          },
+      {
+        kind: 'closed',
+        text: 'Review closed',
+        description: 'Current configured channels allow no further rounds; this is not a merge-readiness verdict.',
+      },
     ];
+  }
   if (!fronts?.configured || fronts.snapshot_id !== snapshot || !fronts.queue.includes(pull.number)) return [];
   const positions = new Map(fronts.queue.map((number, index) => [number, index]));
   const priorities = fronts.channels.flatMap((channel) => {
