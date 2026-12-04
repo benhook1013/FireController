@@ -44,3 +44,30 @@ func TestMigrateRejectsInvalidArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrateValidateSourceCatchesStartupRefusal(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "data")
+	migrate := func() (int, map[string]string) {
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), []string{"migrate", "--data-dir", dir, "--domain-timeout", "30s", "--validate-source"}, &stdout, &stderr)
+		var result map[string]string
+		_ = json.Unmarshal(stdout.Bytes(), &result)
+		return code, result
+	}
+	if code, result := migrate(); code != 0 || result["source_validation"] != "ok" {
+		t.Fatalf("clean database: code %d result %v", code, result)
+	}
+	// A record the startup validator refuses (as on 4 Dec 2026) must stop the
+	// rehearsal instead of passing it.
+	db, err := sql.Open("sqlite", filepath.Join(dir, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO metadata(key,value) VALUES('retention:last_pass','{"unknown_key":1}')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if code, result := migrate(); code == 0 {
+		t.Fatalf("refused source passed: %v", result)
+	}
+}

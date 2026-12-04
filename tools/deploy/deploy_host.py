@@ -151,16 +151,18 @@ STARTUP_MIGRATION_TIMEOUT = "30s"
 
 
 def rehearse_migration(fcd, snapshot_path, work_root=WORK):
-    """Run `fcd migrate` on a private copy of the snapshot, then delete the copy."""
+    """Test-start the new release on a private copy of the snapshot: migrate it
+    within the pod's per-domain deadline, then run the startup backup-source
+    validation the daemon runs. Any failure stops the deploy before rollout."""
     work_root.mkdir(mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="fc-migrate-", dir=str(work_root)) as work:
         os.chmod(work, 0o700)
         shutil.copy2(snapshot_path, Path(work) / "firecontroller.sqlite")
-        p = subprocess.run([str(fcd), "migrate", "--data-dir", work, "--timeout", "10m", "--domain-timeout", STARTUP_MIGRATION_TIMEOUT], capture_output=True, text=True, timeout=660)
+        p = subprocess.run([str(fcd), "migrate", "--data-dir", work, "--timeout", "10m", "--domain-timeout", STARTUP_MIGRATION_TIMEOUT, "--validate-source"], capture_output=True, text=True, timeout=660)
         if p.returncode != 0:
             raise DeployError("migration rehearsal failed within the pod's startup deadline; live service unchanged. A slower migration needs its own plan: " + p.stderr[-400:])
         result = json.loads(p.stdout)
-        if result.get("state") != "migrated" or result.get("quick_check") != "ok":
+        if result.get("state") != "migrated" or result.get("quick_check") != "ok" or result.get("source_validation") != "ok":
             raise DeployError("migration rehearsal reported " + p.stdout[:200])
         return result
 

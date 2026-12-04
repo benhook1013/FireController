@@ -54,6 +54,7 @@ func runMigrateCommand(ctx context.Context, args []string, stdout, stderr io.Wri
 	dataDir := flags.String("data-dir", "", "private data directory to migrate (required)")
 	timeout := flags.Duration("timeout", 10*time.Minute, "maximum migration time")
 	domainTimeout := flags.Duration("domain-timeout", 0, "per-domain schema deadline, as at daemon startup; defaults to --timeout")
+	validateSource := flags.Bool("validate-source", false, "after migrating, run the daemon's startup backup-source validation, as a managed-backup daemon does")
 	if flags.Parse(args) != nil || flags.NArg() != 0 || strings.TrimSpace(*dataDir) == "" || *timeout <= 0 || *domainTimeout < 0 {
 		diagnostic(stderr, "configuration_invalid", "Use: fcd migrate --data-dir DIR [--timeout DURATION] [--domain-timeout DURATION].")
 		return 2
@@ -68,7 +69,12 @@ func runMigrateCommand(ctx context.Context, args []string, stdout, stderr io.Wri
 		diagnosticError(stderr, err)
 		return 3
 	}
-	defer store.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			store.Close()
+		}
+	}()
 	if err = ensureDaemonSchemas(ctx, store); err != nil {
 		diagnosticError(stderr, err)
 		return 3
@@ -78,6 +84,18 @@ func runMigrateCommand(ctx context.Context, args []string, stdout, stderr io.Wri
 		diagnostic(stderr, "storage_unavailable", "The migrated database failed its integrity check.")
 		return 3
 	}
-	_ = json.NewEncoder(stdout).Encode(map[string]string{"state": "migrated", "quick_check": check})
+	result := map[string]string{"state": "migrated", "quick_check": check}
+	if *validateSource {
+		// A daemon with a backup destination refuses to start unless its data
+		// directory passes this validation, so a deploy checks it on its copy.
+		store.Close()
+		closed = true
+		if err = backup.ValidateSource(ctx, *dataDir); err != nil {
+			diagnosticError(stderr, err)
+			return 3
+		}
+		result["source_validation"] = "ok"
+	}
+	_ = json.NewEncoder(stdout).Encode(result)
 	return 0
 }
