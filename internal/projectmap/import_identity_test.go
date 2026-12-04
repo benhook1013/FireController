@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/projectmap"
 )
@@ -612,5 +613,74 @@ func TestMappedImportRequiresExactCurrentImmutableState(t *testing.T) {
 	expect(t, f.call("POST", f.importPath(), f.admin, "mapped-current-invalid", projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}), http.StatusServiceUnavailable)
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("corrupt history changed the import inventory")
+	}
+}
+
+func TestImportRequiresExactLiveCaptureTimestamps(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "capture-timestamp-initial")
+	m := f.importRecord(1).Mappings[0]
+	doc.Source.Snapshot = "follow-up approval"
+	original := f.previewImport(doc)
+	if !original.Ready || original.Plan[0].Action != "unchanged" {
+		t.Fatal(original)
+	}
+	db := f.store.DB()
+	var stamp string
+	if err := db.QueryRowContext(t.Context(), `SELECT created_at FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, f.project, m.EntryID, m.EntryRevision).Scan(&stamp); err != nil {
+		t.Fatal(err)
+	}
+	at, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The history row is independently canonical, but no longer agrees with the live row.
+	other := at.Add(time.Hour).Format(time.RFC3339Nano)
+	if _, err := db.ExecContext(t.Context(), `UPDATE project_map_entry_history SET created_at=?, state_json=json_set(state_json,'$.updated_at',?) WHERE project_id=? AND entry_id=? AND revision=?`, other, other, f.project, m.EntryID, m.EntryRevision); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), 503)
+	expect(t, f.call("POST", f.importPath(), f.admin, "capture-timestamp-refusal", projectmap.ImportApplyRequest{Document: original.Document, PreviewSHA256: original.PreviewSHA256}), 503)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("invalid capture changed state")
+	}
+}
+
+func TestMapImportV6ApprovalMigrationChecksCapturedRowMetadata(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "v6-captured-metadata-fixture")
+	m := f.importRecord(1).Mappings[0]
+	db := f.store.DB()
+	var stamp string
+	if err := db.QueryRowContext(t.Context(), `SELECT created_at FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, f.project, m.EntryID, m.EntryRevision).Scan(&stamp); err != nil {
+		t.Fatal(err)
+	}
+	update := func(value string) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), `UPDATE project_map_entry_history SET created_at=? WHERE project_id=? AND entry_id=? AND revision=?`, value, f.project, m.EntryID, m.EntryRevision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(t.Context(), `DROP TABLE project_map_import_approval_history; UPDATE metadata SET value='6' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	at, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	update(at.Add(time.Hour).Format(time.RFC3339Nano))
+	before := f.importState()
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("v6 migration accepted a row timestamp inconsistent with captured state")
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("invalid capture changed predecessor")
+	}
+	update(stamp)
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("repaired capture failed migration", err)
 	}
 }

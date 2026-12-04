@@ -91,11 +91,13 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  OR EXISTS(SELECT 1 FROM events e LEFT JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
  WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged')
   AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
-  AND (typeof(e.revision)<>'integer' OR e.revision < 1 OR m.id IS NULL OR (` + origin + `='worker'
+  AND (typeof(e.revision)<>'integer' OR e.revision < 1 OR m.id IS NULL
+   OR json_type(e.payload_json,'$.recipient_worker_id') IS NOT 'text' OR (` + origin + `='worker'
    AND (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
     OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id
     OR json_type(e.payload_json,'$.origin_kind') IS NOT NULL
-    OR (e.event_type='message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id)))))
+    OR (e.event_type='message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id)
+    OR (e.event_type<>'message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT NULL)))))
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND ` + origin + `='worker'
@@ -166,7 +168,8 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 THEN payload_json END,
  CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 AND json_valid(payload_json) THEN json_extract(payload_json,'$.recipient_worker_id') IS NOT NULL ELSE 0 END,
  CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id ELSE '' END,
- CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at ELSE '' END
+ CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at ELSE '' END,
+ CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN julianday(created_at) IS NOT NULL ELSE 0 END
  FROM events WHERE event_type IN ('message.sent','message.seen','message.acknowledged')`)
 	if err != nil {
 		return err
@@ -174,8 +177,8 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 	defer rows.Close()
 	for rows.Next() {
 		var payload, actor, timestamp string
-		var replayable bool
-		if err := rows.Scan(&payload, &replayable, &actor, &timestamp); err != nil {
+		var replayable, sqliteTimestamp bool
+		if err := rows.Scan(&payload, &replayable, &actor, &timestamp, &sqliteTimestamp); err != nil {
 			return err
 		}
 		object := strings.TrimSpace(payload)
@@ -186,7 +189,9 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 			return err
 		}
 		if replayable {
-			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || !validReplayActor(actor) {
+			// Replay expiration uses SQLite's julianday; a valid Go
+			// timestamp alone does not guarantee SQL can expire the event.
+			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || !sqliteTimestamp || !validReplayActor(actor) {
 				return strictjson.ErrSyntax
 			}
 		}

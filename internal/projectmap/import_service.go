@@ -196,7 +196,7 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 			if err != nil {
 				return nil, 0, mappedEntryError(err)
 			}
-			if !equalEditable(editable(history.State), editable(current)) {
+			if history.State.CreatedAt != current.CreatedAt || history.State.UpdatedAt != current.UpdatedAt || !equalEditable(editable(history.State), editable(current)) {
 				return nil, 0, unavailable()
 			}
 			p.EntryID = current.ID

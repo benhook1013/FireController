@@ -472,6 +472,8 @@ func TestSnapshotReplayableEventActorAndTimestamp(t *testing.T) {
 		valid                 bool
 	}{
 		{actor, stamp, payload, true}, {actor, "2026-12-04", payload, false},
+		{actor, "2024-02-03T04:05:06,123Z", payload, false},
+		{actor, "2024-02-03T04:05:06,123Z", `{"recipient_worker_id":null}`, true},
 		{"", stamp, payload, false}, {"two words", stamp, payload, false},
 		{"path/part", stamp, payload, false}, {"", "2026-12-04", `{}`, true},
 	} {
@@ -481,5 +483,72 @@ func TestSnapshotReplayableEventActorAndTimestamp(t *testing.T) {
 		if err := inbox.ValidateSnapshot(ctx, db, 6); (err == nil) != c.valid {
 			t.Fatalf("actor=%q time=%q expected valid=%t: %v", c.actor, c.stamp, c.valid, err)
 		}
+	}
+}
+
+func TestSnapshotNativeHandlingRequiresSenderlessReplay(t *testing.T) {
+	f := setup(t)
+	ctx, db := t.Context(), f.store.DB()
+	m := f.send(f.a, f.clientA, f.sender, f.recipient, "Fixture handling", "", "")
+	for _, action := range []struct{ route, event string }{{"seen", "message.seen"}, {"ack", "message.acknowledged"}} {
+		decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+m.ID+"/"+action.route), f.clientA, f.recipient, "native-handle-"+action.route, map[string]any{}), http.StatusOK, nil)
+		if err := inbox.ValidateSnapshot(ctx, db, 6); err != nil {
+			t.Fatal("native handling rejected", err)
+		}
+		for _, sender := range []struct {
+			value string
+			valid bool
+		}{{`{"id":"sender"}`, false}, {`"agent"`, false}, {`null`, true}} {
+			result, err := db.ExecContext(ctx, `UPDATE events SET payload_json=json_set(payload_json,'$.sender_worker_id',json(?)) WHERE project_id=? AND resource_id=? AND event_type=?`, sender.value, f.a, m.ID, action.event)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				t.Fatalf("handling fixture: rows=%d err=%v", n, err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, 6); (err == nil) != sender.valid {
+				t.Errorf("%s sender %s: snapshot valid=%t, want %t (%v)", action.event, sender.value, err == nil, sender.valid, err)
+			}
+		}
+	}
+}
+
+func TestSnapshotReplayableRecipientIsText(t *testing.T) {
+	for _, origin := range []string{"worker", "controller"} {
+		t.Run(origin, func(t *testing.T) {
+			f := setup(t)
+			ctx, db := t.Context(), f.store.DB()
+			// Legacy canonical worker identifiers are not required to have a prefix.
+			if _, err := db.ExecContext(ctx, `INSERT INTO workers(project_id,id,name) VALUES(?, '1','Legacy numeric worker')`, f.a); err != nil {
+				t.Fatal(err)
+			}
+			var id string
+			if origin == "worker" {
+				id = f.send(f.a, f.clientA, f.sender, "1", "Fixture numeric recipient", "", "").ID
+			} else {
+				id = controllerNotice(t, f, "numeric-recipient", "1", "Fixture numeric recipient")
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, 6); err != nil {
+				t.Fatal("text recipient rejected", err)
+			}
+			for _, event := range []string{"message.sent", "message.seen"} {
+				if event == "message.seen" {
+					decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/seen"), f.clientA, "1", "numeric-seen", map[string]any{}), http.StatusOK, nil)
+				}
+				result, err := db.ExecContext(ctx, `UPDATE events SET payload_json=json_set(payload_json,'$.recipient_worker_id',1) WHERE project_id=? AND resource_id=? AND event_type=?`, f.a, id, event)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := result.RowsAffected(); err != nil || n != 1 {
+					t.Fatalf("recipient fixture: rows=%d err=%v", n, err)
+				}
+				if err := inbox.ValidateSnapshot(ctx, db, 6); err == nil {
+					t.Errorf("%s accepted numeric recipient", event)
+				}
+				if _, err := db.ExecContext(ctx, `UPDATE events SET payload_json=json_set(payload_json,'$.recipient_worker_id','1') WHERE project_id=? AND resource_id=? AND event_type=?`, f.a, id, event); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }

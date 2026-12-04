@@ -54,9 +54,10 @@ CREATE TABLE project_map_entry_history(project_id,entry_id,revision,state_json,a
 			}
 		}
 		var raw sql.NullString
-		var actor string
-		err := importCapturedEntryRow(ctx, tx, "p", tc.key, 1).Scan(&raw, &actor)
-		if err != nil || actor != "actor" || raw.Valid != tc.visible || (raw.Valid && raw.String != tc.entryBody) {
+		var actor, created string
+		var revision int64
+		err := capturedEntryRevisionRow(ctx, tx, "p", tc.key, 1).Scan(&revision, &actor, &created, &raw)
+		if err != nil || revision != 1 || actor != "actor" || raw.Valid != tc.visible || (raw.Valid && raw.String != tc.entryBody) {
 			t.Fatalf("captured entry projection %s: visible=%t bytes=%d err=%v", tc.key, raw.Valid, len(raw.String), err)
 		}
 	}
