@@ -345,8 +345,10 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 	if rowErr != nil {
 		t.Fatal("upgrade metadata interrupted")
 	}
+	// instance_boots records every daemon start by design, so it is not
+	// retained upgrade state.
 	rows, err = tx.QueryContext(ctx, `SELECT s.name,l.wr FROM sqlite_schema s LEFT JOIN pragma_table_list l ON l.schema='main' AND l.name=s.name
- WHERE s.type='table' AND (s.name NOT LIKE 'sqlite_%' OR s.name='sqlite_sequence') ORDER BY s.name`)
+ WHERE s.type='table' AND (s.name NOT LIKE 'sqlite_%' OR s.name='sqlite_sequence') AND s.name<>'instance_boots' ORDER BY s.name`)
 	if err != nil {
 		t.Fatal("upgrade table inventory unavailable")
 	}
