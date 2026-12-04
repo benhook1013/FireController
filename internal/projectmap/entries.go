@@ -358,12 +358,17 @@ func ReadRevision(ctx context.Context, tx *sql.Tx, project, id string, rev int64
 	if ctx == nil || tx == nil || !validID(project) || !entryID.MatchString(id) || rev < 1 {
 		return Revision{}, invalid()
 	}
-	var value Revision
-	var raw sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT revision,actor_id,created_at,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, maxEntryBytes, project, id, rev).Scan(&value.Revision, &value.ActorID, &value.CreatedAt, &raw)
+	value, err := readCapturedEntryRevision(ctx, tx, project, id, rev)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Revision{}, notFound()
 	}
+	return value, err
+}
+
+func readCapturedEntryRevision(ctx context.Context, tx importIdentityReader, project, id string, rev int64) (Revision, error) {
+	var value Revision
+	var raw sql.NullString
+	err := capturedEntryRevisionRow(ctx, tx, project, id, rev).Scan(&value.Revision, &value.ActorID, &value.CreatedAt, &raw)
 	if err != nil {
 		return Revision{}, err
 	}
@@ -378,6 +383,10 @@ func ReadRevision(ctx context.Context, tx *sql.Tx, project, id string, rev int64
 		return Revision{}, unavailable()
 	}
 	return value, nil
+}
+
+func capturedEntryRevisionRow(ctx context.Context, tx importIdentityReader, project, id string, rev int64) *sql.Row {
+	return tx.QueryRowContext(ctx, `SELECT revision,actor_id,created_at,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, maxEntryBytes, project, id, rev)
 }
 
 func getRevision(store *core.Store) http.HandlerFunc {

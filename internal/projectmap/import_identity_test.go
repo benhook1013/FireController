@@ -574,3 +574,46 @@ func TestMappedImportRequiresExactCurrentImmutableState(t *testing.T) {
 		t.Fatal("corrupt history changed the import inventory")
 	}
 }
+
+func TestMapImportRefusesInconsistentCapturedTimestamps(t *testing.T) {
+	for _, migration := range []bool{false, true} {
+		name := "runtime"
+		if migration {
+			name = "v6 upgrade"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			doc := importDocument()
+			initial := f.previewImport(doc)
+			f.applyImport(initial, "timestamp-original")
+			newest := f.previewImport(doc)
+			capture := f.importRecord(1).Mappings[0]
+			db := f.store.DB()
+			stamp := "2019-01-02T03:04:05.000000000Z"
+			if migration {
+				if _, err := db.Exec("DROP TABLE project_map_import_approval_history; UPDATE metadata SET value='6' WHERE key='schema:project_map'"); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.validate(); err != nil {
+					t.Fatal("valid v6 predecessor", err)
+				}
+				if _, err := db.Exec("UPDATE project_map_entry_history SET created_at=? WHERE project_id=? AND entry_id=? AND revision=?", stamp, f.project, capture.EntryID, capture.EntryRevision); err != nil {
+					t.Fatal(err)
+				}
+				if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+					t.Fatal("migration accepted mismatched capture timestamp")
+				}
+				var version string
+				if err := db.QueryRow("SELECT value FROM metadata WHERE key='schema:project_map'").Scan(&version); err != nil || version != "6" {
+					t.Fatal("failed migration must not commit", version, err)
+				}
+			} else {
+				if _, err := db.Exec("UPDATE project_map_entry_history SET state_json=json_set(state_json,'$.updated_at',?),created_at=? WHERE project_id=? AND entry_id=? AND revision=?", stamp, stamp, f.project, capture.EntryID, capture.EntryRevision); err != nil {
+					t.Fatal(err)
+				}
+				expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusServiceUnavailable)
+				expect(t, f.call("POST", f.importPath(), f.admin, "timestamp-next", projectmap.ImportApplyRequest{Document: newest.Document, PreviewSHA256: newest.PreviewSHA256}), http.StatusServiceUnavailable)
+			}
+		})
+	}
+}

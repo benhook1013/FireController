@@ -91,17 +91,14 @@ func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities b
 			return err
 		}
 		for n, m := range record.Mappings {
-			var captured sql.NullString
-			var entryActor string
-			err := importCapturedEntryRow(ctx, c, nextProject, m.EntryID, m.EntryRevision).Scan(&captured, &entryActor)
-			if errors.Is(err, sql.ErrNoRows) || err == nil && !captured.Valid {
+			captured, err := readCapturedEntryRevision(ctx, c, nextProject, m.EntryID, m.EntryRevision)
+			if errors.Is(err, sql.ErrNoRows) {
 				return unavailable()
 			}
 			if err != nil {
 				return err
 			}
-			entry, err := decodeEntry(captured.String)
-			if err != nil || entry.ProjectID != nextProject || entry.ID != m.EntryID || entry.Revision != m.EntryRevision || !equalEditable(editable(entry), record.Document.Entries[n].Entry) {
+			if !equalEditable(editable(captured.State), record.Document.Entries[n].Entry) {
 				return unavailable()
 			}
 			id, exists, err := readImportIdentity(ctx, c, nextProject, nextSource, m.SourceKey)
@@ -123,7 +120,7 @@ func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities b
 			if err != nil {
 				return err
 			}
-			if !validImportCaptureTransition(previous, approved, m, record.Document.Entries[n].ExpectedRevision, actor, entryActor) {
+			if !validImportCaptureTransition(previous, approved, m, record.Document.Entries[n].ExpectedRevision, actor, captured.ActorID) {
 				return unavailable()
 			}
 			if err := advanceImportApproval(ctx, c, nextProject, nextSource, m); err != nil {

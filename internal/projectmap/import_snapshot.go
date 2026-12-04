@@ -160,20 +160,15 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 		for n, m := range record.Mappings {
 			item := record.Document.Entries[n]
 			previous, existed := latest[m.SourceKey]
-			var captured sql.NullString
-			var entryActor string
-			err = importCapturedEntryRow(ctx, tx, project, m.EntryID, m.EntryRevision).Scan(&captured, &entryActor)
-			if errors.Is(err, sql.ErrNoRows) || err == nil && !captured.Valid {
+			captured, err := readCapturedEntryRevision(ctx, tx, project, m.EntryID, m.EntryRevision)
+			if errors.Is(err, sql.ErrNoRows) {
 				return unavailable()
 			}
 			if err != nil {
 				return err
 			}
-			if !validImportCaptureTransition(previous, existed, m, item.ExpectedRevision, actor, entryActor) {
-				return unavailable()
-			}
-			e, err := decodeEntry(captured.String)
-			if err != nil || e.ProjectID != project || e.ID != m.EntryID || e.Revision != m.EntryRevision || !equalEditable(editable(e), item.Entry) {
+			if !validImportCaptureTransition(previous, existed, m, item.ExpectedRevision, actor, captured.ActorID) ||
+				!equalEditable(editable(captured.State), item.Entry) {
 				return unavailable()
 			}
 			if requireMembership && !existed {
@@ -317,10 +312,6 @@ func validImportCaptureTransition(previous ImportMapping, exists bool, current I
 		return current.EntryRevision == previous.EntryRevision
 	}
 	return expected >= previous.EntryRevision && (current.EntryRevision == expected || current.EntryRevision == expected+1 && importActor == entryActor)
-}
-
-func importCapturedEntryRow(ctx context.Context, tx importIdentityReader, project, entry string, revision int64) *sql.Row {
-	return tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END, actor_id FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, maxEntryBytes, project, entry, revision)
 }
 
 // Retained attribution must refer to a worker in the recorded project; retired
