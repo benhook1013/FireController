@@ -630,7 +630,6 @@ func (s *Store) DisconnectOAuthApp(r *http.Request, id string) error {
 	})
 }
 
-
 // ChangeOAuthAppWorkers replaces which workers a connected app may act as in
 // one project: every active worker including later ones (all), or the listed
 // workers. The browser sign-in must manage that project. Other projects,

@@ -17,7 +17,9 @@ func TestConnectorActsAsGrantedWorkersOnly(t *testing.T) {
 	for _, step := range []func() error{
 		func() error { return BindConnectorCredential(t.Context(), tx, "connector", "project-00", "worker") },
 		func() error { return BindConnectorCredential(t.Context(), tx, "connector", "project-01", "worker") },
-		func() error { return BindConnectorCredential(t.Context(), tx, "connector", "project-00", "other-worker") },
+		func() error {
+			return BindConnectorCredential(t.Context(), tx, "connector", "project-00", "other-worker")
+		},
 	} {
 		if err := step(); err != nil {
 			t.Fatal(err)
