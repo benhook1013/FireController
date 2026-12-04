@@ -151,9 +151,14 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		if known != exists || approved != exists || (exists && (identity != m.EntryID || approval != m)) {
 			return nil, 0, unavailable()
 		}
-		// The v7 projection is append-only and bound to exact source and entry
-		// history by foreign keys. Each requested key uses one indexed seek,
-		// independent of the size or number of historical source documents.
+		// The v7 projection binds each approval to exact source and entry
+		// history. The first and latest rows use bounded index seeks, not a
+		// scan of historical source documents.
+		if member {
+			if err := verifyFirstImportApproval(ctx, tx, project, doc.Source.Key, item.SourceKey, memberID, firstRevision); err != nil {
+				return nil, 0, err
+			}
+		}
 		historical, hasHistory, err := readImportApprovalHistory(ctx, tx, project, doc.Source.Key, item.SourceKey, 0)
 		if err != nil {
 			return nil, 0, err
@@ -179,6 +184,11 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 			current, err := readEntry(ctx, tx, project, m.EntryID)
 			if err != nil {
 				return nil, 0, mappedEntryError(err)
+			}
+			// Manual edits may be newer than the approval, but a live row
+			// behind it cannot satisfy the retained approval contract.
+			if current.Revision < m.EntryRevision {
+				return nil, 0, unavailable()
 			}
 			// The catalog is already mapped. Verify its current immutable
 			// state before an approval can capture this revision as unchanged.

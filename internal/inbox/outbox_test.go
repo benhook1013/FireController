@@ -33,7 +33,10 @@ func TestOutboxDiscoveryAndSelectedDeliveryKeepRecipientStateExplicit(t *testing
 	f.send(f.b, f.clientB, f.bSender, f.bRecipient, "foreign outgoing", "", "")
 	f.transition(f.a, f.clientA, f.recipient, seen.ID, "seen", "")
 	f.transition(f.a, f.clientA, f.recipient, handled.ID, "ack", "")
-	incoming := f.request(http.MethodGet, f.path(f.a, "inbox/"+f.sender), f.readonly, "", "", nil).Body.String()
+	incoming := f.request(http.MethodGet, f.path(f.a, "inbox/"+f.sender), f.readonly, "", "", nil)
+	if incoming.Code != http.StatusOK {
+		t.Fatalf("initial inbox read = HTTP %d, want %d", incoming.Code, http.StatusOK)
+	}
 	events := f.eventCount(f.a)
 	all := outbox(t, f, f.sender, "")
 	if len(all.Items) != 3 || all.HasMore || all.Items[0].ID != first.ID || all.Items[1].ID != seen.ID || all.Items[2].ID != handled.ID || all.Items[0].Preview != strings.Repeat("é", 160) || !all.Items[0].PreviewTruncated {
@@ -61,7 +64,11 @@ func TestOutboxDiscoveryAndSelectedDeliveryKeepRecipientStateExplicit(t *testing
 			t.Fatal("selected receipt must be compact and complete", value)
 		}
 	}
-	if after := f.request(http.MethodGet, f.path(f.a, "inbox/"+f.sender), f.readonly, "", "", nil).Body.String(); after != incoming || f.eventCount(f.a) != events || f.providerCalls != 2 {
+	after := f.request(http.MethodGet, f.path(f.a, "inbox/"+f.sender), f.readonly, "", "", nil)
+	if after.Code != http.StatusOK {
+		t.Fatalf("inbox read after outbox discovery = HTTP %d, want %d", after.Code, http.StatusOK)
+	}
+	if after.Body.String() != incoming.Body.String() || f.eventCount(f.a) != events || f.providerCalls != 2 {
 		t.Fatal("outgoing reads changed incoming wire output, events or providers")
 	}
 	// Recipient writes remain explicit. A sender cannot acknowledge its handoff.

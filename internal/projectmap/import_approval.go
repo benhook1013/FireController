@@ -111,6 +111,22 @@ func recordImportApprovalHistory(ctx context.Context, q importApprovalWriter, pr
 	return err
 }
 
+func verifyFirstImportApproval(ctx context.Context, q importIdentityReader, project, source, key, entry string, revision int64) error {
+	var firstEntry string
+	var firstRevision int64
+	err := q.QueryRowContext(ctx, `SELECT entry_id,source_revision FROM project_map_import_approval_history WHERE project_id=? AND source_key=? AND item_key=? ORDER BY source_revision LIMIT 1`, project, source, key).Scan(&firstEntry, &firstRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return unavailable()
+	}
+	if err != nil {
+		return err
+	}
+	if firstEntry != entry || firstRevision != revision {
+		return unavailable()
+	}
+	return nil
+}
+
 func readImportApprovalHistory(ctx context.Context, q importIdentityReader, project, source, key string, revision int64) (ImportMapping, bool, error) {
 	m := ImportMapping{SourceKey: key}
 	var err error
