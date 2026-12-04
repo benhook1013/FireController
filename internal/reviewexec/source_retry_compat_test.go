@@ -172,3 +172,39 @@ func TestSourceRetryCredentialRotationHoldsPriorOperation(t *testing.T) {
 		t.Fatal("historical floor lost on normal terminal hold", err)
 	}
 }
+
+func TestSourceRetryRefusesMissingSchemaMarker(t *testing.T) {
+	f, r, now := sourceFixture(t)
+	scheduleSourceFixture(t, f, r, *now)
+	if _, err := f.store.DB().ExecContext(t.Context(), `DELETE FROM metadata WHERE key='schema:review_source_retries'`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateSourceRetriesSnapshot(t.Context(), tx); !isWaitUnavailable(err) {
+		t.Errorf("partial snapshot accepted or wrong error: %v", err)
+	}
+	tx.Rollback()
+	if err := f.e.SourceReadGate(t.Context(), strings.Repeat("a", 64)); !isWaitUnavailable(err) {
+		t.Errorf("partial retry ledger opened provider gate: %v", err)
+	}
+}
+
+func TestSourceRetryTimingStaysOutOfOrdinaryOperationWait(t *testing.T) {
+	internal := &OperationWait{SourceRetry: &SourceRetry{Sequence: 2, TimingState: "conservative"}}
+	for _, version := range []string{"1", "2", "3", "5"} {
+		visible := operationWaitForResponse(internal, "hosted", version)
+		if version == "1" {
+			if visible.SourceRetry != nil {
+				t.Fatal("old Hosted shape gained a source retry")
+			}
+		} else if visible.SourceRetry == nil || visible.SourceRetry.Sequence != 2 || visible.SourceRetry.TimingState != "" {
+			t.Fatalf("incorrect version %s projection: %+v", version, visible.SourceRetry)
+		}
+	}
+	if internal.SourceRetry.TimingState != "conservative" {
+		t.Fatal("public projection modified the retained fact")
+	}
+}

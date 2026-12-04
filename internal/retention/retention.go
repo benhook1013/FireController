@@ -23,6 +23,8 @@ const (
 	batchYield         = 10 * time.Millisecond
 )
 
+var errPassRecord = errors.New("pass_record_failed")
+
 type Config struct {
 	Interval      time.Duration
 	DryRun        bool
@@ -90,8 +92,12 @@ func Run(ctx context.Context, store *core.Store, cfg Config, report func(Report)
 			if !skip && report != nil {
 				report(r)
 			}
-			if err != nil && failed != nil && r.Error == "" {
-				failed(err)
+			if err != nil && failed != nil {
+				if errors.Is(err, errPassRecord) {
+					failed(errPassRecord)
+				} else if r.Error == "" {
+					failed(err)
+				}
 			}
 		}
 	}()
@@ -129,15 +135,21 @@ func RunPass(ctx context.Context, store *core.Store, cfg Config, now time.Time) 
 			run  func() error
 		}{"incremental_vacuum", func() error { return reclaim(ctx, p) }})
 	}
+	var failures []error
 	for _, step := range steps {
-		if err = step.run(); err != nil {
-			r.Error = step.name + "_failed"
-			var failure *historyPhaseError
-			if errors.As(err, &failure) {
-				r.HistoryFailurePhase = failure.phase
-				r.HistoryFailureClass = historyErrorClass(failure.cause)
-			}
+		if ctx.Err() != nil {
 			break
+		}
+		if stepErr := step.run(); stepErr != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", step.name, stepErr))
+			if r.Error == "" {
+				r.Error = step.name + "_failed"
+				var failure *historyPhaseError
+				if errors.As(stepErr, &failure) {
+					r.HistoryFailurePhase = failure.phase
+					r.HistoryFailureClass = historyErrorClass(failure.cause)
+				}
+			}
 		}
 	}
 	r.FinishedAt = reportFinish(now, time.Now())
@@ -148,16 +160,19 @@ func RunPass(ctx context.Context, store *core.Store, cfg Config, now time.Time) 
 	// Do not start new work on shutdown. A subsequent pass resumes deletions
 	// idempotently and records its own result.
 	if ctx.Err() != nil {
-		return r, false, ctx.Err()
+		return r, false, errors.Join(append(failures, ctx.Err())...)
 	}
 	writeErr := store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, LastPassKey, string(raw))
 		return err
 	})
 	if writeErr != nil {
-		r.Error = "pass_record_failed"
+		if r.Error == "" {
+			r.Error = errPassRecord.Error()
+		}
+		failures = append(failures, errPassRecord, writeErr)
 	}
-	return r, false, errors.Join(err, writeErr)
+	return r, false, errors.Join(failures...)
 }
 
 type pass struct {

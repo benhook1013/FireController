@@ -728,3 +728,21 @@ func TestRetainCLIDoesNotMaskLedgerConflictOrStorageFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestRawCLIRecoverySkipsAbsentButRefusesMalformedCapture(t *testing.T) {
+	captures, err := NewCaptureStore(filepath.Join(t.TempDir(), "captures"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &CLIDriver{captures: captures}
+	a := reviewexec.Attempt{ID: "review_attempt_absent"}
+	if err := d.recoverOneRawCLI(t.Context(), a); err != nil {
+		t.Fatalf("absent capture delayed recovery: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(captures.root, a.ID+".json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recoverOneRawCLI(t.Context(), a); err == nil {
+		t.Fatal("malformed capture was treated as absent")
+	}
+}

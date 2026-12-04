@@ -27,6 +27,13 @@ func operationWaitForResponse(wait *OperationWait, channel, version string) *Ope
 		return &OperationWait{Paused: wait.Paused}
 	}
 	visible := *wait
+	if version == "1" {
+		visible.SourceRetry = nil
+	} else if wait.SourceRetry != nil {
+		retry := *wait.SourceRetry
+		retry.TimingState = ""
+		visible.SourceRetry = &retry
+	}
 	if version != "5" {
 		visible.QueueAheadPullNumber = 0
 	}

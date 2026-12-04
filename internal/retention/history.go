@@ -238,25 +238,30 @@ func pruneReviewHistory(ctx context.Context, p *pass, cutoff time.Time) error {
 		return historyFailure("schema_discovery", err)
 	}
 	var after string
+	var failures []error
 	for {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
 		var project string
 		err = p.store.DB().QueryRowContext(ctx, `SELECT project_id FROM review_workspace WHERE project_id>? ORDER BY project_id LIMIT 1`, after).Scan(&project)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			return errors.Join(failures...)
 		}
 		if err != nil {
-			return historyFailure("project_scan", err)
+			return errors.Join(append(failures, historyFailure("project_scan", err))...)
 		}
 		after = project
 		floor, err := projectFloor(ctx, p, project, cutoff)
 		if err != nil {
-			return historyFailure("project_floor", err)
+			failures = append(failures, historyFailure("project_floor", err))
+			continue
 		}
 		if floor == 0 {
 			continue
 		}
 		if err = pruneHistoryProject(ctx, p, refs, project, floor); err != nil {
-			return err
+			failures = append(failures, err)
 		}
 	}
 }

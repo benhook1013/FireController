@@ -108,11 +108,28 @@ AND json_valid(c.body_json) AND json_extract(c.body_json,'$.capability_id')=? OR
 		if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, c.project).Scan(&repositoryID); err != nil {
 			return err
 		}
-		var reserved bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=? AND provider=? AND account=? AND action_class='cli' AND repository_id=? AND pull_number=?)`, a.ID, capability.Provider, capability.Account, repositoryID, o.PullNumber).Scan(&reserved); err != nil {
+		var ended string
+		if err := tx.QueryRowContext(ctx, `SELECT execution_ended_at FROM review_execution_reservations WHERE attempt_id=? AND provider=? AND account=? AND action_class='cli' AND repository_id=? AND pull_number=?`, a.ID, capability.Provider, capability.Account, repositoryID, o.PullNumber).Scan(&ended); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return adjudicationStorageError()
+			}
 			return err
 		}
-		if !reserved || repositoryID != a.Anchor.RepositoryID || o.HeadSHA != a.Anchor.CandidateSHA || o.PullNumber != a.Anchor.PullNumber || evidence.ProjectID != c.project || evidence.AttemptID != a.ID || evidence.OperationID != o.ID || evidence.CapabilityFingerprint != capability.Fingerprint || evidence.Anchor != *a.Anchor || evidence.Capture.ExpectedAnchor != *a.Anchor || evidence.Capture.Hosted != nil || validateReviewEvidence(evidence.Capture) != nil {
+		if repositoryID != a.Anchor.RepositoryID || o.HeadSHA != a.Anchor.CandidateSHA || o.PullNumber != a.Anchor.PullNumber || evidence.ProjectID != c.project || evidence.AttemptID != a.ID || evidence.OperationID != o.ID || evidence.CapabilityFingerprint != capability.Fingerprint || evidence.Anchor != *a.Anchor || evidence.Capture.ExpectedAnchor != *a.Anchor || evidence.Capture.Hosted != nil || validateReviewEvidence(evidence.Capture) != nil {
+			return adjudicationStorageError()
+		}
+		// A complete capture does not prove that the provider process group
+		// stopped. Preserve the reservation until the trusted runtime records it.
+		if ended == "" {
+			return nil
+		}
+		exit, ok := hostedObservationTime(ended)
+		var admittedAt string
+		if err := tx.QueryRowContext(ctx, `SELECT created_at FROM review_execution_transitions WHERE attempt_id=? AND state='active' ORDER BY revision LIMIT 1`, a.ID).Scan(&admittedAt); err != nil {
+			return err
+		}
+		admitted, err := time.Parse(time.RFC3339Nano, admittedAt)
+		if !ok || err != nil || exit.Before(admitted) || exit.After(time.Now().Add(5*time.Second)) {
 			return adjudicationStorageError()
 		}
 		if !evidence.Capture.Review.Complete || evidence.Capture.Review.Outcome != "completed" {

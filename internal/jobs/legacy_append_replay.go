@@ -1,8 +1,10 @@
 package jobs
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 )
@@ -70,7 +72,11 @@ func replayLegacyAppend(store *core.Store, checkpoint bool) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		receipt, found, err := store.Replay(r.Context(), scope, m)
+		// Bound the receipt-only read independently of the HTTP write timeout.
+		// Keep the original request as parent so cancellations still propagate.
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		receipt, found, err := store.Replay(ctx, scope, m)
+		cancel()
 		if err != nil {
 			core.WriteError(w, err)
 			return

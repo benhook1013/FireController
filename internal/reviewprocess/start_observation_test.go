@@ -2,12 +2,16 @@ package reviewprocess
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"testing"
 	"time"
 )
 
 func TestRunReportsSuccessfulSpawnBeforeWaiting(t *testing.T) {
+	if !processGroupsSupported {
+		t.Skip("owned process groups are unavailable on this platform")
+	}
 	shell, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("shell unavailable")
@@ -41,5 +45,33 @@ func TestRunReportsSuccessfulSpawnBeforeWaiting(t *testing.T) {
 	failed := r.run(t.Context(), t.TempDir(), nil, 1024, 1024, func(time.Time) { called = true })
 	if called || failed.capture.Started {
 		t.Fatal("failed spawn invented start")
+	}
+}
+
+func TestRunReapsChildBeforePropagatingStartCallbackPanic(t *testing.T) {
+	if !processGroupsSupported {
+		t.Skip("owned process groups are unavailable on this platform")
+	}
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("shell unavailable")
+	}
+	homeRoot := t.TempDir()
+	r := &Runner{executable: shell, now: time.Now, home: t.TempDir(), homeRoot: homeRoot}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	sentinel := &struct{ message string }{"synthetic start callback panic"}
+	dir := t.TempDir()
+	func() {
+		defer func() {
+			if got := recover(); got != sentinel {
+				t.Fatalf("callback panic did not propagate unchanged: %v", got)
+			}
+		}()
+		r.run(ctx, dir, []string{"-c", "sleep 30"}, 1024, 1024, func(time.Time) { panic(sentinel) })
+	}()
+	entries, err := os.ReadDir(homeRoot)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("panic skipped owned-process reaping/home release: %v (%d homes)", err, len(entries))
 	}
 }

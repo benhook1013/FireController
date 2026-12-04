@@ -54,6 +54,13 @@ func sourceRetriesPresent(ctx context.Context, q EvidenceQuery) (bool, error) {
 	var version string
 	err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_source_retries'`).Scan(&version)
 	if errors.Is(err, sql.ErrNoRows) {
+		var exists bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_source_retries')`).Scan(&exists); err != nil {
+			return false, err
+		}
+		if exists {
+			return false, waitUnavailable()
+		}
 		return false, nil
 	}
 	if err != nil {

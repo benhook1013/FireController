@@ -2,8 +2,11 @@ package fixturestore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -31,7 +34,31 @@ func TestTemplateCopiesKeepSchemaAndSeparateState(t *testing.T) {
 		}
 		return string(bytes)
 	}
-	if read("a") == read("b") {
+	tokenA, tokenB := read("a"), read("b")
+	if tokenA == tokenB {
 		t.Fatal("fixture bootstrap identities are not isolated")
+	}
+	for _, key := range []string{"instance_id", "signing_key"} {
+		readValue := func(store *core.Store) string {
+			t.Helper()
+			var value string
+			if err := store.DB().QueryRow("SELECT value FROM metadata WHERE key=?", key).Scan(&value); err != nil || value == "" {
+				t.Fatalf("fixture metadata missing: %s, %v", key, err)
+			}
+			return value
+		}
+		if readValue(a) == readValue(b) {
+			t.Fatalf("fixture stores share %s", key)
+		}
+	}
+	for _, pair := range []struct {
+		store *core.Store
+		token string
+	}{{a, tokenA}, {b, tokenB}} {
+		want := sha256.Sum256([]byte(strings.TrimSuffix(pair.token, "\n")))
+		var got string
+		if err := pair.store.DB().QueryRow("SELECT token_sha256 FROM credentials WHERE is_admin=1").Scan(&got); err != nil || got != hex.EncodeToString(want[:]) {
+			t.Fatalf("fixture bootstrap digest does not match its administrator: %v", err)
+		}
 	}
 }

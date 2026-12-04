@@ -1,6 +1,7 @@
 package offsite
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -478,5 +479,109 @@ func TestBatchCancellationAtLastDestination(t *testing.T) {
 	}
 	if s := state(t, cs[2]); s.Pending == nil || s.LastSuccess != nil {
 		t.Fatal("cancellation did not preserve retryable pending transfer")
+	}
+}
+
+func TestBatchPressureReclaimsOnlyVerifiedCompletedSpool(t *testing.T) {
+	for _, match := range []bool{true, false} {
+		t.Run(fmt.Sprintf("exact_receipt=%v", match), func(t *testing.T) {
+			_, b, configs, transports := batchFixture(t)
+			c := configs[0]
+			if _, err := push(t.Context(), c, transports[0]); err != nil {
+				t.Fatal(err)
+			}
+			state, err := readState(c)
+			if err != nil || state.Pending != nil || state.LastSuccess == nil {
+				t.Fatalf("fixture has no verified success: %v %+v", err, state)
+			}
+			key := (&session{c: c}).object(*state.LastSuccess, "archive.tar.gz")
+			body, err := transports[0].read(t.Context(), key)
+			if err != nil || len(body) == 0 {
+				t.Fatal("missing completed archive", err)
+			}
+			if !match {
+				body[0] ^= 1
+			}
+			path := filepath.Join(c.StateDir, "pending.tar.gz")
+			if err := os.WriteFile(path, body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			b.MinFreeBytes = 100
+			space := func(string) (uint64, error) {
+				if _, err := os.Lstat(path); err == nil {
+					return 99, nil
+				} else if !os.IsNotExist(err) {
+					return 0, err
+				}
+				return ^uint64(0), nil
+			}
+			got, err := pushBatchWithSpace(t.Context(), b, configs, transports, space)
+			if !match {
+				wantCode(t, err, "offsite_storage_headroom")
+				if retained, readErr := os.ReadFile(path); readErr != nil || !bytes.Equal(retained, body) {
+					t.Fatal("unproven spool was modified or removed", readErr)
+				}
+				if len(got.Destinations) != 0 {
+					t.Fatal("unproven spool admitted batch work")
+				}
+				return
+			}
+			if err != nil || len(got.Destinations) != len(configs) {
+				t.Fatalf("verified spool did not unblock batch: %+v %v", got, err)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatal("verified completed spool was not reclaimed", err)
+			}
+		})
+	}
+}
+
+// Recovery checks the original complete marker after a reorder, even when
+// the first two destinations use different credential paths.
+func TestBatchWorkspaceOwnerSurvivesProviderReorder(t *testing.T) {
+	for _, old := range []string{"stable", "legacy", "foreign"} {
+		t.Run(old, func(t *testing.T) {
+			_, b, cs, ts := batchFixture(t)
+			cs[1].RcloneConfig = filepath.Join(filepath.Dir(b.StateDir), "other.conf")
+			if err := os.Mkdir(b.StateDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			marker := binding(canonicalBatchWorkspaceOwner(b, cs))
+			if old == "legacy" {
+				marker = legacyBatchWorkspaceOwner(b.Configs, cs[0])
+			}
+			if old == "foreign" {
+				marker = binding(cs[0])
+			}
+			work := filepath.Join(b.StateDir, "work")
+			if err := os.Mkdir(work, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(work, ".owner"), []byte(marker), 0600); err != nil {
+				t.Fatal(err)
+			}
+			b.Configs[0], b.Configs[1] = b.Configs[1], b.Configs[0]
+			cs[0], cs[1] = cs[1], cs[0]
+			ts[0], ts[1] = ts[1], ts[0]
+			out, err := pushBatch(t.Context(), b, cs, ts)
+			if old == "foreign" {
+				if err == nil || len(out.Destinations) != 0 {
+					t.Fatalf("foreign workspace accepted: %+v %v", out, err)
+				}
+				if body, err := os.ReadFile(filepath.Join(work, ".owner")); err != nil || string(body) != marker {
+					t.Fatal("foreign marker not preserved", err)
+				}
+				return
+			}
+			if err != nil || len(out.Destinations) != len(cs) {
+				t.Fatalf("reordered batch did not resume: %+v %v", out, err)
+			}
+			for _, c := range cs {
+				st, err := readState(c)
+				if err != nil || st.LastSuccess == nil {
+					t.Fatal("destination ledger lost", err)
+				}
+			}
+		})
 	}
 }

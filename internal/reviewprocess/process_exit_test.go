@@ -9,6 +9,9 @@ import (
 )
 
 func TestCaptureProvesExitDespiteInvalidOutputOrTimeout(t *testing.T) {
+	if !processGroupsSupported {
+		t.Skip("owned process groups are unavailable on this platform")
+	}
 	for _, script := range []string{"echo invalid; exit 0", "exit 7", "sleep 30"} {
 		t.Run(script, func(t *testing.T) {
 			dir := t.TempDir()

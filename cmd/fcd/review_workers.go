@@ -149,7 +149,7 @@ func startReviewWorkers(ctx context.Context, execution *reviewexec.Engine, drive
 				// never the retained error's provider text or private details.
 				if workerCtx.Err() == nil {
 					mu.Lock()
-					diagnostic(diagnostics, "review_recovery_stopped", "The native hosted recovery observer for capability "+owned.capabilityID+" stopped; inspect retained uncertain work before recovery.")
+					diagnostic(diagnostics, "review_recovery_stopped", "The native review recovery observer for capability "+owned.capabilityID+" stopped; inspect retained uncertain work before recovery.")
 					mu.Unlock()
 				}
 				return

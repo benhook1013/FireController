@@ -95,7 +95,8 @@ func TestBatchPhaseLeasePreservesBusyRefusal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	_, e = pushBatch(ctx, b, cs, ts)
-	if e == nil || ctx.Err() != nil {
-		t.Fatal("duplicate waited for shared phase", e, ctx.Err())
+	wantCode(t, e, "offsite_busy")
+	if ctx.Err() != nil {
+		t.Fatal("duplicate waited for shared phase", ctx.Err())
 	}
 }

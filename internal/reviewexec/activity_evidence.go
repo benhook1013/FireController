@@ -179,7 +179,7 @@ func validHostedSubmissionWindow(submittedAt, observedAt, admittedAt string) boo
 // Repeated observations can fill an absent receipt without adjusting retained times.
 func (e *Engine) RecordHostedSubmissionEvidence(ctx context.Context, project, attemptID string, anchor Anchor, trigger reviewprovider.HostedTriggerRecovery, observed time.Time) error {
 	v := SubmissionEvidence{AttemptID: attemptID, HeadSHA: anchor.CandidateSHA, TriggerID: strconv.FormatInt(trigger.CommentID, 10), SubmittedAt: trigger.CreatedAt.Format(time.RFC3339Nano)}
-	observedAt := observed.Format(time.RFC3339Nano)
+	observedAt := observed.UTC().Format(time.RFC3339Nano)
 	if ctx == nil || e == nil || e.store == nil || !identifier.MatchString(project) || trigger.State != "adopted" || !validEvidenceAnchor(anchor) ||
 		!validSubmissionEvidence(v) || observed.After(time.Now().UTC().Add(5*time.Second)) {
 		return invalid()

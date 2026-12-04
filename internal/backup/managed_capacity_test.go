@@ -1,6 +1,8 @@
 package backup
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -60,8 +62,8 @@ func TestManagedByteBudgetKeepsLatestWhenOneCopyExceedsBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = m.retain(t.Context()); err == nil {
-		t.Fatal("oversized safety floor reported success")
+	if err = m.retain(t.Context()); !errors.Is(err, errManagedRetentionSafetyFloor) {
+		t.Fatalf("expected distinct capacity outcome, got %v", err)
 	}
 	if _, err = Inspect(t.Context(), status.LastSuccess.Path); err != nil {
 		t.Fatal("latest usable copy deleted", err)
@@ -70,6 +72,32 @@ func TestManagedByteBudgetKeepsLatestWhenOneCopyExceedsBudget(t *testing.T) {
 	if err = f.store.DB().QueryRow(`SELECT count(*) FROM managed_backup_bundles WHERE state='retained'`).Scan(&retained); err != nil || retained != 1 {
 		t.Fatal(retained, err)
 	}
+	// Start with retained maintenance debt, as an upgraded installation can.
+	if err = m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error {
+		r.Status.Retention = &RetentionStatus{AttemptedAt: managedStamp(m.now()), State: "failed", Reason: "backup_retention_failed"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	previous := status.LastSuccess.ID
+	for range 2 {
+		if err := m.attempt(t.Context()); err != nil {
+			t.Fatal("size-only safety floor prevented the next backup", err)
+		}
+		current, err := ReadStatus(t.Context(), f.dir)
+		if err != nil || current.LastSuccess == nil || current.LastSuccess.ID == previous ||
+			current.Retention == nil || current.Retention.State != "complete" {
+			t.Fatalf("next backup or retention did not settle: %+v, %v", current, err)
+		}
+		if _, err := Inspect(t.Context(), current.LastSuccess.Path); err != nil {
+			t.Fatal("latest usable copy not retained", err)
+		}
+		if err := f.store.DB().QueryRow("SELECT count(*) FROM managed_backup_bundles WHERE state='retained'").Scan(&retained); err != nil || retained != 1 {
+			t.Fatal(retained, err)
+		}
+		previous = current.LastSuccess.ID
+	}
+
 }
 
 func TestManagedByteBudgetDoesNotPruneWithDamagedNewestKeeper(t *testing.T) {

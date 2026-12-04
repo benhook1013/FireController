@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -14,7 +15,7 @@ import (
 )
 
 // Login state the CLI keeps under HOME. Each run gets private copies, and a
-// changed copy (a refreshed login) is written back atomically.
+// changed copy (a refreshed login) is written back atomically under a shared lease.
 var sharedHomeFiles = []string{".coderabbit/auth.json", ".coderabbit/machine-id"}
 
 const maxHomeFile = 1 << 20
@@ -132,6 +133,12 @@ func (r *Runner) prepareHome() ([]string, func(clean, removable bool), error) {
 		}()
 		r.homeMu.Lock()
 		defer r.homeMu.Unlock()
+		var releaseLease func()
+		defer func() {
+			if releaseLease != nil {
+				releaseLease()
+			}
+		}()
 		for _, name := range sharedHomeFiles {
 			data, err := readSmall(filepath.Join(h.dir, name))
 			if err != nil || len(data) == 0 || bytes.Equal(data, h.copied[name]) || strings.HasSuffix(name, ".json") && !json.Valid(data) {
@@ -143,6 +150,24 @@ func (r *Runner) prepareHome() ([]string, func(clean, removable bool), error) {
 				continue
 			}
 			linked, err := sharedLoginLink(target)
+			if err != nil {
+				persistenceFailed = true
+				continue
+			}
+			if linked {
+				linkedRefresh = true
+				continue
+			}
+			// Protect the check-and-publish together across cooperating
+			// processes, including runners using separate isolated roots.
+			if releaseLease == nil {
+				releaseLease, err = acquireSharedLoginLease(h.shared)
+				if err != nil {
+					persistenceFailed = true
+					return
+				}
+			}
+			linked, err = sharedLoginLink(target)
 			if err != nil {
 				persistenceFailed = true
 				continue
@@ -197,6 +222,9 @@ func sharedLoginLink(path string) (bool, error) {
 }
 
 func readShared(path string) ([]byte, error) {
+	// Preserve readable operator-configured login links. The existing path
+	// precheck rejects ordinary non-regular inputs; verify the opened object
+	// too, then enforce the bound even if it grows during the read.
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -204,7 +232,26 @@ func readShared(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() || info.Size() > maxHomeFile {
 		return nil, errors.New("home file is not a small regular file")
 	}
-	return os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err = f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxHomeFile {
+		return nil, errors.New("home file is not a small regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxHomeFile+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxHomeFile {
+		return nil, errors.New("home file is not a small regular file")
+	}
+	return data, nil
 }
 
 func readSmall(path string) ([]byte, error) {

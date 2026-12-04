@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -227,6 +228,62 @@ func PushBatch(ctx context.Context, path string) (BatchResult, error) {
 	return pushBatch(ctx, b, configs, nil)
 }
 
+// canonicalBatchWorkspaceOwner binds shared scratch to the full destination set without
+// changing per-destination bindings or the requested execution order.
+func canonicalBatchWorkspaceOwner(b BatchConfig, configs []Config) Config {
+	members := make([][3]string, len(configs))
+	for i, c := range configs {
+		members[i] = [3]string{b.Configs[i], binding(c), c.StateDir}
+	}
+	sort.Slice(members, func(i, j int) bool { return members[i][0] < members[j][0] })
+	body, _ := json.Marshal(members)
+	sum := sha256.Sum256(body)
+	return Config{StateDir: b.StateDir, InstanceID: configs[0].InstanceID, SourceRoot: configs[0].SourceRoot, Remote: "batch-v2:" + hex.EncodeToString(sum[:])}
+}
+
+func legacyBatchWorkspaceOwner(paths []string, first Config) string {
+	body, _ := json.Marshal(paths)
+	sum := sha256.Sum256(body)
+	first.Remote = "batch:" + hex.EncodeToString(sum[:])
+	return binding(first)
+}
+
+// The v1 marker used the original order and first destination credential
+// path. Verify exact published markers for the same enrolled paths, at most
+// eight factorial candidates under the existing batch lock. Never use this
+// proof for a partial marker, a different destination set, or a ledger.
+func ownsLegacyBatchWorkspace(ctx context.Context, paths []string, configs []Config, owner string) bool {
+	if len(paths) == 0 || len(paths) > 8 || len(configs) != len(paths) || len(owner) != sha256.Size*2 {
+		return false
+	}
+	order := append([]string(nil), paths...)
+	var match func(int, Config) bool
+	match = func(start int, first Config) bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		if start == len(order) {
+			return owner == legacyBatchWorkspaceOwner(order, first)
+		}
+		for i := start; i < len(order); i++ {
+			order[start], order[i] = order[i], order[start]
+			if match(start+1, first) {
+				return true
+			}
+			order[start], order[i] = order[i], order[start]
+		}
+		return false
+	}
+	for i, first := range configs {
+		order[0], order[i] = order[i], order[0]
+		if match(1, first) {
+			return true
+		}
+		order[0], order[i] = order[i], order[0]
+	}
+	return false
+}
+
 // validateBatchConfiguration is shared by read-only inspection and execution.
 func validateBatchConfiguration(b BatchConfig, configs []Config) error {
 	if len(configs) == 0 || len(configs) > 8 || len(configs) != len(b.Configs) || !absolute(b.StateDir) || b.MinFreeBytes <= 0 || b.MinFreeBytes > maxBundleBytes {
@@ -328,15 +385,14 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 		return result, failure("offsite_storage_unavailable")
 	}
 	defer release()
-	marker := configs[0]
-	marker.StateDir = b.StateDir
-	encoded, _ := json.Marshal(b.Configs)
-	sum := sha256.Sum256(encoded)
-	marker.Remote = "batch:" + hex.EncodeToString(sum[:])
+	marker := canonicalBatchWorkspaceOwner(b, configs)
+	legacy := legacyBatchWorkspaceOwner(b.Configs, configs[0])
 	if ctx.Err() != nil {
 		return result, failure("offsite_cancelled")
 	}
-	if err := reclaimWork(marker); err != nil {
+	if err := reclaimWorkspace(marker.StateDir, binding(marker), legacy, func(owner string) bool {
+		return ownsLegacyBatchWorkspace(ctx, b.Configs, configs, owner)
+	}); err != nil {
 		return result, err
 	}
 	if err := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0); err != nil {
@@ -351,7 +407,7 @@ func pushBatchWithSpace(ctx context.Context, b BatchConfig, configs []Config, tr
 			if ctx.Err() != nil {
 				return result, failure("offsite_cancelled")
 			}
-			_ = reclaimInterruptedDestination(c)
+			_ = reclaimInterruptedDestination(ctx, c)
 		}
 		if err := checkBatchHeadroom(space, b.StateDir, b.MinFreeBytes, 0); err != nil {
 			return result, err
