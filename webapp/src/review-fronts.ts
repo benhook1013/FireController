@@ -33,7 +33,7 @@ export interface ReviewFronts {
   channels: ReviewFrontChannel[];
 }
 export interface ReviewQueueBadge {
-  kind: 'front' | 'closed' | 'queued' | 'incoming' | 'pending';
+  kind: 'front' | 'closed' | 'queued' | 'incoming';
   text: string;
   description: string;
   channels?: ('hosted' | 'cli')[];
@@ -260,19 +260,11 @@ export function reviewQueueBadges(
   const selected = channels ?? (fronts?.configured ? fronts.channels.map((channel) => channel.channel) : []);
   // Closure is retained PR/channel control state, independent of the source
   // snapshot that happens to be loading. Missing controls never mean closed.
-  // Closed lanes only stop new rounds: the review is not closed while any
-  // finding still needs a decision or an accepted fix.
+  // Closed lanes only stop new rounds: while findings still need a decision
+  // or an accepted fix, the PR stays in the review queue rather than closed.
   if (selected.length > 0 && selected.every(closed)) {
     const lanes = selected.map(control);
     const incoming = progress?.incoming_routes_pending ?? 0;
-    if (lanes.some((lane) => (lane?.pending_adjudication ?? 0) > 0 || lane?.retained_adjudication_pending))
-      return [
-        {
-          kind: 'pending',
-          text: 'Needs adjudication',
-          description: 'Review rounds are used up, but findings still need a decision.',
-        },
-      ];
     if (incoming > 0)
       return [
         {
@@ -282,12 +274,16 @@ export function reviewQueueBadges(
             'Review rounds are used up, but findings routed here from other PRs still need a decision, and a fix if accepted.',
         },
       ];
-    if (lanes.some((lane) => lane?.fixes_pending))
+    if (
+      lanes.some(
+        (lane) => (lane?.pending_adjudication ?? 0) > 0 || lane?.retained_adjudication_pending || lane?.fixes_pending,
+      )
+    )
       return [
         {
-          kind: 'pending',
-          text: reviewFixesPending.text,
-          description: `Review rounds are used up, but accepted findings are not fixed yet. ${reviewFixesPending.description}`,
+          kind: 'queued',
+          text: 'Review queue',
+          description: 'Review rounds are used up, but findings still need a decision or an accepted fix.',
         },
       ];
     return [
