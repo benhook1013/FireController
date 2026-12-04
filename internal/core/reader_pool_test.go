@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"log/slog"
 	"path/filepath"
 	"strconv"
@@ -180,4 +181,18 @@ func TestReadForWriteGuardsAndRestoresPreviewConnection(t *testing.T) {
 			t.Fatalf("pooled query_only after preview = %d, err = %v", queryOnly, err)
 		}
 	}
+}
+
+// setTestDefaultLogger also restores legacy log's output, which slog.SetDefault can change.
+func setTestDefaultLogger(t *testing.T, logger *slog.Logger) {
+	t.Helper()
+	previous := slog.Default()
+	writer, flags, prefix := log.Writer(), log.Flags(), log.Prefix()
+	slog.SetDefault(logger)
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+		log.SetPrefix(prefix)
+	})
 }
