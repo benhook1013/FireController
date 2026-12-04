@@ -154,10 +154,10 @@ func (n *notifier) fire(ctx context.Context) {
 		log.Printf("worker %s: %v", w.Name, err)
 	case err != nil:
 		log.Printf("worker %s: wake not delivered: %v", w.Name, err)
-		openProblems.raise(w.Name, "wake_failed", err.Error())
+		openProblems.raise(w, "wake_failed", err.Error())
 	default:
 		log.Printf("worker %s: woke %s %s (%d messages, %d jobs)", w.Name, location.Kind, location.Target, messages, jobs)
-		openProblems.resolve(w.Name, "wake_failed")
+		openProblems.resolve(w, "wake_failed")
 		if location.Kind == "codex" {
 			n.watchCodex(location.Target)
 		}
@@ -184,12 +184,12 @@ func (n *notifier) watchCodex(thread string) {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		if err == nil && waiting {
-			openProblems.raise(n.worker.Name, "wake_stuck", fmt.Sprintf("a wake has waited over %d minutes in Codex chat %s: the chat was stopped or is closed", n.config.StuckMinutes, thread))
+			openProblems.raise(n.worker, "wake_stuck", fmt.Sprintf("a wake has waited over %d minutes in Codex chat %s: the chat was stopped or is closed", n.config.StuckMinutes, thread))
 			n.stuckTimer = time.AfterFunc(stuckAfter, check)
 			return
 		}
 		if err == nil {
-			openProblems.resolve(n.worker.Name, "wake_stuck")
+			openProblems.resolve(n.worker, "wake_stuck")
 		}
 		n.stuckTimer = nil
 	}
