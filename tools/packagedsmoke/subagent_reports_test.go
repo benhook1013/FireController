@@ -90,11 +90,14 @@ func TestPackagedSubagentReportsSmoke(t *testing.T) {
 		targetMu.RUnlock()
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, _ error) { w.WriteHeader(502) }
-	var reportWrites, forbiddenWrites, sessionWrites atomic.Int64
+	var reportWrites, forbiddenWrites, sessionWrites, adoptions atomic.Int64
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/projects/"+project+"/reviews/subagent-reports") {
 				reportWrites.Add(1)
+			} else if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/browser-session/adopt") {
+				// A fresh tab first asks to adopt the browser-wide sign-in.
+				adoptions.Add(1)
 			} else if strings.Contains(r.URL.Path, "/browser-session") && (r.Method == http.MethodPost || r.Method == http.MethodDelete) {
 				sessionWrites.Add(1)
 			} else {
@@ -287,7 +290,7 @@ func TestPackagedSubagentReportsSmoke(t *testing.T) {
 	runSubagentReportBrowser(t, ctx, private, env, gateway.URL, project, credential, recorded.ID, browserDeny.URL)
 	transport.CloseIdleConnections()
 	daemon.stop(t)
-	if reportWrites.Load() != 8 || sessionWrites.Load() != 1 || forbiddenWrites.Load() != 0 || external.Load() != 0 {
+	if reportWrites.Load() != 8 || sessionWrites.Load() != 1 || adoptions.Load() > 1 || forbiddenWrites.Load() != 0 || external.Load() != 0 {
 		t.Fatal("browser changed review/provider state")
 	}
 	t.Logf("PASS cli_calls=%d mcp_calls=%d report_posts=%d browser_session_posts=%d external=%d browser_engine_denied=%d restart_retained=true binaries_profiles_unchanged=true seconds=%.3f", calls, mcpCalls, reportWrites.Load(), sessionWrites.Load(), external.Load(), engine.Load(), time.Since(started).Seconds())

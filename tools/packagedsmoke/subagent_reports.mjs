@@ -16,8 +16,10 @@ try {
   const page=await context.newPage();page.setDefaultTimeout(5000);page.setDefaultNavigationTimeout(5000);
   page.on('pageerror',()=>errors++);
   page.on('response',response=>{if(new URL(response.url()).pathname.includes('/reviews/runs/'))detailStatus=response.status();if(config.proof_directory&&response.status()>=400)failedRequests.push({path:new URL(response.url()).pathname,status:response.status()});});
-  page.on('console',message=>{if(message.type()==='error'){errors++;if(config.proof_directory)consoleErrors.push(message.text());}});
-  page.on('request',request=>{const url=new URL(request.url());if(url.origin!==config.origin){external++;return;}if(request.method()!=='GET'&&!url.pathname.endsWith('/browser-session')&&!url.pathname.endsWith('/browser-session/renew'))writes++;});
+  // A fresh tab first asks to adopt the browser-wide sign-in; it has none.
+  const adoption=value=>{try{return /^\/api\/v1\/(?:projects\/[^/]+\/)?browser-session\/adopt$/u.test(new URL(value).pathname);}catch{return false;}};
+  page.on('console',message=>{if(message.type()==='error'&&!(adoption(message.location().url)&&/status of 401 \(Unauthorized\)$/u.test(message.text()))){errors++;if(config.proof_directory)consoleErrors.push(message.text());}});
+  page.on('request',request=>{const url=new URL(request.url());if(url.origin!==config.origin){external++;return;}if(request.method()!=='GET'&&!url.pathname.endsWith('/browser-session')&&!url.pathname.endsWith('/browser-session/renew')&&!(request.method()==='POST'&&adoption(request.url())))writes++;});
   phase='login';
   await page.goto(config.origin);
   await page.getByLabel('Project',{exact:true}).fill(config.project);

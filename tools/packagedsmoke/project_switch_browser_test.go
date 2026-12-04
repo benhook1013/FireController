@@ -299,15 +299,18 @@ try {
   browser=await chromium.connect(server.wsEndpoint(),{timeout:5000});
   for(const width of [1440,390]) {
     context=await browser.newContext({viewport:{width,height:width===390?844:1000},serviceWorkers:'block'});
-    let logins=0,switches=0;
+    let logins=0,switches=0,adoptions=0;
+    const adoption=/^\/api\/v1\/(?:projects\/[^/]+\/)?browser-session\/adopt$/u;
+    const signedOutAdoption=value=>{try{const url=new URL(value);return url.origin===config.origin&&adoption.test(url.pathname);}catch{return false;}};
     const page=await context.newPage();page.setDefaultTimeout(5000);page.setDefaultNavigationTimeout(5000);
     const unpublishedLocation=value=>{try{const url=new URL(value);return url.origin===config.origin&&[a,b].some(p=>url.pathname==='/api/v1/public/project-locations/'+p.handle)&&url.search==='';}catch{return false;}};
     page.on('pageerror',()=>facts.errors++);
     page.on('console',message=>{
       if(message.type()!=='error'||unpublishedLocation(message.location().url)&&/^Failed to load resource: the server responded with a status of 404 \(Not Found\)$/u.test(message.text()))return;
+      if(signedOutAdoption(message.location().url)&&/status of 401 \(Unauthorized\)$/u.test(message.text()))return;
       facts.errors++;
     });
-    page.on('response',response=>{if(response.status()>=400&&!(response.status()===404&&response.request().method()==='GET'&&unpublishedLocation(response.url())))facts.errors++;});
+    page.on('response',response=>{if(response.status()===401&&signedOutAdoption(response.url()))return;if(response.status()>=400&&!(response.status()===404&&response.request().method()==='GET'&&unpublishedLocation(response.url())))facts.errors++;});
     await context.route('**/*',async route=>{
       const request=route.request(),url=new URL(request.url()),method=request.method(),headers=request.headers();
       if(url.origin!==config.origin){facts.external++;await route.abort();return;}
@@ -325,6 +328,8 @@ try {
           logins++;facts.logins++;
         }
         else if(method==='DELETE'){facts.session_deletes++;}
+        // A tab without a session first asks to adopt the browser-wide sign-in.
+        else if(method==='POST'&&adoption.test(url.pathname)){need(!headers.authorization&&Object.keys(request.postDataJSON()).join(',')==='session_id');adoptions++;}
         else if(method==='POST'&&!url.pathname.endsWith('/renew')){switches++;facts.switches++;}
       }
       await route.continue();
@@ -411,7 +416,7 @@ try {
     await page.getByRole('button',{name:'Connect to project',exact:true}).click();
     await expect(page.getByText(a.brief,{exact:true})).toBeVisible();
     await page.evaluate(()=>{window.__switchQA.watch=true;});
-    phase='source';await settled(a,b);need(logins===1);await ownWorker(a);await photograph(a);
+    phase='source';await settled(a,b);need(logins===1&&adoptions===1);await ownWorker(a);await photograph(a);
     await change(b,a);await repeatAndReload(b,a);await ownWorker(b);await photograph(b);
     await change(a,b);await ownWorker(a);await repeatAndReload(a,b);
     // Repeat both directions after each project has had an active worker.
