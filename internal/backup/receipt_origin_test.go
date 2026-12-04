@@ -57,7 +57,13 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = tx.Exec(`DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
+		// Base v1/v2 did not have connector bindings. Validate the synthetic
+		// fixture has no such retained rows before removing the later table.
+		var bindings int
+		if err = tx.QueryRow(`SELECT count(*) FROM connector_credentials`).Scan(&bindings); err != nil || bindings != 0 {
+			t.Fatal("legacy receipt fixture unexpectedly contains connector bindings", err)
+		}
+		if _, err = tx.Exec(`DROP TABLE connector_credentials; DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
 			t.Fatal(err)
 		}
 		if err = tx.Commit(); err != nil {

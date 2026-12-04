@@ -112,7 +112,7 @@ func TestComparisonInventoryRehashedCanonicalProofDamageRefused(t *testing.T) {
 		{"wrong-channel", `UPDATE review_comparison_proofs SET channel='hosted'`, false},
 		{"wrong-anchor", `UPDATE review_comparison_proofs SET candidate_sha=replace(candidate_sha,'a','9')`, false},
 		{"wrong-evidence", `UPDATE review_comparison_proofs SET evidence_id='review_evidence_forged'`, false},
-		{"wrong-project", `INSERT INTO projects VALUES('unrelated-project','Other',992,'synthetic/other'); UPDATE review_comparison_proofs SET project_id='unrelated-project'`, false},
+		{"wrong-project", `INSERT INTO projects VALUES('unrelated-project','Other',992,'synthetic/other'); INSERT INTO project_handles(project_id,handle) VALUES('unrelated-project','other'); UPDATE review_comparison_proofs SET project_id='unrelated-project'`, false},
 		{"missing-proof", `DROP TRIGGER review_comparison_proofs_retain; DELETE FROM review_comparison_proofs; ` + retain, false},
 		// Finalization also records summary delivery. Remove its dependent
 		// journal so this still tests missing native proof with valid FKs,

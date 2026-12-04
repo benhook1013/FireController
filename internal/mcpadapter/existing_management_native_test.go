@@ -1,8 +1,6 @@
 package mcpadapter_test
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/publicsite"
 	"net/http"
@@ -44,32 +42,22 @@ func TestExistingManagementOfficialSDKNativePublicationAndCurrentAuthority(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Project management still permits presentation changes, but publication
-	// requires the selected credential's current instance-administrator grant.
-	diagnosticResult(t, call(t, session, "publication_configuration_read", map[string]any{}), "forbidden", false)
-	diagnosticResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), "forbidden", false)
-	diagnosticResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 0, "idempotency_key": "manager-unpublish"}), "forbidden", false)
-	digest := sha256.Sum256([]byte(token))
-	setAdministrator := func(enabled bool) {
+	// The project-management grant permits publication without instance administration.
+	setManager := func(enabled bool) {
 		t.Helper()
-		result, err := f.store.DB().Exec(`UPDATE credentials SET is_admin=? WHERE token_sha256=?`, enabled, hex.EncodeToString(digest[:]))
-		if err != nil {
+		if _, err := f.store.DB().Exec(`UPDATE grants SET can_manage=? WHERE project_id=?`, enabled, f.project); err != nil {
 			t.Fatal(err)
 		}
-		if rows, err := result.RowsAffected(); err != nil || rows != 1 {
-			t.Fatal("selected fixture credential was not updated", rows, err)
-		}
 	}
-	setAdministrator(true)
 	var preview client.PublicationPreview
 	decodeResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), &preview)
 	if preview.SHA256 == "" {
 		t.Fatal("preview lost native guard")
 	}
 	apply := map[string]any{"document": input, "preview_sha256": preview.SHA256, "idempotency_key": "publish-one"}
-	setAdministrator(false)
+	setManager(false)
 	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)
-	setAdministrator(true)
+	setManager(true)
 	var unchanged client.PublicationConfiguration
 	decodeResult(t, call(t, session, "publication_configuration_read", map[string]any{}), &unchanged)
 	if unchanged.Enabled || unchanged.Revision != 0 {
@@ -90,18 +78,17 @@ func TestExistingManagementOfficialSDKNativePublicationAndCurrentAuthority(t *te
 	if disabled.Revision != 2 {
 		t.Fatal(disabled)
 	}
-	// Demotion must reject the exact retained publication receipts without
-	// taking away the independent project-management presentation permission.
-	setAdministrator(false)
-	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)
-	diagnosticResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 1, "idempotency_key": "unpublish-one"}), "forbidden", false)
+	// Replaying with the right authority remains stable. A later grant
+	// downgrade denies the retained mutation receipts without deleting them.
 	decodeResult(t, call(t, session, "presentation_replace", replace), &replay)
 	if replay != first {
-		t.Fatal("instance-admin demotion changed project-management replay", replay)
+		t.Fatal("project-management replay changed the receipt", replay)
 	}
-	if _, err := f.store.DB().Exec(`UPDATE grants SET can_manage=0 WHERE project_id=?`, f.project); err != nil {
-		t.Fatal(err)
-	}
+	setManager(false)
+	diagnosticResult(t, call(t, session, "publication_configuration_read", map[string]any{}), "forbidden", false)
+	diagnosticResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), "forbidden", false)
+	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)
+	diagnosticResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 1, "idempotency_key": "unpublish-one"}), "forbidden", false)
 	diagnosticResult(t, call(t, session, "presentation_replace", replace), "forbidden", false)
 	var retained client.PresentationRevision
 	decodeResult(t, call(t, session, "presentation_revision_read", map[string]any{"revision": 1}), &retained)
