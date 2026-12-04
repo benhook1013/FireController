@@ -60,7 +60,7 @@ func TestTransferNativeRetainedExactBodiesSurviveOmission(t *testing.T) {
 	attempt.TriggerID, attempt.ProviderReviewID = "trigger", "provider-review"
 	first := historyWriterSnapshot(t, tx, f.project, 1)
 	w := newHistorySnapshotWrite(f.project, 1)
-	if err := w.pull(t.Context(), tx, 7, 0, []any{"Owning PR", "open", "head", "main", "base", "unknown", "unknown", false, 0, 0, "[]", "[]", "{}"}); err != nil {
+	if err := w.pull(t.Context(), tx, 7, 0, []any{"Owning PR", "open", "head", "main", "base", "unknown", "unknown", false, 0, 0, "[]", "[]", "{}", int64(1)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.run(t.Context(), tx, nativeSource, 7, 0, run); err != nil {
@@ -136,6 +136,8 @@ func TestTransferNativeRetainedExactBodiesSurviveOmission(t *testing.T) {
 			changed := transferNativeCloneRun(t, run)
 			if field.Name == "Route" {
 				changed.Findings[0].Route.ProofNote += " imported"
+			} else if field.Name == "OperationalProof" {
+				changed.Findings[0].OperationalProof = &OperationalProof{}
 			} else {
 				transferNativeChangeScalar(t, reflect.ValueOf(&changed.Findings[0]).Elem().Field(i))
 			}
