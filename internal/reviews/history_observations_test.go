@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func historyObservationFixture(t *testing.T) *apiFixture {
@@ -244,4 +245,75 @@ func TestHistoryObservationRunAndAttemptIdentityAcrossOmission(t *testing.T) {
 	}
 	historyObservationPost(t, f, reviewRequest(2, []PullInput{pull}), "identity-return")
 	historyObservationCounts(t, f, map[string]int{"review_run_versions": 1, "review_attempt_versions": 1})
+}
+
+func TestAdjacentIdenticalDeliverySkipsReviewOnlyCatalogWrites(t *testing.T) {
+	f, token, base := subagentFixture(t)
+	in := subagentInput()
+	in.PullNumber = 99
+	report := subagentRecord(t, f, token, base, "independent-report", in)
+	p := nativePull(7)
+	p.HeadSHA = strings.Repeat("a", 40)
+	p.Runs = []RunInput{{SourceRunID: "incoming-run", Channel: "cli", Scope: "selected comparison", Outcome: "unknown"}}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	var prior string
+	if err := f.store.DB().QueryRow(`SELECT s.observed_at FROM review_snapshots s JOIN review_workspace w USING(project_id,snapshot_id) WHERE w.project_id=?`, f.project).Scan(&prior); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := time.Parse(time.RFC3339Nano, prior)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if previous.After(now) {
+		now = previous
+	}
+
+	first := reviewRequest(report.Revision, []PullInput{p})
+	first.ObservedAt = now.Add(time.Second).Format(time.RFC3339Nano)
+	initial := historyObservationPost(t, f, first, "delivery-with-worker-history")
+	if _, err := f.store.DB().Exec(`CREATE TRIGGER assert_no_unused_catalog_write BEFORE INSERT ON review_current_totals
+      WHEN NEW.pull_number=99 BEGIN SELECT RAISE(ABORT,'unnecessary catalog refresh'); END`); err != nil {
+		t.Fatal(err)
+	}
+	repeat := reviewRequest(initial.Revision, []PullInput{p})
+	repeat.ObservedAt = now.Add(2 * time.Second).Format(time.RFC3339Nano)
+	same := historyObservationPost(t, f, repeat, "identical-delivery")
+	if same.Revision != initial.Revision+1 || same.ID == initial.ID {
+		t.Fatal(same)
+	}
+	var count int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_pulls WHERE project_id=? AND snapshot_id IN (?,?) AND number=99`, f.project, initial.ID, same.ID).Scan(&count); err != nil || count != 2 {
+		t.Fatal(count, err)
+	}
+	p.Title = "Changed Delivery payload"
+	p.Runs = nil
+	different := reviewRequest(same.Revision, []PullInput{p})
+	different.ObservedAt = now.Add(3 * time.Second).Format(time.RFC3339Nano)
+	changed := historyObservationPost(t, f, different, "different-delivery-same-layout")
+	var presentTitle string
+	if err := f.store.DB().QueryRow(`SELECT title FROM review_pulls WHERE project_id=? AND snapshot_id=? AND number=7`, f.project, changed.ID).Scan(&presentTitle); err != nil || presentTitle != p.Title {
+		t.Fatal(presentTitle, err)
+	}
+	var oldRuns, newRuns, privateRuns int
+	if err := f.store.DB().QueryRow(`SELECT
+     (SELECT count(*) FROM review_runs WHERE project_id=?1 AND snapshot_id=?2 AND pull_number=7),
+     (SELECT count(*) FROM review_runs WHERE project_id=?1 AND snapshot_id=?3 AND pull_number=7),
+     (SELECT count(*) FROM review_runs WHERE project_id=?1 AND snapshot_id=?3 AND pull_number=99)`, f.project, same.ID, changed.ID).Scan(&oldRuns, &newRuns, &privateRuns); err != nil || oldRuns != 1 || newRuns != 0 || privateRuns != 1 {
+		t.Fatalf("stable refresh changed private or pinned history: old=%d new=%d private=%d err=%v", oldRuns, newRuns, privateRuns, err)
+	}
+	extra := samplePull(8, "new Delivery parent")
+	reshaped := reviewRequest(changed.Revision, []PullInput{p, extra})
+	reshaped.ObservedAt = now.Add(4 * time.Second).Format(time.RFC3339Nano)
+	rejected := f.call("POST", "/api/v1/projects/"+f.project+"/reviews/observations", f.admin, "reshape-delivery", reshaped)
+	if rejected.Code < 500 {
+		t.Fatalf("different layout incorrectly bypassed the catalog path: %d %s", rejected.Code, rejected.Body.String())
+	}
+	if _, err := f.store.DB().Exec(`DROP TRIGGER assert_no_unused_catalog_write`); err != nil {
+		t.Fatal(err)
+	}
+	full := historyObservationPost(t, f, reshaped, "reshape-delivery")
+	if full.Revision != changed.Revision+1 {
+		t.Fatal(full)
+	}
 }
