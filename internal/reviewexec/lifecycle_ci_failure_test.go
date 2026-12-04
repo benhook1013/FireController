@@ -37,17 +37,19 @@ func TestLifecycleCIFailureRetainsSafeStageAndCooldown(t *testing.T) {
 			r := &sourceCITestReader{refreshTestReader: refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) {
 				return lifecyclePull(2), nil
 			}}, ci: func(_ context.Context, target reviewprovider.CITarget) (reviewprovider.CIObservation, error) {
-				// An accompanying partial success is never evidence after failure.
+				// An accompanying partial result is never evidence after failure.
 				cause := tc.local
 				if cause == nil {
 					cause = &reviewprovider.Error{Code: tc.code, Status: tc.status, RetryAfterSeconds: tc.retry, Message: "PRIVATE_PROVIDER_MESSAGE"}
 				}
-				return sourceCITestObservation(target, "satisfied"), sourceCIStageFailure{stage: tc.stage, cause: cause}
+				return sourceCITestObservation(target, "failed"), sourceCIStageFailure{stage: tc.stage, cause: cause}
 			}}
 			lifecycleTick(t, f, s, r)
 			pull := lifecycleRead(t, f)
-			if pull.CIState != "unknown" || pull.Mergeability != "mergeable" || r.ciCalls.Load() != 1 {
-				t.Fatal("failed CI adopted partial success or lost source facts", pull, r.ciCalls.Load())
+			// A periodic read that fails keeps the stored same-comparison verdict;
+			// the CI error below marks it stale.
+			if pull.CIState != "success" || pull.Mergeability != "mergeable" || r.ciCalls.Load() != 1 {
+				t.Fatal("failed CI adopted partial result or lost the stored verdict", pull, r.ciCalls.Load())
 			}
 			_, health, err := f.e.ObservationHealth(t.Context(), attemptProject, []reviews.PullSummary{pull})
 			if err != nil || health[2].CIError != tc.reason || health[2].CICheckedAt != observationTime(clock.Now()) || health[2].LastSuccessAt != observationTime(clock.Now()) {

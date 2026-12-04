@@ -184,6 +184,13 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 		if readErr != nil {
 			providerErr = readErr
 			ciReason = sourceCIErrorReason(ciCtx, readErr)
+			// A periodic read that fails is not evidence that CI changed. Publish
+			// no CI fact so the stored verdict survives only for the unchanged
+			// head/base; ciError marks it stale. A webhook-forced collection was
+			// told CI moved, so it still clears the old verdict.
+			if !target.forceCI {
+				ciState = ""
+			}
 		} else if reason != "" {
 			ciReason = reason
 		} else {
@@ -194,6 +201,9 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 				ciReason = "ci_unproven"
 			}
 			ciState = sourceCIQueueState(observation.State)
+			if ciReason == "ci_required_check_missing" && lifecycleCIWorkflowActive(observation) {
+				ciState, ciReason = "pending", "ci_required_check_awaiting_workflow"
+			}
 			target.due.ciGateState = ciState
 			if shared != nil {
 				sharedItem, sharedValid = lifecycleCIWatchItem(target.project, observation)
@@ -410,4 +420,19 @@ func observeLifecycleCIGateWithCohort(ctx context.Context, reader TargetReader, 
 		return reviewprovider.CIObservation{}, "ci_gate_changed", nil
 	}
 	return observation, "", nil
+}
+
+// Required checks are often created by a workflow's last job. While a run for
+// the selected commit is still active, a missing required check is pending
+// rather than unknown. A completed inventory still reports it missing.
+func lifecycleCIWorkflowActive(o reviewprovider.CIObservation) bool {
+	if o.Actions == nil || o.State != "unproven" {
+		return false
+	}
+	for _, run := range o.Actions.Runs {
+		if run.Status != "completed" && run.Event != "workflow_dispatch" && run.Event != "workflow_run" {
+			return true
+		}
+	}
+	return false
 }

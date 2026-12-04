@@ -1501,6 +1501,61 @@ describe('retained CI explanation', () => {
     }
   });
 
+  it.each([
+    ['success', 'ci_collection_deadline_attempt', 'Success'],
+    ['failure', 'ci_provider_timeout', 'Failure'],
+    ['not_required', 'ci_provider_server_error_actions', 'None'],
+  ] as const)(
+    'keeps the last %s with a stale mark when the latest CI read did not finish (%s)',
+    (ci_state, ci_error, label) => {
+      const value: ReviewPullSummary = {
+        ...pull(7),
+        ci_state,
+        observation: { state: 'current', ci_checked_at: '2026-10-28T12:12:35Z', ci_error },
+      };
+      const html = markup(<ReviewPullFacts pull={value} />);
+      expect(html).toContain(`>Required CI: ${label}<span class="review-ci-stale"`);
+      expect(html).toContain('The latest CI check didn’t finish; showing the last result for this revision.');
+      expect(html).not.toContain('timed out');
+      // A fresh gate verdict is current, never stale.
+      value.observation = {
+        state: 'current',
+        ci_checked_at: '2026-10-28T12:12:35Z',
+        ci_gate_ref: 'main',
+        ci_gate_state: ci_state,
+      };
+      expect(markup(<ReviewPullFacts pull={value} />)).not.toContain('review-ci-stale');
+    },
+  );
+
+  it('shows pending while a workflow has not reported its required check, and conflicts rather than missing checks', () => {
+    const running: ReviewPullSummary = {
+      ...pull(7),
+      ci_state: 'pending',
+      observation: {
+        state: 'current',
+        ci_gate_ref: 'main',
+        ci_gate_state: 'pending',
+        ci_error: 'ci_required_check_awaiting_workflow',
+      },
+    };
+    expect(markup(<ReviewPullFacts pull={running} />)).toContain('review-fact-pending">CI pending · main</span>');
+    const conflicting: ReviewPullSummary = {
+      ...pull(7),
+      ci_state: 'unknown',
+      mergeability: 'conflicting',
+      observation: {
+        state: 'current',
+        ci_gate_ref: 'main',
+        ci_gate_state: 'unknown',
+        ci_error: 'ci_required_check_missing',
+      },
+    };
+    const html = markup(<ReviewPullFacts pull={conflicting} />);
+    expect(html).toContain('review-fact-pending">CI blocked by conflicts · main</span>');
+    expect(html).not.toContain('Checks not reported');
+  });
+
   it.each(['head_sha', 'base_sha', 'base_ref'] as const)(
     'keeps the stored comparison-bound verdict after exact %s movement by another writer',
     (field) => {
@@ -1514,8 +1569,9 @@ describe('retained CI explanation', () => {
       expect(html).toContain('>Required CI: Success</span>');
       expect(html).not.toContain('>Checking CI');
       // A CI attempt can match even when the broader observer still reports movement.
+      // A failed read keeps the stored verdict and marks it stale.
       value.observation = { state: 'comparison_changed', ci_error: 'ci_provider_unavailable' };
-      expect(markup(<ReviewPullFacts pull={value} />)).toContain('>CI unverified</span>');
+      expect(markup(<ReviewPullFacts pull={value} />)).toContain('Required CI: Success<span class="review-ci-stale"');
       value.observation = {
         state: 'comparison_changed',
         ci_error: 'ci_required_checks_pending',

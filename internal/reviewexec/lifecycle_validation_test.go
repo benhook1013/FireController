@@ -72,7 +72,7 @@ func TestLifecycleMergeStateNormalization(t *testing.T) {
 }
 
 func TestLifecycleCIObservationDiagnostics(t *testing.T) {
-	for _, mode := range []string{"wrong-target", "invalid-state", "zero-start", "stale-start", "reversed-time", "future-time", "missing-reader", "provider-error", "provider-unauthorized", "provider-timeout", "satisfied", "unproven", "missing-required-check", "mixed-required-reasons"} {
+	for _, mode := range []string{"wrong-target", "invalid-state", "zero-start", "stale-start", "reversed-time", "future-time", "missing-reader", "provider-error", "provider-unauthorized", "provider-timeout", "satisfied", "unproven", "missing-required-check", "missing-required-check-running", "mixed-required-reasons"} {
 		t.Run(mode, func(t *testing.T) {
 			f, s, clock := lifecycleFixture(t)
 			attachLifecycleHints(t, f, s)
@@ -100,8 +100,12 @@ func TestLifecycleCIObservationDiagnostics(t *testing.T) {
 					return reviewprovider.CIObservation{}, &reviewprovider.Error{Code: "provider_unavailable", Status: 408}
 				case "unproven":
 					o = reviewprovider.CIObservation{Target: target, StartedAt: o.StartedAt, ObservedAt: o.ObservedAt, State: "unproven", Reason: "ci_required_checks_unproven"}
-				case "missing-required-check", "mixed-required-reasons":
+				case "missing-required-check", "missing-required-check-running", "mixed-required-reasons":
 					o.Authority.Checks = append(o.Authority.Checks, reviewprovider.RequiredCheck{Context: "validate", AppID: 1})
+					if mode == "missing-required-check-running" {
+						// A required check created by a workflow's last job is absent while it runs.
+						o.Actions.Runs = append(o.Actions.Runs, reviewprovider.ActionsHeadRun{ID: 994, CheckSuiteID: 995, WorkflowID: 996, RunNumber: 1, RunAttempt: 1, RepositoryID: target.RepositoryID, Repository: target.Repository, HeadSHA: target.HeadSHA, Event: "pull_request", Status: "in_progress", CreatedAt: o.StartedAt, UpdatedAt: o.StartedAt})
+					}
 					if mode == "mixed-required-reasons" {
 						// The build check lacks workflow-origin proof, while validate
 						// is absent. Neither reason alone describes the required gate.
@@ -131,12 +135,15 @@ func TestLifecycleCIObservationDiagnostics(t *testing.T) {
 			switch mode {
 			case "missing-reader":
 				wantReason = "ci_gate_reader_unavailable"
+			// A failed periodic read keeps the seeded same-comparison success.
 			case "provider-error":
-				wantReason = "ci_provider_server_error"
+				wantReason, wantState = "ci_provider_server_error", "success"
 			case "provider-unauthorized":
-				wantReason = "ci_provider_unauthorized"
+				wantReason, wantState = "ci_provider_unauthorized", "success"
 			case "provider-timeout":
-				wantReason = "ci_provider_timeout"
+				wantReason, wantState = "ci_provider_timeout", "success"
+			case "missing-required-check-running":
+				wantReason, wantState = "ci_required_check_awaiting_workflow", "pending"
 			case "satisfied":
 				wantReason, wantState = "", "success"
 			case "unproven", "mixed-required-reasons":
@@ -160,6 +167,9 @@ func TestLifecycleCIObservationDiagnostics(t *testing.T) {
 				if health[2].CIGateRef != "main" || health[2].CIGateState != "unknown" || due.ciCommit != got.HeadSHA || due.ciHead != got.HeadSHA || due.ciBaseSHA != got.BaseSHA || due.ciBaseRef != got.BaseRef {
 					t.Fatal("diagnostic changed gate state or comparison pin", health, due)
 				}
+			}
+			if mode == "missing-required-check-running" && health[2].CIGateState != "pending" {
+				t.Fatal("running workflow did not mark the missing required check pending", health)
 			}
 			for _, account := range s.accounts {
 				if mode == "provider-error" || mode == "provider-unauthorized" {

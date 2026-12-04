@@ -451,6 +451,10 @@ const movingCIReasons: Record<string, string> = {
   ci_target_changed: 'The PR changed during the CI check.',
 };
 const ciChecksHelp = 'Open the PR’s Checks tab on GitHub for workflow progress.';
+const pendingCIReasons: Record<string, string> = {
+  ci_required_checks_pending: ciChecksHelp,
+  ci_required_check_awaiting_workflow: `A workflow is still running and hasn’t reported the required check yet. ${ciChecksHelp}`,
+};
 function reviewCIVerdict(state: string | undefined) {
   if (state === 'success' || state === 'failure' || state === 'not_required') {
     return {
@@ -475,17 +479,36 @@ function reviewCIDisplay(pull: ReviewPullSummary) {
   const attempted = Boolean(observation?.ci_error || observation?.ci_checked_at);
   // Stored ci_state is reset whenever the stored head/base moves, so it always
   // belongs to this card's comparison. comparison_changed only means another
-  // writer published newer facts than the observer's last poll.
-  const retained = attempted ? 'unknown' : pull.ci_state;
+  // writer published newer facts than the observer's last poll. A failed
+  // periodic read keeps that stored verdict and reports only ci_error, so a
+  // verdict without a gate state but with a CI error is the last known result.
+  const stale = attempted && !observation?.ci_gate_state && Boolean(reason) && Boolean(reviewCIVerdict(pull.ci_state));
+  const retained = attempted && !stale ? 'unknown' : pull.ci_state;
   const state = observation?.ci_gate_state ?? retained;
   const verdict = reviewCIVerdict(state);
+  if (verdict && stale) {
+    return {
+      ...verdict,
+      stale: true,
+      detail: [verdict.detail, 'The latest CI check didn’t finish; showing the last result for this revision.']
+        .filter(Boolean)
+        .join(' '),
+    };
+  }
   if (verdict) return verdict;
   // The observer binds these fields to the current head, base SHA and base ref.
-  if (observation?.ci_gate_state === 'pending' && observation.ci_error === 'ci_required_checks_pending') {
-    return { state: 'pending', label: 'CI pending', detail: ciChecksHelp };
+  if (observation?.ci_gate_state === 'pending' && Object.hasOwn(pendingCIReasons, reason)) {
+    return { state: 'pending', label: 'CI pending', detail: pendingCIReasons[reason] };
   }
   if (attempted || observation?.ci_gate_state === 'unknown' || pull.state !== 'open') {
     const state = 'unknown';
+    if (reason === 'ci_required_check_missing' && pull.state === 'open' && pull.mergeability === 'conflicting') {
+      return {
+        state: 'pending',
+        label: 'CI blocked by conflicts',
+        detail: 'GitHub doesn’t run PR checks while the PR has merge conflicts. Resolve them to run CI.',
+      };
+    }
     if (reason === 'ci_required_check_missing') {
       return {
         state,
@@ -644,6 +667,9 @@ export function ReviewPullFacts({ pull, status }: { pull: ReviewPullSummary; sta
         <span title={reviewCITooltip(pull, ci)} className={`badge review-fact-pill review-ci review-fact-${ci.state}`}>
           {ci.label}
           {ciScope ? ` · ${ciScope}` : ''}
+          {'stale' in ci && ci.stale && (
+            <span className="review-ci-stale" role="img" aria-label="Latest check didn’t finish" />
+          )}
         </span>
       )}
       <ReviewMergeStatus pull={pull} />
