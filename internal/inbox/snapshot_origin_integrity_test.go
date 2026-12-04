@@ -457,3 +457,29 @@ func TestInboxSnapshotRequiresPositiveNativeReceiptRevision(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotReplayableEventActorAndTimestamp(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	m := f.send(f.a, f.clientA, f.sender, f.recipient, "message", "", "")
+	db := f.store.DB()
+	var actor, stamp, payload string
+	if err := db.QueryRowContext(ctx, `SELECT actor_id,created_at,payload_json FROM events WHERE project_id=? AND resource_id=? AND event_type='message.sent'`, f.a, m.ID).Scan(&actor, &stamp, &payload); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		actor, stamp, payload string
+		valid                 bool
+	}{
+		{actor, stamp, payload, true}, {actor, "2026-12-04", payload, false},
+		{"", stamp, payload, false}, {"two words", stamp, payload, false},
+		{"path/part", stamp, payload, false}, {"", "2026-12-04", `{}`, true},
+	} {
+		if _, err := db.ExecContext(ctx, `UPDATE events SET actor_id=?,created_at=?,payload_json=? WHERE project_id=? AND resource_id=? AND event_type='message.sent'`, c.actor, c.stamp, c.payload, f.a, m.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := inbox.ValidateSnapshot(ctx, db, 6); (err == nil) != c.valid {
+			t.Fatalf("actor=%q time=%q expected valid=%t: %v", c.actor, c.stamp, c.valid, err)
+		}
+	}
+}

@@ -3,6 +3,9 @@ package inbox
 import (
 	"context"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/strictjson"
@@ -47,20 +50,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		}
 	}
 	if version >= 4 {
-		for _, obj := range []struct{ kind, name, table, sql string }{
-			{"index", "inbox_sender_unread_page", "inbox_messages", outboxUnreadIndexSQL},
-			{"index", "inbox_sender_unacknowledged_page", "inbox_messages", outboxUnacknowledgedIndexSQL},
-			{"trigger", "inbox_outbox_receipt_insert", "inbox_recipient_state", outboxInsertTriggerSQL},
-			{"trigger", "inbox_outbox_receipt_update", "inbox_recipient_state", outboxUpdateTriggerSQL},
-			{"trigger", "inbox_outbox_receipt_delete", "inbox_recipient_state", outboxDeleteTriggerSQL},
-		} {
-			var ddl string
-			if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type=? AND name=? AND tbl_name=?`, obj.kind, obj.name, obj.table).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(obj.sql) {
-				return invalid()
-			}
-		}
-		var bad bool
-		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM inbox_messages m WHERE m.outbox_state IS NOT `+outboxExpectedFromReceipt+`)`).Scan(&bad); err != nil || bad {
+		if err := validateOutboxProjection(ctx, q); err != nil {
 			return invalid()
 		}
 	}
@@ -149,19 +139,43 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	return nil
 }
 
+func validateOutboxProjection(ctx context.Context, q queryer) error {
+	for _, obj := range []struct{ kind, name, table, sql string }{
+		{"index", "inbox_sender_unread_page", "inbox_messages", outboxUnreadIndexSQL},
+		{"index", "inbox_sender_unacknowledged_page", "inbox_messages", outboxUnacknowledgedIndexSQL},
+		{"trigger", "inbox_outbox_receipt_insert", "inbox_recipient_state", outboxInsertTriggerSQL},
+		{"trigger", "inbox_outbox_receipt_update", "inbox_recipient_state", outboxUpdateTriggerSQL},
+		{"trigger", "inbox_outbox_receipt_delete", "inbox_recipient_state", outboxDeleteTriggerSQL},
+	} {
+		var ddl string
+		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type=? AND name=? AND tbl_name=?`, obj.kind, obj.name, obj.table).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(obj.sql) {
+			return core.Fail("storage_unavailable", "Stored inbox outbox state is inconsistent with recipient receipts or its schema.", 500)
+		}
+	}
+	var bad bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM inbox_messages m WHERE m.outbox_state IS NOT `+outboxExpectedFromReceipt+`)`).Scan(&bad); err != nil || bad {
+		return core.Fail("storage_unavailable", "Stored inbox outbox state is inconsistent with recipient receipts or its schema.", 500)
+	}
+	return nil
+}
+
 // Each retained payload remains within the event producer's byte bound.
 // Read one row at a time, including recipient-less legacy audit records;
 // these need not have replay fields but still require unambiguous JSON.
 func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
-	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 THEN payload_json END
+	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 THEN payload_json END,
+ CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 AND json_valid(payload_json) THEN json_extract(payload_json,'$.recipient_worker_id') IS NOT NULL ELSE 0 END,
+ CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id ELSE '' END,
+ CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at ELSE '' END
  FROM events WHERE event_type IN ('message.sent','message.seen','message.acknowledged')`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var payload string
-		if err := rows.Scan(&payload); err != nil {
+		var payload, actor, timestamp string
+		var replayable bool
+		if err := rows.Scan(&payload, &replayable, &actor, &timestamp); err != nil {
 			return err
 		}
 		object := strings.TrimSpace(payload)
@@ -171,6 +185,24 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 		if err := strictjson.Validate([]byte(payload)); err != nil {
 			return err
 		}
+		if replayable {
+			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || !validReplayActor(actor) {
+				return strictjson.ErrSyntax
+			}
+		}
 	}
 	return rows.Err()
+}
+
+// Keep actor identifiers consistent with the message event client grammar.
+func validReplayActor(value string) bool {
+	if value == "" || len(value) > 128 || !utf8.ValidString(value) || value == "." || value == ".." || strings.ContainsAny(value, "/\\%?#") {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }

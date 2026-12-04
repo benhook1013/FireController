@@ -549,3 +549,28 @@ func TestMapImportApprovalHistoryMigrationKeepsExactApprovals(t *testing.T) {
 		t.Fatal("new transactional projection did not match source history", err)
 	}
 }
+
+func TestMappedImportRequiresExactCurrentImmutableState(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "mapped-current-original")
+	binding := f.importRecord(1).Mappings[0]
+	doc.Entries[0].Entry.Title = "A valid manual title"
+	expect(t, f.replace(binding.EntryID, "mapped-current-manual", binding.EntryRevision, doc.Entries[0].Entry), http.StatusOK)
+	doc.Entries[0].ExpectedRevision = binding.EntryRevision + 1
+	doc.Source.Snapshot = "capture manual revision"
+	preview := f.previewImport(doc)
+	if !preview.Ready || preview.Plan[0].Action != "unchanged" {
+		t.Fatal(preview)
+	}
+	_, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_entry_history SET state_json=json_set(state_json,'$.title','Other retained title') WHERE project_id=? AND entry_id=? AND revision=?`, f.project, binding.EntryID, doc.Entries[0].ExpectedRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "mapped-current-invalid", projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("corrupt history changed the import inventory")
+	}
+}
