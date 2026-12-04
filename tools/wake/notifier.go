@@ -129,7 +129,7 @@ func (n *notifier) fire(ctx context.Context) {
 		callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		err = deliver(callCtx, n.config, location, text)
 		cancel()
-		if err == nil || permanent(err) || errors.Is(err, errElsewhere) {
+		if err == nil || permanent(err) || errors.Is(err, errElsewhere) || errors.Is(err, errBusy) {
 			break
 		}
 		select {
@@ -139,6 +139,10 @@ func (n *notifier) fire(ctx context.Context) {
 		}
 	}
 	switch {
+	case errors.Is(err, errBusy):
+		// Keep the attention; the next attempt comes after the minimum interval.
+		log.Printf("worker %s: wake held: %v", w.Name, err)
+		n.signal(messages, jobs)
 	case errors.Is(err, errElsewhere):
 		log.Printf("worker %s: not woken here: %v", w.Name, err)
 	case err != nil:

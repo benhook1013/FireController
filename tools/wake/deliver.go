@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
+	_ "modernc.org/sqlite"
 )
 
 // errPermanent marks a failure that a retry cannot fix, such as a session
@@ -25,6 +28,10 @@ import (
 var errPermanent = errors.New("permanent")
 
 func permanent(err error) bool { return errors.Is(err, errPermanent) }
+
+// errBusy marks a chat that cannot take a wake yet (busy, or an earlier wake
+// is still waiting); the notifier keeps the attention and tries again later.
+var errBusy = errors.New("busy")
 
 // errElsewhere marks a worker whose chat lives on another machine, or whose
 // routine token this machine does not hold: another helper owns that wake.
@@ -57,11 +64,38 @@ func deliver(ctx context.Context, config *Config, location client.WakeLocation, 
 // process holds the thread (CLI, desktop app or IDE panel) runs it as a new
 // turn, after any running turn; a thread nobody has open runs it when opened.
 func deliverCodex(ctx context.Context, thread, text string) error {
+	if waiting, err := codexWakeWaiting(ctx, thread); err != nil {
+		log.Printf("codex queue check: %v", err)
+	} else if waiting {
+		return fmt.Errorf("%w: an earlier wake is still queued for this chat", errBusy)
+	}
 	out, err := exec.CommandContext(ctx, "codex", "queue", "--thread", thread, "--message", text).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("codex queue: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// codexWakeWaiting reports whether a wake is already queued and not yet run
+// for the thread, so a busy or closed chat gets one wake, not a pile.
+func codexWakeWaiting(ctx context.Context, thread string) (bool, error) {
+	home := os.Getenv("CODEX_HOME")
+	if home == "" {
+		dir, _ := os.UserHomeDir()
+		home = filepath.Join(dir, ".codex")
+	}
+	path := filepath.Join(home, "queue_1.sqlite")
+	if _, err := os.Stat(path); err != nil {
+		return false, nil
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=busy_timeout(2000)")
+	if err != nil {
+		return false, err
+	}
+	defer db.Close()
+	var n int
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM queued_items WHERE thread_id=? AND instr(payload_json, '[FireController wake]') > 0`, thread).Scan(&n)
+	return n > 0, err
 }
 
 type claudeRegistration struct {
@@ -70,6 +104,7 @@ type claudeRegistration struct {
 	Name                string `json:"name"`
 	MessagingSocketPath string `json:"messagingSocketPath"`
 	UpdatedAt           int64  `json:"updatedAt"`
+	Status              string `json:"status"`
 }
 
 func claudeSessionsDir() string {
@@ -127,6 +162,9 @@ func deliverClaude(ctx context.Context, sessionID, text string) error {
 	session, key, err := findClaudeSession(sessionID)
 	if err != nil {
 		return err
+	}
+	if session.Status == "busy" {
+		return fmt.Errorf("%w: session is working", errBusy)
 	}
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "unix", session.MessagingSocketPath)

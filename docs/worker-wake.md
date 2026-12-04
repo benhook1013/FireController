@@ -20,4 +20,13 @@ Values use letters, digits and `. _ - :` only. The agent claims its location its
 
 A wake helper on a machine watches the workers whose profiles it holds, through each worker's own [incoming-message stream](message-events.md#persistent-transport). On a message or job assignment it reads the worker's pause state and wake location. It wakes a `codex` or `claude` chat only when the host is its own machine, and a `routine` only when it holds that routine's token, so helpers on several machines never compete for one worker. A paused worker is not woken. The wake text only asks the agent to read its inbox and assigned jobs; it carries no instructions and changes no message state.
 
-A chat that has never claimed its location is not woken. A worker used from several chats wakes only the chat that claimed last.
+A chat that has never claimed its location is not woken. A worker used from several chats wakes only the chat that claimed last, so only the chat meant to receive wakes claims; a short-lived chat that shares its worker with a main chat does not.
+
+## Wake rule
+
+- A wake follows only new messages and job assignments. Nothing repeats because messages stay unread.
+- A burst becomes one wake: the helper waits for 20 seconds of quiet, at most 60 seconds from the first event, then sends one wake with the counts. Wakes for one worker are at least 2 minutes apart.
+- At helper start, unread messages become one wake. The helper keeps its event position across reconnects, so events while the network, the machine or FireController was away still count; only a replay older than seven days restarts from a fresh snapshot.
+- A chat that cannot take a wake yet gets no second one: a Claude Code session whose status file says busy, or a Codex chat whose queue still holds an earlier FireController wake. The helper keeps the counts and tries again every 2 minutes.
+- Paused workers and quiet hours: no wake while paused; during quiet hours one wake is sent when they end.
+- Failures (no claim, session not running, rejected routine token, retired worker or revoked credential) are written to the helper's log (`journalctl --user -u fc-wake`) only.

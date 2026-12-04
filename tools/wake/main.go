@@ -132,6 +132,10 @@ func listen(ctx context.Context, w *Worker, n *notifier) {
 		}
 		backoff = min(backoff*2, 5*time.Minute)
 	}
+	// The cursor survives reconnects (network drop, sleep, service restart of
+	// FireController), so events in the gap still count. It is empty only at
+	// helper start or after the server asks for a resync.
+	cursor := ""
 	for ctx.Err() == nil {
 		binding, perr := profile.LoadBinding(w.ProfilesFile, w.Profile)
 		if perr != nil {
@@ -146,31 +150,43 @@ func listen(ctx context.Context, w *Worker, n *notifier) {
 			continue
 		}
 		w.client.Store(c)
-		err = follow(ctx, w, c, n, func() { backoff = time.Second })
+		err = follow(ctx, w, c, n, &cursor, func() { backoff = time.Second })
 		w.client.Store(nil)
 		c.Close()
 		if ctx.Err() != nil {
 			return
 		}
+		var ce *client.Error
+		if errors.As(err, &ce) && ce.Code == "resync_required" {
+			cursor = ""
+		}
 		fail("stream", err)
 	}
 }
 
-func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, healthy func()) error {
-	snapCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	snap, err := c.InboxSnapshot(snapCtx, client.PageOptions{Limit: 1}, client.InboxFilter{Unacknowledged: true})
-	cancel()
-	if err != nil {
-		return err
+// follow streams one connection. Without a cursor it starts at the current
+// position and turns any unread backlog into a single wake.
+func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, cursor *string, healthy func()) error {
+	if *cursor == "" {
+		snapCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		snap, err := c.InboxSnapshot(snapCtx, client.PageOptions{Limit: client.MessageWaitMaxLimit}, client.InboxFilter{Unread: true})
+		cancel()
+		if err != nil {
+			return err
+		}
+		*cursor = snap.EventCursor
+		if unread := len(snap.Inbox.Items); unread > 0 {
+			log.Printf("worker %s: %d unread at start", w.Name, unread)
+			n.signal(unread, 0)
+		}
 	}
-	cursor := snap.EventCursor
 	for {
-		page, err := c.WaitForMessages(ctx, cursor, client.MessageWaitMaxLimit, client.MessageWaitMaxSeconds)
+		page, err := c.WaitForMessages(ctx, *cursor, client.MessageWaitMaxLimit, client.MessageWaitMaxSeconds)
 		if err != nil {
 			return err
 		}
 		healthy()
-		cursor = page.Cursor
+		*cursor = page.Cursor
 		messages, jobs := 0, 0
 		for _, item := range page.Items {
 			if item.Payload.RecipientWorkerID != c.Identity().WorkerID {
