@@ -165,6 +165,10 @@ func TestRoundInventoryNativeCompletionAndLateEpochRoundTrip(t *testing.T) {
 }
 
 func TestRoundInventoryResealedProgressAndAuthorityRefused(t *testing.T) {
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := roundInventoryFixture(t, false)
+	before := backupRows(t, f.store.DB())
+	sealed := restoreBundle(t, f)
 	for _, tc := range []struct{ name, sql string }{
 		{"missing-ledger", `DELETE FROM review_round_completions`},
 		{"missing-binding", `DELETE FROM review_round_completions; DELETE FROM review_round_operation_bindings`},
@@ -181,9 +185,7 @@ func TestRoundInventoryResealedProgressAndAuthorityRefused(t *testing.T) {
 		{"blob-actor", `UPDATE review_round_controls SET actor_id=CAST(actor_id AS BLOB)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := roundInventoryFixture(t, false)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, true)
 			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {

@@ -141,6 +141,9 @@ func TestReviewOrderInventoryRejectsForgedAutomaticSelectionChild(t *testing.T) 
 }
 
 func TestReviewOrderInventoryRejectsResealedInvalidStorage(t *testing.T) {
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := reviewOrderFixture(t, true)
+	sealed := restoreBundle(t, f)
 	for _, tc := range []struct{ name, value string }{
 		{"text", `'bad'`},
 		{"blob", `x'01'`},
@@ -148,8 +151,7 @@ func TestReviewOrderInventoryRejectsResealedInvalidStorage(t *testing.T) {
 		{"out-of-range", `2`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := reviewOrderFixture(t, true)
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, `PRAGMA ignore_check_constraints=ON; UPDATE review_operations SET allow_out_of_order=`+tc.value+` WHERE allow_out_of_order=1`)
 			assertCurrentSummaryInventoryRefused(t, bundle, true)
 		})
@@ -157,6 +159,9 @@ func TestReviewOrderInventoryRejectsResealedInvalidStorage(t *testing.T) {
 }
 
 func TestReviewOrderInventoryRejectsResealedInvalidColumnContract(t *testing.T) {
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := reviewOrderFixture(t, false)
+	sealed := restoreBundle(t, f)
 	for _, tc := range []struct{ name, old, replacement string }{
 		{"type", "allow_out_of_order INTEGER", "allow_out_of_order TEXT"},
 		{"nullable", "allow_out_of_order INTEGER NOT NULL", "allow_out_of_order INTEGER"},
@@ -164,8 +169,7 @@ func TestReviewOrderInventoryRejectsResealedInvalidColumnContract(t *testing.T) 
 		{"check", " CHECK(allow_out_of_order IN (0,1))", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := reviewOrderFixture(t, false)
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, `PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql,?,?) WHERE type='table' AND name='review_operations'; PRAGMA writable_schema=OFF`, tc.old, tc.replacement)
 			assertCurrentSummaryInventoryRefused(t, bundle, false)
 		})

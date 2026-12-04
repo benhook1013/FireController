@@ -225,10 +225,12 @@ func TestComparisonInventoryCanonicalSchemaAndInvalidationTriggersRequired(t *te
 		}
 		tests = append(tests, struct{ name, sql string }{change.name, `DROP TABLE review_comparison_proofs; ` + changed + stateIndex + anchorIndex + retain})
 	}
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := newRestoreFixture(t)
+	sealed := restoreBundle(t, f)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, false)
 		})

@@ -135,6 +135,10 @@ func assertCurrentSummaryInventoryRefused(t *testing.T, bundle Summary, physical
 }
 
 func TestCurrentSummaryInventoryV5RehashedDerivedDamageRefused(t *testing.T) {
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := currentSummaryInventoryFixture(t)
+	before := backupRows(t, f.store.DB())
+	sealed := restoreBundle(t, f)
 	for _, tc := range []struct{ name, sql string }{
 		{"compact-run-count", `UPDATE review_pull_versions SET run_count=run_count+1 WHERE number=7`},
 		{"compact-attempt-count", `UPDATE review_pull_versions SET attempt_count=attempt_count+1 WHERE number=7`},
@@ -152,9 +156,7 @@ func TestCurrentSummaryInventoryV5RehashedDerivedDamageRefused(t *testing.T) {
 		{"missing-order", `DELETE FROM review_current_attempt_order`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := currentSummaryInventoryFixture(t)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
 				t.Fatal("valid current summaries refused", err)
 			}
@@ -209,10 +211,12 @@ func TestCurrentSummaryInventoryV5CanonicalDerivedSchemaRefused(t *testing.T) {
 		}
 		tests = append(tests, struct{ name, sql string }{change.name, `DROP TABLE ` + change.table + `; ` + altered})
 	}
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := historyInventoryAPIFixture(t)
+	sealed := restoreBundle(t, f)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			f := historyInventoryAPIFixture(t)
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, false)
 		})

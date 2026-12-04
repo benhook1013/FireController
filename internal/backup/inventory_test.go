@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/fixturestore"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/reviewexec"
@@ -609,21 +610,25 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 	for _, test := range cases {
 		t.Run(test.domain+"/"+string(rune('0'+test.version)), func(t *testing.T) {
 			source := filepath.Join(t.TempDir(), "source")
-			store, err := core.Open(t.Context(), source)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { store.Close() })
-			ensureReviews := reviews.EnsureSchema
+			var store *core.Store
+			var err error
 			if test.domain == "reviews" {
-				ensureReviews = func(ctx context.Context, store *core.Store) error {
-					return installLegacyReviewInventorySchema(ctx, store, test.version)
-				}
-			}
-			for _, ensure := range []func(context.Context, *core.Store) error{jobs.EnsureSchema, inbox.EnsureSchema, ensureReviews, reviewexec.EnsureSchema} {
-				if err = ensure(t.Context(), store); err != nil {
+				if store, err = core.Open(t.Context(), source); err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() { store.Close() })
+				ensureReviews := func(ctx context.Context, store *core.Store) error {
+					return installLegacyReviewInventorySchema(ctx, store, test.version)
+				}
+				for _, ensure := range []func(context.Context, *core.Store) error{jobs.EnsureSchema, inbox.EnsureSchema, ensureReviews, reviewexec.EnsureSchema} {
+					if err = ensure(t.Context(), store); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				// The same current schema as a fresh store with these ensures,
+				// built once per process and copied for this case.
+				store = fixturestore.Open(t, source, "backup-restore", jobs.EnsureSchema, inbox.EnsureSchema, reviews.EnsureSchema, reviewexec.EnsureSchema)
 			}
 			var statements []string
 			switch test.domain {
