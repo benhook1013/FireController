@@ -479,11 +479,20 @@ func TestCollectionWorkerRunCancelJoinRestartNewPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx2, cancel2 := context.WithCancel(t.Context())
-	defer cancel2()
 	done2, err := restarted.Run(ctx2)
 	if err != nil {
+		cancel2()
 		t.Fatal(err)
 	}
+	joined := false
+	stop := func() {
+		if !joined {
+			joined = true
+			cancel2()
+			collectionJoin(t, done2)
+		}
+	}
+	t.Cleanup(stop)
 	deadline := time.After(2 * time.Second)
 	for {
 		o := collectionWorkerRead(t, restarted, scope, r.ID)
@@ -495,14 +504,11 @@ func TestCollectionWorkerRunCancelJoinRestartNewPass(t *testing.T) {
 		}
 		select {
 		case <-deadline:
-			cancel2()
-			collectionJoin(t, done2)
 			t.Fatal("restart did not complete")
 		case <-time.After(time.Millisecond):
 		}
 	}
-	cancel2()
-	collectionJoin(t, done2)
+	stop()
 	after := collectionPageBodies(t, f.store, r.ID)
 	if !reflect.DeepEqual(after[:len(original)], original) {
 		t.Fatal("restart rewrote earlier committed pages")
@@ -1061,20 +1067,33 @@ func TestCollectionWorkerRetriesTransientStartupRecovery(t *testing.T) {
 	}
 	observed := observeCollectionWrite(t, e, "startup")
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	type started struct {
 		done <-chan error
 		err  error
 	}
 	result := make(chan started, 1)
+	var start started
+	received := false
+	t.Cleanup(func() {
+		_ = lock.Rollback()
+		cancel()
+		if !received {
+			select {
+			case start = <-result:
+			case <-time.After(5 * time.Second):
+				t.Error("startup did not return after writer release and cancellation")
+				return
+			}
+		}
+		if start.done != nil {
+			collectionJoin(t, start.done)
+		}
+	})
 	go func() { done, err := e.Run(ctx); result <- started{done, err} }()
 	select {
-	case early := <-result:
-		if early.done != nil {
-			cancel()
-			collectionJoin(t, early.done)
-		}
-		t.Fatalf("startup did not retry the contended recovery: %v", early.err)
+	case start = <-result:
+		received = true
+		t.Fatalf("startup did not retry the contended recovery: %v", start.err)
 	case <-observed:
 	case <-time.After(3 * time.Second):
 		t.Fatal("startup recovery did not reach the held writer")
@@ -1083,11 +1102,11 @@ func TestCollectionWorkerRetriesTransientStartupRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	select {
-	case started := <-result:
-		if started.err != nil {
-			t.Fatal(started.err)
+	case start = <-result:
+		received = true
+		if start.err != nil {
+			t.Fatal(start.err)
 		}
-		defer func() { cancel(); collectionJoin(t, started.done) }()
 	case <-time.After(3 * time.Second):
 		t.Fatal("startup recovery did not resume")
 	}

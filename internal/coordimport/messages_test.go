@@ -406,6 +406,14 @@ func TestPreparedMessagesSnapshotCorruptionAndV1Upgrade(t *testing.T) {
 		if err := coordimport.EnsureSchema(context.Background(), old.store); err != nil {
 			t.Fatal(err)
 		}
+		var version string
+		if err := old.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:coordination_import'`).Scan(&version); err != nil || version != "2" {
+			t.Fatalf("v1 upgrade did not install schema v2: version=%q, err=%v", version, err)
+		}
+		var tables int
+		if err := old.store.DB().QueryRow(`SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='coordination_import_messages'`).Scan(&tables); err != nil || tables != 1 {
+			t.Fatalf("v1 upgrade did not install the message table: count=%d, err=%v", tables, err)
+		}
 		var after string
 		if err := old.store.DB().QueryRow(`SELECT item_json FROM coordination_import_records`).Scan(&after); err != nil {
 			t.Fatal(err)
