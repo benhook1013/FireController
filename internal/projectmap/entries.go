@@ -447,16 +447,20 @@ func replaceEntryTx(ctx context.Context, tx *sql.Tx, scope core.Scope, id string
 	if err != nil {
 		return Receipt{}, err
 	}
+	return replaceCurrentEntryTx(ctx, tx, scope, current, expected, value)
+}
+
+func replaceCurrentEntryTx(ctx context.Context, tx *sql.Tx, scope core.Scope, current Entry, expected int64, value Editable) (Receipt, error) {
 	changed, err := admitEntryReplacement(current, expected, value)
 	if err != nil {
 		return Receipt{}, err
 	}
 	if !changed {
-		return Receipt{id, current.Revision, "unchanged"}, nil
+		return Receipt{current.ID, current.Revision, "unchanged"}, nil
 	}
-	next := entry(value, scope.ProjectID, id, current.Revision+1, current.CreatedAt, stamp())
+	next := entry(value, scope.ProjectID, current.ID, current.Revision+1, current.CreatedAt, stamp())
 	if err := writeEntry(ctx, tx, scope, next, false); err != nil {
 		return Receipt{}, err
 	}
-	return Receipt{id, next.Revision, "updated"}, nil
+	return Receipt{current.ID, next.Revision, "updated"}, nil
 }

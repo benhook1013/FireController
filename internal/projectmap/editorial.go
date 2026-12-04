@@ -9,7 +9,9 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
-const editorialPositionSQL = `COALESCE(json_extract(state_json,'$.position'),0)`
+// Malformed retained rows keep a sortable sentinel but still fail decoding
+// when selected. An unrelated archived row cannot block index construction.
+const editorialPositionSQL = `CASE WHEN json_valid(state_json) THEN COALESCE(json_extract(state_json,'$.position'),0) ELSE 0 END`
 const editorialBaseColumns = `SELECT id,kind,title,state,archived,revision,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END,` + editorialPositionSQL + ` FROM project_map_entries WHERE project_id=? AND archived=0`
 const editorialColumns = editorialBaseColumns + ` AND `
 const editorialFirstPageQuery = editorialBaseColumns + ` ORDER BY ` + editorialPositionSQL + `,id LIMIT ?`

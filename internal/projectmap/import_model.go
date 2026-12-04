@@ -267,3 +267,29 @@ func sameImportDocument(a, b ImportDocument) bool {
 	y, _ := json.Marshal(b)
 	return bytes.Equal(x, y)
 }
+
+func legacyImportFingerprint(instance string, scope core.Scope, doc ImportDocument) (string, error) {
+	body, err := json.Marshal(struct {
+		Domain    string         `json:"domain"`
+		Instance  string         `json:"instance"`
+		Project   string         `json:"project"`
+		Principal string         `json:"principal"`
+		Worker    string         `json:"worker"`
+		Document  ImportDocument `json:"document"`
+	}{"firecontroller.map-import.preview/v1", instance, scope.ProjectID, scope.PrincipalID, scope.WorkerID, doc})
+	if err != nil {
+		return "", invalid()
+	}
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// Normalize only for a receipt lookup. New applies still require exact input.
+func normalizeLegacyImportLookup(doc ImportDocument) (ImportDocument, error) {
+	at, err := time.Parse(time.RFC3339Nano, doc.Source.CollectedAt)
+	if err != nil || len(doc.Source.CollectedAt) > 64 || at.IsZero() || at.UTC().Year() < 1 || at.UTC().Year() > 9999 {
+		return ImportDocument{}, invalid()
+	}
+	doc.Source.CollectedAt = at.UTC().Format(time.RFC3339Nano)
+	return NormalizeImportDocument(doc)
+}

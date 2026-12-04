@@ -17,6 +17,7 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/benhook1013/FireController/internal/projectmap"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewruntime"
 	"github.com/benhook1013/FireController/internal/reviews"
@@ -913,5 +914,30 @@ func TestInventoryCLIExhaustionRestoredPreparingAttemptReplaysWithoutDriver(t *t
 	copied, err := os.ReadFile(filepath.Join(destination, path))
 	if err != nil || string(original) != string(copied) {
 		t.Fatal("replay changed retained artifact", err)
+	}
+}
+
+func TestInventoryCurrentInboxMapAndResealedSchema(t *testing.T) {
+	f := newRestoreFixture(t)
+	ctx := t.Context()
+	if err := projectmap.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("canonical inbox6/map7 bundle rejected", err)
+	}
+	for _, mutation := range []struct{ name, ddl string }{
+		{"outbox-trigger", `DROP TRIGGER inbox_outbox_receipt_update`},
+		{"inbox-recipient-index", `DROP INDEX inbox_recipient_worker_page`},
+		{"map-membership-shape", `ALTER TABLE project_map_import_membership ADD COLUMN unrelated TEXT`},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			candidate := restoreBundle(t, f)
+			mutateBundleSQL(t, candidate.Path, mutation.ddl)
+			if _, err := Inspect(t.Context(), candidate.Path); err == nil {
+				t.Fatal("resealed noncanonical schema accepted")
+			}
+		})
 	}
 }

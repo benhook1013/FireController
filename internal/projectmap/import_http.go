@@ -85,14 +85,22 @@ func applyImportHTTP(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, invalid())
 			return
 		}
-		doc, err := NormalizeImportDocument(req.Document)
+		doc, normalizeErr := NormalizeImportDocument(req.Document)
+		key, err := core.IdempotencyKey(r, "idempotency_key_required")
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
-		key, err := core.IdempotencyKey(r, "idempotency_key_required")
-		if err != nil {
-			core.WriteError(w, err)
+		if normalizeErr != nil {
+			legacy, err := normalizeLegacyImportLookup(req.Document)
+			if err == nil {
+				result, found, replayErr := store.Replay(r.Context(), scope, importMutation(store, scope, key, req.PreviewSHA256, legacy))
+				if replayErr != nil || found {
+					respond(w, result, replayErr, 200)
+					return
+				}
+			}
+			core.WriteError(w, normalizeErr)
 			return
 		}
 		result, err := applyPreparedImport(r.Context(), store, scope, key, req.PreviewSHA256, doc)

@@ -552,3 +552,38 @@ func TestSnapshotReplayableRecipientIsText(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotReplayableSentIDsUseJSONText(t *testing.T) {
+	f := setup(t)
+	ctx, db := t.Context(), f.store.DB()
+	if _, err := db.ExecContext(ctx, `INSERT INTO workers(project_id,id,name) VALUES(?, '1','Legacy numeric sender')`, f.a); err != nil {
+		t.Fatal(err)
+	}
+	m := f.send(f.a, f.clientA, "1", f.recipient, "Numeric-looking sender", "", "")
+	if err := inbox.ValidateSnapshot(ctx, db, 6); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ change, restore string }{
+		{`json_set(payload_json,'$.sender_worker_id',1)`, `json_set(payload_json,'$.sender_worker_id','1')`},
+		{`json_set(payload_json,'$.conversation_id',1)`, `json_set(payload_json,'$.conversation_id',(SELECT conversation_id FROM inbox_messages WHERE id=events.resource_id))`},
+	} {
+		set := func(expression string) {
+			t.Helper()
+			result, err := db.ExecContext(ctx, `UPDATE events SET payload_json=`+expression+` WHERE project_id=? AND resource_id=? AND event_type='message.sent'`, f.a, m.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				t.Fatal(n, err)
+			}
+		}
+		set(tc.change)
+		if err := inbox.ValidateSnapshot(ctx, db, 6); err == nil {
+			t.Error("numeric replay ID accepted", tc.change)
+		}
+		set(tc.restore)
+		if err := inbox.ValidateSnapshot(ctx, db, 6); err != nil {
+			t.Fatal("valid restored JSON text rejected", err)
+		}
+	}
+}

@@ -33,6 +33,8 @@ type Mutation struct {
 	// LegacyReplayRequest optionally recognizes receipts written before an
 	// operation added request fields. Only Request fingerprints new receipts.
 	LegacyReplayRequest any
+	// LegacyReplayCheck validates operation-specific data the old fingerprint did not bind.
+	LegacyReplayCheck func(json.RawMessage) error
 }
 
 type Error struct {

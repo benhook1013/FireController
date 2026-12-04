@@ -116,18 +116,7 @@ func updateEntry(store *core.Store) http.HandlerFunc {
 			if strictjson.Decode(encoded, &value) != nil {
 				return nil, invalid()
 			}
-			changed, err := admitEntryReplacement(current, normalized.ExpectedRevision, value)
-			if err != nil {
-				return nil, err
-			}
-			if !changed {
-				return Receipt{id, current.Revision, "unchanged"}, nil
-			}
-			next := entry(value, scope.ProjectID, id, current.Revision+1, current.CreatedAt, stamp())
-			if err := writeEntry(ctx, tx, scope, next, false); err != nil {
-				return nil, err
-			}
-			return Receipt{id, next.Revision, "updated"}, nil
+			return replaceCurrentEntryTx(ctx, tx, scope, current, normalized.ExpectedRevision, value)
 		})
 		respond(w, json.RawMessage(result), err, http.StatusOK)
 	}

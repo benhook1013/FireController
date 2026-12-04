@@ -28,11 +28,11 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 	if version == "1" {
 		return nil
 	}
-	if version != "2" && version != "3" && version != "4" && version != "5" && version != "6" && version != "7" {
+	if version != "2" && version != "3" && version != "4" && version != "5" && version != "6" && version != "7" && version != "8" {
 		return unavailable()
 	}
-	requireMembership := version == "6" || version == "7"
-	requireApprovalHistory := version == "7"
+	requireMembership := version == "6" || version == "7" || version == "8"
+	requireApprovalHistory := version == "7" || version == "8"
 	var orphans int
 	if seed != nil {
 		// The newly installed projection is an exact transaction-local

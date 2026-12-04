@@ -166,6 +166,20 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		if hasHistory != exists || (exists && historical != m) {
 			return nil, 0, unavailable()
 		}
+		if member {
+			var bindingValid bool
+			err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?
+ ) AND EXISTS(
+ SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?
+ )`, project, doc.Source.Key, firstRevision, project, doc.Source.Key, historical.SourceRevision).Scan(&bindingValid)
+			if err != nil {
+				return nil, 0, err
+			}
+			if !bindingValid {
+				return nil, 0, unavailable()
+			}
+		}
 		if expected, inLatest := retainedMappings[item.SourceKey]; inLatest {
 			if !exists || m != expected {
 				return nil, 0, unavailable()
@@ -247,8 +261,45 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 	}
 	return plan, conflicts, nil
 }
+
+func importMutation(store *core.Store, scope core.Scope, key, previewSHA string, doc ImportDocument) core.Mutation {
+	return core.Mutation{Operation: "map.import.apply", Target: doc.Source.Key, Key: key, Request: ImportApplyRequest{Document: doc, PreviewSHA256: previewSHA}, LegacyReplayRequest: doc, LegacyReplayCheck: func(raw json.RawMessage) error {
+		// The original protocol bound the preview to this document and
+		// destination, but not to a source revision.
+		old, err := legacyImportFingerprint(store.InstanceID(), scope, doc)
+		if err != nil {
+			return err
+		}
+		if old == previewSHA {
+			return nil
+		}
+		// Also accept the bounded v2 binding for document-only receipts. An
+		// actual write used its preceding revision; an unchanged receipt
+		// could be produced by that preview or one from the receipt revision.
+		var receipt ImportReceipt
+		if json.Unmarshal(raw, &receipt) != nil || receipt.SourceKey != doc.Source.Key || receipt.Revision < 1 {
+			return unavailable()
+		}
+		revisions := []int64{receipt.Revision - 1}
+		if receipt.Outcome == "unchanged" {
+			revisions = append(revisions, receipt.Revision)
+		} else if receipt.Outcome != "imported" {
+			return unavailable()
+		}
+		for _, revision := range revisions {
+			digest, err := importFingerprint(store.InstanceID(), scope, doc, revision)
+			if err != nil {
+				return err
+			}
+			if digest == previewSHA {
+				return nil
+			}
+		}
+		return core.Fail("import_preview_mismatch", "The preview does not match the retained request.", 409)
+	}}
+}
 func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scope, key, previewSHA string, doc ImportDocument) (json.RawMessage, error) {
-	return store.Mutate(ctx, scope, core.Mutation{Operation: "map.import.apply", Target: doc.Source.Key, Key: key, Request: ImportApplyRequest{Document: doc, PreviewSHA256: previewSHA}, LegacyReplayRequest: doc}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+	return store.Mutate(ctx, scope, importMutation(store, scope, key, previewSHA, doc), func(ctx context.Context, tx *sql.Tx) (any, error) {
 		current, exists, err := existingImportRecord(ctx, tx, scope.ProjectID, doc.Source.Key)
 		if err != nil {
 			return nil, err

@@ -18,15 +18,19 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 	if version == "1" || version == "2" {
 		return nil
 	}
-	if version != "3" && version != "4" && version != "5" && version != "6" && version != "7" {
+	if version != "3" && version != "4" && version != "5" && version != "6" && version != "7" && version != "8" {
 		return unavailable()
 	}
 	normalize := func(sql string) string {
 		return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(sql), ";")), " ")
 	}
+	index := editorialLegacyIndexDDL
+	if version == "8" {
+		index = editorialIndexDDL
+	}
 	for _, object := range []struct{ name, kind, sql string }{
 		{"project_map_entries", "table", mapEntriesSectionDDL()},
-		{"project_map_entries_editorial_order", "index", editorialIndexDDL},
+		{"project_map_entries_editorial_order", "index", index},
 	} {
 		var kind, table string
 		var definition sql.NullString

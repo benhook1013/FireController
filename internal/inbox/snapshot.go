@@ -92,11 +92,12 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged')
   AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
   AND (typeof(e.revision)<>'integer' OR e.revision < 1 OR m.id IS NULL
-   OR json_type(e.payload_json,'$.recipient_worker_id') IS NOT 'text' OR (` + origin + `='worker'
+   OR json_type(e.payload_json,'$.recipient_worker_id') IS NOT 'text'
+   OR json_type(e.payload_json,'$.conversation_id') IS NOT 'text' OR (` + origin + `='worker'
    AND (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
     OR json_extract(e.payload_json,'$.conversation_id') IS NOT m.conversation_id
     OR json_type(e.payload_json,'$.origin_kind') IS NOT NULL
-    OR (e.event_type='message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id)
+    OR (e.event_type='message.sent' AND (json_type(e.payload_json,'$.sender_worker_id') IS NOT 'text' OR json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id))
     OR (e.event_type<>'message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT NULL)))))
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id

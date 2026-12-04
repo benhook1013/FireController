@@ -531,3 +531,55 @@ func TestMapImportPreviewRejectsLossyCollectionTimestamp(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyMapImportReplayBindsPreviewAndCannotStartWrite(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	doc.Source.CollectedAt = "2026-10-17T00:00:00.123456789Z"
+	preview := f.previewImport(doc)
+	receipt := f.applyImport(preview, "pre-precision-apply")
+	// These are the exact v1 fingerprint fields, independent of current code.
+	var principal string
+	if err := f.store.DB().QueryRow(`SELECT principal_id FROM credentials WHERE is_admin=1`).Scan(&principal); err != nil {
+		t.Fatal(err)
+	}
+	fields := struct {
+		Domain    string                    `json:"domain"`
+		Instance  string                    `json:"instance"`
+		Project   string                    `json:"project"`
+		Principal string                    `json:"principal"`
+		Worker    string                    `json:"worker"`
+		Document  projectmap.ImportDocument `json:"document"`
+	}{"firecontroller.map-import.preview/v1", f.store.InstanceID(), f.project, principal, f.worker, preview.Document}
+	legacy, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalFingerprint := fmt.Sprintf("%x", sha256.Sum256(legacy))
+	request, err := json.Marshal(struct {
+		Request projectmap.ImportDocument
+		Worker  string
+	}{preview.Document, f.worker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE receipts SET fingerprint=? WHERE operation='map.import.apply' AND key='pre-precision-apply'`, fmt.Sprintf("%x", sha256.Sum256(request))); err != nil {
+		t.Fatal(err)
+	}
+	doc.Source.CollectedAt = "2026-10-17T00:00:00.1234567891Z"
+	retry := projectmap.ImportApplyRequest{Document: doc, PreviewSHA256: originalFingerprint}
+	before := f.importState()
+	got := f.call("POST", f.importPath(), f.admin, "pre-precision-apply", retry)
+	expect(t, got, 200)
+	var recovered projectmap.ImportReceipt
+	decode(t, got, &recovered)
+	if recovered != receipt {
+		t.Fatal(recovered, receipt)
+	}
+	expect(t, f.call("POST", f.importPath(), f.admin, "never-committed", retry), 400)
+	retry.PreviewSHA256 = strings.Repeat("a", 64)
+	expect(t, f.call("POST", f.importPath(), f.admin, "pre-precision-apply", retry), 409)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("lookup-only path changed application state")
+	}
+}

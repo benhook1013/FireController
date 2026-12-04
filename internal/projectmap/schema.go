@@ -34,7 +34,8 @@ const mapImportItemsVersionTwoDDL = `CREATE TABLE project_map_import_items (
  FOREIGN KEY(project_id,source_key,source_revision) REFERENCES project_map_import_history(project_id,source_key,revision)
  );`
 
-const editorialIndexDDL = `CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id);`
+const editorialLegacyIndexDDL = `CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id);`
+const editorialIndexDDL = `CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,` + editorialPositionSQL + `,id);`
 
 func mapEntriesSectionDDL() string {
 	return strings.Replace(mapEntriesVersionOneDDL, "CHECK(kind IN ('workstream','return_point'))", "CHECK(kind IN ('workstream','return_point','section'))", 1)
@@ -102,12 +103,15 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		mapImportItemsVersionTwoDDL,
 	}}
 	migrations = append(migrations, sectionMigration(migrations[0]))
-	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()}, []string{ImportApprovalHistorySchemaSQL()})
+	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()}, []string{ImportApprovalHistorySchemaSQL()}, []string{"DROP INDEX project_map_entries_editorial_order", editorialIndexDDL})
 	var predecessor int
 	return store.EnsureSchemaWithCompatibility(ctx, "project_map", migrations, func(_ context.Context, _ *sql.Conn, version int) error {
 		predecessor = version
 		return nil
 	}, func(ctx context.Context, c *sql.Conn) error {
+		if predecessor >= 7 {
+			return nil // The index-only v8 migration does not reseed v7 history.
+		}
 		if predecessor < 5 {
 			if err := backfillImportIndexes(ctx, c, predecessor >= 4); err != nil {
 				return err
@@ -139,6 +143,8 @@ func sectionMigration(versionOne []string) []string {
 	for _, table := range tables {
 		statements = append(statements, "INSERT INTO "+table+" SELECT * FROM section_copy_"+table, "DROP TABLE section_copy_"+table)
 	}
+	// New upgrades traverse v3 and v8 in one transaction. Avoid evaluating
+	// malformed legacy JSON even during the intermediate index build.
 	statements = append(statements, editorialIndexDDL)
 	return statements
 }
