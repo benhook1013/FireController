@@ -22,6 +22,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewprocess"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"github.com/benhook1013/FireController/internal/reviewworkspace"
 )
 
@@ -52,6 +53,11 @@ func newCLIEvidenceFixture(t *testing.T) *cliEvidenceFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	// Hosted enqueue/admission consults canonical upstream review history.
+	// Install it before constructing shared CLI/Hosted evidence fixtures.
+	if err := reviews.EnsureSchema(context.Background(), store); err != nil {
+		t.Fatal(err)
+	}
 	if err := reviewexec.EnsureSchema(context.Background(), store); err != nil {
 		t.Fatal(err)
 	}
@@ -720,5 +726,23 @@ func TestRetainCLIDoesNotMaskLedgerConflictOrStorageFailure(t *testing.T) {
 				t.Fatal("nonvalidation failure was masked or changed state", err)
 			}
 		})
+	}
+}
+
+func TestRawCLIRecoverySkipsAbsentButRefusesMalformedCapture(t *testing.T) {
+	captures, err := NewCaptureStore(filepath.Join(t.TempDir(), "captures"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &CLIDriver{captures: captures}
+	a := reviewexec.Attempt{ID: "review_attempt_absent"}
+	if err := d.recoverOneRawCLI(t.Context(), a); err != nil {
+		t.Fatalf("absent capture delayed recovery: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(captures.root, a.ID+".json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recoverOneRawCLI(t.Context(), a); err == nil {
+		t.Fatal("malformed capture was treated as absent")
 	}
 }
