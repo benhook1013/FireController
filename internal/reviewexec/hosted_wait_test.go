@@ -930,7 +930,7 @@ func restorePreSelectionExecutionSchema(t *testing.T, f *attemptFixture) {
 	t.Helper()
 	restorePreCooldownAttemptSchema(t, f)
 	admissionSQL(t, f, `CREATE TABLE old_reservations(provider TEXT NOT NULL,repository_id INTEGER NOT NULL,pull_number INTEGER NOT NULL,action_class TEXT NOT NULL,account TEXT NOT NULL,attempt_id TEXT NOT NULL UNIQUE REFERENCES review_execution_attempts(id),PRIMARY KEY(provider,repository_id,pull_number,action_class),UNIQUE(provider,account,action_class))`)
-	admissionSQL(t, f, `INSERT INTO old_reservations SELECT * FROM review_execution_reservations`)
+	admissionSQL(t, f, `INSERT INTO old_reservations SELECT provider,repository_id,pull_number,action_class,account,attempt_id FROM review_execution_reservations`)
 	admissionSQL(t, f, `DROP TABLE review_execution_reservations`)
 	admissionSQL(t, f, `ALTER TABLE old_reservations RENAME TO review_execution_reservations`)
 	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
@@ -1046,5 +1046,58 @@ func TestHostedCooldownOffsetDeadlineRejected(t *testing.T) {
 	attemptCode(t, err, "validation_failed")
 	if before != attemptState(t, f, a) || attemptCount(t, f.store, `SELECT count(*) FROM review_operation_waits`) != 0 {
 		t.Fatal("invalid offset altered retained state")
+	}
+}
+
+func TestHostedContinuationManualSelectionSupersessionScope(t *testing.T) {
+	for _, target := range []struct {
+		name     string
+		expected *int64
+	}{{"untargeted", nil}, {"explicit", new(int64)}} {
+		t.Run(target.name, func(t *testing.T) {
+			f := selectionFixture(t)
+			const front, other int64 = 2, 4
+			if target.expected != nil {
+				*target.expected = front
+			}
+			receipt, _ := selectionEnqueue(t, f, "later-manual-selection", "hosted", target.expected)
+			check := func(pull int64, want bool) {
+				t.Helper()
+				tx, err := f.store.DB().BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				c := &hostedContinuation{Project: attemptProject}
+				got, err := hostedContinuationSuperseded(t.Context(), tx, c, pull)
+				if err != nil || got != want {
+					t.Fatalf("pull %d: superseded=%t, want %t, err=%v", pull, got, want, err)
+				}
+			}
+			check(other, false)
+			check(front, target.expected != nil)
+
+			selectionNext(t, f, &refreshTestReader{})
+			run := selectionRead(t, f, receipt.ID)
+			if run.State != "selected" || run.OperationID == "" {
+				t.Fatal("expected a real selected Hosted operation", run)
+			}
+			timerControl(t, f, run.OperationID, "cancel", "cancel-selected")
+			// After cancellation, the same-pull request remains in the audit
+			// log; no queued operation is needed to prove supersession.
+			check(front, true)
+			check(other, false)
+		})
+	}
+}
+
+func TestRetainedHostedSelectionKeepsExternalSettlementWait(t *testing.T) {
+	run := Run{Channel: "hosted", State: "held", Reason: "external_hosted_pending"}
+	if !continuationSelectionWait(run) {
+		t.Fatal("a blocked external result must not strand the retained selection")
+	}
+	run.OperationID = "already-owned-native-operation"
+	if continuationSelectionWait(run) {
+		t.Fatal("an already-owned operation cannot be resumed as a read-only selection")
 	}
 }

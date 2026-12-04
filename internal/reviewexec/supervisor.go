@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -227,7 +228,34 @@ func (e *Engine) scanPendingForWorker(ctx context.Context, probeDrafts bool, bat
 	return e.scanPendingInLane(ctx, probeDrafts, batchLimit, worker, nil)
 }
 
-func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchLimit, worker int, receipt *pendingExhaustion) (operations []Operation, resultErr error) {
+// Bound quota prefiltering independently for each account and for the whole
+// scan. A lookup that cannot finish is not evidence of an account hold.
+const (
+	pendingCLIQuotaBudget     = 250 * time.Millisecond
+	pendingCLIQuotaPerAccount = 100 * time.Millisecond
+)
+
+func pendingCLIQuotaCheck(scan, budget context.Context, check func(context.Context) (bool, error)) (bool, error) {
+	if err := scan.Err(); err != nil {
+		return false, err
+	}
+	if budget.Err() != nil {
+		return false, nil // Unexamined accounts remain eligible for final admission.
+	}
+	account, cancel := context.WithTimeout(budget, pendingCLIQuotaPerAccount)
+	defer cancel()
+	held, err := check(account)
+	if scan.Err() == nil && account.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+		return false, nil
+	}
+	return held, err
+}
+
+func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchLimit, worker int, receipt *pendingExhaustion) ([]Operation, error) {
+	return e.scanPendingWithQuotaBudget(ctx, probeDrafts, batchLimit, worker, receipt, pendingCLIQuotaBudget)
+}
+
+func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts bool, batchLimit, worker int, receipt *pendingExhaustion, quotaBudget time.Duration) (operations []Operation, resultErr error) {
 	// SQL may report ErrTxDone after the scan deadline rolls back its transaction.
 	defer func() {
 		resultErr = pendingScanError(ctx, resultErr)
@@ -240,32 +268,65 @@ func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchL
 	}
 	defer tx.Rollback()
 	now := e.sampleExecutionTime()
-	args := make([]any, 0, 4*len(e.capabilities))
+	args := make([]any, 0, 5*len(e.capabilities)+1)
+	type accountKey struct{ provider, account string }
+	quotaHeld := make(map[accountKey]bool)
+	// The child bounds only statements. The parent owns the read-only
+	// transaction so a quota timeout leaves the same snapshot usable.
+	quotaCtx, cancelQuota := context.WithTimeout(ctx, quotaBudget)
+	defer cancelQuota()
 	for _, capability := range e.capabilities {
-		args = append(args, capability.ID, capability.Provider, capability.Account, capability.Fingerprint)
+		held := false
+		if slices.Contains(capability.Channels, "cli") {
+			key := accountKey{capability.Provider, capability.Account}
+			var checked bool
+			held, checked = quotaHeld[key]
+			if !checked {
+				held, err = pendingCLIQuotaCheck(ctx, quotaCtx, func(account context.Context) (bool, error) {
+					due, err := cliAccountRetryDeadline(account, tx, capability, now)
+					// Retained identity and wait damage hold only this
+					// account; unrelated storage errors fail the scan.
+					if isWaitUnavailable(err) || isStoredUnavailable(err, storedOperationIdentity) || isRetainedOperationDecodeError(err) {
+						return true, nil
+					}
+					if err != nil || now.Before(due) {
+						return err == nil, err
+					}
+					free, err := e.cliAccountFree(account, tx, capability.Provider, capability.Account)
+					if isWaitUnavailable(err) {
+						return true, nil
+					}
+					return free <= 0, err
+				})
+				if err != nil {
+					return nil, err
+				}
+				quotaHeld[key] = held
+			}
+		}
+		args = append(args, capability.ID, capability.Provider, capability.Account, capability.Fingerprint, held)
 	}
+	cancelQuota()
 	args = append(args, now.UTC().Format(time.RFC3339Nano))
 
 	// Only matching retained bindings can be skipped as busy. Missing/changed
 	// capabilities remain candidates for StartAttempt's normal hold handling.
-	query := `WITH installed(id,provider,account,fingerprint) AS (VALUES (NULL,NULL,NULL,NULL)` + strings.Repeat(`,(?,?,?,?)`, len(e.capabilities)) + `)
+	query := `WITH installed(id,provider,account,fingerprint,cli_quota_held) AS (VALUES (NULL,NULL,NULL,NULL,0)` + strings.Repeat(`,(?,?,?,?,?)`, len(e.capabilities)) + `)
 	SELECT o.project_id,o.id,o.channel,o.capability_fingerprint,o.created_at FROM review_operations o
 	JOIN review_execution_config c ON c.project_id=o.project_id AND c.revision=o.configuration_revision
 	JOIN projects p ON p.id=o.project_id
 	LEFT JOIN installed i ON i.id=CASE WHEN json_valid(c.body_json) THEN json_extract(c.body_json,'$.capability_id') END AND i.fingerprint=o.capability_fingerprint
 	WHERE o.state='queued'
+	AND NOT (o.channel='cli' AND COALESCE(i.cli_quota_held,0)=1)
 	AND NOT EXISTS (SELECT 1 FROM review_operation_waits w WHERE w.operation_id=o.id AND (w.paused=1 OR (w.retry_not_before<>'' AND julianday(w.retry_not_before)>julianday(?))))
 	AND NOT EXISTS (SELECT 1 FROM review_execution_config latest WHERE latest.project_id=o.project_id AND latest.revision=(SELECT MAX(revision) FROM review_execution_config WHERE project_id=o.project_id) AND json_valid(latest.body_json) AND json_extract(latest.body_json,'$.paused')=1)
-	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.account=i.account AND r.action_class=o.channel AND (o.channel='cli' OR r.repository_id=p.github_repository_id))
+	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.account=i.account AND r.action_class=o.channel AND o.channel='hosted' AND r.repository_id=p.github_repository_id)
 	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.repository_id=p.github_repository_id AND r.pull_number=o.pull_number AND r.action_class=o.channel)`
 	type configurationSnapshot struct {
 		configuration Configuration
 		revision      int64
 	}
 	configurations := map[string]configurationSnapshot{}
-	type accountKey struct{ provider, account string }
-	cliRetryDeadlines := map[accountKey]time.Time{}
-	cliUnavailable := map[accountKey]bool{}
 	emptyPredecessors := map[queuePriorityKey]bool{}
 	readCandidate := func(project, operation string) (Operation, error) {
 		o, err := readOperation(ctx, tx, project, operation)
@@ -299,29 +360,6 @@ func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchL
 				return Operation{}, nil
 			}
 			return Operation{}, err
-		}
-		if o.Channel == "cli" {
-			if capability, ok := e.capabilities[c.CapabilityID]; ok && capability.Fingerprint == o.CapabilityFingerprint {
-				key := accountKey{capability.Provider, capability.Account}
-				if cliUnavailable[key] {
-					return Operation{}, nil
-				}
-				due, cached := cliRetryDeadlines[key]
-				if !cached {
-					due, err = cliAccountRetryDeadline(ctx, tx, capability, now)
-					if err != nil {
-						if e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
-							cliUnavailable[key] = true
-							return Operation{}, nil
-						}
-						return Operation{}, err
-					}
-					cliRetryDeadlines[key] = due
-				}
-				if now.Before(due) {
-					return Operation{}, nil
-				}
-			}
 		}
 		earlier, err := e.earlierQueuedReviewIntentInSnapshot(ctx, tx, o, c, revision, emptyPredecessors)
 		if err != nil {
@@ -411,7 +449,7 @@ func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchL
 	}
 	// Read raw ordered candidates first: SQL-side eligibility filters must not
 	// consume the entire snapshot before we can advance the scan cursor.
-	rows, err := tx.QueryContext(ctx, `SELECT o.project_id,o.id,o.channel,o.capability_fingerprint,o.created_at,o.reason FROM review_operations o WHERE o.state='queued' AND (o.created_at,o.id)>(?,?) ORDER BY o.created_at,o.id`, cursor.createdAt, cursor.id)
+	rows, err := tx.QueryContext(ctx, `SELECT o.project_id,o.id,o.channel,o.created_at,o.reason FROM review_operations o WHERE o.state='queued' AND (o.created_at,o.id)>(?,?) ORDER BY o.created_at,o.id`, cursor.createdAt, cursor.id)
 	if err != nil {
 		return nil, err
 	}
@@ -427,8 +465,8 @@ func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchL
 		}
 	}
 	for len(out) < limit && rows.Next() {
-		var project, operation, channel, fingerprint, createdAt, reason string
-		if err := rows.Scan(&project, &operation, &channel, &fingerprint, &createdAt, &reason); err != nil {
+		var project, operation, channel, createdAt, reason string
+		if err := rows.Scan(&project, &operation, &channel, &createdAt, &reason); err != nil {
 			advance(cursor)
 			return nil, err
 		}
@@ -461,17 +499,6 @@ func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchL
 				return out, nil
 			}
 			return nil, filterErr
-		}
-		if channel == "cli" {
-			if cfg, ok := configurations[project]; ok {
-				if capability, ok := e.capabilities[cfg.configuration.CapabilityID]; ok && capability.Fingerprint == fingerprint {
-					key := accountKey{capability.Provider, capability.Account}
-					if cliUnavailable[key] || now.Before(cliRetryDeadlines[key]) {
-						e.finishPendingCandidateValidation(worker, position)
-						continue
-					}
-				}
-			}
 		}
 		o, err := readCandidate(project, operation)
 		// Without a returned prefix, a known unavailable row may consume the
@@ -536,6 +563,9 @@ func preparationReason(err error) string {
 			return failure.Code
 		}
 		if details, ok := failure.Details.(map[string]string); failure.Code == "review_held" && ok {
+			if sourceRefusalReason(details["reason"]) {
+				return details["reason"]
+			}
 			switch reason := details["reason"]; reason {
 			case "pull_draft", "source_changed":
 				return reason
@@ -717,7 +747,7 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 			var failure *core.Error
 			if errors.As(err, &failure) {
 				switch failure.Code {
-				case "review_busy", "review_conflict", "overloaded":
+				case "review_busy", "review_conflict", "overloaded", "pull_scheduling_paused":
 					overloaded = overloaded || failure.Code == "overloaded"
 					continue
 				}
@@ -745,6 +775,34 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 		prepared, err := driver.Prepare(prepareCtx, o, c, a)
 		cancel()
 		if err != nil {
+			var sourceChanged *IntentSourceChanged
+			if ctx.Err() == nil && errors.As(err, &sourceChanged) {
+				_, replaceErr := e.replacePreparingIntent(ctx, o, a, sourceChanged.Source)
+				if replaceErr == nil {
+					return nil
+				}
+				var refusal *core.Error
+				if errors.As(replaceErr, &refusal) && refusal.Status >= 400 && refusal.Status < 500 {
+					return e.finishPreparation(a, "held", preparationReason(replaceErr))
+				}
+				return persistenceFailureAt("intent_rebind", replaceErr, o.ID, a.ID)
+			}
+			if ctx.Err() == nil {
+				deferred, gateErr := e.deferRetainedSourceGate(ctx, a, err)
+				if gateErr != nil {
+					return persistenceFailureAt("source_gate_deferral", gateErr, o.ID, a.ID)
+				}
+				if deferred {
+					return nil
+				}
+				scheduled, retryErr := e.ScheduleSourceRetry(ctx, a.ProjectID, a.ID, a.Revision, err)
+				if retryErr != nil {
+					return persistenceFailureAt("source_retry_schedule", retryErr, o.ID, a.ID)
+				}
+				if scheduled {
+					return nil
+				}
+			}
 			var recoverable *PreparationRecoveryError
 			if errors.As(err, &recoverable) {
 				return err
@@ -780,7 +838,8 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 				state = "cancelled"
 				reason = "supervisor_stopping"
 			}
-			return e.finishPreparation(a, state, reason)
+			_, finishErr := e.persistAdvance(a, state, reason, "", sourceRefusalFromError(err, state, reason, o.PullNumber))
+			return finishErr
 		}
 		admitted, err := e.Admit(ctx, o.ProjectID, a.ID, a.Revision, prepared.Anchor, prepared.Intent)
 		if err != nil {
@@ -793,6 +852,9 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 				continue
 			}
 			var refusal *core.Error
+			if errors.As(err, &refusal) && (refusal.Code == CLICapacityBusyReason || refusal.Code == "pull_scheduling_paused" || refusal.Code == "automation_authorization_changed" || refusal.Code == "external_hosted_pending") {
+				return e.finishPreparation(a, "held", refusal.Code)
+			}
 			if errors.As(err, &refusal) && refusal.Code == "review_held" {
 				reason := preparationReason(err)
 				if reason == "source_obligations_pending" || reason == "repository_changed" {
@@ -884,27 +946,31 @@ func persistenceFailure() error {
 // Retry only the same guarded local journal transition, never provider work.
 // Reconcile an ambiguous successful commit before considering another write.
 // A finite failure stops the supervisor visibly with reservations retained.
-func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string) (Attempt, error) {
+func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string, refusal ...*SourceRefusal) (Attempt, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	var facts *SourceRefusal
+	if len(refusal) != 0 {
+		facts = refusal[0]
+	}
 	for attempt := range 3 {
-		next, err := e.Advance(ctx, a.ProjectID, a.ID, a.Revision, state, reason, externalID)
+		next, err := e.advanceWithSourceRefusal(ctx, a.ProjectID, a.ID, a.Revision, state, reason, externalID, facts)
 		if err == nil {
 			return next, nil
 		}
 		tx, readErr := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 		if readErr == nil {
 			current, lookupErr := readAttempt(ctx, tx, a.ProjectID, a.ID)
-			var recordedReason string
+			var recordedReason, recordedFacts string
 			if lookupErr == nil {
-				lookupErr = tx.QueryRowContext(ctx, `SELECT reason FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, current.Revision).Scan(&recordedReason)
+				lookupErr = tx.QueryRowContext(ctx, `SELECT reason,source_refusal_json FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, current.Revision).Scan(&recordedReason, &recordedFacts)
 			}
 			_ = tx.Rollback()
 			wantID := externalID
 			if wantID == "" {
 				wantID = a.ExternalID
 			}
-			if lookupErr == nil && current.Revision == a.Revision+1 && current.State == state && current.ExternalID == wantID && recordedReason == reason {
+			if lookupErr == nil && current.Revision == a.Revision+1 && current.State == state && current.ExternalID == wantID && recordedReason == reason && recordedFacts == sourceRefusalJSON(facts) {
 				e.notifyOperation(a.OperationID)
 				return current, nil
 			}
@@ -922,4 +988,23 @@ func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string) (At
 		}
 	}
 	return Attempt{}, persistenceFailure()
+}
+func persistenceFailureAt(stage string, cause error, operationID, attemptID string) error {
+	failure := persistenceFailure().(*core.Error)
+	details := map[string]string{"stage": stage, "cause": "other"}
+	var normalized *core.Error
+	if errors.As(core.NormalizeStorageError(cause), &normalized) {
+		switch normalized.Code {
+		case "overloaded", "storage_unavailable", "review_conflict", "validation_failed", "not_found", "review_held", "review_projection_missing":
+			details["cause"] = normalized.Code
+		}
+	}
+	if hostedObservationID(operationID, "review_operation_") {
+		details["operation_id"] = operationID
+	}
+	if hostedObservationID(attemptID, "review_attempt_") {
+		details["attempt_id"] = attemptID
+	}
+	failure.Details = details
+	return failure
 }
