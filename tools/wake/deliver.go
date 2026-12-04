@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -67,7 +68,13 @@ func deliver(ctx context.Context, config *Config, location client.WakeLocation, 
 // deliverCodex queues the text on an existing Codex thread. Whichever Codex
 // process holds the thread (CLI, desktop app or IDE panel) runs it as a new
 // turn, after any running turn; a thread nobody has open runs it when opened.
+// codexQueueMu serializes the check-then-queue below, so two workers that
+// live in the same chat cannot both queue a wake at once.
+var codexQueueMu sync.Mutex
+
 func deliverCodex(ctx context.Context, thread, text string) error {
+	codexQueueMu.Lock()
+	defer codexQueueMu.Unlock()
 	if waiting, err := codexWakeWaiting(ctx, thread); err != nil {
 		log.Printf("codex queue check: %v", err)
 	} else if waiting {
