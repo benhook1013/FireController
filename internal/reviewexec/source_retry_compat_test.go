@@ -2,6 +2,7 @@ package reviewexec
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
@@ -206,5 +207,57 @@ func TestSourceRetryTimingStaysOutOfOrdinaryOperationWait(t *testing.T) {
 	}
 	if internal.SourceRetry.TimingState != "conservative" {
 		t.Fatal("public projection modified the retained fact")
+	}
+}
+
+func TestSourceRetryLocalWriteOverloadAndAmbiguousCommit(t *testing.T) {
+	for _, fault := range []string{"before-callback", "after-commit", "after-rollback", "persistent-overload"} {
+		t.Run(fault, func(t *testing.T) {
+			f, r, now := sourceFixture(t)
+			a := f.start(t, attemptProject, r)
+			ctx := t.Context()
+			if fault == "persistent-overload" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 40*time.Millisecond)
+				defer cancel()
+			}
+			writes := 0
+			overload := core.Fail("overloaded", "synthetic writer overload", 503)
+			got, err := f.e.scheduleSourceRetryWithWrite(ctx, attemptProject, a.ID, a.Revision, sourceFailure(*now), func(ctx context.Context, apply func(context.Context, *sql.Tx) error) error {
+				writes++
+				if fault == "persistent-overload" || fault == "before-callback" && writes == 1 {
+					return overload
+				}
+				if fault == "after-rollback" {
+					return f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+						if err := apply(ctx, tx); err != nil {
+							return err
+						}
+						return overload
+					})
+				}
+				err := f.store.BackgroundWrite(ctx, apply)
+				if err == nil && fault == "after-commit" {
+					return overload
+				}
+				return err
+			})
+			want := fault == "before-callback" || fault == "after-commit"
+			wantWrites := 1
+			if fault == "before-callback" {
+				wantWrites = 2
+			}
+			if got != want || (err == nil) != want || writes != wantWrites {
+				t.Fatalf("scheduled=%t err=%v writes=%d; require scheduled=%t and writes=%d", got, err, writes, want, wantWrites)
+			}
+			o := cliWaitRead(t, f, r.ID)
+			count := attemptCount(t, f.store, `SELECT count(*) FROM review_source_retries`)
+			if want && (o.State != "queued" || o.AttemptID != "" || o.Wait == nil || o.Wait.SourceRetry == nil || o.Wait.SourceRetry.AttemptID != a.ID || o.Wait.SourceRetry.Sequence != 1 || count != 1) {
+				t.Fatal("did not retain exactly one retry for the original preparation", o, count)
+			}
+			if !want && (o.State != "preparing" || o.AttemptID != a.ID || count != 0 || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 1) {
+				t.Fatal("unreconciled failure changed or released the original preparation", o, count)
+			}
+		})
 	}
 }

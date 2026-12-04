@@ -252,6 +252,10 @@ func (e *Engine) sourceCandidateDue(ctx context.Context, q EvidenceQuery, o Oper
 // False means ineligible or exhausted: the supervisor must settle normally.
 // This API accepts only the typed runtime preparation failure, never wire input.
 func (e *Engine) ScheduleSourceRetry(ctx context.Context, project, attemptID string, revision int64, failure error) (bool, error) {
+	return e.scheduleSourceRetryWithWrite(ctx, project, attemptID, revision, failure, e.store.BackgroundWrite)
+}
+
+func (e *Engine) scheduleSourceRetryWithWrite(ctx context.Context, project, attemptID string, revision int64, failure error, write func(context.Context, func(context.Context, *sql.Tx) error) error) (bool, error) {
 	var stage *preparationFailure
 	var provider *reviewprovider.Error
 	if !errors.As(failure, &stage) || (stage.stage != "source_resolution" && stage.stage != "source_refresh") || !errors.As(stage.err, &provider) || provider.Code != "provider_rate_limited" || (provider.Status != 429 && provider.Status != 403) || provider.OutcomeUnknown || (provider.RetryTiming.State != "proven" && provider.RetryTiming.State != "unknown") {
@@ -271,7 +275,7 @@ func (e *Engine) ScheduleSourceRetry(ctx context.Context, project, attemptID str
 	}
 	scheduled := false
 	var operationID string
-	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	apply := func(ctx context.Context, tx *sql.Tx) error {
 		a, err := readAttempt(ctx, tx, project, attemptID)
 		if err != nil {
 			return err
@@ -385,11 +389,71 @@ func (e *Engine) ScheduleSourceRetry(ctx context.Context, project, attemptID str
 		}
 		scheduled = true
 		return nil
+	}
+	local, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var unreconciled error
+	err := retryRunSelectionLocal(local, func() error {
+		scheduled = false
+		entered := false
+		writeErr := write(local, func(ctx context.Context, tx *sql.Tx) error {
+			entered = true
+			return apply(ctx, tx)
+		})
+		if writeErr == nil {
+			return nil
+		}
+		var overload *core.Error
+		if !entered && errors.As(writeErr, &overload) && overload.Code == "overloaded" {
+			// No callback ran, so this attempt cannot have written anything.
+			return writeErr
+		}
+		if entered && scheduled && e.recordedSourceRetry(local, project, operationID, attemptID, timing, conservative) {
+			return nil
+		}
+		// An entered callback is not a generic retryable admission refusal.
+		// Keep the reservation/state for inspection on any unresolved outcome.
+		unreconciled = writeErr
+		return nil
 	})
+	if unreconciled != nil {
+		return false, unreconciled
+	}
 	if err == nil && scheduled {
 		e.notifyOperation(operationID)
 	}
-	return scheduled, err
+	return err == nil && scheduled, err
+}
+
+// Match an ambiguous write only against the exact retained preparation, never
+// against a different operation or merely a renewed credential-group deadline.
+func (e *Engine) recordedSourceRetry(ctx context.Context, project, operationID, attemptID string, timing reviewprovider.RetryTimingEvidence, conservative bool) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	return e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		o, err := readOperationBase(ctx, tx, project, operationID)
+		if err != nil {
+			return err
+		}
+		if o.State != "queued" || o.Reason != sourceRetryReason || o.AttemptID != "" {
+			return conflict()
+		}
+		r, err := readSourceRetry(ctx, tx, o)
+		if err != nil {
+			return err
+		}
+		if r == nil || r.AttemptID != attemptID || r.ObservedAt != timing.ObservedAt.UTC().Format(time.RFC3339Nano) || r.RetryNotBefore != timing.NotBefore.UTC().Format(time.RFC3339Nano) {
+			return conflict()
+		}
+		state, err := sourceRetryTimingState(ctx, tx, r.AttemptID)
+		if err != nil {
+			return err
+		}
+		if (state == "conservative") != conservative {
+			return conflict()
+		}
+		return nil
+	}) == nil
 }
 
 // ValidateSourceRetriesSnapshot rejects fabricated clocks, detached ownership,
