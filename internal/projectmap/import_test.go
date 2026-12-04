@@ -108,6 +108,29 @@ func (f *fixture) importStateFor(t *testing.T) map[string]string {
 	}
 	return state
 }
+
+// importSchemaState fingerprints real definitions separately from row data.
+func (f *fixture) importSchemaState(t *testing.T) map[string]string {
+	t.Helper()
+	rows, err := f.store.DB().QueryContext(t.Context(), `SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type,name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	result := map[string]string{}
+	for rows.Next() {
+		var kind, name, definition string
+		if err := rows.Scan(&kind, &name, &definition); err != nil {
+			t.Fatal(err)
+		}
+		result[kind+":"+name] = definition
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
 func TestMapImportPreviewConservationNormalizationAndBinding(t *testing.T) {
 	f := setup(t)
 	doc := importDocument()

@@ -100,11 +100,11 @@ func TestSelectedControllerNoticeKeepsConversationRootAndDelivery(t *testing.T) 
 		t.Fatal("selected notice and conversation disagree on root identity")
 	}
 	var delivery struct {
-		Seen         bool `json:"seen"`
-		Acknowledged bool `json:"acknowledged"`
+		Seen         *bool `json:"seen"`
+		Acknowledged *bool `json:"acknowledged"`
 	}
 	decode(t, controllerRead(t, f, path+"/delivery", true), http.StatusOK, &delivery)
-	if delivery.Seen || delivery.Acknowledged {
+	if delivery.Seen == nil || delivery.Acknowledged == nil || *delivery.Seen || *delivery.Acknowledged {
 		t.Fatal("selected notice read consumed delivery state")
 	}
 }

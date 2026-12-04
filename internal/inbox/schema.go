@@ -134,8 +134,13 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		"UPDATE inbox_messages AS m SET outbox_state=" + outboxExpectedFromReceipt,
 		outboxUnreadIndexSQL, outboxUnacknowledgedIndexSQL,
 		outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL,
-	}, {rootCountIndexSQL}, {recipientWorkerPageIndexSQL}}, func(_ context.Context, _ *sql.Conn, version int) error {
+	}, {rootCountIndexSQL}, {recipientWorkerPageIndexSQL}}, func(ctx context.Context, conn *sql.Conn, version int) error {
 		rebuilt = version < 2
+		// The partial indexes can hide mismatched rows before any reader sees them.
+		// Validate existing projections in the exclusive startup transaction.
+		if version >= 4 {
+			return validateOutboxProjection(ctx, conn)
+		}
 		return nil
 	}, func(ctx context.Context, conn *sql.Conn) error {
 		if !rebuilt {

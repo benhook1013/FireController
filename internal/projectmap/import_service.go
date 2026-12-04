@@ -25,6 +25,14 @@ func readImportMapping(ctx context.Context, tx *sql.Tx, project, source, key str
 	}
 	return m, true, nil
 }
+func mappedEntryError(err error) error {
+	var classified *core.Error
+	if errors.As(err, &classified) && classified.Code == "not_found" {
+		return unavailable()
+	}
+	return err
+}
+
 func decodeImportRecord(raw string) (ImportRecord, error) {
 	var record ImportRecord
 	if len(raw) > MaxImportRecordBytes || strictjson.Decode([]byte(raw), &record) != nil || record.Revision < 1 || !importKey.MatchString(record.SourceKey) || record.SourceKey != record.Document.Source.Key || !validID(record.ActorID) || !validID(record.WorkerID) || !validStamp(record.CreatedAt) {
@@ -170,7 +178,16 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		} else {
 			current, err := readEntry(ctx, tx, project, m.EntryID)
 			if err != nil {
-				return nil, 0, err
+				return nil, 0, mappedEntryError(err)
+			}
+			// The catalog is already mapped. Verify its current immutable
+			// state before an approval can capture this revision as unchanged.
+			history, err := ReadRevision(ctx, tx, project, current.ID, current.Revision)
+			if err != nil {
+				return nil, 0, mappedEntryError(err)
+			}
+			if !equalEditable(editable(history.State), editable(current)) {
+				return nil, 0, unavailable()
 			}
 			p.EntryID = current.ID
 			p.CurrentRevision = current.Revision

@@ -19,7 +19,7 @@ type updateRequest struct {
 // normalizeChanges validates only supplied fields. Kind-specific combinations
 // and retained phase identities are checked after merging inside the transaction.
 func normalizeChanges(data []byte) (map[string]json.RawMessage, error) {
-	if len(data) > maxEditableBytes || strictjson.Validate(data) != nil {
+	if strictjson.Validate(data) != nil {
 		return nil, invalid()
 	}
 	var fields map[string]json.RawMessage

@@ -247,3 +247,21 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 		errorCode(t, f.request(http.MethodGet, path+"?"+filter, f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
 	}
 }
+
+func TestOutboxStartupRejectsHiddenPendingProjection(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	pending := f.send(f.a, f.clientA, f.sender, f.recipient, "pending", "", "")
+	if _, err := f.store.DB().ExecContext(ctx, "UPDATE inbox_messages SET outbox_state=3 WHERE project_id=? AND id=?", f.a, pending.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.EnsureSchema(ctx, f.store); err == nil {
+		t.Fatal("current-version startup accepted a stale projection hiding a pending message")
+	}
+	if _, err := f.store.DB().ExecContext(ctx, "UPDATE inbox_messages SET outbox_state=1 WHERE project_id=? AND id=?", f.a, pending.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal("valid projection was rejected:", err)
+	}
+}
