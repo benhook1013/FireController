@@ -83,7 +83,7 @@ func validRetentionReport(value string) bool {
 		switch k {
 		case "review_pull_memberships", "review_run_memberships", "review_attempt_memberships", "review_retired_memberships",
 			"review_finding_versions", "review_finding_texts", "review_run_versions", "review_attempt_versions", "review_pull_versions", "review_queue_versions", "review_snapshots", "review_active_queue_projection", "events",
-			"job_history", "job_progress_history", "job_summary_history", "note_revisions", "receipts", "review_selection_decision_history":
+			"job_history", "job_progress_history", "job_summary_history", "note_revisions", "receipts", "review_selection_decision_history", "hosted_capture_files":
 		default:
 			return false
 		}
