@@ -25,7 +25,7 @@ func TestImportSQLProjectionsDoNotReturnOversizeBodies(t *testing.T) {
 	if _, err = tx.ExecContext(ctx, `
 CREATE TABLE project_map_import_sources(project_id,source_key,revision,record_json);
 CREATE TABLE project_map_import_history(project_id,source_key,revision,actor_id,worker_id,created_at,record_json);
-CREATE TABLE project_map_entry_history(project_id,entry_id,revision,state_json,actor_id);`); err != nil {
+CREATE TABLE project_map_entry_history(project_id,entry_id,revision,state_json,actor_id,created_at);`); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -38,7 +38,7 @@ CREATE TABLE project_map_entry_history(project_id,entry_id,revision,state_json,a
 		for _, stmt := range []struct{ query, body string }{
 			{`INSERT INTO project_map_import_sources VALUES('p',?,1,?)`, tc.importBody},
 			{`INSERT INTO project_map_import_history VALUES('p',?,1,'actor','worker','stamp',?)`, tc.importBody},
-			{`INSERT INTO project_map_entry_history VALUES('p',?,1,?,'actor')`, tc.entryBody},
+			{`INSERT INTO project_map_entry_history VALUES('p',?,1,?,'actor','stamp')`, tc.entryBody},
 		} {
 			if _, err := tx.ExecContext(ctx, stmt.query, tc.key, stmt.body); err != nil {
 				t.Fatal(err)
@@ -57,7 +57,7 @@ CREATE TABLE project_map_entry_history(project_id,entry_id,revision,state_json,a
 		var actor, created string
 		var revision int64
 		err := capturedEntryRevisionRow(ctx, tx, "p", tc.key, 1).Scan(&revision, &actor, &created, &raw)
-		if err != nil || revision != 1 || actor != "actor" || raw.Valid != tc.visible || (raw.Valid && raw.String != tc.entryBody) {
+		if err != nil || revision != 1 || actor != "actor" || created != "stamp" || raw.Valid != tc.visible || (raw.Valid && raw.String != tc.entryBody) {
 			t.Fatalf("captured entry projection %s: visible=%t bytes=%d err=%v", tc.key, raw.Valid, len(raw.String), err)
 		}
 	}
