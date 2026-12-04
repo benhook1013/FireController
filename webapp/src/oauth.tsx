@@ -21,9 +21,16 @@ type ConnectedApp = {
   created_at: string;
   last_used_at: string;
   can_disconnect: boolean;
-  projects: { project_id: string; handle: string; name: string; worker_name: string; access: 'read' | 'write' }[];
+  projects: {
+    project_id: string;
+    handle: string;
+    name: string;
+    worker_name: string;
+    additional_worker_names?: string[];
+    access: 'read' | 'write';
+  }[];
 };
-type Choice = { selected: boolean; worker: string; access: 'read' | 'write' };
+type Choice = { selected: boolean; worker: string; also: string[]; access: 'read' | 'write' };
 
 class PageError extends Error {
   constructor(
@@ -134,6 +141,7 @@ export function OAuthConsent() {
           initial[project.id] = {
             selected: (value.projects ?? []).length === 1,
             worker: project.workers.length === 1 ? project.workers[0].id : '',
+            also: [],
             access: 'write',
           };
         setChoices(initial);
@@ -162,7 +170,12 @@ export function OAuthConsent() {
           decision,
           projects:
             decision === 'approve'
-              ? selected.map(([id, choice]) => ({ project_id: id, worker_id: choice.worker, access: choice.access }))
+              ? selected.map(([id, choice]) => ({
+                  project_id: id,
+                  worker_id: choice.worker,
+                  additional_worker_ids: choice.also.filter((worker) => worker !== choice.worker),
+                  access: choice.access,
+                }))
               : [],
         }),
       });
@@ -240,6 +253,32 @@ export function OAuthConsent() {
                             ))}
                           </select>
                         </label>
+                        {project.workers.length > 1 && choice.worker !== '' && (
+                          <fieldset className="oauth-also" disabled={!choice.selected}>
+                            <legend>Can also act as</legend>
+                            {project.workers
+                              .filter((worker) => worker.id !== choice.worker)
+                              .map((worker) => (
+                                <label className="checkbox-label" key={worker.id}>
+                                  <input
+                                    type="checkbox"
+                                    checked={choice.also.includes(worker.id)}
+                                    onChange={(event) =>
+                                      update(project.id, {
+                                        also: event.target.checked
+                                          ? [...choice.also, worker.id]
+                                          : choice.also.filter((id) => id !== worker.id),
+                                      })
+                                    }
+                                  />
+                                  <span>{worker.name}</span>
+                                </label>
+                              ))}
+                            <small className="muted">
+                              Each chat then says which of these workers it is on every call.
+                            </small>
+                          </fieldset>
+                        )}
                         <label>
                           Access
                           <select
@@ -335,8 +374,10 @@ export function ConnectedApps() {
                   <ul>
                     {app.projects.map((project) => (
                       <li key={project.project_id}>
-                        {project.name} as {project.worker_name} ·{' '}
-                        {project.access === 'write' ? 'read and write' : 'read only'}
+                        {project.name} as {project.worker_name}
+                        {(project.additional_worker_names ?? []).length > 0 &&
+                          ` (also ${(project.additional_worker_names ?? []).join(', ')})`}{' '}
+                        · {project.access === 'write' ? 'read and write' : 'read only'}
                       </li>
                     ))}
                   </ul>

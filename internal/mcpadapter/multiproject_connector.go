@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,8 +37,48 @@ func multiProjectDefinition(tool definition) definition {
 	return tool
 }
 
+// actingWorkerDefinition adds the acting-worker selector for a connector that
+// may act as several workers.
+func actingWorkerDefinition(tool definition) definition {
+	schema := maps.Clone(tool.schema)
+	properties, _ := schema["properties"].(map[string]any)
+	properties = maps.Clone(properties)
+	if properties == nil {
+		properties = make(map[string]any)
+	}
+	properties["as_worker"] = map[string]any{
+		"type": "string", "minLength": 1, "maxLength": 128,
+		"description": "The worker this chat acts as: an exact worker ID from connector_projects. Required when this connection may act as several workers in the selected project; otherwise omit it. Keep the same worker for the whole chat.",
+	}
+	schema["properties"] = properties
+	tool.schema = schema
+	return tool
+}
+
+// selectConnectorWorker fixes the acting worker of one call. A binding with
+// several workers requires an explicit choice; nothing is defaulted.
+func selectConnectorWorker(request *connectorRequest, worker string) (*connectorRequest, error) {
+	workers := request.binding.Workers
+	if len(workers) == 0 {
+		workers = []string{request.binding.WorkerID}
+	}
+	if worker == "" {
+		if len(workers) > 1 {
+			return nil, diagnostic("invalid_arguments", "This connection may act as several workers in this project; say which one this chat is.", "Pass as_worker with the worker ID this chat acts as (see connector_projects). No request was sent.")
+		}
+		return request, nil
+	}
+	if !slices.Contains(workers, worker) {
+		return nil, diagnostic("invalid_arguments", "as_worker is not a worker this connection may act as in this project.", "Call connector_projects and use one of the listed worker IDs. No request was sent.")
+	}
+	call := *request
+	call.binding.WorkerID = worker
+	call.identity.WorkerID = worker
+	return &call, nil
+}
+
 func connectorProjectsDefinition() definition {
-	return definition{connectorProjectsTool, "List only this connector credential's currently active project IDs, canonical handles and matching acting worker IDs. Read-only; takes no arguments. Select an exact project handle or ID explicitly on every other tool call.", map[string]any{
+	return definition{connectorProjectsTool, "List only this connector credential's currently active project IDs, canonical handles, bound worker IDs and every worker ID it may act as (worker_ids). Read-only; takes no arguments. Select an exact project handle or ID explicitly on every other tool call of a multi-project connection, and pass as_worker where a project lists several worker_ids.", map[string]any{
 		"type": "object", "properties": map[string]any{}, "additionalProperties": false,
 	}}
 }
@@ -46,6 +87,15 @@ func connectorProjectsDefinition() definition {
 // nested documents. Retain all remaining bytes rather than re-encoding a map:
 // existing parsers still enforce their own bounds, exact fields and null rules.
 func selectedConnectorProjectArguments(raw json.RawMessage) (json.RawMessage, string, error) {
+	return selectedConnectorArgument(raw, "project", true)
+}
+
+// selectedConnectorArgument removes one top-level string selector. An absent
+// optional selector returns the bytes unchanged and an empty value.
+func selectedConnectorArgument(raw json.RawMessage, field string, required bool) (json.RawMessage, string, error) {
+	if len(raw) == 0 && !required {
+		return raw, "", nil
+	}
 	if len(raw) > remoteBodyBytes || strictjson.Validate(raw) != nil {
 		return nil, "", invalidArguments()
 	}
@@ -53,7 +103,7 @@ func selectedConnectorProjectArguments(raw json.RawMessage) (json.RawMessage, st
 	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
 		return nil, "", invalidArguments()
 	}
-	var project string
+	var selected string
 	var start, end int
 	first, found := false, false
 	for index := 0; decoder.More(); index++ {
@@ -64,8 +114,8 @@ func selectedConnectorProjectArguments(raw json.RawMessage) (json.RawMessage, st
 			return nil, "", invalidArguments()
 		}
 		name, _ := key.(string)
-		if strings.EqualFold(name, "project") {
-			if name != "project" || json.Unmarshal(value, &project) != nil || !validID(project) {
+		if strings.EqualFold(name, field) {
+			if name != field || json.Unmarshal(value, &selected) != nil || !validID(selected) {
 				return nil, "", invalidArguments()
 			}
 			start, end = memberStart, int(decoder.InputOffset())
@@ -73,7 +123,10 @@ func selectedConnectorProjectArguments(raw json.RawMessage) (json.RawMessage, st
 		}
 	}
 	if !found {
-		return nil, "", invalidArguments()
+		if required {
+			return nil, "", invalidArguments()
+		}
+		return raw, "", nil
 	}
 	if first {
 		// A first member owns the following comma, other members own the
@@ -91,7 +144,7 @@ func selectedConnectorProjectArguments(raw json.RawMessage) (json.RawMessage, st
 	cleaned := make(json.RawMessage, 0, len(raw)-(end-start))
 	cleaned = append(cleaned, raw[:start]...)
 	cleaned = append(cleaned, raw[end:]...)
-	return cleaned, project, nil
+	return cleaned, selected, nil
 }
 
 // Project metadata lookups require the same current binding validation as tools.
@@ -161,9 +214,10 @@ func selectConnectorProject(ctx context.Context, store connectorProjectStore, re
 }
 
 type connectorProject struct {
-	ProjectID     string `json:"project_id"`
-	ProjectHandle string `json:"project_handle"`
-	WorkerID      string `json:"worker_id"`
+	ProjectID     string   `json:"project_id"`
+	ProjectHandle string   `json:"project_handle"`
+	WorkerID      string   `json:"worker_id"`
+	WorkerIDs     []string `json:"worker_ids"`
 }
 
 type connectorProjects struct {
@@ -171,7 +225,7 @@ type connectorProjects struct {
 }
 
 func connectorProjectCatalog(ctx context.Context, store connectorProjectStore, request *connectorRequest) (connectorProjects, error) {
-	if !request.access.MultiProject || len(request.access.Bindings) == 0 {
+	if !request.access.MultiProject && !request.access.MultiWorker || len(request.access.Bindings) == 0 {
 		return connectorProjects{}, connectorAccessChanged(false)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -182,7 +236,11 @@ func connectorProjectCatalog(ctx context.Context, store connectorProjectStore, r
 		if err != nil {
 			return connectorProjects{}, err
 		}
-		value.Projects = append(value.Projects, connectorProject{binding.ProjectID, handle, binding.WorkerID})
+		workers := binding.Workers
+		if len(workers) == 0 {
+			workers = []string{binding.WorkerID}
+		}
+		value.Projects = append(value.Projects, connectorProject{binding.ProjectID, handle, binding.WorkerID, workers})
 	}
 	// A revocation or downgrade during a handle lookup must suppress the result,
 	// just as the ordinary dispatch path suppresses sensitive wait results.

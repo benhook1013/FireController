@@ -87,7 +87,7 @@ func multiProjectUnitSchema(t *testing.T, tool *mcp.Tool) map[string]any {
 
 func TestMultiProjectConnectorStaticCatalogPreservesExistingContracts(t *testing.T) {
 	singleServer := toolServer(profile.Binding{}, &remoteMCP{})
-	multiServer := connectorToolServer(profile.Binding{}, &remoteMCP{}, true)
+	multiServer := connectorToolServer(profile.Binding{}, &remoteMCP{}, true, false)
 	singleSession := multiProjectUnitSession(t, singleServer)
 	single := multiProjectUnitCatalog(t, singleSession)
 	before := multiProjectUnitJSON(t, single)
@@ -373,7 +373,7 @@ func TestMultiProjectConnectorProjectCatalogIsMinimalAndRevalidated(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"projects":[{"project_id":"project-one","project_handle":"alpha","worker_id":"worker-one"},{"project_id":"project-two","project_handle":"beta","worker_id":"worker-two"}]}`
+	want := `{"projects":[{"project_id":"project-one","project_handle":"alpha","worker_id":"worker-one","worker_ids":["worker-one"]},{"project_id":"project-two","project_handle":"beta","worker_id":"worker-two","worker_ids":["worker-two"]}]}`
 	if string(multiProjectUnitJSON(t, out)) != want {
 		t.Fatalf("catalog exposed fields beyond active identities or mismatched workers: %+v", out)
 	}

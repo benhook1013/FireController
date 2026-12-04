@@ -438,9 +438,10 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request) {
 		Request   string `json:"request"`
 		Decision  string `json:"decision"`
 		Selection []struct {
-			ProjectID string `json:"project_id"`
-			WorkerID  string `json:"worker_id"`
-			Access    string `json:"access"`
+			ProjectID           string   `json:"project_id"`
+			WorkerID            string   `json:"worker_id"`
+			AdditionalWorkerIDs []string `json:"additional_worker_ids"`
+			Access              string   `json:"access"`
 		} `json:"projects"`
 	}
 	if err := core.ReadJSON(w, r, &body); err != nil {
@@ -483,7 +484,7 @@ func (s *Server) decide(w http.ResponseWriter, r *http.Request) {
 			core.WriteError(w, core.Fail("validation_failed", "Choose read or write access for each project.", 400))
 			return
 		}
-		selections = append(selections, core.OAuthSelection{ProjectID: choice.ProjectID, WorkerID: choice.WorkerID, Write: choice.Access == "write"})
+		selections = append(selections, core.OAuthSelection{ProjectID: choice.ProjectID, WorkerID: choice.WorkerID, AdditionalWorkerIDs: choice.AdditionalWorkerIDs, Write: choice.Access == "write"})
 	}
 	if err := core.CheckOAuthSelections(projects, selections); err != nil {
 		core.WriteError(w, err)

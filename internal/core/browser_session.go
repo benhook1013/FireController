@@ -204,7 +204,7 @@ func (s *Store) RenewBrowserSession(r *http.Request) (BrowserSession, *http.Cook
 	return BrowserSession{SessionID: claims.SessionID, InstanceID: claims.InstanceID, ProjectID: claims.ProjectID, ExpiresAt: expires.Format(time.RFC3339), AllowWrites: writes, CanEditPresentation: presentation, Projects: projects}, cookie, nil
 }
 
-func (s *Store) browserCapabilities(ctx context.Context, q querier, scope Scope, requested, allowPresentation bool) (bool, bool, error) {
+func (s *Store) browserCapabilities(ctx context.Context, q rowsQuerier, scope Scope, requested, allowPresentation bool) (bool, bool, error) {
 	if !requested {
 		return false, false, nil
 	}

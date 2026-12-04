@@ -11,6 +11,7 @@ import type {
   WorkerPrimary,
   WorkerPrimaryHistoryEntry,
   WorkerPause,
+  WorkerRoleBrief,
   WorkerPauseHistoryEntry,
   NoteOptions,
   NoteSummary,
@@ -1869,6 +1870,55 @@ export class Api {
     )
       throw new ApiError('invalid_response', 'The service returned invalid focus history.');
     return value as Page<WorkerPrimaryHistoryEntry>;
+  }
+  async workerRoleBrief(workerId: string, signal?: AbortSignal): Promise<WorkerRoleBrief> {
+    if (!id(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
+    const value = await this.finiteGet(
+      this.projectRoute(`workers/${encodeURIComponent(workerId)}/role-brief`),
+      signal,
+      undefined,
+      maxBytes,
+      assessmentJSON,
+    );
+    if (
+      !record(value) ||
+      value.worker_id !== workerId ||
+      typeof value.revision !== 'number' ||
+      value.revision < 0 ||
+      typeof value.body !== 'string'
+    )
+      throw new ApiError('invalid_response', 'The service returned an invalid role brief.');
+    return value as unknown as WorkerRoleBrief;
+  }
+  async replaceWorkerRoleBrief(
+    workerId: string,
+    actingWorker: string,
+    expectedRevision: number,
+    body: string,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<{ id: string; revision: number; outcome: string }> {
+    if (
+      !id(workerId) ||
+      (actingWorker !== '' && !id(actingWorker)) ||
+      !Number.isSafeInteger(expectedRevision) ||
+      expectedRevision < 0 ||
+      new TextEncoder().encode(body).length > 8192 ||
+      !mutationKey(key)
+    )
+      throw new ApiError('invalid_request', 'Keep the role brief to 8 KiB of text.');
+    return this.browserMutation(
+      this.projectRoute(`workers/${encodeURIComponent(workerId)}/role-brief`),
+      'PUT',
+      actingWorker,
+      key,
+      { expected_revision: expectedRevision, body },
+      200,
+      (value): value is { id: string; revision: number; outcome: string } =>
+        record(value) && value.id === workerId && typeof value.revision === 'number',
+      signal,
+      true,
+    );
   }
   async workerPause(workerId: string, signal?: AbortSignal): Promise<WorkerPause> {
     if (!id(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');

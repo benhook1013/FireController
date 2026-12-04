@@ -137,6 +137,10 @@ func Open(ctx context.Context, dataDir string, options ...OpenOption) (*Store, e
 		_ = s.Close()
 		return nil, err
 	}
+	if err = s.ensureConnectorWorkers(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	if err = s.ensureWorkerRetirements(ctx); err != nil {
 		_ = s.Close()
 		return nil, err

@@ -69,6 +69,13 @@ export interface WorkerPauseHistoryEntry {
   created_at: string;
 }
 
+export interface WorkerRoleBrief {
+  worker_id: string;
+  revision: number;
+  body: string;
+  updated_at?: string;
+}
+
 export interface JobSummary {
   id: string;
   title: string;
@@ -1258,6 +1265,7 @@ export const apiShapes = {
   WorkerRetirement: { worker_id: 's', retired: 'b', can_retire: 'b', blockers: '@WorkerRetirementBlockerGroups' },
   WorkerRetirementBlockerGroups: { jobs: '@WorkerRetirementBlockers', notes: '@WorkerRetirementBlockers', messages: '@WorkerRetirementBlockers' },
   WorkerRetirementBlockers: { count: 'i', ids: '[]s' },
+  WorkerRoleBrief: { worker_id: 's', revision: 'i', body: 's', updated_at: '?s' },
 } as const;
 
 export interface ApiShapeTypes {
@@ -1376,4 +1384,5 @@ export interface ApiShapeTypes {
   WorkerRetirement: WorkerRetirement;
   WorkerRetirementBlockerGroups: WorkerRetirementBlockerGroups;
   WorkerRetirementBlockers: WorkerRetirementBlockers;
+  WorkerRoleBrief: WorkerRoleBrief;
 }

@@ -108,7 +108,7 @@ func TestMultiProjectConnectorBindingsBoundedImmutableAndActive(t *testing.T) {
 		t.Fatalf("bounded multi-project access: %+v", access)
 	}
 	for i, binding := range access.Bindings {
-		if binding != (ConnectorBinding{ProjectID: multiConnectorProject(i), WorkerID: "worker", write: true, manage: true}) {
+		if !reflect.DeepEqual(binding, ConnectorBinding{ProjectID: multiConnectorProject(i), WorkerID: "worker", Workers: []string{"worker"}, write: true, manage: true}) {
 			t.Fatalf("discovery order or permission snapshot changed: %+v", access)
 		}
 	}
@@ -179,8 +179,8 @@ func TestMultiProjectConnectorModeUsesHistoricalBindings(t *testing.T) {
 	multiConnectorExec(t, s, `UPDATE grants SET can_write=0,can_manage=0 WHERE credential_id='connector' AND project_id='project-03'`)
 	access := multiConnectorAccess(t, s)
 	want := ConnectorAccess{MultiProject: true, Bindings: []ConnectorBinding{
-		{ProjectID: "project-02", WorkerID: "worker", write: true, manage: true},
-		{ProjectID: "project-03", WorkerID: "worker"},
+		{ProjectID: "project-02", WorkerID: "worker", Workers: []string{"worker"}, write: true, manage: true},
+		{ProjectID: "project-03", WorkerID: "worker", Workers: []string{"worker"}},
 	}}
 	if !reflect.DeepEqual(access, want) {
 		t.Fatalf("inactive bindings or permission changes not isolated: got %+v, want %+v", access, want)

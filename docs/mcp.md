@@ -58,6 +58,8 @@ The combined `job_update` body supports the API's 384 KiB encoded JSON limit, in
 | `workers_list` | Optional limit/cursor; one compact worker page. |
 | `worker_pause_read` | Optional worker_id in the bound project; defaults to the acting worker. Reads explicit pause, reason and independent revision without switching identity. |
 | `worker_pause_history` | Optional same-project worker_id/limit/cursor; one explicit newest-first pause-history page. Worker selection does not change the actor. |
+| `worker_role_read` | Optional same-project worker_id; the worker's role brief, revision 0 when none. |
+| `worker_role_replace` | Optional same-project worker_id plus idempotency_key, expected_revision and body; replaces the worker's whole role brief. See [worker role brief](worker-role.md). |
 | `worker_wake_location_read` | Optional same-project worker_id; the worker's current wake location, revision 0 when unclaimed. |
 | `worker_wake_location_claim` | Optional same-project worker_id plus idempotency_key, kind, host and target; says which chat the worker's agent lives in so a local wake helper can wake it. Newest claim wins. See [worker wake-ups](worker-wake.md). |
 | `jobs_list` | Optional worker_id/status/limit/cursor; one compact job page. |

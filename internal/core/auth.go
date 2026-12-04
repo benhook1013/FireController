@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -13,6 +14,12 @@ import (
 
 type querier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+// rowsQuerier also lists rows; both *sql.DB and *sql.Tx satisfy it.
+type rowsQuerier interface {
+	querier
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
 // Administrative reports whether this scope was obtained through AdminScope.
@@ -41,9 +48,10 @@ func CheckProjectAdministrator(ctx context.Context, tx *sql.Tx, project, princip
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM credentials c
         LEFT JOIN connector_credentials b ON b.credential_id=c.id
         WHERE c.principal_id=? AND c.revoked=0
-        AND (b.credential_id IS NULL OR (c.is_admin=0 AND b.project_id=? AND b.worker_id=? AND NOT EXISTS(
-            SELECT 1 FROM worker_retirements r WHERE r.project_id=b.project_id AND r.worker_id=b.worker_id)))
-        AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=? AND g.can_read=1 AND g.can_write=1 AND g.can_manage=1)))`, principal, project, worker, project).Scan(&allowed)
+        AND (b.credential_id IS NULL OR (c.is_admin=0 AND b.project_id=? AND (b.worker_id=? OR EXISTS(
+            SELECT 1 FROM connector_worker_grants x WHERE x.credential_id=b.credential_id AND x.project_id=b.project_id AND x.worker_id=?)) AND NOT EXISTS(
+            SELECT 1 FROM worker_retirements r WHERE r.project_id=b.project_id AND r.worker_id=?)))
+        AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=? AND g.can_read=1 AND g.can_write=1 AND g.can_manage=1)))`, principal, project, worker, worker, worker, project).Scan(&allowed)
 	if err != nil {
 		return err
 	}
@@ -157,7 +165,7 @@ func (s *Store) checkExpectedInstance(r *http.Request) error {
 	return nil
 }
 
-func (s *Store) authorize(ctx context.Context, q querier, scope Scope, permission string) error {
+func (s *Store) authorize(ctx context.Context, q rowsQuerier, scope Scope, permission string) error {
 	if scope.sessionProject != "" || scope.readOnly {
 		if scope.expiresAt.IsZero() || !time.Now().Before(scope.expiresAt) {
 			return Fail("unauthorized", "The browser session has expired; connect again.", 401)
@@ -180,9 +188,9 @@ func (s *Store) authorize(ctx context.Context, q querier, scope Scope, permissio
 		if scope.sessionProject != "" {
 			return Fail("forbidden", "The credential does not grant this project operation.", 403)
 		}
-		var matches bool
-		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM connector_credentials WHERE credential_id=? AND project_id=? AND worker_id=?)`, credential.id, scope.ProjectID, scope.WorkerID).Scan(&matches); err != nil {
-			return storageError(err)
+		matches, err := connectorMayActAs(ctx, q, credential.id, scope.ProjectID, scope.WorkerID)
+		if err != nil {
+			return err
 		}
 		if !matches {
 			return Fail("forbidden", "The credential does not grant this project operation.", 403)
@@ -190,6 +198,9 @@ func (s *Store) authorize(ctx context.Context, q querier, scope Scope, permissio
 		binding, err := currentConnectorAccess(ctx, q, credential, scope.ProjectID)
 		if err != nil {
 			return err
+		}
+		if !slices.Contains(binding.Workers, scope.WorkerID) {
+			return Fail("forbidden", "The credential does not grant this project operation.", 403)
 		}
 		if permission == "write" && !binding.write || permission == "admin" && (!binding.write || !binding.manage) {
 			return Fail("forbidden", "The credential does not grant this project operation.", 403)

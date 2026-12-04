@@ -11,9 +11,11 @@ import (
 )
 
 type credentialProjectGrant struct {
-	ProjectID   string   `json:"project_id"`
-	WorkerID    string   `json:"worker_id,omitempty"`
-	Permissions []string `json:"permissions"`
+	ProjectID string `json:"project_id"`
+	WorkerID  string `json:"worker_id,omitempty"`
+	// AdditionalWorkerIDs lets a connector also act as these workers.
+	AdditionalWorkerIDs []string `json:"additional_worker_ids,omitempty"`
+	Permissions         []string `json:"permissions"`
 }
 
 func (a *api) grantMultiProjectConnector(w http.ResponseWriter, r *http.Request) {
@@ -54,6 +56,18 @@ func (a *api) grantMultiProjectCredential(w http.ResponseWriter, r *http.Request
 		permissions, normalized, err := permissionSet(grant.Permissions)
 		if err != nil || !boundedText(grant.ProjectID, 128) || i > 0 && grant.ProjectID == request.Projects[i-1].ProjectID {
 			core.WriteError(w, core.Fail("validation_failed", "Select a distinct project ID and valid permissions for each grant.", 400))
+			return
+		}
+		extra := map[string]bool{grant.WorkerID: true}
+		for _, worker := range grant.AdditionalWorkerIDs {
+			if !boundedText(worker, 128) || extra[worker] {
+				core.WriteError(w, core.Fail("validation_failed", "List distinct additional workers, other than the bound worker.", 400))
+				return
+			}
+			extra[worker] = true
+		}
+		if len(grant.AdditionalWorkerIDs) >= core.MaxConnectorWorkers || !connector && len(grant.AdditionalWorkerIDs) > 0 {
+			core.WriteError(w, core.Fail("validation_failed", "A connector may act as at most sixteen workers per project; browser grants select none.", 400))
 			return
 		}
 		if connector && (!boundedText(grant.WorkerID, 128) || permissions.manage != 0) || !connector && grant.WorkerID != "" {
@@ -97,6 +111,14 @@ SELECT ?,id,1,?,? FROM projects WHERE id=?`, id, slices.Contains(grant.Permissio
 					return nil, err
 				}
 				event["connector_worker_id"] = grant.WorkerID
+				for _, worker := range grant.AdditionalWorkerIDs {
+					if err = core.GrantConnectorWorker(ctx, tx, id, grant.ProjectID, worker); err != nil {
+						return nil, err
+					}
+				}
+				if len(grant.AdditionalWorkerIDs) > 0 {
+					event["connector_additional_worker_ids"] = grant.AdditionalWorkerIDs
+				}
 			}
 			if err = core.AppendEvent(ctx, tx, projectScope, "credentials.granted", id, 1, event); err != nil {
 				return nil, err

@@ -19,6 +19,8 @@ Use this worker's supplied bound launcher or MCP connection. Its private profile
 
 Respect human work and review pauses. In the CLI, use `jobs primary` or `jobs assigned` to select work, then `jobs read JOB_ID` to resume it. Open assigned jobs include active, blocked and parked. Explicit all-status selection includes completed history. Discover separate worker reminders with `notes list` / `note_list` when resuming worker context.
 
+Start each chat with `doctor`: it returns your role brief (who you are and how you work); follow it, and record standing instructions the human gives you there with `worker_role_replace`, kept tidy. If `connector_projects` lists several `worker_ids` for a project, the human tells you which worker this chat is; pass it as `as_worker` on every call in that project.
+
 If this chat should receive this worker's wake-ups, call `worker_wake_location_claim` once at chat start: Codex uses kind `codex` with `$CODEX_THREAD_ID`, Claude Code uses kind `claude` with `$CLAUDE_CODE_SESSION_ID`, both with host from `hostname`. The newest claim takes the wakes, so a short-lived chat that shares its worker with a main chat does not claim. The matching-release `docs/worker-wake.md` owns the details.
 
 Use `jobs status JOB_ID` / `job_status_read` for a routine compact progress check. Previews are not complete instructions: read relevant full notes/messages and follow needed pages. Continue job-note pages with `notes list --job JOB_ID --cursor CURSOR` or `note_list(job_id,cursor)`. The current job must contain today's obligations; historical revisions are evidence, not a required instruction lookup.

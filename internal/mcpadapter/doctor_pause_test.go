@@ -37,6 +37,8 @@ func TestDoctorPauseSDKStdioUsesCurrentStateWithoutExtraRead(t *testing.T) {
 			}
 		case "/api/v1/projects/" + f.project + "/vars":
 			vars.Add(1)
+		case strings.TrimSuffix(pausePath, "/pause") + "/role-brief":
+			// doctor also loads the worker's role brief.
 		default:
 			unexpected.Add(1)
 		}
@@ -94,7 +96,7 @@ func TestDoctorPauseSDKStdioUsesCurrentStateWithoutExtraRead(t *testing.T) {
 		}
 		decodeResult(t, result, &got)
 		var pauseFields map[string]json.RawMessage
-		if !got.Verified || got.WorkerID != f.sender || got.WorkerPause != want || len(raw) != 11 || string(raw["operator_variables"]) != "{}" || json.Unmarshal(raw["worker_pause"], &pauseFields) != nil || len(pauseFields) != 4 {
+		if !got.Verified || got.WorkerID != f.sender || got.WorkerPause != want || len(raw) != 12 || string(raw["operator_variables"]) != "{}" || json.Unmarshal(raw["worker_pause"], &pauseFields) != nil || len(pauseFields) != 4 {
 			t.Fatalf("doctor state %d lost required fields: %v", i, result.StructuredContent)
 		}
 		for _, field := range []string{"profile", "server_url", "instance_id", "project_id", "worker_id", "verified", "client_version", "client_source_revision", "client_source_state"} {

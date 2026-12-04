@@ -412,7 +412,8 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 			buildinfo.Connection
 			WorkerPause       client.WorkerPause `json:"worker_pause"`
 			OperatorVariables *map[string]string `json:"operator_variables,omitempty"`
-		}{identity, true, buildinfo.ConnectionInfo(Version), pause, service.DoctorOperatorVariables(requestCtx)}
+			RoleBrief         *client.RoleBrief  `json:"role_brief,omitempty"`
+		}{identity, true, buildinfo.ConnectionInfo(Version), pause, service.DoctorOperatorVariables(requestCtx), service.DoctorRoleBrief(requestCtx)}
 	case call.command == "reviews":
 		value, err = executeReview(requestCtx, service, call)
 	case call.command == "workers" && call.subcommand == "pause-state":

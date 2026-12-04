@@ -13,7 +13,7 @@ func TestReviewFixCorrectionCatalogParityProjectAugmentationAndBudget(t *testing
 	const name = "review_finding_correct_fix"
 	stdio := multiProjectUnitCatalog(t, multiProjectUnitSession(t, boundServer(profile.Binding{})))
 	remote := multiProjectUnitCatalog(t, multiProjectUnitSession(t, toolServer(profile.Binding{}, &remoteMCP{})))
-	multi := multiProjectUnitCatalog(t, multiProjectUnitSession(t, connectorToolServer(profile.Binding{}, &remoteMCP{}, true)))
+	multi := multiProjectUnitCatalog(t, multiProjectUnitSession(t, connectorToolServer(profile.Binding{}, &remoteMCP{}, true, false)))
 	if len(stdio) != len(remote) || len(multi) != len(stdio)+1 || stdio[name] == nil || remote[name] == nil || multi[name] == nil {
 		t.Fatal("correction is not present at transport catalog parity")
 	}

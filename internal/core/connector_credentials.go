@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -65,9 +66,14 @@ func BindConnectorCredential(ctx context.Context, tx *sql.Tx, id, project, worke
 
 type ConnectorBinding struct {
 	ProjectID string
-	WorkerID  string
-	write     bool
-	manage    bool
+	// WorkerID is the acting worker: the bound worker, or after a call's
+	// worker selection, one of Workers.
+	WorkerID string
+	// Workers lists every active worker the credential may act as in the
+	// project, the bound worker first.
+	Workers []string
+	write   bool
+	manage  bool
 }
 
 // ConnectorAccess contains only currently usable bindings. MultiProject is based
@@ -75,6 +81,9 @@ type ConnectorBinding struct {
 type ConnectorAccess struct {
 	Bindings     []ConnectorBinding
 	MultiProject bool
+	// MultiWorker is true when any binding may act as more than one worker;
+	// its calls then name the acting worker.
+	MultiWorker bool
 }
 
 type bearerCredential struct {
@@ -117,7 +126,7 @@ func currentCredential(ctx context.Context, q querier, hash string) (bearerCrede
 	return c, nil
 }
 
-func currentConnectorAccess(ctx context.Context, q querier, c bearerCredential, project string) (ConnectorBinding, error) {
+func currentConnectorAccess(ctx context.Context, q rowsQuerier, c bearerCredential, project string) (ConnectorBinding, error) {
 	if c.admin || !c.connector {
 		return ConnectorBinding{}, invalidBearer()
 	}
@@ -134,6 +143,10 @@ func currentConnectorAccess(ctx context.Context, q querier, c bearerCredential, 
 	}
 	if err != nil {
 		return ConnectorBinding{}, storageError(err)
+	}
+	binding.Workers, err = connectorWorkers(ctx, q, c.id, project, binding.WorkerID)
+	if err != nil {
+		return ConnectorBinding{}, err
 	}
 	return binding, nil
 }
@@ -168,7 +181,7 @@ func (s *Store) ReauthorizeConnector(ctx context.Context, token string, binding 
 	}
 	// A long tool may need more than read access. A reduction in any original
 	// permission invalidates its pending response, even if read access remains.
-	if current.ProjectID != binding.ProjectID || current.WorkerID != binding.WorkerID || binding.write && !current.write || binding.manage && !current.manage {
+	if current.ProjectID != binding.ProjectID || !slices.Contains(current.Workers, binding.WorkerID) || binding.write && !current.write || binding.manage && !current.manage {
 		return invalidBearer()
 	}
 	return nil
@@ -178,7 +191,7 @@ func (s *Store) connectorAccess(ctx context.Context, token string) (ConnectorAcc
 	// Mode and active grants share one read snapshot. Counting historical bindings
 	// separately from filtering active grants prevents implicit legacy fallback.
 	match, args := credentialMatch(bearerHash(token))
-	rows, err := s.db.QueryContext(ctx, `SELECT b.project_id,b.worker_id,g.can_write,g.can_manage,
+	rows, err := s.db.QueryContext(ctx, `SELECT c.id,b.project_id,b.worker_id,g.can_write,g.can_manage,
 		(SELECT count(*) FROM connector_credentials all_bindings WHERE all_bindings.credential_id=c.id)
 		FROM credentials c JOIN connector_credentials b ON b.credential_id=c.id
 		JOIN grants g ON g.credential_id=b.credential_id AND g.project_id=b.project_id
@@ -191,10 +204,11 @@ func (s *Store) connectorAccess(ctx context.Context, token string) (ConnectorAcc
 	}
 	defer rows.Close()
 	var access ConnectorAccess
+	var credential string
 	for rows.Next() {
 		var binding ConnectorBinding
 		var total int
-		if err := rows.Scan(&binding.ProjectID, &binding.WorkerID, &binding.write, &binding.manage, &total); err != nil {
+		if err := rows.Scan(&credential, &binding.ProjectID, &binding.WorkerID, &binding.write, &binding.manage, &total); err != nil {
 			return ConnectorAccess{}, storageError(err)
 		}
 		access.Bindings = append(access.Bindings, binding)
@@ -203,8 +217,17 @@ func (s *Store) connectorAccess(ctx context.Context, token string) (ConnectorAcc
 	if err := rows.Err(); err != nil {
 		return ConnectorAccess{}, storageError(err)
 	}
+	rows.Close()
 	if len(access.Bindings) == 0 {
 		return ConnectorAccess{}, invalidBearer()
+	}
+	for i := range access.Bindings {
+		workers, err := connectorWorkers(ctx, s.db, credential, access.Bindings[i].ProjectID, access.Bindings[i].WorkerID)
+		if err != nil {
+			return ConnectorAccess{}, err
+		}
+		access.Bindings[i].Workers = workers
+		access.MultiWorker = access.MultiWorker || len(workers) > 1
 	}
 	return access, nil
 }

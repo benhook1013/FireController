@@ -35,6 +35,12 @@ The daemon is its own OAuth 2.1 authorization server whenever remote MCP is enab
 
 Only token digests are stored, in the `oauth` schema domain: `oauth_clients`, `oauth_grants` and `oauth_access_tokens`. Expired access tokens are pruned when new ones are issued. Bearer lookup consults these tables only for tokens with the `fco_at_` prefix; other bearer digests use the unchanged credential lookup.
 
+## Several workers
+
+A connector can also be granted additional workers in a project it is bound to, so one plugin login serves several chats that each act as their own worker. The original binding stays the first worker; additional workers live in `connector_worker_grants` (domain `connector_workers`), are only added when the credential is issued, and must be active workers of that project, at most sixteen per project in all. The OAuth consent request accepts `additional_worker_ids` beside each project's `worker_id`, and the operator connector grant accepts `additional_worker_ids` per project. Connected apps lists them as `additional_worker_names`.
+
+When any binding of a connector has several workers, every tool accepts `as_worker`. It is required for a call in a project whose binding lists several workers, and refused before the tool runs when it is missing or not one of them; with a single worker it may be omitted or must match. Nothing is defaulted. `connector_projects` lists each project's `worker_ids`. The native API accepts the acting worker in `X-FC-Worker` when it is the bound worker or an active additional worker of that credential and project, with the project grant's permissions. A worker profile or launcher is bound to one worker and is unchanged. The acting worker is chosen by the agent from its chat instructions, so this is trust between chats that share one login; use separate logins where workers must be isolated.
+
 ## Worker-bound credentials
 
 Each binding associates one non-admin credential with a grant and a nonretired worker in the same project. Bindings are immutable. Existing project grants, one-project connectors, and direct API tokens retain their behavior. Mint connector credentials separately so rotation or revocation can target one connection. Retain the ordinary credential digest and binding metadata. Use the existing guarded grant update and revoke operations. A project manager can delegate only the authority the native grant rules allow.

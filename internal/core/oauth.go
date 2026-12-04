@@ -169,11 +169,14 @@ type OAuthProject struct {
 	Workers []OAuthWorker `json:"workers"`
 }
 
-// OAuthSelection is one consented project binding.
+// OAuthSelection is one consented project binding. WorkerID is the bound
+// worker; AdditionalWorkerIDs lets the same login also act as those workers,
+// each call then naming its acting worker.
 type OAuthSelection struct {
-	ProjectID string `json:"project_id"`
-	WorkerID  string `json:"worker_id"`
-	Write     bool   `json:"write"`
+	ProjectID           string   `json:"project_id"`
+	WorkerID            string   `json:"worker_id"`
+	AdditionalWorkerIDs []string `json:"additional_worker_ids,omitempty"`
+	Write               bool     `json:"write"`
 }
 
 // OAuthApprover is the browser sign-in that consented. It retains only the
@@ -248,8 +251,15 @@ func CheckOAuthSelections(projects []OAuthProject, selections []OAuthSelection) 
 	seen := map[string]bool{}
 	for _, selection := range selections {
 		index := slices.IndexFunc(projects, func(p OAuthProject) bool { return p.ID == selection.ProjectID })
-		if seen[selection.ProjectID] || index < 0 || !slices.ContainsFunc(projects[index].Workers, func(w OAuthWorker) bool { return w.ID == selection.WorkerID }) {
+		if seen[selection.ProjectID] || index < 0 || len(selection.AdditionalWorkerIDs) >= MaxConnectorWorkers {
 			return invalid
+		}
+		chosen := map[string]bool{}
+		for _, worker := range append([]string{selection.WorkerID}, selection.AdditionalWorkerIDs...) {
+			if chosen[worker] || !slices.ContainsFunc(projects[index].Workers, func(w OAuthWorker) bool { return w.ID == worker }) {
+				return invalid
+			}
+			chosen[worker] = true
 		}
 		seen[selection.ProjectID] = true
 	}
@@ -311,11 +321,16 @@ func (s *Store) IssueOAuthGrant(ctx context.Context, approver OAuthApprover, cli
 			if err := BindConnectorCredential(ctx, tx, id, selection.ProjectID, selection.WorkerID); err != nil {
 				return err
 			}
+			for _, worker := range selection.AdditionalWorkerIDs {
+				if err := GrantConnectorWorker(ctx, tx, id, selection.ProjectID, worker); err != nil {
+					return err
+				}
+			}
 			permissions := []string{"read"}
 			if selection.Write {
 				permissions = append(permissions, "write")
 			}
-			event := map[string]any{"id": id, "principal_id": principal, "permissions": permissions, "connector_worker_id": selection.WorkerID, "oauth_client_id": clientID}
+			event := map[string]any{"id": id, "principal_id": principal, "permissions": permissions, "connector_worker_id": selection.WorkerID, "connector_additional_worker_ids": selection.AdditionalWorkerIDs, "oauth_client_id": clientID}
 			if err := AppendEvent(ctx, tx, approver.scope(s, selection.ProjectID), "credentials.granted", id, 1, event); err != nil {
 				return err
 			}
@@ -469,7 +484,9 @@ type OAuthAppProject struct {
 	Handle     string `json:"handle"`
 	Name       string `json:"name"`
 	WorkerName string `json:"worker_name"`
-	Access     string `json:"access"`
+	// AdditionalWorkerNames are the other workers this login may act as.
+	AdditionalWorkerNames []string `json:"additional_worker_names"`
+	Access                string   `json:"access"`
 }
 
 func oauthRedirectHost(uris string) string {
@@ -550,6 +567,16 @@ func (s *Store) ListOAuthApps(r *http.Request) ([]OAuthApp, error) {
 	if err := rows.Err(); err != nil {
 		return nil, storageError(err)
 	}
+	rows.Close()
+	for i := range all {
+		for j := range all[i].Projects {
+			names, err := connectorAdditionalWorkerNames(r.Context(), s.db, all[i].credential, all[i].Projects[j].ProjectID)
+			if err != nil {
+				return nil, err
+			}
+			all[i].Projects[j].AdditionalWorkerNames = names
+		}
+	}
 	for _, app := range all {
 		visible, every := false, true
 		for _, project := range app.Projects {
@@ -580,4 +607,25 @@ func (s *Store) DisconnectOAuthApp(r *http.Request, id string) error {
 	return s.BackgroundWrite(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
 		return s.revokeOAuthGrant(ctx, tx, id, apps[index].credential)
 	})
+}
+
+func connectorAdditionalWorkerNames(ctx context.Context, db *sql.DB, credential, project string) ([]string, error) {
+	names := []string{}
+	rows, err := db.QueryContext(ctx, `SELECT w.name FROM connector_worker_grants g JOIN workers w ON w.project_id=g.project_id AND w.id=g.worker_id
+		WHERE g.credential_id=? AND g.project_id=? ORDER BY w.name,w.id LIMIT ?`, credential, project, MaxConnectorWorkers)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, storageError(err)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, storageError(err)
+	}
+	return names, nil
 }

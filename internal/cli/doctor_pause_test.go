@@ -44,6 +44,8 @@ func TestDoctorReturnsCurrentPauseWithOneDomainRead(t *testing.T) {
 			}
 		case "/api/v1/projects/" + project + "/vars":
 			vars.Add(1)
+		case strings.TrimSuffix(pausePath, "/pause") + "/role-brief":
+			// doctor also loads the worker's role brief.
 		default:
 			unexpected.Add(1)
 		}
@@ -89,7 +91,7 @@ func TestDoctorReturnsCurrentPauseWithOneDomainRead(t *testing.T) {
 			t.Fatalf("doctor state %d: %d %s %s", i, code, out, stderr)
 		}
 		var pauseFields map[string]json.RawMessage
-		if len(raw) != 11 || string(raw["operator_variables"]) != "{}" || json.Unmarshal(raw["worker_pause"], &pauseFields) != nil || len(pauseFields) != 4 {
+		if len(raw) != 12 || string(raw["operator_variables"]) != "{}" || json.Unmarshal(raw["worker_pause"], &pauseFields) != nil || len(pauseFields) != 4 {
 			t.Fatalf("required fields absent: %s", out)
 		}
 		for _, field := range []string{"profile", "server_url", "instance_id", "project_id", "worker_id", "verified", "client_version", "client_source_revision", "client_source_state"} {
