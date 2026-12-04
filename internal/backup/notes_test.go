@@ -57,7 +57,7 @@ func TestNotesBackupOlderJobsOneThroughFiveRemainUnmigrated(t *testing.T) {
 	for version := 1; version <= 5; version++ {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			f := newRestoreFixture(t)
-			query := `DROP TABLE note_revisions;DROP TABLE notes;`
+			query := `DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS job_blockers; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions;DROP TABLE notes;`
 			if version < 5 {
 				query += `DROP TABLE worker_pause_history;DROP TABLE worker_pause_state;`
 			}
@@ -103,7 +103,7 @@ func TestNotesBackupRejectsMalformedSchemaAndHistoricalState(t *testing.T) {
 		`ALTER TABLE notes ADD COLUMN extra TEXT`,
 		`UPDATE notes SET body=''`,
 		`UPDATE note_revisions SET status_reason='' WHERE status='dismissed'`,
-		`DELETE FROM note_revisions WHERE revision=2`,
+		`DELETE FROM note_revisions WHERE revision=1`,
 		`DELETE FROM note_revisions WHERE revision=4`,
 		`UPDATE note_revisions SET body='wrong latest current binding' WHERE revision=4`,
 		`UPDATE note_revisions SET created_at='bad' WHERE revision=1`,
