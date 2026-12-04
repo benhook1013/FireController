@@ -71,6 +71,7 @@ def main(argv=None):
     p.add_argument("--recover-crashloop", action="store_true", help="replace a verified offline, crash-looping Controller")
     p.add_argument("--confirm-prior-outcome", action="store_true", help="an interrupted earlier rollout will not arrive; clear its pending helper hold while the prior image is live")
     p.add_argument("--memory-limit", default="1536Mi", help="controller container memory limit, applied with every rollout")
+    p.add_argument("--backup-max-bytes", type=int, help="set the managed local backup byte budget on the live Controller; omit to preserve current value")
     p.add_argument("--retention-mode", choices=["dry-run", "enabled"], help="explicitly set database retention mode on the live Controller; omit to preserve current mode")
     p.add_argument("--remote-mcp-mode", choices=["enable", "disable"], help="explicit MCP opt-in; enable only after staging the exact proxy location; omit to preserve current args")
     p.add_argument("--instance-health-mode", choices=["enable", "disable"], help="set or remove the instance health file flags; stage the host files first; omit to preserve current args")
@@ -167,6 +168,8 @@ def main(argv=None):
                     "--drain-seconds", str(a.drain_seconds), "--memory-limit", a.memory_limit]
         if a.retention_mode is not None:
             host_cmd.extend(["--retention-mode", a.retention_mode])
+        if a.backup_max_bytes is not None:
+            host_cmd.extend(["--backup-max-bytes", str(a.backup_max_bytes)])
         if a.remote_mcp_mode is not None:
             host_cmd.extend(["--remote-mcp-mode", a.remote_mcp_mode])
         if a.instance_health_mode is not None:

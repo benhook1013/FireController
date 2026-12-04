@@ -46,6 +46,21 @@ class RetentionArgumentTests(unittest.TestCase):
             deployment.retention_args("--data-dir=/data", "dry-run")
 
 
+class BackupBudgetArgumentTests(unittest.TestCase):
+    def test_sets_one_budget_and_preserves_unrelated_args(self):
+        now = ["--backup-destination", "/managed-backups", "--backup-max-bytes", "5368709120",
+               "--backup-keep", "24", "-backup-max-bytes=1", "--backup-timeout", "10m"]
+        expected = ["--backup-destination", "/managed-backups", "--backup-keep", "24", "--backup-timeout", "10m"]
+        self.assertEqual(deployment.backup_max_bytes_args(now, None), now)
+        self.assertEqual(deployment.backup_max_bytes_args(now, 16106127360), expected + ["--backup-max-bytes", "16106127360"])
+        self.assertEqual(deployment.backup_max_bytes_args(expected, 7), expected + ["--backup-max-bytes", "7"])
+        for bad in (0, -1, True, (1 << 40) + 1):
+            with self.assertRaises(ValueError):
+                deployment.backup_max_bytes_args(now, bad)
+        with self.assertRaises(ValueError):
+            deployment.backup_max_bytes_args(["--backup-max-bytes"], 5)
+
+
 class InstanceHealthArgumentTests(unittest.TestCase):
     def test_enable_replaces_existing_spellings_and_disable_removes(self):
         unrelated = ["--data-dir", "/data", "--backup-offsite-health-file", "/operator-health/s3.json"]

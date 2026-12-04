@@ -181,6 +181,32 @@ HEALTH_FLAGS = {"--health-push-url-file": "/operator/health-push.url",
                 "--restore-proof-health-file": "/operator-health/restore-proof.json"}
 
 
+MAX_BACKUP_BUDGET = 1 << 40
+
+
+def backup_max_bytes_args(current, value):
+    """Set only the managed local backup byte budget, preserving all other arguments."""
+    if value is None:
+        return current
+    if not isinstance(current, list) or not all(isinstance(item, str) for item in current):
+        raise ValueError("invalid existing controller arguments")
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 < value <= MAX_BACKUP_BUDGET:
+        raise ValueError("invalid managed backup byte budget")
+    args, skip = [], False
+    for item in current:
+        if skip:
+            skip = False
+            continue
+        name = item.split("=", 1)[0]
+        if name in ("--backup-max-bytes", "-backup-max-bytes"):
+            skip = "=" not in item
+            continue
+        args.append(item)
+    if skip:
+        raise ValueError("invalid existing controller arguments")
+    return args + ["--backup-max-bytes", str(value)]
+
+
 def instance_health_args(current, mode):
     """Set or remove only the instance health file flags at their fixed pod paths."""
     if mode is None:
@@ -226,6 +252,7 @@ def main():
     p.add_argument("--kubectl", nargs="+", default=["kubectl"], help="Command prefix, for example --kubectl k3s kubectl")
     p.add_argument("--memory-limit", help="Controller container memory limit to apply with the image, for example 1Gi")
     p.add_argument("--retention-mode", choices=["dry-run", "enabled"])
+    p.add_argument("--backup-max-bytes", type=int, help="managed local backup byte budget; omit to preserve current args")
     p.add_argument("--remote-mcp-mode", choices=["enable", "disable"], help="explicit MCP opt-in; enable only after staging the exact proxy location; omit to preserve current args")
     p.add_argument("--instance-health-mode", choices=["enable", "disable"], help="set the health push URL and restore-proof file flags; stage both host files first; omit to preserve current args")
     args = p.parse_args()
@@ -280,7 +307,8 @@ def main():
     desired_args = remote_mcp_args(selected.get("args", []), args.remote_mcp_mode, args.url)
     desired_args = retention_args(desired_args, args.retention_mode)
     desired_args = instance_health_args(desired_args, args.instance_health_mode)
-    change_args = args.retention_mode is not None or args.remote_mcp_mode is not None or args.instance_health_mode is not None
+    desired_args = backup_max_bytes_args(desired_args, args.backup_max_bytes)
+    change_args = args.backup_max_bytes is not None or args.retention_mode is not None or args.remote_mcp_mode is not None or args.instance_health_mode is not None
     if not args.recover_crashloop:
         if api("GET", "/api/v1/instance").get("instance_id") != args.instance_id:
             p.error("unexpected service instance")
