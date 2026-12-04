@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -28,9 +29,14 @@ type session struct {
 	transport transport
 	lockFile  *os.File
 	work      string
+	batch     *batchPreparation
 }
 
 func openSession(c Config, t transport) (*session, error) {
+	return openSessionWithAdmission(c, t, nil)
+}
+
+func lockSession(c Config) (*session, error) {
 	if err := privateDir(c.StateDir, true); err != nil {
 		return nil, err
 	}
@@ -46,13 +52,131 @@ func openSession(c Config, t transport) (*session, error) {
 		f.Close()
 		return nil, failure("offsite_busy")
 	}
-	s := &session{c: c, lockFile: f}
+	return &session{c: c, lockFile: f}, nil
+}
+
+// Inspect only a destination with existing interruption artifacts. The
+// destination lock serializes the check of ledger custody and workspace ownership.
+func reclaimInterruptedDestination(ctx context.Context, c Config) error {
+	found := false
+	for _, name := range []string{"work", "prepare.tar.gz", "pending.tar.gz"} {
+		if _, err := os.Lstat(filepath.Join(c.StateDir, name)); err == nil {
+			found = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return failure("offsite_storage_unavailable")
+		}
+	}
+	if !found {
+		return nil
+	}
+	s, err := lockSession(c)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	s.state, err = readState(c)
+	if err != nil {
+		return err
+	}
+	if err = reclaimWork(c); err != nil {
+		return err
+	}
+	if err = s.reclaimUncommittedPreparation(); err != nil {
+		return err
+	}
+	return s.reclaimCompletedSpool(ctx)
+}
+
+// Use one open, validated archive and recheck its directory entry before
+// removing it. Call only after reading the ledger under the destination lock.
+func (s *session) reclaimCompletedSpool(ctx context.Context) error {
+	if s.state.Pending != nil {
+		return nil
+	}
+	path := filepath.Join(s.c.StateDir, "pending.tar.gz")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	if s.state.LastSuccess == nil {
+		return failure("offsite_state_invalid")
+	}
+	last := *s.state.LastSuccess
+	if err := receiptTransferSize(ctx, last, s.c); err != nil {
+		return err
+	}
+	file, hash, size, err := openHashedArchive(ctx, path, s.c.MaxBundleBytes)
+	if err != nil {
+		return cancelOrFailure(ctx, "offsite_state_invalid")
+	}
+	info, statErr := file.Stat()
+	closeErr := file.Close()
+	if statErr != nil || closeErr != nil || hash != last.ArchiveSHA256 || size != last.ArchiveBytes {
+		return cancelOrFailure(ctx, "offsite_state_invalid")
+	}
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, current) || current.Size() != size || !current.ModTime().Equal(info.ModTime()) {
+		return cancelOrFailure(ctx, "offsite_state_invalid")
+	}
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
+	if os.Remove(path) != nil || syncDir(s.c.StateDir) != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	return nil
+}
+
+// A persisted attempt precedes creation of this reserved path; pending intent
+// can own it until the spool rename. Absent or invalid ledger state never
+// establishes custody for pressure-driven removal.
+func (s *session) reclaimUncommittedPreparation() error {
+	if s.state.Pending != nil {
+		return nil
+	}
+	prepared := filepath.Join(s.c.StateDir, "prepare.tar.gz")
+	info, err := os.Lstat(prepared)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	if s.state.LastAttempt == nil || !info.Mode().IsRegular() || runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		return failure("offsite_state_invalid")
+	}
+	if os.Remove(prepared) != nil || syncDir(s.c.StateDir) != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	return nil
+}
+
+func openSessionWithAdmission(c Config, t transport, admit func() error) (*session, error) {
+	s, err := lockSession(c)
+	if err != nil {
+		return nil, err
+	}
 	s.state, err = readState(c)
 	if err != nil {
 		s.close()
 		return nil, err
 	}
-	s.work, err = prepareWork(c)
+	if err = reclaimWork(c); err != nil {
+		s.close()
+		return nil, err
+	}
+	if admit != nil {
+		if err = s.reclaimUncommittedPreparation(); err != nil {
+			s.close()
+			return nil, err
+		}
+		if err = admit(); err != nil {
+			s.close()
+			return nil, err
+		}
+	}
+	s.work, err = createWork(c)
 	if err != nil {
 		s.close()
 		return nil, err
@@ -71,28 +195,46 @@ func openSession(c Config, t transport) (*session, error) {
 // A single reserved workspace bounds disk use across hard kills. Reclaim only
 // this connection's published marker or its narrowly recognized creation remnant.
 func prepareWork(c Config) (string, error) {
-	dir := filepath.Join(c.StateDir, "work")
+	if err := reclaimWork(c); err != nil {
+		return "", err
+	}
+	return createWork(c)
+}
+
+func reclaimWork(c Config) error {
+	return reclaimWorkspace(c.StateDir, binding(c), "", nil)
+}
+
+// A complete legacy owner may be checked by the batch caller. An incomplete
+// marker never uses that wider proof and still permits only an empty directory.
+func reclaimWorkspace(state, owner, legacyPending string, legacyComplete func(string) bool) error {
+	dir := filepath.Join(state, "work")
 	if _, err := os.Lstat(dir); err == nil {
 		if err = privateDir(dir, false); err != nil {
-			return "", err
+			return err
 		}
 		marker := filepath.Join(dir, ".owner")
 		if _, err := os.Lstat(marker); errors.Is(err, os.ErrNotExist) {
-			if err := removeUnpublishedMarkerWork(dir, binding(c)); err != nil {
-				return "", err
+			if err := removeUnpublishedMarkerWork(dir, owner, legacyPending); err != nil {
+				return err
 			}
 		} else {
 			b, err := privateRead(marker, 128)
-			if err != nil || string(b) != binding(c) {
-				return "", failure("offsite_state_invalid")
+			if err != nil || string(b) != owner && (legacyComplete == nil || !legacyComplete(string(b))) {
+				return failure("offsite_state_invalid")
 			}
 			if os.RemoveAll(dir) != nil {
-				return "", failure("offsite_storage_unavailable")
+				return failure("offsite_storage_unavailable")
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", failure("offsite_storage_unavailable")
+		return failure("offsite_storage_unavailable")
 	}
+	return nil
+}
+
+func createWork(c Config) (string, error) {
+	dir := filepath.Join(c.StateDir, "work")
 	if os.Mkdir(dir, 0700) != nil {
 		return "", failure("offsite_storage_unavailable")
 	}
@@ -115,7 +257,7 @@ func prepareWork(c Config) (string, error) {
 	return dir, nil
 }
 
-func removeUnpublishedMarkerWork(dir, owner string) error {
+func removeUnpublishedMarkerWork(dir, owner string, legacy ...string) error {
 	f, err := os.Open(dir)
 	if err != nil {
 		return failure("offsite_state_invalid")
@@ -131,7 +273,11 @@ func removeUnpublishedMarkerWork(dir, owner string) error {
 		}
 		pending := filepath.Join(dir, ".owner.pending")
 		b, err := privateRead(pending, int64(len(owner)))
-		if err != nil || !strings.HasPrefix(owner, string(b)) {
+		matches := strings.HasPrefix(owner, string(b))
+		for _, old := range legacy {
+			matches = matches || old != "" && strings.HasPrefix(old, string(b))
+		}
+		if err != nil || !matches {
 			return failure("offsite_state_invalid")
 		}
 		if os.Remove(pending) != nil {
@@ -217,15 +363,27 @@ func (s *session) verifyRemote(ctx context.Context, r Receipt) error {
 		return err
 	}
 	download := filepath.Join(s.work, "verify.tar.gz")
-	if err := s.transport.get(ctx, s.object(r, "archive.tar.gz"), download); err != nil {
+	if err := s.downloadArchive(ctx, r, download); err != nil {
 		return err
 	}
 	defer os.Remove(download)
+	if s.batch != nil {
+		h, n, e := fileHash(ctx, download, r.ArchiveBytes)
+		if e != nil || h != r.ArchiveSHA256 || n != r.ArchiveBytes {
+			return cancelOrFailure(ctx, "offsite_archive_invalid")
+		}
+		if s.batch.verified[r] {
+			return nil
+		}
+	}
 	stage, err := os.MkdirTemp(s.work, "verify-")
 	if err != nil {
 		return failure("offsite_storage_unavailable")
 	}
 	defer os.RemoveAll(stage)
+	if s.batch != nil {
+		return s.batch.validateArchive(ctx, download, stage, r, s.c)
+	}
 	_, err = unpack(ctx, download, stage, r, s.c)
 	return err
 }
@@ -349,18 +507,40 @@ func Push(ctx context.Context, configPath string) (Result, error) {
 	return result, publicFailure(err)
 }
 
-func push(ctx context.Context, c Config, t transport) (result Result, err error) {
+func push(ctx context.Context, c Config, t transport) (Result, error) {
+	return pushPrepared(ctx, c, t, nil)
+}
+
+func pushPrepared(ctx context.Context, c Config, t transport, shared *batchPreparation) (result Result, err error) {
 	if ctx == nil || ctx.Err() != nil {
 		return result, failure("offsite_cancelled")
 	}
 	duration, _ := time.ParseDuration(c.Timeout)
 	ctx, cancel := context.WithTimeout(ctx, duration)
 	defer cancel()
-	s, err := openSession(c, t)
+	admit := func() error {
+		if shared == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return failure("offsite_cancelled")
+		}
+		if err := shared.admit(filepath.Dir(shared.work), 0); err != nil {
+			return err
+		}
+		return shared.admit(c.StateDir, 0)
+	}
+	s, err := openSessionWithAdmission(c, t, admit)
 	if err != nil {
 		return result, err
 	}
 	defer s.close()
+	s.batch = shared
+	if shared != nil {
+		timed := &batchTimedTransport{transport: s.transport}
+		s.transport = timed
+		defer timed.report(ctx, shared.destination)
+	}
 	s.state.LastAttempt = &Attempt{State: "running", StartedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 	if err = s.save(); err != nil {
 		return result, err
@@ -384,22 +564,8 @@ func push(ctx context.Context, c Config, t transport) (result Result, err error)
 	}()
 	archive := filepath.Join(c.StateDir, "pending.tar.gz")
 	if s.state.Pending == nil {
-		// A crash after committing success but before deleting its spool leaves
-		// only this exact, verifiable last-success archive eligible for cleanup.
-		if _, e := os.Lstat(archive); e == nil {
-			if s.state.LastSuccess == nil {
-				return result, failure("offsite_state_invalid")
-			}
-			if err := receiptTransferSize(ctx, *s.state.LastSuccess, c); err != nil {
-				return result, err
-			}
-			h, n, e := fileHash(ctx, archive, c.MaxBundleBytes)
-			if e != nil || h != s.state.LastSuccess.ArchiveSHA256 || n != s.state.LastSuccess.ArchiveBytes {
-				return result, cancelOrFailure(ctx, "offsite_state_invalid")
-			}
-			if os.Remove(archive) != nil {
-				return result, failure("offsite_storage_unavailable")
-			}
+		if err := s.reclaimCompletedSpool(ctx); err != nil {
+			return result, err
 		}
 		// Retry cleanup first, but a refusal to delete verified owned objects
 		// does not block a newer backup below the bounded ownership inventory.
@@ -419,7 +585,13 @@ func push(ctx context.Context, c Config, t transport) (result Result, err error)
 				}
 			}
 		}
-		selected, e := newest(ctx, c)
+		var selected backup.Summary
+		var e error
+		if shared == nil {
+			selected, e = newest(ctx, c)
+		} else {
+			selected, e = shared.selectSource(ctx, c)
+		}
 		if e != nil {
 			return result, e
 		}
@@ -443,31 +615,30 @@ func push(ctx context.Context, c Config, t transport) (result Result, err error)
 		// Preparation uses a stable, separately owned path. No remote effect is
 		// possible before its receipt and complete archive are durable locally.
 		prepared := filepath.Join(c.StateDir, "prepare.tar.gz")
-		if info, e := os.Lstat(prepared); e == nil {
-			if !info.Mode().IsRegular() {
-				return result, failure("offsite_state_invalid")
-			}
-			if os.Remove(prepared) != nil {
-				return result, failure("offsite_storage_unavailable")
-			}
+		var r Receipt
+		if shared == nil {
+			r, e = packVerified(ctx, selected, prepared, c)
+		} else {
+			r, e = shared.linkArchive(ctx, selected, prepared, c)
 		}
-		r, e := packVerified(ctx, selected, prepared, c)
 		if e != nil {
 			return result, e
 		}
 		// Inspect the captured archive, not the source again: local retention
 		// can remove the original after it was selected.
-		check, e := os.MkdirTemp(s.work, "prepared-")
-		if e != nil {
-			return result, failure("offsite_storage_unavailable")
-		}
-		_, e = unpack(ctx, prepared, check, r, c)
-		cleanupErr := os.RemoveAll(check)
-		if e != nil {
-			return result, e
-		}
-		if cleanupErr != nil {
-			return result, failure("offsite_storage_unavailable")
+		if shared == nil {
+			check, e := os.MkdirTemp(s.work, "prepared-")
+			if e != nil {
+				return result, failure("offsite_storage_unavailable")
+			}
+			_, e = unpack(ctx, prepared, check, r, c)
+			cleanupErr := os.RemoveAll(check)
+			if e != nil {
+				return result, e
+			}
+			if cleanupErr != nil {
+				return result, failure("offsite_storage_unavailable")
+			}
 		}
 		// Persist the intent before moving the complete spool. Recovery can
 		// finish either side of that rename without needing the source bundle.
@@ -622,7 +793,7 @@ func (s *session) prune(ctx context.Context, newestVerified bool) (err error) {
 			return err
 		}
 		archive := filepath.Join(s.work, "prune.tar.gz")
-		e = s.transport.get(ctx, s.object(r, "archive.tar.gz"), archive)
+		e = s.downloadArchive(ctx, r, archive)
 		if e != nil && !errors.Is(e, notFound) {
 			return e
 		}
@@ -730,7 +901,7 @@ func (s *session) fetch(ctx context.Context, id, destination string) (result bac
 		}
 	}()
 	archive := filepath.Join(s.work, "fetch.tar.gz")
-	if err = s.transport.get(ctx, s.object(r, "archive.tar.gz"), archive); err != nil {
+	if err = s.downloadArchive(ctx, r, archive); err != nil {
 		return result, err
 	}
 	if result, err = unpack(ctx, archive, destination, r, s.c); err != nil {
@@ -753,4 +924,13 @@ func publicFailure(err error) error {
 		return failure("offsite_backup_not_found")
 	}
 	return err
+}
+
+func (s *session) downloadArchive(ctx context.Context, r Receipt, path string) error {
+	if s.batch != nil {
+		if err := s.batch.admit(filepath.Dir(path), r.ArchiveBytes); err != nil {
+			return err
+		}
+	}
+	return s.transport.get(ctx, s.object(r, "archive.tar.gz"), path, r.ArchiveBytes)
 }
