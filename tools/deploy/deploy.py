@@ -69,6 +69,7 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true", help="build and verify the image and package locally")
     p.add_argument("--drain-seconds", type=int, default=600)
     p.add_argument("--recover-crashloop", action="store_true", help="replace a verified offline, crash-looping Controller")
+    p.add_argument("--confirm-prior-outcome", action="store_true", help="an interrupted earlier rollout will not arrive; clear its pending helper hold while the prior image is live")
     p.add_argument("--memory-limit", default="1536Mi", help="controller container memory limit, applied with every rollout")
     p.add_argument("--retention-mode", choices=["dry-run", "enabled"], help="explicitly set database retention mode on the live Controller; omit to preserve current mode")
     p.add_argument("--remote-mcp-mode", choices=["enable", "disable"], help="explicit MCP opt-in; enable only after staging the exact proxy location; omit to preserve current args")
@@ -172,6 +173,8 @@ def main(argv=None):
             host_cmd.extend(["--instance-health-mode", a.instance_health_mode])
         if a.recover_crashloop:
             host_cmd.append("--recover-crashloop")
+        if a.confirm_prior_outcome:
+            host_cmd.append("--confirm-prior-outcome")
         code = subprocess.run(ssh + [shlex.join(host_cmd)]).returncode
         if code == 0:
             install_restore_proof(git, source, tmp, ssh, a.host, remote)
