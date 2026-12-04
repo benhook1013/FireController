@@ -1,0 +1,1164 @@
+diff --git a/internal/backup/activation_test.go b/internal/backup/activation_test.go
+index dbc16fd..7e8f077 100644
+--- a/internal/backup/activation_test.go
++++ b/internal/backup/activation_test.go
+@@ -216,7 +216,7 @@ func TestActivationRefusalsDoNotMutateRestore(t *testing.T) {
+ 			case "unrevoked predecessor":
+ 				activationExec(t, f.dir, `UPDATE credentials SET revoked=0 WHERE is_admin=1`)
+ 			case "newer schema":
+-				activationExec(t, f.dir, `PRAGMA user_version=3`)
++				activationExec(t, f.dir, `PRAGMA user_version=99`)
+ 			case "canceled":
+ 				c, cancel := context.WithCancel(ctx)
+ 				cancel()
+@@ -339,9 +339,13 @@ func TestActivationMigratesV1ReceiptOriginsWithoutRewritingHistory(t *testing.T)
+ 		t.Fatal("v1 receipts lost")
+ 	}
+ 	for i, row := range after["receipts"] {
+-		if row[0] != source.store.InstanceID() || !reflect.DeepEqual(row[1:], before["receipts"][i]) {
++		if len(row) != len(before["receipts"][i])+2 || row[0] != source.store.InstanceID() ||
++			!reflect.DeepEqual(row[1:len(row)-1], before["receipts"][i]) {
+ 			t.Fatal("v1 predecessor receipts relabeled or rewritten")
+ 		}
++		if _, err := time.Parse(time.RFC3339Nano, row[len(row)-1].(string)); err != nil {
++			t.Fatalf("v1 predecessor receipt missing migration timestamp: %v", err)
++		}
+ 	}
+ }
+ 
+diff --git a/internal/backup/comparison_inventory_test.go b/internal/backup/comparison_inventory_test.go
+index 6d9eead..ad8ab7f 100644
+--- a/internal/backup/comparison_inventory_test.go
++++ b/internal/backup/comparison_inventory_test.go
+@@ -112,7 +112,7 @@ func TestComparisonInventoryRehashedCanonicalProofDamageRefused(t *testing.T) {
+ 		{"wrong-channel", `UPDATE review_comparison_proofs SET channel='hosted'`, false},
+ 		{"wrong-anchor", `UPDATE review_comparison_proofs SET candidate_sha=replace(candidate_sha,'a','9')`, false},
+ 		{"wrong-evidence", `UPDATE review_comparison_proofs SET evidence_id='review_evidence_forged'`, false},
+-		{"wrong-project", `INSERT INTO projects VALUES('unrelated-project','Other',992,'synthetic/other'); UPDATE review_comparison_proofs SET project_id='unrelated-project'`, false},
++		{"wrong-project", `INSERT INTO projects VALUES('unrelated-project','Other',992,'synthetic/other'); INSERT INTO project_handles(project_id,handle) VALUES('unrelated-project','other'); UPDATE review_comparison_proofs SET project_id='unrelated-project'`, false},
+ 		{"missing-proof", `DROP TRIGGER review_comparison_proofs_retain; DELETE FROM review_comparison_proofs; ` + retain, false},
+ 		// Finalization also records summary delivery. Remove its dependent
+ 		// journal so this still tests missing native proof with valid FKs,
+diff --git a/internal/backup/inventory.go b/internal/backup/inventory.go
+index 5915d4b..95f01f3 100644
+--- a/internal/backup/inventory.go
++++ b/internal/backup/inventory.go
+@@ -13,6 +13,8 @@ import (
+ 	"regexp"
+ 	"strconv"
+ 	"strings"
++	"unicode"
++	"unicode/utf8"
+ 
+ 	"github.com/benhook1013/FireController/internal/adoptionholds"
+ 	"github.com/benhook1013/FireController/internal/core"
+@@ -233,7 +235,7 @@ type tableVersion struct {
+ 
+ // Fixed application schema bounds are intentionally independent of migration
+ // execution. Inspection never opens a Store or installs/rewrites a schema.
+-var supportedDomains = map[string]int{"review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 1, "project_map": 1, "jobs": 6, "inbox": 1, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
++var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 1, "project_map": 1, "jobs": 6, "inbox": 1, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+ var tables = map[string]tableVersion{
+ 	"review_front_frames":              {"review_fronts", 1, "project_id channel repository_id configuration_revision checked_at source_observed_at complete source_reason prefix_json"},
+ 	"review_operation_waits":           {"review_execution", 9, "operation_id baseline_attempt_id retry_not_before paused"},
+@@ -278,6 +280,7 @@ var tables = map[string]tableVersion{
+ 	"restore_history":            {"recovery_history", 1, "instance_id body_json"},
+ 	"managed_backup_state":       {"managed_backups", 1, "singleton body_json"},
+ 	"managed_backup_bundles":     {"managed_backups", 1, "sequence id destination source_instance_id manifest_sha256 created_at state"},
++	"project_handles":            {"project_handles", 1, "project_id handle"},
+ 	"metadata":                   {"", 1, "key value"}, "projects": {"", 1, "id name github_repository_id repository"}, "workers": {"", 1, "project_id id name"}, "credentials": {"", 1, "id principal_id token_sha256 is_admin revoked"}, "grants": {"", 1, "credential_id project_id can_read can_write"}, "receipts": {"", 1, "principal_id project_id operation target key fingerprint response_json"}, "events": {"", 1, "sequence project_id event_type resource_id revision actor_id payload_json created_at"},
+ 	"jobs": {"jobs", 1, "project_id id title brief worker_id status revision created_at updated_at"}, "job_history": {"jobs", 1, "project_id job_id revision actor_id state_json created_at"}, "job_checkpoints": {"jobs", 2, "sequence id project_id job_id job_revision actor_id worker_id done next blocker evidence_json created_at"},
+ 	"inbox_conversations": {"inbox", 1, "project_id id root_message_id"}, "inbox_messages": {"inbox", 1, "sequence project_id id conversation_id sender_worker_id recipient_worker_id reply_to_message_id body created_at"}, "inbox_recipient_state": {"inbox", 1, "project_id message_id worker_id seen acknowledged revision"},
+@@ -531,7 +534,7 @@ func validateJobUpdateIdentity(ctx context.Context, db sqlReader) error {
+ 
+ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[string]int, error) {
+ 	var version int
+-	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || (version != 1 && version != 2) {
++	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || (version < 1 || version > 6) {
+ 		return nil, invalid()
+ 	}
+ 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 129`)
+@@ -585,7 +588,35 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
+ 	if err != nil {
+ 		return nil, invalid()
+ 	}
+-	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"]); err != nil {
++	if versions["project_handles"] > 0 {
++		const name = "project_handles"
++		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{name: {"table", historyDefinitionSQL(projectHandleDDL)}}, []string{name}); err != nil {
++			return nil, err
++		}
++		if err := validateProjectHandleRows(ctx, db, versions["public_site"] > 0); err != nil {
++			return nil, err
++		}
++	}
++	var connectorDefinitions []string
++	if version >= 4 {
++		connectorDefinitions = core.ConnectorCredentialSchemaSQL()
++		if version == 4 {
++			connectorDefinitions = core.ConnectorCredentialV4SchemaSQL()
++		}
++		const name = "connector_credentials"
++		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{name: {"table", historyDefinitionSQL(connectorDefinitions[0])}}, []string{name}); err != nil {
++			return nil, err
++		}
++		var invalidBindings bool
++		if err := db.QueryRowContext(ctx, `SELECT
++			EXISTS(SELECT 1 FROM connector_credentials b JOIN credentials c ON c.id=b.credential_id WHERE c.is_admin<>0)
++			OR EXISTS(SELECT 1 FROM connector_credentials GROUP BY credential_id HAVING count(*)>?)`, core.MaxConnectorProjects).Scan(&invalidBindings); err != nil || invalidBindings {
++			return nil, invalid()
++		}
++		// This table has just been checked against the exact versioned DDL.
++		delete(actual, name)
++	}
++	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], connectorDefinitions); err != nil {
+ 		return nil, err
+ 	}
+ 	if err = validateHistoryViews(ctx, db, versions["reviews"]); err != nil {
+@@ -709,10 +740,13 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
+ 		receiptPK := map[string]int{}
+ 		if name == "receipts" {
+ 			keys := []string{"principal_id", "project_id", "operation", "target", "key"}
+-			if version == 2 {
++			if version >= 2 {
+ 				columns = "instance_id " + columns
+ 				keys = append([]string{"instance_id"}, keys...)
+ 			}
++			if version >= 3 {
++				columns += " created_at"
++			}
+ 			for i, key := range keys {
+ 				receiptPK[key] = i + 1
+ 			}
+@@ -762,9 +796,15 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
+ 				columnRows.Close()
+ 				return nil, invalid()
+ 			}
+-			if name == "receipts" && (kind != "TEXT" || notnull != 1 || defaultValue != nil || pk != receiptPK[col]) {
+-				columnRows.Close()
+-				return nil, invalid()
++			if name == "receipts" {
++				var expectedDefault any
++				if col == "created_at" && version >= 3 {
++					expectedDefault = "''"
++				}
++				if kind != "TEXT" || notnull != 1 || defaultValue != expectedDefault || pk != receiptPK[col] {
++					columnRows.Close()
++					return nil, invalid()
++				}
+ 			}
+ 			if name == "restore_history" && !recoveryHistoryColumn(col, kind, notnull, pk, hidden, defaultValue) {
+ 				columnRows.Close()
+@@ -850,7 +890,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
+ 			}
+ 		}
+ 	}
+-	if version == 2 {
++	if version >= 2 {
+ 		var empty int
+ 		err = db.QueryRowContext(ctx, `SELECT 1 FROM receipts WHERE instance_id='' LIMIT 1`).Scan(&empty)
+ 		if !errors.Is(err, sql.ErrNoRows) {
+@@ -1210,7 +1250,7 @@ func validateObservationReferences(ctx context.Context, db sqlReader, refs map[s
+ // Historical reviews and the two native derived domains own exact triggers.
+ // Exact text and table binding are required; inspection never executes custom
+ // trigger programs, and restore must reject them before rotating credentials.
+-func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion int) error {
++func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion int, connectorDefinitions []string) error {
+ 	expected := map[string]string{}
+ 	expectedTables := map[string]string{}
+ 	if reviewVersion >= 2 && reviewVersion <= 3 {
+@@ -1220,7 +1260,7 @@ func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparis
+ 			expectedTables[name] = "review_runs"
+ 		}
+ 	}
+-	var nativeDefinitions []string
++	nativeDefinitions := append([]string(nil), connectorDefinitions...)
+ 	if comparisonVersion > 0 {
+ 		nativeDefinitions = append(nativeDefinitions, reviewexec.ComparisonSchemaSQL()...)
+ 	}
+@@ -1320,6 +1360,7 @@ var canonicalForeignKeys = map[string][]foreignKey{
+ 	"job_checklists":                    {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+ 	"job_checklist_history":             {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+ 	"restore_history":                   {},
++	"project_handles":                   {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+ 	"workers":                           {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+ 	"worker_retirements":                {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
+ 	"grants":                            {canonicalFK("credentials", "credential_id", "id", "NO ACTION"), canonicalFK("projects", "project_id", "id", "NO ACTION")},
+@@ -1718,3 +1759,45 @@ func validateCLIExhaustionArtifact(ctx context.Context, root string, a Artifact)
+ 	}
+ 	return checkContext(ctx)
+ }
++
++const projectHandleDDL = `CREATE TABLE project_handles(project_id TEXT PRIMARY KEY REFERENCES projects(id),handle TEXT NOT NULL UNIQUE CHECK(length(handle) BETWEEN 1 AND 63 AND handle=lower(handle) AND handle NOT GLOB '*[^a-z0-9-]*' AND substr(handle,1,1)<>'-' AND substr(handle,-1,1)<>'-'))`
++
++func validateProjectHandleRows(ctx context.Context, db sqlReader, publications bool) error {
++	var bad int
++	err := db.QueryRowContext(ctx, `SELECT 1 FROM projects p LEFT JOIN project_handles h ON h.project_id=p.id WHERE h.project_id IS NULL LIMIT 1`).Scan(&bad)
++	if !errors.Is(err, sql.ErrNoRows) {
++		return invalid()
++	}
++	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN typeof(project_id)='text' AND length(CAST(project_id AS BLOB))<=128 THEN project_id END,CASE WHEN typeof(handle)='text' AND length(CAST(handle AS BLOB))<=63 THEN handle END FROM project_handles`)
++	if err != nil {
++		return invalid()
++	}
++	for rows.Next() {
++		var project, handle string
++		if rows.Scan(&project, &handle) != nil || !retainedHandleProjectID(project) || !core.ValidProjectHandle(handle) {
++			rows.Close()
++			return invalid()
++		}
++	}
++	err = rows.Err()
++	rows.Close()
++	if err != nil {
++		return invalid()
++	}
++	err = db.QueryRowContext(ctx, `SELECT 1 FROM project_handles h JOIN projects p ON p.id=h.handle WHERE p.id<>h.project_id LIMIT 1`).Scan(&bad)
++	if !errors.Is(err, sql.ErrNoRows) {
++		return invalid()
++	}
++	// The DDL's unique BINARY key prevents duplicate handles. Its relation to a
++	// separately published slug is also part of the shared address namespace.
++	if publications {
++		err = db.QueryRowContext(ctx, `SELECT 1 FROM project_handles h JOIN project_publications p ON p.slug=h.handle WHERE p.project_id<>h.project_id LIMIT 1`).Scan(&bad)
++		if !errors.Is(err, sql.ErrNoRows) {
++			return invalid()
++		}
++	}
++	return nil
++}
++func retainedHandleProjectID(value string) bool {
++	return value != "" && len(value) <= 128 && utf8.ValidString(value) && value != "." && value != ".." && !strings.ContainsAny(value, "/\\%?#") && strings.IndexFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
++}
+diff --git a/internal/backup/inventory_test.go b/internal/backup/inventory_test.go
+index c596c1a..f5f1cb0 100644
+--- a/internal/backup/inventory_test.go
++++ b/internal/backup/inventory_test.go
+@@ -101,7 +101,7 @@ func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
+ 	if !reflect.DeepEqual(before, restoreTree(t, created.Path)) {
+ 		t.Fatal("old schema migrated during inspection")
+ 	}
+-	for _, change := range []string{`PRAGMA user_version=3`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
++	for _, change := range []string{`PRAGMA user_version=99`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
+ 		t.Run(change, func(t *testing.T) {
+ 			fresh, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
+ 			if err != nil {
+diff --git a/internal/backup/receipt_origin_test.go b/internal/backup/receipt_origin_test.go
+index e05e0e9..b622f8d 100644
+--- a/internal/backup/receipt_origin_test.go
++++ b/internal/backup/receipt_origin_test.go
+@@ -57,7 +57,13 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
+ 		if err != nil {
+ 			t.Fatal(err)
+ 		}
+-		if _, err = tx.Exec(`DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
++		// Base v1/v2 did not have connector bindings. Validate the synthetic
++		// fixture has no such retained rows before removing the later table.
++		var bindings int
++		if err = tx.QueryRow(`SELECT count(*) FROM connector_credentials`).Scan(&bindings); err != nil || bindings != 0 {
++			t.Fatal("legacy receipt fixture unexpectedly contains connector bindings", err)
++		}
++		if _, err = tx.Exec(`DROP TABLE connector_credentials; DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
+ 			t.Fatal(err)
+ 		}
+ 		if err = tx.Commit(); err != nil {
+diff --git a/internal/backup/restore_test.go b/internal/backup/restore_test.go
+index 71e5044..18ab398 100644
+--- a/internal/backup/restore_test.go
++++ b/internal/backup/restore_test.go
+@@ -465,7 +465,7 @@ func TestRestoreRejectsRehashedNewerSchemaAndInsideBundleWithoutMutation(t *test
+ 	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+ 		t.Fatal("bundle changed after forbidden destination")
+ 	}
+-	selected := restoreModifiedBundle(t, bundle, "PRAGMA user_version=3")
++	selected := restoreModifiedBundle(t, bundle, "PRAGMA user_version=99")
+ 	parent := t.TempDir()
+ 	destination := filepath.Join(parent, "newer-refused")
+ 	if _, err := Restore(t.Context(), selected, destination); err == nil {
+diff --git a/internal/core/compress.go b/internal/core/compress.go
+deleted file mode 100644
+index 45a2611..0000000
+--- a/internal/core/compress.go
++++ /dev/null
+@@ -1,185 +0,0 @@
+-package core
+-
+-import (
+-	"compress/gzip"
+-	"io"
+-	"mime"
+-	"net/http"
+-	"strings"
+-	"sync"
+-)
+-
+-var gzipWriters = sync.Pool{New: func() any {
+-	writer, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+-	return writer
+-}}
+-
+-// CompressJSON gzips application/json responses for clients that ask for
+-// gzip. Event streams and other media types are untouched. Negotiable JSON
+-// responses vary by Accept-Encoding even when sent without compression.
+-func CompressJSON(next http.Handler) http.Handler {
+-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-		writer := &jsonGzipWriter{ResponseWriter: w, head: r.Method == http.MethodHead, wantsGzip: AcceptsGzip(r.Header.Values("Accept-Encoding"))}
+-		defer writer.close()
+-		next.ServeHTTP(writer, r)
+-		if writer.head && !writer.decided {
+-			writer.WriteHeader(http.StatusOK)
+-		}
+-	})
+-}
+-
+-type jsonGzipWriter struct {
+-	http.ResponseWriter
+-	decided   bool
+-	wantsGzip bool
+-	head      bool
+-	headGzip  bool
+-	gz        *gzip.Writer
+-}
+-
+-func (w *jsonGzipWriter) decide(status int) {
+-	if w.decided {
+-		return
+-	}
+-	w.decided = true
+-	header := w.Header()
+-	media, _, _ := mime.ParseMediaType(header.Get("Content-Type"))
+-	if media != "application/json" || header.Get("Content-Encoding") != "" || status < 200 || status == http.StatusNoContent || status == http.StatusResetContent {
+-		return
+-	}
+-	if status == http.StatusPartialContent || header.Get("Content-Range") != "" || strings.HasPrefix(strings.TrimSpace(header.Get("ETag")), `"`) {
+-		return
+-	}
+-	header.Add("Vary", "Accept-Encoding")
+-	if status == http.StatusNotModified || !w.wantsGzip {
+-		return
+-	}
+-	header.Set("Content-Encoding", "gzip")
+-	header.Del("Content-Length")
+-	if w.head {
+-		w.headGzip = true
+-		return
+-	}
+-	w.gz = gzipWriters.Get().(*gzip.Writer)
+-	w.gz.Reset(w.ResponseWriter)
+-}
+-
+-func (w *jsonGzipWriter) WriteHeader(status int) {
+-	if status < 100 || status >= 200 || status == http.StatusSwitchingProtocols {
+-		w.decide(status)
+-	}
+-	w.ResponseWriter.WriteHeader(status)
+-}
+-
+-func (w *jsonGzipWriter) Write(data []byte) (int, error) {
+-	if !w.decided {
+-		w.WriteHeader(http.StatusOK)
+-	}
+-	// Let the real server sniff and measure identity responses. It
+-	// suppresses HEAD bodies itself, including when content is untyped.
+-	if w.headGzip {
+-		return len(data), nil
+-	}
+-	if w.gz != nil {
+-		return w.gz.Write(data)
+-	}
+-	return w.ResponseWriter.Write(data)
+-}
+-
+-func (w *jsonGzipWriter) FlushError() error {
+-	if !w.decided {
+-		w.WriteHeader(http.StatusOK)
+-	}
+-	if w.gz != nil {
+-		if err := w.gz.Flush(); err != nil {
+-			return err
+-		}
+-	}
+-	return http.NewResponseController(w.ResponseWriter).Flush()
+-}
+-
+-func (w *jsonGzipWriter) Flush() { _ = w.FlushError() }
+-
+-// Unwrap lets http.ResponseController reach deadlines on the real writer.
+-func (w *jsonGzipWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+-
+-func (w *jsonGzipWriter) close() {
+-	if w.gz == nil {
+-		return
+-	}
+-	_ = w.gz.Close()
+-	w.gz.Reset(io.Discard)
+-	gzipWriters.Put(w.gz)
+-	w.gz = nil
+-}
+-
+-// AcceptsGzip reports whether an Accept-Encoding list prefers gzip at least as
+-// much as identity, honouring q=0 exclusions and the wildcard.
+-func AcceptsGzip(fields []string) bool {
+-	gzipQ, wildcardQ, identityQ := -1, -1, -1
+-	for _, field := range fields {
+-		for _, item := range strings.Split(field, ",") {
+-			parts := strings.Split(item, ";")
+-			var quality *int
+-			switch strings.ToLower(strings.TrimSpace(parts[0])) {
+-			case "gzip":
+-				quality = &gzipQ
+-			case "*":
+-				quality = &wildcardQ
+-			case "identity":
+-				quality = &identityQ
+-			default:
+-				continue
+-			}
+-			q := 1000
+-			if len(parts) == 2 {
+-				key, value, ok := strings.Cut(strings.TrimSpace(parts[1]), "=")
+-				if !ok || !strings.EqualFold(strings.TrimSpace(key), "q") {
+-					q = 0
+-				} else {
+-					q = encodingQuality(strings.TrimSpace(value))
+-				}
+-			} else if len(parts) > 2 {
+-				q = 0
+-			}
+-			// Conflicting or malformed duplicates must not override an exclusion.
+-			if *quality < 0 || q == 0 || (*quality > 0 && q > *quality) {
+-				*quality = q
+-			}
+-		}
+-	}
+-	if gzipQ < 0 {
+-		gzipQ = wildcardQ
+-	}
+-	if identityQ < 0 {
+-		identityQ = 1000
+-		if wildcardQ == 0 {
+-			identityQ = 0
+-		}
+-	}
+-	// Preserve the existing identity fallback when gzip is unavailable.
+-	return gzipQ > 0 && identityQ <= gzipQ
+-}
+-
+-// Parse the HTTP qvalue grammar, not floats (which accept NaN and exponents).
+-// Invalid qualities are treated as unacceptable.
+-func encodingQuality(value string) int {
+-	whole, fraction, _ := strings.Cut(value, ".")
+-	if (whole != "0" && whole != "1") || len(fraction) > 3 {
+-		return 0
+-	}
+-	q := 0
+-	for _, digit := range fraction {
+-		if digit < '0' || digit > '9' || (whole == "1" && digit != '0') {
+-			return 0
+-		}
+-		q = q*10 + int(digit-'0')
+-	}
+-	for i := len(fraction); i < 3; i++ {
+-		q *= 10
+-	}
+-	if whole == "1" {
+-		return 1000
+-	}
+-	return q
+-}
+diff --git a/internal/core/compress_test.go b/internal/core/compress_test.go
+deleted file mode 100644
+index d8c7340..0000000
+--- a/internal/core/compress_test.go
++++ /dev/null
+@@ -1,295 +0,0 @@
+-package core
+-
+-import (
+-	"compress/gzip"
+-	"io"
+-	"net/http"
+-	"net/http/httptest"
+-	"strconv"
+-	"strings"
+-	"testing"
+-)
+-
+-func TestCompressJSONOnlyForGzipClientsAndJSON(t *testing.T) {
+-	body := strings.Repeat("compressible value ", 200)
+-	handler := CompressJSON(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-		switch r.URL.Path {
+-		case "/json":
+-			WriteJSON(w, http.StatusOK, map[string]string{"body": body})
+-		case "/stream":
+-			w.Header().Set("Content-Type", "text/event-stream")
+-			_, _ = io.WriteString(w, ": keepalive\n\n")
+-			http.NewResponseController(w).Flush()
+-		case "/error":
+-			WriteError(w, Fail("not_found", "missing", http.StatusNotFound))
+-		}
+-	}))
+-	get := func(path, encoding string) *httptest.ResponseRecorder {
+-		request := httptest.NewRequest(http.MethodGet, path, nil)
+-		if encoding != "" {
+-			request.Header.Set("Accept-Encoding", encoding)
+-		}
+-		recorder := httptest.NewRecorder()
+-		handler.ServeHTTP(recorder, request)
+-		return recorder
+-	}
+-
+-	compressed := get("/json", "gzip, br")
+-	if compressed.Header().Get("Content-Encoding") != "gzip" || compressed.Header().Get("Vary") != "Accept-Encoding" {
+-		t.Fatalf("headers = %v", compressed.Header())
+-	}
+-	wire := compressed.Body.Len()
+-	reader, err := gzip.NewReader(compressed.Body)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	decoded, err := io.ReadAll(reader)
+-	if err != nil || !strings.Contains(string(decoded), body) || wire >= len(decoded) {
+-		t.Fatalf("decoded %d bytes from %d (%v)", len(decoded), wire, err)
+-	}
+-
+-	for _, encoding := range []string{"", "identity", "gzip;q=0", "*;q=0"} {
+-		plain := get("/json", encoding)
+-		if plain.Result().Header.Get("Vary") != "Accept-Encoding" || plain.Header().Get("Content-Encoding") != "" || !strings.Contains(plain.Body.String(), body) {
+-			t.Fatalf("%q: unexpected compression %v", encoding, plain.Header())
+-		}
+-	}
+-	stream := get("/stream", "gzip")
+-	if stream.Header().Get("Vary") != "" || stream.Header().Get("Content-Encoding") != "" || stream.Body.String() != ": keepalive\n\n" || !stream.Flushed {
+-		t.Fatalf("stream was altered: %v %q", stream.Header(), stream.Body.String())
+-	}
+-	failure := get("/error", "gzip")
+-	if failure.Code != http.StatusNotFound || failure.Header().Get("Content-Encoding") != "gzip" {
+-		t.Fatalf("error response = %d %v", failure.Code, failure.Header())
+-	}
+-}
+-
+-func TestCompressJSONCommitsFinalHeaders(t *testing.T) {
+-	for _, step := range []string{"early hints", "flush first", "reset content"} {
+-		t.Run(step, func(t *testing.T) {
+-			const body = `{"ok":true}`
+-			server := httptest.NewServer(CompressJSON(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-				w.Header().Set("Content-Type", "application/json")
+-				switch step {
+-				case "early hints":
+-					w.WriteHeader(http.StatusEarlyHints)
+-				case "flush first":
+-					if err := http.NewResponseController(w).Flush(); err != nil {
+-						t.Error(err)
+-						return
+-					}
+-				case "reset content":
+-					w.WriteHeader(http.StatusResetContent)
+-					return
+-				}
+-				_, _ = io.WriteString(w, body)
+-			})))
+-			defer server.Close()
+-			request, err := http.NewRequest(http.MethodGet, server.URL, nil)
+-			if err != nil {
+-				t.Fatal(err)
+-			}
+-			request.Header.Set("Accept-Encoding", "gzip")
+-			response, err := server.Client().Do(request)
+-			if err != nil {
+-				t.Fatal(err)
+-			}
+-			defer response.Body.Close()
+-			if step == "reset content" {
+-				raw, err := io.ReadAll(response.Body)
+-				if err != nil || response.StatusCode != http.StatusResetContent || len(raw) != 0 || response.Header.Get("Content-Encoding") != "" {
+-					t.Fatalf("reset response: status=%d headers=%v body=%q err=%v", response.StatusCode, response.Header, raw, err)
+-				}
+-				return
+-			}
+-			if response.StatusCode != http.StatusOK || response.Header.Get("Content-Encoding") != "gzip" {
+-				t.Fatalf("response = %d %v", response.StatusCode, response.Header)
+-			}
+-			reader, err := gzip.NewReader(response.Body)
+-			if err != nil {
+-				t.Fatal(err)
+-			}
+-			defer reader.Close()
+-			raw, err := io.ReadAll(reader)
+-			if err != nil || string(raw) != body {
+-				t.Fatalf("decoded JSON = %q, %v", raw, err)
+-			}
+-		})
+-	}
+-}
+-
+-func TestWriteJSONRefusesResponsesOverTheServiceCeiling(t *testing.T) {
+-	recorder := httptest.NewRecorder()
+-	WriteJSON(recorder, http.StatusOK, map[string]string{"body": strings.Repeat("x", MaxResponseBytes)})
+-	if recorder.Code != http.StatusInternalServerError || !strings.Contains(recorder.Body.String(), `"response_too_large"`) {
+-		t.Fatalf("response = %d %s", recorder.Code, recorder.Body.String()[:min(200, recorder.Body.Len())])
+-	}
+-}
+-
+-func TestCompressJSONPreservesRepresentationSemantics(t *testing.T) {
+-	for _, test := range []struct {
+-		name, method, tag, contentRange string
+-		status                          int
+-		compressed                      bool
+-	}{
+-		{"partial", http.MethodGet, "", "bytes 0-1/20", 206, false},
+-		{"range-header", http.MethodGet, "", "bytes 0-1/20", 200, false},
+-		{"strong", http.MethodGet, `"identity-tag"`, "", 200, false},
+-		{"weak", http.MethodGet, `W/"logical-tag"`, "", 200, true},
+-		{"head", http.MethodHead, "", "", 200, true},
+-	} {
+-		t.Run(test.name, func(t *testing.T) {
+-			h := CompressJSON(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+-				w.Header().Set("Content-Type", "application/json")
+-				w.Header().Set("Content-Length", "2")
+-				if test.tag != "" {
+-					w.Header().Set("ETag", test.tag)
+-				}
+-				if test.contentRange != "" {
+-					w.Header().Set("Content-Range", test.contentRange)
+-				}
+-				w.WriteHeader(test.status)
+-				_, _ = io.WriteString(w, "{}")
+-			}))
+-			r := httptest.NewRequest(test.method, "/", nil)
+-			r.Header.Set("Accept-Encoding", "gzip")
+-			w := httptest.NewRecorder()
+-			h.ServeHTTP(w, r)
+-			headers := w.Result().Header
+-			if (headers.Get("Content-Encoding") == "gzip") != test.compressed || (headers.Get("Vary") == "Accept-Encoding") != test.compressed || headers.Get("ETag") != test.tag || headers.Get("Content-Range") != test.contentRange {
+-				t.Fatal(headers)
+-			}
+-			if test.method == http.MethodHead && w.Body.Len() != 0 {
+-				t.Fatal("HEAD emitted a body")
+-			}
+-			if !test.compressed && (w.Body.String() != "{}" || headers.Get("Content-Length") != "2") {
+-				t.Fatal("identity representation changed")
+-			}
+-		})
+-	}
+-}
+-
+-func TestCompressJSONConditionalResponseRetainsNegotiatedVary(t *testing.T) {
+-	for _, accepted := range []string{"gzip", "identity"} {
+-		t.Run(accepted, func(t *testing.T) {
+-			server := httptest.NewServer(CompressJSON(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-				const tag = `W/"logical-tag"`
+-				w.Header().Set("Content-Type", "application/json")
+-				w.Header().Set("ETag", tag)
+-				w.Header().Add("Vary", "Origin")
+-				if r.Header.Get("If-None-Match") == tag {
+-					w.WriteHeader(http.StatusNotModified)
+-					return
+-				}
+-				_, _ = io.WriteString(w, "{}")
+-			})))
+-			defer server.Close()
+-			var successfulVary string
+-			for _, conditional := range []bool{false, true} {
+-				req, err := http.NewRequest(http.MethodGet, server.URL, nil)
+-				if err != nil {
+-					t.Fatal(err)
+-				}
+-				req.Header.Set("Accept-Encoding", accepted)
+-				if conditional {
+-					req.Header.Set("If-None-Match", `W/"logical-tag"`)
+-				}
+-				resp, err := server.Client().Do(req)
+-				if err != nil {
+-					t.Fatal(err)
+-				}
+-				data, err := io.ReadAll(resp.Body)
+-				resp.Body.Close()
+-				if err != nil {
+-					t.Fatal(err)
+-				}
+-				vary := strings.Join(resp.Header.Values("Vary"), ",")
+-				if conditional {
+-					if resp.StatusCode != http.StatusNotModified || vary != successfulVary || resp.Header.Get("Content-Encoding") != "" || len(data) != 0 {
+-						t.Fatalf("conditional response changed selection or added a body: %d %v %d bytes", resp.StatusCode, resp.Header, len(data))
+-					}
+-				} else {
+-					if resp.StatusCode != http.StatusOK || !strings.Contains(vary, "Origin") || !strings.Contains(vary, "Accept-Encoding") {
+-						t.Fatalf("missing successful representation selection: %d %v", resp.StatusCode, resp.Header)
+-					}
+-					successfulVary = vary
+-				}
+-			}
+-		})
+-	}
+-}
+-
+-func TestCompressJSONHEADPreservesOrdinaryWireHeaders(t *testing.T) {
+-	for _, tc := range []struct {
+-		name, content, encoding, advertisedType, body, vary string
+-	}{
+-		{"sniffed HTML", "", "gzip", "text/html; charset=utf-8", "<html>ok</html>", ""},
+-		{"identity JSON", "application/json", "identity", "application/json", `{"ok":true}`, "Accept-Encoding"},
+-	} {
+-		t.Run(tc.name, func(t *testing.T) {
+-			server := httptest.NewServer(CompressJSON(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+-				if tc.content != "" {
+-					w.Header().Set("Content-Type", tc.content)
+-				}
+-				_, _ = io.WriteString(w, tc.body)
+-			})))
+-			defer server.Close()
+-			for _, method := range []string{http.MethodGet, http.MethodHead} {
+-				req, err := http.NewRequestWithContext(t.Context(), method, server.URL, nil)
+-				if err != nil {
+-					t.Fatal(err)
+-				}
+-				req.Header.Set("Accept-Encoding", tc.encoding)
+-				resp, err := server.Client().Do(req)
+-				if err != nil {
+-					t.Fatal(err)
+-				}
+-				body, err := io.ReadAll(resp.Body)
+-				resp.Body.Close()
+-				if err != nil {
+-					t.Fatal(err)
+-				}
+-				if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != tc.advertisedType ||
+-					resp.Header.Get("Vary") != tc.vary || resp.Header.Get("Content-Encoding") != "" ||
+-					resp.Header.Get("Content-Length") != strconv.Itoa(len(tc.body)) {
+-					t.Fatalf("%s lost representation headers: %v", method, resp.Header)
+-				}
+-				if method == http.MethodHead && len(body) != 0 || method == http.MethodGet && string(body) != tc.body {
+-					t.Fatalf("%s: unexpected body %q", method, body)
+-				}
+-			}
+-		})
+-	}
+-}
+-
+-func TestAcceptsGzipQuality(t *testing.T) {
+-	for _, tc := range []struct {
+-		name   string
+-		fields []string
+-		want   bool
+-	}{
+-		{"identity preferred by default", []string{"gzip;q=0.500"}, false},
+-		{"fractional tie prefers gzip", []string{"gzip;q=0.5, identity;q=0.50"}, true},
+-		{"greater fractional gzip quality", []string{"gzip;q=0.51, identity;q=0.509"}, true},
+-		{"smaller fractional gzip quality", []string{"gzip;q=0.50, identity;q=0.509"}, false},
+-		{"quality above one invalid", []string{"gzip;q=1.5, identity;q=0"}, false},
+-		{"missing leading zero invalid", []string{"gzip;q=.5, identity;q=0"}, false},
+-		{"empty parameter invalid", []string{"gzip;, identity;q=0"}, false},
+-		{"excess fractional precision invalid", []string{"gzip;q=0.5000, identity;q=0"}, false},
+-		{"explicit identity exclusion", []string{"gzip, identity;q=0"}, true},
+-		{"first exclusion survives duplicate", []string{"gzip;q=0, gzip"}, false},
+-		{"later exclusion wins", []string{"gzip, gzip;q=0"}, false},
+-		{"malformed duplicate cannot restore gzip", []string{"gzip, gzip;q=bogus"}, false},
+-		{"quality improves across positive duplicates", []string{"gzip;q=0.2, GZIP;Q=0.6, identity;q=0.5"}, true},
+-		{"wildcard uses explicit identity", []string{"*;q=0.8, identity;q=0.2"}, true},
+-		{"explicit gzip overrides wildcard", []string{"*, gzip;q=0"}, false},
+-		{"multiple header fields", []string{"br, gzip;q=0.7", "identity;q=0.4"}, true},
+-		{"multiple header fields preserve exclusion", []string{"gzip;q=0", "gzip, identity;q=0"}, false},
+-	} {
+-		t.Run(tc.name, func(t *testing.T) {
+-			if got := AcceptsGzip(tc.fields); got != tc.want {
+-				t.Errorf("AcceptsGzip(%q) = %t, want %t", tc.fields, got, tc.want)
+-			}
+-		})
+-	}
+-}
+diff --git a/internal/core/incremental_vacuum.go b/internal/core/incremental_vacuum.go
+deleted file mode 100644
+index 8d6ebc9..0000000
+--- a/internal/core/incremental_vacuum.go
++++ /dev/null
+@@ -1,53 +0,0 @@
+-package core
+-
+-import (
+-	"context"
+-	"fmt"
+-)
+-
+-// EnsureIncrementalVacuum converts the database once before service startup.
+-// VACUUM must run outside a transaction, on the same exclusive writer
+-// connection as the setting; callers must not run it on a serving store.
+-func (s *Store) EnsureIncrementalVacuum(ctx context.Context) error {
+-	ctx, cancel := context.WithTimeout(ctx, s.schemaMigrationTimeout)
+-	defer cancel()
+-	select {
+-	case s.admission <- struct{}{}:
+-		defer func() { <-s.admission }()
+-	case <-ctx.Done():
+-		return storageError(ctx.Err())
+-	}
+-	conn, err := s.writer.Conn(ctx)
+-	if err != nil {
+-		return storageError(err)
+-	}
+-	defer conn.Close()
+-	var mode int
+-	if err = conn.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&mode); err != nil {
+-		return storageError(err)
+-	}
+-	if mode == 2 {
+-		return nil
+-	}
+-	if _, err = conn.ExecContext(ctx, "PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
+-		return storageError(err)
+-	}
+-	// FULL already has the pointer maps that INCREMENTAL needs.
+-	// Only NONE needs to rebuild the database to install them.
+-	if mode == 0 {
+-		if _, err = conn.ExecContext(ctx, "VACUUM"); err != nil {
+-			return storageError(err)
+-		}
+-	}
+-	if err = conn.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&mode); err != nil {
+-		return storageError(err)
+-	}
+-	if mode != 2 {
+-		return storageError(fmt.Errorf("incremental auto_vacuum mode was not persisted: %d", mode))
+-	}
+-	// Migration readers may have cached the old database-header mode.
+-	// Startup has no serving readers; retire idle handles before serving.
+-	s.db.SetMaxIdleConns(0)
+-	s.db.SetMaxIdleConns(ReaderPoolSize)
+-	return nil
+-}
+diff --git a/internal/core/incremental_vacuum_test.go b/internal/core/incremental_vacuum_test.go
+deleted file mode 100644
+index cc75427..0000000
+--- a/internal/core/incremental_vacuum_test.go
++++ /dev/null
+@@ -1,64 +0,0 @@
+-package core
+-
+-import (
+-	"path/filepath"
+-	"testing"
+-)
+-
+-func TestEnsureIncrementalVacuumConvertsNoneAndFull(t *testing.T) {
+-	for _, original := range []string{"NONE", "FULL"} {
+-		t.Run(original, func(t *testing.T) {
+-			dir := filepath.Join(t.TempDir(), "private")
+-			s, err := Open(t.Context(), dir)
+-			if err != nil {
+-				t.Fatal(err)
+-			}
+-			defer func() {
+-				if s != nil {
+-					_ = s.Close()
+-				}
+-			}()
+-			if _, err := s.writer.Exec(`INSERT INTO projects(id,name,github_repository_id,repository)
+-				VALUES('retained-project','Retained Project',41,'owner/retained')`); err != nil {
+-				t.Fatal(err)
+-			}
+-			if _, err := s.writer.Exec("PRAGMA auto_vacuum=" + original); err != nil {
+-				t.Fatal(err)
+-			}
+-			if _, err := s.writer.Exec("VACUUM"); err != nil {
+-				t.Fatal(err)
+-			}
+-			var mode int
+-			expect := 0
+-			if original == "FULL" {
+-				expect = 1
+-			}
+-			if err := s.writer.QueryRow("PRAGMA auto_vacuum").Scan(&mode); err != nil || mode != expect {
+-				t.Fatalf("original mode = %d; want %d: %v", mode, expect, err)
+-			}
+-			if err := s.EnsureIncrementalVacuum(t.Context()); err != nil {
+-				t.Fatal(err)
+-			}
+-			if err := s.DB().QueryRow("PRAGMA auto_vacuum").Scan(&mode); err != nil || mode != 2 {
+-				t.Fatalf("converted mode = %d; want 2: %v", mode, err)
+-			}
+-			if err := s.Close(); err != nil {
+-				t.Fatal(err)
+-			}
+-			s, err = Open(t.Context(), dir)
+-			if err != nil {
+-				t.Fatal(err)
+-			}
+-			if err := s.DB().QueryRow("PRAGMA auto_vacuum").Scan(&mode); err != nil || mode != 2 {
+-				t.Fatalf("reopened mode = %d; want 2: %v", mode, err)
+-			}
+-			var name, repository string
+-			var repositoryID int
+-			if err := s.DB().QueryRow(`SELECT name,github_repository_id,repository FROM projects
+-				WHERE id='retained-project'`).Scan(&name, &repositoryID, &repository); err != nil ||
+-				name != "Retained Project" || repositoryID != 41 || repository != "owner/retained" {
+-				t.Fatalf("reopened project = %q %d %q: %v", name, repositoryID, repository, err)
+-			}
+-		})
+-	}
+-}
+diff --git a/internal/core/wait_preference.go b/internal/core/wait_preference.go
+deleted file mode 100644
+index 13bc299..0000000
+--- a/internal/core/wait_preference.go
++++ /dev/null
+@@ -1,26 +0,0 @@
+-package core
+-
+-import (
+-	"net/http"
+-	"strconv"
+-	"strings"
+-)
+-
+-// WaitPreference selects only response waiting, never mutation identity.
+-// Canonical seconds and a single header avoid ambiguous proxy interpretations.
+-func WaitPreference(r *http.Request, defaultSeconds int) (int, error) {
+-	values, present := r.Header["Prefer"]
+-	if !present {
+-		return defaultSeconds, nil
+-	}
+-	invalid := Fail("validation_failed", "Use one Prefer: wait=SECONDS header from 0 through 900.", 400)
+-	if len(values) != 1 || !strings.HasPrefix(values[0], "wait=") {
+-		return 0, invalid
+-	}
+-	raw := strings.TrimPrefix(values[0], "wait=")
+-	seconds, err := strconv.Atoi(raw)
+-	if err != nil || seconds < 0 || seconds > 900 || strconv.Itoa(seconds) != raw {
+-		return 0, invalid
+-	}
+-	return seconds, nil
+-}
+diff --git a/internal/mcpadapter/existing_management_native_test.go b/internal/mcpadapter/existing_management_native_test.go
+index 5dd8749..8e96d78 100644
+--- a/internal/mcpadapter/existing_management_native_test.go
++++ b/internal/mcpadapter/existing_management_native_test.go
+@@ -1,8 +1,6 @@
+ package mcpadapter_test
+ 
+ import (
+-	"crypto/sha256"
+-	"encoding/hex"
+ 	"github.com/benhook1013/FireController/internal/client"
+ 	"github.com/benhook1013/FireController/internal/publicsite"
+ 	"net/http"
+@@ -44,32 +42,22 @@ func TestExistingManagementOfficialSDKNativePublicationAndCurrentAuthority(t *te
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	// Project management still permits presentation changes, but publication
+-	// requires the selected credential's current instance-administrator grant.
+-	diagnosticResult(t, call(t, session, "publication_configuration_read", map[string]any{}), "forbidden", false)
+-	diagnosticResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), "forbidden", false)
+-	diagnosticResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 0, "idempotency_key": "manager-unpublish"}), "forbidden", false)
+-	digest := sha256.Sum256([]byte(token))
+-	setAdministrator := func(enabled bool) {
++	// The project-management grant permits publication without instance administration.
++	setManager := func(enabled bool) {
+ 		t.Helper()
+-		result, err := f.store.DB().Exec(`UPDATE credentials SET is_admin=? WHERE token_sha256=?`, enabled, hex.EncodeToString(digest[:]))
+-		if err != nil {
++		if _, err := f.store.DB().Exec(`UPDATE grants SET can_manage=? WHERE project_id=?`, enabled, f.project); err != nil {
+ 			t.Fatal(err)
+ 		}
+-		if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+-			t.Fatal("selected fixture credential was not updated", rows, err)
+-		}
+ 	}
+-	setAdministrator(true)
+ 	var preview client.PublicationPreview
+ 	decodeResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), &preview)
+ 	if preview.SHA256 == "" {
+ 		t.Fatal("preview lost native guard")
+ 	}
+ 	apply := map[string]any{"document": input, "preview_sha256": preview.SHA256, "idempotency_key": "publish-one"}
+-	setAdministrator(false)
++	setManager(false)
+ 	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)
+-	setAdministrator(true)
++	setManager(true)
+ 	var unchanged client.PublicationConfiguration
+ 	decodeResult(t, call(t, session, "publication_configuration_read", map[string]any{}), &unchanged)
+ 	if unchanged.Enabled || unchanged.Revision != 0 {
+@@ -90,18 +78,17 @@ func TestExistingManagementOfficialSDKNativePublicationAndCurrentAuthority(t *te
+ 	if disabled.Revision != 2 {
+ 		t.Fatal(disabled)
+ 	}
+-	// Demotion must reject the exact retained publication receipts without
+-	// taking away the independent project-management presentation permission.
+-	setAdministrator(false)
+-	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)
+-	diagnosticResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 1, "idempotency_key": "unpublish-one"}), "forbidden", false)
++	// Replaying with the right authority remains stable. A later grant
++	// downgrade denies the retained mutation receipts without deleting them.
+ 	decodeResult(t, call(t, session, "presentation_replace", replace), &replay)
+ 	if replay != first {
+-		t.Fatal("instance-admin demotion changed project-management replay", replay)
+-	}
+-	if _, err := f.store.DB().Exec(`UPDATE grants SET can_manage=0 WHERE project_id=?`, f.project); err != nil {
+-		t.Fatal(err)
++		t.Fatal("project-management replay changed the receipt", replay)
+ 	}
++	setManager(false)
++	diagnosticResult(t, call(t, session, "publication_configuration_read", map[string]any{}), "forbidden", false)
++	diagnosticResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), "forbidden", false)
++	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)
++	diagnosticResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 1, "idempotency_key": "unpublish-one"}), "forbidden", false)
+ 	diagnosticResult(t, call(t, session, "presentation_replace", replace), "forbidden", false)
+ 	var retained client.PresentationRevision
+ 	decodeResult(t, call(t, session, "presentation_revision_read", map[string]any{"revision": 1}), &retained)
+diff --git a/internal/reviewexec/operation_wait.go b/internal/reviewexec/operation_wait.go
+index 1a5521e..3b1531c 100644
+--- a/internal/reviewexec/operation_wait.go
++++ b/internal/reviewexec/operation_wait.go
+@@ -5,6 +5,8 @@ import (
+ 	"database/sql"
+ 	"errors"
+ 	"net/http"
++	"strconv"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/benhook1013/FireController/internal/core"
+@@ -158,8 +160,16 @@ func (e *Engine) WaitOperation(ctx context.Context, scope core.Scope, id string,
+ }
+ 
+ func operationPreference(r *http.Request, defaultSeconds int) (int, error) {
+-	seconds, err := core.WaitPreference(r, defaultSeconds)
+-	if err != nil {
++	values, present := r.Header["Prefer"]
++	if !present {
++		return defaultSeconds, nil
++	}
++	if len(values) != 1 || !strings.HasPrefix(values[0], "wait=") {
++		return 0, invalid()
++	}
++	raw := strings.TrimPrefix(values[0], "wait=")
++	seconds, err := strconv.Atoi(raw)
++	if err != nil || seconds < 0 || seconds > 900 || strconv.Itoa(seconds) != raw {
+ 		return 0, invalid()
+ 	}
+ 	return seconds, nil
+diff --git a/internal/reviewexec/operation_wait_test.go b/internal/reviewexec/operation_wait_test.go
+index ac71286..71fc771 100644
+--- a/internal/reviewexec/operation_wait_test.go
++++ b/internal/reviewexec/operation_wait_test.go
+@@ -496,39 +496,3 @@ func TestOperationHTTPLifecycleCancellationDetachesPostAndGetWaits(t *testing.T)
+ 		}
+ 	})
+ }
+-
+-func TestReviewOperationWaitPreferencePreservesRouteContract(t *testing.T) {
+-	for _, tc := range []struct {
+-		name    string
+-		headers []string
+-		want    int
+-		invalid bool
+-	}{
+-		{name: "default", want: 300},
+-		{name: "explicit zero", headers: []string{"wait=0"}},
+-		{name: "maximum", headers: []string{"wait=900"}, want: 900},
+-		{name: "over maximum", headers: []string{"wait=901"}, invalid: true},
+-		{name: "leading zero", headers: []string{"wait=01"}, invalid: true},
+-		{name: "plus sign", headers: []string{"wait=+1"}, invalid: true},
+-		{name: "duplicate", headers: []string{"wait=1", "wait=1"}, invalid: true},
+-		{name: "comma list", headers: []string{"wait=1, wait=2"}, invalid: true},
+-	} {
+-		t.Run(tc.name, func(t *testing.T) {
+-			r := httptest.NewRequest(http.MethodGet, "/", nil)
+-			for _, header := range tc.headers {
+-				r.Header.Add("Prefer", header)
+-			}
+-			got, err := operationPreference(r, 300)
+-			if tc.invalid {
+-				var failure *core.Error
+-				if !errors.As(err, &failure) || failure.Status != http.StatusBadRequest || failure.Code != "validation_failed" || failure.Message != "Use valid bounded review execution fields." {
+-					t.Fatalf("wrong route error: %#v", err)
+-				}
+-				return
+-			}
+-			if err != nil || got != tc.want {
+-				t.Fatalf("wait=%d error=%v; want %d", got, err, tc.want)
+-			}
+-		})
+-	}
+-}
+diff --git a/internal/reviews/history_migration_test.go b/internal/reviews/history_migration_test.go
+index 129a54f..3a8f21c 100644
+--- a/internal/reviews/history_migration_test.go
++++ b/internal/reviews/history_migration_test.go
+@@ -134,7 +134,7 @@ func historyMigrationLegacyFixture(t *testing.T) (*apiFixture, []string, string,
+ 	}
+ 	historyMigrationPull(t, tx, "migration-other", "other-2", 2, 500, 0, "producer-a", true, false)
+ 	historyMigrationExec(t, tx, `INSERT INTO review_workspace VALUES('migration-other',6,'other-6')`)
+-	historyMigrationExec(t, tx, `INSERT INTO receipts VALUES(?,'migration-principal',?,'reviews.observe',?,'original-key','retained-fingerprint',?)`, f.store.InstanceID(), f.project, f.project, "{\"id\":\"legacy-nine\",\"revision\":9,\"outcome\":\"recorded\"}\n")
++	historyMigrationExec(t, tx, `INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json) VALUES(?,'migration-principal',?,'reviews.observe',?,'original-key','retained-fingerprint',?)`, f.store.InstanceID(), f.project, f.project, "{\"id\":\"legacy-nine\",\"revision\":9,\"outcome\":\"recorded\"}\n")
+ 	if err := tx.Commit(); err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/tools/packagedsmoke/upgrade_test.go b/tools/packagedsmoke/upgrade_test.go
+index 6913310..c7e62b7 100644
+--- a/tools/packagedsmoke/upgrade_test.go
++++ b/tools/packagedsmoke/upgrade_test.go
+@@ -32,6 +32,8 @@ import (
+ // This reconstructs the supported add-only jobs4 schema, with other components
+ // current. It proves packaged migration composition, not old-binary compatibility,
+ // container mounts, or disaster Restore (which deliberately replaces identity).
++const jobsFourFixtureBaseVersion = 6
++
+ func TestPackagedUpgradeSmoke(t *testing.T) {
+ 	started := time.Now()
+ 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+@@ -144,7 +146,7 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
+ 		t.Fatal("stopped fixture did not close")
+ 	}
+ 	before := readUpgradeState(t, ctx, source)
+-	if before.version != 2 || before.metadata["schema:jobs"] != "4" || before.counts["jobs"] != 1 || before.counts["job_history"] != 2 || before.counts["job_checkpoints"] != 1 || before.counts["inbox_messages"] != 1 || before.counts["receipts"] < 8 {
++	if before.version != jobsFourFixtureBaseVersion || before.metadata["schema:jobs"] != "4" || before.counts["jobs"] != 1 || before.counts["job_history"] != 2 || before.counts["job_checkpoints"] != 1 || before.counts["inbox_messages"] != 1 || before.counts["receipts"] < 8 {
+ 		t.Fatal("upgrade fixture lacks truthful retained state")
+ 	}
+ 	for _, table := range []string{"review_operations", "review_execution_attempts", "review_execution_reservations", "review_source_refreshes", "review_checkpoint_publications"} {
+@@ -362,7 +364,7 @@ func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
+ 	t.Helper()
+ 	expected := maps.Clone(before.metadata)
+ 	expected["schema:jobs"] = "6"
+-	if before.version != 2 || after.version != 2 || !reflect.DeepEqual(expected, after.metadata) {
++	if before.version != jobsFourFixtureBaseVersion || after.version != jobsFourFixtureBaseVersion || !reflect.DeepEqual(expected, after.metadata) {
+ 		t.Fatal("upgrade changed undeclared metadata/base")
+ 	}
+ 	added := []string{"worker_pause_state", "worker_pause_history", "notes", "note_revisions"}
+diff --git a/webapp/src/project-event-types.ts b/webapp/src/project-event-types.ts
+index 56d3ad7..d2040e7 100644
+--- a/webapp/src/project-event-types.ts
++++ b/webapp/src/project-event-types.ts
+@@ -1,5 +1,6 @@
+ // Explicit private project invalidation vocabulary; message delivery has its own feed.
+ export const projectEventTypes = [
++  'coordination.imported',
+   'project.presentation_changed',
+   'map.entry_created',
+   'map.entry_updated',
+@@ -9,15 +10,24 @@ export const projectEventTypes = [
+   'job.checkpointed',
+   'job.update_appended',
+   'job.checklist_replaced',
++  'job.summary_replaced',
+   'workers.created',
++  'workers.renamed',
+   'workers.retired',
+   'worker.pause_changed',
+   'worker.primary_job_changed',
+   'note.created',
+   'note.updated',
+   'review.observed',
++  'reviews.configured',
+   'reviews.policy_configured',
+   'reviews.rounds_configured',
++  'review.requested',
++  'review.operation_updated',
++  'review.activity_observed',
++  'review.scheduling_updated',
++  'review.pull_scheduling_updated',
++  'review.queue_priority_changed',
+   'reviews.adoption_obligations_imported',
+   'reviews.adoption_obligation_resolved',
+   'reviews.adoption_obligation_retargeted',
