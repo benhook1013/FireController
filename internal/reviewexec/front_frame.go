@@ -114,13 +114,36 @@ func writeFrontFrame(ctx context.Context, tx *sql.Tx, r Run, repo int64, c Confi
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_current_pulls')`).Scan(&hasProjection); err != nil {
 		return err
 	}
-	for _, p := range choice.prefix {
-		visible := false
-		if hasProjection {
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_current_pulls WHERE project_id=? AND number=?)`, r.ProjectID, p.Pull.Number).Scan(&visible); err != nil {
+	// One indexed read for the whole prefix: a per-pull query made this write
+	// grow with the queue until it could not finish inside its budget.
+	visibleNumbers := map[int64]bool{}
+	if hasProjection && len(choice.prefix) > 0 {
+		numbers := make([]int64, 0, len(choice.prefix))
+		for _, p := range choice.prefix {
+			numbers = append(numbers, p.Pull.Number)
+		}
+		encoded, err := json.Marshal(numbers)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT number FROM review_current_pulls WHERE project_id=? AND number IN (SELECT value FROM json_each(?))`, r.ProjectID, string(encoded))
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var number int64
+			if err = rows.Scan(&number); err != nil {
+				rows.Close()
 				return err
 			}
+			visibleNumbers[number] = true
 		}
+		if err = errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+	}
+	for _, p := range choice.prefix {
+		visible := visibleNumbers[p.Pull.Number]
 		f.prefix = append(f.prefix, frontPull{Number: p.Pull.Number, VisibleAtAcquisition: visible, State: p.Pull.State, Merged: p.Pull.Merged, HeadSHA: p.Pull.HeadSHA, BaseSHA: p.Pull.BaseSHA, BaseRef: p.Pull.BaseRef, ParentPullNumber: p.ParentPullNumber, ParentSHA: p.ParentSHA, ObservedAt: p.ObservedAt, SourceReason: p.SourceReason})
 		if p.ObservedAt == "" {
 			continue

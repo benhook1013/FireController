@@ -460,6 +460,15 @@ func TestRunSelectionContentionBackoffCancellationAndFatalBoundary(t *testing.T)
 	if err = retryRunSelectionLocal(t.Context(), func() error { calls++; return failure }); err != failure || calls != 1 {
 		t.Fatal("non-overload failure retried", calls, err)
 	}
+	// A write that keeps overrunning its budget gives up after the bound and
+	// returns the overload, even on an uncancellable context.
+	defer func(previous int) { localRetryAttempts = previous }(localRetryAttempts)
+	localRetryAttempts = 3
+	calls = 0
+	overloaded := core.Fail("overloaded", "Storage is busy.", 503)
+	if err = retryRunSelectionLocal(context.Background(), func() error { calls++; return overloaded }); err != overloaded || calls != 3 {
+		t.Fatal("persistent overload retried without bound", calls, err)
+	}
 }
 
 func TestRunSelectionReadRetryLimit(t *testing.T) {

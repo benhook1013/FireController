@@ -290,17 +290,22 @@ type runChoice struct {
 	automaticBasisRevision int64
 }
 
+// localRetryAttempts bounds retries of one overloaded local write (about 17
+// seconds of backoff). A write that keeps overrunning its budget returns the
+// overload to its caller, which reschedules, instead of spinning forever.
+var localRetryAttempts = 20
+
 // retryRunSelectionLocal retains completed source reads while only retrying
 // transient local admission. Each transaction keeps its own bounded context.
 func retryRunSelectionLocal(ctx context.Context, local func() error) error {
 	delay := 100 * time.Millisecond
-	for {
+	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		err := local()
 		var failure *core.Error
-		if automaticProjectRefused(err) || !errors.As(err, &failure) || failure.Code != "overloaded" {
+		if automaticProjectRefused(err) || !errors.As(err, &failure) || failure.Code != "overloaded" || attempt >= localRetryAttempts {
 			return err
 		}
 		timer := time.NewTimer(delay)

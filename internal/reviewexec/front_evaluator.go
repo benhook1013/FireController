@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"github.com/benhook1013/FireController/internal/adoptionholds"
 	"github.com/benhook1013/FireController/internal/core"
 )
 
@@ -161,10 +162,19 @@ func (e *Engine) evaluateFront(ctx context.Context, q *sql.Tx, r Run, repo int64
 	for i := range prefix {
 		byNumber[prefix[i].Pull.Number] = &prefix[i]
 	}
+	// One snapshot reader checks the obligation domain once for the whole
+	// prefix; per-PR facts are still read and validated for every candidate.
+	open := adoptionholds.OpenInSnapshot(q, r.ProjectID)
+	requireClear := func(ctx context.Context, number int64) error {
+		pending, err := open(ctx, number)
+		return requireNoSourceObligations(pending, err)
+	}
 	var firstHeld *evaluatedFront
 	for i := range prefix {
 		plan := &prefix[i]
-		result, err := e.evaluateCandidatePlan(ctx, q, r, repo, plan, byNumber, policy.Policy)
+		result, err := evaluateCandidateLocalState(plan, byNumber, func(p *SourcePlan) (evaluatedFront, error) {
+			return e.evaluateFrontPlanWithObligations(ctx, q, r, repo, p, policy.Policy, requireClear)
+		})
 		if err == nil {
 			traceDecision(ctx, plan.Pull.Number, plan.Pull.HeadSHA, result.state, result.reason, result.blockingPull)
 		}
