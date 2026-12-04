@@ -451,6 +451,24 @@ def _reconcile_pending_helpers_locked(selector, releases, observed_source, obser
     return True
 
 
+HEALTH_HOST_FILES = (Path("/var/lib/firecontroller/operator-hosted-v1/health-push.url"),
+                     Path("/var/lib/firecontroller/operator-health/restore-proof.json"))
+
+
+def instance_health_mode(requested, current_args, present):
+    """Keep instance health on without a flag: enable it when both staged host
+    files exist or the controller already has it; refuse when it is enabled
+    and a file is missing (the daemon would refuse to start)."""
+    enabled_now = any(value.split("=", 1)[0].lstrip("-") == "health-push-url-file" for value in current_args)
+    mode = requested
+    if mode is None and (enabled_now or present):
+        mode = "enable"
+    if mode == "enable" and not present:
+        raise DeployError("instance health is enabled but a staged host file is missing: "
+                          + ", ".join(str(path) for path in HEALTH_HOST_FILES))
+    return mode
+
+
 def kubectl_json(*args):
     return json.loads(subprocess.run(KUBECTL + list(args) + ["-o", "json"], check=True, capture_output=True, text=True, timeout=60).stdout)
 
@@ -600,6 +618,9 @@ def main(argv=None):
         before = kubectl_json("get", "deployment", "firecontroller")
         old_source = before["spec"]["template"]["metadata"].get("annotations", {}).get("firecontroller.dev/source-commit", "unknown")
         old_image = controller_image(before)
+        controller = [c for c in before["spec"]["template"]["spec"]["containers"] if c.get("name") == "controller"]
+        health_mode = instance_health_mode(a.instance_health_mode, controller[0].get("args", []) if controller else [],
+                                           all(path.is_file() for path in HEALTH_HOST_FILES))
         log("locked", previous_source=old_source, previous_image=old_image)
         if _reconcile_pending_helpers_locked(HELPER_SELECTOR, HELPER_RELEASES, old_source, old_image, a):
             return 0
@@ -620,8 +641,8 @@ def main(argv=None):
             rollout_cmd.extend(["--retention-mode", a.retention_mode])
         if a.remote_mcp_mode is not None:
             rollout_cmd.extend(["--remote-mcp-mode", a.remote_mcp_mode])
-        if a.instance_health_mode is not None:
-            rollout_cmd.extend(["--instance-health-mode", a.instance_health_mode])
+        if health_mode is not None:
+            rollout_cmd.extend(["--instance-health-mode", health_mode])
         if a.recover_crashloop:
             rollout_cmd.append("--recover-crashloop")
         rollout_cmd.extend(["--kubectl", "k3s", "kubectl"])

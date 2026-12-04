@@ -622,6 +622,18 @@ g.launch("batch", pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv
         self.assertEqual(self._record()["current"], old)
 
 
+class InstanceHealthMode(unittest.TestCase):
+    def test_plain_deploy_keeps_or_enables_health_and_refuses_missing_files(self):
+        on = ["--data-dir", "/data", "--health-push-url-file", "/operator/health-push.url"]
+        self.assertEqual(h.instance_health_mode(None, ["--data-dir", "/data"], True), "enable")
+        self.assertIsNone(h.instance_health_mode(None, ["--data-dir", "/data"], False))
+        self.assertEqual(h.instance_health_mode(None, on, True), "enable")
+        self.assertEqual(h.instance_health_mode("disable", on, False), "disable")
+        for requested, args in ((None, on), ("enable", [])):
+            with self.assertRaises(h.DeployError):
+                h.instance_health_mode(requested, args, False)
+
+
 class Snapshots(unittest.TestCase):
     def test_snapshot_copies_live_rows_and_keeps_two(self):
         with tempfile.TemporaryDirectory() as d:
