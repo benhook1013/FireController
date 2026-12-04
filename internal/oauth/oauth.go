@@ -87,6 +87,7 @@ func (s *Server) Register(mux apiroutes.Registrar) {
 	private.HandleFunc("POST /api/v1/oauth/authorization", s.browser(s.decide))
 	private.HandleFunc("GET /api/v1/oauth/apps", s.browser(s.apps))
 	private.HandleFunc("DELETE /api/v1/oauth/apps/{grant_id}", s.browser(s.disconnect))
+	private.HandleFunc("PUT /api/v1/oauth/apps/{grant_id}/projects/{project_id}/workers", s.browser(s.changeWorkers))
 }
 
 // public wraps endpoints used by MCP clients, including browser-based ones,
@@ -679,6 +680,23 @@ func (s *Server) apps(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	core.WriteJSON(w, 200, map[string]any{"apps": apps})
+}
+
+func (s *Server) changeWorkers(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		All       bool     `json:"all"`
+		WorkerIDs []string `json:"worker_ids"`
+	}
+	if err := core.ReadJSON(w, r, &body); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	id, project := r.PathValue("grant_id"), r.PathValue("project_id")
+	if err := s.store.ChangeOAuthAppWorkers(r, id, project, body.All, body.WorkerIDs); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	core.WriteJSON(w, 200, map[string]any{"id": id, "project_id": project, "changed": true})
 }
 
 func (s *Server) disconnect(w http.ResponseWriter, r *http.Request) {

@@ -32,3 +32,4 @@
 .oauth-page .oauth-also legend{padding:0;margin-bottom:4px;font-size:.74rem;font-weight:650;color:var(--fc-surface_muted,#5e535d)}
 .oauth-page .oauth-also label{flex-direction:row;align-items:center;font-weight:500}
 .oauth-page .oauth-also small{flex-basis:100%}
+.oauth-page .oauth-app-edit{margin:8px 0 12px}.oauth-page .link-button{background:none;border:0;padding:0;color:inherit;text-decoration:underline;cursor:pointer;font:inherit}

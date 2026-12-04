@@ -216,7 +216,7 @@ func selectConnectorProject(ctx context.Context, store connectorProjectStore, re
 type connectorProject struct {
 	ProjectID     string   `json:"project_id"`
 	ProjectHandle string   `json:"project_handle"`
-	WorkerID      string   `json:"worker_id"`
+	WorkerID      string   `json:"worker_id,omitempty"`
 	WorkerIDs     []string `json:"worker_ids"`
 }
 

@@ -25,12 +25,14 @@ type ConnectedApp = {
     project_id: string;
     handle: string;
     name: string;
-    worker_name: string;
-    additional_worker_names?: string[];
+    all_workers: boolean;
+    worker_ids: string[];
+    worker_names: string[];
+    available_workers?: Worker[];
     access: 'read' | 'write';
   }[];
 };
-type Choice = { selected: boolean; workers: string[]; access: 'read' | 'write' };
+type Choice = { selected: boolean; all: boolean; workers: string[]; access: 'read' | 'write' };
 
 class PageError extends Error {
   constructor(
@@ -140,6 +142,7 @@ export function OAuthConsent() {
         for (const project of value.projects ?? [])
           initial[project.id] = {
             selected: (value.projects ?? []).length === 1,
+            all: false,
             workers: project.workers.length === 1 ? [project.workers[0].id] : [],
             access: 'write',
           };
@@ -154,7 +157,7 @@ export function OAuthConsent() {
   const update = (id: string, change: Partial<Choice>) =>
     setChoices((previous) => ({ ...previous, [id]: { ...previous[id], ...change } }));
   const selected = Object.entries(choices).filter(([, choice]) => choice.selected);
-  const ready = selected.length > 0 && selected.every(([, choice]) => choice.workers.length > 0);
+  const ready = selected.length > 0 && selected.every(([, choice]) => choice.all || choice.workers.length > 0);
 
   async function decide(decision: 'approve' | 'deny', event?: FormEvent) {
     event?.preventDefault();
@@ -173,8 +176,8 @@ export function OAuthConsent() {
                   project_id: id,
                   // The service stores one worker per project plus the rest;
                   // which one comes first carries no meaning.
-                  worker_id: choice.workers[0],
-                  additional_worker_ids: choice.workers.slice(1),
+                  worker_id: choice.all ? '*' : choice.workers[0],
+                  additional_worker_ids: choice.all ? [] : choice.workers.slice(1),
                   access: choice.access,
                 }))
               : [],
@@ -239,30 +242,13 @@ export function OAuthConsent() {
                         </span>
                       </label>
                       <div className="oauth-project-options">
-                        <fieldset className="oauth-also" disabled={!choice.selected}>
-                          <legend>Acts as</legend>
-                          {project.workers.map((worker) => (
-                            <label className="checkbox-label" key={worker.id}>
-                              <input
-                                type="checkbox"
-                                checked={choice.workers.includes(worker.id)}
-                                onChange={(event) =>
-                                  update(project.id, {
-                                    workers: event.target.checked
-                                      ? [...choice.workers, worker.id]
-                                      : choice.workers.filter((id) => id !== worker.id),
-                                  })
-                                }
-                              />
-                              <span>{worker.name}</span>
-                            </label>
-                          ))}
-                          {choice.workers.length > 1 && (
-                            <small className="muted">
-                              Each chat then says which of these workers it is on every call.
-                            </small>
-                          )}
-                        </fieldset>
+                        <WorkerPicker
+                          workers={project.workers}
+                          all={choice.all}
+                          chosen={choice.workers}
+                          disabled={!choice.selected}
+                          onChange={(all, workers) => update(project.id, { all, workers })}
+                        />
                         <label>
                           Access
                           <select
@@ -298,11 +284,126 @@ export function OAuthConsent() {
   );
 }
 
+// One "Acts as" choice: every worker including later ones, or a tick list.
+// With several, each chat names its worker on every call.
+function WorkerPicker({
+  workers,
+  all,
+  chosen,
+  disabled,
+  onChange,
+}: {
+  workers: Worker[];
+  all: boolean;
+  chosen: string[];
+  disabled?: boolean;
+  onChange: (all: boolean, workers: string[]) => void;
+}) {
+  return (
+    <fieldset className="oauth-also" disabled={disabled}>
+      <legend>Acts as</legend>
+      <label className="checkbox-label">
+        <input type="checkbox" checked={all} onChange={(event) => onChange(event.target.checked, chosen)} />
+        <span>All workers, including new ones</span>
+      </label>
+      {workers.map((worker) => (
+        <label className="checkbox-label" key={worker.id}>
+          <input
+            type="checkbox"
+            disabled={all}
+            checked={all || chosen.includes(worker.id)}
+            onChange={(event) =>
+              onChange(false, event.target.checked ? [...chosen, worker.id] : chosen.filter((id) => id !== worker.id))
+            }
+          />
+          <span>{worker.name}</span>
+        </label>
+      ))}
+      {(all || chosen.length > 1) && (
+        <small className="muted">Each chat then says which of these workers it is on every call.</small>
+      )}
+    </fieldset>
+  );
+}
+
 function when(value: string): string {
   const time = Date.parse(value);
   return Number.isFinite(time)
     ? new Date(time).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
     : 'unknown';
+}
+
+type AppProject = ConnectedApp['projects'][number];
+
+function AppProjectWorkers({
+  app,
+  project,
+  onChanged,
+  onFailure,
+}: {
+  app: ConnectedApp;
+  project: AppProject;
+  onChanged: () => void;
+  onFailure: (error: PageError) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [all, setAll] = useState(project.all_workers);
+  const [chosen, setChosen] = useState(project.worker_ids);
+  const [busy, setBusy] = useState(false);
+  const names = project.all_workers ? 'all workers, including new ones' : [...project.worker_names].sort().join(', ');
+  async function save() {
+    setBusy(true);
+    try {
+      await call(
+        `/api/v1/oauth/apps/${encodeURIComponent(app.id)}/projects/${encodeURIComponent(project.project_id)}/workers`,
+        { method: 'PUT', body: JSON.stringify({ all, worker_ids: all ? [] : chosen }) },
+      );
+      setEditing(false);
+      onChanged();
+    } catch (error) {
+      onFailure(error as PageError);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <li>
+      {project.name} as {names} · {project.access === 'write' ? 'read and write' : 'read only'}{' '}
+      {project.available_workers && !editing && (
+        <button type="button" className="link-button" onClick={() => setEditing(true)}>
+          Change workers
+        </button>
+      )}
+      {editing && project.available_workers && (
+        <div className="oauth-app-edit">
+          <WorkerPicker
+            workers={project.available_workers}
+            all={all}
+            chosen={chosen}
+            disabled={busy}
+            onChange={(nextAll, nextWorkers) => {
+              setAll(nextAll);
+              setChosen(nextWorkers);
+            }}
+          />
+          <button type="button" disabled={busy || (!all && chosen.length === 0)} onClick={() => void save()}>
+            {busy ? 'Saving…' : 'Save'}
+          </button>{' '}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setEditing(false);
+              setAll(project.all_workers);
+              setChosen(project.worker_ids);
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+    </li>
+  );
 }
 
 export function ConnectedApps() {
@@ -357,11 +458,13 @@ export function ConnectedApps() {
                   <strong>{app.client_name}</strong> <small className="muted">returns to {app.redirect_host}</small>
                   <ul>
                     {app.projects.map((project) => (
-                      <li key={project.project_id}>
-                        {project.name} as{' '}
-                        {[project.worker_name, ...(project.additional_worker_names ?? [])].sort().join(', ')} ·{' '}
-                        {project.access === 'write' ? 'read and write' : 'read only'}
-                      </li>
+                      <AppProjectWorkers
+                        key={project.project_id}
+                        app={app}
+                        project={project}
+                        onChanged={load}
+                        onFailure={setFailure}
+                      />
                     ))}
                   </ul>
                   <small className="muted">

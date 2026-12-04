@@ -169,9 +169,9 @@ type OAuthProject struct {
 	Workers []OAuthWorker `json:"workers"`
 }
 
-// OAuthSelection is one consented project binding. WorkerID is the bound
-// worker; AdditionalWorkerIDs lets the same login also act as those workers,
-// each call then naming its acting worker.
+// OAuthSelection is one consented project binding: the login may act as
+// WorkerID and every AdditionalWorkerIDs worker, all equal. With several, each
+// call names its acting worker.
 type OAuthSelection struct {
 	ProjectID           string   `json:"project_id"`
 	WorkerID            string   `json:"worker_id"`
@@ -254,6 +254,13 @@ func CheckOAuthSelections(projects []OAuthProject, selections []OAuthSelection) 
 		if seen[selection.ProjectID] || index < 0 || len(selection.AdditionalWorkerIDs) >= MaxConnectorWorkers {
 			return invalid
 		}
+		if selection.WorkerID == AllWorkers {
+			if len(selection.AdditionalWorkerIDs) != 0 {
+				return invalid
+			}
+			seen[selection.ProjectID] = true
+			continue
+		}
 		chosen := map[string]bool{}
 		for _, worker := range append([]string{selection.WorkerID}, selection.AdditionalWorkerIDs...) {
 			if chosen[worker] || !slices.ContainsFunc(projects[index].Workers, func(w OAuthWorker) bool { return w.ID == worker }) {
@@ -322,7 +329,7 @@ func (s *Store) IssueOAuthGrant(ctx context.Context, approver OAuthApprover, cli
 				return err
 			}
 			for _, worker := range selection.AdditionalWorkerIDs {
-				if err := GrantConnectorWorker(ctx, tx, id, selection.ProjectID, worker); err != nil {
+				if err := BindConnectorCredential(ctx, tx, id, selection.ProjectID, worker); err != nil {
 					return err
 				}
 			}
@@ -420,7 +427,7 @@ func (s *Store) revokeOAuthGrant(ctx context.Context, tx *sql.Tx, grant, credent
 	if _, err := tx.ExecContext(ctx, `UPDATE credentials SET revoked=1 WHERE id=?`, credential); err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT project_id FROM connector_credentials WHERE credential_id=? ORDER BY project_id`, credential)
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT project_id FROM connector_credentials WHERE credential_id=? ORDER BY project_id`, credential)
 	if err != nil {
 		return err
 	}
@@ -480,13 +487,18 @@ type OAuthApp struct {
 }
 
 type OAuthAppProject struct {
-	ProjectID  string `json:"project_id"`
-	Handle     string `json:"handle"`
-	Name       string `json:"name"`
-	WorkerName string `json:"worker_name"`
-	// AdditionalWorkerNames are the other workers this login may act as.
-	AdditionalWorkerNames []string `json:"additional_worker_names"`
-	Access                string   `json:"access"`
+	ProjectID string `json:"project_id"`
+	Handle    string `json:"handle"`
+	Name      string `json:"name"`
+	// AllWorkers means every active worker, including later ones; WorkerIDs
+	// and WorkerNames then are empty.
+	AllWorkers  bool     `json:"all_workers"`
+	WorkerIDs   []string `json:"worker_ids"`
+	WorkerNames []string `json:"worker_names"`
+	Access      string   `json:"access"`
+	// AvailableWorkers are the project's active workers, for changing the
+	// grant; set only for projects the browser sign-in manages.
+	AvailableWorkers []OAuthWorker `json:"available_workers,omitempty"`
 }
 
 func oauthRedirectHost(uris string) string {
@@ -528,14 +540,14 @@ func (s *Store) ListOAuthApps(r *http.Request) ([]OAuthApp, error) {
 		return apps, nil
 	}
 	rows, err := s.db.QueryContext(r.Context(), `SELECT g.id,c.client_name,c.redirect_uris_json,g.created_at,g.last_used_at,g.credential_id,
-		b.project_id,COALESCE(h.handle,p.id),p.name,w.name,gr.can_write
+		b.project_id,COALESCE(h.handle,p.id),p.name,b.worker_id,COALESCE(w.name,b.worker_id),gr.can_write
 		FROM oauth_grants g JOIN oauth_clients c ON c.client_id=g.client_id
 		JOIN credentials cr ON cr.id=g.credential_id AND cr.revoked=0
 		JOIN connector_credentials b ON b.credential_id=g.credential_id
 		JOIN grants gr ON gr.credential_id=b.credential_id AND gr.project_id=b.project_id
 		JOIN projects p ON p.id=b.project_id LEFT JOIN project_handles h ON h.project_id=p.id
-		JOIN workers w ON w.project_id=b.project_id AND w.id=b.worker_id
-		WHERE g.revoked=0 AND g.refresh_expires_at>? ORDER BY g.created_at DESC,g.id,b.project_id LIMIT 2000`, ReceiptTimestamp(time.Now()))
+		LEFT JOIN workers w ON w.project_id=b.project_id AND w.id=b.worker_id
+		WHERE g.revoked=0 AND g.refresh_expires_at>? ORDER BY g.created_at DESC,g.id,b.project_id,w.name,w.id LIMIT 2000`, ReceiptTimestamp(time.Now()))
 	if err != nil {
 		return nil, storageError(err)
 	}
@@ -544,10 +556,10 @@ func (s *Store) ListOAuthApps(r *http.Request) ([]OAuthApp, error) {
 	var all []OAuthApp
 	for rows.Next() {
 		var app OAuthApp
-		var uris string
+		var uris, workerID, workerName string
 		var project OAuthAppProject
 		var write bool
-		if err := rows.Scan(&app.ID, &app.ClientName, &uris, &app.CreatedAt, &app.LastUsedAt, &app.credential, &project.ProjectID, &project.Handle, &project.Name, &project.WorkerName, &write); err != nil {
+		if err := rows.Scan(&app.ID, &app.ClientName, &uris, &app.CreatedAt, &app.LastUsedAt, &app.credential, &project.ProjectID, &project.Handle, &project.Name, &workerID, &workerName, &write); err != nil {
 			return nil, storageError(err)
 		}
 		project.Access = "read"
@@ -562,19 +574,28 @@ func (s *Store) ListOAuthApps(r *http.Request) ([]OAuthApp, error) {
 			i = len(all) - 1
 			index[app.ID] = i
 		}
-		all[i].Projects = append(all[i].Projects, project)
+		if n := len(all[i].Projects); n == 0 || all[i].Projects[n-1].ProjectID != project.ProjectID {
+			project.WorkerIDs, project.WorkerNames = []string{}, []string{}
+			all[i].Projects = append(all[i].Projects, project)
+		}
+		last := &all[i].Projects[len(all[i].Projects)-1]
+		if workerID == AllWorkers {
+			last.AllWorkers = true
+			continue
+		}
+		last.WorkerIDs = append(last.WorkerIDs, workerID)
+		last.WorkerNames = append(last.WorkerNames, workerName)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, storageError(err)
 	}
-	rows.Close()
+	offered := map[string][]OAuthWorker{}
+	for _, project := range managed {
+		offered[project.ID] = project.Workers
+	}
 	for i := range all {
 		for j := range all[i].Projects {
-			names, err := connectorAdditionalWorkerNames(r.Context(), s.db, all[i].credential, all[i].Projects[j].ProjectID)
-			if err != nil {
-				return nil, err
-			}
-			all[i].Projects[j].AdditionalWorkerNames = names
+			all[i].Projects[j].AvailableWorkers = offered[all[i].Projects[j].ProjectID]
 		}
 	}
 	for _, app := range all {
@@ -609,23 +630,62 @@ func (s *Store) DisconnectOAuthApp(r *http.Request, id string) error {
 	})
 }
 
-func connectorAdditionalWorkerNames(ctx context.Context, db *sql.DB, credential, project string) ([]string, error) {
-	names := []string{}
-	rows, err := db.QueryContext(ctx, `SELECT w.name FROM connector_worker_grants g JOIN workers w ON w.project_id=g.project_id AND w.id=g.worker_id
-		WHERE g.credential_id=? AND g.project_id=? ORDER BY w.name,w.id LIMIT ?`, credential, project, MaxConnectorWorkers)
+
+// ChangeOAuthAppWorkers replaces which workers a connected app may act as in
+// one project: every active worker including later ones (all), or the listed
+// workers. The browser sign-in must manage that project. Other projects,
+// permissions and tokens are unchanged.
+func (s *Store) ChangeOAuthAppWorkers(r *http.Request, id, project string, all bool, workers []string) error {
+	if err := BrowserSessionOrigin(r, true); err != nil {
+		return err
+	}
+	_, managed, err := s.OAuthConsentProjects(r)
 	if err != nil {
-		return nil, storageError(err)
+		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, storageError(err)
+	index := slices.IndexFunc(managed, func(p OAuthProject) bool { return p.ID == project })
+	if index < 0 {
+		return Fail("not_found", "This connected app is unavailable.", 404)
+	}
+	if all {
+		workers = []string{AllWorkers}
+	} else {
+		if len(workers) == 0 || len(workers) > MaxConnectorWorkers {
+			return Fail("validation_failed", "Choose all workers or one to sixteen workers.", 400)
 		}
-		names = append(names, name)
+		seen := map[string]bool{}
+		for _, worker := range workers {
+			if seen[worker] || !slices.ContainsFunc(managed[index].Workers, func(w OAuthWorker) bool { return w.ID == worker }) {
+				return Fail("validation_failed", "Choose distinct active workers of this project.", 400)
+			}
+			seen[worker] = true
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, storageError(err)
+	apps, err := s.ListOAuthApps(r)
+	if err != nil {
+		return err
 	}
-	return names, nil
+	at := slices.IndexFunc(apps, func(app OAuthApp) bool { return app.ID == id })
+	if at < 0 || !slices.ContainsFunc(apps[at].Projects, func(p OAuthAppProject) bool { return p.ProjectID == project }) {
+		return Fail("not_found", "This connected app is unavailable.", 404)
+	}
+	approver, _, err := s.OAuthConsentProjects(r)
+	if err != nil {
+		return err
+	}
+	credential := apps[at].credential
+	return s.BackgroundWrite(r.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		if err := s.authorize(ctx, tx, approver.scope(s, project), "admin"); err != nil {
+			return Fail("access_denied", "The signed-in user no longer manages this project.", 403)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM connector_credentials WHERE credential_id=? AND project_id=?`, credential, project); err != nil {
+			return err
+		}
+		for _, worker := range workers {
+			if err := BindConnectorCredential(ctx, tx, credential, project, worker); err != nil {
+				return err
+			}
+		}
+		return AppendEvent(ctx, tx, approver.scope(s, project), "credentials.connector_workers_changed", credential, 1, map[string]any{"id": credential, "oauth_grant_id": id, "workers": workers})
+	})
 }

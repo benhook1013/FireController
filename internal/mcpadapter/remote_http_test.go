@@ -201,9 +201,6 @@ func TestRemoteConnectorSDKCatalogBindingAndNativeReplay(t *testing.T) {
 	if _, err := f.store.DB().Exec(`UPDATE connector_credentials SET worker_id=? WHERE credential_id=?`, f.recipient, id); err == nil {
 		t.Fatal("connector binding allowed update")
 	}
-	if _, err := f.store.DB().Exec(`DELETE FROM connector_credentials WHERE credential_id=?`, id); err == nil {
-		t.Fatal("connector binding allowed deletion")
-	}
 
 	connectorNative(t, f, "GET", "/api/v1/instance", bearer, "", "", nil, 200)
 	connectorNative(t, f, "GET", path, bearer, f.sender, "", nil, 200)

@@ -21,11 +21,15 @@ func connectorBackupFixture(t *testing.T, version, bindings int) (*restoreFixtur
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if version == 4 {
+	if version == 4 || version == 5 {
 		if _, err = tx.Exec(`DROP TABLE connector_credentials`); err != nil {
 			t.Fatal(err)
 		}
-		for _, definition := range core.ConnectorCredentialV4SchemaSQL() {
+		definitions := core.ConnectorCredentialV5SchemaSQL()
+		if version == 4 {
+			definitions = core.ConnectorCredentialV4SchemaSQL()
+		}
+		for _, definition := range definitions {
 			if _, err = tx.Exec(definition); err != nil {
 				t.Fatal(err)
 			}
@@ -153,7 +157,7 @@ func TestConnectorBackupRejectsResealedSchemaAndBindingCorruption(t *testing.T) 
 	for _, version := range []int{4, 5} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			bindings := 1
-			definitions, otherDefinitions := core.ConnectorCredentialV4SchemaSQL(), core.ConnectorCredentialSchemaSQL()
+			definitions, otherDefinitions := core.ConnectorCredentialV4SchemaSQL(), core.ConnectorCredentialV5SchemaSQL()
 			otherVersion := 5
 			if version == 5 {
 				bindings = 16
@@ -163,7 +167,7 @@ func TestConnectorBackupRejectsResealedSchemaAndBindingCorruption(t *testing.T) 
 			f, credential := connectorBackupFixture(t, version, bindings)
 			bundle := restoreBundle(t, f)
 			cases := []struct{ name, statement string }{
-				{"future_base", `PRAGMA user_version=7`},
+				{"future_base", `PRAGMA user_version=8`},
 				{"wrong_base_layout", fmt.Sprintf(`PRAGMA user_version=%d`, otherVersion)},
 				{"missing_table", `DROP TABLE connector_credentials`},
 				{"extra_index", `CREATE INDEX connector_extra ON connector_credentials(worker_id)`},

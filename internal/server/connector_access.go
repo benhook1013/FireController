@@ -58,6 +58,10 @@ func (a *api) grantMultiProjectCredential(w http.ResponseWriter, r *http.Request
 			core.WriteError(w, core.Fail("validation_failed", "Select a distinct project ID and valid permissions for each grant.", 400))
 			return
 		}
+		if grant.WorkerID == core.AllWorkers && len(grant.AdditionalWorkerIDs) > 0 {
+			core.WriteError(w, core.Fail("validation_failed", "All workers takes no additional workers.", 400))
+			return
+		}
 		extra := map[string]bool{grant.WorkerID: true}
 		for _, worker := range grant.AdditionalWorkerIDs {
 			if !boundedText(worker, 128) || extra[worker] {
@@ -112,7 +116,7 @@ SELECT ?,id,1,?,? FROM projects WHERE id=?`, id, slices.Contains(grant.Permissio
 				}
 				event["connector_worker_id"] = grant.WorkerID
 				for _, worker := range grant.AdditionalWorkerIDs {
-					if err = core.GrantConnectorWorker(ctx, tx, id, grant.ProjectID, worker); err != nil {
+					if err = core.BindConnectorCredential(ctx, tx, id, grant.ProjectID, worker); err != nil {
 						return nil, err
 					}
 				}
