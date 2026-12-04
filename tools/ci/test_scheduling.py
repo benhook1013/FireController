@@ -7,6 +7,12 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/ci.yml'
+DEVELOP_PR = ("github.event_name == 'pull_request' && github.base_ref == 'main' && github.head_ref == 'develop'"
+              " && github.event.pull_request.head.repo.full_name == github.repository")
+# Only the gate's lane switches for the develop -> main PR, which waits on the
+# develop push run of the same head instead of repeating it.
+GATE_GROUP = ("${{ (" + DEVELOP_PR + ") && format('firecontroller-ci-develop-pr-{0}', github.event.pull_request.number)"
+              " || 'firecontroller-ci-slot-19' }}")
 WORKFLOW_SUPERSESSION = """concurrency:
   group: firecontroller-ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -41,6 +47,8 @@ def inventory(text):
         assert 'continue-on-error:' not in block
         assert not re.search(r'^\s+ref:', block, re.M), 'Checkout must retain the event revision'
         assert not re.search(r'^\s+max-parallel:', block, re.M)
+        if job == 'validate':
+            block = block.replace('group: ' + GATE_GROUP + '\n', 'group: firecontroller-ci-slot-19\n', 1)
         slot = re.search(
             r'^    concurrency:\n      group: firecontroller-ci-slot-(.+)\n'
             r'      queue: max\n      cancel-in-progress: false\n', block, re.M)
@@ -229,8 +237,32 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         self.assertIn("python3 tools/ci/development-checks.py --base", self.text)
         self.assertIn('          sha256sum --check firecontroller-image.tar.sha256', self.text)
 
+    def test_develop_pr_reuses_the_push_run_without_a_skipped_gate(self):
+        jobs = dict(re.findall(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)', self.text.split('\njobs:\n', 1)[1], re.M | re.S))
+        skip = '    if: ${{ !(' + DEVELOP_PR + ') }}\n'
+        # Every root job skips; race and native shards skip through `changes`.
+        for job in ('changes', 'static', 'qualification', 'container'):
+            self.assertIn(skip, jobs[job])
+        for job in ('linux', 'native-smoke'):
+            self.assertIn('    needs: [changes]\n', jobs[job])
+        # The gate always runs: the PR's validate mirrors the push run's own
+        # validate for the exact head, and only when main is already in develop.
+        gate = jobs['validate']
+        self.assertIn('    if: ${{ always() }}\n', gate)
+        self.assertIn('group: ' + GATE_GROUP + '\n', gate)
+        self.assertIn('        if: ${{ ' + DEVELOP_PR + ' }}\n', gate)
+        self.assertIn('        if: ${{ !(' + DEVELOP_PR + ') }}\n', gate)
+        self.assertIn('HEAD_SHA: ${{ github.event.pull_request.head.sha }}', gate)
+        self.assertIn('.behind_by', gate)
+        self.assertIn('event=push&branch=develop&head_sha=$HEAD_SHA', gate)
+        self.assertIn('"completed success") echo', gate)
+        self.assertEqual(self.text.count(DEVELOP_PR), 7)
+        # A fork branch named develop never matches.
+        self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', DEVELOP_PR)
+
     def test_inventory_refuses_uncounted_jobs_and_altered_lock(self):
-        for changed in [self.text.replace('group: firecontroller-ci-slot-19', 'group: firecontroller-ci-slot-20'),
+        for changed in [self.text.replace("'firecontroller-ci-slot-19'", "'firecontroller-ci-slot-20'"),
+                        self.text.replace('firecontroller-ci-develop-pr-{0}', 'firecontroller-ci-slot-3', 1),
                         self.text.replace('group: firecontroller-ci-slot-2', 'group: firecontroller-ci-slot-9', 1),
                         self.text.replace('shard: 0\n            slot: 0', 'shard: 0\n            slot: 19', 1),
                         self.text.replace('queue: max', 'queue: single', 1),

@@ -52,7 +52,7 @@ class DevelopmentChecksTests(unittest.TestCase):
     def test_validation_only_accepts_skipped_checks_on_selected_development_push(self):
         workflow = (SCRIPT.parents[2] / ".github/workflows/ci.yml").read_text()
         gate = workflow.split("\n  validate:\n", 1)[1].split("\n  publish:\n", 1)[0]
-        script = gate.split("        run: |\n", 1)[1]
+        script = gate.split("      - name: Require every check family\n", 1)[1].split("        run: |\n", 1)[1]
         env = dict(CHANGES_RESULT="success", STATIC_RESULT="success", QUALIFICATION_RESULT="success",
                    CONTAINER_RESULT="success", LINUX_RESULT="success", NATIVE_RESULT="success",
                    WEBSITE_ONLY="false", EVENT_NAME="push", SOURCE_REF="refs/heads/main")
@@ -76,7 +76,7 @@ class DevelopmentChecksTests(unittest.TestCase):
         self.assertIn("    if: ${{ always() }}", gate)
         self.assertIn("    needs: [changes, static, linux, qualification, container, native-smoke]", gate)
         self.assertNotIn("continue-on-error", gate)
-        script = gate.split("        run: |\n", 1)[1]
+        script = gate.split("      - name: Require every check family\n", 1)[1].split("        run: |\n", 1)[1]
         results = dict(CHANGES_RESULT="success", STATIC_RESULT="success", QUALIFICATION_RESULT="success",
                        CONTAINER_RESULT="success", LINUX_RESULT="success", NATIVE_RESULT="success")
         for website in (False, True):
