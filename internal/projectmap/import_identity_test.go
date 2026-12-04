@@ -2,6 +2,7 @@ package projectmap_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"reflect"
 	"testing"
@@ -547,6 +548,45 @@ func TestMapImportApprovalHistoryMigrationKeepsExactApprovals(t *testing.T) {
 	}
 	if err := f.validate(); err != nil {
 		t.Fatal("new transactional projection did not match source history", err)
+	}
+}
+
+func TestMapImportMigrationPreservesSourceLifetimeBeyondOneDocument(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	template := doc.Entries[0]
+	for generation := 0; generation < 2; generation++ {
+		doc.Source.Snapshot = fmt.Sprintf("generation-%d", generation)
+		doc.Entries = nil
+		for n := 0; n < 51; n++ {
+			item := template
+			item.SourceKey = fmt.Sprintf("track-%d-%02d", generation, n)
+			item.Entry.Title = item.SourceKey
+			doc.Entries = append(doc.Entries, item)
+		}
+		if got := f.applyImport(f.previewImport(doc), doc.Source.Snapshot); got.Revision != int64(generation+1) {
+			t.Fatal(got)
+		}
+	}
+	first := f.importRecord(1)
+	if _, err := f.store.DB().ExecContext(t.Context(), `DROP TABLE project_map_import_approval_history; UPDATE metadata SET value='6' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := f.store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM project_map_import_approval_history WHERE project_id=? AND source_key=?`, f.project, doc.Source.Key).Scan(&count); err != nil || count != 102 {
+		t.Fatalf("migration lost lifetime approvals: %d, %v", count, err)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal(err)
+	}
+	doc.Source.Snapshot = "first-track-returns"
+	doc.Entries = first.Document.Entries[:1]
+	preview := f.previewImport(doc)
+	if !preview.Ready || preview.Plan[0].Action != "unchanged" || preview.Plan[0].EntryID != first.Mappings[0].EntryID {
+		t.Fatal(preview)
 	}
 }
 
