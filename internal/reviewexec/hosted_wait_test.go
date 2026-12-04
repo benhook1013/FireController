@@ -1048,3 +1048,45 @@ func TestHostedCooldownOffsetDeadlineRejected(t *testing.T) {
 		t.Fatal("invalid offset altered retained state")
 	}
 }
+
+func TestHostedContinuationManualSelectionSupersessionScope(t *testing.T) {
+	for _, target := range []struct {
+		name     string
+		expected *int64
+	}{{"untargeted", nil}, {"explicit", new(int64)}} {
+		t.Run(target.name, func(t *testing.T) {
+			f := selectionFixture(t)
+			const front, other int64 = 2, 4
+			if target.expected != nil {
+				*target.expected = front
+			}
+			receipt, _ := selectionEnqueue(t, f, "later-manual-selection", "hosted", target.expected)
+			check := func(pull int64, want bool) {
+				t.Helper()
+				tx, err := f.store.DB().BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				c := &hostedContinuation{Project: attemptProject}
+				got, err := hostedContinuationSuperseded(t.Context(), tx, c, pull)
+				if err != nil || got != want {
+					t.Fatalf("pull %d: superseded=%t, want %t, err=%v", pull, got, want, err)
+				}
+			}
+			check(other, false)
+			check(front, target.expected != nil)
+
+			selectionNext(t, f, &refreshTestReader{})
+			run := selectionRead(t, f, receipt.ID)
+			if run.State != "selected" || run.OperationID == "" {
+				t.Fatal("expected a real selected Hosted operation", run)
+			}
+			timerControl(t, f, run.OperationID, "cancel", "cancel-selected")
+			// After cancellation, the same-pull request remains in the audit
+			// log; no queued operation is needed to prove supersession.
+			check(front, true)
+			check(other, false)
+		})
+	}
+}
