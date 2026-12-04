@@ -16,3 +16,9 @@ func trustedParentOwner(info os.FileInfo) bool {
 	state, ok := info.Sys().(*syscall.Stat_t)
 	return ok && trustedUID(state.Uid, uint32(os.Geteuid()))
 }
+
+func sameOwner(a, b os.FileInfo) bool {
+	x, ok := a.Sys().(*syscall.Stat_t)
+	y, ok2 := b.Sys().(*syscall.Stat_t)
+	return ok && ok2 && x.Uid == y.Uid
+}
