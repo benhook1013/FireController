@@ -10,7 +10,6 @@
   "prConcurrentLimit": 5,
   "prHourlyLimit": 0,
   "branchConcurrentLimit": 5,
-  "commitHourlyLimit": 0,
   "automerge": false,
   "dependencyDashboard": true,
   "dependencyDashboardApproval": false,
@@ -48,7 +47,11 @@
         "digest",
         "pinDigest"
       ],
-      "groupName": "Go dependencies"
+      "groupName": "Go dependencies",
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false,
+      "ignoreTests": false
     },
     {
       "matchManagers": [
@@ -74,7 +77,11 @@
         "digest",
         "pinDigest"
       ],
-      "groupName": "GitHub Actions"
+      "groupName": "GitHub Actions",
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false,
+      "ignoreTests": false
     },
     {
       "matchManagers": [
@@ -87,7 +94,38 @@
         "digest",
         "pinDigest"
       ],
-      "groupName": "container images"
+      "groupName": "container images",
+      "automerge": true,
+      "automergeType": "pr",
+      "platformAutomerge": false,
+      "ignoreTests": false
+    },
+    {
+      "description": "The Go toolchain stays manual: the go and toolchain directives.",
+      "matchDepTypes": [
+        "golang",
+        "toolchain"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "The Go toolchain stays manual: the golang build image.",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "matchPackageNames": [
+        "docker.io/library/golang",
+        "golang"
+      ],
+      "automerge": false
     }
-  ]
+  ],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true,
+    "automergeType": "pr",
+    "platformAutomerge": false,
+    "ignoreTests": false
+  },
+  "platformAutomerge": false
 }
