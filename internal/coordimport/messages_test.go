@@ -200,6 +200,15 @@ func TestPreparedMessagesGraphAuthorityAndAtomicRefusals(t *testing.T) {
 			conserved(t, before, f.snapshot(false))
 		})
 	}
+	badOffset := messageBatch(f.worker, recipient, 1)
+	badOffset.Messages[0].SourceKey = "bad-offset"
+	badOffset.Messages[0].CreatedAt = "2024-02-03T04:05:06+24:00"
+	badOffset.Messages[0].SeenAt = ""
+	badOffset.Messages[0].AcknowledgedAt = ""
+	prior := f.snapshot(false)
+	errorIs(t, f.call("POST", f.base()+"/preview", f.admin, f.worker, "", badOffset), 400, "validation_failed")
+	conserved(t, prior, f.snapshot(false))
+
 	b := messageBatch(f.worker, recipient, 1)
 	b.Messages[0].SourceKey = "later"
 	p = f.preview(b)
