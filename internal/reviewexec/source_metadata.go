@@ -28,6 +28,12 @@ func sourceDisplayPull(plan SourcePlan) reviews.PullInput {
 	if p.ChangedFiles >= 0 && p.Additions != nil && p.Deletions != nil {
 		pull.Diff = &reviews.PullDiff{Files: p.ChangedFiles, Additions: *p.Additions, Deletions: *p.Deletions}
 	}
+	if p.HeadRef != "" && p.HeadRepositoryID > 0 && plan.Repository.DefaultBranch != "" {
+		pull.Branches = &reviews.PullBranches{HeadRepositoryID: p.HeadRepositoryID, HeadRef: p.HeadRef, DeliveryRef: plan.Repository.DefaultBranch}
+		if !reviews.ValidSourceDisplayMetadata(pull) {
+			pull.Branches = nil
+		}
+	}
 	return pull
 }
 
@@ -35,13 +41,15 @@ func publishSourcePlans(ctx context.Context, tx *sql.Tx, scope core.Scope, repo 
 	if len(plans) == 0 || len(pins) == 0 {
 		return nil
 	}
-	pulls := make([]reviews.PullInput, 0, len(plans))
+	observations := make([]reviews.SourceStatus, 0, len(plans))
 	for _, plan := range plans {
 		if plan.Repository.ID != repo || !sameTarget(plan.Pull, repo, plan.Pull.Number) {
 			return invalid()
 		}
-		pulls = append(pulls, sourceDisplayPull(plan))
+		observations = append(observations, reviews.SourceStatus{Pull: sourceDisplayPull(plan)})
 	}
-	_, err := reviews.PublishSourceMetadata(ctx, tx, scope, repo, pins, pulls)
+	// Selection obtained these plans through the checked TargetReader path.
+	// Publish verified terminal transitions without claiming CI/merge checks.
+	_, err := reviews.PublishSourceStatus(ctx, tx, scope, repo, pins, observations)
 	return err
 }
