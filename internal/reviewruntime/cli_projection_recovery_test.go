@@ -20,6 +20,7 @@ func TestCLIReparseRecoversOriginalInvalidProjectionWithoutProvider(t *testing.T
 		t.Fatal(err)
 	}
 	capture := makeCompleteCLICapture(t, w, paths)
+	capture.Exited = true // A finished provider process, as the driver records it.
 	lines := bytes.Split(bytes.TrimSpace(capture.Stdout), []byte("\n"))
 	var finding map[string]any
 	for i, l := range lines {
@@ -96,6 +97,7 @@ func TestRetainedCLIExitProofReleasesCapacityBeforeWorkspaceRecovery(t *testing.
 		t.Fatal(err)
 	}
 	capture := makeCompleteCLICapture(t, w, paths)
+	capture.Exited = true // A finished provider process, as the driver records it.
 	capture.Exited = true
 	capture.Stdout = []byte("malformed provider output")
 	start, finish := time.Now().Add(-time.Second).UTC(), time.Now().UTC()

@@ -196,6 +196,10 @@ func TestCompletionNoticeRecoveryRestartAndReplay(t *testing.T) {
 	if err != nil || completionNoticeCount(t, f) != 0 {
 		t.Fatal("restart scanned or notified unfinished history", err)
 	}
+	// Recovery settles only after the runtime recorded the provider process exit.
+	if err := f.e.RecordCLIProcessExit(t.Context(), a.ProjectID, a.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.e.RecoverRetainedCLI(t.Context(), "test-capability"); err != nil || completionNoticeCount(t, f) != 1 {
 		t.Fatal("retained exact CLI recovery did not notify", err)
 	}

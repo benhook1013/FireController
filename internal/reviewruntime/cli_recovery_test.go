@@ -21,9 +21,9 @@ func TestCLIRecoveryWorkerCompletesRetainedEvidenceAndJoinsWithoutDispatch(t *te
 			}
 			start, finish := time.Now().Add(-time.Second).UTC(), time.Now().UTC()
 			if rawOnly {
-				_, err = f.captures.Save(t.Context(), a.ID, CaptureRecord{Capture: makeCompleteCLICapture(t, w, paths), StartedAt: start, FinishedAt: finish})
+				_, err = f.captures.Save(t.Context(), a.ID, CaptureRecord{Capture: exitedCLICapture(makeCompleteCLICapture(t, w, paths)), StartedAt: start, FinishedAt: finish})
 			} else {
-				_, err = RetainCLI(t.Context(), f.captures, f.engine, f.manager, a, w, makeCompleteCLICapture(t, w, paths), start, finish)
+				_, err = RetainCLI(t.Context(), f.captures, f.engine, f.manager, a, w, exitedCLICapture(makeCompleteCLICapture(t, w, paths)), start, finish)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -77,4 +77,11 @@ func TestCLIRecoveryWorkerCompletesRetainedEvidenceAndJoinsWithoutDispatch(t *te
 			schedulerDone(t, done, false)
 		})
 	}
+}
+
+// exitedCLICapture marks a fixture capture as a finished provider process, as
+// the driver records it; recovery settles only after a recorded exit.
+func exitedCLICapture(c reviewprocess.Capture) reviewprocess.Capture {
+	c.Exited = true
+	return c
 }

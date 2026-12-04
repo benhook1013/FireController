@@ -23,6 +23,7 @@ func TestCLIRawRecoveryVerifiesOriginalArtifactWithoutRerunning(t *testing.T) {
 			}
 			start, finish := time.Now().Add(-time.Second).UTC(), time.Now().UTC()
 			capture := makeCompleteCLICapture(t, w, paths)
+			capture.Exited = true // A finished provider process, as the driver records it.
 			if mode == "incomplete" {
 				capture.Stdout = []byte("unfinished provider result")
 			}
@@ -54,7 +55,8 @@ func TestCLIRawRecoveryVerifiesOriginalArtifactWithoutRerunning(t *testing.T) {
 				panic("raw recovery must not launch a review")
 			}
 			err = f.driver.recoverRawCLI(t.Context())
-			if (mode == "missing" || mode == "changed-workspace") != (err != nil) {
+			// An absent capture is skipped without error; it settles through restart recovery.
+			if (mode == "changed-workspace") != (err != nil) {
 				t.Fatal("unexpected original-artifact recovery result", mode, err)
 			}
 			if err = f.engine.RecoverRetainedCLI(t.Context(), f.driver.capability.ID); err != nil {

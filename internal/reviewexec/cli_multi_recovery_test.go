@@ -30,6 +30,10 @@ func TestEndedPartialCLIAllowsLaterCompleteRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Recovery settles only after the runtime recorded the provider process exit.
+	if err = f.e.RecordCLIProcessExit(t.Context(), second.ProjectID, second.ID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	if err = f.e.RecoverRetainedCLI(t.Context(), "test-capability"); err != nil {
 		t.Fatal(err)
 	}
