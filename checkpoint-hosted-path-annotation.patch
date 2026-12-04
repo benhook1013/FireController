@@ -1,0 +1,46 @@
+diff --git a/internal/reviewprovider/hosted_actionable_layout_test.go b/internal/reviewprovider/hosted_actionable_layout_test.go
+index afe5135d3f07f571f129b0bceb7891cabae786c4..01e26f6a31b24b0652834b279a4a3e3fc13aa8df 100644
+--- a/internal/reviewprovider/hosted_actionable_layout_test.go
++++ b/internal/reviewprovider/hosted_actionable_layout_test.go
+@@ -77,3 +77,28 @@ func TestHostedMarkedActionableGroupsRequireCompleteInventory(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestHostedActionableSourceAnnotationIsNotFindingIdentity(t *testing.T) {
++	const suffix = "<div><em>Source: Path instructions</em></div>"
++	for _, test := range []struct {
++		name, replacement string
++		complete          bool
++	}{
++		{"known annotation", hfMarker(3) + suffix + "</li>", true},
++		{"different annotation", hfMarker(3) + "<div><em>Source: invented</em></div></li>", false},
++		{"missing fingerprint", suffix + "</li>", false},
++		{"duplicate annotation", hfMarker(3) + suffix + suffix + "</li>", false},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			f := hostedActionableFixture(t)
++			f.snapshot.Reviews[0].Body = strings.Replace(f.snapshot.Reviews[0].Body, hfMarker(3)+"</li>", test.replacement, 1)
++			got := f.extract(t)
++			if got.Complete != test.complete {
++				t.Fatalf("complete=%v, reason=%s", got.Complete, got.Reason)
++			}
++			if test.complete && (len(got.Findings) != 4 || got.Findings[2].Kind != "outside_diff" || got.Findings[2].Fingerprint != fmt.Sprintf("%024x", 3)) {
++				t.Fatalf("annotation changed inventory identity: %+v", got.Findings)
++			}
++		})
++	}
++}
+diff --git a/internal/reviewprovider/hosted_summary_fallback.go b/internal/reviewprovider/hosted_summary_fallback.go
+index b620bee04b93779c19ba2f4d6ce8450b42f305b0..6086d7df1431a73f8d99a6480d96eac374a623cf 100644
+--- a/internal/reviewprovider/hosted_summary_fallback.go
++++ b/internal/reviewprovider/hosted_summary_fallback.go
+@@ -25,7 +25,7 @@ import (
+ // it cannot place, or a recognised count that disagrees, fails the decode so
+ // the import blocks for attention instead of dropping a finding.
+ 
+-var fallbackMarker = regexp.MustCompile(`^<!-- cr-comment:v1:([a-f0-9]{24}) -->(?:</li>|</div>|</blockquote>|</details>|\s)*$`)
++var fallbackMarker = regexp.MustCompile(`^<!-- cr-comment:v1:([a-f0-9]{24}) -->(?:<div><em>Source: Path instructions</em></div>)?(?:</li>|</div>|</blockquote>|</details>|\s)*$`)
+ var fallbackStrong = regexp.MustCompile(`<strong>(.+?)</strong>`)
+ var fallbackTag = regexp.MustCompile(`<[^<>]*>`)
+ var fallbackHTMLLocation = regexp.MustCompile(`<code>([^<>\s]+)</code>,? lines? <code>([0-9]+)(?:\s*(?:-|–|to)\s*([0-9]+))?</code>`)
