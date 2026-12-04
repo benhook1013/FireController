@@ -1,0 +1,268 @@
+--- a/internal/backup/inventory.go
++++ b/internal/backup/inventory.go
+@@ -13,6 +13,8 @@
+ 	"regexp"
+ 	"strconv"
+ 	"strings"
++	"unicode"
++	"unicode/utf8"
+ 
+ 	"github.com/benhook1013/FireController/internal/adoptionholds"
+ 	"github.com/benhook1013/FireController/internal/core"
+@@ -233,7 +235,7 @@
+ 
+ // Fixed application schema bounds are intentionally independent of migration
+ // execution. Inspection never opens a Store or installs/rewrites a schema.
+-var supportedDomains = map[string]int{"review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 1, "project_map": 1, "jobs": 6, "inbox": 1, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
++var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 1, "project_map": 1, "jobs": 6, "inbox": 1, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+ var tables = map[string]tableVersion{
+ 	"review_front_frames":              {"review_fronts", 1, "project_id channel repository_id configuration_revision checked_at source_observed_at complete source_reason prefix_json"},
+ 	"review_operation_waits":           {"review_execution", 9, "operation_id baseline_attempt_id retry_not_before paused"},
+@@ -278,6 +280,7 @@
+ 	"restore_history":            {"recovery_history", 1, "instance_id body_json"},
+ 	"managed_backup_state":       {"managed_backups", 1, "singleton body_json"},
+ 	"managed_backup_bundles":     {"managed_backups", 1, "sequence id destination source_instance_id manifest_sha256 created_at state"},
++	"project_handles":            {"project_handles", 1, "project_id handle"},
+ 	"metadata":                   {"", 1, "key value"}, "projects": {"", 1, "id name github_repository_id repository"}, "workers": {"", 1, "project_id id name"}, "credentials": {"", 1, "id principal_id token_sha256 is_admin revoked"}, "grants": {"", 1, "credential_id project_id can_read can_write"}, "receipts": {"", 1, "principal_id project_id operation target key fingerprint response_json"}, "events": {"", 1, "sequence project_id event_type resource_id revision actor_id payload_json created_at"},
+ 	"jobs": {"jobs", 1, "project_id id title brief worker_id status revision created_at updated_at"}, "job_history": {"jobs", 1, "project_id job_id revision actor_id state_json created_at"}, "job_checkpoints": {"jobs", 2, "sequence id project_id job_id job_revision actor_id worker_id done next blocker evidence_json created_at"},
+ 	"inbox_conversations": {"inbox", 1, "project_id id root_message_id"}, "inbox_messages": {"inbox", 1, "sequence project_id id conversation_id sender_worker_id recipient_worker_id reply_to_message_id body created_at"}, "inbox_recipient_state": {"inbox", 1, "project_id message_id worker_id seen acknowledged revision"},
+@@ -531,7 +534,7 @@
+ 
+ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[string]int, error) {
+ 	var version int
+-	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || (version != 1 && version != 2) {
++	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || (version < 1 || version > 6) {
+ 		return nil, invalid()
+ 	}
+ 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 129`)
+@@ -585,7 +588,35 @@
+ 	if err != nil {
+ 		return nil, invalid()
+ 	}
+-	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"]); err != nil {
++	if versions["project_handles"] > 0 {
++		const name = "project_handles"
++		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{name: {"table", historyDefinitionSQL(projectHandleDDL)}}, []string{name}); err != nil {
++			return nil, err
++		}
++		if err := validateProjectHandleRows(ctx, db, versions["public_site"] > 0); err != nil {
++			return nil, err
++		}
++	}
++	var connectorDefinitions []string
++	if version >= 4 {
++		connectorDefinitions = core.ConnectorCredentialSchemaSQL()
++		if version == 4 {
++			connectorDefinitions = core.ConnectorCredentialV4SchemaSQL()
++		}
++		const name = "connector_credentials"
++		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{name: {"table", historyDefinitionSQL(connectorDefinitions[0])}}, []string{name}); err != nil {
++			return nil, err
++		}
++		var invalidBindings bool
++		if err := db.QueryRowContext(ctx, `SELECT
++			EXISTS(SELECT 1 FROM connector_credentials b JOIN credentials c ON c.id=b.credential_id WHERE c.is_admin<>0)
++			OR EXISTS(SELECT 1 FROM connector_credentials GROUP BY credential_id HAVING count(*)>?)`, core.MaxConnectorProjects).Scan(&invalidBindings); err != nil || invalidBindings {
++			return nil, invalid()
++		}
++		// This table has just been checked against the exact versioned DDL.
++		delete(actual, name)
++	}
++	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], connectorDefinitions); err != nil {
+ 		return nil, err
+ 	}
+ 	if err = validateHistoryViews(ctx, db, versions["reviews"]); err != nil {
+@@ -709,10 +740,13 @@
+ 		receiptPK := map[string]int{}
+ 		if name == "receipts" {
+ 			keys := []string{"principal_id", "project_id", "operation", "target", "key"}
+-			if version == 2 {
++			if version >= 2 {
+ 				columns = "instance_id " + columns
+ 				keys = append([]string{"instance_id"}, keys...)
+ 			}
++			if version >= 3 {
++				columns += " created_at"
++			}
+ 			for i, key := range keys {
+ 				receiptPK[key] = i + 1
+ 			}
+@@ -762,9 +796,15 @@
+ 				columnRows.Close()
+ 				return nil, invalid()
+ 			}
+-			if name == "receipts" && (kind != "TEXT" || notnull != 1 || defaultValue != nil || pk != receiptPK[col]) {
+-				columnRows.Close()
+-				return nil, invalid()
++			if name == "receipts" {
++				var expectedDefault any
++				if col == "created_at" && version >= 3 {
++					expectedDefault = "''"
++				}
++				if kind != "TEXT" || notnull != 1 || defaultValue != expectedDefault || pk != receiptPK[col] {
++					columnRows.Close()
++					return nil, invalid()
++				}
+ 			}
+ 			if name == "restore_history" && !recoveryHistoryColumn(col, kind, notnull, pk, hidden, defaultValue) {
+ 				columnRows.Close()
+@@ -850,7 +890,7 @@
+ 			}
+ 		}
+ 	}
+-	if version == 2 {
++	if version >= 2 {
+ 		var empty int
+ 		err = db.QueryRowContext(ctx, `SELECT 1 FROM receipts WHERE instance_id='' LIMIT 1`).Scan(&empty)
+ 		if !errors.Is(err, sql.ErrNoRows) {
+@@ -1210,7 +1250,7 @@
+ // Historical reviews and the two native derived domains own exact triggers.
+ // Exact text and table binding are required; inspection never executes custom
+ // trigger programs, and restore must reject them before rotating credentials.
+-func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion int) error {
++func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion int, connectorDefinitions []string) error {
+ 	expected := map[string]string{}
+ 	expectedTables := map[string]string{}
+ 	if reviewVersion >= 2 && reviewVersion <= 3 {
+@@ -1220,7 +1260,7 @@
+ 			expectedTables[name] = "review_runs"
+ 		}
+ 	}
+-	var nativeDefinitions []string
++	nativeDefinitions := append([]string(nil), connectorDefinitions...)
+ 	if comparisonVersion > 0 {
+ 		nativeDefinitions = append(nativeDefinitions, reviewexec.ComparisonSchemaSQL()...)
+ 	}
+@@ -1320,6 +1360,7 @@
+ 	"job_checklists":                    {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+ 	"job_checklist_history":             {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+ 	"restore_history":                   {},
++	"project_handles":                   {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+ 	"workers":                           {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+ 	"worker_retirements":                {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
+ 	"grants":                            {canonicalFK("credentials", "credential_id", "id", "NO ACTION"), canonicalFK("projects", "project_id", "id", "NO ACTION")},
+@@ -1718,3 +1759,45 @@
+ 	}
+ 	return checkContext(ctx)
+ }
++
++const projectHandleDDL = `CREATE TABLE project_handles(project_id TEXT PRIMARY KEY REFERENCES projects(id),handle TEXT NOT NULL UNIQUE CHECK(length(handle) BETWEEN 1 AND 63 AND handle=lower(handle) AND handle NOT GLOB '*[^a-z0-9-]*' AND substr(handle,1,1)<>'-' AND substr(handle,-1,1)<>'-'))`
++
++func validateProjectHandleRows(ctx context.Context, db sqlReader, publications bool) error {
++	var bad int
++	err := db.QueryRowContext(ctx, `SELECT 1 FROM projects p LEFT JOIN project_handles h ON h.project_id=p.id WHERE h.project_id IS NULL LIMIT 1`).Scan(&bad)
++	if !errors.Is(err, sql.ErrNoRows) {
++		return invalid()
++	}
++	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN typeof(project_id)='text' AND length(CAST(project_id AS BLOB))<=128 THEN project_id END,CASE WHEN typeof(handle)='text' AND length(CAST(handle AS BLOB))<=63 THEN handle END FROM project_handles`)
++	if err != nil {
++		return invalid()
++	}
++	for rows.Next() {
++		var project, handle string
++		if rows.Scan(&project, &handle) != nil || !retainedHandleProjectID(project) || !core.ValidProjectHandle(handle) {
++			rows.Close()
++			return invalid()
++		}
++	}
++	err = rows.Err()
++	rows.Close()
++	if err != nil {
++		return invalid()
++	}
++	err = db.QueryRowContext(ctx, `SELECT 1 FROM project_handles h JOIN projects p ON p.id=h.handle WHERE p.id<>h.project_id LIMIT 1`).Scan(&bad)
++	if !errors.Is(err, sql.ErrNoRows) {
++		return invalid()
++	}
++	// The DDL's unique BINARY key prevents duplicate handles. Its relation to a
++	// separately published slug is also part of the shared address namespace.
++	if publications {
++		err = db.QueryRowContext(ctx, `SELECT 1 FROM project_handles h JOIN project_publications p ON p.slug=h.handle WHERE p.project_id<>h.project_id LIMIT 1`).Scan(&bad)
++		if !errors.Is(err, sql.ErrNoRows) {
++			return invalid()
++		}
++	}
++	return nil
++}
++func retainedHandleProjectID(value string) bool {
++	return value != "" && len(value) <= 128 && utf8.ValidString(value) && value != "." && value != ".." && !strings.ContainsAny(value, "/\\%?#") && strings.IndexFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
++}
+--- a/internal/backup/inventory_test.go
++++ b/internal/backup/inventory_test.go
+@@ -101,7 +101,7 @@
+ 	if !reflect.DeepEqual(before, restoreTree(t, created.Path)) {
+ 		t.Fatal("old schema migrated during inspection")
+ 	}
+-	for _, change := range []string{`PRAGMA user_version=3`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
++	for _, change := range []string{`PRAGMA user_version=99`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
+ 		t.Run(change, func(t *testing.T) {
+ 			fresh, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
+ 			if err != nil {
+--- a/internal/backup/activation_test.go
++++ b/internal/backup/activation_test.go
+@@ -216,7 +216,7 @@
+ 			case "unrevoked predecessor":
+ 				activationExec(t, f.dir, `UPDATE credentials SET revoked=0 WHERE is_admin=1`)
+ 			case "newer schema":
+-				activationExec(t, f.dir, `PRAGMA user_version=3`)
++				activationExec(t, f.dir, `PRAGMA user_version=99`)
+ 			case "canceled":
+ 				c, cancel := context.WithCancel(ctx)
+ 				cancel()
+--- a/internal/backup/restore_test.go
++++ b/internal/backup/restore_test.go
+@@ -465,7 +465,7 @@
+ 	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+ 		t.Fatal("bundle changed after forbidden destination")
+ 	}
+-	selected := restoreModifiedBundle(t, bundle, "PRAGMA user_version=3")
++	selected := restoreModifiedBundle(t, bundle, "PRAGMA user_version=99")
+ 	parent := t.TempDir()
+ 	destination := filepath.Join(parent, "newer-refused")
+ 	if _, err := Restore(t.Context(), selected, destination); err == nil {
+--- a/internal/backup/receipt_origin_test.go
++++ b/internal/backup/receipt_origin_test.go
+@@ -57,7 +57,13 @@
+ 		if err != nil {
+ 			t.Fatal(err)
+ 		}
+-		if _, err = tx.Exec(`DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
++		// Base v1/v2 did not have connector bindings. Validate the synthetic
++		// fixture has no such retained rows before removing the later table.
++		var bindings int
++		if err = tx.QueryRow(`SELECT count(*) FROM connector_credentials`).Scan(&bindings); err != nil || bindings != 0 {
++			t.Fatal("legacy receipt fixture unexpectedly contains connector bindings", err)
++		}
++		if _, err = tx.Exec(`DROP TABLE connector_credentials; DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
+ 			t.Fatal(err)
+ 		}
+ 		if err = tx.Commit(); err != nil {
+--- a/tools/packagedsmoke/upgrade_test.go
++++ b/tools/packagedsmoke/upgrade_test.go
+@@ -32,6 +32,8 @@
+ // This reconstructs the supported add-only jobs4 schema, with other components
+ // current. It proves packaged migration composition, not old-binary compatibility,
+ // container mounts, or disaster Restore (which deliberately replaces identity).
++const jobsFourFixtureBaseVersion = 6
++
+ func TestPackagedUpgradeSmoke(t *testing.T) {
+ 	started := time.Now()
+ 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+@@ -144,7 +146,7 @@
+ 		t.Fatal("stopped fixture did not close")
+ 	}
+ 	before := readUpgradeState(t, ctx, source)
+-	if before.version != 2 || before.metadata["schema:jobs"] != "4" || before.counts["jobs"] != 1 || before.counts["job_history"] != 2 || before.counts["job_checkpoints"] != 1 || before.counts["inbox_messages"] != 1 || before.counts["receipts"] < 8 {
++	if before.version != jobsFourFixtureBaseVersion || before.metadata["schema:jobs"] != "4" || before.counts["jobs"] != 1 || before.counts["job_history"] != 2 || before.counts["job_checkpoints"] != 1 || before.counts["inbox_messages"] != 1 || before.counts["receipts"] < 8 {
+ 		t.Fatal("upgrade fixture lacks truthful retained state")
+ 	}
+ 	for _, table := range []string{"review_operations", "review_execution_attempts", "review_execution_reservations", "review_source_refreshes", "review_checkpoint_publications"} {
+@@ -362,7 +364,7 @@
+ 	t.Helper()
+ 	expected := maps.Clone(before.metadata)
+ 	expected["schema:jobs"] = "6"
+-	if before.version != 2 || after.version != 2 || !reflect.DeepEqual(expected, after.metadata) {
++	if before.version != jobsFourFixtureBaseVersion || after.version != jobsFourFixtureBaseVersion || !reflect.DeepEqual(expected, after.metadata) {
+ 		t.Fatal("upgrade changed undeclared metadata/base")
+ 	}
+ 	added := []string{"worker_pause_state", "worker_pause_history", "notes", "note_revisions"}
