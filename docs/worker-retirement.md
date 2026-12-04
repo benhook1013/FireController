@@ -4,7 +4,7 @@ Retirement removes a worker from ordinary active lists and new coordination targ
 
 ## Clear unfinished work first
 
-Preview reports exact totals and up to twenty IDs for unfinished assigned jobs, pending notes attached directly to the worker or to its assigned jobs, and unacknowledged incoming messages. Reassign or complete jobs, move/consume/dismiss notes and explicitly acknowledge messages first. Retirement performs none of that cleanup automatically. Refresh the preview after each cleanup batch and repeat until `can_retire` is true.
+Preview reports exact totals and up to twenty IDs for unfinished assigned jobs, pending notes attached directly to the worker or to its assigned jobs, and unacknowledged incoming messages. Reassign or complete jobs, move/consume/dismiss notes and explicitly acknowledge messages first. The listed messages can include Controller notices, which the default inbox and by-ID message reads omit. Use `X-FC-Inbox-Origin: controller-v1` on those reads and check for `origin_kind: "controller"`; then use the usual acknowledgement operation. Retirement performs none of that cleanup automatically. Refresh the preview after each cleanup batch and repeat until `can_retire` is true.
 
 The mutation rechecks blockers in the same transaction as retirement. Concurrent job assignment, reopened work, pending-note targeting and message delivery either prevent retirement or are rejected after it. New message sends also require an active sender. Historical references and exact prior receipt replay remain valid.
 

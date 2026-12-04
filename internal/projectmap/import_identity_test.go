@@ -1,0 +1,576 @@
+package projectmap_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"reflect"
+	"testing"
+
+	"github.com/benhook1013/FireController/internal/projectmap"
+)
+
+func TestMapImportIdentitySurvivesOmissionAndMigration(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	omitted := doc.Entries[0]
+	omitted.SourceKey = "omitted-track"
+	omitted.Entry.Title = "Previously imported track"
+	doc.Entries = append(doc.Entries, omitted)
+	f.applyImport(f.previewImport(doc), "identity-first")
+	original := f.importRecord(1)
+	latestDoc := doc
+	latestDoc.Entries = latestDoc.Entries[:1]
+	latestDoc.Source.Snapshot = "only-first-track"
+	f.applyImport(f.previewImport(latestDoc), "identity-second")
+
+	// Reconstruct the exact additive predecessor layout; approved history
+	// and live mappings are not rewritten by this fixture conversion.
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	var retained string
+	if err := f.store.DB().QueryRow(`SELECT entry_id FROM project_map_import_identities WHERE item_key=?`, omitted.SourceKey).Scan(&retained); err != nil || retained != original.Mappings[1].EntryID {
+		t.Fatalf("historical identity lost during upgrade: %q %v", retained, err)
+	}
+	// A genuinely new item remains creatable even after a source has history.
+	newItem := omitted
+	newItem.SourceKey = "new-track"
+	withNew := latestDoc
+	withNew.Entries = append(append([]projectmap.ImportItem(nil), latestDoc.Entries...), newItem)
+	withNew.Source.Snapshot = "new-track-added"
+	if receipt := f.applyImport(f.previewImport(withNew), "identity-new"); receipt.Created != 1 {
+		t.Fatal(receipt)
+	}
+	selected := latestDoc
+	selected.Entries = []projectmap.ImportItem{omitted}
+	selected.Source.Snapshot = "include-omitted-track"
+	ready := f.previewImport(selected)
+	if !ready.Ready || ready.Plan[0].Action != "unchanged" {
+		t.Fatal(ready)
+	}
+	// Simulate an incomplete stored live mapping, not an external request.
+	if _, err := f.store.DB().Exec(`DELETE FROM project_map_import_items WHERE item_key=?`, omitted.SourceKey); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", selected), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "identity-missing-binding", projectmap.ImportApplyRequest{Document: ready.Document, PreviewSHA256: ready.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("missing live mapping was replaced or changed durable state")
+	}
+}
+
+func TestMapImportIdentityMigrationRollsBackOnInvalidHistory(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "identity-fixture")
+	doc.Source.Snapshot = "later"
+	f.applyImport(f.previewImport(doc), "identity-fixture-later")
+	original := f.importState()
+	var retained string
+	if err := f.store.DB().QueryRow(`SELECT record_json FROM project_map_import_history WHERE revision=2`).Scan(&retained); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; UPDATE metadata SET value='3' WHERE key='schema:project_map'; UPDATE project_map_import_history SET record_json='{}' WHERE revision=2`); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	schemaBefore := f.importSchemaState(t)
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("invalid history unexpectedly migrated")
+	}
+	if !reflect.DeepEqual(before, f.importState()) || !reflect.DeepEqual(schemaBefore, f.importSchemaState(t)) {
+		t.Fatal("failed migration changed predecessor schema or data")
+	}
+	if _, err := f.store.DB().Exec(`UPDATE project_map_import_history SET record_json=? WHERE revision=2`, retained); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("repaired predecessor did not migrate", err)
+	}
+	if !reflect.DeepEqual(original, f.importState()) {
+		t.Fatal("retried migration did not reconstruct the exact inventory")
+	}
+}
+
+func TestMapImportOmittedBindingMustMatchApprovedRevision(t *testing.T) {
+	f := setup(t)
+	initial := importDocument()
+	omitted := initial.Entries[0]
+	omitted.SourceKey = "omitted-track"
+	omitted.Entry.Title = "Originally approved track"
+	initial.Entries = append(initial.Entries, omitted)
+	f.applyImport(f.previewImport(initial), "approved-pair")
+	approved := f.importRecord(1).Mappings[1]
+	selected := importDocument()
+	selected.Source.Snapshot = "temporarily omitted"
+	f.applyImport(f.previewImport(selected), "omit-approved-track")
+	selected.Source.Snapshot = "return approved track"
+	selected.Entries = []projectmap.ImportItem{omitted}
+	fresh := f.previewImport(selected)
+	if !fresh.Ready || fresh.Plan[0].Action != "unchanged" || fresh.Plan[0].EntryID != approved.EntryID {
+		t.Fatal(fresh)
+	}
+	// Simulate damaged stored metadata after a legitimate manual edit.
+	// Preview and apply may not invent provenance for the opened revision.
+	modified := omitted.Entry
+	modified.Title = "Manually updated track"
+	expect(t, f.replace(approved.EntryID, "manual-rename", approved.EntryRevision, modified), http.StatusOK)
+	selected.Entries[0].Entry = modified
+	conflict := f.previewImport(selected)
+	if conflict.Ready || conflict.Plan[0].Reason != "entry_changed" {
+		t.Fatal(conflict)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_import_items SET entry_revision=? WHERE project_id=? AND source_key=? AND item_key=?`, approved.EntryRevision+1, f.project, selected.Source.Key, omitted.SourceKey); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", selected), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "damaged-binding", projectmap.ImportApplyRequest{Document: fresh.Document, PreviewSHA256: fresh.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("invalid binding changed retained rows, receipts, or events")
+	}
+}
+
+// A predecessor legitimately omitted this item after updating it. Restoring
+// an older catalog pointer with intact foreign keys must not restore approval.
+func TestMapImportOmittedApprovalBackfillRejectsStaleLiveBinding(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	item := doc.Entries[0]
+	item.SourceKey = "omitted-track"
+	item.Entry.Title = "First approved track"
+	doc.Entries = append(doc.Entries, item)
+	f.applyImport(f.previewImport(doc), "approval-first")
+	original := f.importRecord(1).Mappings[1]
+	item.ExpectedRevision = original.EntryRevision
+	item.Entry.Title = "Second approved track"
+	doc.Entries[1] = item
+	doc.Source.Snapshot = "updated"
+	f.applyImport(f.previewImport(doc), "approval-second")
+	latest := f.importRecord(2).Mappings[1]
+	doc.Entries = doc.Entries[:1]
+	doc.Source.Snapshot = "omitted"
+	f.applyImport(f.previewImport(doc), "approval-omission")
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("valid v4 snapshot", err)
+	}
+	setLive := func(m projectmap.ImportMapping) {
+		t.Helper()
+		if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_import_items SET entry_revision=?,source_revision=? WHERE project_id=? AND source_key=? AND item_key=?`, m.EntryRevision, m.SourceRevision, f.project, doc.Source.Key, item.SourceKey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setLive(original)
+	stale := f.importState()
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("migration blessed stale live approval")
+	}
+	if !reflect.DeepEqual(stale, f.importState()) {
+		t.Fatal("failed migration wrote version or inventory rows")
+	}
+	setLive(latest)
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("intact predecessor migration", err)
+	}
+	doc.Source.Snapshot = "returned"
+	item.ExpectedRevision = latest.EntryRevision
+	doc.Entries = []projectmap.ImportItem{item}
+	preview := f.previewImport(doc)
+	if !preview.Ready || preview.Plan[0].EntryID != latest.EntryID || preview.Plan[0].Action != "unchanged" {
+		t.Fatal(preview)
+	}
+	setLive(original)
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "stale-omitted-pointer", projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}), http.StatusServiceUnavailable)
+	if err := f.validate(); err == nil {
+		t.Fatal("snapshot accepted stale live approval")
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("rejected operation changed state")
+	}
+	setLive(latest)
+	if receipt := f.applyImport(preview, "reapproved-track"); receipt.Revision != 4 || receipt.Unchanged != 1 {
+		t.Fatal(receipt)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_import_approvals SET source_revision=? WHERE project_id=? AND source_key=? AND item_key=?`, latest.SourceRevision, f.project, doc.Source.Key, item.SourceKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err == nil {
+		t.Fatal("snapshot accepted stale independent approval")
+	}
+}
+
+func TestMapImportApprovalMigrationRefusesHistoryGap(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	for _, snapshot := range []string{"original", "second", "third"} {
+		doc.Source.Snapshot = snapshot
+		f.applyImport(f.previewImport(doc), snapshot)
+	}
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'; DELETE FROM project_map_import_history WHERE revision=2`); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("gapped v4 source history unexpectedly migrated")
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("migration refusal changed predecessor schema or data")
+	}
+}
+
+func TestMapImportApprovalMigrationChecksPointerAndCapturedContent(t *testing.T) {
+	for _, damage := range []string{"stale-pointer", "unmatched-capture"} {
+		t.Run(damage, func(t *testing.T) {
+			f := setup(t)
+			doc := importDocument()
+			omitted := doc.Entries[0]
+			omitted.SourceKey = "retained-omission"
+			omitted.Entry.Title = "Retained source title"
+			doc.Entries = append(doc.Entries, omitted)
+			f.applyImport(f.previewImport(doc), "approved-initial")
+			first := f.importRecord(1)
+			doc.Entries = doc.Entries[:1]
+			doc.Source.Snapshot = "subsequent omission"
+			f.applyImport(f.previewImport(doc), "approved-next")
+			encode := func(record projectmap.ImportRecord) string {
+				t.Helper()
+				raw, err := json.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(raw)
+			}
+			firstRaw, latestRaw := encode(first), encode(f.importRecord(2))
+			exec := func(q string, args ...any) {
+				t.Helper()
+				if _, err := f.store.DB().ExecContext(t.Context(), q, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			exec(`DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`)
+			switch damage {
+			case "stale-pointer":
+				exec(`UPDATE project_map_import_sources SET revision=1,record_json=? WHERE project_id=? AND source_key=?`, firstRaw, f.project, doc.Source.Key)
+			case "unmatched-capture":
+				first.Document.Entries[1].Entry.Title = "Does not match retained entry history"
+				exec(`UPDATE project_map_import_history SET record_json=? WHERE project_id=? AND source_key=? AND revision=1`, encode(first), f.project, doc.Source.Key)
+			}
+			before := f.importState()
+			if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+				t.Fatal("migration accepted inconsistent predecessor history")
+			}
+			if !reflect.DeepEqual(before, f.importState()) {
+				t.Fatal("refusal changed predecessor state or advanced schema")
+			}
+			exec(`UPDATE project_map_import_sources SET revision=2,record_json=? WHERE project_id=? AND source_key=?`, latestRaw, f.project, doc.Source.Key)
+			exec(`UPDATE project_map_import_history SET record_json=? WHERE project_id=? AND source_key=? AND revision=1`, firstRaw, f.project, doc.Source.Key)
+			if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+				t.Fatal("repaired predecessor did not migrate", err)
+			}
+			if err := f.validate(); err != nil {
+				t.Fatal("repaired predecessor snapshot failed", err)
+			}
+		})
+	}
+}
+
+func TestMapImportSnapshotRejectsOmittedItemWithoutCatalog(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	omitted := doc.Entries[0]
+	omitted.SourceKey = "prior-catalog-item"
+	omitted.Entry.Title = "Item retained only in prior source document"
+	doc.Entries = append(doc.Entries, omitted)
+	f.applyImport(f.previewImport(doc), "snapshot-catalog-initial")
+	doc.Entries = doc.Entries[:1]
+	doc.Source.Snapshot = "approved omission"
+	f.applyImport(f.previewImport(doc), "snapshot-catalog-omission")
+	if err := f.validate(); err != nil {
+		t.Fatal("valid omitted-item inventory rejected", err)
+	}
+	// Backup inventory calls this validator before recovered state can be used.
+	// Model a damaged archived database, without exercising any live mutation.
+	for _, table := range []string{"project_map_import_approvals", "project_map_import_items", "project_map_import_identities"} {
+		if _, err := f.store.DB().ExecContext(t.Context(), "DELETE FROM "+table+" WHERE project_id=? AND source_key=? AND item_key=?", f.project, doc.Source.Key, omitted.SourceKey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := f.importState()
+	if err := f.validate(); err == nil {
+		t.Fatal("backup validation accepted missing historical-item catalog")
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("snapshot validation modified the damaged inventory")
+	}
+}
+
+func TestMapImportApprovalMigrationRefusesInvalidRetainedDocumentAndBinding(t *testing.T) {
+	for _, damage := range []string{"duplicate-document", "foreign-repository", "foreign-worker"} {
+		t.Run(damage, func(t *testing.T) {
+			f := setup(t)
+			doc := importDocument()
+			f.applyImport(f.previewImport(doc), "valid-initial")
+			first := f.importRecord(1)
+			doc.Source.Snapshot = "different provenance only"
+			f.applyImport(f.previewImport(doc), "valid-later")
+			latest := f.importRecord(2)
+			if latest.Mappings[0].EntryRevision != first.Mappings[0].EntryRevision {
+				t.Fatal("expected a provenance-only source revision")
+			}
+			selected := f.worker
+			f.worker = ""
+			w := f.call("POST", "/api/v1/projects/"+f.other+"/workers", f.admin, "foreign-worker", map[string]string{"name": "other"})
+			f.worker = selected
+			expect(t, w, 200)
+			var foreign struct{ ID string }
+			decode(t, w, &foreign)
+			writeLatest := func(record projectmap.ImportRecord) {
+				t.Helper()
+				raw, err := json.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, q := range []struct {
+					query string
+					args  []any
+				}{
+					{`UPDATE project_map_import_history SET record_json=?,worker_id=? WHERE project_id=? AND source_key=? AND revision=2`, []any{string(raw), record.WorkerID, f.project, doc.Source.Key}},
+					{`UPDATE project_map_import_sources SET record_json=? WHERE project_id=? AND source_key=?`, []any{string(raw), f.project, doc.Source.Key}},
+				} {
+					result, err := f.store.DB().ExecContext(t.Context(), q.query, q.args...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if n, err := result.RowsAffected(); err != nil || n != 1 {
+						t.Fatalf("fixture changed %d rows: %v", n, err)
+					}
+				}
+			}
+			if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+				t.Fatal(err)
+			}
+			corrupt := latest
+			switch damage {
+			case "duplicate-document":
+				corrupt.Document = first.Document
+			case "foreign-repository":
+				corrupt.Document.Source.RepositoryID = 2
+			case "foreign-worker":
+				corrupt.WorkerID = foreign.ID
+			}
+			writeLatest(corrupt)
+			before := f.importState()
+			if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+				t.Fatal("migration accepted invalid retained history")
+			}
+			if !reflect.DeepEqual(before, f.importState()) {
+				t.Fatal("migration failure changed predecessor data")
+			}
+			writeLatest(latest)
+			if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+				t.Fatal("valid predecessor refused", err)
+			}
+			if err := f.validate(); err != nil {
+				t.Fatal("restored predecessor snapshot failed", err)
+			}
+		})
+	}
+}
+
+// v6 derives an independent witness from the original first appearance, not
+// the latest source document or live catalog. Retention never changes it.
+func TestMapImportMembershipBackfillAndMissingCatalog(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	omitted := doc.Entries[0]
+	omitted.SourceKey = "omitted-track"
+	doc.Entries = append(doc.Entries, omitted)
+	f.applyImport(f.previewImport(doc), "membership-first")
+	initial := f.importRecord(1).Mappings[1]
+	doc.Entries = doc.Entries[:1]
+	doc.Source.Snapshot = "omitted-from-current"
+	f.applyImport(f.previewImport(doc), "membership-second")
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; UPDATE metadata SET value='5' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	if err := f.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	after := f.importState()
+	delete(before, "metadata")
+	delete(after, "metadata")
+	delete(after, "project_map_import_membership")
+	delete(after, "project_map_import_approval_history")
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("v6 rewrote predecessor rows")
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	var revision int64
+	if err := f.store.DB().QueryRow(`SELECT entry_id,source_revision FROM project_map_import_membership WHERE project_id=? AND source_key=? AND item_key=?`, f.project, doc.Source.Key, omitted.SourceKey).Scan(&id, &revision); err != nil || id != initial.EntryID || revision != 1 {
+		t.Fatalf("incorrect first membership %q/%d: %v", id, revision, err)
+	}
+
+	selected := doc
+	selected.Source.Snapshot = "returning"
+	selected.Entries = []projectmap.ImportItem{omitted}
+	ready := f.previewImport(selected)
+	if !ready.Ready || ready.Plan[0].EntryID != initial.EntryID {
+		t.Fatal(ready)
+	}
+	for _, table := range []string{"project_map_import_items", "project_map_import_approvals", "project_map_import_identities"} {
+		if _, err := f.store.DB().Exec(`DELETE FROM `+table+` WHERE project_id=? AND source_key=? AND item_key=?`, f.project, doc.Source.Key, omitted.SourceKey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", selected), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "missing-catalog", projectmap.ImportApplyRequest{Document: ready.Document, PreviewSHA256: ready.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(state, f.importState()) {
+		t.Fatal("returning item changed durable state")
+	}
+	if err := f.validate(); err == nil {
+		t.Fatal("snapshot accepted incomplete catalogs")
+	}
+
+	selected.Entries[0].SourceKey = "genuinely-new-track"
+	selected.Source.Snapshot = "genuinely-new"
+	if receipt := f.applyImport(f.previewImport(selected), "genuinely-new"); receipt.Created != 1 {
+		t.Fatal(receipt)
+	}
+}
+
+func TestMapImportMembershipRefusesMissingSourceProofDuringUpgrade(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "first")
+	doc.Source.Snapshot = "retained-revision-two"
+	f.applyImport(f.previewImport(doc), "second")
+	if _, err := f.store.DB().Exec(`UPDATE project_map_import_membership SET source_revision=2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err == nil {
+		t.Fatal("accepted a retained but non-first witness")
+	}
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership;
+		UPDATE metadata SET value='5' WHERE key='schema:project_map';
+		DELETE FROM project_map_import_items;`); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("upgraded a database with inconsistent retained catalog")
+	}
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("failed upgrade changed the predecessor database")
+	}
+}
+
+func TestMapImportApprovalHistoryMigrationKeepsExactApprovals(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	item := doc.Entries[0]
+	item.SourceKey = "returning-track"
+	item.Entry.Title = "Original approved title"
+	doc.Entries = append(doc.Entries, item)
+	f.applyImport(f.previewImport(doc), "approval-history-first")
+	old := f.importRecord(1).Mappings[1]
+	item.ExpectedRevision = old.EntryRevision
+	item.Entry.Title = "Updated approved title"
+	doc.Entries[1] = item
+	doc.Source.Snapshot = "approved update"
+	f.applyImport(f.previewImport(doc), "approval-history-update")
+	approved := f.importRecord(2).Mappings[1]
+	doc.Entries = doc.Entries[:1]
+	doc.Source.Snapshot = "omitted from latest import"
+	f.applyImport(f.previewImport(doc), "approval-history-omission")
+
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_approval_history; UPDATE metadata SET value='6' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	if err := f.validate(); err != nil {
+		t.Fatal("canonical v6 predecessor refused", err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("v6 migration must not reinsert existing membership", err)
+	}
+	after := f.importState()
+	delete(before, "metadata")
+	delete(after, "metadata")
+	delete(after, "project_map_import_approval_history")
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("migration rewrote predecessor history or inventory")
+	}
+	for _, want := range []projectmap.ImportMapping{old, approved} {
+		var id string
+		var revision int64
+		err := f.store.DB().QueryRow(`SELECT entry_id,entry_revision FROM project_map_import_approval_history WHERE project_id=? AND source_key=? AND item_key=? AND source_revision=?`, f.project, doc.Source.Key, item.SourceKey, want.SourceRevision).Scan(&id, &revision)
+		if err != nil || id != want.EntryID || revision != want.EntryRevision {
+			t.Fatalf("source revision %d lost its precise approval: %q/%d, %v", want.SourceRevision, id, revision, err)
+		}
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("exact projected v7 history rejected", err)
+	}
+
+	item.ExpectedRevision = approved.EntryRevision
+	doc.Entries = []projectmap.ImportItem{item}
+	doc.Source.Snapshot = "returning with current approval"
+	preview := f.previewImport(doc)
+	if !preview.Ready || preview.Plan[0].Action != "unchanged" || preview.Plan[0].EntryID != approved.EntryID {
+		t.Fatal(preview)
+	}
+	if receipt := f.applyImport(preview, "approval-history-return"); receipt.Revision != 4 || receipt.Unchanged != 1 {
+		t.Fatal(receipt)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("new transactional projection did not match source history", err)
+	}
+}
+
+func TestMappedImportRequiresExactCurrentImmutableState(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "mapped-current-original")
+	binding := f.importRecord(1).Mappings[0]
+	doc.Entries[0].Entry.Title = "A valid manual title"
+	expect(t, f.replace(binding.EntryID, "mapped-current-manual", binding.EntryRevision, doc.Entries[0].Entry), http.StatusOK)
+	doc.Entries[0].ExpectedRevision = binding.EntryRevision + 1
+	doc.Source.Snapshot = "capture manual revision"
+	preview := f.previewImport(doc)
+	if !preview.Ready || preview.Plan[0].Action != "unchanged" {
+		t.Fatal(preview)
+	}
+	_, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_entry_history SET state_json=json_set(state_json,'$.title','Other retained title') WHERE project_id=? AND entry_id=? AND revision=?`, f.project, binding.EntryID, doc.Entries[0].ExpectedRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "mapped-current-invalid", projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("corrupt history changed the import inventory")
+	}
+}
