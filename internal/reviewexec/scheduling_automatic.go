@@ -835,7 +835,7 @@ func (e *Engine) generateAutomaticProject(ctx context.Context, project, channel 
 		if resultErr != nil {
 			outcome = "error"
 			reason = automaticPlanErrorReason(resultErr)
-			slog.WarnContext(ctx, "automatic review planning failed", "project_id", project, "channel", channel, "stage", stage, "reason", reason, "candidate_count", len(trace.candidates), "elapsed_ms", time.Since(started).Milliseconds())
+			slog.WarnContext(ctx, "automatic review planning failed", "project_id", project, "channel", channel, "stage", stage, "reason", reason, "candidate_phase", "preflight", "candidate_count", len(trace.candidates), "elapsed_ms", time.Since(started).Milliseconds())
 		}
 		// A busy writer must not turn an idle scheduler pass into a work-stopping wait.
 		telemetryCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
@@ -874,7 +874,10 @@ func (e *Engine) acceptAutomaticProjectWithEnqueue(ctx context.Context, project,
 	worked := false
 	var requeued string
 	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		current, err := e.planAutomaticProject(ctx, tx, project, channel, readers)
+		// Admission rechecks a separate snapshot. Only preflight candidates
+		// belong in the retained automatic-plan decision.
+		writerPlanContext := context.WithValue(ctx, decisionTraceKey{}, &decisionTrace{})
+		current, err := e.planAutomaticProject(writerPlanContext, tx, project, channel, readers)
 		if err != nil || current == nil {
 			return err
 		}

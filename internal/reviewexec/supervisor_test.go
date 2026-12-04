@@ -1609,3 +1609,51 @@ func TestPendingPullPauseDoesNotStopIndependentCandidate(t *testing.T) {
 		t.Fatal("independent candidate did not reach its single local preparation")
 	}
 }
+
+func TestMalformedFrontFrameIsProjectLocalButFailedQueryIsNot(t *testing.T) {
+	f := selectionFixtureWithQueue(t, []int64{2, 4})
+	ctx := t.Context()
+	admissionSQL(t, f, `INSERT INTO review_front_frames(project_id,channel,repository_id,configuration_revision,checked_at,source_observed_at,complete,source_reason,prefix_json) VALUES(?, 'hosted', 1, 1, '2026-01-01T00:00:00Z', '', 0, 'source_unavailable', 'not-json')`, attemptProject)
+	_, _, err := readFrontFrame(ctx, f.store.DB(), attemptProject, "hosted")
+	attemptCode(t, err, "storage_unavailable")
+	if !automaticProjectRefused(err) {
+		t.Fatalf("malformed retained data would stop the project scan: %v", err)
+	}
+	admissionSQL(t, f, `ALTER TABLE review_front_frames RENAME TO review_front_frame_fixture_failure`)
+	_, _, err = readFrontFrame(ctx, f.store.DB(), attemptProject, "hosted")
+	if err == nil || automaticProjectRefused(err) {
+		t.Fatalf("shared SQL failure masked as a project-local refusal: %v", err)
+	}
+}
+
+func TestAutomaticWriterDoesNotOverwritePreflightCandidates(t *testing.T) {
+	f := selectionFixtureWithQueue(t, []int64{2, 4})
+	zero, enabled := int64(0), true
+	if _, err := f.e.ConfigureScheduling(t.Context(), selectionScope(t, f, attemptProject, f.writer, "write"), "enable-trace-isolation", SchedulingRequest{ExpectedRevision: &zero, AutomaticHosted: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	trace := &decisionTrace{}
+	ctx := context.WithValue(t.Context(), decisionTraceKey{}, trace)
+	readers := map[string]TargetReader{"test-capability": &refreshTestReader{}}
+	var plan *automaticProjectPlan
+	if err := f.e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		plan, err = f.e.planAutomaticProject(ctx, tx, attemptProject, "hosted", readers)
+		return err
+	}); err != nil || plan == nil || len(trace.candidates) != 2 {
+		t.Fatalf("initial automatic plan invalid: plan=%v trace=%+v err=%v", plan, trace, err)
+	}
+	initial := encoded(SelectionDecision{Candidates: trace.candidates, Reason: trace.reason})
+	revision := int64(1)
+	config := Configuration{ExpectedRevision: &revision, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{42}, Channels: []string{"cli", "hosted"}}
+	if _, err := f.e.Configure(ctx, f.scope(t, attemptProject, f.admin, true), "switch-automatic-plan-queue", config); err != nil {
+		t.Fatal(err)
+	}
+	worked, err := f.e.acceptAutomaticProject(ctx, attemptProject, "hosted", readers, plan)
+	if worked || err != nil {
+		t.Fatalf("writer accepted a changed basis: worked=%v err=%v", worked, err)
+	}
+	if got := encoded(SelectionDecision{Candidates: trace.candidates, Reason: trace.reason}); got != initial {
+		t.Fatalf("preflight evidence was mixed with the writer snapshot: before=%s after=%s", initial, got)
+	}
+}

@@ -179,26 +179,26 @@ func readFrontFrame(ctx context.Context, q EvidenceQuery, project, channel strin
 	}
 	// Guarded NULLs are malformed project data, not query/transaction failures.
 	if !repository.Valid || !configuration.Valid || !checked.Valid || !observed.Valid || !complete.Valid || !reason.Valid || !body.Valid || complete.Int64 < 0 || complete.Int64 > 1 || strictjson.Decode([]byte(body.String), &f.prefix) != nil {
-		return f, false, runUnavailable()
+		return f, false, &automaticProjectStateError{runUnavailable()}
 	}
 	f.repository, f.configuration = repository.Int64, configuration.Int64
 	f.checkedAt, f.observedAt, f.sourceReason = checked.String, observed.String, reason.String
 	f.complete = complete.Int64 == 1
 	canonical, err := json.Marshal(f.prefix)
 	if err != nil || !bytes.Equal(canonical, []byte(body.String)) {
-		return f, false, runUnavailable()
+		return f, false, &automaticProjectStateError{runUnavailable()}
 	}
 	var configBody sql.NullString
 	err = q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(body_json)='text' AND length(CAST(body_json AS BLOB))<=16384 THEN body_json END FROM review_execution_config WHERE project_id=? AND revision=?`, project, f.configuration).Scan(&configBody)
 	if errors.Is(err, sql.ErrNoRows) {
-		return f, false, runUnavailable()
+		return f, false, &automaticProjectStateError{runUnavailable()}
 	}
 	if err != nil {
 		return f, false, err
 	}
 	var c Configuration
 	if !configBody.Valid || strictjson.Decode([]byte(configBody.String), &c) != nil || !validFrontFrame(f, c, channel) {
-		return f, false, runUnavailable()
+		return f, false, &automaticProjectStateError{runUnavailable()}
 	}
 	return f, true, nil
 }
