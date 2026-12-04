@@ -236,7 +236,7 @@ func TestRemoteConnectorSDKCatalogBindingAndNativeReplay(t *testing.T) {
 		return connect(t, adapter(t, profiles(t, map[string]profile.Context{"chosen": ctx}, credFile), "chosen"), "")
 	}
 	bound := stdio(f.project, f.sender)
-	if !reflect.DeepEqual(remoteToolCatalog(t, remote), remoteToolCatalog(t, bound)) {
+	if !reflect.DeepEqual(withoutActingWorker(t, remoteToolCatalog(t, remote)), withoutActingWorker(t, remoteToolCatalog(t, bound))) {
 		t.Fatal("Streamable HTTP and stdio catalogs differ")
 	}
 	var identity profile.Context
@@ -416,4 +416,32 @@ func TestRemoteConnectorWaitDowngradeCancellationAndUncertainReplay(t *testing.T
 	if err := f.store.DB().QueryRow(`SELECT count(*) FROM jobs WHERE project_id=? AND title=? AND worker_id=?`, f.project, "Synthetic lost response", f.sender).Scan(&count); err != nil || count != 1 {
 		t.Fatalf("guarded replay duplicated or lost the job: %d %v", count, err)
 	}
+}
+
+// withoutActingWorker removes what only remote catalogs add: the optional
+// as_worker selector and connector_projects.
+func withoutActingWorker(t *testing.T, catalog []*mcp.Tool) []string {
+	t.Helper()
+	var out []string
+	for _, tool := range catalog {
+		if tool.Name == "connector_projects" {
+			continue
+		}
+		raw, err := json.Marshal(tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var value map[string]any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			t.Fatal(err)
+		}
+		if schema, ok := value["inputSchema"].(map[string]any); ok {
+			if properties, ok := schema["properties"].(map[string]any); ok {
+				delete(properties, "as_worker")
+			}
+		}
+		raw, _ = json.Marshal(value)
+		out = append(out, string(raw))
+	}
+	return out
 }

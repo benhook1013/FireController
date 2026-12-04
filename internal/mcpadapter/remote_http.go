@@ -95,22 +95,17 @@ func NewRemoteHandler(lifetime context.Context, store *core.Store, c RemoteConfi
 		store: store, destination: "http://" + address,
 		pool: client.NewTransportPool(), waits: make(chan struct{}, remoteWaits),
 	}
-	// One catalog per shape: [multiProject][multiWorker].
-	servers := [2][2]*mcp.Server{
-		{toolServer(profile.Binding{}, remote), connectorToolServer(profile.Binding{}, remote, false, true)},
-		{connectorToolServer(profile.Binding{}, remote, true, false), connectorToolServer(profile.Binding{}, remote, true, true)},
-	}
-	index := func(on bool) int {
-		if on {
-			return 1
-		}
-		return 0
-	}
+	// Remote catalogs always offer as_worker: hosted clients such as ChatGPT
+	// cache a connector's tool schemas, so a grant later widened to several
+	// workers must not depend on rediscovery. It is required only when the
+	// selected project's binding has several workers.
+	single := connectorToolServer(profile.Binding{}, remote, false, true)
+	multiServer := connectorToolServer(profile.Binding{}, remote, true, true)
 	streamable := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-		if request, ok := r.Context().Value(connectorRequestKey{}).(*connectorRequest); ok {
-			return servers[index(request.access.MultiProject)][index(request.access.MultiWorker)]
+		if request, ok := r.Context().Value(connectorRequestKey{}).(*connectorRequest); ok && request.access.MultiProject {
+			return multiServer
 		}
-		return servers[0][0]
+		return single
 	}, &mcp.StreamableHTTPOptions{
 		Stateless: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		// The wrapper checks the explicitly configured public Host and Origin.

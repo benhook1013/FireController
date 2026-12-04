@@ -38,7 +38,8 @@ func TestRemoteMultiProjectConnectorSDKScopesDiscoveryAndReplay(t *testing.T) {
 	multi := connectorSDK(t, service, bearer, "2025-11-25")
 	legacyCatalog := remoteToolCatalog(t, single)
 	multiCatalog := remoteToolCatalog(t, multi)
-	if len(multiCatalog) != len(legacyCatalog)+1 {
+	// Both remote catalogs carry connector_projects (for as_worker).
+	if len(multiCatalog) != len(legacyCatalog) {
 		t.Fatalf("scope-aware catalog size %d, legacy %d", len(multiCatalog), len(legacyCatalog))
 	}
 	legacyTools := make(map[string]*mcp.Tool, len(legacyCatalog))
@@ -48,8 +49,8 @@ func TestRemoteMultiProjectConnectorSDKScopesDiscoveryAndReplay(t *testing.T) {
 	for _, tool := range multiCatalog {
 		legacy := legacyTools[tool.Name]
 		if tool.Name == "connector_projects" {
-			if legacy != nil || tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
-				t.Fatal("project discovery should be read-only and multi-project only")
+			if legacy == nil || tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
+				t.Fatal("project discovery should be read-only on every remote catalog")
 			}
 			continue
 		}
