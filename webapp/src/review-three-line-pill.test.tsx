@@ -203,9 +203,9 @@ describe('three-line review state pills', () => {
     expect(html).toContain('No completed round');
     expect(html).not.toContain('>Finished</span>');
     expect(html).not.toContain('review-pill-zero');
-    expect(markup([{ ...partial, finalized: true, retained_undecided: 0, accepted: 3, routed: 2 }])).toContain(
-      '<strong>15/3/2</strong>',
-    );
+    expect(
+      markup([{ ...partial, finalized: true, retained_undecided: 0, accepted: 3, current_accepted: 3, routed: 2 }]),
+    ).toContain('<strong>15/3/2</strong>');
   });
   it('separates an unsettled returned partial result from failed-attempt attention', () => {
     const partial = {
@@ -567,7 +567,8 @@ describe('current finding obligations remain distinct from frozen counts', () =>
         current_pending_fixes: 0,
       };
       const html = markup([corrected]);
-      expect(html).toContain('<strong>3/3/0</strong>');
+      // The round shows the current accepted count; the capture count is a detail.
+      expect(html).toContain('<strong>3/2/0</strong>');
       expect(html).toContain('review-pill-status">Finished</span>');
       expect(html).toContain('2 currently accepted; 0 fixes pending.');
       if (source !== 'github-hosted-observer') expect(html).toContain(`dateTime="${stamp}"`);
@@ -601,10 +602,14 @@ describe('current finding obligations remain distinct from frozen counts', () =>
     expect(reviewRunPillStatus({ ...partial, current_pending_fixes: 1 })).toBe('Fixes pending');
     expect(reviewRunPillStatus({ ...partial, retained_undecided: 1 })).toBe('Needs adjudication');
     expect(reviewRunPillStatus({ ...partial, current_pending_fixes: undefined })).toBe('Reviewed');
-    const fixes = markup([{ ...partial, found: 17, accepted: 13, current_pending_fixes: 13 }], [], {
-      ...progress,
-      fixes_pending: true,
-    });
+    const fixes = markup(
+      [{ ...partial, found: 17, accepted: 13, current_accepted: 13, current_pending_fixes: 13 }],
+      [],
+      {
+        ...progress,
+        fixes_pending: true,
+      },
+    );
     expect(fixes).not.toContain('aria-label="cli current review state"');
     expect(fixes).toContain('review-pill-partial');
     expect(fixes).toContain('<strong>17/13/0</strong><span class="review-pill-status">Fixes pending</span>');

@@ -361,7 +361,16 @@ function partialCLIResult(run: ReviewRunSummary): boolean {
 }
 function visibleReviewCounts(run: ReviewRunSummary) {
   const settled = run.finalized || (partialCLIResult(run) && run.retained_undecided === 0);
-  return { accepted: settled ? run.accepted : ('?' as const), routed: settled ? run.routed : ('?' as const) };
+  // Show the current accepted count: a finding accepted at capture and later
+  // rejected no longer counts. The capture-time count stays in the details.
+  return {
+    accepted: settled ? (run.current_accepted ?? run.accepted) : ('?' as const),
+    routed: settled ? run.routed : ('?' as const),
+  };
+}
+function acceptedChangedText(run: ReviewRunSummary): string | undefined {
+  if (run.current_accepted === undefined || run.current_accepted === run.accepted) return undefined;
+  return `${run.accepted} accepted when this run was captured; ${run.current_accepted} still accepted after later decisions`;
 }
 function partialPendingText(count?: number): string {
   return count === undefined
@@ -397,7 +406,7 @@ function RunPill({ run, snapshot, head }: { run: ReviewRunSummary; snapshot: str
       >
         {reviewRunPillStatus(run)}
       </span>
-      <small>
+      <small title={acceptedChangedText(run)}>
         Accepted: {accepted} · Routed: {routed} · {run.fixed} fixed
         {partial && partialPendingText(run.retained_undecided)}
       </small>
@@ -2293,6 +2302,14 @@ export function ReviewAcceptedCounts({ run }: { run: ReviewRunSummary }) {
     return (
       <span className="review-count review-count-accepted">
         Accepted: <strong>?</strong>
+      </span>
+    );
+  const changed = acceptedChangedText(run);
+  if (changed)
+    // The severity breakdown describes the capture; show the current count.
+    return (
+      <span className="review-count review-count-accepted" title={changed}>
+        Accepted: <strong>{run.current_accepted}</strong>
       </span>
     );
   const counts = run.accepted_severity;

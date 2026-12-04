@@ -216,6 +216,22 @@ describe('per-PR inline retained review history', () => {
     expect(incomplete).toContain('Accepted: <strong>4</strong>');
     expect(incomplete).not.toContain('Major');
   });
+  it('shows the current accepted count after a captured finding is later rejected', () => {
+    const value = {
+      ...run('rejected-later'),
+      found: 1,
+      accepted: 1,
+      current_accepted: 0,
+      current_pending_fixes: 0,
+      accepted_severity: { critical: 0, major: 1, minor: 0, trivial: 0, unknown: 0, complete: true },
+    };
+    const counts = markup(<ReviewAcceptedCounts run={value} />);
+    expect(counts).toContain('Accepted: <strong>0</strong>');
+    expect(counts).toContain('1 accepted when this run was captured; 0 still accepted after later decisions');
+    expect(counts).not.toContain('1/0/0');
+    const unchanged = markup(<ReviewAcceptedCounts run={{ ...value, current_accepted: 1 }} />);
+    expect(unchanged).toContain('Accepted: <strong>1/0/0</strong>');
+  });
   it('withholds interim accepted totals and severity partitions until finalization while preserving found counts', () => {
     const value = {
       ...run('interim'),
