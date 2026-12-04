@@ -196,7 +196,9 @@ func ExtractHostedProcessing(snapshot, baseline HostedPublicationSnapshot, inten
 				return nil, nil
 			}
 			if old.ID == comment.ID {
-				if old.CreatedAt != comment.CreatedAt || !old.UpdatedAt.Before(trigger.CreatedAt) {
+				// A bound pre-POST snapshot can contain an edit stamped in
+				// the same GitHub second as the command.
+				if !old.CreatedAt.Equal(comment.CreatedAt) || old.UpdatedAt.After(trigger.CreatedAt) {
 					return nil, nil
 				}
 				prior = true

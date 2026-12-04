@@ -220,6 +220,7 @@ func TestHostedProcessingAllowsFreshProviderCommentButNotTriggerReplyAlone(t *te
 func TestHostedProcessingAcceptsBoundPrePostBaselineWithinGitHubTriggerSecond(t *testing.T) {
 	s, b, intent, poster, bot, earliest := processingFixture(t)
 	b.ObservedAt = s.IssueComments[0].CreatedAt.Add(250 * time.Millisecond)
+	b.IssueComments[0].UpdatedAt = s.IssueComments[0].CreatedAt
 	got, err := ExtractHostedProcessing(s, b, intent, poster, bot, earliest)
 	if err != nil || got == nil {
 		t.Fatal("second-resolution provider timestamp rejected exact runtime-bound baseline", got, err)
