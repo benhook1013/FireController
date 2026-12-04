@@ -90,7 +90,10 @@ func (j *githubActionsJob) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-const actionsJobsRequestLimit = 10 * time.Second
+// Live attempt-jobs reads for large partial reruns regularly exceeded 10s even
+// with GitHub healthy, so the same PRs timed out every cycle. The caller's
+// aggregate CI deadline still bounds the whole collection.
+const actionsJobsRequestLimit = 25 * time.Second
 
 type actionsBudget struct{ bytes, items, pages int }
 
