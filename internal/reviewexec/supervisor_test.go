@@ -1571,3 +1571,41 @@ func TestSupervisorPendingKeepsFreeParallelSlotAndEndReleasesOnlyAccount(t *test
 	}
 	check(true)
 }
+
+func TestPendingPullPauseDoesNotStopIndependentCandidate(t *testing.T) {
+	f := supervisorFixture(t)
+	f.configure(t, otherAttemptProject, "other-account", 0, false)
+	blocked := f.enqueue(t, attemptProject, "pause-pending-pull", "hosted", 2, 1)
+	healthy := f.enqueue(t, otherAttemptProject, "unrelated-pending-pull", "hosted", 2, 1)
+	admissionSQL(t, f, `UPDATE review_operations SET created_at='2020-01-01T00:00:00Z' WHERE id=?`, blocked.ID)
+	zero, pause := int64(0), true
+	if _, err := f.e.ConfigurePullScheduling(t.Context(), f.scope(t, attemptProject, f.admin, true), "pause-candidate", 2, PullSchedulingRequest{ExpectedRevision: &zero, Paused: &pause, Reason: "Pause only this candidate"}); err != nil {
+		t.Fatal(err)
+	}
+	driver := &controlledDriver{prepare: func(_ context.Context, o Operation, _ Configuration, _ Attempt) (Preparation, error) {
+		if o.ID != healthy.ID {
+			t.Errorf("paused candidate reached preparation: %s", o.ID)
+		}
+		return Preparation{}, sourceHold("fixture_stop")
+	}}
+	drivers := map[string]Driver{"test-capability": driver, "other-account": driver}
+	// Pass the retained read-side batch explicitly to exercise a pause after selection.
+	op1, err := readOperation(t.Context(), f.store.DB(), attemptProject, blocked.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op2, err := readOperation(t.Context(), f.store.DB(), otherAttemptProject, healthy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.processPendingBatch(t.Context(), drivers, func() {}, 0, []Operation{op1, op2}, pendingExhaustion{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readOperationBase(t.Context(), f.store.DB(), attemptProject, blocked.ID)
+	if err != nil || got.State != "queued" || got.Revision != blocked.Revision || got.AttemptID != "" {
+		t.Fatalf("pause consumed the original queued operation: %+v (%v)", got, err)
+	}
+	if driver.prepares.Load() != 1 || driver.calls.Load() != 0 {
+		t.Fatal("independent candidate did not reach its single local preparation")
+	}
+}

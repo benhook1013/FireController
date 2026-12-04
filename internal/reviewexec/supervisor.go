@@ -727,7 +727,7 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 			var failure *core.Error
 			if errors.As(err, &failure) {
 				switch failure.Code {
-				case "review_busy", "review_conflict", "overloaded":
+				case "review_busy", "review_conflict", "overloaded", "pull_scheduling_paused":
 					overloaded = overloaded || failure.Code == "overloaded"
 					continue
 				}
