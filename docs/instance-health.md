@@ -35,7 +35,7 @@ The browser shows a banner on signed-in pages of the home project while a warnin
 
 ## Restore proof
 
-A weekly host timer (`tools/deploy/restore-proof/`) fetches the newest offsite bundle with `fcd backup-fetch`, runs `fcd backup-inspect`, restores it inactive into a scratch directory with `fcd restore`, runs SQLite `integrity_check` and `foreign_key_check` and a few representative reads (jobs, grants, a review), then deletes the scratch copy. It writes a redacted mirror (`version`, `instance_id`, `observed_at`, `state`, `last_success_at`, `last_attempt_at`, `reason`, `bundle_bytes`) that the daemon reads through `--restore-proof-health-file`, the same pattern as offsite health mirrors. It runs at `Nice=19`, idle I/O priority, with memory and CPU caps.
+A weekly host timer (`tools/restore-proof/`) fetches the newest offsite bundle with `fcd backup-fetch`, runs `fcd backup-inspect`, restores it inactive into a scratch directory with `fcd restore`, runs SQLite `integrity_check` and `foreign_key_check` and a few representative reads (jobs, grants, a review), then deletes the scratch copy. It writes a redacted mirror (`version`, `instance_id`, `observed_at`, `state`, `last_success_at`, `last_attempt_at`, `reason`, `bundle_bytes`) that the daemon reads through `--restore-proof-health-file`, the same pattern as offsite health mirrors. It runs at `Nice=19`, idle I/O priority, with memory and CPU caps.
 
 ## Limits
 
