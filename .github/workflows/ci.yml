@@ -169,36 +169,14 @@ jobs:
       - name: Isolate the race build cache
         run: printf 'GOCACHE=%s/firecontroller-go-race\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        id: go
         with:
           go-version-file: go.mod
-          cache: false
-      # Go's build cache is content-addressed, so a restored entry is reused
-      # only for identical inputs; tests still run fresh with -count=1. Shards
-      # restore the newest race build for this Go version and go.sum, and
-      # shard 0 alone saves this revision's build for the next run.
-      - name: Restore the race build cache
-        id: race-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ${{ runner.temp }}/firecontroller-go-race
-            ~/go/pkg/mod
-          key: go-race-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            go-race-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-
+          cache: true
+          cache-dependency-path: go.sum
       # One duration-balanced slice of the suite in one test process: concurrent
       # race processes on a hosted runner push request-deadline tests past their budgets.
       - name: Run fresh race tests
         run: make test-race GO_TEST_SHARDS=12 GO_TEST_SHARD=${{ matrix.shard }} GO_TEST_JOBS=1
-      - name: Save the race build cache
-        if: always() && matrix.shard == 0 && steps.race-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: |
-            ${{ runner.temp }}/firecontroller-go-race
-            ~/go/pkg/mod
-          key: go-race-v1-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
 
   qualification:
     name: Packaged qualification
