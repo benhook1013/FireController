@@ -127,3 +127,24 @@ func TestRetentionReportAcceptsHostedCapturePrune(t *testing.T) {
 		t.Fatal("hosted capture prune report refused")
 	}
 }
+
+// Writer/validator drift guard (outage 4 Dec 2026): whatever a real
+// maintenance pass records must still pass the daemon's startup source
+// validation. Run a pass that reports every optional step, then validate the
+// live source exactly as startup does.
+func TestRetentionPassRecordPassesStartupSourceValidation(t *testing.T) {
+	f := newRestoreFixture(t)
+	ctx := t.Context()
+	cfg := retention.Config{Interval: retention.DefaultInterval, ReviewHistory: retention.DefaultHistory, JobHistory: retention.DefaultHistory, Receipts: retention.DefaultHistory, Diagnostics: retention.DefaultDiagnostics,
+		Captures: func(context.Context, time.Time) (int64, error) { return 3, nil }}
+	report, skipped, err := retention.RunPass(ctx, f.store, cfg, time.Now().UTC())
+	if err != nil || skipped || report.Error != "" || report.Deleted["hosted_capture_files"] != 3 {
+		t.Fatal(report, skipped, err)
+	}
+	if err := ValidateSource(ctx, f.dir); err != nil {
+		t.Fatal("a recorded maintenance pass made the source invalid for startup", err)
+	}
+	if err := StartupGuard(ctx, f.store); err != nil {
+		t.Fatal("a recorded maintenance pass failed the startup guard", err)
+	}
+}
