@@ -53,13 +53,17 @@ func runMigrateCommand(ctx context.Context, args []string, stdout, stderr io.Wri
 	flags.SetOutput(stderr)
 	dataDir := flags.String("data-dir", "", "private data directory to migrate (required)")
 	timeout := flags.Duration("timeout", 10*time.Minute, "maximum migration time")
-	if flags.Parse(args) != nil || flags.NArg() != 0 || strings.TrimSpace(*dataDir) == "" || *timeout <= 0 {
-		diagnostic(stderr, "configuration_invalid", "Use: fcd migrate --data-dir DIR [--timeout DURATION].")
+	domainTimeout := flags.Duration("domain-timeout", 0, "per-domain schema deadline, as at daemon startup; defaults to --timeout")
+	if flags.Parse(args) != nil || flags.NArg() != 0 || strings.TrimSpace(*dataDir) == "" || *timeout <= 0 || *domainTimeout < 0 {
+		diagnostic(stderr, "configuration_invalid", "Use: fcd migrate --data-dir DIR [--timeout DURATION] [--domain-timeout DURATION].")
 		return 2
+	}
+	if *domainTimeout == 0 {
+		*domainTimeout = *timeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	store, err := openGuardedDaemonStore(ctx, *dataDir, core.WithSchemaMigrationTimeout(*timeout))
+	store, err := openGuardedDaemonStore(ctx, *dataDir, core.WithSchemaMigrationTimeout(*domainTimeout))
 	if err != nil {
 		diagnosticError(stderr, err)
 		return 3

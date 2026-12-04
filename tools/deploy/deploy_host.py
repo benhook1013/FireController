@@ -143,15 +143,22 @@ def prune_snapshots(root, keep):
         shutil.rmtree(old)
 
 
+# The controller pod starts with fcd's default per-domain schema deadline
+# (core.DefaultSchemaMigrationTimeout). Rehearse with the same deadline, so a
+# migration too slow to finish at pod startup fails here, before any rollout,
+# instead of leaving a half-migrated database that the old image refuses.
+STARTUP_MIGRATION_TIMEOUT = "30s"
+
+
 def rehearse_migration(fcd, snapshot_path, work_root=WORK):
     """Run `fcd migrate` on a private copy of the snapshot, then delete the copy."""
     work_root.mkdir(mode=0o700, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="fc-migrate-", dir=str(work_root)) as work:
         os.chmod(work, 0o700)
         shutil.copy2(snapshot_path, Path(work) / "firecontroller.sqlite")
-        p = subprocess.run([str(fcd), "migrate", "--data-dir", work, "--timeout", "10m"], capture_output=True, text=True, timeout=660)
+        p = subprocess.run([str(fcd), "migrate", "--data-dir", work, "--timeout", "10m", "--domain-timeout", STARTUP_MIGRATION_TIMEOUT], capture_output=True, text=True, timeout=660)
         if p.returncode != 0:
-            raise DeployError("migration rehearsal failed; live service unchanged: " + p.stderr[-400:])
+            raise DeployError("migration rehearsal failed within the pod's startup deadline; live service unchanged. A slower migration needs its own plan: " + p.stderr[-400:])
         result = json.loads(p.stdout)
         if result.get("state") != "migrated" or result.get("quick_check") != "ok":
             raise DeployError("migration rehearsal reported " + p.stdout[:200])
