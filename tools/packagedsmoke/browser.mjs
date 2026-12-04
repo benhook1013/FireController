@@ -1395,12 +1395,16 @@ try {
   const rejected = {...corrected,findings:[...corrected.findings.slice(0,2),finding('corrected','rejected')]};
   await publishCurrent(5,[rejected]);
   await expect(currentLink().locator('.review-pill-status')).toHaveText('Finished');
-  await expect(currentLink().locator('strong')).toHaveText('3/3/0');
+  // The round shows the current accepted count (one of three was later rejected).
+  await expect(currentLink().locator('strong')).toHaveText('3/2/0');
   await expect(currentLink().locator('time')).toHaveAttribute('datetime',activityStart);
   await expect(currentLink()).toHaveAttribute('title',/2 currently accepted; 0 fixes pending/u);
   await currentLink().click();
   await expect(page.locator('.review-run-summary .review-pill-status')).toHaveText('Finished');
-  await expect(page.locator('.review-run-summary')).toContainText('Accepted: 3 · Routed: 0 · 2 fixed');
+  // One of three captured acceptances was later rejected: the run shows the
+  // current count and keeps the capture-time count in its details.
+  await expect(page.locator('.review-run-summary')).toContainText('Accepted: 2 · Routed: 0 · 2 fixed');
+  await expect(page.locator('.review-run-summary [title="3 accepted when this run was captured; 2 still accepted after later decisions"]').first()).toBeVisible();
   // Pinned old detail must retain its genuine pending obligation.
   // Follow real browser history to the earlier detail without renewing the
   // session via a full document reload or changing the lifecycle counters.
@@ -1415,7 +1419,8 @@ try {
   await expect(zeroLink()).toHaveClass(/review-pill-zero/u);
   await publishCurrent(7,[rejected,{...zero,findings:[finding('new-acceptance','accepted')]}]);
   await expect(zeroLink().locator('.review-pill-status')).toHaveText('Fixes pending');
-  await expect(zeroLink().locator('strong')).toHaveText('1/0/0');
+  // Captured with none accepted; its finding is now accepted, so the round shows one.
+  await expect(zeroLink().locator('strong')).toHaveText('1/1/0');
   await expect(zeroLink()).not.toHaveClass(/review-pill-zero/u);
   checkpoint = 'selected-worker';
   need(await selectedWorker() === config.worker);
