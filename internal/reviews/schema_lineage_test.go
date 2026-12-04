@@ -251,3 +251,49 @@ func TestReviewSchemaLineageUpgradesOriginalCompletedOnlyCounters(t *testing.T) 
 		})
 	}
 }
+
+func TestLegacyVisiblePullsAcceptOrderOnlyEditAfterUpgrade(t *testing.T) {
+	f := lineageFixture(t, "main10")
+	if err := EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	current := func() []int64 {
+		t.Helper()
+		rows, err := f.store.DB().Query(`SELECT p.number FROM review_pulls p
+JOIN review_workspace w USING (project_id,snapshot_id)
+WHERE p.project_id=? AND p.delivery_selected=1 ORDER BY p.position`, f.project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := []int64{}
+		for rows.Next() {
+			var n int64
+			if err := rows.Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, n)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	original := current()
+	if len(original) != 2 {
+		t.Fatal("wrong predecessor fixture", original)
+	}
+	var revision int64
+	if err := f.store.DB().QueryRow(`SELECT revision FROM review_workspace WHERE project_id=?`, f.project).Scan(&revision); err != nil {
+		t.Fatal(err)
+	}
+	wanted := []int64{original[1], original[0]}
+	edit := queueEditRequest(revision, nil, nil)
+	edit.Order = wanted
+	if w := queueEditHTTP(f, edit, "legacy-order-without-reenrollment"); w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if got := current(); !reflect.DeepEqual(got, wanted) {
+		t.Fatal(got, wanted)
+	}
+}
