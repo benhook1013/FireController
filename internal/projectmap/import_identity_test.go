@@ -81,10 +81,11 @@ func TestMapImportIdentityMigrationRollsBackOnInvalidHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := f.importState()
+	schemaBefore := f.importSchemaState(t)
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
 		t.Fatal("invalid history unexpectedly migrated")
 	}
-	if !reflect.DeepEqual(before, f.importState()) {
+	if !reflect.DeepEqual(before, f.importState()) || !reflect.DeepEqual(schemaBefore, f.importSchemaState(t)) {
 		t.Fatal("failed migration changed predecessor schema or data")
 	}
 	if _, err := f.store.DB().Exec(`UPDATE project_map_import_history SET record_json=? WHERE revision=2`, retained); err != nil {

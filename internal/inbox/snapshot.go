@@ -90,6 +90,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	// The feed selects events by a retained recipient, even in Inbox 1.
 	// Recipient-less legacy worker events are intentionally not replayable.
 	query := `SELECT EXISTS(SELECT 1 FROM inbox_conversations c LEFT JOIN inbox_messages r ON r.project_id=c.project_id AND r.id=c.root_message_id WHERE r.id IS NULL OR r.conversation_id<>c.id OR r.reply_to_message_id IS NOT NULL)
+ OR EXISTS(SELECT 1 FROM inbox_recipient_state r WHERE typeof(r.revision)<>'integer' OR r.revision<1)
  OR EXISTS(SELECT 1 FROM inbox_messages m LEFT JOIN inbox_conversations c ON c.project_id=m.project_id AND c.id=m.conversation_id WHERE c.id IS NULL OR NOT EXISTS(SELECT 1 FROM inbox_recipient_state s WHERE s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id)
  OR EXISTS(SELECT 1 FROM inbox_recipient_state s WHERE s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id<>m.recipient_worker_id)
  OR (` + origin + `='worker' AND m.sender_worker_id IS NULL)
@@ -109,7 +110,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
   JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND ` + origin + `='worker'
   AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
-  AND (r.seen IS NOT 1 OR (e.event_type='message.acknowledged' AND r.acknowledged IS NOT 1)))`
+  AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.acknowledged' AND r.acknowledged IS NOT 1)))`
 	var bad bool
 	if err := q.QueryRowContext(ctx, query).Scan(&bad); err != nil || bad {
 		return invalid()
@@ -139,7 +140,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND m.origin_kind='controller'
-  AND (r.seen IS NOT 1 OR (e.event_type='message.acknowledged' AND r.acknowledged IS NOT 1)))
+  AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.acknowledged' AND r.acknowledged IS NOT 1)))
  OR EXISTS(SELECT 1 FROM inbox_messages x JOIN inbox_messages p ON p.project_id=x.project_id AND p.id=x.reply_to_message_id WHERE p.origin_kind='controller')`).Scan(&bad)
 		if err != nil || bad {
 			return invalid()

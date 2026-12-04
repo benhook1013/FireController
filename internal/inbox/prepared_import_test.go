@@ -381,3 +381,22 @@ func TestPreparedMessagePreservesFractionAfterZeroInstant(t *testing.T) {
 		t.Fatal("actual zero instant accepted")
 	}
 }
+
+func TestNewPreparedMessageRejectsInvalidOffsetsWithoutChangingRetainedBytes(t *testing.T) {
+	original := inbox.PreparedMessage{SourceKey: "synthetic", SenderWorkerID: "sender", RecipientWorkerID: "recipient", Body: "fixture", CreatedAt: "2024-02-03T04:05:06.123456789123+13:00"}
+	got, err := inbox.NormalizeNewPreparedMessage(original)
+	if err != nil || got != original {
+		t.Fatal("valid new original changed:", err)
+	}
+	for _, stamp := range []string{"2024-02-03T04:05:06+24:00", "2024-02-03T04:05:06+00:60", "2024-02-03T04:05:06-24:00"} {
+		old := original
+		old.CreatedAt = stamp
+		got, err := inbox.NormalizePreparedMessage(old)
+		if err != nil || got != old {
+			t.Fatalf("legacy original %q changed: %v", stamp, err)
+		}
+		if _, err := inbox.NormalizeNewPreparedMessage(old); err == nil {
+			t.Fatalf("invalid new offset admitted: %q", stamp)
+		}
+	}
+}

@@ -224,3 +224,29 @@ func TestMapPartialUpdateReportsStaleRevisionBeforeMergedBudget(t *testing.T) {
 		t.Fatal("refused patch changed state or mutation effects")
 	}
 }
+
+func TestMapPartialUpdateSizeUsesCanonicalMergedValue(t *testing.T) {
+	f := setup(t)
+	created := f.create("size-fixture", workstream())
+	path := f.base() + "/" + created.ID
+	literal := strings.Repeat("😀", 2000)
+	escaped := strings.Repeat(`\ud83d\ude00`, 2000)
+	body := func(text string, rev int) []byte {
+		return fmt.Appendf(nil, `{"expected_revision":%d,"changes":{"description":"%s","where":"%s","next":"%s"}}`, rev, text, text, text)
+	}
+	first := f.raw("PATCH", path, f.token, "literal", body(literal, 1))
+	expect(t, first, 200)
+	same := f.raw("PATCH", path, f.token, "escaped", body(escaped, 2))
+	expect(t, same, 200)
+	var receipt projectmap.Receipt
+	decode(t, same, &receipt)
+	if receipt.Outcome != "unchanged" || receipt.Revision != 2 {
+		t.Fatal(receipt)
+	}
+	value := strings.Repeat("<", 4096)
+	before := f.counts()
+	expect(t, f.raw("PATCH", path, f.token, "canonical-too-large", body(value, 2)), 400)
+	if !reflect.DeepEqual(before, f.counts()) {
+		t.Fatal("oversized canonical edit mutated state")
+	}
+}

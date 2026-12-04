@@ -14,6 +14,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/server"
 )
 
@@ -104,12 +105,16 @@ func TestControllerOriginProjectionAcrossMessageEventTransports(t *testing.T) {
 }
 
 func TestAssignmentSelectionAcrossMessageEventTransports(t *testing.T) {
-	f, project, sender, recipient, _ := messageSetup(t)
+	f, project, sender, recipient, dispatcher := messageSetup(t)
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
 	cursor := snapshotRequest(t, f, project, recipient)
 	mux := http.NewServeMux()
 	mux.Handle("/", f.handler)
 	server.RegisterMessageStream(mux, f.store, t.Context())
 	server.RegisterProjectStream(mux, f.store, t.Context())
+	jobs.Register(mux, f.store)
 	s := httptest.NewServer(mux)
 	t.Cleanup(s.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
@@ -143,19 +148,28 @@ func TestAssignmentSelectionAcrossMessageEventTransports(t *testing.T) {
 		t.Fatalf("unexpected readiness page: %+v", page)
 	}
 
-	const jobID = "job_assignment_fixture"
-	scope := core.Scope{ProjectID: project, PrincipalID: "service-test"}
-	err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		for _, item := range []struct{ id, worker string }{{"job_unrelated_fixture", sender}, {jobID, recipient}} {
-			if err := core.AppendEvent(ctx, tx, scope, "job.assigned", item.id, 1, map[string]string{"recipient_worker_id": item.worker}); err != nil {
-				return err
-			}
+	create := func(worker, key string) string {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"title": "Fixture assignment", "worker_id": worker})
+		if err != nil {
+			t.Fatal(err)
 		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/projects/"+project+"/jobs", strings.NewReader(string(body)))
+		r.Header.Set("Authorization", "Bearer "+eventClientToken)
+		r.Header.Set("X-FC-Worker", dispatcher)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", key)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		value := require(t, w, http.StatusCreated)
+		id, ok := value["id"].(string)
+		if !ok || id == "" {
+			t.Fatal("assignment receipt lacks a job ID")
+		}
+		return id
 	}
+	create(sender, "assignment-for-other-worker")
+	jobID := create(recipient, "assignment-for-selected-worker")
 
 	assertAssignment := func(page core.EventPage) {
 		t.Helper()

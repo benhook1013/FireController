@@ -79,6 +79,33 @@ func NormalizePreparedMessage(item PreparedMessage) (PreparedMessage, error) {
 	}
 	return item, nil
 }
+
+// NormalizeNewPreparedMessage applies the current wire offset bounds only to
+// newly admitted facts. Retained originals and exact replays keep their old
+// canonical bytes, including timestamp precision beyond nanoseconds.
+func NormalizeNewPreparedMessage(item PreparedMessage) (PreparedMessage, error) {
+	item, err := NormalizePreparedMessage(item)
+	if err != nil {
+		return PreparedMessage{}, err
+	}
+	for _, stamp := range []string{item.CreatedAt, item.SeenAt, item.AcknowledgedAt} {
+		if stamp == "" || strings.HasSuffix(stamp, "Z") {
+			continue
+		}
+		if len(stamp) < 6 {
+			return PreparedMessage{}, preparedMessageInvalid()
+		}
+		offset := stamp[len(stamp)-6:]
+		digit := func(c byte) bool { return c >= '0' && c <= '9' }
+		if offset[0] != '+' && offset[0] != '-' || offset[3] != ':' ||
+			!digit(offset[1]) || !digit(offset[2]) || !digit(offset[4]) || !digit(offset[5]) ||
+			offset[1:3] > "23" || offset[4:6] > "59" {
+			return PreparedMessage{}, preparedMessageInvalid()
+		}
+	}
+	return item, nil
+}
+
 func preparedMessageSelection(project, message, conversation, reply string, item PreparedMessage) error {
 	if !preparedMessageID.MatchString(project) || !preparedMessageID.MatchString(message) || !preparedMessageID.MatchString(conversation) || reply != "" && !preparedMessageID.MatchString(reply) || reply == message || (item.ReplyToSourceKey == "") != (reply == "") {
 		return preparedMessageInvalid()
@@ -255,7 +282,7 @@ func insertPreparedMessage(ctx context.Context, tx *sql.Tx, projectID, messageID
 	if ctx == nil || tx == nil {
 		return preparedMessageInvalid()
 	}
-	item, err := NormalizePreparedMessage(item)
+	item, err := NormalizeNewPreparedMessage(item)
 	if err != nil {
 		return err
 	}

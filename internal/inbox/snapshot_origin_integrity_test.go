@@ -411,3 +411,49 @@ func TestInboxSnapshotRequiresSenderlessControllerHandling(t *testing.T) {
 		})
 	}
 }
+
+func TestInboxSnapshotRequiresPositiveNativeReceiptRevision(t *testing.T) {
+	for _, origin := range []string{"worker", "controller"} {
+		t.Run(origin, func(t *testing.T) {
+			f := setup(t)
+			ctx, db := t.Context(), f.store.DB()
+			var version int
+			if err := db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			var id string
+			if origin == "controller" {
+				id = controllerNotice(t, f, "receipt-revision", f.recipient, "Fixture receipt")
+			} else {
+				id = f.send(f.a, f.clientA, f.sender, f.recipient, "Fixture receipt", "", "").ID
+			}
+			check := func(want bool) {
+				t.Helper()
+				if err := inbox.ValidateSnapshot(ctx, db, version); (err == nil) != want {
+					t.Fatalf("snapshot valid=%t, want %t: %v", err == nil, want, err)
+				}
+			}
+			set := func(revision any) {
+				t.Helper()
+				r, err := db.ExecContext(ctx, "UPDATE inbox_recipient_state SET revision=? WHERE project_id=? AND message_id=? AND worker_id=?", revision, f.a, id, f.recipient)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if n, err := r.RowsAffected(); err != nil || n != 1 {
+					t.Fatalf("receipt mutation: rows=%d err=%v", n, err)
+				}
+			}
+			check(true)
+			set(2.5)
+			check(false)
+			set(1)
+			check(true)
+			decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/seen"), f.clientA, f.recipient, "receipt-revision-seen", map[string]any{}), http.StatusOK, nil)
+			check(true)
+			set(1)
+			check(false)
+			set(2)
+			check(true)
+		})
+	}
+}

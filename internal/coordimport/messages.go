@@ -144,6 +144,9 @@ func admitMessages(ctx context.Context, tx *sql.Tx, project string, batch Batch,
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		} else {
+			if _, err := inbox.NormalizeNewPreparedMessage(item); err != nil {
+				return err
+			}
 			if item.AcknowledgedAt == "" {
 				if err := core.CheckActiveWorker(ctx, tx, project, item.RecipientWorkerID); err != nil {
 					return err
