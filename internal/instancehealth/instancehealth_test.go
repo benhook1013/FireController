@@ -257,7 +257,8 @@ func TestInstanceHealthLifecycle(t *testing.T) {
 	}{
 		{base + "/issues?state=all", f.admin, "", http.StatusOK},
 		{base + "/issues", manager, "", http.StatusOK},
-		{"/api/v1/projects/" + f.other + "/health/issues", outsider, "", http.StatusForbidden},
+		{"/api/v1/projects/" + f.other + "/health/issues", outsider, "", http.StatusOK},
+		{"/api/v1/projects/" + f.other + "/health/settings", outsider, "", http.StatusForbidden},
 		{"/api/v1/projects/" + f.other + "/health/issues", f.admin, "", http.StatusOK},
 	} {
 		if w := f.do(http.MethodGet, c.path, c.token, c.worker, nil); w.Code != c.want {
@@ -265,6 +266,9 @@ func TestInstanceHealthLifecycle(t *testing.T) {
 		}
 	}
 	var list instancehealth.IssueList
+	if w := f.do(http.MethodGet, "/api/v1/projects/"+f.other+"/health/issues", outsider, "", nil); json.Unmarshal(w.Body.Bytes(), &list) != nil || list.Visible || len(list.Issues) != 0 {
+		t.Fatal("caller without access saw issues", w.Body.String())
+	}
 	if w := f.do(http.MethodGet, base+"/issues", manager, "", nil); json.Unmarshal(w.Body.Bytes(), &list) != nil || list.OperationsHomeProjectID != f.home || len(list.Issues) != 1 || list.Issues[0].Kind != "memory_high" {
 		t.Fatal("open list wrong", w.Body.String())
 	}

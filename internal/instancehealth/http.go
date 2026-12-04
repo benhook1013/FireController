@@ -22,6 +22,8 @@ const maxOperators = 16
 
 // IssueList is the list response; home tells a browser whether to show the banner.
 type IssueList struct {
+	// Visible is false, with no issues, for a caller without access.
+	Visible                 bool    `json:"visible"`
 	OperationsHomeProjectID string  `json:"operations_home_project_id,omitempty"`
 	OperatorsConfigured     bool    `json:"operators_configured"`
 	Issues                  []Issue `json:"issues"`
@@ -234,10 +236,16 @@ func listIssues(store *core.Store) http.HandlerFunc {
 		result := IssueList{Issues: []Issue{}}
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			home, err := visible(ctx, tx, scope)
+			var failure *core.Error
+			if errors.As(err, &failure) && failure.Code == "forbidden" {
+				// Browsers ask from every project; a caller without access
+				// learns only that, without an error response.
+				return nil
+			}
 			if err != nil {
 				return err
 			}
-			result.OperationsHomeProjectID = home
+			result.Visible, result.OperationsHomeProjectID = true, home
 			if home != "" {
 				if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM instance_operators WHERE project_id=?)`, home).Scan(&result.OperatorsConfigured); err != nil {
 					return err

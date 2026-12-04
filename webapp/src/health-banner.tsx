@@ -6,7 +6,7 @@ import type { HealthIssue, HealthIssueList } from './api';
 // while a warning or critical issue is open. Callers without access see nothing.
 export function HealthBannerView({ list, projectID }: { list?: HealthIssueList; projectID: string }) {
   const open = list?.issues.filter((issue) => issue.state === 'open') ?? [];
-  if (!list || list.operations_home_project_id !== projectID || open.length === 0) return null;
+  if (!list || !list.visible || list.operations_home_project_id !== projectID || open.length === 0) return null;
   const critical = open.some((issue) => issue.severity === 'critical');
   return (
     <details className={`health-banner health-banner-${critical ? 'critical' : 'warning'}`} role="status">

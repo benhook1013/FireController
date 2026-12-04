@@ -32,6 +32,7 @@ type HealthIssue struct {
 }
 
 type HealthIssueList struct {
+	Visible                 bool          `json:"visible"`
 	OperationsHomeProjectID string        `json:"operations_home_project_id,omitempty"`
 	OperatorsConfigured     bool          `json:"operators_configured"`
 	Issues                  []HealthIssue `json:"issues"`
@@ -76,6 +77,9 @@ func (c *Client) HealthIssues(ctx context.Context, all bool, limit int) (HealthI
 	}
 	if result.Issues == nil {
 		return HealthIssueList{}, invalidResponse()
+	}
+	if !result.Visible {
+		return HealthIssueList{}, fail("forbidden", "Instance health is visible to instance administrators and, in the operations home project, to its operator workers and project managers.", "Use an operator worker or a manager credential of the operations home project.", 403)
 	}
 	for _, issue := range result.Issues {
 		if !validHealthIssue(issue) {

@@ -36,7 +36,7 @@ Deploys keep instance health on without a flag: `tools/deploy/deploy_host.py` en
 
 API routes live under `/api/v1/projects/{project_id}/health/`: `issues`, `issues/{issue_id}`, `issues/{issue_id}/resolve`, `settings` (GET and PUT) and `test-push`; reported worker issues use the route above. Instance administrators may use them from any project. In the operations home project its configured operator workers and its project managers may read and resolve. Only an instance administrator changes settings. CLI: `fc health list|read|resolve|settings|settings-set|test-push`. MCP: `health_issue_report`, `health_issues_list`, `health_issue_read`, `health_issue_resolve`, `health_settings_read`, `health_settings_replace`, `health_test_push`.
 
-The browser shows a banner on signed-in pages of the home project while a warning or critical issue is open, expanding to a plain list.
+The issue list answers `visible: false` with no issues (not 403) to a caller without access, so browsers in other projects get no error. The browser shows a banner on signed-in pages of the home project while a warning or critical issue is open, expanding to a plain list.
 
 ## Restore proof
 

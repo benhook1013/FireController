@@ -720,6 +720,7 @@ export interface HealthIssue {
   detail: string;
 }
 export interface HealthIssueList {
+  visible: boolean;
   operations_home_project_id?: string;
   operators_configured: boolean;
   issues: HealthIssue[];
@@ -728,6 +729,7 @@ function validHealthIssueList(value: unknown): value is HealthIssueList {
   if (!value || typeof value !== 'object') return false;
   const list = value as Record<string, unknown>;
   return (
+    typeof list.visible === 'boolean' &&
     typeof list.operators_configured === 'boolean' &&
     (list.operations_home_project_id === undefined || typeof list.operations_home_project_id === 'string') &&
     Array.isArray(list.issues) &&
