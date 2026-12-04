@@ -127,7 +127,10 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err := ensureIntentRebindingSchema(ctx, store); err != nil {
 		return err
 	}
-	return hostedContinuationSchema(ctx, store)
+	if err := hostedContinuationSchema(ctx, store); err != nil {
+		return err
+	}
+	return hostedCaptureReleaseSchema(ctx, store)
 }
 
 // Execution migration nine rebuilds attempts independently of the comparison

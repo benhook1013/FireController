@@ -148,13 +148,25 @@ func TestInventoryManifestHashPathPrivacyAndCompletenessFailures(t *testing.T) {
 	}
 }
 func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *testing.T) {
-	for _, kind := range []string{"missing_cli", "changed_cli", "changed_ref_bytes", "changed_ref_hash", "hosted_index_disagrees", "foreign_key", "custom_trigger", "obsolete_canonical_trigger"} {
+	for _, kind := range []string{"missing_cli", "changed_cli", "changed_ref_bytes", "changed_ref_hash", "hosted_index_disagrees", "foreign_key", "custom_trigger", "obsolete_canonical_trigger", "released_unfinished_hosted"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newRestoreFixture(t)
 			cli, hosted := bundleNativeReferences(t, f)
-			_ = hosted
 			s := restoreBundle(t, f)
 			switch kind {
+			case "released_unfinished_hosted":
+				// A release may only drop a completed review's superseded poll.
+				mutateBundleSQL(t, s.Path, `INSERT INTO review_hosted_capture_releases(attempt_id,capture_sha256,released_at) SELECT attempt_id,capture_sha256,'2026-12-04T00:00:00Z' FROM review_hosted_observations`)
+				os.Remove(filepath.Join(s.Path, filepath.FromSlash(hosted)))
+				resealBundle(t, s.Path, func(m *Manifest) {
+					var keep []Artifact
+					for _, a := range m.Artifacts {
+						if a.Path != hosted {
+							keep = append(keep, a)
+						}
+					}
+					m.Artifacts = keep
+				})
 			case "missing_cli":
 				os.Remove(filepath.Join(s.Path, filepath.FromSlash(cli)))
 				resealBundle(t, s.Path, func(m *Manifest) {
@@ -667,7 +679,7 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 					statements = append(statements, `ALTER TABLE review_operations DROP COLUMN capability_fingerprint`)
 				}
 			case "review_evidence":
-				statements = []string{`DROP TABLE review_cli_evidence_recovery; DROP TABLE review_activity_evidence`, `DROP INDEX review_evidence_hosted_publication`, `DROP INDEX review_evidence_hosted_run`, `DROP TABLE review_hosted_observations`}
+				statements = []string{`DROP TABLE review_cli_evidence_recovery; DROP TABLE review_activity_evidence`, `DROP INDEX review_evidence_hosted_publication`, `DROP INDEX review_evidence_hosted_run`, `DROP TABLE review_hosted_capture_releases; DELETE FROM metadata WHERE key='schema:review_hosted_capture_releases'`, `DROP TABLE review_hosted_observations`}
 				if test.version == 1 {
 					statements = append(statements, `DROP INDEX review_evidence_operation`)
 				}

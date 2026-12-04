@@ -31,6 +31,9 @@ type Config struct {
 	Receipts      time.Duration
 	Diagnostics   time.Duration
 	PhaseLease    string
+	// Captures, when set, removes retained capture files that are no longer
+	// needed. It runs under the same backup phase lease, never in a dry run.
+	Captures func(context.Context, time.Time) (int64, error)
 }
 
 type Report struct {
@@ -122,6 +125,18 @@ func RunPass(ctx context.Context, store *core.Store, cfg Config, now time.Time) 
 		{"job_history", func() error { return pruneJobHistory(ctx, p, now.Add(-cfg.JobHistory)) }},
 		{"receipts", func() error { return pruneReceipts(ctx, p, now.Add(-cfg.Receipts)) }},
 		{"diagnostics", func() error { return pruneDiagnostics(ctx, p, now.Add(-cfg.Diagnostics)) }},
+	}
+	if !cfg.DryRun && cfg.Captures != nil {
+		steps = append(steps, struct {
+			name string
+			run  func() error
+		}{"hosted_captures", func() error {
+			n, err := cfg.Captures(ctx, now)
+			if n > 0 {
+				p.deleted["hosted_capture_files"] += n
+			}
+			return err
+		}})
 	}
 	if !cfg.DryRun {
 		steps = append(steps, struct {

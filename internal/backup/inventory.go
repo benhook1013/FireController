@@ -238,13 +238,14 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{reviews.ActivityIndexDomain: 1, "review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_queue_membership": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 11, "inbox": 6, "inbox_attention": 2, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1}
+var supportedDomains = map[string]int{reviews.ActivityIndexDomain: 1, reviewexec.HostedCaptureReleaseDomain: 1, "review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_queue_membership": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 11, "inbox": 6, "inbox_attention": 2, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1}
 var tables = map[string]tableVersion{
 	"review_hosted_submission_evidence": {"review_hosted_submission_evidence", 1, "attempt_id project_id head_sha trigger_id submitted_at observed_at"},
 
 	"review_queue_priority":             {"review_queue_priority", 1, "project_id revision pulls_json"},
 	"review_queue_versions":             {"review_queue_membership", 1, "project_id id queue_json"},
 	"review_queue_snapshots":            {"review_queue_membership", 1, "project_id snapshot_id queue_version"},
+	"review_hosted_capture_releases":    {reviewexec.HostedCaptureReleaseDomain, 1, "attempt_id capture_sha256 released_at"},
 	"review_hosted_reply_waits":         {"review_hosted_reply_waits", 1, "operation_id project_id attempt_id pull_number head_sha capability_fingerprint generation state checks next_check_at deadline_at replacement_operation_id outcome updated_at"},
 	"connector_credentials":             {"", 4, "credential_id project_id worker_id"},
 	"oauth_clients":                     {"oauth", 1, "client_id secret_sha256 auth_method client_name redirect_uris_json created_at"},
@@ -796,6 +797,14 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	if versions["review_notifications"] > 0 {
 		if err := validateReviewNotificationSchema(ctx, db); err != nil {
+			return nil, err
+		}
+	}
+	if versions[reviewexec.HostedCaptureReleaseDomain] > 0 {
+		if versions["review_evidence"] < 3 {
+			return nil, invalid()
+		}
+		if err = validateDomainPhysicalSchema(ctx, db, reviewexec.HostedCaptureReleaseSchemaSQL(), reviewexec.HostedCaptureReleaseDomain); err != nil {
 			return nil, err
 		}
 	}
@@ -1466,7 +1475,13 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		}
 	}
 	if versions["review_evidence"] >= 3 {
-		if err = validateObservationReferences(ctx, tx, refs); err != nil {
+		released := map[string]bool{}
+		if versions[reviewexec.HostedCaptureReleaseDomain] > 0 {
+			if released, err = releasedHostedCaptures(ctx, tx); err != nil {
+				return err
+			}
+		}
+		if err = validateObservationReferences(ctx, tx, refs, released); err != nil {
 			return err
 		}
 	}
@@ -1704,6 +1719,12 @@ func reference(refs map[string]Artifact, attempt, captureID, hash string, size i
 	a, ok := refs[path]
 	return ok && size <= limit && a.SHA256 == hash && a.Bytes == size
 }
+
+// releasedReference checks a released capture's identifiers without its bytes.
+func releasedReference(attempt, captureID, hash string, size int64) bool {
+	return attemptID.MatchString(attempt) && digest.MatchString(hash) && captureID == "review_capture_"+hash[:32] && size > 0 && size <= maxHostedCaptureBytes
+}
+
 func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[string]Artifact, version int) error {
 	rows, err := db.QueryContext(ctx, `SELECT id,project_id,attempt_id,operation_id,CASE WHEN length(CAST(body_json AS BLOB))<=2105344 THEN body_json ELSE NULL END,fingerprint FROM review_execution_evidence`)
 	if err != nil {
@@ -1753,7 +1774,46 @@ func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[stri
 	}
 	return nil
 }
-func validateObservationReferences(ctx context.Context, db sqlReader, refs map[string]Artifact) error {
+
+// releasedHostedCaptures lists captures deliberately removed after their review
+// completed. Only a completed attempt's superseded, non-evidence observation
+// may be released; anything else invalidates the snapshot.
+func releasedHostedCaptures(ctx context.Context, db sqlReader) (map[string]bool, error) {
+	var bad bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_capture_releases r
+JOIN review_hosted_observations o ON o.attempt_id=r.attempt_id AND o.capture_sha256=r.capture_sha256
+LEFT JOIN review_execution_attempts a ON a.id=r.attempt_id
+LEFT JOIN review_execution_evidence e ON e.attempt_id=r.attempt_id
+WHERE a.state IS NOT 'completed' OR e.id IS NULL OR o.capture_sha256=json_extract(e.body_json,'$.capture.capture_sha256')
+OR o.position=(SELECT max(position) FROM review_hosted_observations l WHERE l.attempt_id=r.attempt_id))`).Scan(&bad); err != nil {
+		return nil, classifySnapshotCheck(ctx)
+	}
+	if bad {
+		return nil, invalid()
+	}
+	rows, err := db.QueryContext(ctx, `SELECT attempt_id,capture_sha256 FROM review_hosted_capture_releases`)
+	if err != nil {
+		return nil, classifySnapshotCheck(ctx)
+	}
+	defer rows.Close()
+	released := map[string]bool{}
+	for rows.Next() {
+		if len(released) >= maxArtifacts {
+			return nil, invalid()
+		}
+		var attempt, hash string
+		if rows.Scan(&attempt, &hash) != nil || !attemptID.MatchString(attempt) || !digest.MatchString(hash) {
+			return nil, invalid()
+		}
+		released[attempt+"/"+hash] = true
+	}
+	if rows.Err() != nil {
+		return nil, classifySnapshotCheck(ctx)
+	}
+	return released, nil
+}
+
+func validateObservationReferences(ctx context.Context, db sqlReader, refs map[string]Artifact, released map[string]bool) error {
 	rows, err := db.QueryContext(ctx, `SELECT id,project_id,attempt_id,operation_id,position,capture_sha256,capture_bytes,CASE WHEN length(CAST(body_json AS BLOB))<=24576 THEN body_json ELSE NULL END FROM review_hosted_observations`)
 	if err != nil {
 		return invalid()
@@ -1779,7 +1839,7 @@ func validateObservationReferences(ctx context.Context, db sqlReader, refs map[s
 			return invalid()
 		}
 		encoded, e := json.Marshal(observation)
-		if e != nil || string(encoded) != body.String || observation.ID != id || observation.ProjectID != project || observation.AttemptID != attempt || observation.OperationID != operation || observation.Position != position || position < 1 || position > 200 || observation.Input.CaptureSHA256 != hash || observation.Input.CaptureBytes != size || !reference(refs, attempt, observation.Input.CaptureID, hash, size, true) {
+		if e != nil || string(encoded) != body.String || observation.ID != id || observation.ProjectID != project || observation.AttemptID != attempt || observation.OperationID != operation || observation.Position != position || position < 1 || position > 200 || observation.Input.CaptureSHA256 != hash || observation.Input.CaptureBytes != size || !reference(refs, attempt, observation.Input.CaptureID, hash, size, true) && !(released[attempt+"/"+hash] && releasedReference(attempt, observation.Input.CaptureID, hash, size)) {
 			return invalid()
 		}
 	}
@@ -2162,6 +2222,7 @@ var canonicalForeignKeys = map[string][]foreignKey{
 
 	"review_pr_followers":               {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"review_queue_priority":             {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"review_hosted_capture_releases":    {canonicalFK("review_hosted_observations", "attempt_id,capture_sha256", "attempt_id,capture_sha256", "NO ACTION")},
 	"review_hosted_reply_waits":         {canonicalFK("review_operations", "operation_id", "id", "NO ACTION")},
 	"review_scheduling":                 {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 	"review_pull_scheduling":            {canonicalFK("projects", "project_id", "id", "NO ACTION")},
