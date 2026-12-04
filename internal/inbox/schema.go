@@ -163,5 +163,5 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err != nil {
 		return err
 	}
-	return store.EnsureSchema(ctx, "inbox_attention", AttentionSchemaSQL(), []string{AttentionObservationIndexSQL})
+	return store.EnsureSchema(ctx, "inbox_attention", AttentionSchemaSQL(1), []string{AttentionObservationIndexSQL}, attentionRebuildSQL())
 }

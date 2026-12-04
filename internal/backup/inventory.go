@@ -19,6 +19,7 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/historycollect"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/instancehealth"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/opvars"
 	"github.com/benhook1013/FireController/internal/presentation"
@@ -238,7 +239,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{reviews.ActivityIndexDomain: 1, reviewexec.HostedCaptureReleaseDomain: 1, "review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_queue_membership": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 11, "inbox": 6, "inbox_attention": 2, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1}
+var supportedDomains = map[string]int{reviews.ActivityIndexDomain: 1, reviewexec.HostedCaptureReleaseDomain: 1, "review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_queue_membership": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 11, "inbox": 6, "inbox_attention": 3, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1, instancehealth.Domain: 1}
 var tables = map[string]tableVersion{
 	"review_hosted_submission_evidence": {"review_hosted_submission_evidence", 1, "attempt_id project_id head_sha trigger_id submitted_at observed_at"},
 
@@ -251,6 +252,10 @@ var tables = map[string]tableVersion{
 	"oauth_clients":                     {"oauth", 1, "client_id secret_sha256 auth_method client_name redirect_uris_json created_at"},
 	"oauth_grants":                      {"oauth", 1, "id client_id credential_id refresh_sha256 previous_refresh_sha256 rotated_at refresh_expires_at created_at last_used_at revoked"},
 	"oauth_access_tokens":               {"oauth", 1, "token_sha256 grant_id expires_at"},
+	"instance_health_issues":            {instancehealth.Domain, 1, "id kind subject severity state first_seen_at last_seen_at occurrences detail resolved_at resolution_note notified_at reminders last_reminder_at last_push_at clear_pushed_at"},
+	"instance_health_settings":          {instancehealth.Domain, 1, "id operations_home_project_id actor_id updated_at"},
+	"instance_operators":                {instancehealth.Domain, 1, "project_id worker_id"},
+	"instance_boots":                    {instancehealth.Domain, 1, "id instance_id started_at clean_shutdown stopped_at"},
 	"review_scheduling":                 {"review_scheduling", 1, "project_id revision automatic_hosted actor_id worker_id credential_id updated_at"},
 	"review_pull_scheduling":            {"review_scheduling", 1, "project_id pull_number revision paused reason actor_id updated_at"},
 	"review_automatic_selections":       {"review_scheduling", 1, "selection_id project_id scheduling_revision basis_sha256 settled_basis_sha256 pull_number pull_basis_sha256 actor_id worker_id credential_id"},
@@ -788,12 +793,17 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		if versions["inbox"] < 5 {
 			return nil, invalid()
 		}
-		if err = validateDomainPhysicalSchema(ctx, db, inbox.AttentionSchemaSQL(), "inbox_attention"); err != nil {
+		if err = validateDomainPhysicalSchema(ctx, db, inbox.AttentionSchemaSQL(versions["inbox_attention"]), "inbox_attention"); err != nil {
 			return nil, err
 		}
 	}
 	if err = validateInboxAttentionObservationIndex(ctx, db, versions["inbox_attention"]); err != nil {
 		return nil, err
+	}
+	if versions[instancehealth.Domain] > 0 {
+		if err = validateDomainPhysicalSchema(ctx, db, instancehealth.SchemaSQL(), "instance_health_issues", "instance_health_settings", "instance_operators", "instance_boots"); err != nil {
+			return nil, err
+		}
 	}
 	if versions["review_notifications"] > 0 {
 		if err := validateReviewNotificationSchema(ctx, db); err != nil {
@@ -2216,6 +2226,8 @@ func canonicalFK(table, from, to, onDelete string) foreignKey {
 }
 
 var canonicalForeignKeys = map[string][]foreignKey{
+	"instance_health_settings":          {canonicalFK("projects", "operations_home_project_id", "id", "NO ACTION")},
+	"instance_operators":                {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"oauth_grants":                      {canonicalFK("oauth_clients", "client_id", "client_id", "NO ACTION"), canonicalFK("credentials", "credential_id", "id", "NO ACTION")},
 	"oauth_access_tokens":               {canonicalFK("oauth_grants", "grant_id", "id", "NO ACTION")},
 	"review_hosted_submission_evidence": {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_execution_attempts", "attempt_id", "id", "NO ACTION")},

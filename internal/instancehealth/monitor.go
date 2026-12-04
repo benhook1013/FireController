@@ -1,0 +1,461 @@
+package instancehealth
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/benhook1013/FireController/internal/backuphealth"
+	"github.com/benhook1013/FireController/internal/core"
+)
+
+const (
+	Tick                = 5 * time.Minute
+	unknownGrace        = time.Hour
+	backupEscalate      = 24 * time.Hour
+	uncleanResolveAfter = 24 * time.Hour
+	crashLoopWindow     = time.Hour
+	crashLoopCount      = 3
+	stuckAfter          = 2 * time.Hour
+	stuckLimit          = 50
+	diskWarnPercent     = 15
+	diskCriticalPercent = 5
+	memoryWarnPercent   = 85
+	memoryWarnTicks     = 3
+	restoreProofMaxAge  = 8 * 24 * time.Hour
+	keepBoots           = 50
+)
+
+// Config selects the facts the monitor reads. Paths are operator files; the
+// monitor never lists directories or contacts storage providers.
+type Config struct {
+	DataDir          string
+	OffsiteFiles     []string
+	RestoreProofFile string
+	CgroupDir        string
+	LocalBackup      func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error)
+	Pusher           *Pusher
+	Report           func(error)
+	Now              func() time.Time
+}
+
+// Monitor runs the detectors on one goroutine and owns this process's boot record.
+type Monitor struct {
+	store  *core.Store
+	config Config
+	boot   string
+
+	mu           sync.Mutex
+	unknownSince map[string]time.Time
+	memoryHigh   int
+	lastTestPush time.Time
+}
+
+func New(store *core.Store, config Config) *Monitor {
+	if config.Now == nil {
+		config.Now = time.Now
+	}
+	if config.CgroupDir == "" {
+		config.CgroupDir = "/sys/fs/cgroup"
+	}
+	if config.Report == nil {
+		config.Report = func(error) {}
+	}
+	return &Monitor{store: store, config: config, unknownSince: map[string]time.Time{}}
+}
+
+// Boot records this start. A previous boot of this instance that did not
+// shut down cleanly opens or bumps the unclean_restart issue.
+func (m *Monitor) Boot(ctx context.Context) error {
+	id, err := newIssueID()
+	if err != nil {
+		return err
+	}
+	id = "boot_" + strings.TrimPrefix(id, "health_issue_")
+	now := m.config.Now().UTC()
+	instance := m.store.InstanceID()
+	err = m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var previous string
+		var clean bool
+		err := tx.QueryRowContext(ctx, `SELECT started_at,clean_shutdown FROM instance_boots WHERE instance_id=? ORDER BY started_at DESC LIMIT 1`, instance).Scan(&previous, &clean)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO instance_boots(id,instance_id,started_at,clean_shutdown,stopped_at) VALUES(?,?,?,0,'')`, id, instance, stamp(now)); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM instance_boots WHERE id IN (SELECT id FROM instance_boots ORDER BY started_at DESC LIMIT -1 OFFSET ?)`, keepBoots); err != nil {
+			return err
+		}
+		if previous == "" || clean {
+			return nil
+		}
+		// Each unclean boot is known only when its successor starts.
+		var recent int
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT clean_shutdown FROM instance_boots WHERE instance_id=? AND id<>? AND started_at>=? ORDER BY started_at DESC LIMIT 20) WHERE clean_shutdown=0`, instance, id, stamp(now.Add(-crashLoopWindow))).Scan(&recent); err != nil {
+			return err
+		}
+		severity := "warning"
+		if recent >= crashLoopCount {
+			severity = "critical"
+		}
+		detail := fmt.Sprintf("The controller restarted without a clean shutdown; the previous start at %s did not stop cleanly (crash, OOM kill or forced stop).", previous)
+		if recent > 1 {
+			detail += fmt.Sprintf(" %d unclean starts in the last hour.", recent)
+		}
+		return reconcile(ctx, tx, now, []finding{{kind: "unclean_restart", ok: true, problems: []observation{{kind: "unclean_restart", severity: severity, detail: detail, repeat: true}}, resolveAfter: uncleanResolveAfter}})
+	})
+	if err == nil {
+		m.boot = id
+	}
+	return err
+}
+
+// CleanShutdown marks this boot clean after every worker has stopped.
+func (m *Monitor) CleanShutdown(ctx context.Context) error {
+	if m.boot == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE instance_boots SET clean_shutdown=1,stopped_at=? WHERE id=?`, stamp(m.config.Now()), m.boot)
+		return err
+	})
+}
+
+// Run checks once at start and then every Tick until ctx ends.
+func (m *Monitor) Run(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(30 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			if err := m.Check(ctx); err != nil && ctx.Err() == nil {
+				m.config.Report(err)
+			}
+			timer.Reset(Tick)
+		}
+	}()
+	return done
+}
+
+// Check runs every detector once, records the result and sends due pushes.
+func (m *Monitor) Check(ctx context.Context) error {
+	now := m.config.Now().UTC()
+	findings := []finding{m.offsite(now), m.disk(), m.memory()}
+	if m.config.RestoreProofFile != "" {
+		findings = append(findings, m.restoreProof(now))
+	}
+	err := m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		local, err := m.local(ctx, tx, now)
+		if err != nil {
+			return err
+		}
+		stuck, err := stuckOperations(ctx, tx, now)
+		if err != nil {
+			return err
+		}
+		all := append([]finding{local, stuck, {kind: "unclean_restart", ok: true, resolveAfter: uncleanResolveAfter}}, findings...)
+		if err = reconcile(ctx, tx, now, all); err != nil {
+			return err
+		}
+		return pruneResolved(ctx, tx, now)
+	})
+	if err != nil {
+		return err
+	}
+	return m.push(ctx, now)
+}
+
+// backupFinding turns a backuphealth row into a finding. Unknown waits an
+// hour before alerting so a stale reporter itself becomes an issue.
+func (m *Monitor) backupFinding(f *finding, kind, subject string, row backuphealth.Row, now time.Time) {
+	key := kind + ":" + subject
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if row.State != "unknown" {
+		delete(m.unknownSince, key)
+	}
+	switch row.State {
+	case "healthy", "running", "unconfigured":
+	case "failed", "overdue":
+		f.problems = append(f.problems, observation{kind: kind, subject: subject, severity: "warning", escalate: backupEscalate, detail: backupDetail(row)})
+	default:
+		since, seen := m.unknownSince[key]
+		if !seen {
+			m.unknownSince[key], since = now, now
+		}
+		if now.Sub(since) > unknownGrace {
+			f.problems = append(f.problems, observation{kind: kind, subject: subject, severity: "warning", escalate: backupEscalate, detail: backupDetail(row) + fmt.Sprintf(" Status has been unavailable since %s.", stamp(since))})
+		} else {
+			f.keep[subject] = true
+		}
+	}
+}
+
+func backupDetail(row backuphealth.Row) string {
+	detail := "State " + row.State
+	if row.Reason != "" {
+		detail += " (" + row.Reason + ")"
+	}
+	detail += "."
+	if row.LastSuccessAt != "" {
+		detail += " Last good copy " + row.LastSuccessAt + "."
+	} else {
+		detail += " No good copy recorded."
+	}
+	if row.LastAttemptAt != "" {
+		detail += " Last attempt " + row.LastAttemptAt + "."
+	}
+	return detail
+}
+
+func (m *Monitor) local(ctx context.Context, tx *sql.Tx, now time.Time) (finding, error) {
+	f := finding{kind: "backup_local", ok: true, keep: map[string]bool{}}
+	row := backuphealth.Row{State: "unknown", Reason: "status_unavailable"}
+	if m.config.LocalBackup != nil {
+		record, err := m.config.LocalBackup(ctx, tx)
+		if err == nil {
+			row = backuphealth.Local(record, m.store.InstanceID(), now)
+		} else if ctx.Err() != nil {
+			return f, err
+		}
+	}
+	m.backupFinding(&f, "backup_local", "", row, now)
+	return f, nil
+}
+
+func (m *Monitor) offsite(now time.Time) finding {
+	f := finding{kind: "backup_offsite", ok: true, keep: map[string]bool{}}
+	if backuphealth.ValidateFiles(m.config.OffsiteFiles) != nil {
+		return finding{kind: "backup_offsite"}
+	}
+	for i, path := range m.config.OffsiteFiles {
+		row := backuphealth.Unknown()
+		subject := "report " + strconv.Itoa(i+1)
+		if mirror, err := backuphealth.ReadMirror(path); err == nil {
+			row = backuphealth.Offsite(mirror, m.store.InstanceID(), now)
+			subject = mirror.Label
+		}
+		m.backupFinding(&f, "backup_offsite", subject, row, now)
+	}
+	return f
+}
+
+func (m *Monitor) restoreProof(now time.Time) finding {
+	f := finding{kind: "restore_proof", ok: true, keep: map[string]bool{}}
+	proof, err := backuphealth.ReadRestoreProof(m.config.RestoreProofFile)
+	if err != nil || proof.InstanceID != m.store.InstanceID() {
+		f.problems = append(f.problems, observation{kind: "restore_proof", severity: "warning", detail: "No restore proof result is available for this instance; run firecontroller-restore-proof.service on the host."})
+		return f
+	}
+	if proof.State == "failed" {
+		f.problems = append(f.problems, observation{kind: "restore_proof", severity: "critical", detail: fmt.Sprintf("The last restore proof at %s failed (%s). Last success %s.", proof.LastAttemptAt, proof.Reason, orNever(proof.LastSuccessAt))})
+		return f
+	}
+	if success := parse(proof.LastSuccessAt); success.IsZero() || now.Sub(success) > restoreProofMaxAge {
+		f.problems = append(f.problems, observation{kind: "restore_proof", severity: "warning", detail: fmt.Sprintf("Restore proof is overdue: no success for more than 8 days (last success %s).", orNever(proof.LastSuccessAt))})
+	}
+	return f
+}
+
+func orNever(value string) string {
+	if value == "" {
+		return "never"
+	}
+	return value
+}
+
+func (m *Monitor) disk() finding {
+	f := finding{kind: "disk_low"}
+	free, total, err := diskSpace(m.config.DataDir)
+	if err != nil || total == 0 {
+		return f
+	}
+	f.ok = true
+	percent := float64(free) * 100 / float64(total)
+	if percent < diskWarnPercent {
+		severity := "warning"
+		if percent < diskCriticalPercent {
+			severity = "critical"
+		}
+		f.problems = append(f.problems, observation{kind: "disk_low", severity: severity, detail: fmt.Sprintf("Data volume has %.1f%% free (%d MiB of %d MiB).", percent, free>>20, total>>20)})
+	}
+	return f
+}
+
+func (m *Monitor) memory() finding {
+	f := finding{kind: "memory_high", keep: map[string]bool{}}
+	used, limit, err := cgroupMemory(m.config.CgroupDir)
+	if err != nil || limit == 0 {
+		return f
+	}
+	f.ok = true
+	percent := float64(used) * 100 / float64(limit)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if percent <= memoryWarnPercent {
+		m.memoryHigh = 0
+		return f
+	}
+	m.memoryHigh++
+	if m.memoryHigh >= memoryWarnTicks {
+		f.problems = append(f.problems, observation{kind: "memory_high", severity: "warning", detail: fmt.Sprintf("Controller memory working set is %.0f%% of its limit (%d of %d MiB) for %d checks.", percent, used>>20, limit>>20, m.memoryHigh)})
+	} else {
+		f.keep[""] = true
+	}
+	return f
+}
+
+// cgroupMemory reads the cgroup v2 working set: usage minus inactive file
+// cache, which the kernel reclaims before an OOM kill.
+func cgroupMemory(dir string) (uint64, uint64, error) {
+	read := func(name string) (string, error) {
+		body, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || len(body) > 64 {
+			return "", errors.New("unavailable")
+		}
+		return strings.TrimSpace(string(body)), nil
+	}
+	maximum, err := read("memory.max")
+	if err != nil || maximum == "max" {
+		return 0, 0, errors.New("unlimited")
+	}
+	limit, err := strconv.ParseUint(maximum, 10, 64)
+	if err != nil {
+		return 0, 0, err
+	}
+	current, err := read("memory.current")
+	if err != nil {
+		return 0, 0, err
+	}
+	used, err := strconv.ParseUint(current, 10, 64)
+	if err != nil {
+		return 0, 0, err
+	}
+	if stat, err := os.Open(filepath.Join(dir, "memory.stat")); err == nil {
+		scanner := bufio.NewScanner(stat)
+		for lines := 0; scanner.Scan() && lines < 64; lines++ {
+			if value, ok := strings.CutPrefix(scanner.Text(), "inactive_file "); ok {
+				if inactive, err := strconv.ParseUint(value, 10, 64); err == nil && inactive < used {
+					used -= inactive
+				}
+				break
+			}
+		}
+		stat.Close()
+	}
+	return used, limit, nil
+}
+
+// stuckOperations reads only the pending-state index and per-operation keys.
+func stuckOperations(ctx context.Context, tx *sql.Tx, now time.Time) (finding, error) {
+	f := finding{kind: "stuck_review_operation", ok: true}
+	cutoff := now.Add(-stuckAfter)
+	rows, err := tx.QueryContext(ctx, `SELECT o.id,o.pull_number,o.channel,o.state,o.updated_at FROM review_operations o INDEXED BY review_operations_pending
+ WHERE o.state IN ('preparing','posting','active','uncertain') AND o.updated_at<?
+ AND NOT EXISTS(SELECT 1 FROM review_execution_transitions t WHERE t.attempt_id=o.attempt_id AND t.created_at>=?)
+ AND NOT EXISTS(SELECT 1 FROM review_hosted_reply_waits w WHERE w.operation_id=o.id AND w.state='waiting' AND w.deadline_at>?)
+ ORDER BY o.state,o.created_at LIMIT ?`, stamp(cutoff), stamp(cutoff), stamp(now), stuckLimit)
+	if err != nil {
+		return f, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, channel, state, updated string
+		var pull int64
+		if err = rows.Scan(&id, &pull, &channel, &state, &updated); err != nil {
+			return f, err
+		}
+		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", detail: fmt.Sprintf("Review operation for PR #%d (%s) has been %s with no change since %s and no live observer activity.", pull, channel, state, updated)})
+	}
+	return f, rows.Err()
+}
+
+// push sends due critical pushes and clear notices. A failed push leaves
+// last_push_at unchanged so the next tick retries.
+func (m *Monitor) push(ctx context.Context, now time.Time) error {
+	if m.config.Pusher == nil {
+		return nil
+	}
+	type due struct {
+		issue Issue
+		clear bool
+	}
+	var pending []due
+	err := m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+`,clear_pushed_at FROM instance_health_issues
+ WHERE state='open' AND severity='critical' AND (last_push_at='' OR last_push_at<=?)
+ OR state='resolved' AND last_push_at<>'' AND clear_pushed_at='' AND resolved_at>=? LIMIT 20`, stamp(now.Add(-pushRepeatAfter)), stamp(now.Add(-7*24*time.Hour)))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var i Issue
+			var cleared string
+			if err = rows.Scan(&i.ID, &i.Kind, &i.Subject, &i.Severity, &i.State, &i.FirstSeenAt, &i.LastSeenAt, &i.Occurrences, &i.Detail, &i.ResolvedAt, &i.ResolutionNote, &i.NotifiedAt, &i.Reminders, &i.LastReminderAt, &i.LastPushAt, &cleared); err != nil {
+				return err
+			}
+			pending = append(pending, due{i, i.State == "resolved"})
+		}
+		return rows.Err()
+	})
+	if err != nil || len(pending) == 0 {
+		return err
+	}
+	var failed error
+	for _, item := range pending {
+		title, priority, body := "FireController critical: "+item.issue.Name(), "urgent", item.issue.Detail+" Issue "+item.issue.ID+" opened "+item.issue.FirstSeenAt+"."
+		column := "last_push_at"
+		if item.clear {
+			title, priority, body, column = "FireController cleared: "+item.issue.Name(), "default", "Resolved "+item.issue.ResolvedAt+" ("+item.issue.ResolutionNote+"). Issue "+item.issue.ID+".", "clear_pushed_at"
+		}
+		if err := m.config.Pusher.Send(ctx, title, priority, body); err != nil {
+			failed = err
+			continue
+		}
+		at := stamp(m.config.Now())
+		if err := m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE instance_health_issues SET `+column+`=? WHERE id=?`, at, item.issue.ID)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	return failed
+}
+
+// TestPush sends one test notice, at most once a minute.
+func (m *Monitor) TestPush(ctx context.Context) error {
+	if m == nil || m.config.Pusher == nil {
+		return core.Fail("health_push_unconfigured", "No health push topic is configured on this instance.", 409)
+	}
+	m.mu.Lock()
+	if now := time.Now(); now.Sub(m.lastTestPush) < time.Minute {
+		m.mu.Unlock()
+		return core.Fail("rate_limited", "A test push was sent within the last minute.", 429)
+	} else {
+		m.lastTestPush = now
+	}
+	m.mu.Unlock()
+	if err := m.config.Pusher.Send(ctx, "FireController test alert", "default", "Test push from FireController instance health. No action needed."); err != nil {
+		return core.Fail("health_push_failed", "The test push could not be delivered.", 502)
+	}
+	return nil
+}

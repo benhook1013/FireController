@@ -46,6 +46,21 @@ class RetentionArgumentTests(unittest.TestCase):
             deployment.retention_args("--data-dir=/data", "dry-run")
 
 
+class InstanceHealthArgumentTests(unittest.TestCase):
+    def test_enable_replaces_existing_spellings_and_disable_removes(self):
+        unrelated = ["--data-dir", "/data", "--backup-offsite-health-file", "/operator-health/s3.json"]
+        enabled = unrelated + ["--health-push-url-file", "/operator/health-push.url",
+                               "--restore-proof-health-file", "/operator-health/restore-proof.json"]
+        for existing in ([], ["--health-push-url-file", "/old"], ["-restore-proof-health-file=/old"]):
+            now = unrelated[:2] + existing + unrelated[2:]
+            with self.subTest(existing=existing):
+                self.assertIs(deployment.instance_health_args(now, None), now)
+                self.assertEqual(deployment.instance_health_args(now, "enable"), enabled)
+                self.assertEqual(deployment.instance_health_args(now, "disable"), unrelated)
+        with self.assertRaises(ValueError):
+            deployment.instance_health_args(["--health-push-url-file"], "enable")
+
+
 class RemoteMCPArgumentTests(unittest.TestCase):
     ORIGIN = "https://controller.example"
     UNRELATED = ["--data-dir", "/data", "--remote-mcp-allowed-origin=https://client.example",

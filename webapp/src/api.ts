@@ -708,6 +708,44 @@ function reviewEvidenceID(value: unknown): value is string {
 }
 // JSON.parse alone loses duplicate keys. This bounded response additionally
 // checks the original tokens, including escaped aliases, before accepting it.
+export interface HealthIssue {
+  id: string;
+  kind: string;
+  subject?: string;
+  severity: 'warning' | 'critical';
+  state: 'open' | 'resolved';
+  first_seen_at: string;
+  last_seen_at: string;
+  detail: string;
+}
+export interface HealthIssueList {
+  operations_home_project_id?: string;
+  operators_configured: boolean;
+  issues: HealthIssue[];
+}
+function validHealthIssueList(value: unknown): value is HealthIssueList {
+  if (!value || typeof value !== 'object') return false;
+  const list = value as Record<string, unknown>;
+  return (
+    typeof list.operators_configured === 'boolean' &&
+    (list.operations_home_project_id === undefined || typeof list.operations_home_project_id === 'string') &&
+    Array.isArray(list.issues) &&
+    list.issues.every((item) => {
+      const issue = item as Record<string, unknown>;
+      return (
+        Boolean(item) &&
+        typeof issue.id === 'string' &&
+        typeof issue.kind === 'string' &&
+        (issue.subject === undefined || typeof issue.subject === 'string') &&
+        (issue.severity === 'warning' || issue.severity === 'critical') &&
+        (issue.state === 'open' || issue.state === 'resolved') &&
+        typeof issue.first_seen_at === 'string' &&
+        typeof issue.detail === 'string'
+      );
+    })
+  );
+}
+
 function assessmentJSON(raw: string): unknown {
   const value: unknown = JSON.parse(raw);
   const tokens = raw.match(/"(?:\\.|[^"\\])*"|[{}\[\]:,]|true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/gu) ?? [];
@@ -1669,6 +1707,12 @@ export class Api {
     } finally {
       budget.close();
     }
+  }
+
+  async healthIssues(signal?: AbortSignal): Promise<HealthIssueList> {
+    const value = await this.finiteGet(this.projectRoute('health/issues'), signal, undefined, 262144);
+    if (!validHealthIssueList(value)) throw new ApiError('invalid_response', 'Instance health is unavailable.');
+    return value;
   }
 
   async backupHealth(signal?: AbortSignal): Promise<BackupHealth> {

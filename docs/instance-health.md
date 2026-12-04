@@ -1,0 +1,42 @@
+# Instance health
+
+Status: implemented. The controller records instance-level problems, tells the operator workers of one operations home project through the Controller inbox and pushes critical problems to a private ntfy topic. Site-down detection stays external (an uptime monitor on `/readyz`), because the service cannot report its own death.
+
+## Store
+
+`instance_health_issues` is the one store for alerts. A row records only that a problem is open and who was told; the facts stay in their own stores (managed backup status, offsite and restore-proof mirror files, review operations, the boot record). There is at most one open row per kind and subject. A repeat bumps `last_seen_at` and `occurrences`, written only on a change or at most hourly. Resolved rows are kept for 90 days. The domain `instance_health` is part of [backups](backups.md) like any other domain.
+
+`instance_boots` keeps the last 50 starts of each instance with a clean-shutdown flag. `instance_health_settings` holds `operations_home_project_id` and `instance_operators` its operator workers.
+
+## Detectors
+
+One daemon goroutine checks 30 seconds after start and then every 5 minutes, with bounded reads only. Shutdown joins it before storage closes, then marks the boot clean.
+
+| Kind | Opens | Severity | Resolves |
+| --- | --- | --- | --- |
+| `backup_local`, `backup_offsite:<label>` | failed or overdue; unknown for more than 1 hour | warning, critical after 24 hours open | healthy |
+| `unclean_restart` | a previous boot of this instance without a clean shutdown | warning; critical at 3 or more in 1 hour | 24 hours without a new one |
+| `stuck_review_operation:<operation>` | preparing, posting, active or uncertain with no change, attempt transition or live hosted reply wait for 2 hours (at most 50) | warning | when it moves |
+| `disk_low` | data volume below 15% free | warning; critical below 5% | above 15% |
+| `memory_high` | cgroup working set (usage minus inactive file cache) above 85% of `memory.max` for 3 checks | warning | at or below 85% |
+| `restore_proof` | no result for this instance, or no success for more than 8 days | warning; critical when the last proof failed | a recent success |
+
+## Notices and pushes
+
+On open each operator gets one Controller message (key `health:<issue>:open`). While the issue stays open a reminder follows 24 hours after the last notice (`health:<issue>:reminder:<n>`), at most 3. Each newer notice takes the older ones for that issue out of the recipient's pending inbox; on resolve every pending notice for the issue is superseded and operators who were told get one short resolved notice. With no operator configured issues are still recorded and critical ones still pushed. A notice gained after operators are configured is sent on the next check.
+
+`--health-push-url-file` names an owner-private file with one `https` ntfy topic URL. The URL is never logged or returned. A critical open issue is pushed with priority `urgent`, then at most once a day while it stays open; a cleared issue that was pushed gets one push at default priority. A failed push leaves `last_push_at` unchanged and is retried on the next check, with a 10-second timeout.
+
+## Access
+
+API routes live under `/api/v1/projects/{project_id}/health/`: `issues`, `issues/{issue_id}`, `issues/{issue_id}/resolve`, `settings` (GET and PUT) and `test-push`. Instance administrators may use them from any project. In the operations home project its configured operator workers and its project managers may read and resolve. Only an instance administrator changes settings. CLI: `fc health list|read|resolve|settings|settings-set|test-push`. MCP: `health_issues_list`, `health_issue_read`, `health_issue_resolve`, `health_settings_read`, `health_settings_replace`, `health_test_push`.
+
+The browser shows a banner on signed-in pages of the home project while a warning or critical issue is open, expanding to a plain list.
+
+## Restore proof
+
+A weekly host timer (`tools/deploy/restore-proof/`) fetches the newest offsite bundle with `fcd backup-fetch`, runs `fcd backup-inspect`, restores it inactive into a scratch directory with `fcd restore`, runs SQLite `integrity_check` and `foreign_key_check` and a few representative reads (jobs, grants, a review), then deletes the scratch copy. It writes a redacted mirror (`version`, `instance_id`, `observed_at`, `state`, `last_success_at`, `last_attempt_at`, `reason`, `bundle_bytes`) that the daemon reads through `--restore-proof-health-file`, the same pattern as offsite health mirrors. It runs at `Nice=19`, idle I/O priority, with memory and CPU caps.
+
+## Limits
+
+A restored instance has a new identity, so the boot record and mirrors of its predecessor never count. A stuck-operation check cannot see in-memory provider progress beyond attempt transitions and hosted reply waits. The memory check needs cgroup v2.

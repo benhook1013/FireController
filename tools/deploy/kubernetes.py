@@ -177,6 +177,37 @@ def remote_mcp_args(current, mode, origin):
     return result
 
 
+HEALTH_FLAGS = {"--health-push-url-file": "/operator/health-push.url",
+                "--restore-proof-health-file": "/operator-health/restore-proof.json"}
+
+
+def instance_health_args(current, mode):
+    """Set or remove only the instance health file flags at their fixed pod paths."""
+    if mode is None:
+        return current
+    if not isinstance(current, list) or not all(isinstance(value, str) for value in current):
+        raise ValueError("invalid existing controller arguments")
+    if mode not in ("enable", "disable"):
+        raise ValueError("invalid instance health mode")
+    names = set(HEALTH_FLAGS) | {flag[1:] for flag in HEALTH_FLAGS}
+    result, index = [], 0
+    while index < len(current):
+        flag, equals, _ = current[index].partition("=")
+        index += 1
+        if flag not in names:
+            result.append(current[index - 1])
+        elif not equals:
+            if index == len(current):
+                raise ValueError("missing existing instance health value")
+            index += 1
+    if mode == "enable":
+        if "--" in result:
+            raise ValueError("cannot enable instance health after an argument terminator")
+        for flag, path in HEALTH_FLAGS.items():
+            result.extend([flag, path])
+    return result
+
+
 def main():
     artifact_lease_options()  # Refuse invalid enrollment before any rollout action.
     custody_fds = rollout_custody_fds()
@@ -196,6 +227,7 @@ def main():
     p.add_argument("--memory-limit", help="Controller container memory limit to apply with the image, for example 1Gi")
     p.add_argument("--retention-mode", choices=["dry-run", "enabled"])
     p.add_argument("--remote-mcp-mode", choices=["enable", "disable"], help="explicit MCP opt-in; enable only after staging the exact proxy location; omit to preserve current args")
+    p.add_argument("--instance-health-mode", choices=["enable", "disable"], help="set the health push URL and restore-proof file flags; stage both host files first; omit to preserve current args")
     args = p.parse_args()
     if args.recover_crashloop and not custody_fds:
         p.error("crash recovery requires the guarded host deployment path")
@@ -247,6 +279,8 @@ def main():
     selected = next(c for c in containers if c["name"] == args.container)
     desired_args = remote_mcp_args(selected.get("args", []), args.remote_mcp_mode, args.url)
     desired_args = retention_args(desired_args, args.retention_mode)
+    desired_args = instance_health_args(desired_args, args.instance_health_mode)
+    change_args = args.retention_mode is not None or args.remote_mcp_mode is not None or args.instance_health_mode is not None
     if not args.recover_crashloop:
         if api("GET", "/api/v1/instance").get("instance_id") != args.instance_id:
             p.error("unexpected service instance")
@@ -310,7 +344,7 @@ def main():
                 c["terminationMessagePolicy"] = "FallbackToLogsOnError"
                 if args.memory_limit:
                     c.setdefault("resources", {}).setdefault("limits", {})["memory"] = args.memory_limit
-                if args.retention_mode is not None or args.remote_mcp_mode is not None:
+                if change_args:
                     c["args"] = desired_args
         annotations = deployment["spec"]["template"].setdefault("metadata", {}).setdefault("annotations", {})
         annotations["firecontroller.dev/source-commit"] = args.source_revision
@@ -328,7 +362,7 @@ def main():
         installed = next(c for c in current["spec"]["template"]["spec"]["containers"] if c["name"] == args.container)
         if installed["image"] != args.image:
             raise RuntimeError("selected image changed during rollout")
-        if (args.retention_mode is not None or args.remote_mcp_mode is not None) and installed.get("args", []) != desired_args:
+        if change_args and installed.get("args", []) != desired_args:
             raise RuntimeError("selected Controller arguments changed during rollout")
         wait_for_recovery(lambda: (api("GET", "/api/v1/instance"), api("GET", "/api/v1/operator/deployment-drain")), args.instance_id)
         receipt = {"state": "deployed", "image": args.image, "drain_deadline_reached": forced}

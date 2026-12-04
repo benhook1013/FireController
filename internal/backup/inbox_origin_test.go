@@ -103,6 +103,10 @@ func TestControllerInboxBackupStillReadsWorkerOnlyVersionOne(t *testing.T) {
 }
 
 const removeInboxAttentionObservationIndex = `DROP INDEX inbox_attention_observed_snapshot;`
+
+// attentionV1Layout rebuilds the attention projection with its pre-health table.
+var attentionV1Layout = `CREATE TEMP TABLE attention_copy AS SELECT * FROM inbox_attention; DROP TABLE inbox_attention;` + strings.Join(inbox.AttentionSchemaSQL(1), ";") + `; INSERT INTO inbox_attention SELECT * FROM attention_copy; DROP TABLE attention_copy;`
+
 const removeInboxAttentionProjection = removeInboxAttentionObservationIndex + `DROP TABLE inbox_attention; DELETE FROM metadata WHERE key='schema:inbox_attention';`
 
 // Remove the additive v4 and v5 storage in disposable migration fixtures.
@@ -181,7 +185,7 @@ DROP INDEX inbox_conversation_roots; UPDATE metadata SET value='4' WHERE key='sc
 		}
 	})
 	t.Run("restore attention v1 without observation index", func(t *testing.T) {
-		predecessor := restoreModifiedBundle(t, bundle, removeInboxAttentionObservationIndex+`UPDATE metadata SET value='1' WHERE key='schema:inbox_attention';`)
+		predecessor := restoreModifiedBundle(t, bundle, removeInboxAttentionObservationIndex+attentionV1Layout+`UPDATE metadata SET value='1' WHERE key='schema:inbox_attention';`)
 		dst := filepath.Join(t.TempDir(), "inactive-attention-v1")
 		if _, err := Restore(t.Context(), predecessor, dst); err != nil {
 			t.Fatal("restore attention v1", err)

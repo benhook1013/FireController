@@ -15,6 +15,7 @@ const (
 	AttentionStop          = "stop"
 	AttentionCapture       = "capture"
 	AttentionEvidence      = "evidence"
+	AttentionHealth        = "health"
 )
 
 // Attention describes trusted notice metadata. It does not change a worker's
@@ -35,8 +36,9 @@ type Attention struct {
 // observation by its snapshot identity, independent of unrelated event history.
 const AttentionObservationIndexSQL = `CREATE INDEX inbox_attention_observed_snapshot ON events(project_id,resource_id,revision) WHERE event_type='review.observed'`
 
-func AttentionSchemaSQL() []string {
-	return []string{`CREATE TABLE inbox_attention (
+// attentionV1TableSQL is the original review-only projection; migrations
+// replay it before the version three rebuild.
+const attentionV1TableSQL = `CREATE TABLE inbox_attention (
  project_id TEXT NOT NULL,
  message_id TEXT NOT NULL,
  pull_number INTEGER NOT NULL CHECK(pull_number BETWEEN 1 AND 2147483647),
@@ -49,12 +51,52 @@ func AttentionSchemaSQL() []string {
  FOREIGN KEY(project_id,message_id) REFERENCES inbox_messages(project_id,id),
  CHECK((kind='pull_terminal' AND lane='' AND operation_id='' AND evidence_id='') OR
    (kind<>'pull_terminal' AND lane<>'' AND operation_id<>'' AND ((kind='evidence')=(evidence_id<>''))))
-);`,
-		`CREATE INDEX inbox_attention_subject ON inbox_attention(project_id,pull_number,kind,lane) WHERE inactive=0`,
-		`CREATE INDEX inbox_attention_pull_evidence ON inbox_attention(project_id,pull_number,evidence_id) WHERE kind='evidence'`,
-		`CREATE INDEX inbox_attention_operation ON inbox_attention(project_id,operation_id) WHERE operation_id<>''`,
-		`CREATE INDEX inbox_attention_evidence ON inbox_attention(project_id,evidence_id) WHERE kind='evidence'`,
+);`
+
+// attentionTableSQL adds instance health notices: no pull or lane, and the
+// health issue identity in operation_id so a resolve can supersede them.
+const attentionTableSQL = `CREATE TABLE inbox_attention (
+ project_id TEXT NOT NULL,
+ message_id TEXT NOT NULL,
+ pull_number INTEGER NOT NULL CHECK(pull_number BETWEEN 0 AND 2147483647),
+ lane TEXT NOT NULL CHECK(lane IN ('','cli','hosted')),
+ kind TEXT NOT NULL CHECK(kind IN ('pull_terminal','automatic_stop','stop','capture','evidence','health')),
+ operation_id TEXT NOT NULL,
+ evidence_id TEXT NOT NULL,
+ inactive INTEGER NOT NULL CHECK(inactive IN (0,1)),
+ PRIMARY KEY(project_id,message_id),
+ FOREIGN KEY(project_id,message_id) REFERENCES inbox_messages(project_id,id),
+ CHECK((kind='health' AND pull_number=0 AND lane='' AND operation_id<>'' AND evidence_id='') OR
+   (kind='pull_terminal' AND pull_number>0 AND lane='' AND operation_id='' AND evidence_id='') OR
+   (kind NOT IN ('pull_terminal','health') AND pull_number>0 AND lane<>'' AND operation_id<>'' AND ((kind='evidence')=(evidence_id<>''))))
+);`
+
+var attentionIndexSQL = []string{
+	`CREATE INDEX inbox_attention_subject ON inbox_attention(project_id,pull_number,kind,lane) WHERE inactive=0`,
+	`CREATE INDEX inbox_attention_pull_evidence ON inbox_attention(project_id,pull_number,evidence_id) WHERE kind='evidence'`,
+	`CREATE INDEX inbox_attention_operation ON inbox_attention(project_id,operation_id) WHERE operation_id<>''`,
+	`CREATE INDEX inbox_attention_evidence ON inbox_attention(project_id,evidence_id) WHERE kind='evidence'`,
+}
+
+// AttentionSchemaSQL returns the canonical physical schema for a version.
+func AttentionSchemaSQL(version int) []string {
+	table := attentionTableSQL
+	if version < 3 {
+		table = attentionV1TableSQL
 	}
+	return append([]string{table}, attentionIndexSQL...)
+}
+
+// attentionRebuildSQL copies rows through a scratch table so the rebuilt table
+// keeps its canonical definition text rather than a renamed one.
+func attentionRebuildSQL() []string {
+	return append([]string{
+		`CREATE TEMP TABLE inbox_attention_previous AS SELECT project_id,message_id,pull_number,lane,kind,operation_id,evidence_id,inactive FROM inbox_attention`,
+		`DROP TABLE inbox_attention`,
+		attentionTableSQL,
+		`INSERT INTO inbox_attention(project_id,message_id,pull_number,lane,kind,operation_id,evidence_id,inactive) SELECT project_id,message_id,pull_number,lane,kind,operation_id,evidence_id,inactive FROM inbox_attention_previous`,
+		`DROP TABLE inbox_attention_previous`,
+	}, attentionIndexSQL...)
 }
 
 // PublishControllerAttention publishes the same durable notice and updates the
@@ -65,6 +107,38 @@ func PublishControllerAttention(ctx context.Context, tx *sql.Tx, scope core.Scop
 		return id, err
 	}
 	return id, registerAttention(ctx, tx, scope.ProjectID, id, recipient, a, true)
+}
+
+// PublishHealthNotice publishes an instance health notice to one operator in
+// the producer's transaction. A pending notice supersedes the recipient's
+// earlier notices for the same issue, so only the newest stays pending.
+func PublishHealthNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipient, body, issue string, pending bool) (string, error) {
+	if !cleanID(issue) {
+		return "", core.Fail("validation_failed", "Controller attention subject is invalid.", 400)
+	}
+	id, err := PublishControllerMessage(ctx, tx, scope, key, recipient, body)
+	if err != nil || id == "" {
+		return id, err
+	}
+	if pending {
+		if _, err = tx.ExecContext(ctx, `UPDATE inbox_attention SET inactive=1 WHERE project_id=? AND operation_id=? AND kind='health' AND inactive=0 AND message_id<>?
+ AND message_id IN (SELECT id FROM inbox_messages WHERE project_id=? AND recipient_worker_id=?)`, scope.ProjectID, issue, id, scope.ProjectID, recipient); err != nil {
+			return "", err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO inbox_attention
+ (project_id,message_id,pull_number,lane,kind,operation_id,evidence_id,inactive)
+ SELECT project_id,id,0,'','health',?,'',? FROM inbox_messages
+ WHERE project_id=? AND id=? AND recipient_worker_id=? AND origin_kind='controller'
+ ON CONFLICT(project_id,message_id) DO NOTHING`, issue, !pending, scope.ProjectID, id, recipient)
+	return id, err
+}
+
+// SupersedeHealthAttention takes every pending notice for one health issue
+// out of its recipients' pending inboxes.
+func SupersedeHealthAttention(ctx context.Context, tx *sql.Tx, project, issue string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE inbox_attention SET inactive=1 WHERE project_id=? AND operation_id=? AND kind='health' AND inactive=0`, project, issue)
+	return err
 }
 
 // RegisterLegacyControllerAttention accepts only an exact deterministic key

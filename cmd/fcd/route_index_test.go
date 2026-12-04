@@ -61,7 +61,7 @@ func TestDaemonRouteIndex(t *testing.T) {
 			if installedHook {
 				hook = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(418) })
 			}
-			mux := newDaemonRoutes(ctx, store, execution, collection, hook)
+			mux := newDaemonRoutes(ctx, store, execution, collection, hook, nil)
 			request := func(method, path, credential, instance string) *httptest.ResponseRecorder {
 				r := httptest.NewRequest(method, path, nil)
 				if credential != "" {
@@ -205,7 +205,7 @@ func TestDaemonRouteIndex(t *testing.T) {
 	if _, err := store.DB().ExecContext(ctx, `UPDATE credentials SET revoked=1 WHERE id='index-credential'`); err != nil {
 		t.Fatal(err)
 	}
-	mux := newDaemonRoutes(ctx, store, execution, collection, nil)
+	mux := newDaemonRoutes(ctx, store, execution, collection, nil, nil)
 	r := httptest.NewRequest("GET", "/api/v1", nil)
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()

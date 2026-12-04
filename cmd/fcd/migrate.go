@@ -13,6 +13,7 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/historycollect"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/instancehealth"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/opvars"
 	"github.com/benhook1013/FireController/internal/presentation"
@@ -33,7 +34,7 @@ func ensureDaemonSchemas(ctx context.Context, store *core.Store) error {
 		publicsite.EnsureSchema, reviewexec.EnsureSchema, reviewexec.EnsureEvidenceSchema,
 		reviewexec.EnsureAdjudicationSchema, reviewexec.EnsurePolicySchema,
 		reviews.MigrateQueueMembership,
-		reviewexec.SeedNotificationFollowers, reviewexec.BackfillInboxAttention, backup.EnsureManagedSchema, historycollect.EnsureSchema,
+		reviewexec.SeedNotificationFollowers, reviewexec.BackfillInboxAttention, backup.EnsureManagedSchema, historycollect.EnsureSchema, instancehealth.EnsureSchema,
 		func(ctx context.Context, store *core.Store) error { return store.EnsureOAuthSchema(ctx) },
 	}
 	for _, step := range steps {

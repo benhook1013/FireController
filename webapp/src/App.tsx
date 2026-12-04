@@ -68,6 +68,7 @@ import type { Presentation } from './types';
 import flameEmber from './flame-ember.svg?no-inline';
 import { ConnectedApps, OAuthConsent } from './oauth';
 import { BackupHealthIndicator } from './backup-health';
+import { HealthBanner } from './health-banner';
 import type {
   ChecklistItem,
   JobIdentity,
@@ -853,6 +854,7 @@ function PrivateApp() {
           </div>
         </div>
       </header>
+      {connected && !switchBusy && <HealthBanner key={session.nonce} session={session} />}
       {connected && switchNotice && (
         <p className="project-switch-notice notice" role="alert">
           {switchNotice}

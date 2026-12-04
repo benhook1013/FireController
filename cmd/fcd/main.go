@@ -19,11 +19,13 @@ import (
 
 	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/backup"
+	"github.com/benhook1013/FireController/internal/backuphealth"
 	"github.com/benhook1013/FireController/internal/coordimport"
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/githubhook"
 	"github.com/benhook1013/FireController/internal/historycollect"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/instancehealth"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/mcpadapter"
 	"github.com/benhook1013/FireController/internal/oauth"
@@ -89,6 +91,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	backupKeep := flags.Int("backup-keep", 0, "managed verified bundles to retain, 1 through 1000")
 	var backupHealthFiles server.BackupHealthFiles
 	flags.Var(&backupHealthFiles, "backup-offsite-health-file", "optional redacted offsite status file (repeatable, maximum eight)")
+	restoreProofFile := flags.String("restore-proof-health-file", "", "optional redacted restore-proof result file written by the host restore-proof unit")
+	healthPushFile := flags.String("health-push-url-file", "", "optional private file holding one https ntfy topic URL for critical instance health pushes")
 	retentionInterval := flags.Duration("retention-interval", retention.DefaultInterval, "database history maintenance interval; 0 disables maintenance")
 	retentionDryRun := flags.Bool("retention-dry-run", false, "report eligible database history without pruning or incremental reclamation")
 	retentionReviewHistory := flags.Duration("retention-review-history", retention.DefaultHistory, "review history horizon (default 720h)")
@@ -249,7 +253,29 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 			return 3
 		}
 	}
-	mux := newDaemonRoutes(ctx, store, execution, collection, hook, server.WithRepositoryResolver(resolver), server.WithBrowser(webui.Handler()), server.WithBackupHealthFiles(backupHealthFiles), server.WithBackupHealthReader(backup.ReadHealthRecord))
+	var pusher *instancehealth.Pusher
+	if *healthPushFile != "" {
+		if pusher, err = instancehealth.LoadPusher(*healthPushFile); err != nil {
+			diagnostic(stderr, "configuration_invalid", "The --health-push-url-file must be an owner-private file holding one https URL.")
+			return 2
+		}
+	}
+	if *restoreProofFile != "" && backuphealth.ValidateFiles([]string{*restoreProofFile}) != nil {
+		diagnostic(stderr, "configuration_invalid", "The --restore-proof-health-file must be a clean absolute path.")
+		return 2
+	}
+	monitor := instancehealth.New(store, instancehealth.Config{DataDir: *dataDir, OffsiteFiles: backupHealthFiles, RestoreProofFile: *restoreProofFile, LocalBackup: backup.ReadHealthRecord, Pusher: pusher, Report: func(err error) { diagnosticError(stderr, err) }})
+	if err = monitor.Boot(ctx); err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
+	// Registered before the worker joins below, so it runs after all of them.
+	defer func() {
+		if err := monitor.CleanShutdown(ctx); err != nil {
+			diagnosticError(stderr, err)
+		}
+	}()
+	mux := newDaemonRoutes(ctx, store, execution, collection, hook, monitor, server.WithRepositoryResolver(resolver), server.WithBrowser(webui.Handler()), server.WithBackupHealthFiles(backupHealthFiles), server.WithBackupHealthReader(backup.ReadHealthRecord))
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(ctx, "tcp", address)
 	if err != nil {
@@ -351,6 +377,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 			exitCode = 3
 		}
 	}()
+	healthDone := monitor.Run(reviewCtx)
+	defer func() {
+		cancelReviews()
+		select {
+		case <-healthDone:
+		case <-time.After(12 * time.Second):
+			diagnostic(stderr, "shutdown_failed", "The instance health monitor did not settle within the shutdown budget.")
+			exitCode = 3
+		}
+	}()
 	var collectionDone <-chan error
 	if historyProvider != nil {
 		collectionDone, err = collection.Run(reviewCtx)
@@ -440,7 +476,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 
 // newDaemonRoutes is the shared production composition, also exercised without
 // listeners, background workers, provider credentials or provider calls in tests.
-func newDaemonRoutes(ctx context.Context, store *core.Store, execution *reviewexec.Engine, collection *historycollect.Engine, hook http.Handler, options ...server.Option) *apiroutes.Recorder {
+func newDaemonRoutes(ctx context.Context, store *core.Store, execution *reviewexec.Engine, collection *historycollect.Engine, hook http.Handler, monitor *instancehealth.Monitor, options ...server.Option) *apiroutes.Recorder {
 	mux := apiroutes.New()
 	server.Register(mux, store, options...)
 	apiroutes.RegisterIndex(mux, store)
@@ -453,6 +489,7 @@ func newDaemonRoutes(ctx context.Context, store *core.Store, execution *reviewex
 	opvars.Register(mux, store)
 	inbox.Register(mux, store)
 	coordimport.Register(mux, store)
+	instancehealth.Register(mux, store, monitor)
 	reviews.Register(mux, store, execution.ObservationHealth)
 	for _, path := range []string{"/about", "/privacy", "/backup-info.css"} {
 		mux.Handle(path, webui.BackupInfoHandler())

@@ -48,6 +48,12 @@ The combined `job_update` body supports the API's 384 KiB encoded JSON limit, in
 | `presentation_read` | Explicit bound-project appearance snapshot and project-metadata watermark; no provider work or mutation. |
 | `doctor` | No fields; verified instance/project/worker identity, current worker pause, effective [operator variables](operator-variables.md) as `operator_variables` and running client source revision/state. |
 | `var_read` | Optional key; without it every effective [operator variable](operator-variables.md), with it one key's effective value and its instance and project entries. Read-only. |
+| `health_issues_list` | Optional `all` and `limit`; open [instance health](instance-health.md) issues, or recent issues of every state. Read-only. |
+| `health_issue_read` | `issue_id`; one instance health issue. Read-only. |
+| `health_issue_resolve` | `issue_id`, `note`, `idempotency_key`; closes an open issue by hand and supersedes its pending notices. |
+| `health_settings_read` | No input; operations home project, operator workers and whether a push topic is configured. Read-only. |
+| `health_settings_replace` | `home_project`, `operators`, `idempotency_key`; instance administrators only. |
+| `health_test_push` | `idempotency_key`; sends one test phone push, at most once a minute. |
 | `workers_list` | Optional limit/cursor; one compact worker page. |
 | `worker_pause_read` | Optional worker_id in the bound project; defaults to the acting worker. Reads explicit pause, reason and independent revision without switching identity. |
 | `worker_pause_history` | Optional same-project worker_id/limit/cursor; one explicit newest-first pause-history page. Worker selection does not change the actor. |

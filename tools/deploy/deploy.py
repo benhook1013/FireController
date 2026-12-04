@@ -72,6 +72,7 @@ def main(argv=None):
     p.add_argument("--memory-limit", default="1536Mi", help="controller container memory limit, applied with every rollout")
     p.add_argument("--retention-mode", choices=["dry-run", "enabled"], help="explicitly set database retention mode on the live Controller; omit to preserve current mode")
     p.add_argument("--remote-mcp-mode", choices=["enable", "disable"], help="explicit MCP opt-in; enable only after staging the exact proxy location; omit to preserve current args")
+    p.add_argument("--instance-health-mode", choices=["enable", "disable"], help="set or remove the instance health file flags; stage the host files first; omit to preserve current args")
     a = p.parse_args(argv)
 
     source = require_clean_develop()
@@ -167,6 +168,8 @@ def main(argv=None):
             host_cmd.extend(["--retention-mode", a.retention_mode])
         if a.remote_mcp_mode is not None:
             host_cmd.extend(["--remote-mcp-mode", a.remote_mcp_mode])
+        if a.instance_health_mode is not None:
+            host_cmd.extend(["--instance-health-mode", a.instance_health_mode])
         if a.recover_crashloop:
             host_cmd.append("--recover-crashloop")
         return subprocess.run(ssh + [shlex.join(host_cmd)]).returncode
