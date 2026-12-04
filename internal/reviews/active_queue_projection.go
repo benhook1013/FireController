@@ -589,3 +589,100 @@ func walkReadableProjectionSnapshots(ctx context.Context, q HistoryQuery, fn fun
 		after = batch[len(batch)-1]
 	}
 }
+
+// ActiveQueueBackupDerivationWindow bounds how many of each project's newest
+// readable snapshots a backup re-derives from canonical history.
+const ActiveQueueBackupDerivationWindow = 64
+
+// ValidateActiveQueueProjectionBackup is the bounded backup-time check of the
+// derived active-queue projection. Re-deriving every readable snapshot from
+// history costs ~17 ms each and took over eight minutes on 30k live snapshots,
+// longer than a whole managed backup may take. It keeps every structural and
+// digest check: each readable snapshot links to a retained version, and every
+// version's positions hash to its id and member count. Only the re-derivation
+// against history is limited to each project's newest snapshots. The
+// projection is derived data that the backfill can rebuild from history.
+func ValidateActiveQueueProjectionBackup(ctx context.Context, q HistoryQuery, canonical bool) error {
+	var invalid int
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(
+  SELECT 1 FROM review_active_queue_versions v
+  WHERE (v.gc_pending=1) = EXISTS (
+   SELECT 1 FROM review_active_queue_snapshots s WHERE (s.project_id,s.version_id)=(v.project_id,v.id)
+  )
+  OR (v.gc_pending=1 AND (
+   SELECT count(*) FROM review_active_queue_positions p WHERE (p.project_id,p.version_id)=(v.project_id,v.id)
+  )>v.member_count)
+ ) OR EXISTS(
+  SELECT 1 FROM review_snapshots s
+  WHERE s.revision>=COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='`+core.ReviewHistoryFloorPrefix+`'||s.project_id),0)
+  AND NOT EXISTS (
+   SELECT 1 FROM review_active_queue_snapshots l JOIN review_active_queue_versions v ON (v.project_id,v.id)=(l.project_id,l.version_id)
+   WHERE l.project_id=s.project_id AND l.snapshot_id=s.snapshot_id AND v.gc_pending=0
+  )
+ )`).Scan(&invalid); err != nil {
+		return err
+	}
+	if invalid != 0 {
+		return historyInconsistent()
+	}
+	type key struct {
+		project, id string
+		count       int64
+	}
+	var versions []key
+	rows, err := q.QueryContext(ctx, `SELECT project_id,id,member_count FROM review_active_queue_versions WHERE gc_pending=0 ORDER BY project_id,id`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var k key
+		if err := rows.Scan(&k.project, &k.id, &k.count); err != nil {
+			rows.Close()
+			return err
+		}
+		versions = append(versions, k)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, k := range versions {
+		if err := validateActiveQueueVersionDigest(ctx, q, k.project, k.id, k.count); err != nil {
+			return err
+		}
+	}
+	type pointer struct{ project, id string }
+	var recent []pointer
+	rows, err = q.QueryContext(ctx, `SELECT project_id,snapshot_id FROM (
+  SELECT s.project_id,s.snapshot_id,row_number() OVER (PARTITION BY s.project_id ORDER BY s.revision DESC,s.snapshot_id DESC) AS rank
+  FROM review_snapshots s
+  WHERE s.revision>=COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='`+core.ReviewHistoryFloorPrefix+`'||s.project_id),0)
+ ) WHERE rank<=? ORDER BY project_id,snapshot_id`, ActiveQueueBackupDerivationWindow)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var p pointer
+		if err := rows.Scan(&p.project, &p.id); err != nil {
+			rows.Close()
+			return err
+		}
+		recent = append(recent, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, p := range recent {
+		if err := validateActiveQueueProjectionSnapshot(ctx, q, p.project, p.id, canonical); err != nil {
+			return err
+		}
+	}
+	return nil
+}

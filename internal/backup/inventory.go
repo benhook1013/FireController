@@ -1469,7 +1469,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		}
 	}
 	if versions[reviews.ActiveQueueProjectionDomain] > 0 {
-		if err = reviews.ValidateActiveQueueProjectionImage(ctx, tx, true); err != nil {
+		if err = reviews.ValidateActiveQueueProjectionBackup(ctx, tx, true); err != nil {
 			return classifySnapshotCheck(ctx)
 		}
 	}
