@@ -76,15 +76,6 @@ func (p *historyCLIProvider) IssueCommentsPage(ctx context.Context, repo string,
 	p.calls.Add(1)
 	return reviewprovider.Page[reviewprovider.IssueComment]{Items: []reviewprovider.IssueComment{{ID: 401, Body: historyCLISource, Author: reviewprovider.Author{ID: 8, Login: "source", Kind: "User"}}}}, ctx.Err()
 }
-func (p *historyCLIProvider) ReviewsPageByRepositoryID(ctx context.Context, _, n, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
-	return p.ReviewsPage(ctx, "", n, page)
-}
-func (p *historyCLIProvider) ReviewCommentsPageByRepositoryID(ctx context.Context, _, n, page int64) (reviewprovider.Page[reviewprovider.ReviewComment], error) {
-	return p.ReviewCommentsPage(ctx, "", n, page)
-}
-func (p *historyCLIProvider) IssueCommentsPageByRepositoryID(ctx context.Context, _, n, page int64) (reviewprovider.Page[reviewprovider.IssueComment], error) {
-	return p.IssueCommentsPage(ctx, "", n, page)
-}
 
 func (p *historyCLIProvider) ReviewsPageByRepositoryID(ctx context.Context, _ int64, n, page int64) (reviewprovider.Page[reviewprovider.HostedReview], error) {
 	return p.ReviewsPage(ctx, "", n, page)
