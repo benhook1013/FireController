@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -72,32 +73,44 @@ func TestSupervisorPendingSkipsBusyBeforeLimitAndWakesAfterRelease(t *testing.T)
 	}
 }
 
-func TestSupervisorPendingCLIQuotaDeadlineLeavesHostedProgress(t *testing.T) {
+func TestSupervisorPendingCLIQuotaDeadlineLeavesUnknownCandidates(t *testing.T) {
 	f := supervisorFixture(t)
 	f.configure(t, otherAttemptProject, "other-account", 0, false)
-	cli := f.enqueue(t, attemptProject, "quota-deferred-cli", "cli", 2, 1)
-	hosted := f.enqueue(t, otherAttemptProject, "quota-independent-hosted", "hosted", 2, 1)
+	busy := f.start(t, attemptProject, f.enqueue(t, attemptProject, "occupied-account", "cli", 2, 1))
+	cli := f.enqueue(t, attemptProject, "quota-unexamined-cli", "cli", 4, 1)
+	other := f.enqueue(t, otherAttemptProject, "quota-independent-cli", "cli", 2, 1)
+	hosted := f.enqueue(t, otherAttemptProject, "quota-independent-hosted", "hosted", 4, 1)
 
-	// Expire only the shared quota allowance deterministically. The real
-	// SQLite scan must still read independently eligible Hosted work.
-	operations, err := f.e.scanPendingWithQuotaBudget(t.Context(), false, 256, 0, nil, 0)
-	if err != nil || len(operations) != 1 || operations[0].ID != hosted.ID {
-		t.Fatalf("quota expiry did not defer CLI and preserve Hosted: %+v, %v", operations, err)
-	}
-	if state := supervisorOperationState(t, f, cli.ID); state != "queued" {
-		t.Fatalf("temporary unproven quota changed CLI operation: %s", state)
-	}
-	// The temporary hold must not survive a later scan with proven quota.
-	operations, err = f.e.pending(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, operation := range operations {
-		if operation.ID == cli.ID {
-			return
+	// An expired scan-wide quota budget is no evidence that any account
+	// is blocked. The write-side admission still refuses the busy account.
+	check := func(budget time.Duration, wantBusyCandidate bool) {
+		t.Helper()
+		items, err := f.e.scanPendingWithQuotaBudget(t.Context(), false, 256, 0, nil, budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := map[string]bool{}
+		for _, item := range items {
+			found[item.ID] = true
+		}
+		if found[cli.ID] != wantBusyCandidate || !found[other.ID] || !found[hosted.ID] {
+			t.Fatalf("busy candidate=%t (want %t), other CLI=%t, Hosted=%t", found[cli.ID], wantBusyCandidate, found[other.ID], found[hosted.ID])
 		}
 	}
-	t.Fatal("later scan did not reconsider the deferred CLI operation")
+	check(0, true)
+	if _, err := f.e.StartAttempt(t.Context(), attemptProject, cli.ID); err == nil {
+		t.Fatal("unknown scan quota bypassed final admission")
+	} else {
+		attemptCode(t, err, "review_busy")
+	}
+	if state := supervisorOperationState(t, f, cli.ID); state != "queued" {
+		t.Fatalf("quota refusal changed CLI operation: %s", state)
+	}
+	check(time.Second, false)
+	if _, err := f.e.Advance(t.Context(), attemptProject, busy.ID, busy.Revision, "cancelled", "synthetic_release", ""); err != nil {
+		t.Fatal(err)
+	}
+	check(time.Second, true)
 }
 
 func TestSupervisorPendingUsesRetainedAccountAndStableTarget(t *testing.T) {
@@ -1656,4 +1669,39 @@ func TestAutomaticWriterDoesNotOverwritePreflightCandidates(t *testing.T) {
 	if got := encoded(SelectionDecision{Candidates: trace.candidates, Reason: trace.reason}); got != initial {
 		t.Fatalf("preflight evidence was mixed with the writer snapshot: before=%s after=%s", initial, got)
 	}
+}
+
+func TestPendingCLIQuotaBudgetsIsolateSlowAccounts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		scan := t.Context()
+		budget, cancel := context.WithTimeout(scan, pendingCLIQuotaBudget)
+		defer cancel()
+		wait := func(ctx context.Context) (bool, error) {
+			<-ctx.Done()
+			return true, ctx.Err()
+		}
+		start := time.Now()
+		if held, err := pendingCLIQuotaCheck(scan, budget, wait); held || err != nil || time.Since(start) != pendingCLIQuotaPerAccount {
+			t.Fatalf("slow account: held=%t elapsed=%s err=%v", held, time.Since(start), err)
+		}
+		if held, err := pendingCLIQuotaCheck(scan, budget, func(ctx context.Context) (bool, error) {
+			return true, ctx.Err() // A second account can prove a genuine hold.
+		}); !held || err != nil {
+			t.Fatalf("independent hold: held=%t err=%v", held, err)
+		}
+		for range 2 {
+			if held, err := pendingCLIQuotaCheck(scan, budget, wait); held || err != nil {
+				t.Fatalf("expired account: held=%t err=%v", held, err)
+			}
+		}
+		if elapsed := time.Since(start); elapsed != pendingCLIQuotaBudget {
+			t.Fatalf("quota scan budget widened to %s", elapsed)
+		}
+		if held, err := pendingCLIQuotaCheck(scan, budget, func(context.Context) (bool, error) {
+			t.Fatal("account read after scan-wide budget elapsed")
+			return true, nil
+		}); held || err != nil {
+			t.Fatalf("unexamined account: held=%t err=%v", held, err)
+		}
+	})
 }

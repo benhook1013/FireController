@@ -228,9 +228,28 @@ func (e *Engine) scanPendingForWorker(ctx context.Context, probeDrafts bool, bat
 	return e.scanPendingInLane(ctx, probeDrafts, batchLimit, worker, nil)
 }
 
-// Leave most of the snapshot's two-second budget for actual traversal. All
-// configured CLI accounts share this smaller allowance, not one timer each.
-const pendingCLIQuotaBudget = 250 * time.Millisecond
+// Bound quota prefiltering independently for each account and for the whole
+// scan. A lookup that cannot finish is not evidence of an account hold.
+const (
+	pendingCLIQuotaBudget     = 250 * time.Millisecond
+	pendingCLIQuotaPerAccount = 100 * time.Millisecond
+)
+
+func pendingCLIQuotaCheck(scan, budget context.Context, check func(context.Context) (bool, error)) (bool, error) {
+	if err := scan.Err(); err != nil {
+		return false, err
+	}
+	if budget.Err() != nil {
+		return false, nil // Unexamined accounts remain eligible for final admission.
+	}
+	account, cancel := context.WithTimeout(budget, pendingCLIQuotaPerAccount)
+	defer cancel()
+	held, err := check(account)
+	if scan.Err() == nil && account.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+		return false, nil
+	}
+	return held, err
+}
 
 func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchLimit, worker int, receipt *pendingExhaustion) ([]Operation, error) {
 	return e.scanPendingWithQuotaBudget(ctx, probeDrafts, batchLimit, worker, receipt, pendingCLIQuotaBudget)
@@ -256,9 +275,6 @@ func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts boo
 	// transaction so a quota timeout leaves the same snapshot usable.
 	quotaCtx, cancelQuota := context.WithTimeout(ctx, quotaBudget)
 	defer cancelQuota()
-	quotaExpired := func(err error) bool {
-		return ctx.Err() == nil && quotaCtx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded)
-	}
 	for _, capability := range e.capabilities {
 		held := false
 		if slices.Contains(capability.Channels, "cli") {
@@ -266,20 +282,24 @@ func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts boo
 			var checked bool
 			held, checked = quotaHeld[key]
 			if !checked {
-				due, err := cliAccountRetryDeadline(quotaCtx, tx, capability, now)
-				// The account-scoped donor query can encounter corrupted retained
-				// identity as well as invalid wait proof. Either holds only this
-				// account; an operational error still fails the entire scan.
-				if err != nil && !quotaExpired(err) && !isWaitUnavailable(err) && !isStoredUnavailable(err, storedOperationIdentity) && !isRetainedOperationDecodeError(err) {
-					return nil, err
-				}
-				held = err != nil || now.Before(due)
-				if !held {
-					free, err := e.cliAccountFree(quotaCtx, tx, capability.Provider, capability.Account)
-					if err != nil && !quotaExpired(err) && !isWaitUnavailable(err) {
-						return nil, err
+				held, err = pendingCLIQuotaCheck(ctx, quotaCtx, func(account context.Context) (bool, error) {
+					due, err := cliAccountRetryDeadline(account, tx, capability, now)
+					// Retained identity and wait damage hold only this
+					// account; unrelated storage errors fail the scan.
+					if isWaitUnavailable(err) || isStoredUnavailable(err, storedOperationIdentity) || isRetainedOperationDecodeError(err) {
+						return true, nil
 					}
-					held = err != nil || free <= 0
+					if err != nil || now.Before(due) {
+						return err == nil, err
+					}
+					free, err := e.cliAccountFree(account, tx, capability.Provider, capability.Account)
+					if isWaitUnavailable(err) {
+						return true, nil
+					}
+					return free <= 0, err
+				})
+				if err != nil {
+					return nil, err
 				}
 				quotaHeld[key] = held
 			}
