@@ -177,9 +177,10 @@ func TestPackagedWorkflowAuditRepairs(t *testing.T) {
 			t.Fatal("doctor did not report the empty effective operator variables")
 		}
 		after := readCounts()
-		if after.total-before.total != 3 || after.instance-before.instance != 1 ||
+		// The fourth read is the worker's role brief.
+		if after.total-before.total != 4 || after.instance-before.instance != 1 ||
 			after.pause-before.pause != 1 || after.vars-before.vars != 1 {
-			t.Fatal("doctor did not perform exactly one instance, retained pause, and effective variables read")
+			t.Fatal("doctor did not perform exactly one instance, retained pause, effective variables and role brief read")
 		}
 	}
 	beforeDoctor := readCounts()
