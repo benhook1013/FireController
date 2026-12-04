@@ -20,19 +20,34 @@ type notifier struct {
 
 	mu             sync.Mutex
 	messages, jobs int
-	first, last    time.Time
-	lastWake       time.Time
-	stuckTimer     *time.Timer
+	// backlog is the unread count found at start; capped means at least that.
+	backlog int
+	capped  bool
+	// lastBacklog/lastCapped describe the wake being delivered now.
+	lastBacklog int
+	lastCapped  bool
+	first, last time.Time
+	lastWake    time.Time
+	stuckTimer  *time.Timer
 }
 
 func newNotifier(config *Config, w *Worker) *notifier {
 	return &notifier{config: config, worker: w, now: time.Now, kick: make(chan struct{}, 1)}
 }
 
+// signalBacklog records unread messages found at start, so the one start-up
+// wake says "waiting" rather than counting them as new.
+func (n *notifier) signalBacklog(unread int, capped bool) {
+	n.mu.Lock()
+	n.backlog, n.capped = unread, capped
+	n.mu.Unlock()
+	n.signal(0, 0)
+}
+
 func (n *notifier) signal(messages, jobs int) {
 	n.mu.Lock()
 	now := n.now()
-	if n.messages+n.jobs == 0 {
+	if n.messages+n.jobs+n.backlog == 0 || n.first.IsZero() {
 		n.first = now
 	}
 	n.messages += messages
@@ -50,7 +65,7 @@ func (n *notifier) signal(messages, jobs int) {
 func (n *notifier) due() (wait time.Duration, ok bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.messages+n.jobs == 0 {
+	if n.messages+n.jobs+n.backlog == 0 {
 		return 0, false
 	}
 	now := n.now()
@@ -74,6 +89,8 @@ func (n *notifier) take() (messages, jobs int) {
 	defer n.mu.Unlock()
 	messages, jobs = n.messages, n.jobs
 	n.messages, n.jobs = 0, 0
+	n.lastBacklog, n.lastCapped = n.backlog, n.capped
+	n.backlog, n.capped = 0, false
 	n.lastWake = n.now()
 	return
 }
@@ -126,7 +143,10 @@ func (n *notifier) fire(ctx context.Context) {
 		log.Printf("worker %s: wake location unreadable, wake dropped: %v", w.Name, describe(err))
 		return
 	}
-	text := n.config.wakeText(w, messages, jobs)
+	n.mu.Lock()
+	backlog, capped := n.lastBacklog, n.lastCapped
+	n.mu.Unlock()
+	text := n.config.wakeText(w, messages, jobs, backlog, capped)
 	for attempt, delay := 1, 5*time.Second; attempt <= 3; attempt, delay = attempt+1, delay*4 {
 		callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		err = deliver(callCtx, n.config, location, text)
@@ -145,6 +165,9 @@ func (n *notifier) fire(ctx context.Context) {
 		// Keep the attention; the next attempt comes after the minimum interval.
 		log.Printf("worker %s: wake held: %v", w.Name, err)
 		n.signal(messages, jobs)
+		if backlog > 0 {
+			n.signalBacklog(backlog, capped)
+		}
 		if location.Kind == "codex" {
 			n.watchCodex(location.Target)
 		}

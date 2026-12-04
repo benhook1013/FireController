@@ -90,7 +90,7 @@ func oneShot(config *Config, check bool, name string) int {
 		case check:
 			fmt.Printf("%-28s %s %s %s (claimed %s)\n", w.Name, location.Kind, location.Host, location.Target, location.ClaimedAt)
 		default:
-			if err := deliver(ctx, config, location, config.wakeText(w, 0, 0)); err != nil {
+			if err := deliver(ctx, config, location, config.wakeText(w, 0, 0, 0, false)); err != nil {
 				fmt.Printf("%s: %v\n", w.Name, err)
 				code = 1
 			} else {
@@ -176,8 +176,8 @@ func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, curso
 		}
 		*cursor = snap.EventCursor
 		if unread := len(snap.Inbox.Items); unread > 0 {
-			log.Printf("worker %s: %d unread at start", w.Name, unread)
-			n.signal(unread, 0)
+			log.Printf("worker %s: %d unread at start (more: %v)", w.Name, unread, snap.Inbox.HasMore)
+			n.signalBacklog(unread, snap.Inbox.HasMore)
 		}
 	}
 	for {
