@@ -174,9 +174,8 @@ func deliverClaude(ctx context.Context, sessionID, text string) error {
 	if err != nil {
 		return err
 	}
-	if session.Status == "busy" {
-		return fmt.Errorf("%w: session is working", errBusy)
-	}
+	// A busy session is woken anyway: Claude Code hands an incoming message to
+	// the running turn at its next step, which is the steer Ben wants.
 	var dialer net.Dialer
 	conn, err := dialer.DialContext(ctx, "unix", session.MessagingSocketPath)
 	if err != nil {
