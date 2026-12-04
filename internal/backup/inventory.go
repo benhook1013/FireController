@@ -238,7 +238,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{jobs.ProgressRetentionDomain: 1,reviews.ActiveQueueProjectionDomain: 1, reviews.ActivityIndexDomain: 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 3, "project_tracking": 1, "jobs": 10, "inbox": 2, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{jobs.ProgressRetentionDomain: 1, reviews.ActiveQueueProjectionDomain: 1, reviews.ActivityIndexDomain: 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 10, "inbox": 6, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 4, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_active_queue_versions":      {reviews.ActiveQueueProjectionDomain, 1, "project_id id member_count gc_pending"},
 	"review_active_queue_positions":     {reviews.ActiveQueueProjectionDomain, 1, "project_id version_id position number"},
@@ -300,6 +300,9 @@ var tables = map[string]tableVersion{
 	"project_map_import_sources":        {"project_map", 2, "project_id source_key revision record_json"},
 	"project_map_import_history":        {"project_map", 2, "project_id source_key revision actor_id worker_id record_json created_at"},
 	"project_map_import_items":          {"project_map", 2, "project_id source_key item_key entry_id entry_revision source_revision"},
+	"project_map_import_identities":     {"project_map", 4, "project_id source_key item_key entry_id"},
+	"project_map_import_approvals":      {"project_map", 5, "project_id source_key item_key entry_id entry_revision source_revision"},
+	"project_map_import_membership":     {"project_map", 6, "project_id source_key item_key entry_id source_revision"},
 	"tracking_milestones":               {"project_tracking", 1, "project_id key state revision record_json"},
 	"tracking_milestone_history":        {"project_tracking", 1, "project_id milestone_key revision actor_id record_json created_at"},
 	"tracking_items":                    {"project_tracking", 1, "project_id key status milestone_key parent_key position revision record_json"},
@@ -353,6 +356,8 @@ var tables = map[string]tableVersion{
 	"review_adjudication_state": {"review_adjudication", 1, "evidence_id project_id revision body_json"}, "review_adjudication_changes": {"review_adjudication", 1, "evidence_id revision project_id actor_id kind finding_index input_json created_at"}, "review_finding_routes": {"review_adjudication", 2, "id project_id repository_id source_evidence_id finding_index source_pull_number source_head_sha target_pull_number state revision disposition has_fix created_at body_json"}, "review_finding_route_revisions": {"review_adjudication", 2, "route_id project_id revision actor_id kind created_at body_json"},
 	"review_source_refreshes":        {"review_source_refresh", 1, "id project_id repository_id actor_id worker_id configuration_revision capability_id capability_fingerprint pull_number head_sha state revision reason created_at updated_at observation_json"},
 	"review_checkpoint_publications": {"review_checkpoint_publication", 1, "id project_id evidence_id state revision created_at body_json"}, "review_checkpoint_revisions": {"review_checkpoint_publication", 1, "publication_id revision actor_id created_at body_json"}, "review_checkpoint_intents": {"review_checkpoint_publication", 1, "publication_id revision body_json"},
+
+	"project_map_import_approval_history": {"project_map", 7, "project_id source_key item_key source_revision entry_id entry_revision"},
 }
 
 // workerStateColumn preserves the composite identities and explicit values
@@ -432,7 +437,7 @@ func projectMapColumn(table, column, kind string, notnull, pk int, defaultValue 
 	case "project_id":
 		expectedPK = 1
 	case "id", "entry_id", "job_id":
-		if table != "project_map_import_items" {
+		if table != "project_map_import_items" && table != "project_map_import_identities" && table != "project_map_import_approvals" && table != "project_map_import_membership" && table != "project_map_import_approval_history" {
 			expectedPK = 2
 		}
 	case "source_key":
@@ -446,6 +451,9 @@ func projectMapColumn(table, column, kind string, notnull, pk int, defaultValue 
 		}
 	case "archived", "job_revision", "entry_revision", "source_revision":
 		expectedKind = "INTEGER"
+		if column == "source_revision" && table == "project_map_import_approval_history" {
+			expectedPK = 4
+		}
 	case "workstream_id":
 		expectedNull = 0
 	case "kind", "title", "state", "state_json", "actor_id", "worker_id", "record_json", "created_at", "workstream_title":
@@ -691,7 +699,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if err != nil {
 		return nil, invalid()
 	}
-	if err = validateTriggers(ctx, db, version, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], versions["review_applicability"], versions["review_evidence"]); err != nil {
+	if err = validateTriggers(ctx, db, version, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], versions["review_applicability"], versions["review_evidence"], versions["inbox"]); err != nil {
 		return nil, err
 	}
 	if err = validateRetentionMetadata(ctx, db, versions["reviews"]); err != nil {
@@ -795,6 +803,39 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, err
 		}
 	}
+	if versions["project_map"] >= 4 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportIdentitySchemaSQL()}, "project_map_import_identities"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+	if versions["project_map"] >= 5 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportApprovalSchemaSQL()}, "project_map_import_approvals"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+	if versions["project_map"] >= 6 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportMembershipSchemaSQL()}, "project_map_import_membership"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+	if versions["project_map"] >= 7 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportApprovalHistorySchemaSQL()}, "project_map_import_approval_history"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+
 	if versions["project_management"] > 0 {
 		var statement string
 		if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='table' AND name='grants'`).Scan(&statement); err != nil || historyDefinitionSQL(statement) != historyDefinitionSQL(`CREATE TABLE grants(credential_id TEXT NOT NULL REFERENCES credentials(id),project_id TEXT NOT NULL REFERENCES projects(id),can_read INTEGER NOT NULL CHECK(can_read IN(0,1)),can_write INTEGER NOT NULL CHECK(can_write IN(0,1)), can_manage INTEGER NOT NULL DEFAULT 0 CHECK(can_manage IN(0,1) AND (can_manage=0 OR (can_read=1 AND can_write=1))),PRIMARY KEY(credential_id,project_id))`) {
@@ -815,6 +856,25 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if version == 6 {
 		if err := validateWorkerNameSchema(ctx, db, versions["worker_retirements"] > 0); err != nil {
 			return nil, err
+		}
+	}
+	if versions["review_execution_indexes"] < 4 {
+		var count int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE name='review_operations_draft_probe'`).Scan(&count); err != nil || count != 0 {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, invalid()
+		}
+	}
+	if versions["review_execution_indexes"] >= 4 {
+		var definition string
+		const canonical = `CREATE INDEX review_operations_draft_probe ON review_operations(id) WHERE state='queued' AND channel='cli' AND reason='cli_draft_wait'`
+		if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='index' AND name='review_operations_draft_probe' AND tbl_name='review_operations'`).Scan(&definition); err != nil || historyDefinitionSQL(definition) != canonical {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, invalid()
 		}
 	}
 	if versions["review_execution_indexes"] >= 3 && versions["review_execution"] < 9 {
@@ -910,6 +970,9 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 		if name == "inbox_messages" && versions["inbox"] >= 2 {
 			columns += " origin_kind"
+			if versions["inbox"] >= 4 {
+				columns += " outbox_state"
+			}
 		}
 		if name == "review_current_totals" && versions["reviews"] >= 9 {
 			columns += " hosted_run_count cli_run_count subagent_run_count manual_run_count"
@@ -1926,7 +1989,7 @@ func validateHistoryPhysicalSchemaForLayout(ctx context.Context, db sqlReader, v
 // and route-policy domains additionally own exact invalidation/retention triggers.
 // Exact text and table binding are required; inspection never executes custom
 // trigger programs, and restore must reject them before rotating credentials.
-func validateTriggers(ctx context.Context, db sqlReader, baseVersion, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion, applicabilityVersion, evidenceVersion int) error {
+func validateTriggers(ctx context.Context, db sqlReader, baseVersion, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion, applicabilityVersion, evidenceVersion, inboxVersion int) error {
 	expected := map[string]string{}
 	expectedTables := map[string]string{}
 	if reviewVersion >= 2 && reviewVersion <= 3 {
@@ -1974,6 +2037,12 @@ func validateTriggers(ctx context.Context, db sqlReader, baseVersion, reviewVers
 				expectedTables[fields[2]] = fields[i+1]
 				break
 			}
+		}
+	}
+	if inboxVersion >= 4 {
+		for name, definition := range inbox.OutboxProjectionTriggerSQL() {
+			expected[name] = historyDefinitionSQL(definition)
+			expectedTables[name] = "inbox_recipient_state"
 		}
 	}
 	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,tbl_name,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='trigger' LIMIT `+strconv.Itoa(len(expected)+1))
@@ -2125,6 +2194,9 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"job_workstream_history":            {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
 	"project_map_import_sources":        {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"project_map_import_history":        {canonicalFK("project_map_import_sources", "project_id,source_key", "project_id,source_key", "CASCADE")},
+	"project_map_import_identities":     {canonicalFK("project_map_import_sources", "project_id,source_key", "project_id,source_key", "CASCADE"), canonicalFK("project_map_entries", "project_id,entry_id", "project_id,id", "CASCADE")},
+	"project_map_import_approvals":      {canonicalFK("project_map_import_identities", "project_id,source_key,item_key", "project_id,source_key,item_key", "CASCADE"), canonicalFK("project_map_entry_history", "project_id,entry_id,entry_revision", "project_id,entry_id,revision", "NO ACTION"), canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "NO ACTION")},
+	"project_map_import_membership":     {canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "CASCADE")},
 	"tracking_milestones":               {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"tracking_milestone_history":        {canonicalFK("tracking_milestones", "project_id,milestone_key", "project_id,key", "CASCADE")},
 	"tracking_items":                    {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("tracking_milestones", "project_id,milestone_key", "project_id,key", "NO ACTION"), canonicalFK("tracking_items", "project_id,parent_key", "project_id,key", "NO ACTION")},
@@ -2203,6 +2275,8 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"review_checkpoint_publications":  {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_execution_evidence", "evidence_id", "id", "NO ACTION")},
 	"review_checkpoint_revisions":     {canonicalFK("review_checkpoint_publications", "publication_id", "id", "NO ACTION")},
 	"review_checkpoint_intents":       {canonicalFK("review_checkpoint_publications", "publication_id", "id", "NO ACTION")},
+
+	"project_map_import_approval_history": {canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "CASCADE"), canonicalFK("project_map_entry_history", "project_id,entry_id,entry_revision", "project_id,entry_id,revision", "NO ACTION")},
 }
 
 func validateForeignKeys(ctx context.Context, db sqlReader, table string) error {

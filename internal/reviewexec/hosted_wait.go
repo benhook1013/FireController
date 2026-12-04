@@ -27,6 +27,13 @@ func operationWaitForResponse(wait *OperationWait, channel, version string) *Ope
 		return &OperationWait{Paused: wait.Paused}
 	}
 	visible := *wait
+	if version == "1" {
+		visible.SourceRetry = nil
+	} else if wait.SourceRetry != nil {
+		retry := *wait.SourceRetry
+		retry.TimingState = ""
+		visible.SourceRetry = &retry
+	}
 	if version != "5" {
 		visible.QueueAheadPullNumber = 0
 	}
@@ -51,6 +58,7 @@ func operationForResponse(operation Operation, version string) Operation {
 // OperationWait retains dispatch scheduling, not provider availability or review
 // completion. A paused ordinary queued operation need not have a cooldown.
 type OperationWait struct {
+	SourceRetry          *SourceRetry          `json:"source_retry,omitempty"`
 	QueueAheadPullNumber int64                 `json:"queue_ahead_pull_number,omitempty"`
 	CLIAllowance         *AllowanceObservation `json:"cli_allowance,omitempty"`
 	BaselineAttemptID    string                `json:"baseline_attempt_id,omitempty"`
@@ -457,4 +465,11 @@ func rejectMissingRetryWait(ctx context.Context, tx *sql.Tx, o Operation) error 
 		return waitUnavailable()
 	}
 	return nil
+}
+
+func (w *OperationWait) hostedRetryNotBefore() string {
+	if w.SourceRetry != nil && mustWaitTime(w.SourceRetry.RetryNotBefore).After(mustWaitTime(w.RetryNotBefore)) {
+		return w.SourceRetry.RetryNotBefore
+	}
+	return w.RetryNotBefore
 }
