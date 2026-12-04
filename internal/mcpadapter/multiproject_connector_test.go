@@ -101,6 +101,9 @@ func TestMultiProjectConnectorStaticCatalogPreservesExistingContracts(t *testing
 		t.Fatal("multi-only discovery changed the original tool set")
 	}
 	for name, original := range single {
+		if name == batchTool {
+			continue // batch takes its calls' own project selectors
+		}
 		t.Run(name, func(t *testing.T) {
 			tool := multi[name]
 			if tool == nil || !reflect.DeepEqual(original.Annotations, tool.Annotations) || original.Description != tool.Description {

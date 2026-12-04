@@ -33,7 +33,7 @@ Read [job writing](references/jobs.md) when creating, substantially rewriting or
 
 ## Coordinate and recover safely
 
-`inbox list` / `inbox_list` selects pending unacknowledged messages, including seen-but-unhandled. Read a selected body with `inbox read` / `inbox_message_read`, then acknowledge only when handled under project policy (`inbox_ack_batch` / `inbox ack --through MESSAGE_ID` clears many at once). Reads never acknowledge. Use [coordination details](references/coordination.md) for paging, outgoing receipts, quiet waits or handoffs.
+`inbox list` / `inbox_list` selects pending unacknowledged messages, including seen-but-unhandled. Read a selected body with `inbox read` / `inbox_message_read`, then acknowledge only when handled under project policy (`inbox_ack_batch` / `inbox ack --through MESSAGE_ID` clears many at once). To do the same thing several times (read several messages, close notes, queue a stack of PRs), send one MCP `batch` call with each tool call inside. Reads never acknowledge. Use [coordination details](references/coordination.md) for paging, outgoing receipts, quiet waits or handoffs.
 
 Supply current revision guards and explicit idempotency keys. Retain the exact request, key and binding after an unknown outcome; retry that action/key or inspect its receipt. A new key can duplicate work. Successful outcomes need no confirmation reread. Supported background waits can deliver results while useful work continues; do not assume idle-chat wakeup or subscription lifetime across turns.
 

@@ -57,6 +57,9 @@ func TestRemoteMultiProjectConnectorSDKScopesDiscoveryAndReplay(t *testing.T) {
 		if legacy == nil || !reflect.DeepEqual(tool.Annotations, legacy.Annotations) {
 			t.Fatalf("missing legacy tool or changed annotations for %s", tool.Name)
 		}
+		if tool.Name == "batch" {
+			continue // its calls carry their own project selectors
+		}
 		schema, ok := tool.InputSchema.(map[string]any)
 		if !ok {
 			t.Fatalf("%s has no object schema", tool.Name)

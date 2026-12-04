@@ -213,6 +213,7 @@ func TestDiscoveryAndLocalContextAcrossSDKProtocolVersions(t *testing.T) {
 			expected["worker_pause_read"], expected["worker_pause_replace"], expected["worker_pause_history"] = true, true, true
 			expected["worker_wake_location_read"], expected["worker_wake_location_claim"] = true, true
 			expected["inbox_ack_batch"], expected["inbox_seen_batch"] = true, true
+			expected["batch"] = true
 			expected["worker_role_read"], expected["worker_role_replace"] = true, true
 			expected["job_primary_read"], expected["job_primary_replace"], expected["job_primary_history"] = true, true, true
 			expected["job_summary_read"], expected["job_summary_set"] = true, true
@@ -250,7 +251,7 @@ func TestDiscoveryAndLocalContextAcrossSDKProtocolVersions(t *testing.T) {
 			writes["review_following_update"] = true
 			writes["map_entry_create"], writes["map_entry_replace"], writes["map_entry_update"], writes["job_workstream_replace"] = true, true, true, true
 			writes["worker_pause_replace"], writes["worker_wake_location_claim"], writes["worker_role_replace"] = true, true, true
-			writes["inbox_ack_batch"], writes["inbox_seen_batch"] = true, true
+			writes["inbox_ack_batch"], writes["inbox_seen_batch"], writes["batch"] = true, true, true
 			writes["review_scheduling_configure"], writes["review_pull_scheduling_update"] = true, true
 			writes["note_create"], writes["note_update"] = true, true
 			writes["job_summary_set"] = true
@@ -275,7 +276,7 @@ func TestDiscoveryAndLocalContextAcrossSDKProtocolVersions(t *testing.T) {
 				}
 				delete(expected, tool.Name)
 				a := tool.Annotations
-				if a == nil || a.ReadOnlyHint == writes[tool.Name] || !a.IdempotentHint || a.DestructiveHint == nil || *a.DestructiveHint != (managementDiscoveryContract[tool.Name].destructive || tool.Name == "review_scheduling_configure" || tool.Name == "review_pull_scheduling_update" || tool.Name == "review_queue_move" || tool.Name == "review_queue_remove" || tool.Name == "review_queue_reorder" || tool.Name == "review_subagent_update" || tool.Name == "review_rounds_configure" || tool.Name == "worker_pause_replace" || tool.Name == "job_primary_replace" || tool.Name == "map_entry_replace" || tool.Name == "map_entry_update" || tool.Name == "job_workstream_replace" || tool.Name == "note_update" || tool.Name == "job_update" || tool.Name == "job_summary_set" || tool.Name == "job_checklist_replace" || tool.Name == "job_checklist_item_update" || tool.Name == "review_findings_decide" || tool.Name == "review_findings_fix" || tool.Name == "review_finding_decide" || tool.Name == "review_finding_fix" || tool.Name == "review_finding_correct_fix" || tool.Name == "review_finding_operational_fix" || tool.Name == "review_finding_route" || tool.Name == "review_route_decide" || tool.Name == "review_route_fix" || writes[tool.Name] && strings.HasPrefix(tool.Name, "item_") || writes[tool.Name] && strings.HasPrefix(tool.Name, "milestone_") || tool.Name == "tracking_batch" || tool.Name == "health_settings_replace") || a.OpenWorldHint == nil || *a.OpenWorldHint != (managementDiscoveryContract[tool.Name].external || tool.Name == "review_pull_scheduling_update" || tool.Name == "review_scheduling_configure" || tool.Name == "actions_liveness_read" || tool.Name == "actions_run_read" || tool.Name == "wait_for_ci" || tool.Name == "review_start" || tool.Name == "review_request" || tool.Name == "review_source_refresh" || tool.Name == "review_checkpoint_publish" || tool.Name == "review_checkpoint_recover" || tool.Name == "health_test_push") {
+				if a == nil || a.ReadOnlyHint == writes[tool.Name] || !a.IdempotentHint || a.DestructiveHint == nil || *a.DestructiveHint != (managementDiscoveryContract[tool.Name].destructive || tool.Name == "review_scheduling_configure" || tool.Name == "review_pull_scheduling_update" || tool.Name == "review_queue_move" || tool.Name == "review_queue_remove" || tool.Name == "review_queue_reorder" || tool.Name == "review_subagent_update" || tool.Name == "review_rounds_configure" || tool.Name == "worker_pause_replace" || tool.Name == "job_primary_replace" || tool.Name == "map_entry_replace" || tool.Name == "map_entry_update" || tool.Name == "job_workstream_replace" || tool.Name == "note_update" || tool.Name == "job_update" || tool.Name == "job_summary_set" || tool.Name == "job_checklist_replace" || tool.Name == "job_checklist_item_update" || tool.Name == "review_findings_decide" || tool.Name == "review_findings_fix" || tool.Name == "review_finding_decide" || tool.Name == "review_finding_fix" || tool.Name == "review_finding_correct_fix" || tool.Name == "review_finding_operational_fix" || tool.Name == "review_finding_route" || tool.Name == "review_route_decide" || tool.Name == "review_route_fix" || writes[tool.Name] && strings.HasPrefix(tool.Name, "item_") || writes[tool.Name] && strings.HasPrefix(tool.Name, "milestone_") || tool.Name == "tracking_batch" || tool.Name == "health_settings_replace" || tool.Name == "batch") || a.OpenWorldHint == nil || *a.OpenWorldHint != (managementDiscoveryContract[tool.Name].external || tool.Name == "review_pull_scheduling_update" || tool.Name == "review_scheduling_configure" || tool.Name == "actions_liveness_read" || tool.Name == "actions_run_read" || tool.Name == "wait_for_ci" || tool.Name == "review_start" || tool.Name == "review_request" || tool.Name == "review_source_refresh" || tool.Name == "review_checkpoint_publish" || tool.Name == "review_checkpoint_recover" || tool.Name == "health_test_push" || tool.Name == "batch") {
 					t.Fatal("untruthful operation annotation")
 				}
 				data, _ := json.Marshal(tool.InputSchema)
@@ -285,6 +286,20 @@ func TestDiscoveryAndLocalContextAcrossSDKProtocolVersions(t *testing.T) {
 			}
 			if len(expected) != 0 {
 				t.Fatal("missing discovered tools", expected)
+			}
+			var batched struct {
+				Results []struct {
+					Tool   string          `json:"tool"`
+					OK     bool            `json:"ok"`
+					Result profile.Context `json:"result"`
+				} `json:"results"`
+			}
+			decodeResult(t, call(t, cs, "batch", map[string]any{"calls": []any{map[string]any{"tool": "context"}, map[string]any{"tool": "context", "arguments": map[string]any{}}}}), &batched)
+			if len(batched.Results) != 2 || !batched.Results[0].OK || !batched.Results[1].OK || batched.Results[1].Result != c {
+				t.Fatalf("batch of context calls = %+v", batched)
+			}
+			if refused := call(t, cs, "batch", map[string]any{"calls": []any{map[string]any{"tool": "wait_for_messages"}}}); !refused.IsError {
+				t.Fatal("batch ran a waiting tool")
 			}
 			var got profile.Context
 			decodeResult(t, call(t, cs, "context", map[string]any{}), &got)
