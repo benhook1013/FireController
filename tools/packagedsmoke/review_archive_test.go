@@ -389,7 +389,7 @@ func TestPackagedReviewArchiveSmoke(t *testing.T) {
 		"review_current_totals": 6, "review_current_attempt_order": -122, "review_current_run_order": -121,
 		// The derived activity index follows the current run set.
 		"review_activity_current": -121,
-		"events": 1, "receipts": 1, "sqlite_sequence": 0,
+		"events":                  1, "receipts": 1, "sqlite_sequence": 0,
 	}
 	if len(before.tables) != len(after.tables) || !reflect.DeepEqual(before.metadata, after.metadata) || oldSnapshot != packagedArchiveSnapshotHash(t, ctx, data, project, snapshot) {
 		t.Fatal("archive browser changed schema, metadata or retained snapshot bytes")
