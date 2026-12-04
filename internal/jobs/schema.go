@@ -11,6 +11,17 @@ import (
 // precede the continuation key so a page never walks another worker or status.
 const WorkerStatusIndexSQL = `CREATE INDEX jobs_project_worker_status_order ON jobs(project_id,worker_id,status,id)`
 
+// These expressions normalize RFC3339Nano without rounding fractional seconds.
+const progressTimestampZone = "CASE WHEN substr(created_at,-1)='Z' THEN 1 ELSE 6 END"
+const ProgressTimestampSeconds = "unixepoch(substr(created_at,1,19)||substr(created_at,-(" + progressTimestampZone + ")))"
+const ProgressTimestampNanos = "CAST(substr((CASE WHEN substr(created_at,20,1)='.' THEN substr(created_at,21,length(created_at)-20-(" + progressTimestampZone + ")) ELSE '' END)||'000000000',1,9) AS INTEGER)"
+
+// Treat rows without a parseable second as protected, as the old retention
+// ranking did. One sentinel past SQLite's date range keeps them first.
+const ProgressRetentionSeconds = "COALESCE(" + ProgressTimestampSeconds + ",253402300800)"
+const ProgressRetentionDomain = "job_progress_retention"
+const ProgressRetentionIndexSQL = "CREATE INDEX job_progress_history_retention ON job_progress_history(project_id,job_id,job_revision," + ProgressRetentionSeconds + " DESC," + ProgressTimestampNanos + " DESC)"
+
 const workerStatusIndexName = "jobs_project_worker_status_order"
 
 // EnsureSchema installs the jobs tables during exclusive startup, before the
@@ -20,7 +31,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	// Capture the retained version inside the same exclusive transaction; later
 	// migrations must not replay legacy archives over already-authored progress.
 	convertLegacy := false
-	return store.EnsureSchemaWithCompatibility(ctx, "jobs", schemaMigrations(), func(_ context.Context, _ *sql.Conn, version int) error {
+	if err := store.EnsureSchemaWithCompatibility(ctx, "jobs", schemaMigrations(), func(_ context.Context, _ *sql.Conn, version int) error {
 		convertLegacy = version < 8
 		return nil
 	}, func(ctx context.Context, conn *sql.Conn) error {
@@ -28,7 +39,10 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 			return nil
 		}
 		return migrateProgress(ctx, conn)
-	})
+	}); err != nil {
+		return err
+	}
+	return store.EnsureSchema(ctx, ProgressRetentionDomain, []string{ProgressRetentionIndexSQL})
 }
 
 func schemaMigrations() [][]string {

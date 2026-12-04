@@ -48,9 +48,9 @@ type Capture struct {
 type Provider interface {
 	Repository(context.Context, int64) (reviewprovider.Repository, error)
 	Pull(context.Context, string, int64) (reviewprovider.Pull, error)
-	ReviewsPage(context.Context, string, int64, int64) (reviewprovider.Page[reviewprovider.HostedReview], error)
-	ReviewCommentsPage(context.Context, string, int64, int64) (reviewprovider.Page[reviewprovider.ReviewComment], error)
-	IssueCommentsPage(context.Context, string, int64, int64) (reviewprovider.Page[reviewprovider.IssueComment], error)
+	ReviewsPageByRepositoryID(context.Context, int64, int64, int64) (reviewprovider.Page[reviewprovider.HostedReview], error)
+	ReviewCommentsPageByRepositoryID(context.Context, int64, int64, int64) (reviewprovider.Page[reviewprovider.ReviewComment], error)
+	IssueCommentsPageByRepositoryID(context.Context, int64, int64, int64) (reviewprovider.Page[reviewprovider.IssueComment], error)
 }
 
 func invalid() error {
@@ -126,15 +126,15 @@ func Step(ctx context.Context, provider Provider, repositoryID int64, selection 
 		facts, count = pull, 1
 	case "reviews":
 		var page reviewprovider.Page[reviewprovider.HostedReview]
-		page, err = provider.ReviewsPage(ctx, repository.FullName, number, position.Page)
+		page, err = provider.ReviewsPageByRepositoryID(ctx, repositoryID, number, position.Page)
 		facts, count, nextPage = page.Items, len(page.Items), page.NextPage
 	case "review_comments":
 		var page reviewprovider.Page[reviewprovider.ReviewComment]
-		page, err = provider.ReviewCommentsPage(ctx, repository.FullName, number, position.Page)
+		page, err = provider.ReviewCommentsPageByRepositoryID(ctx, repositoryID, number, position.Page)
 		facts, count, nextPage = page.Items, len(page.Items), page.NextPage
 	case "issue_comments":
 		var page reviewprovider.Page[reviewprovider.IssueComment]
-		page, err = provider.IssueCommentsPage(ctx, repository.FullName, number, position.Page)
+		page, err = provider.IssueCommentsPageByRepositoryID(ctx, repositoryID, number, position.Page)
 		facts, count, nextPage = page.Items, len(page.Items), page.NextPage
 	}
 	if err != nil {

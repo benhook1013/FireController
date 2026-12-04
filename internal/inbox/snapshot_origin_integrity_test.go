@@ -292,7 +292,7 @@ INSERT INTO inbox_recipient_state(project_id,message_id,worker_id,seen,acknowled
 				}
 			}
 			set(original)
-			setRevision := func(revision int64) {
+			setRevision := func(revision any) {
 				t.Helper()
 				r, err := db.ExecContext(ctx, "UPDATE events SET revision=? WHERE project_id='p' AND resource_id='m' AND event_type=?", revision, kind)
 				if err != nil {
@@ -303,15 +303,16 @@ INSERT INTO inbox_recipient_state(project_id,message_id,worker_id,seen,acknowled
 				}
 			}
 			defer setRevision(int64(i + 1))
-			for _, r := range []int64{0, -1} {
+			for _, r := range []any{int64(0), int64(-1), 2.5, "invalid"} {
 				setRevision(r)
 				if err := validate(); err == nil {
-					t.Errorf("v1 accepted replayable worker event revision %d", r)
+					t.Errorf("v1 accepted replayable worker event revision %v (%T)", r, r)
 				}
 			}
 			// Old events without a recipient are outside the replay feed,
-			// including records without a positive revision.
+			// including records without a positive integer revision.
 			set("{}")
+			setRevision(2.5)
 			if err := validate(); err != nil {
 				t.Fatal("recipient-less v1 legacy event rejected:", err)
 			}

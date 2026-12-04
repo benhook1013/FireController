@@ -135,6 +135,12 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 		t.Fatal("historical progress fixture conversion failed", err)
 	}
 	local("POST", prefix+"/messages", worker, "upgrade-message", []byte(`{"recipient_worker_id":"`+recipient+`","body":"Retained <literal> message"}`), 201)
+	// The synthetic jobs-four predecessor retains progress through checkpoints;
+	// the historical job audit snapshots did not embed unified progress. Shape
+	// those snapshots before capturing the exact post-upgrade read expectations.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE job_history SET state_json=json_remove(state_json,'$.progress')`); err != nil {
+		t.Fatal("historical job audit fixture conversion failed", err)
+	}
 	reads := []struct{ path, actor string }{{job, worker}, {job + "/history?limit=20", worker}, {job + "/checkpoints?limit=20", worker}, {prefix + "/inbox/" + recipient + "?limit=20", recipient}}
 	expected := make([][]byte, len(reads))
 	for i, r := range reads {
@@ -149,7 +155,7 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 			t.Fatalf("jobs4 fixture reconstruction requires empty %s", table)
 		}
 	}
-	if _, err = store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE job_progress_history;DROP TABLE job_progress;DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE job_blockers; UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
+	if _, err = store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS jobs_project_worker_status_order; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS worker_wake_locations; DROP TABLE job_progress_history;DROP TABLE job_progress;DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE job_blockers; UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal("jobs4 fixture reconstruction failed")
 	}
 	if err = store.Close(); err != nil {
@@ -234,7 +240,7 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 		}
 		for i, r := range reads {
 			if !bytes.Equal(expected[i], remote(daemon, "GET", r.path, r.actor, "", nil, 200)) {
-				t.Fatal("upgrade changed retained public read")
+				t.Fatal("upgrade changed retained public read", r.path)
 			}
 		}
 		if !bytes.Equal(receipt, remote(daemon, "POST", prefix+"/jobs", worker, "upgrade-create", create, 201)) {
@@ -339,27 +345,58 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 	if rowErr != nil {
 		t.Fatal("upgrade metadata interrupted")
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND (name NOT LIKE 'sqlite_%' OR name='sqlite_sequence') ORDER BY name`)
+	rows, err = tx.QueryContext(ctx, `SELECT s.name,l.wr FROM sqlite_schema s LEFT JOIN pragma_table_list l ON l.schema='main' AND l.name=s.name
+ WHERE s.type='table' AND (s.name NOT LIKE 'sqlite_%' OR s.name='sqlite_sequence') ORDER BY s.name`)
 	if err != nil {
 		t.Fatal("upgrade table inventory unavailable")
 	}
-	var names []string
+	type table struct {
+		name         string
+		withoutRowID bool
+	}
+	var tables []table
 	for rows.Next() {
-		var name string
-		if rows.Scan(&name) != nil {
+		var entry table
+		if rows.Scan(&entry.name, &entry.withoutRowID) != nil {
 			t.Fatal("upgrade inventory unreadable")
 		}
-		names = append(names, name)
+		tables = append(tables, entry)
 	}
 	rowErr = rows.Err()
 	rows.Close()
 	if rowErr != nil {
 		t.Fatal("upgrade inventory interrupted")
 	}
-	for _, name := range names {
-		rows, err = tx.QueryContext(ctx, `SELECT * FROM "`+strings.ReplaceAll(name, `"`, `""`)+`" ORDER BY rowid`)
+	quote := func(identifier string) string { return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"` }
+	for _, entry := range tables {
+		name := entry.name
+		order := "rowid"
+		if entry.withoutRowID {
+			// Preserve full deterministic row-image hashing for sparse projection
+			// tables; unlike legacy tables, their declared primary key is the row order.
+			keys, keyErr := tx.QueryContext(ctx, `SELECT name FROM pragma_table_xinfo(?) WHERE pk>0 ORDER BY pk`, name)
+			if keyErr != nil {
+				t.Fatal("upgrade retained primary key unavailable", name, keyErr)
+			}
+			var columns []string
+			for keys.Next() {
+				var column string
+				if keyErr = keys.Scan(&column); keyErr != nil {
+					keys.Close()
+					t.Fatal("upgrade retained primary key unreadable", name, keyErr)
+				}
+				columns = append(columns, quote(column))
+			}
+			keyErr = keys.Err()
+			keys.Close()
+			if keyErr != nil || len(columns) == 0 {
+				t.Fatal("upgrade retained primary key incomplete", name, keyErr)
+			}
+			order = strings.Join(columns, ",")
+		}
+		rows, err = tx.QueryContext(ctx, `SELECT * FROM `+quote(name)+` ORDER BY `+order)
 		if err != nil {
-			t.Fatal("upgrade retained table unavailable")
+			t.Fatal("upgrade retained table unavailable", name, err)
 		}
 		cols, err := rows.Columns()
 		if err != nil {
@@ -418,11 +455,12 @@ func readUpgradeState(t *testing.T, ctx context.Context, data string) upgradeSta
 func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
 	t.Helper()
 	expected := maps.Clone(before.metadata)
-	expected["schema:jobs"] = "10"
+	expected["schema:jobs"] = "11"
+	expected["schema:job_progress_retention"] = "1"
 	if before.version != jobsFourFixtureBaseVersion || after.version != jobsFourFixtureBaseVersion || !reflect.DeepEqual(expected, after.metadata) {
 		t.Fatal("upgrade changed undeclared metadata/base")
 	}
-	added := []string{"worker_pause_state", "worker_pause_history", "notes", "note_revisions", "job_summaries", "job_summary_history", "job_progress", "job_progress_history", "job_blockers"}
+	added := []string{"worker_pause_state", "worker_pause_history", "notes", "note_revisions", "job_summaries", "job_summary_history", "job_progress", "job_progress_history", "job_blockers", "worker_wake_locations"}
 	if len(after.tables) != len(before.tables)+len(added) {
 		t.Fatal("upgrade table inventory differs")
 	}
@@ -445,7 +483,14 @@ func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
 			}
 			continue
 		}
-		if after.counts[name] != before.counts[name] || name != "metadata" && after.tables[name] != hash {
+		// The additive retention index has its own signed schema stamp.
+		if name == "metadata" {
+			if after.counts[name] != before.counts[name]+1 {
+				t.Fatal("upgrade changed metadata count beyond the new retention stamp")
+			}
+			continue
+		}
+		if after.counts[name] != before.counts[name] || after.tables[name] != hash {
 			t.Fatal("upgrade changed retained table", name)
 		}
 	}

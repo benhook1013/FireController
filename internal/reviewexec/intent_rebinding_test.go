@@ -155,7 +155,8 @@ func TestPreparingIntentReplacementIsAtomicAndDoesNotCharge(t *testing.T) {
 	r := f.enqueue(t, attemptProject, "late-preparing", "cli", 2, 1)
 	old := cliWaitRead(t, f, r.ID)
 	a := f.start(t, attemptProject, r)
-	next, err := f.e.replacePreparingIntent(t.Context(), old, a, freshIntentSource(old))
+	source := freshIntentSource(old)
+	next, err := f.e.replacePreparingIntent(t.Context(), old, a, source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,8 +167,16 @@ func TestPreparingIntentReplacementIsAtomicAndDoesNotCharge(t *testing.T) {
 	if roundRead(t, f, 2, "cli").Used != 0 {
 		t.Fatal("unused preparation charged a round")
 	}
-	if _, err = f.e.replacePreparingIntent(t.Context(), old, a, freshIntentSource(old)); err == nil {
-		t.Fatal("duplicate replacement accepted")
+	if got, ok := f.e.recordedIntentReplacement(t.Context(), old, a, source); !ok || got.ID != next.ID {
+		t.Fatalf("exact replay did not recover original successor: %+v %v", got, ok)
+	}
+	changed := source
+	changed.HeadSHA = strings.Repeat("d", 40)
+	if _, ok := f.e.recordedIntentReplacement(t.Context(), old, a, changed); ok {
+		t.Fatal("changed observation accepted as replay")
+	}
+	if lineage := attemptCount(t, f.store, `SELECT count(*) FROM review_intent_rebindings`); lineage != 1 {
+		t.Fatal("replay changed lineage count", lineage)
 	}
 	if err = ValidateIntentRebindingSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal(err)
@@ -345,5 +354,31 @@ func TestPreparingIntentFailedTransactionLeavesOriginalClaimRecoverable(t *testi
 	again, err := f.e.replacePreparingIntent(t.Context(), old, a, source)
 	if err != nil || again.ID != next.ID || attemptCount(t, f.store, `SELECT count(*) FROM review_operations`) != 2 {
 		t.Fatal("lost-response retry minted another successor", again, err)
+	}
+}
+
+func TestIntentRebindingSnapshotRefusesOrphanSupersession(t *testing.T) {
+	f := supervisorFixture(t)
+	ctx := t.Context()
+	r := f.enqueue(t, attemptProject, "orphan-supersession", "cli", 2, 1)
+	old := cliWaitRead(t, f, r.ID)
+	if err := ValidateIntentRebindingSnapshot(ctx, f.store.DB()); err != nil {
+		t.Fatalf("ordinary intent without lineage rejected: %v", err)
+	}
+	next, err := f.e.rebindQueuedIntent(ctx, old, freshIntentSource(old))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateIntentRebindingSnapshot(ctx, f.store.DB()); err != nil {
+		t.Fatalf("valid lineage rejected: %v", err)
+	}
+	if _, err := f.store.DB().ExecContext(ctx, `DELETE FROM review_intent_rebindings WHERE successor_operation_id=?`, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(ctx, `UPDATE review_operations SET intent_predecessor_id=NULL WHERE id=?`, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateIntentRebindingSnapshot(ctx, f.store.DB()); !isWaitUnavailable(err) {
+		t.Fatalf("orphan predecessor not refused: %v", err)
 	}
 }

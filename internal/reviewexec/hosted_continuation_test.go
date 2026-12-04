@@ -553,3 +553,109 @@ func TestHostedContinuationChildLinkFailureRollsBackRequest(t *testing.T) {
 		t.Fatal("receipt refunded")
 	}
 }
+
+func TestPausedHostedContinuationKeepsSelectionAndLetsOtherWorkRun(t *testing.T) {
+	f, _, now := continuationFixture(t)
+	*now = now.Add(hostedContinuationDelay)
+	schedulingGenerate(t, f, true)
+	c := readContinuationTest(t, f)
+	zero, pause := int64(0), true
+	scope := f.scope(t, attemptProject, f.admin, true)
+	if _, err := f.e.ConfigurePullScheduling(t.Context(), scope, "pause-continuation", c.Anchor.PullNumber, PullSchedulingRequest{ExpectedRevision: &zero, Paused: &pause, Reason: "Pause only this pull"}); err != nil {
+		t.Fatal(err)
+	}
+	admissionSQL(t, f, `UPDATE review_selections SET created_at='2020-01-01T00:00:00Z' WHERE id=?`, c.Selection)
+	// The independent CLI selection is deliberately left without a source reader.
+	// Claiming then holding it proves the worker can continue, without external reads.
+	next, _ := selectionEnqueue(t, f, "pause-independent-cli", "cli", nil)
+	for range 2 {
+		worked, err := f.e.runNext(t.Context(), nil)
+		if err != nil || !worked {
+			t.Fatal("selection worker did not make progress", worked, err)
+		}
+	}
+	first, err := readRun(t.Context(), f.store.DB(), attemptProject, c.Selection)
+	if err != nil || first.State != "held" || first.Reason != "pull_scheduling_paused" || first.OperationID != "" {
+		t.Fatal("pause did not preserve the continuation selection", first, err)
+	}
+	other, err := readRun(t.Context(), f.store.DB(), attemptProject, next.ID)
+	if err != nil || other.State != "held" || other.Reason != "source_reader_unavailable" {
+		t.Fatal("independent selection did not advance", other, err)
+	}
+	one, paused := int64(1), false
+	if _, err := f.e.ConfigurePullScheduling(t.Context(), scope, "unpause-continuation", c.Anchor.PullNumber, PullSchedulingRequest{ExpectedRevision: &one, Paused: &paused}); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(2 * hostedContinuationDelay)
+	schedulingGenerate(t, f, true)
+	got := readContinuationTest(t, f)
+	again, err := readRun(t.Context(), f.store.DB(), attemptProject, c.Selection)
+	if err != nil || got.Selection != c.Selection || got.Child != "" || again.State != "queued" {
+		t.Fatal("resume did not requeue the same selection", got, again, err)
+	}
+}
+
+func TestHostedContinuationWaitsForExternalSettlementThenResumesSameReceipt(t *testing.T) {
+	f, _, now := continuationFixture(t, func(f *attemptFixture) {
+		admissionSQL(t, f, `UPDATE review_execution_config SET body_json=json_set(body_json,'$.queue',json('[2]')) WHERE project_id=?`, attemptProject)
+		scope := f.scope(t, attemptProject, f.admin, true)
+		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			_, err := reviews.PublishExecutionQueue(ctx, tx, scope, []int64{2}, []int64{2}, 0)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	*now = now.Add(hostedContinuationDelay)
+	schedulingGenerate(t, f, true)
+	c := readContinuationTest(t, f)
+	if c.Selection == "" {
+		t.Fatal("fixture did not retain a selection")
+	}
+
+	_, _, _, external, target := reconciliationFixture(t, "publication")
+	target.project, target.repository, target.number = attemptProject, c.Anchor.RepositoryID, c.Anchor.PullNumber
+	external.HeadSHA, external.Inventory.Findings = c.Anchor.CandidateSHA, []reviewprovider.HostedFinding{}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := reviews.InitializeExternalHostedFrontier(ctx, tx, target.project, target.repository, target.number)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if count, held := reconciliationObserve(t, f, target, external, 1); count != 1 || held {
+		t.Fatal("external observation", count, held)
+	}
+	selectionNext(t, f, &refreshTestReader{})
+	before := selectionRead(t, f, c.Selection)
+	if before.State != "held" || before.Reason != "external_hosted_pending" || before.OperationID != "" {
+		t.Fatal(before)
+	}
+	*now = now.Add(hostedContinuationDelay)
+	worked, err := f.e.generateAutomaticHosted(t.Context(), map[string]TargetReader{"test-capability": &refreshTestReader{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if worked {
+		selectionNext(t, f, &refreshTestReader{})
+	}
+	if n := attemptCount(t, f.store, `SELECT count(*) FROM review_operations WHERE project_id=? AND pull_number=2`, attemptProject); n != 1 {
+		t.Fatal("unsettled external work permitted a replacement review", n)
+	}
+	if current := selectionRead(t, f, c.Selection); current.Revision != before.Revision {
+		t.Fatal("selection retried before settlement", current)
+	}
+	var run string
+	if err := f.store.DB().QueryRow(`SELECT DISTINCT id FROM review_run_versions WHERE source='github-hosted-observer'`).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	admin := f.scope(t, attemptProject, f.admin, true)
+	if _, err := f.e.SettleExternalHosted(t.Context(), admin, "settle-external-continuation-test", target.number, ExternalHostedSettlement{CountRound: new(bool), Runs: []ExternalHostedSelectedRun{{RunID: run, Findings: []ExternalHostedDecision{}}}}); err != nil {
+		t.Fatal(err)
+	}
+	schedulingGenerate(t, f, true)
+	selectionNext(t, f, &refreshTestReader{})
+	after := readContinuationTest(t, f)
+	if after.Selection != c.Selection || after.Child == "" || attemptCount(t, f.store, `SELECT count(*) FROM review_hosted_continuations`) != 1 {
+		t.Fatal("settlement did not resume exact retained selection", after, selectionRead(t, f, c.Selection))
+	}
+}

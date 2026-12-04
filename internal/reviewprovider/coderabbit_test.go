@@ -51,6 +51,7 @@ func requireCLIInvalid(t *testing.T, capture []byte, exit int, expected CLIConte
 
 func TestCLIReviewExactCompletedEvidenceAndPlainFindings(t *testing.T) {
 	finding := cliFindingEvent()
+	finding["title"] = strings.Repeat("x", MaxFindingTitleBytes)
 	capture := cliJSONLines(t,
 		map[string]any{"type": "heartbeat", "message": "PRIVATE_DIAGNOSTIC"}, cliContextEvent(),
 		map[string]any{"type": "progress", "status": "review_completed", "outcome": "completed"},

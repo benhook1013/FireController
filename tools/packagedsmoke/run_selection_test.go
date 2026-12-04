@@ -394,6 +394,14 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	closeMCP()
 	firstObserver.stopDaemon(t, ctx, daemon, project)
 	beforeRestart := readUpgradeState(t, ctx, data)
+	if initial.counts["review_active_queue_snapshots"] != 1 {
+		t.Fatal("selection did not start with one retained active queue link")
+	}
+	assertPackagedActiveQueueProjection(t, ctx, data, project, beforeRestart, 4, 2, 3)
+	if initial.counts["review_activity_current"] != 0 || beforeRestart.counts["review_activity_current"] != 1 {
+		t.Fatal("selection did not index exactly its one held attempt")
+	}
+	assertRunSelectionActivity(t, ctx, data, project, selected.Operation.AttemptID)
 	if notice := readRunSelectionStoppedNotice(t, ctx, data, project, worker, selected.Operation.ID); notice != originalNotice {
 		t.Fatal("reads, exact replay or lost-output recovery changed the original stopped notice")
 	}
@@ -406,6 +414,34 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	followerDB, err := sql.Open("sqlite", followerURL.String())
 	if err != nil {
 		t.Fatal("selection follower snapshot unavailable")
+	}
+	// Source publication creates new workspace snapshots, but it must retain
+	// the exact enrolled order for every one. The canonical queue version
+	// must not be recreated, replaced or silently drift during those writes.
+	if initial.counts["review_queue_snapshots"] != 1 || beforeRestart.counts["review_queue_snapshots"] != 4 ||
+		beforeRestart.counts["review_snapshots"] != 4 ||
+		beforeRestart.counts["review_queue_versions"] != 1 ||
+		beforeRestart.tables["review_queue_versions"] != initial.tables["review_queue_versions"] {
+		t.Fatal("source publication did not preserve one canonical version across its retained snapshots")
+	}
+	queueJSON := "[2,3]"
+	queueHash := sha256.Sum256([]byte(queueJSON))
+	var matching int
+	if err := followerDB.QueryRowContext(ctx, `SELECT count(*) FROM review_snapshots s
+ JOIN review_queue_snapshots q ON q.project_id=s.project_id AND q.snapshot_id=s.snapshot_id
+ JOIN review_queue_versions v ON v.project_id=q.project_id AND v.id=q.queue_version
+ WHERE s.project_id=? AND v.id=? AND v.queue_json=?`, project, hex.EncodeToString(queueHash[:]), queueJSON).Scan(&matching); err != nil || matching != 4 {
+		t.Fatal("a retained snapshot lost its exact canonical queue order", err)
+	}
+	// The manual stopped notice also owns exactly one active attention row.
+	// Keep the original message, operation, project, subject and channel bound;
+	// no automatic/evidence attention is licensed by this synthetic hold.
+	if initial.counts["inbox_attention"] != 0 || beforeRestart.counts["inbox_attention"] != 1 {
+		t.Fatal("selection did not retain exactly one notice attention row")
+	}
+	if err := followerDB.QueryRowContext(ctx, `SELECT count(*) FROM inbox_attention
+ WHERE project_id=? AND message_id=? AND pull_number=3 AND lane='cli' AND kind='stop' AND operation_id=? AND evidence_id='' AND inactive=0`, project, originalNotice.messageID, selected.Operation.ID).Scan(&matching); err != nil || matching != 1 {
+		t.Fatal("stopped notice attention lost its exact active scope", err)
 	}
 	var followerProject, followerWorker, followerMode, followerUpdated string
 	var followerPull, followerRevision int64
@@ -505,6 +541,10 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	// The exact one-row follower delta was asserted above; final deep equality
 	// still protects it through configuration changes, replay, reads and restart.
 	changed["review_pr_followers"] = true
+	// Both derived stores were validated against their exact retained owners
+	// above and remain covered by the full restart/replay equality.
+	changed["review_queue_snapshots"] = true
+	changed["inbox_attention"] = true
 	// Exact two-row identities/outcomes verified above; final equality covers recovery.
 	changed["review_selection_decision_history"] = true
 	// Only the exact one-row stopped-notice deltas proved above are allowed.
@@ -512,7 +552,7 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	for _, name := range []string{"inbox_conversations", "inbox_messages", "inbox_recipient_state", "inbox_attention"} {
 		changed[name] = true
 	}
-	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order"} {
+	for _, name := range []string{"review_snapshots", "review_workspace", "review_current_pulls", "review_pull_versions", "review_pull_memberships", "review_current_attempts", "review_attempt_versions", "review_attempt_memberships", "review_current_totals", "review_current_attempt_order", "review_activity_current", "review_active_queue_snapshots"} {
 		changed[name] = true
 	}
 	changed["review_activity_current"] = true
@@ -541,7 +581,16 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 			t.Fatal("private immutable fixture input changed")
 		}
 	}
-	if provider.observerRequests.Load() != 4 || !reflect.DeepEqual(provider.inventory(), expectedProvider) {
+	expectedTotal := make(map[string]int, len(expectedProvider))
+	for path, count := range expectedProvider {
+		expectedTotal[path] = count
+	}
+	for _, gate := range []*runSelectionObserverGate{firstObserver, secondObserver} {
+		for _, pull := range gate.heldPulls {
+			expectedTotal["GET /repos/synthetic/packaged-smoke/pulls/"+pull]++
+		}
+	}
+	if provider.observerRequests.Load() != 4 || !reflect.DeepEqual(provider.totalInventory(), expectedTotal) {
 		t.Fatalf("selection and held observer total inventory differs: %v", provider.totalInventory())
 	}
 	if frontReads != 2 || unexpected.Load() != 0 || provider.forbidden.Load() != 0 {
@@ -558,6 +607,103 @@ type runSelectionStoppedNotice struct {
 	messageSequence, eventSequence                                int64
 }
 
+// Check full scoped snapshot-to-version and active position correspondence
+// before allowing expected projection tables to differ. An empty projection
+// for retained merged history must still carry its authenticated link.
+func assertPackagedActiveQueueProjection(t *testing.T, ctx context.Context, data, project string, image upgradeState, snapshots int, pulls ...int64) {
+	t.Helper()
+	if image.metadata["schema:review_active_queue_projection"] != "1" ||
+		image.counts["review_snapshots"] != snapshots || image.counts["review_active_queue_snapshots"] != snapshots ||
+		image.counts["review_active_queue_versions"] != 1 || image.counts["review_active_queue_positions"] != len(pulls) {
+		t.Fatal("active queue projection has missing or unrelated snapshot, version or position rows")
+	}
+	type pair struct {
+		Position int
+		Number   int64
+	}
+	expected := make([]pair, len(pulls))
+	for i, pull := range pulls {
+		expected[i] = pair{i, pull}
+	}
+	wire, err := json.Marshal(expected)
+	if err != nil {
+		t.Fatal("synthetic active queue expectation unavailable", err)
+	}
+	digest := sha256.Sum256(wire)
+	versionID := hex.EncodeToString(digest[:])
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal("active queue projection unavailable", err)
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT s.revision,v.id,v.member_count,v.gc_pending,p.position,p.number
+ FROM review_snapshots s JOIN review_active_queue_snapshots a USING(project_id,snapshot_id)
+ JOIN review_active_queue_versions v ON (v.project_id,v.id)=(a.project_id,a.version_id)
+ LEFT JOIN review_active_queue_positions p USING(project_id,version_id)
+ WHERE s.project_id=? ORDER BY s.revision,p.position`, project)
+	if err != nil {
+		t.Fatal("active queue correspondence unreadable", err)
+	}
+	defer rows.Close()
+	perSnapshot := max(1, len(pulls))
+	seen := 0
+	for rows.Next() {
+		var revision, count, pending int
+		var position, pull sql.NullInt64
+		var id string
+		if err := rows.Scan(&revision, &id, &count, &pending, &position, &pull); err != nil {
+			t.Fatal("active queue projection row unreadable", err)
+		}
+		if id != versionID || revision != 1+seen/perSnapshot || count != len(pulls) || pending != 0 {
+			t.Fatal("snapshot lost its exact live active queue version")
+		}
+		if len(pulls) == 0 {
+			if position.Valid || pull.Valid {
+				t.Fatal("active queue invented eligibility for merged transfer history")
+			}
+		} else {
+			pos := seen % perSnapshot
+			if !position.Valid || position.Int64 != int64(pos) || !pull.Valid || pull.Int64 != pulls[pos] {
+				t.Fatal("active queue lost its exact enrolled position and pull")
+			}
+		}
+		seen++
+	}
+	if err := rows.Err(); err != nil || seen != snapshots*perSnapshot {
+		t.Fatal("active queue lost a retained snapshot or position", err)
+	}
+}
+
+// The deliberate source hold updates the canonical activity projection, not
+// the undated totals or captured/finalized review history.
+func assertRunSelectionActivity(t *testing.T, ctx context.Context, data, project, attempt string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
+	defer cancel()
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")), RawQuery: "mode=ro"}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		t.Fatal("selection activity snapshot unavailable")
+	}
+	defer db.Close()
+	if err = reviews.ValidateActivityIndex(ctx, db); err != nil {
+		t.Fatal("selection retained an invalid activity projection", err)
+	}
+	var count int
+	err = db.QueryRowContext(ctx, `SELECT count(*) FROM review_activity_current
+ WHERE project_id=? AND kind='attempt' AND source='native-executor' AND identity=? AND pull_number=3
+ AND channel='cli' AND classification='held' AND finish_seconds IS NOT NULL AND finish_nanos IS NOT NULL`, project, attempt).Scan(&count)
+	if err != nil || attempt == "" || count != 1 {
+		t.Fatal("selection did not index its exact dated CLI hold", err)
+	}
+}
+
+// Develop logs intentional interrupted provider reads at shutdown. Require
+// exactly the owned canceled source gates; a timeout, cooldown or extra log is
+// a failed smoke, not a tolerated diagnostic.
 func readRunSelectionStoppedNotice(t *testing.T, ctx context.Context, data, project, worker, operation string) runSelectionStoppedNotice {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, stepTimeout)
@@ -669,6 +815,14 @@ func seedRunSelectionConfiguration(t *testing.T, ctx context.Context, data, cata
 	prefix := "/api/v1/projects/" + project + "/reviews"
 	if initial {
 		call(prefix+"/policy", "policy", map[string]any{"expected_revision": 0, "required_channels": []string{"cli"}, "max_review_files": 0})
+		// Seed display metadata before execution takes ownership of queue membership.
+		pulls := []reviews.PullInput{}
+		for _, n := range []int64{2, 3} {
+			draft := true
+			pulls = append(pulls, reviews.PullInput{Number: n, Title: "Before provider", State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", CIState: "unknown", Mergeability: "unknown", Diff: &reviews.PullDiff{Files: 17, Additions: 1, Deletions: 1}, IsDraft: &draft})
+		}
+		zero := int64(0)
+		call(prefix+"/observations", "initial-source-metadata", reviews.ObservationRequest{ExpectedRevision: &zero, RepositoryID: 991, Source: "synthetic-import", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: pulls})
 	}
 	call(prefix+"/execution/configuration", fmt.Sprintf("configuration-%d", previous), map[string]any{"expected_revision": previous, "capability_id": cap.ID, "mode": "independent", "queue": queue, "channels": []string{"cli"}, "paused": false})
 	if initial {
@@ -684,16 +838,6 @@ func seedRunSelectionConfiguration(t *testing.T, ctx context.Context, data, cata
 			t.Fatal("enrolled round control unavailable")
 		}
 		call(prefix+"/rounds/2/cli", "close-two", map[string]any{"expected_revision": control.Revision, "action": "close"})
-		pulls := []reviews.PullInput{}
-		for _, n := range []int64{2, 3} {
-			draft := true
-			pulls = append(pulls, reviews.PullInput{Number: n, Title: "Before provider", State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", CIState: "unknown", Mergeability: "unknown", Diff: &reviews.PullDiff{Files: 17, Additions: 1, Deletions: 1}, IsDraft: &draft})
-		}
-		var workspaceRevision int64
-		if err := store.DB().QueryRowContext(ctx, "SELECT revision FROM review_workspace WHERE project_id=?", project).Scan(&workspaceRevision); err != nil {
-			t.Fatal("configured queue snapshot unavailable", err)
-		}
-		call(prefix+"/observations", "initial-source-metadata", reviews.ObservationRequest{ExpectedRevision: &workspaceRevision, RepositoryID: 991, Source: "synthetic-import", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: pulls})
 	}
 	if !initial {
 		if err := store.DB().QueryRowContext(ctx, "SELECT snapshot_id FROM review_workspace WHERE project_id=?", project).Scan(&originalSnapshot); err != nil {

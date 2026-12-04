@@ -141,3 +141,35 @@ func TestPrunePrioritizesInterruptedTreesOverNewCandidates(t *testing.T) {
 		t.Fatal("interrupted cleanup was left behind new work", err)
 	}
 }
+
+func TestPruneDeepRetiredCheckoutKeepsDescriptorsBounded(t *testing.T) {
+	f := newFixture(t)
+	id := "review_attempt_" + strings.Repeat("e", 32)
+	retired := filepath.Join(f.root, "workspaces", ".retired-"+id)
+	deep := retired
+	for range 256 {
+		deep = filepath.Join(deep, "d")
+	}
+	if err := os.MkdirAll(deep, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Also span more than one scan page without retaining a directory stream.
+	for i := range 129 {
+		write(t, filepath.Join(deep, fmt.Sprintf("leaf-%03d", i)), "disposable", 0600)
+	}
+	preserved := filepath.Join(t.TempDir(), "outside")
+	write(t, preserved, "outside", 0600)
+	if err := os.Symlink(preserved, filepath.Join(deep, "outside-link")); err != nil {
+		t.Fatal(err)
+	}
+	n, err := f.manager.Prune(t.Context(), func(_ context.Context, got string) (bool, error) { return got == id, nil })
+	if n != 1 || err != nil {
+		t.Fatalf("deep retired cleanup: %d %v", n, err)
+	}
+	if _, err := os.Stat(retired); !os.IsNotExist(err) {
+		t.Fatalf("retired checkout survived cleanup: %v", err)
+	}
+	if got, err := os.ReadFile(preserved); err != nil || string(got) != "outside" {
+		t.Fatalf("cleanup touched data outside the retired checkout: %q %v", got, err)
+	}
+}

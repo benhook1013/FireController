@@ -203,7 +203,8 @@ func TestUnifiedDefaultJobReadsExactPendingNotesChecklistAndNoArchives(t *testin
 
 func TestUnifiedProgressListsHaveBoundedUTF8PreviewsAndNoEvidence(t *testing.T) {
 	a, p, token, _, base := progressFixture(t)
-	summary := strings.Repeat("雪", 100)
+	want := strings.Repeat("a", 239)
+	summary := want + "雪suffix"
 	blocker := strings.Repeat("b", 241)
 	progressOK(t, a.call("PATCH", base, token, "preview", map[string]any{"expected_revision": 1, "progress": map[string]any{"summary": summary, "next": "Actual next", "blocker": blocker, "evidence": []string{"PRIVATE evidence"}}}), 200)
 	for _, path := range []string{"/api/v1/projects/" + p + "/jobs", "/api/v1/projects/" + p + "/delivery"} {
@@ -223,8 +224,22 @@ func TestUnifiedProgressListsHaveBoundedUTF8PreviewsAndNoEvidence(t *testing.T) 
 		} `json:"items"`
 	}
 	decodeResponse(t, r, &page)
-	if len(page.Items) != 1 || len(page.Items[0].ProgressSummary) > 240 || len(page.Items[0].Blocker) > 240 || !page.Items[0].ProgressTruncated || !page.Items[0].BlockerTruncated {
+	if len(page.Items) != 1 || page.Items[0].ProgressSummary != want || page.Items[0].Blocker != strings.Repeat("b", 240) || !page.Items[0].ProgressTruncated || !page.Items[0].BlockerTruncated {
 		t.Fatal("preview bounds/truncation absent")
+	}
+	var delivery struct {
+		Jobs struct {
+			Items []struct {
+				Progress struct {
+					Summary          string `json:"summary"`
+					SummaryTruncated bool   `json:"summary_truncated"`
+				} `json:"progress"`
+			} `json:"items"`
+		} `json:"jobs"`
+	}
+	decodeResponse(t, a.call("GET", "/api/v1/projects/"+p+"/delivery", token, "", nil), &delivery)
+	if len(delivery.Jobs.Items) != 1 || delivery.Jobs.Items[0].Progress.Summary != want || !delivery.Jobs.Items[0].Progress.SummaryTruncated {
+		t.Fatal("delivery preview did not stop before a split UTF-8 codepoint")
 	}
 	if readWorking(t, a, base, token).Progress.Summary != summary {
 		t.Fatal("default read shortened full progress")
@@ -394,16 +409,16 @@ func TestUnifiedProgressAggregateBoundaryAndHistoryCursorScope(t *testing.T) {
 func TestUnifiedDefaultJobReadIsOneSnapshotDuringAssignmentAndProgressChanges(t *testing.T) {
 	a, p, token, worker, base := progressFixture(t)
 	other := a.createWorker(p, "other-current")
-	progressOK(t, a.call("PATCH", base, token, "initial-pair", map[string]any{"expected_revision": 1, "worker_id": worker, "progress": map[string]any{"summary": "A"}}), 200)
+	progressOK(t, a.call("PATCH", base, token, "initial-pair", map[string]any{"expected_revision": 1, "worker_id": worker, "progress": map[string]any{"summary": "revision-2"}}), 200)
 	done := make(chan error, 1)
 	go func() {
 		revision := int64(2)
 		for i := 0; i < 30; i++ {
-			assigned, summary := other, "B"
+			assigned := other
 			if i%2 == 1 {
-				assigned, summary = worker, "A"
+				assigned = worker
 			}
-			r := a.call("PATCH", base, token, fmt.Sprint("paired-change-", i), map[string]any{"expected_revision": revision, "worker_id": assigned, "progress": map[string]any{"summary": summary}})
+			r := a.call("PATCH", base, token, fmt.Sprint("paired-change-", i), map[string]any{"expected_revision": revision, "worker_id": assigned, "progress": map[string]any{"summary": fmt.Sprintf("revision-%d", revision+1)}})
 			if r.Code != 200 {
 				done <- fmt.Errorf("paired mutation status %d", r.Code)
 				return
@@ -414,8 +429,12 @@ func TestUnifiedDefaultJobReadIsOneSnapshotDuringAssignmentAndProgressChanges(t 
 	}()
 	for i := 0; i < 40; i++ {
 		got := readWorking(t, a, base, token)
-		if !(got.WorkerID == worker && got.Progress.Summary == "A" || got.WorkerID == other && got.Progress.Summary == "B") {
-			t.Fatal("read combined assignment/progress from different snapshots", got.WorkerID, got.Progress.Summary)
+		wantWorker := worker
+		if got.Revision%2 != 0 {
+			wantWorker = other
+		}
+		if got.Revision < 2 || got.WorkerID != wantWorker || got.Progress.Summary != fmt.Sprintf("revision-%d", got.Revision) {
+			t.Fatal("read combined assignment/progress from different snapshots", got.Revision, got.WorkerID, got.Progress.Summary)
 		}
 	}
 	if err := <-done; err != nil {

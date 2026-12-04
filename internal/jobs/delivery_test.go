@@ -119,7 +119,7 @@ func TestDeliveryCardsProjectsOnlyWireFieldsAndPreservesDefault(t *testing.T) {
 		decodeResponse(t, r, &value)
 		return value
 	}
-	before, lookups := contextState(t, a), a.lookups
+	before, lookups := contextState(t, a, "job_summaries", "job_summary_history"), a.lookups
 	full, cards := read(""), read("?view=cards")
 	if len(full.Jobs.Items) != 1 || len(cards.Jobs.Items) != 1 || !reflect.DeepEqual(full.Workers, cards.Workers) || cards.Jobs.HasMore || cards.Jobs.Cursor != "" {
 		t.Fatal("cards changed workers, job selection or page envelope")
@@ -150,7 +150,7 @@ func TestDeliveryCardsProjectsOnlyWireFieldsAndPreservesDefault(t *testing.T) {
 			t.Fatal("cards changed collection selection")
 		}
 	}
-	if !reflect.DeepEqual(before, contextState(t, a)) || lookups != a.lookups {
+	if !reflect.DeepEqual(before, contextState(t, a, "job_summaries", "job_summary_history")) || lookups != a.lookups {
 		t.Fatal("cards read mutated durable state or contacted a provider")
 	}
 	// A wire projection must not bypass validation of the omitted stored facts.

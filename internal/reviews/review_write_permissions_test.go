@@ -62,10 +62,14 @@ func TestReviewWorkspaceControlsRequireProjectWrite(t *testing.T) {
 			}
 			first := importHTTP(f, base+test.applyPath, writer, "", key, body)
 			requireImportResponse(t, first, 201, "")
+			applied := importDatabaseState(t, f)
 			replay := importHTTP(f, base+test.applyPath, writer, "", key, body)
 			requireImportResponse(t, replay, 201, "")
 			if replay.Body.String() != first.Body.String() {
 				t.Fatal("original receipt changed on replay")
+			}
+			if !reflect.DeepEqual(applied, importDatabaseState(t, f)) {
+				t.Fatal("exact replay changed durable state")
 			}
 			if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=0 WHERE credential_id='review-writer'`); err != nil {
 				t.Fatal(err)

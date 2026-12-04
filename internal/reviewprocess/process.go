@@ -218,7 +218,11 @@ func (r *Runner) Usage(ctx context.Context, workspace reviewworkspace.Workspace,
 		select {
 		case <-timer.C:
 			if commandCtx.Err() == nil {
-				usage, err = r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization)
+				if verifyErr := r.manager.Verify(commandCtx, workspace); verifyErr == nil {
+					usage, err = r.readUsage(commandCtx, workspace, expectedRepository, expectedOrganization)
+				} else if commandCtx.Err() == nil {
+					return Usage{}, processError("source_changed", false)
+				}
 			}
 		case <-commandCtx.Done():
 		}
@@ -297,8 +301,10 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 	key := keyFor(workspace)
 	r.mu.Lock()
 	permit := r.permits[key]
-	delete(r.permits, key)
-	delete(r.usageGeneration, key)
+	if permit != nil {
+		delete(r.permits, key)
+		delete(r.usageGeneration, key)
+	}
 	r.mu.Unlock()
 	if permit == nil || permit.workspace != key || r.now().Before(permit.issued) || r.now().Sub(permit.issued) > permitLifetime {
 		return Capture{}, processError("permit_required", false)
@@ -351,12 +357,25 @@ func (r *Runner) run(ctx context.Context, directory string, args []string, stdou
 		return runResult{capture: Capture{Stdout: out.Bytes(), Stderr: stderr.Bytes(), ExitCode: -1}, err: err}
 	}
 	removable = false
+	waited := false
+	defer func() {
+		if !waited {
+			// A start callback can unwind this stack before normal Wait.
+			// Cancel only our child group, reap once, and retain the home
+			// unless the same exit and cleanup evidence is available.
+			cancel()
+			_ = command.Wait()
+			cleanupErr := cleanup()
+			removable = command.ProcessState != nil && (cleanupErr == nil || errors.Is(cleanupErr, os.ErrProcessDone))
+		}
+	}()
 	started := true
 	startedAt := r.now().UTC()
 	if len(onStart) > 0 && onStart[0] != nil {
 		onStart[0](startedAt)
 	}
 	err = command.Wait()
+	waited = true
 	cleanupErr := cleanup()
 	code := 0
 	if err != nil {

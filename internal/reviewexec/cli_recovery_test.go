@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/reviews"
 )
@@ -16,6 +17,10 @@ func uncertainCapturedCLI(t *testing.T, count int, outcome string) (*attemptFixt
 	var err error
 	a, err = f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, "uncertain", "capture_retention_failed", "")
 	if err != nil {
+		t.Fatal(err)
+	}
+	// The normal recovery fixtures describe captures from an exited runner.
+	if err := f.e.RecordCLIProcessExit(t.Context(), a.ProjectID, a.ID, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
 	return f, a, evidence

@@ -22,12 +22,17 @@ func (h *handler) readMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var value message
-	err = h.store.DB().QueryRowContext(r.Context(), `SELECT id,conversation_id,COALESCE(sender_worker_id,''),recipient_worker_id,COALESCE(reply_to_message_id,''),body,created_at,origin_kind FROM inbox_messages WHERE project_id=? AND id=?`+originSQL(r.Context(), ""), scope.ProjectID, r.PathValue("message_id")).Scan(&value.ID, &value.ConversationID, &value.SenderWorkerID, &value.RecipientWorkerID, &value.ReplyToMessageID, &value.Body, &value.CreatedAt, &value.OriginKind)
+	var controllerRootValid bool
+	err = h.store.DB().QueryRowContext(r.Context(), `SELECT m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,COALESCE(m.reply_to_message_id,''),m.body,m.created_at,m.origin_kind,
+		CASE WHEN m.origin_kind='controller' THEN EXISTS (
+			SELECT 1 FROM inbox_conversations c WHERE c.project_id=m.project_id AND c.id=m.conversation_id AND c.root_message_id=m.id
+		) ELSE 1 END
+		FROM inbox_messages m WHERE m.project_id=? AND m.id=?`+originSQL(r.Context(), "m."), scope.ProjectID, r.PathValue("message_id")).Scan(&value.ID, &value.ConversationID, &value.SenderWorkerID, &value.RecipientWorkerID, &value.ReplyToMessageID, &value.Body, &value.CreatedAt, &value.OriginKind, &controllerRootValid)
 	if err != nil {
-		core.WriteError(w, missing(err))
+		core.WriteError(w, selectedMessageReadError(err))
 		return
 	}
-	if !cleanID(value.ConversationID) || !utf8.ValidString(value.ConversationID) {
+	if !controllerRootValid || !cleanID(value.ConversationID) || !utf8.ValidString(value.ConversationID) {
 		core.WriteError(w, core.Fail("storage_unavailable", "Stored message conversation is unavailable.", http.StatusInternalServerError))
 		return
 	}
@@ -72,10 +77,7 @@ func (h *handler) readDelivery(w http.ResponseWriter, r *http.Request) {
 	var seen, acknowledged sql.NullBool
 	err = h.store.DB().QueryRowContext(r.Context(), `SELECT m.id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,s.seen,s.acknowledged,m.origin_kind FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id WHERE m.project_id=? AND m.id=?`+originSQL(r.Context(), "m."), scope.ProjectID, r.PathValue("message_id")).Scan(&value.ID, &value.SenderWorkerID, &value.RecipientWorkerID, &seen, &acknowledged, &value.OriginKind)
 	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			err = core.NormalizeStorageError(err)
-		}
-		core.WriteError(w, missing(err))
+		core.WriteError(w, selectedMessageReadError(err))
 		return
 	}
 	value.OriginKind = wireOrigin(value.OriginKind)
@@ -85,4 +87,13 @@ func (h *handler) readDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 	value.Seen, value.Acknowledged = seen.Bool, acknowledged.Bool
 	core.WriteJSON(w, http.StatusOK, value)
+}
+
+// Keep selected body and delivery reads consistent without turning an ordinary
+// missing resource into a storage failure.
+func selectedMessageReadError(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return missing(err)
+	}
+	return core.NormalizeStorageError(err)
 }

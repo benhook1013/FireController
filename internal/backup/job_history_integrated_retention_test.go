@@ -59,6 +59,13 @@ func TestJobHistoryIntegratedRetentionInspectAndInactiveRestore(t *testing.T) {
 	if n, err := updated.RowsAffected(); err != nil || n != 1 {
 		t.Fatalf("fixture did not update its canonical progress row: rows=%d err=%v", n, err)
 	}
+	// The fixture inserted imported progress directly instead of replaying
+	// normal storage. Preserve the corresponding current native snapshot.
+	if _, err := f.store.DB().ExecContext(ctx, `UPDATE job_history
+		SET state_json=json_set(state_json,'$.progress.summary','Archived progress 61')
+		WHERE project_id=? AND job_id=? AND revision=30`, f.project, job); err != nil {
+		t.Fatal(err)
+	}
 	// Simulate age instead of passing a future worker clock, since the
 	// backup validator requires the actual worker report to finish after it starts.
 	for _, statement := range []string{

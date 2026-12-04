@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"errors"
 	"testing"
+	"time"
 )
 
 func parallelCLIFixture(t *testing.T, limit int) (*attemptFixture, []Attempt) {
@@ -182,4 +183,71 @@ func TestParallelCLICapacityBusyAllowsNoObservation(t *testing.T) {
 	if err := ValidateOperationWaitsSnapshot(t.Context(), tx); err != nil {
 		t.Fatal("parallel-limit history should not require a provider observation", err)
 	}
+}
+
+func TestParallelCLIRespectsOnlyBoundPreselectionAllowance(t *testing.T) {
+	f, attempts := parallelCLIFixture(t, 3)
+	first, second := attempts[0], attempts[1]
+	if err := admitWithAllowance(t, f, first, attemptProject, 2, 3); err != nil {
+		t.Fatal(err)
+	}
+	anchor := attemptAnchor(otherAttemptProject, 4)
+	anchor.ParentSHA = anchor.BaseSHA
+	// Keep the live run's valid positive observation and a newer authentic
+	// zero observation, then damage only the latter's retained owner.
+	time.Sleep(2 * time.Millisecond)
+	if err := f.e.RecordCLIAllowance(t.Context(), otherAttemptProject, second.ID, 1, CLIAllowanceObservation{
+		Anchor: anchor, ObservedAt: stamp(), Remaining: 2, Limit: 3, RollingWindowMS: 3600000, ChangedFiles: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`UPDATE review_cli_preflight SET body_json=json_set(body_json,'$.operation_id','other-operation','$.observation.remaining',0) WHERE attempt_id=?`, second.ID); err != nil {
+		t.Fatal(err)
+	}
+	free, err := f.e.cliAccountFree(t.Context(), f.store.DB(), first.Provider, first.Account)
+	if err != nil || free != 1 {
+		t.Fatalf("damaged peer allowance blocked a free preparation: free=%d err=%v", free, err)
+	}
+	// The soft capacity forecast does not make the damaged attempt admissible.
+	if _, err := f.e.Admit(t.Context(), otherAttemptProject, second.ID, second.Revision, anchor, ""); !storedAllowanceUnavailable(err) {
+		t.Fatalf("damaged attached allowance became authoritative: %v", err)
+	}
+}
+
+func TestParallelCLIConsumptionSurvivesProcessExitAndSettlement(t *testing.T) {
+	f, attempts := parallelCLIFixture(t, 3)
+	first := attempts[0]
+	if err := admitWithAllowance(t, f, first, attemptProject, 2, 3); err != nil {
+		t.Fatal(err)
+	}
+	var text string
+	if err := f.store.DB().QueryRow(`SELECT created_at FROM review_execution_transitions WHERE attempt_id=? AND reason='admitted'`, first.ID).Scan(&text); err != nil {
+		t.Fatal(err)
+	}
+	admitted, err := time.Parse(time.RFC3339Nano, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := admitted.Add(time.Second)
+	f.e.attemptNow = func() time.Time { return snapshot.Add(time.Second) }
+	countAt := func(at time.Time, want int64) {
+		t.Helper()
+		count, err := cliAdmittedSince(t.Context(), f.store.DB(), first.Provider, first.Account, "", at)
+		if err != nil || count != want {
+			t.Fatalf("allowance consumption=%d want=%d: %v", count, want, err)
+		}
+	}
+	countAt(snapshot, 1)
+	if err := f.e.RecordCLIProcessExit(t.Context(), attemptProject, first.ID, snapshot.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	countAt(snapshot, 1)
+	if _, err := f.e.Advance(t.Context(), attemptProject, first.ID, first.Revision+1, "failed", "synthetic_capture_missing", ""); err != nil {
+		t.Fatal(err)
+	}
+	if n := attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=?`, first.ID); n != 0 {
+		t.Fatal("terminal run still owns a reservation")
+	}
+	countAt(snapshot, 1)
+	countAt(snapshot.Add(3*time.Second), 0)
 }

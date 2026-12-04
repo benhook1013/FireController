@@ -12,13 +12,17 @@ import (
 
 func TestManagedPhaseLeaseBlocksGrowthAndReleases(t *testing.T) {
 	f, m := newManagedFixture(t, 1)
-	p := filepath.Join(t.TempDir(), "phase.lock")
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "phase.lock")
 	if e := os.WriteFile(p, nil, 0600); e != nil {
 		t.Fatal(e)
 	}
 	cfg := m.config
 	cfg.PhaseLease = p
-	m, err := NewManager(f.store, f.dir, cfg)
+	m, err = NewManager(f.store, f.dir, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

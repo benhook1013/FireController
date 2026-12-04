@@ -69,7 +69,7 @@ func (m *Manager) Prune(ctx context.Context, disposable func(context.Context, st
 				if err != nil || !os.SameFile(before, after) {
 					return removed, errVerification
 				}
-				if err := removeTree(ctx, root, retired); err != nil {
+				if err := removeRetiredTree(ctx, root, retired, after); err != nil {
 					return removed, err
 				}
 				removed++
@@ -88,52 +88,79 @@ func (m *Manager) Prune(ctx context.Context, disposable func(context.Context, st
 	return removed, nil
 }
 
-func removeTree(ctx context.Context, root *os.Root, path string) error {
-	if ctx.Err() != nil {
-		return ctx.Err()
+func removeRetiredTree(ctx context.Context, parent *os.Root, path string, retained os.FileInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	info, err := root.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+	root, err := parent.OpenRoot(path)
 	if err != nil {
 		return err
 	}
-	if info.IsDir() {
-		child, err := root.OpenRoot(path)
-		if err != nil {
-			return err
-		}
-		err = removeChildren(ctx, child)
-		child.Close()
-		if err != nil {
-			return err
-		}
+	defer root.Close()
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(retained, opened) {
+		return errVerification
 	}
-	// A symlink is unlinked itself, never traversed.
-	return root.Remove(path)
+	if err := removeRetiredChildren(ctx, root, "."); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	latest, err := parent.Lstat(path)
+	if err != nil || !os.SameFile(retained, latest) {
+		return errVerification
+	}
+	return parent.Remove(path)
 }
 
-// Resolve each directory once. Re-resolving the full deep Git path for every
-// file amplifies filesystem calls under container CPU limits.
-func removeChildren(ctx context.Context, root *os.Root) error {
-	dir, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
+// Reopen a bounded page after removing its entries; close each stream before
+// descending. All paths stay relative to the pinned retired checkout so the
+// number of open descriptors does not grow with its directory depth.
+func removeRetiredChildren(ctx context.Context, root *os.Root, path string) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dir, err := root.Open(path)
+		if err != nil {
+			return err
+		}
 		entries, readErr := dir.ReadDir(128)
+		closeErr := dir.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return readErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
 		for _, entry := range entries {
-			if err := removeTree(ctx, root, entry.Name()); err != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			child := filepath.Join(path, entry.Name())
+			info, err := root.Lstat(child)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				if err := removeRetiredChildren(ctx, root, child); err != nil {
+					return err
+				}
+			}
+			// Unlink a symlink entry itself, never its target.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := root.Remove(child); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
 			return nil
-		}
-		if readErr != nil {
-			return readErr
 		}
 	}
 }

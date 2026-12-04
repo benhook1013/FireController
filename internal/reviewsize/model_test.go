@@ -102,8 +102,8 @@ func TestValidRejectsInvalidAssessments(t *testing.T) {
 		{"negative maximum", func(a *Assessment) { a.MaxReviewFiles = -1 }},
 		{"oversized maximum", func(a *Assessment) { a.MaxReviewFiles = 100001 }},
 		{"both limits disabled", func(a *Assessment) { a.SuggestedMaxPRFiles, a.MaxReviewFiles = 0, 0 }},
-		{"negative file count", func(a *Assessment) { a.Files = n(-1) }},
-		{"oversized file count", func(a *Assessment) { a.Files = n(2147483648) }},
+		{"negative file count", func(a *Assessment) { *a = *Assess(7, Limits{80, 100}, n(-1), n(1), 2) }},
+		{"oversized file count", func(a *Assessment) { *a = *Assess(7, Limits{80, 100}, n(2147483648), n(1), 2) }},
 		{"negative retained count", func(a *Assessment) { a.RetainedReviews = -1 }},
 		{"more completed than retained", func(a *Assessment) { a.CompletedReviews = n(3) }},
 		{"negative completed count", func(a *Assessment) { a.CompletedReviews = n(-1) }},
@@ -131,5 +131,21 @@ func TestRetainedButNotCompletedReviewsKeepHistoricalAdvice(t *testing.T) {
 	const want = "96 files; suggested maximum PR size 80; maximum review size 100; 4 files remaining. 0 completed reviews (historical). Leave space for further fixes."
 	if got.Message != want {
 		t.Fatalf("message = %q, want %q", got.Message, want)
+	}
+}
+
+func TestMessageUsesSingularForOne(t *testing.T) {
+	one, three := int64(1), int64(3)
+	for _, tc := range []struct {
+		files int64
+		want  string
+	}{
+		{one, "1 file; maximum review size 2; 1 file remaining. 1 completed review (historical)."},
+		{three, "3 files; maximum review size 2; maximum exceeded by 1 file. 1 completed review (historical)."},
+	} {
+		got := Assess(7, Limits{Maximum: 2}, &tc.files, &one, 1)
+		if got.Message != tc.want || !Valid(*got, 7) {
+			t.Fatalf("message = %q, want %q", got.Message, tc.want)
+		}
 	}
 }

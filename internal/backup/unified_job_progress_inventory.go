@@ -10,7 +10,7 @@ import (
 
 // Bind schema-eight keys, checks, sequence allocation and indexes to the job
 // owner's exact DDL. Older bundles are inspected at their retained version.
-func validateUnifiedJobProgressPhysicalSchema(ctx context.Context, db sqlReader) error {
+func validateUnifiedJobProgressPhysicalSchema(ctx context.Context, db sqlReader, retentionIndex bool) error {
 	mismatch := func() error {
 		if ctx.Err() != nil {
 			return unavailable()
@@ -20,7 +20,11 @@ func validateUnifiedJobProgressPhysicalSchema(ctx context.Context, db sqlReader)
 
 	type object struct{ kind, definition string }
 	expected := map[string]object{}
-	for _, definition := range jobs.ProgressSchemaSQL() {
+	definitions := jobs.ProgressSchemaSQL()
+	if retentionIndex {
+		definitions = append(definitions, jobs.ProgressRetentionIndexSQL)
+	}
+	for _, definition := range definitions {
 		fields := strings.Fields(definition)
 		if len(fields) < 4 || fields[0] != "CREATE" {
 			return mismatch()
@@ -39,10 +43,10 @@ func validateUnifiedJobProgressPhysicalSchema(ctx context.Context, db sqlReader)
 		}
 		expected[name] = object{kind, historyDefinitionSQL(definition)}
 	}
-	if len(expected) != 3 {
+	if len(expected) != len(definitions) {
 		return mismatch()
 	}
-	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name END,CASE WHEN length(CAST(sql AS BLOB))<=8192 THEN sql END FROM sqlite_schema WHERE tbl_name IN ('job_progress','job_progress_history') AND (type='table' OR (type='index' AND sql IS NOT NULL)) LIMIT 4`)
+	rows, err := db.QueryContext(ctx, `SELECT type,CASE WHEN length(CAST(name AS BLOB))<=128 THEN name END,CASE WHEN length(CAST(sql AS BLOB))<=8192 THEN sql END FROM sqlite_schema WHERE tbl_name IN ('job_progress','job_progress_history') AND (type='table' OR (type='index' AND sql IS NOT NULL)) LIMIT ?`, len(expected)+1)
 	if err != nil {
 		return mismatch()
 	}
