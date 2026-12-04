@@ -46,6 +46,7 @@ func main() {
 		os.Exit(oneShot(config, *check, *testWake))
 	}
 
+	cursors = openCursorStore(filepath.Join(home, ".local", "state", "fc-wake", "cursors.json"))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	var wg sync.WaitGroup
@@ -58,6 +59,9 @@ func main() {
 	log.Printf("watching %d workers as host %s", len(config.Workers), config.Host)
 	wg.Wait()
 }
+
+// cursors is the helper's saved event position per worker.
+var cursors *cursorStore
 
 func environ() map[string]string {
 	env := map[string]string{}
@@ -135,7 +139,8 @@ func listen(ctx context.Context, w *Worker, n *notifier) {
 	// The cursor survives reconnects (network drop, sleep, service restart of
 	// FireController), so events in the gap still count. It is empty only at
 	// helper start or after the server asks for a resync.
-	cursor := ""
+	cursor := cursors.get(w.key)
+	firstStart := cursor == "" && cursors.existed
 	for ctx.Err() == nil {
 		binding, perr := profile.LoadBinding(w.ProfilesFile, w.Profile)
 		if perr != nil {
@@ -150,7 +155,8 @@ func listen(ctx context.Context, w *Worker, n *notifier) {
 			continue
 		}
 		w.client.Store(c)
-		err = follow(ctx, w, c, n, &cursor, func() { backoff = time.Second })
+		err = follow(ctx, w, c, n, &cursor, firstStart, func() { backoff = time.Second })
+		firstStart = false
 		w.client.Store(nil)
 		c.Close()
 		if ctx.Err() != nil {
@@ -165,8 +171,9 @@ func listen(ctx context.Context, w *Worker, n *notifier) {
 }
 
 // follow streams one connection. Without a cursor it starts at the current
-// position and turns any unread backlog into a single wake.
-func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, cursor *string, healthy func()) error {
+// position; only a worker's very first start turns its unread backlog into a
+// single wake, so restarts and resyncs never re-wake for the same messages.
+func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, cursor *string, firstStart bool, healthy func()) error {
 	if *cursor == "" {
 		snapCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		snap, err := c.InboxSnapshot(snapCtx, client.PageOptions{Limit: client.MessageWaitMaxLimit}, client.InboxFilter{Unread: true})
@@ -175,7 +182,8 @@ func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, curso
 			return err
 		}
 		*cursor = snap.EventCursor
-		if unread := len(snap.Inbox.Items); unread > 0 {
+		cursors.set(w.key, *cursor)
+		if unread := len(snap.Inbox.Items); firstStart && unread > 0 {
 			log.Printf("worker %s: %d unread at start (more: %v)", w.Name, unread, snap.Inbox.HasMore)
 			n.signalBacklog(unread, snap.Inbox.HasMore)
 		}
@@ -187,6 +195,7 @@ func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, curso
 		}
 		healthy()
 		*cursor = page.Cursor
+		cursors.set(w.key, *cursor)
 		messages, jobs := 0, 0
 		for _, item := range page.Items {
 			if item.Payload.RecipientWorkerID != c.Identity().WorkerID {
