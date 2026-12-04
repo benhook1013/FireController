@@ -46,7 +46,7 @@ func readCurrent(ctx context.Context, tx *sql.Tx, project string) (State, error)
 		return State{}, err
 	}
 	var rev int64
-	var raw string
+	var raw sql.NullString
 	err := tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_presentations WHERE project_id=?`, maxStateBytes, project).Scan(&rev, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Preserve a retained name verbatim, even if it predates the current
@@ -59,7 +59,10 @@ func readCurrent(ctx context.Context, tx *sql.Tx, project string) (State, error)
 	if err != nil {
 		return State{}, err
 	}
-	s, err := decodeState(raw)
+	if !raw.Valid {
+		return State{}, unavailable()
+	}
+	s, err := decodeState(raw.String)
 	if err != nil {
 		return State{}, err
 	}

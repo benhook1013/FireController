@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/presentation"
 	"github.com/benhook1013/FireController/internal/server"
 )
 
@@ -372,6 +373,33 @@ func TestProjectAndWorkerListsShareExactPaginationContract(t *testing.T) {
 	}
 	if f.calls.Load() != calls || count(t, f.store, "events") != events || count(t, f.store, "receipts") != receipts {
 		t.Fatal("list/pagination/query failures invoked provider or changed durable state")
+	}
+}
+
+func TestWorkerListRetainsStableLegacyPagesWhenAppearanceIsUnavailable(t *testing.T) {
+	f := setup(t)
+	project := f.project(t, "owner/one")
+	ids := []string{f.worker(t, project, "one"), f.worker(t, project, "two")}
+	slices.Sort(ids)
+	if err := presentation.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/projects/" + project + "/workers?limit=1"
+	display := require(t, request(f.handler, "GET", path, f.admin, "", "", ""), 200)
+	if _, err := f.store.DB().ExecContext(t.Context(), `INSERT INTO project_presentations(project_id,revision,state_json) VALUES(?,1,'{}')`, project); err != nil {
+		t.Fatal(err)
+	}
+	require(t, request(f.handler, "GET", path+"&cursor="+display["cursor"].(string), f.admin, "", "", ""), 503)
+	page := require(t, request(f.handler, "GET", path, f.admin, "", "", ""), 200)
+	if item := page["items"].([]any)[0].(map[string]any); item["id"] != ids[0] {
+		t.Fatalf("fallback did not start in legacy order: %v", page)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `DELETE FROM project_presentations WHERE project_id=?`, project); err != nil {
+		t.Fatal(err)
+	}
+	page = require(t, request(f.handler, "GET", path+"&cursor="+page["cursor"].(string), f.admin, "", "", ""), 200)
+	if item := page["items"].([]any)[0].(map[string]any); item["id"] != ids[1] || page["has_more"] != false {
+		t.Fatalf("display recovery changed the established fallback walk: %v", page)
 	}
 }
 

@@ -356,13 +356,24 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 	err = a.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 		var rows *sql.Rows
 		var err error
+		var order string
+		if !legacy {
+			var readErr error
+			order, readErr = presentation.WorkerOrderJSON(ctx, tx, scope.ProjectID)
+			if readErr != nil {
+				var failure *core.Error
+				if query.Get("cursor") != "" || !errors.As(readErr, &failure) || failure.Code != "storage_unavailable" {
+					return readErr
+				}
+				// Appearance corruption must not hide the workers. Start a
+				// stable legacy walk; never change the order of an existing
+				// display cursor or mask a raw storage error.
+				legacy, filter = true, legacyFilter
+			}
+		}
 		if legacy {
 			rows, err = tx.QueryContext(ctx, `SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND w.id>? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) ORDER BY w.id LIMIT ?`, scope.ProjectID, after, includeRetired, limit+1)
 		} else {
-			order, readErr := presentation.WorkerOrderJSON(ctx, tx, scope.ProjectID)
-			if readErr != nil {
-				return readErr
-			}
 			tail := strings.Replace(presentation.WorkerOrderTail, " WHERE ", " WHERE (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) AND ", 1)
 			rows, err = tx.QueryContext(ctx, presentation.WorkerOrderCTE+`SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM ordered_workers w`+tail, order, scope.ProjectID, includeRetired, after, after, limit+1)
 		}
