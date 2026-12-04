@@ -54,6 +54,8 @@ func TestUnifiedJobProgressBackupRefusesResealedCorruption(t *testing.T) {
 		{"future-revision", `UPDATE job_progress SET job_revision=999`},
 		{"null-evidence", `UPDATE job_progress_history SET evidence_json='null'`},
 		{"cross-job-current", `PRAGMA foreign_keys=OFF;UPDATE job_progress SET job_id='job_missing'`},
+		{"missing-retention-index", `DROP INDEX job_progress_history_retention`},
+		{"unstamped-retention-index", `DELETE FROM metadata WHERE key='schema:job_progress_retention'`},
 		{"missing-history-index", `DROP INDEX job_progress_history_project_job_sequence`},
 		{"wrong-history-index", `DROP INDEX job_progress_history_project_job_sequence;CREATE INDEX job_progress_history_project_job_sequence ON job_progress_history(project_id,job_id,sequence ASC)`},
 	} {
@@ -77,7 +79,7 @@ func TestUnifiedJobProgressBackupRefusesResealedCorruption(t *testing.T) {
 
 func TestUnifiedJobProgressPredecessorBackupStaysUnmodified(t *testing.T) {
 	f := newRestoreFixture(t)
-	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history;DROP TABLE job_progress;UPDATE metadata SET value='7' WHERE key='schema:jobs'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE IF EXISTS job_blockers; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE job_progress_history;DROP TABLE job_progress;UPDATE job_history SET state_json=json_remove(state_json,'$.progress');UPDATE metadata SET value='7' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal(err)
 	}
 	bundle := restoreBundle(t, f)
@@ -103,7 +105,9 @@ func TestRetainedJobSchemaCanceledReadIsUnavailable(t *testing.T) {
 		name     string
 		validate func(context.Context) error
 	}{
-		{"progress", func(ctx context.Context) error { return validateUnifiedJobProgressPhysicalSchema(ctx, f.store.DB()) }},
+		{"progress", func(ctx context.Context) error {
+			return validateUnifiedJobProgressPhysicalSchema(ctx, f.store.DB(), true)
+		}},
 		{"shared", func(ctx context.Context) error {
 			return validateSharedProjectPhysicalSchema(ctx, f.store.DB(), map[string]int{"jobs": 8, "project_handles": 1})
 		}},
@@ -116,5 +120,25 @@ func TestRetainedJobSchemaCanceledReadIsUnavailable(t *testing.T) {
 			cancel()
 			backupCode(t, check.validate(ctx), "backup_unavailable")
 		})
+	}
+}
+
+func TestUnifiedJobProgressRetentionIndexPredecessor(t *testing.T) {
+	f := newRestoreFixture(t)
+	seedUnifiedJobProgress(t, f)
+	if _, err := f.store.DB().Exec(`DROP INDEX job_progress_history_retention; DELETE FROM metadata WHERE key='schema:job_progress_retention'`); err != nil {
+		t.Fatal(err)
+	}
+	bundle := restoreBundle(t, f)
+	before := restoreTree(t, bundle.Path)
+	destination := filepath.Join(t.TempDir(), "inactive")
+	if _, err := Restore(t.Context(), bundle.Path, destination); err != nil {
+		t.Fatal(err)
+	}
+	if rows := generationRead(t, destination, `SELECT name FROM sqlite_schema WHERE name='job_progress_history_retention'`); len(rows) != 0 {
+		t.Fatal("inactive restore installed a newer index", rows)
+	}
+	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+		t.Fatal("restore modified predecessor bundle")
 	}
 }

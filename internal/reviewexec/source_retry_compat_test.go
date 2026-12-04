@@ -261,3 +261,97 @@ func TestSourceRetryLocalWriteOverloadAndAmbiguousCommit(t *testing.T) {
 		})
 	}
 }
+
+func TestRetainedSourceGateDoesNotSpendIndependentPreparationRetry(t *testing.T) {
+	for _, channel := range []string{"cli", "hosted"} {
+		t.Run(channel, func(t *testing.T) { checkRetainedSourceGate(t, channel) })
+	}
+}
+
+func checkRetainedSourceGate(t *testing.T, channel string) {
+	t.Helper()
+	f := supervisorFixture(t)
+	f.e.publishAttempt = publishAttemptTransition
+	first := f.enqueue(t, attemptProject, "source-retry", channel, 2, 1)
+	clock := time.Now().UTC().Add(time.Second)
+	now := &clock
+	f.e.schedulingNow = func() time.Time { return clock }
+	f.e.attemptNow = func() time.Time { return clock }
+	f.e.sourceReadGroups = map[string]string{"test-capability": strings.Repeat("a", 64)}
+	f.configure(t, otherAttemptProject, "test-capability", 0, false)
+	peer := f.enqueue(t, otherAttemptProject, "source-retry-peer", "cli", 4, 1)
+	f.e.cliParallelLimit = 2
+	group := strings.Repeat("a", 64)
+	providerReads := 0
+	d := &controlledDriver{prepare: func(ctx context.Context, o Operation, _ Configuration, _ Attempt) (Preparation, error) {
+		if o.ID != first.ID {
+			t.Fatalf("unexpected preparation %s", o.ID)
+		}
+		// The peer enters preparation before the shared floor is closed,
+		// and records its fresh refusal while this attempt is preparing.
+		a := f.start(t, otherAttemptProject, peer)
+		if ok, err := f.e.ScheduleSourceRetry(ctx, otherAttemptProject, a.ID, a.Revision, sourceFailure(*now)); err != nil || !ok {
+			t.Fatal("schedule peer", ok, err)
+		}
+		if err := f.e.SourceReadGate(ctx, group); err != nil {
+			return Preparation{}, PreparationFailureAt("source_resolution", err)
+		}
+		providerReads++
+		return Preparation{}, sourceFailure(*now)
+	}}
+	if err := f.e.processNext(t.Context(), map[string]Driver{"test-capability": d}); err != nil {
+		t.Fatal(err)
+	}
+	if providerReads != 0 || d.calls.Load() != 0 {
+		t.Fatal("retained cooldown allowed provider work")
+	}
+	peerState, err := readOperation(t.Context(), f.store.DB(), otherAttemptProject, peer.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if peerState.Wait == nil || peerState.Wait.SourceRetry == nil || peerState.Wait.SourceRetry.Sequence != 1 {
+		t.Fatalf("fresh refusal did not count once: %#v", peerState.Wait)
+	}
+	ours := cliWaitRead(t, f, first.ID)
+	charged := ours.Wait != nil && ours.Wait.SourceRetry != nil
+	if ours.State != "queued" || ours.AttemptID != "" || charged {
+		t.Fatalf("shared retained gate spent independent retry=%t or stranded request, state=%s reason=%s", charged, ours.State, ours.Reason)
+	}
+	if a, err := f.e.StartAttempt(t.Context(), attemptProject, first.ID); err != nil || a.ID != "" {
+		t.Fatalf("claim before floor: %q %v", a.ID, err)
+	}
+	if ours.Reason != sourceGateReason {
+		t.Fatalf("expected an unused local deferral, got %s", ours.Reason)
+	}
+	validate := func() {
+		t.Helper()
+		tx, err := f.store.DB().BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := ValidateOperationWaitsSnapshot(t.Context(), tx); err != nil {
+			t.Fatal("retained wait failed snapshot validation", err)
+		}
+		if err := ValidateSourceRetriesSnapshot(t.Context(), tx); err != nil {
+			t.Fatal("retained source failed snapshot validation", err)
+		}
+	}
+	validate()
+	if err := f.e.RecoverInterrupted(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	validate()
+	*now = now.Add(time.Minute)
+	a := f.start(t, attemptProject, first)
+	if _, err := f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", sourceGateReason, ""); err == nil {
+		t.Fatal("unguarded deferral was accepted")
+	}
+	if ok, err := f.e.ScheduleSourceRetry(t.Context(), attemptProject, a.ID, a.Revision, sourceFailure(*now)); err != nil || !ok {
+		t.Fatal("the first actual refusal must still schedule", ok, err)
+	}
+	state := cliWaitRead(t, f, first.ID)
+	if state.Wait == nil || state.Wait.SourceRetry == nil || state.Wait.SourceRetry.Sequence != 1 {
+		t.Fatal("the first actual provider refusal did not receive the first slot")
+	}
+}

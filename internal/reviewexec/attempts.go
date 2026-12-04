@@ -405,7 +405,7 @@ func (e *Engine) advanceWithSourceRefusal(ctx context.Context, project, id strin
 	return e.advanceGuarded(ctx, project, id, expectedRevision, state, reason, externalID, facts, nil)
 }
 func (e *Engine) advanceGuarded(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string, facts *SourceRefusal, guard func(context.Context, *sql.Tx, Attempt, Operation) error) (Attempt, error) {
-	if !identifier.MatchString(reason) || externalID != "" && !identifier.MatchString(externalID) {
+	if !identifier.MatchString(reason) || externalID != "" && !identifier.MatchString(externalID) || reason == sourceGateReason && (guard == nil || state != "held" || externalID != "") {
 		return Attempt{}, invalid()
 	}
 	var result Attempt
@@ -448,7 +448,7 @@ func (e *Engine) advanceGuarded(ctx context.Context, project, id string, expecte
 			return err
 		}
 		operationState, operationAttempt := state, o.AttemptID
-		retainQueued := o.Channel == "cli" && (reason == cliDraftWait || reason == CLICapacityBusyReason) || reason == "pull_scheduling_paused" || reason == "automation_authorization_changed"
+		retainQueued := o.Channel == "cli" && (reason == cliDraftWait || reason == CLICapacityBusyReason) || reason == "pull_scheduling_paused" || reason == "automation_authorization_changed" || reason == sourceGateReason
 		if retainQueued && state == "held" && o.State == "preparing" && o.AttemptID == a.ID && a.Anchor == nil && a.Intent == "" && a.ExternalID == "" {
 			operationState, operationAttempt = "queued", ""
 		}

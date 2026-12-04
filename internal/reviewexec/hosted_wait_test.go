@@ -1090,3 +1090,14 @@ func TestHostedContinuationManualSelectionSupersessionScope(t *testing.T) {
 		})
 	}
 }
+
+func TestRetainedHostedSelectionKeepsExternalSettlementWait(t *testing.T) {
+	run := Run{Channel: "hosted", State: "held", Reason: "external_hosted_pending"}
+	if !continuationSelectionWait(run) {
+		t.Fatal("a blocked external result must not strand the retained selection")
+	}
+	run.OperationID = "already-owned-native-operation"
+	if continuationSelectionWait(run) {
+		t.Fatal("an already-owned operation cannot be resumed as a read-only selection")
+	}
+}

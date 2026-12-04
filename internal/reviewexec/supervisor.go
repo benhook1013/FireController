@@ -788,6 +788,13 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 				return persistenceFailureAt("intent_rebind", replaceErr, o.ID, a.ID)
 			}
 			if ctx.Err() == nil {
+				deferred, gateErr := e.deferRetainedSourceGate(ctx, a, err)
+				if gateErr != nil {
+					return persistenceFailureAt("source_gate_deferral", gateErr, o.ID, a.ID)
+				}
+				if deferred {
+					return nil
+				}
 				scheduled, retryErr := e.ScheduleSourceRetry(ctx, a.ProjectID, a.ID, a.Revision, err)
 				if retryErr != nil {
 					return persistenceFailureAt("source_retry_schedule", retryErr, o.ID, a.ID)

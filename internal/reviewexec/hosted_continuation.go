@@ -126,6 +126,15 @@ func (e *Engine) pendingHostedContinuation(ctx context.Context, tx *sql.Tx, proj
 				if !continuationSelectionWait(r) || e.sampleExecutionTime().Before(mustWaitTime(r.UpdatedAt).Add(hostedContinuationDelay)) {
 					continue
 				}
+				if r.Reason == "external_hosted_pending" {
+					pending, err := selectionExternalHostedPending(ctx, tx, project, c.Anchor.RepositoryID, pull)
+					if err != nil {
+						return nil, err
+					}
+					if pending {
+						continue
+					}
+				}
 				if r.Reason == "source_obligations_pending" {
 					if err := requireSourceObligationsClear(ctx, tx, project, pull); err != nil {
 						var failure *core.Error
@@ -188,7 +197,7 @@ func continuationSelectionWait(r Run) bool {
 		return false
 	}
 	switch r.Reason {
-	case "expected_pr_mismatch", "selection_changed", "source_prefix_incomplete", "source_obligations_pending", "pull_scheduling_paused":
+	case "expected_pr_mismatch", "selection_changed", "source_prefix_incomplete", "source_obligations_pending", "external_hosted_pending", "pull_scheduling_paused":
 		return true
 	}
 	return false

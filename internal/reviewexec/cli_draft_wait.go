@@ -262,7 +262,8 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 	stopped := scheduling && reason == "supervisor_stopping"
 	draft := reason == cliDraftWait
 	transient := scheduling && transientCLISourceReason(reason) && o.Channel == "cli"
-	if !draft && !transient && !stopped && !(scheduling && (reason == "pull_scheduling_paused" || reason == "automation_authorization_changed")) {
+	gated := reason == sourceGateReason
+	if !gated && !draft && !transient && !stopped && !(scheduling && (reason == "pull_scheduling_paused" || reason == "automation_authorization_changed")) {
 		return Operation{}, false, nil
 	}
 	expectedState := "held"
@@ -304,6 +305,11 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 	held, validHold := attemptRecordedTime(heldAt)
 	if occupied || !validStart || !validHold || held.Before(started) {
 		return Operation{}, false, waitUnavailable()
+	}
+	if gated {
+		if err := validateUnusedSourceGateFacts(ctx, q, a.ID); err != nil {
+			return Operation{}, false, err
+		}
 	}
 	o.AttemptID, o.State, o.Reason, o.Wait = a.ID, a.State, reason, nil
 	if draft {

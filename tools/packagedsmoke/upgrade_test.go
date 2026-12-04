@@ -135,6 +135,12 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 		t.Fatal("historical progress fixture conversion failed", err)
 	}
 	local("POST", prefix+"/messages", worker, "upgrade-message", []byte(`{"recipient_worker_id":"`+recipient+`","body":"Retained <literal> message"}`), 201)
+	// The synthetic jobs-four predecessor retains progress through checkpoints;
+	// the historical job audit snapshots did not embed unified progress. Shape
+	// those snapshots before capturing the exact post-upgrade read expectations.
+	if _, err := store.DB().ExecContext(ctx, `UPDATE job_history SET state_json=json_remove(state_json,'$.progress')`); err != nil {
+		t.Fatal("historical job audit fixture conversion failed", err)
+	}
 	reads := []struct{ path, actor string }{{job, worker}, {job + "/history?limit=20", worker}, {job + "/checkpoints?limit=20", worker}, {prefix + "/inbox/" + recipient + "?limit=20", recipient}}
 	expected := make([][]byte, len(reads))
 	for i, r := range reads {
@@ -149,7 +155,7 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 			t.Fatalf("jobs4 fixture reconstruction requires empty %s", table)
 		}
 	}
-	if _, err = store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS jobs_project_worker_status_order; DROP TABLE job_progress_history;DROP TABLE job_progress;DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE job_blockers; UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
+	if _, err = store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS jobs_project_worker_status_order; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE job_progress_history;DROP TABLE job_progress;DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE job_blockers; UPDATE metadata SET value='4' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal("jobs4 fixture reconstruction failed")
 	}
 	if err = store.Close(); err != nil {
@@ -234,7 +240,7 @@ func TestPackagedUpgradeSmoke(t *testing.T) {
 		}
 		for i, r := range reads {
 			if !bytes.Equal(expected[i], remote(daemon, "GET", r.path, r.actor, "", nil, 200)) {
-				t.Fatal("upgrade changed retained public read")
+				t.Fatal("upgrade changed retained public read", r.path)
 			}
 		}
 		if !bytes.Equal(receipt, remote(daemon, "POST", prefix+"/jobs", worker, "upgrade-create", create, 201)) {
@@ -450,6 +456,7 @@ func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
 	t.Helper()
 	expected := maps.Clone(before.metadata)
 	expected["schema:jobs"] = "10"
+	expected["schema:job_progress_retention"] = "1"
 	if before.version != jobsFourFixtureBaseVersion || after.version != jobsFourFixtureBaseVersion || !reflect.DeepEqual(expected, after.metadata) {
 		t.Fatal("upgrade changed undeclared metadata/base")
 	}
@@ -476,7 +483,14 @@ func assertJobsFourUpgrade(t *testing.T, before, after upgradeState) {
 			}
 			continue
 		}
-		if after.counts[name] != before.counts[name] || name != "metadata" && after.tables[name] != hash {
+		// The additive retention index has its own signed schema stamp.
+		if name == "metadata" {
+			if after.counts[name] != before.counts[name]+1 {
+				t.Fatal("upgrade changed metadata count beyond the new retention stamp")
+			}
+			continue
+		}
+		if after.counts[name] != before.counts[name] || after.tables[name] != hash {
 			t.Fatal("upgrade changed retained table", name)
 		}
 	}

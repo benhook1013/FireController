@@ -323,7 +323,7 @@ func TestPreparedProgressKeepsChronologyAcrossUTCYearBoundary(t *testing.T) {
 	}
 }
 
-func TestJobsV9ToV10AddsOnlyCombinedListIndex(t *testing.T) {
+func TestJobsV9UpgradeAddsIndexesWithoutRewritingProgress(t *testing.T) {
 	s := oldProgressStore(t)
 	seedLegacyCheckpoint(t, s, "job-v9-checkpoint", "old summary", "next", "", "2026-01-01T00:00:01Z")
 	if err := s.EnsureSchemaWithBackfill(t.Context(), "jobs", schemaMigrations()[:9], migrateProgress); err != nil {
@@ -349,6 +349,9 @@ func TestJobsV9ToV10AddsOnlyCombinedListIndex(t *testing.T) {
 	}
 	if err := s.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name=?`, workerStatusIndexName).Scan(&ddl); err != nil || ddl != WorkerStatusIndexSQL {
 		t.Fatal("canonical combined index missing after migration", ddl, err)
+	}
+	if err := s.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name='job_progress_history_retention'`).Scan(&ddl); err != nil || ddl != ProgressRetentionIndexSQL {
+		t.Fatal("canonical progress retention index missing after migration", ddl, err)
 	}
 }
 

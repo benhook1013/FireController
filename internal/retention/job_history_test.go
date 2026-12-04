@@ -8,8 +8,33 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/jobs"
 	_ "modernc.org/sqlite"
 )
+
+func legacyJobHistoryWhere(s jobHistoryPolicy) string {
+	// Progress may contain many entries per owning revision. DENSE_RANK
+	// assigns one rank to every row in a revision; windows also detect
+	// recent peers and the current projection evidence without rescanning
+	// a large owner's history separately for each of its revisions.
+	if s.table == "job_progress_history" {
+		return fmt.Sprintf(`rowid IN (
+			WITH ranked AS (
+				SELECT sequence,job_revision,
+					DENSE_RANK() OVER (PARTITION BY project_id,job_id ORDER BY job_revision DESC) AS rank,
+					MAX(sequence) OVER (PARTITION BY project_id,job_id) AS current_sequence,
+					MAX(sequence) OVER (PARTITION BY project_id,job_id,job_revision) AS last_sequence,
+					MAX(CASE WHEN %s<(?,?) THEN 0 ELSE 1 END)
+						OVER (PARTITION BY project_id,job_id,job_revision) AS protect_window
+				FROM job_progress_history
+			)
+			SELECT sequence FROM ranked
+			WHERE rank>%d AND job_revision>1 AND protect_window=0 AND last_sequence<>current_sequence
+		)`, historyTimeTuple("created_at"), retainedJobHistoryRevisions)
+	}
+
+	return s.where()
+}
 
 func TestJobHistoryEligibility(t *testing.T) {
 	cutoff := time.Date(2026, 10, 20, 12, 8, 9, 500, time.UTC)
@@ -75,16 +100,23 @@ func TestJobHistoryEligibility(t *testing.T) {
 				t.Helper()
 				var ids string
 				q := "SELECT COALESCE(group_concat(r, ','),'') FROM (SELECT " + spec.revision +
-					" r FROM " + spec.table + " WHERE " + spec.where() + " ORDER BY " + spec.revision + ")"
+					" r FROM " + spec.table + " WHERE " + legacyJobHistoryWhere(spec) + " ORDER BY " + spec.revision + ")"
 				if err := db.QueryRow(q, cutoff.Unix(), cutoff.Nanosecond()).Scan(&ids); err != nil {
 					t.Fatal(err)
 				}
 				return ids
 			}
+			if spec.table == "job_progress_history" {
+				installProgressRetentionTestIndexes(t, db)
+				_, ids, err := readProgressRetentionPage(t.Context(), db, 0, 100, cutoff)
+				if err != nil || fmt.Sprint(ids) != "[5 8 32 35 38 41]" {
+					t.Fatalf("indexed selection: %v, %v", ids, err)
+				}
+			}
 			if got := match(); got != want {
 				t.Fatalf("eligible revisions = %q; want %q", got, want)
 			}
-			if _, err := db.Exec("DELETE FROM "+spec.table+" WHERE "+spec.where(), cutoff.Unix(), cutoff.Nanosecond()); err != nil {
+			if _, err := db.Exec("DELETE FROM "+spec.table+" WHERE "+legacyJobHistoryWhere(spec), cutoff.Unix(), cutoff.Nanosecond()); err != nil {
 				t.Fatal(err)
 			}
 			if got := match(); got != "" {
@@ -96,6 +128,15 @@ func TestJobHistoryEligibility(t *testing.T) {
 
 // Exercise the exact worker helper against a database large enough to cross a
 // batch boundary; live schema and restore compatibility are tested separately.
+func installProgressRetentionTestIndexes(t *testing.T, db *sql.DB) {
+	t.Helper()
+	for _, ddl := range []string{jobs.ProgressSchemaSQL()[2], jobs.ProgressRetentionIndexSQL} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestJobHistoryPassDryRunAndIdempotence(t *testing.T) {
 	ctx := t.Context()
 	store, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
@@ -114,6 +155,9 @@ func TestJobHistoryPassDryRunAndIdempotence(t *testing.T) {
 		db := store.DB()
 		if _, err := db.ExecContext(ctx, "CREATE TABLE "+spec.table+"("+columns+")"); err != nil {
 			t.Fatal(err)
+		}
+		if spec.table == "job_progress_history" {
+			installProgressRetentionTestIndexes(t, db)
 		}
 		populate := "WITH RECURSIVE revisions(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM revisions WHERE n<?) INSERT INTO " +
 			spec.table + "(" + fields + ") SELECT " + values + " FROM revisions"
@@ -171,6 +215,7 @@ func TestJobSummaryRetentionKeepsEnabledPublicationSelectionOnly(t *testing.T) {
 		}
 		exec("CREATE TABLE " + spec.table + "(" + columns + ")")
 	}
+	installProgressRetentionTestIndexes(t, s.DB())
 	for _, owner := range [][2]string{{"one", "selected"}, {"one", "other"}, {"off", "selected"}, {"other", "selected"}} {
 		exec(`WITH RECURSIVE revisions(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM revisions WHERE n<23)
 			INSERT INTO job_summary_history(project_id,job_id,revision,created_at) SELECT ?,?,n,? FROM revisions`, owner[0], owner[1], stamp(cutoff.Add(-time.Hour)))
@@ -196,5 +241,39 @@ func TestJobSummaryRetentionKeepsEnabledPublicationSelectionOnly(t *testing.T) {
 	exec(`UPDATE project_publications SET enabled=0 WHERE project_id='one'`)
 	if n := run(false); n != 1 {
 		t.Fatalf("withdrawn selection deletions=%d, want 1", n)
+	}
+}
+
+func TestJobHistoryProgressPageSpendsBoundOnExaminedRows(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err = db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TABLE job_progress_history(sequence INTEGER PRIMARY KEY, project_id TEXT, job_id TEXT, job_revision INTEGER, created_at TEXT)")
+	installProgressRetentionTestIndexes(t, db)
+	cutoff := time.Date(2026, 10, 20, 12, 8, 9, 500, time.UTC)
+	old := stamp(cutoff.Add(-time.Nanosecond))
+	exec(`WITH RECURSIVE n(v) AS (VALUES(1) UNION ALL SELECT v+1 FROM n WHERE v<?) INSERT INTO job_progress_history SELECT v,'p','j',1,? FROM n`, BatchRows, old)
+	exec(`INSERT INTO job_progress_history VALUES (?, 'p', 'j', 2, ?), (?, 'p', 'j', 3, ?)`, BatchRows+1, old, BatchRows+2, old)
+	exec(`WITH RECURSIVE n(v) AS (VALUES(4) UNION ALL SELECT v+1 FROM n WHERE v<24) INSERT INTO job_progress_history(project_id,job_id,job_revision,created_at) SELECT 'p','j',v,? FROM n`, old)
+	end := int64(BatchRows + 23)
+	cursor, ids, err := readProgressRetentionPage(ctx, db, 0, end, cutoff)
+	if err != nil || cursor != BatchRows || len(ids) != 0 {
+		t.Fatalf("first page cursor=%d eligible=%v: %v", cursor, ids, err)
+	}
+	// Appended after this pass's upper sequence bound; it is still eligible
+	// to protect peers but isn't itself considered a candidate this pass.
+	exec(`INSERT INTO job_progress_history(project_id,job_id,job_revision,created_at) VALUES ('p','j',2,?), ('p','j',24,?)`, stamp(cutoff), old)
+	cursor, ids, err = readProgressRetentionPage(ctx, db, cursor, end, cutoff)
+	if err != nil || cursor != end || fmt.Sprint(ids) != fmt.Sprint([]int64{BatchRows + 2, BatchRows + 3}) {
+		t.Fatalf("second page cursor=%d eligible=%v: %v", cursor, ids, err)
 	}
 }
