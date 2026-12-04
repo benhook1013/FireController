@@ -19,8 +19,10 @@ import (
 //	health settings
 //	health settings-set --home PROJECT_ID [--operator WORKER_ID]... [--key KEY]
 //	health test-push [--key KEY]
+//	health report KIND --state open|resolved [--detail TEXT] [--worker WORKER_ID] [--key KEY]
 type healthInvocation struct {
 	operation, id, note, key string
+	state, detail, worker    string
 	all                      bool
 	limit                    int
 	settings                 client.ReplaceHealthSettingsRequest
@@ -43,6 +45,9 @@ func parseHealth(operation string, args []string) (*healthInvocation, bool) {
 		allowed["--home"], allowed["--operator"], allowed["--key"] = true, true, true
 	case "test-push":
 		allowed["--key"] = true
+	case "report":
+		positions = 1
+		allowed["--state"], allowed["--detail"], allowed["--worker"], allowed["--key"] = true, true, true, true
 	default:
 		return nil, false
 	}
@@ -87,6 +92,10 @@ func parseHealth(operation string, args []string) (*healthInvocation, bool) {
 		in.id = positional[0]
 	}
 	in.note, in.key, in.settings.OperationsHomeProjectID = values["--note"], values["--key"], values["--home"]
+	in.state, in.detail, in.worker = values["--state"], values["--detail"], values["--worker"]
+	if operation == "report" && in.state != "open" && in.state != "resolved" {
+		return nil, false
+	}
 	if in.key != "" && !validMutationKey(in.key) || operation == "resolve" && in.note == "" || operation == "settings-set" && in.settings.OperationsHomeProjectID == "" {
 		return nil, false
 	}
@@ -102,7 +111,7 @@ func parseHealth(operation string, args []string) (*healthInvocation, bool) {
 
 func executeHealth(ctx, parent context.Context, c *client.Client, in *healthInvocation, stdout, stderr io.Writer) int {
 	key := in.key
-	if key == "" && (in.operation == "resolve" || in.operation == "settings-set" || in.operation == "test-push") {
+	if key == "" && (in.operation == "resolve" || in.operation == "settings-set" || in.operation == "test-push" || in.operation == "report") {
 		var err error
 		if key, err = client.NewOperatorVariableKey(); err != nil {
 			return report(stderr, ExitConfig, "key_unavailable", "A fresh idempotency key could not be generated.", "Retry, or pass --key KEY.")
@@ -123,6 +132,8 @@ func executeHealth(ctx, parent context.Context, c *client.Client, in *healthInvo
 		value, err = c.ReplaceHealthSettings(ctx, key, in.settings)
 	case "test-push":
 		value, err = c.HealthTestPush(ctx, key)
+	case "report":
+		value, err = c.ReportHealthIssue(ctx, key, in.worker, in.id, in.state, in.detail)
 	}
 	if err != nil {
 		return reportClientError(stderr, err, parent)

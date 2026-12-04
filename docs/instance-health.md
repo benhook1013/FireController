@@ -19,6 +19,7 @@ One daemon goroutine checks 30 seconds after start and then every 5 minutes, wit
 | `stuck_review_operation:<operation>` | preparing, posting, active or uncertain with no change, attempt transition or live hosted reply wait for 2 hours (at most 50) | warning | when it moves |
 | `disk_low` | data volume below 15% free | warning; critical below 5% | above 15% |
 | `memory_high` | cgroup working set (usage minus inactive file cache) above 85% of `memory.max` for 3 checks | warning | at or below 85% |
+| `wake_failed`, `wake_stuck` (subject `<project>/<worker>`) | reported open by the worker wake helper | warning, critical after 24 hours open | reported resolved |
 | `restore_proof` | no result for this instance, or no success for more than 8 days | warning; critical when the last proof failed | a recent success |
 
 ## Notices and pushes
@@ -27,15 +28,19 @@ On open each operator gets one Controller message (key `health:<issue>:open`). W
 
 `--health-push-url-file` names an owner-private file with one `https` ntfy topic URL. The URL is never logged or returned. A critical open issue is pushed with priority `urgent`, then at most once a day while it stays open; a cleared issue that was pushed gets one push at default priority. A failed push leaves `last_push_at` unchanged and is retried on the next check, with a 10-second timeout.
 
+## Reported issues
+
+`PUT /api/v1/projects/{project_id}/workers/{worker_id}/health-issues/{kind}` with an `Idempotency-Key` header and body `{"state":"open"|"resolved","detail":"<short text>"}` lets any write credential of that project report a problem with one of its workers. Only `wake_failed` and `wake_stuck` are accepted. It maps onto the one open issue for that kind and `<project_id>/<worker_id>`: a repeated open only bumps `last_seen_at` and `occurrences` and sends no second notice, and resolving an issue that is not open changes nothing. Detail is bounded to 300 bytes with URLs and token-like strings redacted. CLI: `fc health report KIND --state open|resolved [--detail TEXT] [--worker WORKER_ID]`; MCP: `health_issue_report`.
+
 ## Access
 
-API routes live under `/api/v1/projects/{project_id}/health/`: `issues`, `issues/{issue_id}`, `issues/{issue_id}/resolve`, `settings` (GET and PUT) and `test-push`. Instance administrators may use them from any project. In the operations home project its configured operator workers and its project managers may read and resolve. Only an instance administrator changes settings. CLI: `fc health list|read|resolve|settings|settings-set|test-push`. MCP: `health_issues_list`, `health_issue_read`, `health_issue_resolve`, `health_settings_read`, `health_settings_replace`, `health_test_push`.
+API routes live under `/api/v1/projects/{project_id}/health/`: `issues`, `issues/{issue_id}`, `issues/{issue_id}/resolve`, `settings` (GET and PUT) and `test-push`; reported worker issues use the route above. Instance administrators may use them from any project. In the operations home project its configured operator workers and its project managers may read and resolve. Only an instance administrator changes settings. CLI: `fc health list|read|resolve|settings|settings-set|test-push`. MCP: `health_issue_report`, `health_issues_list`, `health_issue_read`, `health_issue_resolve`, `health_settings_read`, `health_settings_replace`, `health_test_push`.
 
 The browser shows a banner on signed-in pages of the home project while a warning or critical issue is open, expanding to a plain list.
 
 ## Restore proof
 
-A weekly host timer (`tools/restore-proof/`) fetches the newest offsite bundle with `fcd backup-fetch`, runs `fcd backup-inspect`, restores it inactive into a scratch directory with `fcd restore`, runs SQLite `integrity_check` and `foreign_key_check` and a few representative reads (jobs, grants, a review), then deletes the scratch copy. It writes a redacted mirror (`version`, `instance_id`, `observed_at`, `state`, `last_success_at`, `last_attempt_at`, `reason`, `bundle_bytes`) that the daemon reads through `--restore-proof-health-file`, the same pattern as offsite health mirrors. It runs at `Nice=19`, idle I/O priority, with memory and CPU caps.
+A weekly host timer (`tools/restore-proof/`, installed by every `tools/deploy/deploy.py` run) fetches the newest offsite bundle with `fcd backup-fetch`, runs `fcd backup-inspect`, restores it inactive into a scratch directory with `fcd restore`, runs SQLite `integrity_check` and `foreign_key_check` and a few representative reads (jobs, grants, a review), then deletes the scratch copy. It writes a redacted mirror (`version`, `instance_id`, `observed_at`, `state`, `last_success_at`, `last_attempt_at`, `reason`, `bundle_bytes`) that the daemon reads through `--restore-proof-health-file`, the same pattern as offsite health mirrors. It runs at `Nice=19`, idle I/O priority, with memory and CPU caps.
 
 ## Limits
 

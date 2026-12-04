@@ -172,7 +172,32 @@ def main(argv=None):
             host_cmd.extend(["--instance-health-mode", a.instance_health_mode])
         if a.recover_crashloop:
             host_cmd.append("--recover-crashloop")
-        return subprocess.run(ssh + [shlex.join(host_cmd)]).returncode
+        code = subprocess.run(ssh + [shlex.join(host_cmd)]).returncode
+        if code == 0:
+            install_restore_proof(git, source, tmp, ssh, a.host, remote)
+        return code
+
+
+RESTORE_PROOF = ("restore_proof.py", "firecontroller-restore-proof.service", "firecontroller-restore-proof.timer")
+
+
+def install_restore_proof(git, source, tmp, ssh, host, remote):
+    """Install the weekly restore-proof host unit from the deployed source."""
+    local = tmp / "restore-proof"
+    local.mkdir()
+    for filename in RESTORE_PROOF:
+        with (local / filename).open("wb") as stream:
+            run(git + ["show", source + ":tools/restore-proof/" + filename], stdout=stream)
+    run(["scp", "-q", "-o", "BatchMode=yes"] + [str(local / f) for f in RESTORE_PROOF] + [host + ":" + remote + "/"])
+    staged = [shlex.quote(remote + "/" + f) for f in RESTORE_PROOF]
+    run(ssh + [" && ".join([
+        "install -d -m 0700 /var/lib/firecontroller/restore-proof-work /var/lib/firecontroller/operator-health-tools",
+        "install -m 0700 " + staged[0] + " /var/lib/firecontroller/operator-health-tools/restore_proof.py",
+        "install -m 0644 " + staged[1] + " " + staged[2] + " /etc/systemd/system/",
+        "systemctl daemon-reload",
+        "systemctl enable --now firecontroller-restore-proof.timer",
+    ])])
+    print("restore-proof unit installed", flush=True)
 
 
 if __name__ == "__main__":

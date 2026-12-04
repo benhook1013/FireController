@@ -159,3 +159,28 @@ func (c *Client) HealthTestPush(ctx context.Context, key string) (map[string]str
 	}
 	return result, nil
 }
+
+// HealthReport is the result of a worker health report.
+type HealthReport struct {
+	Outcome string       `json:"outcome"`
+	Issue   *HealthIssue `json:"issue,omitempty"`
+}
+
+// ReportHealthIssue opens or resolves a worker's wake_failed or wake_stuck
+// issue. A repeated open only bumps the one open issue.
+func (c *Client) ReportHealthIssue(ctx context.Context, key, worker, kind, state, detail string) (HealthReport, error) {
+	if worker == "" {
+		worker = c.identity.WorkerID
+	}
+	if !validMutationKey(key) || !healthEntityID.MatchString(worker) || !strings.HasPrefix(worker, "worker_") || kind != "wake_failed" && kind != "wake_stuck" || state != "open" && state != "resolved" || len(detail) > 2000 {
+		return HealthReport{}, mutationValidation()
+	}
+	var result HealthReport
+	if err := c.mutate(ctx, http.MethodPut, c.projectPath("workers", worker, "health-issues", kind), key, map[string]string{"state": state, "detail": detail}, http.StatusOK, &result); err != nil {
+		return HealthReport{}, err
+	}
+	if result.Outcome != state && result.Outcome != "unchanged" || result.Issue != nil && result.Issue.Kind != kind {
+		return HealthReport{}, unknownMutation("invalid_response", "The service returned an invalid health report receipt; its outcome is unknown.", http.StatusOK)
+	}
+	return result, nil
+}

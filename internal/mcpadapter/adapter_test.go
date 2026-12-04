@@ -233,7 +233,7 @@ func TestDiscoveryAndLocalContextAcrossSDKProtocolVersions(t *testing.T) {
 			expected["review_checkpoint_publish"], expected["review_checkpoint_read"], expected["review_checkpoint_recover"] = true, true, true
 			expected["review_subagent_record"], expected["review_subagent_read"], expected["review_subagent_update"] = true, true, true
 			expected["health_issues_list"], expected["health_issue_read"], expected["health_issue_resolve"] = true, true, true
-			expected["health_settings_read"], expected["health_settings_replace"], expected["health_test_push"] = true, true, true
+			expected["health_settings_read"], expected["health_settings_replace"], expected["health_test_push"], expected["health_issue_report"] = true, true, true, true
 			for name := range managementDiscoveryContract {
 				expected[name] = true
 			}
@@ -262,7 +262,7 @@ func TestDiscoveryAndLocalContextAcrossSDKProtocolVersions(t *testing.T) {
 			writes["review_finding_route"], writes["review_route_decide"], writes["review_route_fix"] = true, true, true
 			writes["review_checkpoint_publish"], writes["review_checkpoint_recover"] = true, true
 			writes["review_subagent_record"], writes["review_subagent_update"] = true, true
-			writes["health_issue_resolve"], writes["health_settings_replace"], writes["health_test_push"] = true, true, true
+			writes["health_issue_resolve"], writes["health_settings_replace"], writes["health_test_push"], writes["health_issue_report"] = true, true, true, true
 			for name, contract := range managementDiscoveryContract {
 				writes[name] = contract.write
 			}

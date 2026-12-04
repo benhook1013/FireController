@@ -553,9 +553,9 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 		out.Example = "<bound launcher> vars set provider_mode codex-low"
 		out.Documentation = "docs/operator-variables.md"
 	case "health help":
-		out.Usage = "<bound launcher> health list | read ISSUE_ID | resolve ISSUE_ID --note TEXT | settings | settings-set --home PROJECT_ID --operator WORKER_ID | test-push"
+		out.Usage = "<bound launcher> health list | read ISSUE_ID | resolve ISSUE_ID --note TEXT | settings | settings-set --home PROJECT_ID --operator WORKER_ID | test-push | report wake_failed --state open"
 		out.Optional = []string{"--all --limit N (list)", "--key IDEMPOTENCY_KEY (resolve/settings-set/test-push; generated when omitted)"}
-		out.Semantics = []string{"Instance health issues are recorded by the controller and sent to the operator workers of the operations home project; critical ones also go to a private phone push.", "Instance administrators, operator workers and managers of the home project read and resolve; only an instance administrator changes settings.", "All help is local; no profile, credential, file or network reads."}
+		out.Semantics = []string{"Instance health issues are recorded by the controller and sent to the operator workers of the operations home project; critical ones also go to a private phone push.", "Instance administrators, operator workers and managers of the home project read and resolve; only an instance administrator changes settings.", "report (kind wake_failed or wake_stuck, --state open or resolved) lets any project write credential open or resolve one worker's wake_failed or wake_stuck issue; a repeated open only bumps the one open issue.", "All help is local; no profile, credential, file or network reads."}
 		out.Example = "<bound launcher> health list"
 		out.Documentation = "docs/instance-health.md"
 	case "notes help":

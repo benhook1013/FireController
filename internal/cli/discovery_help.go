@@ -18,7 +18,7 @@ var discoveryGroups = map[string]string{
 	"presentation":              "read history revision replace",
 	"publication":               "read preview prepare apply unpublish",
 	"vars":                      "list get set unset history",
-	"health":                    "list read resolve settings settings-set test-push",
+	"health":                    "list read resolve settings settings-set test-push report",
 	"history":                   "collect collection pages export-page resume cancel",
 	"import":                    "state preview apply",
 	"reviews":                   "following follow unfollow policy policy-configure execution execution-configure attempt-settle hosted-recover settle-hosted queue queue-add queue-move queue-remove queue-restore queue-reorder queue-priority queue-edit pull runs attempts run evidence adjudication route-create route routes route-decide route-fix assess source-assess ci-assess ci-wait actions-liveness actions-run activity scheduling readiness operations watch operation-control decide fix correct-fix operational-fix decide-batch fix-batch finalize publish publication publication-recover source-operation request start run-read operation source-refresh subagent-record subagent-read subagent-update import-preview import-apply transfer-preview transfer-apply rounds obligations",
@@ -210,7 +210,7 @@ func discoveryOperationHelp(operation string) (operationHelpResponse, bool) {
 			args = "KEY [--project] [--limit N] [--cursor CURSOR]"
 		}
 		semantics += " Set/unset generate a key when omitted; --project selects the bound project's override for writes/history."
-	case "health list", "health read", "health resolve", "health settings", "health settings-set", "health test-push":
+	case "health list", "health read", "health resolve", "health settings", "health settings-set", "health test-push", "health report":
 		out.Documentation = "docs/instance-health.md"
 		semantics = "Instance health issues (backups, unclean restarts, stuck review operations, disk, memory, restore proof). Visible to instance administrators and, in the operations home project, to its operator workers and managers. settings-set needs an instance administrator. Writes generate a key when omitted."
 		switch strings.TrimPrefix(operation, "health ") {
@@ -224,6 +224,8 @@ func discoveryOperationHelp(operation string) (operationHelpResponse, bool) {
 			args = "--home PROJECT_ID [--operator WORKER_ID]... [--key KEY]"
 		case "test-push":
 			args = "[--key KEY]"
+		case "report":
+			args = "wake_failed --state open [--detail TEXT] [--worker WORKER_ID] [--key KEY]"
 		}
 	case "history collect", "history collection", "history pages", "history export-page", "history resume", "history cancel":
 		out.Documentation = "docs/history-collection.md"

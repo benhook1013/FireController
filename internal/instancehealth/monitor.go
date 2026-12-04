@@ -32,6 +32,7 @@ const (
 	memoryWarnTicks     = 3
 	restoreProofMaxAge  = 8 * 24 * time.Hour
 	keepBoots           = 50
+	reportEscalate      = 24 * time.Hour
 )
 
 // Config selects the facts the monitor reads. Paths are operator files; the
@@ -172,6 +173,10 @@ func (m *Monitor) Check(ctx context.Context) error {
 		}
 		all := append([]finding{local, stuck, {kind: "unclean_restart", ok: true, resolveAfter: uncleanResolveAfter}}, findings...)
 		if err = reconcile(ctx, tx, now, all); err != nil {
+			return err
+		}
+		// Reported issues are not re-observed here; escalate them by age.
+		if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET severity='critical' WHERE state='open' AND severity='warning' AND kind IN ('wake_failed','wake_stuck') AND first_seen_at<=?`, stamp(now.Add(-reportEscalate))); err != nil {
 			return err
 		}
 		return pruneResolved(ctx, tx, now)

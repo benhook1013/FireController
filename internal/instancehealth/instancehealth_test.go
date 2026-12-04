@@ -272,4 +272,27 @@ func TestInstanceHealthLifecycle(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "closed manually: limit raised") {
 		t.Fatal("manual resolve", w.Code, w.Body.String())
 	}
+
+	// A worker report maps onto one open issue: a repeat sends no second
+	// notice, other kinds are refused, and resolving twice is a no-op.
+	reporter := "synthetic-home-writer-token"
+	f.grant(f.home, reporter, "read", "write")
+	report := "/api/v1/projects/" + f.home + "/workers/" + f.observer + "/health-issues/"
+	before := len(pending(t, f.store, f.operator))
+	for i := 0; i < 2; i++ {
+		if w := f.do(http.MethodPut, report+"wake_failed", reporter, "", map[string]string{"state": "open", "detail": "wake failed token=abcdefghijklmnopqrstuvwxyz0123"}); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "abcdefghijklmnop") {
+			t.Fatal("report open", w.Code, w.Body.String())
+		}
+	}
+	if n := len(pending(t, f.store, f.operator)); n != before+1 {
+		t.Fatal("repeated report sent another notice", n-before)
+	}
+	if w := f.do(http.MethodPut, report+"disk_low", reporter, "", map[string]string{"state": "open"}); w.Code != http.StatusBadRequest {
+		t.Fatal("unreported kind accepted", w.Code)
+	}
+	for _, want := range []string{`"outcome":"resolved"`, `"outcome":"unchanged"`} {
+		if w := f.do(http.MethodPut, report+"wake_failed", reporter, "", map[string]string{"state": "resolved"}); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
+			t.Fatal("report resolve", w.Code, w.Body.String())
+		}
+	}
 }

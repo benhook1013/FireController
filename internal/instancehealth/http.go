@@ -59,6 +59,97 @@ func Register(mux apiroutes.Registrar, store *core.Store, monitor *Monitor) {
 	apiroutes.Client(mux).HandleFunc("GET "+base+"/settings", readSettings(store, monitor))
 	apiroutes.Client(mux).HandleFunc("PUT "+base+"/settings", writeSettings(store, monitor))
 	apiroutes.Private(mux).HandleFunc("POST "+base+"/test-push", testPush(store, monitor))
+	apiroutes.Client(mux).HandleFunc("PUT /api/v1/projects/{project_id}/workers/{worker_id}/health-issues/{kind}", reportIssue(store))
+}
+
+// ReportedKinds are the problems an outside reporter may open for a worker.
+var ReportedKinds = map[string]bool{"wake_failed": true, "wake_stuck": true}
+
+type reportRequest struct {
+	State  string `json:"state"`
+	Detail string `json:"detail"`
+}
+
+// ReportResult is the reported issue, or only the outcome when nothing is open.
+type ReportResult struct {
+	Outcome string `json:"outcome"`
+	Issue   *Issue `json:"issue,omitempty"`
+}
+
+var secretLike = regexp.MustCompile(`(?i)https?://\S+|[A-Za-z0-9_\-]{24,}`)
+
+// redact bounds reported text and drops URLs and token-like strings.
+func redact(value string) string {
+	return short(secretLike.ReplaceAllString(short(value, 600), "[redacted]"), 300)
+}
+
+// reportIssue lets a project write credential open or resolve one worker's
+// wake problem. It maps onto the single open (kind, project/worker) issue, so
+// a repeated open only bumps it and never sends a second notice.
+func reportIssue(store *core.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		kind, worker := r.PathValue("kind"), r.PathValue("worker_id")
+		var body reportRequest
+		if err := core.ReadJSONLimit(w, r, &body, 4096); err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		if !ReportedKinds[kind] || !entityIDPattern.MatchString(worker) || !strings.HasPrefix(worker, "worker_") || body.State != "open" && body.State != "resolved" || len(body.Detail) > 2000 {
+			core.WriteError(w, core.Fail("validation_failed", "Report kind wake_failed or wake_stuck for a worker_ identity with state open or resolved and a short detail.", 400))
+			return
+		}
+		key, err := core.IdempotencyKey(r, "idempotency_key_required")
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		scope, err := store.Scope(r, "write")
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		raw, err := store.Mutate(r.Context(), scope, core.Mutation{Operation: "instance.health.report", Target: worker + ":" + kind, Key: key, Request: body}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			if err := core.CheckWorker(ctx, tx, scope.ProjectID, worker); err != nil {
+				return nil, err
+			}
+			now := time.Now().UTC()
+			subject := scope.ProjectID + "/" + worker
+			if body.State == "open" {
+				detail := redact(body.Detail)
+				if detail == "" {
+					detail = "Reported by the worker wake helper."
+				}
+				ops, err := readOperators(ctx, tx)
+				if err != nil {
+					return nil, err
+				}
+				if err = observe(ctx, tx, ops, now, observation{kind: kind, subject: subject, severity: "warning", escalate: reportEscalate, detail: detail}); err != nil {
+					return nil, err
+				}
+			} else {
+				issue, err := scanIssue(tx.QueryRowContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE kind=? AND subject=? AND state='open'`, kind, subject))
+				if errors.Is(err, sql.ErrNoRows) {
+					return ReportResult{Outcome: "unchanged"}, nil
+				}
+				if err != nil {
+					return nil, err
+				}
+				ops, err := readOperators(ctx, tx)
+				if err != nil {
+					return nil, err
+				}
+				if err = resolve(ctx, tx, ops, issue, stamp(now), "reported resolved"); err != nil {
+					return nil, err
+				}
+			}
+			issue, err := scanIssue(tx.QueryRowContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE kind=? AND subject=? ORDER BY state='open' DESC,last_seen_at DESC LIMIT 1`, kind, subject))
+			if err != nil {
+				return nil, err
+			}
+			return ReportResult{Outcome: body.State, Issue: &issue}, nil
+		})
+		respond(w, json.RawMessage(raw), err)
+	}
 }
 
 func respond(w http.ResponseWriter, value any, err error) {
