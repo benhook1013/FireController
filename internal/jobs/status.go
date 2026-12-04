@@ -51,26 +51,7 @@ func getJobStatus(store *core.Store) http.HandlerFunc {
 		}
 		var out jobStatus
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-			// Deliberately select no brief, archive, checklist or note data.
-			err := tx.QueryRowContext(ctx, `SELECT id,title,COALESCE(worker_id,''),status,revision,updated_at FROM jobs WHERE project_id=? AND id=?`, scope.ProjectID, r.PathValue("job_id")).Scan(&out.ID, &out.Title, &out.WorkerID, &out.Status, &out.Revision, &out.UpdatedAt)
-			if errors.Is(err, sql.ErrNoRows) {
-				return core.Fail("not_found", "job was not found", http.StatusNotFound)
-			}
-			if err != nil {
-				return err
-			}
-			if !validPrimaryID(out.ID) || out.WorkerID != "" && !validPrimaryID(out.WorkerID) || out.Revision < 1 || out.Title != strings.TrimSpace(out.Title) || !utf8.ValidString(out.Title) || validateContent(out.Title, "", out.Status) != nil || !contextTime(out.UpdatedAt) {
-				return contextUnavailable()
-			}
-			p, _, err := readProgress(ctx, tx, scope.ProjectID, out.ID, out.Revision)
-			if err != nil {
-				return err
-			}
-			out.ProgressSummary, out.ProgressTruncated = statusPrefix(p.Summary, 1024)
-			out.Next, out.NextTruncated = statusPrefix(p.Next, 512)
-			out.Blocker, out.BlockerTruncated = statusPrefix(p.Blocker, 512)
-			out.EvidenceCount = len(p.Evidence)
-			return nil
+			return readJobStatusSnapshot(ctx, tx, scope.ProjectID, r.PathValue("job_id"), &out)
 		})
 		if err != nil {
 			core.WriteError(w, err)
@@ -78,4 +59,27 @@ func getJobStatus(store *core.Store) http.HandlerFunc {
 		}
 		writeProgressJSON(w, out, 16<<10)
 	}
+}
+
+func readJobStatusSnapshot(ctx context.Context, db queryer, project, id string, out *jobStatus) error {
+	// Deliberately select no brief, archive, checklist or note data.
+	err := db.QueryRowContext(ctx, `SELECT id,title,COALESCE(worker_id,''),status,revision,updated_at FROM jobs WHERE project_id=? AND id=?`, project, id).Scan(&out.ID, &out.Title, &out.WorkerID, &out.Status, &out.Revision, &out.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.Fail("not_found", "job was not found", http.StatusNotFound)
+	}
+	if err != nil {
+		return err
+	}
+	if !validPrimaryID(out.ID) || out.WorkerID != "" && !validPrimaryID(out.WorkerID) || out.Revision < 1 || out.Title != strings.TrimSpace(out.Title) || !utf8.ValidString(out.Title) || validateContent(out.Title, "", out.Status) != nil || !contextTime(out.UpdatedAt) {
+		return contextUnavailable()
+	}
+	p, _, err := readProgress(ctx, db, project, out.ID, out.Revision)
+	if err != nil {
+		return err
+	}
+	out.ProgressSummary, out.ProgressTruncated = statusPrefix(p.Summary, 1024)
+	out.Next, out.NextTruncated = statusPrefix(p.Next, 512)
+	out.Blocker, out.BlockerTruncated = statusPrefix(p.Blocker, 512)
+	out.EvidenceCount = len(p.Evidence)
+	return nil
 }

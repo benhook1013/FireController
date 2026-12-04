@@ -100,6 +100,13 @@ func (d *CLIDriver) recoverRawCLI(ctx context.Context) error {
 }
 
 func (d *CLIDriver) recoverOneRawCLI(ctx context.Context, a reviewexec.Attempt) error {
+	exists, err := d.captures.Exists(a.ID)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
 	record, _, err := d.captures.Read(ctx, a.ID)
 	if err != nil {
 		return err

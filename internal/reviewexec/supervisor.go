@@ -156,9 +156,28 @@ func (e *Engine) pendingCandidates(ctx context.Context) ([]pendingCandidateID, e
 	return ids, nil
 }
 
-// Leave most of the snapshot's two-second budget for actual traversal. All
-// configured CLI accounts share this smaller allowance, not one timer each.
-const pendingCLIQuotaBudget = 250 * time.Millisecond
+// Bound quota prefiltering independently for each account and for the whole
+// scan. A lookup that cannot finish is not evidence of an account hold.
+const (
+	pendingCLIQuotaBudget     = 250 * time.Millisecond
+	pendingCLIQuotaPerAccount = 100 * time.Millisecond
+)
+
+func pendingCLIQuotaCheck(scan, budget context.Context, check func(context.Context) (bool, error)) (bool, error) {
+	if err := scan.Err(); err != nil {
+		return false, err
+	}
+	if budget.Err() != nil {
+		return false, nil // Unexamined accounts remain eligible for final admission.
+	}
+	account, cancel := context.WithTimeout(budget, pendingCLIQuotaPerAccount)
+	defer cancel()
+	held, err := check(account)
+	if scan.Err() == nil && account.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+		return false, nil
+	}
+	return held, err
+}
 
 func (e *Engine) pendingSchedulingCandidates(ctx context.Context, probeDrafts bool) ([]pendingSchedulingCandidate, error) {
 	return e.pendingSchedulingCandidatesWithQuotaBudget(ctx, probeDrafts, pendingCLIQuotaBudget)
@@ -204,24 +223,29 @@ func (e *Engine) pendingSchedulingCandidatesWithQuotaBudget(ctx context.Context,
 	// transaction so a quota timeout leaves the same snapshot usable.
 	quotaCtx, cancelQuota := context.WithTimeout(ctx, quotaBudget)
 	defer cancelQuota()
-	quotaExpired := func(err error) bool {
-		return ctx.Err() == nil && quotaCtx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded)
-	}
 	for _, capability := range ordered {
 		key := accountKey{capability.Provider, capability.Account}
 		held, checked := quotaHeld[key]
 		if !checked && cliQueued {
-			due, err := cliAccountRetryDeadline(quotaCtx, tx, capability, now)
-			if err != nil && !quotaExpired(err) && !isWaitUnavailable(err) {
-				return nil, err
-			}
-			held = err != nil || now.Before(due)
-			if !held && slices.Contains(capability.Channels, "cli") {
-				free, err := e.cliAccountFree(quotaCtx, tx, capability.Provider, capability.Account)
-				if err != nil && !quotaExpired(err) && !isWaitUnavailable(err) {
-					return nil, err
+			held, err = pendingCLIQuotaCheck(ctx, quotaCtx, func(account context.Context) (bool, error) {
+				due, err := cliAccountRetryDeadline(account, tx, capability, now)
+				if isWaitUnavailable(err) {
+					return true, nil
 				}
-				held = err != nil || free <= 0
+				if err != nil || now.Before(due) {
+					return err == nil, err
+				}
+				if !slices.Contains(capability.Channels, "cli") {
+					return false, nil
+				}
+				free, err := e.cliAccountFree(account, tx, capability.Provider, capability.Account)
+				if isWaitUnavailable(err) {
+					return true, nil
+				}
+				return free <= 0, err
+			})
+			if err != nil {
+				return nil, err
 			}
 			quotaHeld[key] = held
 		}
@@ -534,7 +558,7 @@ func (e *Engine) processNext(ctx context.Context, drivers map[string]Driver) err
 			var failure *core.Error
 			if errors.As(err, &failure) {
 				switch failure.Code {
-				case "review_busy", "review_conflict", "overloaded":
+				case "review_busy", "review_conflict", "overloaded", "pull_scheduling_paused":
 					continue
 				}
 			}
@@ -580,6 +604,13 @@ func (e *Engine) processNext(ctx context.Context, drivers map[string]Driver) err
 				return err
 			}
 			if ctx.Err() == nil {
+				deferred, gateErr := e.deferRetainedSourceGate(ctx, a, err)
+				if gateErr != nil {
+					return persistenceFailureAt("source_gate_deferral", gateErr, o.ID, a.ID)
+				}
+				if deferred {
+					return nil
+				}
 				scheduled, scheduleErr := e.ScheduleSourceRetry(ctx, o.ProjectID, a.ID, a.Revision, err)
 				if scheduleErr != nil {
 					return persistenceFailureAt("source_retry_schedule", scheduleErr, o.ID, a.ID)

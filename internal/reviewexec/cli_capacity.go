@@ -13,6 +13,8 @@ import (
 // allowance observation as not yet reflected in it.
 const cliAdmissionMargin = 5 * time.Minute
 
+const cliCapacityObservationCandidates = 8
+
 // CLICapacityBusyReason returns an unused CLI preparation to its queue when the
 // account's parallel limit or observed allowance is already spoken for.
 const CLICapacityBusyReason = "cli_capacity_busy"
@@ -81,25 +83,20 @@ func (e *Engine) cliAccountFree(ctx context.Context, q EvidenceQuery, provider, 
 	if free <= 0 {
 		return 0, nil
 	}
-	var remaining sql.NullInt64
-	var observed sql.NullString
-	err := q.QueryRowContext(ctx, `SELECT json_extract(p.body_json,'$.observation.remaining'),json_extract(p.body_json,'$.observation.observed_at') FROM review_cli_preflight p JOIN review_execution_attempts a ON a.id=p.attempt_id WHERE a.provider=? AND a.account=? AND json_valid(p.body_json) AND json_type(p.body_json,'$.observation.remaining')='integer' AND json_type(p.body_json,'$.observation.observed_at')='text' AND julianday(json_extract(p.body_json,'$.observation.observed_at')) IS NOT NULL ORDER BY julianday(json_extract(p.body_json,'$.observation.observed_at')) DESC LIMIT 1`, provider, account).Scan(&remaining, &observed)
-	if errors.Is(err, sql.ErrNoRows) {
-		return free, nil
-	}
+	allowance, at, err := latestCLICapacityAllowance(ctx, q, provider, account)
 	if err != nil {
 		return 0, err
 	}
-	// One PR's damaged observation must not stop other PRs: ignore it.
-	at, parseErr := time.Parse(time.RFC3339Nano, observed.String)
-	if !remaining.Valid || !observed.Valid || parseErr != nil {
+	if at.IsZero() {
+		// A missing optional forecast does not authorize a run. The fresh,
+		// attempt-bound admission check still owns the allowance proof.
 		return free, nil
 	}
 	admitted, err := cliAdmittedSince(ctx, q, provider, account, "", at)
 	if err != nil {
 		return 0, err
 	}
-	quota := remaining.Int64 - admitted - preparing
+	quota := allowance - admitted - preparing
 	// With nothing running, one preparation may refresh a stale observation;
 	// its own allowance check still refuses an exhausted account.
 	if live == 0 && quota < 1 {
@@ -108,11 +105,87 @@ func (e *Engine) cliAccountFree(ctx context.Context, q EvidenceQuery, provider, 
 	return min(free, quota), nil
 }
 
+// The newest candidate is not necessarily valid or still bound to the
+// account. Validate a bounded set with the authoritative allowance reader,
+// skipping damaged records rather than laundering them into account state.
+func latestCLICapacityAllowance(ctx context.Context, q EvidenceQuery, provider, account string) (int64, time.Time, error) {
+	rows, err := q.QueryContext(ctx, `WITH candidates AS (
+		SELECT a.project_id, a.id, CASE WHEN json_valid(p.body_json) AND length(CAST(p.body_json AS BLOB))<=8192
+			THEN json_extract(p.body_json,'$.observation.observed_at') END AS observed
+		FROM review_cli_preflight p JOIN review_execution_attempts a ON a.id=p.attempt_id
+		WHERE a.provider=? AND a.account=?
+	)
+	SELECT project_id,id FROM candidates WHERE typeof(observed)='text' AND julianday(observed) IS NOT NULL
+	ORDER BY julianday(observed) DESC, observed DESC, id LIMIT ?`, provider, account, cliCapacityObservationCandidates)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	type candidate struct{ project, id string }
+	ids := make([]candidate, 0, cliCapacityObservationCandidates)
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.project, &c.id); err != nil {
+			rows.Close()
+			return 0, time.Time{}, err
+		}
+		ids = append(ids, c)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	var remaining int64
+	var observed time.Time
+	for _, c := range ids {
+		a, err := readAttempt(ctx, q, c.project, c.id)
+		if err != nil {
+			if storedAllowanceUnavailable(allowanceDependencyError(err)) || isStoredUnavailable(err, storedReviewAdmission) {
+				continue
+			}
+			return 0, time.Time{}, err
+		}
+		o, err := readOperationIdentity(ctx, q, a.ProjectID, a.OperationID)
+		if err != nil {
+			if storedAllowanceUnavailable(allowanceDependencyError(err)) || isRetainedOperationDecodeError(err) {
+				continue
+			}
+			return 0, time.Time{}, err
+		}
+		record, err := readCLIAllowanceRecord(ctx, q, o, a)
+		if err != nil {
+			if storedAllowanceUnavailable(err) || errors.Is(err, errAllowanceObservationAbsent) {
+				continue
+			}
+			return 0, time.Time{}, err
+		}
+		at, valid := attemptRecordedTime(record.Observation.ObservedAt)
+		if valid && at.After(observed) {
+			observed, remaining = at, record.Observation.Remaining
+		}
+	}
+	return remaining, observed, nil
+}
+
 func cliAdmittedSince(ctx context.Context, q EvidenceQuery, provider, account, except string, at time.Time) (int64, error) {
 	var count int64
-	// Runs admitted after the observation are unreflected. A run admitted just
-	// before it may not have spawned yet, so count it too while still live.
-	err := q.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_transitions t JOIN review_execution_attempts a ON a.id=t.attempt_id JOIN review_operations o ON o.id=a.operation_id WHERE t.reason='admitted' AND o.channel='cli' AND a.provider=? AND a.account=? AND a.id<>? AND (julianday(t.created_at)>julianday(?) OR julianday(t.created_at)>julianday(?) AND EXISTS(SELECT 1 FROM review_execution_reservations r WHERE r.attempt_id=a.id AND r.action_class='cli' AND r.execution_ended_at=''))`, provider, account, except, at.UTC().Format(time.RFC3339Nano), at.Add(-cliAdmissionMargin).UTC().Format(time.RFC3339Nano)).Scan(&count)
+	// A just-admitted run may start after the observation. Keep accounting
+	// for it across process exit and settlement unless bounded journal
+	// evidence places completion strictly before the observation.
+	cutoff := at.UTC().Format(time.RFC3339Nano)
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_transitions t
+		JOIN review_execution_attempts a ON a.id=t.attempt_id JOIN review_operations o ON o.id=a.operation_id
+		WHERE t.reason='admitted' AND o.channel='cli' AND a.provider=? AND a.account=? AND a.id<>?
+		AND (julianday(t.created_at)>=julianday(?) OR (
+			julianday(t.created_at)>julianday(?)
+			AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r
+				WHERE r.attempt_id=a.id AND r.action_class='cli'
+				AND julianday(r.execution_ended_at)>=julianday(t.created_at) AND julianday(r.execution_ended_at)<julianday(?))
+			AND NOT EXISTS (SELECT 1 FROM review_execution_transitions completed
+				WHERE completed.attempt_id=a.id AND completed.revision=a.revision AND completed.revision>t.revision
+				AND completed.state=a.state AND completed.state IN ('completed','failed','cancelled','rate_limited')
+				AND julianday(completed.created_at)>=julianday(t.created_at) AND julianday(completed.created_at)<julianday(?))
+		))`, provider, account, except, cutoff, at.Add(-cliAdmissionMargin).UTC().Format(time.RFC3339Nano), cutoff, cutoff).Scan(&count)
 	return count, err
 }
 

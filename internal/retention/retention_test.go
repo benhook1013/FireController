@@ -260,6 +260,10 @@ func TestRetentionDiagnosticsExactCutoffAndDryRun(t *testing.T) {
 	if err = store.DB().QueryRow(`SELECT count(*) FROM review_selection_decision_history`).Scan(&remaining); err != nil || remaining != 2 {
 		t.Fatal(remaining, err)
 	}
+	var first, last int
+	if err = store.DB().QueryRow(`SELECT min(sequence),max(sequence) FROM review_selection_decision_history`).Scan(&first, &last); err != nil || first != 2 || last != 3 {
+		t.Fatalf("wrong cutoff survivors: %d, %d: %v", first, last, err)
+	}
 	if reportFinish(base, base.Add(-time.Second)) != stamp(base) {
 		t.Fatal("backdated status")
 	}

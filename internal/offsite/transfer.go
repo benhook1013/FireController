@@ -57,9 +57,9 @@ func lockSession(c Config) (*session, error) {
 
 // Inspect only a destination with existing interruption artifacts. The
 // destination lock serializes the check of ledger custody and workspace ownership.
-func reclaimInterruptedDestination(c Config) error {
+func reclaimInterruptedDestination(ctx context.Context, c Config) error {
 	found := false
-	for _, name := range []string{"work", "prepare.tar.gz"} {
+	for _, name := range []string{"work", "prepare.tar.gz", "pending.tar.gz"} {
 		if _, err := os.Lstat(filepath.Join(c.StateDir, name)); err == nil {
 			found = true
 		} else if !errors.Is(err, os.ErrNotExist) {
@@ -81,7 +81,51 @@ func reclaimInterruptedDestination(c Config) error {
 	if err = reclaimWork(c); err != nil {
 		return err
 	}
-	return s.reclaimUncommittedPreparation()
+	if err = s.reclaimUncommittedPreparation(); err != nil {
+		return err
+	}
+	return s.reclaimCompletedSpool(ctx)
+}
+
+// Use one open, validated archive and recheck its directory entry before
+// removing it. Call only after reading the ledger under the destination lock.
+func (s *session) reclaimCompletedSpool(ctx context.Context) error {
+	if s.state.Pending != nil {
+		return nil
+	}
+	path := filepath.Join(s.c.StateDir, "pending.tar.gz")
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	if s.state.LastSuccess == nil {
+		return failure("offsite_state_invalid")
+	}
+	last := *s.state.LastSuccess
+	if err := receiptTransferSize(ctx, last, s.c); err != nil {
+		return err
+	}
+	file, hash, size, err := openHashedArchive(ctx, path, s.c.MaxBundleBytes)
+	if err != nil {
+		return cancelOrFailure(ctx, "offsite_state_invalid")
+	}
+	info, statErr := file.Stat()
+	closeErr := file.Close()
+	if statErr != nil || closeErr != nil || hash != last.ArchiveSHA256 || size != last.ArchiveBytes {
+		return cancelOrFailure(ctx, "offsite_state_invalid")
+	}
+	current, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, current) || current.Size() != size || !current.ModTime().Equal(info.ModTime()) {
+		return cancelOrFailure(ctx, "offsite_state_invalid")
+	}
+	if ctx.Err() != nil {
+		return failure("offsite_cancelled")
+	}
+	if os.Remove(path) != nil || syncDir(s.c.StateDir) != nil {
+		return failure("offsite_storage_unavailable")
+	}
+	return nil
 }
 
 // A persisted attempt precedes creation of this reserved path; pending intent
@@ -158,19 +202,25 @@ func prepareWork(c Config) (string, error) {
 }
 
 func reclaimWork(c Config) error {
-	dir := filepath.Join(c.StateDir, "work")
+	return reclaimWorkspace(c.StateDir, binding(c), "", nil)
+}
+
+// A complete legacy owner may be checked by the batch caller. An incomplete
+// marker never uses that wider proof and still permits only an empty directory.
+func reclaimWorkspace(state, owner, legacyPending string, legacyComplete func(string) bool) error {
+	dir := filepath.Join(state, "work")
 	if _, err := os.Lstat(dir); err == nil {
 		if err = privateDir(dir, false); err != nil {
 			return err
 		}
 		marker := filepath.Join(dir, ".owner")
 		if _, err := os.Lstat(marker); errors.Is(err, os.ErrNotExist) {
-			if err := removeUnpublishedMarkerWork(dir, binding(c)); err != nil {
+			if err := removeUnpublishedMarkerWork(dir, owner, legacyPending); err != nil {
 				return err
 			}
 		} else {
 			b, err := privateRead(marker, 128)
-			if err != nil || string(b) != binding(c) {
+			if err != nil || string(b) != owner && (legacyComplete == nil || !legacyComplete(string(b))) {
 				return failure("offsite_state_invalid")
 			}
 			if os.RemoveAll(dir) != nil {
@@ -207,7 +257,7 @@ func createWork(c Config) (string, error) {
 	return dir, nil
 }
 
-func removeUnpublishedMarkerWork(dir, owner string) error {
+func removeUnpublishedMarkerWork(dir, owner string, legacy ...string) error {
 	f, err := os.Open(dir)
 	if err != nil {
 		return failure("offsite_state_invalid")
@@ -223,7 +273,11 @@ func removeUnpublishedMarkerWork(dir, owner string) error {
 		}
 		pending := filepath.Join(dir, ".owner.pending")
 		b, err := privateRead(pending, int64(len(owner)))
-		if err != nil || !strings.HasPrefix(owner, string(b)) {
+		matches := strings.HasPrefix(owner, string(b))
+		for _, old := range legacy {
+			matches = matches || old != "" && strings.HasPrefix(old, string(b))
+		}
+		if err != nil || !matches {
 			return failure("offsite_state_invalid")
 		}
 		if os.Remove(pending) != nil {
@@ -510,22 +564,8 @@ func pushPrepared(ctx context.Context, c Config, t transport, shared *batchPrepa
 	}()
 	archive := filepath.Join(c.StateDir, "pending.tar.gz")
 	if s.state.Pending == nil {
-		// A crash after committing success but before deleting its spool leaves
-		// only this exact, verifiable last-success archive eligible for cleanup.
-		if _, e := os.Lstat(archive); e == nil {
-			if s.state.LastSuccess == nil {
-				return result, failure("offsite_state_invalid")
-			}
-			if err := receiptTransferSize(ctx, *s.state.LastSuccess, c); err != nil {
-				return result, err
-			}
-			h, n, e := fileHash(ctx, archive, c.MaxBundleBytes)
-			if e != nil || h != s.state.LastSuccess.ArchiveSHA256 || n != s.state.LastSuccess.ArchiveBytes {
-				return result, cancelOrFailure(ctx, "offsite_state_invalid")
-			}
-			if os.Remove(archive) != nil {
-				return result, failure("offsite_storage_unavailable")
-			}
+		if err := s.reclaimCompletedSpool(ctx); err != nil {
+			return result, err
 		}
 		// Retry cleanup first, but a refusal to delete verified owned objects
 		// does not block a newer backup below the bounded ownership inventory.

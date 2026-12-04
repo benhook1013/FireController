@@ -25,6 +25,17 @@ func conversionID(project, job string, kind int, id string) string {
 // Startup stages only sort keys on SQLite's temporary store. Source bodies are
 // read one at a time; neither a job's lifetime archive nor all jobs enter RAM.
 func migrateProgress(ctx context.Context, conn *sql.Conn) error {
+	// The conversion cursor starts at zero. Reject retained source rows
+	// outside that domain before a cursor could silently omit them.
+	for _, table := range []string{"job_checkpoints", "job_updates"} {
+		var invalid bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+table+` WHERE sequence<=0)`).Scan(&invalid); err != nil {
+			return err
+		}
+		if invalid {
+			return progressUnavailable()
+		}
+	}
 	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE job_progress_conversion(time_key TEXT NOT NULL,kind INTEGER NOT NULL,id TEXT NOT NULL,PRIMARY KEY(time_key,kind,id)) WITHOUT ROWID`); err != nil {
 		return err
 	}

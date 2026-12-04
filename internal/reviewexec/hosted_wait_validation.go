@@ -12,10 +12,10 @@ import (
 // immutable-history attribution after its current scheduling intent has ended.
 func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT coalesce(o.project_id,''),w.operation_id FROM review_operation_waits w LEFT JOIN review_operations o ON o.id=w.operation_id
-		UNION SELECT project_id,id FROM review_operations WHERE reason IN (?,?)
-		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason IN (?,?)
+		UNION SELECT project_id,id FROM review_operations WHERE reason IN (?,?,?)
+		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason IN (?,?,?)
 		UNION SELECT o.project_id,o.id FROM review_operations o JOIN review_execution_attempts a ON a.operation_id=o.id JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE a.id<>o.attempt_id AND t.reason IN ('pull_scheduling_paused','automation_authorization_changed','intent_source_changed','supervisor_stopping',?,?,?)
-		ORDER BY 2`, cliDraftWait, CLICapacityBusyReason, cliDraftWait, CLICapacityBusyReason, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold)
+		ORDER BY 2`, cliDraftWait, CLICapacityBusyReason, sourceGateReason, cliDraftWait, CLICapacityBusyReason, sourceGateReason, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold)
 	if err != nil {
 		return err
 	}
@@ -39,6 +39,9 @@ func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
 }
 
 func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) error {
+	if o.Reason == sourceGateReason && (o.State != "queued" || o.AttemptID != "") {
+		return waitUnavailable()
+	}
 	hasBaseline := o.Wait != nil && o.Wait.BaselineAttemptID != ""
 	if hasBaseline && o.AttemptID == o.Wait.BaselineAttemptID {
 		return waitUnavailable()
@@ -76,6 +79,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 	foundDraft := o.Reason == cliDraftWait
 	foundBusy := false
 	foundSource := false
+	foundGate := false
 	foundUnusedRetry := false
 	foundIntent := false
 	for _, id := range ids {
@@ -129,6 +133,10 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return err
 		}
 		if unused {
+			if original.Reason == sourceGateReason {
+				foundGate = true
+				continue
+			}
 			if retryableUnusedCLIPreparationReason(original.Reason) || original.Reason == "supervisor_stopping" {
 				if foundUnusedRetry {
 					return waitUnavailable()
@@ -208,7 +216,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return waitUnavailable()
 		}
 	}
-	if !foundCurrent || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundBusy && !foundDraft && !foundSource && !foundUnusedRetry && !foundIntent {
+	if !foundCurrent || o.Reason == sourceGateReason && !foundGate || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundBusy && !foundDraft && !foundGate && !foundSource && !foundUnusedRetry && !foundIntent {
 		return waitUnavailable()
 	}
 	if hasBaseline && (baselineDeadline.IsZero() || !baselineDeadline.Equal(firstDeadline) || lastDeadline.UTC().Format(time.RFC3339Nano) != o.Wait.RetryNotBefore) {

@@ -68,3 +68,31 @@ func TestRecoverInvalidCLIProjectionUpdatesAlreadyPublishedRun(t *testing.T) {
 		t.Fatal("exact reparse replay changed the already corrected published run")
 	}
 }
+
+func TestRetainedCompleteCLIWaitsForTrustedExit(t *testing.T) {
+	f, a, _ := cliPublicationFixture(t, 0, "completed")
+	_, err := f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, "uncertain", "execution_interrupted", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.RecoverRetainedCLI(t.Context(), "test-capability"); err != nil {
+		t.Fatal(err)
+	}
+	if got := attemptCount(t, f.store, `SELECT count(*) FROM review_execution_attempts WHERE id=? AND state='uncertain'`, a.ID); got != 1 {
+		t.Fatal("complete capture released reservation without process exit", got)
+	}
+	if got := attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=?`, a.ID); got != 1 {
+		t.Fatal("reservation not retained", got)
+	}
+	if err := f.e.RecordCLIProcessExit(t.Context(), a.ProjectID, a.ID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := f.e.RecoverRetainedCLI(t.Context(), "test-capability"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := attemptCount(t, f.store, `SELECT count(*) FROM review_execution_attempts WHERE id=? AND state='completed'`, a.ID); got != 1 {
+		t.Fatal("trusted exit did not allow recovery", got)
+	}
+}

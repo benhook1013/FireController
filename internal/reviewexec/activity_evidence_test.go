@@ -260,7 +260,7 @@ func TestHostedSubmissionEvidenceActiveAndExactReplay(t *testing.T) {
 	record := func(anchor Anchor, trigger reviewprovider.HostedTriggerRecovery, at time.Time) error {
 		return f.e.RecordHostedSubmissionEvidence(t.Context(), attemptProject, a.ID, anchor, trigger, at)
 	}
-	if err = record(input.ExpectedAnchor, trigger, now); err != nil {
+	if err = record(input.ExpectedAnchor, trigger, now.In(time.FixedZone("offset", 3600))); err != nil {
 		t.Fatal(err)
 	}
 	if err = record(input.ExpectedAnchor, trigger, now.Add(time.Millisecond)); err != nil {

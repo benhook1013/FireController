@@ -255,7 +255,13 @@ func validateSettlementObservations(ctx context.Context, tx *sql.Tx, a Attempt, 
 			return settlementUnavailable()
 		}
 		if err := hostedObservationQueryBinding(ctx, tx, a, o, record.Input); err != nil {
-			return settlementUnavailable()
+			var missing *core.Error
+			if errors.Is(err, sql.ErrNoRows) || isWaitUnavailable(err) ||
+				isStoredUnavailable(err, storedHostedObservation) || isStoredUnavailable(err, storedHostedQuery) ||
+				errors.As(err, &missing) && missing.Code == "not_found" {
+				return settlementUnavailable()
+			}
+			return err
 		}
 		ordinary = ordinary || record.Input.Kind == ""
 	}

@@ -2,8 +2,13 @@ package retention
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/jobs"
 )
 
 const retainedJobHistoryRevisions = 20
@@ -27,6 +32,12 @@ func pruneJobHistory(ctx context.Context, p *pass, cutoff time.Time) error {
 		return err
 	}
 	for _, spec := range jobHistoryPolicies {
+		if spec.table == "job_progress_history" {
+			if err := pruneProgressHistory(ctx, p, cutoff); err != nil {
+				return fmt.Errorf("prune %s: %w", spec.table, err)
+			}
+			continue
+		}
 		where := spec.where()
 		if publications && spec.table == "job_summary_history" {
 			where += publicationSummaryGuard
@@ -50,26 +61,6 @@ func historyTimeTuple(at string) string {
 }
 
 func (s jobHistoryPolicy) where() string {
-	// Progress may contain many entries per owning revision. DENSE_RANK
-	// assigns one rank to every row in a revision; windows also detect
-	// recent peers and the current projection evidence without rescanning
-	// a large owner's history separately for each of its revisions.
-	if s.table == "job_progress_history" {
-		return fmt.Sprintf(`rowid IN (
-			WITH ranked AS (
-				SELECT sequence,job_revision,
-					DENSE_RANK() OVER (PARTITION BY project_id,job_id ORDER BY job_revision DESC) AS rank,
-					MAX(sequence) OVER (PARTITION BY project_id,job_id) AS current_sequence,
-					MAX(sequence) OVER (PARTITION BY project_id,job_id,job_revision) AS last_sequence,
-					MAX(CASE WHEN %s<(?,?) THEN 0 ELSE 1 END)
-						OVER (PARTITION BY project_id,job_id,job_revision) AS protect_window
-				FROM job_progress_history
-			)
-			SELECT sequence FROM ranked
-			WHERE rank>%d AND job_revision>1 AND protect_window=0 AND last_sequence<>current_sequence
-		)`, historyTimeTuple("created_at"), retainedJobHistoryRevisions)
-	}
-
 	// The other archives contain a single row per owning revision.
 	return fmt.Sprintf(
 		"%s<(?,?) AND %s.%s>1 AND EXISTS(SELECT 1 FROM %s recent WHERE recent.project_id=%s.project_id AND recent.%s=%s.%s AND recent.%s>%s.%s ORDER BY recent.%s DESC LIMIT 1 OFFSET %d)",
@@ -86,3 +77,113 @@ const publicationSummaryGuard = ` AND NOT EXISTS(
 	AND json_extract(ref.value,'$.job_id')=job_summary_history.job_id
 	AND json_extract(ref.value,'$.summary_revision')=job_summary_history.revision
 )`
+
+// The page is chosen before eligibility. Each candidate uses a latest
+// sequence seek, a latest timestamp seek in its owning revision, and at
+// most twenty strict predecessor seeks. A revision's peer count does not
+// change how much of the index we visit. The rowid cursor advances even
+// when the batch consists entirely of protected records.
+var progressRetentionPage = fmt.Sprintf(`WITH page AS MATERIALIZED (
+	SELECT sequence,project_id,job_id,job_revision FROM job_progress_history
+	WHERE sequence>? AND sequence<=? ORDER BY sequence LIMIT ?
+)
+SELECT row.sequence, CASE WHEN row.job_revision>1
+	AND row.job_revision <> (SELECT job_revision FROM job_progress_history INDEXED BY job_progress_history_project_job_sequence
+		WHERE project_id=row.project_id AND job_id=row.job_id ORDER BY sequence DESC LIMIT 1)
+	AND (SELECT (%s,%s)<(?,?) FROM job_progress_history INDEXED BY job_progress_history_retention
+		WHERE project_id=row.project_id AND job_id=row.job_id AND job_revision=row.job_revision
+		ORDER BY %s DESC,%s DESC LIMIT 1)
+	AND row.job_revision < (
+		WITH RECURSIVE latest(n,k) AS (
+			VALUES(0,NULL)
+			UNION ALL
+			SELECT n+1, CASE WHEN n=0 THEN (
+				SELECT max(job_revision) FROM job_progress_history INDEXED BY job_progress_history_retention
+				WHERE project_id=row.project_id AND job_id=row.job_id
+			) ELSE (
+				SELECT max(job_revision) FROM job_progress_history INDEXED BY job_progress_history_retention
+				WHERE project_id=row.project_id AND job_id=row.job_id AND job_revision<latest.k
+			) END
+			FROM latest WHERE n<%d AND (n=0 OR k IS NOT NULL)
+		)
+		SELECT k FROM latest WHERE n=%d
+	) THEN 1 ELSE 0 END
+FROM page row ORDER BY row.sequence`, jobs.ProgressRetentionSeconds, jobs.ProgressTimestampNanos,
+	jobs.ProgressRetentionSeconds, jobs.ProgressTimestampNanos, retainedJobHistoryRevisions, retainedJobHistoryRevisions)
+
+type progressRetentionReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func readProgressRetentionPage(ctx context.Context, q progressRetentionReader, cursor, end int64, cutoff time.Time) (int64, []int64, error) {
+	rows, err := q.QueryContext(ctx, progressRetentionPage, cursor, end, BatchRows, cutoff.Unix(), cutoff.Nanosecond())
+	if err != nil {
+		return cursor, nil, err
+	}
+	var eligible []int64
+	for rows.Next() {
+		var remove bool
+		if err = rows.Scan(&cursor, &remove); err != nil {
+			break
+		}
+		if remove {
+			eligible = append(eligible, cursor)
+		}
+	}
+	return cursor, eligible, errors.Join(err, rows.Err(), rows.Close())
+}
+
+func pruneProgressHistory(ctx context.Context, p *pass, cutoff time.Time) error {
+	var end int64
+	// A pass should terminate even if foreground workers are appending.
+	if err := p.store.DB().QueryRowContext(ctx, "SELECT COALESCE(max(sequence),0) FROM job_progress_history").Scan(&end); err != nil {
+		return err
+	}
+	var cursor int64
+	for cursor < end {
+		var next int64
+		var deleted int64
+		var err error
+		if p.dryRun {
+			var eligible []int64
+			next, eligible, err = readProgressRetentionPage(ctx, p.store.DB(), cursor, end, cutoff)
+			deleted = int64(len(eligible))
+		} else {
+			err = p.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				var eligible []int64
+				var readErr error
+				next, eligible, readErr = readProgressRetentionPage(ctx, tx, cursor, end, cutoff)
+				if readErr != nil {
+					return readErr
+				}
+				if len(eligible) == 0 {
+					return nil
+				}
+				keys, err := json.Marshal(eligible)
+				if err != nil {
+					return err
+				}
+				result, err := tx.ExecContext(ctx, "DELETE FROM job_progress_history WHERE sequence IN (SELECT value FROM json_each(?))", string(keys))
+				if err != nil {
+					return err
+				}
+				deleted, err = result.RowsAffected()
+				return err
+			})
+		}
+		if err != nil {
+			return err
+		}
+		p.deleted["job_progress_history"] += deleted
+		if next == cursor {
+			break
+		}
+		cursor = next
+		if cursor < end {
+			if err = wait(ctx, p.yield); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

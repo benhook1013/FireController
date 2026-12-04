@@ -32,12 +32,16 @@ var errManagedRemovalNotStarted = unavailable()
 // defer maintenance. Corruption, shutdown cancellation and partial unlink stay errors.
 var errManagedRetentionDeferred = errors.New("managed retention deferred")
 
+// The newest registered copy is preserved even when it alone exceeds the
+// budget. This result is emitted only once all eligible pruning has settled.
+var errManagedRetentionSafetyFloor = errors.New("managed retention safety copy exceeds byte budget")
+
 func (m *Manager) retain(ctx context.Context) (result error) {
 	started := time.Now()
 	phase := "admission"
 	keepers, candidates, deleted := 0, 0, 0
 	defer func() {
-		slog.InfoContext(context.WithoutCancel(ctx), "Managed backup retention phase outcome", "phase", phase, "duration_ms", time.Since(started).Milliseconds(), "keepers_verified", keepers, "candidates_verified", candidates, "bundles_deleted", deleted, "failed", result != nil, "deferred", errors.Is(result, errManagedRetentionDeferred), "deadline_exceeded", errors.Is(ctx.Err(), context.DeadlineExceeded), "cancelled", errors.Is(ctx.Err(), context.Canceled))
+		slog.InfoContext(context.WithoutCancel(ctx), "Managed backup retention phase outcome", "phase", phase, "duration_ms", time.Since(started).Milliseconds(), "keepers_verified", keepers, "candidates_verified", candidates, "bundles_deleted", deleted, "failed", result != nil && !errors.Is(result, errManagedRetentionSafetyFloor), "safety_floor_over_budget", errors.Is(result, errManagedRetentionSafetyFloor), "deferred", errors.Is(result, errManagedRetentionDeferred), "deadline_exceeded", errors.Is(ctx.Err(), context.DeadlineExceeded), "cancelled", errors.Is(ctx.Err(), context.Canceled))
 	}()
 	if checkContext(ctx) != nil {
 		return unavailable()
@@ -63,7 +67,7 @@ func (m *Manager) retain(ctx context.Context) (result error) {
 	}
 	if candidate == 0 {
 		if oversized {
-			return invalid()
+			return errManagedRetentionSafetyFloor
 		}
 		return nil
 	}
@@ -87,7 +91,7 @@ func (m *Manager) retain(ctx context.Context) (result error) {
 		err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1 OFFSET ?`, m.config.Destination, m.store.InstanceID(), keep).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
 		if errors.Is(err, sql.ErrNoRows) {
 			if oversized {
-				return invalid()
+				return errManagedRetentionSafetyFloor
 			}
 			return nil
 		}

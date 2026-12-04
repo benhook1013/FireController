@@ -273,3 +273,61 @@ func TestHistoryPagesUpperBoundAndRateLimitNoRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestHistoryPagesByRepositoryIDRetainExactPageSelection(t *testing.T) {
+	tests := []struct {
+		path string
+		read func(*GitHub, context.Context, int64, int64) (int, int64, error)
+	}{
+		{"/pulls/2/reviews", func(g *GitHub, ctx context.Context, id, page int64) (int, int64, error) {
+			result, err := g.ReviewsPageByRepositoryID(ctx, id, 2, page)
+			return len(result.Items), result.NextPage, err
+		}},
+		{"/pulls/2/comments", func(g *GitHub, ctx context.Context, id, page int64) (int, int64, error) {
+			result, err := g.ReviewCommentsPageByRepositoryID(ctx, id, 2, page)
+			return len(result.Items), result.NextPage, err
+		}},
+		{"/issues/2/comments", func(g *GitHub, ctx context.Context, id, page int64) (int, int64, error) {
+			result, err := g.IssueCommentsPageByRepositoryID(ctx, id, 2, page)
+			return len(result.Items), result.NextPage, err
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.path, func(t *testing.T) {
+			var seen atomic.Int64
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seen.Add(1)
+				want := "/repositories/123" + tc.path
+				if r.Method != http.MethodGet || r.URL.Path != want || r.URL.Query().Get("per_page") != "100" {
+					t.Errorf("unexpected selected request: %s %s", r.Method, r.URL)
+				}
+				switch r.URL.Query().Get("page") {
+				case "1":
+					w.Header().Set("Link", "<"+serverURL(r)+want+"?page=2&per_page=100>; rel=\"next\"")
+				case "2":
+					// An exact terminal page is valid even if it contains no rows.
+				case "3":
+					// A continuation cannot replace the immutable repo ID.
+					w.Header().Set("Link", "<"+serverURL(r)+"/repositories/124"+tc.path+"?page=4&per_page=100>; rel=\"next\"")
+				default:
+					t.Error("unexpected automatic page request")
+				}
+				fmt.Fprint(w, "[]")
+			}))
+			defer s.Close()
+			g := testGitHub(s, "")
+			if _, _, err := tc.read(g, t.Context(), 0, 1); err == nil || seen.Load() != 0 {
+				t.Fatal("invalid identity dispatched")
+			}
+			if count, next, err := tc.read(g, t.Context(), 123, 1); err != nil || count != 0 || next != 2 || seen.Load() != 1 {
+				t.Fatalf("first page: %d %d %v", count, next, err)
+			}
+			if count, next, err := tc.read(g, t.Context(), 123, 2); err != nil || count != 0 || next != 0 || seen.Load() != 2 {
+				t.Fatalf("terminal page: %d %d %v", count, next, err)
+			}
+			if _, next, err := tc.read(g, t.Context(), 123, 3); !hasCode(err, "provider_invalid_response") || next != 0 || seen.Load() != 3 {
+				t.Fatalf("untrusted continuation was accepted or followed: %d %v", next, err)
+			}
+		})
+	}
+}

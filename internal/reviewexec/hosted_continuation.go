@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 // Releases before December 2026 could qualify one fresh automatic child.
@@ -82,8 +83,8 @@ func (e *Engine) validateHostedContinuation(ctx context.Context, tx *sql.Tx, c *
 	if capture != c.Capture {
 		return sourceHold("hosted_continuation_changed")
 	}
-	var occupied bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel='hosted' AND pull_number=? AND id<>? AND id<>? AND state IN('queued','preparing','posting','active','uncertain')) OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?) OR EXISTS(SELECT 1 FROM events e JOIN review_operations o ON o.id=e.resource_id AND o.project_id=e.project_id WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.requested' AND o.channel='hosted' AND o.pull_number=? AND o.id<>? AND o.id<>?) OR EXISTS(SELECT 1 FROM events e JOIN review_selections s ON s.id=e.resource_id AND s.project_id=e.project_id WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.selection_requested' AND s.channel='hosted' AND s.id<>? AND NOT EXISTS(SELECT 1 FROM review_automatic_selections auto WHERE auto.project_id=s.project_id AND auto.selection_id=s.id) AND (s.expected_pull_number=0 OR s.expected_pull_number=?))`, c.Project, a.Anchor.PullNumber, c.Operation, c.Child, a.ID, c.Project, c.Event, a.Anchor.PullNumber, c.Operation, c.Child, c.Project, c.Event, c.Selection, a.Anchor.PullNumber).Scan(&occupied); err != nil {
+	occupied, err := hostedContinuationSuperseded(ctx, tx, c, a.Anchor.PullNumber)
+	if err != nil {
 		return err
 	}
 	if occupied {
@@ -166,6 +167,15 @@ func (e *Engine) pendingHostedContinuation(ctx context.Context, tx *sql.Tx, proj
 				}
 				if !continuationSelectionWait(r) || e.sampleExecutionTime().Before(mustWaitTime(r.UpdatedAt).Add(hostedContinuationDelay)) {
 					continue
+				}
+				if r.Reason == "external_hosted_pending" {
+					pending, err := reviews.PendingExternalHosted(ctx, tx, project, c.Anchor.RepositoryID, pull, 1)
+					if err != nil {
+						return nil, err
+					}
+					if len(pending) != 0 {
+						continue
+					}
 				}
 				if r.Reason == "source_obligations_pending" {
 					if err := requireSourceObligationsClear(ctx, tx, project, pull); err != nil {
@@ -350,7 +360,7 @@ func continuationSelectionWait(r Run) bool {
 		return false
 	}
 	switch r.Reason {
-	case "expected_pr_mismatch", "selection_changed", "source_prefix_incomplete", "source_obligations_pending":
+	case "expected_pr_mismatch", "selection_changed", "source_prefix_incomplete", "source_obligations_pending", "external_hosted_pending", "pull_scheduling_paused":
 		return true
 	}
 	return false
@@ -410,4 +420,16 @@ func continuationProvenance(c *hostedContinuation) any {
 		Event         int64  `json:"accepted_sequence"`
 		Due           string `json:"not_before"`
 	}{c.Operation, c.Capture, hex.EncodeToString(anchor[:]), c.Scheduling, c.Configuration, c.Policy, c.Event, c.Due}
+}
+
+// An untargeted selection has no pull identity until it creates its ordinary
+// review.requested event. Before then, only an explicitly pinned selection
+// can supersede a receipt; after then, the operation proves the actual pull.
+func hostedContinuationSuperseded(ctx context.Context, tx *sql.Tx, c *hostedContinuation, pull int64) (bool, error) {
+	var occupied bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel='hosted' AND pull_number=? AND id<>? AND id<>? AND state IN('queued','preparing','posting','active','uncertain'))
+OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?)
+OR EXISTS(SELECT 1 FROM events e JOIN review_operations o ON o.id=e.resource_id AND o.project_id=e.project_id WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.requested' AND o.channel='hosted' AND o.pull_number=? AND o.id<>? AND o.id<>?)
+OR EXISTS(SELECT 1 FROM events e JOIN review_selections s ON s.id=e.resource_id AND s.project_id=e.project_id WHERE e.project_id=? AND e.sequence>? AND e.event_type='review.selection_requested' AND s.channel='hosted' AND s.id<>? AND NOT EXISTS(SELECT 1 FROM review_automatic_selections auto WHERE auto.project_id=s.project_id AND auto.selection_id=s.id) AND s.expected_pull_number=?)`, c.Project, pull, c.Operation, c.Child, c.Root, c.Project, c.Event, pull, c.Operation, c.Child, c.Project, c.Event, c.Selection, pull).Scan(&occupied)
+	return occupied, err
 }

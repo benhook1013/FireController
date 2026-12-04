@@ -192,11 +192,13 @@ function PrivateApp() {
   const current = useRef<Session | null>(null);
   const switching = useRef<{ api: Api; controller: AbortController; routeKey: string } | null>(null);
   const [switchBusy, setSwitchBusy] = useState(false);
+  const disconnecting = useRef(false);
+  const [disconnectBusy, setDisconnectBusy] = useState(false);
   const [switchNotice, setSwitchNotice] = useState('');
-  useEffect(() => guardBrowserUpdate(() => Boolean(current.current?.actions.unresolved || switching.current)), []);
+  useEffect(() => guardBrowserUpdate(() => Boolean(current.current?.actions.unresolved || switching.current || disconnecting.current)), []);
   useEffect(() => {
     notifyBrowserUpdateSafety();
-  }, [switchBusy]);
+  }, [switchBusy, disconnectBusy]);
   const pending = useRef<{ api: Api; controller: AbortController; projectId: string; routeKey: string } | null>(null);
   const saved = useRef<BrowserSessionBinding | null>(null);
   const [resumable, setResumable] = useState<BrowserSessionBinding | null>(null);
@@ -214,14 +216,14 @@ function PrivateApp() {
   // end: 'tab' closes this tab's session, 'everywhere' signs the browser out
   // and 'none' leaves the cookie for other tabs and later adoption.
   const clear = useCallback(
-    (message = '', end: 'tab' | 'everywhere' | 'none' = 'tab') => {
+    (message = '', end: 'tab' | 'everywhere' | 'none' = 'tab', serverConfirmed = false) => {
       switching.current?.controller.abort();
       switching.current?.api.close();
       switching.current = null;
       setSwitchBusy(false);
       setSwitchNotice('');
       const expiring = pending.current?.api ?? current.current?.api;
-      if (end !== 'none') {
+      if (end !== 'none' && !serverConfirmed) {
         if (expiring) void expiring.endBrowserSession(undefined, end === 'everywhere').catch(() => {});
         else if (saved.current) expireBinding(saved.current);
       }
@@ -487,6 +489,7 @@ function PrivateApp() {
     if (
       !old ||
       switching.current ||
+      disconnecting.current ||
       pending.current ||
       projectID === old.project.id ||
       !old.api.browserSession?.projects?.some((option) => option.id === projectID)
@@ -577,7 +580,7 @@ function PrivateApp() {
           if (active())
             setSwitchNotice(
               terminal(error) || (error instanceof ApiError && error.status === 404)
-                ? 'This project is no longer available to this connection.'
+                ? 'The target project is unavailable. Your current project is still open.'
                 : errorText(error),
             );
         } finally {
@@ -768,13 +771,29 @@ function PrivateApp() {
       setRefreshingSession((previous) => (previous === live ? null : previous));
     }
   }
-  function disconnect() {
+  async function disconnect() {
     const live = current.current;
-    if (!live || (live.actions.unresolved > 0 && !window.confirm(discardActionWarning))) return;
-    const home = projectHome(live.project);
-    clear('', 'everywhere');
-    setSignIn(false);
-    navigate(home);
+    if (!live || disconnecting.current || switching.current ||
+      (live.actions.unresolved > 0 && !window.confirm(discardActionWarning))) return;
+    disconnecting.current = true;
+    setDisconnectBusy(true);
+    setSwitchNotice('');
+    try {
+      await live.api.endBrowserSession(undefined, true);
+      if (current.current?.api === live.api) {
+        const home = projectHome(live.project);
+        clear('', 'everywhere', true);
+        setSignIn(false);
+        navigate(home);
+      }
+    } catch {
+      if (current.current?.api === live.api) {
+        setSwitchNotice('Sign-out could not be confirmed. Try Disconnect again.');
+      }
+    } finally {
+      disconnecting.current = false;
+      setDisconnectBusy(false);
+    }
   }
   const connected = session && projectMatches(session.project, routeProject);
   const projectOptions = connected ? session.api.browserSession?.projects : undefined;
@@ -828,7 +847,7 @@ function PrivateApp() {
                   projectID={session.project.id}
                   activeName={projectName}
                   projects={projectOptions}
-                  busy={switchBusy}
+                  busy={switchBusy || disconnectBusy}
                   select={(project) => void switchProject(project)}
                 />
               )}
@@ -846,7 +865,7 @@ function PrivateApp() {
               <ProjectHeaderUtilities
                 status={metadataStatus}
                 refreshing={refreshingSession === session}
-                busy={switchBusy}
+                busy={switchBusy || disconnectBusy}
                 refresh={() => void refreshVisibleData()}
                 disconnect={disconnect}
               />

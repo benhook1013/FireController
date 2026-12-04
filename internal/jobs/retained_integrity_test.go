@@ -96,6 +96,13 @@ func TestRetainedJobHistoryNativeStorageAndCurrentRevisionAgreement(t *testing.T
 		}
 	}
 	progressOK(t, a.call("PATCH", base, token, "title-change", map[string]any{"expected_revision": 1, "title": "Fresh title"}), 200)
+	if err := check(); err != nil {
+		t.Fatalf("metadata-only revision must accept inherited current progress: %v", err)
+	}
+	exec(`UPDATE job_history SET state_json=json_set(state_json,'$.progress.summary','Stale summary') WHERE revision=2`)
+	if err := check(); err == nil {
+		t.Fatal("validly shaped but stale current-revision progress accepted")
+	}
 	exec(`UPDATE job_history SET state_json=json_remove(state_json,'$.progress')`)
 	if err := check(); err != nil {
 		t.Fatalf("valid pre-progress history disagrees: %v", err)

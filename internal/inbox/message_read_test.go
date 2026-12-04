@@ -73,3 +73,38 @@ func TestMessageReadRetainsValidHistoricalTimestampAndRejectsMalformedTimestamp(
 	changeTime("yesterday")
 	errorCode(t, f.request(http.MethodGet, path, f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
 }
+
+// An opted-in Controller notice is selected as its conversation's root without
+// consuming its delivery state.
+func TestSelectedControllerNoticeKeepsConversationRootAndDelivery(t *testing.T) {
+	f := setup(t)
+	const body = "completed synthetic task"
+	id := controllerNotice(t, f, "selected-controller-root", f.recipient, body)
+	path := f.path(f.a, "messages/"+id)
+	errorCode(t, controllerRead(t, f, path, false), http.StatusNotFound, "not_found")
+	var selected struct {
+		ID             string `json:"id"`
+		ConversationID string `json:"conversation_id"`
+		OriginKind     string `json:"origin_kind"`
+		Body           string `json:"body"`
+	}
+	decode(t, controllerRead(t, f, path, true), http.StatusOK, &selected)
+	if selected.ID != id || selected.OriginKind != "controller" || selected.Body != body {
+		t.Fatal("opted-in selected notice lost its identity, origin or body")
+	}
+	var conversation struct {
+		RootMessageID string `json:"root_message_id"`
+	}
+	decode(t, controllerRead(t, f, f.path(f.a, "conversations/"+selected.ConversationID), true), http.StatusOK, &conversation)
+	if conversation.RootMessageID != id {
+		t.Fatal("selected notice and conversation disagree on root identity")
+	}
+	var delivery struct {
+		Seen         bool `json:"seen"`
+		Acknowledged bool `json:"acknowledged"`
+	}
+	decode(t, controllerRead(t, f, path+"/delivery", true), http.StatusOK, &delivery)
+	if delivery.Seen || delivery.Acknowledged {
+		t.Fatal("selected notice read consumed delivery state")
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
 	"net/http/httptest"
@@ -845,5 +846,83 @@ func TestRunSelectionReaderlessRecoveryOwnsLifetimeAndReleasesAfterFailure(t *te
 	done, err := f.e.StartReviewRuns(t.Context(), nil)
 	if err != nil || done != nil || f.e.runRunning.Load() || selectionRead(t, f, receipt.ID).State != "queued" {
 		t.Fatal("reader-less recovery did not release successful ownership", err)
+	}
+}
+
+func TestSelectionVerifiedTerminalMetadataNotifiesOnce(t *testing.T) {
+	f := attemptProjectionFixture(t, true)
+	if err := inbox.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`INSERT INTO workers(project_id,id,name) VALUES(?,'notice-follower','Follower')`, attemptProject); err != nil {
+		t.Fatal(err)
+	}
+	scope := f.scope(t, attemptProject, f.admin, true)
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return reviews.AutoFollow(ctx, tx, core.Scope{ProjectID: attemptProject, WorkerID: "notice-follower"}, 2)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pull := lifecyclePull(2)
+	pull.State = "closed"
+	plan := SourcePlan{Repository: reviewprovider.Repository{ID: 801}, Pull: pull, ObservedAt: stamp()}
+	for range 2 {
+		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			pins, err := reviews.PinSourceMetadata(ctx, tx, attemptProject, []int64{2})
+			if err != nil {
+				return err
+			}
+			return publishSourcePlans(ctx, tx, scope, 801, pins, []SourcePlan{plan})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := lifecycleRead(t, f); got.State != "closed" {
+		t.Fatal("source observation did not retain closure", got.State)
+	}
+	if n := attemptCount(t, f.store, `SELECT count(*) FROM inbox_messages WHERE recipient_worker_id='notice-follower' AND origin_kind='controller'`); n != 1 {
+		t.Fatal("terminal selection observation must notify its follower once", n)
+	}
+}
+
+func TestHostedContinuationManualSelectionSupersessionScope(t *testing.T) {
+	for _, target := range []struct {
+		name     string
+		expected *int64
+	}{{"untargeted", nil}, {"explicit", new(int64)}} {
+		t.Run(target.name, func(t *testing.T) {
+			f := selectionFixture(t)
+			const front, other int64 = 2, 4
+			if target.expected != nil {
+				*target.expected = front
+			}
+			receipt, _ := selectionEnqueue(t, f, "later-manual-selection", "hosted", target.expected)
+			check := func(pull int64, want bool) {
+				t.Helper()
+				tx, err := f.store.DB().BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				c := &hostedContinuation{Project: attemptProject}
+				got, err := hostedContinuationSuperseded(t.Context(), tx, c, pull)
+				if err != nil || got != want {
+					t.Fatalf("pull %d: superseded=%t, want %t, err=%v", pull, got, want, err)
+				}
+			}
+			check(other, false)
+			check(front, target.expected != nil)
+
+			selectionNext(t, f, &refreshTestReader{})
+			run := selectionRead(t, f, receipt.ID)
+			if run.State != "selected" || run.OperationID == "" {
+				t.Fatal("expected a real selected Hosted operation", run)
+			}
+			timerControl(t, f, run.OperationID, "cancel", "cancel-selected")
+			// After cancellation, the same-pull request remains in the audit
+			// log; no queued operation is needed to prove supersession.
+			check(front, true)
+			check(other, false)
+		})
 	}
 }

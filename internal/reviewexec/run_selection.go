@@ -201,6 +201,10 @@ func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configurati
 		if errors.As(err, &failure) && failure.Status == 403 {
 			return Configuration{}, 0, "automation_authorization_changed", nil
 		}
+		if failure != nil && failure.Code == "pull_scheduling_paused" {
+			// The paused target retains its continuation receipt; other selections can proceed.
+			return Configuration{}, 0, failure.Code, nil
+		}
 		if errors.As(err, &failure) && failure.Code == "review_held" {
 			if details, ok := failure.Details.(map[string]string); ok {
 				switch details["reason"] {

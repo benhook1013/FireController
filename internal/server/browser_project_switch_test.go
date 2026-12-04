@@ -2,15 +2,22 @@ package server_test
 
 import (
 	"fmt"
+	"github.com/benhook1013/FireController/internal/core"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 )
 
 func TestBrowserProjectSwitchHTTPOptInLegacyIsolationAndNoEffects(t *testing.T) {
 	f := setup(t)
-	project, other := f.project(t, "owner/one"), f.project(t, "owner/two")
+	create := func(handle, repository string) string {
+		t.Helper()
+		body := fmt.Sprintf(`{"name":"Shared project","handle":%q,"repository":%q}`, handle, repository)
+		return require(t, request(f.handler, "POST", "/api/v1/projects", f.admin, core.NewID("key"), "", body), 200)["id"].(string)
+	}
+	project, other := create("one", "owner/one"), create("two", "owner/two")
 	worker := f.worker(t, project, "Source-only worker")
 	token := "synthetic-switching-native-token-1234567"
 	credential := f.grant(t, project, token, true)
@@ -20,24 +27,30 @@ func TestBrowserProjectSwitchHTTPOptInLegacyIsolationAndNoEffects(t *testing.T) 
 	for _, host := range []string{"localhost", "preview.example"} {
 		t.Run(host, func(t *testing.T) {
 			id, nextID := strings.Repeat("a", 32), strings.Repeat("b", 32)
+			var legacyCookies []*http.Cookie
 			for _, flag := range []string{"", `,"project_switching":false`} {
 				w := browserRequest(f, "POST", "/api/v1/projects/"+project+"/browser-session", token, "", `{"session_id":"`+id+`"`+flag+`}`, host)
 				out := require(t, w, 200)
 				if len(out) != 6 || out["projects"] != nil {
 					t.Fatal("non-opt-in response changed")
 				}
+				legacyCookies = append(legacyCookies, w.Result().Cookies()[0])
 			}
 			w := browserRequest(f, "POST", "/api/v1/projects/"+project+"/browser-session", token, "", `{"session_id":"`+id+`","project_switching":true}`, host)
 			out := require(t, w, 200)
-			projects, ok := out["projects"].([]any)
-			if !ok || len(projects) != 2 || len(out) != 7 || projects[0].(map[string]any)["id"] != project {
-				t.Fatal("missing opt-in project list")
+			expected := []any{
+				map[string]any{"id": project, "handle": "one", "name": "Shared project"},
+				map[string]any{"id": other, "handle": "two", "name": "Shared project"},
 			}
-			for _, entry := range projects {
-				project := entry.(map[string]any)
-				if len(project) != 3 || project["handle"] == "" || project["name"] == "" {
-					t.Fatal("unexpected selectable metadata")
+			assertProjects := func(out map[string]any) {
+				t.Helper()
+				if !reflect.DeepEqual(out["projects"], expected) {
+					t.Fatalf("wrong selectable projects: %#v", out["projects"])
 				}
+			}
+			assertProjects(out)
+			if len(out) != 7 {
+				t.Fatal("unexpected opt-in response shape")
 			}
 			cookie := w.Result().Cookies()[0]
 			events, receipts, providers := count(t, f.store, "events"), count(t, f.store, "receipts"), f.calls.Load()
@@ -54,14 +67,23 @@ func TestBrowserProjectSwitchHTTPOptInLegacyIsolationAndNoEffects(t *testing.T) 
 				return r
 			}
 			body := `{"project_id":"` + other + `","session_id":"` + nextID + `"}`
+			for _, legacy := range legacyCookies {
+				refusal := httptest.NewRecorder()
+				f.handler.ServeHTTP(refusal, makeRequest(project, id, body, legacy))
+				require(t, refusal, 403)
+				if len(refusal.Header().Values("Set-Cookie")) != 0 {
+					t.Fatal("a non-opt-in request returned a cookie")
+				}
+			}
 			r := makeRequest(project, id, body, cookie)
 			r.Header.Set("X-FC-Worker", worker)
 			w = httptest.NewRecorder()
 			f.handler.ServeHTTP(w, r)
 			switched := require(t, w, 200)
-			if switched["project_id"] != other || switched["session_id"] != nextID || switched["expires_at"] != out["expires_at"] || switched["allow_writes"] != false || switched["can_edit_presentation"] != false || len(switched["projects"].([]any)) != 2 {
+			if switched["project_id"] != other || switched["session_id"] != nextID || switched["expires_at"] != out["expires_at"] || switched["allow_writes"] != false || switched["can_edit_presentation"] != false {
 				t.Fatal("switch response changed target ceilings, lifetime or original list")
 			}
+			assertProjects(switched)
 			cookies := w.Result().Cookies()
 			if len(cookies) != 1 || cookies[0].Name == cookie.Name || cookies[0].MaxAge <= 0 || cookies[0].MaxAge > 86400 || cookies[0].Secure != (host != "localhost") || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Path != "/" || cookies[0].Domain != "" {
 				t.Fatal("switch weakened cookie security or deleted source")
@@ -75,9 +97,7 @@ func TestBrowserProjectSwitchHTTPOptInLegacyIsolationAndNoEffects(t *testing.T) 
 				cookie            *http.Cookie
 			}{{project, id, cookie}, {other, nextID, targetCookie}} {
 				current := require(t, browserRequest(f, "GET", "/api/v1/projects/"+source.project+"/browser-session", "", source.selector, "", host, source.cookie), 200)
-				if len(current["projects"].([]any)) != 2 {
-					t.Fatal("current response lost original selectable list")
-				}
+				assertProjects(current)
 			}
 			require(t, browserRequest(f, "GET", "/api/v1/projects/"+other, "", id, "", host, cookie, targetCookie), 403)
 			require(t, browserRequest(f, "GET", "/api/v1/projects/"+project, "", nextID, "", host, cookie, targetCookie), 403)
@@ -86,7 +106,8 @@ func TestBrowserProjectSwitchHTTPOptInLegacyIsolationAndNoEffects(t *testing.T) 
 			w = httptest.NewRecorder()
 			f.handler.ServeHTTP(w, r)
 			renewed := require(t, w, 200)
-			if len(renewed["projects"].([]any)) != 2 || renewed["allow_writes"] != false {
+			assertProjects(renewed)
+			if renewed["allow_writes"] != false {
 				t.Fatal("renewal lost selected target ceiling/list")
 			}
 			// The former reader can switch back to the original writer without

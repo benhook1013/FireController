@@ -2,7 +2,9 @@ package reviewexec
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"github.com/benhook1013/FireController/internal/core"
 	"reflect"
 	"strings"
 	"testing"
@@ -237,5 +239,67 @@ func TestHostedQueryAndReviewObservationsShareCapacityWithoutBlockingReplay(t *t
 	records, err := f.e.ReadHostedObservations(t.Context(), attemptProject, a.ID)
 	if err != nil || len(records) != hostedObservationLimit || records[0].Input.Kind != "allowance_query" || records[hostedObservationLimit-1].Input.Kind != "" {
 		t.Fatal("shared families lost ordering", len(records), err)
+	}
+}
+
+func TestConfirmedHostedSettlementTypesMissingAdmission(t *testing.T) {
+	f, a, _ := hostedObservationFixture(t)
+	ctx := t.Context()
+	a, err := f.e.Advance(ctx, a.ProjectID, a.ID, a.Revision, "active", "trigger_recorded", "101")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	o, err := readOperationBase(ctx, tx, a.ProjectID, a.OperationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateConfirmedHostedSettlement(ctx, tx, a, o); err != nil {
+		t.Fatalf("valid trigger refused: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM review_execution_transitions WHERE attempt_id=? AND revision=2`, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	var failure *core.Error
+	if err := validateConfirmedHostedSettlement(ctx, tx, a, o); !errors.As(err, &failure) || failure.Code != "review_settlement_unavailable" {
+		t.Fatalf("missing admission got unclassified error: %v", err)
+	}
+}
+
+func TestHostedContinuationObservationsPreserveStorageFailure(t *testing.T) {
+	for _, absent := range []bool{true, false} {
+		t.Run(fmt.Sprint(absent), func(t *testing.T) {
+			f, a, _, input := queryObservationFixture(t)
+			ctx := t.Context()
+			if _, err := f.e.RecordHostedObservation(ctx, a.ProjectID, a.ID, input); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := f.store.DB().BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			o, err := readOperationBase(ctx, tx, a.ProjectID, a.OperationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			statement := "ALTER TABLE review_hosted_allowance_queries RENAME TO fixture_temporarily_unavailable"
+			if absent {
+				statement = "DELETE FROM review_hosted_allowance_queries"
+			}
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				t.Fatal(err)
+			}
+			err = validateSettlementObservations(ctx, tx, a, o, false)
+			var failure *core.Error
+			unavailable := errors.As(err, &failure) && failure.Code == "review_settlement_unavailable"
+			if absent && !unavailable || !absent && (err == nil || unavailable || !strings.Contains(err.Error(), "no such table")) {
+				t.Fatalf("wrong classification: %v", err)
+			}
+		})
 	}
 }

@@ -63,7 +63,7 @@ func Message(a Assessment) string {
 	if a.Files == nil {
 		parts = append(parts, "File count not yet observed")
 	} else {
-		parts = append(parts, fmt.Sprintf("%d files", *a.Files))
+		parts = append(parts, countLabel(*a.Files, "file"))
 	}
 	if a.SuggestedMaxPRFiles > 0 {
 		parts = append(parts, fmt.Sprintf("suggested maximum PR size %d", a.SuggestedMaxPRFiles))
@@ -72,17 +72,17 @@ func Message(a Assessment) string {
 		parts = append(parts, fmt.Sprintf("maximum review size %d", a.MaxReviewFiles))
 	}
 	if a.RemainingFiles != nil {
-		parts = append(parts, fmt.Sprintf("%d files remaining", *a.RemainingFiles))
+		parts = append(parts, countLabel(*a.RemainingFiles, "file")+" remaining")
 	}
 	if a.ExcessFiles != nil {
-		parts = append(parts, fmt.Sprintf("maximum exceeded by %d files", *a.ExcessFiles))
+		parts = append(parts, "maximum exceeded by "+countLabel(*a.ExcessFiles, "file"))
 	}
 	text := strings.Join(parts, "; ") + "."
 	if a.CompletedReviews != nil {
 		if *a.CompletedReviews == 0 && a.RetainedReviews == 0 {
 			text += " No completed reviews."
 		} else {
-			text += fmt.Sprintf(" %d completed reviews (historical).", *a.CompletedReviews)
+			text += " " + countLabel(*a.CompletedReviews, "completed review") + " (historical)."
 		}
 	}
 	if a.AboveSuggested {
@@ -93,6 +93,13 @@ func Message(a Assessment) string {
 		}
 	}
 	return text
+}
+
+func countLabel(count int64, noun string) string {
+	if count != 1 {
+		noun += "s"
+	}
+	return fmt.Sprintf("%d %s", count, noun)
 }
 
 func Valid(a Assessment, number int64) bool {

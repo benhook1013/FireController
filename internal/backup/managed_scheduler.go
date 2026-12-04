@@ -471,6 +471,11 @@ func (m *Manager) maintain(parent context.Context) error {
 	retentionCtx, cancelRetention := context.WithTimeout(parent, m.config.Timeout)
 	err := m.retain(retentionCtx)
 	cancelRetention()
+	if errors.Is(err, errManagedRetentionSafetyFloor) {
+		// The capacity warning does not imply unsettled deletion custody.
+		// A later successful snapshot can replace the oversize safety copy.
+		err = nil
+	}
 	stamp := managedStamp(m.now())
 	settle, done := context.WithTimeout(context.Background(), 5*time.Second)
 	defer done()

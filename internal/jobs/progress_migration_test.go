@@ -170,6 +170,30 @@ func TestUnifiedProgressMigrationMalformedSourceRollsBackSchemaAndRetries(t *tes
 	validateProgressStore(t, s)
 }
 
+func TestUnifiedProgressMigrationRefusesNonPositiveSourceSequences(t *testing.T) {
+	for _, table := range []string{"job_checkpoints", "job_updates"} {
+		t.Run(table, func(t *testing.T) {
+			s := oldProgressStore(t)
+			seedLegacyCheckpoint(t, s, "checkpoint", "legacy", "next", "", "2026-01-01T00:00:01Z")
+			seedLegacyUpdate(t, s, "update", "legacy", "[]", "2026-01-01T00:00:02Z")
+			if _, err := s.DB().Exec(`UPDATE ` + table + ` SET sequence=-1`); err != nil {
+				t.Fatal(err)
+			}
+			before := progressSourceRows(t, s)
+			if err := EnsureSchema(t.Context(), s); err == nil {
+				t.Fatal("non-positive source sequence was silently skipped")
+			}
+			var version string
+			if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:jobs'`).Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			if version != "7" || !reflect.DeepEqual(before, progressSourceRows(t, s)) {
+				t.Fatal("failed migration changed retained rows or schema version")
+			}
+		})
+	}
+}
+
 func TestUnifiedProgressMigrationPagesLegacyArchiveWithoutDroppingEntries(t *testing.T) {
 	s := oldProgressStore(t)
 	for i := 0; i < 65; i++ {
@@ -299,7 +323,7 @@ func TestPreparedProgressKeepsChronologyAcrossUTCYearBoundary(t *testing.T) {
 	}
 }
 
-func TestJobsV9ToV10AddsOnlyCombinedListIndex(t *testing.T) {
+func TestJobsV9UpgradeAddsIndexesWithoutRewritingProgress(t *testing.T) {
 	s := oldProgressStore(t)
 	seedLegacyCheckpoint(t, s, "job-v9-checkpoint", "old summary", "next", "", "2026-01-01T00:00:01Z")
 	if err := s.EnsureSchemaWithBackfill(t.Context(), "jobs", schemaMigrations()[:9], migrateProgress); err != nil {
@@ -325,6 +349,9 @@ func TestJobsV9ToV10AddsOnlyCombinedListIndex(t *testing.T) {
 	}
 	if err := s.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name=?`, workerStatusIndexName).Scan(&ddl); err != nil || ddl != WorkerStatusIndexSQL {
 		t.Fatal("canonical combined index missing after migration", ddl, err)
+	}
+	if err := s.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name='job_progress_history_retention'`).Scan(&ddl); err != nil || ddl != ProgressRetentionIndexSQL {
+		t.Fatal("canonical progress retention index missing after migration", ddl, err)
 	}
 }
 

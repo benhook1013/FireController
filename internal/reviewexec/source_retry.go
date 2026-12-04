@@ -15,6 +15,17 @@ import (
 
 const sourceRetryReason = "source_rate_limit_wait"
 const sourceRetryLimit = 3
+const sourceGateReason = "source_retained_gate"
+
+// The engine can distinguish an actual refusal from its own read-only gate.
+type retainedSourceGate struct {
+	provider *reviewprovider.Error
+	group    string
+	retry    SourceRetry
+}
+
+func (r *retainedSourceGate) Error() string { return r.provider.Error() }
+func (r *retainedSourceGate) Unwrap() error { return r.provider }
 
 // RFC3339Nano omits trailing zeros; SQLite julianday loses submillisecond
 // precision. Pad the canonical fractional part for exact indexed floor order.
@@ -54,6 +65,13 @@ func sourceRetriesPresent(ctx context.Context, q EvidenceQuery) (bool, error) {
 	var version string
 	err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_source_retries'`).Scan(&version)
 	if errors.Is(err, sql.ErrNoRows) {
+		var exists bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_source_retries')`).Scan(&exists); err != nil {
+			return false, err
+		}
+		if exists {
+			return false, waitUnavailable()
+		}
 		return false, nil
 	}
 	if err != nil {
@@ -201,7 +219,10 @@ func (e *Engine) SourceReadGate(ctx context.Context, group string) error {
 		if timingState == "conservative" {
 			timing.State, timing.NotBefore = "unknown", time.Time{}
 		}
-		return reviewprovider.RetainedGitHubRateLimit("Source reads are waiting for a retained retry deadline; availability is not established.", 0, timing)
+		return &retainedSourceGate{
+			provider: reviewprovider.RetainedGitHubRateLimit("Source reads are waiting for a retained retry deadline; availability is not established.", 0, timing),
+			group:    group, retry: *retry,
+		}
 	}
 	return nil
 }
@@ -246,13 +267,82 @@ func (e *Engine) sourceCandidateDue(ctx context.Context, q EvidenceQuery, o Oper
 	return retry == nil || !e.sampleExecutionTime().Before(mustWaitTime(retry.RetryNotBefore)), nil
 }
 
+// deferRetainedSourceGate detaches only an unused preparation with the
+// same installed credential and the exact retained floor observed by the read.
+func (e *Engine) deferRetainedSourceGate(ctx context.Context, a Attempt, failure error) (bool, error) {
+	var stage *preparationFailure
+	var gate *retainedSourceGate
+	if !errors.As(failure, &stage) || !errors.As(stage.err, &gate) || (stage.stage != "source_resolution" && stage.stage != "source_refresh") {
+		return false, nil
+	}
+	_, err := e.advanceGuarded(ctx, a.ProjectID, a.ID, a.Revision, "held", sourceGateReason, "", nil, func(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) error {
+		if a.Revision != 1 || a.State != "preparing" || o.State != "preparing" || o.AttemptID != a.ID ||
+			a.Anchor != nil || a.Intent != "" || a.ExternalID != "" || o.Revision == math.MaxInt64 ||
+			(o.Channel != "hosted" && (o.Channel != "cli" || stage.stage != "source_resolution")) {
+			return waitUnavailable()
+		}
+		var c Configuration
+		var body string
+		if err := tx.QueryRowContext(ctx, `SELECT body_json FROM review_execution_config WHERE project_id=? AND revision=?`, o.ProjectID, o.ConfigurationRevision).Scan(&body); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(body), &c); err != nil {
+			return err
+		}
+		if e.sourceReadGroups[c.CapabilityID] != gate.group {
+			return waitUnavailable()
+		}
+		if err := validateUnusedSourceGateFacts(ctx, tx, a.ID); err != nil {
+			return err
+		}
+		retry, err := sourceGroupRetry(ctx, tx, gate.group, time.Time{})
+		if err != nil {
+			return err
+		}
+		if retry == nil || *retry != gate.retry {
+			return waitUnavailable()
+		}
+		return nil
+	})
+	if isWaitUnavailable(err) {
+		// Do not fall through to ordinary settlement: evidence may exist
+		// that requires the original preparation and its reservation.
+		return false, &PreparationRecoveryError{Err: err}
+	}
+	return err == nil, err
+}
+
+func validateUnusedSourceGateFacts(ctx context.Context, tx EvidenceQuery, id string) error {
+	var occupied bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_cli_preflight WHERE attempt_id=?)
+		OR EXISTS(SELECT 1 FROM review_hosted_preflight WHERE attempt_id=?)
+		OR EXISTS(SELECT 1 FROM review_hosted_allowance_queries WHERE attempt_id=?)
+		OR EXISTS(SELECT 1 FROM review_hosted_observations WHERE attempt_id=?)
+		OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?)
+		OR EXISTS(SELECT 1 FROM review_source_retries WHERE attempt_id=?)`, id, id, id, id, id, id).Scan(&occupied); err != nil {
+		return err
+	}
+	if occupied {
+		return waitUnavailable()
+	}
+	return nil
+}
+
 // ScheduleSourceRetry atomically retains an unused CLI or Hosted preparation after a rate-limited GitHub source read.
 // False means ineligible or exhausted: the supervisor must settle normally.
 // This API accepts only the typed runtime preparation failure, never wire input.
 func (e *Engine) ScheduleSourceRetry(ctx context.Context, project, attemptID string, revision int64, failure error) (bool, error) {
+	return e.scheduleSourceRetryWithWrite(ctx, project, attemptID, revision, failure, e.store.BackgroundWrite)
+}
+
+func (e *Engine) scheduleSourceRetryWithWrite(ctx context.Context, project, attemptID string, revision int64, failure error, write func(context.Context, func(context.Context, *sql.Tx) error) error) (bool, error) {
 	var stage *preparationFailure
 	var provider *reviewprovider.Error
 	if !errors.As(failure, &stage) || (stage.stage != "source_resolution" && stage.stage != "source_refresh") || !errors.As(stage.err, &provider) || provider.Code != "provider_rate_limited" || (provider.Status != 429 && provider.Status != 403) || provider.OutcomeUnknown || (provider.RetryTiming.State != "proven" && provider.RetryTiming.State != "unknown") {
+		return false, nil
+	}
+	var gate *retainedSourceGate
+	if errors.As(stage.err, &gate) {
 		return false, nil
 	}
 	timing := provider.RetryTiming
@@ -269,7 +359,7 @@ func (e *Engine) ScheduleSourceRetry(ctx context.Context, project, attemptID str
 	}
 	scheduled := false
 	var operationID string
-	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	apply := func(ctx context.Context, tx *sql.Tx) error {
 		a, err := readAttempt(ctx, tx, project, attemptID)
 		if err != nil {
 			return err
@@ -387,11 +477,71 @@ func (e *Engine) ScheduleSourceRetry(ctx context.Context, project, attemptID str
 		}
 		scheduled = true
 		return nil
+	}
+	local, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var unreconciled error
+	err := retryRunSelectionLocal(local, func() error {
+		scheduled = false
+		entered := false
+		writeErr := write(local, func(ctx context.Context, tx *sql.Tx) error {
+			entered = true
+			return apply(ctx, tx)
+		})
+		if writeErr == nil {
+			return nil
+		}
+		var overload *core.Error
+		if !entered && errors.As(writeErr, &overload) && overload.Code == "overloaded" {
+			// No callback ran, so this attempt cannot have written anything.
+			return writeErr
+		}
+		if entered && scheduled && e.recordedSourceRetry(local, project, operationID, attemptID, timing, conservative) {
+			return nil
+		}
+		// An entered callback is not a generic retryable admission refusal.
+		// Keep the reservation/state for inspection on any unresolved outcome.
+		unreconciled = writeErr
+		return nil
 	})
+	if unreconciled != nil {
+		return false, unreconciled
+	}
 	if err == nil && scheduled {
 		e.notifyOperation(operationID)
 	}
-	return scheduled, err
+	return err == nil && scheduled, err
+}
+
+// Match an ambiguous write only against the exact retained preparation, never
+// against a different operation or merely a renewed credential-group deadline.
+func (e *Engine) recordedSourceRetry(ctx context.Context, project, operationID, attemptID string, timing reviewprovider.RetryTimingEvidence, conservative bool) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	return e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		o, err := readOperationBase(ctx, tx, project, operationID)
+		if err != nil {
+			return err
+		}
+		if o.State != "queued" || o.Reason != sourceRetryReason || o.AttemptID != "" {
+			return conflict()
+		}
+		r, err := readSourceRetry(ctx, tx, o)
+		if err != nil {
+			return err
+		}
+		if r == nil || r.AttemptID != attemptID || r.ObservedAt != timing.ObservedAt.UTC().Format(time.RFC3339Nano) || r.RetryNotBefore != timing.NotBefore.UTC().Format(time.RFC3339Nano) {
+			return conflict()
+		}
+		state, err := sourceRetryTimingState(ctx, tx, r.AttemptID)
+		if err != nil {
+			return err
+		}
+		if (state == "conservative") != conservative {
+			return conflict()
+		}
+		return nil
+	}) == nil
 }
 
 // ValidateSourceRetriesSnapshot rejects fabricated clocks, detached ownership,

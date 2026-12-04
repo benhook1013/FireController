@@ -94,6 +94,12 @@ func DecisionHistorySchemaStatements() []string {
 		`CREATE INDEX review_selection_decision_lane ON review_selection_decision_history(project_id,channel,sequence DESC)`,
 	}
 }
+
+// Compare legacy variable-width RFC3339 times without SQLite rounding
+// fractions to milliseconds. Normalize the instant using its zone suffix.
+const decisionTimeZoneLength = `(CASE WHEN substr(last_seen_at,-1)='Z' THEN 1 ELSE 6 END)`
+const decisionTimeKey = `(unixepoch(substr(last_seen_at,1,19)||substr(last_seen_at,-` + decisionTimeZoneLength + `)),CAST(substr((CASE WHEN substr(last_seen_at,20,1) IN ('.',',') THEN substr(last_seen_at,21,length(last_seen_at)-20-` + decisionTimeZoneLength + `) ELSE '' END)||'000000000',1,9) AS INTEGER))`
+
 func writeSelectionDecision(ctx context.Context, tx *sql.Tx, project, channel string, d SelectionDecision, now time.Time) error {
 	if !validChannel(channel) || !validSelectionDecision(d) {
 		return invalid()
@@ -116,8 +122,8 @@ func writeSelectionDecision(ctx context.Context, tx *sql.Tx, project, channel st
 	sum := sha256.Sum256(body)
 	fingerprint := hex.EncodeToString(sum[:])
 	at := now.UTC().Format(time.RFC3339Nano)
-	cutoff := now.Add(-decisionHistoryDays * 24 * time.Hour).UTC().Format(time.RFC3339Nano)
-	if _, err = tx.ExecContext(ctx, `DELETE FROM review_selection_decision_history WHERE project_id=? AND channel=? AND last_seen_at<?`, project, channel, cutoff); err != nil {
+	cutoff := now.Add(-decisionHistoryDays * 24 * time.Hour)
+	if _, err = tx.ExecContext(ctx, `DELETE FROM review_selection_decision_history WHERE project_id=? AND channel=? AND `+decisionTimeKey+`<(?,?)`, project, channel, cutoff.Unix(), cutoff.Nanosecond()); err != nil {
 		return err
 	}
 	var seq, count int64
@@ -139,12 +145,17 @@ func writeSelectionDecision(ctx context.Context, tx *sql.Tx, project, channel st
 	return err
 }
 func (e *Engine) ReadSelectionDecisionHistory(ctx context.Context, scope core.Scope, channel string, before int64, limit int) (SelectionDecisionHistory, error) {
+	return e.readSelectionDecisionHistoryAt(ctx, scope, channel, before, limit, time.Now())
+}
+
+func (e *Engine) readSelectionDecisionHistoryAt(ctx context.Context, scope core.Scope, channel string, before int64, limit int, now time.Time) (SelectionDecisionHistory, error) {
+	cutoff := now.Add(-decisionHistoryDays * 24 * time.Hour)
 	out := SelectionDecisionHistory{ProjectID: scope.ProjectID, Channel: channel, RetentionDays: decisionHistoryDays, MaximumEntries: decisionHistoryLimit, Items: []SelectionDecision{}}
 	if !validChannel(channel) || before < 0 || limit < 1 || limit > 100 {
 		return out, invalid()
 	}
 	err := e.store.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT sequence,CASE WHEN length(CAST(body AS BLOB))<=65536 THEN body END,first_seen_at,last_seen_at,occurrences FROM review_selection_decision_history WHERE project_id=? AND channel=? AND (?=0 OR sequence<?) AND last_seen_at>=? ORDER BY sequence DESC LIMIT ?`, scope.ProjectID, channel, before, before, time.Now().Add(-decisionHistoryDays*24*time.Hour).UTC().Format(time.RFC3339Nano), limit+1)
+		rows, err := tx.QueryContext(ctx, `SELECT sequence,CASE WHEN length(CAST(body AS BLOB))<=65536 THEN body END,first_seen_at,last_seen_at,occurrences FROM review_selection_decision_history WHERE project_id=? AND channel=? AND (?=0 OR sequence<?) AND `+decisionTimeKey+`>=(?,?) ORDER BY sequence DESC LIMIT ?`, scope.ProjectID, channel, before, before, cutoff.Unix(), cutoff.Nanosecond(), limit+1)
 		if err != nil {
 			return err
 		}

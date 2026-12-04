@@ -95,9 +95,19 @@ func testMutationContentionLeavesFullBoundedTransactionBudget(t *testing.T) {
 	if err != nil || !bytes.Equal(first.body, replayed) || calls != 1 {
 		t.Fatal("contention recovery duplicated a mutation", string(replayed), calls, err)
 	}
-	var committed int
-	if err := s.DB().QueryRow(`SELECT (SELECT count(*) FROM metadata WHERE key IN ('contention-owner','contention-result'))+(SELECT count(*) FROM receipts)+(SELECT count(*) FROM events)`).Scan(&committed); err != nil || committed != 4 {
-		t.Fatal("contention mutation lost atomic data/event/receipt", committed, err)
+	for _, effect := range []struct {
+		name, query string
+		args        []any
+	}{
+		{"background metadata", "SELECT count(*) FROM metadata WHERE key='contention-owner' AND value='saved'", nil},
+		{"foreground metadata", "SELECT count(*) FROM metadata WHERE key='contention-result' AND value='saved'", nil},
+		{"mutation receipt", "SELECT count(*) FROM receipts WHERE project_id=? AND operation=? AND target=? AND key=?", []any{scope.ProjectID, mutation.Operation, mutation.Target, mutation.Key}},
+		{"mutation event", "SELECT count(*) FROM events WHERE project_id=? AND event_type='contention.saved' AND resource_id=?", []any{scope.ProjectID, mutation.Target}},
+	} {
+		var count int
+		if err := s.DB().QueryRow(effect.query, effect.args...).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("%s: got %d rows, want 1 (error %v)", effect.name, count, err)
+		}
 	}
 }
 

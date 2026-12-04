@@ -946,3 +946,70 @@ func TestZeroUsageRejectsWorkspaceChangedByCommand(t *testing.T) {
 		t.Fatalf("changed workspace authorized review: %v", err)
 	}
 }
+
+func TestUsageRetryRefusesChangedWorkspaceBeforeSecondSpawn(t *testing.T) {
+	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
+	f := newProcessFixture(t)
+	log := filepath.Join(f.dir, "usage-invocations")
+	r := f.runner(t, fmt.Sprintf(`printf '%%s\n' "$*" >> %q
+printf changed > source.txt
+printf '%%s' %q
+exit 1`, log, unavailable))
+	got, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
+	if !errorCode(err, "source_changed") || got != (Usage{}) {
+		t.Fatalf("changed workspace returned unsafe usage facts: %+v %v", got, err)
+	}
+	if raw, err := os.ReadFile(log); err != nil || string(raw) != "usage --agent\n" {
+		t.Fatalf("usage retried after source changed: %q %v", raw, err)
+	}
+}
+
+func TestPermitMissKeepsPendingUsageGeneration(t *testing.T) {
+	f := newProcessFixture(t)
+	started := filepath.Join(f.dir, "usage-started")
+	release := filepath.Join(f.dir, "release-usage")
+	unblock := func() { _ = os.WriteFile(release, nil, 0600) }
+	t.Cleanup(unblock)
+	r := f.runner(t, fmt.Sprintf(`if [ "$1" != usage ]; then printf review; exit 0; fi
+touch %q
+while [ ! -f %q ]; do sleep 0.01; done
+printf '%%s' %q`, started, release, usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)))
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	type result struct {
+		u   Usage
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		u, err := r.Usage(ctx, f.workspace, "owner/repo", "owner")
+		done <- result{u, err}
+	}()
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatal("usage subprocess did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if capture, err := r.Review(ctx, f.workspace); !errorCode(err, "permit_required") || capture.Started {
+		t.Fatalf("review before permit: %+v %v", capture, err)
+	}
+	unblock()
+	select {
+	case got := <-done:
+		if got.err != nil || got.u.Remaining != 1 {
+			t.Fatalf("permit miss invalidated pending usage: %+v %v", got.u, got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("usage did not complete")
+	}
+	if capture, err := r.Review(ctx, f.workspace); err != nil || !capture.Started {
+		t.Fatalf("completed usage did not grant review: %+v %v", capture, err)
+	}
+	if capture, err := r.Review(ctx, f.workspace); !errorCode(err, "permit_required") || capture.Started {
+		t.Fatalf("review permit was reusable: %+v %v", capture, err)
+	}
+}
