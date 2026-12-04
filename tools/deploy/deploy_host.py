@@ -442,6 +442,16 @@ def _reconcile_pending_helpers_locked(selector, releases, observed_source, obser
         return False
     pending = record["pending"]
     candidate = pending["candidate"]
+    if getattr(args, "recover_crashloop", False) and getattr(args, "confirm_prior_outcome", False) and (observed_source, observed_image) in (
+            (record["current"]["source"], pending["old_image"]), (candidate["source"], pending["image"])):
+        # The recorded controller is crash-looping, so neither image can be
+        # verified healthy and the hold would block recovery (4 Dec outage).
+        # The operator confirms the earlier rollout has ended; keep the current
+        # helper generation and let this guarded crash-loop recovery, which
+        # records its own pending hold, replace the controller.
+        helper_generation.write_record(selector, record["current"], record["previous"])
+        log("helper_rollout_cleared_for_crashloop_recovery", source=observed_source, image=observed_image)
+        return False
     if (observed_source, observed_image) == (record["current"]["source"], pending["old_image"]):
         if not args.confirm_prior_outcome:
             raise DeployError("the prior image is visible, but a pending replacement may still arrive; confirm its outcome before resuming")

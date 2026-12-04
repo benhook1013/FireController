@@ -575,6 +575,30 @@ g.launch("batch", pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv
         self.assertIsNone(self._record()["pending"])
         self.assertEqual(self._record()["current"], old)
 
+    def test_crashloop_recovery_clears_a_stale_hold_only_when_confirmed(self):
+        old, new = self._prepare_process_generations()
+        old_image = "localhost/firecontroller@sha256:" + "b" * 64
+        new_image = "localhost/firecontroller@sha256:" + "d" * 64
+        for observed in ((OLD, old_image), (NEW, new_image)):
+            h._begin_helper_rollout_locked(self.selector, self.releases, OLD, old_image, NEW, new["sha256"], new_image)
+            with patch.object(h, "verify", side_effect=h.DeployError("crash-looping")) as verify:
+                with self.assertRaises(h.DeployError):
+                    h._reconcile_pending_helpers_locked(self.selector, self.releases, *observed,
+                                                       SimpleNamespace(recover_crashloop=True, confirm_prior_outcome=False,
+                                                                       source=NEW, fcd_sha256=new["sha256"], image=new_image, assets=None))
+                self.assertIsNotNone(self._record()["pending"])
+                with patch.object(h, "log"):
+                    self.assertFalse(h._reconcile_pending_helpers_locked(
+                        self.selector, self.releases, *observed,
+                        SimpleNamespace(recover_crashloop=True, confirm_prior_outcome=True)))
+            self.assertIsNone(self._record()["pending"])
+            self.assertEqual(self._record()["current"], old)
+        h._begin_helper_rollout_locked(self.selector, self.releases, OLD, old_image, NEW, new["sha256"], new_image)
+        with self.assertRaises(h.DeployError):
+            h._reconcile_pending_helpers_locked(self.selector, self.releases, "c" * 40, "localhost/firecontroller@sha256:" + "e" * 64,
+                                               SimpleNamespace(recover_crashloop=True, confirm_prior_outcome=True,
+                                                               source=NEW, fcd_sha256=new["sha256"], image=new_image, assets=None))
+
     def test_rollback_waits_for_execed_helper_then_selects_previous(self):
         old, new = self._prepare_process_generations()
         g.write_record(self.selector, new, old)
