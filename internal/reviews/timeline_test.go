@@ -186,13 +186,16 @@ func TestTimelineAcceptedSeverityAndDetailPresentation(t *testing.T) {
 	}
 	var detail RunDetailResponse
 	nativeRead(t, f, "/runs/"+byID["hosted"].ID+"?view=display", &detail)
+	var major, minor bool
 	for _, v := range detail.Findings {
 		switch v.SourceFindingID {
 		case "display-major":
+			major = true
 			if v.Severity != "unknown" || v.Detail != "_Major_" || v.DisplaySeverity != "high" {
 				t.Fatal("display changed raw source", v)
 			}
 		case "display-minor":
+			minor = true
 			if v.DisplaySeverity != "low" {
 				t.Fatal("missing native display enum", v)
 			}
@@ -201,6 +204,9 @@ func TestTimelineAcceptedSeverityAndDetailPresentation(t *testing.T) {
 				t.Fatal("unexpected computed severity", v)
 			}
 		}
+	}
+	if !major || !minor {
+		t.Fatal("Hosted detail omitted a display finding", detail.Findings)
 	}
 	var cliDetail RunDetailResponse
 	nativeRead(t, f, "/runs/"+byID["cli-unknown"].ID+"?view=display", &cliDetail)

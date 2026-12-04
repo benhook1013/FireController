@@ -225,11 +225,14 @@ func TestSubagentRecordPreservesCompletePRFacts(t *testing.T) {
 	p := samplePull(7, "Independent review target")
 	p.State = "open"
 	p.HeadSHA = strings.Repeat("a", 40)
+	draft := true
+	p.IsDraft = &draft
+	p.Diff = &PullDiff{Files: 17, Additions: 20, Deletions: 3}
 	f.observe(t, reviewRequest(1, []PullInput{p}), "complete-pr-observation")
 	subagentRecord(t, f, token, base, "independent-complete-pr", subagentInput())
 	w := f.call("GET", "/api/v1/projects/"+f.project+"/reviews/pulls/7", f.readToken, "", nil)
 	var out PullResponse
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || !out.Pull.Complete || out.Pull.HeadSHA != p.HeadSHA || out.Pull.CIState != p.CIState {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil || !out.Pull.Complete || out.Pull.HeadSHA != p.HeadSHA || out.Pull.CIState != p.CIState || out.Pull.IsDraft == nil || !*out.Pull.IsDraft || out.Pull.Diff == nil || *out.Pull.Diff != *p.Diff {
 		t.Fatal("report replaced PR facts", w.Code, w.Body.String())
 	}
 }

@@ -132,8 +132,8 @@ func stageActiveQueueProjectionMode(ctx context.Context, tx activeQueueProjectio
 	reactivating := false
 	if n == 0 {
 		// Reachable versions are immutable; refuse a mismatch. A retired version
-		// can be partially collected, so prove its surviving prefix/subset before
-		// filling missing rows from the complete authoritative writer input.
+		// can be partially collected. Its inert survivors are only hints until
+		// checked against the authoritative snapshot under the writer transaction.
 		var count int
 		if err := tx.QueryRowContext(ctx, "SELECT member_count,gc_pending FROM review_active_queue_versions WHERE project_id=? AND id=?", project, version).Scan(&count, &reactivating); err != nil {
 			return err
@@ -155,9 +155,32 @@ func stageActiveQueueProjectionMode(ctx context.Context, tx activeQueueProjectio
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_active_queue_snapshots WHERE project_id=? AND version_id=?)`, project, version).Scan(&linked); err != nil {
 				return err
 			}
-			if linked {
+			if linked || len(existing) > len(pairs) {
 				return historyInconsistent()
 			}
+			// A signed image can preserve an incomplete GC subset with no
+			// proof of its original values. Remove mismatching derived rows
+			// before rebuilding from the exact snapshot and linking it.
+			// Delete at most the existing (bounded) version cardinality.
+			want := make(map[activeQueuePair]bool, len(pairs))
+			for _, pair := range pairs {
+				want[pair] = true
+			}
+			kept := existing[:0]
+			for _, survivor := range existing {
+				if want[survivor] {
+					kept = append(kept, survivor)
+					continue
+				}
+				result, err := tx.ExecContext(ctx, "DELETE FROM review_active_queue_positions WHERE project_id=? AND version_id=? AND position=? AND number=?", project, version, survivor.Position, survivor.Number)
+				if err != nil {
+					return err
+				}
+				if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+					return historyInconsistent()
+				}
+			}
+			existing = kept
 		}
 		index := 0
 		for _, pair := range pairs {

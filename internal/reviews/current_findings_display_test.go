@@ -63,8 +63,12 @@ func TestCurrentFindingsDisplayPostFinalizationCorrectionAndSnapshotScope(t *tes
 				t.Fatal("missing pinned queue continuation", first)
 			}
 			selected := route + separator + "limit=1&cursor=" + url.QueryEscape(first.Cursor)
-			var value any
+			var value QueueResponse
 			pinned[selected] = currentFindingsDisplayRead(t, f, selected, &value)
+			if len(value.Items) != 1 || value.Items[0].Number != 1 || len(value.Items[0].RecentRuns) != 1 || value.Items[0].RecentRuns[0].ID != id {
+				t.Fatal("pinned page does not contain the corrected run", value)
+			}
+			assertCurrentFindingCounts(t, value.Items[0].RecentRuns[0], 3, 3)
 			continue
 		}
 		separator := "?"

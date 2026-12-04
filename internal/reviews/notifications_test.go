@@ -86,8 +86,22 @@ func TestFollowerNoticesShareScopedPagedDeliveryAndImmutableReplay(t *testing.T)
 	if err := publish("Review results ready. Immutable evidence."); err != nil || historyMigrationDatabaseDigest(t, f) != before {
 		t.Fatal("exact notice replay changed state", err)
 	}
-	if err := publish("Changed content for the same evidence."); err == nil || historyMigrationDatabaseDigest(t, f) != before {
-		t.Fatal("changed-body deduplication conflict caused partial delivery", err)
+	// Put a fresh follower ahead of the original recipients in delivery order.
+	const fresh = "000-new-follower"
+	if _, err := f.store.DB().Exec(`INSERT INTO workers VALUES(?,?,?); INSERT INTO review_pr_followers VALUES(?,1,?,'follow',1,'2026-01-01T00:00:00Z')`, f.project, fresh, fresh, f.project, fresh); err != nil {
+		t.Fatal(err)
+	}
+	before = historyMigrationDatabaseDigest(t, f)
+	var staged int
+	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		publishErr := PublishFollowerNotice(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "original-actor", WorkerID: "uninvolved"}, 1, "immutable-ready-evidence", "Changed content for the same evidence.")
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM inbox_messages WHERE project_id=? AND recipient_worker_id=?`, f.project, fresh).Scan(&staged); err != nil {
+			return err
+		}
+		return publishErr
+	})
+	if err == nil || staged != 1 || historyMigrationDatabaseDigest(t, f) != before {
+		t.Fatal("changed notice did not roll back a delivery staged before the conflict", staged, err)
 	}
 	var excluded int
 	if err := f.store.DB().QueryRow(`SELECT count(*) FROM inbox_messages WHERE project_id<>? OR recipient_worker_id IN ('muted','retired','uninvolved')`, f.project).Scan(&excluded); err != nil || excluded != 0 {

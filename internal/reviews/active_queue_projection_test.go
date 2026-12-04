@@ -240,6 +240,9 @@ func TestActiveQueueProjectionCandidateBackfillAndPinnedSeek(t *testing.T) {
 	if rows.Next() {
 		t.Fatal("retired pull accepted as active projection member", got)
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal("retired pull fact lookup failed:", err)
+	}
 	if err := rows.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -451,6 +454,13 @@ func TestActiveQueueProjectionReactivatesPartiallyCollectedVersion(t *testing.T)
 	var gc, remain int
 	if err := tx.QueryRow(`SELECT gc_pending,(SELECT count(*) FROM review_active_queue_positions WHERE project_id=?1 AND version_id=?2) FROM review_active_queue_versions WHERE project_id=?1 AND id=?2`, f.project, before).Scan(&gc, &remain); err != nil || gc != 1 || remain != 1 {
 		t.Fatal(gc, remain, err)
+	}
+	// A signed snapshot of inert GC work may retain an incomplete, shape-valid
+	// subset. A later publisher has the authoritative full membership.
+	if res, err := tx.Exec(`UPDATE review_active_queue_positions SET number=99 WHERE project_id=? AND version_id=?`, f.project, before); err != nil {
+		t.Fatal(err)
+	} else if changed, err := res.RowsAffected(); err != nil || changed != 1 {
+		t.Fatal("fixture did not change the one surviving row", changed, err)
 	}
 	if err := ValidateActiveQueueProjectionImage(ctx, tx, false); err != nil {
 		t.Fatal(err)

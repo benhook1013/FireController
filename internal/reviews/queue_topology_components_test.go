@@ -81,6 +81,12 @@ func TestTopologyUnresolvedComponentsKeepOnlyTheirSlots(t *testing.T) {
 				nodes[1].metadata.Branches.DeliveryRef = "other"
 			}
 			before := slices.Clone(nodes)
+			for i := range before {
+				if branches := before[i].metadata.Branches; branches != nil {
+					detached := *branches
+					before[i].metadata.Branches = &detached
+				}
+			}
 			got, _, complete := topologyOrders(nodes, 701)
 			want := []int64{3, 9, 1, 2}
 			if kind == "conflicting-delivery" {

@@ -118,9 +118,10 @@ func TestMergeStatusProjectionIsExplicitPinnedAndReadOnly(t *testing.T) {
 	if _, err := publishStatus(t, f, sourcePins(t, f, 1), moved, "success", "mergeable"); err != nil {
 		t.Fatal(err)
 	}
-	nativeRead(t, f, "/pulls/1?include_merge_status=true", &current)
-	if current.Pull.HeadSHA != p.HeadSHA || current.Pull.BaseRef != p.BaseRef || current.Pull.BaseSHA != moved.BaseSHA ||
-		current.Pull.MergeStatus == nil || current.Pull.MergeStatus.State != "unknown" || current.Pull.MergeStatus.Reason != "merge_state_unknown" {
-		t.Fatalf("new comparison retained the previous merge status: %+v, merge status %+v", current.Pull, current.Pull.MergeStatus)
+	var postMove PullResponse
+	nativeRead(t, f, "/pulls/1?include_merge_status=true", &postMove)
+	if postMove.Pull.HeadSHA != p.HeadSHA || postMove.Pull.BaseRef != p.BaseRef || postMove.Pull.BaseSHA != moved.BaseSHA ||
+		postMove.Pull.MergeStatus == nil || postMove.Pull.MergeStatus.State != "unknown" || postMove.Pull.MergeStatus.Reason != "merge_state_unknown" {
+		t.Fatalf("new comparison retained the previous merge status: %+v, merge status %+v", postMove.Pull, postMove.Pull.MergeStatus)
 	}
 }

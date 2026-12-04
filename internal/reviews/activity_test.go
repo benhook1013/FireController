@@ -315,22 +315,29 @@ func (c *activityIndexQueryCounter) QueryRowContext(ctx context.Context, query s
 func TestActivityIndexChecksBoundedBatchesAndFinalPartialBatch(t *testing.T) {
 	f := newAPIFixture(t)
 	p := nativePull(7)
-	for i := 0; i < 65; i++ {
+	for i := 0; i < 64; i++ {
 		p.Runs = append(p.Runs, activityTestRun(fmt.Sprintf("batch-%03d", i), "hosted", "2025-11-02T04:15:00.000000001Z"))
 	}
+	p.Attempts = []Attempt{activityTestAttempt("last-partial", "failed", "", "2025-11-02T04:15:00.000000001Z")}
 	historyObservationPost(t, f, reviewRequest(0, []PullInput{p}), "activity-index-batches")
-	q := &activityIndexQueryCounter{HistoryQuery: f.store.DB()}
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	q := &activityIndexQueryCounter{HistoryQuery: tx}
 	if err := ValidateActivityIndex(t.Context(), q); err != nil {
 		t.Fatal(err)
 	}
 	if q.pointReads != 3 {
 		t.Fatalf("expected two exact batches and one total count; got %d point queries", q.pointReads)
 	}
-	if _, err := f.store.DB().Exec(`UPDATE review_activity_current SET finish_nanos=0
- WHERE identity=(SELECT max(identity) FROM review_activity_current)`); err != nil {
+	if result, err := tx.Exec(`UPDATE review_activity_current SET finish_nanos=0 WHERE kind='attempt'`); err != nil {
 		t.Fatal(err)
+	} else if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		t.Fatal("did not corrupt the only final-batch row", changed, err)
 	}
-	if err := ValidateActivityIndex(t.Context(), f.store.DB()); err == nil {
+	if err := ValidateActivityIndex(t.Context(), tx); err == nil {
 		t.Fatal("a valid-looking altered projection row passed verification")
 	}
 }
