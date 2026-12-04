@@ -67,7 +67,7 @@ func TestDeliverOnlyWakesChatsThisHelperOwns(t *testing.T) {
 		location client.WakeLocation
 		want     error
 	}{
-		{"unclaimed", client.WakeLocation{}, errPermanent},
+		{"unclaimed", client.WakeLocation{}, errUnclaimed},
 		{"other machine", client.WakeLocation{Revision: 1, Kind: "codex", Host: "LAPTOP", Target: "t"}, errElsewhere},
 		{"routine without token", client.WakeLocation{Revision: 1, Kind: "routine", Target: "trig_x"}, errElsewhere},
 	} {

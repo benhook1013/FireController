@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ type notifier struct {
 	messages, jobs int
 	first, last    time.Time
 	lastWake       time.Time
+	stuckTimer     *time.Timer
 }
 
 func newNotifier(config *Config, w *Worker) *notifier {
@@ -129,7 +131,7 @@ func (n *notifier) fire(ctx context.Context) {
 		callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		err = deliver(callCtx, n.config, location, text)
 		cancel()
-		if err == nil || permanent(err) || errors.Is(err, errElsewhere) || errors.Is(err, errBusy) {
+		if err == nil || permanent(err) || errors.Is(err, errUnclaimed) || errors.Is(err, errElsewhere) || errors.Is(err, errBusy) {
 			break
 		}
 		select {
@@ -143,13 +145,55 @@ func (n *notifier) fire(ctx context.Context) {
 		// Keep the attention; the next attempt comes after the minimum interval.
 		log.Printf("worker %s: wake held: %v", w.Name, err)
 		n.signal(messages, jobs)
+		if location.Kind == "codex" {
+			n.watchCodex(location.Target)
+		}
 	case errors.Is(err, errElsewhere):
 		log.Printf("worker %s: not woken here: %v", w.Name, err)
+	case errors.Is(err, errUnclaimed):
+		log.Printf("worker %s: %v", w.Name, err)
 	case err != nil:
 		log.Printf("worker %s: wake not delivered: %v", w.Name, err)
+		openProblems.raise(w.Name, "wake_failed", err.Error())
 	default:
 		log.Printf("worker %s: woke %s %s (%d messages, %d jobs)", w.Name, location.Kind, location.Target, messages, jobs)
+		openProblems.resolve(w.Name, "wake_failed")
+		if location.Kind == "codex" {
+			n.watchCodex(location.Target)
+		}
 	}
+}
+
+// watchCodex reports a queued Codex wake still waiting after StuckMinutes.
+// Codex leaves queued messages waiting after Stop, even across
+// reopening, until the next message typed into the chat; a closed chat runs
+// them when opened. The helper never re-queues or steers: it reports once and
+// clears the problem when the wake is taken.
+func (n *notifier) watchCodex(thread string) {
+	stuckAfter := time.Duration(n.config.StuckMinutes) * time.Minute
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.stuckTimer != nil {
+		return
+	}
+	var check func()
+	check = func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		waiting, err := codexWakeWaiting(ctx, thread)
+		cancel()
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if err == nil && waiting {
+			openProblems.raise(n.worker.Name, "wake_stuck", fmt.Sprintf("a wake has waited over %d minutes in Codex chat %s: the chat was stopped or is closed", n.config.StuckMinutes, thread))
+			n.stuckTimer = time.AfterFunc(stuckAfter, check)
+			return
+		}
+		if err == nil {
+			openProblems.resolve(n.worker.Name, "wake_stuck")
+		}
+		n.stuckTimer = nil
+	}
+	n.stuckTimer = time.AfterFunc(stuckAfter, check)
 }
 
 func maxTime(a, b time.Time) time.Time {

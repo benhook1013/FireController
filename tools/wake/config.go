@@ -27,6 +27,9 @@ type Config struct {
 	SettleSeconds int `json:"settle_seconds,omitempty"`
 	// MinIntervalSeconds is the least time between two wakes of one worker (default 120).
 	MinIntervalSeconds int `json:"min_interval_seconds,omitempty"`
+	// StuckMinutes is how long a queued Codex wake may wait before it is
+	// reported as stuck (default 30).
+	StuckMinutes int `json:"stuck_minutes,omitempty"`
 	// Host names this machine in wake locations (default: the hostname).
 	Host string `json:"host,omitempty"`
 	// RoutineTokens maps a claude.ai routine id (trig_...) to its API token file.
@@ -76,7 +79,10 @@ func (c *Config) validate() error {
 	if c.MinIntervalSeconds == 0 {
 		c.MinIntervalSeconds = 120
 	}
-	if c.SettleSeconds < 0 || c.MinIntervalSeconds < 0 {
+	if c.StuckMinutes == 0 {
+		c.StuckMinutes = 30
+	}
+	if c.SettleSeconds < 0 || c.MinIntervalSeconds < 0 || c.StuckMinutes < 0 {
 		return errors.New("settle_seconds and min_interval_seconds must not be negative")
 	}
 	if c.QuietHours != nil {

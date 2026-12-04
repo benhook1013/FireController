@@ -33,6 +33,10 @@ func permanent(err error) bool { return errors.Is(err, errPermanent) }
 // is still waiting); the notifier keeps the attention and tries again later.
 var errBusy = errors.New("busy")
 
+// errUnclaimed marks a worker whose agent has not claimed a chat yet; that is
+// not a failure.
+var errUnclaimed = errors.New("unclaimed")
+
 // errElsewhere marks a worker whose chat lives on another machine, or whose
 // routine token this machine does not hold: another helper owns that wake.
 var errElsewhere = errors.New("elsewhere")
@@ -41,7 +45,7 @@ var errElsewhere = errors.New("elsewhere")
 func deliver(ctx context.Context, config *Config, location client.WakeLocation, text string) error {
 	switch location.Kind {
 	case "":
-		return fmt.Errorf("%w: the worker has not said which chat it lives in (worker_wake_location_claim)", errPermanent)
+		return fmt.Errorf("%w: the worker has not said which chat it lives in (worker_wake_location_claim)", errUnclaimed)
 	case "codex", "claude":
 		if !strings.EqualFold(location.Host, config.Host) {
 			return fmt.Errorf("%w: chat is on %s", errElsewhere, location.Host)
