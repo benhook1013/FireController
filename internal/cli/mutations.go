@@ -25,6 +25,9 @@ type mutationInvocation struct {
 	checklist                client.ReplaceChecklistRequest
 	primary                  client.ReplacePrimaryJobRequest
 	pause                    client.ReplaceWorkerPauseRequest
+	messageIDs               []string
+	throughID                string
+	batch                    bool
 	reviewRoute              client.ReviewRouteRequest
 	reviewRouteDecision      client.ReviewRouteDecisionRequest
 	reviewRouteFix           client.ReviewRouteFixRequest
@@ -91,6 +94,9 @@ func parseMutation(command, operation string, args []string) (*mutationInvocatio
 	switch call.operation {
 	case "inbox ack":
 		allowed["--worker"] = true
+		allowed["--through"] = true
+	case "inbox seen":
+		allowed["--through"] = true
 	case "jobs create":
 		for _, flag := range []string{"--title", "--brief", "--brief-file", "--worker", "--status"} {
 			allowed[flag] = true
@@ -133,10 +139,24 @@ func parseMutation(command, operation string, args []string) (*mutationInvocatio
 	}
 	wantsID := call.operation == "inbox seen" || call.operation == "inbox ack"
 	if wantsID {
-		if len(positions) != 1 || !validResourceID(positions[0]) {
-			return nil, false
+		through, hasThrough := values["--through"]
+		if hasThrough || len(positions) > 1 {
+			// Many messages at once: several IDs, or everything through one.
+			if hasThrough == (len(positions) > 0) || len(positions) > client.MaxMessageBatch || values["--worker"] != "" || hasThrough && !validResourceID(through) {
+				return nil, false
+			}
+			for _, id := range positions {
+				if !validResourceID(id) {
+					return nil, false
+				}
+			}
+			call.messageIDs, call.throughID, call.batch = positions, through, true
+		} else {
+			if len(positions) != 1 || !validResourceID(positions[0]) {
+				return nil, false
+			}
+			call.id = positions[0]
 		}
-		call.id = positions[0]
 	} else if len(positions) != 0 {
 		return nil, false
 	}
@@ -223,6 +243,9 @@ func executeMutation(ctx context.Context, service *client.Client, call *mutation
 	case "inbox send":
 		return service.SendMessage(ctx, call.key, call.send)
 	case "inbox seen":
+		if call.batch {
+			return service.MarkMessages(ctx, call.key, false, call.messageIDs, call.throughID)
+		}
 		return service.MarkSeen(ctx, call.key, call.id)
 	case "reviews request":
 		value, err := service.RequestReview(ctx, call.key, call.reviewRequest, call.reviewSourceWait)
@@ -257,6 +280,9 @@ func executeMutation(ctx context.Context, service *client.Client, call *mutation
 	case "reviews finalize":
 		return service.FinalizeReviewSource(ctx, call.key, call.id, call.reviewFinalize)
 	default:
+		if call.batch {
+			return service.MarkMessages(ctx, call.key, true, call.messageIDs, call.throughID)
+		}
 		return service.Acknowledge(ctx, call.key, call.id, call.targetWorker)
 	}
 }

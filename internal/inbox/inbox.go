@@ -33,6 +33,8 @@ func Register(mux apiroutes.Registrar, store *core.Store) {
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/conversations/{conversation_id}", originRead(h.conversation))
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages/{message_id}/seen", h.seen)
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages/{message_id}/ack", h.ack)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages/seen", h.seenBatch)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages/ack", h.ackBatch)
 }
 
 type handler struct{ store *core.Store }

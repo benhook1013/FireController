@@ -602,8 +602,8 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 		out.Example = "<bound launcher> jobs status job_0123456789abcdef0123456789abcdef"
 		out.Documentation = "docs/job-state.md"
 	case "inbox ack", "inbox seen":
-		out.Usage = "<bound launcher> " + operation + " MESSAGE_ID --key KEY"
-		out.Required = []string{"MESSAGE_ID (full message ID returned by inbox list or inbox read)", "--key KEY"}
+		out.Usage = "<bound launcher> " + operation + " MESSAGE_ID [MESSAGE_ID...] --key KEY | " + operation + " --through MESSAGE_ID --key KEY"
+		out.Required = []string{"MESSAGE_ID (full message ID returned by inbox list or inbox read); several IDs (up to 500), or --through MESSAGE_ID for every pending message up to and including it, change your own messages in one call", "--key KEY"}
 		out.Semantics = []string{"Only the bound actual recipient can change this message. Reading a message never changes seen or acknowledged state.", recovery}
 		if operation == "inbox ack" {
 			out.Usage += " [--worker WORKER_ID]"

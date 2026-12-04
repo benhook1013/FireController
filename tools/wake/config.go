@@ -208,5 +208,5 @@ func (c *Config) wakeText(w *Worker, messages, jobs, backlog int, capped bool) s
 			what = waiting
 		}
 	}
-	return fmt.Sprintf("[FireController wake] Worker %s has %s. Read your FireController inbox and assigned jobs with your usual connection, acknowledge the messages you have handled, then carry on. This wake carries no instructions of its own.", w.Name, what)
+	return fmt.Sprintf("[FireController wake] Worker %s has %s. Read your FireController inbox and assigned jobs with your usual connection, acknowledge the messages you have handled (inbox_ack_batch clears many at once), then carry on. This wake carries no instructions of its own.", w.Name, what)
 }

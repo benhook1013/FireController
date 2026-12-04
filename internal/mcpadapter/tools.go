@@ -60,6 +60,7 @@ type arguments struct {
 	primary                    client.ReplacePrimaryJobRequest
 	pause                      client.ReplaceWorkerPauseRequest
 	wakeLocation               client.WakeLocationClaim
+	messageIDs                 []string
 	roleBrief                  client.ReplaceRoleBriefRequest
 	reviewRoute                client.ReviewRouteRequest
 	reviewRouteDecision        client.ReviewRouteDecisionRequest
@@ -501,6 +502,8 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 					value, err = service.CreateJob(ctx, args.key, args.create)
 				case "inbox_send":
 					value, err = service.SendMessage(ctx, args.key, args.send)
+				case "inbox_seen_batch", "inbox_ack_batch":
+					value, err = service.MarkMessages(ctx, args.key, tool.name == "inbox_ack_batch", args.messageIDs, args.id)
 				case "inbox_seen":
 					value, err = service.MarkSeen(ctx, args.key, args.id)
 				case "inbox_ack":

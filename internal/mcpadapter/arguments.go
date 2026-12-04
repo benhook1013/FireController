@@ -318,7 +318,7 @@ func mutationTool(name string) bool {
 		return true
 	}
 	switch name {
-	case "review_checkpoint_publish", "review_checkpoint_recover", "review_finding_route", "review_route_decide", "review_route_fix", "jobs_create", "inbox_send", "inbox_seen", "inbox_ack", "review_finding_decide", "review_finding_fix", "review_finding_operational_fix", "review_source_finalize":
+	case "review_checkpoint_publish", "review_checkpoint_recover", "review_finding_route", "review_route_decide", "review_route_fix", "jobs_create", "inbox_send", "inbox_seen", "inbox_ack", "inbox_seen_batch", "inbox_ack_batch", "review_finding_decide", "review_finding_fix", "review_finding_operational_fix", "review_source_finalize":
 		return true
 	}
 	return false
@@ -385,6 +385,24 @@ func mutationArguments(name string, data json.RawMessage) (arguments, error) {
 		if input.Worker != nil {
 			args.worker = *input.Worker
 		}
+	case "inbox_seen_batch", "inbox_ack_batch":
+		var input struct {
+			Key     string   `json:"idempotency_key"`
+			IDs     []string `json:"message_ids,omitempty"`
+			Through string   `json:"through_message_id,omitempty"`
+		}
+		if strictjson.Decode(data, &input) != nil || !validKey(input.Key) || (len(input.IDs) == 0) == (input.Through == "") || len(input.IDs) > client.MaxMessageBatch {
+			return args, invalidArguments()
+		}
+		for _, id := range input.IDs {
+			if !validID(id) {
+				return args, invalidArguments()
+			}
+		}
+		if input.Through != "" && !validID(input.Through) {
+			return args, invalidArguments()
+		}
+		args.key, args.messageIDs, args.id = input.Key, input.IDs, input.Through
 	case "inbox_seen":
 		var input struct {
 			Key string `json:"idempotency_key"`
@@ -453,6 +471,8 @@ func toolDefinitions() []definition {
 		{"jobs_create", "Create a job in the bound project using an explicit key; return a compact receipt, without rereading brief/history.", schema(map[string]any{"idempotency_key": key, "title": title, "brief": brief, "worker_id": workerCreate, "status": status}, "idempotency_key", "title")},
 		{"inbox_send", "Send an immutable message as the bound worker with an explicit key, optionally replying to a message; return a compact receipt.", schema(map[string]any{"idempotency_key": key, "recipient_worker_id": id, "body": map[string]any{"type": "string", "minLength": 1, "maxLength": 16 << 10}, "reply_to_message_id": id}, "idempotency_key", "recipient_worker_id", "body")},
 		{"inbox_seen", "Explicitly mark a message seen as its bound recipient worker using the supplied key.", schema(map[string]any{"idempotency_key": key, "message_id": id}, "idempotency_key", "message_id")},
+		{"inbox_ack_batch", "Acknowledge many of your own messages at once (also marks them seen): message_ids (1 to 500), or through_message_id to acknowledge every pending message up to and including that one in delivery order. Use it to clear a backlog you have handled. Returns changed/unchanged counts and the changed IDs; more=true means repeat with a new key.", schema(map[string]any{"idempotency_key": key, "message_ids": map[string]any{"type": "array", "maxItems": 500, "items": id}, "through_message_id": id}, "idempotency_key")},
+		{"inbox_seen_batch", "Mark many of your own messages seen at once without acknowledging them: message_ids (1 to 500), or through_message_id for every unseen message up to and including that one. more=true means repeat with a new key.", schema(map[string]any{"idempotency_key": key, "message_ids": map[string]any{"type": "array", "maxItems": 500, "items": id}, "through_message_id": id}, "idempotency_key")},
 		{"inbox_ack", "Explicitly acknowledge a message, also establishing seen, using the supplied key. Default recipient is the bound worker; optional worker_id selects another recipient only with project manager/admin permission. Actual acting identity is preserved; never switches credentials.", schema(map[string]any{"idempotency_key": key, "message_id": id, "worker_id": id}, "idempotency_key", "message_id")},
 	}, reviewDefinitions()...)
 }

@@ -119,6 +119,7 @@ Controller notifications are one-way root messages with optional wire `origin_ki
 | `POST /messages/{message_id}/seen` | Strict `{}` body; only the selected actual recipient can mark seen. |
 | `GET /messages/{message_id}` | One full immutable message in the bound project; no older conversation bodies or seen/ack changes. |
 | `POST /messages/{message_id}/ack` | Strict object with optional recipient `worker_id`, defaulting to the acting worker. Acknowledging for another recipient requires current project management and preserves the acting worker. Atomically establishes seen. |
+| `POST /messages/seen`, `POST /messages/ack` | Many of the acting worker's own messages in one transaction: `message_ids` (1-500, distinct) or `through_message_id` (every pending message up to and including it, in delivery order, at most 500 per call). Returns `{changed, unchanged, ids, more, outcome}`; `more` means repeat with a new key. Each changed message gets the same event as the single call. |
 
 Sender, recipient and reply references must belong to the selected project. Body is nonblank UTF-8, bounded to 16 KiB. Inbox previews contain at most 160 Unicode runes with explicit `preview_truncated`. Replies preserve conversation identity, and pages use a durable insertion sequence rather than timestamp ordering alone.
 

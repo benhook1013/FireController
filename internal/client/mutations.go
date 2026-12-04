@@ -128,3 +128,51 @@ func (c *Client) transition(ctx context.Context, key, id, action string, selecte
 	}
 	return result, nil
 }
+
+// MessageBatchReceipt reports one batch seen/acknowledge change.
+type MessageBatchReceipt struct {
+	Changed   int      `json:"changed"`
+	Unchanged int      `json:"unchanged"`
+	IDs       []string `json:"ids"`
+	More      bool     `json:"more"`
+	Outcome   string   `json:"outcome"`
+}
+
+// MaxMessageBatch mirrors the service bound on one batch.
+const MaxMessageBatch = 500
+
+// MarkMessages marks many of the bound worker's own messages seen, or with
+// ack acknowledged: the listed IDs, or every pending message through
+// throughID in delivery order. More means repeat with a new key.
+func (c *Client) MarkMessages(ctx context.Context, key string, ack bool, ids []string, throughID string) (MessageBatchReceipt, error) {
+	if !validMutationKey(key) || (len(ids) == 0) == (throughID == "") || len(ids) > MaxMessageBatch || throughID != "" && !validID(throughID) {
+		return MessageBatchReceipt{}, mutationValidation()
+	}
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if !validID(id) || seen[id] {
+			return MessageBatchReceipt{}, mutationValidation()
+		}
+		seen[id] = true
+	}
+	action := "seen"
+	if ack {
+		action = "ack"
+	}
+	input := struct {
+		MessageIDs       []string `json:"message_ids,omitempty"`
+		ThroughMessageID string   `json:"through_message_id,omitempty"`
+	}{ids, throughID}
+	var result MessageBatchReceipt
+	if err := c.mutate(ctx, http.MethodPost, c.projectPath("messages", action), key, input, http.StatusOK, &result); err != nil {
+		return MessageBatchReceipt{}, err
+	}
+	want := "seen"
+	if ack {
+		want = "acknowledged"
+	}
+	if result.Outcome != want || result.Changed < 0 || result.Unchanged < 0 || len(result.IDs) != result.Changed {
+		return MessageBatchReceipt{}, unknownMutation("invalid_response", "The service returned an invalid batch receipt; its outcome is unknown.", http.StatusOK)
+	}
+	return result, nil
+}

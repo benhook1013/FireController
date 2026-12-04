@@ -177,6 +177,8 @@ The combined `job_update` body supports the API's 384 KiB encoded JSON limit, in
 | `inbox_send` | Required idempotency_key/recipient_worker_id/body; optional reply_to_message_id; compact message receipt. |
 | `inbox_seen` | Required idempotency_key/message_id; explicit recipient seen transition. |
 | `inbox_ack` | Required idempotency_key/message_id; optional worker_id selects a recipient. Acknowledgment also establishes seen; another recipient requires project management. |
+| `inbox_ack_batch` | idempotency_key plus message_ids (1-500) or through_message_id (every pending message up to and including it); acknowledges many of your own messages in one call. `more` means repeat with a new key. |
+| `inbox_seen_batch` | idempotency_key plus message_ids (1-500) or through_message_id; marks many of your own messages seen in one call. `more` means repeat with a new key. |
 | `presentation_replace` | Replace this project's presentation using the native {expected_revision,presentation} document. Requires project management and an explicit key; preserves the normal theme/config validation. |
 | `presentation_history` | Read one presentation history page; no automatic continuation. |
 | `presentation_revision_read` | Read one retained presentation revision. |
