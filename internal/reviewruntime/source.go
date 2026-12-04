@@ -245,3 +245,13 @@ func sourceResolutionError(err error) error {
 	}
 	return err
 }
+
+// CLI can reconsider a proven unused preparation once. Hosted continues
+// to classify only source rate refusals at this boundary.
+func cliSourceResolutionError(err error) error {
+	var provider *reviewprovider.Error
+	if errors.As(err, &provider) && provider.RetryableSourceRead() {
+		return reviewexec.PreparationFailureAt("source_resolution", err)
+	}
+	return sourceResolutionError(err)
+}

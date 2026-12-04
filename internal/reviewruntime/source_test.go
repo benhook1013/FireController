@@ -307,3 +307,22 @@ func TestSourceReadsDoNotCachePartialErrorsAndValidateBeforeReads(t *testing.T) 
 		t.Fatal("errors cached or successes needlessly reread", reader.repositoryCalls, reader.calls)
 	}
 }
+
+func TestCLISourceResolutionClassifiesOnlySafeTransientReadForRetry(t *testing.T) {
+	transient := &reviewprovider.Error{Code: "provider_unavailable", Status: 503}
+	if err := cliSourceResolutionError(transient); !errors.Is(err, transient) || err.Error() != "preparation_source_resolution_provider_transient" {
+		t.Fatalf("missing retry classification: %v", err)
+	}
+	if got := sourceResolutionError(transient); got != transient {
+		t.Fatalf("hosted source resolution changed: %v", got)
+	}
+	for _, err := range []*reviewprovider.Error{
+		{Code: "provider_unavailable", Status: 503, OutcomeUnknown: true},
+		{Code: "provider_unavailable", Status: 503, RetryAfterSeconds: 5},
+		{Code: "provider_unavailable", Status: 403},
+	} {
+		if got := cliSourceResolutionError(err); got != err {
+			t.Fatalf("non-retryable refusal changed: %v", got)
+		}
+	}
+}
