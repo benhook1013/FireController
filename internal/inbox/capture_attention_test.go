@@ -221,3 +221,23 @@ func TestBackfillCaptureDuplicateResumesWithoutChangingLedger(t *testing.T) {
 		t.Fatal("migration changed durable history or receipts")
 	}
 }
+
+func TestClosedPullRetiresStopAndCaptureNotices(t *testing.T) {
+	f := setup(t)
+	stop := publishCaptureAttentionFixture(t, f, f.recipient, core.NewID("review_operation"), inbox.AttentionStop, false)
+	capture := publishCaptureAttentionFixture(t, f, f.recipient, core.NewID("review_operation"), inbox.AttentionCapture, false)
+	if pending := captureAttentionIDs(t, f, true); !slices.Contains(pending, stop) || !slices.Contains(pending, capture) {
+		t.Fatalf("notices not pending before close: %v", pending)
+	}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return inbox.ClosePullAttention(ctx, tx, f.a, 2)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if pending := captureAttentionIDs(t, f, true); slices.Contains(pending, stop) || slices.Contains(pending, capture) {
+		t.Fatalf("closed PR notices still pending: %v", pending)
+	}
+	if all := captureAttentionIDs(t, f, false); !slices.Contains(all, stop) || !slices.Contains(all, capture) {
+		t.Fatalf("history lost retired notices: %v", all)
+	}
+}

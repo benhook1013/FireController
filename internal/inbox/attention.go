@@ -219,12 +219,65 @@ func ResolveOperationAttention(ctx context.Context, tx *sql.Tx, project, operati
 	return attentionWriteError(ctx, tx, err)
 }
 
-// ClosePullAttention only clears routine automatic statuses. Different
-// operations with outstanding capture, evidence or other actions stay pending.
+// closedPullKinds are notice kinds that only describe review work on an open
+// PR (automatic and explicit stops, Hosted captures); they retire when the PR
+// merges or closes. Evidence notices keep their own rule (active until their
+// findings are handled) and the terminal notice itself stays, so nothing
+// actionable is hidden.
+const closedPullKinds = `('automatic_stop','stop','capture')`
+
+// ClosePullAttention retires the open-PR review notices of a PR that merged
+// or closed. Evidence with unhandled findings stays pending.
 func ClosePullAttention(ctx context.Context, tx *sql.Tx, project string, pull int64) error {
 	_, err := tx.ExecContext(ctx, `UPDATE inbox_attention SET inactive=1
- WHERE project_id=? AND pull_number=? AND kind='automatic_stop' AND inactive=0`, project, pull)
+ WHERE project_id=? AND pull_number=? AND kind IN `+closedPullKinds+` AND inactive=0`, project, pull)
 	return attentionWriteError(ctx, tx, err)
+}
+
+// RetireTerminalPullNotices applies ClosePullAttention to every PR already
+// verified merged or closed, so notices from before this rule clear once.
+// It is idempotent and runs with the startup schema steps.
+func RetireTerminalPullNotices(ctx context.Context, store *core.Store) error {
+	return store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var reviews int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('review_current_pulls','inbox_attention')`).Scan(&reviews); err != nil || reviews != 2 {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT project_id,pull_number FROM inbox_attention WHERE kind IN `+closedPullKinds+` AND inactive=0`)
+		if err != nil {
+			return err
+		}
+		type pull struct {
+			project string
+			number  int64
+		}
+		var pulls []pull
+		for rows.Next() {
+			var p pull
+			if err := rows.Scan(&p.project, &p.number); err != nil {
+				rows.Close()
+				return err
+			}
+			pulls = append(pulls, p)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		for _, p := range pulls {
+			terminal, err := VerifiedPullState(ctx, tx, p.project, p.number, "terminal")
+			if err != nil {
+				return err
+			}
+			if terminal {
+				if err := ClosePullAttention(ctx, tx, p.project, p.number); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func ReopenPullAttention(ctx context.Context, tx *sql.Tx, project string, pull int64) error {
