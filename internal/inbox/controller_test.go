@@ -402,6 +402,14 @@ func TestControllerInboxProjectionPagingEventsAndOldCursorRecovery(t *testing.T)
 	}
 	first := f.send(f.a, f.clientA, f.sender, f.recipient, "worker-first", "", "")
 	second := f.send(f.a, f.clientA, f.sender, f.recipient, "worker-second", "", "")
+	mixed := controllerRead(t, f, f.path(f.a, "message-events")+"?cursor="+url.QueryEscape(snapshot.EventCursor)+"&limit=1", false)
+	var mixedFeed struct {
+		Items   []map[string]any `json:"items"`
+		HasMore bool             `json:"has_more"`
+	}
+	if mixed.Code != http.StatusOK || json.Unmarshal(mixed.Body.Bytes(), &mixedFeed) != nil || len(mixedFeed.Items) != 1 || mixedFeed.Items[0]["resource_id"] != first.ID || !mixedFeed.HasMore {
+		t.Fatal("event feed did not filter before limiting the mixed page", mixed.Code, mixed.Body.String())
+	}
 	path := f.path(f.a, "inbox/"+f.recipient) + "?limit=1"
 	var oldPage, newPage struct {
 		Items   []map[string]any `json:"items"`

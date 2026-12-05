@@ -157,6 +157,26 @@ func readImportApprovalHistory(ctx context.Context, q importIdentityReader, proj
 	return m, true, nil
 }
 
+// readImportApprovalHistoryBefore seeks the preceding decision for one item,
+// using the same exact project/source/item key as its current binding.
+func readImportApprovalHistoryBefore(ctx context.Context, q importIdentityReader, project, source, key string, before int64) (ImportMapping, bool, error) {
+	m := ImportMapping{SourceKey: key}
+	err := q.QueryRowContext(ctx, `SELECT entry_id,entry_revision,source_revision
+		FROM project_map_import_approval_history
+		WHERE project_id=? AND source_key=? AND item_key=? AND source_revision<?
+		ORDER BY source_revision DESC LIMIT 1`, project, source, key, before).Scan(&m.EntryID, &m.EntryRevision, &m.SourceRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, false, nil
+	}
+	if err != nil {
+		return m, false, err
+	}
+	if !entryID.MatchString(m.EntryID) || m.EntryRevision < 1 || m.SourceRevision < 1 {
+		return m, false, unavailable()
+	}
+	return m, true, nil
+}
+
 // ImportSourceProofSchemaSQL separates canonical history bytes from their
 // transactionally maintained integrity witness. Mapping and entry witnesses
 // still have their own exact indexes and corresponding foreign keys.
