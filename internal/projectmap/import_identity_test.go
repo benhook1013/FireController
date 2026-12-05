@@ -590,6 +590,19 @@ func TestMapImportMigrationPreservesSourceLifetimeBeyondOneDocument(t *testing.T
 	if err := f.validate(); err != nil {
 		t.Fatal(err)
 	}
+	// Reopen with the complete v8 approval indexes already present.
+	// Two disjoint generations exceed the per-document limit but remain
+	// part of this source's membership inventory after upgrading.
+	if _, err := f.store.DB().ExecContext(t.Context(), `DROP TABLE project_map_import_source_proofs;
+		UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("v8 upgrade lost indexed lifetime approval history:", err)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("upgraded indexed lifetime approval history failed validation:", err)
+	}
 	doc.Source.Snapshot = "first-track-returns"
 	doc.Entries = first.Document.Entries[:1]
 	preview := f.previewImport(doc)
@@ -644,7 +657,7 @@ func TestImportRequiresExactLiveCaptureTimestamps(t *testing.T) {
 	}
 	// The history row is independently canonical, but no longer agrees with the live row.
 	other := at.Add(time.Hour).Format(time.RFC3339Nano)
-	if _, err := db.ExecContext(t.Context(), `UPDATE project_map_entry_history SET created_at=?, state_json=json_set(state_json,'$.updated_at',?) WHERE project_id=? AND entry_id=? AND revision=?`, other, other, f.project, m.EntryID, m.EntryRevision); err != nil {
+	if _, err := db.ExecContext(t.Context(), `UPDATE project_map_entry_history SET created_at=?, state_json=json_set(state_json,'$.created_at',?,'$.updated_at',?) WHERE project_id=? AND entry_id=? AND revision=?`, other, other, other, f.project, m.EntryID, m.EntryRevision); err != nil {
 		t.Fatal(err)
 	}
 	before := f.importState()

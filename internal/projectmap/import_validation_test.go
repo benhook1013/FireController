@@ -1297,11 +1297,24 @@ func TestMapV9RefusesMissingPredecessorOfImportWrittenRevision(t *testing.T) {
 		WHERE project_id=? AND entry_id=? AND revision=2`, f.project, id).Scan(&raw, &actor, &stamp); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`DROP TABLE project_map_import_source_proofs;
-		UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
-		t.Fatal(err)
+	doc.Source.Snapshot = "later-provenance-only"
+	doc.Entries[0].ExpectedRevision = 3
+	plan := f.previewImport(doc)
+	if !plan.Ready || plan.Plan[0].Action != "unchanged" {
+		t.Fatal(plan)
 	}
 	if _, err := db.Exec(`DELETE FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=2`, f.project, id); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", plan.Document), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "missing-import-predecessor",
+		projectmap.ImportApplyRequest{Document: plan.Document, PreviewSHA256: plan.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("missing predecessor changed durable state")
+	}
+	if _, err := db.Exec(`DROP TABLE project_map_import_source_proofs;
+		UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	var version, proofTables int
