@@ -445,6 +445,7 @@ func TestOnlyExplicitUnassignedCarriedRouteReleasesReviewAdmission(t *testing.T)
 		held bool
 	}{
 		{"explicit", []string{"target-pr:unassigned"}, false},
+		{"positive", []string{"target-pr:4"}, true},
 		{"missing", []string{}, true},
 		{"malformed", []string{"target-pr:00"}, true},
 		{"conflicting", []string{"target-pr:unassigned", "target-pr:4"}, true},
@@ -457,8 +458,12 @@ func TestOnlyExplicitUnassignedCarriedRouteReleasesReviewAdmission(t *testing.T)
 				t.Fatal(held, err)
 			}
 			facts, err := h.ReadFacts(t.Context(), f.store.DB(), "project_one", 2898)
-			if err != nil || facts.Open != 1 {
-				t.Fatal("unresolved provenance lost", facts, err)
+			wantUnassigned := int64(0)
+			if tc.name == "explicit" {
+				wantUnassigned = 1
+			}
+			if err != nil || facts.Open != 1 || facts.Unassigned != wantUnassigned {
+				t.Fatal("unresolved provenance or blocker classification lost", facts, err)
 			}
 		})
 	}
