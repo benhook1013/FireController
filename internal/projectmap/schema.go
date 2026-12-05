@@ -168,10 +168,44 @@ func mapSchemaDefinitionMatches(ctx context.Context, q mapSchemaReader, name, ki
 	if err != nil {
 		return false, err
 	}
-	normalize := func(sql string) string {
-		return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(sql), ";")), " ")
+	return ddl.Valid && normalizeMapSchemaSQL(ddl.String) == normalizeMapSchemaSQL(expected), nil
+}
+
+// Collapse SQLite's ASCII whitespace outside quoted tokens only. Unicode
+// whitespace can be part of an unquoted token; quote contents are literal.
+func normalizeMapSchemaSQL(sql string) string {
+	const whitespace = " \t\n\r\f"
+	sql = strings.Trim(sql, whitespace)
+	sql = strings.TrimSuffix(sql, ";")
+	var out strings.Builder
+	var closeQuote byte
+	space := false
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+		if closeQuote != 0 {
+			out.WriteByte(c)
+			if c == closeQuote {
+				closeQuote = 0
+			}
+			continue
+		}
+		if strings.IndexByte(whitespace, c) >= 0 {
+			space = out.Len() != 0
+			continue
+		}
+		if space {
+			out.WriteByte(' ')
+			space = false
+		}
+		switch c {
+		case '\'', '"', 96:
+			closeQuote = c
+		case '[':
+			closeQuote = ']'
+		}
+		out.WriteByte(c)
 	}
-	return ddl.Valid && normalize(ddl.String) == normalize(expected), nil
+	return out.String()
 }
 
 func requireSectionTable(ctx context.Context, q mapSchemaReader) error {
