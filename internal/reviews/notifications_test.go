@@ -401,3 +401,24 @@ func TestFollowerNoticeOwnerMovesAndUnownedFallsBackToContact(t *testing.T) {
 		t.Fatal("muted contact still notified", got)
 	}
 }
+
+// Follows within one millisecond used to tie (julianday keeps milliseconds)
+// and the smaller worker ID won; the later follow must own the notice.
+func TestReviewOwnerOrdersFollowsWithinOneMillisecond(t *testing.T) {
+	f := noticeFixture(t, "open")
+	for _, row := range [][2]string{{"aa-earlier", "2026-12-05T13:00:00.123100Z"}, {"zz-later", "2026-12-05T13:00:00.1235Z"}, {"mm-legacy", "not a time"}} {
+		if _, err := f.store.DB().Exec(`INSERT INTO workers VALUES(?,?,?)`, f.project, row[0], row[0]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.store.DB().Exec(`INSERT INTO review_pr_followers VALUES(?,7,?,'auto',1,?)`, f.project, row[0], row[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var owner string
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) (err error) {
+		owner, err = ReviewOwner(ctx, tx, f.project, 7)
+		return err
+	}); err != nil || owner != "zz-later" {
+		t.Fatal("the later follow within the same millisecond did not own the PR", owner, err)
+	}
+}

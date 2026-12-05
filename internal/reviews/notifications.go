@@ -161,11 +161,27 @@ func FollowerNoticeRecipient(ctx context.Context, tx *sql.Tx, project string, nu
 // ReviewOwner returns the PR's current review owner, or "" when no live
 // worker follows it.
 func ReviewOwner(ctx context.Context, tx *sql.Tx, project string, number int64) (string, error) {
-	var worker string
-	err := tx.QueryRowContext(ctx, `SELECT f.worker_id FROM review_pr_followers f WHERE f.project_id=? AND f.pull_number=? AND f.mode IN ('auto','follow')
- AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=f.project_id AND r.worker_id=f.worker_id) ORDER BY julianday(f.updated_at) DESC,f.worker_id LIMIT 1`, project, number).Scan(&worker)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+	// SQLite's julianday keeps only milliseconds, so two follows in the same
+	// millisecond tied and the smaller worker ID won. Compare the stored
+	// RFC3339Nano times in full; equal times still prefer the smaller ID.
+	rows, err := tx.QueryContext(ctx, `SELECT f.worker_id,f.updated_at FROM review_pr_followers f WHERE f.project_id=? AND f.pull_number=? AND f.mode IN ('auto','follow')
+ AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=f.project_id AND r.worker_id=f.worker_id)`, project, number)
+	if err != nil {
+		return "", err
 	}
-	return worker, err
+	defer rows.Close()
+	var worker string
+	var latest time.Time
+	for rows.Next() {
+		var id, stamp string
+		if err := rows.Scan(&id, &stamp); err != nil {
+			return "", err
+		}
+		// An unparsable legacy time ranks oldest rather than blocking notices.
+		at, _ := time.Parse(time.RFC3339Nano, stamp)
+		if worker == "" || at.After(latest) || at.Equal(latest) && id < worker {
+			worker, latest = id, at
+		}
+	}
+	return worker, rows.Err()
 }
