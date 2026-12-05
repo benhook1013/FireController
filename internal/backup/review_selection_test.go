@@ -243,6 +243,11 @@ func TestSelectionInventoryParentUpgradePreservesPhysicalSchemaAndRows(t *testin
 	if _, err := db.Exec(`DROP TABLE review_selections;DELETE FROM metadata WHERE key='schema:review_selection'`); err != nil {
 		t.Fatal(err)
 	}
+	reconstructReviewVersionElevenForFixture(t, f.store)
+	if _, err := db.Exec(`UPDATE metadata SET value='11' WHERE key='schema:reviews'`); err != nil {
+		t.Fatal(err)
+	}
+
 	before := backupRows(t, db)
 	if _, ok := before["review_front_frames"]; !ok {
 		t.Fatal("predecessor must already include review front frames")
