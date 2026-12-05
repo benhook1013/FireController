@@ -77,7 +77,14 @@ def main(argv=None):
     p.add_argument("--remote-mcp-mode", choices=["enable", "disable"], help="explicit MCP opt-in; enable only after staging the exact proxy location; omit to preserve current args")
     p.add_argument("--instance-health-mode", choices=["enable", "disable"], help="set or remove the instance health file flags; stage the host files first; omit to preserve current args")
     a = p.parse_args(argv)
+    sys.path.insert(0, str(REPO / "tools" / "ci"))
+    import machine_lock
+    # Image builds and rollouts queue behind other heavy local work and deploys.
+    with machine_lock.held("deploy.py " + " ".join(sys.argv[1:] if argv is None else argv)):
+        return deploy(a)
 
+
+def deploy(a):
     source = require_clean_develop()
     tag = "localhost/firecontroller:" + source
     print("building", tag, flush=True)

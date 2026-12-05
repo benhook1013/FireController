@@ -234,6 +234,13 @@ def main():
         return 0
     if not any(workers):
         parser.error("empty shard")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import machine_lock
+    with machine_lock.held("go-tests.py " + " ".join(sys.argv[1:])):
+        return run_workers(go, args, jobs, workers, skip)
+
+
+def run_workers(go, args, jobs, workers, skip):
     mode = "race" if args.race else "plain"
     all_packages = sorted({call["package"] for calls in workers for call in calls})
     print(f"Building {len(all_packages)} {mode} test packages", flush=True)

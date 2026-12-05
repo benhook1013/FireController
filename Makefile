@@ -20,13 +20,22 @@ ORDINARY_BUDGET_TESTS := $(REVIEW_TRANSFER_BUDGET_TEST)|$(REVIEW_OBSERVATION_BUD
 COHORT_INTEGRATION_TESTS := TestLifecycleBatchedCohortDoesNotCreditLateWatch|TestLifecycleBatchedCohortStopsPartnerAfterProviderLimit|TestLifecycleCohortRealProviderPublication|TestLifecycleMetadataPairActualProviderPublication|TestLifecycleMetadataQualificationActualProvider|TestLifecycleRequiredCIBatchActualPublication|TestLifecycleSuiteQualificationLimitPreservesCooldownAndEvidence|TestLifecycleSuiteQualificationUsesActualCredentialAndReservation
 ACTIONLINT ?= $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-.PHONY: check check-predeploy test-predeploy workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke legacyimport migration-smoke source-converter-check offsite-smoke
+.PHONY: check check-steps check-predeploy check-predeploy-steps test-predeploy workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke legacyimport migration-smoke source-converter-check offsite-smoke
 
-check: workflow-check ci-selection-check browser-check fmt-check test docs-check source-converter-check
+# Heavy local gates queue behind one machine-wide lock; see tools/ci/README.md#machine-lock.
+MACHINE_LOCK := python3 tools/ci/machine_lock.py run --
+
+check:
+	$(MACHINE_LOCK) $(MAKE) check-steps
+
+check-steps: workflow-check ci-selection-check browser-check fmt-check test docs-check source-converter-check
 
 # Lighter local gate before a deploy: every test without race instrumentation,
 # plus race on the packages changed since RACE_BASE. CI runs the full race suite.
-check-predeploy: workflow-check ci-selection-check browser-check fmt-check test-predeploy docs-check source-converter-check
+check-predeploy:
+	$(MACHINE_LOCK) $(MAKE) check-predeploy-steps
+
+check-predeploy-steps: workflow-check ci-selection-check browser-check fmt-check test-predeploy docs-check source-converter-check
 
 # actionlint v1.7.12 lacks GitHub concurrency.queue (upstream #657).
 # CI selection validates workflow supersession and every shared job lane; every other lint error remains fatal.

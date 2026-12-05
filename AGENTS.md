@@ -21,6 +21,11 @@
 - Add a test only when it covers behavior no existing test covers. Prefer extending an existing table-driven test or shared helper over copying a test for another channel or flag. Keep new tests fast, and say so when one has to be slow.
 - Use the [fast pre-v1 development path](docs/releases.md#fast-pre-v1-development) for authorized local-build deployments; keep full CI/publication running in the background and investigate its failures. Pending CI artifacts are not a development deployment gate.
 
+## Tooling friction
+
+- When a tool, check or process causes friction or fails repeatedly, fix the cause instead of retrying. Make an obvious, small tooling fix directly. For any other tooling change, park a job with the evidence and ask the human before building it.
+- Run heavy local checks and deploys through their `make` targets or `deploy.py`, which queue behind the [machine lock](tools/ci/README.md#machine-lock).
+
 ## Delegation
 
 - The main worker owns architecture, integration, review adjudication, publication, and repository decisions. Delegate only bounded investigation, disjoint implementation, or justified independent verification.
