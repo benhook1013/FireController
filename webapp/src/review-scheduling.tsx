@@ -635,7 +635,7 @@ export function ReviewRoundsControl({
             >
               <span className="review-rounds-form-title">Set remaining rounds</span>
               <label>
-                Up to
+                More rounds, up to
                 <input
                   type="number"
                   inputMode="numeric"
@@ -644,7 +644,6 @@ export function ReviewRoundsControl({
                   value={maximum}
                   onChange={(event) => setMaximum(event.target.value)}
                 />
-                more
               </label>
               <label>
                 At least
