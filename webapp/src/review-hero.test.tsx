@@ -412,7 +412,7 @@ describe('retained attempt diagnostics', () => {
       expect(compact).toContain(`Retained attempt: ${state} (${reason})`);
       const importIncomplete = reason.startsWith('hosted_finished_');
       // A stale stop moves into the lane's tap/hover detail; the label shows the current state.
-      expect(compact).toContain(importIncomplete ? '>Import incomplete</span>' : 'Last stop: ');
+      expect(compact).toContain(importIncomplete ? '>Import failed</span>' : 'Last stop: ');
       expect(compact).not.toContain('>Last stop<');
       expect(compact).not.toContain(`>${label}</span>`);
       expect(compact.match(/class="badge review-channel-position review-attempt-state /gu) ?? []).toHaveLength(
@@ -559,7 +559,7 @@ it('shows closed native rounds instead of historical Held while preserving unfin
   expect(render(closed)).toMatch(/Closed manually|Rounds used up|Clean streak met/u);
   expect(render(closed)).not.toContain('>Held<');
   expect(render(closed)).toContain('Closed manually');
-  expect(render(undefined)).toContain('>Status unavailable<');
+  expect(render(undefined)).toContain('>Status unknown<');
   expect(render(undefined)).not.toContain('>Check attempt<');
   expect(render({ ...closed, closed: false })).toContain('Last stop: Hosted allowance cooldown.');
   expect(render({ ...closed, pending: 1, pending_execution: 0, pending_adjudication: 1 })).toContain(

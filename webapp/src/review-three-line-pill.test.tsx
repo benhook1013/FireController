@@ -152,7 +152,7 @@ it('shows a PR pause in both lanes while retaining an issued review', () => {
   expect(html).toContain('cli execution: Paused');
   expect(html).toContain('Wait for Ben.');
   expect(html).toContain('review-pill-status">Running');
-  expect(html).not.toContain('Allowance unverified');
+  expect(html).not.toContain('Quota check failed');
 });
 
 describe('three-line review state pills', () => {
@@ -266,10 +266,10 @@ describe('aggregate channel holds do not relabel a clean result', () => {
       );
       const latest = html.split('aria-label="Open cli run evidence:')[1].split('</a>')[0];
       expect(latest).toContain('review-pill-status">Finished');
-      expect(latest).not.toContain('review-pill-status">Fixes pending');
+      expect(latest).not.toContain('review-pill-status">Fixes due · 1<');
       expect(latest).not.toContain('review-pill-status">Needs adjudication');
       expect(html).not.toContain('aria-label="cli current review state"');
-      expect(html.match(/review-pill-status">Fixes pending/gu)).toHaveLength(1);
+      expect(html.match(/review-pill-status">Fixes due/gu)).toHaveLength(1);
     },
   );
 });
@@ -413,11 +413,11 @@ describe('complete persisted current-state mapping in both review lanes', () => 
           source_run_id: '',
         };
         const old = markup([{ ...completed, channel }], [held], { ...progress, channel });
-        expect(old).toContain('Allowance unverified');
+        expect(old).toContain('Quota check failed');
         expect(old).not.toContain('Check attempt');
         const observed = markup([{ ...completed, channel }], [held], { ...progress, channel, wait });
         expect(observed).toContain('Rate limit · retry in ');
-        expect(observed).not.toContain('Allowance unverified');
+        expect(observed).not.toContain('Quota check failed');
       }
     });
   }
@@ -426,13 +426,16 @@ describe('complete persisted current-state mapping in both review lanes', () => 
 it.each(['cli', 'hosted'] as const)(
   'keeps persisted results and dependency holds inside %s pills, not PR facts',
   (channel) => {
-    for (const label of ['Results pending', 'Dependency hold']) {
+    for (const [label, shown] of [
+      ['Results pending', 'Routed findings'],
+      ['Dependency hold', 'Waiting'],
+    ]) {
       for (const runs of [[], [{ ...completed, channel }]]) {
         const html = markup(runs, [], { ...progress, channel }, { text: label });
         const lane = html.split(`aria-label="${channel} current review state"`)[1];
         expect(html).toContain('review-lane-current-state');
         expect(lane).not.toContain('<strong>?/?/?</strong>');
-        expect(lane).toContain(label);
+        expect(lane).toContain(`>${shown}<`);
         expect(html).not.toContain('review-pull-facts');
       }
     }
@@ -613,7 +616,7 @@ describe('current finding obligations remain distinct from frozen counts', () =>
     );
     expect(fixes).not.toContain('aria-label="cli current review state"');
     expect(fixes).toContain('review-pill-partial');
-    expect(fixes).toContain('<strong>17/13/0</strong><span class="review-pill-status">Fixes pending</span>');
+    expect(fixes).toContain('<strong>17/13/0</strong><span class="review-pill-status">Fixes due · 13</span>');
   });
 });
 
@@ -621,7 +624,7 @@ it('does not celebrate frozen zero acceptance after a current acceptance becomes
   const zero = { ...completed, accepted: 0, fixed: 0, current_accepted: 0, current_pending_fixes: 0 };
   expect(markup([zero])).toContain('review-pill-zero');
   const pending = { ...zero, current_accepted: 1, current_pending_fixes: 1 };
-  expect(markup([pending])).toContain('review-pill-status">Fixes pending');
+  expect(markup([pending])).toContain('review-pill-status">Fixes due · 1<');
   expect(markup([pending])).not.toContain('review-pill-zero');
   expect(markup([{ ...zero, current_accepted: undefined, current_pending_fixes: undefined }])).not.toContain(
     'review-pill-zero',
@@ -687,7 +690,7 @@ it('keeps a pill for every started attempt, even without a lane hold or with the
   for (const channelProgress of [current, { ...current, closed: true }, { ...current, pending_execution: 1 }]) {
     const html = markup([], [preparing], channelProgress);
     expect(html).not.toContain('<strong>?/?/?</strong>');
-    expect(html).toContain('>Checking rate limit</span>');
+    expect(html).toContain('>Checking limits</span>');
     expect(html).not.toContain('awaiting review result');
   }
   const failed = { ...preparing, state: 'failed' as const, finished_at: stamp, reason: 'review_round_closed' };
@@ -773,7 +776,7 @@ it('keeps hosted uncertain evidence matched to its trigger and replaces it with 
   const current = { ...progress, channel: 'hosted' as const, activity_evidence: signal };
   const html = markup([], [uncertain], current);
   expect(html).toContain('review-pill-partial');
-  expect(html).toContain('Import incomplete');
+  expect(html).toContain('Import failed');
   expect(html).not.toContain('aria-label="hosted current review state"');
   const mismatched = markup([], [{ ...uncertain, trigger_id: '43' }], current);
   expect(mismatched).toContain('review-pill-partial');
@@ -808,14 +811,14 @@ it('shows an older Hosted capacity holder and identifies it from another waiting
     finished_at: '2026-11-15T06:00:00Z',
   };
   const blocked = markup([], [newer], current, undefined, { pull_number: 78, attempt: holder });
-  expect(blocked.match(/review-pill-status">Import incomplete/g)).toHaveLength(1);
+  expect(blocked.match(/review-pill-status">Import failed/g)).toHaveLength(1);
   expect(blocked).toContain('CodeRabbit finished. FireController could not verify all findings.');
   expect(blocked).toContain('This attempt still holds the Hosted lane.');
   expect(blocked).toContain('Review head bbbbbbbb is older');
   expect(blocked).toContain('0 runs');
   expect(blocked).not.toContain('>Running</span>');
   const waiting = markup([], [], current, undefined, { pull_number: 87, attempt: holder });
-  expect(waiting).toContain('Waiting on #87');
+  expect(waiting).toContain('Waiting · #87');
   expect(waiting).toContain('CodeRabbit finished #87, but its results could not be verified.');
   expect(waiting).not.toContain('review-pill-status">Import incomplete');
   expect(markup([], [], { ...current, closed: true }, undefined, { pull_number: 87, attempt: holder })).not.toContain(
@@ -835,7 +838,7 @@ it('shows proven finished Hosted capture without inventing a start or calling tr
   };
   const html = markup([], [proven]);
   expect(html).toContain('review-pill-partial');
-  expect(html).toContain('Import incomplete');
+  expect(html).toContain('Import failed');
   expect(html).toContain('Start time unknown');
   expect(html).not.toContain('<time');
   expect(html).not.toContain('aria-label="hosted current review state"');
@@ -859,7 +862,7 @@ it('shows proven finished Hosted capture without inventing a start or calling tr
     [{ ...proven, source_run_id: completed.source_run_id }],
   );
   expect(recovered).not.toContain('review-pill-partial');
-  expect(recovered).not.toContain('Import incomplete');
+  expect(recovered).not.toContain('Import failed');
 });
 
 it('prefers a clearly estimated matched request submission over unknown time, never preparation', () => {
@@ -928,7 +931,7 @@ it('dates the incomplete-import label from the exact request after the Hosted sl
   };
   const current = { ...progress, channel: 'hosted' as const, submission_evidence: submission };
   const html = markup([], [released], current);
-  expect(html).toContain('Import incomplete');
+  expect(html).toContain('Import failed');
   expect(html).toContain('Request acknowledged');
   expect(html).toContain(`dateTime="${submitted}"`);
   expect(html).toContain('0 runs');

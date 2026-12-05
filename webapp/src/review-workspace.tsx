@@ -10,7 +10,7 @@ import {
   useReviewScheduling,
   useReviewPullPause,
 } from './review-scheduling';
-import { reviewQueueDescription, ReviewOperationWaitBadge } from './review-operation-wait';
+import { reviewQueueDescription, ReviewOperationWaitBadge, type ReviewQueueDetails } from './review-operation-wait';
 import { CompactReviewFinding } from './review-finding-display';
 import { ReviewObligations } from './review-obligations';
 import { ReviewRoutedFindings } from './review-routed-findings';
@@ -124,24 +124,27 @@ function ReviewNotice({ history = false }: { history?: boolean }) {
       <h3>Review states</h3>
       <dl>
         <div>
-          <dt>Checking rate limit / Checking quota</dt>
+          <dt>Checking limits</dt>
           <dd>Checking the provider limit before requesting a review. No review has started yet.</dd>
         </div>
         <div>
-          <dt>Review active</dt>
-          <dd>A review was requested. Hover or focus the pill for timing and details.</dd>
+          <dt>Sending / Requested / Reviewing</dt>
+          <dd>A review is being requested or is running. Hover, focus or tap the pill for timing and details.</dd>
         </div>
         <div>
-          <dt>Rate limit · retry in / Quota wait</dt>
+          <dt>Rate limit retry in / Quota wait</dt>
           <dd>The provider limit is used up. FireController checks again at the time shown.</dd>
         </div>
         <div>
-          <dt>Waiting on #N</dt>
+          <dt>Waiting #N</dt>
           <dd>This channel reviews one PR at a time in queue order; it starts here once that PR’s rounds are done.</dd>
         </div>
         <div>
           <dt>Last stop</dt>
-          <dd>The last attempt stopped for the reason shown. See Attempts in Review history for details.</dd>
+          <dd>
+            The last attempt’s stop reason is in the lane detail; the label shows the current state. See Attempts in
+            Review history.
+          </dd>
           <dt>Check attempt</dt>
           <dd>FireController could not confirm the outcome or has no recorded reason.</dd>
         </div>
@@ -1639,7 +1642,17 @@ function CompactRunPill({
       accepted={accepted}
       routed={routed}
       className={`review-pill-${partial ? 'partial' : run.outcome} ${status === 'Finished' ? 'review-pill-finished' : 'review-pill-waiting'} ${highlight}`}
-      status={status === 'Needs adjudication' ? 'Adjudicating' : status}
+      status={
+        status === 'Needs adjudication' ? (
+          'Adjudicating'
+        ) : status === 'Fixes pending' && run.current_pending_fixes !== undefined ? (
+          <DetailParts text={`Fixes due · ${run.current_pending_fixes}`} />
+        ) : status === 'Fixes pending' ? (
+          'Fixes due'
+        ) : (
+          status
+        )
+      }
       zeroAccepted={
         run.outcome === 'completed' &&
         run.complete &&
@@ -1721,7 +1734,7 @@ function RunningReviewPill({
         className={attention ? 'review-pill-partial' : awaitingStart ? undefined : 'review-pill-running'}
         status={
           importIncomplete
-            ? 'Import incomplete'
+            ? 'Import failed'
             : attention
               ? 'Needs attention'
               : (stage ?? (awaitingStart ? 'Requested' : 'Running'))
@@ -1757,28 +1770,80 @@ function RunningReviewPill({
     </>
   );
 }
-const laneAttemptLabels: Partial<Record<string, { text?: string; tone?: 'active' | 'alert' }>> = {
+const laneAttemptLabels: Partial<Record<string, { tone?: 'active' | 'alert' }>> = {
   'Up next': { tone: 'active' },
   'Not scheduled': { tone: 'alert' },
-  'Queue position': { text: 'First in line' },
   'Source unverified': { tone: 'alert' },
   'Checking rate limit': { tone: 'active' },
   'Checking quota': { tone: 'active' },
-  Reviewing: { text: 'Review active', tone: 'active' },
-  'Waiting for parent': { text: 'Parent changed', tone: 'alert' },
+  Reviewing: { tone: 'active' },
+  'Waiting for parent': { tone: 'alert' },
   'Dependency hold': { tone: 'alert' },
   Held: { tone: 'alert' },
-  'Needs agent attention': { text: 'Check attempt', tone: 'alert' },
+  'Needs agent attention': { tone: 'alert' },
   'Allowance unverified': { tone: 'alert' },
   'Allowance reply missing': { tone: 'alert' },
   'Import incomplete': { tone: 'alert' },
   'Carried work': { tone: 'alert' },
-  'Findings pending': { text: 'Routed findings', tone: 'alert' },
-  'Manual results pending': { text: 'Manual review pending', tone: 'alert' },
+  'Findings pending': { tone: 'alert' },
+  'Manual results pending': { tone: 'alert' },
   'Results pending': { tone: 'alert' },
   'Status unknown': { tone: 'alert' },
-  'Attempt cancelled': { text: 'Cancelled' },
 };
+
+// Ben's lane wording (Dec 2026). Internal status names stay for logic and
+// history; only the displayed label changes. The detail keeps the full text.
+const laneWording: Record<string, string> = {
+  'Checking rate limit': 'Checking limits',
+  'Checking quota': 'Checking limits',
+  Starting: 'Sending',
+  Confirming: 'Reviewing',
+  'Queue position': 'Up next',
+  'Waiting for parent': 'Parent changed',
+  'Dependency hold': 'Waiting',
+  'Last stop · Dependency hold': 'Waiting',
+  'Last stop · GitHub rate limit': 'GitHub limit',
+  'Fixes pending': 'Fixes due',
+  'Findings pending': 'Routed findings',
+  'Manual results pending': 'Routed findings',
+  'Results pending': 'Routed findings',
+  'Import incomplete': 'Import failed',
+  'CodeRabbit didn’t reply': 'No reply from CodeRabbit',
+  'CodeRabbit replied · request refused': 'Check attempt',
+  'CLI quota check failed': 'Quota check failed',
+  'Allowance unverified': 'Quota check failed',
+  'Allowance reply missing': 'Quota check failed',
+  'Needs agent attention': 'Check attempt',
+  'Status unknown': 'Check attempt',
+  Held: 'Check attempt',
+  'Source unverified': 'Checking PR',
+  'Status unavailable': 'Status unknown',
+  Pending: 'Status unknown',
+  'Attempt cancelled': 'Cancelled',
+};
+const ordinal = (n: number) =>
+  `${n}${n % 100 >= 11 && n % 100 <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th')}`;
+/**
+ * The displayed lane label for an internal status. A second part (a place,
+ * count or time) is added only when the server provides it; " · " renders as
+ * a spaced gap.
+ */
+export function laneLabelText(
+  text: string,
+  facts: { waitingOn?: number; queue?: ReviewQueueDetails; parent?: number } = {},
+): string {
+  if (facts.waitingOn) return `Waiting · #${facts.waitingOn}`;
+  if (text.startsWith('Waiting for CodeRabbit · '))
+    return text.replace('Waiting for CodeRabbit', 'Awaiting CodeRabbit');
+  if (text === 'Queued') {
+    const queue = facts.queue;
+    // The ahead list is bounded; a truncated list cannot give a place.
+    return queue?.ahead && !queue.more ? `Queued · ${ordinal(queue.ahead.length + 1)}` : 'Queued';
+  }
+  if ((text === 'Dependency hold' || text === 'Last stop · Dependency hold') && facts.parent)
+    return `Waiting · #${facts.parent}`;
+  return laneWording[text] ?? text;
+}
 
 // "Not scheduled" never explains itself: name the real reason instead.
 export function notScheduledReason(
@@ -2070,7 +2135,7 @@ function ReviewLane({
       )}
       {waiting && <ReviewOperationWaitBadge wait={waiting} channel={channel} queue={progress?.queue} />}
       {waitingOnHosted ? (
-        <ReviewLaneDetailsBadge channel={channel} text={`Waiting on #${hostedHold.pull_number}`}>
+        <ReviewLaneDetailsBadge channel={channel} text={laneLabelText('', { waitingOn: hostedHold.pull_number })}>
           <span>
             {hostedHold.attempt.reason === 'hosted_finished_inventory_unproven'
               ? `CodeRabbit finished #${hostedHold.pull_number}, but its results could not be verified. That attempt still holds the Hosted lane.`
@@ -2081,7 +2146,7 @@ function ReviewLane({
         badge && (
           <span data-lane-label-tone={label?.tone}>
             {queueDetails ? (
-              <ReviewLaneDetailsBadge channel={channel} text={label?.text ?? badge.text}>
+              <ReviewLaneDetailsBadge channel={channel} text={laneLabelText(badge.text, { queue: progress?.queue })}>
                 <span>{queueDetails}</span>
               </ReviewLaneDetailsBadge>
             ) : (
@@ -2090,7 +2155,9 @@ function ReviewLane({
                 status={{
                   ...badge,
                   ...notScheduled,
-                  text: notScheduled?.text ?? label?.text ?? (waitingOn ? `Waiting on #${waitingOn}` : badge.text),
+                  text:
+                    notScheduled?.text ??
+                    laneLabelText(badge.text, { waitingOn, queue: progress?.queue, parent: parentPullNumber }),
                 }}
                 submittedAt={badge.text === 'Import incomplete' ? submittedAt : undefined}
               />

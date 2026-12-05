@@ -13,6 +13,7 @@ import {
   ReviewRunsView,
   formatQueueDistance,
   groupReviewQueue,
+  laneLabelText,
   missingPullFacts,
   notScheduledReason,
   reviewCIDisplay,
@@ -362,7 +363,7 @@ describe('truthful stored review presentation', () => {
     const row = pull(2);
     const fixedStage = markup(<ReviewQueueRow pull={row} snapshot="snapshot" fronts={v} />);
     expect(fixedStage).not.toContain('>Fixes pending</span>');
-    expect(fixedStage).not.toContain('>Results pending</span>');
+    expect(fixedStage).not.toContain('>Routed findings</span>');
     expect(fixedStage).not.toContain('>Review active</span>');
     const progress: ReviewProgressItem = {
       pull_number: 2,
@@ -396,7 +397,7 @@ describe('truthful stored review presentation', () => {
         fronts={{ ...v, channels: [{ ...v.channels[0], reason: 'review_evidence_pending' }] }}
       />,
     );
-    expect(unclassified).toContain('>Results pending</span>');
+    expect(unclassified).toContain('>Routed findings</span>');
     expect(unclassified).not.toContain('>Fixes pending</span>');
   });
 
@@ -450,7 +451,7 @@ describe('truthful stored review presentation', () => {
     expect(requested.match(/>Queued<\/span>/gu)).toHaveLength(1);
     expect(requested).toContain('aria-label="hosted current review state"');
     // Its own results need decisions, but the lane still names the PR it waits on.
-    expect(requested).toMatch(/aria-label="cli current review state">.*>Waiting on #2<\/span>/u);
+    expect(requested).toMatch(/aria-label="cli current review state">.*>Waiting · #2<\/span>/u);
     for (const incoming of [0, undefined]) {
       expect(
         markup(
@@ -593,7 +594,7 @@ describe('truthful stored review presentation', () => {
     for (const number of [2, 3]) {
       const row = html.match(new RegExp(`<li id="review-pr-${number}"[\\s\\S]*?<\\/li>`, 'u'))![0];
       expect(row).toContain(number === 2 ? '>Review front</span>' : '>Review queue</span>');
-      expect(row).toContain('>Source unverified</span>');
+      expect(row).toContain('>Checking PR</span>');
       expect(row).not.toMatch(/Hosted review priority|CLI review priority|>Queue priority</u);
     }
     expect(html.match(/>Review front<\/span>/gu)).toHaveLength(1);
@@ -777,9 +778,9 @@ describe('truthful stored review presentation', () => {
     };
     missing.queue = [2];
     const html = markup(<ReviewQueueView />, queue([pull(2)]), undefined, { fronts: missing, progress: [progress] });
-    expect(html).toContain('>First in line</span>');
+    // First in line and Up next share one label; the detail keeps the difference.
+    expect(html).toContain('>Up next</span>');
     expect(html).toContain('First in line. Source checks are still outstanding.');
-    expect(html).not.toContain('>Up next</span>');
   });
   it('retains the closed badge and striped-rail class while front data catches up', () => {
     const page = { ...queue([pull(2)]), snapshot_id: 'new-snapshot' };
@@ -912,7 +913,7 @@ describe('truthful stored review presentation', () => {
     expect(rows[1]).not.toContain('>Review front</span>');
     expect(rows[2].match(/>Review queue<\/span>/gu)).toHaveLength(1);
     // A lane owing reviews behind the front names the PR it waits on.
-    expect(rows[2]).toContain('>Waiting on #2</span>');
+    expect(rows[2]).toContain('>Waiting · #2</span>');
     const atFront = markup(<ReviewQueueRow pull={pull(2)} snapshot="snapshot" fronts={fronts()} />);
     expect(atFront).toContain('review-pull-facts"><span class="badge review-position-front"');
     for (const row of rows) expect(row.slice(0, row.indexOf('review-pull-facts'))).not.toContain('review-position-');
@@ -1464,6 +1465,26 @@ describe('queue card strip and lane labels', () => {
     );
     // No visible text node carries a raw separator; titles keep the full text.
     expect([...html.matchAll(/>([^<]*)</gu)].some(([, text]) => /\S · \S/u.test(text))).toBe(false);
+  });
+  it('shows Ben’s lane wording with a place, count or time only when the server provides it', () => {
+    expect(laneLabelText('Checking quota')).toBe('Checking limits');
+    expect(laneLabelText('Checking rate limit')).toBe('Checking limits');
+    expect(laneLabelText('Queue position')).toBe('Up next');
+    expect(laneLabelText('Import incomplete')).toBe('Import failed');
+    expect(laneLabelText('Allowance reply missing')).toBe('Quota check failed');
+    expect(laneLabelText('Held')).toBe('Check attempt');
+    expect(laneLabelText('Source unverified')).toBe('Checking PR');
+    expect(laneLabelText('Pending')).toBe('Status unknown');
+    expect(laneLabelText('Waiting for CodeRabbit · recheck in 10m')).toBe('Awaiting CodeRabbit · recheck in 10m');
+    expect(laneLabelText('Queued', { waitingOn: 3445 })).toBe('Waiting · #3445');
+    expect(laneLabelText('Dependency hold', { parent: 12 })).toBe('Waiting · #12');
+    expect(laneLabelText('Dependency hold')).toBe('Waiting');
+    // A place only from a complete ahead list.
+    expect(laneLabelText('Queued', { queue: { ahead: [1, 2] } })).toBe('Queued · 3rd');
+    expect(laneLabelText('Queued', { queue: { ahead: [], holding: [5] } })).toBe('Queued · 1st');
+    expect(laneLabelText('Queued', { queue: { ahead: [1, 2], more: true } })).toBe('Queued');
+    expect(laneLabelText('Queued')).toBe('Queued');
+    expect(laneLabelText('Paused')).toBe('Paused');
   });
   it('names the real reason instead of "Not scheduled"', () => {
     const head = 'a'.repeat(40);

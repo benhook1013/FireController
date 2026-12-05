@@ -105,6 +105,8 @@ export function operationWaitLabel(wait: ReviewOperationWait, now = Date.now(), 
   if (channel === 'hosted' && wait.queue_ahead_pull_number !== undefined)
     return `Behind #${wait.queue_ahead_pull_number}`;
   if (!wait.retry_not_before) return 'Waiting';
+  // The server recheck is not a resume time and the provider figure is only an
+  // estimate, so the CLI label carries no time; both stay in the detail.
   if (channel === 'cli') return 'Quota wait';
   const minutes = Math.ceil((Date.parse(wait.retry_not_before) - now) / 60000);
   if (minutes <= 0) return 'Rate limit · retry due';

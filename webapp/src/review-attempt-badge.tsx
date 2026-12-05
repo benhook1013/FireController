@@ -48,6 +48,16 @@ export function ReviewAttemptBadge({
   }
   const activity = status.activity;
   const evidence = activity.evidence;
+  // Elapsed time only from a provider-start signal or acknowledged request.
+  const since =
+    evidence?.kind === 'cli_process_spawned'
+      ? evidence.process_started_at
+      : evidence?.kind === 'hosted_processing_observed'
+        ? evidence.observed_at
+        : status.text === 'Requested'
+          ? submittedAt
+          : undefined;
+  const shown = since ? `${status.text} · ${relativeAge(since).replace(/ ago$/u, '')}` : status.text;
   const timing =
     evidence?.kind === 'cli_process_spawned'
       ? { label: 'CLI started', value: evidence.process_started_at }
@@ -57,7 +67,7 @@ export function ReviewAttemptBadge({
           ? { label: 'Preparation began', value: activity.startedAt }
           : undefined;
   return (
-    <ReviewLaneDetailsBadge key={JSON.stringify([channel, status.text, activity])} channel={channel} text={status.text}>
+    <ReviewLaneDetailsBadge key={JSON.stringify([channel, status.text, activity])} channel={channel} text={shown}>
       <span>{activity.explanation}</span>
       {timing && (
         <span>
