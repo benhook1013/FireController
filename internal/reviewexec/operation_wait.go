@@ -165,6 +165,14 @@ func operationPreference(r *http.Request, defaultSeconds int) (int, error) {
 	return seconds, nil
 }
 
+// Store.Mutate allows two seconds for writer admission and two seconds for
+// the transaction. Both precede the optional review result observation.
+const reviewRequestEnqueueAllowance = 4 * time.Second
+
+func operationEnqueueResponseDeadline(w http.ResponseWriter, seconds int) error {
+	return operationResponseDeadlineAt(w, time.Now().Add(time.Duration(seconds+5)*time.Second+reviewRequestEnqueueAllowance))
+}
+
 func operationResponseDeadline(w http.ResponseWriter, seconds int) error {
 	return operationResponseDeadlineAt(w, time.Now().Add(time.Duration(seconds+5)*time.Second))
 }

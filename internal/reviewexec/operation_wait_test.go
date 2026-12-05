@@ -328,6 +328,43 @@ func (operationDeadlineFailure) SetWriteDeadline(time.Time) error {
 	return errors.New("controlled response deadline failure")
 }
 
+type operationDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	remaining time.Duration
+}
+
+func (w *operationDeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	w.remaining = time.Until(deadline)
+	return nil
+}
+
+func TestOperationHTTPWriteDeadlineReservesEnqueueOnlyForPost(t *testing.T) {
+	f := sourceHTTPFixture(t)
+	path := "/api/v1/projects/" + attemptProject + "/reviews/"
+	call := func(method, endpoint, token, body string) *operationDeadlineRecorder {
+		r := httptest.NewRequest(method, path+endpoint, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Idempotency-Key", "enqueue-deadline")
+		r.Header.Set("Prefer", "wait=0")
+		w := &operationDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		f.handler.ServeHTTP(w, r)
+		return w
+	}
+	body := encoded(Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "cli", HeadSHA: strings.Repeat("a", 40)})
+	post := call(http.MethodPost, "requests", f.writer, body)
+	var receipt Receipt
+	if post.Code != 202 || json.Unmarshal(post.Body.Bytes(), &receipt) != nil || receipt.ID == "" {
+		t.Fatalf("POST lost its acceptance receipt: %d %s", post.Code, post.Body)
+	}
+	if post.remaining < 8500*time.Millisecond || post.remaining > 9*time.Second {
+		t.Fatalf("POST did not reserve separate enqueue and response budgets: %v", post.remaining)
+	}
+	get := call(http.MethodGet, "operations/"+receipt.ID, f.reader, "")
+	if get.Code != 200 || get.remaining < 4500*time.Millisecond || get.remaining > 5*time.Second {
+		t.Fatalf("nonmutating GET observation budget changed: %d %s %v", get.Code, get.Body, get.remaining)
+	}
+}
+
 func TestOperationHTTPDeadlineAndDuplicatePreferenceRefuseBeforeAcceptance(t *testing.T) {
 	f := sourceHTTPFixture(t)
 	path := "/api/v1/projects/" + attemptProject + "/reviews/requests"

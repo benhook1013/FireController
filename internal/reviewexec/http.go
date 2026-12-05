@@ -116,7 +116,9 @@ func (e *Engine) enqueueHTTP(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	if err = operationResponseDeadline(w, wait); err != nil {
+	// Unlike a GET observation, POST first reserves enough response time for
+	// the independently bounded writer admission and transaction stages.
+	if err = operationEnqueueResponseDeadline(w, wait); err != nil {
 		core.WriteError(w, err)
 		return
 	}
