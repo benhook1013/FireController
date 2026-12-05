@@ -805,14 +805,14 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	// Rebuild the predecessor's literal preview wire contract independently
 	// of the current preview handler, at source revision zero.
 	predecessorPreview, err := json.Marshal(struct {
-		Domain         string                    `json:"domain"`
-		Instance       string                    `json:"instance"`
-		Project        string                    `json:"project"`
-		Principal      string                    `json:"principal"`
-		Worker         string                    `json:"worker"`
-		Document       projectmap.ImportDocument `json:"document"`
-		SourceRevision int64                     `json:"source_revision"`
-	}{"firecontroller.map-import.preview/v2", f.store.InstanceID(), f.project, predecessorPrincipal, f.worker, preview.Document, 0})
+		Domain         string          `json:"domain"`
+		Instance       string          `json:"instance"`
+		Project        string          `json:"project"`
+		Principal      string          `json:"principal"`
+		Worker         string          `json:"worker"`
+		Document       json.RawMessage `json:"document"`
+		SourceRevision int64           `json:"source_revision"`
+	}{"firecontroller.map-import.preview/v2", f.store.InstanceID(), f.project, predecessorPrincipal, f.worker, predecessorImportDocument(false), 0})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -823,9 +823,9 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	// Seed that retained wire row independently of the current writer.
 	const predecessorResponse = `{"source_key":"selected-history","revision":1,"outcome":"imported","created":1,"updated":0,"unchanged":0}`
 	legacyRequest, err := json.Marshal(struct {
-		Request projectmap.ImportDocument
+		Request json.RawMessage
 		Worker  string
-	}{preview.Document, f.worker})
+	}{predecessorImportDocument(false), f.worker})
 	if err != nil {
 		t.Fatal(err)
 	}

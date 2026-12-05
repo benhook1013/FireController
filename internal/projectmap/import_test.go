@@ -174,6 +174,10 @@ func TestMapImportCompactPreviewBindsOriginalInputWithoutEcho(t *testing.T) {
 			}
 		}
 	}
+	wantPlan := []projectmap.ImportPlanItem{{SourceKey: doc.Entries[0].SourceKey, Action: "create", Reason: "new_source_item"}}
+	if !reflect.DeepEqual(compact.Plan, wantPlan) {
+		t.Fatalf("unexpected compact plan: %+v", compact.Plan)
+	}
 	if strings.Contains(unescaped.String(), doc.Entries[0].Provenance.Uncertainty) ||
 		compact.PreviewSHA256 != expanded.PreviewSHA256 || compact.Ready != expanded.Ready || !reflect.DeepEqual(compact.Plan, expanded.Plan) || compact.Conflicts != expanded.Conflicts {
 		t.Fatal("compact preview altered the binding or exposed source text")
@@ -611,6 +615,16 @@ func TestMapImportPreviewRejectsLossyCollectionTimestamp(t *testing.T) {
 	}
 }
 
+// Literal normalized predecessor Test fixture: zero position was not a wire
+// field, and text used Go's standard HTML escapes on both digest paths.
+func predecessorImportDocument(fractional bool) json.RawMessage {
+	const document = `{"version":1,"source":{"key":"selected-history","repository_id":1,"kind":"prepared","snapshot":"snapshot-one","collected_at":"2026-10-17T00:00:00Z","transformation_version":1,"scope":"Two deliberately selected sources"},"entries":[{"source_key":"track-one","expected_revision":0,"entry":{"kind":"workstream","title":"Selected track","description":"private description\n\t\u003cliteral\u003e","state":"editorial custom state","where":"where","next":"next","trigger":"","phases":[{"id":"phase_one","name":"Phase One","state":"in progress","archived":false},{"id":"phase_two","name":"Phase Two","state":"","archived":false}],"links":[{"label":"reference","url":"https://example.test/private?q=1\u0026x=2"}],"archived":false},"provenance":{"references":["https://example.invalid/source#section"],"inferred":true,"confidence":"medium","uncertainty":"Private inferred proposal, not verified completion \u003cliteral\u003e"}}]}`
+	if fractional {
+		return json.RawMessage(strings.Replace(document, "2026-10-17T00:00:00Z", "2026-10-17T00:00:00.123456789Z", 1))
+	}
+	return json.RawMessage(document)
+}
+
 func TestLegacyMapImportReplayBindsPreviewAndCannotStartWrite(t *testing.T) {
 	f := setup(t)
 	doc := importDocument()
@@ -623,22 +637,22 @@ func TestLegacyMapImportReplayBindsPreviewAndCannotStartWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := struct {
-		Domain    string                    `json:"domain"`
-		Instance  string                    `json:"instance"`
-		Project   string                    `json:"project"`
-		Principal string                    `json:"principal"`
-		Worker    string                    `json:"worker"`
-		Document  projectmap.ImportDocument `json:"document"`
-	}{"firecontroller.map-import.preview/v1", f.store.InstanceID(), f.project, principal, f.worker, preview.Document}
+		Domain    string          `json:"domain"`
+		Instance  string          `json:"instance"`
+		Project   string          `json:"project"`
+		Principal string          `json:"principal"`
+		Worker    string          `json:"worker"`
+		Document  json.RawMessage `json:"document"`
+	}{"firecontroller.map-import.preview/v1", f.store.InstanceID(), f.project, principal, f.worker, predecessorImportDocument(true)}
 	legacy, err := json.Marshal(fields)
 	if err != nil {
 		t.Fatal(err)
 	}
 	originalFingerprint := fmt.Sprintf("%x", sha256.Sum256(legacy))
 	request, err := json.Marshal(struct {
-		Request projectmap.ImportDocument
+		Request json.RawMessage
 		Worker  string
-	}{preview.Document, f.worker})
+	}{predecessorImportDocument(true), f.worker})
 	if err != nil {
 		t.Fatal(err)
 	}

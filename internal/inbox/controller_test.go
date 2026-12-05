@@ -575,3 +575,20 @@ func TestInboxStampedV7ChecksRecipientFilterDefinition(t *testing.T) {
 	}
 	assertReject()
 }
+
+func TestInboxStampedV7ChecksWorkerPageIndex(t *testing.T) {
+	f := setup(t)
+	if _, err := f.store.DB().Exec("DROP INDEX inbox_recipient_worker_page"); err != nil {
+		t.Fatal(err)
+	}
+	var failure *core.Error
+	if err := inbox.EnsureSchema(t.Context(), f.store); !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+		t.Fatalf("stamped schema without worker-only index: %v", err)
+	}
+	if _, err := f.store.DB().Exec("CREATE INDEX inbox_recipient_worker_page ON inbox_messages(project_id,recipient_worker_id,sequence) WHERE origin_kind='worker'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("restored canonical index was refused:", err)
+	}
+}

@@ -141,6 +141,24 @@ func TestReviewGroupsValidateAndOwnMemberships(t *testing.T) {
 	}
 }
 
+func TestReviewGroupsUseTheRemainingMembershipBudget(t *testing.T) {
+	first := make([]int64, 999)
+	for i := range first {
+		first[i] = int64(i + 1)
+	}
+	c := Config{Name: "Project", ReviewGroups: []ReviewGroup{
+		{Title: "First", PullNumbers: first}, {Title: "Second", PullNumbers: []int64{1000}},
+	}}
+	out, err := Normalize(c)
+	if err != nil || len(out.ReviewGroups[1].PullNumbers) != 1 {
+		t.Fatalf("the exact membership budget should fit: %v", err)
+	}
+	c.ReviewGroups[1].PullNumbers = append(c.ReviewGroups[1].PullNumbers, 1001)
+	if _, err := Normalize(c); err == nil {
+		t.Fatal("accepted groups beyond the remaining total membership budget")
+	}
+}
+
 func TestWorkerOrderValidationAndCopies(t *testing.T) {
 	ids := []string{"worker_two", "worker_one"}
 	c, err := Normalize(Config{Name: "one", WorkerOrder: ids})

@@ -103,10 +103,19 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		mapImportItemsVersionTwoDDL,
 	}}
 	migrations = append(migrations, sectionMigration(migrations[0]))
-	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()}, []string{ImportApprovalHistorySchemaSQL()}, []string{"DROP INDEX project_map_entries_editorial_order", editorialIndexDDL}, []string{ImportSourceProofSchemaSQL()})
+	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()}, []string{ImportApprovalHistorySchemaSQL()}, []string{"DROP INDEX IF EXISTS project_map_entries_editorial_order", editorialIndexDDL}, []string{ImportSourceProofSchemaSQL()})
 	var predecessor int
-	return store.EnsureSchemaWithCompatibility(ctx, "project_map", migrations, func(_ context.Context, _ *sql.Conn, version int) error {
+	return store.EnsureSchemaWithCompatibility(ctx, "project_map", migrations, func(ctx context.Context, c *sql.Conn, version int) error {
 		predecessor = version
+		if version == 9 {
+			var ddl string
+			err := c.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema
+				WHERE type='table' AND name='project_map_import_source_proofs'`).Scan(&ddl)
+			canonical := strings.TrimSuffix(strings.TrimSpace(ImportSourceProofSchemaSQL()), ";")
+			if err != nil || strings.TrimSpace(ddl) != canonical {
+				return core.Fail("schema_invalid", "The required project-map import proof table is missing or incompatible.", 500)
+			}
+		}
 		return nil
 	}, func(ctx context.Context, c *sql.Conn) error {
 		if predecessor >= 9 {
@@ -147,8 +156,6 @@ func sectionMigration(versionOne []string) []string {
 	for _, table := range tables {
 		statements = append(statements, "INSERT INTO "+table+" SELECT * FROM section_copy_"+table, "DROP TABLE section_copy_"+table)
 	}
-	// New upgrades traverse v3 and v8 in one transaction. Avoid evaluating
-	// malformed legacy JSON even during the intermediate index build.
-	statements = append(statements, editorialIndexDDL)
+	// The final v8 index is built once, after all intermediate migrations.
 	return statements
 }

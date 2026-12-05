@@ -786,3 +786,59 @@ func TestReturningImportChecksPreviousCaptureAfterManualEdit(t *testing.T) {
 		t.Fatal("damaged predecessor capture modified import state")
 	}
 }
+
+func TestStampedMapProofSchemaRefusesMissingTable(t *testing.T) {
+	f := setup(t)
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("canonical v9 layout:", err)
+	}
+	if _, err := f.store.DB().Exec("DROP TABLE project_map_import_source_proofs"); err != nil {
+		t.Fatal(err)
+	}
+	err := projectmap.EnsureSchema(t.Context(), f.store)
+	var failure *core.Error
+	if !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+		t.Fatalf("current stamp without proof layout admitted startup: %v", err)
+	}
+	if _, err := f.store.DB().Exec(projectmap.ImportSourceProofSchemaSQL()); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("canonical repaired proof schema:", err)
+	}
+}
+
+func TestReturningImportChecksApprovalAtEqualEntryRevision(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	keep := doc.Entries[0]
+	keep.SourceKey = "still-present"
+	keep.Entry.Title = "Still present"
+	doc.Entries = append(doc.Entries, keep)
+	f.applyImport(f.previewImport(doc), "equal-capture-original")
+	original := f.importRecord(1).Mappings[0]
+	omitted := doc
+	omitted.Source.Snapshot = "without-first-entry"
+	omitted.Entries = []projectmap.ImportItem{keep}
+	f.applyImport(f.previewImport(omitted), "equal-capture-omit")
+	doc.Source.Snapshot = "return-first-entry"
+	prepared := f.previewImport(doc)
+	if !prepared.Ready || prepared.Plan[0].Action != "unchanged" {
+		t.Fatalf("intact equal-revision capture did not remain unchanged: %+v", prepared.Plan)
+	}
+	const different = "Different retained title"
+	db := f.store.DB()
+	if _, err := db.Exec(`UPDATE project_map_entries SET title=?,state_json=json_set(state_json,'$.title',?) WHERE project_id=? AND id=?`, different, different, f.project, original.EntryID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE project_map_entry_history SET state_json=json_set(state_json,'$.title',?) WHERE project_id=? AND entry_id=? AND revision=1`, different, f.project, original.EntryID); err != nil {
+		t.Fatal(err)
+	}
+	doc.Entries[0].Entry.Title = different
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "equal-capture-return", projectmap.ImportApplyRequest{Document: prepared.Document, PreviewSHA256: prepared.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("inconsistent approval changed retained state")
+	}
+}

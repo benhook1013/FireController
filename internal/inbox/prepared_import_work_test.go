@@ -479,6 +479,12 @@ func TestPreparedMessageBatchSharesDeepSuffixAcrossSeparateBranches(t *testing.T
 }
 
 func TestPreparedMessageBatchReusesSuffixBeyondMidpoint(t *testing.T) {
+	t.Run("long shared tail", func(t *testing.T) { testPreparedMessageBatchSharesSuffix(t, 10000, 11000, 2625) })
+	t.Run("short shared tail", func(t *testing.T) { testPreparedMessageBatchSharesSuffix(t, 200, 2000, 128) })
+}
+
+func testPreparedMessageBatchSharesSuffix(t *testing.T, common, private, expectedWitness int) {
+	t.Helper()
 	ctx := t.Context()
 	store, items := preparedMessageWorkFixture(t)
 	tx, err := store.DB().BeginTx(ctx, nil)
@@ -503,10 +509,13 @@ func TestPreparedMessageBatchReusesSuffixBeyondMidpoint(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seedChain("common", "common-0", 10000)
-	seedChain("left", "common-10000", 11000)
-	seedChain("right", "common-10000", 11000)
-	for _, id := range []string{"left-11000", "right-11000"} {
+	seedChain("common", "common-0", common)
+	lastCommon := fmt.Sprintf("common-%d", common)
+	seedChain("left", lastCommon, private)
+	seedChain("right", lastCommon, private)
+	left, right := fmt.Sprintf("left-%d", private), fmt.Sprintf("right-%d", private)
+	leftParent, rightParent := fmt.Sprintf("left-%d", private-1), fmt.Sprintf("right-%d", private-1)
+	for _, id := range []string{left, right} {
 		if _, err = tx.ExecContext(ctx, `INSERT INTO inbox_recipient_state(project_id,message_id,worker_id,seen,acknowledged,revision)
 			VALUES('p',?,'bob',0,0,1)`, id); err != nil {
 			t.Fatal(err)
@@ -515,12 +524,12 @@ func TestPreparedMessageBatchReusesSuffixBeyondMidpoint(t *testing.T) {
 	batch := NewPreparedMessageBatch(tx, "p")
 	reader := &preparedWorkReader{tx: tx}
 	batch.reader = reader
-	if err = batch.TrackRetained([]string{"left-11000", "left-10999", "right-11000", "right-10999"}); err != nil {
+	if err = batch.TrackRetained([]string{left, leftParent, right, rightParent}); err != nil {
 		t.Fatal(err)
 	}
 	for _, side := range []string{"left", "right"} {
 		item := root
-		item.SourceKey, item.ReplyToSourceKey = side+"-11000", side+"-10999"
+		item.SourceKey, item.ReplyToSourceKey = fmt.Sprintf("%s-%d", side, private), fmt.Sprintf("%s-%d", side, private-1)
 		if err = batch.ValidateSnapshot(ctx, item.SourceKey, "conversation", item.ReplyToSourceKey, item); err != nil {
 			t.Fatalf("valid %s branch: %v", side, err)
 		}
@@ -529,14 +538,14 @@ func TestPreparedMessageBatchReusesSuffixBeyondMidpoint(t *testing.T) {
 	if err = json.Unmarshal([]byte(reader.lastGraphCache), &cached); err != nil {
 		t.Fatal(err)
 	}
-	witness := "common-2625" // 21000 total edges, one eighth from the root.
+	witness := fmt.Sprintf("common-%d", expectedWitness)
 	if cached[witness] <= 0 || cached["common-0"] != 0 || reader.graph != 2 {
 		t.Fatalf("second native branch did not reuse a bounded deep-suffix witness: %v, walks=%d", cached, reader.graph)
 	}
 	item := root
-	item.SourceKey, item.ReplyToSourceKey = "right-11000", "right-10999"
+	item.SourceKey, item.ReplyToSourceKey = right, rightParent
 	_, visited, _, err := preparedMessageGraph(ctx, tx, "p", "conversation", item.SourceKey, item,
-		`["common-0","common-2625"]`, reader.lastGraphCache, true, true)
+		fmt.Sprintf(`["common-0","%s"]`, witness), reader.lastGraphCache, true, true)
 	if err != nil || visited[witness] <= 0 || visited["common-0"] != 0 {
 		t.Fatalf("second exact walk revisited the proved root: %v, %v", visited, err)
 	}

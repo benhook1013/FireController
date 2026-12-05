@@ -413,8 +413,16 @@ func (h *handler) conversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page := conversationPage{ConversationID: id, Items: make([]message, 0, limit)}
-	if err := h.store.DB().QueryRowContext(r.Context(), "SELECT c.root_message_id FROM inbox_conversations c JOIN inbox_messages m ON m.project_id=c.project_id AND m.id=c.root_message_id AND m.conversation_id=c.id AND m.reply_to_message_id IS NULL WHERE c.project_id=? AND c.id=?"+originSQL(r.Context(), "m."), scope.ProjectID, id).Scan(&page.RootMessageID); err != nil {
+	var invalidRoot bool
+	if err := h.store.DB().QueryRowContext(r.Context(), `SELECT c.root_message_id,
+		m.origin_kind='controller' AND EXISTS (SELECT 1 FROM inbox_messages x WHERE x.project_id=c.project_id AND x.conversation_id=c.id AND x.id<>m.id)
+		FROM inbox_conversations c JOIN inbox_messages m ON m.project_id=c.project_id AND m.id=c.root_message_id AND m.conversation_id=c.id AND m.reply_to_message_id IS NULL
+		WHERE c.project_id=? AND c.id=?`+originSQL(r.Context(), "m."), scope.ProjectID, id).Scan(&page.RootMessageID, &invalidRoot); err != nil {
 		core.WriteError(w, missing(err))
+		return
+	}
+	if invalidRoot {
+		core.WriteError(w, core.Fail("storage_unavailable", "Stored conversation origin is unavailable.", 500))
 		return
 	}
 	rows, err := h.store.DB().QueryContext(r.Context(), "SELECT sequence,id,conversation_id,COALESCE(sender_worker_id,''),recipient_worker_id,COALESCE(reply_to_message_id,''),body,created_at,origin_kind FROM inbox_messages WHERE project_id=? AND conversation_id=?"+originSQL(r.Context(), "")+" AND sequence>? ORDER BY sequence ASC LIMIT ?", scope.ProjectID, id, after, limit+1)
@@ -523,6 +531,10 @@ func (h *handler) transition(w http.ResponseWriter, r *http.Request, ack bool) {
 		if err := tx.QueryRowContext(ctx, "SELECT seen,acknowledged,revision FROM inbox_recipient_state WHERE project_id=? AND message_id=? AND worker_id=?", scope.ProjectID, id, recipientWorker).Scan(&seen, &acknowledged, &revision); err != nil {
 			return nil, err
 		}
+		if revision < 1 || revision > 3 || !seen && revision != 1 || !acknowledged && revision > 2 {
+			return nil, core.Fail("storage_unavailable", "Stored message receipt is unavailable.", 500)
+		}
+
 		if (ack && acknowledged) || (!ack && seen) {
 			return receipt{ID: id, ConversationID: conversationID, Outcome: "unchanged"}, nil
 		}

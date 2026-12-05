@@ -62,8 +62,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		}
 	}
 	if version >= 6 {
-		var ddl string
-		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_recipient_worker_page' AND tbl_name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(recipientWorkerPageIndexSQL) {
+		if err := validateRecipientWorkerPageIndex(ctx, q); err != nil {
 			return invalid()
 		}
 	}
@@ -90,7 +89,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	// The feed selects events by a retained recipient, even in Inbox 1.
 	// Recipient-less legacy worker events are intentionally not replayable.
 	query := `SELECT EXISTS(SELECT 1 FROM inbox_conversations c LEFT JOIN inbox_messages r ON r.project_id=c.project_id AND r.id=c.root_message_id WHERE r.id IS NULL OR r.conversation_id<>c.id OR r.reply_to_message_id IS NOT NULL)
- OR EXISTS(SELECT 1 FROM inbox_recipient_state r WHERE typeof(r.revision)<>'integer' OR r.revision<1)
+ OR EXISTS(SELECT 1 FROM inbox_recipient_state r WHERE typeof(r.revision)<>'integer' OR r.revision NOT BETWEEN 1 AND 3 OR (r.seen=0 AND r.revision<>1) OR (r.acknowledged=0 AND r.revision>2))
  OR EXISTS(SELECT 1 FROM inbox_messages m LEFT JOIN inbox_conversations c ON c.project_id=m.project_id AND c.id=m.conversation_id WHERE c.id IS NULL OR NOT EXISTS(SELECT 1 FROM inbox_recipient_state s WHERE s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id)
  OR EXISTS(SELECT 1 FROM inbox_recipient_state s WHERE s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id<>m.recipient_worker_id)
  OR (` + origin + `='worker' AND m.sender_worker_id IS NULL)
@@ -204,7 +203,7 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
  CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id ELSE '' END,
  CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at ELSE '' END,
  CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN julianday(created_at) IS NOT NULL ELSE 0 END
- FROM events WHERE event_type IN ('message.sent','message.seen','message.acknowledged')`)
+ FROM events WHERE event_type IN ('message.sent','message.seen','message.acknowledged','job.assigned','job.unassigned')`)
 	if err != nil {
 		return err
 	}

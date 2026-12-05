@@ -277,7 +277,7 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
  (SELECT json_group_object(id,sequence) FROM ancestry WHERE id IN (SELECT value FROM json_each(?))),
  CASE WHEN ? THEN (SELECT json_group_object(id,sequence) FROM ancestry
   CROSS JOIN (SELECT max(depth) AS last FROM ancestry) d
-  WHERE depth IN (0,1,2,3,8,32,max(128,d.last/2),max(0,d.last-max(8,d.last/8)))) ELSE '{}' END`,
+  WHERE depth IN (0,1,2,3,8,max(128,d.last/2),max(0,d.last-max(8,d.last/8)),max(0,d.last-min(128,max(8,d.last/8))))) ELSE '{}' END`,
 		project, reference, project, cached, project, conversation, rootProved, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked, cacheFrontier).Scan(&valid, &sequence, &witnessed, &nearby)
 	if err != nil {
 		return 0, nil, nil, err

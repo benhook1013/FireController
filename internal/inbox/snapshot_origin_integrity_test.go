@@ -635,11 +635,11 @@ func TestInboxSnapshotRejectsUnreadableConversationWithoutEvent(t *testing.T) {
 	f := setup(t)
 	const id = "msg_00000000000000000000000000000000"
 	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_conversations(project_id,id,root_message_id) VALUES(?,'',?)`, f.a, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_conversations(project_id,id,root_message_id) VALUES(?,'valid-conversation',?)`, f.a, id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,body,created_at)
-			VALUES(?,?,'',?,?,'fixture','2026-01-01T00:00:00Z')`, f.a, id, f.sender, f.recipient); err != nil {
+			VALUES(?,?,'valid-conversation',?,?,'fixture','2026-01-01T00:00:00Z')`, f.a, id, f.sender, f.recipient); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO inbox_recipient_state(project_id,message_id,worker_id) VALUES(?,?,?)`, f.a, id, f.recipient)
@@ -648,7 +648,81 @@ func TestInboxSnapshotRejectsUnreadableConversationWithoutEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 7); err != nil {
+		t.Fatal("valid imported worker message need not have a send event:", err)
+	}
+	err = f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys=ON`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE inbox_conversations SET id='' WHERE project_id=? AND id='valid-conversation'`, f.a); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE inbox_messages SET conversation_id='' WHERE project_id=? AND id=?`, f.a, id)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 7); err == nil {
 		t.Fatal("snapshot accepted an unreadable conversation ID without any delivery event")
+	}
+}
+
+func TestControllerConversationRefusesAnUnexpectedReply(t *testing.T) {
+	f := setup(t)
+	id := controllerNotice(t, f, "standalone-fixture", f.recipient, "Standalone notice")
+	var conversation string
+	if err := f.store.DB().QueryRow(`SELECT conversation_id FROM inbox_messages WHERE project_id=? AND id=?`, f.a, id).Scan(&conversation); err != nil {
+		t.Fatal(err)
+	}
+	path := f.path(f.a, "conversations/"+conversation) + "?limit=1"
+	decode(t, controllerRead(t, f, path, true), http.StatusOK, nil)
+	_, err := f.store.DB().Exec(`INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at)
+		VALUES(?,?,?,?,?,?,'fixture reply','2026-01-01T00:00:00Z')`, f.a, core.NewID("msg"), conversation, f.sender, f.recipient, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decode(t, controllerRead(t, f, path, true), http.StatusInternalServerError, nil)
+}
+
+func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) {
+	f := setup(t)
+	msg := f.send(f.a, f.clientA, f.sender, f.recipient, "Valid retained worker message", "", "")
+	db := f.store.DB()
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE inbox_recipient_state SET revision=4 WHERE project_id=? AND message_id=?`, f.a, msg.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted impossible receipt revision")
+	}
+	if _, err := db.Exec(`UPDATE inbox_recipient_state SET revision=1 WHERE project_id=? AND message_id=?`, f.a, msg.ID); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(map[string]string{"recipient_worker_id": f.recipient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const event = "job.assigned"
+	res, err := db.Exec(`INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
+		VALUES(?,?,'job_fixture',1,'principal_fixture',?,'2026-01-01T00:00:00Z')`, f.a, event, string(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("valid assignment metadata should not block snapshots:", err)
+	}
+	seq, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE events SET payload_json='{' WHERE sequence=?`, seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted unreadable assignment metadata")
 	}
 }
