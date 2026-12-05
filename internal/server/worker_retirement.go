@@ -165,7 +165,11 @@ func (a *api) retireWorker(w http.ResponseWriter, r *http.Request) {
 		outcome := "unchanged"
 		if !status.Retired {
 			if !status.CanRetire {
-				return nil, &core.Error{Code: "worker_retirement_blocked", Message: "Finish, reassign or consume the listed jobs and notes, and explicitly acknowledge incoming messages before retiring this worker.", Status: 409, Details: status.Blockers}
+				message := "Finish, reassign or consume the listed jobs and notes, and explicitly acknowledge incoming messages before retiring this worker."
+				if status.Blockers.Messages.Count > 0 {
+					message += " To identify Controller notices among the listed messages, read them with X-FC-Inbox-Origin: controller-v1 and check origin_kind. Acknowledge them using the usual recipient or project-management authority."
+				}
+				return nil, &core.Error{Code: "worker_retirement_blocked", Message: message, Status: 409, Details: status.Blockers}
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO worker_retirements(project_id,worker_id,retired_at,actor_id) VALUES(?,?,?,?)`, scope.ProjectID, id, time.Now().UTC().Format(time.RFC3339Nano), scope.PrincipalID); err != nil {
 				return nil, err

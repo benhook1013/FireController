@@ -50,6 +50,12 @@ func TestRouteRetargetMovesOnlyReceiverRetainsSourceAndResolvesAtCurrentRevision
 	id := retargetRoute(t, f, []int64{2898, 3105}, []string{"target-pr:3105"})
 	source := retainedRetargetSource(t, f, id)
 	original := retargetDetail(t, f, id)
+	if target := m.OriginalRouteTarget(original.Original); target != 3105 {
+		t.Fatalf("assigned original receiver = %d, want 3105", target)
+	}
+	if held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", 3105); err != nil || !held {
+		t.Fatalf("original selected receiver was not held: held=%v err=%v", held, err)
+	}
 	path := base + "/" + id + "/retarget"
 	first := f.call("POST", path, f.token, "worker_one", "move-route", retargetInput(1, 3341))
 	receipt := decode[m.RetargetReceipt](t, first, 200)
@@ -79,6 +85,12 @@ func TestRouteRetargetMovesOnlyReceiverRetainsSourceAndResolvesAtCurrentRevision
 	backlog := decode[m.RetargetReceipt](t, f.call("POST", path, f.token, "worker_one", "backlog-route", retargetInput(2, 0)), 200)
 	if backlog.Revision != 3 || backlog.TargetPullNumber != 0 || !reflect.DeepEqual(backlog.AffectedPullNumbers, []int64{2898}) {
 		t.Fatal("unassigned route lost source scope", backlog)
+	}
+	if held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", 2898); err != nil || held {
+		t.Fatal("explicit backlog route still blocks source reviews", held, err)
+	}
+	if facts, err := h.ReadFacts(t.Context(), f.store.DB(), "project_one", 2898); err != nil || facts.Open != 1 {
+		t.Fatal("backlog work disappeared from readiness", facts, err)
 	}
 	decode[m.RetargetReceipt](t, f.call("POST", path, f.token, "worker_one", "new-route", retargetInput(3, 3399)), 200)
 	four := int64(4)
@@ -427,6 +439,37 @@ func TestOriginalSchemaMigrationRefusesOwnedFKCorruptionAtomically(t *testing.T)
 				if after := originalSchemaRows(t, f); !reflect.DeepEqual(before, after) {
 					t.Fatal("refused migration changed predecessor rows, schema or version")
 				}
+			}
+		})
+	}
+}
+
+func TestOnlyExplicitUnassignedCarriedRouteReleasesReviewAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		refs []string
+		held bool
+	}{
+		{"explicit", []string{"target-pr:unassigned"}, false},
+		{"positive", []string{"target-pr:4"}, true},
+		{"missing", []string{}, true},
+		{"malformed", []string{"target-pr:00"}, true},
+		{"conflicting", []string{"target-pr:unassigned", "target-pr:4"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fresh(t)
+			retargetRoute(t, f, []int64{2898}, tc.refs)
+			held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", 2898)
+			if err != nil || held != tc.held {
+				t.Fatal(held, err)
+			}
+			facts, err := h.ReadFacts(t.Context(), f.store.DB(), "project_one", 2898)
+			wantUnassigned := int64(0)
+			if tc.name == "explicit" {
+				wantUnassigned = 1
+			}
+			if err != nil || facts.Open != 1 || facts.Unassigned != wantUnassigned {
+				t.Fatal("unresolved provenance or blocker classification lost", facts, err)
 			}
 		})
 	}

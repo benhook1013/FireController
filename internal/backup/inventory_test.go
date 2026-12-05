@@ -17,6 +17,8 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/benhook1013/FireController/internal/presentation"
+	"github.com/benhook1013/FireController/internal/projectmap"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewruntime"
 	"github.com/benhook1013/FireController/internal/reviews"
@@ -926,6 +928,71 @@ func TestWorkerRetirementBackupRefusesObsoleteUniqueV6NameIndex(t *testing.T) {
 	backupCode(t, err, "backup_invalid")
 }
 
+func TestInventoryCurrentInboxMapAndResealedSchema(t *testing.T) {
+	f := newRestoreFixture(t)
+	ctx := t.Context()
+	if err := projectmap.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("canonical inbox7/map9 bundle rejected", err)
+	}
+	for _, mutation := range []struct{ name, ddl string }{
+		{"outbox-trigger", `DROP TRIGGER inbox_outbox_receipt_update`},
+		{"inbox-recipient-index", `DROP INDEX inbox_recipient_worker_page`},
+		{"inbox-filter-index", `DROP INDEX inbox_recipient_worker_pending_page`},
+		{"map-membership-shape", `ALTER TABLE project_map_import_membership ADD COLUMN unrelated TEXT`},
+		{"map-source-proof-shape", `ALTER TABLE project_map_import_source_proofs ADD COLUMN unrelated TEXT`},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			candidate := restoreBundle(t, f)
+			mutateBundleSQL(t, candidate.Path, mutation.ddl)
+			if _, err := Inspect(t.Context(), candidate.Path); err == nil {
+				t.Fatal("resealed noncanonical schema accepted")
+			}
+		})
+	}
+}
+
+func TestInventoryCanonicalInboxOneRemainsReadableWithoutOutbox(t *testing.T) {
+	ctx := t.Context()
+	source := filepath.Join(t.TempDir(), "inbox-one")
+	store, err := core.Open(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.EnsureSchema(ctx, "inbox", inbox.SchemaSQL(1)); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Create(ctx, store, source, filepath.Join(t.TempDir(), "bundles"))
+	if err != nil {
+		t.Fatal("canonical Inbox 1 creation", err)
+	}
+	checkBundleVersion := func() {
+		t.Helper()
+		db, err := openSnapshot(ctx, filepath.Join(bundle.Path, "firecontroller.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var version string
+		if err := db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil || version != "1" {
+			t.Fatalf("backup copy is not Inbox 1: %q, %v", version, err)
+		}
+	}
+	checkBundleVersion()
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("canonical Inbox 1 inspection", err)
+	}
+	checkBundleVersion()
+	var version string
+	if err := store.DB().QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil || version != "1" {
+		t.Fatalf("inspection migrated original Inbox 1: %q, %v", version, err)
+	}
+}
+
 func TestWorkerRetirementBackupAllowsRetiredNameReuseButRejectsTwoActiveWorkers(t *testing.T) {
 	_, retired, bundle := retirementBackup(t)
 	mutateBundleSQL(t, bundle.Path, `INSERT INTO workers(project_id,id,name)
@@ -943,4 +1010,176 @@ func TestWorkerRetirementBackupAllowsRetiredNameReuseButRejectsTwoActiveWorkers(
 	refused := filepath.Join(t.TempDir(), "refused-inactive")
 	_, err = Restore(t.Context(), bundle.Path, refused)
 	backupCode(t, err, "backup_invalid")
+}
+
+func TestProjectMapBackupApprovalRevisionIndexCompatibility(t *testing.T) {
+	t.Run("pre-index v9", func(t *testing.T) {
+		f, _, _ := mapRestoreFixture(t)
+		bundle := restoreBundle(t, f)
+		mutateBundleSQL(t, bundle.Path, `DROP INDEX project_map_approval_source_revision`)
+		before := restoreTree(t, bundle.Path)
+		if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+			t.Fatal("inspection rewrote the predecessor snapshot")
+		}
+		if _, err := Restore(t.Context(), bundle.Path, filepath.Join(t.TempDir(), "restored")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, ddl := range []string{
+		`CREATE INDEX project_map_approval_source_revision ON project_map_import_approval_history(project_id,source_revision)`,
+		`CREATE INDEX project_map_approval_source_revision ON project_map_import_approvals(project_id,source_key,source_revision)`,
+	} {
+		t.Run(ddl, func(t *testing.T) {
+			f, _, _ := mapRestoreFixture(t)
+			bundle := restoreBundle(t, f)
+			mutateBundleSQL(t, bundle.Path, `DROP INDEX project_map_approval_source_revision; `+ddl)
+			_, err := Inspect(t.Context(), bundle.Path)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
+}
+
+func TestProjectMapBackupMatchesStartupDDLCompatibility(t *testing.T) {
+	ctx := t.Context()
+	f, _, _ := mapRestoreFixture(t)
+	proof := strings.Replace(projectmap.ImportSourceProofSchemaSQL(), "project_id TEXT", "project_id   \t TEXT", 1)
+	index := strings.Replace(projectmap.ImportApprovalRevisionIndexSchemaSQL(), " ON ", "  \t ON   ", 1)
+	rebuildProof := func(ddl string) string {
+		return `CREATE TEMP TABLE retained_map_proofs AS SELECT * FROM project_map_import_source_proofs;
+			DROP TABLE project_map_import_source_proofs; ` + ddl + `
+			INSERT INTO project_map_import_source_proofs SELECT * FROM retained_map_proofs;
+			DROP TABLE retained_map_proofs;`
+	}
+	if _, err := f.store.DB().ExecContext(ctx, rebuildProof(proof)+
+		` DROP INDEX project_map_approval_source_revision; `+index); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal("whitespace-only definitions refused at startup", err)
+	}
+	bundle := restoreBundle(t, f)
+	before := restoreTree(t, bundle.Path)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("backup refused definitions accepted at startup", err)
+	}
+	if _, err := Restore(ctx, bundle.Path, filepath.Join(t.TempDir(), "restored")); err != nil {
+		t.Fatal("compatible v9 backup did not restore", err)
+	}
+	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+		t.Fatal("inspection or restore rewrote an immutable bundle")
+	}
+
+	changed := strings.Replace(proof, "CHECK(revision>=1)", "CHECK(revision>=0)", 1)
+	if _, err := f.store.DB().ExecContext(ctx, rebuildProof(changed)); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(ctx, f.store); err == nil {
+		t.Fatal("startup accepted a changed source proof constraint")
+	}
+	mutateBundleSQL(t, bundle.Path, rebuildProof(changed))
+	_, err := Inspect(ctx, bundle.Path)
+	backupCode(t, err, "backup_invalid")
+}
+
+func TestActiveWorkerDisplayBackupValidatesExactProjection(t *testing.T) {
+	ctx := t.Context()
+	f := newRestoreFixture(t)
+	retired := core.NewID("worker")
+	if _, err := f.store.DB().Exec(`INSERT INTO workers(project_id,id,name) VALUES(?,?,?)`, f.project, retired, "Retired worker"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`INSERT INTO worker_retirements(project_id,worker_id,retired_at,actor_id) VALUES(?,?,?,?)`,
+		f.project, retired, "2026-11-01T00:00:00Z", f.principal); err != nil {
+		t.Fatal(err)
+	}
+	if err := presentation.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	bundle := restoreBundle(t, f)
+	before := restoreTree(t, bundle.Path)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("canonical active worker projection refused", err)
+	}
+	if after := restoreTree(t, bundle.Path); !reflect.DeepEqual(before, after) {
+		t.Fatal("inspection changed the canonical bundle")
+	}
+	dest := filepath.Join(t.TempDir(), "inactive")
+	if _, err := Restore(ctx, bundle.Path, dest); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openSnapshot(ctx, filepath.Join(dest, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var total, matching int
+	if err := db.QueryRowContext(ctx, `SELECT count(*),sum(project_id=? AND id=? AND name='Fixture worker') FROM active_worker_display`,
+		f.project, f.worker).Scan(&total, &matching); err != nil || total != 1 || matching != 1 {
+		t.Fatalf("restore changed the active projection: total=%d matching=%d err=%v", total, matching, err)
+	}
+
+	for _, tc := range []struct{ name, sql string }{
+		{"missing-row", `DELETE FROM active_worker_display`},
+		{"stale-display-name", `UPDATE active_worker_display SET name='fixture worker'`},
+		{"retired-row", `INSERT INTO active_worker_display SELECT project_id,id,name FROM workers WHERE name='Retired worker'`},
+		{"unknown-row", `INSERT INTO active_worker_display SELECT project_id,'nonexistent-worker','Missing' FROM workers LIMIT 1`},
+		{"missing-index", `DROP INDEX active_worker_display_order`},
+		{"changed-index", `DROP INDEX active_worker_display_order; CREATE INDEX active_worker_display_order ON active_worker_display(project_id,name,id)`},
+		{"missing-retire-trigger", `DROP TRIGGER active_worker_display_retire`},
+		{"changed-retire-trigger", `DROP TRIGGER active_worker_display_retire; CREATE TRIGGER active_worker_display_retire AFTER INSERT ON worker_retirements BEGIN SELECT 1; END`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			candidate := restoreBundle(t, f)
+			mutateBundleSQL(t, candidate.Path, tc.sql)
+			_, err := Inspect(t.Context(), candidate.Path)
+			backupCode(t, err, "backup_invalid")
+			refused := filepath.Join(t.TempDir(), "must-not-exist")
+			_, err = Restore(t.Context(), candidate.Path, refused)
+			backupCode(t, err, "backup_invalid")
+			if _, err := os.Stat(refused); !os.IsNotExist(err) {
+				t.Fatal("a refused restore created the destination", err)
+			}
+		})
+	}
+}
+
+func TestActiveWorkerDisplayBackupPreservesPredecessorPresentation(t *testing.T) {
+	ctx := t.Context()
+	f := newRestoreFixture(t)
+	if err := presentation.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	// Reconstruct the exact v2 predecessor in a private working fixture.
+	if _, err := f.store.DB().ExecContext(ctx, `DROP TRIGGER active_worker_display_create;
+		DROP TRIGGER active_worker_display_rename; DROP TRIGGER active_worker_display_retire;
+		DROP TRIGGER active_worker_display_unretire; DROP TABLE active_worker_display;
+		UPDATE metadata SET value='2' WHERE key='schema:project_presentation'`); err != nil {
+		t.Fatal(err)
+	}
+	bundle := restoreBundle(t, f)
+	before := restoreTree(t, bundle.Path)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("canonical Presentation 2 refused", err)
+	}
+	if after := restoreTree(t, bundle.Path); !reflect.DeepEqual(before, after) {
+		t.Fatal("inspection migrated a Presentation 2 bundle")
+	}
+	destination := filepath.Join(t.TempDir(), "inactive")
+	if _, err := Restore(ctx, bundle.Path, destination); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openSnapshot(ctx, filepath.Join(destination, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version string
+	var hasProjection bool
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT value FROM metadata WHERE key='schema:project_presentation'),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='active_worker_display')`).Scan(&version, &hasProjection); err != nil || version != "2" || hasProjection {
+		t.Fatalf("restore rewrote predecessor schema: version=%q hasProjection=%t err=%v", version, hasProjection, err)
+	}
 }

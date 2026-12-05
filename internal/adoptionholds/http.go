@@ -1,31 +1,33 @@
 package adoptionholds
 
 import (
-	m "github.com/benhook1013/FireController/internal/adoptionholdsmodel"
-	"github.com/benhook1013/FireController/internal/core"
 	"net/http"
 	"strconv"
+
+	m "github.com/benhook1013/FireController/internal/adoptionholdsmodel"
+	"github.com/benhook1013/FireController/internal/apiroutes"
+	"github.com/benhook1013/FireController/internal/core"
 )
 
-func (s *Service) Register(mux *http.ServeMux) {
+func (s *Service) Register(mux apiroutes.Registrar) {
 	const base = "/api/v1/projects/{project_id}/reviews/adoption-obligations"
-	mux.HandleFunc("GET "+base, s.listHTTP)
-	mux.HandleFunc("POST "+base+"/preview", s.previewHTTP)
-	mux.HandleFunc("POST "+base+"/apply", s.applyHTTP)
-	mux.HandleFunc("GET "+base+"/{id}", s.detailHTTP)
-	mux.HandleFunc("POST "+base+"/{id}/resolve", s.resolveHTTP)
-	mux.HandleFunc("POST "+base+"/{id}/retarget", s.retargetHTTP)
+	apiroutes.Client(mux).HandleFunc("GET "+base, s.listHTTP)
+	apiroutes.Private(mux).HandleFunc("POST "+base+"/preview", s.previewHTTP)
+	apiroutes.Private(mux).HandleFunc("POST "+base+"/apply", s.applyHTTP)
+	apiroutes.Client(mux).HandleFunc("GET "+base+"/{id}", s.detailHTTP)
+	apiroutes.Client(mux).HandleFunc("POST "+base+"/{id}/resolve", s.resolveHTTP)
+	apiroutes.Client(mux).HandleFunc("POST "+base+"/{id}/retarget", s.retargetHTTP)
 }
-func (s *Service) scope(w http.ResponseWriter, r *http.Request, admin bool) (core.Scope, bool) {
+func (s *Service) scope(w http.ResponseWriter, r *http.Request, permission string) (core.Scope, bool) {
 	var scope core.Scope
 	var err error
-	if admin {
+	if permission == "admin" {
 		scope, err = s.store.AdminScope(r)
 		if err == nil {
-			err = administrative(scope)
+			err = requireImportWorker(scope)
 		}
 	} else {
-		scope, err = s.store.Scope(r, "read")
+		scope, err = s.store.Scope(r, permission)
 	}
 	if err == nil {
 		_, err = core.QueryKeys(r, "validation_failed")
@@ -37,7 +39,7 @@ func (s *Service) scope(w http.ResponseWriter, r *http.Request, admin bool) (cor
 	return scope, true
 }
 func (s *Service) previewHTTP(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.scope(w, r, true)
+	scope, ok := s.scope(w, r, "admin")
 	if !ok {
 		return
 	}
@@ -54,7 +56,7 @@ func (s *Service) previewHTTP(w http.ResponseWriter, r *http.Request) {
 	core.WriteJSON(w, 200, out)
 }
 func (s *Service) applyHTTP(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.scope(w, r, true)
+	scope, ok := s.scope(w, r, "admin")
 	if !ok {
 		return
 	}
@@ -102,7 +104,7 @@ func (s *Service) resolveHTTP(w http.ResponseWriter, r *http.Request) {
 	core.WriteJSON(w, 200, out)
 }
 func (s *Service) detailHTTP(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.scope(w, r, false)
+	scope, ok := s.scope(w, r, "read")
 	if !ok {
 		return
 	}
