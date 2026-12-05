@@ -299,13 +299,13 @@ func TestWorkerPresenceHeadersAuthorizationAndBrowserExclusion(t *testing.T) {
 
 func TestWorkerPresenceReadBoundsAndCurrentMembership(t *testing.T) {
 	s, reader := workerPresenceFixture(t)
-	for _, ids := range [][]string{nil, {}, {""}, {"worker"}, {" worker_" + strings.Repeat("a", 32)}, {"worker_" + strings.Repeat("A", 32)}, {presenceID(1), presenceID(1)}, make([]string, 101)} {
+	for _, ids := range [][]string{nil, {}, {""}, {"worker"}, {" worker_" + strings.Repeat("a", 32)}, {"worker_" + strings.Repeat("A", 32)}, {presenceID(1), presenceID(1)}} {
 		_, err := s.ReadWorkerPresence(context.Background(), reader, ids)
 		browserCoreCode(t, err, "validation_failed")
 	}
 	_, err := s.ReadWorkerPresence(context.Background(), reader, []string{presenceID(99)})
 	browserCoreCode(t, err, "not_found")
-	ids := make([]string, 100)
+	ids := make([]string, 101)
 	for i := range ids {
 		ids[i] = presenceID(i + 100)
 		if _, err = s.DB().Exec("INSERT INTO workers VALUES('project',?,?)", ids[i], fmt.Sprint(i)); err != nil {
@@ -313,7 +313,9 @@ func TestWorkerPresenceReadBoundsAndCurrentMembership(t *testing.T) {
 		}
 	}
 	before := presenceDurableHash(t, s)
-	v := presenceRead(t, s, reader, ids...)
+	_, err = s.ReadWorkerPresence(t.Context(), reader, ids)
+	browserCoreCode(t, err, "validation_failed")
+	v := presenceRead(t, s, reader, ids[:100]...)
 	if len(v.Items) != 100 || v.Items[99].WorkerID != ids[99] || before != presenceDurableHash(t, s) {
 		t.Fatal("maximum bound/read-only order")
 	}

@@ -59,8 +59,8 @@ func NewID(prefix string) string {
 // MaxResponseBytes is the service-owned ceiling for one encoded JSON response.
 // List endpoints keep their own smaller item and byte budgets; this ceiling
 // turns a runaway response into an explicit error instead of a body that
-// clients must guess a limit for. Browser clients use the same value as their
-// only response guard.
+// clients must guess the service limit for. Browser endpoint readers also
+// apply independent limits (1 MiB by default).
 const MaxResponseBytes = 16 << 20
 
 func WriteJSON(w http.ResponseWriter, status int, value any) {

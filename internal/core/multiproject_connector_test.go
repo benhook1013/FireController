@@ -146,11 +146,24 @@ func TestMultiProjectConnectorBindingsBoundedImmutableAndActive(t *testing.T) {
 	for _, statement := range []string{
 		`INSERT INTO connector_credentials VALUES('ordinary','project-00','worker')`, // No grant.
 		`INSERT INTO connector_credentials VALUES('ordinary','project-17','missing-worker')`,
-		`INSERT INTO connector_credentials VALUES('ordinary','','worker')`,
-		`INSERT INTO connector_credentials VALUES('ordinary','project-17','')`,
 	} {
 		if _, err := s.DB().Exec(statement); err == nil {
 			t.Fatalf("binding checks or foreign keys bypassed: %s", statement)
+		}
+	}
+	// Satisfy all foreign keys so a missing CHECK cannot masquerade as
+	// enforcement by an unrelated binding constraint.
+	multiConnectorExec(t, s, `INSERT INTO projects VALUES('','Empty project fixture',9001,'synthetic/empty-project')`)
+	multiConnectorExec(t, s, `INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('ordinary','',1,1)`)
+	multiConnectorExec(t, s, `INSERT INTO workers VALUES('','worker','Fixture parent'),('project-17','','Fixture empty worker')`)
+	for _, statement := range []string{
+		`INSERT INTO connector_credentials VALUES('ordinary','','worker')`,
+		`INSERT INTO connector_credentials VALUES('ordinary','project-17','')`,
+	} {
+		_, err := s.DB().Exec(statement)
+		var sqlite interface{ Code() int }
+		if !errors.As(err, &sqlite) || sqlite.Code() != 275 { // SQLITE_CONSTRAINT_CHECK
+			t.Fatalf("nonempty binding check was not the refusing constraint: %v", err)
 		}
 	}
 	// The public transaction helper still enforces worker activity for issuance.
