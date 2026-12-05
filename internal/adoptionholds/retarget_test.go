@@ -50,6 +50,12 @@ func TestRouteRetargetMovesOnlyReceiverRetainsSourceAndResolvesAtCurrentRevision
 	id := retargetRoute(t, f, []int64{2898, 3105}, []string{"target-pr:3105"})
 	source := retainedRetargetSource(t, f, id)
 	original := retargetDetail(t, f, id)
+	if target := m.OriginalRouteTarget(original.Original); target != 3105 {
+		t.Fatalf("assigned original receiver = %d, want 3105", target)
+	}
+	if held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", 3105); err != nil || !held {
+		t.Fatalf("original selected receiver was not held: held=%v err=%v", held, err)
+	}
 	path := base + "/" + id + "/retarget"
 	first := f.call("POST", path, f.token, "worker_one", "move-route", retargetInput(1, 3341))
 	receipt := decode[m.RetargetReceipt](t, first, 200)

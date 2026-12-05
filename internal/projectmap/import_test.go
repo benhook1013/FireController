@@ -266,6 +266,26 @@ func TestMapImportPreviewConservationNormalizationAndBinding(t *testing.T) {
 	wrong.Source.RepositoryID = 2
 	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", wrong), 400)
 }
+func requireNewNoOpImportReceipt(t *testing.T, f *fixture, before, after map[string]string, preview projectmap.ImportPreview, key string, noOp projectmap.ImportReceipt) {
+	t.Helper()
+	var beforeReceipts, afterReceipts []json.RawMessage
+	if err := json.Unmarshal([]byte(before["receipts"]), &beforeReceipts); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(after["receipts"]), &afterReceipts); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterReceipts) != len(beforeReceipts)+1 || !reflect.DeepEqual(beforeReceipts, afterReceipts[:len(beforeReceipts)]) {
+		t.Fatal("a new-key no-op should append exactly one receipt")
+	}
+	if replay := f.applyImport(preview, key); !reflect.DeepEqual(replay, noOp) {
+		t.Fatal("a same-key replay did not return the original receipt")
+	}
+	if !reflect.DeepEqual(after, f.importState()) {
+		t.Fatal("a same-key replay changed persisted state")
+	}
+}
+
 func TestMapImportStableMappingProvenanceOmissionReplayAndHistory(t *testing.T) {
 	f := setup(t)
 	doc := importDocument()
@@ -295,6 +315,7 @@ func TestMapImportStableMappingProvenanceOmissionReplayAndHistory(t *testing.T) 
 		t.Fatal(noOp)
 	}
 	after := f.importState()
+	requireNewNoOpImportReceipt(t, f, before, after, repeat, "new-key-same-import", noOp)
 	delete(before, "receipts")
 	delete(after, "receipts")
 	if !reflect.DeepEqual(before, after) {
@@ -521,22 +542,7 @@ func TestMapImportLatestUpdatedDocumentNewKeyIsNarrowNoOp(t *testing.T) {
 		t.Fatal(noOp)
 	}
 	after := f.importState()
-	var beforeReceipts, afterReceipts []json.RawMessage
-	if err := json.Unmarshal([]byte(before["receipts"]), &beforeReceipts); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal([]byte(after["receipts"]), &afterReceipts); err != nil {
-		t.Fatal(err)
-	}
-	if len(afterReceipts) != len(beforeReceipts)+1 || !reflect.DeepEqual(beforeReceipts, afterReceipts[:len(beforeReceipts)]) {
-		t.Fatal("a new-key no-op should append exactly one receipt")
-	}
-	if replay := f.applyImport(repeated, "new-key-exact-update"); !reflect.DeepEqual(replay, noOp) {
-		t.Fatal("a same-key replay did not return the original receipt")
-	}
-	if !reflect.DeepEqual(after, f.importState()) {
-		t.Fatal("a same-key replay changed persisted state")
-	}
+	requireNewNoOpImportReceipt(t, f, before, after, repeated, "new-key-exact-update", noOp)
 	delete(before, "receipts")
 	delete(after, "receipts")
 	if !reflect.DeepEqual(before, after) {
