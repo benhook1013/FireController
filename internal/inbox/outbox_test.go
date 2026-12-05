@@ -785,10 +785,10 @@ func TestPreparedMessageNativeReadsAndMonotoneReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := preparedMessageTx(t, f, func(tx *sql.Tx) error {
-		if err := inbox.InsertPreparedMessage(t.Context(), tx, f.a, "imported-root", "imported-conversation", "", root); err != nil {
+		if err := inbox.InsertPreparedMessage(t.Context(), tx, f.a, "1", "imported-conversation", "", root); err != nil {
 			return err
 		}
-		if err := inbox.InsertPreparedMessage(t.Context(), tx, f.a, "imported-reply", "imported-conversation", "imported-root", reply); err != nil {
+		if err := inbox.InsertPreparedMessage(t.Context(), tx, f.a, "imported-reply", "imported-conversation", "1", reply); err != nil {
 			return err
 		}
 		return inbox.InsertPreparedMessage(t.Context(), tx, f.a, "imported-handled", "handled-conversation", "", acknowledged)
@@ -806,9 +806,19 @@ func TestPreparedMessageNativeReadsAndMonotoneReceipts(t *testing.T) {
 	if eventsAfter != eventsBefore || receiptsAfter != receiptsBefore {
 		t.Fatal("historical import replayed send/handling or receipt")
 	}
+	// A valid short historical ID remains deliverable and can be backed up
+	// even without a native message.sent event.
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 7); err != nil {
+		t.Fatal("snapshot rejected an eventless imported message:", err)
+	}
+	var delivery map[string]any
+	decode(t, f.request("GET", f.path(f.a, "messages/1/delivery"), f.clientA, f.recipient, "", nil), 200, &delivery)
+	if delivery["id"] != "1" {
+		t.Fatal("delivery changed the imported message ID")
+	}
 	var unread page
 	decode(t, f.request("GET", f.path(f.a, "inbox/"+f.recipient)+"?unread=true", f.clientA, f.recipient, "", nil), 200, &unread)
-	if len(unread.Items) != 1 || unread.Items[0].ID != "imported-root" || !unread.Items[0].PreviewTruncated || unread.Items[0].Seen || unread.Items[0].Acknowledged {
+	if len(unread.Items) != 1 || unread.Items[0].ID != "1" || !unread.Items[0].PreviewTruncated || unread.Items[0].Seen || unread.Items[0].Acknowledged {
 		t.Fatal("pending import not discoverable through native inbox")
 	}
 	var conversation struct {
@@ -820,18 +830,18 @@ func TestPreparedMessageNativeReadsAndMonotoneReceipts(t *testing.T) {
 		} `json:"items"`
 	}
 	decode(t, f.request("GET", f.path(f.a, "conversations/imported-conversation"), f.clientA, f.recipient, "", nil), 200, &conversation)
-	if conversation.Root != "imported-root" || len(conversation.Items) != 2 || conversation.Items[0].Body != root.Body || conversation.Items[0].Created != root.CreatedAt || conversation.Items[1].Parent != "imported-root" || conversation.Items[1].Created != reply.CreatedAt {
+	if conversation.Root != "1" || len(conversation.Items) != 2 || conversation.Items[0].Body != root.Body || conversation.Items[0].Created != root.CreatedAt || conversation.Items[1].Parent != "1" || conversation.Items[1].Created != reply.CreatedAt {
 		t.Fatal("native read lost literal body/time/graph")
 	}
-	preparedMessageValidate(t, f, "imported-root", "imported-conversation", "", root)
-	preparedMessageValidate(t, f, "imported-reply", "imported-conversation", "imported-root", reply)
+	preparedMessageValidate(t, f, "1", "imported-conversation", "", root)
+	preparedMessageValidate(t, f, "imported-reply", "imported-conversation", "1", reply)
 	preparedMessageValidate(t, f, "imported-handled", "handled-conversation", "", acknowledged)
-	f.transition(f.a, f.clientA, f.recipient, "imported-root", "seen", "")
-	preparedMessageValidate(t, f, "imported-root", "imported-conversation", "", root)
-	f.transition(f.a, f.clientA, f.recipient, "imported-root", "ack", "")
-	preparedMessageValidate(t, f, "imported-root", "imported-conversation", "", root)
+	f.transition(f.a, f.clientA, f.recipient, "1", "seen", "")
+	preparedMessageValidate(t, f, "1", "imported-conversation", "", root)
+	f.transition(f.a, f.clientA, f.recipient, "1", "ack", "")
+	preparedMessageValidate(t, f, "1", "imported-conversation", "", root)
 	f.transition(f.a, f.clientA, f.sender, "imported-reply", "ack", "")
-	preparedMessageValidate(t, f, "imported-reply", "imported-conversation", "imported-root", reply)
+	preparedMessageValidate(t, f, "imported-reply", "imported-conversation", "1", reply)
 	before := preparedMessageCounts(t, f)
 	f.transition(f.a, f.clientA, f.recipient, "imported-handled", "ack", "")
 	preparedMessageValidate(t, f, "imported-handled", "handled-conversation", "", acknowledged)

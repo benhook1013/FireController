@@ -138,7 +138,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	if err := q.QueryRowContext(ctx, query).Scan(&bad); err != nil || bad {
 		return invalid()
 	}
-	if err := validateRetainedMessageBodies(ctx, q); err != nil {
+	if err := validateRetainedMessages(ctx, q); err != nil {
 		return invalid()
 	}
 	if version >= 2 {
@@ -197,8 +197,9 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	return nil
 }
 
-func validateRetainedMessageBodies(ctx context.Context, q queryer) error {
-	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN typeof(body)='text' AND length(CAST(body AS BLOB))<=? THEN body END,
+func validateRetainedMessages(ctx context.Context, q queryer) error {
+	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=256 THEN id END,
+		CASE WHEN typeof(body)='text' AND length(CAST(body AS BLOB))<=? THEN body END,
 		CASE WHEN typeof(created_at)='text' AND length(CAST(created_at AS BLOB))<=64 THEN created_at END
 		FROM inbox_messages`, MaxBodyBytes)
 	if err != nil {
@@ -206,12 +207,14 @@ func validateRetainedMessageBodies(ctx context.Context, q queryer) error {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var body, createdAt sql.NullString
-		if err := rows.Scan(&body, &createdAt); err != nil {
+		var id, body, createdAt sql.NullString
+		if err := rows.Scan(&id, &body, &createdAt); err != nil {
 			return err
 		}
 		_, validTime := preparedMessageTime(createdAt.String)
-		if !body.Valid || !validStoredBody(body.String) || !createdAt.Valid || !validTime {
+		// Delivery reads the ID even for an eventless imported message.
+		if !id.Valid || !cleanID(id.String) || !utf8.ValidString(id.String) ||
+			!body.Valid || !validStoredBody(body.String) || !createdAt.Valid || !validTime {
 			return strictjson.ErrSyntax
 		}
 	}
@@ -301,7 +304,7 @@ func validateOutboxProjection(ctx context.Context, q queryer) error {
 // Read one row at a time, including recipient-less legacy audit records;
 // these need not have replay fields but still require unambiguous JSON.
 func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
-	rows, err := q.QueryContext(ctx, `SELECT event_type,typeof(revision)='integer' AND revision>0,CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 THEN payload_json END,
+	rows, err := q.QueryContext(ctx, `SELECT event_type,typeof(revision)='integer' AND revision>0,typeof(sequence)='integer' AND sequence>0,CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 THEN payload_json END,
  CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 AND json_valid(payload_json) THEN json_extract(payload_json,'$.recipient_worker_id') IS NOT NULL ELSE 0 END,
  CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id ELSE '' END,
  CASE WHEN length(CAST(resource_id AS BLOB))<=128 THEN resource_id ELSE '' END,
@@ -314,8 +317,8 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 	defer rows.Close()
 	for rows.Next() {
 		var eventType, payload, actor, resource, timestamp string
-		var revisionValid, replayable, sqliteTimestamp bool
-		if err := rows.Scan(&eventType, &revisionValid, &payload, &replayable, &actor, &resource, &timestamp, &sqliteTimestamp); err != nil {
+		var revisionValid, sequenceValid, replayable, sqliteTimestamp bool
+		if err := rows.Scan(&eventType, &revisionValid, &sequenceValid, &payload, &replayable, &actor, &resource, &timestamp, &sqliteTimestamp); err != nil {
 			return err
 		}
 		object := strings.TrimSpace(payload)
@@ -347,7 +350,7 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 		if replayable {
 			// Replay expiration uses SQLite's julianday; a valid Go
 			// timestamp alone does not guarantee SQL can expire the event.
-			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || !sqliteTimestamp || !validReplayActor(actor) || !validReplayActor(resource) {
+			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || !sequenceValid || !sqliteTimestamp || !validReplayActor(actor) || !validReplayActor(resource) {
 				return strictjson.ErrSyntax
 			}
 		}

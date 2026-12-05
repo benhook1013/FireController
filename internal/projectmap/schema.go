@@ -196,7 +196,13 @@ func mapSchemaDefinitionMatches(ctx context.Context, q mapSchemaReader, name, ki
 	if err != nil {
 		return false, err
 	}
-	return ddl.Valid && normalizeMapSchemaSQL(ddl.String) == normalizeMapSchemaSQL(expected), nil
+	return ddl.Valid && SchemaDefinitionsMatch(ddl.String, expected), nil
+}
+
+// SchemaDefinitionsMatch is the Project Map startup and backup rule for
+// definitions that allow equivalent SQLite ASCII whitespace formatting.
+func SchemaDefinitionsMatch(stored, expected string) bool {
+	return normalizeMapSchemaSQL(stored) == normalizeMapSchemaSQL(expected)
 }
 
 // Collapse SQLite's ASCII whitespace outside quoted tokens only. Unicode

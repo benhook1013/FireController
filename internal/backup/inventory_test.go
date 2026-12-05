@@ -1042,6 +1042,48 @@ func TestProjectMapBackupApprovalRevisionIndexCompatibility(t *testing.T) {
 	}
 }
 
+func TestProjectMapBackupMatchesStartupDDLCompatibility(t *testing.T) {
+	ctx := t.Context()
+	f, _, _ := mapRestoreFixture(t)
+	proof := strings.Replace(projectmap.ImportSourceProofSchemaSQL(), "project_id TEXT", "project_id   \t TEXT", 1)
+	index := strings.Replace(projectmap.ImportApprovalRevisionIndexSchemaSQL(), " ON ", "  \t ON   ", 1)
+	rebuildProof := func(ddl string) string {
+		return `CREATE TEMP TABLE retained_map_proofs AS SELECT * FROM project_map_import_source_proofs;
+			DROP TABLE project_map_import_source_proofs; ` + ddl + `
+			INSERT INTO project_map_import_source_proofs SELECT * FROM retained_map_proofs;
+			DROP TABLE retained_map_proofs;`
+	}
+	if _, err := f.store.DB().ExecContext(ctx, rebuildProof(proof)+
+		` DROP INDEX project_map_approval_source_revision; `+index); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal("whitespace-only definitions refused at startup", err)
+	}
+	bundle := restoreBundle(t, f)
+	before := restoreTree(t, bundle.Path)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("backup refused definitions accepted at startup", err)
+	}
+	if _, err := Restore(ctx, bundle.Path, filepath.Join(t.TempDir(), "restored")); err != nil {
+		t.Fatal("compatible v9 backup did not restore", err)
+	}
+	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+		t.Fatal("inspection or restore rewrote an immutable bundle")
+	}
+
+	changed := strings.Replace(proof, "CHECK(revision>=1)", "CHECK(revision>=0)", 1)
+	if _, err := f.store.DB().ExecContext(ctx, rebuildProof(changed)); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(ctx, f.store); err == nil {
+		t.Fatal("startup accepted a changed source proof constraint")
+	}
+	mutateBundleSQL(t, bundle.Path, rebuildProof(changed))
+	_, err := Inspect(ctx, bundle.Path)
+	backupCode(t, err, "backup_invalid")
+}
+
 func TestActiveWorkerDisplayBackupValidatesExactProjection(t *testing.T) {
 	ctx := t.Context()
 	f := newRestoreFixture(t)
