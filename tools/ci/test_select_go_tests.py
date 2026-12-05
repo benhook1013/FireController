@@ -122,7 +122,7 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(len(actual), len(set(actual)))
         self.assertEqual(set(actual), set(SELECT.shards()))
         jobs = set(re.findall(r"^  ([\w-]+):$", workflow.split("\njobs:\n", 1)[1], re.MULTILINE))
-        self.assertEqual(jobs, {"static", "linux", "qualification", "native-smoke", "validate"})
+        self.assertEqual(jobs, {"changes", "static", "linux", "qualification", "native-smoke", "validate"})
         gate = workflow.split("\n  validate:\n", 1)[1]
         needs = re.search(r"^    needs: \[([^\]]+)\]$", gate, re.MULTILINE)
         self.assertIsNotNone(needs)
@@ -147,7 +147,12 @@ class SelectionTests(unittest.TestCase):
         self.assertIn("GO_TEST_RUN ?= .", makefile)
         self.assertNotIn("-skip", makefile)
         self.assertNotIn("cache: true", workflow)
-        self.assertNotIn("permissions:", workflow.split("\njobs:\n", 1)[1])
+        # Only the selector reads earlier Actions runs, and only that.
+        body = workflow.split("\njobs:\n", 1)[1]
+        selector, checks = body.split("\n  static:\n", 1)
+        self.assertEqual(selector.count("permissions:"), 1)
+        self.assertIn("    permissions:\n      contents: read\n      actions: read\n    outputs:", selector)
+        self.assertNotIn("permissions:", checks)
         self.assertNotIn("website_only", workflow)
         self.assertNotIn("secrets.", workflow)
 
@@ -155,11 +160,11 @@ class SelectionTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/ci.yml").read_text()
         gate = workflow.split("\n  validate:\n", 1)[1]
         script = gate.split("        run: |\n", 1)[1]
-        env = dict(STATIC_RESULT="success", LINUX_RESULT="success", QUALIFICATION_RESULT="success", NATIVE_RESULT="success")
+        env = dict(CHANGES_RESULT="success", STATIC_RESULT="success", LINUX_RESULT="success", QUALIFICATION_RESULT="success", NATIVE_RESULT="success", DOCS_ONLY="false")
         def accepted(values):
             return subprocess.run(["bash", "-e", "-c", script], env=values, capture_output=True).returncode == 0
         self.assertTrue(accepted(env))
-        for family in env:
+        for family in [name for name in env if name.endswith("_RESULT")]:
             for outcome in ["failure", "cancelled", "skipped", "", "timed_out", "neutral"]:
                 with self.subTest(family=family, outcome=outcome):
                     self.assertFalse(accepted(env | {family: outcome}))

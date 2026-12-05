@@ -1,0 +1,171 @@
+import importlib.util
+import os
+import re
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+SCRIPT = Path(__file__).resolve().with_name("development-checks.py")
+SPEC = importlib.util.spec_from_file_location("development_checks", SCRIPT)
+SELECT = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(SELECT)
+
+
+class DevelopmentChecksTests(unittest.TestCase):
+    def test_only_website_paths_can_reuse_backend_checks(self):
+        self.assertTrue(SELECT.website_only([
+            "webapp/src/styles.css", "internal/webui/assets/index.html", "docs/browser-experience.md",
+        ]))
+        for paths in [[], [""], ["cmd/fcd/main.go"], ["internal/webui/server.go"],
+                      [".github/workflows/ci.yml"], ["Dockerfile"], ["go.mod"],
+                      ["webapp/src/styles.css", "internal/reviews/service.go"]]:
+            with self.subTest(paths=paths):
+                self.assertFalse(SELECT.website_only(paths))
+
+    def test_actual_git_diff_includes_deleted_backend_side_of_a_rename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
+
+            git("init", "-q")
+            git("config", "user.name", "CI fixture")
+            git("config", "user.email", "ci@example.invalid")
+            root = Path(directory)
+            (root / "backend.go").write_text("package backend\n")
+            (root / "webapp").mkdir()
+            (root / "webapp/style.css").write_text("body{}\n")
+            git("add", ".")
+            git("commit", "-qm", "qualified")
+            base = git("rev-parse", "HEAD")
+            (root / "webapp/style.css").write_text("body{color:red}\n")
+            git("commit", "-qam", "website")
+            website = git("rev-parse", "HEAD")
+            result = subprocess.run(["python3", str(SCRIPT), "--base", base, "--head", website], cwd=root, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, "website_only=true\ndocs_only=false\n")
+            git("mv", "backend.go", "webapp/moved.go")
+            git("commit", "-qm", "backend rename")
+            head = git("rev-parse", "HEAD")
+            for baseline in [base, "", "0" * 40, "bad"]:
+                result = subprocess.run(["python3", str(SCRIPT), "--base", baseline, "--head", head], cwd=root, capture_output=True, text=True, check=True)
+                self.assertEqual(result.stdout, "website_only=false\ndocs_only=false\n")
+
+    def test_only_added_or_modified_documentation_is_docs_only(self):
+        for changes in [[("M", "README.md")], [("A", "docs/new-guide.md")], [("M", "docs/records/mcp.md")],
+                        [("M", ".github/pull_request_template.md")], [("M", ".github/ISSUE_TEMPLATE/bug-report.md")],
+                        [("M", "AGENTS.md"), ("A", "docs/x/y.md")]]:
+            with self.subTest(changes=changes):
+                self.assertTrue(SELECT.docs_only(changes))
+        for changes in [[], [("D", "docs/guide.md")], [("M", "docs/mcp.md")], [("M", "skills/firecontroller-use/SKILL.md")],
+                        [("M", "skills/firecontroller-use/references/coordination.md")], [("M", "tools/ci/README.md")],
+                        [("M", "webapp/README.md")], [("M", "internal/x/notes.md")], [("M", "docs/diagram.svg")],
+                        [("M", "docs/guide.md.go")], [("M", "README.md"), ("M", "cmd/fc/main.go")],
+                        [("M", ".github/workflows/ci.yml")], [("M", "Makefile")], [("M", "LICENSE")],
+                        [("T", "README.md")], [("C", "README.md")], [("", "README.md")]]:
+            with self.subTest(changes=changes):
+                self.assertFalse(SELECT.docs_only(changes))
+
+    def test_every_markdown_file_code_reads_is_excluded_from_docs_only(self):
+        """Scan tracked non-Markdown files for relative Markdown reads and embeds."""
+        root = SCRIPT.parents[2]
+        tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).decode().split("\0")
+        # Markdown links inside fixtures, "](../x.md)", are text rather than reads.
+        relative = re.compile(r"""(?<![(])((?:\.\./)+[\w./-]*\.md)\b""")
+        literal = re.compile(r'"([^"\\]*)"')
+        names = set(tracked)
+        found, offenders = set(), set()
+        for name in tracked:
+            if not name or name.endswith(".md") or "node_modules/" in name or name.endswith("package-lock.json"):
+                continue
+            try:
+                text = (root / name).read_text(encoding="utf-8")
+            except (UnicodeDecodeError, IsADirectoryError, FileNotFoundError):
+                continue
+            here = os.path.dirname(name)
+            for line in text.splitlines():
+                targets = relative.findall(line)
+                if "Join(" in line and ".md\"" in line:
+                    targets.append(os.path.join(*literal.findall(line)))
+                if line.lstrip().startswith("//go:embed"):
+                    targets += [t for t in line.split()[1:] if t.endswith(".md")]
+                for target in targets:
+                    path = os.path.normpath(os.path.join(here, target))
+                    if path in names and SELECT.DOCS_PATH.fullmatch(path):
+                        found.add(path)
+                        if SELECT.docs_eligible(path):
+                            offenders.add((name, path))
+        self.assertEqual(offenders, set(), "add these to CODE_READ_DOCS")
+        # The scan itself still sees the known reads, so it has not gone blind.
+        self.assertTrue(SELECT.CODE_READ_DOCS <= found, found)
+
+    def test_actual_git_diff_selects_docs_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
+
+            def select(base, head, *flags):
+                return subprocess.run(["python3", str(SCRIPT), "--base", base, "--head", head, *flags],
+                                      cwd=directory, capture_output=True, text=True, check=True).stdout
+
+            git("init", "-q")
+            git("config", "user.name", "CI fixture")
+            git("config", "user.email", "ci@example.invalid")
+            root = Path(directory)
+            (root / "docs").mkdir()
+            (root / "main.go").write_text("package main\n")
+            (root / "README.md").write_text("# A\n")
+            (root / "docs/guide.md").write_text("# Guide\n")
+            git("add", ".")
+            git("commit", "-qm", "qualified")
+            base = git("rev-parse", "HEAD")
+            (root / "README.md").write_text("# B\n")
+            (root / "docs/new.md").write_text("# New\n")
+            git("add", ".")
+            git("commit", "-qm", "docs")
+            docs = git("rev-parse", "HEAD")
+            self.assertEqual(select(base, docs), "website_only=false\ndocs_only=true\n")
+            self.assertEqual(select(base, docs, "--no-website"), "website_only=false\ndocs_only=true\n")
+            self.assertEqual(select(base, base), "website_only=false\ndocs_only=false\n")
+            git("mv", "main.go", "docs/main.md")
+            git("commit", "-qm", "code renamed into docs")
+            renamed = git("rev-parse", "HEAD")
+            git("rm", "-q", "docs/guide.md")
+            git("commit", "-qm", "docs deleted")
+            deleted = git("rev-parse", "HEAD")
+            for head in (renamed, deleted):
+                for baseline in (base, docs):
+                    self.assertEqual(select(baseline, head), "website_only=false\ndocs_only=false\n")
+            for baseline in ("", "0" * 40, "bad"):
+                self.assertEqual(select(baseline, docs), "website_only=false\ndocs_only=false\n")
+
+    def gate(self):
+        workflow = (SCRIPT.parents[2] / ".github/workflows/ci.yml").read_text()
+        gate = workflow.split("\n  validate:\n", 1)[1]
+        self.assertIn("    if: ${{ always() }}", gate)
+        self.assertIn("    needs: [changes, static, linux, qualification, native-smoke]", gate)
+        self.assertNotIn("continue-on-error", gate)
+        return gate.split("        run: |\n", 1)[1]
+
+    def test_validation_accepts_skipped_tests_only_for_documentation(self):
+        script = self.gate()
+        full = dict(CHANGES_RESULT="success", STATIC_RESULT="success", LINUX_RESULT="success",
+                    QUALIFICATION_RESULT="success", NATIVE_RESULT="success", DOCS_ONLY="false")
+        skipped = dict(LINUX_RESULT="skipped", QUALIFICATION_RESULT="skipped", NATIVE_RESULT="skipped")
+
+        def accepted(env):
+            return subprocess.run(["bash", "-e", "-c", script], env=env).returncode == 0
+
+        self.assertTrue(accepted(full))
+        self.assertTrue(accepted(full | skipped | dict(DOCS_ONLY="true")))
+        self.assertFalse(accepted(full | skipped))
+        self.assertFalse(accepted(full | skipped | dict(DOCS_ONLY="")))
+        for docs in ("false", "true"):
+            env = full | dict(DOCS_ONLY=docs) | (skipped if docs == "true" else {})
+            for family in ("CHANGES_RESULT", "STATIC_RESULT", "LINUX_RESULT", "QUALIFICATION_RESULT", "NATIVE_RESULT"):
+                for status in ("failure", "cancelled", "skipped", "", "unknown", "success"):
+                    with self.subTest(docs=docs, family=family, status=status):
+                        self.assertEqual(accepted(env | {family: status}), status == env[family])
+
+if __name__ == "__main__":
+    unittest.main()
