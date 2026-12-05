@@ -244,6 +244,29 @@ func TestEvidenceHTTPAuthorizationInstanceAndReadOnlyCookie(t *testing.T) {
 				}
 				evidenceHTTPRequire(t, w, x.status, code)
 			}
+			if !tc.approval {
+				probe := func(c *http.Cookie) error {
+					r := httptest.NewRequest("POST", "http://localhost/api/v1/projects/"+attemptProject+"/messages", nil)
+					r.SetPathValue("project_id", attemptProject)
+					r.Header.Set("X-FC-Browser-Session", id)
+					r.Header.Set("X-FC-Instance", f.store.InstanceID())
+					r.Header.Set("Origin", "http://localhost")
+					r.AddCookie(c)
+					_, err := f.store.Scope(r, "write")
+					return err
+				}
+				var denied *core.Error
+				if err := probe(cookie); !errors.As(err, &denied) || denied.Code != "forbidden" {
+					t.Fatalf("read ceiling not enforced on the ordinary write route: %v", err)
+				}
+				_, writable, err := f.store.CreateBrowserSessionWithOptions(login, id, true, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := probe(writable); err != nil {
+					t.Fatalf("approved cookie could not authorize the ordinary write route: %v", err)
+				}
+			}
 			if adjudicationState(t, f, a) != before {
 				t.Fatal("denied requests or cookie reads changed state")
 			}

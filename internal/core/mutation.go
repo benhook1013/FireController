@@ -72,7 +72,11 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	if !time.Now().Before(admissionDeadline) {
 		return nil, normalize(context.DeadlineExceeded)
 	}
-	ctx, cancel := context.WithTimeout(parent, writeTimeout)
+	workDeadline := time.Now().Add(writeTimeout)
+	if deadline, ok := parent.Deadline(); ok && deadline.Before(workDeadline) {
+		workDeadline = deadline
+	}
+	ctx, cancel := context.WithDeadline(mutationDeadlineParent{parent}, workDeadline)
 	defer cancel()
 	changes := &eventChanges{topics: make(map[messageTopic]struct{})}
 	ctx = context.WithValue(ctx, eventChangesKey{}, changes)
@@ -126,6 +130,12 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	s.notifyEvents(changes)
 	return encoded, nil
 }
+
+// Present cancellation and values unchanged, but let the transaction own its
+// timer even when the caller advertises a deadline without signaling it yet.
+type mutationDeadlineParent struct{ context.Context }
+
+func (mutationDeadlineParent) Deadline() (time.Time, bool) { return time.Time{}, false }
 
 // The timer callback may not have published cancellation when admission wins.
 func mutationDeadlineError(ctx context.Context, now time.Time) error {

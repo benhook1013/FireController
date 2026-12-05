@@ -138,7 +138,10 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 		p.mu.Unlock()
 		return nil
 	}
-	if len(p.registrations) >= workerContactRegistrationLimit || needsEntry && len(p.entries) >= workerContactLimit {
+	// At the per-principal key limit only that principal can make room
+	// for an entry. The global registration limit still needs a global sweep.
+	if len(p.registrations) >= workerContactRegistrationLimit ||
+		needsEntry && len(p.entries) >= workerContactLimit && len(p.entriesByPrincipal[key.principal]) < workerContactPrincipalLimit {
 		sweep(p.registrations)
 	}
 	if ctx.Err() != nil {

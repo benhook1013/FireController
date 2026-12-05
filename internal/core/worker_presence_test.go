@@ -361,6 +361,46 @@ func TestWorkerPresenceQuietStreamHeartbeatAndRevocation(t *testing.T) {
 	presenceEventually(t, func() bool { return presenceAttached(s) == 0 })
 }
 
+func TestWorkerPresenceStreamRecoversAfterCleanupPressure(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	s.workerContact.cleanupSlots = make(chan struct{}, 1)
+	occupiedCtx, free := context.WithCancel(t.Context())
+	defer free()
+	other := reader
+	other.WorkerID, other.clientSession = presenceID(2), strings.Repeat("a", 32)
+	if s.observeWorkerContact(occupiedCtx, other) == nil {
+		t.Fatal("fixture did not occupy the only callback slot")
+	}
+	streamCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	scope, err := s.ScopeWithLifetime(presenceRequest(streamCtx, presenceID(1), strings.Repeat("b", 32)), "read", streamCtx)
+	if err != nil || scope.workerContact != nil {
+		t.Fatalf("stream authorization should succeed while tracking declines admission: %v", err)
+	}
+	initial := presenceRead(t, s, reader, presenceID(1))
+	if initial.Complete || initial.Items[0].Attached {
+		t.Fatal("tracking refusal was not visible")
+	}
+	free()
+	presenceEventually(t, func() bool { return len(s.workerContact.cleanupSlots) == 0 })
+	heartbeats := 0
+	err = s.streamMessageEvents(streamCtx, scope, s.Cursor(scope, messageFeed+scope.WorkerID, "0"), 1, func(EventPage) error { return nil }, func() error {
+		heartbeats++
+		if heartbeats == 2 {
+			recovered := presenceRead(t, s, reader, presenceID(1))
+			if recovered.Complete || !recovered.Items[0].Attached || recovered.Items[0].LastSeenAt == nil {
+				t.Error("live stream did not recover on the same connection or erased history")
+			}
+			cancel()
+		}
+		return nil
+	}, 5*time.Millisecond)
+	if !errors.Is(err, context.Canceled) || heartbeats != 2 {
+		t.Fatalf("unexpected heartbeat outcome: %v, count=%d", err, heartbeats)
+	}
+	presenceEventually(t, func() bool { return len(s.workerContact.cleanupSlots) == 0 })
+}
+
 func completedPresenceContact(t *testing.T, s *Store, project, worker string, client int) (workerContactKey, time.Time) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())

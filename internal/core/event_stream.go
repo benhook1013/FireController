@@ -45,6 +45,15 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 		return err
 	}
 	defer release()
+	observeContact := func() {
+		if scope.workerContact == nil {
+			// A successful authorized transport contact can recover admission
+			// after temporary pressure without erasing the coverage gap.
+			scope.workerContact = s.observeWorkerContact(ctx, scope)
+			return
+		}
+		s.touchWorkerContact(scope)
+	}
 	heartbeats := time.NewTicker(heartbeatInterval)
 	defer heartbeats.Stop()
 	initial := true
@@ -70,7 +79,7 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 			// A busy stream may deliver pages without waiting for a heartbeat.
 			// Count successful non-empty deliveries, never attempted ones.
 			if page.count > 0 {
-				s.touchWorkerContact(scope)
+				observeContact()
 			}
 		}
 		initial = false
@@ -92,7 +101,7 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 				if err = heartbeat(); err != nil {
 					return err
 				}
-				s.touchWorkerContact(scope)
+				observeContact()
 			}
 		}
 	read:

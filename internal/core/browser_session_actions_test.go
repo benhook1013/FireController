@@ -86,7 +86,7 @@ func TestBrowserSessionWriteScopeReauthorizesInsideMutationAndReplay(t *testing.
 func TestBrowserSessionOldCookieCannotGainWriteCapability(t *testing.T) {
 	s, _, _ := streamFixture(t)
 	id, original := browserCoreSession(t, s)
-	if _, err := s.DB().Exec(`UPDATE grants SET can_write=1 WHERE credential_id='credential'`); err != nil {
+	if _, err := s.DB().Exec(`UPDATE grants SET can_write=0 WHERE credential_id='credential'`); err != nil {
 		t.Fatal(err)
 	}
 	var claims browserSessionClaims
@@ -100,6 +100,9 @@ func TestBrowserSessionOldCookieCannotGainWriteCapability(t *testing.T) {
 	cookie.Value, err = s.browserSessionCodec().Encode(cookie.Name, old)
 	if err != nil {
 		t.Fatal("encode fixture")
+	}
+	if _, err := s.DB().Exec(`UPDATE grants SET can_write=1 WHERE credential_id='credential'`); err != nil {
+		t.Fatal(err)
 	}
 	read := browserCoreRequest(s, id, &cookie)
 	read.URL.Path += "/browser-session"
