@@ -176,6 +176,74 @@ func TestAdministrationRejectsIncompatibleUnstampedGrantsBeforeMigration(t *test
 	}
 }
 
+func TestProjectManagementMigrationChecksActualGrantsDefinitionBeforeCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		fits bool
+	}{
+		{"space for column", 16000, true},
+		{"no space for column", 16384, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := filepath.Join(t.TempDir(), "private")
+			s, err := Open(ctx, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			legacy := strings.Replace(projectLegacyGrantsTable, "credential_id TEXT", "credential_id "+strings.Repeat(" ", tc.size-len(projectLegacyGrantsTable))+"TEXT", 1)
+			for _, statement := range []string{
+				`INSERT INTO projects VALUES('one','One',1,'owner/one')`,
+				`INSERT INTO credentials VALUES('writer','principal-writer','` + tokenHash("synthetic-writer") + `',0,0)`,
+				`DROP TABLE grants`, legacy,
+				`INSERT INTO grants VALUES('writer','one',1,1)`,
+				`DELETE FROM metadata WHERE key='schema:project_management'`,
+			} {
+				if _, err := s.DB().ExecContext(ctx, statement); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var before string
+			if err := s.DB().QueryRowContext(ctx, boundedProjectGrantsDefinition).Scan(&before); err != nil ||
+				len(before) != tc.size || !ProjectGrantsDefinitionMatches(before, false) {
+				t.Fatalf("fixture normalization or retained size differs: bytes=%d, err=%v", len(before), err)
+			}
+			err = s.ensureProjectManagement(ctx)
+			if tc.fits {
+				if err != nil {
+					t.Fatal(err)
+				}
+				var manage int
+				if err := s.DB().QueryRowContext(ctx, `SELECT can_manage FROM grants WHERE credential_id='writer'`).Scan(&manage); err != nil || manage != 0 {
+					t.Fatalf("existing writer did not retain default management grant: manage=%d, err=%v", manage, err)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				reopened, err := Open(ctx, dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reopened.Close()
+				return
+			}
+			browserCoreCode(t, err, "schema_invalid")
+			var after string
+			var stamped bool
+			var count int
+			if err := s.DB().QueryRowContext(ctx, `SELECT
+				(SELECT sql FROM sqlite_schema WHERE name='grants' AND type='table'),
+				EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_management'),
+				(SELECT count(*) FROM grants WHERE credential_id='writer' AND can_read=1 AND can_write=1)`).Scan(&after, &stamped, &count); err != nil ||
+				after != before || stamped || count != 1 {
+				t.Fatalf("refusal changed the schema, version, or existing grant: stamp=%v, rows=%d, err=%v", stamped, count, err)
+			}
+		})
+	}
+}
+
 func TestCurrentAdministrationMigrationStillChecksCompanionVersion(t *testing.T) {
 	for _, target := range []string{"project_management", "worker_retirements"} {
 		t.Run(target, func(t *testing.T) {

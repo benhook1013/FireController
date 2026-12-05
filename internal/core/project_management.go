@@ -8,6 +8,12 @@ import (
 	"strings"
 )
 
+// Keep the bounded SQL read identical before and after migration.
+const boundedProjectGrantsDefinition = `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
+	FROM sqlite_schema WHERE type='table' AND name='grants'`
+
+const maxProjectGrantsDefinitionBytes = 16384
+
 const projectManageGrantColumnV1 = `can_manage INTEGER NOT NULL DEFAULT 0 CHECK(can_manage IN(0,1) AND (can_manage=0 OR (can_read=1 AND can_write=1)))`
 
 const projectGrantsTablePrefix = `CREATE TABLE grants(credential_id TEXT NOT NULL REFERENCES credentials(id),project_id TEXT NOT NULL REFERENCES projects(id),can_read INTEGER NOT NULL CHECK(can_read IN(0,1)),can_write INTEGER NOT NULL CHECK(can_write IN(0,1)),`
@@ -18,7 +24,7 @@ const projectManageGrantsTableV1 = projectGrantsTablePrefix + ` ` + projectManag
 // allowing SQL formatting but not removing token boundaries. The canonical
 // definitions contain no quoted literals or identifiers.
 func ProjectGrantsDefinitionMatches(definition string, current bool) bool {
-	if len(definition) > 16384 {
+	if len(definition) > maxProjectGrantsDefinitionBytes {
 		return false
 	}
 	canonical := projectLegacyGrantsTable
@@ -54,7 +60,38 @@ func ProjectGrantsDefinitionMatches(definition string, current bool) bool {
 func (s *Store) ensureProjectManagement(ctx context.Context) error {
 	return s.EnsureSchemaWithCompatibility(ctx, "project_management", [][]string{{
 		`ALTER TABLE grants ADD COLUMN ` + projectManageGrantColumnV1,
-	}}, checkAdministrationVersions, nil)
+	}}, checkProjectManagementPredecessor, func(ctx context.Context, conn *sql.Conn) error {
+		// SQLite preserves the predecessor formatting when it appends the
+		// column. Validate the actual stored definition before the exclusive
+		// transaction commits either the ALTER or its version stamp.
+		var definition sql.NullString
+		if err := conn.QueryRowContext(ctx, boundedProjectGrantsDefinition).Scan(&definition); err != nil {
+			return storageError(err)
+		}
+		return checkProjectGrantsDefinition(definition, true)
+	})
+}
+
+func checkProjectManagementPredecessor(ctx context.Context, conn *sql.Conn, version int) error {
+	if err := checkAdministrationVersions(ctx, conn, version); err != nil || version != 0 {
+		return err
+	}
+	var size int
+	if err := conn.QueryRowContext(ctx, `SELECT length(CAST(sql AS BLOB)) FROM sqlite_schema WHERE type='table' AND name='grants'`).Scan(&size); err != nil {
+		return storageError(err)
+	}
+	// SQLite adds the column text and its comma and space separator.
+	if size > maxProjectGrantsDefinitionBytes-len(", "+projectManageGrantColumnV1) {
+		return Fail("schema_invalid", "The legacy project grants definition is too large to migrate.", 500)
+	}
+	return nil
+}
+
+func checkProjectGrantsDefinition(definition sql.NullString, current bool) error {
+	if !definition.Valid || !ProjectGrantsDefinitionMatches(definition.String, current) {
+		return Fail("schema_invalid", "The project management schema layout is invalid.", 500)
+	}
+	return nil
 }
 
 // Before each administration migration writes, check both formats under its own
@@ -83,14 +120,13 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
 	var grantsDefinition sql.NullString
 	var managementStamped bool
 	err := conn.QueryRowContext(ctx, `SELECT
-		(SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
-		 FROM sqlite_schema WHERE type='table' AND name='grants'),
+		(`+boundedProjectGrantsDefinition+`),
 		EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_management')`).Scan(&grantsDefinition, &managementStamped)
 	if err != nil {
 		return storageError(err)
 	}
-	if !grantsDefinition.Valid || !ProjectGrantsDefinitionMatches(grantsDefinition.String, managementStamped) {
-		return Fail("schema_invalid", "The project management schema layout is invalid.", 500)
+	if err = checkProjectGrantsDefinition(grantsDefinition, managementStamped); err != nil {
+		return err
 	}
 	// A version stamp is insufficient when the retirement table has been
 	// omitted or replaced. Keep runtime startup aligned with backup validation.
