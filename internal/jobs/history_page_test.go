@@ -2,7 +2,9 @@ package jobs_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -86,5 +88,62 @@ func TestJobHistoryStoredStateRefusalAndLegacyShape(t *testing.T) {
 				t.Fatal("history read mutated state", err)
 			}
 		})
+	}
+}
+
+func TestJobHistoryEscapedPayloadPaginatesWithoutLosingRevisions(t *testing.T) {
+	a, _, token, _, base := progressFixture(t)
+	brief := strings.Repeat("<", 32768)
+	const revisions = 101
+	for i := 2; i <= revisions; i++ {
+		fields := map[string]any{"expected_revision": i - 1, "title": fmt.Sprintf("Title %d", i)}
+		if i == 2 {
+			fields["brief"] = brief
+		}
+		progressOK(t, a.call(http.MethodPatch, base, token, fmt.Sprintf("large-history-%d", i), fields), http.StatusOK)
+	}
+	const pageBytes = 4 << 20
+	nextRevision, pages := 1, 0
+	path := base + "/history?limit=100"
+	for {
+		pages++
+		if pages > 10 {
+			t.Fatal("history cursor did not converge")
+		}
+		response := a.call(http.MethodGet, path, token, "", nil)
+		progressOK(t, response, http.StatusOK)
+		if response.Body.Len() > pageBytes {
+			t.Fatalf("encoded page exceeded byte ceiling: %d", response.Body.Len())
+		}
+		var page struct {
+			Items []struct {
+				Revision int `json:"revision"`
+				State    struct {
+					Brief string `json:"brief"`
+				} `json:"state"`
+			} `json:"items"`
+			HasMore bool   `json:"has_more"`
+			Cursor  string `json:"cursor"`
+		}
+		decodeResponse(t, response, &page)
+		if len(page.Items) == 0 || (pages == 1 && (!page.HasMore || len(page.Items) >= 100)) {
+			t.Fatalf("escaped fixture did not paginate by bytes: %d items, has_more=%t", len(page.Items), page.HasMore)
+		}
+		for _, item := range page.Items {
+			if item.Revision != nextRevision || (item.Revision > 1 && item.State.Brief != brief) {
+				t.Fatalf("history lost a revision or changed its brief at %d (got %d)", nextRevision, item.Revision)
+			}
+			nextRevision++
+		}
+		if !page.HasMore {
+			if page.Cursor != "" || nextRevision != revisions+1 {
+				t.Fatalf("bad terminal history page: cursor=%q next_revision=%d", page.Cursor, nextRevision)
+			}
+			break
+		}
+		if page.Cursor == "" {
+			t.Fatal("partial history omitted continuation")
+		}
+		path = base + "/history?limit=100&cursor=" + url.QueryEscape(page.Cursor)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -118,7 +119,7 @@ func (c *Client) validJobContext(in JobContextResult, jobID string, limit int) b
 	}
 	seen = map[string]bool{}
 	for _, message := range in.Inbox.Items {
-		if !c.validInboxItem(message, InboxFilter{Unacknowledged: true}) || !validJobProgressTime(message.CreatedAt) || !utf8.ValidString(message.Preview) || message.Preview == "" || message.PreviewTruncated && utf8.RuneCountInString(message.Preview) != 160 || seen[message.ID] {
+		if !c.validInboxItem(message, InboxFilter{Unacknowledged: true}) || !validJobContextInboxTime(message.CreatedAt) || !utf8.ValidString(message.Preview) || message.Preview == "" || message.PreviewTruncated && utf8.RuneCountInString(message.Preview) != 160 || seen[message.ID] {
 			return false
 		}
 		seen[message.ID] = true
@@ -145,4 +146,32 @@ func (c *Client) validJobContext(in JobContextResult, jobID string, limit int) b
 		}
 	}
 	return true
+}
+
+// Prepared Inbox timestamps retain fractional digits beyond nanoseconds.
+// Keep job/checkpoint progress timestamps on their own stricter contract.
+func validJobContextInboxTime(value string) bool {
+	if len(value) > 64 {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return false
+	}
+	if !at.IsZero() {
+		return true
+	}
+	i := strings.IndexAny(value, ".,")
+	if i < 0 {
+		return false
+	}
+	for _, c := range value[i+1:] {
+		if c < '0' || c > '9' {
+			break
+		}
+		if c != '0' {
+			return true
+		}
+	}
+	return false
 }

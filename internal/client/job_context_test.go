@@ -221,6 +221,36 @@ func TestJobContextClientPendingPreviewDisclosureAndByteBound(t *testing.T) {
 	_, err := c.JobContext(t.Context(), "job-one", 20)
 	checkError(t, err, "invalid_response")
 }
+func TestJobContextClientAcceptsSubNanosecondRetainedInboxTime(t *testing.T) {
+	for _, tc := range []struct {
+		stamp   string
+		allowed bool
+	}{
+		{"0001-01-01T00:00:00.0000000001Z", true},
+		{"0001-01-01T00:00:00,0000000001Z", true},
+		{"0001-01-01T00:00:00.0000000000Z", false},
+		{"0001-01-01T00:00:00Z", false},
+		{"0001-01-01T00:00:00.not-a-time", false},
+	} {
+		t.Run(tc.stamp, func(t *testing.T) {
+			v := emptyJobContextResponse()
+			v.Inbox.Items = []client.InboxItem{{ID: "message-one", ConversationID: "conversation-one", SenderWorkerID: "sender-one", RecipientWorkerID: v.WorkerID, Preview: "short whole preview", CreatedAt: tc.stamp}}
+			v.Complete = false
+			v.Omitted = []string{"message_bodies"}
+			raw, _ := json.Marshal(v)
+			c, _ := progressResponseClient(t, string(raw))
+			got, err := c.JobContext(t.Context(), "job-one", 1)
+			if !tc.allowed {
+				checkError(t, err, "invalid_response")
+				return
+			}
+			if err != nil || len(got.Inbox.Items) != 1 || got.Inbox.Items[0].CreatedAt != tc.stamp {
+				t.Fatalf("retained timestamp was refused or changed: %v", err)
+			}
+		})
+	}
+}
+
 func TestJobContextClientLocalValidationAndCancellation(t *testing.T) {
 	for _, v := range []struct {
 		id    string
