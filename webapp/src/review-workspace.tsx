@@ -2176,7 +2176,7 @@ function ReviewLane({
               ? 'waiting'
               : badge || waitingOnHosted
                 ? 'muted'
-                : roundStop && roundStop !== 'closed'
+                : roundStop
                   ? 'ok'
                   : liveAttempt || providerPill
                     ? 'working'

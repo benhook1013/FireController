@@ -50,7 +50,7 @@ const progress: ReviewProgressItem = {
   })),
 };
 
-function render(writes: boolean) {
+function render(writes: boolean, lanes: ReviewProgressItem = progress) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(reviewSchedulingKey(key), {
     project_id: 'project',
@@ -75,7 +75,7 @@ function render(writes: boolean) {
           <WorkspaceContext.Provider
             value={{ session, key, home: '/projects/project', ready: true, fail: vi.fn(), selectWorker: vi.fn() }}
           >
-            <ReviewQueueRow pull={pull} snapshot="snapshot" order={{ index: 0 }} progress={progress} />
+            <ReviewQueueRow pull={pull} snapshot="snapshot" order={{ index: 0 }} progress={lanes} />
           </WorkspaceContext.Provider>
         </QueryClientProvider>
       </MemoryRouter>,
@@ -107,5 +107,14 @@ describe('Scheduling inside the card at 900px or less', () => {
     const html = render(false);
     expect(html).not.toMatch(/rounds<\/summary>|>Priority</u);
     expect(html).not.toContain('review-lane-rounds');
+  });
+  it('shows a manually closed lane in the finished tone', () => {
+    const closed = { ...progress, channels: progress.channels.map((lane) => ({ ...lane, used: 1, closed: true })) };
+    const html = render(true, closed);
+    const states = [...html.matchAll(/class="review-current-progress review-lane-state ([a-z-]+)"[\s\S]*?<\/div>/gu)];
+    expect(states.map((match) => [match[1], match[0].includes('Closed manually')])).toEqual([
+      ['review-lane-state-ok', true],
+      ['review-lane-state-ok', true],
+    ]);
   });
 });
