@@ -145,7 +145,7 @@
   padding-right: 0;
   white-space: nowrap;
 }
-.oauth-grant-table td[data-label='Access'] {
+.oauth-grant-table td[data-label="Access"] {
   white-space: nowrap;
 }
 .oauth-grant-table tr.oauth-grant-edit td {
@@ -254,7 +254,7 @@
   gap: 8px 16px;
   padding-left: 24px;
 }
-.oauth-page .oauth-worker-grid[aria-disabled='true'] {
+.oauth-page .oauth-worker-grid[aria-disabled="true"] {
   opacity: 0.5;
 }
 .oauth-page .oauth-workers-note {
