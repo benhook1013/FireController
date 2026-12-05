@@ -2,6 +2,7 @@ package reviewexec
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -366,9 +367,12 @@ func TestPublishEvidenceReplayRejectsChangedAndHistoricalOnlyNativeSources(t *te
 			var err error
 			switch mode {
 			case "text":
-				_, err = f.store.DB().Exec(`UPDATE review_finding_versions SET detail='replaced' WHERE project_id=? AND run_id=? AND run_version_revision=?`, attemptProject, runID, version)
+				_, err = f.store.DB().Exec(`UPDATE review_finding_texts SET detail='replaced'
+ WHERE (project_id,run_id,source_finding_id,text_revision) IN (
+ SELECT project_id,run_id,source_finding_id,text_revision FROM review_finding_versions
+ WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0)`, attemptProject, runID, version)
 			case "finding-id":
-				_, err = f.store.DB().Exec(`UPDATE review_finding_versions SET source_finding_id='replaced' WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, attemptProject, runID, version)
+				replaceProjectionFindingID(t, f, runID, version, "replaced")
 			case "head":
 				_, err = f.store.DB().Exec(`UPDATE review_run_versions SET head_sha=? WHERE project_id=? AND id=? AND version_revision=?`, strings.Repeat("9", 40), attemptProject, runID, version)
 			case "counts":
@@ -440,6 +444,34 @@ func TestPublishEvidenceOversizedDetailRollsBackInitialProjection(t *testing.T) 
 	attemptCode(t, err, "workspace_capacity")
 	if receipt != (reviews.Receipt{}) || adjudicationState(t, f, a) != before || projectionDigest(t, f, "") != projection {
 		t.Fatal("oversized initial publication committed partial projection/event effects")
+	}
+}
+
+// Change only the selected finding identity, keeping the split text FK valid.
+func replaceProjectionFindingID(t *testing.T, f *attemptFixture, runID string, version int64, nextID string) {
+	t.Helper()
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	check := func(r sql.Result, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := r.RowsAffected(); n != 1 || err != nil {
+			t.Fatalf("fixture updated %d rows: %v", n, err)
+		}
+	}
+	check(tx.Exec(`INSERT INTO review_finding_texts (project_id,run_id,source_finding_id,text_revision,title,detail,severity)
+ SELECT v.project_id,v.run_id,?,v.text_revision,t.title,t.detail,t.severity
+ FROM review_finding_versions v JOIN review_finding_texts t USING(project_id,run_id,source_finding_id,text_revision)
+ WHERE v.project_id=? AND v.run_id=? AND v.run_version_revision=? AND v.position=0`, nextID, attemptProject, runID, version))
+	check(tx.Exec(`UPDATE review_finding_versions SET source_finding_id=?
+ WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, nextID, attemptProject, runID, version))
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }
 
