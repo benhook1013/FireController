@@ -1498,8 +1498,14 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			}
 		}
 	}
+	released := map[string]bool{}
+	if versions["review_evidence"] >= 3 && versions[reviewexec.HostedCaptureReleaseDomain] > 0 {
+		if released, err = releasedHostedCaptures(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if versions["review_evidence"] > 0 {
-		if err = validateEvidenceReferences(ctx, tx, refs, versions["review_evidence"]); err != nil {
+		if err = validateEvidenceReferences(ctx, tx, refs, released, versions["review_evidence"]); err != nil {
 			return err
 		}
 	}
@@ -1509,12 +1515,6 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		}
 	}
 	if versions["review_evidence"] >= 3 {
-		released := map[string]bool{}
-		if versions[reviewexec.HostedCaptureReleaseDomain] > 0 {
-			if released, err = releasedHostedCaptures(ctx, tx); err != nil {
-				return err
-			}
-		}
 		if err = validateObservationReferences(ctx, tx, refs, released); err != nil {
 			return err
 		}
@@ -1759,7 +1759,7 @@ func releasedReference(attempt, captureID, hash string, size int64) bool {
 	return attemptID.MatchString(attempt) && digest.MatchString(hash) && captureID == "review_capture_"+hash[:32] && size > 0 && size <= maxHostedCaptureBytes
 }
 
-func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[string]Artifact, version int) error {
+func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[string]Artifact, released map[string]bool, version int) error {
 	rows, err := db.QueryContext(ctx, `SELECT id,project_id,attempt_id,operation_id,CASE WHEN length(CAST(body_json AS BLOB))<=2105344 THEN body_json ELSE NULL END,fingerprint FROM review_execution_evidence`)
 	if err != nil {
 		return invalid()
@@ -1799,7 +1799,7 @@ func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[stri
 			return invalid()
 		}
 		hash := sha256.Sum256(owned)
-		if !digest.MatchString(fingerprint) || hex.EncodeToString(hash[:]) != fingerprint || !reference(refs, attempt, capture.CaptureID, capture.CaptureSHA256, capture.CaptureBytes, capture.Hosted != nil) {
+		if !digest.MatchString(fingerprint) || hex.EncodeToString(hash[:]) != fingerprint || !reference(refs, attempt, capture.CaptureID, capture.CaptureSHA256, capture.CaptureBytes, capture.Hosted != nil) && !(capture.Hosted != nil && released[attempt+"/"+capture.CaptureSHA256] && releasedReference(attempt, capture.CaptureID, capture.CaptureSHA256, capture.CaptureBytes)) {
 			return invalid()
 		}
 	}
@@ -1809,17 +1809,17 @@ func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[stri
 	return nil
 }
 
-// releasedHostedCaptures lists captures deliberately removed after their review
-// completed. Only a completed attempt's superseded, non-evidence observation
-// may be released; anything else invalidates the snapshot.
+// releasedHostedCaptures lists captures deliberately removed by retention:
+// a completed attempt's superseded, non-evidence observation, or any capture of
+// a finished attempt released at least the retention period after its last
+// transition. Any other release invalidates the snapshot.
 func releasedHostedCaptures(ctx context.Context, db sqlReader) (map[string]bool, error) {
 	var bad bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_capture_releases r
 JOIN review_hosted_observations o ON o.attempt_id=r.attempt_id AND o.capture_sha256=r.capture_sha256
 LEFT JOIN review_execution_attempts a ON a.id=r.attempt_id
 LEFT JOIN review_execution_evidence e ON e.attempt_id=r.attempt_id
-WHERE a.state IS NOT 'completed' OR e.id IS NULL OR o.capture_sha256=json_extract(e.body_json,'$.capture.capture_sha256')
-OR o.position=(SELECT max(position) FROM review_hosted_observations l WHERE l.attempt_id=r.attempt_id))`).Scan(&bad); err != nil {
+WHERE NOT COALESCE(`+reviewexec.HostedCaptureReleaseValidSQL+`,0))`).Scan(&bad); err != nil {
 		return nil, classifySnapshotCheck(ctx)
 	}
 	if bad {

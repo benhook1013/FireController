@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/reviewexec"
 )
 
 func TestPruneHostedCapturesKeepsEvidenceLatestAndUnfinished(t *testing.T) {
@@ -29,8 +31,9 @@ func TestPruneHostedCapturesKeepsEvidenceLatestAndUnfinished(t *testing.T) {
 	}
 	later := time.Now().Add(96 * time.Hour)
 
-	// An attempt that is not completed keeps every capture.
-	if n, err := PruneHostedCaptures(t.Context(), f.store, captures, later); err != nil || n != 0 || !exists(held.Capture) {
+	// An attempt that is still running keeps every capture, however old.
+	aged := time.Now().Add(reviewexec.HostedCaptureRetention + time.Hour)
+	if n, err := PruneHostedCaptures(t.Context(), f.store, captures, aged); err != nil || n != 0 || !exists(held.Capture) {
 		t.Fatal("unfinished attempt lost a capture", n, err)
 	}
 	current, err := f.engine.Advance(t.Context(), f.project, attempt.ID, cliAttemptRevision(t, f, attempt.ID), "completed", "review_completed", "100")
@@ -61,6 +64,15 @@ func TestPruneHostedCapturesKeepsEvidenceLatestAndUnfinished(t *testing.T) {
 	}
 	if n, err := PruneHostedCaptures(t.Context(), f.store, captures, later); err != nil || n != 0 {
 		t.Fatal("repeat pass not idempotent", n, err)
+	}
+	// Past the retention period the evidence capture goes too; rows stay.
+	if n, err := PruneHostedCaptures(t.Context(), f.store, captures, aged); err != nil || n != 1 || exists(final.Capture) {
+		t.Fatal("aged evidence capture not removed", n, err)
+	}
+	if cliCount(t, f.store, `SELECT count(*) FROM review_hosted_capture_releases WHERE attempt_id=?`, attempt.ID) != 2 ||
+		cliCount(t, f.store, `SELECT count(*) FROM review_hosted_observations WHERE attempt_id=?`, attempt.ID) != 2 ||
+		cliCount(t, f.store, `SELECT count(*) FROM review_execution_evidence WHERE attempt_id=?`, attempt.ID) != 1 {
+		t.Fatal("aged release lost database rows")
 	}
 }
 

@@ -212,6 +212,29 @@ func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *te
 		})
 	}
 }
+func TestInventoryAcceptsAgedReleaseOfEveryFinishedHostedCapture(t *testing.T) {
+	f := newRestoreFixture(t)
+	_, hosted := bundleNativeReferences(t, f)
+	s := restoreBundle(t, f)
+	// Past the retention period every capture of a finished attempt may go,
+	// including the latest observation and the one its evidence came from.
+	mutateBundleSQL(t, s.Path, `UPDATE review_execution_attempts SET state='failed' WHERE id IN (SELECT attempt_id FROM review_hosted_observations) AND state NOT IN ('completed','failed','held','cancelled','rate_limited')`)
+	mutateBundleSQL(t, s.Path, `INSERT INTO review_hosted_capture_releases(attempt_id,capture_sha256,released_at) SELECT attempt_id,capture_sha256,'2099-01-01T00:00:00Z' FROM review_hosted_observations`)
+	os.Remove(filepath.Join(s.Path, filepath.FromSlash(hosted)))
+	resealBundle(t, s.Path, func(m *Manifest) {
+		var keep []Artifact
+		for _, a := range m.Artifacts {
+			if a.Path != hosted {
+				keep = append(keep, a)
+			}
+		}
+		m.Artifacts = keep
+	})
+	if _, err := Inspect(t.Context(), s.Path); err != nil {
+		t.Fatal("aged release of a finished attempt rejected", err)
+	}
+}
+
 func TestInventoryExcludesUnrecognizedNonregularEntries(t *testing.T) {
 	f := newRestoreFixture(t)
 	outside := filepath.Join(t.TempDir(), "unrelated-private-file")

@@ -35,13 +35,28 @@ type ReleasedHostedCapture struct {
 	CaptureSHA256 string
 }
 
-// releasableHostedCaptures selects superseded polling captures of completed
-// reviews. Never selected: the capture the recorded evidence (and its findings)
-// came from, the attempt's latest observation, a capture a Hosted continuation
-// points at, any capture of an attempt that is not completed, and anything
-// within the grace window after the evidence was recorded. Failed, held,
-// cancelled and uncertain attempts keep every capture for later recovery.
-const releasableHostedCaptures = `SELECT o.attempt_id,o.capture_sha256 FROM review_hosted_observations o
+// HostedCaptureRetention is how long every remaining capture of a finished
+// attempt is kept after its last state change. After it, the files of a
+// completed, failed, held, cancelled or rate-limited attempt are all released:
+// findings, adjudication and observation metadata stay in the database, but
+// late recovery from the raw provider bytes is no longer possible.
+const HostedCaptureRetention = 30 * 24 * time.Hour
+
+// HostedTerminalAttemptStates lists attempt states with no further transition.
+const hostedTerminalAttemptStates = `('completed','failed','held','cancelled','rate_limited')`
+
+// releasableHostedCaptures selects two kinds of capture.
+//
+// Superseded polling captures of completed reviews, once the evidence is past
+// the grace window. Never selected here: the capture the recorded evidence (and
+// its findings) came from, the attempt's latest observation, a capture a Hosted
+// continuation points at, and any capture of an attempt that is not completed.
+//
+// Every capture of a finished attempt whose last transition is older than
+// HostedCaptureRetention, except while a Hosted continuation from it has not
+// yet started its child. Running and uncertain attempts are never selected.
+const releasableHostedCaptures = `SELECT attempt_id,capture_sha256 FROM (
+SELECT o.attempt_id,o.capture_sha256 FROM review_hosted_observations o
 JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.state='completed'
 JOIN review_execution_evidence e ON e.attempt_id=o.attempt_id
 WHERE o.position<(SELECT max(position) FROM review_hosted_observations l WHERE l.attempt_id=o.attempt_id)
@@ -49,8 +64,22 @@ AND json_extract(e.body_json,'$.capture.hosted') IS NOT NULL
 AND o.capture_sha256<>json_extract(e.body_json,'$.capture.capture_sha256')
 AND json_extract(e.body_json,'$.recorded_at')<?
 AND NOT EXISTS(SELECT 1 FROM review_hosted_continuations c WHERE c.root_attempt=o.attempt_id AND c.capture_sha256=o.capture_sha256)
-AND NOT EXISTS(SELECT 1 FROM review_hosted_capture_releases r WHERE r.attempt_id=o.attempt_id AND r.capture_sha256=o.capture_sha256)
-ORDER BY o.attempt_id,o.position LIMIT ?`
+UNION
+SELECT o.attempt_id,o.capture_sha256 FROM review_hosted_observations o
+JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.state IN ` + hostedTerminalAttemptStates + `
+WHERE (SELECT max(julianday(t.created_at)) FROM review_execution_transitions t WHERE t.attempt_id=o.attempt_id)<julianday(?)
+AND NOT EXISTS(SELECT 1 FROM review_hosted_continuations c WHERE c.root_attempt=o.attempt_id AND c.child_operation IS NULL)
+) x WHERE NOT EXISTS(SELECT 1 FROM review_hosted_capture_releases r WHERE r.attempt_id=x.attempt_id AND r.capture_sha256=x.capture_sha256)
+ORDER BY attempt_id,capture_sha256 LIMIT ?`
+
+// HostedCaptureReleaseValidSQL is true for a release row r that one of the two
+// rules above allows, judged only from stored rows so backup validation can
+// check it without a clock: a completed attempt's superseded non-evidence poll,
+// or any capture of a finished attempt released at least HostedCaptureRetention
+// after its last transition.
+const HostedCaptureReleaseValidSQL = `(a.state IN ` + hostedTerminalAttemptStates + ` AND julianday(r.released_at)-(SELECT max(julianday(t.created_at)) FROM review_execution_transitions t WHERE t.attempt_id=r.attempt_id)>=30)
+OR (a.state='completed' AND e.id IS NOT NULL AND o.capture_sha256<>json_extract(e.body_json,'$.capture.capture_sha256')
+AND o.position<(SELECT max(position) FROM review_hosted_observations l WHERE l.attempt_id=r.attempt_id))`
 
 // ReleaseHostedCaptures durably records up to limit newly releasable captures
 // and returns them. Callers remove the files only after this commits; a crash
@@ -61,10 +90,11 @@ func ReleaseHostedCaptures(ctx context.Context, store *core.Store, now time.Time
 		return nil, core.Fail("validation_failed", "Use a positive release batch.", 400)
 	}
 	cutoff := now.Add(-HostedCaptureReleaseGrace).UTC().Format(time.RFC3339Nano)
+	aged := now.Add(-HostedCaptureRetention).UTC().Format(time.RFC3339Nano)
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	err := store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		released = released[:0]
-		rows, err := tx.QueryContext(ctx, releasableHostedCaptures, cutoff, limit)
+		rows, err := tx.QueryContext(ctx, releasableHostedCaptures, cutoff, aged, limit)
 		if err != nil {
 			return err
 		}
