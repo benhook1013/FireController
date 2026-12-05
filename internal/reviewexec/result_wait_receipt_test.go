@@ -194,7 +194,9 @@ func TestResultWaitLifetimeHTTPDoesNotMaskFailedFreshRead(t *testing.T) {
 	operationWaitRegistered(t, f.e, 0)
 	// A separate read-only connection proves a failed observer did not undo the
 	// action or its idempotency receipt after the owning store has been closed.
-	readback, err := sql.Open("sqlite", "file:"+filename+"?mode=ro")
+	// The detached POST may still be finishing its own write; wait for the lock
+	// instead of failing on SQLITE_BUSY when the machine is slow.
+	readback, err := sql.Open("sqlite", "file:"+filename+"?mode=ro&_pragma=busy_timeout(10000)")
 	if err != nil {
 		t.Fatal(err)
 	}
