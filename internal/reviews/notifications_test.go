@@ -71,11 +71,6 @@ func TestFollowerNoticesReachOnlyTheOwnerWithImmutableReplay(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Follows in a tight loop can share a millisecond, which the owner order
-	// cannot split; space them a second apart so the last follow is latest.
-	if _, err := f.store.DB().Exec(`UPDATE review_pr_followers SET updated_at=strftime('%Y-%m-%dT%H:%M:%SZ','now','+'||CAST(substr(worker_id,7) AS INTEGER)||' seconds') WHERE project_id=? AND worker_id LIKE 'paged-%'`, f.project); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := f.store.DB().Exec(`INSERT INTO projects VALUES('other-notice-project','Other',702,'owner/other'); INSERT INTO workers VALUES('other-notice-project','participant','Other participant'); INSERT INTO review_pr_followers VALUES('other-notice-project',1,'participant','follow',1,'2026-01-01T00:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
