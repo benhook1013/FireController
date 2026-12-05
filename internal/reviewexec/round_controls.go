@@ -653,6 +653,11 @@ func completeRoundControl(ctx context.Context, tx *sql.Tx, project, operationID 
 	if err != nil {
 		return err
 	}
+	if operation.Reason == hostedRecoveredReason && !roundCreditable(c, original, epoch, grant, used) {
+		// A recovered Hosted review is read and adjudicated even when the
+		// PR's rounds no longer have room for it; it earns no round credit.
+		return nil
+	}
 	if !c.Configured || c.Epoch < epoch || c.Epoch == epoch && grant > c.grantRevision {
 		return roundUnavailable()
 	}
@@ -674,6 +679,22 @@ func completeRoundControl(ctx context.Context, tx *sql.Tx, project, operationID 
 		return roundUnavailable()
 	}
 	return writeRoundCompletionProgress(ctx, tx, &c, accepted, at)
+}
+
+const hostedRecoveredReason = "hosted_retained_evidence_recovered"
+
+// roundCreditable mirrors the credit checks below without failing.
+func roundCreditable(c roundRecord, original RoundControl, epoch, grant, used int64) bool {
+	if !c.Configured || c.Closed || c.Epoch < epoch || c.Epoch == epoch && grant > c.grantRevision || original.Used > used {
+		return false
+	}
+	if used >= roundSafeInteger || (!c.cumulative || c.Epoch > epoch) && !original.MaximumUnbounded && used >= original.Maximum {
+		return false
+	}
+	if c.Epoch > epoch {
+		return true
+	}
+	return !(!c.cumulative && c.grantRevision != grant || c.Used != used || (!c.MaximumUnbounded && c.Used >= c.Maximum) || c.Used >= roundSafeInteger)
 }
 
 func advanceRoundCounters(c *roundRecord, accepted int64) error {

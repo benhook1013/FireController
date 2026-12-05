@@ -400,6 +400,14 @@ func TestTerminalHostedRecoveryCurrentRoundFence(t *testing.T) {
 				t.Fatal(err)
 			}
 			w := f.call(t, f.f.f.admin, "fenced-repair")
+			if kind == "exhausted" {
+				// A review that already ran is read even when the rounds are
+				// full; it earns no credit at recovery.
+				if w.Code != 200 || recoveryRuntimeCount(t, f.f.f, "review_execution_evidence") != 1 {
+					t.Fatal(w.Code, w.Body)
+				}
+				return
+			}
 			if w.Code == 200 || recoveryRuntimeCount(t, f.f.f, "review_execution_evidence") != 0 {
 				t.Fatal(w.Code, w.Body)
 			}
@@ -407,7 +415,7 @@ func TestTerminalHostedRecoveryCurrentRoundFence(t *testing.T) {
 	}
 }
 
-func TestTerminalHostedRecoveryPendingFinalizationOccupiesRemainingSlot(t *testing.T) {
+func TestTerminalHostedRecoveryReadsPastAnOccupiedRemainingSlot(t *testing.T) {
 	f := terminalHostedFixture(t)
 	grantTerminalFixture(t, f)
 	e := f.f.f.engine
@@ -471,9 +479,11 @@ func TestTerminalHostedRecoveryPendingFinalizationOccupiesRemainingSlot(t *testi
 	if err != nil || control.Used != 0 {
 		t.Fatal(control, err)
 	}
-	w := f.call(t, f.f.f.admin, "must-not-overbook")
-	if w.Code != 409 || recoveryRuntimeCount(t, f.f.f, "review_execution_evidence") != 1 {
-		t.Fatal("unfinalized replacement slot was reused", w.Code, w.Body)
+	// The original review already ran: it is read even though the
+	// unfinalized replacement holds the remaining slot.
+	w := f.call(t, f.f.f.admin, "read-past-occupied-slot")
+	if w.Code != 200 || recoveryRuntimeCount(t, f.f.f, "review_execution_evidence") != 2 {
+		t.Fatal("original review not read", w.Code, w.Body)
 	}
 }
 

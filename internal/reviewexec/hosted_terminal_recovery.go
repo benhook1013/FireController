@@ -273,26 +273,12 @@ func (e *Engine) recoverHostedRetainedTx(ctx context.Context, tx *sql.Tx, scope 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return empty, err
 	}
+	// A review that already ran is always read, whatever the PR's rounds
+	// say now. Round credit is decided at finalization: when the rounds no
+	// longer have room for it (closed, exhausted, regranted or a new epoch)
+	// the recovered result is adjudicated without credit.
 	if control.Configured {
-		if err != nil || control.Epoch != epoch || grant > control.grantRevision || (!control.cumulative && grant != control.grantRevision) || (!control.MaximumUnbounded && control.Used >= control.Maximum) {
-			return empty, retainedRecoveryUnavailable()
-		}
-		occupied, occupancyErr := roundOccupied(ctx, tx, control, o.ID)
-		if occupancyErr != nil {
-			return empty, occupancyErr
-		}
-		if !roundHasCapacity(control.RoundControl, occupied) {
-			return empty, retainedRecoveryUnavailable()
-		}
-		original, grantErr := readRoundGrant(ctx, tx, scope.ProjectID, o.PullNumber, "hosted", grant, epoch)
-		if grantErr != nil {
-			return empty, grantErr
-		}
-		used, countErr := roundCompletionCount(ctx, tx, scope.ProjectID, o.PullNumber, "hosted", epoch)
-		if countErr != nil {
-			return empty, countErr
-		}
-		if control.Used != used || original.Used > used {
+		if err != nil {
 			return empty, retainedRecoveryUnavailable()
 		}
 	} else if err == nil {
