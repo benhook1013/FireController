@@ -379,6 +379,8 @@ func TestMultiProjectConnectorReauthorizationIsSelectedAndPermissionPinned(t *te
 	if err := s.ReauthorizeConnector(t.Context(), multiConnectorToken, readOnly); err != nil {
 		t.Fatal("original read-only permission snapshot was not retained", err)
 	}
+	multiConnectorExec(t, s, `UPDATE grants SET can_read=0 WHERE credential_id='connector' AND project_id='project-00'`)
+	receiptCode(t, s.ReauthorizeConnector(t.Context(), multiConnectorToken, readOnly), "unauthorized")
 }
 
 func TestMultiProjectConnectorManagementReplayAndRetainedAdministrator(t *testing.T) {

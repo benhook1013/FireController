@@ -736,11 +736,11 @@ func TestWorkerPresenceSameKeyRegistrationsAreBoundedAndStoppedOnClose(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range workerContactRegistrationLimit + 25 {
+	for range workerContactPrincipalRegistrationLimit + 25 {
 		s.observeWorkerContact(ctx, scope)
 	}
 	observed := presenceRead(t, s, reader, presenceID(1))
-	if observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactRegistrationLimit {
+	if observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactPrincipalRegistrationLimit {
 		t.Fatal("same-key contacts bypassed registration cap or complete projection", observed)
 	}
 	p := &s.workerContact
@@ -749,17 +749,22 @@ func TestWorkerPresenceSameKeyRegistrationsAreBoundedAndStoppedOnClose(t *testin
 	for reg := range p.registrations {
 		stops = append(stops, reg.stop)
 	}
-	if len(stops) != workerContactRegistrationLimit {
+	if len(stops) != workerContactPrincipalRegistrationLimit {
 		t.Error("outstanding registration cap was not applied", len(stops))
 	}
 	p.mu.Unlock()
+	other := scope
+	other.PrincipalID += "-other"
+	if s.observeWorkerContact(ctx, other) == nil {
+		t.Fatal("one principal's limit blocked another principal")
+	}
 	s.closeWorkerContact()
 	for _, stop := range stops {
 		if stop() {
 			t.Fatal("shutdown retained a callback on a live caller context")
 		}
 	}
-	if len(p.registrations) != 0 || len(p.entries) != 0 {
+	if len(p.registrations) != 0 || len(p.entries) != 0 || len(p.principalRegistrations) != 0 {
 		t.Fatal("shutdown retained contact state")
 	}
 }
@@ -1030,7 +1035,7 @@ func TestWorkerPresenceReclaimsCanceledRegistrationAtCapacity(t *testing.T) {
 	}
 	lifetime, stop := context.WithCancel(t.Context())
 	defer stop()
-	for range workerContactRegistrationLimit - 1 {
+	for range workerContactPrincipalRegistrationLimit - 1 {
 		if reg := s.observeWorkerContact(lifetime, scope); reg == nil {
 			t.Fatal("failed to fill the live registration capacity")
 		}
@@ -1049,7 +1054,7 @@ func TestWorkerPresenceReclaimsCanceledRegistrationAtCapacity(t *testing.T) {
 	p.retireRegistrationLocked(stale)
 	p.mu.Unlock()
 	observed := presenceRead(t, s, reader, presenceID(1))
-	if stillTracked || !observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactRegistrationLimit {
+	if stillTracked || !observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactPrincipalRegistrationLimit {
 		t.Fatalf("reclaim changed live accounting or marked presence incomplete: %+v", observed)
 	}
 	if s.observeWorkerContact(lifetime, scope) != nil {
