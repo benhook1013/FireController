@@ -3,6 +3,7 @@ package inbox
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -392,5 +393,79 @@ func TestPreparedMessageBatchCachesNearUnselectedAncestor(t *testing.T) {
 	}
 	if err := batch.ValidateSnapshot(ctx, "sibling", "conversation", "m4", sibling); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPreparedMessageBatchSharesDeepSuffixAcrossSeparateBranches(t *testing.T) {
+	ctx := t.Context()
+	store, items := preparedMessageWorkFixture(t)
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	writer := NewPreparedMessageBatch(tx, "p")
+	add := func(id, parent string) PreparedMessage {
+		t.Helper()
+		item := items[0]
+		item.SourceKey, item.ReplyToSourceKey = id, parent
+		if err := writer.Insert(ctx, id, "conversation", parent, item); err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	root, shared := "shared-0", ""
+	for i := range 300 {
+		id := fmt.Sprintf("shared-%d", i)
+		add(id, shared)
+		shared = id
+	}
+	type branch struct {
+		id, parent string
+		item       PreparedMessage
+	}
+	var branches []branch
+	var selection []string
+	for i := range 100 {
+		parent := shared
+		for depth := range 12 {
+			id := fmt.Sprintf("branch-%d-%d", i, depth)
+			item := add(id, parent)
+			if depth == 11 {
+				branches = append(branches, branch{id, parent, item})
+				selection = append(selection, id, parent)
+			}
+			parent = id
+		}
+	}
+	batch := NewPreparedMessageBatch(tx, "p")
+	if err := batch.TrackRetained(selection); err != nil {
+		t.Fatal(err)
+	}
+	for i, b := range branches {
+		if err := batch.ValidateSnapshot(ctx, b.id, "conversation", b.parent, b.item); err != nil {
+			t.Fatalf("retained branch %d: %v", i, err)
+		}
+		if i != 0 {
+			continue
+		}
+		// The near witnesses are all branch-local. Prove the second
+		// branch stops before the root using a deeper witness instead.
+		known := make(map[string]int64)
+		for k, seq := range batch.frontier {
+			known[k.message] = seq
+		}
+		encoded, err := json.Marshal(known)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second := branches[1]
+		_, witnessed, _, err := preparedMessageGraph(ctx, tx, "p", "conversation", second.id, second.item, `["shared-0"]`, string(encoded), true, true)
+		if err != nil || witnessed[root] != 0 {
+			t.Fatalf("second branch revisited cached suffix root: %v, %v", witnessed, err)
+		}
+	}
+	if len(batch.frontier) > preparedFrontierLimit {
+		t.Fatalf("deep witnesses exceeded the existing proof storage budget: %d", len(batch.frontier))
 	}
 }

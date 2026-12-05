@@ -703,6 +703,7 @@ func TestMapImportLiveReadsAndPlanningRequireCurrentSourceProof(t *testing.T) {
 	}{
 		{"GET", path, "", nil},
 		{"GET", path + "/history/1", "", nil},
+		{"GET", path + "/history", "", nil},
 		{"POST", f.importPath() + "/preview", "", prepared.Document},
 		{"POST", f.importPath(), "source-proof-missing", projectmap.ImportApplyRequest{Document: prepared.Document, PreviewSHA256: prepared.PreviewSHA256}},
 	} {
@@ -714,6 +715,25 @@ func TestMapImportLiveReadsAndPlanningRequireCurrentSourceProof(t *testing.T) {
 		decode(t, w, &failure)
 		if failure.Error.Code != "storage_unavailable" || !reflect.DeepEqual(before, f.importState()) {
 			t.Fatalf("missing proof did not fail safely without writes: %s %s", tc.method, tc.path)
+		}
+	}
+}
+
+func TestMapImportHistoryRefusesAttributionThatDiffersFromProof(t *testing.T) {
+	f := setup(t)
+	first := f.previewImport(importDocument())
+	f.applyImport(first, "source-proof-attribution")
+	path := f.importPath() + "s/" + first.Document.Source.Key + "/history"
+	expect(t, f.call("GET", path, f.admin, "", nil), http.StatusOK)
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_import_history SET actor_id='another-valid-actor'
+		WHERE project_id=? AND source_key=? AND revision=1`, f.project, first.Document.Source.Key); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "/1"} {
+		w := f.call("GET", path+suffix, f.admin, "", nil)
+		expect(t, w, http.StatusServiceUnavailable)
+		if strings.Contains(w.Body.String(), "another-valid-actor") {
+			t.Fatal("unverified attribution escaped the history response")
 		}
 	}
 }

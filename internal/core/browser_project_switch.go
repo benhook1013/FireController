@@ -311,6 +311,10 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 		return strings.Compare(a.cookie.Name, b.cookie.Name)
 	})
 	for _, candidate := range candidates {
+		if candidate.expires <= time.Now().Unix() {
+			expireCookie(candidate.cookie.Name)
+			continue
+		}
 		size := len(candidate.cookie.Name) + len(candidate.cookie.Value) + 3
 		if count < browserSessionCookieLimit && bytes+size <= browserSessionCookieBudget {
 			count++

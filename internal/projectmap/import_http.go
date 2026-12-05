@@ -206,12 +206,18 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 			if before > 0 {
 				expected = before - 1
 			}
-			query := `SELECT revision,
- CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id END,
- CASE WHEN length(CAST(worker_id AS BLOB))<=128 THEN worker_id END,
- CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at END
- FROM project_map_import_history WHERE project_id=? AND source_key=?`
-			args := []any{scope.ProjectID, source}
+			// Check attribution against the same retained proof used by
+			// detail reads. Stream at most the page and its one lookahead,
+			// with explicit bounds before any proof input is materialized.
+			query := `SELECT h.revision,
+ CASE WHEN length(CAST(h.actor_id AS BLOB))<=128 THEN h.actor_id END,
+ CASE WHEN length(CAST(h.worker_id AS BLOB))<=128 THEN h.worker_id END,
+ CASE WHEN length(CAST(h.created_at AS BLOB))<=64 THEN h.created_at END,
+ CASE WHEN length(CAST(h.record_json AS BLOB))<=? THEN h.record_json END,
+ CASE WHEN length(CAST(p.record_sha256 AS BLOB))=64 THEN p.record_sha256 END
+ FROM project_map_import_history h LEFT JOIN project_map_import_source_proofs p USING(project_id,source_key,revision)
+ WHERE h.project_id=? AND h.source_key=?`
+			args := []any{MaxImportRecordBytes, scope.ProjectID, source}
 			if before > 0 {
 				query += ` AND revision<?`
 				args = append(args, before)
@@ -225,11 +231,12 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 			defer rows.Close()
 			for rows.Next() {
 				var item ImportHistorySummary
-				var actor, worker, at sql.NullString
-				if err := rows.Scan(&item.Revision, &actor, &worker, &at); err != nil {
+				var actor, worker, at, raw, digest sql.NullString
+				if err := rows.Scan(&item.Revision, &actor, &worker, &at, &raw, &digest); err != nil {
 					return err
 				}
-				if !actor.Valid || !worker.Valid || !at.Valid {
+				if !actor.Valid || !worker.Valid || !at.Valid || !raw.Valid || !digest.Valid ||
+					digest.String != importSourceProof(raw.String, actor.String, worker.String, at.String) {
 					return unavailable()
 				}
 				item.ActorID, item.WorkerID, item.CreatedAt = actor.String, worker.String, at.String

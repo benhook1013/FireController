@@ -2,6 +2,7 @@ package projectmap_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -797,6 +798,29 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	doc := importDocument()
 	preview := f.previewImport(doc)
 	receipt := f.applyImport(preview, "pre-section-import")
+	// The v2 writer at 37d4e7dc keyed the receipt on the normalized
+	// document (plus the core worker binding), not the preview wrapper.
+	// Seed that retained wire row independently of the current writer.
+	const predecessorResponse = `{"source_key":"selected-history","revision":1,"outcome":"imported","created":1,"updated":0,"unchanged":0}`
+	legacyRequest, err := json.Marshal(struct {
+		Request projectmap.ImportDocument
+		Worker  string
+	}{preview.Document, f.worker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.store.DB().ExecContext(t.Context(), `UPDATE receipts SET fingerprint=?,response_json=?
+		WHERE operation='map.import.apply' AND key='pre-section-import'`, fmt.Sprintf("%x", sha256.Sum256(legacyRequest)), predecessorResponse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("predecessor receipt fixture count=%d: %v", n, err)
+	}
+	var expectedReceipt projectmap.ImportReceipt
+	if err := json.Unmarshal([]byte(predecessorResponse), &expectedReceipt); err != nil || expectedReceipt != receipt {
+		t.Fatalf("predecessor wire response changed: %+v / %+v: %v", expectedReceipt, receipt, err)
+	}
 	record := f.importRecord(0)
 	id := record.Mappings[0].EntryID
 	v := doc.Entries[0].Entry

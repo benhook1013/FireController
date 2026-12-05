@@ -221,5 +221,11 @@ func TestSchemaMigrationTimeoutRollsBackDDLAndVersionAfterWrites(t *testing.T) {
 		if err := s.EnsureSchema(t.Context(), domain, migrations...); err != nil {
 			t.Fatalf("clean retry failed: %v", err)
 		}
+		var value, version string
+		if err := s.DB().QueryRowContext(t.Context(), `SELECT value,
+			(SELECT value FROM metadata WHERE key='schema:timeout_after_writes')
+			FROM timeout_after_writes`).Scan(&value, &version); err != nil || value != "written" || version != "1" {
+			t.Fatalf("retry did not commit its row and version: %q %q %v", value, version, err)
+		}
 	})
 }

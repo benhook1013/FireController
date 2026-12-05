@@ -493,3 +493,45 @@ func TestProjectHandleSyntax(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectHandlesRejectIncompatibleStampedStartup(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recreate string
+	}{
+		{name: "missing"},
+		{name: "wrong layout", recreate: "CREATE TABLE project_handles(project_id TEXT, handle TEXT)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "private")
+			s, err := Open(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.ensureProjectHandles(t.Context()); err != nil {
+				t.Fatal("canonical schema was not accepted", err)
+			}
+			if _, err := s.DB().Exec("DROP TABLE project_handles"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.recreate != "" {
+				if _, err := s.DB().Exec(tc.recreate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(t.Context(), dir)
+			if reopened != nil {
+				reopened.Close()
+				t.Fatal("startup accepted an incompatible layout")
+			}
+			var failure *Error
+			if !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+				t.Fatalf("startup error = %v, want schema_invalid", err)
+			}
+		})
+	}
+}

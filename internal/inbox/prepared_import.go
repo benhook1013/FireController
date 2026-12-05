@@ -230,7 +230,7 @@ func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnaps
 			b.proved[preparedKey(conversation, id, item)] = at
 		}
 		// Sibling branches can share long ancestry through unselected IDs.
-		// Cache only a bounded prefix of a proved path to share that work.
+		// Keep a bounded mix of near and deeper witnesses from a proved path.
 		for id, at := range nearby {
 			if len(b.frontier) >= preparedFrontierLimit {
 				break
@@ -252,12 +252,12 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
 	var valid bool
 	var sequence int64
 	var witnessed, nearby string
-	err := q.QueryRowContext(ctx, `WITH RECURSIVE ancestry(id,sequence,parent,conversation,sender,recipient,valid) AS (
- SELECT id,sequence,reply_to_message_id,conversation_id,sender_worker_id,recipient_worker_id,
+	err := q.QueryRowContext(ctx, `WITH RECURSIVE ancestry(id,sequence,parent,conversation,sender,recipient,depth,valid) AS (
+ SELECT id,sequence,reply_to_message_id,conversation_id,sender_worker_id,recipient_worker_id,0,
   typeof(id)='text' AND typeof(sequence)='integer' AND sequence>0 AND typeof(conversation_id)='text' AND typeof(sender_worker_id)='text' AND typeof(recipient_worker_id)='text' AND (reply_to_message_id IS NULL OR typeof(reply_to_message_id)='text')
  FROM inbox_messages WHERE project_id=? AND id=?
  UNION ALL
- SELECT p.id,p.sequence,p.reply_to_message_id,p.conversation_id,p.sender_worker_id,p.recipient_worker_id,
+ SELECT p.id,p.sequence,p.reply_to_message_id,p.conversation_id,p.sender_worker_id,p.recipient_worker_id,a.depth+1,
   typeof(p.id)='text' AND typeof(p.sequence)='integer' AND p.sequence>0 AND p.sequence<a.sequence AND typeof(p.conversation_id)='text' AND typeof(p.sender_worker_id)='text' AND typeof(p.recipient_worker_id)='text' AND (p.reply_to_message_id IS NULL OR typeof(p.reply_to_message_id)='text')
  FROM ancestry a JOIN inbox_messages p ON p.project_id=? AND p.id=a.parent WHERE a.parent IS NOT NULL AND a.valid=1
   AND NOT EXISTS(SELECT 1 FROM cached c WHERE a.id=c.id AND a.sequence=c.sequence)
@@ -272,7 +272,8 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
  AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1,
  COALESCE((SELECT MAX(sequence) FROM ancestry WHERE valid=1),0),
  (SELECT json_group_object(id,sequence) FROM ancestry WHERE id IN (SELECT value FROM json_each(?))),
- CASE WHEN ? THEN (SELECT json_group_object(id,sequence) FROM (SELECT id,sequence FROM ancestry LIMIT 8)) ELSE '{}' END`,
+ CASE WHEN ? THEN (SELECT json_group_object(id,sequence) FROM ancestry
+  WHERE depth IN (0,1,2,3,8,32,128,max(256,(SELECT max(depth) FROM ancestry)/2))) ELSE '{}' END`,
 		project, reference, project, cached, project, conversation, rootProved, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked, cacheFrontier).Scan(&valid, &sequence, &witnessed, &nearby)
 	if err != nil {
 		return 0, nil, nil, err

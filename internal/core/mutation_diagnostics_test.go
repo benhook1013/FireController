@@ -37,37 +37,39 @@ func assertMutationOverloadLog(t *testing.T, err, expected error, stage, cause s
 	prior := mutationOverloadLogger.Writer()
 	mutationOverloadLogger.SetOutput(output)
 	defer mutationOverloadLogger.SetOutput(prior)
+	drain := func(marker string) []string {
+		t.Helper()
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case mutationOverloadLogs <- marker:
+		case <-timer.C:
+			t.Fatal("diagnostic drain could not be queued")
+		}
+		var lines []string
+		for {
+			select {
+			case line := <-output:
+				line = strings.TrimSpace(line)
+				if line == marker {
+					return lines
+				}
+				lines = append(lines, line)
+			case <-timer.C:
+				t.Fatal("diagnostic drain did not complete")
+			}
+		}
+	}
+	barrier := "mutation diagnostic drain " + NewID("test")
+	drain(barrier + " before")
 	w := httptest.NewRecorder()
 	WriteError(w, fmt.Errorf("PRIVATE wrapper SQL: %w", err))
 	// A normal classified error must produce the same response without a
-	// second diagnostic. Drain the FIFO behind both writes to prove it.
+	// second diagnostic. Read every line queued between both markers.
 	plain := httptest.NewRecorder()
-	requestID := w.Header().Get("X-Request-ID")
-	plain.Header().Set("X-Request-ID", requestID)
+	plain.Header().Set("X-Request-ID", w.Header().Get("X-Request-ID"))
 	WriteError(plain, expected)
-	barrier := "mutation diagnostic drain " + requestID
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	select {
-	case mutationOverloadLogs <- barrier:
-	case <-timer.C:
-		t.Fatal("diagnostic drain could not be queued")
-	}
-	var matches []string
-drain:
-	for {
-		select {
-		case line := <-output:
-			if strings.Contains(line, barrier) {
-				break drain
-			}
-			if strings.Contains(line, requestID) {
-				matches = append(matches, strings.TrimSpace(line))
-			}
-		case <-timer.C:
-			t.Fatal("diagnostic drain did not complete")
-		}
-	}
+	matches := drain(barrier + " after")
 	if len(matches) != 1 {
 		t.Fatalf("got %d diagnostics for one wrapped refusal", len(matches))
 	}
