@@ -253,8 +253,13 @@ func TestStoppedNoticeAdmissionRoundClosureStaysQuiet(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := stoppedRead(t, f, receipt.ID)
-	if o.State != "held" || o.Reason != "review_round_closed" || completionNoticeCount(t, f) != 0 || driver.calls.Load() != 0 {
-		t.Fatal("round closure lost classification or notified", o)
+	// The held request sends no stopped-request notice. The person's lane
+	// closure itself sends the one rounds-change notice to the PR's worker.
+	stopped := attemptCount(t, f.store, `SELECT count(*) FROM inbox_messages m WHERE m.origin_kind='controller' AND NOT EXISTS (
+ SELECT 1 FROM inbox_attention a WHERE a.project_id=m.project_id AND a.message_id=m.id AND a.kind='rounds')`)
+	rounds := attemptCount(t, f.store, `SELECT count(*) FROM inbox_attention WHERE kind='rounds' AND pull_number=2 AND lane='cli'`)
+	if o.State != "held" || o.Reason != "review_round_closed" || stopped != 0 || rounds != 1 || driver.calls.Load() != 0 {
+		t.Fatal("round closure lost classification or notified", o, stopped, rounds)
 	}
 }
 
