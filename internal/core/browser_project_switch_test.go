@@ -529,7 +529,10 @@ func TestBrowserProjectSwitchRefusesExpiredTargetDuringFinalPrune(t *testing.T) 
 	}
 	// Model the boundary after the original switch computation, while the
 	// transport age may still contain a previously computed positive value.
-	next.Expires = time.Now().Add(-time.Second)
+	claims := renewalClaims(t, s, next)
+	claims.ExpiresAt = time.Now().Add(-time.Second).Unix()
+	next = renewalCookie(t, s, next, claims)
+	next.Expires = time.Unix(claims.ExpiresAt, 0).UTC()
 	next.MaxAge = 1
 	if expired, err := s.PruneBrowserSwitchSessions(r, next); expired != nil || err == nil {
 		t.Fatalf("pruning permitted an expired target: %v %v", expired, err)

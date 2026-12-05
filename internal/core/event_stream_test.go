@@ -89,8 +89,8 @@ func TestStreamDrainsBoundedPagesAndFailedDeliveryCanReplay(t *testing.T) {
 	defer cancel()
 	seen := []int64{}
 	err = s.StreamMessageEvents(ctx, scope, cursor, 1, func(page EventPage) error {
-		if len(page.Items) != 1 {
-			t.Error("unbounded/empty backlog page")
+		if len(page.Items) != 1 || (len(seen) > 0 && page.Items[0].Sequence <= seen[len(seen)-1]) {
+			t.Error("unbounded, empty, or non-advancing backlog page")
 			cancel()
 			return nil
 		}
@@ -276,16 +276,17 @@ func TestInboxResyncMarkerWakesBothMessageModesAndStopsPageBeforeMarker(t *testi
 
 func commitAssignmentEvent(t *testing.T, s *Store, scope Scope, recipient, key string, rollback bool) {
 	t.Helper()
+	rolledBack := errors.New("synthetic rollback")
 	_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "test.assignment", Target: key, Key: key, Request: key}, func(ctx context.Context, tx *sql.Tx) (any, error) {
 		if err := AppendEvent(ctx, tx, scope, "job.assigned", key, 2, map[string]string{"recipient_worker_id": recipient, "sender_worker_id": "dispatcher"}); err != nil {
 			return nil, err
 		}
 		if rollback {
-			return nil, errors.New("synthetic rollback")
+			return nil, rolledBack
 		}
 		return map[string]string{"id": key}, nil
 	})
-	if (err != nil) != rollback {
+	if (rollback && !errors.Is(err, rolledBack)) || (!rollback && err != nil) {
 		t.Fatal("unexpected assignment commit result", err)
 	}
 }
@@ -303,8 +304,12 @@ func TestAssignmentEventsWakeActiveStreamAndReplayOnlySelectedSuffix(t *testing.
 				close(ready)
 				return nil
 			}
-			delivery <- page
-			return nil
+			select {
+			case delivery <- page:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}, func() error { return nil }, true)
 	}()
 	select {
@@ -324,8 +329,13 @@ func TestAssignmentEventsWakeActiveStreamAndReplayOnlySelectedSuffix(t *testing.
 		t.Fatal("committed assignment did not wake the active stream")
 	}
 	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) || streamSlots(s) != 0 {
-		t.Fatal("assignment stream cancellation retained a subscription", err)
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || streamSlots(s) != 0 {
+			t.Fatal("assignment stream cancellation retained a subscription", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("assignment stream did not return after cancel")
 	}
 	selected, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0, true)
 	if err != nil || len(selected.Items) != 1 || selected.Items[0].Type != "job.assigned" {

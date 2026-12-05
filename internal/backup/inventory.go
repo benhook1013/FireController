@@ -539,6 +539,9 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	if version == 6 {
 		if err := core.ValidateWorkerSchemaV6(ctx, db); err != nil {
+			if err := checkContext(ctx); err != nil {
+				return nil, err
+			}
 			return nil, invalid()
 		}
 	}

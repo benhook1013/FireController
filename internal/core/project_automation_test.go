@@ -180,6 +180,13 @@ func TestProjectAutomationScopeReauthorizesAtNormalStoreBoundaries(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	readRan := false
+	if err := s.Read(t.Context(), background, func(context.Context, *sql.Tx) error {
+		readRan = true
+		return nil
+	}); err != nil || !readRan {
+		t.Fatalf("current automation scope could not read before permission changes: %v", err)
+	}
 	mutation := Mutation{Operation: "test.automation", Target: "local-control", Key: "original-automation-key", Request: struct{}{}}
 	if _, err := s.Mutate(t.Context(), background, mutation, func(context.Context, *sql.Tx) (any, error) { return map[string]string{"outcome": "stored"}, nil }); err != nil {
 		t.Fatal("current background write scope was unusable", err)

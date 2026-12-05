@@ -70,8 +70,8 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	defer tx.Rollback()
 	stage = "reauthorize_replay"
 	response, found, err := s.replay(ctx, tx, scope, m, fingerprint)
-	if ctx.Err() != nil {
-		return nil, normalize(ctx.Err())
+	if deadlineErr := mutationDeadlineError(ctx, time.Now()); deadlineErr != nil {
+		return nil, normalize(deadlineErr)
 	}
 	if err != nil || found {
 		cause = err
