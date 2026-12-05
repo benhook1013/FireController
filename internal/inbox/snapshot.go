@@ -2,6 +2,7 @@ package inbox
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"time"
 	"unicode"
@@ -79,6 +80,9 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	if err := validateRetainedInboxEventJSON(ctx, q); err != nil {
 		return invalid()
 	}
+	if err := validateRetainedConversationIDs(ctx, q); err != nil {
+		return invalid()
+	}
 	origin := "'worker'"
 	if version >= 2 {
 		origin = "m.origin_kind"
@@ -150,6 +154,25 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		}
 	}
 	return nil
+}
+
+func validateRetainedConversationIDs(ctx context.Context, q queryer) error {
+	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB)) BETWEEN 1 AND 256
+		THEN id END FROM inbox_conversations`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id sql.NullString
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		if !id.Valid || !cleanID(id.String) || !utf8.ValidString(id.String) {
+			return strictjson.ErrSyntax
+		}
+	}
+	return rows.Err()
 }
 
 func validateOutboxProjection(ctx context.Context, q queryer) error {

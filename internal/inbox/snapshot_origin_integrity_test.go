@@ -630,3 +630,25 @@ func TestInboxSnapshotAllowsLegacyAuditButRejectsDuplicateReplay(t *testing.T) {
 		t.Fatal("duplicate replayable send was accepted")
 	}
 }
+
+func TestInboxSnapshotRejectsUnreadableConversationWithoutEvent(t *testing.T) {
+	f := setup(t)
+	const id = "msg_00000000000000000000000000000000"
+	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_conversations(project_id,id,root_message_id) VALUES(?,'',?)`, f.a, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,body,created_at)
+			VALUES(?,?,'',?,?,'fixture','2026-01-01T00:00:00Z')`, f.a, id, f.sender, f.recipient); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO inbox_recipient_state(project_id,message_id,worker_id) VALUES(?,?,?)`, f.a, id, f.recipient)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 7); err == nil {
+		t.Fatal("snapshot accepted an unreadable conversation ID without any delivery event")
+	}
+}
