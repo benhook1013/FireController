@@ -11,7 +11,102 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewqueueprojection"
+	"modernc.org/sqlite"
 )
+
+func TestActiveQueueProjectionTitleEditSkipsEligibilityRebuild(t *testing.T) {
+	ctx := t.Context()
+	f := newAPIFixture(t)
+	a, b := samplePull(1, "old title"), samplePull(2, "other active pull")
+	a.State, b.State = "open", "open"
+	f.observe(t, reviewRequest(0, []PullInput{a, b}), "projection-title-initial")
+	if err := EnsureActiveQueueProjectionSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := f.store.DB().Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	type prepares struct{ queueReads, pairReads, versionInserts int }
+	var seen prepares
+	// Monitor only the writer connection. The eligibility-changing edit below
+	// proves the observer actually sees the rebuild, independently of timing.
+	set := func(fn sqlite.AuthorizerFn) {
+		t.Helper()
+		if err := conn.Raw(func(raw any) error {
+			if a, ok := raw.(sqlite.AuthorizerRegisterer); ok {
+				return a.RegisterAuthorizer(fn)
+			}
+			return historyInconsistent()
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(func(action sqlite.AuthorizerActionCode, table, _, _, view string) sqlite.AuthorizerReturnCode {
+		switch {
+		case action == sqlite.AuthRead && (table == "review_pulls" || view == "review_pulls"):
+			seen.queueReads++
+		case action == sqlite.AuthRead && table == "review_active_queue_positions":
+			seen.pairReads++
+		case action == sqlite.AuthInsert && table == "review_active_queue_versions":
+			seen.versionInserts++
+		}
+		return sqlite.AuthorizerOK
+	})
+	defer set(nil)
+	read := func(revision int64) (version, title string) {
+		t.Helper()
+		if err := conn.QueryRowContext(ctx, `SELECT a.version_id,p.title FROM review_active_queue_snapshots a
+		 JOIN review_pulls p USING(project_id,snapshot_id)
+		 WHERE a.project_id=? AND a.snapshot_revision=? AND p.number=1`, f.project, revision).Scan(&version, &title); err != nil {
+			t.Fatal(err)
+		}
+		return version, title
+	}
+	scope := transferTestScope(t, f)
+	write := func(revision int64, pull QueuePullInput) prepares {
+		t.Helper()
+		req := queueEditRequest(revision, []QueuePullInput{pull}, nil)
+		if err := validateQueueEdit(&req); err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		seen = prepares{}
+		if out, err := publishQueueEdit(ctx, tx, scope, req, body); err != nil || out.Revision != revision+1 {
+			t.Fatalf("queue edit failed: %+v, %v", out, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return seen
+	}
+	before, oldTitle := read(1)
+	edit := QueuePullInput{Number: a.Number, Title: "new title", State: a.State, HeadSHA: a.HeadSHA,
+		BaseRef: a.BaseRef, BaseSHA: a.BaseSHA, CIState: a.CIState, Mergeability: a.Mergeability}
+	if got := write(1, edit); got != (prepares{}) {
+		t.Fatalf("title edit rebuilt eligibility: %+v", got)
+	}
+	if version, title := read(2); version != before || title != edit.Title {
+		t.Fatalf("title edit lost version reuse or current title: %s, %q", version, title)
+	}
+	if version, title := read(1); version != before || title != oldTitle || title != a.Title {
+		t.Fatalf("title edit changed pinned facts: %s, %q", version, title)
+	}
+	edit.State = "closed"
+	control := write(2, edit)
+	if version, _ := read(3); control.queueReads == 0 || control.versionInserts == 0 || version == before {
+		t.Fatalf("eligibility change did not exercise the rebuild observer: %+v", control)
+	}
+}
 
 func TestActiveQueueProjectionCandidateBackfillAndPinnedSeek(t *testing.T) {
 	f := newAPIFixture(t)
