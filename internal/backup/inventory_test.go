@@ -149,7 +149,7 @@ func TestInventoryManifestHashPathPrivacyAndCompletenessFailures(t *testing.T) {
 	}
 }
 func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *testing.T) {
-	for _, kind := range []string{"missing_cli", "changed_cli", "changed_ref_bytes", "changed_ref_hash", "hosted_index_disagrees", "foreign_key", "custom_trigger", "obsolete_canonical_trigger", "released_unfinished_hosted", "released_recent_cli"} {
+	for _, kind := range []string{"missing_cli", "changed_cli", "changed_ref_bytes", "changed_ref_hash", "hosted_index_disagrees", "foreign_key", "custom_trigger", "obsolete_canonical_trigger", "released_unfinished_hosted", "released_recent_cli", "pruned_marker_overlaps"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newRestoreFixture(t)
 			cli, hosted := bundleNativeReferences(t, f)
@@ -168,6 +168,11 @@ func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *te
 					}
 					m.Artifacts = keep
 				})
+			case "pruned_marker_overlaps":
+				// A prune marker must cover only deleted observations.
+				mutateBundleSQL(t, s.Path, `UPDATE review_execution_attempts SET state='completed' WHERE id IN (SELECT attempt_id FROM review_hosted_observations)`)
+				mutateBundleSQL(t, s.Path, `INSERT INTO review_hosted_observation_prunes(attempt_id,pruned_through,pruned_at) SELECT attempt_id,1,'2026-12-04T00:00:00Z' FROM review_hosted_observations LIMIT 1`)
+				resealBundle(t, s.Path, func(*Manifest) {})
 			case "released_recent_cli":
 				// A CLI release is valid only 30 days after the attempt finished.
 				mutateBundleSQL(t, s.Path, `INSERT INTO review_cli_capture_releases(attempt_id,released_at) VALUES(?,'2000-01-01T00:00:00Z')`, strings.TrimSuffix(strings.TrimPrefix(cli, "review-captures/"), ".json"))
@@ -723,7 +728,7 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 					statements = append(statements, `ALTER TABLE review_operations DROP COLUMN capability_fingerprint`)
 				}
 			case "review_evidence":
-				statements = []string{`DROP TABLE review_cli_evidence_recovery; DROP TABLE review_activity_evidence`, `DROP INDEX review_evidence_hosted_publication`, `DROP INDEX review_evidence_hosted_run`, `DROP TABLE review_hosted_capture_releases; DELETE FROM metadata WHERE key='schema:review_hosted_capture_releases'`, `DROP TABLE review_hosted_observations`}
+				statements = []string{`DROP TABLE review_cli_evidence_recovery; DROP TABLE review_activity_evidence`, `DROP INDEX review_evidence_hosted_publication`, `DROP INDEX review_evidence_hosted_run`, `DROP TABLE review_hosted_capture_releases; DELETE FROM metadata WHERE key='schema:review_hosted_capture_releases'`, `DROP TABLE review_hosted_observation_prunes; DELETE FROM metadata WHERE key='schema:review_hosted_observation_prunes'`, `DROP TABLE review_hosted_observations`}
 				if test.version == 1 {
 					statements = append(statements, `DROP INDEX review_evidence_operation`)
 				}

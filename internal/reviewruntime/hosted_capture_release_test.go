@@ -74,6 +74,46 @@ func TestPruneHostedCapturesKeepsEvidenceLatestAndUnfinished(t *testing.T) {
 		cliCount(t, f.store, `SELECT count(*) FROM review_execution_evidence WHERE attempt_id=?`, attempt.ID) != 1 {
 		t.Fatal("aged release lost database rows")
 	}
+
+	// Raw internals go only once the PR has closed: the released superseded
+	// poll, its release row and its event. The evidence observation stays and
+	// the journal reads on from the marker.
+	for _, stmt := range []string{
+		`INSERT INTO review_snapshots(project_id,snapshot_id,revision,repository_id,source,observed_at,recorded_at,payload_sha256) VALUES(?1,'review_snapshot_closed',1,901,'native-executor','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','` + strings.Repeat("a", 64) + `')`,
+		`INSERT INTO review_pull_versions(project_id,number,version_revision,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json) VALUES(?1,2,1,'Retained','open','','main','','success','mergeable',1,0,0,'[]','[]')`,
+		`INSERT INTO review_pull_memberships(project_id,number,start_revision,end_revision,version_revision,position) VALUES(?1,2,1,NULL,1,0)`,
+		`INSERT INTO review_current_pulls(project_id,number,start_revision,position) VALUES(?1,2,1,0)`,
+	} {
+		if _, err := f.store.DB().Exec(stmt, f.project); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := reviewexec.PruneHostedObservations(t.Context(), f.store, aged, false); err != nil || n.Observations != 0 {
+		t.Fatal("observations of an open PR pruned", n, err)
+	}
+	if _, err := f.store.DB().Exec(`UPDATE review_pull_versions SET state='merged'`); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := reviewexec.PruneHostedObservations(t.Context(), f.store, aged, true); err != nil || n != (reviewexec.HostedObservationPruneReport{Attempts: 1, Observations: 1, Releases: 1, Events: 1}) ||
+		cliCount(t, f.store, `SELECT count(*) FROM review_hosted_observations WHERE attempt_id=?`, attempt.ID) != 2 {
+		t.Fatal("dry run did not count exactly or deleted rows", n, err)
+	}
+	if n, err := reviewexec.PruneHostedObservations(t.Context(), f.store, aged, false); err != nil || n != (reviewexec.HostedObservationPruneReport{Attempts: 1, Observations: 1, Releases: 1, Events: 1}) {
+		t.Fatal("closed PR internals not pruned", n, err)
+	}
+	if cliCount(t, f.store, `SELECT count(*) FROM review_hosted_observations WHERE attempt_id=? AND capture_sha256=?`, attempt.ID, final.Capture.SHA256) != 1 ||
+		cliCount(t, f.store, `SELECT count(*) FROM review_hosted_capture_releases WHERE attempt_id=?`, attempt.ID) != 1 ||
+		cliCount(t, f.store, `SELECT count(*) FROM events WHERE event_type='review.capture_observed'`) != 1 ||
+		cliCount(t, f.store, `SELECT pruned_through FROM review_hosted_observation_prunes WHERE attempt_id=?`, attempt.ID) != 1 ||
+		cliCount(t, f.store, `SELECT count(*) FROM review_execution_evidence WHERE attempt_id=?`, attempt.ID) != 1 {
+		t.Fatal("pruning removed the wrong rows")
+	}
+	if observations, err := f.engine.ReadHostedObservations(t.Context(), f.project, attempt.ID); err != nil || len(observations) != 1 || observations[0].Position != 2 {
+		t.Fatal("pruned journal unreadable", observations, err)
+	}
+	if n, err := reviewexec.PruneHostedObservations(t.Context(), f.store, aged, false); err != nil || n.Observations != 0 {
+		t.Fatal("repeat prune not idempotent", n, err)
+	}
 }
 
 func cliAttemptRevision(t *testing.T, f *cliEvidenceFixture, attemptID string) int64 {

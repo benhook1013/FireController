@@ -99,6 +99,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	retentionJobHistory := flags.Duration("retention-job-history", retention.DefaultHistory, "job and note history horizon (default 720h)")
 	retentionReceipts := flags.Duration("retention-receipts", retention.DefaultHistory, "idempotency receipt horizon (default 720h)")
 	retentionDiagnostics := flags.Duration("retention-diagnostics", retention.DefaultDiagnostics, "review diagnostic history horizon (default 336h)")
+	retentionReviewInternals := flags.Duration("retention-review-internals", retention.DefaultReviewInternals, "how long raw review internals of a closed PR are kept after it closed and the review finished (default 2160h)")
 	backupTimeout := flags.Duration("backup-timeout", 0, "managed attempt deadline, default 5m and maximum 24h")
 	schemaMigrationTimeout := flags.String("schema-migration-timeout", core.DefaultSchemaMigrationTimeout.String(), "startup deadline per domain schema including backfill, positive and at most 24h (does not change live write deadlines)")
 	if err := flags.Parse(args); err != nil {
@@ -119,7 +120,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnostic(stderr, "configuration_invalid", "Use a --review-cli-parallel value from 1 through 16.")
 		return 2
 	}
-	retentionConfig := retention.Config{Interval: *retentionInterval, DryRun: *retentionDryRun, ReviewHistory: *retentionReviewHistory, JobHistory: *retentionJobHistory, Receipts: *retentionReceipts, Diagnostics: *retentionDiagnostics, PhaseLease: *backupPhaseLease}
+	retentionConfig := retention.Config{Interval: *retentionInterval, DryRun: *retentionDryRun, ReviewHistory: *retentionReviewHistory, JobHistory: *retentionJobHistory, Receipts: *retentionReceipts, Diagnostics: *retentionDiagnostics, ReviewInternals: *retentionReviewInternals, PhaseLease: *backupPhaseLease}
 	if err := retentionConfig.Validate(); err != nil {
 		diagnosticError(stderr, err)
 		return 2
@@ -354,6 +355,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 			}
 			cli, err := reviewruntime.PruneCLICaptures(ctx, store, *dataDir, now)
 			return hosted + cli, err
+		}
+		retentionConfig.Internals = func(ctx context.Context, cutoff time.Time, dryRun bool) (map[string]int64, error) {
+			return reviewexec.PruneReviewInternals(ctx, store, cutoff, dryRun)
 		}
 		retentionDone = retention.Run(reviewCtx, store, retentionConfig, func(report retention.Report) {
 			_ = json.NewEncoder(stderr).Encode(struct {
