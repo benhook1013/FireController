@@ -16,6 +16,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/adoptionholds"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/presentation"
 	"github.com/benhook1013/FireController/internal/projectmap"
@@ -233,38 +234,46 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 1, "project_map": 1, "jobs": 6, "inbox": 1, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 2, "project_map": 9, "jobs": 6, "inbox": 7, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
-	"review_front_frames":              {"review_fronts", 1, "project_id channel repository_id configuration_revision checked_at source_observed_at complete source_reason prefix_json"},
-	"review_operation_waits":           {"review_execution", 9, "operation_id baseline_attempt_id retry_not_before paused"},
-	"worker_retirements":               {"worker_retirements", 1, "project_id worker_id retired_at actor_id"},
-	"review_selections":                {"review_selection", 1, "id project_id actor_id worker_id channel configuration_revision policy_revision capability_fingerprint expected_pull_number state reason revision operation_id created_at updated_at"},
-	"review_hosted_discovery_state":    {"reviews", 11, "project_id repository_id pull_number cutoff_at initialized_at"},
-	"review_pull_versions":             {"reviews", 4, "project_id number version_revision title state head_sha base_ref base_sha ci_state mergeability complete run_count attempt_count recent_runs_json latest_attempts_json"},
-	"review_run_versions":              {"reviews", 4, "project_id id version_revision pull_number source source_run_id channel head_sha reviewer scope outcome attributable complete started_at finished_at found accepted routed finalized fixed coverage_limits_json"},
-	"review_finding_versions":          {"reviews", 4, "project_id run_id run_version_revision pull_number position source_finding_id title detail severity disposition decision_reason actor decided_at fix_sha proof_note resolved_at route_json"},
-	"review_attempt_versions":          {"reviews", 4, "project_id source source_attempt_id version_revision pull_number channel head_sha state started_at finished_at duration_seconds source_run_id trigger_id provider_review_id"},
-	"review_retired_versions":          {"reviews", 4, "project_id number version_revision reason"},
-	"review_pull_memberships":          {"reviews", 4, "project_id number start_revision end_revision version_revision position"},
-	"review_run_memberships":           {"reviews", 4, "project_id id start_revision end_revision version_revision pull_number run_order"},
-	"review_attempt_memberships":       {"reviews", 4, "project_id source source_attempt_id start_revision end_revision version_revision pull_number position"},
-	"review_retired_memberships":       {"reviews", 4, "project_id number start_revision end_revision version_revision position"},
-	"review_current_pulls":             {"reviews", 4, "project_id number start_revision position"},
-	"review_current_runs":              {"reviews", 4, "project_id id start_revision pull_number run_order"},
-	"review_current_attempts":          {"reviews", 4, "project_id source source_attempt_id start_revision pull_number position"},
-	"review_current_retired":           {"reviews", 4, "project_id number start_revision position"},
-	"review_current_totals":            {"reviews", 5, "project_id pull_number run_count attempt_count incomplete_run_count"},
-	"review_current_attempt_order":     {"reviews", 5, "project_id source source_attempt_id pull_number channel sort_key position"},
-	"review_current_run_order":         {"reviews", 6, "project_id id pull_number channel outcome finalized run_order"},
-	"project_publications":             {"public_site", 1, "project_id revision slug enabled manifest_json round_salt generation public_revision public_updated_at refresh_error"},
-	"public_project_snapshots":         {"public_site", 1, "project_id generation revision content_json created_at"},
-	"managed_backup_publication_holds": {"managed_backup_publications", 1, "bundle_id destination source_instance_id manifest_sha256 summary_json"},
-	"project_presentations":            {"project_presentation", 1, "project_id revision state_json"},
-	"project_presentation_history":     {"project_presentation", 1, "project_id revision actor_id state_json created_at"},
-	"project_map_entries":              {"project_map", 1, "project_id id kind title state archived revision state_json"},
-	"project_map_entry_history":        {"project_map", 1, "project_id entry_id revision actor_id state_json created_at"},
-	"job_workstreams":                  {"project_map", 1, "project_id job_id revision workstream_id workstream_title"},
-	"job_workstream_history":           {"project_map", 1, "project_id job_id revision workstream_id workstream_title actor_id job_revision created_at"},
+	"review_front_frames":                 {"review_fronts", 1, "project_id channel repository_id configuration_revision checked_at source_observed_at complete source_reason prefix_json"},
+	"review_operation_waits":              {"review_execution", 9, "operation_id baseline_attempt_id retry_not_before paused"},
+	"worker_retirements":                  {"worker_retirements", 1, "project_id worker_id retired_at actor_id"},
+	"review_selections":                   {"review_selection", 1, "id project_id actor_id worker_id channel configuration_revision policy_revision capability_fingerprint expected_pull_number state reason revision operation_id created_at updated_at"},
+	"review_hosted_discovery_state":       {"reviews", 11, "project_id repository_id pull_number cutoff_at initialized_at"},
+	"review_pull_versions":                {"reviews", 4, "project_id number version_revision title state head_sha base_ref base_sha ci_state mergeability complete run_count attempt_count recent_runs_json latest_attempts_json"},
+	"review_run_versions":                 {"reviews", 4, "project_id id version_revision pull_number source source_run_id channel head_sha reviewer scope outcome attributable complete started_at finished_at found accepted routed finalized fixed coverage_limits_json"},
+	"review_finding_versions":             {"reviews", 4, "project_id run_id run_version_revision pull_number position source_finding_id title detail severity disposition decision_reason actor decided_at fix_sha proof_note resolved_at route_json"},
+	"review_attempt_versions":             {"reviews", 4, "project_id source source_attempt_id version_revision pull_number channel head_sha state started_at finished_at duration_seconds source_run_id trigger_id provider_review_id"},
+	"review_retired_versions":             {"reviews", 4, "project_id number version_revision reason"},
+	"review_pull_memberships":             {"reviews", 4, "project_id number start_revision end_revision version_revision position"},
+	"review_run_memberships":              {"reviews", 4, "project_id id start_revision end_revision version_revision pull_number run_order"},
+	"review_attempt_memberships":          {"reviews", 4, "project_id source source_attempt_id start_revision end_revision version_revision pull_number position"},
+	"review_retired_memberships":          {"reviews", 4, "project_id number start_revision end_revision version_revision position"},
+	"review_current_pulls":                {"reviews", 4, "project_id number start_revision position"},
+	"review_current_runs":                 {"reviews", 4, "project_id id start_revision pull_number run_order"},
+	"review_current_attempts":             {"reviews", 4, "project_id source source_attempt_id start_revision pull_number position"},
+	"review_current_retired":              {"reviews", 4, "project_id number start_revision position"},
+	"review_current_totals":               {"reviews", 5, "project_id pull_number run_count attempt_count incomplete_run_count"},
+	"review_current_attempt_order":        {"reviews", 5, "project_id source source_attempt_id pull_number channel sort_key position"},
+	"review_current_run_order":            {"reviews", 6, "project_id id pull_number channel outcome finalized run_order"},
+	"project_publications":                {"public_site", 1, "project_id revision slug enabled manifest_json round_salt generation public_revision public_updated_at refresh_error"},
+	"public_project_snapshots":            {"public_site", 1, "project_id generation revision content_json created_at"},
+	"managed_backup_publication_holds":    {"managed_backup_publications", 1, "bundle_id destination source_instance_id manifest_sha256 summary_json"},
+	"project_presentations":               {"project_presentation", 1, "project_id revision state_json"},
+	"project_presentation_history":        {"project_presentation", 1, "project_id revision actor_id state_json created_at"},
+	"project_map_entries":                 {"project_map", 1, "project_id id kind title state archived revision state_json"},
+	"project_map_entry_history":           {"project_map", 1, "project_id entry_id revision actor_id state_json created_at"},
+	"job_workstreams":                     {"project_map", 1, "project_id job_id revision workstream_id workstream_title"},
+	"job_workstream_history":              {"project_map", 1, "project_id job_id revision workstream_id workstream_title actor_id job_revision created_at"},
+	"project_map_import_sources":          {"project_map", 2, "project_id source_key revision record_json"},
+	"project_map_import_history":          {"project_map", 2, "project_id source_key revision actor_id worker_id record_json created_at"},
+	"project_map_import_items":            {"project_map", 2, "project_id source_key item_key entry_id entry_revision source_revision"},
+	"project_map_import_identities":       {"project_map", 4, "project_id source_key item_key entry_id"},
+	"project_map_import_approvals":        {"project_map", 5, "project_id source_key item_key entry_id entry_revision source_revision"},
+	"project_map_import_membership":       {"project_map", 6, "project_id source_key item_key entry_id source_revision"},
+	"project_map_import_approval_history": {"project_map", 7, "project_id source_key item_key source_revision entry_id entry_revision"},
+	"project_map_import_source_proofs":    {"project_map", 9, "project_id source_key revision record_sha256"},
 
 	"notes":                      {"jobs", 6, "project_id id worker_id job_id phase kind body status status_reason revision created_at updated_at"},
 	"note_revisions":             {"jobs", 6, "project_id note_id revision worker_id job_id phase kind body status status_reason created_at updated_at actor_id actor_worker_id recorded_at"},
@@ -382,17 +391,26 @@ func projectMapColumn(table, column, kind string, notnull, pk int, defaultValue 
 	case "project_id":
 		expectedPK = 1
 	case "id", "entry_id", "job_id":
+		if table != "project_map_import_items" && table != "project_map_import_identities" && table != "project_map_import_approvals" && table != "project_map_import_membership" && table != "project_map_import_approval_history" {
+			expectedPK = 2
+		}
+	case "source_key":
 		expectedPK = 2
+	case "item_key":
+		expectedPK = 3
 	case "revision":
 		expectedKind = "INTEGER"
-		if table == "project_map_entry_history" || table == "job_workstream_history" {
+		if table == "project_map_entry_history" || table == "job_workstream_history" || table == "project_map_import_history" || table == "project_map_import_source_proofs" {
 			expectedPK = 3
 		}
-	case "archived", "job_revision":
+	case "archived", "job_revision", "entry_revision", "source_revision":
 		expectedKind = "INTEGER"
+		if column == "source_revision" && table == "project_map_import_approval_history" {
+			expectedPK = 4
+		}
 	case "workstream_id":
 		expectedNull = 0
-	case "kind", "title", "state", "state_json", "actor_id", "created_at", "workstream_title":
+	case "kind", "title", "state", "state_json", "actor_id", "worker_id", "record_json", "record_sha256", "created_at", "workstream_title":
 	default:
 		return false
 	}
@@ -628,7 +646,47 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		// This table has just been checked against the exact versioned DDL.
 		delete(actual, name)
 	}
-	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], connectorDefinitions); err != nil {
+	if versions["project_map"] >= 4 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportIdentitySchemaSQL()}, "project_map_import_identities"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+	if versions["project_map"] >= 5 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportApprovalSchemaSQL()}, "project_map_import_approvals"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+	if versions["project_map"] >= 6 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportMembershipSchemaSQL()}, "project_map_import_membership"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+	if versions["project_map"] >= 7 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportApprovalHistorySchemaSQL()}, "project_map_import_approval_history"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+	if versions["project_map"] >= 9 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportSourceProofSchemaSQL()}, "project_map_import_source_proofs"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], versions["inbox"], connectorDefinitions); err != nil {
 		return nil, err
 	}
 	if err = validateHistoryViews(ctx, db, versions["reviews"]); err != nil {
@@ -722,6 +780,12 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			continue
 		}
 		columns := spec.columns
+		if name == "inbox_messages" && versions["inbox"] >= 2 {
+			columns += " origin_kind"
+			if versions["inbox"] >= 4 {
+				columns += " outbox_state"
+			}
+		}
 		if name == "grants" && versions["project_management"] > 0 {
 			columns += " can_manage"
 		}
@@ -1033,6 +1097,14 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	if versions["inbox"] > 0 {
+		if err := inbox.ValidateSnapshot(ctx, tx, versions["inbox"]); err != nil {
+			if checkContext(ctx) != nil {
+				return unavailable()
+			}
+			return invalid()
+		}
+	}
 	if versions["project_map"] > 0 {
 		if err = projectmap.ValidateSnapshot(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
@@ -1253,7 +1325,7 @@ func validateObservationReferences(ctx context.Context, db sqlReader, refs map[s
 // Historical reviews and the two native derived domains own exact triggers.
 // Exact text and table binding are required; inspection never executes custom
 // trigger programs, and restore must reject them before rotating credentials.
-func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion int, connectorDefinitions []string) error {
+func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion, inboxVersion int, connectorDefinitions []string) error {
 	expected := map[string]string{}
 	expectedTables := map[string]string{}
 	if reviewVersion >= 2 && reviewVersion <= 3 {
@@ -1286,6 +1358,12 @@ func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparis
 				expectedTables[fields[2]] = fields[i+1]
 				break
 			}
+		}
+	}
+	if inboxVersion >= 4 {
+		for name, definition := range inbox.OutboxProjectionTriggerSQL() {
+			expected[name] = historyDefinitionSQL(definition)
+			expectedTables[name] = "inbox_recipient_state"
 		}
 	}
 	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,tbl_name,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='trigger' LIMIT `+strconv.Itoa(len(expected)+1))
@@ -1324,34 +1402,42 @@ func canonicalFK(table, from, to, onDelete string) foreignKey {
 }
 
 var canonicalForeignKeys = map[string][]foreignKey{
-	"review_front_frames":           {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_execution_config", "project_id,configuration_revision", "project_id,revision", "NO ACTION")},
-	"review_operation_waits":        {canonicalFK("review_operations", "operation_id", "id", "NO ACTION"), canonicalFK("review_execution_attempts", "baseline_attempt_id", "id", "NO ACTION")},
-	"review_selections":             {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_operations", "operation_id", "id", "NO ACTION"), canonicalFK("review_execution_config", "project_id,configuration_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_policy_config", "project_id,policy_revision", "project_id,revision", "NO ACTION")},
-	"review_hosted_discovery_state": {canonicalFK("projects", "project_id", "id", "CASCADE")},
-	"review_pull_versions":          {canonicalFK("review_snapshots", "project_id,version_revision", "project_id,revision", "NO ACTION")},
-	"review_run_versions":           {canonicalFK("review_snapshots", "project_id,version_revision", "project_id,revision", "NO ACTION")},
-	"review_finding_versions":       {canonicalFK("review_run_versions", "project_id,run_id,run_version_revision,pull_number", "project_id,id,version_revision,pull_number", "NO ACTION")},
-	"review_attempt_versions":       {canonicalFK("review_snapshots", "project_id,version_revision", "project_id,revision", "NO ACTION")},
-	"review_retired_versions":       {canonicalFK("review_snapshots", "project_id,version_revision", "project_id,revision", "NO ACTION")},
-	"review_pull_memberships":       {canonicalFK("review_snapshots", "project_id,start_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_snapshots", "project_id,end_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_pull_versions", "project_id,number,version_revision", "project_id,number,version_revision", "NO ACTION")},
-	"review_run_memberships":        {canonicalFK("review_snapshots", "project_id,start_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_snapshots", "project_id,end_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_run_versions", "project_id,id,version_revision,pull_number", "project_id,id,version_revision,pull_number", "NO ACTION")},
-	"review_attempt_memberships":    {canonicalFK("review_snapshots", "project_id,start_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_snapshots", "project_id,end_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_attempt_versions", "project_id,source,source_attempt_id,version_revision,pull_number", "project_id,source,source_attempt_id,version_revision,pull_number", "NO ACTION")},
-	"review_retired_memberships":    {canonicalFK("review_snapshots", "project_id,start_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_snapshots", "project_id,end_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_retired_versions", "project_id,number,version_revision", "project_id,number,version_revision", "NO ACTION")},
-	"review_current_pulls":          {canonicalFK("review_pull_memberships", "project_id,number,start_revision,position", "project_id,number,start_revision,position", "NO ACTION")},
-	"review_current_runs":           {canonicalFK("review_run_memberships", "project_id,id,start_revision,pull_number,run_order", "project_id,id,start_revision,pull_number,run_order", "NO ACTION")},
-	"review_current_attempts":       {canonicalFK("review_attempt_memberships", "project_id,source,source_attempt_id,start_revision,pull_number,position", "project_id,source,source_attempt_id,start_revision,pull_number,position", "NO ACTION")},
-	"review_current_retired":        {canonicalFK("review_retired_memberships", "project_id,number,start_revision,position", "project_id,number,start_revision,position", "NO ACTION")},
-	"review_current_totals":         {canonicalFK("review_current_pulls", "project_id,pull_number", "project_id,number", "CASCADE")},
-	"review_current_attempt_order":  {canonicalFK("review_current_attempts", "project_id,source,source_attempt_id", "project_id,source,source_attempt_id", "CASCADE")},
-	"review_current_run_order":      {canonicalFK("review_current_runs", "project_id,id", "project_id,id", "CASCADE")},
-	"project_publications":          {canonicalFK("projects", "project_id", "id", "CASCADE")},
-	"public_project_snapshots":      {canonicalFK("project_publications", "project_id", "project_id", "CASCADE")},
-	"project_presentations":         {canonicalFK("projects", "project_id", "id", "CASCADE")},
-	"project_presentation_history":  {canonicalFK("project_presentations", "project_id", "project_id", "CASCADE")},
-	"project_map_entries":           {canonicalFK("projects", "project_id", "id", "CASCADE")},
-	"project_map_entry_history":     {canonicalFK("project_map_entries", "project_id,entry_id", "project_id,id", "CASCADE")},
-	"job_workstreams":               {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
-	"job_workstream_history":        {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
+	"review_front_frames":                 {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_execution_config", "project_id,configuration_revision", "project_id,revision", "NO ACTION")},
+	"review_operation_waits":              {canonicalFK("review_operations", "operation_id", "id", "NO ACTION"), canonicalFK("review_execution_attempts", "baseline_attempt_id", "id", "NO ACTION")},
+	"review_selections":                   {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_operations", "operation_id", "id", "NO ACTION"), canonicalFK("review_execution_config", "project_id,configuration_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_policy_config", "project_id,policy_revision", "project_id,revision", "NO ACTION")},
+	"review_hosted_discovery_state":       {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"review_pull_versions":                {canonicalFK("review_snapshots", "project_id,version_revision", "project_id,revision", "NO ACTION")},
+	"review_run_versions":                 {canonicalFK("review_snapshots", "project_id,version_revision", "project_id,revision", "NO ACTION")},
+	"review_finding_versions":             {canonicalFK("review_run_versions", "project_id,run_id,run_version_revision,pull_number", "project_id,id,version_revision,pull_number", "NO ACTION")},
+	"review_attempt_versions":             {canonicalFK("review_snapshots", "project_id,version_revision", "project_id,revision", "NO ACTION")},
+	"review_retired_versions":             {canonicalFK("review_snapshots", "project_id,version_revision", "project_id,revision", "NO ACTION")},
+	"review_pull_memberships":             {canonicalFK("review_snapshots", "project_id,start_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_snapshots", "project_id,end_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_pull_versions", "project_id,number,version_revision", "project_id,number,version_revision", "NO ACTION")},
+	"review_run_memberships":              {canonicalFK("review_snapshots", "project_id,start_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_snapshots", "project_id,end_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_run_versions", "project_id,id,version_revision,pull_number", "project_id,id,version_revision,pull_number", "NO ACTION")},
+	"review_attempt_memberships":          {canonicalFK("review_snapshots", "project_id,start_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_snapshots", "project_id,end_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_attempt_versions", "project_id,source,source_attempt_id,version_revision,pull_number", "project_id,source,source_attempt_id,version_revision,pull_number", "NO ACTION")},
+	"review_retired_memberships":          {canonicalFK("review_snapshots", "project_id,start_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_snapshots", "project_id,end_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_retired_versions", "project_id,number,version_revision", "project_id,number,version_revision", "NO ACTION")},
+	"review_current_pulls":                {canonicalFK("review_pull_memberships", "project_id,number,start_revision,position", "project_id,number,start_revision,position", "NO ACTION")},
+	"review_current_runs":                 {canonicalFK("review_run_memberships", "project_id,id,start_revision,pull_number,run_order", "project_id,id,start_revision,pull_number,run_order", "NO ACTION")},
+	"review_current_attempts":             {canonicalFK("review_attempt_memberships", "project_id,source,source_attempt_id,start_revision,pull_number,position", "project_id,source,source_attempt_id,start_revision,pull_number,position", "NO ACTION")},
+	"review_current_retired":              {canonicalFK("review_retired_memberships", "project_id,number,start_revision,position", "project_id,number,start_revision,position", "NO ACTION")},
+	"review_current_totals":               {canonicalFK("review_current_pulls", "project_id,pull_number", "project_id,number", "CASCADE")},
+	"review_current_attempt_order":        {canonicalFK("review_current_attempts", "project_id,source,source_attempt_id", "project_id,source,source_attempt_id", "CASCADE")},
+	"review_current_run_order":            {canonicalFK("review_current_runs", "project_id,id", "project_id,id", "CASCADE")},
+	"project_publications":                {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"public_project_snapshots":            {canonicalFK("project_publications", "project_id", "project_id", "CASCADE")},
+	"project_presentations":               {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"project_presentation_history":        {canonicalFK("project_presentations", "project_id", "project_id", "CASCADE")},
+	"project_map_entries":                 {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"project_map_entry_history":           {canonicalFK("project_map_entries", "project_id,entry_id", "project_id,id", "CASCADE")},
+	"project_map_import_sources":          {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"project_map_import_history":          {canonicalFK("project_map_import_sources", "project_id,source_key", "project_id,source_key", "CASCADE")},
+	"project_map_import_identities":       {canonicalFK("project_map_import_sources", "project_id,source_key", "project_id,source_key", "CASCADE"), canonicalFK("project_map_entries", "project_id,entry_id", "project_id,id", "CASCADE")},
+	"project_map_import_approvals":        {canonicalFK("project_map_import_identities", "project_id,source_key,item_key", "project_id,source_key,item_key", "CASCADE"), canonicalFK("project_map_entry_history", "project_id,entry_id,entry_revision", "project_id,entry_id,revision", "NO ACTION"), canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "NO ACTION")},
+	"project_map_import_membership":       {canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "CASCADE")},
+	"project_map_import_items":            {canonicalFK("project_map_import_sources", "project_id,source_key", "project_id,source_key", "CASCADE"), canonicalFK("project_map_entry_history", "project_id,entry_id,entry_revision", "project_id,entry_id,revision", "NO ACTION"), canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "NO ACTION")},
+	"project_map_import_approval_history": {canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "CASCADE"), canonicalFK("project_map_entry_history", "project_id,entry_id,entry_revision", "project_id,entry_id,revision", "NO ACTION")},
+	"project_map_import_source_proofs":    {canonicalFK("project_map_import_history", "project_id,source_key,revision", "project_id,source_key,revision", "CASCADE")},
+	"job_workstreams":                     {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
+	"job_workstream_history":              {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
 
 	"notes":                             {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
 	"note_revisions":                    {canonicalFK("notes", "project_id,note_id", "project_id,id", "CASCADE"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},

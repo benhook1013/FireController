@@ -1,0 +1,296 @@
+package projectmap
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/benhook1013/FireController/internal/apiroutes"
+	"github.com/benhook1013/FireController/internal/core"
+)
+
+const importApplyEnvelopeBytes = len(`{"document":,"preview_sha256":""}`) + 64
+
+func registerImport(mux apiroutes.Registrar, store *core.Store) {
+	base := "/api/v1/projects/{project_id}/map"
+	apiroutes.Private(mux).HandleFunc("POST "+base+"/import/preview", previewPreparedImport(store))
+	apiroutes.Private(mux).HandleFunc("POST "+base+"/import", applyImportHTTP(store))
+	apiroutes.Private(mux).HandleFunc("GET "+base+"/imports/{source_key}", readImportHTTP(store, false))
+	apiroutes.Private(mux).HandleFunc("GET "+base+"/imports/{source_key}/history", importHistoryHTTP(store))
+	apiroutes.Private(mux).HandleFunc("GET "+base+"/imports/{source_key}/history/{revision}", readImportHTTP(store, true))
+}
+func importScope(store *core.Store, w http.ResponseWriter, r *http.Request, write bool, keys ...string) (core.Scope, bool) {
+	scope, err := store.AdminScope(r)
+	if err == nil {
+		_, err = core.QueryKeys(r, "validation_failed", keys...)
+	}
+	if err == nil && write && scope.WorkerID == "" {
+		err = core.Fail("worker_required", "Select an explicit worker for map import.", 400)
+	}
+	if err != nil {
+		core.WriteError(w, err)
+		return core.Scope{}, false
+	}
+	return scope, true
+}
+func previewPreparedImport(store *core.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := importScope(store, w, r, true, "compact")
+		if !ok {
+			return
+		}
+		compact := r.URL.Query().Get("compact")
+		if r.URL.Query().Has("compact") && compact != "true" {
+			core.WriteError(w, invalid())
+			return
+		}
+		var doc ImportDocument
+		if err := core.ReadJSON(w, r, &doc); err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		doc, err := NormalizeImportDocument(doc)
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		out := ImportPreview{Document: doc}
+		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+			if err := core.CheckActiveWorker(ctx, tx, scope.ProjectID, scope.WorkerID); err != nil {
+				return err
+			}
+			current, exists, err := existingImportRecord(ctx, tx, scope.ProjectID, doc.Source.Key)
+			if err != nil {
+				return err
+			}
+			out.Plan, out.Conflicts, err = planImport(ctx, tx, scope.ProjectID, doc, current, exists)
+			if err != nil {
+				return err
+			}
+			out.Ready = out.Conflicts == 0
+			if out.Ready {
+				out.PreviewSHA256, err = importFingerprint(store.InstanceID(), scope, doc, current.Revision)
+				return err
+			}
+			return err
+		})
+		if compact == "true" {
+			// Compact callers already hold the submitted input and can resend
+			// it unchanged. Keep the established full response for older callers.
+			respond(w, struct {
+				Plan          []ImportPlanItem `json:"plan"`
+				Ready         bool             `json:"ready"`
+				Conflicts     int              `json:"conflicts"`
+				PreviewSHA256 string           `json:"preview_sha256,omitempty"`
+			}{out.Plan, out.Ready, out.Conflicts, out.PreviewSHA256}, err, 200)
+			return
+		}
+		respond(w, out, err, 200)
+	}
+}
+func applyImportHTTP(store *core.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := importScope(store, w, r, true)
+		if !ok {
+			return
+		}
+		var req ImportApplyRequest
+		// A compact preview omits the normalized document. Allow wrapping
+		// the original preview bytes and one trailing formatting byte, such
+		// as a newline. Normalization still enforces the canonical apply
+		// envelope ceiling before any new write.
+		if err := core.ReadJSONLimit(w, r, &req, int64(MaxImportBytes+importApplyEnvelopeBytes+1)); err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		if len(req.PreviewSHA256) != 64 || strings.Trim(req.PreviewSHA256, "0123456789abcdef") != "" {
+			core.WriteError(w, invalid())
+			return
+		}
+		doc, normalizeErr := NormalizeImportDocument(req.Document)
+		key, err := core.IdempotencyKey(r, "idempotency_key_required")
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		if normalizeErr != nil {
+			legacy, err := normalizeLegacyImportLookup(req.Document)
+			if err == nil {
+				mutation := importMutation(store, scope, key, req.PreviewSHA256, legacy)
+				// The lenient parser exists only for genuine document-only
+				// predecessor receipts. This lookup-only request cannot
+				// match a current document-and-preview envelope.
+				mutation.Request = nil
+				result, found, replayErr := store.Replay(r.Context(), scope, mutation)
+				if replayErr != nil || found {
+					respond(w, result, replayErr, 200)
+					return
+				}
+			}
+			core.WriteError(w, normalizeErr)
+			return
+		}
+		result, err := applyPreparedImport(r.Context(), store, scope, key, req.PreviewSHA256, doc)
+		respond(w, json.RawMessage(result), err, 200)
+	}
+}
+func importSelector(w http.ResponseWriter, r *http.Request) (string, bool) {
+	key := r.PathValue("source_key")
+	if !importKey.MatchString(key) {
+		core.WriteError(w, invalid())
+		return "", false
+	}
+	return key, true
+}
+func readImportHTTP(store *core.Store, historical bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := importScope(store, w, r, false)
+		if !ok {
+			return
+		}
+		source, ok := importSelector(w, r)
+		if !ok {
+			return
+		}
+		revision := int64(0)
+		if historical {
+			var err error
+			revision, err = strconv.ParseInt(r.PathValue("revision"), 10, 64)
+			if err != nil || revision < 1 || strconv.FormatInt(revision, 10) != r.PathValue("revision") {
+				core.WriteError(w, invalid())
+				return
+			}
+		}
+		var out ImportRecord
+		err := store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			out, err = readVerifiedImportRecord(ctx, tx, scope.ProjectID, source, revision)
+			return err
+		})
+		respond(w, out, err, 200)
+	}
+}
+func importHistoryHTTP(store *core.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		scope, ok := importScope(store, w, r, false, "limit", "cursor")
+		if !ok {
+			return
+		}
+		source, ok := importSelector(w, r)
+		if !ok {
+			return
+		}
+		limit, err := pageLimit(r)
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		filter := "map.import-history:" + source + ":revision-desc"
+		before, err := revisionCursor(store, scope, filter, r)
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		out := Page[ImportHistorySummary]{Items: make([]ImportHistorySummary, 0, limit)}
+		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+			// A list cannot report a complete retained history when the current
+			// pointer and newest immutable revision disagree. Use one indexed
+			// revision lookup without reading any source record JSON, including
+			// on continuation when the missing revision is outside the page.
+			var current int64
+			var latest sql.NullInt64
+			err := tx.QueryRowContext(ctx, `SELECT s.revision, (
+ SELECT h.revision FROM project_map_import_history h
+ WHERE h.project_id=s.project_id AND h.source_key=s.source_key
+ ORDER BY h.revision DESC LIMIT 1)
+ FROM project_map_import_sources s WHERE s.project_id=? AND s.source_key=?`, scope.ProjectID, source).Scan(&current, &latest)
+			if err == sql.ErrNoRows {
+				return missingImportSource(ctx, tx, scope.ProjectID, source, true)
+			}
+			if err != nil {
+				return err
+			}
+			if current < 1 || !latest.Valid || current != latest.Int64 {
+				return unavailable()
+			}
+			expected := current
+			if before > 0 {
+				var retainedAnchor bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_history
+					WHERE project_id=? AND source_key=? AND revision=?)`, scope.ProjectID, source, before).Scan(&retainedAnchor); err != nil {
+					return err
+				}
+				if !retainedAnchor || before > current {
+					return unavailable()
+				}
+				expected = before - 1
+			}
+			// Check attribution against the same retained proof used by
+			// detail reads. Stream at most the page and its one lookahead,
+			// with explicit bounds before any proof input is materialized.
+			query := `SELECT h.revision,
+ CASE WHEN length(CAST(h.actor_id AS BLOB))<=128 THEN h.actor_id END,
+ CASE WHEN length(CAST(h.worker_id AS BLOB))<=128 THEN h.worker_id END,
+ CASE WHEN length(CAST(h.created_at AS BLOB))<=64 THEN h.created_at END,
+ CASE WHEN length(CAST(h.record_json AS BLOB))<=? THEN h.record_json END,
+ CASE WHEN length(CAST(p.record_sha256 AS BLOB))=64 THEN p.record_sha256 END
+ FROM project_map_import_history h LEFT JOIN project_map_import_source_proofs p USING(project_id,source_key,revision)
+ WHERE h.project_id=? AND h.source_key=?`
+			args := []any{MaxImportRecordBytes, scope.ProjectID, source}
+			if before > 0 {
+				query += ` AND revision<?`
+				args = append(args, before)
+			}
+			query += ` ORDER BY revision DESC LIMIT ?`
+			args = append(args, limit+1)
+			rows, err := tx.QueryContext(ctx, query, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var item ImportHistorySummary
+				var actor, worker, at, raw, digest sql.NullString
+				if err := rows.Scan(&item.Revision, &actor, &worker, &at, &raw, &digest); err != nil {
+					return err
+				}
+				if !actor.Valid || !worker.Valid || !at.Valid || !raw.Valid || !digest.Valid ||
+					digest.String != importSourceProof(raw.String, actor.String, worker.String, at.String) {
+					return unavailable()
+				}
+				record, err := decodeImportRecord(raw.String)
+				if err != nil || record.SourceKey != source || record.Revision != item.Revision ||
+					record.ActorID != actor.String || record.WorkerID != worker.String || record.CreatedAt != at.String {
+					return unavailable()
+				}
+				item.ActorID, item.WorkerID, item.CreatedAt = actor.String, worker.String, at.String
+				if item.Revision < 1 || item.Revision != expected || !validID(item.ActorID) || !validID(item.WorkerID) || !validStamp(item.CreatedAt) {
+					return unavailable()
+				}
+				if len(out.Items) == limit {
+					out.HasMore = true
+					break
+				}
+				out.Items = append(out.Items, item)
+				expected--
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			// A terminal page must reach revision one, even if a
+			// missing suffix leaves no rows to scan. Work remains bounded
+			// by the indexed page and its single lookahead row.
+			if !out.HasMore && expected != 0 {
+				return unavailable()
+			}
+			if out.HasMore {
+				out.Cursor = store.Cursor(scope, filter, strconv.FormatInt(out.Items[len(out.Items)-1].Revision, 10))
+			}
+			return nil
+		})
+		respond(w, out, err, 200)
+	}
+}

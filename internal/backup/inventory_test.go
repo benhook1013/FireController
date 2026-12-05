@@ -19,6 +19,7 @@ import (
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/presentationmodel"
+	"github.com/benhook1013/FireController/internal/projectmap"
 	"github.com/benhook1013/FireController/internal/publicsite"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewruntime"
@@ -927,6 +928,71 @@ func TestWorkerRetirementBackupRefusesObsoleteUniqueV6NameIndex(t *testing.T) {
 	mutateBundleSQL(t, bundle.Path, "CREATE UNIQUE INDEX obsolete_worker_names ON workers(project_id,name)")
 	_, err := Inspect(t.Context(), bundle.Path)
 	backupCode(t, err, "backup_invalid")
+}
+
+func TestInventoryCurrentInboxMapAndResealedSchema(t *testing.T) {
+	f := newRestoreFixture(t)
+	ctx := t.Context()
+	if err := projectmap.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("canonical inbox7/map9 bundle rejected", err)
+	}
+	for _, mutation := range []struct{ name, ddl string }{
+		{"outbox-trigger", `DROP TRIGGER inbox_outbox_receipt_update`},
+		{"inbox-recipient-index", `DROP INDEX inbox_recipient_worker_page`},
+		{"inbox-filter-index", `DROP INDEX inbox_recipient_worker_pending_page`},
+		{"map-membership-shape", `ALTER TABLE project_map_import_membership ADD COLUMN unrelated TEXT`},
+		{"map-source-proof-shape", `ALTER TABLE project_map_import_source_proofs ADD COLUMN unrelated TEXT`},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			candidate := restoreBundle(t, f)
+			mutateBundleSQL(t, candidate.Path, mutation.ddl)
+			if _, err := Inspect(t.Context(), candidate.Path); err == nil {
+				t.Fatal("resealed noncanonical schema accepted")
+			}
+		})
+	}
+}
+
+func TestInventoryCanonicalInboxOneRemainsReadableWithoutOutbox(t *testing.T) {
+	ctx := t.Context()
+	source := filepath.Join(t.TempDir(), "inbox-one")
+	store, err := core.Open(ctx, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.EnsureSchema(ctx, "inbox", inbox.SchemaSQL(1)); err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := Create(ctx, store, source, filepath.Join(t.TempDir(), "bundles"))
+	if err != nil {
+		t.Fatal("canonical Inbox 1 creation", err)
+	}
+	checkBundleVersion := func() {
+		t.Helper()
+		db, err := openSnapshot(ctx, filepath.Join(bundle.Path, "firecontroller.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var version string
+		if err := db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil || version != "1" {
+			t.Fatalf("backup copy is not Inbox 1: %q, %v", version, err)
+		}
+	}
+	checkBundleVersion()
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("canonical Inbox 1 inspection", err)
+	}
+	checkBundleVersion()
+	var version string
+	if err := store.DB().QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil || version != "1" {
+		t.Fatalf("inspection migrated original Inbox 1: %q, %v", version, err)
+	}
 }
 
 func TestWorkerRetirementBackupAllowsRetiredNameReuseButRejectsTwoActiveWorkers(t *testing.T) {
