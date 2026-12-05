@@ -13,8 +13,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/adoptionholds"
 	"github.com/benhook1013/FireController/internal/core"
@@ -1883,7 +1881,7 @@ func validateProjectHandleRows(ctx context.Context, db sqlReader, publications b
 	}
 	for rows.Next() {
 		var project, handle string
-		if rows.Scan(&project, &handle) != nil || !retainedHandleProjectID(project) || !core.ValidProjectHandle(handle) {
+		if rows.Scan(&project, &handle) != nil || !core.ValidRetainedProjectID(project) || !core.ValidProjectHandle(handle) {
 			rows.Close()
 			return invalid()
 		}
@@ -1906,7 +1904,4 @@ func validateProjectHandleRows(ctx context.Context, db sqlReader, publications b
 		}
 	}
 	return nil
-}
-func retainedHandleProjectID(value string) bool {
-	return value != "" && len(value) <= 128 && utf8.ValidString(value) && value != "." && value != ".." && !strings.ContainsAny(value, "/\\%?#") && strings.IndexFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
 }

@@ -1040,6 +1040,15 @@ func TestWorkerPresenceReclaimsCanceledRegistrationAtCapacity(t *testing.T) {
 			t.Fatal("failed to fill the live registration capacity")
 		}
 	}
+	other := scope
+	other.PrincipalID += "-independent"
+	otherLife, cancelOther := context.WithCancel(t.Context())
+	defer cancelOther()
+	otherStale := s.observeWorkerContact(otherLife, other)
+	if otherStale == nil || !otherStale.stop() {
+		t.Fatal("failed to hold the unrelated pending cleanup")
+	}
+	cancelOther()
 	cancel()
 
 	replacement := s.observeWorkerContact(lifetime, scope)
@@ -1051,10 +1060,12 @@ func TestWorkerPresenceReclaimsCanceledRegistrationAtCapacity(t *testing.T) {
 	p := &s.workerContact
 	p.mu.Lock()
 	_, stillTracked := p.registrations[stale]
+	_, unrelatedTracked := p.registrations[otherStale]
 	p.retireRegistrationLocked(stale)
+	p.retireRegistrationLocked(otherStale)
 	p.mu.Unlock()
 	observed := presenceRead(t, s, reader, presenceID(1))
-	if stillTracked || !observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactPrincipalRegistrationLimit {
+	if stillTracked || !unrelatedTracked || !observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactPrincipalRegistrationLimit {
 		t.Fatalf("reclaim changed live accounting or marked presence incomplete: %+v", observed)
 	}
 	if s.observeWorkerContact(lifetime, scope) != nil {

@@ -19,7 +19,15 @@ const browserSessionLifetime = 24 * time.Hour
 
 var browserSessionID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 var browserCredentialHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
-var browserSessionIdentity = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var browserRouteIdentity = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// Use the retained project identity contract for cookie admission and cleanup
+// without widening the grammar for unrelated worker/message route segments.
+type browserProjectIdentityMatcher struct{}
+
+func (browserProjectIdentityMatcher) MatchString(id string) bool { return ValidRetainedProjectID(id) }
+
+var browserSessionIdentity browserProjectIdentityMatcher
 
 type browserSessionClaims struct {
 	SessionID           string `json:"session_id"`
@@ -114,6 +122,9 @@ func (s *Store) CreateBrowserSessionWithOptions(r *http.Request, id string, allo
 	if scope.connector {
 		return BrowserSession{}, nil, Fail("forbidden", "A connector credential cannot create a browser session.", 403)
 	}
+	if !ValidRetainedProjectID(scope.ProjectID) {
+		return BrowserSession{}, nil, Fail("validation_failed", "The project identity cannot be used for a browser session.", 400)
+	}
 	expires := time.Now().UTC().Truncate(time.Second).Add(browserSessionLifetime)
 	claims := browserSessionClaims{SessionID: id, InstanceID: s.instanceID, ProjectID: scope.ProjectID, CredentialHash: scope.tokenHash, ExpiresAt: expires.Unix()}
 	var projects *[]BrowserSessionProject
@@ -169,6 +180,10 @@ func (s *Store) CurrentBrowserSession(r *http.Request) (BrowserSession, error) {
 // RenewBrowserSession renews only an existing cookie-bound connection. Reading
 // current authority never replaces the original encrypted capability ceiling.
 func (s *Store) RenewBrowserSession(r *http.Request) (BrowserSession, *http.Cookie, error) {
+	return s.renewBrowserSession(r, time.Now)
+}
+
+func (s *Store) renewBrowserSession(r *http.Request, clock func() time.Time) (BrowserSession, *http.Cookie, error) {
 	if len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("X-FC-Browser-Session")) != 1 {
 		return BrowserSession{}, nil, Fail("unauthorized", "Select one browser session authentication method.", 401)
 	}
@@ -196,7 +211,7 @@ func (s *Store) RenewBrowserSession(r *http.Request) (BrowserSession, *http.Cook
 	if err != nil {
 		return BrowserSession{}, nil, err
 	}
-	now := time.Now().UTC()
+	now := clock().UTC()
 	if !browserSessionExpiryValid(claims.ExpiresAt, now) {
 		return BrowserSession{}, nil, Fail("unauthorized", "The browser session has expired; connect again.", 401)
 	}
@@ -279,7 +294,7 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 		return Scope{}, browserSessionClaims{}, bad
 	}
 	var claims browserSessionClaims
-	if s.browserSessionCodec().Decode(cookie.Name, value, &claims) != nil || claims.SessionID != values[0] || claims.InstanceID != s.instanceID || !browserSessionIdentity.MatchString(claims.InstanceID) || !browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || !browserSessionExpiryValid(claims.ExpiresAt, time.Now()) {
+	if s.browserSessionCodec().Decode(cookie.Name, value, &claims) != nil || claims.SessionID != values[0] || claims.InstanceID != s.instanceID || !browserRouteIdentity.MatchString(claims.InstanceID) || !browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || !browserSessionExpiryValid(claims.ExpiresAt, time.Now()) {
 		return Scope{}, browserSessionClaims{}, bad
 	}
 	if !browserProjectGrantsValid(claims) {

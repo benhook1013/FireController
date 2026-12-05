@@ -158,12 +158,17 @@ func TestBrowserProjectSwitchIndependentTargetCeilingsAndProjectIsolation(t *tes
 	claims.ExpiresAt = time.Now().Add(time.Hour).Unix()
 	cookie = renewalCookie(t, s, cookie, claims)
 	r := browserSwitchRequest(s, "read", id, cookie)
+	before := time.Now()
 	switched, targetCookie, err := s.SwitchBrowserSession(r, "manage", newID)
+	after := time.Now()
 	if err != nil || !switched.AllowWrites || !switched.CanEditPresentation || switched.ProjectID != "manage" || switched.ExpiresAt != time.Unix(claims.ExpiresAt, 0).UTC().Format(time.RFC3339) {
 		t.Fatal("switch failed to use target's independent original ceiling", err)
 	}
 	browserSwitchProjects(t, switched, "read", "manage", "project")
-	if targetCookie.Name == cookie.Name || targetCookie.MaxAge > 3600 || targetCookie.MaxAge < 3590 || !targetCookie.HttpOnly || targetCookie.SameSite != http.SameSiteStrictMode {
+	expiry := time.Unix(claims.ExpiresAt, 0)
+	minimumAge := browserSwitchMaxAge(expiry.Sub(after))
+	maximumAge := browserSwitchMaxAge(expiry.Sub(before))
+	if targetCookie.Name == cookie.Name || targetCookie.MaxAge < minimumAge || targetCookie.MaxAge > maximumAge || !targetCookie.HttpOnly || targetCookie.SameSite != http.SameSiteStrictMode {
 		t.Fatal("switch replaced source, renewed lifetime or weakened cookie")
 	}
 	targetClaims := renewalClaims(t, s, targetCookie)
@@ -538,5 +543,36 @@ func TestBrowserProjectSwitchRefusesExpiredTargetDuringFinalPrune(t *testing.T) 
 		t.Fatalf("pruning permitted an expired target: %v %v", expired, err)
 	} else {
 		browserCoreCode(t, err, "unauthorized")
+	}
+}
+
+func TestBrowserProjectSessionsAcceptCanonicalRetainedIdentities(t *testing.T) {
+	s := browserSwitchFixture(t)
+	const retained = "legacy.project,one:old"
+	multiConnectorExec(t, s, `INSERT INTO projects VALUES(?,?,?,?)`, retained, "Retained project", 91, "synthetic/legacy")
+	multiConnectorExec(t, s, `INSERT INTO project_handles VALUES(?,'legacy-project')`, retained)
+	multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential',?,1,1,0)`, retained)
+	id, target := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	normal, cookie := browserSwitchLogin(t, s, "legacy-project", id, false)
+	if normal.ProjectID != retained {
+		t.Fatalf("login lost canonical project: %+v", normal)
+	}
+	inspect := browserSwitchRequest(s, "legacy-project", id, cookie)
+	inspect.Method = http.MethodGet
+	got, err := s.CurrentBrowserSession(inspect)
+	if err != nil || got.ProjectID != retained {
+		t.Fatalf("valid project-bound retained session: %+v, %v", got, err)
+	}
+	available, primary := browserSwitchLogin(t, s, "project", id, true)
+	browserSwitchProjects(t, available, "project", retained, "manage", "read")
+	switched, switchedCookie, err := s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, primary), retained, target)
+	if err != nil || switched.ProjectID != retained {
+		t.Fatalf("valid retained project switch: %+v, %v", switched, err)
+	}
+	inspect = browserSwitchRequest(s, "legacy-project", target, switchedCookie)
+	inspect.Method = http.MethodGet
+	got, err = s.CurrentBrowserSession(inspect)
+	if err != nil || got.ProjectID != retained {
+		t.Fatalf("switched session lost canonical binding: %+v, %v", got, err)
 	}
 }
