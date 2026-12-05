@@ -16,6 +16,56 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Select checks
+    # Shares the final-gate lane: both jobs take seconds.
+    concurrency:
+      group: firecontroller-ci-slot-19
+      queue: max
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      docs_only: ${{ steps.select.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Select checks against a successfully qualified source
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_REF: ${{ github.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          base=''
+          if [ "$EVENT_NAME" = push ] && { [ "$SOURCE_REF" = refs/heads/develop ] || [ "$SOURCE_REF" = refs/heads/main ]; }; then
+            # The latest successful push run on the same branch.
+            base="$(timeout 20s gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=${SOURCE_REF#refs/heads/}&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)"
+          elif [ "$EVENT_NAME" = pull_request ] && [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            # The PR merge commit against its base tip, only when a push run
+            # already succeeded for exactly that base commit.
+            found="$(timeout 20s gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=push&status=success&head_sha=$PR_BASE_SHA&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)"
+            if [ "$found" = "$PR_BASE_SHA" ]; then base="$PR_BASE_SHA"; fi
+          fi
+          if [[ "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            timeout 30s git fetch --no-tags --depth=1 origin "$base" || base=''
+          else
+            base=''
+          fi
+          python3 tools/ci/development-checks.py --base "$base" --head "$GITHUB_SHA" --no-website >> "$GITHUB_OUTPUT"
+          if [ -n "$base" ]; then
+            printf 'Qualified comparison source: `%s`. Documentation-only changes may reuse it; all other changes require full checks.\n' "$base" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf 'Full checks selected: no verified qualification reference is available for this event.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   static:
     name: Source and browser checks
     concurrency:
@@ -46,6 +96,8 @@ jobs:
 
   linux:
     name: Go race (${{ matrix.shard }})
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
     concurrency:
       group: firecontroller-ci-slot-${{ matrix.slot }}
       queue: max
@@ -147,6 +199,8 @@ jobs:
 
   qualification:
     name: Packaged qualification
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
     concurrency:
       group: firecontroller-ci-slot-3
       queue: max
@@ -222,6 +276,8 @@ jobs:
 
   native-smoke:
     name: Native smoke (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.docs_only != 'true'
     concurrency:
       group: firecontroller-ci-slot-${{ matrix.slot }}
       queue: max
@@ -279,17 +335,27 @@ jobs:
       queue: max
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    needs: [static, linux, qualification, native-smoke]
+    needs: [changes, static, linux, qualification, native-smoke]
     if: ${{ always() }}
     steps:
       - name: Require source, race, qualification and both native smoke results
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           STATIC_RESULT: ${{ needs.static.result }}
           LINUX_RESULT: ${{ needs.linux.result }}
           QUALIFICATION_RESULT: ${{ needs.qualification.result }}
           NATIVE_RESULT: ${{ needs.native-smoke.result }}
         run: |
+          test "$CHANGES_RESULT" = success
           test "$STATIC_RESULT" = success
+          if [ "$DOCS_ONLY" = true ]; then
+            # Documentation only: source/browser and documentation checks still run.
+            test "$LINUX_RESULT" = skipped
+            test "$QUALIFICATION_RESULT" = skipped
+            test "$NATIVE_RESULT" = skipped
+            exit 0
+          fi
           test "$LINUX_RESULT" = success
           test "$QUALIFICATION_RESULT" = success
           test "$NATIVE_RESULT" = success
