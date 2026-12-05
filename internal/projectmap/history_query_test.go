@@ -198,7 +198,13 @@ func TestEditorialPageUsesPositionIndexWithoutSortingBodies(t *testing.T) {
 			}
 			plan := strings.Join(plans, "\n")
 			t.Log(plan)
-			if !strings.Contains(plan, "project_map_entries_editorial_order") || (query.seek != "" && !strings.Contains(plan, query.seek)) || strings.Contains(plan, "TEMP B-TREE") {
+			projectSeek := false
+			for _, step := range plans {
+				if strings.HasPrefix(step, "SEARCH ") && strings.Contains(step, "project_map_entries_editorial_order") && strings.Contains(step, "(project_id=?") && (query.seek == "" || strings.Contains(step, query.seek)) {
+					projectSeek = true
+				}
+			}
+			if !projectSeek || strings.Contains(plan, "TEMP B-TREE") {
 				t.Fatal("editorial page lacks an index, required seek, or sort-free plan", plan)
 			}
 		})

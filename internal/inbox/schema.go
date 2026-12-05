@@ -115,6 +115,18 @@ func validateRecipientFilterIndexes(ctx context.Context, q queryer) error {
 
 const senderPageIndexSQL = `CREATE INDEX inbox_sender_page ON inbox_messages(project_id,sender_worker_id,sequence)`
 
+func validateSenderPageIndex(ctx context.Context, q queryer) error {
+	var ddl sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_sender_page' AND tbl_name='inbox_messages'`).Scan(&ddl)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return core.NormalizeStorageError(err)
+	}
+	if errors.Is(err, sql.ErrNoRows) || !ddl.Valid || inboxDefinition(ddl.String) != inboxDefinition(senderPageIndexSQL) {
+		return core.Fail("schema_invalid", "Inbox sender page index is missing or incompatible.", 500)
+	}
+	return nil
+}
+
 // The retained value is a routing aid, never an independent receipt. Missing
 // receipt state stays selectable so a filtered page can refuse it.
 const outboxProjectionColumn = "outbox_state INTEGER NOT NULL DEFAULT 0 CHECK(outbox_state BETWEEN 0 AND 3)"
@@ -202,6 +214,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL,
 	}, {rootCountIndexSQL}, {recipientWorkerPageIndexSQL}, recipientFilterIndexSQL()}, func(ctx context.Context, conn *sql.Conn, version int) error {
 		rebuilt = version < 2
+		if version >= 3 {
+			if err := validateSenderPageIndex(ctx, conn); err != nil {
+				return err
+			}
+		}
 		if version >= 5 {
 			if err := validateRootCountIndex(ctx, conn); err != nil {
 				return err

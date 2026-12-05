@@ -47,8 +47,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		}
 	}
 	if version >= 3 {
-		var ddl string
-		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_sender_page' AND tbl_name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(senderPageIndexSQL) {
+		if err := validateSenderPageIndex(ctx, q); err != nil {
 			return invalid()
 		}
 	}

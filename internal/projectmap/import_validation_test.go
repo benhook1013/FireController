@@ -835,6 +835,46 @@ func TestMapImportLiveReadsAndPlanningRequireCurrentSourceProof(t *testing.T) {
 	}
 }
 
+func TestMapImportExactReadDoesNotHideLostHistoryWithRetainedProof(t *testing.T) {
+	f := setup(t)
+	first := f.previewImport(importDocument())
+	f.applyImport(first, "exact-proof-original")
+	next := first.Document
+	next.Source.Snapshot = "exact-proof-second"
+	f.applyImport(f.previewImport(next), "exact-proof-newer")
+	path := f.importPath() + "s/" + first.Document.Source.Key + "/history/"
+	expect(t, f.call("GET", path+"2", f.admin, "", nil), http.StatusOK)
+	// Leave the genuine second-revision proof, but lose the corresponding
+	// history and roll back the apparent current pointer.
+	conn, err := f.store.DB().Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.ExecContext(t.Context(), `PRAGMA foreign_keys=OFF`); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	_, damageErr := conn.ExecContext(t.Context(), `UPDATE project_map_import_sources
+		SET revision=1, record_json=(SELECT record_json FROM project_map_import_history h WHERE h.project_id=?1 AND h.source_key=?2 AND revision=1)
+		WHERE project_id=?1 AND source_key=?2`, f.project, first.Document.Source.Key)
+	var deleted int64
+	if damageErr == nil {
+		result, err := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=2`, f.project, first.Document.Source.Key)
+		if err == nil {
+			deleted, err = result.RowsAffected()
+		}
+		damageErr = err
+	}
+	_, restoreErr := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=ON`)
+	closeErr := conn.Close()
+	if damageErr != nil || restoreErr != nil || closeErr != nil || deleted != 1 {
+		t.Fatal("damage fixture and restore foreign-key enforcement", damageErr, restoreErr, closeErr, deleted)
+	}
+	expect(t, f.call("GET", path+"1", f.admin, "", nil), http.StatusOK)
+	expect(t, f.call("GET", path+"2", f.admin, "", nil), http.StatusServiceUnavailable)
+	expect(t, f.call("GET", path+"3", f.admin, "", nil), http.StatusNotFound)
+}
+
 func TestMapImportHistoryRefusesAttributionThatDiffersFromProof(t *testing.T) {
 	f := setup(t)
 	first := f.previewImport(importDocument())

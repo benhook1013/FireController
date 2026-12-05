@@ -115,6 +115,15 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 		if (head.Valid && revision <= head.Int64) || (newest.Valid && revision <= newest.Int64) {
 			return ImportRecord{}, unavailable()
 		}
+		if requireProof {
+			var retained bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_source_proofs WHERE project_id=? AND source_key=? AND revision=?)`, project, source, revision).Scan(&retained); err != nil {
+				return ImportRecord{}, err
+			}
+			if retained {
+				return ImportRecord{}, unavailable()
+			}
+		}
 		return ImportRecord{}, notFound()
 	}
 	if err != nil {

@@ -335,17 +335,26 @@ func TestDeliveryAndTransitionAgreeOnReceiptRevision(t *testing.T) {
 	sent := f.send(f.a, f.clientA, f.sender, f.recipient, "receipt fixture", "", "")
 	path := f.path(f.a, "messages/"+sent.ID)
 	decode(t, f.request(http.MethodGet, path+"/delivery", f.readonly, "", "", nil), http.StatusOK, nil)
+	checkInvalidPages := func() {
+		t.Helper()
+		for _, filter := range []string{"?unread=true", "?unacknowledged=true"} {
+			errorCode(t, f.request(http.MethodGet, f.path(f.a, "inbox/"+f.recipient)+filter, f.clientA, f.recipient, "", nil), http.StatusInternalServerError, "storage_unavailable")
+			errorCode(t, f.request(http.MethodGet, f.path(f.a, "outbox/"+f.sender)+filter, f.clientA, f.sender, "", nil), http.StatusInternalServerError, "storage_unavailable")
+		}
+	}
 	// A locally damaged unread receipt cannot already have advanced a revision.
 	if _, err := f.store.DB().Exec(`UPDATE inbox_recipient_state SET revision=2 WHERE project_id=? AND message_id=?`, f.a, sent.ID); err != nil {
 		t.Fatal(err)
 	}
 	errorCode(t, f.request(http.MethodGet, path+"/delivery", f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
 	errorCode(t, f.request(http.MethodPost, path+"/seen", f.clientA, f.recipient, "damaged-receipt", map[string]any{}), http.StatusInternalServerError, "storage_unavailable")
+	checkInvalidPages()
 	if _, err := f.store.DB().Exec(`UPDATE inbox_recipient_state SET revision=? WHERE project_id=? AND message_id=?`, []byte("1"), f.a, sent.ID); err != nil {
 		t.Fatal(err)
 	}
 	errorCode(t, f.request(http.MethodGet, path+"/delivery", f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
 	errorCode(t, f.request(http.MethodPost, path+"/seen", f.clientA, f.recipient, "damaged-receipt-type", map[string]any{}), http.StatusInternalServerError, "storage_unavailable")
+	checkInvalidPages()
 }
 
 func TestInboxStartupRequiresCanonicalConversationRootIndex(t *testing.T) {

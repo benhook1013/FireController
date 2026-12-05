@@ -534,6 +534,10 @@ func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
 		if err := inbox.ValidateSnapshot(t.Context(), store.DB(), 6); err == nil {
 			t.Fatalf("accepted a noncanonical v6 after %q", ddl)
 		}
+		var failure *core.Error
+		if err := inbox.EnsureSchema(t.Context(), store); !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+			t.Fatalf("stamped startup after %q did not refuse the noncanonical sender index: %v", ddl, err)
+		}
 	}
 }
 

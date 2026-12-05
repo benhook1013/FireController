@@ -280,7 +280,7 @@ func messagePageSQL(ctx context.Context, projectID, workerID string, unread, una
 		workerColumn = "m.sender_worker_id"
 	}
 	projected := unread || unacknowledged
-	query := `SELECT m.sequence,m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,m.body,m.created_at,s.seen,s.acknowledged,m.origin_kind`
+	query := `SELECT m.sequence,m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,m.body,m.created_at,s.seen,s.acknowledged,m.origin_kind,CASE WHEN typeof(s.revision)='integer' THEN s.revision END`
 	if projected {
 		query += ",m.outbox_state"
 	}
@@ -337,7 +337,8 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 		var item inboxItem
 		var body string
 		var projection int
-		fields := []any{&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &body, &item.CreatedAt, &item.Seen, &item.Acknowledged, &item.OriginKind}
+		var revision sql.NullInt64
+		fields := []any{&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &body, &item.CreatedAt, &item.Seen, &item.Acknowledged, &item.OriginKind, &revision}
 		if projected {
 			fields = append(fields, &projection)
 		}
@@ -349,6 +350,7 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 		if direction == outgoingMessages {
 			valid = item.SenderWorkerID == workerID && cleanID(item.RecipientWorkerID) && utf8.ValidString(item.RecipientWorkerID) && validStoredInbox(item, body, item.RecipientWorkerID)
 		}
+		valid = valid && revision.Valid && validReceiptRevision(item.OriginKind, item.Seen, item.Acknowledged, revision.Int64)
 		if projected {
 			expected := 1
 			if item.Acknowledged {
