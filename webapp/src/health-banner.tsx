@@ -1,6 +1,26 @@
 import { useQuery } from '@tanstack/react-query';
 import type { Session } from './workspace';
 import type { HealthIssue, HealthIssueList } from './api';
+import { RelativeTime } from './relative-time';
+
+const healthLabels: Record<string, string> = {
+  backup_local: 'Local backup',
+  backup_offsite: 'Offsite backup',
+  unclean_restart: 'Unclean restart',
+  stuck_review_operation: 'Review needs attention',
+  disk_low: 'Low disk space',
+  memory_high: 'High memory use',
+  restore_proof: 'Restore proof',
+  wake_failed: 'Worker wake failed',
+  wake_stuck: 'Worker wake stuck',
+};
+
+// A plain label: never the raw kind or an internal ID. Only an offsite
+// backup's subject is a human label chosen by the operator.
+export function healthIssueLabel(issue: Pick<HealthIssue, 'kind' | 'subject'>): string {
+  const label = healthLabels[issue.kind] ?? 'Instance issue';
+  return issue.kind === 'backup_offsite' && issue.subject ? `${label} (${issue.subject})` : label;
+}
 
 // Minimal instance health banner: shown only in the operations home project
 // while a warning or critical issue is open. Callers without access see nothing.
@@ -19,9 +39,13 @@ export function HealthBannerView({ list, projectID }: { list?: HealthIssueList; 
         {open.map((issue: HealthIssue) => (
           <li key={issue.id}>
             <strong>
-              [{issue.severity}] {issue.subject ? `${issue.kind}: ${issue.subject}` : issue.kind}
+              {issue.severity === 'critical' ? 'Critical: ' : ''}
+              {healthIssueLabel(issue)}.
             </strong>{' '}
-            {issue.detail} <span className="health-banner-meta">First seen {issue.first_seen_at}.</span>
+            {issue.detail}{' '}
+            <span className="health-banner-meta">
+              First seen <RelativeTime value={issue.first_seen_at} />.
+            </span>
           </li>
         ))}
       </ul>

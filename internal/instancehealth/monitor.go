@@ -204,33 +204,33 @@ func (m *Monitor) backupFinding(f *finding, kind, subject string, row backupheal
 	switch row.State {
 	case "healthy", "running", "unconfigured":
 	case "failed", "overdue":
-		f.problems = append(f.problems, observation{kind: kind, subject: subject, severity: "warning", escalate: backupEscalate, detail: backupDetail(row)})
+		f.problems = append(f.problems, observation{kind: kind, subject: subject, severity: "warning", escalate: backupEscalate, detail: backupDetail(row, now)})
 	default:
 		since, seen := m.unknownSince[key]
 		if !seen {
 			m.unknownSince[key], since = now, now
 		}
 		if now.Sub(since) > unknownGrace {
-			f.problems = append(f.problems, observation{kind: kind, subject: subject, severity: "warning", escalate: backupEscalate, detail: backupDetail(row) + fmt.Sprintf(" Status has been unavailable since %s.", stamp(since))})
+			f.problems = append(f.problems, observation{kind: kind, subject: subject, severity: "warning", escalate: backupEscalate, detail: backupDetail(row, now) + " Status has been unavailable for " + duration(now.Sub(since)) + "."})
 		} else {
 			f.keep[subject] = true
 		}
 	}
 }
 
-func backupDetail(row backuphealth.Row) string {
+func backupDetail(row backuphealth.Row, now time.Time) string {
 	detail := "State " + row.State
 	if row.Reason != "" {
 		detail += " (" + row.Reason + ")"
 	}
 	detail += "."
 	if row.LastSuccessAt != "" {
-		detail += " Last good copy " + row.LastSuccessAt + "."
+		detail += " Last good copy " + ago(now, row.LastSuccessAt) + "."
 	} else {
 		detail += " No good copy recorded."
 	}
 	if row.LastAttemptAt != "" {
-		detail += " Last attempt " + row.LastAttemptAt + "."
+		detail += " Last attempt " + ago(now, row.LastAttemptAt) + "."
 	}
 	return detail
 }
@@ -275,20 +275,46 @@ func (m *Monitor) restoreProof(now time.Time) finding {
 		return f
 	}
 	if proof.State == "failed" {
-		f.problems = append(f.problems, observation{kind: "restore_proof", severity: "critical", detail: fmt.Sprintf("The last restore proof at %s failed (%s). Last success %s.", proof.LastAttemptAt, proof.Reason, orNever(proof.LastSuccessAt))})
+		f.problems = append(f.problems, observation{kind: "restore_proof", severity: "critical", detail: fmt.Sprintf("The last restore proof, %s, failed (%s). Last success %s.", ago(now, proof.LastAttemptAt), proof.Reason, ago(now, proof.LastSuccessAt))})
 		return f
 	}
 	if success := parse(proof.LastSuccessAt); success.IsZero() || now.Sub(success) > restoreProofMaxAge {
-		f.problems = append(f.problems, observation{kind: "restore_proof", severity: "warning", detail: fmt.Sprintf("Restore proof is overdue: no success for more than 8 days (last success %s).", orNever(proof.LastSuccessAt))})
+		f.problems = append(f.problems, observation{kind: "restore_proof", severity: "warning", detail: fmt.Sprintf("Restore proof is overdue: no success for more than 8 days (last success %s).", ago(now, proof.LastSuccessAt))})
 	}
 	return f
 }
 
-func orNever(value string) string {
+// ago and duration give coarse plain wording, so a stored detail changes
+// at most hourly and never shows a raw timestamp.
+func ago(now time.Time, value string) string {
 	if value == "" {
 		return "never"
 	}
-	return value
+	at := parse(value)
+	if at.IsZero() {
+		return "at an unknown time"
+	}
+	return duration(now.Sub(at)) + " ago"
+}
+
+func duration(d time.Duration) string {
+	switch {
+	case d < time.Hour:
+		return "less than an hour"
+	case d < 2*time.Hour:
+		return "about an hour"
+	case d < 48*time.Hour:
+		return fmt.Sprintf("about %d hours", int(d/time.Hour))
+	default:
+		return fmt.Sprintf("%d days", int(d/(24*time.Hour)))
+	}
+}
+
+func channelName(channel string) string {
+	if channel == "cli" {
+		return "CLI"
+	}
+	return "Hosted"
 }
 
 func (m *Monitor) disk() finding {
@@ -377,7 +403,7 @@ func cgroupMemory(dir string) (uint64, uint64, error) {
 func stuckOperations(ctx context.Context, tx *sql.Tx, now time.Time) (finding, error) {
 	f := finding{kind: "stuck_review_operation", ok: true}
 	cutoff := now.Add(-stuckAfter)
-	rows, err := tx.QueryContext(ctx, `SELECT o.id,o.pull_number,o.channel,o.state,o.updated_at FROM review_operations o INDEXED BY review_operations_pending
+	rows, err := tx.QueryContext(ctx, `SELECT o.id,p.name,o.pull_number,o.channel,o.state,o.updated_at FROM review_operations o INDEXED BY review_operations_pending JOIN projects p ON p.id=o.project_id
  WHERE o.state IN ('preparing','posting','active','uncertain') AND o.updated_at<?
  AND NOT EXISTS(SELECT 1 FROM review_execution_transitions t WHERE t.attempt_id=o.attempt_id AND t.created_at>=?)
  AND NOT EXISTS(SELECT 1 FROM review_hosted_reply_waits w WHERE w.operation_id=o.id AND w.state='waiting' AND w.deadline_at>?)
@@ -387,18 +413,18 @@ func stuckOperations(ctx context.Context, tx *sql.Tx, now time.Time) (finding, e
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, channel, state, updated string
+		var id, project, channel, state, updated string
 		var pull int64
-		if err = rows.Scan(&id, &pull, &channel, &state, &updated); err != nil {
+		if err = rows.Scan(&id, &project, &pull, &channel, &state, &updated); err != nil {
 			return f, err
 		}
-		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", detail: fmt.Sprintf("Review operation for PR #%d (%s) has been %s with no change since %s and no live observer activity.", pull, channel, state, updated)})
+		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", detail: fmt.Sprintf("%s PR #%d: the %s review has been %s with no change for %s and no live observer activity.", project, pull, channelName(channel), state, duration(now.Sub(parse(updated))))})
 	}
 	if err = rows.Err(); err != nil {
 		return f, err
 	}
 	rows.Close()
-	unread, err := tx.QueryContext(ctx, `SELECT o.id,o.pull_number,o.updated_at FROM review_operations o INDEXED BY review_operations_pending
+	unread, err := tx.QueryContext(ctx, `SELECT o.id,p.name,o.pull_number,o.updated_at FROM review_operations o INDEXED BY review_operations_pending JOIN projects p ON p.id=o.project_id
  WHERE o.state='failed' AND o.updated_at<? AND `+reviewexec.HostedUnreadUndecidedSQL("o")+` AND NOT `+reviewexec.HostedPullClosedSQL("o")+`
  ORDER BY o.created_at LIMIT ?`, stamp(now.Add(-unreadAfter)), stuckLimit)
 	if err != nil {
@@ -406,12 +432,12 @@ func stuckOperations(ctx context.Context, tx *sql.Tx, now time.Time) (finding, e
 	}
 	defer unread.Close()
 	for unread.Next() {
-		var id, updated string
+		var id, project, updated string
 		var pull int64
-		if err = unread.Scan(&id, &pull, &updated); err != nil {
+		if err = unread.Scan(&id, &project, &pull, &updated); err != nil {
 			return f, err
 		}
-		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", escalate: unreadEscalate, detail: fmt.Sprintf("A finished Hosted review of PR #%d could not be read (since %s). Its Hosted lane is held until an agent recovers it or releases the hold with a reason.", pull, updated)})
+		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", escalate: unreadEscalate, detail: fmt.Sprintf("%s PR #%d: a Hosted review that finished %s could not be read. Its Hosted lane is held until an agent recovers it or releases the hold with a reason.", project, pull, ago(now, updated))})
 	}
 	return f, unread.Err()
 }
