@@ -48,6 +48,7 @@
         "pinDigest"
       ],
       "groupName": "Go dependencies",
+      "constraintsFiltering": "strict",
       "automerge": true,
       "automergeType": "pr",
       "platformAutomerge": false,
