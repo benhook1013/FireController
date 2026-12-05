@@ -171,7 +171,7 @@ func TestDaemonRouteIndex(t *testing.T) {
 				{"GET", "/api/v1/unknown", token, "", 404},
 				{"GET", "/api/v1/projects/index-project/jobs", token, "", 200},
 				{"POST", "/api/v1/projects/index-project/jobs", token, "", 403},
-				{"GET", "/api/v1/projects", token, "", 403},
+				{"GET", "/api/v1/projects", token, "", 200}, // lists only its own projects
 				{"GET", "/api/v1/projects/index-project/browser-session", "", "", 401},
 				{"POST", "/api/v1/projects/index-project/history/collections", token, "", 403},
 				{"POST", "/api/v1/projects/index-project/reviews/attempts/synthetic/retained-recovery", token, "", 403},
