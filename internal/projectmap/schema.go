@@ -42,6 +42,12 @@ func mapEntriesSectionDDL() string {
 	return strings.Replace(mapEntriesVersionOneDDL, "CHECK(kind IN ('workstream','return_point'))", "CHECK(kind IN ('workstream','return_point','section'))", 1)
 }
 
+// ImportApprovalRevisionIndexSchemaSQL is the optional derived v9 index.
+// Backup validates this exact definition when present on a retained database.
+func ImportApprovalRevisionIndexSchemaSQL() string {
+	return importApprovalRevisionIndexDDL
+}
+
 // EnsureSchema runs during exclusive startup, after jobs.EnsureSchema.
 func EnsureSchema(ctx context.Context, store *core.Store) error {
 	migrations := [][]string{{
