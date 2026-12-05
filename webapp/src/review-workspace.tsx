@@ -65,6 +65,7 @@ import {
 } from './review-progress';
 import {
   currentReviewFronts,
+  formatReviewReason,
   parentBaseMovedDescription,
   reviewQueueBadges,
   reviewChannelPosition,
@@ -1938,9 +1939,15 @@ export function notScheduledReason(
       text: 'Reviewed this commit',
       description: `Automatic ${name} already reviewed this commit. It runs again after a new push or a review state change, or request a review.`,
     };
+  const stop = attempt && attempt.head_sha === head && attempt.state === 'held' ? attempt.reason : undefined;
+  if (stop === 'project_file_limit')
+    return {
+      text: 'Too many files',
+      description: `This PR changes more files than the Maximum review size, so automatic ${name} stopped before a review started. Automatic reviews never go over that limit. Split the PR, raise the limit, or request a review with the file-limit override.`,
+    };
   return {
     text: 'Tried this commit',
-    description: `Automatic ${name} already tried this commit and the attempt stopped before a review started. It runs again after a new push or a review state change, or request a review.`,
+    description: `Automatic ${name} already tried this commit and the attempt stopped${stop ? ` (${formatReviewReason(stop)})` : ''} before a review started. It runs again after a new push or a review state change, or request a review.`,
   };
 }
 
@@ -2167,7 +2174,9 @@ function ReviewLane({
     : notScheduled
       ? ['Quota wait', 'Rate limit'].includes(notScheduled.text)
         ? 'waiting'
-        : 'muted'
+        : notScheduled.text === 'Too many files'
+          ? 'blocked'
+          : 'muted'
       : waiting
         ? waiting.paused
           ? 'muted'

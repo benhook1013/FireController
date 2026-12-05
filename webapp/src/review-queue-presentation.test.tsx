@@ -1515,6 +1515,13 @@ describe('queue card strip and lane labels', () => {
       description: expect.stringContaining('already reviewed this commit'),
     });
     expect(notScheduledReason('cli', undefined, [], head).text).toBe('Tried this commit');
+    // Any other stop on this commit is named, and the file ceiling gets its own label.
+    expect(
+      notScheduledReason('hosted', { ...held, channel: 'hosted', reason: 'project_file_limit' }, [], head).text,
+    ).toBe('Too many files');
+    expect(
+      notScheduledReason('hosted', { ...held, channel: 'hosted', reason: 'source_stale' }, [], head).description,
+    ).toContain('stopped (Source stale) before');
     // An older commit's quota stop is not a reason for this commit.
     expect(notScheduledReason('cli', { ...held, head_sha: 'b'.repeat(40) }, reviewed, head).text).toBe(
       'Reviewed this commit',
