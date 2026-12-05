@@ -12,6 +12,8 @@ type CIWatchTargetOutput struct {
 	IncomingRoutesAction string `json:"incoming_routes_action,omitempty"`
 	// The PR's own accepted findings without a fix, independent of the CI verdict.
 	OwnPendingFixesAction string `json:"own_pending_fixes_action,omitempty"`
+	// The PR's own undecided findings, independent of the CI verdict.
+	OwnUndecidedFindingsAction string `json:"own_undecided_findings_action,omitempty"`
 }
 
 type CIWatchOutput struct {
@@ -47,7 +49,7 @@ func AgentCIWatch(value CIWatchResult) CIWatchOutput {
 				diagnostic = &copy
 			}
 		}
-		out.Targets = append(out.Targets, CIWatchTargetOutput{item, phase, diagnostic, IncomingRoutesAction(item.PullNumber, item.IncomingRoutesPending), OwnPendingFixesAction(item.PullNumber, item.OwnPendingFixes, item.OwnPendingFixItems)})
+		out.Targets = append(out.Targets, CIWatchTargetOutput{item, phase, diagnostic, IncomingRoutesAction(item.PullNumber, item.IncomingRoutesPending), OwnPendingFixesAction(item.PullNumber, item.OwnPendingFixes, item.OwnPendingFixItems), OwnUndecidedFindingsAction(item.PullNumber, item.OwnUndecidedFindings, item.OwnUndecidedItems)})
 	}
 	return out
 }

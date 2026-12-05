@@ -35,9 +35,14 @@ type ReviewWatchResult struct {
 	IncomingRoutesAction string `json:"incoming_routes_action,omitempty"`
 	// The PR's own accepted findings without a fix on a single-PR watch.
 	OwnPendingFixes    int64           `json:"own_pending_fixes,omitempty"`
-	OwnPendingFixItems []OwnPendingFix `json:"own_pending_fix_items,omitempty"`
+	OwnPendingFixItems []OwnFindingRef `json:"own_pending_fix_items,omitempty"`
 	// Client-composed next step for OwnPendingFixes; never read from the wire.
 	OwnPendingFixesAction string `json:"own_pending_fixes_action,omitempty"`
+	// The PR's own findings with no decision yet on a single-PR watch.
+	OwnUndecidedFindings int64           `json:"own_undecided_findings,omitempty"`
+	OwnUndecidedItems    []OwnFindingRef `json:"own_undecided_finding_items,omitempty"`
+	// Client-composed next step for OwnUndecidedFindings; never read from the wire.
+	OwnUndecidedFindingsAction string `json:"own_undecided_findings_action,omitempty"`
 }
 
 func ValidateReviewWatch(o ReviewWatchOptions, seconds int) error {
@@ -88,13 +93,14 @@ func (c *Client) WatchReviews(ctx context.Context, o ReviewWatchOptions, seconds
 	}
 	out.IncomingRoutesAction = IncomingRoutesAction(o.PullNumber, out.IncomingRoutesPending)
 	out.OwnPendingFixesAction = OwnPendingFixesAction(o.PullNumber, out.OwnPendingFixes, out.OwnPendingFixItems)
+	out.OwnUndecidedFindingsAction = OwnUndecidedFindingsAction(o.PullNumber, out.OwnUndecidedFindings, out.OwnUndecidedItems)
 	return out, nil
 }
 func (c *Client) validReviewWatch(v ReviewWatchResult, o ReviewWatchOptions) bool {
 	if v.IncomingRoutesAction != "" || v.IncomingRoutesPending < 0 || v.IncomingRoutesPending > maxIncomingRoutePending || o.PullNumber == 0 && v.IncomingRoutesPending != 0 {
 		return false
 	}
-	if v.OwnPendingFixesAction != "" || !validOwnPendingFixes(v.OwnPendingFixes, v.OwnPendingFixItems) || o.PullNumber == 0 && v.OwnPendingFixes != 0 {
+	if v.OwnPendingFixesAction != "" || v.OwnUndecidedFindingsAction != "" || !validOwnFindingRefs(v.OwnPendingFixes, v.OwnPendingFixItems) || !validOwnFindingRefs(v.OwnUndecidedFindings, v.OwnUndecidedItems) || o.PullNumber == 0 && (v.OwnPendingFixes != 0 || v.OwnUndecidedFindings != 0) {
 		return false
 	}
 	if v.ProjectID != c.identity.ProjectID || v.Changes == nil || len(v.Changes) > o.Limit || !validOpaqueCursor(v.EventCursor) {

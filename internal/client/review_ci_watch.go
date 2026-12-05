@@ -74,7 +74,9 @@ type CIWatchTargetResult struct {
 	WorkflowObservations   []CIWorkflowObservation `json:"workflow_observations,omitempty"`
 	IncomingRoutesPending  int64                   `json:"incoming_routes_pending,omitempty"`
 	OwnPendingFixes        int64                   `json:"own_pending_fixes,omitempty"`
-	OwnPendingFixItems     []OwnPendingFix         `json:"own_pending_fix_items,omitempty"`
+	OwnPendingFixItems     []OwnFindingRef         `json:"own_pending_fix_items,omitempty"`
+	OwnUndecidedFindings   int64                   `json:"own_undecided_findings,omitempty"`
+	OwnUndecidedItems      []OwnFindingRef         `json:"own_undecided_finding_items,omitempty"`
 }
 
 type CIWatchResult struct {
@@ -312,7 +314,7 @@ func validCIWatchResult(value CIWatchResult, targets []CIWatchTarget) bool {
 		if item.MergeBaseMismatch != nil && (item.Reason != "ci_merge_base_mismatch" || item.ObservedHeadSHA != pin.HeadSHA || item.ObservedBaseSHA == "" || pin.BaseSHA != "" && item.ObservedBaseSHA != pin.BaseSHA || !validCIMergeBaseMismatch(item.MergeBaseMismatch, item.ObservedHeadSHA, item.ObservedBaseSHA)) {
 			return false
 		}
-		if item.IncomingRoutesPending < 0 || item.IncomingRoutesPending > maxIncomingRoutePending || !validOwnPendingFixes(item.OwnPendingFixes, item.OwnPendingFixItems) || !validCIWatchWorkflowFailures(item, pin) || !validCIWatchWorkflowObservations(item, pin) {
+		if item.IncomingRoutesPending < 0 || item.IncomingRoutesPending > maxIncomingRoutePending || !validOwnFindingRefs(item.OwnPendingFixes, item.OwnPendingFixItems) || !validOwnFindingRefs(item.OwnUndecidedFindings, item.OwnUndecidedItems) || !validCIWatchWorkflowFailures(item, pin) || !validCIWatchWorkflowObservations(item, pin) {
 			return false
 		}
 		attention := item.State == "pending" && len(item.WorkflowFailures) > 0

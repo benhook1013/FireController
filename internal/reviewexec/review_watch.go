@@ -34,7 +34,10 @@ type ReviewWatchResult struct {
 	IncomingRoutesPending int64 `json:"incoming_routes_pending,omitempty"`
 	// The PR's own accepted findings without a fix, same opt-in rules.
 	OwnPendingFixes    int64           `json:"own_pending_fixes,omitempty"`
-	OwnPendingFixItems []OwnPendingFix `json:"own_pending_fix_items,omitempty"`
+	OwnPendingFixItems []OwnFindingRef `json:"own_pending_fix_items,omitempty"`
+	// The PR's own findings that have no decision yet, same opt-in rules.
+	OwnUndecidedFindings int64           `json:"own_undecided_findings,omitempty"`
+	OwnUndecidedItems    []OwnFindingRef `json:"own_undecided_finding_items,omitempty"`
 }
 
 func reviewWatchFeed(o ReviewWatchOptions) string {
@@ -232,6 +235,7 @@ func (e *Engine) reviewWatchHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "Prefer")
 	w.Header().Add("Vary", incomingRoutesHeader)
 	w.Header().Add("Vary", ownPendingFixesHeader)
+	w.Header().Add("Vary", ownUndecidedFindingsHeader)
 	out, err := e.WatchReviews(r.Context(), scope, o, seconds)
 	if err != nil {
 		core.WriteError(w, err)
@@ -240,9 +244,14 @@ func (e *Engine) reviewWatchHTTP(w http.ResponseWriter, r *http.Request) {
 	if o.PullNumber != 0 && incomingRoutesRequested(r) {
 		out.IncomingRoutesPending = e.readIncomingRouteAttention(r.Context(), scope, []int64{o.PullNumber})[o.PullNumber]
 	}
-	if o.PullNumber != 0 && ownPendingFixesRequested(r) {
-		v := e.readOwnPendingFixAttention(r.Context(), scope, []int64{o.PullNumber})[o.PullNumber]
-		out.OwnPendingFixes, out.OwnPendingFixItems = v.count, v.items
+	if view := ownFindingAttentionRequested(r); o.PullNumber != 0 && (view.fixes || view.undecided) {
+		fixes, undecided := e.readOwnFindingAttention(r.Context(), scope, []int64{o.PullNumber})
+		if view.fixes {
+			out.OwnPendingFixes, out.OwnPendingFixItems = fixes[o.PullNumber].count, fixes[o.PullNumber].items
+		}
+		if view.undecided {
+			out.OwnUndecidedFindings, out.OwnUndecidedItems = undecided[o.PullNumber].count, undecided[o.PullNumber].items
+		}
 	}
 	core.WriteJSON(w, 200, out)
 }
