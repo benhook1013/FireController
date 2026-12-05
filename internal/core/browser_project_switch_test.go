@@ -616,3 +616,14 @@ func TestBrowserProjectLoginAdvertisesOnlyPairBudgetedRetainedProjects(t *testin
 		}
 	}
 }
+
+func TestBrowserSwitchLoginSkipsUnrepresentableInactiveTargets(t *testing.T) {
+	s := browserSwitchFixture(t)
+	for i := 0; i < browserProjectLimit; i++ {
+		legacy := fmt.Sprintf("archive/%02d", i)
+		multiConnectorExec(t, s, `INSERT INTO projects VALUES(?,?,?,?)`, legacy, "Old project", 500+i, fmt.Sprintf("synthetic/archived-%d", i))
+		multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential',?,1,0,0)`, legacy)
+	}
+	login, _ := browserSwitchLogin(t, s, "project", strings.Repeat("a", 32), true)
+	browserSwitchProjects(t, login, "project", "manage", "read")
+}

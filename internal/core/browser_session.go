@@ -278,6 +278,9 @@ func (s *Store) authenticateBrowserSession(r *http.Request) (Scope, error) {
 }
 
 func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, error) {
+	if len(r.Header.Values("X-FC-Session")) != 0 {
+		return Scope{}, browserSessionClaims{}, Fail("validation_failed", "Client connection attribution requires bearer authentication.", 400)
+	}
 	bad := Fail("unauthorized", "A valid browser session is required; connect again.", 401)
 	values := r.Header.Values("X-FC-Browser-Session")
 	if len(values) != 1 || !browserSessionID.MatchString(values[0]) {

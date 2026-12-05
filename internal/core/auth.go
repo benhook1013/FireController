@@ -108,9 +108,6 @@ func (s *Store) AdminScope(r *http.Request) (Scope, error) {
 func (s *Store) authenticate(r *http.Request) (Scope, error) {
 	selectors := r.Header.Values("X-FC-Browser-Session")
 	if len(selectors) != 0 {
-		if len(r.Header.Values("X-FC-Session")) != 0 {
-			return Scope{}, Fail("validation_failed", "Client connection attribution requires bearer authentication.", 400)
-		}
 		if len(r.Header.Values("Authorization")) != 0 {
 			return Scope{}, Fail("unauthorized", "Select one authentication method.", 401)
 		}
