@@ -226,6 +226,9 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     plan_parser = sub.add_parser("plan", help="print the calls one shard would run")
     run_parser = sub.add_parser("run", help="run a shard's calls on concurrent workers")
+    record_parser = sub.add_parser("record", help="merge go test -json timing logs (*.json in a directory) into the durations file")
+    record_parser.add_argument("logs", type=Path)
+    record_parser.add_argument("--durations", type=Path, default=DURATIONS)
     for p in (plan_parser, run_parser):
         p.add_argument("--packages", default="./...", help="go list patterns, space separated")
         p.add_argument("--shards", type=int, default=1)
@@ -243,6 +246,9 @@ def main():
     run_parser.add_argument("--record", action="store_true", help="update the durations file from this run")
     run_parser.add_argument("--cache", action="store_true", help="allow go test result caching (local reruns); CI always runs fresh")
     args = parser.parse_args()
+    if args.command == "record":
+        record(args.logs, args.durations)
+        return 0
     go = os.environ.get("GO", "go")
     if args.shards < 1 or not 0 <= args.shard < args.shards:
         parser.error("invalid shard selection")

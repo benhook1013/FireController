@@ -186,7 +186,20 @@ jobs:
       # One duration-balanced slice of the suite in one test process: concurrent
       # race processes on a hosted runner push request-deadline tests past their budgets.
       - name: Run fresh race tests
-        run: make test-race GO_TEST_SHARDS=12 GO_TEST_SHARD=${{ matrix.shard }} GO_TEST_JOBS=1
+        run: make test-race GO_TEST_SHARDS=12 GO_TEST_SHARD=${{ matrix.shard }} GO_TEST_JOBS=1 GO_TEST_LOGS="$RUNNER_TEMP/go-test-logs"
+      # Timing events only, for refreshing the shard balance with go-tests.py record.
+      - name: Keep test durations
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/go-test-durations"
+          cat "$RUNNER_TEMP"/go-test-logs/*.json 2>/dev/null | grep '"Elapsed"' > "$RUNNER_TEMP/go-test-durations/shard-${{ matrix.shard }}.json" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: go-test-durations-${{ matrix.shard }}-${{ github.sha }}
+          path: ${{ runner.temp }}/go-test-durations/*
+          if-no-files-found: ignore
+          retention-days: 7
 
   qualification:
     name: Packaged qualification
