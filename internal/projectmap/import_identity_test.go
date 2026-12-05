@@ -879,16 +879,15 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Rebuild the predecessor's literal preview wire contract independently
-	// of the current preview handler, at source revision zero.
+	// of the current preview handler, without a source revision field.
 	predecessorPreview, err := json.Marshal(struct {
-		Domain         string          `json:"domain"`
-		Instance       string          `json:"instance"`
-		Project        string          `json:"project"`
-		Principal      string          `json:"principal"`
-		Worker         string          `json:"worker"`
-		Document       json.RawMessage `json:"document"`
-		SourceRevision int64           `json:"source_revision"`
-	}{"firecontroller.map-import.preview/v2", f.store.InstanceID(), f.project, predecessorPrincipal, f.worker, predecessorImportDocument(false), 0})
+		Domain    string          `json:"domain"`
+		Instance  string          `json:"instance"`
+		Project   string          `json:"project"`
+		Principal string          `json:"principal"`
+		Worker    string          `json:"worker"`
+		Document  json.RawMessage `json:"document"`
+	}{"firecontroller.map-import.preview/v1", f.store.InstanceID(), f.project, predecessorPrincipal, f.worker, predecessorImportDocument(false)})
 	if err != nil {
 		t.Fatal(err)
 	}

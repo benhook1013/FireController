@@ -694,3 +694,46 @@ func TestDefaultWorkerOrderUsesDisplayNameIndexRange(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultWorkerIndexMigratesFromPresentationV1(t *testing.T) {
+	f := setup(t)
+	for _, stmt := range []string{
+		"DROP INDEX workers_project_display_name",
+		"UPDATE metadata SET value='1' WHERE key='schema:project_presentation'",
+	} {
+		if _, err := f.store.DB().ExecContext(t.Context(), stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"Zulu", "Alpha"} {
+		response := f.call("POST", "/api/v1/projects/"+f.project+"/workers", f.admin, "v1-worker-"+name, map[string]string{"name": name})
+		expect(t, response, 200)
+	}
+	if err := presentation.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	var version string
+	if err := f.store.DB().QueryRowContext(t.Context(),
+		"SELECT value FROM metadata WHERE key='schema:project_presentation'",
+	).Scan(&version); err != nil || version != "2" {
+		t.Fatalf("presentation stamp = %q, err = %v", version, err)
+	}
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := presentation.ValidateSnapshot(t.Context(), tx); err != nil {
+		_ = tx.Rollback()
+		t.Fatal("current SQLite did not preserve the canonical index:", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	response := f.call("GET", "/api/v1/projects/"+f.project+"/workers?limit=3", f.reader, "", nil)
+	expect(t, response, 200)
+	var page struct{ Items []struct{ Name string } }
+	decode(t, response, &page)
+	if len(page.Items) != 3 || page.Items[0].Name != "Alpha" || page.Items[1].Name != "worker" || page.Items[2].Name != "Zulu" {
+		t.Fatalf("default worker order with no saved presentation: %+v", page.Items)
+	}
+}

@@ -951,3 +951,30 @@ func mustAssignmentRecipient(t *testing.T, recipient string) []byte {
 	}
 	return raw
 }
+
+func TestInboxSnapshotRejectsIncompatibleWorkerHandlingHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name, alter string
+	}{
+		{"same revision", `UPDATE events SET revision=2 WHERE project_id=? AND resource_id=? AND event_type='message.acknowledged'`},
+		{"seen after ack", `UPDATE events SET sequence=(SELECT max(sequence)+1 FROM events) WHERE project_id=? AND resource_id=? AND event_type='message.seen'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setup(t)
+			id := f.send(f.a, f.clientA, f.sender, f.recipient, "Fixture worker handling pair", "", "").ID
+			for _, action := range []string{"seen", "ack"} {
+				decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/"+action), f.clientA, f.recipient, "worker-handling-"+action, map[string]any{}), http.StatusOK, nil)
+			}
+			db := f.store.DB()
+			if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+				t.Fatal("valid seen/ack pair:", err)
+			}
+			if _, err := db.Exec(tc.alter, f.a, id); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+				t.Fatal("snapshot accepted an impossible retained handling pair")
+			}
+		})
+	}
+}

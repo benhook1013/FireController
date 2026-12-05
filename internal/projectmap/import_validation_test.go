@@ -315,9 +315,13 @@ func TestMapImportConcurrentNewKeysCreateOnlyOneSourceMapping(t *testing.T) {
 	if created != 1 || unchanged != 1 {
 		t.Fatal("concurrent imports duplicated mapped entry")
 	}
-	var entries int
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM project_map_entries WHERE project_id=?`, f.project).Scan(&entries); err != nil || entries != 1 {
-		t.Fatalf("two applies must commit one map entry: count=%d err=%v", entries, err)
+	var entries, mappings, matching int
+	if err := f.store.DB().QueryRow(`SELECT
+		(SELECT count(*) FROM project_map_entries WHERE project_id=?1),
+		(SELECT count(*) FROM project_map_import_items WHERE project_id=?1),
+		(SELECT count(*) FROM project_map_import_items i JOIN project_map_entries e
+		 ON e.project_id=i.project_id AND e.id=i.entry_id WHERE i.project_id=?1)`, f.project).Scan(&entries, &mappings, &matching); err != nil || entries != 1 || mappings != 1 || matching != 1 {
+		t.Fatalf("wanted one physical entry and its mapping: entries=%d mappings=%d matching=%d err=%v", entries, mappings, matching, err)
 	}
 	if err := f.validate(); err != nil {
 		t.Fatal(err)
@@ -598,6 +602,17 @@ func TestMapImportStoredNullRecordReturnsSafeUnavailableWithoutWrites(t *testing
 					}
 				}
 			}
+			if strings.HasPrefix(mode, "oversized") {
+				var projectedRevision int64
+				if mode == "oversized_historical" {
+					projectedRevision = 1
+				}
+				var revision int64
+				var projected, actor, worker, ts sql.NullString
+				if err := projectmap.ImportRecordRowForTest(t.Context(), f.store.DB(), f.project, "selected-history", projectedRevision).Scan(&revision, &projected, &actor, &worker, &ts); err != nil || projected.Valid {
+					t.Fatalf("import SQL returned an oversized multibyte row: valid=%v err=%v", projected.Valid, err)
+				}
+			}
 			before := f.importState()
 			w := f.call("GET", path, f.admin, "", nil)
 			want := fmt.Sprintf("{\"error\":{\"code\":\"storage_unavailable\",\"message\":\"Stored project-map state is unavailable.\"},\"request_id\":%q}\n", w.Header().Get("X-Request-ID"))
@@ -653,6 +668,12 @@ func TestMapImportOversizedCapturedEntryHistoryReturnsSafeUnavailableWithoutWrit
 	tx, err := f.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
+	}
+	var projected sql.NullString
+	var revision int64
+	var actor, createdAt string
+	if err := projectmap.CapturedEntryRevisionRowForTest(t.Context(), tx, f.project, id, 1).Scan(&revision, &actor, &createdAt, &projected); err != nil || projected.Valid {
+		t.Errorf("captured-entry SQL returned an oversized payload: valid=%v err=%v", projected.Valid, err)
 	}
 	err = projectmap.ValidateImportSnapshotForTest(t.Context(), tx)
 	if rollbackErr := tx.Rollback(); rollbackErr != nil {
@@ -1056,5 +1077,47 @@ func TestReturningImportRequiresExactCanonicalApprovals(t *testing.T) {
 				t.Fatal("rejected import modified retained state")
 			}
 		})
+	}
+}
+
+func TestMapV9MigrationRefusesMissingCanonicalIndexBeforeStamp(t *testing.T) {
+	f := setup(t)
+	db := f.store.DB()
+	if _, err := db.Exec(`DROP TABLE project_map_import_source_proofs;
+		DROP INDEX project_map_entries_editorial_order;
+		UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	var failure *core.Error
+	if err := projectmap.EnsureSchema(t.Context(), f.store); !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+		t.Fatalf("v8 upgrade did not refuse the missing index: %v", err)
+	}
+	var stamp, v9Objects int
+	if err := db.QueryRow(`SELECT CAST(value AS INTEGER),
+		(SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_source_proofs')
+		FROM metadata WHERE key='schema:project_map'`).Scan(&stamp, &v9Objects); err != nil || stamp != 8 || v9Objects != 0 {
+		t.Fatalf("failed upgrade changed the stamp or proof layout: stamp=%d new objects=%d err=%v", stamp, v9Objects, err)
+	}
+}
+
+func TestMapV9EditorialIndexFormattingMatchesBothValidators(t *testing.T) {
+	f := setup(t)
+	db := f.store.DB()
+	var canonical string
+	if err := db.QueryRow(`SELECT sql FROM sqlite_schema WHERE name='project_map_entries_editorial_order'`).Scan(&canonical); err != nil {
+		t.Fatal(err)
+	}
+	variant := strings.Replace(canonical, " ON project_map_entries", " ON  project_map_entries", 1)
+	if variant == canonical {
+		t.Fatal("fixture did not vary index formatting")
+	}
+	if _, err := db.Exec("DROP INDEX project_map_entries_editorial_order; " + variant); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("backup rejected equivalent bounded index:", err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("startup rejected the same index accepted by backup:", err)
 	}
 }

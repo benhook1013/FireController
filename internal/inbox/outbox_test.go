@@ -1057,3 +1057,36 @@ func TestNewPreparedMessageRejectsInvalidOffsetsWithoutChangingRetainedBytes(t *
 		}
 	}
 }
+
+func TestStampedOutboxRefusesMissingReceiptTriggerWithMatchingRows(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	pending := f.send(f.a, f.clientA, f.sender, f.recipient, "pending", "", "")
+	var ddl string
+	if err := f.store.DB().QueryRowContext(ctx,
+		"SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='inbox_outbox_receipt_update'",
+	).Scan(&ddl); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal("valid predecessor:", err)
+	}
+	if _, err := f.store.DB().ExecContext(ctx, "DROP TRIGGER inbox_outbox_receipt_update"); err != nil {
+		t.Fatal(err)
+	}
+	var projection int
+	if err := f.store.DB().QueryRowContext(ctx,
+		"SELECT outbox_state FROM inbox_messages WHERE project_id=? AND id=?", f.a, pending.ID,
+	).Scan(&projection); err != nil || projection != 1 {
+		t.Fatalf("pending fixture projection = %d, err = %v", projection, err)
+	}
+	if err := inbox.EnsureSchema(ctx, f.store); err == nil {
+		t.Fatal("stamped schema accepted a missing receipt trigger despite matching projections")
+	}
+	if _, err := f.store.DB().ExecContext(ctx, ddl); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal("restored trigger should allow startup:", err)
+	}
+}

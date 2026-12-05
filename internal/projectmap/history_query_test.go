@@ -375,3 +375,6 @@ func TestImportRecordReadsAuthenticV2Encoding(t *testing.T) {
 		t.Fatal("predecessor bytes changed on read", err)
 	}
 }
+
+var CapturedEntryRevisionRowForTest = capturedEntryRevisionRow
+var ImportRecordRowForTest = importRecordRow

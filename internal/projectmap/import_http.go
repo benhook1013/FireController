@@ -99,9 +99,10 @@ func applyImportHTTP(store *core.Store) http.HandlerFunc {
 		}
 		var req ImportApplyRequest
 		// A compact preview omits the normalized document. Allow wrapping
-		// the original preview bytes; normalization still enforces the same
-		// canonical apply-envelope ceiling before any new write.
-		if err := core.ReadJSONLimit(w, r, &req, int64(MaxImportBytes+importApplyEnvelopeBytes)); err != nil {
+		// the original preview bytes and one trailing formatting byte, such
+		// as a newline. Normalization still enforces the canonical apply
+		// envelope ceiling before any new write.
+		if err := core.ReadJSONLimit(w, r, &req, int64(MaxImportBytes+importApplyEnvelopeBytes+1)); err != nil {
 			core.WriteError(w, err)
 			return
 		}

@@ -152,7 +152,12 @@ func TestMapImportCompactPreviewAtOriginalBodyLimitRemainsApplicable(t *testing.
 	if !preview.Ready || preview.PreviewSHA256 == "" {
 		t.Fatal("compact preview is not ready")
 	}
-	expect(t, f.call("POST", f.importPath(), f.admin, "compact-original-limit", projectmap.ImportApplyRequest{Document: doc, PreviewSHA256: preview.PreviewSHA256}), 200)
+	body, err := json.Marshal(projectmap.ImportApplyRequest{Document: doc, PreviewSHA256: preview.PreviewSHA256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = append(body, '\n')
+	expect(t, f.raw("POST", f.importPath(), f.admin, "compact-original-limit", body), 200)
 }
 
 func TestMapImportCompactPreviewBindsOriginalInputWithoutEcho(t *testing.T) {
