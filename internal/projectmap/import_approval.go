@@ -93,6 +93,8 @@ func verifyImportApprovalBackfill(ctx context.Context, c *sql.Conn) error {
 	return nil
 }
 
+const importApprovalRevisionIndexDDL = `CREATE INDEX project_map_approval_source_revision ON project_map_import_approval_history(project_id,source_key,source_revision)`
+
 // ImportApprovalHistorySchemaSQL is the canonical v7 immutable per-item view
 // of the mappings in each retained source revision. The key also serves the
 // runtime latest-approval seek without loading an old source document.

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -287,8 +288,30 @@ func TestMapImportMigratesActualVersionOneWithoutChangingExistingMap(t *testing.
 }
 
 func TestMapImportConcurrentNewKeysCreateOnlyOneSourceMapping(t *testing.T) {
+	synctest.Test(t, testMapImportConcurrentNewKeysCreateOnlyOneSourceMapping)
+}
+
+func testMapImportConcurrentNewKeysCreateOnlyOneSourceMapping(t *testing.T) {
 	f := setup(t)
 	preview := f.previewImport(importDocument())
+	held, release := make(chan struct{}), make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- f.store.BackgroundWrite(t.Context(), func(ctx context.Context, _ *sql.Tx) error {
+			close(held)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-holderDone:
+		t.Fatalf("could not hold write admission: %v", err)
+	}
 	var wait sync.WaitGroup
 	results := make(chan *httptest.ResponseRecorder, 2)
 	for n := 0; n < 2; n++ {
@@ -297,6 +320,17 @@ func TestMapImportConcurrentNewKeysCreateOnlyOneSourceMapping(t *testing.T) {
 			defer wait.Done()
 			results <- f.call("POST", f.importPath(), f.admin, fmt.Sprintf("concurrent-import-%d", n), projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256})
 		}(n)
+	}
+	// Neither request can commit while the fixture owns admission. Wait
+	// until both requests are blocked before releasing their shared writer.
+	synctest.Wait()
+	if len(results) != 0 {
+		close(release)
+		t.Fatal("an import returned while the writer was held")
+	}
+	close(release)
+	if err := <-holderDone; err != nil {
+		t.Fatal(err)
 	}
 	wait.Wait()
 	close(results)
