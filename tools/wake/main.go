@@ -1,5 +1,5 @@
 // Command fc-wake wakes agent chats on this machine when one of their
-// FireController workers receives a message or a job assignment.
+// FireController workers receives a message or a job ready to start.
 //
 // It is not a worker and holds no credential of its own. It watches every
 // worker profile already on this machine with that worker's own incoming-message
@@ -189,7 +189,7 @@ func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, curso
 		}
 	}
 	for {
-		page, err := c.WaitForMessages(ctx, *cursor, client.MessageWaitMaxLimit, client.MessageWaitMaxSeconds)
+		page, err := c.WaitForWakeEvents(ctx, *cursor, client.MessageWaitMaxLimit, client.MessageWaitMaxSeconds)
 		if err != nil {
 			return err
 		}
@@ -204,12 +204,14 @@ func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, curso
 			switch item.Type {
 			case "message.sent":
 				messages++
-			case "job.assigned":
+			case "job.ready":
+				// Only a job that is ready to start wakes the worker;
+				// assigning parked or blocked work does not.
 				jobs++
 			}
 		}
 		if messages+jobs > 0 {
-			log.Printf("worker %s: %d messages, %d job assignments", w.Name, messages, jobs)
+			log.Printf("worker %s: %d messages, %d jobs ready", w.Name, messages, jobs)
 			n.signal(messages, jobs)
 		}
 	}

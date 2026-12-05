@@ -129,7 +129,7 @@ func (c *Client) validMessageEvent(value MessageEvent) bool {
 		return validID(value.Payload.ConversationID) && value.Payload.SenderWorkerID != nil && validMessageOrigin(value.Payload.OriginKind, *value.Payload.SenderWorkerID)
 	case "message.seen", "message.acknowledged":
 		return validID(value.Payload.ConversationID) && value.Payload.SenderWorkerID == nil && (value.Payload.OriginKind == "" || value.Payload.OriginKind == "controller")
-	case "job.assigned", "job.unassigned":
+	case "job.assigned", "job.unassigned", "job.ready":
 		return value.Payload.OriginKind == "" && value.Payload.ConversationID == "" && (value.Payload.SenderWorkerID == nil || validID(*value.Payload.SenderWorkerID) && *value.Payload.SenderWorkerID != c.identity.WorkerID)
 	default:
 		return false

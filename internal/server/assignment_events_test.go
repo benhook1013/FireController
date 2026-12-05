@@ -51,7 +51,7 @@ func TestAssignmentEventsHTTPOptInReplayStreamAndStrictQuery(t *testing.T) {
 		t.Fatal("finite assignment continuation failed", next.Body.String())
 	}
 	s := streamServer(t, f, t.Context())
-	for _, selection := range []string{"", "&include_assignments=true"} {
+	for _, selection := range []string{"", "&include_assignments=true", "&include_assignments=true&include_ready=true"} {
 		r, _ := http.NewRequestWithContext(t.Context(), "GET", s.URL+"/api/v1/projects/"+project+"/message-events/stream?cursor="+url.QueryEscape(cursor)+selection, nil)
 		r.Header.Set("Authorization", "Bearer "+eventClientToken)
 		r.Header.Set("X-FC-Worker", recipient)
@@ -65,7 +65,7 @@ func TestAssignmentEventsHTTPOptInReplayStreamAndStrictQuery(t *testing.T) {
 			t.Fatal("SSE opt-in disagreed with finite selection", selection, page)
 		}
 	}
-	for _, invalid := range []string{"", "1", "TRUE", "true&include_assignments=false"} {
+	for _, invalid := range []string{"", "1", "TRUE", "true&include_assignments=false", "false&include_ready=true", "true&include_ready=yes", "true&include_ready=true&include_ready=true"} {
 		query := "cursor=" + url.QueryEscape(cursor) + "&include_assignments=" + invalid
 		w := request(f.handler, "GET", "/api/v1/projects/"+project+"/message-events?"+query, eventClientToken, "", recipient, "")
 		require(t, w, 400)

@@ -215,6 +215,9 @@ func createJob(store *core.Store) http.HandlerFunc {
 			if err := appendAssignmentEvents(ctx, tx, scope, "", created); err != nil {
 				return nil, err
 			}
+			if err := appendReadyEvent(ctx, tx, scope, "", "", created); err != nil {
+				return nil, err
+			}
 			return receipt{ID: created.ID, Revision: 1, Outcome: "created"}, nil
 		})
 		if err != nil {
@@ -528,6 +531,9 @@ func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string
 				return nil, err
 			}
 			if err := appendAssignmentEvents(ctx, tx, scope, current.WorkerID, next); err != nil {
+				return nil, err
+			}
+			if err := appendReadyEvent(ctx, tx, scope, current.WorkerID, current.Status, next); err != nil {
 				return nil, err
 			}
 			if current.Status != "completed" && next.Status == "completed" {

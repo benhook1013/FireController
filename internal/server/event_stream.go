@@ -79,12 +79,12 @@ func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) 
 		return
 	}
 	for name, values := range query {
-		if len(values) != 1 || name != "cursor" && name != "limit" && (project || name != "include_assignments") {
+		if len(values) != 1 || name != "cursor" && name != "limit" && (project || name != "include_assignments" && name != "include_ready") {
 			core.WriteError(w, invalid)
 			return
 		}
 	}
-	includeAssignments, err := assignmentSelection(query)
+	includeAssignments, includeReady, err := assignmentSelection(query)
 	if err != nil {
 		core.WriteError(w, err)
 		return
@@ -171,7 +171,7 @@ func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) 
 				return core.Fail("stream_failed", "The event batch could not be encoded.", 500)
 			}
 			return frame("message-events", page.Cursor, data)
-		}, heartbeat, includeAssignments)
+		}, heartbeat, includeAssignments, includeReady)
 	}
 	if err == nil || r.Context().Err() != nil || transportFailed {
 		return

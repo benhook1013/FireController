@@ -153,6 +153,7 @@ func TestAssignmentEventClientStrictPerKindPayloads(t *testing.T) {
 		{"admin", valid, true},
 		{"worker", strings.Replace(valid, `"recipient_worker_id":"worker-one"`, `"recipient_worker_id":"worker-one","sender_worker_id":"other-worker"`, 1), true},
 		{"unassigned", strings.Replace(valid, "job.assigned", "job.unassigned", 1), true},
+		{"ready", strings.Replace(valid, "job.assigned", "job.ready", 1), true},
 		{"conversation", strings.Replace(valid, `"recipient_worker_id":"worker-one"`, `"recipient_worker_id":"worker-one","conversation_id":"conversation-one"`, 1), false},
 		{"self", strings.Replace(valid, `"recipient_worker_id":"worker-one"`, `"recipient_worker_id":"worker-one","sender_worker_id":"worker-one"`, 1), false},
 		{"bad_sender", strings.Replace(valid, `"recipient_worker_id":"worker-one"`, `"recipient_worker_id":"worker-one","sender_worker_id":""`, 1), false},

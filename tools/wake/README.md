@@ -1,6 +1,6 @@
 # fc-wake
 
-`fc-wake` wakes agent chats on this machine when one of their FireController workers receives a message or a job assignment. [Worker wake-ups](../../docs/worker-wake.md) owns the contract.
+`fc-wake` wakes agent chats on this machine when one of their FireController workers receives a message or a job becomes ready to start. [Worker wake-ups](../../docs/worker-wake.md) owns the contract.
 
 ## How it works
 

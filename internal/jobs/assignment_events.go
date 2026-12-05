@@ -27,3 +27,23 @@ func appendAssignmentEvents(ctx context.Context, tx *sql.Tx, scope core.Scope, p
 	}
 	return nil
 }
+
+// appendReadyEvent tells the assigned worker that a job is ready to start: it
+// became active (created active, assigned while active, set active from parked
+// or blocked, or released by its last blocker). Parked, blocked and completed
+// jobs never send it, so assigning planned work does not wake anyone. The
+// worker who made the change gets no self-notification. previousStatus and
+// previousWorker are empty for a new job.
+func appendReadyEvent(ctx context.Context, tx *sql.Tx, scope core.Scope, previousWorker, previousStatus string, next job) error {
+	if next.Status != "active" || next.WorkerID == "" || next.WorkerID == scope.WorkerID {
+		return nil
+	}
+	if previousStatus == "active" && previousWorker == next.WorkerID {
+		return nil
+	}
+	payload := struct {
+		RecipientWorkerID string `json:"recipient_worker_id"`
+		SenderWorkerID    string `json:"sender_worker_id,omitempty"`
+	}{next.WorkerID, scope.WorkerID}
+	return core.AppendEvent(ctx, tx, scope, "job.ready", next.ID, next.Revision, payload)
+}
