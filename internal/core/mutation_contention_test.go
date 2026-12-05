@@ -169,6 +169,7 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 				case "cancelled-admission":
 					select {
 					case <-admissionEntered:
+						synctest.Wait()
 						cancel()
 					case err := <-done:
 						t.Fatal("mutation returned before setting up writer admission", err)

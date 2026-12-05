@@ -20,7 +20,8 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 		{name: "preserves history"},
 		{
 			name: "known relationship",
-			corrupt: workerRetirementsV1Table + `; INSERT INTO worker_retirements
+			corrupt: workerRetirementsV1Table + `; INSERT INTO metadata VALUES('schema:worker_retirements','1');
+				INSERT INTO worker_retirements
 				VALUES('project-a','private-missing-worker','2026-12-01T00:00:00Z','fixture-actor')`,
 			want: "table=worker_retirements, parent=workers",
 		},

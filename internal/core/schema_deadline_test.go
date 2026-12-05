@@ -187,3 +187,39 @@ func TestSchemaMigrationParentCancellationReleasesAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestSchemaMigrationTimeoutRollsBackDDLAndVersionAfterWrites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const domain = "timeout_after_writes"
+		s, err := Open(t.Context(), filepath.Join(t.TempDir(), "private"), WithSchemaMigrationTimeout(50*time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		migrations := [][]string{{"CREATE TABLE timeout_after_writes(value TEXT)", "INSERT INTO timeout_after_writes VALUES('written')"}}
+		err = s.EnsureSchemaWithBackfill(t.Context(), domain, migrations, func(ctx context.Context, conn *sql.Conn) error {
+			var value, version string
+			if err := conn.QueryRowContext(ctx, "SELECT value FROM timeout_after_writes").Scan(&value); err != nil || value != "written" {
+				t.Fatalf("migration did not reach the staged write: %q %v", value, err)
+			}
+			if err := conn.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:timeout_after_writes'").Scan(&version); err != nil || version != "1" {
+				t.Fatalf("migration did not reach the staged version: %q %v", version, err)
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "schema_migration_timeout" {
+			t.Fatalf("migration did not report an exclusive startup timeout: %v", err)
+		}
+		var count int
+		if err := s.DB().QueryRowContext(t.Context(), `SELECT
+			(SELECT count(*) FROM sqlite_schema WHERE name='timeout_after_writes') +
+			(SELECT count(*) FROM metadata WHERE key='schema:timeout_after_writes')`).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("timed-out migration published DDL or its version: %d %v", count, err)
+		}
+		if err := s.EnsureSchema(t.Context(), domain, migrations...); err != nil {
+			t.Fatalf("clean retry failed: %v", err)
+		}
+	})
+}
