@@ -149,7 +149,7 @@ func TestInventoryManifestHashPathPrivacyAndCompletenessFailures(t *testing.T) {
 	}
 }
 func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *testing.T) {
-	for _, kind := range []string{"missing_cli", "changed_cli", "changed_ref_bytes", "changed_ref_hash", "hosted_index_disagrees", "foreign_key", "custom_trigger", "obsolete_canonical_trigger", "released_unfinished_hosted"} {
+	for _, kind := range []string{"missing_cli", "changed_cli", "changed_ref_bytes", "changed_ref_hash", "hosted_index_disagrees", "foreign_key", "custom_trigger", "obsolete_canonical_trigger", "released_unfinished_hosted", "released_recent_cli"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newRestoreFixture(t)
 			cli, hosted := bundleNativeReferences(t, f)
@@ -163,6 +163,19 @@ func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *te
 					var keep []Artifact
 					for _, a := range m.Artifacts {
 						if a.Path != hosted {
+							keep = append(keep, a)
+						}
+					}
+					m.Artifacts = keep
+				})
+			case "released_recent_cli":
+				// A CLI release is valid only 30 days after the attempt finished.
+				mutateBundleSQL(t, s.Path, `INSERT INTO review_cli_capture_releases(attempt_id,released_at) VALUES(?,'2000-01-01T00:00:00Z')`, strings.TrimSuffix(strings.TrimPrefix(cli, "review-captures/"), ".json"))
+				os.Remove(filepath.Join(s.Path, filepath.FromSlash(cli)))
+				resealBundle(t, s.Path, func(m *Manifest) {
+					var keep []Artifact
+					for _, a := range m.Artifacts {
+						if a.Path != cli {
 							keep = append(keep, a)
 						}
 					}
@@ -214,17 +227,20 @@ func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *te
 }
 func TestInventoryAcceptsAgedReleaseOfEveryFinishedHostedCapture(t *testing.T) {
 	f := newRestoreFixture(t)
-	_, hosted := bundleNativeReferences(t, f)
+	cli, hosted := bundleNativeReferences(t, f)
 	s := restoreBundle(t, f)
 	// Past the retention period every capture of a finished attempt may go,
 	// including the latest observation and the one its evidence came from.
-	mutateBundleSQL(t, s.Path, `UPDATE review_execution_attempts SET state='failed' WHERE id IN (SELECT attempt_id FROM review_hosted_observations) AND state NOT IN ('completed','failed','held','cancelled','rate_limited')`)
+	mutateBundleSQL(t, s.Path, `UPDATE review_execution_attempts SET state='failed' WHERE (id IN (SELECT attempt_id FROM review_execution_evidence) OR id IN (SELECT attempt_id FROM review_hosted_observations)) AND state NOT IN ('completed','failed','held','cancelled','rate_limited')`)
 	mutateBundleSQL(t, s.Path, `INSERT INTO review_hosted_capture_releases(attempt_id,capture_sha256,released_at) SELECT attempt_id,capture_sha256,'2099-01-01T00:00:00Z' FROM review_hosted_observations`)
-	os.Remove(filepath.Join(s.Path, filepath.FromSlash(hosted)))
+	mutateBundleSQL(t, s.Path, `INSERT INTO review_cli_capture_releases(attempt_id,released_at) VALUES(?,'2099-01-01T00:00:00Z')`, strings.TrimSuffix(strings.TrimPrefix(cli, "review-captures/"), ".json"))
+	for _, gone := range []string{hosted, cli} {
+		os.Remove(filepath.Join(s.Path, filepath.FromSlash(gone)))
+	}
 	resealBundle(t, s.Path, func(m *Manifest) {
 		var keep []Artifact
 		for _, a := range m.Artifacts {
-			if a.Path != hosted {
+			if a.Path != hosted && a.Path != cli {
 				keep = append(keep, a)
 			}
 		}

@@ -130,7 +130,10 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err := hostedContinuationSchema(ctx, store); err != nil {
 		return err
 	}
-	return hostedCaptureReleaseSchema(ctx, store)
+	if err := hostedCaptureReleaseSchema(ctx, store); err != nil {
+		return err
+	}
+	return cliCaptureReleaseSchema(ctx, store)
 }
 
 // Execution migration nine rebuilds attempts independently of the comparison

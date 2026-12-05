@@ -20,7 +20,7 @@ import (
 
 // Validate both directions: every recovery annotation has one immutable archive,
 // and every archive binds exactly the current evidence and unchanged raw source.
-func validateCLIEvidenceRecovery(ctx context.Context, db sqlReader, dataDir string, refs map[string]Artifact) error {
+func validateCLIEvidenceRecovery(ctx context.Context, db sqlReader, dataDir string, refs map[string]Artifact, released map[string]bool) error {
 	var missing int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_evidence e LEFT JOIN review_cli_evidence_recovery r ON r.evidence_id=e.id WHERE json_extract(e.body_json,'$.recovery') IS NOT NULL AND r.evidence_id IS NULL`).Scan(&missing); err != nil || missing != 0 {
 		return invalid()
@@ -73,6 +73,10 @@ func validateCLIEvidenceRecovery(ctx context.Context, db sqlReader, dataDir stri
 		old.Recovery = next.Recovery
 		if !reflect.DeepEqual(old, next) {
 			return invalid()
+		}
+		// A released capture's recovery stays proven by the rows checked above.
+		if released[next.AttemptID+"/cli"] {
+			continue
 		}
 		if err := validateRecoveredCLIArtifact(ctx, dataDir, refs, next); err != nil {
 			return err

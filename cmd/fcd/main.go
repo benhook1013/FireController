@@ -337,15 +337,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	}()
 	var retentionDone <-chan struct{}
 	if !recovery.ProvidersHeld {
-		// Superseded Hosted polling captures of completed reviews are removed with
-		// the database maintenance pass; the evidence capture always stays.
+		// Review capture files are removed with the database maintenance pass:
+		// superseded Hosted polls after 72 hours, and every Hosted and CLI capture
+		// of a finished review after 30 days. Findings and evidence rows stay.
+		var hostedCaptures *reviewruntime.HostedCaptureStore
 		capturesDir := filepath.Join(*dataDir, "hosted-review-captures")
 		if info, statErr := os.Lstat(capturesDir); statErr == nil && info.IsDir() {
 			if captures, captureErr := reviewruntime.NewHostedCaptureStore(capturesDir); captureErr == nil {
-				retentionConfig.Captures = func(ctx context.Context, now time.Time) (int64, error) {
-					return reviewruntime.PruneHostedCaptures(ctx, store, captures, now)
-				}
+				hostedCaptures = captures
 			}
+		}
+		retentionConfig.Captures = func(ctx context.Context, now time.Time) (int64, error) {
+			hosted, err := reviewruntime.PruneHostedCaptures(ctx, store, hostedCaptures, now)
+			if err != nil {
+				return hosted, err
+			}
+			cli, err := reviewruntime.PruneCLICaptures(ctx, store, *dataDir, now)
+			return hosted + cli, err
 		}
 		retentionDone = retention.Run(reviewCtx, store, retentionConfig, func(report retention.Report) {
 			_ = json.NewEncoder(stderr).Encode(struct {
