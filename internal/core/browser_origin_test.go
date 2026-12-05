@@ -87,3 +87,39 @@ func TestQueueSortingBrowserRouteIsNarrow(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueSortingBrowserRoutesHonorWriteScope(t *testing.T) {
+	s, _, _ := streamFixture(t)
+	writableID, writable := browserCoreWritableSession(t, s)
+	readOnlyID, readOnly := browserCoreSession(t, s)
+	for _, path := range []string{"reviews/queue-sorting", "reviews/queue-priority"} {
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, project, origin, id string
+				cookie                    *http.Cookie
+			}{
+				{"same-origin writable", "project", "http://localhost", writableID, writable},
+				{"read-only", "project", "http://localhost", readOnlyID, readOnly},
+				{"different project", "other", "http://localhost", writableID, writable},
+				{"missing origin", "project", "", writableID, writable},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					r := browserCoreWriteRequest(s, tc.id, tc.cookie)
+					r.URL.Path = "/api/v1/projects/" + tc.project + "/" + path
+					r.SetPathValue("project_id", tc.project)
+					if tc.origin == "" {
+						r.Header.Del("Origin")
+					}
+					_, err := s.Scope(r, "write")
+					if tc.name == "same-origin writable" {
+						if err != nil {
+							t.Fatalf("authorized scope was refused: %v", err)
+						}
+					} else if err == nil {
+						t.Fatal("disallowed write scope was admitted")
+					}
+				})
+			}
+		})
+	}
+}

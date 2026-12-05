@@ -78,13 +78,29 @@ func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, sco
 	// The source has already been authorized in this snapshot. Stream the
 	// remaining IDs in index order, stopping after enough canonical IDs.
 	// A SQL row cap would count unusable retained IDs against that limit.
-	rows, err := tx.QueryContext(ctx, `SELECT p.id FROM projects p JOIN credentials c ON c.token_sha256=?
-		WHERE c.revoked=0 AND NOT EXISTS(SELECT 1 FROM connector_credentials b WHERE b.credential_id=c.id)
-		AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=p.id AND g.can_read=1))
-		AND p.id<>? AND length(CAST(p.id AS BLOB)) BETWEEN 1 AND 128
+	credential, err := currentCredential(ctx, tx, scope.tokenHash)
+	if err != nil {
+		return nil, err
+	}
+	if credential.connector {
+		return nil, invalidBearer()
+	}
+	// Restricted credentials walk their own ordered grant range, not all
+	// projects in the instance. Keep the project join for retained identity.
+	source, args := "projects p", []any{scope.ProjectID}
+	if !credential.admin {
+		source = "grants g CROSS JOIN projects p ON p.id=g.project_id"
+		args = []any{credential.id, scope.ProjectID}
+	}
+	where, order := "", "p.id"
+	if !credential.admin {
+		where, order = "g.credential_id=? AND g.can_read=1 AND ", "g.project_id"
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT p.id FROM `+source+` WHERE `+where+`p.id<>?
+		AND length(CAST(p.id AS BLOB)) BETWEEN 1 AND 128
 		AND instr(p.id,'/')=0 AND instr(p.id,char(92))=0 AND instr(p.id,'%')=0
 		AND instr(p.id,'?')=0 AND instr(p.id,'#')=0 AND p.id NOT IN ('.','..')
-		ORDER BY p.id`, scope.tokenHash, scope.ProjectID)
+		ORDER BY `+order, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -405,8 +421,9 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 	}
 	// Verify the signed target expiry after all pruning work. The caller can
 	// now emit the current transport age without extending the signed expiry.
-	age := browserSwitchMaxAge(time.Until(current.Expires))
-	if age < 1 {
+	finalSample := time.Now()
+	age := browserSwitchMaxAge(current.Expires.Sub(finalSample))
+	if !browserSessionExpiryValid(current.Expires.Unix(), finalSample) || age < 1 {
 		return nil, Fail("unauthorized", "The browser session has expired; connect again.", 401)
 	}
 	current.MaxAge = age

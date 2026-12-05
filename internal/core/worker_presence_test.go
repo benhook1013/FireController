@@ -299,18 +299,18 @@ func TestWorkerPresenceHeadersAuthorizationAndBrowserExclusion(t *testing.T) {
 
 func TestWorkerPresenceReadBoundsAndCurrentMembership(t *testing.T) {
 	s, reader := workerPresenceFixture(t)
-	for _, ids := range [][]string{nil, {}, {""}, {" worker_" + strings.Repeat("a", 32)}, {strings.Repeat("z", 129)}, {"bad\x00identity"}, {presenceID(1), presenceID(1)}} {
+	for _, ids := range [][]string{nil, {}, {""}, {strings.Repeat("z", 129)}, {"bad\x00identity"}, {presenceID(1), presenceID(1)}} {
 		_, err := s.ReadWorkerPresence(context.Background(), reader, ids)
 		browserCoreCode(t, err, "validation_failed")
 	}
 	_, err := s.ReadWorkerPresence(context.Background(), reader, []string{presenceID(99)})
 	browserCoreCode(t, err, "not_found")
-	_, err = s.ReadWorkerPresence(t.Context(), reader, []string{"retained-worker"})
+	_, err = s.ReadWorkerPresence(t.Context(), reader, []string{"retained worker"})
 	browserCoreCode(t, err, "not_found")
-	if _, err = s.DB().Exec("INSERT INTO workers VALUES('project','retained-worker','Retained worker')"); err != nil {
+	if _, err = s.DB().Exec("INSERT INTO workers VALUES('project','retained worker','Retained worker')"); err != nil {
 		t.Fatal(err)
 	}
-	if v := presenceRead(t, s, reader, "retained-worker"); len(v.Items) != 1 || v.Items[0].WorkerID != "retained-worker" {
+	if v := presenceRead(t, s, reader, "retained worker"); len(v.Items) != 1 || v.Items[0].WorkerID != "retained worker" {
 		t.Fatalf("retained identity not returned: %+v", v)
 	}
 	ids := make([]string, 101)
@@ -1199,7 +1199,7 @@ func TestWorkerPresenceResamplesLifetimeThatEndsBetweenScans(t *testing.T) {
 	reg := &workerContactRegistration{key: key, entry: entry, lifetime: lifetime, stop: func() bool { return true }}
 	s.workerContact.mu.Lock()
 	s.workerContact.insert(key, entry)
-	s.workerContact.registrations[reg] = struct{}{}
+	s.workerContact.trackRegistrationLocked(reg)
 	s.workerContact.mu.Unlock()
 	v, err := s.sampleWorkerPresence("project", []string{presenceID(1)})
 	if err != nil || len(v.Items) != 1 || v.Items[0].Attached || v.Items[0].LastSeenAt != nil || lifetime.read < 3 {

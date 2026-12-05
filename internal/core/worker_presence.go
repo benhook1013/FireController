@@ -45,13 +45,14 @@ type workerContactState struct {
 	entriesByPrincipal     map[string]map[workerContactKey]struct{}
 	entriesByWorker        map[workerContactSubject]map[workerContactKey]struct{}
 	registrations          map[*workerContactRegistration]struct{}
+	workerRegistrations    map[workerContactSubject]map[*workerContactRegistration]struct{}
 	principalRegistrations map[string]map[*workerContactRegistration]struct{}
 	cleanupSlots           chan struct{}
 	incomplete, closed     bool
 }
 
 func newWorkerContactState(now time.Time) workerContactState {
-	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), entriesByPrincipal: make(map[string]map[workerContactKey]struct{}), entriesByWorker: make(map[workerContactSubject]map[workerContactKey]struct{}), registrations: make(map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]map[*workerContactRegistration]struct{}), cleanupSlots: make(chan struct{}, workerContactRegistrationLimit)}
+	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), entriesByPrincipal: make(map[string]map[workerContactKey]struct{}), entriesByWorker: make(map[workerContactSubject]map[workerContactKey]struct{}), registrations: make(map[*workerContactRegistration]struct{}), workerRegistrations: make(map[workerContactSubject]map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]map[*workerContactRegistration]struct{}), cleanupSlots: make(chan struct{}, workerContactRegistrationLimit)}
 }
 
 func validClientSession(value string) bool {
@@ -225,13 +226,7 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 	entry.lastSeen = now
 	entry.attached++
 	reg := &workerContactRegistration{key: key, entry: entry, lifetime: ctx}
-	p.registrations[reg] = struct{}{}
-	registrations := p.principalRegistrations[key.principal]
-	if registrations == nil {
-		registrations = make(map[*workerContactRegistration]struct{})
-		p.principalRegistrations[key.principal] = registrations
-	}
-	registrations[reg] = struct{}{}
+	p.trackRegistrationLocked(reg)
 	// An admission sweep can remove a canceled registration before its
 	// callback acquires the tracker lock. Do not reuse its callback slot
 	// until that callback is stopped or has finished cleanup.
@@ -254,12 +249,36 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 	return reg
 }
 
+func (p *workerContactState) trackRegistrationLocked(reg *workerContactRegistration) {
+	key := reg.key
+	p.registrations[reg] = struct{}{}
+	subject := key.subject()
+	workerRegs := p.workerRegistrations[subject]
+	if workerRegs == nil {
+		workerRegs = make(map[*workerContactRegistration]struct{})
+		p.workerRegistrations[subject] = workerRegs
+	}
+	workerRegs[reg] = struct{}{}
+	registrations := p.principalRegistrations[key.principal]
+	if registrations == nil {
+		registrations = make(map[*workerContactRegistration]struct{})
+		p.principalRegistrations[key.principal] = registrations
+	}
+	registrations[reg] = struct{}{}
+}
+
 // The callback and admission-time sweep share this one-time release.
 func (p *workerContactState) retireRegistrationLocked(reg *workerContactRegistration) {
 	if _, tracked := p.registrations[reg]; !tracked {
 		return
 	}
 	delete(p.registrations, reg)
+	subject := reg.key.subject()
+	workerRegs := p.workerRegistrations[subject]
+	delete(workerRegs, reg)
+	if len(workerRegs) == 0 {
+		delete(p.workerRegistrations, subject)
+	}
 	principal := reg.key.principal
 	registrations := p.principalRegistrations[principal]
 	delete(registrations, reg)
@@ -322,6 +341,7 @@ func (s *Store) closeWorkerContact() {
 	}
 	clear(p.registrations)
 	clear(p.principalRegistrations)
+	clear(p.workerRegistrations)
 	clear(p.entries)
 	clear(p.entriesByPrincipal)
 	clear(p.entriesByWorker)
@@ -356,7 +376,7 @@ func ValidateWorkerPresenceIDs(ids []string) error {
 		// preserve opaque IDs. The authorized membership query, not the ID's
 		// spelling, establishes that it is a worker in this project.
 		if id == "" || len(id) > 128 || !utf8.ValidString(id) || strings.IndexFunc(id, func(r rune) bool {
-			return unicode.IsSpace(r) || unicode.IsControl(r)
+			return unicode.IsControl(r)
 		}) >= 0 || seen[id] {
 			return invalid
 		}
@@ -430,9 +450,11 @@ func (s *Store) sampleWorkerPresence(projectID string, ids []string) (WorkerPres
 	// bracket a consistent instant. Bound the retry work under churn.
 	scan := func(keys map[workerContactKey]struct{}) {
 		clear(keys)
-		for reg := range p.registrations {
-			if _, selected := positions[reg.key.worker]; selected && reg.key.project == projectID && reg.lifetime.Err() == nil {
-				keys[reg.key] = struct{}{}
+		for _, id := range ids {
+			for reg := range p.workerRegistrations[workerContactSubject{projectID, id}] {
+				if reg.lifetime.Err() == nil {
+					keys[reg.key] = struct{}{}
+				}
 			}
 		}
 	}
@@ -451,7 +473,6 @@ func (s *Store) sampleWorkerPresence(projectID string, ids []string) (WorkerPres
 	if now.IsZero() {
 		return WorkerPresence{}, Fail("overloaded", "Worker presence changed during sampling; retry the read.", 503)
 	}
-	p.expire(now)
 	result := WorkerPresence{ProjectID: projectID, EvaluatedAt: now.UTC(), ObservedSince: p.since.UTC(), Complete: !p.incomplete, Items: make([]WorkerPresenceItem, len(ids))}
 	for i, id := range ids {
 		result.Items[i].WorkerID = id
@@ -460,20 +481,22 @@ func (s *Store) sampleWorkerPresence(projectID string, ids []string) (WorkerPres
 		result.Items[positions[key.worker]].Attached = true
 	}
 	cutoff := now.Add(-workerContactRetention)
-	for key, entry := range p.entries {
-		index, selected := positions[key.worker]
-		if key.project != projectID || !selected {
-			continue
-		}
-		// Cleanup may still be pending for a canceled request. An old
-		// timestamp survives retention only while this contact key is live.
-		if _, live := liveKeys[key]; !live && !entry.lastSeen.After(cutoff) {
-			continue
-		}
-		item := &result.Items[index]
-		if item.LastSeenAt == nil || entry.lastSeen.After(*item.LastSeenAt) {
-			at := entry.lastSeen
-			item.LastSeenAt = &at
+	for index, id := range ids {
+		for key := range p.entriesByWorker[workerContactSubject{projectID, id}] {
+			entry := p.entries[key]
+			// A canceled request may still be awaiting cleanup. Only a
+			// genuinely live registration retains an old timestamp.
+			if _, live := liveKeys[key]; !live && !entry.lastSeen.After(cutoff) {
+				if entry.attached == 0 {
+					p.remove(key)
+				}
+				continue
+			}
+			item := &result.Items[index]
+			if item.LastSeenAt == nil || entry.lastSeen.After(*item.LastSeenAt) {
+				at := entry.lastSeen
+				item.LastSeenAt = &at
+			}
 		}
 	}
 	// Compare internal instants with their elapsed-time clocks first. Normalize
