@@ -55,12 +55,48 @@ describe('scoped read-only project map API', () => {
     client.close();
   });
 
+  it('counts optional nonzero position in the encoded editable budget', async () => {
+    const client = await api();
+    const { id, project_id, revision, created_at, updated_at, ...editable } = entry;
+    const encode = (value: unknown) => new TextEncoder().encode(
+      JSON.stringify(value).replace(/[<>&\u2028\u2029]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`),
+    ).byteLength;
+    const fields = { ...editable, description: '<'.repeat(8192), where: '' };
+    const remaining = (64 << 10) - encode(fields);
+    fields.where = '<'.repeat(Math.floor(remaining / 6)) + 'x'.repeat(remaining % 6);
+    expect(encode(fields)).toBe(64 << 10);
+    const detail = { id, project_id, revision, created_at, updated_at, ...fields };
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(json({ ...detail, position: 0 }))
+      .mockResolvedValueOnce(json({ ...detail, position: 7 })));
+    expect((await client.projectMapEntry(id)).position).toBe(0);
+    await expect(client.projectMapEntry(id)).rejects.toMatchObject({ code: 'invalid_response' });
+    client.close();
+  });
+
+  it('accepts mixed map summaries, a section filter, and positioned details', async () => {
+    const client = await api();
+    const section = { ...summary, kind: 'section', id: 'entry_section', title: 'Section' };
+    const returnPoint = { ...summary, kind: 'return_point', id: 'entry_return' };
+    const detail = { ...entry, ...section, where: '', next: '', trigger: '', phases: [], position: 7 };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/entry_section')) return json(detail);
+      return json({ items: url.searchParams.get('kind') === 'section' ? [section] : [summary, returnPoint, section], has_more: false });
+    }));
+    expect((await client.projectMapEntries()).items).toEqual([summary, returnPoint, section]);
+    expect((await client.projectMapEntries({ kind: 'section' })).items).toEqual([section]);
+    expect(await client.projectMapEntry(section.id)).toEqual(detail);
+    client.close();
+  });
+
   it('rejects malformed full snapshots instead of presenting partial or foreign state', async () => {
     const client = await api();
     const missing = { ...entry } as Partial<ProjectMapEntry>; delete missing.archived;
     for (const value of [
       { ...entry, project_id: 'other_project' }, { ...entry, id: 'entry_two' }, { ...entry, revision: 0 }, { ...entry, revision: Number.MAX_SAFE_INTEGER + 1 },
-      { ...entry, kind: 'unknown' }, { ...entry, kind: 'return_point' }, { ...entry, phases: null }, { ...entry, links: null }, missing,
+      { ...entry, kind: 'unknown' }, { ...entry, kind: 'return_point' },
+      { ...entry, kind: 'section', where: '', next: '', phases: [], trigger: 'resume' }, { ...entry, phases: null }, { ...entry, links: null }, missing,
       { ...entry, archived: null }, { ...entry, private_extra: 'not an allowed field' }, { ...entry, state: 'Two\nlines' }, { ...entry, description: 'Invalid\rprose' }, { ...entry, description: '\u0085' },
       { ...entry, title: '\ud800' }, { ...entry, created_at: '2026-02-30T00:00:00Z' }, { ...entry, updated_at: '0001-01-01T00:00:00Z' },
       { ...entry, phases: [entry.phases[0], entry.phases[0]] }, { ...entry, phases: [{ id: 'Upper', name: 'Proof', state: '', archived: false }] },
