@@ -17,6 +17,9 @@ import (
 
 const MaxConfigBytes = 16 << 10
 
+// MaxWorkerOrderEntries bounds explicit worker-order overrides.
+const MaxWorkerOrderEntries = 100
+
 // Config retains explicit overrides only; missing map keys use reference defaults.
 type Config struct {
 	Name                string            `json:"name"`
@@ -85,7 +88,7 @@ func Normalize(in Config) (Config, error) {
 		return Config{}, invalid()
 	}
 	out.SuggestedMaxPRFiles = in.SuggestedMaxPRFiles
-	if len(in.WorkerOrder) > 100 {
+	if len(in.WorkerOrder) > MaxWorkerOrderEntries {
 		return Config{}, invalid()
 	}
 	seenWorkers := map[string]bool{}
