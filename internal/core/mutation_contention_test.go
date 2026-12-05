@@ -329,3 +329,24 @@ func TestMutationAdmissionDeadlineWinsBeforeTimerCallback(t *testing.T) {
 		t.Fatalf("elapsed admission received another budget: %v", err)
 	}
 }
+
+func TestMutationAdmissionWaitsForUnsignaledParentDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, scope, _ := streamFixture(t)
+		s.admission <- struct{}{}
+		defer func() { <-s.admission }()
+		for _, remaining := range []time.Duration{-time.Nanosecond, 50 * time.Millisecond} {
+			start := time.Now()
+			parent := unpublishedAdmissionDeadline{t.Context(), start.Add(remaining)}
+			_, err := s.Mutate(parent, scope, Mutation{Operation: "deadline.probe", Target: "probe", Key: "occupied"}, func(context.Context, *sql.Tx) (any, error) {
+				t.Fatal("expired admission opened a transaction")
+				return nil, nil
+			})
+			var observation *mutationOverload
+			if !errors.As(err, &observation) || observation.stage != "writer_admission" || observation.cause != "deadline" ||
+				parent.Err() != nil || time.Since(start) != max(0, remaining) {
+				t.Fatalf("unexpected elapsed unsignaled admission: %v, elapsed %v", err, time.Since(start))
+			}
+		}
+	})
+}
