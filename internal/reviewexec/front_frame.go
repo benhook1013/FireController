@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
@@ -16,17 +17,18 @@ const maxFrontPrefixBytes = 128 * 1024
 
 // frontPull deliberately omits provider titles, statistics, captures and bodies.
 type frontPull struct {
-	Number               int64  `json:"number"`
-	VisibleAtAcquisition bool   `json:"visible_at_acquisition"`
-	State                string `json:"state"`
-	Merged               bool   `json:"merged"`
-	HeadSHA              string `json:"head_sha"`
-	BaseSHA              string `json:"base_sha"`
-	BaseRef              string `json:"base_ref"`
-	ParentPullNumber     int64  `json:"parent_pull_number"`
-	ParentSHA            string `json:"parent_sha"`
-	ObservedAt           string `json:"observed_at"`
-	SourceReason         string `json:"source_reason,omitempty"`
+	Number               int64   `json:"number"`
+	VisibleAtAcquisition bool    `json:"visible_at_acquisition"`
+	State                string  `json:"state"`
+	Merged               bool    `json:"merged"`
+	HeadSHA              string  `json:"head_sha"`
+	BaseSHA              string  `json:"base_sha"`
+	BaseRef              string  `json:"base_ref"`
+	ParentPullNumber     int64   `json:"parent_pull_number"`
+	ParentSHA            string  `json:"parent_sha"`
+	ObservedAt           string  `json:"observed_at"`
+	SourceReason         string  `json:"source_reason,omitempty"`
+	SelectionOrder       []int64 `json:"selection_order,omitempty"`
 }
 type frontFrame struct {
 	repository, configuration           int64
@@ -35,6 +37,13 @@ type frontFrame struct {
 	prefix                              []frontPull
 }
 
+func (f frontFrame) plans() []SourcePlan {
+	out := make([]SourcePlan, 0, len(f.prefix))
+	for _, p := range f.prefix {
+		out = append(out, SourcePlan{Repository: reviewprovider.Repository{ID: f.repository}, Pull: reviewprovider.Pull{RepositoryID: f.repository, Number: p.Number, State: p.State, Merged: p.Merged, HeadSHA: p.HeadSHA, BaseSHA: p.BaseSHA, BaseRef: p.BaseRef}, ParentPullNumber: p.ParentPullNumber, ParentSHA: p.ParentSHA, ObservedAt: p.ObservedAt, SourceReason: p.SourceReason})
+	}
+	return out
+}
 func validFrontFrame(f frontFrame, c Configuration, channel string) bool {
 	if f.repository < 1 || f.configuration < 1 || !roundTime(f.checkedAt) || validateConfigurationShape(c) != nil || c.Paused || !slices.Contains(c.Channels, channel) || *c.ExpectedRevision != f.configuration-1 || len(f.prefix) > len(c.Queue) || len(f.prefix) > 100 || f.prefix == nil || (f.sourceReason != "" && (!identifier.MatchString(f.sourceReason) || len(f.sourceReason) > 128)) {
 		return false
@@ -42,11 +51,28 @@ func validFrontFrame(f frontFrame, c Configuration, channel string) bool {
 	if f.complete != (len(f.prefix) == len(c.Queue) && f.sourceReason == "") || len(f.prefix) == 0 && f.sourceReason == "" && len(c.Queue) > 0 {
 		return false
 	}
+	order := c.Queue
+	if len(f.prefix) > 0 && f.prefix[0].SelectionOrder != nil {
+		order = f.prefix[0].SelectionOrder
+		if len(order) != len(c.Queue) || slices.Equal(order, c.Queue) {
+			return false
+		}
+		permitted := map[int64]bool{}
+		for _, pull := range c.Queue {
+			permitted[pull] = true
+		}
+		for _, pull := range order {
+			if !permitted[pull] {
+				return false
+			}
+			delete(permitted, pull)
+		}
+	}
 	observed := ""
 	var latest time.Time
 	parents := make(map[int64]int64, len(f.prefix))
 	for i, p := range f.prefix {
-		if p.Number != c.Queue[i] || (p.State != "open" && p.State != "closed") || p.Merged && p.State != "closed" || !sha.MatchString(p.HeadSHA) || !sha.MatchString(p.BaseSHA) || !sha.MatchString(p.ParentSHA) || p.ParentSHA != p.BaseSHA || p.BaseRef == "" || !safeText(p.BaseRef, 256) || !roundTime(p.ObservedAt) || p.SourceReason != "" && !perPullSourceHold(p.SourceReason) {
+		if i > 0 && p.SelectionOrder != nil || p.Number != order[i] || (p.State != "open" && p.State != "closed") || p.Merged && p.State != "closed" || !sha.MatchString(p.HeadSHA) || !sha.MatchString(p.BaseSHA) || !sha.MatchString(p.ParentSHA) || p.ParentSHA != p.BaseSHA || p.BaseRef == "" || !safeText(p.BaseRef, 256) || !roundTime(p.ObservedAt) || p.SourceReason != "" && !perPullSourceHold(p.SourceReason) {
 			return false
 		}
 		if p.ParentPullNumber < 0 || p.ParentPullNumber > 2147483647 || p.ParentPullNumber == p.Number || c.Mode == "independent" && p.ParentPullNumber != 0 {
@@ -120,6 +146,9 @@ func writeFrontFrame(ctx context.Context, tx *sql.Tx, r Run, repo int64, c Confi
 			}
 		}
 	}
+	if len(f.prefix) > 0 && len(choice.selectionOrder) > 0 && !slices.Equal(choice.selectionOrder, c.Queue) {
+		f.prefix[0].SelectionOrder = slices.Clone(choice.selectionOrder)
+	}
 	f.complete = len(f.prefix) == len(c.Queue) && f.sourceReason == ""
 	body, err := json.Marshal(f.prefix)
 	if err != nil {
@@ -150,26 +179,26 @@ func readFrontFrame(ctx context.Context, q EvidenceQuery, project, channel strin
 	}
 	// Guarded NULLs are malformed project data, not query/transaction failures.
 	if !repository.Valid || !configuration.Valid || !checked.Valid || !observed.Valid || !complete.Valid || !reason.Valid || !body.Valid || complete.Int64 < 0 || complete.Int64 > 1 || strictjson.Decode([]byte(body.String), &f.prefix) != nil {
-		return f, false, runUnavailable()
+		return f, false, &automaticProjectStateError{runUnavailable()}
 	}
 	f.repository, f.configuration = repository.Int64, configuration.Int64
 	f.checkedAt, f.observedAt, f.sourceReason = checked.String, observed.String, reason.String
 	f.complete = complete.Int64 == 1
 	canonical, err := json.Marshal(f.prefix)
 	if err != nil || !bytes.Equal(canonical, []byte(body.String)) {
-		return f, false, runUnavailable()
+		return f, false, &automaticProjectStateError{runUnavailable()}
 	}
 	var configBody sql.NullString
 	err = q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(body_json)='text' AND length(CAST(body_json AS BLOB))<=16384 THEN body_json END FROM review_execution_config WHERE project_id=? AND revision=?`, project, f.configuration).Scan(&configBody)
 	if errors.Is(err, sql.ErrNoRows) {
-		return f, false, runUnavailable()
+		return f, false, &automaticProjectStateError{runUnavailable()}
 	}
 	if err != nil {
 		return f, false, err
 	}
 	var c Configuration
 	if !configBody.Valid || strictjson.Decode([]byte(configBody.String), &c) != nil || !validFrontFrame(f, c, channel) {
-		return f, false, runUnavailable()
+		return f, false, &automaticProjectStateError{runUnavailable()}
 	}
 	return f, true, nil
 }

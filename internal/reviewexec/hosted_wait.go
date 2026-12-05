@@ -27,6 +27,13 @@ func operationWaitForResponse(wait *OperationWait, channel, version string) *Ope
 		return &OperationWait{Paused: wait.Paused}
 	}
 	visible := *wait
+	if version == "1" {
+		visible.SourceRetry = nil
+	} else if wait.SourceRetry != nil {
+		retry := *wait.SourceRetry
+		retry.TimingState = ""
+		visible.SourceRetry = &retry
+	}
 	if version != "5" {
 		visible.QueueAheadPullNumber = 0
 	}
@@ -51,6 +58,7 @@ func operationForResponse(operation Operation, version string) Operation {
 // OperationWait retains dispatch scheduling, not provider availability or review
 // completion. A paused ordinary queued operation need not have a cooldown.
 type OperationWait struct {
+	SourceRetry          *SourceRetry          `json:"source_retry,omitempty"`
 	QueueAheadPullNumber int64                 `json:"queue_ahead_pull_number,omitempty"`
 	CLIAllowance         *AllowanceObservation `json:"cli_allowance,omitempty"`
 	BaselineAttemptID    string                `json:"baseline_attempt_id,omitempty"`
@@ -361,7 +369,14 @@ func (e *Engine) ControlOperation(ctx context.Context, scope core.Scope, key, id
 		return nil, invalid()
 	}
 	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.operation.control", Target: id, Key: key, Request: input}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		o, err := readOperationBase(ctx, tx, scope.ProjectID, id)
+		read := readOperationBase
+		if input.Action == "cancel" {
+			// Terminal cancellation cannot grant provider admission. Keep
+			// the ordinary wait and revision checks, but do not depend on
+			// valid source retry history to withdraw undispatched work.
+			read = readOperationWithWait
+		}
+		o, err := read(ctx, tx, scope.ProjectID, id)
 		if err != nil {
 			return nil, err
 		}
@@ -457,4 +472,11 @@ func rejectMissingRetryWait(ctx context.Context, tx *sql.Tx, o Operation) error 
 		return waitUnavailable()
 	}
 	return nil
+}
+
+func (w *OperationWait) hostedRetryNotBefore() string {
+	if w.SourceRetry != nil && mustWaitTime(w.SourceRetry.RetryNotBefore).After(mustWaitTime(w.RetryNotBefore)) {
+		return w.SourceRetry.RetryNotBefore
+	}
+	return w.RetryNotBefore
 }

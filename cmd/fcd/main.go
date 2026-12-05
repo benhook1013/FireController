@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/backup"
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
@@ -28,6 +30,11 @@ import (
 	"github.com/benhook1013/FireController/internal/server"
 	"github.com/benhook1013/FireController/internal/webui"
 )
+
+// Allow in-flight mutations to finish their composed route budgets: a project
+// creation can spend five seconds resolving its repository, then two seconds
+// each waiting for writer admission and running the transaction.
+const httpShutdownDrainBudget = 10 * time.Second
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -166,6 +173,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnosticError(stderr, err)
 		return 3
 	}
+	if err = reviews.EnsureActiveQueueProjectionSchema(ctx, store); err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
 	if err = publicsite.EnsureSchema(ctx, store); err != nil {
 		diagnosticError(stderr, err)
 		return 3
@@ -177,6 +188,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		}
 	}
 	if err = backup.EnsureManagedSchema(ctx, store); err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
+	if err = store.EnsureIncrementalVacuum(ctx); err != nil {
 		diagnosticError(stderr, err)
 		return 3
 	}
@@ -192,16 +207,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnosticError(stderr, err)
 		return 3
 	}
-	mux := server.New(store, server.WithRepositoryResolver(resolver), server.WithBrowser(webui.Handler()))
-	jobs.Register(mux, store)
-	projectmap.Register(mux, store)
-	presentation.Register(mux, store)
-	inbox.Register(mux, store)
-	reviews.Register(mux, store, execution.ObservationHealth)
-	publicsite.New(store, reviews.PublicSiteReviewFacts).Register(mux, ctx)
-	execution.Register(mux)
-	server.RegisterMessageStream(mux, store, ctx)
-	server.RegisterProjectStream(mux, store, ctx)
+	mux := newDaemonRoutes(ctx, store, execution, server.WithRepositoryResolver(resolver), server.WithBrowser(webui.Handler()))
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(ctx, "tcp", address)
 	if err != nil {
@@ -262,7 +268,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		}
 	case <-ctx.Done():
 		cancelOperationWaits()
-		if err = shutdownHTTPServer(srv, 5*time.Second); err != nil {
+		if err = shutdownHTTPServer(srv, httpShutdownDrainBudget); err != nil {
 			diagnostic(stderr, "shutdown_failed", "The HTTP service required forced shutdown.")
 			return 3
 		}
@@ -270,7 +276,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	case backupErr := <-backupDone:
 		cancelOperationWaits()
 		cancelReviews()
-		shutdownErr := shutdownHTTPServer(srv, 5*time.Second)
+		shutdownErr := shutdownHTTPServer(srv, httpShutdownDrainBudget)
 		<-done
 		if backupErr != nil {
 			diagnosticError(stderr, backupErr)
@@ -283,7 +289,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	case reviewErr := <-reviewDone:
 		cancelOperationWaits()
 		cancelReviews()
-		shutdownErr := shutdownHTTPServer(srv, 5*time.Second)
+		shutdownErr := shutdownHTTPServer(srv, httpShutdownDrainBudget)
 		<-done
 		if reviewErr != nil {
 			diagnosticError(stderr, reviewErr)
@@ -295,6 +301,25 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		}
 	}
 	return 0
+}
+
+// newDaemonRoutes composes the daemon's existing live routes and discovery index.
+func newDaemonRoutes(ctx context.Context, store *core.Store, execution *reviewexec.Engine, options ...server.Option) *apiroutes.Recorder {
+	mux := apiroutes.New()
+	server.Register(mux, store, options...)
+	apiroutes.RegisterIndex(mux, store)
+	jobs.Register(mux, store, jobs.WithPublicProjection(func(ctx context.Context, tx *sql.Tx, project, job string) error {
+		return publicsite.RefreshForJob(ctx, tx, project, job, reviews.PublicSiteReviewFacts)
+	}))
+	projectmap.Register(mux, store)
+	presentation.Register(mux, store)
+	inbox.Register(mux, store)
+	reviews.Register(mux, store, execution.ObservationHealth)
+	publicsite.New(store, reviews.PublicSiteReviewFacts).Register(mux, ctx)
+	execution.Register(mux)
+	server.RegisterMessageStream(mux, store, ctx)
+	server.RegisterProjectStream(mux, store, ctx)
+	return mux
 }
 
 func validateLoopbackListener(listener net.Listener) bool {
