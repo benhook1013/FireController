@@ -16,6 +16,12 @@ const (
 )
 
 type workerContactKey struct{ project, worker, principal, client string }
+type workerContactSubject struct{ project, worker string }
+
+func (key workerContactKey) subject() workerContactSubject {
+	return workerContactSubject{key.project, key.worker}
+}
+
 type workerContactEntry struct {
 	lastSeen time.Time
 	attached int
@@ -33,12 +39,13 @@ type workerContactState struct {
 	since              time.Time
 	entries            map[workerContactKey]*workerContactEntry
 	principals         map[string]int
+	entriesByWorker    map[workerContactSubject]map[workerContactKey]struct{}
 	registrations      map[*workerContactRegistration]struct{}
 	incomplete, closed bool
 }
 
 func newWorkerContactState(now time.Time) workerContactState {
-	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{})}
+	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), entriesByWorker: make(map[workerContactSubject]map[workerContactKey]struct{}), registrations: make(map[*workerContactRegistration]struct{})}
 }
 
 func validClientSession(value string) bool {
@@ -61,6 +68,12 @@ func contactKey(scope Scope) (workerContactKey, bool) {
 
 func (p *workerContactState) remove(key workerContactKey) {
 	delete(p.entries, key)
+	subject := key.subject()
+	keys := p.entriesByWorker[subject]
+	delete(keys, key)
+	if len(keys) == 0 {
+		delete(p.entriesByWorker, subject)
+	}
 	p.principals[key.principal]--
 	if p.principals[key.principal] == 0 {
 		delete(p.principals, key.principal)
@@ -141,8 +154,8 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 			// project/worker timestamp remains covered after reclamation.
 			covered := oldest.project == key.project && oldest.worker == key.worker && !now.Before(candidate.lastSeen)
 			if !covered {
-				for existing, retained := range p.entries {
-					if existing != oldest && existing.project == oldest.project && existing.worker == oldest.worker && !retained.lastSeen.Before(candidate.lastSeen) {
+				for existing := range p.entriesByWorker[oldest.subject()] {
+					if retained := p.entries[existing]; existing != oldest && retained != nil && !retained.lastSeen.Before(candidate.lastSeen) {
 						covered = true
 						break
 					}
@@ -156,6 +169,13 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 		entry = &workerContactEntry{}
 		p.entries[key] = entry
 		p.principals[key.principal]++
+		subject := key.subject()
+		keys := p.entriesByWorker[subject]
+		if keys == nil {
+			keys = make(map[workerContactKey]struct{})
+			p.entriesByWorker[subject] = keys
+		}
+		keys[key] = struct{}{}
 	}
 	entry.lastSeen = now
 	entry.attached++
@@ -233,6 +253,7 @@ func (s *Store) closeWorkerContact() {
 	clear(p.registrations)
 	clear(p.entries)
 	clear(p.principals)
+	clear(p.entriesByWorker)
 }
 
 type WorkerPresenceItem struct {
