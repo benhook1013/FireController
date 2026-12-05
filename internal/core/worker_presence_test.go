@@ -734,11 +734,11 @@ func TestWorkerPresenceSameKeyRegistrationsAreBoundedAndStoppedOnClose(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	for range workerContactRegistrationLimit + 25 {
+	for range workerContactPrincipalRegistrationLimit + 25 {
 		s.observeWorkerContact(ctx, scope)
 	}
 	observed := presenceRead(t, s, reader, presenceID(1))
-	if observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactRegistrationLimit {
+	if observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactPrincipalRegistrationLimit {
 		t.Fatal("same-key contacts bypassed registration cap or complete projection", observed)
 	}
 	p := &s.workerContact
@@ -747,17 +747,22 @@ func TestWorkerPresenceSameKeyRegistrationsAreBoundedAndStoppedOnClose(t *testin
 	for reg := range p.registrations {
 		stops = append(stops, reg.stop)
 	}
-	if len(stops) != workerContactRegistrationLimit {
+	if len(stops) != workerContactPrincipalRegistrationLimit {
 		t.Error("outstanding registration cap was not applied", len(stops))
 	}
 	p.mu.Unlock()
+	other := scope
+	other.PrincipalID += "-other"
+	if s.observeWorkerContact(ctx, other) == nil {
+		t.Fatal("one principal's limit blocked another principal")
+	}
 	s.closeWorkerContact()
 	for _, stop := range stops {
 		if stop() {
 			t.Fatal("shutdown retained a callback on a live caller context")
 		}
 	}
-	if len(p.registrations) != 0 || len(p.entries) != 0 {
+	if len(p.registrations) != 0 || len(p.entries) != 0 || len(p.principalRegistrations) != 0 {
 		t.Fatal("shutdown retained contact state")
 	}
 }
@@ -1028,11 +1033,20 @@ func TestWorkerPresenceReclaimsCanceledRegistrationAtCapacity(t *testing.T) {
 	}
 	lifetime, stop := context.WithCancel(t.Context())
 	defer stop()
-	for range workerContactRegistrationLimit - 1 {
+	for range workerContactPrincipalRegistrationLimit - 1 {
 		if reg := s.observeWorkerContact(lifetime, scope); reg == nil {
 			t.Fatal("failed to fill the live registration capacity")
 		}
 	}
+	other := scope
+	other.PrincipalID += "-independent"
+	otherLife, cancelOther := context.WithCancel(t.Context())
+	defer cancelOther()
+	otherStale := s.observeWorkerContact(otherLife, other)
+	if otherStale == nil || !otherStale.stop() {
+		t.Fatal("failed to hold the unrelated pending cleanup")
+	}
+	cancelOther()
 	cancel()
 
 	replacement := s.observeWorkerContact(lifetime, scope)
@@ -1044,10 +1058,12 @@ func TestWorkerPresenceReclaimsCanceledRegistrationAtCapacity(t *testing.T) {
 	p := &s.workerContact
 	p.mu.Lock()
 	_, stillTracked := p.registrations[stale]
+	_, unrelatedTracked := p.registrations[otherStale]
 	p.retireRegistrationLocked(stale)
+	p.retireRegistrationLocked(otherStale)
 	p.mu.Unlock()
 	observed := presenceRead(t, s, reader, presenceID(1))
-	if stillTracked || !observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactRegistrationLimit {
+	if stillTracked || !unrelatedTracked || !observed.Complete || !observed.Items[0].Attached || presenceAttached(s) != workerContactPrincipalRegistrationLimit {
 		t.Fatalf("reclaim changed live accounting or marked presence incomplete: %+v", observed)
 	}
 	if s.observeWorkerContact(lifetime, scope) != nil {
@@ -1094,5 +1110,69 @@ func TestWorkerPresenceReclaimsCanceledKeyAtPrincipalCapacity(t *testing.T) {
 	scope.clientSession = fmt.Sprintf("%032x", workerContactPrincipalLimit+1)
 	if s.observeWorkerContact(liveCtx, scope) != nil {
 		t.Fatal("live contact keys exceeded the principal's limit")
+	}
+}
+
+type cancelOnSecondPresenceObservation struct {
+	context.Context
+	cancel context.CancelFunc
+	read   int
+}
+
+func (c *cancelOnSecondPresenceObservation) Err() error {
+	c.read++
+	if c.read == 2 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestWorkerPresenceResamplesLifetimeThatEndsBetweenScans(t *testing.T) {
+	s, _ := workerPresenceFixture(t)
+	now := time.Now()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	lifetime := &cancelOnSecondPresenceObservation{Context: ctx, cancel: cancel}
+	key := workerContactKey{project: "project", worker: presenceID(1), principal: "principal", client: "fixture"}
+	entry := &workerContactEntry{lastSeen: now.Add(-workerContactRetention - time.Second), attached: 1}
+	reg := &workerContactRegistration{key: key, entry: entry, lifetime: lifetime, stop: func() bool { return true }}
+	s.workerContact.mu.Lock()
+	s.workerContact.entries[key], s.workerContact.registrations[reg] = entry, struct{}{}
+	s.workerContact.principals[key.principal]++
+	s.workerContact.mu.Unlock()
+	v, err := s.sampleWorkerPresence("project", []string{presenceID(1)})
+	if err != nil || len(v.Items) != 1 || v.Items[0].Attached || v.Items[0].LastSeenAt != nil || lifetime.read < 3 {
+		t.Fatalf("presence did not retry with one stable lifetime state: %+v err=%v reads=%d", v, err, lifetime.read)
+	}
+}
+
+func TestWorkerPresenceCleanupSlotStaysUntilCallbackCompletes(t *testing.T) {
+	s, scope := workerPresenceFixture(t)
+	p := &s.workerContact
+	p.cleanupSlots = make(chan struct{}, 1)
+	scope.WorkerID, scope.clientSession = presenceID(1), strings.Repeat("a", 32)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reg := s.observeWorkerContact(ctx, scope)
+	if reg == nil || len(p.cleanupSlots) != 1 {
+		t.Fatal("admission did not reserve callback capacity")
+	}
+	p.mu.Lock()
+	cancel()
+	if reg.stop() {
+		p.mu.Unlock()
+		t.Fatal("a dispatched cancellation callback cannot be stopped")
+	}
+	p.retireRegistrationLocked(reg)
+	retained := len(p.cleanupSlots)
+	p.mu.Unlock()
+	if retained != 1 {
+		t.Fatal("sweeping the registration prematurely freed its callback capacity")
+	}
+	presenceEventually(t, func() bool { return len(p.cleanupSlots) == 0 })
+	live, stop := context.WithCancel(t.Context())
+	defer stop()
+	if s.observeWorkerContact(live, scope) == nil {
+		t.Fatal("completed callback did not free capacity")
 	}
 }
