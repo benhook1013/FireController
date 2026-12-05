@@ -104,7 +104,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  OR EXISTS(SELECT 1 FROM events e LEFT JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
  WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged')
   AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
-  AND (typeof(e.revision)<>'integer' OR e.revision < 1 OR m.id IS NULL
+  AND (typeof(e.revision)<>'integer' OR e.revision < 1 OR (e.event_type='message.sent' AND e.revision<>1) OR m.id IS NULL
    OR json_type(e.payload_json,'$.recipient_worker_id') IS NOT 'text'
    OR json_type(e.payload_json,'$.conversation_id') IS NOT 'text' OR (` + origin + `='worker'
    AND (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT m.recipient_worker_id
@@ -154,6 +154,9 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND m.origin_kind='controller'
   AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.seen' AND e.revision<>2)
    OR (e.event_type='message.acknowledged' AND (r.acknowledged IS NOT 1 OR e.revision NOT IN (2,3)))))
+ OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+  WHERE m.origin_kind='controller' AND e.event_type IN ('message.seen','message.acknowledged')
+  GROUP BY e.project_id,e.resource_id,e.revision HAVING count(*)>1)
  OR EXISTS(SELECT 1 FROM inbox_messages x JOIN inbox_messages p ON p.project_id=x.project_id AND p.id=x.reply_to_message_id WHERE p.origin_kind='controller')`).Scan(&bad)
 		if err != nil || bad {
 			return invalid()
@@ -184,7 +187,10 @@ func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
 			OR (e.event_type='job.unassigned' AND (
 				json_extract(prev.state_json,'$.worker_id') IS NOT json_extract(e.payload_json,'$.recipient_worker_id')
 				OR json_extract(cur.state_json,'$.worker_id') IS json_extract(e.payload_json,'$.recipient_worker_id')))
-		))`).Scan(&invalid)
+		)) OR EXISTS (
+		SELECT 1 FROM events WHERE event_type IN ('job.assigned','job.unassigned')
+		GROUP BY project_id,resource_id,revision,event_type HAVING count(*)>1
+	)`).Scan(&invalid)
 	if err == nil && invalid {
 		err = strictjson.ErrSyntax
 	}

@@ -113,6 +113,11 @@ func TestImportRecordSQLProjectionBoundsStoredBytesBeforeDecoding(t *testing.T) 
 	}
 	// A missing current pointer with historical records is storage damage,
 	// but the explicitly requested retained revision still reads its row.
+	_, err = readImportRecord(ctx, tx, "project", wantRecord.SourceKey, 2)
+	var missingRevision *core.Error
+	if !errors.As(err, &missingRevision) || missingRevision.Code != "not_found" {
+		t.Fatalf("unissued exact revision with an intact current pointer: %v", err)
+	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM project_map_import_sources WHERE source_key=?`, wantRecord.SourceKey); err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +125,7 @@ func TestImportRecordSQLProjectionBoundsStoredBytesBeforeDecoding(t *testing.T) 
 		key      string
 		revision int64
 		want     string
-	}{{wantRecord.SourceKey, 0, "storage_unavailable"}, {"missing", 0, "not_found"}, {wantRecord.SourceKey, 2, "not_found"}} {
+	}{{wantRecord.SourceKey, 0, "storage_unavailable"}, {"missing", 0, "not_found"}} {
 		_, err := readImportRecord(ctx, tx, "project", tc.key, tc.revision)
 		var failure *core.Error
 		if !errors.As(err, &failure) || failure.Code != tc.want {

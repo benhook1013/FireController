@@ -632,7 +632,7 @@ func TestPresentationWorkerOrderControlsWorkerPagesAndPreservesLegacyCursor(t *t
 	legacyCursor := f.store.Cursor(scope, "workers", legacyIDs[0])
 	w := f.call("PUT", f.base(), f.admin, "display-pins", map[string]any{
 		"expected_revision": 0,
-		"presentation":      map[string]any{"name": "one", "worker_order": []string{zulu, f.worker}},
+		"presentation":      map[string]any{"name": "one", "worker_order": []string{legacyIDs[2], legacyIDs[1]}},
 	})
 	expect(t, w, 200)
 	readPage := func(cursor string, want string, more bool) string {
@@ -654,9 +654,9 @@ func TestPresentationWorkerOrderControlsWorkerPagesAndPreservesLegacyCursor(t *t
 		}
 		return page.Cursor
 	}
-	cursor := readPage("", zulu, true)
-	cursor = readPage(cursor, f.worker, true)
-	readPage(cursor, alpha, false)
+	cursor := readPage("", legacyIDs[2], true)
+	cursor = readPage(cursor, legacyIDs[1], true)
+	readPage(cursor, legacyIDs[0], false)
 	legacyCursor = readPage(legacyCursor, legacyIDs[1], true)
 	readPage(legacyCursor, legacyIDs[2], false)
 	expect(t, f.replace("display-clear", 1, "one"), 200)

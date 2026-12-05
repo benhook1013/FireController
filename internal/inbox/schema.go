@@ -92,13 +92,13 @@ func recipientFilterIndexSQL() []string {
 func validateRecipientFilterIndexes(ctx context.Context, q queryer) error {
 	definitions := recipientFilterIndexSQL()
 	for i, index := range recipientFilterIndexes {
-		var ddl string
+		var ddl sql.NullString
 		err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
 			FROM sqlite_schema WHERE type='index' AND name=? AND tbl_name='inbox_messages'`, index.name).Scan(&ddl)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if errors.Is(err, sql.ErrNoRows) || inboxDefinition(ddl) != inboxDefinition(definitions[i]) {
+		if errors.Is(err, sql.ErrNoRows) || !ddl.Valid || inboxDefinition(ddl.String) != inboxDefinition(definitions[i]) {
 			return core.Fail("schema_invalid", "A required inbox recipient index is missing or incompatible.", 500)
 		}
 	}

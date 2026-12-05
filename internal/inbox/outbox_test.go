@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -360,6 +361,20 @@ func TestInboxStartupRequiresCanonicalConversationRootIndex(t *testing.T) {
 	}
 }
 
+func TestInboxStartupClassifiesOversizedIndexDefinition(t *testing.T) {
+	f := setup(t)
+	ddl := `DROP INDEX inbox_recipient_unread_page; CREATE INDEX inbox_recipient_unread_page ON inbox_messages(` +
+		strings.Repeat(" ", 17000) + `project_id,recipient_worker_id,sequence) WHERE outbox_state<2`
+	if _, err := f.store.DB().Exec(ddl); err != nil {
+		t.Fatal(err)
+	}
+	err := inbox.EnsureSchema(t.Context(), f.store)
+	var failure *core.Error
+	if !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+		t.Fatalf("oversized index definition did not get the schema error: %v", err)
+	}
+}
+
 func TestMessageReadScopesAndAdmission(t *testing.T) {
 	f := setup(t)
 	sent := f.send(f.a, f.clientA, f.sender, f.recipient, "selected", "", "")
@@ -532,7 +547,11 @@ func TestWorkerOnlyInboxMigrationUsesPartialSequenceSeek(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.open()
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 6); err != nil {
+	var version int
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:inbox'`).Scan(&version); err != nil || version != 7 {
+		t.Fatalf("index-only migration stamp=%d, err=%v", version, err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), version); err != nil {
 		t.Fatal("index-only v5 migration", err)
 	}
 	var sequence int64

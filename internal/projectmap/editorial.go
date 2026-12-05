@@ -50,6 +50,10 @@ func editorialEntries(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
+		if cursor != "" && raw == "" {
+			core.WriteError(w, invalid())
+			return
+		}
 		after := editorialPosition{Position: -1}
 		if raw != "" {
 			if json.Unmarshal([]byte(raw), &after) != nil || after.Position < 0 || after.Position > 1000000 || !entryID.MatchString(after.ID) {

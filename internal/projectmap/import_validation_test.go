@@ -484,6 +484,14 @@ func TestMapImportHistoryRejectsGapsAcrossPages(t *testing.T) {
 				return firstPage + "&cursor=" + url.QueryEscape(first.Cursor)
 			}
 			continuation := readFirst()
+			second := f.call("GET", continuation, f.admin, "", nil)
+			expect(t, second, 200)
+			var secondPage projectmap.Page[projectmap.ImportHistorySummary]
+			decode(t, second, &secondPage)
+			if len(secondPage.Items) != 1 || secondPage.Items[0].Revision != 2 || !secondPage.HasMore || secondPage.Cursor == "" {
+				t.Fatal(secondPage)
+			}
+			belowTwo := firstPage + "&cursor=" + url.QueryEscape(secondPage.Cursor)
 
 			// The source pointer and its newest history row remain intact.
 			// This fixture simulates retained storage loss, not a normal write.
@@ -518,6 +526,7 @@ func TestMapImportHistoryRejectsGapsAcrossPages(t *testing.T) {
 				expectUnavailable(readFirst())
 			} else {
 				expectUnavailable(firstPage)
+				expectUnavailable(belowTwo)
 			}
 			expectUnavailable(continuation)
 			// Existing retained revisions remain individually readable, but
@@ -607,7 +616,9 @@ func TestMapImportStoredNullRecordReturnsSafeUnavailableWithoutWrites(t *testing
 
 func TestMapImportOversizedCapturedEntryHistoryReturnsSafeUnavailableWithoutWrites(t *testing.T) {
 	f := setup(t)
-	f.applyImport(f.previewImport(importDocument()), "import-captured-entry")
+	doc := importDocument()
+	doc.Entries[0].Entry.Description = strings.Repeat("界", 2600)
+	f.applyImport(f.previewImport(doc), "import-captured-entry")
 	imported := f.importRecord(0)
 	id := imported.Mappings[0].EntryID
 	original := f.read(id)
@@ -616,9 +627,15 @@ func TestMapImportOversizedCapturedEntryHistoryReturnsSafeUnavailableWithoutWrit
 	expect(t, f.replace(id, "manual-entry-update", 1, next), 200)
 	// Only the captured old entry is oversized; current map/import reads are
 	// still valid. Full inspection must classify its bounded NULL projection.
-	original.Description = strings.Repeat("界", 32000)
 	raw, err := json.Marshal(original)
-	if err != nil || len(raw) <= 96000 || utf8.RuneCount(raw) >= 64<<10 {
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pad only the JSON envelope. This retains the real captured document,
+	// field bounds and text while separating stored bytes from rune count.
+	const limit = (64 << 10) + 2048
+	raw = append(raw, strings.Repeat(" ", limit+1-len(raw))...)
+	if len(raw) != limit+1 || utf8.RuneCount(raw) >= 64<<10 {
 		t.Fatal("fixture must distinguish byte/character bounds", err)
 	}
 	if _, err = f.store.DB().ExecContext(t.Context(), `UPDATE project_map_entry_history SET state_json=? WHERE project_id=? AND entry_id=? AND revision=1`, string(raw), f.project, id); err != nil {
@@ -649,6 +666,18 @@ func TestMapImportOversizedCapturedEntryHistoryReturnsSafeUnavailableWithoutWrit
 	expect(t, f.call("GET", f.importPath()+"s/selected-history", f.admin, "", nil), 200)
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("inspection/read changed retained entry/import rows, receipts or events")
+	}
+}
+
+func TestMapImportRejectsAnOversizedEncodedEntry(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	doc.Entries[0].Entry.Description = strings.Repeat("<", 8<<10)
+	doc.Entries[0].Entry.Where = strings.Repeat("<", 4<<10)
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), 400)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("oversized entry changed retained state")
 	}
 }
 
