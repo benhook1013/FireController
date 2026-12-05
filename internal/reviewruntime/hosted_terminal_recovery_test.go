@@ -264,7 +264,17 @@ func TestTerminalHostedRecoveryRefusesWithoutMutation(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "pending replacement":
-				if _, err := f.f.f.engine.Enqueue(t.Context(), f.f.f.scope(t, f.f.f.writer, false), "pending-replacement", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: f.f.f.headSHA}); err != nil {
+				// A started replacement refuses; a merely queued one does not
+				// (TestTerminalHostedRecoveryReadsPastAQueuedRequest).
+				raw, err := f.f.f.engine.Enqueue(t.Context(), f.f.f.scope(t, f.f.f.writer, false), "pending-replacement", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: f.f.f.headSHA})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var receipt reviewexec.Receipt
+				if err = json.Unmarshal(raw, &receipt); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = f.f.f.engine.StartAttempt(t.Context(), f.f.f.project, receipt.ID); err != nil {
 					t.Fatal(err)
 				}
 			case "unsupported inventory":
@@ -313,6 +323,17 @@ func TestTerminalHostedRecoveryRefusesWithoutMutation(t *testing.T) {
 				t.Fatal("unsafe recovery mutated", kind, w.Code, w.Body)
 			}
 		})
+	}
+}
+
+func TestTerminalHostedRecoveryReadsPastAQueuedRequest(t *testing.T) {
+	f := terminalHostedFixture(t)
+	if _, err := f.f.f.engine.Enqueue(t.Context(), f.f.f.scope(t, f.f.f.writer, false), "queued-request", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: f.f.f.headSHA}); err != nil {
+		t.Fatal(err)
+	}
+	w := f.call(t, f.f.f.admin, "read-past-queued")
+	if w.Code != 200 || recoveryRuntimeCount(t, f.f.f, "review_execution_evidence") != 1 {
+		t.Fatal("queued request blocked recovery", w.Code, w.Body)
 	}
 }
 

@@ -237,8 +237,11 @@ func (e *Engine) recoverHostedRetainedTx(ctx context.Context, tx *sql.Tx, scope 
 	if json.Unmarshal([]byte(observationBody), &observation) != nil || observation.Input.Kind != "" || checksum != request.CaptureSHA256 || observation.Input.CaptureID != release.CaptureID || input.CaptureSHA256 != checksum || input.CaptureBytes != captureBytes || input.ExpectedAnchor != *a.Anchor {
 		return empty, retainedRecoveryUnavailable()
 	}
+	// A queued request has started no provider work; once this result is
+	// read it is held by the PR's pending evidence, so it cannot race the
+	// recovery. Work that has started still blocks it.
 	var occupied bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?) OR EXISTS(SELECT 1 FROM review_execution_reservations WHERE repository_id=? AND pull_number=? AND action_class='hosted') OR EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND pull_number=? AND channel='hosted' AND id!=? AND state IN ('queued','preparing','posting','active','uncertain'))`, a.ID, a.Anchor.RepositoryID, o.PullNumber, scope.ProjectID, o.PullNumber, o.ID).Scan(&occupied); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?) OR EXISTS(SELECT 1 FROM review_execution_reservations WHERE repository_id=? AND pull_number=? AND action_class='hosted') OR EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND pull_number=? AND channel='hosted' AND id!=? AND state IN ('preparing','posting','active','uncertain'))`, a.ID, a.Anchor.RepositoryID, o.PullNumber, scope.ProjectID, o.PullNumber, o.ID).Scan(&occupied); err != nil {
 		return empty, err
 	}
 	if occupied {
