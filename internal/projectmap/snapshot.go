@@ -4,8 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
-	"strings"
 )
 
 // ValidateSnapshot checks retained logical bindings during operator backup and
@@ -187,9 +185,6 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 	if version != "3" && version != "4" && version != "5" && version != "6" && version != "7" && version != "8" && version != "9" {
 		return unavailable()
 	}
-	normalize := func(sql string) string {
-		return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(sql), ";")), " ")
-	}
 	index := editorialLegacyIndexDDL
 	if version == "8" || version == "9" {
 		index = editorialIndexDDL
@@ -198,16 +193,11 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 		{"project_map_entries", "table", mapEntriesSectionDDL()},
 		{"project_map_entries_editorial_order", "index", index},
 	} {
-		var kind, table string
-		var definition sql.NullString
-		err := tx.QueryRowContext(ctx, `SELECT type,tbl_name,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE name=?`, object.name).Scan(&kind, &table, &definition)
-		if errors.Is(err, sql.ErrNoRows) {
-			return unavailable()
-		}
+		ok, err := mapSchemaDefinitionMatches(ctx, tx, object.name, object.kind, object.sql)
 		if err != nil {
 			return err
 		}
-		if !definition.Valid || kind != object.kind || table != "project_map_entries" || normalize(definition.String) != normalize(object.sql) {
+		if !ok {
 			return unavailable()
 		}
 	}
