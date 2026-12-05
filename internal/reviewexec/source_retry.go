@@ -244,7 +244,16 @@ func sourceGroupRetry(ctx context.Context, q EvidenceQuery, group string) (*Sour
 	if err != nil {
 		return nil, err
 	}
-	return readSourceRetry(ctx, q, o)
+	return projectedSourceRetry(o), nil
+}
+
+// projectedSourceRetry reuses the retry already validated by a strict
+// readOperationBase call in the same transaction.
+func projectedSourceRetry(o Operation) *SourceRetry {
+	if o.Wait == nil {
+		return nil
+	}
+	return o.Wait.SourceRetry
 }
 
 func (e *Engine) sourceCandidateDue(ctx context.Context, q EvidenceQuery, o Operation, c Configuration) (bool, error) {
@@ -398,10 +407,7 @@ func (e *Engine) scheduleSourceRetryWithWrite(ctx context.Context, project, atte
 		if !hash.MatchString(group) {
 			return nil
 		}
-		previous, err := readSourceRetry(ctx, tx, o)
-		if err != nil {
-			return err
-		}
+		previous := projectedSourceRetry(o)
 		sequence := 1
 		if previous != nil {
 			sequence = previous.Sequence + 1
@@ -517,10 +523,7 @@ func (e *Engine) recordedSourceRetry(ctx context.Context, project, operationID, 
 		if o.State != "queued" || o.Reason != sourceRetryReason || o.AttemptID != "" {
 			return conflict()
 		}
-		r, err := readSourceRetry(ctx, tx, o)
-		if err != nil {
-			return err
-		}
+		r := projectedSourceRetry(o)
 		if r == nil || r.AttemptID != attemptID || r.ObservedAt != timing.ObservedAt.UTC().Format(time.RFC3339Nano) || r.RetryNotBefore != timing.NotBefore.UTC().Format(time.RFC3339Nano) {
 			return conflict()
 		}
@@ -565,10 +568,7 @@ func ValidateSourceRetriesSnapshot(ctx context.Context, tx *sql.Tx) error {
 		if err != nil {
 			return err
 		}
-		r, err := readSourceRetry(ctx, tx, o)
-		if err != nil {
-			return err
-		}
+		r := projectedSourceRetry(o)
 		if r == nil {
 			return waitUnavailable()
 		}
