@@ -475,6 +475,17 @@ func validateRoundBindings(ctx context.Context, q EvidenceQuery, version int) er
 					}
 					return roundUnavailable()
 				}
+			} else if errors.Is(err, sql.ErrNoRows) {
+				// A recovered Hosted review finalizes without credit when its
+				// rounds had no room left (completeRoundControl), so it has no
+				// completion row. Any other finalized binding must have one.
+				operation, err := readOperation(ctx, q, b.project, b.id)
+				if err != nil {
+					return err
+				}
+				if operation.Reason != hostedRecoveredReason {
+					return roundUnavailable()
+				}
 			} else if err != nil || actual != expected || ordinal <= original.Used {
 				if err != nil {
 					return err
