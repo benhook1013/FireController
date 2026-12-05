@@ -62,6 +62,14 @@ func (p *schedulerRepositories) ObserveHosted(ctx context.Context, repo string, 
 	}
 	return reviewprovider.HostedPublicationSnapshot{}, errors.New("unbound synthetic repository")
 }
+func (p *schedulerRepositories) ObserveHostedActivity(ctx context.Context, repo, head string, selector reviewprovider.HostedActivitySelector) (reviewprovider.HostedActivity, error) {
+	for _, target := range p.targets {
+		if target.repository.FullName == repo {
+			return target.ObserveHostedActivity(ctx, repo, head, selector)
+		}
+	}
+	return reviewprovider.HostedActivity{}, errors.New("unbound synthetic repository")
+}
 
 func schedulerTwoRepositories(t *testing.T) (*hostedDriverFixture, *hostedDriverFixture, reviewexec.Attempt, reviewexec.Attempt, *schedulerRepositories) {
 	t.Helper()

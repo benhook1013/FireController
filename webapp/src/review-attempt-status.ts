@@ -43,13 +43,13 @@ function activeAttemptStatus(attempt: ReviewAttemptSummary, progress?: ReviewRou
     candidate.attempt_id === attempt.source_attempt_id &&
     candidate.head_sha === attempt.head_sha &&
     (!startedAt || Date.parse(candidate.observed_at) >= Date.parse(startedAt)) &&
-    (candidate.kind !== 'hosted_processing_observed' || candidate.trigger_id === attempt.trigger_id)
+    (candidate.kind === 'cli_process_spawned' || candidate.trigger_id === attempt.trigger_id)
       ? candidate
       : undefined;
   const explanation =
     evidence?.kind === 'cli_process_spawned'
       ? 'Waiting for the CLI result.'
-      : evidence?.kind === 'hosted_processing_observed'
+      : evidence?.kind === 'hosted_processing_observed' || evidence?.kind === 'hosted_check_observed'
         ? 'Waiting for the Hosted result.'
         : attempt.state === 'active'
           ? attempt.channel === 'hosted' && attempt.trigger_id

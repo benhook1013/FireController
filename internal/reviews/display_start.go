@@ -38,14 +38,14 @@ func attachDisplayStarts(ctx context.Context, tx *sql.Tx, project string, groups
 		return err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT e.id,o.pull_number,o.channel,o.head_sha,
-		CASE o.channel WHEN 'cli' THEN json_extract(signal.body_json,'$.process_started_at') ELSE json_extract(signal.body_json,'$.observed_at') END
+		CASE WHEN o.channel='cli' THEN json_extract(signal.body_json,'$.process_started_at') WHEN json_extract(signal.body_json,'$.kind')='hosted_check_observed' THEN json_extract(signal.body_json,'$.check_started_at') ELSE json_extract(signal.body_json,'$.observed_at') END
 		FROM json_each(?) selected JOIN review_execution_evidence e ON e.id=selected.value AND e.project_id=?
 		JOIN review_operations o ON o.id=e.operation_id AND o.project_id=e.project_id
 		JOIN review_execution_attempts a ON a.id=e.attempt_id AND a.operation_id=o.id AND a.project_id=e.project_id
 		JOIN review_activity_evidence signal ON signal.attempt_id=a.id AND signal.project_id=e.project_id
 		WHERE json_extract(signal.body_json,'$.attempt_id')=a.id AND json_extract(signal.body_json,'$.head_sha')=o.head_sha
 		AND (o.channel='cli' AND json_extract(signal.body_json,'$.kind')='cli_process_spawned'
-		OR o.channel='hosted' AND json_extract(signal.body_json,'$.kind')='hosted_processing_observed' AND json_extract(signal.body_json,'$.trigger_id')=a.external_id)`, string(selected), project)
+		OR o.channel='hosted' AND json_extract(signal.body_json,'$.kind') IN ('hosted_processing_observed','hosted_check_observed') AND json_extract(signal.body_json,'$.trigger_id')=a.external_id)`, string(selected), project)
 	if err != nil {
 		return err
 	}

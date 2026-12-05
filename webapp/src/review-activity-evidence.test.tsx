@@ -30,6 +30,16 @@ const hosted: ReviewActivityEvidence = {
   provider_run_id: '11111111-2222-4333-8444-555555555555',
   trigger_id: '42',
 };
+const checkStarted = '2026-11-11T09:00:05Z';
+const hostedCheck: ReviewActivityEvidence = {
+  attempt_id: id,
+  head_sha: head,
+  kind: 'hosted_check_observed',
+  observed_at: observed,
+  trigger_id: '42',
+  check_run_id: 77,
+  check_started_at: checkStarted,
+};
 const attempt: ReviewAttemptSummary = {
   source_attempt_id: id,
   head_sha: head,
@@ -113,6 +123,27 @@ describe('current native activity evidence', () => {
     expect(html).toContain(`dateTime="${observed}"`);
     expect(html).not.toContain(hosted.comment_updated_at);
     expect(html).not.toContain(`dateTime="${attempt.started_at}"`);
+  });
+  it('accepts the CodeRabbit check run as Hosted activity', () => {
+    expect(validActivityEvidence(hostedCheck, 'hosted')).toBe(true);
+    expect(validActivityEvidence(hostedCheck, 'cli')).toBe(false);
+    for (const change of [{ check_started_at: '2026-11-11T09:00:16Z' }, { check_run_id: 0 }, { trigger_id: '' }])
+      expect(validActivityEvidence({ ...hostedCheck, ...change }, 'hosted')).toBe(false);
+    const status = reviewAttemptStatus(
+      { ...attempt, channel: 'hosted', trigger_id: '42' },
+      { ...progress, channel: 'hosted', activity_evidence: hostedCheck },
+    )!;
+    expect(status.text).toBe('Reviewing');
+    expect(status.activity?.stage).toBe('Running');
+    const html = renderToStaticMarkup(<ReviewAttemptBadge channel="hosted" status={status} />);
+    expect(html).toContain('CodeRabbit check started:');
+    expect(html).toContain(`dateTime="${checkStarted}"`);
+    expect(
+      reviewAttemptStatus(
+        { ...attempt, channel: 'hosted', trigger_id: '43' },
+        { ...progress, channel: 'hosted', activity_evidence: hostedCheck },
+      )?.activity?.evidence,
+    ).toBeUndefined();
   });
   it('does not attach evidence from a different attempt, channel, head, or trigger', () => {
     for (const change of [

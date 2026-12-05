@@ -168,7 +168,7 @@ func (d *HostedDriver) recoveryLoop(ctx context.Context) (failure error) {
 				err = core.Fail("review_conflict", "The original hosted provider identity does not match this recovery capability.", 409)
 			} else {
 				var observed RecoveredHosted
-				observed, err = RecoverHosted(ctx, d.provider, d.captures, d.engine, candidate.ProjectID, candidate.AttemptID, d.capability.ID, query.PostingActor, actor)
+				observed, err = RecoverHosted(ctx, d.recoveryReader(), d.captures, d.engine, candidate.ProjectID, candidate.AttemptID, d.capability.ID, query.PostingActor, actor)
 				reason = hostedRecoveryObserverReason(observed.Reason, err)
 				recoveryFailed = err != nil && observed.Reason != ""
 				ended = err == nil && (observed.State == "completed" || observed.State == "rate_limited" || observed.State == "failed")

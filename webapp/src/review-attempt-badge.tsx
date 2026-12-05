@@ -52,20 +52,24 @@ export function ReviewAttemptBadge({
   const since =
     evidence?.kind === 'cli_process_spawned'
       ? evidence.process_started_at
-      : evidence?.kind === 'hosted_processing_observed'
-        ? evidence.observed_at
-        : status.text === 'Requested'
-          ? submittedAt
-          : undefined;
+      : evidence?.kind === 'hosted_check_observed'
+        ? evidence.check_started_at
+        : evidence?.kind === 'hosted_processing_observed'
+          ? evidence.observed_at
+          : status.text === 'Requested'
+            ? submittedAt
+            : undefined;
   const shown = since ? `${status.text} · ${relativeAge(since).replace(/ ago$/u, '')}` : status.text;
   const timing =
     evidence?.kind === 'cli_process_spawned'
       ? { label: 'CLI started', value: evidence.process_started_at }
-      : evidence?.kind === 'hosted_processing_observed'
-        ? { label: 'CodeRabbit activity seen', value: evidence.observed_at }
-        : activity.startedAt
-          ? { label: 'Preparation began', value: activity.startedAt }
-          : undefined;
+      : evidence?.kind === 'hosted_check_observed'
+        ? { label: 'CodeRabbit check started', value: evidence.check_started_at }
+        : evidence?.kind === 'hosted_processing_observed'
+          ? { label: 'CodeRabbit activity seen', value: evidence.observed_at }
+          : activity.startedAt
+            ? { label: 'Preparation began', value: activity.startedAt }
+            : undefined;
   return (
     <ReviewLaneDetailsBadge key={JSON.stringify([channel, status.text, activity])} channel={channel} text={shown}>
       <span>{activity.explanation}</span>

@@ -108,6 +108,21 @@ func (d *HostedDriver) HostedObservationReader() reviewexec.ExternalHostedReader
 	return source
 }
 
+// hostedCheckSource binds the capability's progress surface for observation.
+type hostedCheckSource struct {
+	HostedProvider
+	selector reviewprovider.HostedActivitySelector
+}
+
+func (s hostedCheckSource) ObserveHostedCheck(ctx context.Context, repository, head string) (reviewprovider.HostedActivity, error) {
+	return s.ObserveHostedActivity(ctx, repository, head, s.selector)
+}
+
+func (d *HostedDriver) recoveryReader() HostedRecoveryReader {
+	settings := d.capability.Hosted
+	return hostedCheckSource{HostedProvider: d.provider, selector: reviewprovider.HostedActivitySelector{Mode: settings.ProgressMode, ProviderActorID: settings.ProviderActorID, AppID: settings.ProgressAppID}}
+}
+
 func (d *HostedDriver) checkIdle(ctx context.Context, plan reviewexec.SourcePlan) error {
 	if reason := d.activityRefusal(ctx, plan); reason != "" {
 		return reviewHold(reason)
@@ -398,7 +413,7 @@ func (d *HostedDriver) Dispatch(ctx context.Context, operation reviewexec.Operat
 	// Retain at most one observation while owning a supervisor slot. The
 	// supervisor journals uncertainty; scheduled recovery owns further reads
 	// through the original trigger and reservation, without another post.
-	observed, err := observeHostedAttempt(ctx, d.provider, d.captures, d.engine, operation.ProjectID, attempt.ID, d.capability.ID, prepared.postingActor, d.providerActor(), false)
+	observed, err := observeHostedAttempt(ctx, d.recoveryReader(), d.captures, d.engine, operation.ProjectID, attempt.ID, d.capability.ID, prepared.postingActor, d.providerActor(), false)
 	if err == nil {
 		if observed.State == "rate_limited" || observed.State == "failed" {
 			return reviewexec.Result{State: observed.State, Reason: observed.Reason, ExternalID: externalID}, nil

@@ -18,6 +18,41 @@ type HostedRecoveryReader interface {
 	ObserveHosted(context.Context, string, int64) (reviewprovider.HostedPublicationSnapshot, error)
 }
 
+// hostedCheckReader is the optional read of CodeRabbit's own check run (or
+// commit status) on the head. The driver binds the capability's progress
+// surface; readers without it simply skip this display signal.
+type hostedCheckReader interface {
+	ObserveHostedCheck(context.Context, string, string) (reviewprovider.HostedActivity, error)
+}
+
+// recordHostedCheck shows "Reviewing" from GitHub's structured check run, so a
+// CodeRabbit comment layout change cannot hide an active review. Only a check
+// that started at or after this attempt's confirmed trigger on the same head
+// counts. It is display evidence only: no completion, credit or settlement, and
+// a failed read changes nothing.
+func recordHostedCheck(ctx context.Context, reader HostedRecoveryReader, engine *reviewexec.Engine, project string, attempt reviewexec.Attempt, repository string, trigger reviewprovider.HostedTriggerRecovery) {
+	checks, ok := reader.(hostedCheckReader)
+	if !ok || attempt.State != "active" || attempt.Anchor == nil || trigger.CreatedAt.IsZero() {
+		return
+	}
+	activity, err := checks.ObserveHostedCheck(ctx, repository, attempt.Anchor.CandidateSHA)
+	if err != nil || activity.State != "active" || activity.SourceID <= 0 {
+		return
+	}
+	started := activity.StartedAt
+	if started.IsZero() {
+		started = activity.CreatedAt
+	}
+	if started.IsZero() || started.Before(trigger.CreatedAt) || started.After(activity.ObservedAt) {
+		return
+	}
+	_ = engine.RecordActivityEvidence(ctx, project, attempt.ID, reviewexec.ActivityEvidence{
+		AttemptID: attempt.ID, HeadSHA: attempt.Anchor.CandidateSHA, Kind: "hosted_check_observed",
+		ObservedAt: activity.ObservedAt.Format(time.RFC3339Nano), TriggerID: strconv.FormatInt(trigger.CommentID, 10),
+		CheckRunID: activity.SourceID, CheckStartedAt: started.UTC().Format(time.RFC3339Nano),
+	})
+}
+
 // RecoveredHosted reports one bounded recovery pass, not policy sufficiency or
 // finalization. Pending findings remain pending after execution completes.
 type RecoveredHosted struct {
@@ -209,6 +244,9 @@ func observeHostedAttempt(ctx context.Context, reader HostedRecoveryReader, capt
 	}
 	captured, err := RetainHosted(ctx, captures, engine, attempt, retained)
 	if err != nil || !captured.Complete {
+		if err == nil && captured.rejectionState == "" && !captured.commandFinished && !captured.publicationFinished {
+			recordHostedCheck(ctx, reader, engine, project, attempt, repository.FullName, trigger)
+		}
 		// On a pending result, backfill even when this pass reused identical
 		// source. Successful repeats need no diagnostic write transaction.
 		if bound.SubmissionAt != trigger.CreatedAt.Format(time.RFC3339Nano) {

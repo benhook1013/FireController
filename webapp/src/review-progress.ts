@@ -39,6 +39,7 @@ export type ReviewActivityEvidence = ReviewActivityIdentity &
         provider_run_id: string;
         trigger_id: string;
       }
+    | { kind: 'hosted_check_observed'; trigger_id: string; check_run_id: number; check_started_at: string }
   );
 
 export interface ReviewSubmissionEvidence {
@@ -200,6 +201,16 @@ export function validActivityEvidence(value: unknown, channel: string): value is
       value.kind === 'cli_process_spawned' &&
       !!sessionExpiry(value.process_started_at) &&
       Date.parse(String(value.process_started_at)) <= Date.parse(String(value.observed_at))
+    );
+  if (channel === 'hosted' && value.kind === 'hosted_check_observed')
+    return (
+      fields(value, [...identity, 'trigger_id', 'check_run_id', 'check_started_at']) &&
+      !!sessionExpiry(value.check_started_at) &&
+      Date.parse(String(value.check_started_at)) <= Date.parse(String(value.observed_at)) &&
+      Number.isSafeInteger(value.check_run_id) &&
+      Number(value.check_run_id) > 0 &&
+      typeof value.trigger_id === 'string' &&
+      /^[1-9][0-9]{0,18}$/u.test(value.trigger_id)
     );
   return (
     channel === 'hosted' &&

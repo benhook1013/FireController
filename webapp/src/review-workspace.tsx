@@ -1723,13 +1723,17 @@ function RunningReviewPill({
   const date = evidence
     ? evidence.kind === 'cli_process_spawned'
       ? evidence.process_started_at
-      : evidence.observed_at
+      : evidence.kind === 'hosted_check_observed'
+        ? evidence.check_started_at
+        : evidence.observed_at
     : submittedAt;
   const estimated = !evidence && !!submittedAt;
   const timeLabel = evidence
     ? cli
       ? 'CLI started'
-      : 'Assumed start (CodeRabbit activity seen)'
+      : evidence.kind === 'hosted_check_observed'
+        ? 'CodeRabbit check started'
+        : 'Assumed start (CodeRabbit activity seen)'
     : awaitingStart
       ? 'Requested'
       : 'Estimated start (request submission acknowledged)';
