@@ -12,7 +12,7 @@ On a `message.sent` or `job.assigned` event it waits for the burst to settle (`s
 | --- | --- | --- |
 | `codex` | its host is this machine | `codex queue --thread`. The process holding the chat (CLI, desktop app or IDE panel) runs it as a new turn after any running turn. |
 | `claude` | its host is this machine and the session is running | The session's messaging socket from `~/.claude/sessions/<pid>.json`, with its key file. Set `"crossSessionInbound": "accept"` in `~/.claude/settings.json` so sessions do not ask Deliver/Deny. |
-| `routine` | this machine holds the routine's token | `POST /v1/claude_code/routines/{id}/fire`. Make the token at claude.ai/code/routines (routine, Edit, Trigger +, API, Generate token). When the session is replaced, re-pin the same routine; the id and token stay valid. |
+| `routine` | this machine holds the routine's token, or lists it in `routine_runs` | `POST /v1/claude_code/routines/{id}/fire`. Make the token at claude.ai/code/routines (routine, Edit, Trigger +, API, Generate token). When the session is replaced, re-pin the same routine; the id and token stay valid. |
 
 ## Configuration
 
@@ -22,6 +22,7 @@ On a `message.sent` or `job.assigned` event it waits for the burst to settle (`s
 {
   "quiet_hours": {"start": "23:30", "end": "07:00"},
   "routine_tokens": {"trig_...": "/home/me/.config/firecontroller/wake/coordinator.token"},
+  "routine_runs": ["trig_..."],
   "skip": ["firemud-dot"]
 }
 ```
@@ -36,3 +37,5 @@ journalctl --user -u fc-wake -f                           # watch wakes
 ~/.local/lib/firecontroller/wake/fc-wake -check           # each worker and the chat it lives in
 ~/.local/lib/firecontroller/wake/fc-wake -test-wake NAME  # wake the worker's chat now
 ```
+
+A routine bound to a claude.ai project chat is not listed at claude.ai/code/routines, so no token can be made for it. List it in `routine_runs` instead: the helper runs it with this machine's Claude Code login (`POST /v1/code/triggers/{id}/run`, read from `~/.claude/.credentials.json`, never refreshed by the helper). Such a routine accepts no caller text, so the chat gets the routine's stored prompt. An expired login raises `wake_failed`; starting Claude Code refreshes it.

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -56,11 +57,13 @@ func deliver(ctx context.Context, config *Config, location client.WakeLocation, 
 		}
 		return deliverClaude(ctx, location.Target, text)
 	case "routine":
-		file, ok := config.RoutineTokens[location.Target]
-		if !ok {
-			return fmt.Errorf("%w: no token for routine %s", errElsewhere, location.Target)
+		if file, ok := config.RoutineTokens[location.Target]; ok {
+			return deliverRoutine(ctx, location.Target, file, text)
 		}
-		return deliverRoutine(ctx, location.Target, file, text)
+		if slices.Contains(config.RoutineRuns, location.Target) {
+			return deliverRoutineRun(ctx, location.Target)
+		}
+		return fmt.Errorf("%w: no token or login for routine %s", errElsewhere, location.Target)
 	}
 	return fmt.Errorf("%w: unknown location kind %q", errPermanent, location.Kind)
 }
@@ -230,5 +233,56 @@ func deliverRoutine(ctx context.Context, id, tokenFile, text string) error {
 		return fmt.Errorf("%w: routine fire %d: %s", errPermanent, response.StatusCode, reply)
 	default:
 		return fmt.Errorf("routine fire %d: %s", response.StatusCode, reply)
+	}
+}
+
+// deliverRoutineRun runs a routine with this machine's Claude Code login
+// (~/.claude/.credentials.json, kept fresh by Claude Code itself). A routine
+// bound to a session accepts no caller text, so the session gets the routine's
+// stored prompt. The helper never refreshes the login: refreshing rotates the
+// token Claude Code holds.
+func deliverRoutineRun(ctx context.Context, id string) error {
+	dir := os.Getenv("CLAUDE_CONFIG_DIR")
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".claude")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, ".credentials.json"))
+	if err != nil {
+		return fmt.Errorf("%w: Claude Code login: %v", errPermanent, err)
+	}
+	var creds struct {
+		OAuth struct {
+			AccessToken string `json:"accessToken"`
+			ExpiresAt   int64  `json:"expiresAt"`
+		} `json:"claudeAiOauth"`
+	}
+	if json.Unmarshal(data, &creds) != nil || creds.OAuth.AccessToken == "" {
+		return fmt.Errorf("%w: no Claude Code login on this machine", errPermanent)
+	}
+	if creds.OAuth.ExpiresAt > 0 && time.Now().UnixMilli() >= creds.OAuth.ExpiresAt {
+		return fmt.Errorf("%w: the Claude Code login on this machine has expired; start Claude Code once to refresh it", errPermanent)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.anthropic.com/v1/code/triggers/"+id+"/run", strings.NewReader("{}"))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+creds.OAuth.AccessToken)
+	request.Header.Set("anthropic-version", "2023-06-01")
+	request.Header.Set("anthropic-beta", "ccr-triggers-2026-01-30")
+	request.Header.Set("Content-Type", "application/json")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	reply, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+	switch {
+	case response.StatusCode == http.StatusOK:
+		return nil
+	case response.StatusCode >= 400 && response.StatusCode < 429:
+		return fmt.Errorf("%w: routine run %d: %s", errPermanent, response.StatusCode, reply)
+	default:
+		return fmt.Errorf("routine run %d: %s", response.StatusCode, reply)
 	}
 }

@@ -34,6 +34,11 @@ type Config struct {
 	Host string `json:"host,omitempty"`
 	// RoutineTokens maps a claude.ai routine id (trig_...) to its API token file.
 	RoutineTokens map[string]string `json:"routine_tokens,omitempty"`
+	// RoutineRuns lists routine ids (trig_...) this machine fires with its own
+	// Claude Code login instead of a routine token. This suits a routine bound
+	// to a project chat, which claude.ai lists nowhere to make a token for; the
+	// run carries the routine's stored prompt, not the wake text.
+	RoutineRuns []string `json:"routine_runs,omitempty"`
 	// Skip lists profile names not to watch.
 	Skip []string `json:"skip,omitempty"`
 
@@ -96,6 +101,11 @@ func (c *Config) validate() error {
 	for id, file := range c.RoutineTokens {
 		if !strings.HasPrefix(id, "trig_") || file == "" {
 			return fmt.Errorf("routine_tokens: %q needs a trig_ id and a token file", id)
+		}
+	}
+	for _, id := range c.RoutineRuns {
+		if !strings.HasPrefix(id, "trig_") {
+			return fmt.Errorf("routine_runs: %q is not a trig_ id", id)
 		}
 	}
 	if c.Host == "" {

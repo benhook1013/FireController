@@ -18,7 +18,7 @@ Values use letters, digits and `. _ - :` only. The agent claims its location its
 
 ## Waking
 
-A wake helper on a machine watches the workers whose profiles it holds, through each worker's own [incoming-message stream](message-events.md#persistent-transport). On a message or job assignment it reads the worker's pause state and wake location. It wakes a `codex` or `claude` chat only when the host is its own machine, and a `routine` only when it holds that routine's token, so helpers on several machines never compete for one worker. A paused worker is not woken. The wake text only asks the agent to read its inbox and assigned jobs; it carries no instructions and changes no message state.
+A wake helper on a machine watches the workers whose profiles it holds, through each worker's own [incoming-message stream](message-events.md#persistent-transport). On a message or job assignment it reads the worker's pause state and wake location. It wakes a `codex` or `claude` chat only when the host is its own machine, and a `routine` only when it holds that routine's token or lists it in `routine_runs` (run with the machine's Claude Code login; see `tools/wake/README.md`), so helpers on several machines never compete for one worker. A paused worker is not woken. The wake text only asks the agent to read its inbox and assigned jobs; it carries no instructions and changes no message state.
 
 A chat that has never claimed its location is not woken. A worker used from several chats wakes only the chat that claimed last, so only the chat meant to receive wakes claims; a short-lived chat that shares its worker with a main chat does not.
 

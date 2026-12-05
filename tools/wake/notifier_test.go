@@ -61,7 +61,8 @@ func TestNotifierCoalescesAndSpacesWakes(t *testing.T) {
 }
 
 func TestDeliverOnlyWakesChatsThisHelperOwns(t *testing.T) {
-	config := &Config{Host: "BENDESKTOP", RoutineTokens: map[string]string{}}
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	config := &Config{Host: "BENDESKTOP", RoutineTokens: map[string]string{}, RoutineRuns: []string{"trig_login"}}
 	for _, tc := range []struct {
 		name     string
 		location client.WakeLocation
@@ -70,6 +71,7 @@ func TestDeliverOnlyWakesChatsThisHelperOwns(t *testing.T) {
 		{"unclaimed", client.WakeLocation{}, errUnclaimed},
 		{"other machine", client.WakeLocation{Revision: 1, Kind: "codex", Host: "LAPTOP", Target: "t"}, errElsewhere},
 		{"routine without token", client.WakeLocation{Revision: 1, Kind: "routine", Target: "trig_x"}, errElsewhere},
+		{"routine run without login", client.WakeLocation{Revision: 1, Kind: "routine", Target: "trig_login"}, errPermanent},
 	} {
 		if err := deliver(t.Context(), config, tc.location, "wake"); !errors.Is(err, tc.want) {
 			t.Errorf("%s: err=%v, want %v", tc.name, err, tc.want)
