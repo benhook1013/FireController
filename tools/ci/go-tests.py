@@ -172,8 +172,8 @@ def changed_packages(go, packages, base):
 
 class TempPlacement:
     """Choose each go test call's TMPDIR: a per-run tmpfs directory while it
-    has room, otherwise the default disk temp directory. Build files stay on
-    disk through GOTMPDIR. CI (CI=true) always uses the default."""
+    has room, otherwise the default disk temp directory. CI (CI=true) always
+    uses the default."""
 
     def __init__(self, enabled=True, shm=SHM, min_free=SHM_MIN_FREE, cap=SHM_RUN_CAP):
         self.shm, self.min_free, self.cap = shm, min_free, cap
@@ -191,7 +191,12 @@ class TempPlacement:
         """Environment for the next call, or None for the inherited one."""
         if self.dir is None or directory_bytes(self.dir) >= self.cap or self.free() < self.min_free:
             return None
-        return {**os.environ, "TMPDIR": str(self.dir), "GOTMPDIR": os.environ.get("GOTMPDIR") or tempfile.gettempdir()}
+        # go test gives the test binary GOTMPDIR as its TMPDIR when GOTMPDIR is
+        # set, so the go command's short-lived link directory shares the run
+        # directory (and its cap) with the test files.
+        env = {**os.environ, "TMPDIR": str(self.dir)}
+        env.pop("GOTMPDIR", None)
+        return env
 
     def close(self):
         if self.dir is not None:
@@ -375,7 +380,7 @@ def main():
     with machine_lock.held("go-tests.py " + " ".join(sys.argv[1:])):
         if os.environ.get("CI") != "true":
             clean_stale_temp()
-        placement = TempPlacement(enabled=not args.disk_temp)
+        placement = TempPlacement(enabled=not args.disk_temp, shm=SHM)
         try:
             return run_workers(go, args, jobs, workers, skip, placement)
         finally:

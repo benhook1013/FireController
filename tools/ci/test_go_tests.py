@@ -1,4 +1,8 @@
+import contextlib
 import importlib.util
+import io
+import shutil
+import sys
 import json
 import os
 import subprocess
@@ -133,7 +137,7 @@ class PlanTests(unittest.TestCase):
                     first = placement.env()
                     self.assertEqual(Path(first["TMPDIR"]).parent, shm)
                     self.assertTrue(Path(first["TMPDIR"]).name.startswith(f"{GO.SHM_PREFIX}{os.getpid()}-"))
-                    self.assertNotEqual(first["GOTMPDIR"], first["TMPDIR"])
+                    self.assertNotIn("GOTMPDIR", first)
                     (Path(first["TMPDIR"]) / "store.sqlite").write_bytes(b"x" * 1000)
                     self.assertIsNone(placement.env())
                 finally:
@@ -172,3 +176,115 @@ class PlanTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+GO_BIN = shutil.which(os.environ.get("GO", "go"))
+FIXTURE_TEST = """package {name}
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func Test{title}(t *testing.T) {{
+	dir := t.TempDir()
+	if out := os.Getenv("FC_FIXTURE_TMP_OUT"); out != "" {{
+		if err := os.WriteFile(filepath.Join(out, "{name}"), []byte(filepath.Dir(dir)), 0o600); err != nil {{
+			t.Fatal(err)
+		}}
+	}}
+	if "{name}" == "fail" {{
+		t.Fatal("fixture failure marker")
+	}}
+}}
+"""
+
+
+@unittest.skipUnless(GO_BIN, "go is not installed")
+class RunEndToEndTests(unittest.TestCase):
+    """Run main() through `run` on a tiny Go module: build, tmpfs placement,
+    logged calls, failure output, --record, --keep-logs and cleanup."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.module = self.root / "module"
+        for name in ("pass", "fail"):
+            (self.module / name).mkdir(parents=True)
+            (self.module / name / "fixture_test.go").write_text(FIXTURE_TEST.format(name=name, title=name.title()))
+        (self.module / "go.mod").write_text("module example.com/fixture\n\ngo 1.22\n")
+        self.shm = self.root / "shm"
+        self.shm.mkdir()
+        self.out = self.root / "out"
+        self.out.mkdir()
+        env = {"FIRECONTROLLER_MACHINE_LOCK": "off", "FC_FIXTURE_TMP_OUT": str(self.out), "GO": GO_BIN, "GOFLAGS": "-mod=mod"}
+        env = {k: v for k, v in {**os.environ, **env}.items() if k != "CI"}
+        for patcher in (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(GO, "ROOT", self.module),
+                        mock.patch.object(GO, "PREFIX", "example.com/fixture/"), mock.patch.object(GO, "SHM", self.shm),
+                        mock.patch.object(GO, "SHM_MIN_FREE", 0), mock.patch.object(GO, "clean_stale_temp", lambda *a, **k: 0)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def main(self, *argv):
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", ["go-tests.py", *argv]), contextlib.redirect_stdout(output):
+            code = GO.main()
+        return code, output.getvalue()
+
+    def test_passing_run_uses_tmpfs_records_and_cleans_up(self):
+        durations, logs = self.root / "durations.json", self.root / "logs"
+        code, output = self.main("run", "--no-race", "--jobs", "2", "--packages", "./pass/...",
+                                 "--durations", str(durations), "--record", "--keep-logs", str(logs))
+        self.assertEqual(code, 0, output)
+        self.assertIn("plain tests: 1 calls passed, 0 failed", output)
+        used = Path((self.out / "pass").read_text())
+        self.assertEqual(used.parent.parent, self.shm, "test temp files were not placed on the tmpfs directory")
+        self.assertEqual(list(self.shm.iterdir()), [], "the run's tmpfs directory was not removed")
+        self.assertIn("TestPass", GO.load_durations(durations)["example.com/fixture/pass"]["tests"])
+        self.assertTrue(list(logs.glob("*.json")), "--keep-logs directory was not kept")
+
+    def test_failing_run_reports_the_failure_on_disk_temp(self):
+        code, output = self.main("run", "--no-race", "--jobs", "2", "--packages", "./...", "--disk-temp")
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL fail", output)
+        self.assertIn("fixture failure marker", output)
+        self.assertIn("1 calls passed, 1 failed", output)
+        self.assertNotEqual(Path((self.out / "pass").read_text()).parent.parent, self.shm)
+        self.assertEqual(list(self.shm.iterdir()), [])
+
+    def test_plan_lists_calls_without_running(self):
+        code, output = self.main("plan", "--no-race", "--jobs", "1", "--packages", "./...")
+        self.assertEqual(code, 0, output)
+        self.assertIn("pass run=.", output)
+        self.assertIn("fail run=.", output)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def git_fixture(self):
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.module), *args], check=True, capture_output=True)
+        git("init", "-q")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        git("add", ".")
+        git("commit", "-qm", "base")
+        with (self.module / "pass" / "fixture_test.go").open("a") as f:
+            f.write("\n// changed\n")
+
+    def test_changed_since_and_predeploy_split_select_packages_from_git(self):
+        self.git_fixture()
+        code, output = self.main("run", "--no-race", "--jobs", "1", "--changed-since", "HEAD", "--disk-temp")
+        self.assertEqual((code, sorted(p.name for p in self.out.iterdir())), (0, ["pass"]), output)
+        for path in self.out.iterdir():
+            path.unlink()
+        # The plain half of check-predeploy runs only unchanged packages here
+        # (the changed one has no recorded slow tests), so only the failing one.
+        code, output = self.main("run", "--no-race", "--jobs", "1", "--predeploy-base", "HEAD", "--disk-temp")
+        self.assertEqual((code, sorted(p.name for p in self.out.iterdir())), (1, ["fail"]), output)
+
+    def test_record_command_merges_kept_logs(self):
+        logs, durations = self.root / "logs", self.root / "durations.json"
+        self.assertEqual(self.main("run", "--no-race", "--jobs", "1", "--packages", "./pass/...", "--keep-logs", str(logs), "--disk-temp")[0], 0)
+        self.assertEqual(self.main("record", str(logs), "--durations", str(durations))[0], 0)
+        self.assertIn("TestPass", GO.load_durations(durations)["example.com/fixture/pass"]["tests"])
