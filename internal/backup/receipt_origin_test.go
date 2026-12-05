@@ -3,6 +3,7 @@ package backup
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -23,7 +24,11 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 	if err := f.store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(f.dir, "firecontroller.sqlite"))
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(f.dir, "firecontroller.sqlite")), RawQuery: "mode=rw"}
+	if !strings.HasPrefix(u.Path, "/") {
+		u.Path = "/" + u.Path
+	}
+	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		t.Fatal(err)
 	}

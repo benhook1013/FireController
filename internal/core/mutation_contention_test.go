@@ -263,51 +263,58 @@ func testMutationAdmissionRemainsBoundedWithoutExecutingCallback(t *testing.T) {
 }
 
 func TestMutationTransactionDeadlineRollsBackAndRetainsSameKeyRecovery(t *testing.T) {
-	s, scope, _ := streamFixture(t)
-	mutation := Mutation{Operation: "bounded.apply", Target: "probe", Key: "bounded-apply-key"}
-	calls := 0
-	apply := func(ctx context.Context, tx *sql.Tx) (any, error) {
-		calls++
-		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('bounded-result','saved')`); err != nil {
-			return nil, err
+	synctest.Test(t, func(t *testing.T) {
+		const documentedWorkBudget = 2 * time.Second
+		s, scope, _ := streamFixture(t)
+		mutation := Mutation{Operation: "bounded.apply", Target: "probe", Key: "bounded-apply-key"}
+		calls := 0
+		apply := func(ctx context.Context, tx *sql.Tx) (any, error) {
+			calls++
+			if _, err := tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('bounded-result','saved')`); err != nil {
+				return nil, err
+			}
+			if err := AppendEvent(ctx, tx, scope, "bounded.saved", "probe", 1, struct{}{}); err != nil {
+				return nil, err
+			}
+			return map[string]string{"outcome": "saved"}, nil
 		}
-		if err := AppendEvent(ctx, tx, scope, "bounded.saved", "probe", 1, struct{}{}); err != nil {
-			return nil, err
+		parent, cancel := context.WithTimeout(t.Context(), 3*documentedWorkBudget)
+		defer cancel()
+		watchdog := time.NewTimer(4 * documentedWorkBudget)
+		defer watchdog.Stop()
+		started := time.Now()
+		_, err := s.Mutate(parent, scope, mutation, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			value, err := apply(ctx, tx)
+			if err != nil {
+				return nil, err
+			}
+			select {
+			case <-ctx.Done():
+				if elapsed := time.Since(started); elapsed != documentedWorkBudget {
+					t.Errorf("transaction woke at %v, want %v", elapsed, documentedWorkBudget)
+				}
+				return value, ctx.Err()
+			case <-watchdog.C:
+				return nil, errors.New("transaction callback did not receive a deadline")
+			}
+		})
+		var observation *mutationOverload
+		if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "deadline" || parent.Err() != nil {
+			t.Fatal("transaction deadline changed or consumed caller watchdog", err, parent.Err())
 		}
-		return map[string]string{"outcome": "saved"}, nil
-	}
-	parent, cancel := context.WithTimeout(t.Context(), 3*writeTimeout)
-	defer cancel()
-	watchdog := time.NewTimer(4 * writeTimeout)
-	defer watchdog.Stop()
-	_, err := s.Mutate(parent, scope, mutation, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		value, err := apply(ctx, tx)
+		var committed int
+		if err := s.DB().QueryRow(`SELECT (SELECT count(*) FROM metadata WHERE key='bounded-result')+(SELECT count(*) FROM receipts)+(SELECT count(*) FROM events)`).Scan(&committed); err != nil || committed != 0 {
+			t.Fatal("timed out transaction partially committed", committed, err)
+		}
+		first, err := s.Mutate(t.Context(), scope, mutation, apply)
 		if err != nil {
-			return nil, err
+			t.Fatal("same-key recovery failed", err)
 		}
-		select {
-		case <-ctx.Done():
-			return value, ctx.Err()
-		case <-watchdog.C:
-			return nil, errors.New("transaction callback did not receive a deadline")
+		replayed, err := s.Mutate(t.Context(), scope, mutation, apply)
+		if err != nil || !bytes.Equal(first, replayed) || calls != 2 {
+			t.Fatal("recovery/replay duplicated effect", calls, err)
 		}
 	})
-	var observation *mutationOverload
-	if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "deadline" || parent.Err() != nil {
-		t.Fatal("transaction deadline changed or consumed caller watchdog", err, parent.Err())
-	}
-	var committed int
-	if err := s.DB().QueryRow(`SELECT (SELECT count(*) FROM metadata WHERE key='bounded-result')+(SELECT count(*) FROM receipts)+(SELECT count(*) FROM events)`).Scan(&committed); err != nil || committed != 0 {
-		t.Fatal("timed out transaction partially committed", committed, err)
-	}
-	first, err := s.Mutate(t.Context(), scope, mutation, apply)
-	if err != nil {
-		t.Fatal("same-key recovery failed", err)
-	}
-	replayed, err := s.Mutate(t.Context(), scope, mutation, apply)
-	if err != nil || !bytes.Equal(first, replayed) || calls != 2 {
-		t.Fatal("recovery/replay duplicated effect", calls, err)
-	}
 }
 
 type unpublishedAdmissionDeadline struct {

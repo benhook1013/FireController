@@ -613,6 +613,12 @@ func TestBrowserProjectSessionsAcceptCanonicalRetainedIdentities(t *testing.T) {
 	if err != nil || got.ProjectID != retained {
 		t.Fatalf("switched session lost canonical binding: %+v, %v", got, err)
 	}
+	write := browserSwitchRequest(s, "legacy-project", target, switchedCookie)
+	write.URL.Path = "/api/v1/projects/legacy-project/messages"
+	scope, err := s.Scope(write, "write")
+	if err != nil || scope.ProjectID != retained {
+		t.Fatalf("retained handle did not authorize the ordinary write scope: %+v, %v", scope, err)
+	}
 }
 
 func TestBrowserProjectLoginAdvertisesOnlyPairBudgetedRetainedProjects(t *testing.T) {

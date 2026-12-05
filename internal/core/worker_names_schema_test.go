@@ -43,7 +43,9 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 			}
 			// Build an actual v5 worker table with the old autoindex. The
 			// test-only dependent table exercises the SQLite cascade hazard.
-			db, err := sql.Open("sqlite", path)
+			uri := databaseURL(path)
+			uri.RawQuery = "mode=rw"
+			db, err := sql.Open("sqlite", uri.String())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -96,7 +98,7 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 					schemaErr.Message != "Worker name migration would leave an invalid retained reference. ("+tc.want+")" {
 					t.Fatalf("expected worker migration foreign-key refusal, got %v", err)
 				}
-				db, err = sql.Open("sqlite", path)
+				db, err = sql.Open("sqlite", uri.String())
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -728,7 +728,8 @@ func TestMultiProjectConnectorV4MigrationFailureIsAtomic(t *testing.T) {
 				if err := db.Close(); err != nil {
 					t.Fatal(err)
 				}
-				writable, err := sql.Open("sqlite", filepath.Join(dir, "firecontroller.sqlite"))
+				u.RawQuery = "mode=rw"
+				writable, err := sql.Open("sqlite", u.String())
 				if err != nil {
 					t.Fatal(err)
 				}
