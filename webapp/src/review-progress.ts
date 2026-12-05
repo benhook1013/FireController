@@ -65,6 +65,7 @@ export interface ReviewRoundProgress {
   pending_adjudication?: number;
   fixes_pending?: boolean;
   retained_adjudication_pending?: boolean;
+  unread_reviews?: boolean;
   wait?: ReviewOperationWait;
   queue?: ReviewQueueDetails;
   cancelled_wait?: ReviewCancelledWait;
@@ -250,6 +251,8 @@ export function validRoundProgress(value: unknown, channel: string): value is Re
     typeof value.closed !== 'boolean' ||
     typeof value.tapered !== 'boolean'
   )
+    return false;
+  if (Object.hasOwn(value, 'unread_reviews') && (typeof value.unread_reviews !== 'boolean' || channel !== 'hosted'))
     return false;
   if (
     Object.hasOwn(value, 'retained_adjudication_pending') &&

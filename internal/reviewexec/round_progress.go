@@ -38,6 +38,9 @@ type RoundProgressChannel struct {
 	RetainedAdjudicationPending bool                  `json:"retained_adjudication_pending,omitempty"`
 	FixesPending                bool                  `json:"fixes_pending,omitempty"`
 	PendingAdjudication         *int64                `json:"pending_adjudication,omitempty"`
+	// UnreadReviews marks a Hosted lane held by a finished review that could
+	// not be imported and awaits an agent decision (recover or release).
+	UnreadReviews bool `json:"unread_reviews,omitempty"`
 }
 
 // CancelledWait identifies the unused baseline of an explicitly cancelled queued request.
@@ -193,6 +196,12 @@ func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, number
 							return err
 						}
 						progress.FixesPending = progress.FixesPending || retainedFixes
+					}
+					if channel == "hosted" {
+						progress.UnreadReviews, err = hostedUnreadImportExists(ctx, tx, scope.ProjectID, number)
+						if err != nil {
+							return err
+						}
 					}
 				}
 				item.Channels = append(item.Channels, progress)

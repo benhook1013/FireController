@@ -107,6 +107,14 @@ export function reviewChannelPosition(
     !fronts.queue.includes(pull.number)
   )
     return undefined;
+  // An unread Hosted review holds this PR's lane whatever the channel front
+  // is doing, so the lane always says why it waits.
+  const lane =
+    progress?.pull_number === pull.number ? progress.channels.find((item) => item.channel === channel) : undefined;
+  if (lane?.unread_reviews) {
+    const hold = frontHolds.get('hosted_capture_needs_attention');
+    if (hold) return hold;
+  }
   const front = fronts.channels.find((item) => item.channel === channel);
   if (
     front?.queued_priority &&
