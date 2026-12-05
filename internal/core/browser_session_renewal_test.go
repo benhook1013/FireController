@@ -181,3 +181,19 @@ func TestBrowserSessionRenewalClockBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserRenewalChecksClockAfterCurrentAuthorization(t *testing.T) {
+	s := browserSwitchFixture(t)
+	id := strings.Repeat("a", 32)
+	_, cookie := browserSwitchLogin(t, s, "project", id, false)
+	expiry := time.Unix(renewalClaims(t, s, cookie).ExpiresAt, 0)
+	calls := 0
+	_, successor, err := s.renewBrowserSession(browserSwitchRequest(s, "project", id, cookie), func() time.Time {
+		calls++
+		return expiry
+	})
+	browserCoreCode(t, err, "unauthorized")
+	if calls != 1 || successor != nil {
+		t.Fatalf("renewal did not refuse issuance at the final boundary: calls=%d successor=%v", calls, successor != nil)
+	}
+}

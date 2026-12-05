@@ -36,12 +36,12 @@ type workerContactState struct {
 	entries                map[workerContactKey]*workerContactEntry
 	principals             map[string]int
 	registrations          map[*workerContactRegistration]struct{}
-	principalRegistrations map[string]int
+	principalRegistrations map[string]map[*workerContactRegistration]struct{}
 	incomplete, closed     bool
 }
 
 func newWorkerContactState(now time.Time) workerContactState {
-	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]int)}
+	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]map[*workerContactRegistration]struct{})}
 }
 
 func validClientSession(value string) bool {
@@ -100,12 +100,8 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 	p.expire(now)
 	// Cancellation can precede its asynchronous callback. Reclaim only
 	// ended lifetimes before refusing a registration or evicting a key.
-	registrationFull := func() bool {
-		return len(p.registrations) >= workerContactRegistrationLimit || p.principalRegistrations[key.principal] >= workerContactPrincipalRegistrationLimit
-	}
-	if registrationFull() ||
-		p.entries[key] == nil && (len(p.entries) >= workerContactLimit || p.principals[key.principal] >= workerContactPrincipalLimit) {
-		for reg := range p.registrations {
+	sweep := func(registrations map[*workerContactRegistration]struct{}) {
+		for reg := range registrations {
 			if reg.lifetime.Err() != nil {
 				reg.stop()
 				p.retireRegistrationLocked(reg)
@@ -113,11 +109,19 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 		}
 		p.expire(now)
 	}
+	needsEntry := p.entries[key] == nil
+	switch {
+	case len(p.registrations) >= workerContactRegistrationLimit || needsEntry && len(p.entries) >= workerContactLimit:
+		sweep(p.registrations)
+	case len(p.principalRegistrations[key.principal]) >= workerContactPrincipalRegistrationLimit ||
+		needsEntry && p.principals[key.principal] >= workerContactPrincipalLimit:
+		sweep(p.principalRegistrations[key.principal])
+	}
 	if ctx.Err() != nil {
 		p.mu.Unlock()
 		return nil
 	}
-	if registrationFull() {
+	if len(p.registrations) >= workerContactRegistrationLimit || len(p.principalRegistrations[key.principal]) >= workerContactPrincipalRegistrationLimit {
 		p.incomplete = true
 		p.mu.Unlock()
 		return nil
@@ -167,7 +171,12 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 	entry.attached++
 	reg := &workerContactRegistration{key: key, entry: entry, lifetime: ctx}
 	p.registrations[reg] = struct{}{}
-	p.principalRegistrations[key.principal]++
+	registrations := p.principalRegistrations[key.principal]
+	if registrations == nil {
+		registrations = make(map[*workerContactRegistration]struct{})
+		p.principalRegistrations[key.principal] = registrations
+	}
+	registrations[reg] = struct{}{}
 	reg.stop = context.AfterFunc(ctx, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -184,8 +193,9 @@ func (p *workerContactState) retireRegistrationLocked(reg *workerContactRegistra
 	}
 	delete(p.registrations, reg)
 	principal := reg.key.principal
-	p.principalRegistrations[principal]--
-	if p.principalRegistrations[principal] == 0 {
+	registrations := p.principalRegistrations[principal]
+	delete(registrations, reg)
+	if len(registrations) == 0 {
 		delete(p.principalRegistrations, principal)
 	}
 	p.releaseLocked(reg.key, reg.entry)
