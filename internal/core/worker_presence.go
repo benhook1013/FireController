@@ -3,16 +3,18 @@ package core
 import (
 	"context"
 	"database/sql"
+	"maps"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	workerContactLimit             = 8192
-	workerContactPrincipalLimit    = 256
-	workerContactRetention         = time.Hour
-	workerContactRegistrationLimit = 8192
+	workerContactLimit                      = 8192
+	workerContactPrincipalLimit             = 256
+	workerContactRetention                  = time.Hour
+	workerContactRegistrationLimit          = 8192
+	workerContactPrincipalRegistrationLimit = 256
 )
 
 type workerContactKey struct{ project, worker, principal, client string }
@@ -28,17 +30,19 @@ type workerContactRegistration struct {
 }
 
 type workerContactState struct {
-	mu                 sync.Mutex
-	nextExpiry         time.Time
-	since              time.Time
-	entries            map[workerContactKey]*workerContactEntry
-	principals         map[string]int
-	registrations      map[*workerContactRegistration]struct{}
-	incomplete, closed bool
+	mu                     sync.Mutex
+	nextExpiry             time.Time
+	since                  time.Time
+	entries                map[workerContactKey]*workerContactEntry
+	principals             map[string]int
+	registrations          map[*workerContactRegistration]struct{}
+	principalRegistrations map[string]map[*workerContactRegistration]struct{}
+	cleanupSlots           chan struct{}
+	incomplete, closed     bool
 }
 
 func newWorkerContactState(now time.Time) workerContactState {
-	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{})}
+	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]map[*workerContactRegistration]struct{}), cleanupSlots: make(chan struct{}, workerContactRegistrationLimit)}
 }
 
 func validClientSession(value string) bool {
@@ -97,9 +101,8 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 	p.expire(now)
 	// Cancellation can precede its asynchronous callback. Reclaim only
 	// ended lifetimes before refusing a registration or evicting a key.
-	if len(p.registrations) >= workerContactRegistrationLimit ||
-		p.entries[key] == nil && (len(p.entries) >= workerContactLimit || p.principals[key.principal] >= workerContactPrincipalLimit) {
-		for reg := range p.registrations {
+	sweep := func(registrations map[*workerContactRegistration]struct{}) {
+		for reg := range registrations {
 			if reg.lifetime.Err() != nil {
 				reg.stop()
 				p.retireRegistrationLocked(reg)
@@ -107,11 +110,28 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 		}
 		p.expire(now)
 	}
+	needsEntry := p.entries[key] == nil
+	principalRegs := p.principalRegistrations[key.principal]
+	if len(principalRegs) >= workerContactPrincipalRegistrationLimit ||
+		needsEntry && p.principals[key.principal] >= workerContactPrincipalLimit {
+		sweep(principalRegs)
+	}
+	// Another principal's registrations cannot free this principal's
+	// registration slot. Avoid a global sweep on those refusals.
+	if len(principalRegs) >= workerContactPrincipalRegistrationLimit {
+		p.incomplete = true
+		p.mu.Unlock()
+		return nil
+	}
+	if len(p.registrations) >= workerContactRegistrationLimit || needsEntry && len(p.entries) >= workerContactLimit {
+		sweep(p.registrations)
+	}
 	if ctx.Err() != nil {
 		p.mu.Unlock()
 		return nil
 	}
-	if len(p.registrations) >= workerContactRegistrationLimit {
+	if len(p.registrations) >= workerContactRegistrationLimit || len(p.principalRegistrations[key.principal]) >= workerContactPrincipalRegistrationLimit ||
+		len(p.cleanupSlots) >= cap(p.cleanupSlots) {
 		p.incomplete = true
 		p.mu.Unlock()
 		return nil
@@ -161,11 +181,30 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 	entry.attached++
 	reg := &workerContactRegistration{key: key, entry: entry, lifetime: ctx}
 	p.registrations[reg] = struct{}{}
-	reg.stop = context.AfterFunc(ctx, func() {
+	registrations := p.principalRegistrations[key.principal]
+	if registrations == nil {
+		registrations = make(map[*workerContactRegistration]struct{})
+		p.principalRegistrations[key.principal] = registrations
+	}
+	registrations[reg] = struct{}{}
+	// An admission sweep can remove a canceled registration before its
+	// callback acquires the tracker lock. Do not reuse its callback slot
+	// until that callback is stopped or has finished cleanup.
+	slots := p.cleanupSlots
+	slots <- struct{}{}
+	stop := context.AfterFunc(ctx, func() {
+		defer func() { <-slots }()
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.retireRegistrationLocked(reg)
 	})
+	reg.stop = func() bool {
+		if !stop() {
+			return false
+		}
+		<-slots
+		return true
+	}
 	p.mu.Unlock()
 	return reg
 }
@@ -176,6 +215,12 @@ func (p *workerContactState) retireRegistrationLocked(reg *workerContactRegistra
 		return
 	}
 	delete(p.registrations, reg)
+	principal := reg.key.principal
+	registrations := p.principalRegistrations[principal]
+	delete(registrations, reg)
+	if len(registrations) == 0 {
+		delete(p.principalRegistrations, principal)
+	}
 	p.releaseLocked(reg.key, reg.entry)
 }
 
@@ -231,6 +276,7 @@ func (s *Store) closeWorkerContact() {
 		reg.stop()
 	}
 	clear(p.registrations)
+	clear(p.principalRegistrations)
 	clear(p.entries)
 	clear(p.principals)
 }
@@ -241,11 +287,14 @@ type WorkerPresenceItem struct {
 	LastSeenAt *time.Time `json:"last_seen_at"`
 }
 type WorkerPresence struct {
-	ProjectID     string               `json:"project_id"`
-	EvaluatedAt   time.Time            `json:"evaluated_at"`
-	ObservedSince time.Time            `json:"observed_since"`
-	Complete      bool                 `json:"complete"`
-	Items         []WorkerPresenceItem `json:"items"`
+	ProjectID     string    `json:"project_id"`
+	EvaluatedAt   time.Time `json:"evaluated_at"`
+	ObservedSince time.Time `json:"observed_since"`
+	// Complete is conservative process-wide observation coverage since
+	// ObservedSince. A storage-capacity gap in any project leaves it false
+	// until restart. Items remain scoped to this selected project.
+	Complete bool                 `json:"complete"`
+	Items    []WorkerPresenceItem `json:"items"`
 }
 
 // ValidateWorkerPresenceIDs validates the identity list used by the owning read.
@@ -320,22 +369,44 @@ func (s *Store) sampleWorkerPresence(projectID string, ids []string) (WorkerPres
 	if p.closed {
 		return WorkerPresence{}, Fail("overloaded", "Worker presence is unavailable while the service is closing.", 503)
 	}
-	now := time.Now()
-	p.expire(now)
-	result := WorkerPresence{ProjectID: projectID, EvaluatedAt: now.UTC(), ObservedSince: p.since.UTC(), Complete: !p.incomplete, Items: make([]WorkerPresenceItem, len(ids))}
 	positions := make(map[string]int, len(ids))
 	for i, id := range ids {
 		positions[id] = i
+	}
+	// The tracker lock keeps membership fixed, but a context can be canceled
+	// before its cleanup callback obtains that lock. During a locked scan a
+	// contact can only move from live to canceled, so two identical key sets
+	// bracket a consistent instant. Bound the retry work under churn.
+	scan := func(keys map[workerContactKey]struct{}) {
+		clear(keys)
+		for reg := range p.registrations {
+			if _, selected := positions[reg.key.worker]; selected && reg.key.project == projectID && reg.lifetime.Err() == nil {
+				keys[reg.key] = struct{}{}
+			}
+		}
+	}
+	liveKeys, verifyKeys := make(map[workerContactKey]struct{}), make(map[workerContactKey]struct{})
+	scan(liveKeys)
+	var now time.Time
+	for attempts := 0; attempts < 3; attempts++ {
+		evaluated := time.Now()
+		scan(verifyKeys)
+		if maps.Equal(liveKeys, verifyKeys) {
+			now = evaluated
+			break
+		}
+		liveKeys, verifyKeys = verifyKeys, liveKeys
+	}
+	if now.IsZero() {
+		return WorkerPresence{}, Fail("overloaded", "Worker presence changed during sampling; retry the read.", 503)
+	}
+	p.expire(now)
+	result := WorkerPresence{ProjectID: projectID, EvaluatedAt: now.UTC(), ObservedSince: p.since.UTC(), Complete: !p.incomplete, Items: make([]WorkerPresenceItem, len(ids))}
+	for i, id := range ids {
 		result.Items[i].WorkerID = id
 	}
-	// Cancellation precedes its asynchronous accounting callback. Only the
-	// owning registration's live lifetime can make a worker attached.
-	liveKeys := make(map[workerContactKey]struct{})
-	for reg := range p.registrations {
-		if index, selected := positions[reg.key.worker]; selected && reg.key.project == projectID && reg.lifetime.Err() == nil {
-			liveKeys[reg.key] = struct{}{}
-			result.Items[index].Attached = true
-		}
+	for key := range liveKeys {
+		result.Items[positions[key.worker]].Attached = true
 	}
 	cutoff := now.Add(-workerContactRetention)
 	for key, entry := range p.entries {
