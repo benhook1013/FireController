@@ -20,7 +20,7 @@ class OperationTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.lock = self.root / "lease"
-        self.lock.touch()
+        self.lock.touch(mode=0o600)
         self.manifest = self.root / "manifest.json"
         self.manifest.write_text(json.dumps({"version": 1, "workflow_receipt": "terminal.json", "artifacts": []}))
 

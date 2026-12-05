@@ -32,7 +32,7 @@ class DropIns(unittest.TestCase):
         self.helper_root = self.root / "operator"
         self.launcher = self.helper_root / "helper_generation.py"
         self.selector = self.root / "coordination" / "helper-generation.json"
-        self.selector.parent.mkdir()
+        self.selector.parent.mkdir(mode=0o755)
         self.phase_lock = self.selector.parent / "phase.lock"
         self.phase_lock.write_text("")
         os.chmod(self.phase_lock, 0o600)
@@ -709,7 +709,7 @@ class HelperActivation(unittest.TestCase):
             phase.write_text("")
             os.chmod(phase, 0o600)
             selector = root / "operator" / "helper-generation.json"
-            selector.parent.mkdir()
+            selector.parent.mkdir(mode=0o755)
             releases = root / "releases"
             releases.mkdir()
             old = releases / OLD
