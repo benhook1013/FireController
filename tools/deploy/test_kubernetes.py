@@ -174,6 +174,8 @@ class RemoteMCPForwardingTests(unittest.TestCase):
                 run = stack.enter_context(mock.patch.object(deploy.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)))
                 stack.enter_context(mock.patch.object(Path, "read_bytes", return_value=b"fixture-binary"))
                 stack.enter_context(mock.patch.object(browser_asset_binding, "source_binding", return_value={}))
+                # The local wake-helper refresh depends on this machine; keep it out.
+                stack.enter_context(mock.patch.object(deploy, "refresh_wake_helper"))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 argv = ["--dry-run"] if dry_run else []
                 if mode is not None:
