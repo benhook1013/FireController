@@ -20,10 +20,10 @@ func TestChannelRunCountsCanonicalSchema(t *testing.T) {
 			t.Fatalf("totals DDL mismatch\nactual %s\nexpected %s", actual, s)
 		}
 	}
-	if err := validateHistoryPhysicalSchema(t.Context(), store.DB(), 11); err != nil {
+	if err := validateHistoryPhysicalSchema(t.Context(), store.DB(), 15, true); err != nil {
 		t.Fatal("physical", err)
 	}
-	if err := validateHistoryViews(t.Context(), store.DB(), 11); err != nil {
+	if err := validateHistoryViews(t.Context(), store.DB(), 15); err != nil {
 		t.Fatal("views", err)
 	}
 	if _, err := validateSchema(t.Context(), store.DB(), false); err != nil {
@@ -86,14 +86,14 @@ func testAuthenticChannelCountSchemaBackup(t *testing.T, version int) {
 		t.Fatal(err)
 	}
 	statements := []string{`DROP TRIGGER review_runs_snapshot_revision_insert`, `DROP TRIGGER review_runs_snapshot_revision_update`, `DROP TABLE review_findings`, `DROP TABLE review_attempts`, `DROP TABLE review_runs`, `DROP TABLE review_retired_pulls`, `DROP TABLE review_pulls`}
-	statements = append(statements, reviews.HistorySchemaSQL()...)
+	statements = append(statements, reviews.HistorySchemaSQLV10()...)
 	if version == 8 {
 		statements = append(statements, reviews.CurrentSummarySchemaSQLV8()...)
 	} else {
 		statements = append(statements, reviews.CurrentSummarySchemaSQL()...)
 	}
 	statements = append(statements, reviews.CurrentRunOrderSchemaSQL()...)
-	for _, view := range reviews.HistoryReadViewSQL() {
+	for _, view := range reviews.HistoryReadViewSQLV10() {
 		statements = append(statements, view)
 	}
 	migrations := make([][]string, version)

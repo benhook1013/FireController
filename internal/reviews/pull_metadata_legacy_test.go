@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/benhook1013/FireController/internal/core"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -297,6 +298,26 @@ func metadataPre8Attempts(store *core.Store) http.HandlerFunc {
 			return
 		}
 		core.WriteJSON(w, http.StatusOK, response)
+	}
+}
+
+func removeExternalHostedForLegacyFixture(t *testing.T, store *core.Store) {
+	t.Helper()
+	removeDeliverySelectionForLegacyFixture(t, store)
+	_, err := store.DB().Exec(`DROP INDEX IF EXISTS review_run_versions_external_source; DROP TABLE IF EXISTS review_hosted_discovery_state;
+      DROP TABLE IF EXISTS review_activity_current; DROP TABLE IF EXISTS review_activity_undated; DROP TABLE IF EXISTS review_hosted_request_times; DROP TABLE IF EXISTS review_pr_followers;
+      DELETE FROM metadata WHERE key IN ('schema:review_activity_index','schema:review_hosted_request_times','schema:review_notifications','schema:review_retention_indexes')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ddl := range SnapshotReferenceIndexSchemaSQL() {
+		fields := strings.Fields(ddl)
+		if len(fields) < 3 || fields[0] != "CREATE" || fields[1] != "INDEX" {
+			t.Fatal("unexpected retention index", ddl)
+		}
+		if _, err := store.DB().Exec("DROP INDEX IF EXISTS " + fields[2]); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

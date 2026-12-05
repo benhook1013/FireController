@@ -51,3 +51,12 @@ func (q *historyReads) QueryRowContext(ctx context.Context, query string, args .
 	}
 	return statement.QueryRowContext(ctx, args...)
 }
+
+// ExecContext shares the owning snapshot writer's prepared statement cache.
+func (q *historyReads) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	statement, err := q.statement(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	return statement.ExecContext(ctx, args...)
+}
