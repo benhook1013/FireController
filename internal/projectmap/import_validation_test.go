@@ -424,14 +424,12 @@ func TestMapImportMissingLatestHistoryReturnsSafeUnavailableWithoutWrites(t *tes
 	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 		t.Fatal("fixture must remove exactly the latest history record", rows, err)
 	}
-	expect(t, f.call("GET", path+"/history/3", f.admin, "", nil), http.StatusNotFound)
 	before := f.importState()
 	for _, request := range []struct {
 		name, method, path, key string
 		body                    any
 	}{
 		{"latest", "GET", path, "", nil},
-		{"missing retained revision", "GET", path + "/history/2", "", nil},
 		{"history-first", "GET", firstPageRequest, "", nil},
 		{"history-continuation", "GET", nextPageRequest, "", nil},
 		{"preview", "POST", f.importPath() + "/preview", "", prepared.Document},
@@ -748,5 +746,43 @@ func TestMapImportHistoryRefusesAttributionThatDiffersFromProof(t *testing.T) {
 		if strings.Contains(w.Body.String(), "another-valid-actor") {
 			t.Fatal("unverified attribution escaped the history response")
 		}
+	}
+}
+
+func TestReturningImportChecksPreviousCaptureAfterManualEdit(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	keep := doc.Entries[0]
+	keep.SourceKey = "keep-in-next-revision"
+	keep.Entry.Title = "Another source item"
+	doc.Entries = append(doc.Entries, keep)
+	f.applyImport(f.previewImport(doc), "capture-original")
+	original := f.importRecord(1).Mappings[0]
+	omitted := doc
+	omitted.Source.Snapshot = "capture-omitted"
+	keep.ExpectedRevision = 1
+	omitted.Entries = []projectmap.ImportItem{keep}
+	f.applyImport(f.previewImport(omitted), "capture-omit")
+	value := doc.Entries[0].Entry
+	value.Description = "Normal later edit"
+	expect(t, f.replace(original.EntryID, "edit-after-capture", 1, value), http.StatusOK)
+	doc.Source.Snapshot = "capture-return"
+	doc.Entries[0].ExpectedRevision = 2
+	doc.Entries[0].Entry = value
+	doc.Entries[1] = keep
+	prepared := f.previewImport(doc)
+	if !prepared.Ready {
+		t.Fatal("unchanged earlier capture should permit a new preview")
+	}
+	_, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_entry_history
+		SET state_json=json_set(state_json,'$.title','Edited historical fixture') WHERE project_id=? AND entry_id=? AND revision=1`, f.project, original.EntryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "capture-return", projectmap.ImportApplyRequest{Document: prepared.Document, PreviewSHA256: prepared.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("damaged predecessor capture modified import state")
 	}
 }

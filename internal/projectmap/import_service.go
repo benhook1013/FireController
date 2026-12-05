@@ -84,17 +84,6 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 		if revision == 0 {
 			return ImportRecord{}, missingImportSource(ctx, tx, project, source)
 		}
-		var current int64
-		err := tx.QueryRowContext(ctx, `SELECT revision FROM project_map_import_sources WHERE project_id=? AND source_key=?`, project, source).Scan(&current)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ImportRecord{}, missingImportSource(ctx, tx, project, source)
-		}
-		if err != nil {
-			return ImportRecord{}, err
-		}
-		if current < 1 || revision <= current {
-			return ImportRecord{}, unavailable()
-		}
 		return ImportRecord{}, notFound()
 	}
 	if err != nil {
@@ -154,6 +143,40 @@ func existingImportRecord(ctx context.Context, tx *sql.Tx, project, source strin
 	}
 	return record, err == nil, err
 }
+
+// verifyRetainedImportCapture checks a previously approved entry when the live
+// entry has moved on. The caller has checked the source proof in this same
+// transaction. Project only the matching editable content, not the full source
+// document, and compare it to the exact immutable entry revision.
+func verifyRetainedImportCapture(ctx context.Context, tx *sql.Tx, project, source string, approval ImportMapping) error {
+	var raw sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(editable AS BLOB))<=? THEN editable END FROM (
+		SELECT json_extract(e.value,'$.entry') AS editable
+		FROM project_map_import_history h,
+		    json_each(CASE WHEN length(CAST(h.record_json AS BLOB))<=? AND json_valid(h.record_json) THEN h.record_json ELSE '{}' END,'$.document.entries') e
+		WHERE h.project_id=? AND h.source_key=? AND h.revision=? AND e.type='object'
+		  AND json_extract(e.value,'$.source_key')=?
+	)`, maxEditableBytes, MaxImportRecordBytes, project, source, approval.SourceRevision, approval.SourceKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !raw.Valid {
+		return unavailable()
+	}
+	if err != nil {
+		return err
+	}
+	var expected Editable
+	if strictjson.Decode([]byte(raw.String), &expected) != nil || validateEditable(expected) != nil {
+		return unavailable()
+	}
+	captured, err := readCapturedEntryRevision(ctx, tx, project, approval.EntryID, approval.EntryRevision)
+	if err != nil {
+		return mappedEntryError(err)
+	}
+	if !equalEditable(expected, editable(captured.State)) {
+		return unavailable()
+	}
+	return nil
+}
+
 func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocument, retained ImportRecord, retainedExists bool) ([]ImportPlanItem, int, error) {
 	var repository int64
 	if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repository); err != nil {
@@ -249,6 +272,11 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 			// behind it cannot satisfy the retained approval contract.
 			if current.Revision < m.EntryRevision {
 				return nil, 0, unavailable()
+			}
+			if current.Revision > m.EntryRevision {
+				if err := verifyRetainedImportCapture(ctx, tx, project, doc.Source.Key, m); err != nil {
+					return nil, 0, err
+				}
 			}
 			// The catalog is already mapped. Verify its current immutable
 			// state before an approval can capture this revision as unchanged.

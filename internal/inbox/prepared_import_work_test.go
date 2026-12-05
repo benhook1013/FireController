@@ -477,3 +477,67 @@ func TestPreparedMessageBatchSharesDeepSuffixAcrossSeparateBranches(t *testing.T
 		t.Fatalf("deep witnesses exceeded the existing proof storage budget: %d", len(batch.frontier))
 	}
 }
+
+func TestPreparedMessageBatchReusesSuffixBeyondMidpoint(t *testing.T) {
+	ctx := t.Context()
+	store, items := preparedMessageWorkFixture(t)
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	root := items[0]
+	root.SourceKey = "common-0"
+	root.CreatedAt = "2024-02-02T15:05:06.123456789Z"
+	if err = NewPreparedMessageBatch(tx, "p").Insert(ctx, "common-0", "conversation", "", root); err != nil {
+		t.Fatal(err)
+	}
+	seedChain := func(prefix, firstParent string, length int) {
+		t.Helper()
+		_, err := tx.ExecContext(ctx, `WITH RECURSIVE chain(n) AS (
+			SELECT 1 UNION ALL SELECT n+1 FROM chain WHERE n<?
+		) INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at)
+		SELECT 'p',?||'-'||n,'conversation','alice','bob',CASE WHEN n=1 THEN ? ELSE ?||'-'||(n-1) END,?,?
+		FROM chain ORDER BY n`, length, prefix, firstParent, prefix, root.Body, root.CreatedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedChain("common", "common-0", 10000)
+	seedChain("left", "common-10000", 11000)
+	seedChain("right", "common-10000", 11000)
+	for _, id := range []string{"left-11000", "right-11000"} {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO inbox_recipient_state(project_id,message_id,worker_id,seen,acknowledged,revision)
+			VALUES('p',?,'bob',0,0,1)`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batch := NewPreparedMessageBatch(tx, "p")
+	reader := &preparedWorkReader{tx: tx}
+	batch.reader = reader
+	if err = batch.TrackRetained([]string{"left-11000", "left-10999", "right-11000", "right-10999"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, side := range []string{"left", "right"} {
+		item := root
+		item.SourceKey, item.ReplyToSourceKey = side+"-11000", side+"-10999"
+		if err = batch.ValidateSnapshot(ctx, item.SourceKey, "conversation", item.ReplyToSourceKey, item); err != nil {
+			t.Fatalf("valid %s branch: %v", side, err)
+		}
+	}
+	var cached map[string]int64
+	if err = json.Unmarshal([]byte(reader.lastGraphCache), &cached); err != nil {
+		t.Fatal(err)
+	}
+	witness := "common-2625" // 21000 total edges, one eighth from the root.
+	if cached[witness] <= 0 || cached["common-0"] != 0 || reader.graph != 2 {
+		t.Fatalf("second native branch did not reuse a bounded deep-suffix witness: %v, walks=%d", cached, reader.graph)
+	}
+	item := root
+	item.SourceKey, item.ReplyToSourceKey = "right-11000", "right-10999"
+	_, visited, _, err := preparedMessageGraph(ctx, tx, "p", "conversation", item.SourceKey, item,
+		`["common-0","common-2625"]`, reader.lastGraphCache, true, true)
+	if err != nil || visited[witness] <= 0 || visited["common-0"] != 0 {
+		t.Fatalf("second exact walk revisited the proved root: %v, %v", visited, err)
+	}
+}

@@ -252,6 +252,9 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
 	var valid bool
 	var sequence int64
 	var witnessed, nearby string
+	// Keep one sample near the verified endpoint as well as the midpoint
+	// and shallow prefix. Deep branches may join a long common suffix
+	// beyond the midpoint. This still retains at most eight witnesses.
 	err := q.QueryRowContext(ctx, `WITH RECURSIVE ancestry(id,sequence,parent,conversation,sender,recipient,depth,valid) AS (
  SELECT id,sequence,reply_to_message_id,conversation_id,sender_worker_id,recipient_worker_id,0,
   typeof(id)='text' AND typeof(sequence)='integer' AND sequence>0 AND typeof(conversation_id)='text' AND typeof(sender_worker_id)='text' AND typeof(recipient_worker_id)='text' AND (reply_to_message_id IS NULL OR typeof(reply_to_message_id)='text')
@@ -273,7 +276,8 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
  COALESCE((SELECT MAX(sequence) FROM ancestry WHERE valid=1),0),
  (SELECT json_group_object(id,sequence) FROM ancestry WHERE id IN (SELECT value FROM json_each(?))),
  CASE WHEN ? THEN (SELECT json_group_object(id,sequence) FROM ancestry
-  WHERE depth IN (0,1,2,3,8,32,128,max(256,(SELECT max(depth) FROM ancestry)/2))) ELSE '{}' END`,
+  CROSS JOIN (SELECT max(depth) AS last FROM ancestry) d
+  WHERE depth IN (0,1,2,3,8,32,max(128,d.last/2),max(0,d.last-max(8,d.last/8)))) ELSE '{}' END`,
 		project, reference, project, cached, project, conversation, rootProved, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked, cacheFrontier).Scan(&valid, &sequence, &witnessed, &nearby)
 	if err != nil {
 		return 0, nil, nil, err
