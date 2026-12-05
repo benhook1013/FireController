@@ -10,16 +10,17 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/presentationmodel"
 )
 
-func Register(mux *http.ServeMux, store *core.Store) {
+func Register(mux apiroutes.Registrar, store *core.Store) {
 	base := "/api/v1/projects/{project_id}/presentation"
-	mux.HandleFunc("GET "+base, current(store))
-	mux.HandleFunc("PUT "+base, replace(store))
-	mux.HandleFunc("GET "+base+"/history", history(store))
-	mux.HandleFunc("GET "+base+"/history/{revision}", revision(store))
+	apiroutes.Client(mux).HandleFunc("GET "+base, current(store))
+	apiroutes.Private(mux).HandleFunc("PUT "+base, replace(store))
+	apiroutes.Client(mux).HandleFunc("GET "+base+"/history", history(store))
+	apiroutes.Client(mux).HandleFunc("GET "+base+"/history/{revision}", revision(store))
 }
 func respond(w http.ResponseWriter, v any, err error) {
 	if err != nil {
@@ -45,7 +46,7 @@ func readCurrent(ctx context.Context, tx *sql.Tx, project string) (State, error)
 		return State{}, err
 	}
 	var rev int64
-	var raw string
+	var raw sql.NullString
 	err := tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_presentations WHERE project_id=?`, maxStateBytes, project).Scan(&rev, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Preserve a retained name verbatim, even if it predates the current
@@ -58,7 +59,10 @@ func readCurrent(ctx context.Context, tx *sql.Tx, project string) (State, error)
 	if err != nil {
 		return State{}, err
 	}
-	s, err := decodeState(raw)
+	if !raw.Valid {
+		return State{}, unavailable()
+	}
+	s, err := decodeState(raw.String)
 	if err != nil {
 		return State{}, err
 	}
@@ -140,6 +144,9 @@ func replace(store *core.Store) http.HandlerFunc {
 			}
 			if old.Revision != req.ExpectedRevision {
 				return nil, conflict(old.Revision)
+			}
+			if err := validateWorkerOrder(ctx, tx, scope.ProjectID, c.WorkerOrder); err != nil {
+				return nil, err
 			}
 			if equalConfig(old.Config(), c) {
 				return Receipt{scope.ProjectID, old.Revision, "unchanged"}, nil
