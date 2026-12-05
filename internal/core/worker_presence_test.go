@@ -1179,3 +1179,34 @@ func TestWorkerPresenceSharesCoverageButNotProjectObservations(t *testing.T) {
 		t.Fatal("process-wide coverage flag or project-local observations changed")
 	}
 }
+
+func TestWorkerPresenceCleanupSlotStaysUntilCallbackCompletes(t *testing.T) {
+	s, scope := workerPresenceFixture(t)
+	p := &s.workerContact
+	p.cleanupSlots = make(chan struct{}, 1)
+	scope.WorkerID, scope.clientSession = presenceID(1), strings.Repeat("a", 32)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reg := s.observeWorkerContact(ctx, scope)
+	if reg == nil || len(p.cleanupSlots) != 1 {
+		t.Fatal("admission did not reserve callback capacity")
+	}
+	p.mu.Lock()
+	cancel()
+	if reg.stop() {
+		p.mu.Unlock()
+		t.Fatal("a dispatched cancellation callback cannot be stopped")
+	}
+	p.retireRegistrationLocked(reg)
+	retained := len(p.cleanupSlots)
+	p.mu.Unlock()
+	if retained != 1 {
+		t.Fatal("sweeping the registration prematurely freed its callback capacity")
+	}
+	presenceEventually(t, func() bool { return len(p.cleanupSlots) == 0 })
+	live, stop := context.WithCancel(t.Context())
+	defer stop()
+	if s.observeWorkerContact(live, scope) == nil {
+		t.Fatal("completed callback did not free capacity")
+	}
+}

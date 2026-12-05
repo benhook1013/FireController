@@ -110,7 +110,12 @@ func applyImportHTTP(store *core.Store) http.HandlerFunc {
 		if normalizeErr != nil {
 			legacy, err := normalizeLegacyImportLookup(req.Document)
 			if err == nil {
-				result, found, replayErr := store.Replay(r.Context(), scope, importMutation(store, scope, key, req.PreviewSHA256, legacy))
+				mutation := importMutation(store, scope, key, req.PreviewSHA256, legacy)
+				// The lenient parser exists only for genuine document-only
+				// predecessor receipts. This lookup-only request cannot
+				// match a current document-and-preview envelope.
+				mutation.Request = nil
+				result, found, replayErr := store.Replay(r.Context(), scope, mutation)
 				if replayErr != nil || found {
 					respond(w, result, replayErr, 200)
 					return

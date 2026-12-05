@@ -768,6 +768,17 @@ func TestProjectCreationAssignsCanonicalHandleInSameMutation(t *testing.T) {
 	const body = `{"name":"Release Tools","repository":"owner/one"}`
 	path := "/api/v1/projects"
 	const key = "canonical-project-handle"
+	beforeEvents, beforeReceipts := count(t, f.store, "events"), count(t, f.store, "receipts")
+	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_project_handle BEFORE INSERT ON project_handles BEGIN SELECT RAISE(ABORT,'synthetic project handle failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	require(t, request(f.handler, "POST", path, f.admin, key, "", body), 409)
+	if count(t, f.store, "projects") != 0 || count(t, f.store, "project_handles") != 0 || count(t, f.store, "events") != beforeEvents || count(t, f.store, "receipts") != beforeReceipts {
+		t.Fatal("failed handle insertion did not roll back the project, event, and receipt")
+	}
+	if _, err := f.store.DB().Exec(`DROP TRIGGER fail_project_handle`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_project_event BEFORE INSERT ON events WHEN NEW.event_type='projects.created' BEGIN SELECT RAISE(ABORT,'synthetic project event failure'); END`); err != nil {
 		t.Fatal(err)
 	}

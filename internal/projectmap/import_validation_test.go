@@ -736,8 +736,14 @@ func TestMapImportHistoryRefusesAttributionThatDiffersFromProof(t *testing.T) {
 	f.applyImport(first, "source-proof-attribution")
 	path := f.importPath() + "s/" + first.Document.Source.Key + "/history"
 	expect(t, f.call("GET", path, f.admin, "", nil), http.StatusOK)
-	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_import_history SET actor_id='another-valid-actor'
-		WHERE project_id=? AND source_key=? AND revision=1`, f.project, first.Document.Source.Key); err != nil {
+	matchedRecord := f.importRecord(1)
+	matchedRecord.ActorID = "another-valid-actor"
+	raw, err := json.Marshal(matchedRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_import_history SET actor_id=?,record_json=?
+		WHERE project_id=? AND source_key=? AND revision=1`, matchedRecord.ActorID, string(raw), f.project, first.Document.Source.Key); err != nil {
 		t.Fatal(err)
 	}
 	for _, suffix := range []string{"", "/1"} {
@@ -840,5 +846,43 @@ func TestReturningImportChecksApprovalAtEqualEntryRevision(t *testing.T) {
 	expect(t, f.call("POST", f.importPath(), f.admin, "equal-capture-return", projectmap.ImportApplyRequest{Document: prepared.Document, PreviewSHA256: prepared.PreviewSHA256}), http.StatusServiceUnavailable)
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("inconsistent approval changed retained state")
+	}
+}
+
+func TestImportRejectsLenientTimestampForCurrentReceipt(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	doc.Source.CollectedAt = "2026-10-17T00:00:00.123456789Z"
+	preview := f.previewImport(doc)
+	const key = "current-timestamp-receipt"
+	f.applyImport(preview, key)
+	retry := preview.Document
+	retry.Source.CollectedAt = "2026-10-17T00:00:00.1234567891Z"
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath(), f.admin, key, projectmap.ImportApplyRequest{Document: retry, PreviewSHA256: preview.PreviewSHA256}), http.StatusConflict)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("rejected retry changed retained state")
+	}
+}
+
+func TestReturningImportChecksOriginalEntryActor(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "entry-actor-original")
+	first := f.importRecord(1)
+	doc.Source.Snapshot = "additional-source-revision"
+	prepared := f.previewImport(doc)
+	if !prepared.Ready {
+		t.Fatal("intact creation attribution should allow a new approval")
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE project_map_entry_history SET actor_id='another-valid-actor'
+		WHERE project_id=? AND entry_id=? AND revision=1`, f.project, first.Mappings[0].EntryID); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "entry-actor-next", projectmap.ImportApplyRequest{Document: prepared.Document, PreviewSHA256: prepared.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("inconsistent original attribution changed retained state")
 	}
 }

@@ -344,7 +344,7 @@ func TestInboxSnapshotRequiresRetainedHandlingReceipts(t *testing.T) {
 				if action == "ack" {
 					seen = 1
 				}
-				result, err := db.ExecContext(t.Context(), `UPDATE inbox_recipient_state SET seen=?, acknowledged=0 WHERE project_id=? AND message_id=? AND worker_id=?`, seen, f.a, id, f.recipient)
+				result, err := db.ExecContext(t.Context(), `UPDATE inbox_recipient_state SET seen=?, acknowledged=0, revision=1 WHERE project_id=? AND message_id=? AND worker_id=?`, seen, f.a, id, f.recipient)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -677,19 +677,25 @@ func TestControllerConversationRefusesAnUnexpectedReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := f.path(f.a, "conversations/"+conversation) + "?limit=1"
+	bodyPath := f.path(f.a, "messages/"+id)
 	decode(t, controllerRead(t, f, path, true), http.StatusOK, nil)
+	decode(t, controllerRead(t, f, bodyPath, true), http.StatusOK, nil)
 	_, err := f.store.DB().Exec(`INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at)
 		VALUES(?,?,?,?,?,?,'fixture reply','2026-01-01T00:00:00Z')`, f.a, core.NewID("msg"), conversation, f.sender, f.recipient, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	decode(t, controllerRead(t, f, path, true), http.StatusInternalServerError, nil)
+	decode(t, controllerRead(t, f, bodyPath, true), http.StatusInternalServerError, nil)
 }
 
 func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) {
 	f := setup(t)
 	msg := f.send(f.a, f.clientA, f.sender, f.recipient, "Valid retained worker message", "", "")
 	db := f.store.DB()
+	for _, action := range []string{"seen", "ack"} {
+		decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+msg.ID+"/"+action), f.clientA, f.recipient, "bounded-receipt-"+action, map[string]any{}), http.StatusOK, nil)
+	}
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
 		t.Fatal(err)
 	}
@@ -699,7 +705,7 @@ func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) 
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
 		t.Fatal("snapshot accepted impossible receipt revision")
 	}
-	if _, err := db.Exec(`UPDATE inbox_recipient_state SET revision=1 WHERE project_id=? AND message_id=?`, f.a, msg.ID); err != nil {
+	if _, err := db.Exec(`UPDATE inbox_recipient_state SET revision=3 WHERE project_id=? AND message_id=?`, f.a, msg.ID); err != nil {
 		t.Fatal(err)
 	}
 	payload, err := json.Marshal(map[string]string{"recipient_worker_id": f.recipient})
@@ -718,6 +724,12 @@ func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) 
 	seq, err := res.LastInsertId()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE events SET payload_json=json_set(payload_json,'$.recipient_worker_id',1) WHERE sequence=?`, seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted a non-text assignment recipient")
 	}
 	if _, err := db.Exec(`UPDATE events SET payload_json='{' WHERE sequence=?`, seq); err != nil {
 		t.Fatal(err)

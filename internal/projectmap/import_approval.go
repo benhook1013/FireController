@@ -117,15 +117,21 @@ func recordImportApprovalHistory(ctx context.Context, q importApprovalWriter, pr
 
 func verifyFirstImportApproval(ctx context.Context, q importIdentityReader, project, source, key, entry string, revision int64) error {
 	var firstEntry string
-	var firstRevision int64
-	err := q.QueryRowContext(ctx, `SELECT entry_id,source_revision FROM project_map_import_approval_history WHERE project_id=? AND source_key=? AND item_key=? ORDER BY source_revision LIMIT 1`, project, source, key).Scan(&firstEntry, &firstRevision)
+	var firstRevision, entryRevision int64
+	var sameActor bool
+	err := q.QueryRowContext(ctx, `SELECT a.entry_id,a.source_revision,a.entry_revision,
+		h.actor_id IS NOT NULL AND e.actor_id IS NOT NULL AND h.actor_id=e.actor_id
+		FROM project_map_import_approval_history a
+		LEFT JOIN project_map_import_history h ON h.project_id=a.project_id AND h.source_key=a.source_key AND h.revision=a.source_revision
+		LEFT JOIN project_map_entry_history e ON e.project_id=a.project_id AND e.entry_id=a.entry_id AND e.revision=a.entry_revision
+		WHERE a.project_id=? AND a.source_key=? AND a.item_key=? ORDER BY a.source_revision LIMIT 1`, project, source, key).Scan(&firstEntry, &firstRevision, &entryRevision, &sameActor)
 	if errors.Is(err, sql.ErrNoRows) {
 		return unavailable()
 	}
 	if err != nil {
 		return err
 	}
-	if firstEntry != entry || firstRevision != revision {
+	if firstEntry != entry || firstRevision != revision || entryRevision != 1 || !sameActor {
 		return unavailable()
 	}
 	return nil

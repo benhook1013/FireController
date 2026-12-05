@@ -37,11 +37,12 @@ type workerContactState struct {
 	principals             map[string]int
 	registrations          map[*workerContactRegistration]struct{}
 	principalRegistrations map[string]map[*workerContactRegistration]struct{}
+	cleanupSlots           chan struct{}
 	incomplete, closed     bool
 }
 
 func newWorkerContactState(now time.Time) workerContactState {
-	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]map[*workerContactRegistration]struct{})}
+	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]map[*workerContactRegistration]struct{}), cleanupSlots: make(chan struct{}, workerContactRegistrationLimit)}
 }
 
 func validClientSession(value string) bool {
@@ -121,7 +122,8 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 		p.mu.Unlock()
 		return nil
 	}
-	if len(p.registrations) >= workerContactRegistrationLimit || len(p.principalRegistrations[key.principal]) >= workerContactPrincipalRegistrationLimit {
+	if len(p.registrations) >= workerContactRegistrationLimit || len(p.principalRegistrations[key.principal]) >= workerContactPrincipalRegistrationLimit ||
+		len(p.cleanupSlots) >= cap(p.cleanupSlots) {
 		p.incomplete = true
 		p.mu.Unlock()
 		return nil
@@ -177,11 +179,24 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 		p.principalRegistrations[key.principal] = registrations
 	}
 	registrations[reg] = struct{}{}
-	reg.stop = context.AfterFunc(ctx, func() {
+	// An admission sweep can remove a canceled registration before its
+	// callback acquires the tracker lock. Do not reuse its callback slot
+	// until that callback is stopped or has finished cleanup.
+	slots := p.cleanupSlots
+	slots <- struct{}{}
+	stop := context.AfterFunc(ctx, func() {
+		defer func() { <-slots }()
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		p.retireRegistrationLocked(reg)
 	})
+	reg.stop = func() bool {
+		if !stop() {
+			return false
+		}
+		<-slots
+		return true
+	}
 	p.mu.Unlock()
 	return reg
 }

@@ -78,7 +78,10 @@ func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, sco
 	rows, err := tx.QueryContext(ctx, `SELECT p.id FROM projects p JOIN credentials c ON c.token_sha256=?
 		WHERE c.revoked=0 AND NOT EXISTS(SELECT 1 FROM connector_credentials b WHERE b.credential_id=c.id)
 		AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=p.id AND g.can_read=1))
-		ORDER BY p.id<>?,p.id LIMIT ?`, scope.tokenHash, scope.ProjectID, browserProjectLimit)
+		AND (p.id=? OR (length(CAST(p.id AS BLOB)) BETWEEN 1 AND 128
+		    AND instr(p.id,'/')=0 AND instr(p.id,char(92))=0 AND instr(p.id,'%')=0
+		    AND instr(p.id,'?')=0 AND instr(p.id,'#')=0 AND p.id NOT IN ('.','..')))
+		ORDER BY p.id<>?,p.id LIMIT ?`, scope.tokenHash, scope.ProjectID, scope.ProjectID, browserProjectLimit*8)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +92,15 @@ func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, sco
 			_ = rows.Close()
 			return nil, err
 		}
+		// Historical imported identities that cannot appear in a browser
+		// claim must not disable login to a different, valid project.
+		if !ValidRetainedProjectID(id) {
+			continue
+		}
 		ids = append(ids, id)
+		if len(ids) == browserProjectLimit {
+			break
+		}
 	}
 	err = rows.Err()
 	_ = rows.Close()
@@ -103,9 +114,6 @@ func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, sco
 	for _, id := range ids {
 		projectScope := scope
 		projectScope.ProjectID, projectScope.WorkerID = id, ""
-		if !ValidRetainedProjectID(id) {
-			return nil, Fail("internal_error", "The browser project selection could not be created.", 500)
-		}
 		if err := s.authorize(ctx, tx, projectScope, "read"); err != nil {
 			return nil, err
 		}
