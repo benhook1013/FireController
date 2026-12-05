@@ -64,6 +64,17 @@ const ConfiguredWorkerPageSQL = `SELECT w.id,w.project_id,w.name,
   SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id))
  ORDER BY CAST(p.key AS INTEGER) LIMIT ?`
 
+// WorkerOrderCTE and WorkerOrderTail retain the delivery projection contract.
+// The ordinary worker listing uses the bounded page selectors above.
+const WorkerOrderCTE = `WITH ordered_workers AS (
+ SELECT w.id,w.project_id,w.name,COALESCE(CAST(p.key AS INTEGER),100) AS worker_rank
+ FROM workers w LEFT JOIN json_each(?) p ON p.value=w.id WHERE w.project_id=?
+) `
+
+const WorkerOrderTail = ` WHERE (?='' OR (w.worker_rank,lower(w.name),w.id) >
+ (SELECT worker_rank,lower(name),id FROM ordered_workers WHERE id=?))
+ ORDER BY w.worker_rank,lower(w.name),w.id LIMIT ?`
+
 // WorkerOrderCursorKind keeps the selected display ordering distinct from
 // other collections while leaving project/principal binding to core cursors.
 func WorkerOrderCursorKind(collection string) string { return collection + ":display:v1" }
