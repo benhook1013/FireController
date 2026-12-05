@@ -214,7 +214,9 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 				if err != nil {
 					return mappedEntryError(err)
 				}
-				if prior.State.Kind != captured.State.Kind {
+				priorEditable, capturedEditable := editable(prior.State), editable(captured.State)
+				if prior.State.Kind != captured.State.Kind || !retainsPhases(priorEditable, capturedEditable) ||
+					equalEditable(priorEditable, capturedEditable) {
 					return unavailable()
 				}
 			}
