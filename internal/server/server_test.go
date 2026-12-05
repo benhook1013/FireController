@@ -1107,3 +1107,56 @@ func TestRecordedPublicationRoutesRetainAnonymousReadAndStream(t *testing.T) {
 		t.Fatalf("expected native SSE readiness, got %q: %v", line, err)
 	}
 }
+
+func TestRecordedMessageStreamUsesSelectedControllerSnapshotAndSkipsAssignments(t *testing.T) {
+	f, project, _, recipient, _ := messageSetup(t)
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	routes := apiroutes.New()
+	inbox.Register(routes, f.store)
+	server.RegisterMessageStream(routes, f.store, t.Context())
+	base := "/api/v1/projects/" + project
+	snapshotReq := httptest.NewRequest(http.MethodGet, base+"/inbox/"+recipient+"/snapshot", nil)
+	snapshotReq.Header.Set("Authorization", "Bearer "+eventClientToken)
+	snapshotReq.Header.Set("X-FC-Worker", recipient)
+	snapshotReq.Header.Set(core.InboxOriginHeader, "controller-v1")
+	snapshot := httptest.NewRecorder()
+	routes.ServeHTTP(snapshot, snapshotReq)
+	cursor := require(t, snapshot, http.StatusOK)["event_cursor"].(string)
+	jobRoutes := http.NewServeMux()
+	jobs.Register(jobRoutes, f.store)
+	require(t, request(jobRoutes, http.MethodPost, base+"/jobs", f.admin, "stream-filtered-job", "", `{"title":"Filtered assignment","worker_id":"`+recipient+`"}`), http.StatusCreated)
+	var notice string
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		notice, err = inbox.PublishControllerMessage(ctx, tx, core.Scope{ProjectID: project, PrincipalID: "controller-fixture"}, "selected-stream-proof", recipient, "Controlled notice after assignment")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(routes)
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL+base+"/message-events/stream?limit=1&include_assignments=false&cursor="+url.QueryEscape(cursor), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+eventClientToken)
+	req.Header.Set("X-FC-Worker", recipient)
+	req.Header.Set(core.InboxOriginHeader, "controller-v1")
+	res, err := s.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("selected stream returned %d", res.StatusCode)
+	}
+	page := readPage(t, bufio.NewReader(res.Body))
+	if len(page.Items) != 1 || page.Items[0].Type != "message.sent" || page.Items[0].ResourceID != notice ||
+		!strings.Contains(string(page.Items[0].Payload), `"origin_kind":"controller"`) || page.Cursor == cursor {
+		t.Fatalf("selected stream lost the Controller notice or emitted a filtered assignment: %+v", page)
+	}
+}

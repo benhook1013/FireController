@@ -239,9 +239,9 @@ func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
 		GROUP BY project_id,resource_id,revision,event_type HAVING count(*)>1
 	) OR EXISTS (
 		SELECT 1 FROM (
-			SELECT revision, lag(revision) OVER (PARTITION BY project_id,resource_id,json_extract(payload_json,'$.recipient_worker_id') ORDER BY sequence) AS prior
+			SELECT revision, lag(revision) OVER (PARTITION BY project_id,resource_id ORDER BY sequence) AS prior
 			FROM events WHERE event_type IN ('job.assigned','job.unassigned')
-		) WHERE revision<=prior
+		) WHERE revision<prior
 	)`).Scan(&invalid)
 	if err == nil && invalid {
 		err = strictjson.ErrSyntax

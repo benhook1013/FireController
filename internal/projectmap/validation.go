@@ -59,6 +59,10 @@ func validateEditable(e Editable) error {
 	if err := validateEditableFields(e); err != nil {
 		return err
 	}
+	return validateEditableEncoding(e)
+}
+
+func validateEditableEncoding(e Editable) error {
 	data, err := json.Marshal(e)
 	if err != nil || len(data) > maxEditableBytes {
 		return invalid()
@@ -203,7 +207,7 @@ func (r editableRequest) value() (Editable, error) {
 	if err != nil {
 		return Editable{}, err
 	}
-	return value, validateEditable(value)
+	return value, validateEditableEncoding(value)
 }
 
 func (r editableRequest) fields() (Editable, error) {

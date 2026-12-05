@@ -201,5 +201,14 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 			return unavailable()
 		}
 	}
+	if version == "9" {
+		ok, err := mapSchemaDefinitionMatches(ctx, tx, "project_map_import_source_proofs", "table", ImportSourceProofSchemaSQL())
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return unavailable()
+		}
+	}
 	return nil
 }

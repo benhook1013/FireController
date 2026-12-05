@@ -261,6 +261,11 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 					digest.String != importSourceProof(raw.String, actor.String, worker.String, at.String) {
 					return unavailable()
 				}
+				record, err := decodeImportRecord(raw.String)
+				if err != nil || record.SourceKey != source || record.Revision != item.Revision ||
+					record.ActorID != actor.String || record.WorkerID != worker.String || record.CreatedAt != at.String {
+					return unavailable()
+				}
 				item.ActorID, item.WorkerID, item.CreatedAt = actor.String, worker.String, at.String
 				if item.Revision < 1 || item.Revision != expected || !validID(item.ActorID) || !validID(item.WorkerID) || !validStamp(item.CreatedAt) {
 					return unavailable()

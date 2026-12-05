@@ -110,28 +110,30 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		predecessor = version
 		// v8 installed this index, and v9 does not rebuild it. Prove its
 		// retained layout before applying any further DDL or version stamp.
-		if version >= 8 {
+		if version >= 7 {
 			if err := requireSectionTable(ctx, c); err != nil {
 				return err
 			}
+		}
+		if version >= 8 {
 			if err := requireCurrentEditorialIndex(ctx, c); err != nil {
 				return err
 			}
 		}
 		if version == 9 {
-			var ddl sql.NullString
-			err := c.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema
-				WHERE type='table' AND name='project_map_import_source_proofs'`).Scan(&ddl)
-			canonical := strings.TrimSuffix(strings.TrimSpace(ImportSourceProofSchemaSQL()), ";")
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			ok, err := mapSchemaDefinitionMatches(ctx, c, "project_map_import_source_proofs", "table", ImportSourceProofSchemaSQL())
+			if err != nil {
 				return core.NormalizeStorageError(err)
 			}
-			if err != nil || !ddl.Valid || strings.TrimSpace(ddl.String) != canonical {
+			if !ok {
 				return core.Fail("schema_invalid", "The required project-map import proof table is missing or incompatible.", 500)
 			}
 		}
 		return nil
 	}, func(ctx context.Context, c *sql.Conn) error {
+		if err := requireSectionTable(ctx, c); err != nil {
+			return err
+		}
 		if err := requireCurrentEditorialIndex(ctx, c); err != nil {
 			return err
 		}
@@ -154,8 +156,12 @@ type mapSchemaReader interface {
 
 func mapSchemaDefinitionMatches(ctx context.Context, q mapSchemaReader, name, kind, expected string) (bool, error) {
 	var ddl sql.NullString
+	table := "project_map_entries"
+	if kind == "table" {
+		table = name
+	}
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
-		FROM sqlite_schema WHERE name=? AND type=? AND tbl_name='project_map_entries'`, name, kind).Scan(&ddl)
+		FROM sqlite_schema WHERE name=? AND type=? AND tbl_name=?`, name, kind, table).Scan(&ddl)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

@@ -842,10 +842,12 @@ func TestMapImportExactReadDoesNotHideLostHistoryWithRetainedProof(t *testing.T)
 	next := first.Document
 	next.Source.Snapshot = "exact-proof-second"
 	f.applyImport(f.previewImport(next), "exact-proof-newer")
+	next.Source.Snapshot = "exact-proof-third"
+	f.applyImport(f.previewImport(next), "exact-proof-latest")
 	path := f.importPath() + "s/" + first.Document.Source.Key + "/history/"
 	expect(t, f.call("GET", path+"2", f.admin, "", nil), http.StatusOK)
-	// Leave the genuine second-revision proof, but lose the corresponding
-	// history and roll back the apparent current pointer.
+	// Leave only the genuine third-revision proof, but lose both later
+	// history rows and roll back the apparent current pointer.
 	conn, err := f.store.DB().Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -859,7 +861,10 @@ func TestMapImportExactReadDoesNotHideLostHistoryWithRetainedProof(t *testing.T)
 		WHERE project_id=?1 AND source_key=?2`, f.project, first.Document.Source.Key)
 	var deleted int64
 	if damageErr == nil {
-		result, err := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=2`, f.project, first.Document.Source.Key)
+		_, damageErr = conn.ExecContext(t.Context(), `DELETE FROM project_map_import_source_proofs WHERE project_id=? AND source_key=? AND revision=2`, f.project, first.Document.Source.Key)
+	}
+	if damageErr == nil {
+		result, err := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision IN (2,3)`, f.project, first.Document.Source.Key)
 		if err == nil {
 			deleted, err = result.RowsAffected()
 		}
@@ -867,12 +872,13 @@ func TestMapImportExactReadDoesNotHideLostHistoryWithRetainedProof(t *testing.T)
 	}
 	_, restoreErr := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=ON`)
 	closeErr := conn.Close()
-	if damageErr != nil || restoreErr != nil || closeErr != nil || deleted != 1 {
+	if damageErr != nil || restoreErr != nil || closeErr != nil || deleted != 2 {
 		t.Fatal("damage fixture and restore foreign-key enforcement", damageErr, restoreErr, closeErr, deleted)
 	}
 	expect(t, f.call("GET", path+"1", f.admin, "", nil), http.StatusOK)
 	expect(t, f.call("GET", path+"2", f.admin, "", nil), http.StatusServiceUnavailable)
-	expect(t, f.call("GET", path+"3", f.admin, "", nil), http.StatusNotFound)
+	expect(t, f.call("GET", path+"3", f.admin, "", nil), http.StatusServiceUnavailable)
+	expect(t, f.call("GET", path+"4", f.admin, "", nil), http.StatusNotFound)
 }
 
 func TestMapImportHistoryRefusesAttributionThatDiffersFromProof(t *testing.T) {
@@ -1313,5 +1319,69 @@ func TestMapV9RefusesMissingPredecessorOfImportWrittenRevision(t *testing.T) {
 	}
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal("restored real predecessor did not migrate", err)
+	}
+}
+
+func TestMapImportHistoryRejectsProofForDifferentSourceRevision(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	first := f.previewImport(doc)
+	f.applyImport(first, "import-history-proof-first")
+	second := first.Document
+	second.Source.Snapshot = "a second source revision"
+	f.applyImport(f.previewImport(second), "import-history-proof-second")
+	path := f.importPath() + "s/" + doc.Source.Key + "/history"
+	expect(t, f.call("GET", path, f.admin, "", nil), http.StatusOK)
+	db := f.store.DB()
+	// The selected proof still matches the retained bytes and attribution;
+	// only the sealed record's own revision belongs to another row.
+	if _, err := db.Exec(`UPDATE project_map_import_history AS target SET
+		(record_json,actor_id,worker_id,created_at)=(
+			SELECT record_json,actor_id,worker_id,created_at FROM project_map_import_history
+			WHERE project_id=target.project_id AND source_key=target.source_key AND revision=2)
+		WHERE project_id=? AND source_key=? AND revision=1`, f.project, doc.Source.Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE project_map_import_source_proofs AS target SET record_sha256=(
+		SELECT record_sha256 FROM project_map_import_source_proofs
+		WHERE project_id=target.project_id AND source_key=target.source_key AND revision=2)
+		WHERE project_id=? AND source_key=? AND revision=1`, f.project, doc.Source.Key); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, f.call("GET", path, f.admin, "", nil), http.StatusServiceUnavailable)
+	expect(t, f.call("GET", path+"/1", f.admin, "", nil), http.StatusServiceUnavailable)
+}
+
+func TestMapV9ProofLayoutAgreesAtStartupAndSnapshot(t *testing.T) {
+	f := setup(t)
+	db := f.store.DB()
+	if _, err := db.Exec(`DROP TABLE project_map_import_source_proofs`); err != nil {
+		t.Fatal(err)
+	}
+	ddl := strings.Replace(projectmap.ImportSourceProofSchemaSQL(), " project_id TEXT", "  project_id     TEXT", 1)
+	if _, err := db.Exec(ddl); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("equivalent proof layout refused at startup", err)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("equivalent proof layout refused in snapshot", err)
+	}
+	if _, err := db.Exec(`DROP TABLE project_map_import_source_proofs`); err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(ddl, "CHECK(length(record_sha256)=64)", "CHECK(length(record_sha256)>=64)", 1)
+	if changed == ddl {
+		t.Fatal("fixture did not change proof contract")
+	}
+	if _, err := db.Exec(changed); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("startup accepted noncanonical proof layout")
+	}
+	if err := f.validate(); err == nil {
+		t.Fatal("snapshot accepted noncanonical proof layout")
 	}
 }

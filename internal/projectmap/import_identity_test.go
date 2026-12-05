@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -932,6 +933,10 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := f.validate(); err != nil {
+		t.Fatal("snapshot refused authentic v2 history without later proof tables", err)
+	}
+
+	if err := f.validate(); err != nil {
 		t.Fatal("v2 snapshot invalid", err)
 	}
 	before := f.importState()
@@ -1123,5 +1128,34 @@ func TestEditorialMigrationKeepsUnrelatedMalformedArchiveLocal(t *testing.T) {
 	expect(t, f.call("GET", f.base()+"/"+badID, f.token, "", nil), 503)
 	if err := f.validate(); err == nil {
 		t.Fatal("backup accepted damaged retained JSON")
+	}
+}
+
+func TestMapV7CannotStampIncompatibleSectionTable(t *testing.T) {
+	f := setupWithMapSchema(t, func(ctx context.Context, s *core.Store) error {
+		return s.EnsureSchema(ctx, "project_map", preSectionMigrations...)
+	})
+	db := f.store.DB()
+	for _, ddl := range []string{
+		projectmap.ImportIdentitySchemaSQL(), projectmap.ImportApprovalSchemaSQL(),
+		projectmap.ImportMembershipSchemaSQL(), projectmap.ImportApprovalHistorySchemaSQL(),
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`UPDATE metadata SET value='7' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	var failure *core.Error
+	if err := projectmap.EnsureSchema(t.Context(), f.store); !errors.As(err, &failure) ||
+		failure.Code != "schema_invalid" || !strings.Contains(failure.Message, "section table") {
+		t.Fatalf("migration did not reject the old two-kind table: %v", err)
+	}
+	var version, proofTables int
+	if err := db.QueryRow(`SELECT CAST(value AS INTEGER),
+		(SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_source_proofs')
+		FROM metadata WHERE key='schema:project_map'`).Scan(&version, &proofTables); err != nil || version != 7 || proofTables != 0 {
+		t.Fatalf("invalid predecessor was changed: version=%d proof tables=%d err=%v", version, proofTables, err)
 	}
 }

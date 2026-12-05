@@ -632,7 +632,7 @@ func TestPresentationWorkerOrderControlsWorkerPagesAndPreservesLegacyCursor(t *t
 	legacyCursor := f.store.Cursor(scope, "workers", legacyIDs[0])
 	w := f.call("PUT", f.base(), f.admin, "display-pins", map[string]any{
 		"expected_revision": 0,
-		"presentation":      map[string]any{"name": "one", "worker_order": []string{legacyIDs[2], legacyIDs[1]}},
+		"presentation":      map[string]any{"name": "one", "worker_order": []string{zulu, f.worker}},
 	})
 	expect(t, w, 200)
 	readPage := func(cursor string, want string, more bool) string {
@@ -654,9 +654,9 @@ func TestPresentationWorkerOrderControlsWorkerPagesAndPreservesLegacyCursor(t *t
 		}
 		return page.Cursor
 	}
-	cursor := readPage("", legacyIDs[2], true)
-	cursor = readPage(cursor, legacyIDs[1], true)
-	readPage(cursor, legacyIDs[0], false)
+	cursor := readPage("", zulu, true)
+	cursor = readPage(cursor, f.worker, true)
+	readPage(cursor, alpha, false)
 	legacyCursor = readPage(legacyCursor, legacyIDs[1], true)
 	readPage(legacyCursor, legacyIDs[2], false)
 	expect(t, f.replace("display-clear", 1, "one"), 200)
@@ -759,5 +759,16 @@ func TestDefaultWorkerIndexMigratesFromPresentationV1(t *testing.T) {
 	decode(t, response, &page)
 	if len(page.Items) != 3 || page.Items[0].Name != "Alpha" || page.Items[1].Name != "worker" || page.Items[2].Name != "Zulu" {
 		t.Fatalf("default worker order with no saved presentation: %+v", page.Items)
+	}
+}
+
+func TestPresentationSnapshotRefusesUnknownSchemaBeforeLookingUpWorkerIndex(t *testing.T) {
+	f := setup(t)
+	if _, err := f.store.DB().Exec(`DROP INDEX workers_project_display_name; UPDATE metadata
+		SET value='3' WHERE key='schema:project_presentation'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err == nil {
+		t.Fatal("snapshot accepted an unrecognized presentation layout")
 	}
 }

@@ -278,6 +278,16 @@ func requireNewNoOpImportReceipt(t *testing.T, f *fixture, before, after map[str
 	if len(afterReceipts) != len(beforeReceipts)+1 || !reflect.DeepEqual(beforeReceipts, afterReceipts[:len(beforeReceipts)]) {
 		t.Fatal("a new-key no-op should append exactly one receipt")
 	}
+	var raw string
+	if err := f.store.DB().QueryRow(`SELECT response_json FROM receipts
+		WHERE project_id=? AND operation='map.import.apply' AND target=? AND key=?`,
+		f.project, preview.Document.Source.Key, key).Scan(&raw); err != nil {
+		t.Fatal("the no-op did not persist the addressed receipt", err)
+	}
+	var retained projectmap.ImportReceipt
+	if err := json.Unmarshal([]byte(raw), &retained); err != nil || !reflect.DeepEqual(retained, noOp) {
+		t.Fatal("the addressed receipt did not retain the no-op result", err)
+	}
 	if replay := f.applyImport(preview, key); !reflect.DeepEqual(replay, noOp) {
 		t.Fatal("a same-key replay did not return the original receipt")
 	}

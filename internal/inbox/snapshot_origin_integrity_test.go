@@ -831,6 +831,14 @@ func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) 
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
 		t.Fatal("snapshot accepted an assignment moved after its later unassignment")
 	}
+	// A worker self-transfer suppresses the old owner's unassignment notice.
+	// Check the reversal is still refused when recipients share no event row.
+	if _, err := db.Exec(`DELETE FROM events WHERE project_id=? AND resource_id=? AND revision=2 AND event_type='job.unassigned'`, f.a, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted reversed assignment revisions across recipients")
+	}
 	if _, err := db.Exec(`UPDATE events SET sequence=? WHERE sequence=?`, seq, late); err != nil {
 		t.Fatal(err)
 	}
@@ -985,6 +993,11 @@ func TestInboxSnapshotRejectsIncompatibleWorkerHandlingHistory(t *testing.T) {
 			}
 			if _, err := db.Exec(tc.alter, f.a, id); err != nil {
 				t.Fatal(err)
+			}
+			if tc.name == "same revision" {
+				if _, err := db.Exec(`UPDATE inbox_recipient_state SET revision=2 WHERE project_id=? AND message_id=?`, f.a, id); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
 				t.Fatal("snapshot accepted an impossible retained handling pair")
