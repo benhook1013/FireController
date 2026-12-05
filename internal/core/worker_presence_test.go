@@ -1098,3 +1098,36 @@ func TestWorkerPresenceReclaimsCanceledKeyAtPrincipalCapacity(t *testing.T) {
 		t.Fatal("live contact keys exceeded the principal's limit")
 	}
 }
+
+type cancelOnSecondPresenceObservation struct {
+	context.Context
+	cancel context.CancelFunc
+	read   int
+}
+
+func (c *cancelOnSecondPresenceObservation) Err() error {
+	c.read++
+	if c.read == 2 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestWorkerPresenceResamplesLifetimeThatEndsBetweenScans(t *testing.T) {
+	s, _ := workerPresenceFixture(t)
+	now := time.Now()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	lifetime := &cancelOnSecondPresenceObservation{Context: ctx, cancel: cancel}
+	key := workerContactKey{project: "project", worker: presenceID(1), principal: "principal", client: "fixture"}
+	entry := &workerContactEntry{lastSeen: now.Add(-workerContactRetention - time.Second), attached: 1}
+	reg := &workerContactRegistration{key: key, entry: entry, lifetime: lifetime, stop: func() bool { return true }}
+	s.workerContact.mu.Lock()
+	s.workerContact.entries[key], s.workerContact.registrations[reg] = entry, struct{}{}
+	s.workerContact.principals[key.principal]++
+	s.workerContact.mu.Unlock()
+	v, err := s.sampleWorkerPresence("project", []string{presenceID(1)})
+	if err != nil || len(v.Items) != 1 || v.Items[0].Attached || v.Items[0].LastSeenAt != nil || lifetime.read < 3 {
+		t.Fatalf("presence did not retry with one stable lifetime state: %+v err=%v reads=%d", v, err, lifetime.read)
+	}
+}

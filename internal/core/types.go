@@ -11,20 +11,20 @@ import (
 )
 
 type Scope struct {
-	connector        bool
-	activeAutomation bool
-	PrincipalID      string
-	ProjectID        string
-	WorkerID         string
-	tokenHash        string
-	instanceID       string
-	admin            bool
-	readOnly         bool
-	expiresAt        time.Time
-	sessionProject   string
-	sessionManage    bool
-	clientSession    string
-	workerContact    *workerContactRegistration
+	connector      bool
+	automation     *automationBinding
+	PrincipalID    string
+	ProjectID      string
+	WorkerID       string
+	tokenHash      string
+	instanceID     string
+	admin          bool
+	readOnly       bool
+	expiresAt      time.Time
+	sessionProject string
+	sessionManage  bool
+	clientSession  string
+	workerContact  *workerContactRegistration
 }
 
 type Mutation struct {

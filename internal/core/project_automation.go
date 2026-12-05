@@ -6,6 +6,8 @@ import (
 	"errors"
 )
 
+type automationBinding struct{ project, worker, credential string }
+
 // AuthenticatedCredentialID identifies the exact current credential behind an
 // authenticated scope without exposing its token or hash. It grants no access.
 func (s *Store) AuthenticatedCredentialID(ctx context.Context, tx *sql.Tx, scope Scope) (string, error) {
@@ -42,7 +44,7 @@ func (s *Store) ProjectAutomationScope(ctx context.Context, tx *sql.Tx, project,
 	if err != nil {
 		return Scope{}, storageError(err)
 	}
-	scope := Scope{ProjectID: project, PrincipalID: principal, WorkerID: worker, tokenHash: hash, instanceID: s.instanceID, activeAutomation: true}
+	scope := Scope{ProjectID: project, PrincipalID: principal, WorkerID: worker, tokenHash: hash, instanceID: s.instanceID, automation: &automationBinding{project, worker, credential}}
 	if err := s.authorize(ctx, tx, scope, "write"); err != nil {
 		return Scope{}, err
 	}

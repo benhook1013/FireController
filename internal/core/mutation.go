@@ -79,16 +79,16 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	}
 	stage = "apply"
 	value, err := fn(ctx, tx)
-	if ctx.Err() != nil {
-		return nil, normalize(ctx.Err())
+	if deadlineErr := mutationDeadlineError(ctx, time.Now()); deadlineErr != nil {
+		return nil, normalize(deadlineErr)
 	}
 	if err != nil {
 		return nil, normalize(err)
 	}
 	stage = "encode_receipt"
 	encoded, err := json.Marshal(value)
-	if ctx.Err() != nil {
-		return nil, normalize(ctx.Err())
+	if deadlineErr := mutationDeadlineError(ctx, time.Now()); deadlineErr != nil {
+		return nil, normalize(deadlineErr)
 	}
 	if err != nil {
 		return nil, Fail("internal_error", "The mutation receipt could not be encoded.", 500)

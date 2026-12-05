@@ -221,3 +221,29 @@ func TestProjectAutomationScopeReauthorizesAtNormalStoreBoundaries(t *testing.T)
 		}
 	}
 }
+
+func TestProjectAutomationBindingRemainsExactWithOtherCurrentGrants(t *testing.T) {
+	s, _ := automationFixture(t)
+	if _, err := s.DB().ExecContext(t.Context(), `INSERT INTO grants(credential_id,project_id,can_read,can_write,can_manage) VALUES('credential','foreign',1,1,0);
+		INSERT INTO workers VALUES('project','another-worker','Another worker')`); err != nil {
+		t.Fatal(err)
+	}
+	tx := automationTx(t, s)
+	scope, err := s.ProjectAutomationScope(t.Context(), tx, "project", "principal", "worker", "credential")
+	_ = tx.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, choice := range []struct{ project, worker string }{{"foreign", "foreign-worker"}, {"project", "another-worker"}} {
+		selected := scope
+		selected.ProjectID, selected.WorkerID = choice.project, choice.worker
+		err := s.Read(t.Context(), selected, func(context.Context, *sql.Tx) error {
+			t.Fatal("automation read did not retain its exact original identity")
+			return nil
+		})
+		browserCoreCode(t, err, "forbidden")
+	}
+	if err := s.Read(t.Context(), scope, func(context.Context, *sql.Tx) error { return nil }); err != nil {
+		t.Fatal("original binding should remain usable", err)
+	}
+}
