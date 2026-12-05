@@ -18,6 +18,12 @@ const (
 )
 
 type workerContactKey struct{ project, worker, principal, client string }
+type workerContactSubject struct{ project, worker string }
+
+func (key workerContactKey) subject() workerContactSubject {
+	return workerContactSubject{key.project, key.worker}
+}
+
 type workerContactEntry struct {
 	lastSeen time.Time
 	attached int
@@ -35,6 +41,7 @@ type workerContactState struct {
 	since                  time.Time
 	entries                map[workerContactKey]*workerContactEntry
 	entriesByPrincipal     map[string]map[workerContactKey]struct{}
+	entriesByWorker        map[workerContactSubject]map[workerContactKey]struct{}
 	registrations          map[*workerContactRegistration]struct{}
 	principalRegistrations map[string]map[*workerContactRegistration]struct{}
 	cleanupSlots           chan struct{}
@@ -42,7 +49,7 @@ type workerContactState struct {
 }
 
 func newWorkerContactState(now time.Time) workerContactState {
-	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), entriesByPrincipal: make(map[string]map[workerContactKey]struct{}), registrations: make(map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]map[*workerContactRegistration]struct{}), cleanupSlots: make(chan struct{}, workerContactRegistrationLimit)}
+	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), entriesByPrincipal: make(map[string]map[workerContactKey]struct{}), entriesByWorker: make(map[workerContactSubject]map[workerContactKey]struct{}), registrations: make(map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]map[*workerContactRegistration]struct{}), cleanupSlots: make(chan struct{}, workerContactRegistrationLimit)}
 }
 
 func validClientSession(value string) bool {
@@ -70,6 +77,12 @@ func (p *workerContactState) remove(key workerContactKey) {
 	if len(keys) == 0 {
 		delete(p.entriesByPrincipal, key.principal)
 	}
+	subject := key.subject()
+	keys = p.entriesByWorker[subject]
+	delete(keys, key)
+	if len(keys) == 0 {
+		delete(p.entriesByWorker, subject)
+	}
 }
 
 func (p *workerContactState) insert(key workerContactKey, entry *workerContactEntry) {
@@ -78,6 +91,13 @@ func (p *workerContactState) insert(key workerContactKey, entry *workerContactEn
 	if keys == nil {
 		keys = make(map[workerContactKey]struct{})
 		p.entriesByPrincipal[key.principal] = keys
+	}
+	keys[key] = struct{}{}
+	subject := key.subject()
+	keys = p.entriesByWorker[subject]
+	if keys == nil {
+		keys = make(map[workerContactKey]struct{})
+		p.entriesByWorker[subject] = keys
 	}
 	keys[key] = struct{}{}
 }
@@ -185,8 +205,8 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 			// project/worker timestamp remains covered after reclamation.
 			covered := oldest.project == key.project && oldest.worker == key.worker && !now.Before(candidate.lastSeen)
 			if !covered {
-				for existing, retained := range p.entries {
-					if existing != oldest && existing.project == oldest.project && existing.worker == oldest.worker && !retained.lastSeen.Before(candidate.lastSeen) {
+				for existing := range p.entriesByWorker[oldest.subject()] {
+					if retained := p.entries[existing]; existing != oldest && retained != nil && !retained.lastSeen.Before(candidate.lastSeen) {
 						covered = true
 						break
 					}
@@ -302,6 +322,7 @@ func (s *Store) closeWorkerContact() {
 	clear(p.principalRegistrations)
 	clear(p.entries)
 	clear(p.entriesByPrincipal)
+	clear(p.entriesByWorker)
 }
 
 type WorkerPresenceItem struct {

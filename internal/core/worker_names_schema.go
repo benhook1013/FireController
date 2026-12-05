@@ -39,6 +39,22 @@ func ValidateWorkerSchemaV6(ctx context.Context, q interface {
 	if !valid {
 		return Fail("schema_invalid", "The worker schema layout is invalid.", 500)
 	}
+	var hasRetirements bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_retirements')`).Scan(&hasRetirements); err != nil {
+		return storageError(err)
+	}
+	query := `SELECT EXISTS(SELECT 1 FROM workers w`
+	if hasRetirements {
+		query += ` WHERE NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)`
+	}
+	query += ` GROUP BY w.project_id,w.name HAVING count(*)>1)`
+	var duplicate bool
+	if err := q.QueryRowContext(ctx, query).Scan(&duplicate); err != nil {
+		return storageError(err)
+	}
+	if duplicate {
+		return Fail("schema_invalid", "Active worker names are not unique within a project.", 500)
+	}
 	return nil
 }
 

@@ -126,7 +126,7 @@ func TestMessageStreamPresenceFollowsHTTPConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := streamServer(t, f, t.Context())
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	url := server.URL + "/api/v1/projects/" + project + "/message-events/stream?cursor=" + url.QueryEscape(cursor)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -153,6 +153,13 @@ func TestMessageStreamPresenceFollowsHTTPConnection(t *testing.T) {
 	if !readAttached() {
 		t.Fatal("the authentication context ended presence for a live HTTP stream")
 	}
+	// The request is still open after the entire bounded authentication window.
+	// It must stay attached even if authentication cleanup were deferred.
+	time.Sleep(2*time.Second + 50*time.Millisecond)
+	if !readAttached() {
+		t.Fatal("presence used the authentication deadline instead of the connection lifetime")
+	}
+
 	cancel()
 	if err := response.Body.Close(); err != nil {
 		t.Fatal(err)

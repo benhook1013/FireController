@@ -34,6 +34,15 @@ func TestPublicationRejectsForeignHandleAfterCanonicalStartup(t *testing.T) {
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "publication_slug_conflict") || strings.Contains(w.Body.String(), f.other) {
 		t.Fatal("foreign handle did not give an opaque conflict", w.Code)
 	}
+	const reservedID = "foreign-opaque-id"
+	if _, err := f.store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)`, reservedID, "Foreign", 9001, "owner/foreign"); err != nil {
+		t.Fatal(err)
+	}
+	manifest.Slug = reservedID
+	w = f.apply(t, Approved{0, true, manifest}, "colliding-opaque-id")
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "publication_slug_conflict") || strings.Contains(w.Body.String(), reservedID) {
+		t.Fatal("foreign project ID did not give an opaque conflict", w.Code)
+	}
 	manifest.Slug = "unique-public"
 	w = f.apply(t, Approved{0, true, manifest}, "unique-publication")
 	if w.Code != http.StatusOK {

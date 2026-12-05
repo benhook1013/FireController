@@ -151,6 +151,9 @@ func TestSchemaMigrationParentCancellationReleasesAdmission(t *testing.T) {
 				if s.writer.Stats().WaitCount <= initialWaitCount || ctx.Err() != nil {
 					t.Fatal("migration did not reach the writer connection wait before parent termination")
 				}
+				if len(s.admission) != cap(s.admission) {
+					t.Fatal("migration released admission while waiting for the writer")
+				}
 				if deadline {
 					time.Sleep(49 * time.Millisecond)
 					synctest.Wait()

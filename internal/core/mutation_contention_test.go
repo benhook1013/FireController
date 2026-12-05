@@ -217,6 +217,7 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 					}
 				}
 				if stop == "deadline-after-admission" {
+					synctest.Wait() // both independent deadline timers have had a chance to run
 					var observation *mutationOverload
 					if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "deadline" || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
 						t.Fatal("parent deadline was not observed in apply", err)

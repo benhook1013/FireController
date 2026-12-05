@@ -925,3 +925,22 @@ func TestWorkerRetirementBackupRefusesObsoleteUniqueV6NameIndex(t *testing.T) {
 	_, err := Inspect(t.Context(), bundle.Path)
 	backupCode(t, err, "backup_invalid")
 }
+
+func TestWorkerRetirementBackupAllowsRetiredNameReuseButRejectsTwoActiveWorkers(t *testing.T) {
+	_, retired, bundle := retirementBackup(t)
+	mutateBundleSQL(t, bundle.Path, `INSERT INTO workers(project_id,id,name)
+		SELECT project_id,'worker-name-reused',name FROM workers WHERE id='`+retired+`'`)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal("same name with one retired identity refused", err)
+	}
+	accepted := filepath.Join(t.TempDir(), "accepted-inactive")
+	if _, err := Restore(t.Context(), bundle.Path, accepted); err != nil {
+		t.Fatal("retired name reuse did not restore", err)
+	}
+	mutateBundleSQL(t, bundle.Path, `DELETE FROM worker_retirements WHERE worker_id='`+retired+`'`)
+	_, err := Inspect(t.Context(), bundle.Path)
+	backupCode(t, err, "backup_invalid")
+	refused := filepath.Join(t.TempDir(), "refused-inactive")
+	_, err = Restore(t.Context(), bundle.Path, refused)
+	backupCode(t, err, "backup_invalid")
+}

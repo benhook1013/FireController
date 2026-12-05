@@ -442,6 +442,16 @@ func TestWorkerPresenceCompletedClientChurnPreservesLatestContact(t *testing.T) 
 	if len(s.workerContact.entries) != workerContactPrincipalLimit || len(s.workerContact.entriesByPrincipal[reader.PrincipalID]) != workerContactPrincipalLimit {
 		t.Fatal("completed CLI key churn exceeded the principal budget")
 	}
+	subject := workerContactSubject{"project", presenceID(1)}
+	if bucket := s.workerContact.entriesByWorker[subject]; len(bucket) != workerContactPrincipalLimit {
+		t.Fatal("worker coverage index did not remove evicted keys")
+	} else {
+		for key := range bucket {
+			if s.workerContact.entries[key] == nil || key.subject() != subject {
+				t.Fatal("worker coverage index retained a stale or unrelated key")
+			}
+		}
+	}
 	if before != presenceDurableHash(t, s) {
 		t.Fatal("completed CLI key churn changed durable state")
 	}
