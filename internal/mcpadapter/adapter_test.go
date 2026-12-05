@@ -641,6 +641,7 @@ var managementDiscoveryContract = map[string]struct{ write, destructive, externa
 	"publication_unpublish":             {true, true, false},
 	"review_attempt_settle":             {true, true, false},
 	"review_hosted_recover":             {true, true, false},
+	"review_hosted_release":             {true, true, false},
 	"review_external_hosted_settle":     {true, true, false},
 	"review_execution_configure":        {true, true, false},
 	"review_import_apply":               {true, true, false},

@@ -297,6 +297,8 @@ func agentReviewOperationDiagnostic(channel, state, reason string) *ReviewOperat
 		return &ReviewOperationDiagnostic{"Preparation held because the PR no longer matches the requested open comparison. This terminal operation will not silently follow a newer head.", "Read current queue/source facts. If the review remains authorized, qualify the current open head, respect any known cooldown, then submit one fresh review_request with a new key and current configuration revision. The old key replays this hold; queued-only pause/resume cannot reopen or rebind it. A new request rechecks provider limits and does not transfer the old timer. Configured PR queue order is unchanged."}
 	case "external_hosted_pending":
 		return externalHostedPendingDiagnostic()
+	case "hosted_capture_needs_attention":
+		return &ReviewOperationDiagnostic{"A finished Hosted review of this PR could not be imported (an operation ended failed / hosted_finished_incomplete). Its findings are unread, so the PR's Hosted lane is held on every head until an agent decides.", "List this PR's Hosted operations with review_operations_list status all and read the failed / hosted_finished_incomplete one. If it shows a hosted_recovery_target, recover it with review_hosted_recover (CLI reviews hosted-recover) and adjudicate its findings like any other result. Only if it cannot be read, release the hold with review_hosted_release (CLI reviews hosted-release) and a reason. Do not request another review to clear the hold."}
 	case "routed_findings_pending":
 		return &ReviewOperationDiagnostic{
 			"Incoming routed findings were still open on this PR when the review stopped before dispatch.",

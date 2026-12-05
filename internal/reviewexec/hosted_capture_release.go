@@ -55,7 +55,7 @@ const hostedTerminalAttemptStates = `('completed','failed','held','cancelled','r
 // Every capture of a finished attempt whose last transition is older than
 // HostedCaptureRetention, except while a Hosted continuation from it has not
 // yet started its child. Running and uncertain attempts are never selected.
-const releasableHostedCaptures = `SELECT attempt_id,capture_sha256 FROM (
+var releasableHostedCaptures = `SELECT attempt_id,capture_sha256 FROM (
 SELECT o.attempt_id,o.capture_sha256 FROM review_hosted_observations o
 JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.state='completed'
 JOIN review_execution_evidence e ON e.attempt_id=o.attempt_id
@@ -69,6 +69,7 @@ SELECT o.attempt_id,o.capture_sha256 FROM review_hosted_observations o
 JOIN review_execution_attempts a ON a.id=o.attempt_id AND a.state IN ` + hostedTerminalAttemptStates + `
 WHERE (SELECT max(julianday(t.created_at)) FROM review_execution_transitions t WHERE t.attempt_id=o.attempt_id)<julianday(?)
 AND NOT EXISTS(SELECT 1 FROM review_hosted_continuations c WHERE c.root_attempt=o.attempt_id AND c.child_operation IS NULL)
+AND NOT EXISTS(SELECT 1 FROM review_operations u WHERE u.id=o.operation_id AND ` + hostedUnreadUndecidedFor("u") + ` AND NOT ` + hostedPullClosedFor("u") + `)
 ) x WHERE NOT EXISTS(SELECT 1 FROM review_hosted_capture_releases r WHERE r.attempt_id=x.attempt_id AND r.capture_sha256=x.capture_sha256)
 ORDER BY attempt_id,capture_sha256 LIMIT ?`
 

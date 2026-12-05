@@ -136,6 +136,9 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err := cliCaptureReleaseSchema(ctx, store); err != nil {
 		return err
 	}
+	if err := hostedUnreadReleaseSchema(ctx, store); err != nil {
+		return err
+	}
 	return hostedObservationPruneSchema(ctx, store)
 }
 

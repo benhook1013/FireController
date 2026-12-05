@@ -59,6 +59,10 @@ func startReviewWorkers(ctx context.Context, execution *reviewexec.Engine, drive
 		cancel()
 		return nil, err
 	}
+	// Every start (each deploy) rereads unread Hosted reviews from their
+	// retained captures, so a decoder repair clears their lane holds without
+	// an agent. Best effort: a review that still cannot be read stays held.
+	go execution.RecoverUnreadHosted(workerCtx, diagnostics)
 	type worker struct {
 		done             <-chan error
 		recoveryObserver bool

@@ -38,6 +38,12 @@ func ownerManagementHelp(operation string) (operationHelpResponse, bool) {
 		out.Required = []string{"ATTEMPT_ID", "--file (owner-private absolute JSON path)", "--key KEY"}
 		out.Semantics = []string{"Project writer. Recover the original result from a retained Hosted capture after an audited incomplete release. Read reviews operation OPERATION_ID and save its hosted_recovery_target as the request JSON. The server validates the retained capture and current ownership. No new provider request or automatic round credit. Retain the same key and inputs after an unknown outcome."}
 		out.Documentation = "docs/review-execution.md#explicit-recovery-of-a-released-hosted-result"
+	case "reviews hosted-release":
+		out.Usage += " ATTEMPT_ID --file RELEASE_JSON --key KEY"
+		out.Required = []string{"ATTEMPT_ID", "--file (owner-private absolute JSON path)", "--key KEY"}
+		out.FileExample = map[string]any{"expected_revision": 7, "operation_id": "review_operation_00000000000000000000000000000000", "reason": "The capture cannot be decoded and the PR was reworked; findings will come from the next Hosted review."}
+		out.Semantics = []string{"Project writer. Release the lane hold of a finished Hosted review that could not be imported (failed / hosted_finished_incomplete), without recovering it. Recover it with reviews hosted-recover instead whenever operation read shows a hosted_recovery_target that decodes. Use the attempt revision as expected_revision. The reason is kept; the findings stay unread. Retain the same key and inputs after an unknown outcome."}
+		out.Documentation = "docs/review-execution.md#unread-hosted-reviews-hold-their-lane"
 	case "workers retirement", "workers retire":
 		out.Usage += " WORKER_ID"
 		out.Required = []string{"WORKER_ID"}

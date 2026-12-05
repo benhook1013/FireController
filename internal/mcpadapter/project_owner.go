@@ -21,6 +21,7 @@ type ownerManagementInvocation struct {
 	execution     client.ConfigureReviewExecutionRequest
 	settlement    client.SettleReviewAttemptRequest
 	recovery      client.RecoverHostedReviewRequest
+	unreadRelease client.ReleaseUnreadHostedRequest
 	worker        client.CreateWorkerRequest
 	grant         client.GrantProjectCredentialRequest
 	update        client.UpdateProjectCredentialRequest
@@ -29,7 +30,7 @@ type ownerManagementInvocation struct {
 
 func ownerManagementTool(name string) bool {
 	switch name {
-	case "review_operation_control", "review_policy_read", "review_policy_configure", "review_execution_configure", "review_attempt_settle", "review_hosted_recover", "worker_create", "worker_retirement_read", "worker_retire", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_list", "project_create", "project_archive", "project_restore", "project_delete", "project_credentials_list", "project_credential_add", "project_credential_label", "worker_restore", "worker_wake_location_clear":
+	case "review_operation_control", "review_policy_read", "review_policy_configure", "review_execution_configure", "review_attempt_settle", "review_hosted_recover", "review_hosted_release", "worker_create", "worker_retirement_read", "worker_retire", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_list", "project_create", "project_archive", "project_restore", "project_delete", "project_credentials_list", "project_credential_add", "project_credential_label", "worker_restore", "worker_wake_location_clear":
 		return true
 	}
 	return false
@@ -139,7 +140,7 @@ func ownerManagementArguments(name string, raw json.RawMessage) (arguments, erro
 	switch name {
 	case "review_operation_control":
 		idField = "operation_id"
-	case "review_attempt_settle", "review_hosted_recover":
+	case "review_attempt_settle", "review_hosted_recover", "review_hosted_release":
 		idField = "attempt_id"
 	case "worker_retire", "worker_restore":
 		idField = "worker_id"
@@ -167,6 +168,8 @@ func ownerManagementArguments(name string, raw json.RawMessage) (arguments, erro
 		valid = ownerDecode(body, &in.settlement, "expected_revision", "expected_repository_id", "expected_head_sha", "expected_external_id", "external_action_stopped", "reason", "evidence_reference") && client.ValidateSettleReviewAttempt(in.id, in.settlement) == nil
 	case "review_hosted_recover":
 		valid = ownerDecode(body, &in.recovery, "expected_revision", "operation_id", "capability_id", "repository_id", "head_sha", "external_id", "capture_sha256") && client.ValidateRecoverHostedReview(in.id, in.recovery) == nil
+	case "review_hosted_release":
+		valid = ownerDecode(body, &in.unreadRelease, "expected_revision", "operation_id", "reason") && client.ValidateReleaseUnreadHosted(in.id, in.unreadRelease) == nil
 	case "worker_create":
 		valid = ownerDecode(body, &in.worker, "name") && client.ValidateCreateWorker(in.worker) == nil
 	case "project_credential_grant":
@@ -247,6 +250,8 @@ func executeOwnerManagement(ctx context.Context, c *client.Client, in *ownerMana
 		return c.SettleReviewAttempt(ctx, in.key, in.id, in.settlement)
 	case "review_hosted_recover":
 		return c.RecoverHostedReview(ctx, in.key, in.id, in.recovery)
+	case "review_hosted_release":
+		return c.ReleaseUnreadHosted(ctx, in.key, in.id, in.unreadRelease)
 	case "worker_retirement_read":
 		return c.WorkerRetirement(ctx, in.id)
 	case "worker_retire":
@@ -295,6 +300,7 @@ func ownerManagementDefinitions() []definition {
 	digest := text(64)
 	digest["pattern"] = "^[a-f0-9]{64}$"
 	add("review_hosted_recover", "Project writer: recover an original Hosted result from the unchanged capture of an audited incomplete release. Read review_operation_read and use its attempt_id and hosted_recovery_target. This uses retained evidence and starts no provider work. Use the original key after an unknown outcome.", map[string]any{"idempotency_key": key, "attempt_id": text(128), "expected_revision": integer(3, math.MaxInt64-1), "operation_id": operationID, "capability_id": text(128), "repository_id": integer(1, math.MaxInt64), "head_sha": sha, "external_id": text(128), "capture_sha256": digest}, "idempotency_key", "attempt_id", "expected_revision", "operation_id", "capability_id", "repository_id", "head_sha", "external_id", "capture_sha256")
+	add("review_hosted_release", "Project writer: release the Hosted lane hold of a finished Hosted review that could not be imported (failed / hosted_finished_incomplete) without recovering it. Prefer review_hosted_recover whenever review_operation_read shows a hosted_recovery_target that decodes. Use the operation's attempt_id and the attempt revision as expected_revision, with a reason that is kept. The findings stay unread; no provider work. Use the original key after an unknown outcome.", map[string]any{"idempotency_key": key, "attempt_id": text(128), "expected_revision": integer(3, math.MaxInt64-1), "operation_id": operationID, "reason": text(1024)}, "idempotency_key", "attempt_id", "expected_revision", "operation_id", "reason")
 	add("worker_retirement_read", "Read a worker retirement preview: unfinished assigned jobs, pending direct/assigned-job notes and unacknowledged messages, with total counts and up to 20 IDs each. Reassign/finish jobs, reassign/resolve notes and explicitly acknowledge messages first; no automatic changes. Preview is not a reservation.", map[string]any{"worker_id": text(128)}, "worker_id")
 	add("worker_retire", "Project writer: retire one worker after atomic unfinished-job, pending-note and unacknowledged-message checks. One-way, preserves historical references; never reassigns work, acknowledges messages, deletes credentials or changes acting identity. Use retirement preview first. Exact-key replay is retained; no automatic mutation retry.", map[string]any{"worker_id": text(128), "idempotency_key": key}, "worker_id", "idempotency_key")
 	add("worker_create", "Project writer: create one named worker in this bound project. Returns its ID; does not switch the acting worker, create credentials or start an agent.", map[string]any{"idempotency_key": key, "name": text(200)}, "idempotency_key", "name")

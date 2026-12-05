@@ -124,3 +124,42 @@ func cliAttemptRevision(t *testing.T, f *cliEvidenceFixture, attemptID string) i
 	}
 	return revision
 }
+
+// An undecided unread Hosted review keeps its capture past the retention period
+// while its PR is open, so an agent can still recover it. A decision, or the
+// PR closing, lets the ordinary rule release it.
+func TestPruneHostedCapturesKeepsUndecidedUnreadReview(t *testing.T) {
+	f, captures, attempt, complete := hostedRetainFixture(t, false)
+	pending := hostedRetainClone(t, complete)
+	pending.Snapshot.Reviews[0].Body = strings.Replace(pending.Snapshot.Reviews[0].Body, "batch=1/1", "batch=1/2", 1)
+	held, err := RetainHosted(t.Context(), captures, f.engine, attempt, pending)
+	if err != nil || held.Complete {
+		t.Fatal("pending poll not retained", held, err)
+	}
+	for _, stmt := range []string{
+		`UPDATE review_execution_attempts SET state='failed' WHERE id=?1`,
+		`UPDATE review_operations SET state='failed',reason='hosted_finished_incomplete' WHERE attempt_id=?1`,
+	} {
+		if _, err := f.store.DB().Exec(stmt, attempt.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exists := func() bool {
+		_, err := os.Lstat(filepath.Join(captures.root, hostedCaptureFilename(attempt.ID, held.Capture)))
+		return err == nil
+	}
+	aged := time.Now().Add(reviewexec.HostedCaptureRetention + time.Hour)
+	if n, err := PruneHostedCaptures(t.Context(), f.store, captures, aged); err != nil || n != 0 || !exists() {
+		t.Fatal("undecided unread capture released", n, err)
+	}
+	var operation string
+	if err := f.store.DB().QueryRow(`SELECT id FROM review_operations WHERE attempt_id=?`, attempt.ID).Scan(&operation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`INSERT INTO review_hosted_unread_releases(attempt_id,project_id,operation_id,reason,actor_id,released_at) VALUES(?,?,?,?,?,?)`, attempt.ID, f.project, operation, "Cannot be decoded.", "principal_test", time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := PruneHostedCaptures(t.Context(), f.store, captures, aged); err != nil || n != 1 || exists() {
+		t.Fatal("released unread capture kept", n, err)
+	}
+}

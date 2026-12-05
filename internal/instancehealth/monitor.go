@@ -15,6 +15,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/backuphealth"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviewexec"
 )
 
 const (
@@ -26,6 +27,10 @@ const (
 	crashLoopCount      = 3
 	stuckAfter          = 2 * time.Hour
 	stuckLimit          = 50
+	// An unread Hosted review is reported after unreadAfter and pushed once
+	// its issue has been open unreadEscalate longer.
+	unreadAfter         = 2 * time.Hour
+	unreadEscalate      = time.Hour
 	diskWarnPercent     = 15
 	diskCriticalPercent = 5
 	memoryWarnPercent   = 85
@@ -389,7 +394,26 @@ func stuckOperations(ctx context.Context, tx *sql.Tx, now time.Time) (finding, e
 		}
 		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", detail: fmt.Sprintf("Review operation for PR #%d (%s) has been %s with no change since %s and no live observer activity.", pull, channel, state, updated)})
 	}
-	return f, rows.Err()
+	if err = rows.Err(); err != nil {
+		return f, err
+	}
+	rows.Close()
+	unread, err := tx.QueryContext(ctx, `SELECT o.id,o.pull_number,o.updated_at FROM review_operations o INDEXED BY review_operations_pending
+ WHERE o.state='failed' AND o.updated_at<? AND `+reviewexec.HostedUnreadUndecidedSQL("o")+` AND NOT `+reviewexec.HostedPullClosedSQL("o")+`
+ ORDER BY o.created_at LIMIT ?`, stamp(now.Add(-unreadAfter)), stuckLimit)
+	if err != nil {
+		return f, err
+	}
+	defer unread.Close()
+	for unread.Next() {
+		var id, updated string
+		var pull int64
+		if err = unread.Scan(&id, &pull, &updated); err != nil {
+			return f, err
+		}
+		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", escalate: unreadEscalate, detail: fmt.Sprintf("A finished Hosted review of PR #%d could not be read (since %s). Its Hosted lane is held until an agent recovers it or releases the hold with a reason.", pull, updated)})
+	}
+	return f, unread.Err()
 }
 
 // push sends due critical pushes and clear notices. A failed push leaves

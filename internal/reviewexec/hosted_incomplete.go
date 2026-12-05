@@ -12,26 +12,18 @@ import (
 const HostedFinishedIncompleteReason = "hosted_finished_incomplete"
 
 // A Hosted review that finished but could not be imported is an unread review
-// of this PR. While its capture is retained it holds the PR's Hosted lane on
-// every head, for automatic and explicit requests alike: the result needs
-// recovery and adjudication before another Hosted review starts. Only a
-// released capture (HostedCaptureRetention) ends the hold without recovery.
-// A legacy continuation receipt (minted before December 2026) hands its root to
-// that one child; the root holds again once the child finishes.
+// of this PR. It holds the PR's Hosted lane on every head, for automatic and
+// explicit requests alike, until an agent decides: recover its result (then
+// adjudicate it like any other) or release the hold with a reason. Nothing
+// ends the hold automatically.
 const hostedCaptureAttentionHold = "hosted_capture_needs_attention"
 
-const hostedUnreadImportSQL = `SELECT EXISTS(SELECT 1 FROM review_operations o
- WHERE o.project_id=? AND o.pull_number=? AND o.channel='hosted' AND o.state='failed' AND o.reason=?
- AND NOT EXISTS(SELECT 1 FROM review_hosted_continuations c WHERE c.root_operation=o.id
-  AND NOT EXISTS(SELECT 1 FROM review_operations child WHERE child.id=c.child_operation AND child.state IN ('completed','failed','cancelled')))
- AND NOT EXISTS(SELECT 1 FROM review_hosted_observations h
-  JOIN review_hosted_capture_releases r ON r.attempt_id=h.attempt_id AND r.capture_sha256=h.capture_sha256
-  WHERE h.attempt_id=o.attempt_id
-  AND h.position=(SELECT max(l.position) FROM review_hosted_observations l WHERE l.attempt_id=o.attempt_id)))`
+var hostedUnreadImportSQL = `SELECT EXISTS(SELECT 1 FROM review_operations o
+ WHERE o.project_id=? AND o.pull_number=? AND ` + hostedUnreadUndecided + `)`
 
 func hostedUnreadImportExists(ctx context.Context, q EvidenceQuery, project string, number int64) (bool, error) {
 	var exists bool
-	err := q.QueryRowContext(ctx, hostedUnreadImportSQL, project, number, HostedFinishedIncompleteReason).Scan(&exists)
+	err := q.QueryRowContext(ctx, hostedUnreadImportSQL, project, number).Scan(&exists)
 	return exists, err
 }
 

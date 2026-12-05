@@ -77,6 +77,23 @@ type HostedReviewRecoveryReceipt struct {
 	State       string `json:"state"`
 }
 
+// ReleaseUnreadHostedRequest releases the lane hold of a finished Hosted
+// review that could not be imported, without recovering it.
+type ReleaseUnreadHostedRequest struct {
+	ExpectedRevision int64  `json:"expected_revision"`
+	OperationID      string `json:"operation_id"`
+	Reason           string `json:"reason"`
+}
+
+type UnreadHostedReleaseReceipt struct {
+	AttemptID   string `json:"attempt_id"`
+	OperationID string `json:"operation_id"`
+	Revision    int64  `json:"revision"`
+	State       string `json:"state"`
+	Reason      string `json:"reason"`
+	ReleasedAt  string `json:"released_at"`
+}
+
 type WorkerCreateReceipt struct {
 	ID       string `json:"id"`
 	Revision int64  `json:"revision"`
@@ -256,6 +273,28 @@ func (c *Client) RecoverHostedReview(ctx context.Context, key, id string, r Reco
 	if receipt.AttemptID != id || receipt.OperationID != r.OperationID || !validReviewOpaqueID(receipt.EvidenceID, "review_evidence_") ||
 		receipt.Revision != r.ExpectedRevision+1 || receipt.State != "completed" {
 		return HostedReviewRecoveryReceipt{}, unknownMutation("invalid_response", "The recovery receipt was invalid; retain the original key and request.", 200)
+	}
+	return receipt, nil
+}
+
+func ValidateReleaseUnreadHosted(id string, r ReleaseUnreadHostedRequest) error {
+	if !validReviewOpaqueID(id, "review_attempt_") || r.ExpectedRevision < 3 || r.ExpectedRevision == math.MaxInt64 ||
+		ValidateReviewOperationID(r.OperationID) != nil || !settlementText(r.Reason, true) {
+		return mutationValidation()
+	}
+	return nil
+}
+
+func (c *Client) ReleaseUnreadHosted(ctx context.Context, key, id string, r ReleaseUnreadHostedRequest) (UnreadHostedReleaseReceipt, error) {
+	var receipt UnreadHostedReleaseReceipt
+	if !validMutationKey(key) || ValidateReleaseUnreadHosted(id, r) != nil {
+		return receipt, mutationValidation()
+	}
+	if err := c.mutate(ctx, http.MethodPost, c.projectPath("reviews", "attempts", id, "unread-release"), key, r, http.StatusOK, &receipt); err != nil {
+		return receipt, err
+	}
+	if receipt.AttemptID != id || receipt.OperationID != r.OperationID || receipt.Revision != r.ExpectedRevision || receipt.State != "released" || receipt.Reason != r.Reason || !controlTime(receipt.ReleasedAt) {
+		return UnreadHostedReleaseReceipt{}, unknownMutation("invalid_response", "The release receipt was invalid; retain the original key and request.", 200)
 	}
 	return receipt, nil
 }

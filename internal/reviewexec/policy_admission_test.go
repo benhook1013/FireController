@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"path/filepath"
 	"reflect"
@@ -679,15 +680,17 @@ func TestHostedUnreadImportHoldsTheLane(t *testing.T) {
 	if held(3) {
 		t.Fatal("hold leaked to another PR")
 	}
+	// A released capture does not end the hold: only an agent decision does.
 	admissionSQL(t, f, `INSERT INTO review_hosted_observations(id,project_id,attempt_id,operation_id,position,capture_sha256,capture_bytes,body_json) VALUES(?,?,?,?,1,?,1,'{}')`, "review_hosted_observation_unread", attemptProject, first.ID, first.OperationID, strings.Repeat("a", 64))
-	if !held(2) {
-		t.Fatal("retained capture did not hold its PR")
-	}
 	admissionSQL(t, f, `INSERT INTO review_hosted_capture_releases(attempt_id,capture_sha256,released_at) VALUES(?,?,?)`, first.ID, strings.Repeat("a", 64), stamp())
-	if held(2) {
-		t.Fatal("released capture still holds its PR")
+	if !held(2) {
+		t.Fatal("capture release ended the hold without a decision")
 	}
-	admissionSQL(t, f, `DELETE FROM review_hosted_capture_releases WHERE attempt_id=?`, first.ID)
+	admissionSQL(t, f, `INSERT INTO review_hosted_unread_releases(attempt_id,project_id,operation_id,reason,actor_id,released_at) VALUES(?,?,?,?,?,?)`, first.ID, attemptProject, first.OperationID, "Cannot be decoded.", "principal_test", stamp())
+	if held(2) {
+		t.Fatal("released unread review still holds its PR")
+	}
+	admissionSQL(t, f, `DELETE FROM review_hosted_unread_releases WHERE attempt_id=?`, first.ID)
 	admissionSQL(t, f, `UPDATE review_operations SET state='completed', reason='hosted_evidence_recovered' WHERE id=?`, first.OperationID)
 	if held(2) {
 		t.Fatal("recovered import still holds its PR")
@@ -706,8 +709,16 @@ func TestHostedUnreadImportHoldsAdmissionOnANewerHead(t *testing.T) {
 	admissionSQL(t, f, `DELETE FROM review_execution_reservations WHERE attempt_id=?`, failed.ID)
 	next := hostedAdmissionAttempt(t, f, "explicit-new-head", "hosted", 1, attemptAnchor(attemptProject, 2))
 	hostedAdmissionVerify(t, f, next, "review_held", hostedCaptureAttentionHold)
-	// Once the capture is released the review can no longer be read.
-	admissionSQL(t, f, `INSERT INTO review_hosted_observations(id,project_id,attempt_id,operation_id,position,capture_sha256,capture_bytes,body_json) VALUES(?,?,?,?,1,?,1,'{}')`, "review_hosted_observation_released", attemptProject, failed.ID, failed.OperationID, strings.Repeat("b", 64))
-	admissionSQL(t, f, `INSERT INTO review_hosted_capture_releases(attempt_id,capture_sha256,released_at) VALUES(?,?,?)`, failed.ID, strings.Repeat("b", 64), stamp())
+	// An agent decision ends the hold.
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var revision int64
+		if err := tx.QueryRowContext(ctx, `SELECT revision FROM review_execution_attempts WHERE id=?`, failed.ID).Scan(&revision); err != nil {
+			return err
+		}
+		_, err := releaseUnreadHostedTx(ctx, tx, core.Scope{ProjectID: attemptProject, PrincipalID: "principal_test"}, failed.ID, hostedUnreadReleaseRequest{ExpectedRevision: revision, OperationID: failed.OperationID, Reason: "Cannot be decoded."}, time.Now())
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	hostedAdmissionVerify(t, f, next, "", "")
 }
