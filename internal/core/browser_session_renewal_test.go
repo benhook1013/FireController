@@ -181,3 +181,28 @@ func TestBrowserSessionRenewalClockBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestBrowserSessionOperationsRejectBearerOnlyAttribution(t *testing.T) {
+	s := browserSwitchFixture(t)
+	id := strings.Repeat("a", 32)
+	_, cookie := browserSwitchLogin(t, s, "project", id, true)
+	makeRequest := func() *http.Request {
+		r := browserSwitchRequest(s, "project", id, cookie)
+		r.Header.Set("X-FC-Session", strings.Repeat("c", 32))
+		return r
+	}
+	read := makeRequest()
+	read.Method = http.MethodGet
+	_, err := s.CurrentBrowserSession(read)
+	browserCoreCode(t, err, "validation_failed")
+	_, renewed, err := s.RenewBrowserSession(makeRequest())
+	browserCoreCode(t, err, "validation_failed")
+	if renewed != nil {
+		t.Fatal("refused renewal issued a cookie")
+	}
+	_, switched, err := s.SwitchBrowserSession(makeRequest(), "read", strings.Repeat("b", 32))
+	browserCoreCode(t, err, "validation_failed")
+	if switched != nil {
+		t.Fatal("refused switch issued a cookie")
+	}
+}

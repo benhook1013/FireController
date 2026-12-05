@@ -496,3 +496,85 @@ func TestBrowserProjectSwitchLoginWithSelectedWorkerPinsProjectCeiling(t *testin
 		})
 	}
 }
+
+func TestBrowserProjectSessionsAcceptCanonicalRetainedIdentities(t *testing.T) {
+	s := browserSwitchFixture(t)
+	const retained = "legacy.project,one:old"
+	multiConnectorExec(t, s, `INSERT INTO projects VALUES(?,?,?,?)`, retained, "Retained project", 91, "synthetic/legacy")
+	multiConnectorExec(t, s, `INSERT INTO project_handles VALUES(?,'legacy-project')`, retained)
+	multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential',?,1,1,0)`, retained)
+	id, target := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	normal, cookie := browserSwitchLogin(t, s, "legacy-project", id, false)
+	if normal.ProjectID != retained {
+		t.Fatalf("login lost canonical project: %+v", normal)
+	}
+	inspect := browserSwitchRequest(s, "legacy-project", id, cookie)
+	inspect.Method = http.MethodGet
+	got, err := s.CurrentBrowserSession(inspect)
+	if err != nil || got.ProjectID != retained {
+		t.Fatalf("valid project-bound retained session: %+v, %v", got, err)
+	}
+	available, primary := browserSwitchLogin(t, s, "project", id, true)
+	browserSwitchProjects(t, available, "project", retained, "manage", "read")
+	switched, switchedCookie, err := s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, primary), retained, target)
+	if err != nil || switched.ProjectID != retained {
+		t.Fatalf("valid retained project switch: %+v, %v", switched, err)
+	}
+	inspect = browserSwitchRequest(s, "legacy-project", target, switchedCookie)
+	inspect.Method = http.MethodGet
+	got, err = s.CurrentBrowserSession(inspect)
+	if err != nil || got.ProjectID != retained {
+		t.Fatalf("switched session lost canonical binding: %+v, %v", got, err)
+	}
+}
+
+func TestBrowserProjectLoginAdvertisesOnlyPairBudgetedRetainedProjects(t *testing.T) {
+	s := browserSwitchFixture(t)
+	const firstHandle = "retained-browser-1"
+	var first string
+	for i := 1; i <= browserProjectLimit; i++ {
+		handle := fmt.Sprintf("retained-browser-%d", i)
+		id := handle + "&docs-" + strings.Repeat("x", 128-len(handle)-len("&docs-"))
+		multiConnectorExec(t, s, `INSERT INTO projects VALUES(?,?,?,?)`, id, "Retained project", 100+i, "synthetic/"+handle)
+		multiConnectorExec(t, s, `INSERT INTO project_handles VALUES(?,?)`, id, handle)
+		multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential',?,1,1,0)`, id)
+		if i == 1 {
+			first = id
+		}
+	}
+	id := strings.Repeat("a", 32)
+	login, source := browserSwitchLogin(t, s, firstHandle, id, true)
+	if login.ProjectID != first || login.Projects == nil || len(*login.Projects) < 3 || len(*login.Projects) > browserProjectLimit {
+		t.Fatal("login did not retain the current project and a bounded list of selectable targets")
+	}
+	if claims := renewalClaims(t, s, source); !strings.HasPrefix(claims.ProjectGrants, "v2;") {
+		t.Fatal("JSON-escaped retained identity did not use the compact grant encoding")
+	}
+	for _, middle := range (*login.Projects)[1:] {
+		initial := browserSwitchRequest(s, firstHandle, id, source)
+		_, target, err := s.SwitchBrowserSession(initial, middle.ID, strings.Repeat("b", 32))
+		if err != nil {
+			t.Fatalf("advertised target cannot be selected: %v", err)
+		}
+		for _, next := range *login.Projects {
+			if next.ID == middle.ID {
+				continue
+			}
+			r := browserSwitchRequest(s, middle.Handle, strings.Repeat("b", 32), target)
+			if _, _, err = s.SwitchBrowserSession(r, next.ID, strings.Repeat("c", 32)); err != nil {
+				t.Fatalf("retained project pair did not fit the advertised budget: %v", err)
+			}
+		}
+	}
+}
+
+func TestBrowserSwitchLoginSkipsUnrepresentableInactiveTargets(t *testing.T) {
+	s := browserSwitchFixture(t)
+	for i := 0; i < browserProjectLimit; i++ {
+		legacy := fmt.Sprintf("archive/%02d", i)
+		multiConnectorExec(t, s, `INSERT INTO projects VALUES(?,?,?,?)`, legacy, "Old project", 500+i, fmt.Sprintf("synthetic/archived-%d", i))
+		multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential',?,1,0,0)`, legacy)
+	}
+	login, _ := browserSwitchLogin(t, s, "project", strings.Repeat("a", 32), true)
+	browserSwitchProjects(t, login, "project", "manage", "read")
+}
