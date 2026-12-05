@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -320,22 +321,44 @@ func (s *Store) sampleWorkerPresence(projectID string, ids []string) (WorkerPres
 	if p.closed {
 		return WorkerPresence{}, Fail("overloaded", "Worker presence is unavailable while the service is closing.", 503)
 	}
-	now := time.Now()
-	p.expire(now)
-	result := WorkerPresence{ProjectID: projectID, EvaluatedAt: now.UTC(), ObservedSince: p.since.UTC(), Complete: !p.incomplete, Items: make([]WorkerPresenceItem, len(ids))}
 	positions := make(map[string]int, len(ids))
 	for i, id := range ids {
 		positions[id] = i
+	}
+	// The tracker lock keeps membership fixed, but a context can be canceled
+	// before its cleanup callback obtains that lock. During a locked scan a
+	// contact can only move from live to canceled, so two identical key sets
+	// bracket a consistent instant. Bound the retry work under churn.
+	scan := func(keys map[workerContactKey]struct{}) {
+		clear(keys)
+		for reg := range p.registrations {
+			if _, selected := positions[reg.key.worker]; selected && reg.key.project == projectID && reg.lifetime.Err() == nil {
+				keys[reg.key] = struct{}{}
+			}
+		}
+	}
+	liveKeys, verifyKeys := make(map[workerContactKey]struct{}), make(map[workerContactKey]struct{})
+	scan(liveKeys)
+	var now time.Time
+	for attempts := 0; attempts < 3; attempts++ {
+		evaluated := time.Now()
+		scan(verifyKeys)
+		if maps.Equal(liveKeys, verifyKeys) {
+			now = evaluated
+			break
+		}
+		liveKeys, verifyKeys = verifyKeys, liveKeys
+	}
+	if now.IsZero() {
+		return WorkerPresence{}, Fail("overloaded", "Worker presence changed during sampling; retry the read.", 503)
+	}
+	p.expire(now)
+	result := WorkerPresence{ProjectID: projectID, EvaluatedAt: now.UTC(), ObservedSince: p.since.UTC(), Complete: !p.incomplete, Items: make([]WorkerPresenceItem, len(ids))}
+	for i, id := range ids {
 		result.Items[i].WorkerID = id
 	}
-	// Cancellation precedes its asynchronous accounting callback. Only the
-	// owning registration's live lifetime can make a worker attached.
-	liveKeys := make(map[workerContactKey]struct{})
-	for reg := range p.registrations {
-		if index, selected := positions[reg.key.worker]; selected && reg.key.project == projectID && reg.lifetime.Err() == nil {
-			liveKeys[reg.key] = struct{}{}
-			result.Items[index].Attached = true
-		}
+	for key := range liveKeys {
+		result.Items[positions[key.worker]].Attached = true
 	}
 	cutoff := now.Add(-workerContactRetention)
 	for key, entry := range p.entries {

@@ -242,7 +242,7 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 				}
 			} else {
 				var digest sql.NullString
-				err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(record_sha256)=64 THEN record_sha256 END FROM project_map_import_source_proofs WHERE project_id=? AND source_key=? AND revision=?`, project, source, rev).Scan(&digest)
+				err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(record_sha256 AS BLOB))=64 THEN record_sha256 END FROM project_map_import_source_proofs WHERE project_id=? AND source_key=? AND revision=?`, project, source, rev).Scan(&digest)
 				if errors.Is(err, sql.ErrNoRows) {
 					return unavailable()
 				}

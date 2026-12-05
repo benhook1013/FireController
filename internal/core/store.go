@@ -277,6 +277,9 @@ func (s *Store) initialize(ctx context.Context, dir string) (resultErr error) {
 			return err
 		}
 	}
+	if err = ValidateWorkerSchemaV6(ctx, conn); err != nil {
+		return err
+	}
 	if version < schemaVersion {
 		if _, err = conn.ExecContext(ctx, "PRAGMA user_version="+strconv.Itoa(schemaVersion)); err != nil {
 			return storageError(err)

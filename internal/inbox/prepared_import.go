@@ -121,9 +121,12 @@ type PreparedMessageBatch struct {
 	project     string
 	reader      PreparedMessageSnapshotReader
 	proved      map[preparedProofKey]int64
+	frontier    map[preparedProofKey]int64
 	uniqueRoots map[string]bool
 	tracked     string
 }
+
+const preparedFrontierLimit = 800
 
 type preparedProofKey struct {
 	conversation, message, first, second string
@@ -131,7 +134,7 @@ type preparedProofKey struct {
 
 // NewPreparedMessageBatch binds proof reuse to the given transaction and project.
 func NewPreparedMessageBatch(tx *sql.Tx, project string) *PreparedMessageBatch {
-	return &PreparedMessageBatch{tx: tx, project: project, reader: tx, proved: make(map[preparedProofKey]int64), uniqueRoots: make(map[string]bool)}
+	return &PreparedMessageBatch{tx: tx, project: project, reader: tx, proved: make(map[preparedProofKey]int64), frontier: make(map[preparedProofKey]int64), uniqueRoots: make(map[string]bool)}
 }
 
 // TrackRetained identifies the native IDs that a selected batch may validate.
@@ -199,6 +202,11 @@ func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnaps
 				known[candidate.message] = sequence
 			}
 		}
+		for candidate, sequence := range b.frontier {
+			if candidate.conversation == conversation && candidate.first == key.first && candidate.second == key.second {
+				known[candidate.message] = sequence
+			}
+		}
 		encoded, err := json.Marshal(known)
 		if err != nil {
 			return 0, err
@@ -209,7 +217,7 @@ func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnaps
 	// Subsequent sparse walks still check their ancestry and participants, but
 	// need not scan the same conversation range to count its roots again.
 	rootProved := b != nil && b.uniqueRoots[conversation]
-	sequence, witnessed, err := preparedMessageGraph(ctx, q, project, conversation, reference, item, tracked, cached, rootProved)
+	sequence, witnessed, nearby, err := preparedMessageGraph(ctx, q, project, conversation, reference, item, tracked, cached, rootProved, b != nil && b.tracked != "")
 	if err != nil {
 		return 0, err
 	}
@@ -221,6 +229,18 @@ func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnaps
 		for id, at := range witnessed {
 			b.proved[preparedKey(conversation, id, item)] = at
 		}
+		// Sibling branches can share long ancestry through unselected IDs.
+		// Cache only a bounded prefix of a proved path to share that work.
+		for id, at := range nearby {
+			if len(b.frontier) >= preparedFrontierLimit {
+				break
+			}
+			candidate := preparedKey(conversation, id, item)
+			if _, tracked := b.proved[candidate]; !tracked {
+				b.frontier[candidate] = at
+			}
+		}
+
 	}
 	return sequence, nil
 }
@@ -228,10 +248,10 @@ func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnaps
 // preparedMessageGraph follows strictly decreasing insertion sequences. A
 // corrupt cycle terminates as invalid; an absent/foreign ancestor cannot reach
 // the one root of this same-project, same-participant conversation.
-func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference string, item PreparedMessage, tracked, cached string, rootProved bool) (int64, map[string]int64, error) {
+func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference string, item PreparedMessage, tracked, cached string, rootProved, cacheFrontier bool) (int64, map[string]int64, map[string]int64, error) {
 	var valid bool
 	var sequence int64
-	var witnessed string
+	var witnessed, nearby string
 	err := q.QueryRowContext(ctx, `WITH RECURSIVE ancestry(id,sequence,parent,conversation,sender,recipient,valid) AS (
  SELECT id,sequence,reply_to_message_id,conversation_id,sender_worker_id,recipient_worker_id,
   typeof(id)='text' AND typeof(sequence)='integer' AND sequence>0 AND typeof(conversation_id)='text' AND typeof(sender_worker_id)='text' AND typeof(recipient_worker_id)='text' AND (reply_to_message_id IS NULL OR typeof(reply_to_message_id)='text')
@@ -251,19 +271,24 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
  AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1
  AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1,
  COALESCE((SELECT MAX(sequence) FROM ancestry WHERE valid=1),0),
- (SELECT json_group_object(id,sequence) FROM ancestry WHERE id IN (SELECT value FROM json_each(?)))`,
-		project, reference, project, cached, project, conversation, rootProved, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked).Scan(&valid, &sequence, &witnessed)
+ (SELECT json_group_object(id,sequence) FROM ancestry WHERE id IN (SELECT value FROM json_each(?))),
+ CASE WHEN ? THEN (SELECT json_group_object(id,sequence) FROM (SELECT id,sequence FROM ancestry LIMIT 8)) ELSE '{}' END`,
+		project, reference, project, cached, project, conversation, rootProved, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked, cacheFrontier).Scan(&valid, &sequence, &witnessed, &nearby)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	if !valid {
-		return 0, nil, preparedMessageInvalid()
+		return 0, nil, nil, preparedMessageInvalid()
 	}
 	var proved map[string]int64
 	if err := json.Unmarshal([]byte(witnessed), &proved); err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
-	return sequence, proved, nil
+	var frontier map[string]int64
+	if err := json.Unmarshal([]byte(nearby), &frontier); err != nil {
+		return 0, nil, nil, err
+	}
+	return sequence, proved, frontier, nil
 }
 
 // InsertPreparedMessage writes historical native rows only. The caller owns

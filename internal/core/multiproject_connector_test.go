@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -146,11 +147,24 @@ func TestMultiProjectConnectorBindingsBoundedImmutableAndActive(t *testing.T) {
 	for _, statement := range []string{
 		`INSERT INTO connector_credentials VALUES('ordinary','project-00','worker')`, // No grant.
 		`INSERT INTO connector_credentials VALUES('ordinary','project-17','missing-worker')`,
-		`INSERT INTO connector_credentials VALUES('ordinary','','worker')`,
-		`INSERT INTO connector_credentials VALUES('ordinary','project-17','')`,
 	} {
 		if _, err := s.DB().Exec(statement); err == nil {
 			t.Fatalf("binding checks or foreign keys bypassed: %s", statement)
+		}
+	}
+	// Satisfy all foreign keys so a missing CHECK cannot masquerade as
+	// enforcement by an unrelated binding constraint.
+	multiConnectorExec(t, s, `INSERT INTO projects VALUES('','Empty project fixture',9001,'synthetic/empty-project')`)
+	multiConnectorExec(t, s, `INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('ordinary','',1,1)`)
+	multiConnectorExec(t, s, `INSERT INTO workers VALUES('','worker','Fixture parent'),('project-17','','Fixture empty worker')`)
+	for _, statement := range []string{
+		`INSERT INTO connector_credentials VALUES('ordinary','','worker')`,
+		`INSERT INTO connector_credentials VALUES('ordinary','project-17','')`,
+	} {
+		_, err := s.DB().Exec(statement)
+		var sqlite interface{ Code() int }
+		if !errors.As(err, &sqlite) || sqlite.Code() != 275 { // SQLITE_CONSTRAINT_CHECK
+			t.Fatalf("nonempty binding check was not the refusing constraint: %v", err)
 		}
 	}
 	// The public transaction helper still enforces worker activity for issuance.
@@ -464,6 +478,8 @@ func TestMultiProjectConnectorRejectsNonConnectorAndMalformedBearers(t *testing.
 		{"duplicate Authorization fields", []string{bearer, bearer}},
 		{"comma in retained credential", []string{"Bearer " + commaToken}},
 		{"trailing space", []string{bearer + " "}},
+		{"empty after separator", []string{"Bearer   "}},
+		{"tab after space", []string{"Bearer \t" + multiConnectorToken}},
 		{"ordinary credential", []string{"Bearer synthetic-ordinary-token"}},
 		{"administrator credential", []string{"Bearer synthetic-admin-token"}},
 	} {
@@ -480,12 +496,12 @@ func TestMultiProjectConnectorRejectsNonConnectorAndMalformedBearers(t *testing.
 			}
 		})
 	}
-	for _, scheme := range []string{"Bearer", "bearer", "bEaReR"} {
+	for _, prefix := range []string{"Bearer ", "bearer ", "bEaReR ", "Bearer   "} {
 		r := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-		r.Header.Set("Authorization", scheme+" "+multiConnectorToken)
+		r.Header.Set("Authorization", prefix+multiConnectorToken)
 		access, token, err := s.AuthenticateConnector(r)
 		if err != nil || token != multiConnectorToken || len(access.Bindings) != 1 || access.Bindings[0].ProjectID != "project-00" {
-			t.Fatalf("%s did not retain ordinary connector authentication: %v", scheme, err)
+			t.Fatalf("%s did not retain ordinary connector authentication: %v", prefix, err)
 		}
 	}
 
@@ -557,7 +573,8 @@ func TestMultiProjectConnectorV4MigrationPreservesHistoryAndCanonicalSchema(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = old.Mutate(t.Context(), scope, Mutation{Operation: "fixture.save", Target: "v4-history", Key: "v4-history"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+	mutation := Mutation{Operation: "fixture.save", Target: "v4-history", Key: "v4-history"}
+	original, err := old.Mutate(t.Context(), scope, mutation, func(ctx context.Context, tx *sql.Tx) (any, error) {
 		return struct{}{}, AppendEvent(ctx, tx, scope, "fixture.saved", "v4-history", 1, struct{}{})
 	})
 	if err != nil {
@@ -594,6 +611,17 @@ func TestMultiProjectConnectorV4MigrationPreservesHistoryAndCanonicalSchema(t *t
 		if !reflect.DeepEqual(receiptRows(t, s.DB(), query), before[i]) {
 			t.Fatalf("migration changed retained history or unrelated schema: %s", query)
 		}
+	}
+	scope, err = s.Scope(multiConnectorRequest(s, "project-00", "worker"), "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := s.Mutate(t.Context(), scope, mutation, func(context.Context, *sql.Tx) (any, error) {
+		t.Fatal("receipt replay executed the mutation again")
+		return nil, nil
+	})
+	if err != nil || !bytes.Equal(replayed, original) {
+		t.Fatalf("retained receipt replay returned %s, want %s: %v", replayed, original, err)
 	}
 	if got := receiptRows(t, s.DB(), `PRAGMA user_version`); !reflect.DeepEqual(got, [][]string{{"6"}}) {
 		t.Fatal("v4 migration did not advance to the current base version", got)

@@ -176,13 +176,18 @@ func importSourceProof(raw, actor, worker, at string) string {
 }
 
 func insertImportSourceProof(ctx context.Context, q importApprovalWriter, project, source string, rev int64, proof string) error {
+	// Preserve the pinned v9 physical layout. New writes and both verifier
+	// projections impose the byte-exact digest bound independently.
+	if len(proof) != 64 {
+		return unavailable()
+	}
 	_, err := q.ExecContext(ctx, `INSERT INTO project_map_import_source_proofs(project_id,source_key,revision,record_sha256) VALUES(?,?,?,?)`, project, source, rev, proof)
 	return err
 }
 
 func verifyImportSourceProof(ctx context.Context, q importIdentityReader, project, source string, rev int64) error {
 	var raw, actor, worker, at, digest sql.NullString
-	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(h.record_json AS BLOB))<=? THEN h.record_json END,CASE WHEN length(CAST(h.actor_id AS BLOB))<=128 THEN h.actor_id END,CASE WHEN length(CAST(h.worker_id AS BLOB))<=128 THEN h.worker_id END,CASE WHEN length(CAST(h.created_at AS BLOB))<=64 THEN h.created_at END,CASE WHEN length(p.record_sha256)=64 THEN p.record_sha256 END
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(h.record_json AS BLOB))<=? THEN h.record_json END,CASE WHEN length(CAST(h.actor_id AS BLOB))<=128 THEN h.actor_id END,CASE WHEN length(CAST(h.worker_id AS BLOB))<=128 THEN h.worker_id END,CASE WHEN length(CAST(h.created_at AS BLOB))<=64 THEN h.created_at END,CASE WHEN length(CAST(p.record_sha256 AS BLOB))=64 THEN p.record_sha256 END
  FROM project_map_import_history h LEFT JOIN project_map_import_source_proofs p USING(project_id,source_key,revision)
  WHERE h.project_id=? AND h.source_key=? AND h.revision=?`, MaxImportRecordBytes, project, source, rev).Scan(&raw, &actor, &worker, &at, &digest)
 	if errors.Is(err, sql.ErrNoRows) {

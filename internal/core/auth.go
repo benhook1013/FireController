@@ -158,6 +158,16 @@ func (s *Store) checkExpectedInstance(r *http.Request) error {
 }
 
 func (s *Store) authorize(ctx context.Context, q querier, scope Scope, permission string) error {
+	// An automation preflight remains a write-authorized operation even
+	// when the caller needs only to read the current local snapshot.
+	if binding := scope.automation; binding != nil {
+		if scope.ProjectID != binding.project || scope.WorkerID != binding.worker {
+			return Fail("forbidden", "The project automation scope cannot change its retained binding.", 403)
+		}
+		if permission == "read" {
+			permission = "write"
+		}
+	}
 	if scope.sessionProject != "" || scope.readOnly {
 		if scope.expiresAt.IsZero() || !time.Now().Before(scope.expiresAt) {
 			return Fail("unauthorized", "The browser session has expired; connect again.", 401)
@@ -175,6 +185,9 @@ func (s *Store) authorize(ctx context.Context, q querier, scope Scope, permissio
 	}
 	if credential.principal != scope.PrincipalID {
 		return invalidBearer()
+	}
+	if binding := scope.automation; binding != nil && credential.id != binding.credential {
+		return Fail("forbidden", "The project automation authorization is no longer current.", 403)
 	}
 	if credential.connector {
 		if scope.sessionProject != "" {
@@ -230,7 +243,7 @@ func (s *Store) authorize(ctx context.Context, q querier, scope Scope, permissio
 	} else if scope.WorkerID != "" {
 		return Fail("validation_failed", "Worker attribution requires a project.", 400)
 	}
-	if scope.activeAutomation {
+	if scope.automation != nil {
 		return checkWorkerNotRetired(ctx, q, scope.ProjectID, scope.WorkerID)
 	}
 	return nil

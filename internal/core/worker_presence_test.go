@@ -299,13 +299,13 @@ func TestWorkerPresenceHeadersAuthorizationAndBrowserExclusion(t *testing.T) {
 
 func TestWorkerPresenceReadBoundsAndCurrentMembership(t *testing.T) {
 	s, reader := workerPresenceFixture(t)
-	for _, ids := range [][]string{nil, {}, {""}, {"worker"}, {" worker_" + strings.Repeat("a", 32)}, {"worker_" + strings.Repeat("A", 32)}, {presenceID(1), presenceID(1)}, make([]string, 101)} {
+	for _, ids := range [][]string{nil, {}, {""}, {"worker"}, {" worker_" + strings.Repeat("a", 32)}, {"worker_" + strings.Repeat("A", 32)}, {presenceID(1), presenceID(1)}} {
 		_, err := s.ReadWorkerPresence(context.Background(), reader, ids)
 		browserCoreCode(t, err, "validation_failed")
 	}
 	_, err := s.ReadWorkerPresence(context.Background(), reader, []string{presenceID(99)})
 	browserCoreCode(t, err, "not_found")
-	ids := make([]string, 100)
+	ids := make([]string, 101)
 	for i := range ids {
 		ids[i] = presenceID(i + 100)
 		if _, err = s.DB().Exec("INSERT INTO workers VALUES('project',?,?)", ids[i], fmt.Sprint(i)); err != nil {
@@ -313,7 +313,9 @@ func TestWorkerPresenceReadBoundsAndCurrentMembership(t *testing.T) {
 		}
 	}
 	before := presenceDurableHash(t, s)
-	v := presenceRead(t, s, reader, ids...)
+	_, err = s.ReadWorkerPresence(t.Context(), reader, ids)
+	browserCoreCode(t, err, "validation_failed")
+	v := presenceRead(t, s, reader, ids[:100]...)
 	if len(v.Items) != 100 || v.Items[99].WorkerID != ids[99] || before != presenceDurableHash(t, s) {
 		t.Fatal("maximum bound/read-only order")
 	}
@@ -1094,5 +1096,38 @@ func TestWorkerPresenceReclaimsCanceledKeyAtPrincipalCapacity(t *testing.T) {
 	scope.clientSession = fmt.Sprintf("%032x", workerContactPrincipalLimit+1)
 	if s.observeWorkerContact(liveCtx, scope) != nil {
 		t.Fatal("live contact keys exceeded the principal's limit")
+	}
+}
+
+type cancelOnSecondPresenceObservation struct {
+	context.Context
+	cancel context.CancelFunc
+	read   int
+}
+
+func (c *cancelOnSecondPresenceObservation) Err() error {
+	c.read++
+	if c.read == 2 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestWorkerPresenceResamplesLifetimeThatEndsBetweenScans(t *testing.T) {
+	s, _ := workerPresenceFixture(t)
+	now := time.Now()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	lifetime := &cancelOnSecondPresenceObservation{Context: ctx, cancel: cancel}
+	key := workerContactKey{project: "project", worker: presenceID(1), principal: "principal", client: "fixture"}
+	entry := &workerContactEntry{lastSeen: now.Add(-workerContactRetention - time.Second), attached: 1}
+	reg := &workerContactRegistration{key: key, entry: entry, lifetime: lifetime, stop: func() bool { return true }}
+	s.workerContact.mu.Lock()
+	s.workerContact.entries[key], s.workerContact.registrations[reg] = entry, struct{}{}
+	s.workerContact.principals[key.principal]++
+	s.workerContact.mu.Unlock()
+	v, err := s.sampleWorkerPresence("project", []string{presenceID(1)})
+	if err != nil || len(v.Items) != 1 || v.Items[0].Attached || v.Items[0].LastSeenAt != nil || lifetime.read < 3 {
+		t.Fatalf("presence did not retry with one stable lifetime state: %+v err=%v reads=%d", v, err, lifetime.read)
 	}
 }

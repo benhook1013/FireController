@@ -61,11 +61,21 @@ func importRecordRow(ctx context.Context, tx importIdentityReader, project, sour
 	if revision == 0 {
 		// Scalar pointer and latest immutable source record must agree even on
 		// ordinary reads. This stays bounded to one record, not its whole history.
-		return tx.QueryRowContext(ctx, `SELECT s.revision,CASE WHEN length(CAST(s.record_json AS BLOB))<=? AND s.record_json=h.record_json AND NOT EXISTS (SELECT 1 FROM project_map_import_history newer WHERE newer.project_id=s.project_id AND newer.source_key=s.source_key AND newer.revision>s.revision) THEN s.record_json ELSE NULL END,h.actor_id,h.worker_id,h.created_at FROM project_map_import_sources s LEFT JOIN project_map_import_history h ON h.project_id=s.project_id AND h.source_key=s.source_key AND h.revision=s.revision WHERE s.project_id=? AND s.source_key=?`, MaxImportRecordBytes, project, source)
+		return tx.QueryRowContext(ctx, `SELECT s.revision,CASE WHEN length(CAST(s.record_json AS BLOB))<=? AND s.record_json=h.record_json AND NOT EXISTS (SELECT 1 FROM project_map_import_history newer WHERE newer.project_id=s.project_id AND newer.source_key=s.source_key AND newer.revision>s.revision) THEN s.record_json ELSE NULL END,
+ CASE WHEN length(CAST(h.actor_id AS BLOB))<=128 THEN h.actor_id END,
+ CASE WHEN length(CAST(h.worker_id AS BLOB))<=128 THEN h.worker_id END,
+ CASE WHEN length(CAST(h.created_at AS BLOB))<=64 THEN h.created_at END FROM project_map_import_sources s LEFT JOIN project_map_import_history h ON h.project_id=s.project_id AND h.source_key=s.source_key AND h.revision=s.revision WHERE s.project_id=? AND s.source_key=?`, MaxImportRecordBytes, project, source)
 	}
-	return tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json ELSE NULL END,actor_id,worker_id,created_at FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?`, MaxImportRecordBytes, project, source, revision)
+	return tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json ELSE NULL END,
+ CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id END,
+ CASE WHEN length(CAST(worker_id AS BLOB))<=128 THEN worker_id END,
+ CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at END FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?`, MaxImportRecordBytes, project, source, revision)
 }
 func readImportRecord(ctx context.Context, tx importIdentityReader, project, source string, revision int64) (ImportRecord, error) {
+	return readRetainedImportRecord(ctx, tx, project, source, revision, false)
+}
+
+func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, project, source string, revision int64, requireProof bool) (ImportRecord, error) {
 	var raw sql.NullString
 	var rowRevision int64
 	var actor, worker, at sql.NullString
@@ -81,6 +91,20 @@ func readImportRecord(ctx context.Context, tx importIdentityReader, project, sou
 	}
 	if !raw.Valid || !actor.Valid || !worker.Valid || !at.Valid {
 		return ImportRecord{}, unavailable()
+	}
+	if requireProof {
+		var digest sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(record_sha256 AS BLOB))=64 THEN record_sha256 END
+			FROM project_map_import_source_proofs WHERE project_id=? AND source_key=? AND revision=?`, project, source, rowRevision).Scan(&digest)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ImportRecord{}, unavailable()
+		}
+		if err != nil {
+			return ImportRecord{}, err
+		}
+		if !digest.Valid || digest.String != importSourceProof(raw.String, actor.String, worker.String, at.String) {
+			return ImportRecord{}, unavailable()
+		}
 	}
 	record, err := decodeImportRecord(raw.String)
 	if err != nil {
@@ -105,8 +129,14 @@ func missingImportSource(ctx context.Context, tx importIdentityReader, project, 
 	return notFound()
 }
 
+// Live reads must verify the source proof. The predecessor snapshot reader
+// uses readImportRecord directly when the proof table is not present yet.
+func readVerifiedImportRecord(ctx context.Context, tx importIdentityReader, project, source string, revision int64) (ImportRecord, error) {
+	return readRetainedImportRecord(ctx, tx, project, source, revision, true)
+}
+
 func existingImportRecord(ctx context.Context, tx *sql.Tx, project, source string) (ImportRecord, bool, error) {
-	record, err := readImportRecord(ctx, tx, project, source, 0)
+	record, err := readVerifiedImportRecord(ctx, tx, project, source, 0)
 	var failure *core.Error
 	if errors.As(err, &failure) && failure.Code == "not_found" {
 		return ImportRecord{}, false, nil

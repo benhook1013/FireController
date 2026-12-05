@@ -20,7 +20,8 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 		{name: "preserves history"},
 		{
 			name: "known relationship",
-			corrupt: workerRetirementsV1Table + `; INSERT INTO worker_retirements
+			corrupt: workerRetirementsV1Table + `; INSERT INTO metadata VALUES('schema:worker_retirements','1');
+				INSERT INTO worker_retirements
 				VALUES('project-a','private-missing-worker','2026-12-01T00:00:00Z','fixture-actor')`,
 			want: "table=worker_retirements, parent=workers",
 		},
@@ -140,4 +141,24 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorkerSchemaV6RejectsObsoleteUniqueNameIndexOnStartup(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	store, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec("CREATE UNIQUE INDEX obsolete_worker_names ON workers(project_id,name)"); err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(t.Context(), dir)
+	if reopened != nil {
+		reopened.Close()
+	}
+	browserCoreCode(t, err, "schema_invalid")
 }

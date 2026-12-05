@@ -96,6 +96,8 @@ func bearerToken(r *http.Request) (string, error) {
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return "", invalidBearer()
 	}
+	// RFC 6750 permits one or more ASCII spaces after the scheme.
+	token = strings.TrimLeft(token, " ")
 	if token == "" || len(token) > 256 || strings.ContainsAny(token, " \t\r\n") {
 		return "", invalidBearer()
 	}

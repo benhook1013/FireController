@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -232,5 +234,43 @@ func TestPublicationRetainsProjectManagementAfterInstanceDemotion(t *testing.T) 
 	configuration, err = f.service.Configuration(t.Context(), scope)
 	if err != nil || configuration.Enabled || configuration.Revision != 2 {
 		t.Fatal("retained manager recovery republished content", configuration, err)
+	}
+}
+
+func TestProjectManagerPublicationHTTPWorkflowWithoutInstanceAdministration(t *testing.T) {
+	f := newPublicationFixture(t)
+	const manager = "synthetic-project-manager-for-publication"
+	sum := sha256.Sum256([]byte(manager))
+	if w := f.call(t, "POST", f.base()+"/credentials", f.admin, "grant-publication-manager", map[string]any{
+		"token_sha256": hex.EncodeToString(sum[:]), "permissions": []string{"manage"},
+	}); w.Code != http.StatusOK {
+		t.Fatalf("project manager grant: %d", w.Code)
+	}
+	if w := f.call(t, "POST", "/api/v1/projects", manager, "assert-no-instance-admin", map[string]string{"name": "No", "repository": "synthetic/not-created"}); w.Code != http.StatusForbidden {
+		t.Fatalf("manager must not have instance-admin authority: %d", w.Code)
+	}
+	base := f.base() + "/publication"
+	if w := f.call(t, "GET", base, manager, "", nil); w.Code != http.StatusOK {
+		t.Fatalf("manager read: %d", w.Code)
+	}
+	input := Approved{0, true, testPublicManifest()}
+	w := f.call(t, "POST", base+"/preview", manager, "", input)
+	var preview Preview
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &preview) != nil || preview.SHA256 == "" {
+		t.Fatalf("manager preview: %d", w.Code)
+	}
+	apply := map[string]any{"expected_revision": 0, "enabled": true, "manifest": input.Manifest, "preview_sha256": preview.SHA256}
+	if w := f.call(t, "PUT", base, manager, "manager-publish", apply); w.Code != http.StatusOK {
+		t.Fatalf("manager apply: %d", w.Code)
+	}
+	public := "/api/v1/public/projects/" + input.Manifest.Slug
+	if w := f.call(t, "GET", public, "", "", nil); w.Code != http.StatusOK {
+		t.Fatalf("manager publication was not visible anonymously: %d", w.Code)
+	}
+	if w := f.call(t, "POST", base+"/unpublish", manager, "manager-unpublish", map[string]int{"expected_revision": 1}); w.Code != http.StatusOK {
+		t.Fatalf("manager unpublish: %d", w.Code)
+	}
+	if w := f.call(t, "GET", public, "", "", nil); w.Code != http.StatusNotFound {
+		t.Fatalf("manager unpublish left anonymous access: %d", w.Code)
 	}
 }

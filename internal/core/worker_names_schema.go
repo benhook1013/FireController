@@ -19,6 +19,29 @@ func WorkerSchemaV6SQL() []string {
 	return []string{workersV6Table, workersV6NameIndex}
 }
 
+// ValidateWorkerSchemaV6 keeps startup and backup inspection on the same
+// physical contract. Only the primary key may impose an unconditional unique
+// index; the name index must not block reuse after a worker retires.
+func ValidateWorkerSchemaV6(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) error {
+	var valid bool
+	err := q.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workers'
+			AND length(CAST(sql AS BLOB))<=16384 AND sql=?)
+		AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='workers_project_name'
+			AND tbl_name='workers' AND length(CAST(sql AS BLOB))<=16384 AND sql=?)
+		AND NOT EXISTS(SELECT 1 FROM pragma_index_list('workers') WHERE "unique"=1 AND origin<>'pk')`,
+		workersV6Table, workersV6NameIndex).Scan(&valid)
+	if err != nil {
+		return storageError(err)
+	}
+	if !valid {
+		return Fail("schema_invalid", "The worker schema layout is invalid.", 500)
+	}
+	return nil
+}
+
 func migrateWorkerNames(ctx context.Context, conn *sql.Conn) error {
 	for _, statement := range []string{
 		"CREATE TABLE workers_v6" + workersV6Columns,

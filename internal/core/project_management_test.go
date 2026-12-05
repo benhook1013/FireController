@@ -258,6 +258,8 @@ func TestAdministrationStartupRefusalLeavesLegacyBaseUnchanged(t *testing.T) {
 	}{
 		{"newer retirements", "UPDATE metadata SET value='2' WHERE key='schema:worker_retirements'", "schema_unsupported"},
 		{"missing stamped retirement table", "DROP TABLE worker_retirements", "schema_invalid"},
+		{"unstamped retirement table", "DELETE FROM metadata WHERE key='schema:worker_retirements'", "schema_invalid"},
+		{"unstamped management column", "DELETE FROM metadata WHERE key='schema:project_management'", "schema_invalid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "private")

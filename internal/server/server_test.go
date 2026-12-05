@@ -823,6 +823,40 @@ func TestWorkerCreationReusesOnlyRetiredNames(t *testing.T) {
 	}
 }
 
+func TestProjectLocalConnectorRevocationPreservesAnotherProject(t *testing.T) {
+	f := setup(t)
+	a, b := f.project(t, "owner/one"), f.project(t, "owner/two")
+	workerA, workerB := f.worker(t, a, "Worker A"), f.worker(t, b, "Worker B")
+	const token = "synthetic-scoped-revocation-connector"
+	credential := f.grant(t, a, token, true)
+	if _, err := f.store.DB().ExecContext(t.Context(), `INSERT INTO grants
+		(credential_id,project_id,can_read,can_write,can_manage) VALUES(?,?,1,1,0)`, credential, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `INSERT INTO connector_credentials
+		(credential_id,project_id,worker_id) VALUES(?,?,?),(?,?,?)`, credential, a, workerA, credential, b, workerB); err != nil {
+		t.Fatal(err)
+	}
+	projectRequest := func(method, project, worker, key, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/api/v1/projects/"+project+"/workers", strings.NewReader(body)).WithContext(t.Context())
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-FC-Instance", f.store.InstanceID())
+		r.Header.Set("X-FC-Worker", worker)
+		if key != "" {
+			r.Header.Set("Idempotency-Key", key)
+		}
+		w := httptest.NewRecorder()
+		f.handler.ServeHTTP(w, r)
+		return w
+	}
+	require(t, projectRequest("GET", a, workerA, "", ""), 200)
+	require(t, projectRequest("GET", b, workerB, "", ""), 200)
+	require(t, request(f.handler, "DELETE", "/api/v1/projects/"+a+"/credentials/"+credential, f.admin, "revoke-one-project", "", ""), 200)
+	require(t, projectRequest("GET", a, workerA, "", ""), 401)
+	require(t, projectRequest("GET", b, workerB, "", ""), 200)
+	require(t, projectRequest("POST", b, workerB, "retained-project-write", `{"name":"Still authorized"}`), 200)
+}
+
 func TestControllerOriginProjectionAcrossMessageEventTransports(t *testing.T) {
 	f, project, _, recipient, _ := messageSetup(t)
 	cursor := snapshotRequest(t, f, project, recipient)

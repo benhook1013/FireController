@@ -1,6 +1,8 @@
 package inbox_test
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -560,6 +562,25 @@ func TestSnapshotReplayableSentIDsUseJSONText(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := f.send(f.a, f.clientA, "1", f.recipient, "Numeric-looking sender", "", "")
+	// Keep the decoded identity unchanged when switching between a JSON
+	// string and number. Otherwise an ID mismatch can mask a type failure.
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "PRAGMA defer_foreign_keys=ON"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE inbox_conversations SET id='1' WHERE project_id=? AND id=?", f.a, m.ConversationID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE inbox_messages SET conversation_id='1' WHERE project_id=? AND id=?", f.a, m.ID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE events SET payload_json=json_set(payload_json,'$.conversation_id','1')
+			WHERE project_id=? AND resource_id=? AND event_type='message.sent'`, f.a, m.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := inbox.ValidateSnapshot(ctx, db, 6); err != nil {
 		t.Fatal(err)
 	}

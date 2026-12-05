@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/gorilla/securecookie"
 )
 
 const browserProjectLimit = 8
@@ -211,10 +213,6 @@ func (s *Store) SwitchBrowserSession(r *http.Request, project, id string) (Brows
 		return BrowserSession{}, nil, Fail("internal_error", "The browser session could not be switched.", 500)
 	}
 	cookie.Expires = time.Unix(claims.ExpiresAt, 0).UTC()
-	cookie.MaxAge = browserSwitchMaxAge(time.Until(cookie.Expires))
-	if cookie.MaxAge < 1 {
-		return BrowserSession{}, nil, Fail("unauthorized", "The browser session has expired; connect again.", 401)
-	}
 	// Admission must be able to retain both cookies without exceeding the cap.
 	if _, err := s.PruneBrowserSwitchSessions(r, cookie); err != nil {
 		return BrowserSession{}, nil, err
@@ -255,6 +253,9 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 	seen := map[string]bool{current.Name: true}
 	now := time.Now()
 	codec := s.browserSessionCodec()
+	// Transport delivery can outlast the encoding age. The second decoder
+	// is for expiring verified stale cookies only, never for retaining them.
+	var expiryCodec *securecookie.SecureCookie
 	for _, cookie := range r.Cookies() {
 		if seen[cookie.Name] {
 			continue
@@ -271,8 +272,19 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 		}
 		id := strings.TrimPrefix(cookie.Name, prefix)
 		var claims browserSessionClaims
-		if !strings.HasPrefix(cookie.Name, prefix) || !browserSessionID.MatchString(id) ||
-			codec.Decode(cookie.Name, cookie.Value, &claims) != nil || claims.SessionID != id || claims.InstanceID != s.instanceID ||
+		if !strings.HasPrefix(cookie.Name, prefix) || !browserSessionID.MatchString(id) {
+			continue
+		}
+		if err := codec.Decode(cookie.Name, cookie.Value, &claims); err != nil {
+			if expiryCodec == nil {
+				expiryCodec = s.browserSessionCodec().MaxAge(0)
+			}
+			claims = browserSessionClaims{}
+			if expiryCodec.Decode(cookie.Name, cookie.Value, &claims) != nil || claims.ExpiresAt > now.Unix() {
+				continue
+			}
+		}
+		if claims.SessionID != id || claims.InstanceID != s.instanceID ||
 			!browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) {
 			continue
 		}
@@ -307,5 +319,12 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 		}
 		expireCookie(candidate.cookie.Name)
 	}
+	// Verify the signed target expiry after all pruning work. The caller can
+	// now emit the current transport age without extending the signed expiry.
+	age := browserSwitchMaxAge(time.Until(current.Expires))
+	if age < 1 {
+		return nil, Fail("unauthorized", "The browser session has expired; connect again.", 401)
+	}
+	current.MaxAge = age
 	return expired, nil
 }

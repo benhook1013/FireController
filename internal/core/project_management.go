@@ -42,10 +42,12 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
 	// Check the installed table definition, not just column presence. The
 	// startup and backup paths accept the same shipped v1 layout.
 	var validManagementLayout bool
-	err := conn.QueryRowContext(ctx, `SELECT
-        NOT EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_management')
-        OR EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grants'
-          AND length(CAST(sql AS BLOB))<=16384 AND sql=?)`, projectManageGrantsTableV1).Scan(&validManagementLayout)
+	err := conn.QueryRowContext(ctx, `SELECT CASE
+        WHEN EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_management')
+          THEN EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grants'
+            AND length(CAST(sql AS BLOB))<=16384 AND sql=?)
+        ELSE NOT EXISTS(SELECT 1 FROM pragma_table_xinfo('grants') WHERE lower(name)='can_manage')
+        END`, projectManageGrantsTableV1).Scan(&validManagementLayout)
 	if err != nil {
 		return storageError(err)
 	}
@@ -59,12 +61,16 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
         FROM sqlite_schema WHERE type='table' AND name='worker_retirements'
         AND EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements')`).Scan(&definition)
 	if errors.Is(err, sql.ErrNoRows) {
-		var stamped bool
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements')`).Scan(&stamped); err != nil {
+		var stamped, hasObject bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements'),
+            EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='worker_retirements')`).Scan(&stamped, &hasObject); err != nil {
 			return storageError(err)
 		}
 		if stamped {
 			return Fail("schema_invalid", "The worker retirement schema is missing.", 500)
+		}
+		if hasObject {
+			return Fail("schema_invalid", "The worker retirement schema has no version stamp.", 500)
 		}
 	} else if err != nil {
 		return storageError(err)

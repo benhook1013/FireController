@@ -153,7 +153,7 @@ func readImportHTTP(store *core.Store, historical bool) http.HandlerFunc {
 		var out ImportRecord
 		err := store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			var err error
-			out, err = readImportRecord(ctx, tx, scope.ProjectID, source, revision)
+			out, err = readVerifiedImportRecord(ctx, tx, scope.ProjectID, source, revision)
 			return err
 		})
 		respond(w, out, err, 200)
@@ -206,7 +206,11 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 			if before > 0 {
 				expected = before - 1
 			}
-			query := `SELECT revision,actor_id,worker_id,created_at FROM project_map_import_history WHERE project_id=? AND source_key=?`
+			query := `SELECT revision,
+ CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id END,
+ CASE WHEN length(CAST(worker_id AS BLOB))<=128 THEN worker_id END,
+ CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at END
+ FROM project_map_import_history WHERE project_id=? AND source_key=?`
 			args := []any{scope.ProjectID, source}
 			if before > 0 {
 				query += ` AND revision<?`
@@ -221,9 +225,14 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 			defer rows.Close()
 			for rows.Next() {
 				var item ImportHistorySummary
-				if err := rows.Scan(&item.Revision, &item.ActorID, &item.WorkerID, &item.CreatedAt); err != nil {
+				var actor, worker, at sql.NullString
+				if err := rows.Scan(&item.Revision, &actor, &worker, &at); err != nil {
 					return err
 				}
+				if !actor.Valid || !worker.Valid || !at.Valid {
+					return unavailable()
+				}
+				item.ActorID, item.WorkerID, item.CreatedAt = actor.String, worker.String, at.String
 				if item.Revision < 1 || item.Revision != expected || !validID(item.ActorID) || !validID(item.WorkerID) || !validStamp(item.CreatedAt) {
 					return unavailable()
 				}

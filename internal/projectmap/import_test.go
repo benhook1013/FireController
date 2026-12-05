@@ -143,7 +143,24 @@ func TestMapImportCompactPreviewBindsOriginalInputWithoutEcho(t *testing.T) {
 	decode(t, response, &raw)
 	var compact projectmap.ImportPreview
 	decode(t, response, &compact)
-	if _, leaked := raw["document"]; leaked || strings.Contains(response.Body.String(), doc.Entries[0].Provenance.Uncertainty) ||
+	allowed := []string{"ready", "preview_sha256", "plan", "conflicts"}
+	if len(raw) != len(allowed) {
+		t.Fatal("compact preview returned unexpected fields")
+	}
+	for _, field := range allowed {
+		if _, ok := raw[field]; !ok {
+			t.Fatalf("compact preview is missing %s", field)
+		}
+	}
+	var decoded any
+	decode(t, response, &decoded)
+	var unescaped strings.Builder
+	encoder := json.NewEncoder(&unescaped)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(decoded); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(unescaped.String(), doc.Entries[0].Provenance.Uncertainty) ||
 		compact.PreviewSHA256 != expanded.PreviewSHA256 || compact.Ready != expanded.Ready || !reflect.DeepEqual(compact.Plan, expanded.Plan) || compact.Conflicts != expanded.Conflicts {
 		t.Fatal("compact preview altered the binding or exposed source text")
 	}
@@ -319,8 +336,9 @@ func TestMapImportStableMappingProvenanceOmissionReplayAndHistory(t *testing.T) 
 	if _, err := f.store.DB().ExecContext(t.Context(), "UPDATE receipts SET fingerprint=? WHERE operation=? AND key=?", fmt.Sprintf("%x", sha256.Sum256(legacyBytes)), "map.import.apply", "initial-import"); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.applyImport(first, "initial-import"); got != receipt {
-		t.Fatal("legacy document-only receipt was not replayable", got)
+	beforeLegacyReplay := f.importState()
+	if got := f.applyImport(first, "initial-import"); got != receipt || !reflect.DeepEqual(beforeLegacyReplay, f.importState()) {
+		t.Fatal("legacy document-only receipt did not replay inertly", got)
 	}
 }
 func TestMapImportApplyRechecksConflictsAndRollsBackAllWrites(t *testing.T) {

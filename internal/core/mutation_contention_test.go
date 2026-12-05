@@ -169,6 +169,7 @@ func TestMutationContentionPreservesParentDeadlineAndCancellation(t *testing.T) 
 				case "cancelled-admission":
 					select {
 					case <-admissionEntered:
+						synctest.Wait()
 						cancel()
 					case err := <-done:
 						t.Fatal("mutation returned before setting up writer admission", err)
@@ -317,15 +318,27 @@ type unpublishedAdmissionDeadline struct {
 func (ctx unpublishedAdmissionDeadline) Deadline() (time.Time, bool) { return ctx.deadline, true }
 
 func TestMutationAdmissionDeadlineWinsBeforeTimerCallback(t *testing.T) {
-	now := time.Now()
-	ctx := unpublishedAdmissionDeadline{t.Context(), now}
+	s, scope, _ := streamFixture(t)
+	ctx := unpublishedAdmissionDeadline{t.Context(), time.Now().Add(-time.Nanosecond)}
 	if ctx.Err() != nil {
 		t.Fatal("test requires cancellation not to have been published")
 	}
-	if err := mutationAdmissionError(ctx, now.Add(-time.Nanosecond)); err != nil {
-		t.Fatalf("unexpired admission was refused: %v", err)
+	m := Mutation{Operation: "deadline.probe", Target: "probe", Key: "elapsed-admission"}
+	calls := 0
+	apply := func(context.Context, *sql.Tx) (any, error) {
+		calls++
+		return struct{}{}, nil
 	}
-	if err := mutationAdmissionError(ctx, now); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("elapsed admission received another budget: %v", err)
+	_, err := s.Mutate(ctx, scope, m, apply)
+	var overload *mutationOverload
+	if !errors.As(err, &overload) || overload.stage != "writer_admission" || overload.cause != "deadline" || calls != 0 {
+		t.Fatalf("expired admission entered the mutation: calls=%d err=%v", calls, err)
+	}
+	var receipts int
+	if err := s.DB().QueryRow("SELECT count(*) FROM receipts").Scan(&receipts); err != nil || receipts != 0 {
+		t.Fatalf("expired admission wrote a receipt: count=%d err=%v", receipts, err)
+	}
+	if _, err := s.Mutate(t.Context(), scope, m, apply); err != nil || calls != 1 {
+		t.Fatalf("valid retry could not acquire released admission: calls=%d err=%v", calls, err)
 	}
 }

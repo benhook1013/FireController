@@ -29,7 +29,6 @@ func automationTx(t *testing.T, s *Store) *sql.Tx {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tx.Rollback() })
 	return tx
 }
 
@@ -69,6 +68,7 @@ func TestAuthenticatedCredentialIDRetainsExactIdentityAndScopeCeilings(t *testin
 			forged := scope
 			tc.change(&forged)
 			tx := automationTx(t, s)
+			defer tx.Rollback()
 			if tc.query != "" {
 				if _, err := tx.ExecContext(t.Context(), tc.query); err != nil {
 					t.Fatal(err)
@@ -93,6 +93,7 @@ func TestAuthenticatedCredentialIDRetainsExactIdentityAndScopeCeilings(t *testin
 		t.Fatal(err)
 	}
 	tx := automationTx(t, browserStore)
+	defer tx.Rollback()
 	credential, err := browserStore.AuthenticatedCredentialID(t.Context(), tx, browser)
 	if err != nil || credential != "credential" || !browser.readOnly || browser.Administrative() {
 		t.Fatal("identity lookup changed the attenuated browser scope", err)
@@ -136,6 +137,7 @@ func TestProjectAutomationScopeRequiresExactCurrentWriteAndActiveWorker(t *testi
 				credential = tc.credential
 			}
 			tx := automationTx(t, s)
+			defer tx.Rollback()
 			if tc.query != "" {
 				if _, err := tx.ExecContext(t.Context(), tc.query); err != nil {
 					t.Fatal(err)
@@ -178,6 +180,13 @@ func TestProjectAutomationScopeReauthorizesAtNormalStoreBoundaries(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
+	readRan := false
+	if err := s.Read(t.Context(), background, func(context.Context, *sql.Tx) error {
+		readRan = true
+		return nil
+	}); err != nil || !readRan {
+		t.Fatalf("current automation scope could not read before permission changes: %v", err)
+	}
 	mutation := Mutation{Operation: "test.automation", Target: "local-control", Key: "original-automation-key", Request: struct{}{}}
 	if _, err := s.Mutate(t.Context(), background, mutation, func(context.Context, *sql.Tx) (any, error) { return map[string]string{"outcome": "stored"}, nil }); err != nil {
 		t.Fatal("current background write scope was unusable", err)
@@ -191,6 +200,11 @@ func TestProjectAutomationScopeReauthorizesAtNormalStoreBoundaries(t *testing.T)
 			t.Fatal(err)
 		}
 		called := false
+		err = s.Read(t.Context(), background, func(context.Context, *sql.Tx) error {
+			called = true
+			return nil
+		})
+		browserCoreCode(t, err, tc.code)
 		_, err = s.Mutate(t.Context(), background, mutation, func(context.Context, *sql.Tx) (any, error) { called = true; return nil, nil })
 		browserCoreCode(t, err, tc.code)
 		_, _, err = s.Replay(t.Context(), background, mutation)
@@ -205,5 +219,31 @@ func TestProjectAutomationScopeReauthorizesAtNormalStoreBoundaries(t *testing.T)
 		if _, err := s.DB().Exec(tc.reset); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestProjectAutomationBindingRemainsExactWithOtherCurrentGrants(t *testing.T) {
+	s, _ := automationFixture(t)
+	if _, err := s.DB().ExecContext(t.Context(), `INSERT INTO grants(credential_id,project_id,can_read,can_write,can_manage) VALUES('credential','foreign',1,1,0);
+		INSERT INTO workers VALUES('project','another-worker','Another worker')`); err != nil {
+		t.Fatal(err)
+	}
+	tx := automationTx(t, s)
+	scope, err := s.ProjectAutomationScope(t.Context(), tx, "project", "principal", "worker", "credential")
+	_ = tx.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, choice := range []struct{ project, worker string }{{"foreign", "foreign-worker"}, {"project", "another-worker"}} {
+		selected := scope
+		selected.ProjectID, selected.WorkerID = choice.project, choice.worker
+		err := s.Read(t.Context(), selected, func(context.Context, *sql.Tx) error {
+			t.Fatal("automation read did not retain its exact original identity")
+			return nil
+		})
+		browserCoreCode(t, err, "forbidden")
+	}
+	if err := s.Read(t.Context(), scope, func(context.Context, *sql.Tx) error { return nil }); err != nil {
+		t.Fatal("original binding should remain usable", err)
 	}
 }

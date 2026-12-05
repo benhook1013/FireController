@@ -3,6 +3,7 @@ package jobs_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -538,7 +539,14 @@ func TestAssignmentEventsOnlyNotifyOtherAffectedWorkers(t *testing.T) {
 		}
 	}
 	create := map[string]any{"title": "PRIVATE_TITLE", "brief": "PRIVATE_BRIEF", "worker_id": second}
-	noteOK(t, a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-assigned", create), 201)
+	created := a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-assigned", create)
+	noteOK(t, created, 201)
+	var receipt struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &receipt); err != nil || receipt.ID == "" {
+		t.Fatalf("creation receipt lacked job identity: %v", err)
+	}
 	noteOK(t, a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-assigned", create), 201)
 	create["worker_id"] = first
 	noteOK(t, a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-self", create), 201)
@@ -546,6 +554,12 @@ func TestAssignmentEventsOnlyNotifyOtherAffectedWorkers(t *testing.T) {
 	if len(events) != 5 || events[4].Type != "job.assigned" || events[4].Revision != 1 || strings.Contains(string(events[4].Payload), "PRIVATE") {
 		t.Fatal("job creation attention was missing, duplicated or leaked text", events)
 	}
+	var createdPayload map[string]string
+	if err := json.Unmarshal(events[4].Payload, &createdPayload); err != nil ||
+		events[4].ResourceID != receipt.ID || createdPayload["recipient_worker_id"] != second || createdPayload["sender_worker_id"] != first {
+		t.Fatalf("creation event did not notify the assigned worker for the new job: %+v %v", events[4], err)
+	}
+
 }
 
 func TestAssignmentEventFailureRollsBackJobHistoryAndReceipt(t *testing.T) {
@@ -592,4 +606,55 @@ func TestAssignmentEventFailureRollsBackJobHistoryAndReceipt(t *testing.T) {
 	if len(events) != 2 || events[0].Revision != 2 || events[1].Revision != 1 || events[0].ResourceID == events[1].ResourceID {
 		t.Fatal("same-key retries did not reach both assignment event inserts", events)
 	}
+}
+
+func TestNativeJobAssignmentReplayReachesBothRecipients(t *testing.T) {
+	a, project, token, first, jobPath := progressFixture(t)
+	second := a.createWorker(project, "second recipient")
+	eventsPath := "/api/v1/projects/" + project + "/message-events"
+	cursor := func(worker string) string {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, eventsPath, nil).WithContext(t.Context())
+		r.SetPathValue("project_id", project)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-FC-Worker", worker)
+		scope, err := a.store.Scope(r, "read")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var value string
+		if err := a.store.Read(t.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			value, err = a.store.MessageEventCursor(ctx, tx, scope)
+			return err
+		}); err != nil || value == "" {
+			t.Fatalf("could not read recipient event cursor: %v", err)
+		}
+		return value
+	}
+	wantEvent := func(worker, before, kind string, revision int64) {
+		t.Helper()
+		w := a.callWorker(http.MethodGet, eventsPath+"?include_assignments=true&cursor="+url.QueryEscape(before), token, worker, "", nil)
+		noteOK(t, w, http.StatusOK)
+		var page core.EventPage
+		decodeResponse(t, w, &page)
+		jobID := strings.TrimPrefix(jobPath, "/api/v1/projects/"+project+"/jobs/")
+		if len(page.Items) != 1 || page.Items[0].Type != kind || page.Items[0].ResourceID != jobID || page.Items[0].Revision != revision {
+			t.Fatalf("expected one %s at revision %d for recipient: %+v", kind, revision, page)
+		}
+		var payload map[string]string
+		if err := json.Unmarshal(page.Items[0].Payload, &payload); err != nil || payload["recipient_worker_id"] != worker || len(payload) != 1 {
+			t.Fatalf("unbound admin assignment introduced wrong recipient or sender: %v, %v", payload, err)
+		}
+	}
+	before := cursor(first)
+	noteOK(t, a.call(http.MethodPatch, jobPath, a.admin, "initial-admin-assignment", map[string]any{"expected_revision": 1, "worker_id": first}), http.StatusOK)
+	wantEvent(first, before, "job.assigned", 2)
+	prior, next := cursor(first), cursor(second)
+	noteOK(t, a.call(http.MethodPatch, jobPath, a.admin, "admin-transfer", map[string]any{"expected_revision": 2, "worker_id": second}), http.StatusOK)
+	wantEvent(first, prior, "job.unassigned", 3)
+	wantEvent(second, next, "job.assigned", 3)
+	before = cursor(second)
+	noteOK(t, a.call(http.MethodPatch, jobPath, a.admin, "admin-unassignment", map[string]any{"expected_revision": 3, "worker_id": ""}), http.StatusOK)
+	wantEvent(second, before, "job.unassigned", 4)
 }

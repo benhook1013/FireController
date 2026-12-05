@@ -131,6 +131,9 @@ func (s *Store) CreateBrowserSessionWithOptions(r *http.Request, id string, allo
 	if err != nil {
 		return BrowserSession{}, nil, err
 	}
+	if allowWrites && !switching && !claims.AllowWrites {
+		return BrowserSession{}, nil, Fail("forbidden", "Project write permission is required to enable browser changes.", 403)
+	}
 	cookie := browserSessionCookie(r, id)
 	cookie.Value, err = s.browserSessionCodec().Encode(cookie.Name, claims)
 	if err != nil {

@@ -232,10 +232,10 @@ func (out requestBoundMutationLog) Write(b []byte) (int, error) {
 }
 
 func TestMutationOverloadResponseDoesNotWaitForLogSink(t *testing.T) {
-	firstID, secondID := NewID("request"), NewID("request")
+	firstID, secondID, drainID := NewID("request"), NewID("request"), NewID("request")
 	out := requestBoundMutationLog{
 		entered: make(chan string, 2), written: make(chan string, 2),
-		release: make(chan struct{}), expected: map[string]bool{firstID: true, secondID: true},
+		release: make(chan struct{}), expected: map[string]bool{firstID: true, secondID: true, drainID: true},
 	}
 	prior := mutationOverloadLogger.Writer()
 	mutationOverloadLogger.SetOutput(out)
@@ -259,6 +259,15 @@ func TestMutationOverloadResponseDoesNotWaitForLogSink(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("first request diagnostic did not reach sink")
 	}
+	// The first log entry is already dequeued and holds the sink. Fill
+	// every available slot before exercising one more HTTP error response.
+	for range cap(mutationOverloadLogs) {
+		select {
+		case mutationOverloadLogs <- "synthetic diagnostic queue fill":
+		default:
+			t.Fatal("diagnostic queue was not initially empty")
+		}
+	}
 	go call(secondID)
 	for range 2 {
 		select {
@@ -271,7 +280,16 @@ func TestMutationOverloadResponseDoesNotWaitForLogSink(t *testing.T) {
 		}
 	}
 	unblock()
-	pending := map[string]bool{firstID: true, secondID: true}
+	barrier, errJSON := json.Marshal(map[string]string{"request_id": drainID})
+	if errJSON != nil {
+		t.Fatal(errJSON)
+	}
+	select {
+	case mutationOverloadLogs <- string(barrier):
+	case <-time.After(time.Second):
+		t.Fatal("diagnostic queue did not drain")
+	}
+	pending := map[string]bool{firstID: true, drainID: true}
 	for len(pending) > 0 {
 		select {
 		case id := <-out.written:
