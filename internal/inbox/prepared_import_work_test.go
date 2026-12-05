@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -23,8 +24,8 @@ func (r *preparedWorkReader) QueryRowContext(ctx context.Context, query string, 
 	switch {
 	case strings.HasPrefix(query, "WITH RECURSIVE ancestry"):
 		r.graph++
-		r.lastGraphCache, _ = args[3].(string)
-		if rootProved, _ := args[6].(bool); !rootProved {
+		r.lastGraphCache, _ = args[4].(string)
+		if rootProved, _ := args[7].(bool); !rootProved {
 			r.rootChecks++
 		}
 	case strings.HasPrefix(query, "SELECT sequence,conversation_id"):
@@ -223,7 +224,7 @@ type preparedRootPlanReader struct {
 
 func (r *preparedRootPlanReader) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
 	if strings.HasPrefix(q, "WITH RECURSIVE ancestry") {
-		if proved, _ := args[6].(bool); proved {
+		if proved, _ := args[7].(bool); proved {
 			r.t.Fatal("expected cold root proof")
 		}
 		rows, err := r.tx.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
@@ -285,6 +286,63 @@ func TestPreparedMessageColdRootProofSkipsSiblingRange(t *testing.T) {
 	}
 	if err := NewPreparedMessageBatch(tx, "p").Insert(ctx, "blocked", "conversation", "m0", items[1]); err == nil {
 		t.Fatal("cold proof accepted duplicate roots")
+	}
+}
+
+func TestPreparedMessageBatchSpendsOneBudgetAcrossRetainedSelection(t *testing.T) {
+	ctx := t.Context()
+	store, items := preparedMessageWorkFixture(t)
+	write, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer write.Rollback()
+	writer := NewPreparedMessageBatch(write, "p")
+	for i, item := range items {
+		id, parent := preparedMessageWorkID(i)
+		if err := writer.Insert(ctx, id, "conversation", parent, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := write.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	read, err := store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Rollback()
+	batch := NewPreparedMessageBatch(read, "p")
+	if err := batch.TrackRetained([]string{"m1", "m5"}); err != nil {
+		t.Fatal(err)
+	}
+	*batch.remainingAncestry = 3
+	if err := batch.ValidateSnapshot(ctx, "m1", "conversation", "m0", items[1]); err != nil {
+		t.Fatal("first selected row should fit:", err)
+	}
+	if remaining := *batch.remainingAncestry; remaining != 1 {
+		t.Fatalf("visited rows not charged to the shared budget: remaining=%d", remaining)
+	}
+	var limit *core.Error
+	if err := batch.ValidateSnapshot(ctx, "m5", "conversation", "m4", items[5]); !errors.As(err, &limit) || limit.Code != "prepared_import_work_limit" {
+		t.Fatalf("expected bounded refusal for remaining proof, got %v", err)
+	}
+	if *batch.remainingAncestry != 0 || batch.proved[preparedKey("conversation", "m5", items[5])] != 0 {
+		t.Fatal("truncated proof was reusable or did not consume its remaining budget")
+	}
+
+	// A fresh selection of the same retained row still works when it has
+	// the work needed for the entire proof, including the exact boundary.
+	smaller := NewPreparedMessageBatch(read, "p")
+	if err := smaller.TrackRetained([]string{"m5"}); err != nil {
+		t.Fatal(err)
+	}
+	*smaller.remainingAncestry = int64(len(items))
+	if err := smaller.ValidateSnapshot(ctx, "m5", "conversation", "m4", items[5]); err != nil {
+		t.Fatal("complete proof within exact budget:", err)
+	}
+	if *smaller.remainingAncestry != 0 {
+		t.Fatal("exact-boundary proof did not consume all visited rows")
 	}
 }
 
@@ -350,7 +408,7 @@ func TestPreparedMessageBatchBoundsSparseAncestryProof(t *testing.T) {
 		// The witnessed suffix at the same exact proved sequence excludes
 		// m0, even when the SQL request explicitly asks to retain that ID.
 		m3Seq := batch.proved[preparedKey("conversation", "m3", items[3])]
-		_, witnessed, _, err := preparedMessageGraph(ctx, reader, "p", "conversation", "m5", items[5], `["m0","m3","m5"]`, `{"m3":`+strconv.FormatInt(m3Seq, 10)+`}`, true, false)
+		_, witnessed, _, err := preparedMessageGraph(ctx, reader, "p", "conversation", "m5", items[5], `["m0","m3","m5"]`, `{"m3":`+strconv.FormatInt(m3Seq, 10)+`}`, true, false, nil)
 		if err != nil || len(witnessed) != 2 || witnessed["m0"] != 0 || witnessed["m3"] != m3Seq || witnessed["m5"] <= m3Seq {
 			t.Fatalf("walk did not stop at exact proven ancestor: %v (%v)", witnessed, err)
 		}
@@ -428,7 +486,7 @@ func TestPreparedMessageBatchCachesNearUnselectedAncestor(t *testing.T) {
 	// A second branch now reaches the shared ancestor without re-reading
 	// the older suffix. Its native retained-state and receipt checks still run.
 	cached := `{"m4":` + strconv.FormatInt(sequence, 10) + `}`
-	_, witnessed, _, err := preparedMessageGraph(ctx, tx, "p", "conversation", "sibling", sibling, `["m0","m4","sibling"]`, cached, true, true)
+	_, witnessed, _, err := preparedMessageGraph(ctx, tx, "p", "conversation", "sibling", sibling, `["m0","m4","sibling"]`, cached, true, true, nil)
 	if err != nil || witnessed["m0"] != 0 || witnessed["m4"] != sequence || witnessed["sibling"] <= sequence {
 		t.Fatalf("shared-anchor traversal did not stop on the cached prefix: %v, %v", witnessed, err)
 	}
@@ -505,7 +563,7 @@ func TestPreparedMessageBatchSharesDeepSuffixAcrossSeparateBranches(t *testing.T
 			t.Fatal(err)
 		}
 		second := branches[1]
-		_, witnessed, _, err := preparedMessageGraph(ctx, tx, "p", "conversation", second.id, second.item, `["shared-0"]`, string(encoded), true, true)
+		_, witnessed, _, err := preparedMessageGraph(ctx, tx, "p", "conversation", second.id, second.item, `["shared-0"]`, string(encoded), true, true, nil)
 		if err != nil || witnessed[root] != 0 {
 			t.Fatalf("second branch revisited cached suffix root: %v, %v", witnessed, err)
 		}
@@ -582,7 +640,7 @@ func testPreparedMessageBatchSharesSuffix(t *testing.T, common, private, expecte
 	item := root
 	item.SourceKey, item.ReplyToSourceKey = right, rightParent
 	_, visited, _, err := preparedMessageGraph(ctx, tx, "p", "conversation", item.SourceKey, item,
-		fmt.Sprintf(`["common-0","%s"]`, witness), reader.lastGraphCache, true, true)
+		fmt.Sprintf(`["common-0","%s"]`, witness), reader.lastGraphCache, true, true, nil)
 	if err != nil || visited[witness] <= 0 || visited["common-0"] != 0 {
 		t.Fatalf("second exact walk revisited the proved root: %v, %v", visited, err)
 	}
