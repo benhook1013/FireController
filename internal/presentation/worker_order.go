@@ -52,17 +52,17 @@ func validateWorkerOrder(ctx context.Context, tx *sql.Tx, project string, ids []
 // WorkerDisplayNameIndexSQL retains SQLite's existing lower(name) ordering.
 const WorkerDisplayNameIndexSQL = `CREATE INDEX workers_project_display_name ON workers(project_id,lower(name),id)`
 
-// WorkerOrderCTE accepts ordered IDs and project ID. The tail accepts the last
-// worker ID twice and limit+1. IDs remain the scoped cursor anchors; an explicit
-// reorder is a live collection change, rather than an immutable list snapshot.
-const WorkerOrderCTE = `WITH ordered_workers AS (
- SELECT w.id,w.project_id,w.name,COALESCE(CAST(p.key AS INTEGER),100) AS worker_rank
- FROM workers w LEFT JOIN json_each(?) p ON p.value=w.id WHERE w.project_id=?
-) `
+// UnconfiguredWorkerRank is above every allowed presentation rank (0 to 99).
+const UnconfiguredWorkerRank = 100
 
-const WorkerOrderTail = ` WHERE (?='' OR (w.worker_rank,lower(w.name),w.id) >
- (SELECT worker_rank,lower(name),id FROM ordered_workers WHERE id=?))
- ORDER BY w.worker_rank,lower(w.name),w.id LIMIT ?`
+// ConfiguredWorkerPageSQL seeks only the bounded override list, not every
+// project worker. CROSS JOIN keeps the JSON order list the outer loop.
+const ConfiguredWorkerPageSQL = `SELECT w.id,w.project_id,w.name,
+ EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)
+ FROM json_each(?) p CROSS JOIN workers w ON w.project_id=? AND w.id=p.value
+ WHERE CAST(p.key AS INTEGER)>? AND (? OR NOT EXISTS(
+  SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id))
+ ORDER BY CAST(p.key AS INTEGER) LIMIT ?`
 
 // WorkerOrderCursorKind keeps the selected display ordering distinct from
 // other collections while leaving project/principal binding to core cursors.
@@ -70,8 +70,18 @@ func WorkerOrderCursorKind(collection string) string { return collection + ":dis
 
 // DefaultWorkerPageSQL binds the original display order to an index range.
 func DefaultWorkerPageSQL(project string, includeRetired bool, anchorName, after string, limit int) (string, []any) {
+	return AlphabeticalWorkerPageSQL(project, includeRetired, anchorName, after, limit, "[]")
+}
+
+// AlphabeticalWorkerPageSQL fills the remaining page using the display-name
+// range; configured workers have already been considered in the prefix.
+func AlphabeticalWorkerPageSQL(project string, includeRetired bool, anchorName, after string, limit int, configured string) (string, []any) {
 	statement := `SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id))`
 	args := []any{project, includeRetired}
+	if configured != "[]" {
+		statement += ` AND NOT EXISTS(SELECT 1 FROM json_each(?) p WHERE p.value=w.id)`
+		args = append(args, configured)
+	}
 	if after != "" {
 		statement += ` AND lower(w.name)>=? AND (lower(w.name),w.id)>(?,?)`
 		args = append(args, anchorName, anchorName, after)

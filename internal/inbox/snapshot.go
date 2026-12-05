@@ -120,12 +120,13 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND ` + origin + `='worker'
   AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
   AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.seen' AND e.revision<>2)
-   OR (e.event_type='message.acknowledged' AND (r.acknowledged IS NOT 1 OR e.revision NOT IN (2,3)))))
+   OR (e.event_type='message.acknowledged' AND (r.acknowledged IS NOT 1 OR e.revision NOT IN (2,3) OR e.revision<>r.revision))))
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
-  WHERE e.event_type IN ('message.seen','message.acknowledged') AND ` + origin + `='worker'
+  WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged') AND ` + origin + `='worker'
   AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
   GROUP BY e.project_id,e.resource_id
-  HAVING max(CASE WHEN e.event_type='message.seen' THEN e.sequence END) >= max(CASE WHEN e.event_type='message.acknowledged' THEN e.sequence END)
+  HAVING max(CASE WHEN e.event_type='message.sent' THEN e.sequence END) >= min(CASE WHEN e.event_type<>'message.sent' THEN e.sequence END)
+      OR max(CASE WHEN e.event_type='message.seen' THEN e.sequence END) >= max(CASE WHEN e.event_type='message.acknowledged' THEN e.sequence END)
       OR max(CASE WHEN e.event_type='message.seen' THEN e.revision END) >= max(CASE WHEN e.event_type='message.acknowledged' THEN e.revision END))`
 	var bad bool
 	if err := q.QueryRowContext(ctx, query).Scan(&bad); err != nil || bad {
@@ -234,6 +235,11 @@ func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
 		)) OR EXISTS (
 		SELECT 1 FROM events WHERE event_type IN ('job.assigned','job.unassigned')
 		GROUP BY project_id,resource_id,revision,event_type HAVING count(*)>1
+	) OR EXISTS (
+		SELECT 1 FROM (
+			SELECT revision, lag(revision) OVER (PARTITION BY project_id,resource_id,json_extract(payload_json,'$.recipient_worker_id') ORDER BY sequence) AS prior
+			FROM events WHERE event_type IN ('job.assigned','job.unassigned')
+		) WHERE revision<=prior
 	)`).Scan(&invalid)
 	if err == nil && invalid {
 		err = strictjson.ErrSyntax

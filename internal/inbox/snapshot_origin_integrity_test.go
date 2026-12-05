@@ -821,6 +821,19 @@ func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) 
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
 		t.Fatal("canonical assignment did not validate:", err)
 	}
+	var late int64
+	if err := db.QueryRow(`SELECT max(sequence)+1 FROM events`).Scan(&late); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE events SET sequence=? WHERE sequence=?`, late, seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted an assignment moved after its later unassignment")
+	}
+	if _, err := db.Exec(`UPDATE events SET sequence=? WHERE sequence=?`, seq, late); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.Exec(`INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
 		SELECT project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE sequence=?`, seq); err != nil {
 		t.Fatal(err)
@@ -958,6 +971,7 @@ func TestInboxSnapshotRejectsIncompatibleWorkerHandlingHistory(t *testing.T) {
 	}{
 		{"same revision", `UPDATE events SET revision=2 WHERE project_id=? AND resource_id=? AND event_type='message.acknowledged'`},
 		{"seen after ack", `UPDATE events SET sequence=(SELECT max(sequence)+1 FROM events) WHERE project_id=? AND resource_id=? AND event_type='message.seen'`},
+		{"delivery after handling", `UPDATE events SET sequence=(SELECT max(sequence)+1 FROM events) WHERE project_id=? AND resource_id=? AND event_type='message.sent'`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := setup(t)
@@ -976,5 +990,21 @@ func TestInboxSnapshotRejectsIncompatibleWorkerHandlingHistory(t *testing.T) {
 				t.Fatal("snapshot accepted an impossible retained handling pair")
 			}
 		})
+	}
+}
+
+func TestInboxSnapshotRequiresTerminalWorkerAckRevision(t *testing.T) {
+	f := setup(t)
+	id := f.send(f.a, f.clientA, f.sender, f.recipient, "Fixture worker direct acknowledgment", "", "").ID
+	decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/ack"), f.clientA, f.recipient, "worker-direct-ack", map[string]any{}), http.StatusOK, nil)
+	db := f.store.DB()
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("valid direct acknowledgment:", err)
+	}
+	if _, err := db.Exec(`UPDATE inbox_recipient_state SET revision=3 WHERE project_id=? AND message_id=?`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted a revision advanced past a terminal acknowledgment")
 	}
 }

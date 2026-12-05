@@ -354,8 +354,21 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 	}
 	values := make([]workerValue, 0, limit+1)
 	err = a.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-		var rows *sql.Rows
-		var err error
+		scan := func(statement string, args ...any) error {
+			rows, err := tx.QueryContext(ctx, statement, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var value workerValue
+				if err := rows.Scan(&value.ID, &value.ProjectID, &value.Name, &value.Retired); err != nil {
+					return err
+				}
+				values = append(values, value)
+			}
+			return rows.Err()
+		}
 		var order string
 		if !legacy {
 			var readErr error
@@ -372,35 +385,37 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if legacy {
-			rows, err = tx.QueryContext(ctx, `SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND w.id>? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) ORDER BY w.id LIMIT ?`, scope.ProjectID, after, includeRetired, limit+1)
-		} else if order == "[]" {
-			var anchorName string
-			if after != "" {
-				if err := tx.QueryRowContext(ctx, `SELECT lower(name) FROM workers WHERE project_id=? AND id=?`, scope.ProjectID, after).Scan(&anchorName); errors.Is(err, sql.ErrNoRows) {
-					// Match ranked pagination's result for a missing cursor anchor.
-					return nil
-				} else if err != nil {
-					return err
-				}
+			return scan(`SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND w.id>? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) ORDER BY w.id LIMIT ?`, scope.ProjectID, after, includeRetired, limit+1)
+		}
+		var anchorName, alphabeticalAfter string
+		anchorRank := -1
+		if after != "" {
+			err := tx.QueryRowContext(ctx, `SELECT lower(w.name),
+			 COALESCE((SELECT CAST(p.key AS INTEGER) FROM json_each(?) p WHERE p.value=w.id),?)
+			 FROM workers w WHERE w.project_id=? AND w.id=?`, order, presentation.UnconfiguredWorkerRank, scope.ProjectID, after).Scan(&anchorName, &anchorRank)
+			if errors.Is(err, sql.ErrNoRows) {
+				// A missing anchor ends the live walk, as before.
+				return nil
 			}
-			statement, args := presentation.DefaultWorkerPageSQL(scope.ProjectID, includeRetired, anchorName, after, limit+1)
-			rows, err = tx.QueryContext(ctx, statement, args...)
-		} else {
-			tail := strings.Replace(presentation.WorkerOrderTail, " WHERE ", " WHERE (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) AND ", 1)
-			rows, err = tx.QueryContext(ctx, presentation.WorkerOrderCTE+`SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM ordered_workers w`+tail, order, scope.ProjectID, includeRetired, after, after, limit+1)
-		}
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var value workerValue
-			if err := rows.Scan(&value.ID, &value.ProjectID, &value.Name, &value.Retired); err != nil {
+			if err != nil {
 				return err
 			}
-			values = append(values, value)
+			if anchorRank == presentation.UnconfiguredWorkerRank {
+				alphabeticalAfter = after
+			}
 		}
-		return rows.Err()
+		if order != "[]" && anchorRank < presentation.UnconfiguredWorkerRank {
+			if err := scan(presentation.ConfiguredWorkerPageSQL, order, scope.ProjectID, anchorRank, includeRetired, limit+1); err != nil {
+				return err
+			}
+		}
+		remaining := limit + 1 - len(values)
+		if remaining == 0 {
+			return nil
+		}
+		statement, args := presentation.AlphabeticalWorkerPageSQL(scope.ProjectID, includeRetired, anchorName, alphabeticalAfter, remaining, order)
+		return scan(statement, args...)
+
 	})
 	if err != nil {
 		core.WriteError(w, err)

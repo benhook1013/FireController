@@ -667,8 +667,10 @@ func TestPresentationWorkerOrderControlsWorkerPagesAndPreservesLegacyCursor(t *t
 
 func TestDefaultWorkerOrderUsesDisplayNameIndexRange(t *testing.T) {
 	f := setup(t)
-	for _, anchor := range []string{"", "worker-anchor"} {
-		statement, args := presentation.DefaultWorkerPageSQL(f.project, false, "alpha", anchor, 2)
+	for _, tc := range []struct{ configured, anchor string }{
+		{"[]", ""}, {"[]", "worker-anchor"}, {`["pinned"]`, ""}, {`["pinned"]`, "worker-anchor"},
+	} {
+		statement, args := presentation.AlphabeticalWorkerPageSQL(f.project, false, "alpha", tc.anchor, 2, tc.configured)
 		rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+statement, args...)
 		if err != nil {
 			t.Fatal(err)
@@ -686,12 +688,34 @@ func TestDefaultWorkerOrderUsesDisplayNameIndexRange(t *testing.T) {
 		err = rows.Err()
 		rows.Close()
 		want := "workers_project_display_name (project_id=?"
-		if anchor != "" {
+		if tc.anchor != "" {
 			want += " AND <expr>>?"
 		}
-		if err != nil || !strings.Contains(plan.String(), want) || strings.Contains(plan.String(), "TEMP B-TREE") {
-			t.Fatalf("default worker display plan cannot stop at its range and lookahead: %s (%v)", plan.String(), err)
+		if err != nil || !strings.Contains(plan.String(), "SEARCH w USING INDEX "+want) || strings.Contains(plan.String(), "TEMP B-TREE") {
+			t.Fatalf("alphabetical worker display plan cannot stop at its range and lookahead: %s (%v)", plan.String(), err)
 		}
+	}
+	rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+presentation.ConfiguredWorkerPageSQL, `["pinned"]`, f.project, -1, false, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var orderedPlan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		orderedPlan = append(orderedPlan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(orderedPlan) < 2 || !strings.HasPrefix(orderedPlan[0], "SCAN p VIRTUAL TABLE") ||
+		!strings.HasPrefix(orderedPlan[1], "SEARCH w USING INDEX") ||
+		!strings.Contains(orderedPlan[1], "project_id=? AND id=?") {
+		t.Fatalf("configured worker plan must drive exact worker lookups from bounded JSON: %v", orderedPlan)
 	}
 }
 
