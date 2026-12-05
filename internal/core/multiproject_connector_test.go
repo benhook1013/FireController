@@ -679,6 +679,17 @@ func TestMultiProjectConnectorV4MigrationFailureIsAtomic(t *testing.T) {
 	} {
 		t.Run(change, func(t *testing.T) {
 			old, dir := multiConnectorV4Fixture(t)
+			scope, err := old.Scope(multiConnectorRequest(old, "project-00", "worker"), "write")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mutation := Mutation{Operation: "fixture.save", Target: "v4-rollback", Key: "v4-rollback"}
+			original, err := old.Mutate(t.Context(), scope, mutation, func(ctx context.Context, tx *sql.Tx) (any, error) {
+				return struct{}{}, AppendEvent(ctx, tx, scope, "fixture.saved", "v4-rollback", 1, struct{}{})
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
 			multiConnectorExec(t, old, change)
 			queries := []string{
 				`SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name`,
@@ -686,6 +697,7 @@ func TestMultiProjectConnectorV4MigrationFailureIsAtomic(t *testing.T) {
 				`SELECT * FROM credentials ORDER BY id`, `SELECT * FROM grants ORDER BY credential_id,project_id`,
 				`SELECT * FROM workers ORDER BY project_id,id`,
 				`SELECT * FROM metadata ORDER BY key`, `PRAGMA user_version`,
+				`SELECT * FROM events ORDER BY sequence`, `SELECT * FROM receipts`,
 			}
 			before := make([][][]string, len(queries))
 			for i, query := range queries {
@@ -735,8 +747,18 @@ func TestMultiProjectConnectorV4MigrationFailureIsAtomic(t *testing.T) {
 				if access := multiConnectorAccess(t, reopened); access.MultiProject || len(access.Bindings) != 1 {
 					t.Fatalf("retry changed the original binding: %+v", access)
 				}
+				scope, err := reopened.Scope(multiConnectorRequest(reopened, "project-00", "worker"), "write")
+				if err != nil {
+					t.Fatal(err)
+				}
+				replayed, err := reopened.Mutate(t.Context(), scope, mutation, func(context.Context, *sql.Tx) (any, error) {
+					t.Fatal("successful migration lost the original keyed receipt")
+					return nil, nil
+				})
+				if err != nil || !bytes.Equal(replayed, original) {
+					t.Fatalf("retained mutation replay: got %s, want %s: %v", replayed, original, err)
+				}
 			}
-
 		})
 	}
 }

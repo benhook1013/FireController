@@ -655,6 +655,71 @@ func TestBrowserProjectLoginAdvertisesOnlyPairBudgetedRetainedProjects(t *testin
 	}
 }
 
+func TestBrowserProjectSwitchBoundsPairsThatExcludeLoginProject(t *testing.T) {
+	s, _, _ := streamFixture(t)
+	session := strings.Repeat("a", 32)
+	_, first := browserSwitchLogin(t, s, "project", session, false)
+	claims := renewalClaims(t, s, first)
+	var selected []browserProjectGrant
+	for fillerSize := 32; fillerSize <= 128 && selected == nil; fillerSize++ {
+		grants := []browserProjectGrant{{id: "project", writes: true}}
+		for n := range browserProjectLimit - 3 {
+			name := fmt.Sprintf("a%d", n)
+			grants = append(grants, browserProjectGrant{id: name + strings.Repeat("x", fillerSize-len(name)), writes: true})
+		}
+		for _, prefix := range []string{"yx", "zx"} {
+			grants = append(grants, browserProjectGrant{id: prefix + strings.Repeat("&", 126), writes: true})
+		}
+		trial := claims
+		trial.ProjectGrants = encodeBrowserProjectGrants(grants)
+		var sizes []int
+		for _, grant := range grants {
+			trial.ProjectID = grant.id
+			value, err := s.browserSessionCodec().Encode(first.Name, trial)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sizes = append(sizes, len(first.Name)+1+len(value))
+		}
+		maxLoginPair := sizes[0] + slices.Max(sizes[1:]) + 2
+		if maxLoginPair <= browserSessionCookieBudget &&
+			sizes[len(sizes)-2]+sizes[len(sizes)-1]+2 > browserSessionCookieBudget {
+			selected = grants
+		}
+	}
+	if selected == nil {
+		t.Fatal("invalid fixture: need fitting login pairs and an overflowing target pair")
+	}
+	firstHandle := "short-login"
+	multiConnectorExec(t, s, `INSERT INTO project_handles VALUES('project',?)`, firstHandle)
+	for i, grant := range selected[1:] {
+		handle := fmt.Sprintf("cookie-target-%d", i)
+		multiConnectorExec(t, s, `INSERT INTO projects VALUES(?,?,?,?)`, grant.id, handle, 210+i, "synthetic/"+handle)
+		multiConnectorExec(t, s, `INSERT INTO project_handles VALUES(?,?)`, grant.id, handle)
+		multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential',?,1,1,0)`, grant.id)
+	}
+	login, source := browserSwitchLogin(t, s, firstHandle, session, true)
+	if login.Projects == nil || len(*login.Projects) != browserProjectLimit-1 {
+		t.Fatalf("did not withhold the overflowing target pair: %+v", login.Projects)
+	}
+	for _, middle := range (*login.Projects)[1:] {
+		r := browserSwitchRequest(s, firstHandle, session, source)
+		_, target, err := s.SwitchBrowserSession(r, middle.ID, strings.Repeat("b", 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, next := range *login.Projects {
+			if next.ID == middle.ID {
+				continue
+			}
+			r := browserSwitchRequest(s, middle.Handle, strings.Repeat("b", 32), target)
+			if _, _, err = s.SwitchBrowserSession(r, next.ID, strings.Repeat("c", 32)); err != nil {
+				t.Fatalf("advertised pair cannot switch: %v", err)
+			}
+		}
+	}
+}
+
 func TestBrowserSwitchLoginSkipsUnrepresentableInactiveTargets(t *testing.T) {
 	s := browserSwitchFixture(t)
 	for i := 0; i < browserProjectLimit; i++ {

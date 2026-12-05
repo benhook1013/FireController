@@ -36,28 +36,42 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 		return nil, err
 	}
 	parent := ctx
-	ctx, cancelAdmission := context.WithTimeout(parent, writeTimeout)
-	defer cancelAdmission()
 	stage = "writer_admission"
 	waiting := time.Now()
+	admissionDeadline := waiting.Add(writeTimeout)
+	if deadline, ok := parent.Deadline(); ok && deadline.Before(admissionDeadline) {
+		admissionDeadline = deadline
+	}
+	if !waiting.Before(admissionDeadline) {
+		return nil, normalize(context.DeadlineExceeded)
+	}
+	// Wait independently of when the parent publishes cancellation. A parent
+	// with an earlier deadline can cause WithTimeout to inherit its timer.
+	timer := time.NewTimer(time.Until(admissionDeadline))
+	defer timer.Stop()
 	select {
 	case s.admission <- struct{}{}:
 		admission = time.Since(waiting)
 		defer func() { <-s.admission }()
-	case <-ctx.Done():
+	case <-parent.Done():
 		admission = time.Since(waiting)
-		return nil, normalize(ctx.Err())
+		return nil, normalize(parent.Err())
+	case <-timer.C:
+		admission = time.Since(waiting)
+		if err := parent.Err(); err != nil {
+			return nil, normalize(err)
+		}
+		return nil, normalize(context.DeadlineExceeded)
 	}
-	// If admission and its timer became ready together, select may have
-	// acquired the writer after expiry. Do not turn that expired admission
-	// into a fresh transaction budget.
-	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
+	// Simultaneous readiness must not turn expired admission into a fresh
+	// transaction budget. The transaction has its own bound after admission.
+	timer.Stop()
+	if err := parent.Err(); err != nil {
 		return nil, normalize(err)
 	}
-	// Queue contention must not consume the transaction's execution budget.
-	// Both phases remain independently bounded, and the original caller's
-	// cancellation/deadline still wins. BackgroundWrite keeps its total bound.
-	cancelAdmission()
+	if !time.Now().Before(admissionDeadline) {
+		return nil, normalize(context.DeadlineExceeded)
+	}
 	ctx, cancel := context.WithTimeout(parent, writeTimeout)
 	defer cancel()
 	changes := &eventChanges{topics: make(map[messageTopic]struct{})}

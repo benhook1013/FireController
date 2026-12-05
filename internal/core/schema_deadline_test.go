@@ -152,7 +152,14 @@ func TestSchemaMigrationParentCancellationReleasesAdmission(t *testing.T) {
 					t.Fatal("migration did not reach the writer connection wait before parent termination")
 				}
 				if deadline {
-					time.Sleep(50 * time.Millisecond)
+					time.Sleep(49 * time.Millisecond)
+					synctest.Wait()
+					select {
+					case err := <-migration:
+						t.Fatalf("migration returned before its parent deadline: %v", err)
+					default:
+					}
+					time.Sleep(time.Millisecond)
 				} else {
 					cancel()
 				}
