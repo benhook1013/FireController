@@ -1385,3 +1385,49 @@ func TestMapV9ProofLayoutAgreesAtStartupAndSnapshot(t *testing.T) {
 		t.Fatal("snapshot accepted noncanonical proof layout")
 	}
 }
+
+func TestMapImportHeadRefusesInconsistentRetainedProofInventory(t *testing.T) {
+	f := setup(t)
+	first := f.previewImport(importDocument())
+	f.applyImport(first, "import-inventory-head-first")
+	second := first.Document
+	second.Source.Snapshot = "a second mailbox inventory"
+	f.applyImport(f.previewImport(second), "import-inventory-head-second")
+	path := f.importPath() + "s/" + first.Document.Source.Key
+	for _, suffix := range []string{"", "/history", "/history/1"} {
+		expect(t, f.call("GET", path+suffix, f.admin, "", nil), http.StatusOK)
+	}
+
+	// Simulate an inconsistent retained inventory after storage damage.
+	// Keep the older pointer/history pair intact; only the newer proof
+	// remains as evidence that a revision was lost.
+	conn, err := f.store.DB().Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(t.Context(), "PRAGMA foreign_keys=OFF"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(t.Context(), "PRAGMA foreign_keys=ON")
+	if _, err = conn.ExecContext(t.Context(), `UPDATE project_map_import_sources
+		SET revision=1,record_json=(SELECT record_json FROM project_map_import_history
+			WHERE project_id=?1 AND source_key=?2 AND revision=1)
+		WHERE project_id=?1 AND source_key=?2`, f.project, first.Document.Source.Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.ExecContext(t.Context(), `DELETE FROM project_map_import_history
+		WHERE project_id=? AND source_key=? AND revision=2`, f.project, first.Document.Source.Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.ExecContext(t.Context(), "PRAGMA foreign_keys=ON"); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "/history", "/history/2"} {
+		expect(t, f.call("GET", path+suffix, f.admin, "", nil), http.StatusServiceUnavailable)
+	}
+	expect(t, f.call("GET", path+"/history/1", f.admin, "", nil), http.StatusOK)
+}

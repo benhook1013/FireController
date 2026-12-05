@@ -947,6 +947,21 @@ func TestWorkerSnapshotRejectsBlankBodyWithoutChangingValidText(t *testing.T) {
 	}
 }
 
+func TestWorkerSnapshotChecksInitialReceiptAgainstNativeSend(t *testing.T) {
+	f := setup(t)
+	id := f.send(f.a, f.clientA, f.sender, f.recipient, "Fixture worker initial receipt", "", "").ID
+	db := f.store.DB()
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("native initial receipt did not validate:", err)
+	}
+	if _, err := db.Exec(`UPDATE inbox_recipient_state SET seen=1 WHERE project_id=? AND message_id=?`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted a seen initial receipt inconsistent with its native send")
+	}
+}
+
 func TestWorkerSnapshotRequiresReachableHandlingRevisions(t *testing.T) {
 	f := setup(t)
 	id := f.send(f.a, f.clientA, f.sender, f.recipient, "Fixture worker message", "", "").ID
