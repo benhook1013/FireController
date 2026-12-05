@@ -29,6 +29,7 @@ func TestLifecycleFinalGateStackedResults(t *testing.T) {
 			p := lifecyclePull(2)
 			p.BaseRef = "feature/parent"
 			r := &lifecycleFinalGateReader{refreshTestReader: refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) { return p, nil }}}
+			var last reviewprovider.CIObservation
 			r.gate = func(_ context.Context, target reviewprovider.CITarget, gate string) (reviewprovider.CIObservation, error) {
 				if gate != "main" || target.BaseRef != p.BaseRef || target.BaseSHA != p.BaseSHA || target.HeadSHA != p.HeadSHA {
 					t.Fatal("changed actual comparison or wrong final gate", target, gate)
@@ -48,6 +49,7 @@ func TestLifecycleFinalGateStackedResults(t *testing.T) {
 				if state == "old_observation" {
 					o.StartedAt = o.StartedAt.Add(-time.Hour)
 				}
+				last = o
 				return o, nil
 			}
 			lifecycleTick(t, f, s, r)
@@ -63,8 +65,12 @@ func TestLifecycleFinalGateStackedResults(t *testing.T) {
 			if want != "unknown" && (health[2].CIGateRef != "main" || health[2].CIGateState != want) {
 				t.Fatal("missing final gate", health)
 			}
-			if want == "unknown" && (health[2].CIGateRef != "" || health[2].CIGateState != "") {
+			if want == "unknown" && (health[2].CIGateRef != "" || health[2].CIGateState != "" || health[2].CIRequiredChecks != 0 || health[2].CIFailedChecks != 0) {
 				t.Fatal("unvalidated gate credited", health)
+			}
+			// Counts come from the same read as the gate state.
+			if sum := summarizeSourceCI(last); want != "unknown" && (health[2].CIRequiredChecks != sum.Required || health[2].CIFailedChecks != sum.Failed || state == "failed" && sum.Failed == 0) {
+				t.Fatal("wrong required-check counts", health, sum)
 			}
 			clock.Add(time.Minute)
 			lifecycleTick(t, f, s, r)
@@ -73,7 +79,7 @@ func TestLifecycleFinalGateStackedResults(t *testing.T) {
 			}
 			got.HeadSHA = strings.Repeat("f", 40)
 			_, health, err = f.e.ObservationHealth(t.Context(), attemptProject, []reviews.PullSummary{got})
-			if err != nil || (health[2].CIGateRef != "" || health[2].CIGateState != "") {
+			if err != nil || (health[2].CIGateRef != "" || health[2].CIGateState != "" || health[2].CIRequiredChecks != 0 || health[2].CIFailedChecks != 0) {
 				t.Fatal("moved head inherited final gate", health, err)
 			}
 		})

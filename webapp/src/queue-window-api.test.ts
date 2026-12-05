@@ -136,8 +136,8 @@ describe('bounded recent and merged queue reads', () => {
     expect(await api.reviewQueue({ view: 'recent', limit: 2 })).toEqual(recent);
     expect(await api.reviewQueue({ view: 'merged', limit: 2, cursor: 'prior_history_cursor' })).toEqual(merged);
     expect(fetch.mock.calls.map((call) => String(call[0]))).toEqual([
-      'https://service.example/api/v1/projects/project_one/reviews/queue?limit=2&view=recent&include_observation=true&include_merge_status=true',
-      'https://service.example/api/v1/projects/project_one/reviews/queue?limit=2&cursor=prior_history_cursor&view=merged&include_observation=true&include_merge_status=true',
+      'https://service.example/api/v1/projects/project_one/reviews/queue?limit=2&view=recent&include_observation=true&include_merge_status=true&include_ci_counts=true',
+      'https://service.example/api/v1/projects/project_one/reviews/queue?limit=2&cursor=prior_history_cursor&view=merged&include_observation=true&include_merge_status=true&include_ci_counts=true',
     ]);
     api.close();
   });

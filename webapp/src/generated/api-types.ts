@@ -601,6 +601,8 @@ export interface ReviewPullObservationHealth {
   ci_gate_state?: 'unknown'|'pending'|'success'|'failure'|'not_required';
   ci_gate_ref?: string;
   ci_error?: string;
+  ci_required_checks?: number;
+  ci_failed_checks?: number;
   hosted_checked_at?: string;
   hosted_error?: string;
 }
@@ -1259,7 +1261,7 @@ export const apiShapes = {
   ReviewProgressItem: { pull_number: 'i', channels: '[]@ReviewRoundProgress', incoming_routes_pending: '?i' },
   ReviewPull: { project_id: 's', revision: 'i', snapshot_id: 's', source: 's', observed_at: 's', recorded_at: 's', pull: '@ReviewPullSummary' },
   ReviewPullDiff: { files: 'i', additions: 'i', deletions: 'i' },
-  ReviewPullObservationHealth: { state: 's', checked_at: '?s', last_success_at: '?s', next_check_at: '?s', error: '?s', ci_checked_at: '?s', ci_gate_state: '?s', ci_gate_ref: '?s', ci_error: '?s', hosted_checked_at: '?s', hosted_error: '?s' },
+  ReviewPullObservationHealth: { state: 's', checked_at: '?s', last_success_at: '?s', next_check_at: '?s', error: '?s', ci_checked_at: '?s', ci_gate_state: '?s', ci_gate_ref: '?s', ci_error: '?s', ci_required_checks: '?i', ci_failed_checks: '?i', hosted_checked_at: '?s', hosted_error: '?s' },
   ReviewPullSummary: { priority: '?b', parent_pull_number: '?i', parent_base_moved: '?b', review_size: '?@ReviewSize', merge_status: '?@ReviewMergeStatus', observation: '?@ReviewPullObservationHealth', queue_position: '?i', diff: '?@ReviewPullDiff', is_draft: '?b', merged_at: '?s', number: 'i', title: 's', state: 's', head_sha: 's', base_ref: 's', base_sha: 's', ci_state: 's', mergeability: 's', complete: 'b', run_count: 'i', run_counts: '@ReviewRunCounts', attempt_count: 'i', recent_runs: '[]@ReviewRunSummary', latest_attempts: '[]@ReviewAttemptSummary' },
   ReviewQueue: { observer: '?@ReviewObserverHealth', head_position: '?i', project_id: 's', configured: 'b', revision: 'i', snapshot_id: 's', source: 's', observed_at: 's', recorded_at: 's', items: '[]@ReviewPullSummary', cursor: '?s', has_more: 'b' },
   ReviewQueuePriority: { pull_number: 'i', head_sha: 's', base_sha: 's', base_ref: 's' },

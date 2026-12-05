@@ -111,7 +111,10 @@
 @media(min-width:901px){
   .review-queue-group{grid-template-columns:minmax(220px,.36fr) minmax(0,1.64fr)}
   .review-queue-group>.review-queue{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:start}
-  .review-queue-group>.review-queue>.review-queue-schedule{display:block;grid-column:1;min-width:0;margin:0;padding:2px 0 0}
+  /* The side column joins its card: card colour, full card height, reaching across the 14px gap to the rail. The card keeps its width. */
+  .review-queue-group>.review-queue>.review-queue-schedule{display:block;grid-column:1;align-self:stretch;min-width:0;margin:0 -14px 0 0;padding:12px 24px 12px 10px;background:var(--fc-accent_soft_background,#f0dfd8)}
+  .review-queue-group>.review-queue>.review-queue-schedule:not(:first-child){box-shadow:inset 0 1px 0 var(--fc-surface_border,#cfccc7)}
+  .review-queue-group>.review-queue>.review-queue-schedule .review-pull-schedule-box{padding:0;border:0;background:none}
   .review-queue-group>.review-queue>.review-queue-row{grid-column:2}
   .review-queue-group>.review-queue-group-title{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .review-schedule-group-title{margin:0 0 9px}

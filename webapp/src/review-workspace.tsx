@@ -646,7 +646,17 @@ export function ReviewPullFacts({ pull, status }: { pull: ReviewPullSummary; sta
   const missing = missingPullFacts(pull);
   const ci = reviewCIDisplay(pull);
   const ciScope = pull.parent_base_moved ? 'previous base' : pull.observation?.ci_gate_ref;
-  const ciTitle = [[ci.label, ciScope].filter(Boolean).join(', '), reviewCITooltip(pull, ci)]
+  // Counts come from the same CI read as the failure verdict; a running count would go stale between reads.
+  const failedChecks =
+    ci.state === 'failure' && pull.observation?.ci_gate_state === 'failure'
+      ? pull.observation.ci_failed_checks
+      : undefined;
+  const requiredChecks = pull.observation?.ci_required_checks;
+  const ciTitle = [
+    [ci.label, ciScope].filter(Boolean).join(', '),
+    failedChecks && requiredChecks ? `${failedChecks} of ${requiredChecks} required checks failed` : '',
+    reviewCITooltip(pull, ci),
+  ]
     .filter(Boolean)
     .join('. ');
   const base = pull.parent_pull_number
@@ -718,6 +728,12 @@ export function ReviewPullFacts({ pull, status }: { pull: ReviewPullSummary; sta
           className={`badge review-fact-pill review-ci review-fact-${ci.state}`}
         >
           {ci.label}
+          {failedChecks ? (
+            <>
+              <DetailGap />
+              {failedChecks} failed
+            </>
+          ) : null}
           {ciScope ? (
             <>
               <DetailGap />

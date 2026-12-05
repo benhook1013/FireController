@@ -1591,6 +1591,31 @@ describe('retained CI explanation', () => {
     expect(html).toContain(`>${label} · main</span>`);
   });
 
+  it('counts failed required checks only on a failure from the same read', () => {
+    const counted = (ci_state: ReviewPullSummary['ci_state'], gate: 'failure' | 'pending') =>
+      markup(
+        <ReviewPullFacts
+          pull={{
+            ...pull(7),
+            ci_state,
+            observation: {
+              state: 'current',
+              ci_gate_ref: 'main',
+              ci_gate_state: gate,
+              ci_error: gate === 'pending' ? 'ci_required_checks_pending' : undefined,
+              ci_required_checks: 12,
+              ci_failed_checks: 2,
+            },
+          }}
+        />,
+      );
+    const failed = counted('failure', 'failure');
+    expect(failed).toContain('title="Required CI: Failure, main. 2 of 12 required checks failed"');
+    expect(failed).toContain('>Required CI: Failure · 2 failed · main</span>');
+    // A running count would sit still between reads, so pending CI shows none.
+    expect(counted('pending', 'pending')).not.toContain('failed');
+  });
+
   it('distinguishes an unverified active comparison from attempted unknown evidence without guessing from PR success times', () => {
     const value: ReviewPullSummary = {
       ...pull(7),

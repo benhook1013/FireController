@@ -104,6 +104,7 @@ func (e *Engine) ObservationHealth(ctx context.Context, project string, pulls []
 			h = reviews.PullObservationHealth{State: "waiting", CheckedAt: observationTime(due.checkedAt), LastSuccessAt: observationTime(due.successAt), NextCheckAt: observationTime(due.next), Error: due.lastErrorCode, HostedCheckedAt: observationTime(due.hostedCheckedAt), HostedError: due.hostedError}
 			if due.ciHead == pull.HeadSHA && due.ciBaseSHA == pull.BaseSHA && due.ciBaseRef == pull.BaseRef {
 				h.CIGateRef, h.CIGateState = due.ciGateRef, due.ciGateState
+				h.CIRequiredChecks, h.CIFailedChecks = due.ciRequiredChecks, due.ciFailedChecks
 				h.CICheckedAt, h.CIError = observationTime(due.ciCheckedAt), due.ciError
 			}
 			if h.Error == "" {

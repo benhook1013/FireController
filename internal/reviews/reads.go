@@ -40,7 +40,7 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			core.WriteError(w, err)
 			return
 		}
-		query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "view", "include_observation", "include_merge_status")
+		query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "view", "include_observation", "include_merge_status", "include_ci_counts")
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -51,6 +51,10 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 		}
 		if selected, ok := query["include_merge_status"]; ok && (len(selected) != 1 || selected[0] != "true") {
 			core.WriteError(w, validationError("Use include_merge_status=true for the browser merge projection."))
+			return
+		}
+		if selected, ok := query["include_ci_counts"]; ok && (len(selected) != 1 || selected[0] != "true") {
+			core.WriteError(w, validationError("Use include_ci_counts=true for required-check counts."))
 			return
 		}
 		selectedHealth := health
@@ -82,6 +86,9 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			}
 			if query.Get("include_merge_status") == "true" {
 				includeMergeStatus(response.Items)
+			}
+			if query.Get("include_ci_counts") != "true" {
+				omitCICounts(response.Items)
 			}
 			core.WriteJSON(w, http.StatusOK, response)
 			return
@@ -197,6 +204,9 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 		}
 		if query.Get("include_merge_status") == "true" {
 			includeMergeStatus(response.Items)
+		}
+		if query.Get("include_ci_counts") != "true" {
+			omitCICounts(response.Items)
 		}
 		core.WriteJSON(w, http.StatusOK, response)
 	}

@@ -175,6 +175,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 		ciState = "unknown"
 		ciReason = "ci_reader_unavailable"
 		target.due.ciGateRef, target.due.ciGateState = "", ""
+		target.due.ciRequiredChecks, target.due.ciFailedChecks = 0, 0
 		ciCtx, ciCancel := context.WithTimeout(ctx, reviewprovider.CIObservationTimeout)
 		ciCtx = reviewprovider.WithGitHubDispatchBudget(ciCtx, ctx)
 		observation, reason, readErr := observeLifecycleCIGateWithCohort(ciCtx, target.reader, plan, target.cohort)
@@ -196,7 +197,9 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 		} else {
 			target.due.ciGateRef = repo.DefaultBranch
 			target.due.ciCommit = observation.SelectedCommitSHA
-			ciReason = summarizeSourceCI(observation).Reason
+			summary := summarizeSourceCI(observation)
+			ciReason = summary.Reason
+			target.due.ciRequiredChecks, target.due.ciFailedChecks = summary.Required, summary.Failed
 			if ciReason == "" && observation.State == "unproven" {
 				ciReason = "ci_unproven"
 			}

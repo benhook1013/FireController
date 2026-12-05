@@ -882,7 +882,9 @@ function validObservationHealth(value: unknown): boolean {
       value.state,
     ) &&
     (value.ci_gate_state === undefined ||
-      ['unknown', 'pending', 'success', 'failure', 'not_required'].includes(value.ci_gate_state))
+      ['unknown', 'pending', 'success', 'failure', 'not_required'].includes(value.ci_gate_state)) &&
+    (value.ci_failed_checks === undefined ||
+      (value.ci_required_checks !== undefined && value.ci_failed_checks <= value.ci_required_checks))
   );
 }
 function validObserver(value: unknown): boolean {
@@ -2779,6 +2781,7 @@ export class Api {
     if (options.view) query.set('view', options.view);
     query.set('include_observation', 'true');
     query.set('include_merge_status', 'true');
+    query.set('include_ci_counts', 'true');
     const value = await this.finiteGet(
       withQuery(this.projectRoute('reviews/queue'), query),
       signal,

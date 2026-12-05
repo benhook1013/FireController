@@ -114,6 +114,7 @@ type lifecycleDue struct {
 	ciHead, ciBaseSHA, ciBaseRef                         string
 	ciCommit                                             string
 	ciGateRef, ciGateState                               string
+	ciRequiredChecks, ciFailedChecks                     int64
 	enrichmentHead, enrichmentBaseSHA, enrichmentBaseRef string
 	enrichmentError                                      string
 }
@@ -618,6 +619,7 @@ func (s *lifecycleSchedule) finish(target lifecycleTarget, state, head string, c
 			due.ciHead, due.ciBaseSHA, due.ciBaseRef = head, target.due.baseSHA, target.due.baseRef
 			due.ciCommit = target.due.ciCommit
 			due.ciGateRef, due.ciGateState = target.due.ciGateRef, target.due.ciGateState
+			due.ciRequiredChecks, due.ciFailedChecks = target.due.ciRequiredChecks, target.due.ciFailedChecks
 			due.ciCheckedAt, due.ciError = target.due.ciCheckedAt, target.due.ciError
 		}
 		if published && !target.ciOnly && !target.due.hostedCheckedAt.IsZero() {
