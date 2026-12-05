@@ -277,19 +277,24 @@ func isRetainedOperationDecodeError(err error) bool {
 }
 
 func readOperationBase(ctx context.Context, tx EvidenceQuery, project, id string) (Operation, error) {
+	o, err := readOperationWithWait(ctx, tx, project, id)
+	if err != nil {
+		return o, err
+	}
+	retry, err := readSourceRetry(ctx, tx, o)
+	if err == nil && retry != nil {
+		if o.Wait == nil {
+			o.Wait = &OperationWait{}
+		}
+		o.Wait.SourceRetry = retry
+	}
+	return o, err
+}
+
+func readOperationWithWait(ctx context.Context, tx EvidenceQuery, project, id string) (Operation, error) {
 	o, err := readOperationIdentity(ctx, tx, project, id)
 	if err == nil {
 		o.Wait, err = readOperationWait(ctx, tx, o)
-		if err == nil {
-			retry, retryErr := readSourceRetry(ctx, tx, o)
-			err = retryErr
-			if retry != nil {
-				if o.Wait == nil {
-					o.Wait = &OperationWait{}
-				}
-				o.Wait.SourceRetry = retry
-			}
-		}
 	}
 	return o, err
 }

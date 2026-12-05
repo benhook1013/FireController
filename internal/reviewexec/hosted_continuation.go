@@ -52,7 +52,17 @@ func (e *Engine) validateHostedContinuation(ctx context.Context, tx *sql.Tx, c *
 	if err != nil {
 		return err
 	}
-	if !s.AutomaticHosted || s.Revision != c.Scheduling {
+	if !s.AutomaticHosted || s.Revision < c.Scheduling {
+		return automaticDenied()
+	}
+	hostedBasis, _, err := schedulingBasisRevisions(ctx, tx, s)
+	if err != nil {
+		return err
+	}
+	// Legacy receipts pin the whole scheduling revision at release. A
+	// later CLI-only update retains the same Hosted basis; revocation,
+	// authorizer changes and Hosted rearm all advance that basis.
+	if hostedBasis > c.Scheduling {
 		return automaticDenied()
 	}
 	if _, err = e.store.ProjectAutomationScope(ctx, tx, c.Project, s.actor, s.AuthorizingWorkerID, s.credential); err != nil {
@@ -197,7 +207,7 @@ func continuationSelectionWait(r Run) bool {
 		return false
 	}
 	switch r.Reason {
-	case "expected_pr_mismatch", "selection_changed", "source_prefix_incomplete", "source_obligations_pending", "external_hosted_pending", "pull_scheduling_paused":
+	case "expected_pr_mismatch", "selection_changed", "source_prefix_incomplete", "source_obligations_pending", "external_hosted_pending", "pull_scheduling_paused", "review_inflight":
 		return true
 	}
 	return false

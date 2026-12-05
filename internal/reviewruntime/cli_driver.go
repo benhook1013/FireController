@@ -151,6 +151,9 @@ func (d *CLIDriver) Prepare(ctx context.Context, operation reviewexec.Operation,
 	if baseline != nil && !sameHostedRetryComparison(*baseline, anchor) {
 		return preparation, reviewHold("source_changed")
 	}
+	// Anchor conservative capacity accounting at the start of the read,
+	// not after an in-flight request returns its provider measurement.
+	allowanceObservedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	usage, err := d.usage(ctx, workspace, plan.Repository.FullName, d.capability.Organization)
 	if err != nil {
 		var failure *reviewprocess.Error
@@ -159,7 +162,7 @@ func (d *CLIDriver) Prepare(ctx context.Context, operation reviewexec.Operation,
 				return preparation, reviewHold("allowance_unavailable")
 			}
 			// A negative observation never grants dispatch permission.
-			observation := reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Remaining: usage.Remaining, Limit: usage.Limit, FullCapacityInMS: usage.FullCapacityInMS, RollingWindowMS: usage.RollingWindowMS, ChangedFiles: changedFiles}
+			observation := reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: allowanceObservedAt, Remaining: usage.Remaining, Limit: usage.Limit, FullCapacityInMS: usage.FullCapacityInMS, RollingWindowMS: usage.RollingWindowMS, ChangedFiles: changedFiles}
 			recovery := reviewexec.CLIExhaustionRecovery{Operation: current.Operation, Attempt: attempt, Observation: observation}
 			// Invalid provider values are not a recoverable storage failure: no
 			// private source has been retained and no dispatch is authorized.
@@ -188,7 +191,7 @@ func (d *CLIDriver) Prepare(ctx context.Context, operation reviewexec.Operation,
 		}
 		return preparation, reviewHold("allowance_unavailable")
 	}
-	if err := d.engine.RecordCLIAllowance(ctx, operation.ProjectID, attempt.ID, attempt.Revision, reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Remaining: usage.Remaining, Limit: usage.Limit, FullCapacityInMS: usage.FullCapacityInMS, RollingWindowMS: usage.RollingWindowMS, ChangedFiles: changedFiles}); err != nil {
+	if err := d.engine.RecordCLIAllowance(ctx, operation.ProjectID, attempt.ID, attempt.Revision, reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: allowanceObservedAt, Remaining: usage.Remaining, Limit: usage.Limit, FullCapacityInMS: usage.FullCapacityInMS, RollingWindowMS: usage.RollingWindowMS, ChangedFiles: changedFiles}); err != nil {
 		return preparation, err
 	}
 	if err := publishPreparedAttempt(ctx, d.engine, operation.ProjectID, attempt.ID, plan); err != nil {

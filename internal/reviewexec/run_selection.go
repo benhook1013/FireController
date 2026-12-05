@@ -247,6 +247,17 @@ func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configurati
 	if repository < 1 {
 		return c, 0, "repository_changed", nil
 	}
+	// CLI can run independently across pulls. Child insertion still enforces
+	// one pending operation per pull and attempt admission enforces account capacity.
+	if r.Channel == "cli" {
+		var automatic bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id=?)`, r.ProjectID, r.ID).Scan(&automatic); err != nil {
+			return c, 0, "", err
+		}
+		if automatic {
+			return c, repository, "", nil
+		}
+	}
 	var busy bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel=? AND state IN ('queued','preparing','posting','active','uncertain'))`, r.ProjectID, r.Channel).Scan(&busy); err != nil {
 		return c, 0, "", err

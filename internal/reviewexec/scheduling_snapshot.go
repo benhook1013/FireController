@@ -50,6 +50,7 @@ func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
 	if err != nil {
 		return err
 	}
+	var schedules []schedulingRecord
 	for rows.Next() {
 		var project, actor, worker, credential, at string
 		var revision int64
@@ -57,11 +58,14 @@ func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
 		if err = scanSchedulingSnapshot(rows, &project, &revision, &enabled, &cliEnabled, &actor, &worker, &credential, &at); err != nil {
 			break
 		}
-		enabled = enabled || cliEnabled
-		if !identifier.MatchString(project) || revision < 1 || !identifier.MatchString(actor) || !roundTime(at) || worker != "" && !identifier.MatchString(worker) || enabled && (!identifier.MatchString(worker) || !identifier.MatchString(credential)) || !enabled && credential != "" {
+		anyEnabled := enabled || cliEnabled
+		if !identifier.MatchString(project) || revision < 1 || !identifier.MatchString(actor) || !roundTime(at) || worker != "" && !identifier.MatchString(worker) || anyEnabled && (!identifier.MatchString(worker) || !identifier.MatchString(credential)) || !anyEnabled && credential != "" {
 			err = schedulingUnavailable()
 			break
 		}
+		s := schedulingRecord{actor: actor}
+		s.ProjectID, s.Revision, s.AutomaticHosted, s.AutomaticCLI = project, revision, enabled, cliEnabled
+		schedules = append(schedules, s)
 	}
 	if err == nil {
 		err = rows.Err()
@@ -72,6 +76,11 @@ func ValidateSchedulingSnapshot(ctx context.Context, tx *sql.Tx) error {
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	for _, s := range schedules {
+		if _, _, err := schedulingBasisRevisions(ctx, tx, s); err != nil {
+			return err
+		}
 	}
 	rows, err = tx.QueryContext(ctx, `SELECT project_id,pull_number,revision,paused,reason,actor_id,updated_at FROM review_pull_scheduling`)
 	if err != nil {

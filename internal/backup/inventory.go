@@ -238,7 +238,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{jobs.ProgressRetentionDomain: 1, reviews.ActiveQueueProjectionDomain: 1, reviews.ActivityIndexDomain: 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 10, "inbox": 6, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 4, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{reviewexec.ReviewObservedEventIndexDomain: 1, jobs.ProgressRetentionDomain: 1, reviews.ActiveQueueProjectionDomain: 1, reviews.ActivityIndexDomain: 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 10, "inbox": 6, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 4, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_active_queue_versions":      {reviews.ActiveQueueProjectionDomain, 1, "project_id id member_count gc_pending"},
 	"review_active_queue_positions":     {reviews.ActiveQueueProjectionDomain, 1, "project_id version_id position number"},
@@ -856,6 +856,22 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if version == 6 {
 		if err := validateWorkerNameSchema(ctx, db, versions["worker_retirements"] > 0); err != nil {
 			return nil, err
+		}
+	}
+	{
+		const index = "review_observed_event_owner"
+		if versions[reviewexec.ReviewObservedEventIndexDomain] > 0 {
+			var definition sql.NullString
+			if err = db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
+				FROM sqlite_schema WHERE type='index' AND name=? AND tbl_name='events'`, index).Scan(&definition); err != nil ||
+				!definition.Valid || historyDefinitionSQL(definition.String) != reviewexec.ReviewObservedEventIndexSQL {
+				return nil, classifySnapshotCheck(ctx)
+			}
+		} else {
+			var count int
+			if err = db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE name=?`, index).Scan(&count); err != nil || count != 0 {
+				return nil, classifySnapshotCheck(ctx)
+			}
 		}
 	}
 	if versions["review_execution_indexes"] < 4 {

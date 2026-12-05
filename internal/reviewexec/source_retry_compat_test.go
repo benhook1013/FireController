@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -353,5 +354,90 @@ func checkRetainedSourceGate(t *testing.T, channel string) {
 	state := cliWaitRead(t, f, first.ID)
 	if state.Wait == nil || state.Wait.SourceRetry == nil || state.Wait.SourceRetry.Sequence != 1 {
 		t.Fatal("the first actual provider refusal did not receive the first slot")
+	}
+}
+
+func TestCancelQueuedOperationWithUnreadableSourceRetry(t *testing.T) {
+	f, r, now := sourceFixture(t)
+	a := scheduleSourceFixture(t, f, r, *now)
+	o := cliWaitRead(t, f, r.ID)
+	scope := f.scope(t, attemptProject, f.writer, false)
+	admissionSQL(t, f, `UPDATE review_source_retries SET retry_not_before='invalid retained timestamp' WHERE attempt_id=?`, a.ID)
+	history := snapshotTable(t, f, "review_source_retries") + snapshotTable(t, f, "review_execution_attempts")
+	for _, action := range []string{"pause", "resume"} {
+		if _, err := f.e.ControlOperation(t.Context(), scope, "strict-"+action, o.ID, OperationControl{ExpectedRevision: o.Revision, Action: action}); !isWaitUnavailable(err) {
+			t.Fatalf("%s did not require valid retry evidence: %v", action, err)
+		}
+	}
+	_, err := f.e.ControlOperation(t.Context(), scope, "stale-cancel", o.ID, OperationControl{ExpectedRevision: o.Revision - 1, Action: "cancel"})
+	attemptCode(t, err, "review_conflict")
+	first, err := f.e.ControlOperation(t.Context(), scope, "cancel-corrupt-retry", o.ID, OperationControl{ExpectedRevision: o.Revision, Action: "cancel"})
+	if err != nil {
+		t.Fatal("unreadable retry blocked queued cancellation:", err)
+	}
+	var receipt OperationControlReceipt
+	if err := json.Unmarshal(first, &receipt); err != nil || receipt.State != "cancelled" || receipt.Revision != o.Revision+1 {
+		t.Fatalf("wrong cancellation receipt: %+v, %v", receipt, err)
+	}
+	replay, err := f.e.ControlOperation(t.Context(), scope, "cancel-corrupt-retry", o.ID, OperationControl{ExpectedRevision: o.Revision, Action: "cancel"})
+	if err != nil || string(replay) != string(first) {
+		t.Fatal("cancel was not replayable", err)
+	}
+	if history != snapshotTable(t, f, "review_source_retries")+snapshotTable(t, f, "review_execution_attempts") {
+		t.Fatal("cancellation changed source retry or provider attempt history")
+	}
+	if count := attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`); count != 0 {
+		t.Fatal("cancellation reserved provider work", count)
+	}
+}
+
+func TestSourceRetryPreEntryCancellationLeavesOrdinaryShutdownSettlement(t *testing.T) {
+	f, r, now := sourceFixture(t)
+	a := f.start(t, attemptProject, r)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	write := func(_ context.Context, _ func(context.Context, *sql.Tx) error) error {
+		cancel()
+		return core.NormalizeStorageError(context.Canceled)
+	}
+	ok, err := f.e.scheduleSourceRetryWithWrite(ctx, attemptProject, a.ID, a.Revision, sourceFailure(*now), write)
+	if ok || err != nil {
+		t.Fatalf("unused shutdown was not handed back to the supervisor: %v, %v", ok, err)
+	}
+	if n := attemptCount(t, f.store, `SELECT count(*) FROM review_source_retries`); n != 0 {
+		t.Fatal("shutdown created retry history", n)
+	}
+}
+
+func TestRetainedSourceGateAcceptsLaterSameGroupFloor(t *testing.T) {
+	f, r, now := sourceFixture(t)
+	f.e.cliParallelLimit = 2
+	f.configure(t, otherAttemptProject, "test-capability", 0, false)
+	peer := f.enqueue(t, otherAttemptProject, "newer-source-floor", "cli", 4, 1)
+	ours := f.start(t, attemptProject, r)
+	schedulePeer := func() {
+		t.Helper()
+		a := f.start(t, otherAttemptProject, peer)
+		ok, err := f.e.ScheduleSourceRetry(t.Context(), otherAttemptProject, a.ID, a.Revision, sourceFailure(*now))
+		if !ok || err != nil {
+			t.Fatalf("could not schedule peer retry: %v, %v", ok, err)
+		}
+	}
+	schedulePeer()
+	old := f.e.SourceReadGate(t.Context(), strings.Repeat("a", 64))
+	if old == nil {
+		t.Fatal("expected an active original floor")
+	}
+	*now = now.Add(time.Minute)
+	schedulePeer()
+	ok, err := f.e.deferRetainedSourceGate(t.Context(), ours, PreparationFailureAt("source_resolution", old))
+	if !ok || err != nil {
+		t.Fatalf("new same-group floor did not permit unused deferral: %v, %v", ok, err)
+	}
+	if got := cliWaitRead(t, f, r.ID); got.State != "queued" || got.Reason != sourceGateReason {
+		t.Fatal(got)
+	}
+	if n := attemptCount(t, f.store, `SELECT count(*) FROM review_source_retries WHERE operation_id=?`, r.ID); n != 0 {
+		t.Fatal("unused deferral charged a retry", n)
 	}
 }
