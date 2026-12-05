@@ -8,6 +8,21 @@ import (
 	"time"
 )
 
+type backgroundWriteDiagnostic struct {
+	logger     *slog.Logger
+	attributes []slog.Attr
+}
+
+var backgroundWriteDiagnostics = make(chan backgroundWriteDiagnostic, 64)
+
+func init() {
+	go func() {
+		for diagnostic := range backgroundWriteDiagnostics {
+			diagnostic.logger.LogAttrs(context.Background(), slog.LevelWarn, "background_write_failed", diagnostic.attributes...)
+		}
+	}()
+}
+
 // BackgroundWrite is the bounded transaction boundary for trusted in-process
 // supervisors. It does not authenticate a user or manufacture a user receipt.
 // A domain must recheck its retained actor/configuration before external work.
@@ -39,7 +54,12 @@ func (s *Store) BackgroundWrite(ctx context.Context, fn func(context.Context, *s
 		default:
 			attributes = append(attributes, slog.String("cause", "unknown"))
 		}
-		slog.LogAttrs(ctx, slog.LevelWarn, "background_write_failed", attributes...)
+		// The sink is best effort: a blocked or full logger cannot hold up
+		// the caller after the write already rolled back or failed.
+		select {
+		case backgroundWriteDiagnostics <- backgroundWriteDiagnostic{slog.Default(), attributes}:
+		default:
+		}
 	}()
 	changes := &eventChanges{topics: make(map[messageTopic]struct{})}
 	ctx = context.WithValue(ctx, eventChangesKey{}, changes)
