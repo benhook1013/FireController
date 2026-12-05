@@ -81,6 +81,8 @@ The [onboarding guide](docs/onboarding.md) defines this flow and documents the i
 
 ## Development and contribution
 
+These steps build `main`. For current work, follow the [contributing guide on `develop`](https://github.com/benhook1013/FireController/blob/develop/CONTRIBUTING.md).
+
 For documentation checks, use Node.js 22.22 or newer:
 
 ```sh
