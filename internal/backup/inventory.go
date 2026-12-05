@@ -1745,7 +1745,7 @@ func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected m
 			return invalid()
 		}
 		want, known := expected[name]
-		if !known || kind != want.kind || historyDefinitionSQL(definition.String) != want.definition {
+		if !known || kind != want.kind || !physicalSchemaDefinitionMatches(name, definition.String, want.definition) {
 			return invalid()
 		}
 		seen[name] = true
@@ -1757,6 +1757,17 @@ func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected m
 		return invalid()
 	}
 	return nil
+}
+
+func physicalSchemaDefinitionMatches(name, stored, expected string) bool {
+	switch name {
+	case "project_map_import_source_proofs", "project_map_approval_source_revision":
+		// These v9 objects admit equivalent formatting at startup. Keep
+		// that rule here without relaxing inventory checks for other objects.
+		return projectmap.SchemaDefinitionsMatch(stored, expected)
+	default:
+		return historyDefinitionSQL(stored) == expected
+	}
 }
 
 func validateComparisonPhysicalSchema(ctx context.Context, db sqlReader) error {

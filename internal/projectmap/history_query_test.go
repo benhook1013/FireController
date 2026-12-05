@@ -374,6 +374,48 @@ CREATE TABLE project_map_entry_history(project_id,entry_id,revision,state_json,a
 	}
 }
 
+func TestCapturedEntryPredecessorRequiresMeaningfulPhasePreservingEdit(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, `CREATE TABLE project_map_entry_history (
+		project_id TEXT, entry_id TEXT, revision INTEGER, actor_id TEXT,
+		created_at TEXT, state_json TEXT, PRIMARY KEY(project_id,entry_id,revision))`); err != nil {
+		t.Fatal(err)
+	}
+	const project = "project-fixture"
+	const at = "2026-11-01T00:00:00Z"
+	id := "map_entry_" + strings.Repeat("a", 32)
+	before := Editable{
+		Kind: "workstream", Title: "Original entry", Phases: []Phase{{ID: "first", Name: "First"}, {ID: "second", Name: "Second"}}, Links: []Link{},
+	}
+	raw, err := json.Marshal(entry(before, project, id, 1, at, at))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO project_map_entry_history VALUES(?,?,1,'manual-editor',?,?)`, project, id, at, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	m := ImportMapping{EntryID: id, EntryRevision: 2}
+	valid := before
+	valid.Title = "Revised entry"
+	if err := verifyCapturedEntryPredecessor(ctx, db, project, m, valid); err != nil {
+		t.Fatal("ordinary meaningful update must retain a manual predecessor", err)
+	}
+	lostPhase := valid
+	lostPhase.Phases = lostPhase.Phases[:1]
+	for _, next := range []Editable{before, lostPhase} {
+		var classified *core.Error
+		if err := verifyCapturedEntryPredecessor(ctx, db, project, m, next); !errors.As(err, &classified) || classified.Code != "storage_unavailable" {
+			t.Fatal("a claimed write must change content and retain existing phases", err)
+		}
+	}
+}
+
 func TestImportFingerprintIsolatesProjectAndInstance(t *testing.T) {
 	record, err := decodeImportRecord(prePositionImportRecord)
 	if err != nil {

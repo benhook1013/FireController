@@ -210,14 +210,8 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 			// A write made by this approval must extend an existing entry
 			// revision, even when an editorial write followed the last approval.
 			if item.ExpectedRevision > 0 && m.EntryRevision-1 == item.ExpectedRevision {
-				prior, err := readCapturedEntryRevision(ctx, tx, project, m.EntryID, item.ExpectedRevision)
-				if err != nil {
-					return mappedEntryError(err)
-				}
-				priorEditable, capturedEditable := editable(prior.State), editable(captured.State)
-				if prior.State.Kind != captured.State.Kind || !retainsPhases(priorEditable, capturedEditable) ||
-					equalEditable(priorEditable, capturedEditable) {
-					return unavailable()
+				if err := verifyCapturedEntryPredecessor(ctx, tx, project, m, editable(captured.State)); err != nil {
+					return err
 				}
 			}
 			if requireMembership && !existed {
