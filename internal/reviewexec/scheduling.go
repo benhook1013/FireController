@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/strictjson"
@@ -53,6 +55,15 @@ func (r *SchedulingRequest) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type PullScheduling struct {
+	ProjectID  string `json:"project_id"`
+	PullNumber int64  `json:"pull_number"`
+	Revision   int64  `json:"revision"`
+	Paused     bool   `json:"paused"`
+	Reason     string `json:"reason"`
+	ActorID    string `json:"actor_id,omitempty"`
+	UpdatedAt  string `json:"updated_at,omitempty"`
+}
 type PullSchedulingRequest struct {
 	ExpectedRevision *int64 `json:"expected_revision"`
 	Paused           *bool  `json:"paused"`
@@ -63,6 +74,9 @@ type schedulingRecord struct {
 	actor, credential string
 }
 
+func schedulingUnavailable() error {
+	return automaticProjectStateFailure("storage_unavailable", "Stored review scheduling is unavailable.", 503)
+}
 func readScheduling(ctx context.Context, tx *sql.Tx, project string) (s schedulingRecord, err error) {
 	s.ProjectID = project
 	var revision, hosted, cli, actor, worker, credential, updated any
@@ -200,7 +214,7 @@ func schedulingAuthorizerAllowed(ctx context.Context, tx *sql.Tx, s schedulingRe
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM credentials c
 		LEFT JOIN connector_credentials b ON b.credential_id=c.id
 		WHERE c.id=? AND c.principal_id=? AND c.revoked=0
-		AND (b.credential_id IS NULL OR (c.is_admin=0 AND b.project_id=? AND b.worker_id=?))
+		AND (b.credential_id IS NULL OR (c.is_admin=0 AND b.project_id=? AND b.worker_id IN (?,'*')))
 		AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=? AND g.can_read=1 AND g.can_write=1))
 		AND EXISTS(SELECT 1 FROM workers w WHERE w.project_id=? AND w.id=?
 			AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)))`,
@@ -345,6 +359,9 @@ func readPullScheduling(ctx context.Context, tx *sql.Tx, project string, pull in
 		return s, schedulingUnavailable()
 	}
 	return s, nil
+}
+func validSchedulingReason(s string) bool {
+	return len(s) <= 256 && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
 }
 func (e *Engine) ReadPullScheduling(ctx context.Context, scope core.Scope, pull int64) (PullScheduling, error) {
 	if pull < 1 || pull > 2147483647 {

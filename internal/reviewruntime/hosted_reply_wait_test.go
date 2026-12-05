@@ -1,0 +1,139 @@
+package reviewruntime
+
+import (
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviewexec"
+)
+
+// holdReplyPending runs preparation with no CodeRabbit reply in the bounded
+// window and records the resulting hold the way the supervisor does.
+func holdReplyPending(t *testing.T, f *hostedDriverFixture) reviewexec.Operation {
+	t.Helper()
+	f.provider.delay = 1000
+	op, a, c := f.startHosted(t)
+	_, err := f.hosted.Prepare(t.Context(), op, c, a)
+	var refusal *core.Error
+	if !errors.As(err, &refusal) || refusal.Details.(map[string]string)["reason"] != reviewexec.HostedReplyWaitReason {
+		t.Fatal("expected reply-pending hold", err)
+	}
+	if _, err := f.engine.Advance(t.Context(), f.project, a.ID, a.Revision, "held", reviewexec.HostedReplyWaitReason, ""); err != nil {
+		t.Fatal(err)
+	}
+	return op
+}
+
+func replyWaitRow(t *testing.T, f *hostedDriverFixture, op string) (state string, checks int64, replacement, outcome string) {
+	t.Helper()
+	if err := f.store.DB().QueryRowContext(t.Context(), `SELECT state,checks,replacement_operation_id,outcome FROM review_hosted_reply_waits WHERE operation_id=?`, op).Scan(&state, &checks, &replacement, &outcome); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func makeReplyCheckDue(t *testing.T, f *hostedDriverFixture, op string) {
+	t.Helper()
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE review_hosted_reply_waits SET next_check_at=? WHERE operation_id=?`, time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano), op); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHostedReplyWaitRechecksWithoutRepostAndFilesOneReplacement(t *testing.T) {
+	f := newHostedDriverFixture(t)
+	op := holdReplyPending(t, f)
+	queries, histories := f.provider.queries, f.provider.histories
+
+	// Adoption starts the wait; the first check is not due yet.
+	f.hosted.checkReplyWaits(t.Context())
+	if state, checks, _, _ := replyWaitRow(t, f, op.ID); state != "waiting" || checks != 0 || f.provider.histories != histories {
+		t.Fatal("wait not adopted or checked early", state, checks)
+	}
+
+	// A fresh request for the same head attaches to the wait instead of posting.
+	_, err := f.engine.Enqueue(t.Context(), f.scope(t, f.writer, false), "second-request", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: f.headSHA})
+	var refusal *core.Error
+	if !errors.As(err, &refusal) || refusal.Code != "hosted_allowance_reply_waiting" || refusal.Details.(map[string]string)["operation_id"] != op.ID {
+		t.Fatal("new request was not held behind the reply wait", err)
+	}
+
+	// Still no reply: one read, backoff, no post.
+	makeReplyCheckDue(t, f, op.ID)
+	f.hosted.checkReplyWaits(t.Context())
+	if state, checks, _, _ := replyWaitRow(t, f, op.ID); state != "waiting" || checks != 1 || f.provider.queries != queries {
+		t.Fatal("no-reply check changed state or reposted", state, checks)
+	}
+
+	// CodeRabbit answers late: one replacement request, still no new post.
+	f.provider.delay = 0
+	makeReplyCheckDue(t, f, op.ID)
+	f.hosted.checkReplyWaits(t.Context())
+	state, _, replacement, outcome := replyWaitRow(t, f, op.ID)
+	if state != "replied" || replacement == "" || outcome != "" || f.provider.queries != queries || f.provider.reviews != 0 {
+		t.Fatal("late reply did not file exactly one replacement", state, replacement, outcome)
+	}
+	queued, err := f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), replacement)
+	if err != nil || queued.State != "queued" || queued.HeadSHA != f.headSHA || queued.Channel != "hosted" {
+		t.Fatal("replacement is not an ordinary queued request", queued, err)
+	}
+
+	// A duplicate pass (restart, duplicate reply) files nothing more.
+	makeReplyCheckDue(t, f, op.ID)
+	f.hosted.checkReplyWaits(t.Context())
+	var count int
+	if err := f.store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM review_operations WHERE pull_number=2 AND channel='hosted'`).Scan(&count); err != nil || count != 2 {
+		t.Fatal("duplicate replacement", count, err)
+	}
+}
+
+func TestHostedReplyWaitEndsOnHeadChangeDeadlineAndAbandon(t *testing.T) {
+	t.Run("head_changed", func(t *testing.T) {
+		f := newHostedDriverFixture(t)
+		op := holdReplyPending(t, f)
+		f.hosted.checkReplyWaits(t.Context())
+		pull := f.reader.pulls[2]
+		pull.HeadSHA = "c0ffee0000000000000000000000000000000000"
+		f.reader.pulls[2] = pull
+		makeReplyCheckDue(t, f, op.ID)
+		f.hosted.checkReplyWaits(t.Context())
+		if state, _, replacement, outcome := replyWaitRow(t, f, op.ID); state != "superseded" || outcome != "head_changed" || replacement != "" {
+			t.Fatal("head change did not supersede", state, outcome)
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		f := newHostedDriverFixture(t)
+		op := holdReplyPending(t, f)
+		f.hosted.checkReplyWaits(t.Context())
+		if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE review_hosted_reply_waits SET deadline_at=? WHERE operation_id=?`, time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano), op.ID); err != nil {
+			t.Fatal(err)
+		}
+		makeReplyCheckDue(t, f, op.ID)
+		f.hosted.checkReplyWaits(t.Context())
+		if state, _, _, outcome := replyWaitRow(t, f, op.ID); state != "expired" || outcome != "no_reply" {
+			t.Fatal("deadline did not expire the wait", state, outcome)
+		}
+	})
+	t.Run("abandon", func(t *testing.T) {
+		f := newHostedDriverFixture(t)
+		op := holdReplyPending(t, f)
+		f.hosted.checkReplyWaits(t.Context())
+		held, err := f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), op.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := f.engine.ControlOperation(t.Context(), f.scope(t, f.writer, false), "abandon", op.ID, reviewexec.OperationControl{ExpectedRevision: held.Revision, Action: "abandon_reply_wait"})
+		var receipt reviewexec.OperationControlReceipt
+		if err != nil || json.Unmarshal(raw, &receipt) != nil || receipt.State != "held" || receipt.Revision != held.Revision {
+			t.Fatal("abandon receipt", string(raw), err)
+		}
+		if state, _, _, _ := replyWaitRow(t, f, op.ID); state != "abandoned" {
+			t.Fatal("wait not abandoned", state)
+		}
+		if _, err := f.engine.Enqueue(t.Context(), f.scope(t, f.writer, false), "after-abandon", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: f.headSHA}); err != nil {
+			t.Fatal("fresh request refused after abandon", err)
+		}
+	})
+}

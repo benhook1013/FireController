@@ -18,14 +18,6 @@ type RunState struct {
 	Operation *Operation `json:"operation,omitempty"`
 }
 
-func runStateForResponse(state RunState, version string) RunState {
-	if state.Operation != nil {
-		operation := operationForResponse(*state.Operation, version)
-		state.Operation = &operation
-	}
-	return state
-}
-
 func (e *Engine) readRunState(ctx context.Context, scope core.Scope, id string) (RunState, bool, error) {
 	run, err := e.ReadRun(ctx, scope, id)
 	if err != nil {
@@ -94,8 +86,9 @@ func waitCapacityError(err error) bool {
 }
 
 func (e *Engine) enqueueRunHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Add("Vary", "Prefer")
 	w.Header().Add("Vary", operationWaitHeader)
+	w.Header().Add("Vary", "Prefer")
+	w.Header().Add("Vary", "X-FC-Source-Refusal")
 	scope, err := e.store.Scope(r, "write")
 	if err != nil {
 		core.WriteError(w, err)
@@ -140,7 +133,8 @@ func (e *Engine) enqueueRunHTTP(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	if err = operationResponseDeadline(w, seconds); err != nil {
+	responseDeadline := operationResultWriteDeadline(seconds)
+	if err = operationResponseDeadlineAt(w, responseDeadline); err != nil {
 		core.WriteError(w, err)
 		return
 	}
@@ -168,7 +162,15 @@ func (e *Engine) enqueueRunHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if terminal {
-			core.WriteJSON(w, http.StatusOK, runStateForResponse(state, r.Header.Get(operationWaitHeader)))
+			if err := e.runSourceRefusalForResponse(r, scope, &state); err != nil {
+				writeOperationWaitError(w, err)
+				return
+			}
+			if state.Operation != nil {
+				state.Operation.Wait = operationWaitForResponse(state.Operation.Wait, state.Operation.Channel, r.Header.Get(operationWaitHeader))
+			}
+			e.queuedRunResponseHeader(w, r, scope, state, responseDeadline)
+			core.WriteJSON(w, http.StatusOK, state)
 			return
 		}
 	}
@@ -176,8 +178,9 @@ func (e *Engine) enqueueRunHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) readRunHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Add("Vary", "Prefer")
 	w.Header().Add("Vary", operationWaitHeader)
+	w.Header().Add("Vary", "Prefer")
+	w.Header().Add("Vary", "X-FC-Source-Refusal")
 	scope, err := e.store.Scope(r, "read")
 	if err != nil {
 		core.WriteError(w, err)
@@ -196,7 +199,8 @@ func (e *Engine) readRunHTTP(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	if err = operationResponseDeadline(w, seconds); err != nil {
+	responseDeadline := operationResultWriteDeadline(seconds)
+	if err = operationResponseDeadlineAt(w, responseDeadline); err != nil {
 		core.WriteError(w, err)
 		return
 	}
@@ -206,6 +210,33 @@ func (e *Engine) readRunHTTP(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	e.queuedRunResponseHeader(w, r, scope, state)
-	core.WriteJSON(w, http.StatusOK, runStateForResponse(state, r.Header.Get(operationWaitHeader)))
+	if err := e.runSourceRefusalForResponse(r, scope, &state); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	if state.Operation != nil {
+		state.Operation.Wait = operationWaitForResponse(state.Operation.Wait, state.Operation.Channel, r.Header.Get(operationWaitHeader))
+	}
+	e.queuedRunResponseHeader(w, r, scope, state, responseDeadline)
+	core.WriteJSON(w, http.StatusOK, state)
+}
+
+// Expand only retained child diagnostics under the same selected identities.
+// Reading a run never resolves source or starts another operation.
+func (e *Engine) runSourceRefusalForResponse(r *http.Request, scope core.Scope, state *RunState) error {
+	header := r.Header.Get("X-FC-Source-Refusal")
+	if state.Operation == nil || !sourceRefusalRequested(header) {
+		return nil
+	}
+	op, err := e.readOperationProjection(r.Context(), scope, state.Selection.OperationID, false, true, header == "v2" || header == "v3" || header == "v4")
+	if err != nil {
+		return err
+	}
+	run := state.Selection
+	if op.ProjectID != run.ProjectID || op.ActorID != run.ActorID || op.WorkerID != run.WorkerID || op.Channel != run.Channel || op.ConfigurationRevision != run.ConfigurationRevision || op.PolicyRevision != run.PolicyRevision {
+		return core.Fail("storage_unavailable", "The retained selection link is unavailable.", 500)
+	}
+	op.SourceRefusal = sourceRefusalForResponse(op.SourceRefusal, header, op.Reason)
+	state.Operation = &op
+	return nil
 }

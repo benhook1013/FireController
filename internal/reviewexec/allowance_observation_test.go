@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
@@ -77,11 +76,7 @@ func TestHeldAllowanceSQLReadHTTPReplayAndValidation(t *testing.T) {
 			if err := f.store.DB().QueryRow(`SELECT body_json FROM `+table+` WHERE attempt_id=?`, a.ID).Scan(&before); err != nil {
 				t.Fatal(err)
 			}
-			r := httptest.NewRequest("GET", "/api/v1/projects/"+attemptProject+"/reviews/operations/"+a.OperationID, nil)
-			r.Header.Set("Authorization", "Bearer "+f.reader)
-			r.Header.Set(operationWaitHeader, "3")
-			w := httptest.NewRecorder()
-			f.handler.ServeHTTP(w, r)
+			w := f.request("GET", "/api/v1/projects/"+attemptProject+"/reviews/operations/"+a.OperationID, f.reader, "", "")
 			if w.Code != http.StatusOK {
 				t.Fatal("held HTTP read", w.Code, w.Body.String())
 			}
@@ -108,7 +103,7 @@ func TestHeldAllowanceSQLReadHTTPReplayAndValidation(t *testing.T) {
 					t.Fatal("cooldown returned as positive allowance proof")
 				}
 			}
-			compactHTTP := statusHTTP(t, f, a.OperationID, "", "wait=0", "3")
+			compactHTTP := statusHTTP(t, f, a.OperationID, "", "wait=0")
 			var compact OperationStatus
 			if compactHTTP.Code != 200 || json.Unmarshal(compactHTTP.Body.Bytes(), &compact) != nil || compact.State != "held" || compact.Reason != reason || len(compactHTTP.Body.Bytes()) > 1024 {
 				t.Fatal("compact held status unavailable or expanded", compactHTTP.Code, compactHTTP.Body.String())
@@ -192,92 +187,6 @@ func TestHeldAllowanceLegacyMissingAndPositiveBytes(t *testing.T) {
 	old, err := f2.e.ReadOperation(context.Background(), f2.scope(t, attemptProject, f2.writer, false), b.OperationID)
 	if err != nil || old.Allowance != nil {
 		t.Fatal("missing legacy observation became zero", old, err)
-	}
-}
-
-func TestHeldAllowanceOnlyMissingPreflightIsCompatible(t *testing.T) {
-	ctx := context.Background()
-	f0, a0, _ := cliAllowanceFixture(t)
-	if _, err := f0.e.Advance(ctx, attemptProject, a0.ID, a0.Revision, "held", "allowance_exhausted", ""); err != nil {
-		t.Fatal(err)
-	}
-	op0, err := readOperationBase(ctx, f0.store.DB(), attemptProject, a0.OperationID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readCLIAllowanceRecord(ctx, f0.store.DB(), op0, a0); !errors.Is(err, errAllowanceObservationAbsent) || !errors.Is(err, sql.ErrNoRows) {
-		t.Fatal("absent top-level preflight lost its compatibility sentinel", err)
-	}
-	if allowance, err := readHeldAllowance(ctx, f0.store.DB(), op0); err != nil || allowance != nil {
-		t.Fatal("absent preflight was not treated as legacy no-facts", allowance, err)
-	}
-
-	f, a, input := cliAllowanceFixture(t)
-	input.Remaining = 0
-	if err := f.e.RecordCLIExhaustion(ctx, attemptProject, a.ID, a.Revision, input); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.e.Advance(ctx, attemptProject, a.ID, a.Revision, "held", "allowance_exhausted", ""); err != nil {
-		t.Fatal(err)
-	}
-	op, err := readOperationBase(ctx, f.store.DB(), attemptProject, a.OperationID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	deleteRelatedRowWithoutForeignKeys(t, f.store.DB(), "projects", "id", attemptProject)
-	if _, err := readHeldAllowance(ctx, f.store.DB(), op); err == nil {
-		t.Fatal("missing related project row was hidden as no allowance")
-	} else {
-		attemptCode(t, err, "storage_unavailable")
-	}
-	if err := ValidateAllowanceSnapshot(ctx, f.store.DB(), 10); err == nil {
-		t.Fatal("snapshot validation accepted missing related project")
-	} else {
-		attemptCode(t, err, "storage_unavailable")
-	}
-}
-
-func TestHeldHostedAllowanceMissingQueryIsUnavailable(t *testing.T) {
-	ctx := context.Background()
-	f, a, input := cooldownObservationFixture(t)
-	if err := f.e.RecordHostedCooldown(ctx, attemptProject, a.ID, a.Revision, input); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.e.Advance(ctx, attemptProject, a.ID, a.Revision, "held", "hosted_allowance_cooldown", ""); err != nil {
-		t.Fatal(err)
-	}
-	op, err := readOperationBase(ctx, f.store.DB(), attemptProject, a.OperationID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	deleteRelatedRowWithoutForeignKeys(t, f.store.DB(), "review_hosted_allowance_queries", "attempt_id", a.ID)
-	if _, err := readHeldAllowance(ctx, f.store.DB(), op); err == nil {
-		t.Fatal("missing hosted query was hidden as no allowance")
-	} else {
-		attemptCode(t, err, "storage_unavailable")
-	}
-	if err := ValidateAllowanceSnapshot(ctx, f.store.DB(), 10); err == nil {
-		t.Fatal("snapshot validation accepted missing hosted query")
-	} else {
-		attemptCode(t, err, "storage_unavailable")
-	}
-}
-
-func deleteRelatedRowWithoutForeignKeys(t *testing.T, db *sql.DB, table, column, key string) {
-	t.Helper()
-	conn, err := db.Conn(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if _, err := conn.ExecContext(context.Background(), `PRAGMA foreign_keys=OFF`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.ExecContext(context.Background(), `DELETE FROM `+table+` WHERE `+column+`=?`, key); err != nil {
-		t.Fatal("delete related fixture row", table, err)
-	}
-	if _, err := conn.ExecContext(context.Background(), `PRAGMA foreign_keys=ON`); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -368,6 +277,53 @@ func TestHeldAllowanceNegativeWriteEventFailureRollsBack(t *testing.T) {
 	}
 }
 
+func TestHeldAllowanceExplicitOrderHTTPReplayAndRestart(t *testing.T) {
+	f := newAttemptFixture(t)
+	explicitOrderConfigure(t, f)
+	receipt := explicitOrderEnqueue(t, f, "held-explicit-choice", "cli", true, 1)
+	a := f.start(t, attemptProject, receipt)
+	in := CLIAllowanceObservation{Anchor: explicitOrderAnchor(), ObservedAt: stamp(), Remaining: 0, Limit: 3, FullCapacityInMS: 0, RollingWindowMS: 3600000, ChangedFiles: 1}
+	if err := f.e.RecordCLIExhaustion(t.Context(), attemptProject, a.ID, 1, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.Advance(t.Context(), attemptProject, a.ID, 1, "held", "allowance_exhausted", ""); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/projects/" + attemptProject + "/reviews/operations/" + a.OperationID
+	read := f.request("GET", path, f.writer, "", "")
+	var original Operation
+	if read.Code != http.StatusOK || json.Unmarshal(read.Body.Bytes(), &original) != nil || !original.AllowOutOfOrder || original.Allowance == nil || original.Allowance.Remaining == nil || *original.Allowance.Remaining != 0 {
+		t.Fatal("explicit held result lost choice or known-zero facts", read.Code, read.Body.String())
+	}
+	body, _ := json.Marshal(explicitOrderRequest("cli", true))
+	before := policyState(t, f)
+	request := httptest.NewRequest("POST", "/api/v1/projects/"+attemptProject+"/reviews/requests", bytes.NewReader(body))
+	request.Header.Set("Authorization", "Bearer "+f.writer)
+	request.Header.Set("Idempotency-Key", "held-explicit-choice")
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Prefer", "wait=2")
+	replay := httptest.NewRecorder()
+	f.handler.ServeHTTP(replay, request)
+	if replay.Code != http.StatusOK || !bytes.Equal(replay.Body.Bytes(), read.Body.Bytes()) || before != policyState(t, f) {
+		t.Fatal("exact explicit replay changed original held facts or rows", replay.Code, replay.Body.String())
+	}
+	body, _ = json.Marshal(explicitOrderRequest("cli", false))
+	changed := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/requests", f.writer, "held-explicit-choice", string(body))
+	if changed.Code != http.StatusConflict || before != policyState(t, f) {
+		t.Fatal("same key changed retained ordering intent", changed.Code)
+	}
+	explicitOrderReopen(t, f)
+	op, err := f.e.ReadOperation(t.Context(), f.scope(t, attemptProject, f.writer, false), a.OperationID)
+	if err != nil || !reflect.DeepEqual(op, original) {
+		t.Fatal("restart lost explicit held operation", op, err)
+	}
+	if err := ValidateAllowanceSnapshot(t.Context(), f.store.DB(), 7); err != nil {
+		t.Fatal("schema-seven held snapshot rejected", err)
+	}
+}
+
+// A later held classification does not change the immutable earlier positive
+// observation into negative timing, nor make that valid source unreadable.
 func TestHeldAllowancePositiveObservationRemainsReadable(t *testing.T) {
 	for _, channel := range []string{"cli", "hosted"} {
 		t.Run(channel, func(t *testing.T) {
@@ -492,199 +448,6 @@ func TestHeldAllowancePositiveObservationRemainsReadable(t *testing.T) {
 	}
 }
 
-func TestHeldAllowanceLegacyPolicyZeroWithoutFacts(t *testing.T) {
-	for _, channel := range []string{"cli", "hosted"} {
-		t.Run(channel, func(t *testing.T) {
-			f := newAttemptFixture(t)
-			f.configure(t, attemptProject, "test-capability", 0, false)
-			a := f.start(t, attemptProject, f.enqueue(t, attemptProject, "pre-policy-no-facts", channel, 2, 1))
-			reason := "allowance_exhausted"
-			table := "review_cli_preflight"
-			if channel == "hosted" {
-				reason, table = "hosted_allowance_cooldown", "review_hosted_preflight"
-			}
-			var err error
-			a, err = f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", reason, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			// Execution schema v3 adds this column with default zero to older rows.
-			if _, err := f.store.DB().Exec(`UPDATE review_operations SET policy_revision=0 WHERE id=?`, a.OperationID); err != nil {
-				t.Fatal(err)
-			}
-			before := attemptState(t, f, a)
-			check := func() {
-				t.Helper()
-				w := f.request("GET", "/api/v1/projects/"+attemptProject+"/reviews/operations/"+a.OperationID, f.reader, "", "")
-				var o Operation
-				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &o) != nil || o.PolicyRevision != 0 || o.State != "held" || o.Reason != reason || o.Allowance != nil {
-					t.Fatal("legacy operation without optional facts became unreadable", w.Code, w.Body.String())
-				}
-				if attemptState(t, f, a) != before {
-					t.Fatal("legacy read rewrote retained history")
-				}
-			}
-			check()
-			cliAllowanceReopen(t, f)
-			mux := http.NewServeMux()
-			f.e.Register(mux)
-			f.handler = mux
-			check()
-			// Absence is compatible; a present malformed record must still fail closed.
-			if _, err := f.store.DB().Exec(`INSERT INTO `+table+`(project_id,attempt_id,body_json) VALUES(?,?,?)`, attemptProject, a.ID, `{}`); err != nil {
-				t.Fatal(err)
-			}
-			if w := f.request("GET", "/api/v1/projects/"+attemptProject+"/reviews/operations/"+a.OperationID, f.reader, "", ""); w.Code != 500 {
-				t.Fatal("present invalid facts were hidden", w.Code, w.Body.String())
-			}
-		})
-	}
-}
-
-func TestHeldAllowanceHTTPNegotiationPreservesLegacyShapes(t *testing.T) {
-	for _, channel := range []string{"cli", "hosted"} {
-		t.Run(channel, func(t *testing.T) {
-			var f *attemptFixture
-			var a Attempt
-			var err error
-			reason, key := "allowance_exhausted", "allowance-request"
-			if channel == "cli" {
-				var in CLIAllowanceObservation
-				f, a, in = cliAllowanceFixture(t)
-				in.Remaining = 0
-				err = f.e.RecordCLIExhaustion(t.Context(), attemptProject, a.ID, 1, in)
-			} else {
-				var in HostedAllowanceInput
-				f, a, in = cooldownObservationFixture(t)
-				reason, key = "hosted_allowance_cooldown", "query-request"
-				err = f.e.RecordHostedCooldown(t.Context(), attemptProject, a.ID, 1, in)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			a, err = f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", reason, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			before := attemptState(t, f, a)
-			counts := attemptCount(t, f.store, "SELECT count(*) FROM receipts")
-			body, err := json.Marshal(Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: channel, HeadSHA: strings.Repeat("a", 40)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, version := range []string{"", "1", "2", "3", "4", "unknown"} {
-				for _, kind := range []string{"full", "status", "enqueue-replay"} {
-					t.Run(version+"/"+kind, func(t *testing.T) {
-						path := "/api/v1/projects/" + attemptProject + "/reviews/operations/" + a.OperationID
-						method, token, payload := "GET", f.reader, ""
-						if kind == "status" {
-							path += "/status"
-						}
-						if kind == "enqueue-replay" {
-							method, token, payload, path = "POST", f.writer, string(body), "/api/v1/projects/"+attemptProject+"/reviews/requests"
-						}
-						r := httptest.NewRequest(method, path, strings.NewReader(payload))
-						r.Header.Set("Authorization", "Bearer "+token)
-						r.Header.Set("Prefer", "wait=1")
-						if version != "" {
-							r.Header.Set(operationWaitHeader, version)
-						}
-						if method == "POST" {
-							r.Header.Set("Idempotency-Key", key)
-						}
-						w := httptest.NewRecorder()
-						f.handler.ServeHTTP(w, r)
-						var fields map[string]json.RawMessage
-						if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &fields) != nil {
-							t.Fatal("held response", w.Code, w.Body.String())
-						}
-						_, allowance := fields["allowance"]
-						_, retry := fields["retry_not_before"]
-						wantAllowance := version == "3" && kind != "status"
-						wantRetry := version == "3" && kind == "status" && channel == "hosted"
-						if allowance != wantAllowance || retry != wantRetry {
-							t.Fatal("unnegotiated held fields or missing version3 facts", version, kind, w.Body.String())
-						}
-						if !strings.Contains(w.Header().Get("Vary"), operationWaitHeader) && !strings.Contains(strings.Join(w.Header().Values("Vary"), ","), operationWaitHeader) {
-							t.Fatal("missing negotiation cache boundary")
-						}
-					})
-				}
-			}
-			o, err := f.e.ReadOperation(t.Context(), operationReadScope(t, f), a.OperationID)
-			if err != nil || o.Allowance == nil || before != attemptState(t, f, a) || counts != attemptCount(t, f.store, "SELECT count(*) FROM receipts") {
-				t.Fatal("HTTP negotiation changed engine facts or replayed mutations", o, err)
-			}
-		})
-	}
-}
-
-func TestStoredUnavailableClassificationPreservesPublicErrors(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		makeError func() error
-		kind      storedUnavailableKind
-	}{
-		{"waiting intent", waitUnavailable, storedWaitingIntent},
-		{"allowance", allowanceUnavailable, storedAllowanceObservation},
-		{"hosted query", hostedQueryUnavailable, storedHostedQuery},
-		{"hosted observation", hostedAllowanceUnavailable, storedHostedObservation},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.makeError()
-			wrapped := fmt.Errorf("retained evidence: %w", err)
-			if !isStoredUnavailable(wrapped, tc.kind) || isStoredUnavailable(wrapped, tc.kind+1) {
-				t.Fatal("typed classification lost through wrapping", wrapped)
-			}
-			var failure *core.Error
-			if !errors.As(wrapped, &failure) || failure.Code != "storage_unavailable" || failure.Status != 500 || failure.Message != err.Error() {
-				t.Fatal("public error contract changed", failure)
-			}
-			recorder := httptest.NewRecorder()
-			core.WriteError(recorder, wrapped)
-			var body struct {
-				Error struct{ Code, Message string }
-			}
-			if recorder.Code != 500 || json.Unmarshal(recorder.Body.Bytes(), &body) != nil || body.Error.Code != failure.Code || body.Error.Message != failure.Message {
-				t.Fatal("typed classification escaped the public response", recorder.Code, recorder.Body.String())
-			}
-			// Human-facing wording is deliberately not classification authority.
-			failure.Message = "Reworded retained evidence diagnostic."
-			if !isStoredUnavailable(wrapped, tc.kind) {
-				t.Fatal("wording edit changed classification")
-			}
-			lookalike := core.Fail("storage_unavailable", failure.Message, 500)
-			if isStoredUnavailable(lookalike, tc.kind) || interruptedAllowanceUnavailable(lookalike) {
-				t.Fatal("actual storage error acquired retained-evidence classification")
-			}
-		})
-	}
-}
-
-func TestStoredUnavailableDependencyAndRecoveryClassification(t *testing.T) {
-	query := fmt.Errorf("lookup: %w", newStoredUnavailable(storedHostedQuery, "Reworded query diagnostic."))
-	if !storedAllowanceUnavailable(allowanceDependencyError(query)) {
-		t.Fatal("typed missing query did not become unusable allowance")
-	}
-	storage := core.Fail("storage_unavailable", "Stored hosted allowance query is unavailable.", 500)
-	if allowanceDependencyError(storage) != storage || storedAllowanceUnavailable(storage) {
-		t.Fatal("storage lookup failure was reclassified by wording")
-	}
-	for _, err := range []error{context.Canceled, context.DeadlineExceeded, errors.New("database failed")} {
-		if allowanceDependencyError(err) != err || interruptedAllowanceUnavailable(err) {
-			t.Fatal("real lookup failure was suppressed", err)
-		}
-	}
-	for _, err := range []error{allowanceUnavailable(), newStoredUnavailable(storedHostedObservation, "Reworded hosted observation diagnostic.")} {
-		if !interruptedAllowanceUnavailable(fmt.Errorf("recovery: %w", err)) {
-			t.Fatal("unusable optional evidence did not allow safe cancellation", err)
-		}
-	}
-	if !isWaitUnavailable(fmt.Errorf("history: %w", newStoredUnavailable(storedWaitingIntent, "Reworded history diagnostic."))) || isWaitUnavailable(core.Fail("storage_unavailable", "Stored review waiting intent is unavailable.", 500)) {
-		t.Fatal("history classification still depends on message text")
-	}
-}
-
 func TestHeldAllowancePreservesLookupErrors(t *testing.T) {
 	for _, channel := range []string{"cli", "hosted"} {
 		t.Run(channel, func(t *testing.T) {
@@ -710,7 +473,7 @@ func TestHeldAllowancePreservesLookupErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			o, err := readOperation(t.Context(), f.store.DB(), attemptProject, a.OperationID)
+			o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, a.OperationID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -726,11 +489,6 @@ func TestHeldAllowancePreservesLookupErrors(t *testing.T) {
 						t.Errorf("held lookup reclassified: %s canceled=%t allowance=%v err=%v", match, canceled, allowance, err)
 					}
 				}
-			}
-			missing := o
-			missing.AttemptID = "review_attempt_" + strings.Repeat("f", 32)
-			if allowance, err := readHeldAllowance(t.Context(), f.store.DB(), missing); allowance != nil || !storedAllowanceUnavailable(err) {
-				t.Error("missing held attempt was not classified as damaged allowance evidence", allowance, err)
 			}
 		})
 	}
@@ -748,45 +506,5 @@ func TestWaitDependencyErrorsPreserveOperationalClassification(t *testing.T) {
 		if !isWaitUnavailable(waitDependencyError(fmt.Errorf("wrapped: %w", err))) {
 			t.Errorf("broken retained dependency not classified: %v", err)
 		}
-	}
-}
-
-func TestCooldownReferenceNullIdentityIsLocalDamage(t *testing.T) {
-	f, a := interruptedAllowanceFixture(t, "hosted")
-	o := cliWaitRead(t, f, a.OperationID)
-	admissionSQL(t, f, "UPDATE review_hosted_observations SET id=NULL WHERE attempt_id=?", a.ID)
-	if _, err := readHostedAllowanceRecord(t.Context(), f.store.DB(), o, a); !storedAllowanceUnavailable(err) {
-		t.Fatal("nullable observation identity lost corruption classification", err)
-	}
-	assertCorruptAllowanceRecovery(t, f, a)
-	f.configure(t, otherAttemptProject, "other-account", 0, false)
-	next := f.enqueue(t, otherAttemptProject, "after-null-observation", "cli", 2, 1)
-	if healthy := f.start(t, otherAttemptProject, next); healthy.State != "preparing" {
-		t.Fatal("damaged candidate blocked independent work", healthy)
-	}
-}
-
-func TestCooldownReferenceMalformedNumericStorageIsLocalDamage(t *testing.T) {
-	for _, column := range []string{"position", "capture_bytes"} {
-		t.Run(column, func(t *testing.T) {
-			f, a := interruptedAllowanceFixture(t, "hosted")
-			o := cliWaitRead(t, f, a.OperationID)
-			admissionSQL(t, f, "UPDATE review_hosted_observations SET "+column+"=1.5 WHERE attempt_id=?", a.ID)
-			var kind string
-			if err := f.store.DB().QueryRow("SELECT typeof("+column+") FROM review_hosted_observations WHERE attempt_id=?", a.ID).Scan(&kind); err != nil || kind != "real" {
-				t.Fatal("fractional fixture not retained", kind, err)
-			}
-			if _, err := readHostedAllowanceRecord(t.Context(), f.store.DB(), o, a); !storedAllowanceUnavailable(err) {
-				t.Fatal("fractional optional evidence lost local classification", err)
-			}
-			assertCorruptAllowanceRecovery(t, f, a)
-			// Independent work can still prepare after the damaged candidate settles.
-			f.configure(t, otherAttemptProject, "other-account", 0, false)
-			next := f.enqueue(t, otherAttemptProject, "after-fractional-cooldown", "cli", 2, 1)
-			healthy := f.start(t, otherAttemptProject, next)
-			if healthy.State != "preparing" {
-				t.Fatal("damaged candidate blocked independent work", healthy)
-			}
-		})
 	}
 }

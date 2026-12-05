@@ -1,0 +1,40 @@
+# Build context is an allowlist, not a copy of an operator's workspace.
+**
+!Dockerfile
+!.dockerignore
+!go.mod
+!go.sum
+!LICENSE
+!NOTICE
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+!skills/
+!skills/firecontroller-use/
+!skills/firecontroller-use/SKILL.md
+!skills/firecontroller-use/mcp_guidance.go
+!webapp/
+!webapp/**
+
+# Keep private/local content excluded even beneath an allowed source directory.
+**/.git
+**/.git/**
+**/.local
+**/.local/**
+**/node_modules
+**/node_modules/**
+**/profiles*.json
+**/*.token
+**/*.pem
+**/*.key
+**/review-captures
+**/review-captures/**
+**/hosted-review-captures
+**/hosted-review-captures/**
+**/review-workspaces
+**/review-workspaces/**
+**/firecontroller.sqlite*
+# Locally built browser output; the image rebuilds it from webapp/.
+internal/webui/assets/**
+!internal/webui/assets/.gitkeep

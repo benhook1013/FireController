@@ -30,15 +30,6 @@ func roundControlArguments(name string, data json.RawMessage) (arguments, error)
 		}
 		return args, nil
 	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(data, &fields) != nil {
-		return arguments{}, invalidArguments()
-	}
-	for _, field := range []string{"minimum", "maximum", "taper"} {
-		if raw, present := fields[field]; present && (string(raw) == "null" || in.Action == "close" || in.Action == "grant" && field == "taper" || in.Action == "taper" && field != "taper") {
-			return arguments{}, invalidArguments()
-		}
-	}
 	args.key = in.Key
 	args.roundControl = client.ConfigureReviewRoundControlRequest{ExpectedRevision: in.ExpectedRevision, Action: in.Action, Minimum: in.Minimum, Maximum: in.Maximum, Taper: in.Taper}
 	if !validKey(in.Key) || client.ValidateReviewRoundControlRequest(args.roundControl) != nil {
@@ -55,6 +46,6 @@ func roundControlDefinitions() []definition {
 	}
 	return []definition{
 		{"review_rounds_read", "Read one PR/channel's local additional-round allowance, dry streak and explicit closure. No provider work or merge-readiness verdict.", schema(map[string]any{"pull_number": pull, "channel": channel}, "pull_number", "channel")},
-		{"review_rounds_configure", "Project write permission: grant additional rounds, close a channel or change its taper threshold, using its current revision and an explicit retained idempotency key. Every grant reopens discovery, preserving the earned streak and requested bounds; the next eligible completion evaluates taper again. Includes already underway/unfinalized work. Grant requires minimum and maximum; close omits both. Taper requires taper (1-1000) and omits bounds, preserving grants, streak, epoch and explicit closure. No provider dispatch or automatic retry.", schema(map[string]any{"pull_number": pull, "channel": channel, "expected_revision": map[string]any{"type": "integer", "minimum": 0, "maximum": int64(math.MaxInt64 - 1)}, "idempotency_key": map[string]any{"type": "string", "minLength": 1, "maxLength": 128}, "action": map[string]any{"type": "string", "enum": []string{"grant", "close", "taper"}}, "minimum": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000}, "maximum": map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, "taper": map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}}, "pull_number", "channel", "expected_revision", "idempotency_key", "action")},
+		{"review_rounds_configure", "Set a PR channel's remaining rounds, close it or change its taper threshold. A grant counts minimum and maximum from rounds already completed and replaces the previous limits, so it can raise or lower them; it cannot go below work already underway. Requires project write permission, the current revision and an explicit retained idempotency key. Every grant reopens discovery, preserving the earned streak and requested bounds; the next eligible completion evaluates taper again. Includes already underway/unfinalized work. Grant requires minimum and maximum; close omits both. Taper requires taper (1-1000) and omits bounds, preserving grants, streak, epoch and explicit closure. No provider dispatch or automatic retry.", schema(map[string]any{"pull_number": pull, "channel": channel, "expected_revision": map[string]any{"type": "integer", "minimum": 0, "maximum": int64(math.MaxInt64 - 1)}, "idempotency_key": map[string]any{"type": "string", "minLength": 1, "maxLength": 128}, "action": map[string]any{"type": "string", "enum": []string{"grant", "close", "taper"}}, "minimum": map[string]any{"type": "integer", "minimum": 0, "maximum": 1000}, "maximum": map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}, "taper": map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}}, "pull_number", "channel", "expected_revision", "idempotency_key", "action")},
 	}
 }

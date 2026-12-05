@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -32,9 +33,6 @@ func boundPolicy(ctx context.Context, tx *sql.Tx, operation Operation) (PolicyRe
 		}
 		return PolicyRecord{}, "", err
 	}
-	if slices.Contains(policy.Policy.PausedChannels, operation.Channel) {
-		return policy, "policy_paused", nil
-	}
 	if policy.Revision != operation.PolicyRevision {
 		return policy, "policy_changed", nil
 	}
@@ -42,19 +40,24 @@ func boundPolicy(ctx context.Context, tx *sql.Tx, operation Operation) (PolicyRe
 }
 
 func policyAdmissionConflict() error {
-	return core.Fail("review_conflict", "The bound project review policy is unavailable, changed or paused; request review again.", 409)
+	return core.Fail("review_conflict", "The bound project review policy is unavailable or changed; request review again.", 409)
 }
 
 func (e *Engine) currentExecutionContext(ctx context.Context, tx *sql.Tx, operation Operation) (ExecutionContext, error) {
 	return e.executionContext(ctx, tx, operation, false)
 }
 
-// A cooldown is retained negative evidence, not admission. Project pause may
-// delay its retry without discarding it; all other authority checks still apply.
+// A cooldown is retained negative evidence. Pauses may defer its retry
+// while the exact observation is retained; all other authority checks apply.
 func (e *Engine) executionContext(ctx context.Context, tx *sql.Tx, operation Operation, retainCooldown bool) (ExecutionContext, error) {
 	result := ExecutionContext{Operation: operation}
 	if err := requirePullScheduling(ctx, tx, operation.ProjectID, operation.PullNumber); err != nil {
-		return ExecutionContext{}, err
+		var refusal *core.Error
+		if !retainCooldown || operation.Channel != "hosted" || !errors.As(err, &refusal) || refusal.Code != "pull_scheduling_paused" {
+			return ExecutionContext{}, err
+		}
+		// The allowance query was already posted. Its negative reply cannot
+		// authorize dispatch. The queued timer still respects the PR pause.
 	}
 	if err := e.requireAutomaticOperation(ctx, tx, operation); err != nil {
 		return ExecutionContext{}, err
@@ -96,6 +99,9 @@ func (e *Engine) executionContext(ctx context.Context, tx *sql.Tx, operation Ope
 	if reason != "" {
 		return ExecutionContext{}, policyAdmissionConflict()
 	}
+	if err := checkIncomingRoutesForReview(ctx, tx, operation.ProjectID, operation.PullNumber, policy.Policy); err != nil {
+		return ExecutionContext{}, err
+	}
 	if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, operation.ProjectID).Scan(&result.RepositoryID); err != nil {
 		return ExecutionContext{}, err
 	}
@@ -106,6 +112,8 @@ func (e *Engine) executionContext(ctx context.Context, tx *sql.Tx, operation Ope
 	if err != nil {
 		return ExecutionContext{}, err
 	}
+	// Compatibility authorizes the original request; it never replaces its
+	// source-resolution plan with the current queue's configuration.
 	original, err := sourceConfiguration(ctx, tx, operation.ProjectID, operation.ConfigurationRevision)
 	if err != nil {
 		return ExecutionContext{}, err
@@ -127,14 +135,7 @@ func (e *Engine) readAdmission(ctx context.Context, read func(context.Context, *
 	if ctx.Err() != nil {
 		return core.Fail("overloaded", "Local review verification could not finish within its bounded request; retry the local check.", 503)
 	}
-	if err != nil {
-		var failure *core.Error
-		if errors.As(err, &failure) {
-			return err
-		}
-		return core.NormalizeStorageError(err)
-	}
-	return nil
+	return core.NormalizeStorageError(err)
 }
 
 // ExecutionContext rechecks a preparing operation before expensive source work.
@@ -216,11 +217,34 @@ func (e *Engine) verifyAction(ctx context.Context, tx *sql.Tx, project, attemptI
 	if err != nil {
 		return err
 	}
+	if state.ExternalPending {
+		return requireExternalHostedSettled(ctx, tx, project, operation.PullNumber, operation.Channel)
+	}
+	if state.CaptureAttention {
+		return sourceHold(hostedCaptureAttentionHold)
+	}
 	if state.Pending {
 		return core.Fail("review_evidence_pending", "Resolve retained native evidence in the selected channel before starting another review.", 409)
 	}
+	if operation.Channel == "cli" {
+		selection, err := automaticOperationSelection(ctx, tx, operation)
+		if err != nil {
+			return err
+		}
+		if selection != "" {
+			a := attempt.Anchor
+			repeat, err := partialCLIComparisonExists(ctx, tx, project, current.RepositoryID, operation.PullNumber,
+				a.CandidateSHA, a.BaseSHA, a.BaseRef, a.ParentSHA, a.ParentPullNumber)
+			if err != nil {
+				return err
+			}
+			if repeat {
+				return sourceHold("cli_partial_comparison_already_reviewed")
+			}
+		}
+	}
 	if state.Covered && !current.RoundsConfigured {
-		return &core.Error{Code: "review_held", Message: "The selected PR/channel already has completed native review progress.", Status: 409, Details: map[string]string{"reason": "target_already_covered"}}
+		return &core.Error{Code: "review_held", Message: "This PR already has a completed review in the selected channel.", Status: 409, Details: map[string]string{"reason": "target_already_covered"}}
 	}
 	return nil
 }
@@ -228,7 +252,7 @@ func (e *Engine) verifyAction(ctx context.Context, tx *sql.Tx, project, attemptI
 // verifyPredecessors uses the final action's existing SQL snapshot. Fresh
 // provider facts are supplied by the driver; no provider work occurs here.
 func verifyPredecessors(ctx context.Context, tx *sql.Tx, project string, current ExecutionContext, target Anchor, predecessors []SourcePlan) error {
-	if current.Configuration.Mode == "independent" {
+	if current.Operation.AllowOutOfOrder || current.Configuration.Mode == "independent" {
 		if len(predecessors) != 0 {
 			return invalid()
 		}
@@ -240,7 +264,7 @@ func verifyPredecessors(ctx context.Context, tx *sql.Tx, project string, current
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(configuration.Queue, current.Operation.PullNumber) || len(predecessors) > 100 {
+	if !slices.Contains(configuration.Queue, current.Operation.PullNumber) {
 		return invalid()
 	}
 	parents := []int64{target.ParentPullNumber}
@@ -254,6 +278,7 @@ func verifyPredecessors(ctx context.Context, tx *sql.Tx, project string, current
 	if !compatible {
 		return invalid()
 	}
+
 	number, head, branch := target.ParentPullNumber, target.ParentSHA, target.BaseRef
 	seen := map[int64]bool{current.Operation.PullNumber: true}
 	for _, plan := range predecessors {
@@ -265,15 +290,10 @@ func verifyPredecessors(ctx context.Context, tx *sql.Tx, project string, current
 		if err != nil || observed.IsZero() || plan.Repository.ID != current.RepositoryID || !repository.MatchString(plan.Repository.FullName) || plan.Repository.DefaultBranch == "" || !safeText(plan.Repository.DefaultBranch, 256) || !sameTarget(plan.Pull, current.RepositoryID, number) || !validCoverageSource(plan) || plan.Pull.Merged {
 			return invalid()
 		}
-		if err := requireSourceObligationsClear(ctx, tx, project, number); err != nil {
-			return err
-		}
-		state, err := channelProgress(ctx, tx, project, current.RepositoryID, number, current.Operation.Channel)
-		if err != nil {
-			return err
-		}
-		if state.Pending || state.RoundsConfigured && !state.RoundsComplete || !state.RoundsConfigured && !state.Covered {
-			return sourceHold("predecessor_unfinished")
+		// Ancestor review work remains local to that ancestor. Preserve its exact
+		// source witness, including draft state, without requiring review credit.
+		if plan.Pull.IsDraft != nil && *plan.Pull.IsDraft {
+			return invalid()
 		}
 		number, head, branch = plan.ParentPullNumber, plan.ParentSHA, plan.Pull.BaseRef
 	}
@@ -281,4 +301,8 @@ func verifyPredecessors(ctx context.Context, tx *sql.Tx, project string, current
 		return invalid()
 	}
 	return nil
+}
+
+func predecessorUnfinishedHold(number int64, cause string) error {
+	return &core.Error{Code: "review_held", Message: "An ancestor has not completed discovery in the selected channel.", Status: 409, Details: map[string]string{"reason": "predecessor_unfinished", "pull_number": strconv.FormatInt(number, 10), "cause": cause}}
 }

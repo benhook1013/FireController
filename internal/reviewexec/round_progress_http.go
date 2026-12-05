@@ -8,13 +8,27 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
+const reviewFixStatusHeader = "X-FC-Review-Fix-Status"
+
 func roundProgressNumbers(r *http.Request) ([]int64, error) {
 	if len(r.URL.RawQuery) > 4096 {
 		return nil, invalid()
 	}
-	query, err := core.QueryKeys(r, "validation_failed", "pull_numbers", "view")
+	query, err := core.QueryKeys(r, "validation_failed", "pull_numbers", "view", "include_activity_evidence", "include_source_retry", "include_source_retry_timing", "include_reply_wait")
 	if err != nil {
 		return nil, err
+	}
+	if query.Has("include_activity_evidence") && (query.Get("include_activity_evidence") != "true" || query.Get("view") != "stages") {
+		return nil, invalid()
+	}
+	if query.Has("include_source_retry") && (query.Get("include_source_retry") != "true" || query.Get("view") != "stages") {
+		return nil, invalid()
+	}
+	if query.Has("include_source_retry_timing") && (query.Get("include_source_retry_timing") != "true" || query.Get("include_source_retry") != "true" || query.Get("view") != "stages") {
+		return nil, invalid()
+	}
+	if query.Has("include_reply_wait") && (query.Get("include_reply_wait") != "true" || query.Get("view") != "stages") {
+		return nil, invalid()
 	}
 	if query.Has("view") && query.Get("view") != "stages" {
 		return nil, invalid()
@@ -44,6 +58,8 @@ func roundProgressNumbers(r *http.Request) ([]int64, error) {
 
 func (e *Engine) readRoundProgressHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", operationWaitHeader)
+	w.Header().Add("Vary", reviewFixStatusHeader)
+	w.Header().Add("Vary", reviewQueueDetailsHeader)
 	scope, err := e.store.Scope(r, "read")
 	if err != nil {
 		core.WriteError(w, err)
@@ -54,7 +70,22 @@ func (e *Engine) readRoundProgressHTTP(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	progress, err := e.readRoundProgress(r.Context(), scope, numbers, r.URL.Query().Get("view") == "stages", r.Header.Get(operationWaitHeader))
+	query := r.URL.Query()
+	stages := query.Get("view") == "stages"
+	queueDetailsVersion := r.Header.Get(reviewQueueDetailsHeader)
+	// v3 adds the complete ahead_count to v2's queue details and lane hold.
+	queueCount := stages && queueDetailsVersion == "v3"
+	hostedLaneHold := stages && (queueDetailsVersion == "v2" || queueCount)
+	queueDetails := stages && (queueDetailsVersion == "v1" || hostedLaneHold)
+	progress, err := e.readRoundProgress(r.Context(), scope, numbers, roundProgressView{
+		stages: stages, queuePriority: !queueDetails && r.Header.Get(operationWaitHeader) == "5", queueDetails: queueDetails, queueCount: queueCount,
+		hostedLaneHold: hostedLaneHold,
+		activity:       query.Get("include_activity_evidence") == "true", sourceRetry: query.Get("include_source_retry") == "true",
+		sourceRetryTiming: query.Get("include_source_retry_timing") == "true",
+		replyWait:         query.Get("include_reply_wait") == "true",
+		fixes:             stages && (r.Header.Get(reviewFixStatusHeader) == "v1" || r.Header.Get(reviewFixStatusHeader) == "v2"),
+		incomingRoutes:    stages && r.Header.Get(reviewFixStatusHeader) == "v2",
+	})
 	if err != nil {
 		core.WriteError(w, err)
 		return

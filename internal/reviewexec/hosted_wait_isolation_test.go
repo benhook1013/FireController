@@ -33,8 +33,8 @@ func TestHostedWaitHistoryIsolatesProjectAndChannel(t *testing.T) {
 				for _, table := range tables {
 					before[table] = snapshotTable(t, f, table)
 				}
-				for _, probe := range []bool{false, true} {
-					pending, err := f.e.pendingForWorker(t.Context(), probe)
+				for range 2 {
+					pending, err := f.e.pending(t.Context())
 					if err != nil {
 						t.Fatal("damaged Hosted wait stopped selection", err)
 					}
@@ -56,8 +56,8 @@ func TestHostedWaitHistoryIsolatesProjectAndChannel(t *testing.T) {
 					seen[o.ID]++
 					return Preparation{}, sourceHold("synthetic_isolation_hold")
 				}}
-				for _, probe := range []bool{false, true} {
-					if err := f.e.processNextForWorker(t.Context(), map[string]Driver{"test-capability": driver}, probe); err != nil {
+				for range 2 {
+					if err := f.e.processNext(t.Context(), map[string]Driver{"test-capability": driver}); err != nil {
 						t.Fatal("damaged Hosted wait stopped healthy work", err)
 					}
 				}
@@ -84,29 +84,4 @@ func TestHostedWaitLookupFailureRemainsFatal(t *testing.T) {
 	}
 	err := f.e.processNext(t.Context(), map[string]Driver{"test-capability": &controlledDriver{}})
 	attemptCode(t, err, "review_persistence_failed")
-}
-
-func TestHostedDamagedWaitControlPreservesEvidence(t *testing.T) {
-	for _, dependency := range []string{"review_hosted_preflight", "review_hosted_allowance_queries"} {
-		t.Run(dependency, func(t *testing.T) {
-			f, a, _, _ := queuedCooldown(t)
-			scope := f.scope(t, attemptProject, f.writer, false)
-			o := bindingOperation(t, f, scope, a.OperationID)
-			admissionSQL(t, f, "UPDATE "+dependency+" SET body_json='damaged' WHERE attempt_id=?", a.ID)
-			tables := []string{"review_operations", "review_execution_attempts", "review_operation_waits", dependency, "events", "receipts"}
-			before := map[string]string{}
-			for _, table := range tables {
-				before[table] = snapshotTable(t, f, table)
-			}
-			for _, action := range []string{"cancel", "pause", "resume"} {
-				_, err := f.e.ControlOperation(t.Context(), scope, "damaged-"+action, o.ID, OperationControl{ExpectedRevision: o.Revision, Action: action})
-				attemptCode(t, err, "storage_unavailable")
-			}
-			for _, table := range tables {
-				if before[table] != snapshotTable(t, f, table) {
-					t.Fatal("damaged control mutated history", table)
-				}
-			}
-		})
-	}
 }

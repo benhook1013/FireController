@@ -166,28 +166,3 @@ func TestUnifiedJobReadStrictBeforeCredentialsAndCancellation(t *testing.T) {
 		t.Fatal("cancellation/retry", reads.Load())
 	}
 }
-
-func TestUnifiedJobUpdateWithDependenciesAndEscapedProgress(t *testing.T) {
-	f := mutationFixture(t)
-	srv := httptest.NewServer(f.handler)
-	defer srv.Close()
-	binding := localContext()
-	binding.ServerURL, binding.InstanceID, binding.ProjectID, binding.WorkerID = srv.URL, f.store.InstanceID(), f.project, f.sender
-	path := profiles(t, map[string]profile.Context{"chosen": binding}, f.credential)
-	session := connect(t, adapter(t, path, "chosen"), "")
-	var job client.JobReceipt
-	decodeResult(t, call(t, session, "jobs_create", map[string]any{"idempotency_key": "setup-job", "title": "Job"}), &job)
-	var receipt client.JobReceipt
-	decodeResult(t, call(t, session, "job_update", map[string]any{"job_id": job.ID, "expected_revision": 1, "idempotency_key": "set-deps", "blocked_by": []string{}}), &receipt)
-	if receipt.ID != job.ID || receipt.Revision != 1 || receipt.Outcome != "unchanged" {
-		t.Fatalf("dependency-only update: %+v", receipt)
-	}
-	large := map[string]any{"job_id": job.ID, "expected_revision": 1, "idempotency_key": "large-progress", "brief": strings.Repeat("&", 32<<10), "progress": map[string]string{"summary": strings.Repeat("&", 8<<10), "next": strings.Repeat("&", 8<<10)}}
-	if b, _ := json.Marshal(large); len(b) <= 256<<10 {
-		t.Fatal("fixture did not cross old encoded limit")
-	}
-	decodeResult(t, call(t, session, "job_update", large), &receipt)
-	if receipt.ID != job.ID || receipt.Revision != 2 {
-		t.Fatalf("escaped update: %+v", receipt)
-	}
-}

@@ -25,6 +25,9 @@ type Scope struct {
 	sessionManage    bool
 	clientSession    string
 	workerContact    *workerContactRegistration
+	// allowArchived lets project archive restore and deletion act on an
+	// archived (read-only) project. Nothing else sets it.
+	allowArchived bool
 }
 
 type Mutation struct {
@@ -33,6 +36,10 @@ type Mutation struct {
 	// LegacyReplayRequest optionally recognizes receipts written before an
 	// operation added request fields. Only Request fingerprints new receipts.
 	LegacyReplayRequest any
+	// Budget extends the transaction deadline for a rare, deliberate bulk
+	// write such as deleting a project. Zero keeps the normal deadline; it is
+	// capped at one minute because it holds the single writer.
+	Budget time.Duration
 }
 
 type Error struct {

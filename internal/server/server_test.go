@@ -51,8 +51,11 @@ func setup(t *testing.T) *fixture {
 			return server.RepositoryIdentity{}, errors.New("private provider failure")
 		}
 		id := int64(1)
-		if repository == "owner/two" {
+		switch repository {
+		case "owner/two":
 			id = 2
+		case "owner/three":
+			id = 3
 		}
 		return server.RepositoryIdentity{ID: id, FullName: repository}, nil
 	}))

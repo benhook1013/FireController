@@ -204,7 +204,6 @@ func TestCapabilitySchemaUpgradeRetainsUnboundOperationsAndReplay(t *testing.T) 
 	before := bindingOperation(t, f, scope, oldReceipt.ID)
 	instance := f.store.InstanceID()
 	// Reconstruct the actual version1 table shape only in this owned fixture.
-	restorePreSelectionExecutionSchema(t, f)
 	if _, err := f.store.DB().Exec(`DROP TABLE review_hosted_preflight`); err != nil {
 		t.Fatal(err)
 	}
@@ -220,12 +219,19 @@ func TestCapabilitySchemaUpgradeRetainsUnboundOperationsAndReplay(t *testing.T) 
 	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS review_operations_coverage`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := f.store.DB().Exec(`ALTER TABLE review_operations DROP COLUMN override_file_limit`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`ALTER TABLE review_operations DROP COLUMN allow_out_of_order`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.store.DB().Exec(`ALTER TABLE review_operations DROP COLUMN policy_revision`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.store.DB().Exec(`ALTER TABLE review_operations DROP COLUMN capability_fingerprint`); err != nil {
 		t.Fatal(err)
 	}
+	restorePreCooldownAttemptSchema(t, f)
 	if _, err := f.store.DB().Exec(`UPDATE metadata SET value='1' WHERE key='schema:review_execution'`); err != nil {
 		t.Fatal(err)
 	}

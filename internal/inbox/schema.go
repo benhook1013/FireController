@@ -129,7 +129,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		"DROP INDEX inbox_migration_next_reply_fk",
 	}
 	rebuilt := false
-	return store.EnsureSchemaWithCompatibility(ctx, "inbox", [][]string{schemaOne, migration, {senderPageIndexSQL}, {
+	err := store.EnsureSchemaWithCompatibility(ctx, "inbox", [][]string{schemaOne, migration, {senderPageIndexSQL}, {
 		"ALTER TABLE inbox_messages ADD COLUMN " + outboxProjectionColumn,
 		"UPDATE inbox_messages AS m SET outbox_state=" + outboxExpectedFromReceipt,
 		outboxUnreadIndexSQL, outboxUnacknowledgedIndexSQL,
@@ -165,4 +165,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		_, err = conn.ExecContext(ctx, "PRAGMA defer_foreign_keys=OFF")
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	if err = store.EnsureSchema(ctx, "inbox_attention", AttentionSchemaSQL(1), []string{AttentionObservationIndexSQL}, attentionRebuildSQL(attentionV3TableSQL), attentionRebuildSQL(attentionTableSQL)); err != nil {
+		return err
+	}
+	return store.EnsureSchema(ctx, RolesDomain, RolesSchemaSQL())
 }

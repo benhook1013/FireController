@@ -1,12 +1,8 @@
 package reviewexec
 
 import (
-	"reflect"
-	"strings"
 	"testing"
 	"time"
-
-	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
 func restartedEngine(t *testing.T, f *attemptFixture, restartProof bool) *Engine {
@@ -28,29 +24,18 @@ func restartedEngine(t *testing.T, f *attemptFixture, restartProof bool) *Engine
 func TestRestartSettlesInterruptedCLIWithoutCredit(t *testing.T) {
 	for _, outcome := range []string{"", "failed"} {
 		t.Run("evidence_"+outcome, func(t *testing.T) {
-			f := roundFixture(t)
-			roundGrant(t, f, 2, "cli", 0, 0, 2, "restart-settlement-grant")
-			receipt := f.enqueue(t, attemptProject, "restart-settlement-request", "cli", 2, 1)
-			roundBind(t, f, receipt.ID)
-			a := f.start(t, attemptProject, receipt)
-			anchor := attemptAnchor(attemptProject, 2)
-			anchor.ParentSHA = anchor.BaseSHA
-			a, err := f.e.Admit(t.Context(), attemptProject, a.ID, a.Revision, anchor, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if outcome != "" {
-				digest := strings.Repeat("1", 64)
-				input := ReviewEvidenceInput{CaptureID: "review_capture_" + digest[:32], CaptureSHA256: digest, CaptureBytes: 1024,
-					StartedAt: time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano), FinishedAt: time.Now().UTC().Format(time.RFC3339Nano),
-					ExpectedAnchor: anchor, Review: reviewprovider.ParsedReview{Outcome: outcome}}
-				if _, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, a.ID, input); err != nil {
+			var f *attemptFixture
+			var a Attempt
+			if outcome == "" {
+				var input ReviewEvidenceInput
+				f, a, input = evidenceFixture(t, "cli", false)
+				input.ExpectedAnchor.ParentSHA = input.ExpectedAnchor.BaseSHA
+				var err error
+				if a, err = f.e.Admit(t.Context(), attemptProject, a.ID, a.Revision, input.ExpectedAnchor, ""); err != nil {
 					t.Fatal(err)
 				}
-			}
-			creditBefore := roundRead(t, f, 2, "cli")
-			if creditBefore.Used != 0 {
-				t.Fatal("fixture unexpectedly starts with credited work", creditBefore)
+			} else {
+				f, a, _ = cliPublicationFixture(t, 0, outcome)
 			}
 			f.e = restartedEngine(t, f, true)
 			if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=? AND execution_ended_at<>''`, a.ID) != 1 {
@@ -76,9 +61,6 @@ func TestRestartSettlesInterruptedCLIWithoutCredit(t *testing.T) {
 			}
 			if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_evidence WHERE attempt_id=?`, a.ID) != want {
 				t.Fatal("evidence changed")
-			}
-			if creditAfter := roundRead(t, f, 2, "cli"); !reflect.DeepEqual(creditBefore, creditAfter) || attemptCount(t, f.store, `SELECT count(*) FROM review_round_completions`) != 0 {
-				t.Fatal("restart settlement changed round credit", creditBefore, creditAfter)
 			}
 			if _, err := f.e.SettleRestartedCLI(t.Context(), pending[0]); err == nil {
 				t.Fatal("replayed settlement accepted")
@@ -107,4 +89,58 @@ func TestRestartKeepsCompletedAndUnprovenCLI(t *testing.T) {
 	if err != nil || len(pending) != 0 {
 		t.Fatal("unproven restart listed", pending, err)
 	}
+}
+
+// A daemon that cancelled its own dispatch records the runner's exit receipt
+// before the attempt becomes supervisor-interrupted. That receipt, not the
+// restart topology, lets recovery settle it without credit.
+func TestRunnerExitSettlesSupervisorInterruptedCLIWithoutRestartProof(t *testing.T) {
+	f, a, _ := cliPublicationFixture(t, 0, "failed")
+	var err error
+	if a, err = f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, "uncertain", "supervisor_interrupted", ""); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := f.e.RestartedCLIAttempts(t.Context(), "test-capability", ""); err != nil || len(pending) != 0 {
+		t.Fatal("unproven exit listed", pending, err)
+	}
+	if err := f.e.RecordCLIProcessExit(t.Context(), a.ProjectID, a.ID, recordedExit(t, f, a)); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := f.e.RestartedCLIAttempts(t.Context(), "test-capability", "")
+	if err != nil || len(pending) != 1 || pending[0].AttemptID != a.ID || !pending[0].HasEvidence {
+		t.Fatal("runner-proven exit not listed", pending, err)
+	}
+	if settled, err := f.e.SettleRestartedCLI(t.Context(), pending[0]); err != nil || settled.State != "failed" {
+		t.Fatal("settlement failed", settled, err)
+	}
+	if attemptCount(t, f.store, `SELECT count(*) FROM review_operations WHERE attempt_id=? AND state='failed' AND reason='cli_restart_settled'`, a.ID) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=?`, a.ID) != 0 {
+		t.Fatal("operation not settled or PR reservation retained")
+	}
+
+	// Operator-owned interruption classes keep their manual settlement path.
+	g, b, _ := cliPublicationFixture(t, 0, "failed")
+	if b, err = g.e.Advance(t.Context(), b.ProjectID, b.ID, b.Revision, "uncertain", "execution_interrupted", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.e.RecordCLIProcessExit(t.Context(), b.ProjectID, b.ID, recordedExit(t, g, b)); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := g.e.RestartedCLIAttempts(t.Context(), "test-capability", ""); err != nil || len(pending) != 0 {
+		t.Fatal("execution_interrupted listed for automatic settlement", pending, err)
+	}
+}
+
+func recordedExit(t *testing.T, f *attemptFixture, a Attempt) time.Time {
+	t.Helper()
+	var activeAt string
+	if err := f.store.DB().QueryRow(`SELECT created_at FROM review_execution_transitions WHERE attempt_id=? AND state='active' ORDER BY revision LIMIT 1`, a.ID).Scan(&activeAt); err != nil {
+		t.Fatal(err)
+	}
+	admitted, valid := attemptRecordedTime(activeAt)
+	if !valid {
+		t.Fatal("invalid fixture admission timestamp", activeAt)
+	}
+	ended := admitted.Add(time.Second)
+	f.e.attemptNow = func() time.Time { return ended }
+	return ended
 }

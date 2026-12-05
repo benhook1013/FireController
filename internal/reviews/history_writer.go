@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -24,6 +25,11 @@ type historyCurrentChange struct {
 	values []any // membership start revision followed by placement; nil removes it
 }
 
+type workspaceQueueCandidate struct {
+	position int
+	selected bool
+}
+
 // Current references stay unchanged until all version writes and preflight
 // reads finish. Historical membership can already describe the new snapshot
 // without changing how the previous current snapshot resolves its records.
@@ -37,10 +43,99 @@ type historySnapshotWrite struct {
 	reads             *historyReads
 	// Initial transfer proves current and historical rows absent in this transaction.
 	pristineTransfer bool
+	queueSchemaKnown bool
+	queueActive      bool
+	queueOverride    []int64
+	queueCandidates  map[int64]workspaceQueueCandidate
+	queueRetired     map[int64]bool
 }
 
 func newHistorySnapshotWrite(project string, revision int64) *historySnapshotWrite {
 	return &historySnapshotWrite{project: project, revision: revision, pending: map[string]historyCurrentChange{}}
+}
+
+func (w *historySnapshotWrite) useCanonicalQueue(ctx context.Context, tx *sql.Tx) (bool, error) {
+	if !w.queueSchemaKnown {
+		active, err := workspaceUsesCanonicalQueue(ctx, w.historyRead(tx))
+		if err != nil {
+			return false, err
+		}
+		w.queueSchemaKnown, w.queueActive = true, active
+		if active {
+			w.queueCandidates = make(map[int64]workspaceQueueCandidate)
+			w.queueRetired = make(map[int64]bool)
+		}
+	}
+	return w.queueActive, nil
+}
+
+func (w *historySnapshotWrite) linkQueue(ctx context.Context, tx *sql.Tx, snapshot string, previousRevision int64) error {
+	active, err := w.useCanonicalQueue(ctx, tx)
+	if err != nil || !active {
+		return err
+	}
+	version, err := currentExecutionQueueVersion(ctx, w.historyRead(tx), w.project)
+	if err != nil {
+		return err
+	}
+	if version == "" {
+		version, err = w.standaloneQueueVersion(ctx, tx, previousRevision)
+		if err != nil {
+			return err
+		}
+	}
+	return LinkQueueSnapshot(ctx, tx, w.project, snapshot, version)
+}
+
+func (w *historySnapshotWrite) standaloneQueueVersion(ctx context.Context, tx *sql.Tx, previousRevision int64) (string, error) {
+	if w.queueOverride != nil {
+		return RetainQueueMembership(ctx, tx, w.project, w.queueOverride)
+	}
+	var previous, version string
+	if previousRevision > 0 {
+		err := w.scan(ctx, tx, `SELECT s.snapshot_id,q.queue_version FROM review_snapshots s
+ JOIN review_queue_snapshots q ON q.project_id=s.project_id AND q.snapshot_id=s.snapshot_id
+ WHERE s.project_id=? AND s.revision=?`, []any{w.project, previousRevision}, &previous, &version)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", historyInconsistent()
+		}
+		if err != nil {
+			return "", err
+		}
+		if len(w.queueCandidates)+len(w.queueRetired) == 0 {
+			return version, nil
+		}
+	}
+	prior, err := snapshotQueue(ctx, w.historyRead(tx), w.project, previous)
+	if err != nil {
+		return "", err
+	}
+	if previous != "" && prior == nil {
+		return "", historyInconsistent()
+	}
+	queue := make([]int64, 0, len(prior))
+	seen := make(map[int64]bool, len(prior))
+	for _, number := range prior {
+		candidate, touched := w.queueCandidates[number]
+		if !w.queueRetired[number] && (!touched || candidate.selected) {
+			queue = append(queue, number)
+			seen[number] = true
+		}
+	}
+	var additions []int64
+	for number, candidate := range w.queueCandidates {
+		if candidate.selected && !w.queueRetired[number] && !seen[number] {
+			additions = append(additions, number)
+		}
+	}
+	sort.Slice(additions, func(i, j int) bool {
+		return w.queueCandidates[additions[i]].position < w.queueCandidates[additions[j]].position
+	})
+	queue = append(queue, additions...)
+	if version != "" && slices.Equal(prior, queue) {
+		return version, nil
+	}
+	return RetainQueueMembership(ctx, tx, w.project, queue)
 }
 
 func (w *historySnapshotWrite) historyRead(tx *sql.Tx) HistoryQuery {
@@ -347,6 +442,9 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 	}
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return historyInconsistent()
+	}
+	if err := w.linkQueue(ctx, tx, snapshot, previousRevision); err != nil {
+		return err
 	}
 	enabled, err := activeQueueProjectionEnabled(ctx, tx)
 	if err != nil {

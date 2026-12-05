@@ -241,15 +241,6 @@ func abandonRestoredAttempts(ctx context.Context, tx *sql.Tx, at time.Time, summ
 		if !restoredOperationValid(o) || a.ID != o.AttemptID || a.ProjectID != o.ProjectID || a.OperationID != o.ID || a.State != o.State || a.Revision < 1 || a.Revision >= math.MaxInt64-1 || o.Revision <= a.Revision || !hostedObservationID(a.ID, "review_attempt_") || !identifier.MatchString(a.Provider) || !identifier.MatchString(a.Account) || (a.ExternalID != "" && !identifier.MatchString(a.ExternalID)) {
 			return restoredWorkInvalid()
 		}
-		var prior int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_attempts WHERE operation_id=? AND id<>?`, o.ID, a.ID).Scan(&prior); err != nil {
-			return err
-		}
-		if prior != 0 {
-			if err := validateOperationWaitHistory(ctx, tx, o); err != nil {
-				return err
-			}
-		}
 		stamp, err := attemptRecordingStamp(ctx, tx, o, &a, at)
 		if err != nil {
 			return err
@@ -401,7 +392,7 @@ func pauseRestoredConfigurations(ctx context.Context, tx *sql.Tx, summary *Resto
 		}
 		c.Paused = true
 		c.ExpectedRevision = &revision
-		if _, err = tx.ExecContext(ctx, `INSERT INTO review_execution_config(project_id,revision,body_json) VALUES(?,?,?)`, p.project, revision+1, encoded(c)); err != nil {
+		if err = insertExecutionConfiguration(ctx, tx, p.project, revision+1, c); err != nil {
 			return err
 		}
 		if err = core.AppendEvent(ctx, tx, core.Scope{ProjectID: p.project, PrincipalID: principal}, "reviews.configured", p.project, revision+1, map[string]any{"revision": revision + 1, "paused": true}); err != nil {

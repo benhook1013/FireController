@@ -14,11 +14,8 @@ func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT coalesce(o.project_id,''),w.operation_id FROM review_operation_waits w LEFT JOIN review_operations o ON o.id=w.operation_id
 		UNION SELECT project_id,id FROM review_operations WHERE reason IN (?,?,?)
 		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason IN (?,?,?)
-		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a
-		LEFT JOIN review_operations o ON o.id=a.operation_id
-		JOIN review_execution_transitions t ON t.attempt_id=a.id
-		WHERE (o.id IS NULL OR o.attempt_id<>a.id) AND t.reason IN ('allowance_exhausted','hosted_allowance_cooldown')
-		ORDER BY 2`, cliDraftWait, CLICapacityBusyReason, sourceGateReason, cliDraftWait, CLICapacityBusyReason, sourceGateReason)
+		UNION SELECT o.project_id,o.id FROM review_operations o JOIN review_execution_attempts a ON a.operation_id=o.id JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE a.id<>o.attempt_id AND t.reason IN ('pull_scheduling_paused','automation_authorization_changed','intent_source_changed','supervisor_stopping',?,?,?)
+		ORDER BY 2`, cliDraftWait, CLICapacityBusyReason, sourceGateReason, cliDraftWait, CLICapacityBusyReason, sourceGateReason, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold)
 	if err != nil {
 		return err
 	}
@@ -79,10 +76,12 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 	}
 	var firstDeadline, lastDeadline, baselineDeadline time.Time
 	foundCurrent := o.AttemptID == ""
-	foundDraft := false
+	foundDraft := o.Reason == cliDraftWait
 	foundBusy := false
 	foundSource := false
 	foundGate := false
+	foundUnusedRetry := false
+	foundIntent := false
 	for _, id := range ids {
 		a, err := readAttempt(ctx, tx, o.ProjectID, id)
 		if err != nil {
@@ -95,10 +94,18 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			foundCurrent = true
 			continue
 		}
-		if a.State == "cancelled" && hasBaseline {
+		if a.State == "cancelled" && hasBaseline && o.Channel == "hosted" {
 			if err := validateUnqueriedRetryHistory(ctx, tx, o, a.ID, o.Wait.BaselineAttemptID); err != nil {
 				return err
 			}
+			continue
+		}
+		intent, err := historicalIntentReplacement(ctx, tx, o, a)
+		if err != nil {
+			return err
+		}
+		if intent {
+			foundIntent = true
 			continue
 		}
 		busyOperation, busy, err := historicalCLICapacityBusyOperation(ctx, tx, o, a)
@@ -118,34 +125,38 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			foundBusy = true
 			continue
 		}
-		_, draft, err := historicalCLIDraftOperation(ctx, tx, o, a)
+		original, unused, err := historicalUnusedPreparationOperation(ctx, tx, o, a, true)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return waitUnavailable()
 			}
 			return err
 		}
-		if draft {
-			foundDraft = true
+		if unused {
+			if original.Reason == sourceGateReason {
+				foundGate = true
+				continue
+			}
+			if retryableUnusedCLIPreparationReason(original.Reason) || original.Reason == "supervisor_stopping" {
+				if foundUnusedRetry {
+					return waitUnavailable()
+				}
+				foundUnusedRetry = true
+			} else {
+				foundDraft = true
+			}
 			continue
 		}
-		if _, source, err := historicalSourceRetryOperation(ctx, tx, o, a); err != nil {
+		_, source, err := historicalSourceRetryOperation(ctx, tx, o, a)
+		if err != nil {
 			return err
-		} else if source {
+		}
+		if source {
 			foundSource = true
-			continue
-		}
-		if _, gated, err := historicalUnusedPreparationOperation(ctx, tx, o, a, false); err != nil {
-			return err
-		} else if gated {
-			foundGate = true
 			continue
 		}
 		if !hasBaseline {
 			return waitUnavailable()
-		}
-		if err := validateUnusedCooldownJournal(ctx, tx, a); err != nil {
-			return err
 		}
 		historical, err := historicalCooldownOperation(ctx, tx, o, a)
 		if err != nil {
@@ -180,9 +191,6 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			}
 			var at string
 			if err := tx.QueryRowContext(ctx, `SELECT created_at FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, a.Revision).Scan(&at); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return waitUnavailable()
-				}
 				return err
 			}
 			ended, valid := attemptRecordedTime(at)
@@ -208,56 +216,10 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return waitUnavailable()
 		}
 	}
-	if !foundCurrent || o.Reason == sourceGateReason && !foundGate || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundDraft && !foundSource && !foundBusy && !foundGate {
+	if !foundCurrent || o.Reason == sourceGateReason && !foundGate || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundBusy && !foundDraft && !foundGate && !foundSource && !foundUnusedRetry && !foundIntent {
 		return waitUnavailable()
-	}
-	if hasBaseline {
-		if err := validateFirstCooldown(ctx, tx, o, o.Wait.BaselineAttemptID); err != nil {
-			return err
-		}
 	}
 	if hasBaseline && (baselineDeadline.IsZero() || !baselineDeadline.Equal(firstDeadline) || lastDeadline.UTC().Format(time.RFC3339Nano) != o.Wait.RetryNotBefore) {
-		return waitUnavailable()
-	}
-	return nil
-}
-
-// Detached quota preparations have precisely the unused preparation and hold
-// transitions; restore must not validate only their surviving last row.
-func validateUnusedCooldownJournal(ctx context.Context, q EvidenceQuery, a Attempt) error {
-	if a.Revision != 2 {
-		return waitUnavailable()
-	}
-	rows, err := q.QueryContext(ctx, `SELECT revision,state,reason,external_id,created_at FROM review_execution_transitions WHERE attempt_id=? ORDER BY revision`, a.ID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	expected := int64(1)
-	var previous time.Time
-	for rows.Next() {
-		var rev int64
-		var state, reason, external, stamp string
-		if err := rows.Scan(&rev, &state, &reason, &external, &stamp); err != nil {
-			return err
-		}
-		at, ok := attemptRecordedTime(stamp)
-		if rev != expected || expected > 2 || external != "" || !ok || at.Before(previous) {
-			return waitUnavailable()
-		}
-		if expected == 1 && (state != "preparing" || reason != "preparing") {
-			return waitUnavailable()
-		}
-		if expected == 2 && (state != "held" || (reason != "hosted_allowance_cooldown" && reason != "allowance_exhausted")) {
-			return waitUnavailable()
-		}
-		previous = at
-		expected++
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if expected != 3 {
 		return waitUnavailable()
 	}
 	return nil

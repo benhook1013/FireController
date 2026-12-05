@@ -265,7 +265,9 @@ func TestProviderResumptionHeldWriterHonorsEarlyCancellation(t *testing.T) {
 		if err == nil {
 			t.Fatal("canceled release succeeded")
 		}
-	case <-time.After(300 * time.Millisecond):
+	// Without cancellation the wait ends only at its 5 s lock limit; returning
+	// well before that proves the cancel, however slow the machine is.
+	case <-time.After(3 * time.Second):
 		t.Error("cancellation did not interrupt local lock wait")
 		_, _ = db.Exec(`ROLLBACK`)
 		select {

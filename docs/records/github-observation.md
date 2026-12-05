@@ -1,0 +1,13 @@
+# Automatic GitHub observation: proof records
+
+Executed proof, QA and validation records moved out of the [Automatic GitHub observation](../github-observation.md) contract. They describe what was checked at the time and are not part of the contract.
+
+## Installed qualification
+
+Runtime `342985cfb2403ead25157069f2fa5b36b9277ba1` upgraded the selected installation from reviews schema eight/evidence schema three to ten/four, preserving the original data across all 100 tables apart from the two schema-version markers, with credentials, signing identity, receipts, events, policies and round controls unchanged. A new-format off-host backup passed inspection and inactive restore: all 99 remaining tables and 178 artifacts were preserved, copied credentials were revoked, the restored signing identity changed and startup refused before provider or listener setup. Twelve matched launchers retained all fifteen private bindings. Five fresh role-bound MCP processes verified identity and current job reads; ordinary CLI reads verified exact channel counts. These checks do not resume other chats.
+
+The service populated previously missing actual GitHub head, CI and mergeability facts without an agent source refresh or metadata update. Controlled provider proof covers moved heads, repeated observations, mixed native/external discovery and zero review requests. No new real external review was started for qualification, and controlled-provider replay/restart checks cover automatic capture without treating a manufactured live result as a completion requirement.
+
+The subsequent browser-only runtime `e190049cb0f360359d2a2ec56ff167529e9f05a0` preserves that API, storage and client protocol. Actual browser proof covers shared rows and exact totals, current/public Project modes, direct bookmarks, retained sessions, compact diagnostics and semantic progress colours. Both projects passed sixteen installed view checks at 1440/390 pixels with no domain writes, external page requests, anonymous private requests or browser errors. The progress-text regression also passed packaged checks at 1440/390/320 pixels. Screenshots were inspected separately; these automated and source checks do not establish physical-device or human acceptance.
+
+Frontier domain refusals (`observation_conflict` or `validation_failed`) hold only Hosted collection for that target and retain a safe Hosted diagnostic. Independent pinned CI collection continues at its normal cadence. They do not trigger account cooldown or stop daemon workers; storage failures still propagate. A provider without optional CI observation does not advertise that capability or fabricate a provider outage.

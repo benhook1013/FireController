@@ -31,16 +31,14 @@ func retainedIntegrityBundles(t *testing.T, m *Manager) []ownedBundle {
 	return bundles
 }
 
-func TestManagedRetentionRequiresKeeperCurrentRestoreValidation(t *testing.T) {
-	_, m := newManagedFixture(t, 2)
-	if reports := runManaged(t, m, 2); len(reports) != 0 {
-		t.Fatal(reports)
-	}
-	bundles := retainedIntegrityBundles(t, m)
-	keeper := filepath.Join(bundles[0].destination, bundles[0].id)
-	candidate := filepath.Join(bundles[1].destination, bundles[1].id)
-	mutateBundleSQL(t, keeper, `INSERT INTO metadata(key,value) VALUES('retention:last_pass','not a retained report')`)
-	manifest, err := inspectBundleIntegrity(t.Context(), keeper)
+// Model an unchanged registered bundle from before retention report semantics
+// were validated, rather than a replaced bundle: bytes match the ledger, but
+// current restore validation refuses it.
+func registerLegacySemanticKeeper(t *testing.T, m *Manager, b ownedBundle) string {
+	t.Helper()
+	path := filepath.Join(b.destination, b.id)
+	mutateBundleSQL(t, path, `INSERT INTO metadata(key,value) VALUES('retention:last_pass','not a retained report')`)
+	manifest, err := inspectBundleIntegrity(t.Context(), path)
 	if err != nil {
 		t.Fatal("legacy keeper fixture must have valid physical integrity", err)
 	}
@@ -48,13 +46,40 @@ func TestManagedRetentionRequiresKeeperCurrentRestoreValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Model an unchanged registered bundle from before retention report
-	// semantics were validated, rather than a replaced bundle.
-	if _, err := m.store.DB().Exec(`UPDATE managed_backup_bundles SET manifest_sha256=? WHERE id=?`, hash, bundles[0].id); err != nil {
+	if _, err := m.store.DB().Exec(`UPDATE managed_backup_bundles SET manifest_sha256=? WHERE id=?`, hash, b.id); err != nil {
 		t.Fatal(err)
 	}
-	_, err = Inspect(t.Context(), keeper)
+	_, err = Inspect(t.Context(), path)
 	backupCode(t, err, "backup_invalid")
+	return path
+}
+
+// Only the newest keeper repeats current restore validation. Older keepers are
+// byte-checked, so many large keepers cannot exhaust the phase budget forever.
+func TestManagedRetentionValidatesOnlyNewestKeeperSemantics(t *testing.T) {
+	_, m := newManagedFixture(t, 3)
+	if reports := runManaged(t, m, 3); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+	bundles := retainedIntegrityBundles(t, m)
+	registerLegacySemanticKeeper(t, m, bundles[1])
+	m.config.Keep = 2
+	if err := m.retain(t.Context()); err != nil {
+		t.Fatal("older keeper semantics blocked pruning", err)
+	}
+	if retentionBundleState(t, m, bundles[2]) != "deleted" || retentionBundleState(t, m, bundles[1]) != "retained" {
+		t.Fatal("pruning did not remove only the candidate")
+	}
+}
+
+func TestManagedRetentionRequiresKeeperCurrentRestoreValidation(t *testing.T) {
+	_, m := newManagedFixture(t, 2)
+	if reports := runManaged(t, m, 2); len(reports) != 0 {
+		t.Fatal(reports)
+	}
+	bundles := retainedIntegrityBundles(t, m)
+	candidate := filepath.Join(bundles[1].destination, bundles[1].id)
+	registerLegacySemanticKeeper(t, m, bundles[0])
 	before := restoreTree(t, m.config.Destination)
 	m.config.Keep = 1
 	backupCode(t, m.retain(t.Context()), "backup_invalid")

@@ -33,7 +33,7 @@ func TestRetentionFirstAndRepeatCadence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				dir := t.TempDir()
+				dir := privateTempDir(t)
 				path := filepath.Join(dir, "phase.lock")
 				if err := os.WriteFile(path, nil, 0600); err != nil {
 					t.Fatal(err)
@@ -200,7 +200,7 @@ func TestRetentionDisabled(t *testing.T) {
 }
 
 func TestRetentionBusyLeaseDoesNotRecordOrTouchDB(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "phase.lock")
+	path := filepath.Join(privateTempDir(t), "phase.lock")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -313,4 +313,19 @@ DELETE FROM synthetic_free_space`); err != nil {
 	if err = reclaim(t.Context(), &pass{store: store}); err != nil || pages() != 0 {
 		t.Fatal("not fully reclaimed", err)
 	}
+}
+
+// privateTempDir returns a test directory the backup phase lease trusts under
+// any umask: t.TempDir and its per-test parent are created with the caller's
+// umask, and a group-writable ancestor (WSL's default 0002) makes the lease
+// refuse the path.
+func privateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, path := range []string{filepath.Dir(dir), dir} {
+		if err := os.Chmod(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
 }

@@ -143,22 +143,32 @@ func FinalizeExternalHostedRun(ctx context.Context, tx *sql.Tx, scope core.Scope
 // ExternalHostedFinalizedRunAccepted supplies maintenance proof for round
 // replay. A run's final version remains immutable even after membership ends.
 func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, project string, pull int64, id string) (int64, error) {
-	var sourceID string
+	var sourceID, schemaVersion string
 	var accepted, found, revision int64
-	err := q.QueryRowContext(ctx, `SELECT v.source_run_id,v.accepted,v.found,v.version_revision FROM review_run_versions v
+	err := q.QueryRowContext(ctx, `SELECT v.source_run_id,v.accepted,v.found,v.version_revision,
+ (SELECT value FROM metadata WHERE key='schema:reviews') FROM review_run_versions v
  JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=(
    SELECT min(initial.version_revision) FROM review_run_versions initial WHERE initial.project_id=v.project_id AND initial.id=v.id)
  WHERE v.project_id=? AND v.id=? AND v.pull_number=? AND v.source=? AND v.channel='hosted'
  AND v.complete=1 AND v.attributable=1 AND v.outcome='completed' AND v.finalized=1 AND v.accepted=v.fixed AND v.routed=0
- AND `+externalHostedCaptureProof+` ORDER BY v.version_revision DESC LIMIT 1`, project, id, pull, externalHostedSource).Scan(&sourceID, &accepted, &found, &revision)
+ AND `+externalHostedCaptureProof+` ORDER BY v.version_revision DESC LIMIT 1`, project, id, pull, externalHostedSource).Scan(&sourceID, &accepted, &found, &revision, &schemaVersion)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && (ExternalHostedRunID(project, sourceID) != id || accepted < 0 || found < accepted || found > 100) {
 		return 0, historyInconsistent()
 	}
 	if err != nil {
 		return 0, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT disposition,fix_sha,proof_note,resolved_at,
- CASE WHEN length(CAST(operational_proof_json AS BLOB))<=16384 THEN operational_proof_json END,
+	var proofColumn string
+	switch schemaVersion {
+	case "12":
+		// External round credits predate the operational-proof column.
+		proofColumn = `'null'`
+	case "13", "14":
+		proofColumn = `CASE WHEN length(CAST(operational_proof_json AS BLOB))<=16384 THEN operational_proof_json END`
+	default:
+		return 0, historyInconsistent()
+	}
+	rows, err := q.QueryContext(ctx, `SELECT disposition,fix_sha,proof_note,resolved_at, `+proofColumn+`,
  disposition='accepted' AND length(fix_sha)=40 AND fix_sha NOT GLOB '*[^0-9a-f]*' AND trim(proof_note)!='' AND resolved_at!='',
  disposition='rejected' AND fix_sha='' AND proof_note='' AND resolved_at=''
  FROM review_finding_versions WHERE project_id=? AND run_id=? AND run_version_revision=? LIMIT ?`, project, id, revision, found+1)

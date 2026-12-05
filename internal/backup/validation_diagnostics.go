@@ -28,6 +28,7 @@ const (
 	validationRounds              validationPhase = "rounds"
 	validationIntentRebindings    validationPhase = "intent_rebindings"
 	validationDecisionHistory     validationPhase = "decision_history"
+	validationQueueMembership     validationPhase = "queue_membership"
 	validationFronts              validationPhase = "fronts"
 	validationSelection           validationPhase = "selection"
 	validationScheduling          validationPhase = "scheduling"

@@ -25,32 +25,19 @@ func waitRuntimeDraftState(t *testing.T, f *cliDriverFixture, driver reviewexec.
 		cancel()
 		t.Fatal(err)
 	}
+	// A CLI Draft wait is not terminal, so poll until the supervisor has
+	// recorded it rather than reading whatever state one second reached; a
+	// loaded machine was still "preparing" then. The deadline is a hang guard.
 	var operation reviewexec.Operation
 	var terminal bool
 	var readErr error
-	if channel == "cli" {
-		deadline := time.NewTimer(5 * time.Second)
-		ticker := time.NewTicker(20 * time.Millisecond)
-		defer deadline.Stop()
-		defer ticker.Stop()
-	probe:
-		for {
-			operation, readErr = f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), id)
-			if readErr != nil || operation.Reason == "cli_draft_wait" {
-				break
-			}
-			select {
-			case <-deadline.C:
-				readErr = context.DeadlineExceeded
-				break probe
-			case <-t.Context().Done():
-				readErr = t.Context().Err()
-				break probe
-			case <-ticker.C:
-			}
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		operation, terminal, readErr = f.engine.WaitOperation(t.Context(), f.scope(t, f.writer, false), id, 1)
+		// Hosted waits for its terminal hold; CLI for its recorded Draft wait.
+		cliSettled := channel == "cli" && (operation.Reason == "cli_draft_wait" || operation.State != "queued" && operation.State != "preparing")
+		if readErr != nil || terminal || cliSettled || time.Now().After(deadline) {
+			break
 		}
-	} else {
-		operation, terminal, readErr = f.engine.WaitOperation(t.Context(), f.scope(t, f.writer, false), id, 3)
 	}
 	cancel()
 	select {
@@ -93,7 +80,7 @@ func TestDraftNativeDirectAndFinalAdmissionRefuseBothChannels(t *testing.T) {
 				driver = f.driver
 			}
 			setRuntimeDraft(f, true)
-			raw, err := f.engine.Enqueue(t.Context(), f.scope(t, f.writer, false), "draft-direct", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: channel, HeadSHA: f.headSHA})
+			raw, err := f.engine.Enqueue(t.Context(), f.scope(t, f.writer, false), "draft-direct", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: channel, HeadSHA: f.headSHA, AllowOutOfOrder: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -121,10 +108,7 @@ func TestDraftNativeDirectAndFinalAdmissionRefuseBothChannels(t *testing.T) {
 				operation, attempt = f.prepareAdmit(t, 2, 1, "ready-then-draft")
 			}
 			setRuntimeDraft(f, true)
-			expectedReason := "source_changed"
-			if channel == "hosted" {
-				expectedReason = "source_admission_changed"
-			}
+			expectedReason := "pull_draft"
 			result, err := driver.Dispatch(t.Context(), operation, attempt, func(context.Context, string) error { t.Error("draft review was posted"); return nil })
 			if err != nil || result.State != "failed" || result.Reason != expectedReason || hosted != nil && hosted.provider.reviews != 0 {
 				t.Fatal("final source recheck admitted a Draft", result, err)

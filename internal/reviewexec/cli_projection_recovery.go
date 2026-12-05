@@ -75,8 +75,12 @@ func (e *Engine) RecoverInvalidCLIProjection(ctx context.Context, project, attem
 		if err = tx.QueryRowContext(ctx, `SELECT body_json FROM review_execution_config WHERE project_id=? AND revision=?`, project, o.ConfigurationRevision).Scan(&configurationBody); err != nil {
 			return err
 		}
+		configurationBody, err = reviews.ResolveQueueConfiguration(ctx, tx, project, configurationBody)
+		if err != nil {
+			return err
+		}
 		var configuration Configuration
-		if len(configurationBody) > 32<<10 || json.Unmarshal([]byte(configurationBody), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != configurationBody || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.Paused || !slices.Contains(configuration.Channels, "cli") || !slices.Contains(configuration.Queue, o.PullNumber) {
+		if json.Unmarshal([]byte(configurationBody), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != configurationBody || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.Paused || !slices.Contains(configuration.Channels, "cli") || !slices.Contains(configuration.Queue, o.PullNumber) {
 			return conflict()
 		}
 		capability, ok := e.capabilities[configuration.CapabilityID]

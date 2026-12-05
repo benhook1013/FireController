@@ -18,10 +18,11 @@ func (s *Store) streamMessageEvents(ctx context.Context, scope Scope, cursor str
 	if scope.WorkerID == "" || cursor == "" || limit < 1 || limit > 100 || deliver == nil || heartbeat == nil {
 		return Fail("validation_failed", "Use a selected worker, snapshot cursor, limit 1-100 and stream callbacks.", 400)
 	}
+	assignments, ready := feedSelection(includeAssignments)
 	return s.streamEvents(ctx, scope, cursor, messageFeed+scope.WorkerID,
-		messageNotificationTopic(scope, len(includeAssignments) > 0 && includeAssignments[0]),
+		messageNotificationTopic(scope, assignments),
 		func(after int64) (streamEventPage, error) {
-			page, err := s.readMessageEvents(ctx, scope, after, limit, len(includeAssignments) > 0 && includeAssignments[0])
+			page, err := s.readMessageEvents(ctx, scope, after, limit, assignments, ready)
 			return streamEventPage{page.Cursor, page.HasMore, len(page.Items), func() error { return deliver(page) }}, err
 		}, heartbeat, heartbeatInterval)
 }

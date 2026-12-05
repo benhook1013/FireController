@@ -64,6 +64,18 @@ func TestUnifiedJobCommandsPartialClearReplayAndExplicitArchive(t *testing.T) {
 	if code != cli.ExitConflict || out != "" || !strings.Contains(err, "revision_conflict") {
 		t.Fatal("CAS refused incorrectly")
 	}
+	var conflict struct {
+		Error struct {
+			Action         string `json:"action"`
+			OutcomeUnknown bool   `json:"outcome_unknown"`
+			Details        struct {
+				CurrentRevision int64 `json:"current_revision"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal([]byte(err), &conflict) != nil || conflict.Error.OutcomeUnknown || conflict.Error.Details.CurrentRevision != 4 || !strings.Contains(conflict.Error.Action, "preserve concurrent edits") || !strings.Contains(conflict.Error.Action, "current revision") || !strings.Contains(conflict.Error.Action, "new idempotency key") || strings.Contains(conflict.Error.Action, "current access") {
+		t.Fatal("guarded conflict lost safe edit recovery")
+	}
 	var closed client.JobReceipt
 	if json.Unmarshal([]byte(invoke("jobs", "update", job, "--expect-revision", "4", "--key", "complete", "--status", "completed")), &closed) != nil || closed.Revision != 5 || closed.Outcome != "updated" {
 		t.Fatal("status-only guarded update did not return revised receipt", closed)

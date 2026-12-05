@@ -149,23 +149,17 @@ func (e *Engine) recordHostedObservationAt(ctx context.Context, project, attempt
 		if err != nil {
 			return err
 		}
-		o, err := readOperationIdentity(ctx, tx, project, a.OperationID)
+		o, err := readOperation(ctx, tx, project, a.OperationID)
 		if err != nil {
 			return err
 		}
 		if err := hostedObservationQueryBinding(ctx, tx, a, o, owned); err != nil {
 			return err
 		}
-		var id, rowProject, rowAttempt, rowOperation string
-		var body sql.NullString
-		var rawPosition, rawBytes any
-		err = tx.QueryRowContext(ctx, `SELECT id,project_id,attempt_id,operation_id,position,capture_bytes,CASE WHEN typeof(body_json)='text' AND length(CAST(body_json AS BLOB))<=? THEN body_json END FROM review_hosted_observations WHERE attempt_id=? AND capture_sha256=?`, hostedObservationInputLimit+2048, attemptID, owned.CaptureSHA256).Scan(&id, &rowProject, &rowAttempt, &rowOperation, &rawPosition, &rawBytes, &body)
+		var id, rowProject, rowAttempt, rowOperation, body string
+		var position, bytes int64
+		err = tx.QueryRowContext(ctx, `SELECT id,project_id,attempt_id,operation_id,position,capture_bytes,body_json FROM review_hosted_observations WHERE attempt_id=? AND capture_sha256=?`, attemptID, owned.CaptureSHA256).Scan(&id, &rowProject, &rowAttempt, &rowOperation, &position, &bytes, &body)
 		if err == nil {
-			position, positionOK := rawPosition.(int64)
-			bytes, bytesOK := rawBytes.(int64)
-			if !body.Valid || !positionOK || !bytesOK {
-				return hostedObservationUnavailable()
-			}
 			if rowProject != project || rowAttempt != attemptID || rowOperation != o.ID {
 				return hostedObservationUnavailable()
 			}
@@ -175,7 +169,7 @@ func (e *Engine) recordHostedObservationAt(ctx context.Context, project, attempt
 			if err != nil {
 				return err
 			}
-			prior, err := decodeHostedObservation(body.String, id, project, attemptID, o.ID, position, owned.CaptureSHA256, bytes, a, historical)
+			prior, err := decodeHostedObservation(body, id, project, attemptID, o.ID, position, owned.CaptureSHA256, bytes, a, historical)
 			if err != nil {
 				return err
 			}
@@ -186,10 +180,6 @@ func (e *Engine) recordHostedObservationAt(ctx context.Context, project, attempt
 			return nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		o, err = readOperation(ctx, tx, project, a.OperationID)
-		if err != nil {
 			return err
 		}
 		// Fresh ingestion is clock-bounded; an exact retained replay above
@@ -210,11 +200,16 @@ func (e *Engine) recordHostedObservationAt(ctx context.Context, project, attempt
 		}
 		// An indexed bounded scan detects both overflow and noncontiguous corruption;
 		// exact retries above are still available when this finite journal is full.
+		// A retention-pruned journal continues after its pruned prefix.
+		pruned, err := hostedObservationsPrunedThrough(ctx, tx, attemptID)
+		if err != nil {
+			return err
+		}
 		rows, err := tx.QueryContext(ctx, `SELECT position FROM review_hosted_observations WHERE project_id=? AND attempt_id=? ORDER BY position LIMIT 201`, project, attemptID)
 		if err != nil {
 			return err
 		}
-		count := int64(0)
+		count := pruned
 		for rows.Next() {
 			var prior int64
 			if err = rows.Scan(&prior); err != nil {
@@ -260,7 +255,9 @@ func (e *Engine) recordHostedObservationAt(ctx context.Context, project, attempt
 }
 
 // ReadHostedObservations is a bounded trusted recovery read, not a provider
-// observation or public upload API. Retained references survive settlement.
+// observation or public upload API. Retained references survive settlement;
+// retention may later remove a finished attempt's earlier observations, which
+// are then absent from the result.
 func (e *Engine) ReadHostedObservations(ctx context.Context, project, attemptID string) ([]HostedObservation, error) {
 	if ctx == nil || e == nil || e.store == nil || !identifier.MatchString(project) || !hostedObservationID(attemptID, "review_attempt_") {
 		return nil, invalid()
@@ -271,11 +268,17 @@ func (e *Engine) ReadHostedObservations(ctx context.Context, project, attemptID 
 		if err != nil {
 			return err
 		}
-		o, err := readOperationIdentity(ctx, tx, project, a.OperationID)
+		o, err := readOperation(ctx, tx, project, a.OperationID)
 		if err != nil {
 			return err
 		}
 		o, err = historicalCooldownOperation(ctx, tx, o, a)
+		if err != nil {
+			return err
+		}
+		// Retention may have deleted a leading prefix of a finished attempt's
+		// journal; the rest stays contiguous from the next position.
+		pruned, err := hostedObservationsPrunedThrough(ctx, tx, attemptID)
 		if err != nil {
 			return err
 		}
@@ -289,13 +292,11 @@ func (e *Engine) ReadHostedObservations(ctx context.Context, project, attemptID 
 		for rows.Next() {
 			var id, rowProject, rowAttempt, operation, checksum string
 			var body sql.NullString
-			var rawPosition, rawBytes any
-			if err = rows.Scan(&id, &rowProject, &rowAttempt, &operation, &rawPosition, &checksum, &rawBytes, &body); err != nil {
+			var position, bytes int64
+			if err = rows.Scan(&id, &rowProject, &rowAttempt, &operation, &position, &checksum, &bytes, &body); err != nil {
 				return err
 			}
-			position, positionOK := rawPosition.(int64)
-			bytes, bytesOK := rawBytes.(int64)
-			if !positionOK || !bytesOK || !body.Valid || len(records) >= hostedObservationLimit || rowProject != project || rowAttempt != attemptID || operation != o.ID || position != int64(len(records)+1) {
+			if !body.Valid || len(records) >= hostedObservationLimit || rowProject != project || rowAttempt != attemptID || operation != o.ID || position != pruned+int64(len(records)+1) {
 				return hostedObservationUnavailable()
 			}
 			record, err := decodeHostedObservation(body.String, id, project, attemptID, o.ID, position, checksum, bytes, a, o)

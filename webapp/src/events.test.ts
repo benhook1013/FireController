@@ -10,16 +10,30 @@ const emptyPage: MessageEventPage = { items: [], cursor: 'processed_cursor', has
 const eventJSON = JSON.stringify(emptyPage);
 const frame = `event: message-events\nid: ${emptyPage.cursor}\ndata: ${eventJSON}\n\n`;
 
-function response(body: ReadableStream<Uint8Array> | string, status = 200, contentType = 'text/event-stream'): Response {
+function response(
+  body: ReadableStream<Uint8Array> | string,
+  status = 200,
+  contentType = 'text/event-stream',
+): Response {
   return new Response(typeof body === 'string' ? body : body, { status, headers: { 'content-type': contentType } });
 }
 function makeSource(overrides: Partial<MessageWatchSource> = {}): MessageWatchSource {
   return {
     projectId,
     snapshot: async () => snapshot,
-    openStream: async () => ({ response: response(new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new TextEncoder().encode(frame)); } })), close: () => undefined }),
+    openStream: async () => ({
+      response: response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(frame));
+          },
+        }),
+      ),
+      close: () => undefined,
+    }),
     readFailure: async (value) => new ApiError('service_error', 'safe failure', value.status),
-    validatePage: (value): value is MessageEventPage => typeof value === 'object' && value !== null && 'items' in value && 'cursor' in value,
+    validatePage: (value): value is MessageEventPage =>
+      typeof value === 'object' && value !== null && 'items' in value && 'cursor' in value,
     parseStreamError: () => new ApiError('stream_failed', 'safe stream failure'),
     ...overrides,
   };
@@ -27,30 +41,56 @@ function makeSource(overrides: Partial<MessageWatchSource> = {}): MessageWatchSo
 function callbacks(overrides: Partial<WatchCallbacks> = {}): WatchCallbacks {
   return { snapshot: () => undefined, events: () => undefined, status: () => undefined, ...overrides };
 }
-async function flushMicrotasks(): Promise<void> { for (let index = 0; index < 40; index += 1) await Promise.resolve(); }
-function controlledStream(data: string, signal: AbortSignal, closeAfterData = true): { response: Response; close: () => void } {
+async function flushMicrotasks(): Promise<void> {
+  for (let index = 0; index < 40; index += 1) await Promise.resolve();
+}
+function controlledStream(
+  data: string,
+  signal: AbortSignal,
+  closeAfterData = true,
+): { response: Response; close: () => void } {
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   const body = new ReadableStream<Uint8Array>({
-    start(value) { controller = value; if (data) value.enqueue(new TextEncoder().encode(data)); if (closeAfterData) value.close(); },
+    start(value) {
+      controller = value;
+      if (data) value.enqueue(new TextEncoder().encode(data));
+      if (closeAfterData) value.close();
+    },
   });
-  const close = () => { try { controller?.close(); } catch { /* already closed */ } };
+  const close = () => {
+    try {
+      controller?.close();
+    } catch {
+      /* already closed */
+    }
+  };
   signal.addEventListener('abort', close, { once: true });
   return { response: response(body), close };
 }
 
-afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
 describe('SSE parser and message watch', () => {
   it('parses split UTF-8, CRLF, comments and multiline data without losing frame boundaries', () => {
     const parser = new SSEParser();
-    const encoded = new TextEncoder().encode(': keepalive\r\n\r\nevent: message-events\r\nid: cursor\r\ndata: {"label":"café",\r\ndata: "ok":true}\r\n\r\n');
+    const encoded = new TextEncoder().encode(
+      ': keepalive\r\n\r\nevent: message-events\r\nid: cursor\r\ndata: {"label":"café",\r\ndata: "ok":true}\r\n\r\n',
+    );
     const split = encoded.indexOf(new TextEncoder().encode('é')[0]) + 1;
     const first = parser.push(encoded.slice(0, split));
     const second = parser.push(encoded.slice(split, split + 5));
     const third = parser.push(encoded.slice(split + 5));
     const frames = [...first, ...second, ...third];
     expect(frames[0]).toMatchObject({ comment: true, data: '' });
-    expect(frames[1]).toMatchObject({ event: 'message-events', id: 'cursor', data: '{"label":"café",\n"ok":true}', comment: false });
+    expect(frames[1]).toMatchObject({
+      event: 'message-events',
+      id: 'cursor',
+      data: '{"label":"café",\n"ok":true}',
+      comment: false,
+    });
   });
 
   it('bounds an SSE frame across chunks and rejects invalid UTF-8', () => {
@@ -73,10 +113,22 @@ describe('SSE parser and message watch', () => {
     });
     const controller = new AbortController();
     const calls: string[] = [];
-    const watch = runMessageWatch(source, workerId, {}, callbacks({
-      snapshot: () => { calls.push('snapshot'); },
-      events: async (page) => { calls.push('events-start'); await Promise.resolve(); calls.push(`events:${page.cursor}`); },
-    }), controller.signal);
+    const watch = runMessageWatch(
+      source,
+      workerId,
+      {},
+      callbacks({
+        snapshot: () => {
+          calls.push('snapshot');
+        },
+        events: async (page) => {
+          calls.push('events-start');
+          await Promise.resolve();
+          calls.push(`events:${page.cursor}`);
+        },
+      }),
+      controller.signal,
+    );
     await flushMicrotasks();
     expect(calls).toEqual(['snapshot', 'events-start', 'events:processed_cursor']);
     await vi.advanceTimersByTimeAsync(1000);
@@ -98,7 +150,13 @@ describe('SSE parser and message watch', () => {
       openStream: async (_worker, _cursor, _limit, signal) => {
         opened += 1;
         const stream = controlledStream(`${frame}: keepalive\n\n`, signal);
-        return { ...stream, close: () => { close(); stream.close(); } };
+        return {
+          ...stream,
+          close: () => {
+            close();
+            stream.close();
+          },
+        };
       },
     });
     const watch = runMessageWatch(source, workerId, {}, callbacks(), controller.signal);
@@ -122,7 +180,21 @@ describe('SSE parser and message watch', () => {
     vi.spyOn(performance, 'now').mockReturnValue(0);
     const controller = new AbortController();
     let opened = 0;
-    const page: MessageEventPage = { ...emptyPage, items: [{ sequence: 1, project_id: projectId, type: 'message.sent', resource_id: 'message_one', revision: 1, actor_id: 'actor_one', payload: { conversation_id: 'conversation_one', recipient_worker_id: workerId }, created_at: '2026-10-15T00:00:00Z' }] };
+    const page: MessageEventPage = {
+      ...emptyPage,
+      items: [
+        {
+          sequence: 1,
+          project_id: projectId,
+          type: 'message.sent',
+          resource_id: 'message_one',
+          revision: 1,
+          actor_id: 'actor_one',
+          payload: { conversation_id: 'conversation_one', recipient_worker_id: workerId },
+          created_at: '2026-10-15T00:00:00Z',
+        },
+      ],
+    };
     const substantiveFrame = `event: message-events\nid: ${page.cursor}\ndata: ${JSON.stringify(page)}\n\n`;
     const source = makeSource({
       openStream: async (_worker, _cursor, _limit, signal) => {
@@ -149,7 +221,10 @@ describe('SSE parser and message watch', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it.each([{ duration: 14_999, delay: 4_000 }, { duration: 15_000, delay: 1_000 }])('resets idle-stream backoff only after a stable attachment ($duration ms)', async ({ duration, delay }) => {
+  it.each([
+    { duration: 14_999, delay: 4_000 },
+    { duration: 15_000, delay: 1_000 },
+  ])('resets idle-stream backoff only after a stable attachment ($duration ms)', async ({ duration, delay }) => {
     vi.useFakeTimers();
     let elapsed = 0;
     vi.spyOn(performance, 'now').mockImplementation(() => elapsed);
@@ -190,7 +265,13 @@ describe('SSE parser and message watch', () => {
       openStream: async (_worker, _cursor, _limit, signal) => {
         opened += 1;
         const stream = controlledStream(frame, signal, false);
-        return { ...stream, close: () => { close(); stream.close(); } };
+        return {
+          ...stream,
+          close: () => {
+            close();
+            stream.close();
+          },
+        };
       },
     });
     const watch = runMessageWatch(source, workerId, {}, callbacks(), controller.signal);
@@ -219,7 +300,13 @@ describe('SSE parser and message watch', () => {
       },
       readFailure: async () => new ApiError('resync_required', 'safe resync', 409),
     });
-    const watch = runMessageWatch(source, workerId, {}, callbacks({ status: (value) => statuses.push(value) }), controller.signal);
+    const watch = runMessageWatch(
+      source,
+      workerId,
+      {},
+      callbacks({ status: (value) => statuses.push(value) }),
+      controller.signal,
+    );
     await flushMicrotasks();
     expect(snapshots).toBe(2);
     expect(opened).toBe(1);
@@ -230,48 +317,58 @@ describe('SSE parser and message watch', () => {
     await watch;
   });
 
-  it.each(['HTTP 409', 'error frame'])('backs off repeated resynchronization from $0 and cancels its pending retry', async (transport) => {
-    vi.useFakeTimers();
-    vi.spyOn(performance, 'now').mockReturnValue(0);
-    const controller = new AbortController();
-    const close = vi.fn();
-    let snapshots = 0;
-    const cursors: string[] = [];
-    const resync = new ApiError('resync_required', 'safe resync', 409);
-    const source = makeSource({
-      snapshot: async () => ({ ...snapshot, event_cursor: `snapshot_${++snapshots}` }),
-      openStream: async (_worker, cursor, _limit, signal) => {
-        cursors.push(cursor);
-        const stream = transport === 'HTTP 409'
-          ? { response: response('', 409, 'application/json'), close: () => undefined }
-          : controlledStream('event: error\ndata: {"code":"resync_required"}\n\n', signal);
-        return { ...stream, close: () => { close(); stream.close(); } };
-      },
-      readFailure: async () => resync,
-      parseStreamError: () => resync,
-    });
-    const watch = runMessageWatch(source, workerId, {}, callbacks(), controller.signal);
-    await flushMicrotasks();
-    expect(cursors).toEqual(['snapshot_1']);
-    expect(snapshots).toBe(2);
-    for (const delay of [1_000, 2_000, 4_000, 10_000, 10_000]) {
-      const before = cursors.length;
-      await vi.advanceTimersByTimeAsync(delay - 1);
-      expect(cursors).toHaveLength(before);
-      expect(snapshots).toBe(before + 1);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(cursors).toHaveLength(before + 1);
-      expect(cursors.at(-1)).toBe(`snapshot_${before + 1}`);
-      expect(snapshots).toBe(before + 2);
-    }
-    controller.abort();
-    await watch;
-    expect(close).toHaveBeenCalledTimes(cursors.length);
-    expect(vi.getTimerCount()).toBe(0);
-    const stopped = snapshots;
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(snapshots).toBe(stopped);
-  });
+  it.each(['HTTP 409', 'error frame'])(
+    'backs off repeated resynchronization from $0 and cancels its pending retry',
+    async (transport) => {
+      vi.useFakeTimers();
+      vi.spyOn(performance, 'now').mockReturnValue(0);
+      const controller = new AbortController();
+      const close = vi.fn();
+      let snapshots = 0;
+      const cursors: string[] = [];
+      const resync = new ApiError('resync_required', 'safe resync', 409);
+      const source = makeSource({
+        snapshot: async () => ({ ...snapshot, event_cursor: `snapshot_${++snapshots}` }),
+        openStream: async (_worker, cursor, _limit, signal) => {
+          cursors.push(cursor);
+          const stream =
+            transport === 'HTTP 409'
+              ? { response: response('', 409, 'application/json'), close: () => undefined }
+              : controlledStream('event: error\ndata: {"code":"resync_required"}\n\n', signal);
+          return {
+            ...stream,
+            close: () => {
+              close();
+              stream.close();
+            },
+          };
+        },
+        readFailure: async () => resync,
+        parseStreamError: () => resync,
+      });
+      const watch = runMessageWatch(source, workerId, {}, callbacks(), controller.signal);
+      await flushMicrotasks();
+      expect(cursors).toEqual(['snapshot_1']);
+      expect(snapshots).toBe(2);
+      for (const delay of [1_000, 2_000, 4_000, 10_000, 10_000]) {
+        const before = cursors.length;
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(cursors).toHaveLength(before);
+        expect(snapshots).toBe(before + 1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(cursors).toHaveLength(before + 1);
+        expect(cursors.at(-1)).toBe(`snapshot_${before + 1}`);
+        expect(snapshots).toBe(before + 2);
+      }
+      controller.abort();
+      await watch;
+      expect(close).toHaveBeenCalledTimes(cursors.length);
+      expect(vi.getTimerCount()).toBe(0);
+      const stopped = snapshots;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(snapshots).toBe(stopped);
+    },
+  );
 
   it('terminates without retry when access ends during resynchronization', async () => {
     vi.useFakeTimers();
@@ -283,10 +380,15 @@ describe('SSE parser and message watch', () => {
         if (snapshots > 1) throw new ApiError('forbidden', 'safe forbidden', 403);
         return snapshot;
       },
-      openStream: async () => { opened += 1; return { response: response('', 409, 'application/json'), close: () => undefined }; },
+      openStream: async () => {
+        opened += 1;
+        return { response: response('', 409, 'application/json'), close: () => undefined };
+      },
       readFailure: async () => new ApiError('resync_required', 'safe resync', 409),
     });
-    await expect(runMessageWatch(source, workerId, {}, callbacks(), new AbortController().signal)).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+    await expect(
+      runMessageWatch(source, workerId, {}, callbacks(), new AbortController().signal),
+    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
     expect(opened).toBe(1);
     expect(snapshots).toBe(2);
     expect(vi.getTimerCount()).toBe(0);
@@ -296,35 +398,85 @@ describe('SSE parser and message watch', () => {
     let opened = 0;
     const statuses: string[] = [];
     const source = makeSource({
-      openStream: async () => { opened += 1; return { response: response('', 403, 'application/json'), close: () => undefined }; },
+      openStream: async () => {
+        opened += 1;
+        return { response: response('', 403, 'application/json'), close: () => undefined };
+      },
       readFailure: async () => new ApiError('forbidden', 'safe forbidden', 403),
     });
-    await expect(runMessageWatch(source, workerId, {}, callbacks({ status: (value) => statuses.push(value) }), new AbortController().signal)).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+    await expect(
+      runMessageWatch(
+        source,
+        workerId,
+        {},
+        callbacks({ status: (value) => statuses.push(value) }),
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
     expect(opened).toBe(1);
     expect(statuses.at(-1)).toBe('closed');
   });
 
   it('preserves typed API errors raised while applying a snapshot or event page', async () => {
     const forbidden = new ApiError('forbidden', 'safe forbidden', 403);
-    await expect(runMessageWatch(makeSource(), workerId, {}, callbacks({ snapshot: () => { throw forbidden; } }), new AbortController().signal)).rejects.toBe(forbidden);
-    await expect(runMessageWatch(makeSource(), workerId, {}, callbacks({ events: () => { throw forbidden; } }), new AbortController().signal)).rejects.toBe(forbidden);
+    await expect(
+      runMessageWatch(
+        makeSource(),
+        workerId,
+        {},
+        callbacks({
+          snapshot: () => {
+            throw forbidden;
+          },
+        }),
+        new AbortController().signal,
+      ),
+    ).rejects.toBe(forbidden);
+    await expect(
+      runMessageWatch(
+        makeSource(),
+        workerId,
+        {},
+        callbacks({
+          events: () => {
+            throw forbidden;
+          },
+        }),
+        new AbortController().signal,
+      ),
+    ).rejects.toBe(forbidden);
   });
 
   it('rejects a stream page that omits its required resume cursor', async () => {
     const missingID = `event: message-events\ndata: ${eventJSON}\n\n`;
-    const source = makeSource({ openStream: async (_worker, _cursor, _limit, signal) => controlledStream(missingID, signal) });
-    await expect(runMessageWatch(source, workerId, {}, callbacks(), new AbortController().signal)).rejects.toMatchObject({ code: 'invalid_response' });
+    const source = makeSource({
+      openStream: async (_worker, _cursor, _limit, signal) => controlledStream(missingID, signal),
+    });
+    await expect(
+      runMessageWatch(source, workerId, {}, callbacks(), new AbortController().signal),
+    ).rejects.toMatchObject({ code: 'invalid_response' });
   });
 
   it('does not invoke the snapshot callback after cancellation during snapshot loading', async () => {
     const controller = new AbortController();
     let snapshotCallback = 0;
     const source = makeSource({
-      snapshot: async (_worker, _options, signal) => new Promise<InboxSnapshot>((_resolve, reject) => {
-        signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
-      }),
+      snapshot: async (_worker, _options, signal) =>
+        new Promise<InboxSnapshot>((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+        }),
     });
-    const watch = runMessageWatch(source, workerId, {}, callbacks({ snapshot: () => { snapshotCallback += 1; } }), controller.signal);
+    const watch = runMessageWatch(
+      source,
+      workerId,
+      {},
+      callbacks({
+        snapshot: () => {
+          snapshotCallback += 1;
+        },
+      }),
+      controller.signal,
+    );
     controller.abort();
     await watch;
     expect(snapshotCallback).toBe(0);

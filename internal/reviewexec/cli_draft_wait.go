@@ -36,13 +36,9 @@ func (e *Engine) claimDraftProbe(id string) bool {
 		e.draftProbeNext = make(map[string]time.Time)
 	}
 	e.draftProbeNext[id] = now.Add(cliDraftProbeInterval)
-	e.draftProbeCursor = id
 	return true
 }
 
-// Pick one eligible wait per scheduling pass, rotating even when an earlier
-// probe's throttle has already expired. The cursor grants no readiness and
-// holds no capacity; claimDraftProbe still serializes the actual read throttle.
 func (e *Engine) nextDraftProbe(operations []Operation) string {
 	now := e.sampleExecutionTime()
 	e.draftProbeMu.Lock()
@@ -73,6 +69,9 @@ func (e *Engine) nextDraftProbe(operations []Operation) string {
 // This check only decides whether the same explicit request may reach normal
 // preparation. It does not establish an anchor, allowance or permission to
 // dispatch. Runtime preparation and final admission still make fresh checks.
+// This check only decides whether the same explicit request may reach normal
+// preparation. It does not establish an anchor, allowance or permission to
+// dispatch. Runtime preparation and final admission still make fresh checks.
 func (e *Engine) checkCLIDraft(ctx context.Context, o Operation, drivers map[string]Driver) (proceed, ready, explicit bool, err error) {
 	waiting := o.Reason == cliDraftWait
 	if o.Channel != "cli" {
@@ -98,9 +97,7 @@ func (e *Engine) checkCLIDraft(ctx context.Context, o Operation, drivers map[str
 		var refusal *core.Error
 		if errors.As(err, &refusal) {
 			if refusal.Code == "overloaded" {
-				// The worker still defers this row but must not acknowledge
-				// exhausted work when storage prevented the readiness read.
-				return false, false, false, err
+				return false, false, false, nil
 			}
 			if refusal.Status >= 400 && refusal.Status < 500 {
 				// Let the normal claim settle a local refusal. A draft wait
@@ -211,47 +208,7 @@ func (e *Engine) recordCLIDraftDecision(ctx context.Context, o Operation, reason
 // historicalCLIDraftOperation identifies an unused preparation detached when
 // GitHub returned the PR to Draft. It supplies attribution for history only.
 func historicalCLIDraftOperation(ctx context.Context, q EvidenceQuery, o Operation, a Attempt) (Operation, bool, error) {
-	var reason string
-	if err := q.QueryRowContext(ctx, `SELECT reason FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, a.Revision).Scan(&reason); err != nil {
-		return Operation{}, false, err
-	}
-	if reason != cliDraftWait {
-		return Operation{}, false, nil
-	}
-	if o.Channel != "cli" || a.OperationID != o.ID || a.ProjectID != o.ProjectID || a.ID == o.AttemptID || a.State != "held" || a.Revision != 2 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" {
-		return Operation{}, false, waitUnavailable()
-	}
-	var startedAt, heldAt string
-	var occupied bool
-	err := q.QueryRowContext(ctx, `SELECT first.created_at, last.created_at,
-		EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=first.attempt_id AND revision NOT IN (1,2))
-		OR EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=first.attempt_id)
-		OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=first.attempt_id)
-		FROM review_execution_transitions first
-		JOIN review_execution_transitions last ON last.attempt_id=first.attempt_id AND last.revision=2
-		WHERE first.attempt_id=? AND first.revision=1 AND first.state='preparing' AND first.reason='preparing'
-		AND last.state='held' AND first.external_id='' AND last.external_id=''`, a.ID).Scan(&startedAt, &heldAt, &occupied)
-	if err != nil {
-		return Operation{}, false, err
-	}
-	started, validStart := attemptRecordedTime(startedAt)
-	held, validHold := attemptRecordedTime(heldAt)
-	if occupied || !validStart || !validHold || held.Before(started) {
-		return Operation{}, false, waitUnavailable()
-	}
-	o.AttemptID, o.State, o.Reason, o.Wait = a.ID, "held", cliDraftWait, nil
-	// A fresh draft observation can detach an unused positive permit. Validate
-	// its original attribution without granting it authority to dispatch. Corrupt
-	// optional allowance cannot prevent history-only projection of this proven
-	// unused attempt; operational lookup failures still abort the transaction.
-	record, err := readCLIAllowanceRecord(ctx, q, o, a)
-	if err != nil && !errors.Is(err, errAllowanceObservationAbsent) && !storedAllowanceUnavailable(err) {
-		return Operation{}, false, err
-	}
-	if err == nil && record.Observation.Remaining <= 0 {
-		return Operation{}, false, waitUnavailable()
-	}
-	return o, true, nil
+	return historicalUnusedPreparationOperation(ctx, q, o, a, false)
 }
 
 func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, o Operation, a Attempt, scheduling bool) (Operation, bool, error) {
@@ -261,9 +218,9 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 	}
 	stopped := scheduling && reason == "supervisor_stopping"
 	draft := reason == cliDraftWait
-	transient := scheduling && transientCLISourceReason(reason) && o.Channel == "cli"
+	retryableCLI := scheduling && o.Channel == "cli" && retryableUnusedCLIPreparationReason(reason)
 	gated := reason == sourceGateReason
-	if !gated && !draft && !transient && !stopped && !(scheduling && (reason == "pull_scheduling_paused" || reason == "automation_authorization_changed")) {
+	if !gated && !draft && !retryableCLI && !stopped && !(scheduling && (reason == "pull_scheduling_paused" || reason == "automation_authorization_changed")) {
 		return Operation{}, false, nil
 	}
 	expectedState := "held"
@@ -273,7 +230,7 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 	if draft && o.Channel != "cli" || a.OperationID != o.ID || a.ProjectID != o.ProjectID || a.ID == o.AttemptID || a.State != expectedState || a.Revision != 2 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" {
 		return Operation{}, false, waitUnavailable()
 	}
-	if transient || stopped {
+	if retryableCLI || stopped {
 		var automatic bool
 		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections s
 			JOIN review_automatic_selections r ON r.selection_id=s.id AND r.project_id=s.project_id
@@ -297,7 +254,7 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 		FROM review_execution_transitions first
 		JOIN review_execution_transitions last ON last.attempt_id=first.attempt_id AND last.revision=2
 		WHERE first.attempt_id=? AND first.revision=1 AND first.state='preparing' AND first.reason='preparing'
-		AND last.state=? AND first.external_id='' AND last.external_id=''`, transient || stopped, a.ID, a.State).Scan(&startedAt, &heldAt, &occupied)
+		AND last.state=? AND first.external_id='' AND last.external_id=''`, retryableCLI || stopped, a.ID, a.State).Scan(&startedAt, &heldAt, &occupied)
 	if err != nil {
 		return Operation{}, false, err
 	}

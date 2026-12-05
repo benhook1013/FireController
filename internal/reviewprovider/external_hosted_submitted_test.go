@@ -9,6 +9,34 @@ import (
 
 const externalZeroRun = "77777777-7777-4777-8777-777777777777"
 
+func TestHostedCurrentSubmittedReviewDecodesCountedMinorGroup(t *testing.T) {
+	f := submittedCurrentFixture(t)
+	review := &f.snapshot.Reviews[0]
+	clientDetail := "<details>\n<summary>Scope note</summary>\n<dl>\n<dd>\n<br>\n\nThe sample applies only to this file.\n\n</dd>\n</dl>\n</details>\n\n"
+	item := strings.Replace(minorTestItem(4), "<details>", clientDetail+"<details>", 1)
+	group := minorTestCategory(1, minorTestGroup("engine/queue.go", 1, item))
+	review.Body = strings.Replace(externalCurrentSubmission(review.HeadSHA, false), "\n---", "\n"+group+"\n\n---", 1)
+	got := hfWant(t, f, true, 2)
+	if got.Findings[1].Kind != "minor" || !strings.Contains(got.Findings[1].Detail, "The sample applies only to this file.") {
+		t.Fatal("lost the retained minor finding and its scope note")
+	}
+	original := review.Body
+	// A renamed file group is layout: the finding follows the group's file.
+	review.Body = strings.Replace(original, "engine/queue.go: 1", "engine/foreign.go: 1", 1)
+	if got := f.extract(t); !got.Complete || got.Findings[1].Path != "engine/foreign.go" {
+		t.Fatal("renamed file group lost the minor finding", got.Reason)
+	}
+	for _, bad := range []struct{ old, replacement string }{
+		{"Minor comments: 1", "Minor comments: 2"},
+		{"The sample applies only to this file.", "The sample applies only to this file.\n" + hfMarker(987)},
+	} {
+		review.Body = strings.Replace(original, bad.old, bad.replacement, 1)
+		if f.extract(t).Complete {
+			t.Fatalf("accepted unsupported minor inventory after changing %q", bad.old)
+		}
+	}
+}
+
 func externalCurrentSubmission(head string, omitted bool) string {
 	body := submittedCurrentBody(head)
 	start, end := strings.Index(body, "> [!CAUTION]"), strings.Index(body, "\n---")
@@ -75,12 +103,17 @@ func TestHostedCurrentMarkedSummaryDecodesWithEitherAttributionPath(t *testing.T
 	f := submittedCurrentFixture(t)
 	review := &f.snapshot.Reviews[0]
 	review.Body = externalCurrentSubmission(review.HeadSHA, false) + "\n\n" + publicationTestMarker(1, 1)
-	for _, shape := range []string{"supported", "unknown prompt", "unclosed heading", "unrelated heading"} {
+	for _, shape := range []string{"supported", "unwrapped prompt", "renamed prompt", "prompt with visible prose", "unclosed heading", "unrelated heading"} {
 		t.Run(shape, func(t *testing.T) {
 			review := *review
 			switch shape {
-			case "unknown prompt":
+			case "unwrapped prompt":
+				review.Body = strings.Replace(review.Body, "</summary>\n<dl>\n<dd>\n\n```", "</summary>\n\n```", 1)
+				review.Body = strings.Replace(review.Body, "```\n\n</dd>\n</dl>\n</details>", "```\n\n</details>", 1)
+			case "renamed prompt":
 				review.Body = strings.Replace(review.Body, "Prompt to fix all issues", "Other prompt", 1)
+			case "prompt with visible prose":
+				review.Body = strings.Replace(review.Body, "Prompt to fix all issues</summary>", "Prompt to fix all issues</summary>\nUnclassified content.", 1)
 			case "unclosed heading":
 				review.Body = strings.Replace(review.Body, "</h6>", "", 1)
 			case "unrelated heading":
@@ -88,17 +121,21 @@ func TestHostedCurrentMarkedSummaryDecodesWithEitherAttributionPath(t *testing.T
 			}
 			f := f
 			f.snapshot.Reviews = []HostedReview{review}
+			// Unknown prose and blocks are layout, not inventory.
+			supported := true
 			got := externalDiscover(t, f)
-			if len(got) != 1 || got[0].Inventory.Complete != (shape == "supported") || len(got[0].Inventory.Findings) != 1 || got[0].Inventory.Publication.Batches[0].Body != review.Body {
+			if len(got) != 1 || got[0].Inventory.Complete != supported || len(got[0].Inventory.Findings) != 1 || got[0].Inventory.Publication.Batches[0].Body != review.Body {
 				t.Fatal("marked archive summary misclassified or rewrote source")
 			}
 			native := f.extract(t)
-			if native.Complete != (shape == "supported") || native.Publication.Trigger.State != "adopted" || len(native.Findings) != 1 {
+			if native.Complete != supported || native.Publication.Trigger.State != "adopted" || len(native.Findings) != 1 {
 				t.Fatal("native capture did not retain exact marked inventory", native.Reason)
 			}
 			parent := strings.Repeat("b", 40)
+			// The reviewed range is still only proven from a known Review info block.
+			compared := shape != "unclosed heading" && shape != "unrelated heading"
 			base, proven := ResolveHostedComparison(native.Publication, f.intent.HeadSHA, parent, parent)
-			if proven != (shape == "supported") || proven && base != parent {
+			if proven != compared || proven && base != parent {
 				t.Fatal("unexpected comparison proof for current marked review", proven, base)
 			}
 
@@ -160,8 +197,8 @@ func TestExternalHostedOmittedCountRequiresCompleteTerminalEvidence(t *testing.T
 		{"unclassified finding section", func(f *hfFixture) {
 			f.snapshot.Reviews[0].Body = strings.Replace(f.snapshot.Reviews[0].Body, "</h6>", "</h6>\n\n## Unrecognized finding section\n"+hfMarker(3), 1)
 		}, false},
-		{"unknown prompt", func(f *hfFixture) {
-			f.snapshot.Reviews[0].Body = strings.Replace(f.snapshot.Reviews[0].Body, "Prompt to fix all issues", "Unrecognized prompt", 1)
+		{"prompt with visible prose", func(f *hfFixture) {
+			f.snapshot.Reviews[0].Body = strings.Replace(f.snapshot.Reviews[0].Body, "Prompt to fix all issues</summary>", "Prompt to fix all issues</summary>\nUnclassified content.", 1)
 		}, true},
 		{"empty acknowledgement review", func(f *hfFixture) { f.snapshot.Reviews[0].Body = "" }, true},
 	} {

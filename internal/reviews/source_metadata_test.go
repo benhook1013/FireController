@@ -41,6 +41,36 @@ func sourcePull(number int64, title string) PullInput {
 	return p
 }
 
+func TestSourceMetadataForExecutionQueuePastLegacyLimit(t *testing.T) {
+	f := newAPIFixture(t)
+	scope := core.Scope{ProjectID: f.project, PrincipalID: "source-fixture"}
+	queue := make([]int64, 102)
+	observations := make([]SourceStatus, len(queue))
+	for i := range queue {
+		queue[i] = int64(i + 1)
+		observations[i] = SourceStatus{Pull: sourcePull(queue[i], "Observed title")}
+	}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := PublishExecutionQueue(ctx, tx, scope, nil, queue, 0)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pins := sourcePins(t, f, queue...)
+	if len(pins) != len(queue) {
+		t.Fatalf("pinned %d of %d enrolled PRs", len(pins), len(queue))
+	}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := PublishSourceStatus(ctx, tx, scope, 701, pins, observations)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := metadataRead(t, f, queue[len(queue)-1], "").Pull; got.Title != "Observed title" || got.State != "open" {
+		t.Fatal("the tail of the configured queue was not updated", got)
+	}
+}
+
 func TestSourceMetadataPreservesConcurrentEvidenceAndPinnedHistory(t *testing.T) {
 	f := newAPIFixture(t)
 	p := nativePull(1)

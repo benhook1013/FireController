@@ -1,12 +1,11 @@
 package mcpadapter_test
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/publicsite"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -44,37 +43,12 @@ func TestExistingManagementOfficialSDKNativePublicationAndCurrentAuthority(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Publication uses current project management, independently of instance administration.
-	digest := sha256.Sum256([]byte(token))
-	setManage := func(enabled bool) {
-		t.Helper()
-		result, err := f.store.DB().Exec(`UPDATE grants SET can_manage=? WHERE project_id=? AND credential_id=(SELECT id FROM credentials WHERE token_sha256=?)`, enabled, f.project, hex.EncodeToString(digest[:]))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if rows, err := result.RowsAffected(); err != nil || rows != 1 {
-			t.Fatal("selected fixture grant was not updated", rows, err)
-		}
-	}
-	setManage(false)
-	diagnosticResult(t, call(t, session, "publication_configuration_read", map[string]any{}), "forbidden", false)
-	diagnosticResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), "forbidden", false)
-	diagnosticResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 0, "idempotency_key": "manager-unpublish"}), "forbidden", false)
-	setManage(true)
 	var preview client.PublicationPreview
 	decodeResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), &preview)
 	if preview.SHA256 == "" {
 		t.Fatal("preview lost native guard")
 	}
 	apply := map[string]any{"document": input, "preview_sha256": preview.SHA256, "idempotency_key": "publish-one"}
-	setManage(false)
-	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)
-	setManage(true)
-	var unchanged client.PublicationConfiguration
-	decodeResult(t, call(t, session, "publication_configuration_read", map[string]any{}), &unchanged)
-	if unchanged.Enabled || unchanged.Revision != 0 {
-		t.Fatal("denied publication changed configuration", unchanged)
-	}
 	var published client.PublicationReceipt
 	decodeResult(t, call(t, session, "publication_apply", apply), &published)
 	if published.Revision != 1 {
@@ -85,17 +59,52 @@ func TestExistingManagementOfficialSDKNativePublicationAndCurrentAuthority(t *te
 	if configuration.Revision != 1 || !configuration.Enabled || configuration.Manifest == nil || configuration.Manifest.Description != input.Manifest.Description {
 		t.Fatal("publication selection changed", configuration)
 	}
+	var prepared struct {
+		Document      client.PublicationInput `json:"document"`
+		PreviewSHA256 string                  `json:"preview_sha256"`
+	}
+	decodeResult(t, call(t, session, "publication_prepare", map[string]any{"changes": map[string]any{"expected_revision": 1, "description": "Approved editorial update"}}), &prepared)
+	if prepared.Document.ExpectedRevision != 1 || prepared.Document.Manifest.Description != "Approved editorial update" || prepared.PreviewSHA256 == "" {
+		t.Fatal("prepare lost current selection or preview guard", prepared)
+	}
+	wrong := call(t, session, "publication_apply", map[string]any{"document": prepared.Document, "preview_sha256": strings.Repeat("b", 64), "idempotency_key": "wrong-preview"})
+	if !wrong.IsError {
+		t.Fatal("mismatched preview was applied")
+	}
+	var edited client.PublicationReceipt
+	decodeResult(t, call(t, session, "publication_apply", map[string]any{"document": prepared.Document, "preview_sha256": prepared.PreviewSHA256, "idempotency_key": "publish-two"}), &edited)
+	if edited.Revision != 2 {
+		t.Fatal("preview refusal mutated publication", edited)
+	}
 	var disabled client.PublicationReceipt
-	decodeResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 1, "idempotency_key": "unpublish-one"}), &disabled)
-	if disabled.Revision != 2 {
+	decodeResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 2, "idempotency_key": "unpublish-one"}), &disabled)
+	if disabled.Revision != 3 {
 		t.Fatal(disabled)
 	}
-	// Revoking management must reject original-key replays while retaining
-	// the independent scoped read permission for already published revisions.
-	setManage(false)
-	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)
-	diagnosticResult(t, call(t, session, "publication_unpublish", map[string]any{"expected_revision": 1, "idempotency_key": "unpublish-one"}), "forbidden", false)
+	// Project management authorizes publication and exact recovery without
+	// any instance-administrator promotion of the selected credential.
+	var recovered client.PublicationReceipt
+	decodeResult(t, call(t, session, "publication_apply", apply), &recovered)
+	if recovered != published {
+		t.Fatal("project manager lost original apply receipt", recovered)
+	}
+	unpublish := map[string]any{"expected_revision": 2, "idempotency_key": "unpublish-one"}
+	decodeResult(t, call(t, session, "publication_unpublish", unpublish), &recovered)
+	if recovered != disabled {
+		t.Fatal("project manager lost original unpublish receipt", recovered)
+	}
+	decodeResult(t, call(t, session, "publication_configuration_read", map[string]any{}), &configuration)
+	if configuration.Revision != 3 || configuration.Enabled {
+		t.Fatal("historical apply replay republished content", configuration)
+	}
+	if _, err := f.store.DB().Exec(`UPDATE grants SET can_manage=0 WHERE project_id=?`, f.project); err != nil {
+		t.Fatal(err)
+	}
 	diagnosticResult(t, call(t, session, "presentation_replace", replace), "forbidden", false)
+	diagnosticResult(t, call(t, session, "publication_configuration_read", map[string]any{}), "forbidden", false)
+	diagnosticResult(t, call(t, session, "publication_preview", map[string]any{"document": input}), "forbidden", false)
+	diagnosticResult(t, call(t, session, "publication_apply", apply), "forbidden", false)
+	diagnosticResult(t, call(t, session, "publication_unpublish", unpublish), "forbidden", false)
 	var retained client.PresentationRevision
 	decodeResult(t, call(t, session, "presentation_revision_read", map[string]any{"revision": 1}), &retained)
 	if retained.State.Name != "Selected display" {

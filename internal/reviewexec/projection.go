@@ -11,14 +11,15 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
-// WithNativeProjection connects journal transitions and adjudication changes
-// to the native browser projection in the same transaction. The owner must
-// install the reviews and evidence schemas before accepting requests. Isolated journal users
+// WithNativeProjection connects queue enrollment, journal transitions and
+// adjudication changes to the native browser projection in the same transaction. The owner must
+// install the reviews, evidence and inbox schemas before accepting requests. Isolated journal users
 // need not install a browser projection.
 func WithNativeProjection() EngineOption {
 	return func(e *Engine) {
 		e.publishAdjudication = publishReviewAdjudication
 		e.publishAttempt = publishAttemptTransition
+		e.publishQueue = reviews.PublishExecutionQueue
 	}
 }
 
@@ -27,6 +28,10 @@ func projectionFindingID(evidenceID string, finding int64) string {
 }
 
 func publishReviewAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope, state ReviewAdjudication) error {
+	return publishReviewAdjudicationWithCorrection(ctx, tx, scope, state, nil)
+}
+
+func publishReviewAdjudicationWithCorrection(ctx context.Context, tx *sql.Tx, scope core.Scope, state ReviewAdjudication, correction *reviews.NativeFixCorrection) error {
 	input := reviews.NativeAdjudication{
 		SourceRunID: state.EvidenceID,
 		Finalized:   state.Finalized,
@@ -40,14 +45,25 @@ func publishReviewAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope
 		}
 	}
 	var evidence ReviewEvidence
+	needsEvidence := state.Finalized
 	for _, finding := range state.Findings {
 		if finding.RouteID != "" {
-			var err error
-			evidence, _, err = loadReviewAdjudication(ctx, tx, scope.ProjectID, state.EvidenceID)
+			needsEvidence = true
+			break
+		}
+	}
+	if needsEvidence {
+		var err error
+		evidence, _, err = loadReviewAdjudication(ctx, tx, scope.ProjectID, state.EvidenceID)
+		if err != nil {
+			return err
+		}
+		if state.Finalized && usablePartialCapture(evidence.Capture) {
+			operation, err := readOperation(ctx, tx, scope.ProjectID, evidence.OperationID)
 			if err != nil {
 				return err
 			}
-			break
+			input.UsablePartial = usablePartialOperation(operation)
 		}
 	}
 	for _, finding := range state.Findings {
@@ -56,16 +72,21 @@ func publishReviewAdjudication(ctx context.Context, tx *sql.Tx, scope core.Scope
 			return err
 		}
 		input.Findings = append(input.Findings, reviews.NativeFindingUpdate{
-			Route:           route,
-			SourceFindingID: projectionFindingID(state.EvidenceID, finding.Finding),
-			Disposition:     finding.Disposition,
-			DecisionReason:  finding.Reason,
-			Actor:           finding.ActorID,
-			DecidedAt:       finding.DecidedAt,
-			FixSHA:          finding.FixSHA,
-			ProofNote:       finding.ProofNote,
-			ResolvedAt:      finding.FixedAt,
+			Route:            route,
+			OperationalProof: finding.OperationalProof,
+			SourceFindingID:  projectionFindingID(state.EvidenceID, finding.Finding),
+			Disposition:      finding.Disposition,
+			DecisionReason:   finding.Reason,
+			Actor:            finding.ActorID,
+			DecidedAt:        finding.DecidedAt,
+			FixSHA:           finding.FixSHA,
+			ProofNote:        finding.ProofNote,
+			ResolvedAt:       finding.FixedAt,
 		})
+	}
+	if correction != nil {
+		_, _, err := reviews.UpdateNativeAdjudicationCorrection(ctx, tx, scope, input, *correction)
+		return err
 	}
 	_, _, err := reviews.UpdateNativeAdjudication(ctx, tx, scope, input)
 	return err

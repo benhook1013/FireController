@@ -120,7 +120,9 @@ func newFixture(t *testing.T) *fixture {
 	f.handler = server.New(store, server.WithRepositoryResolver(func(_ context.Context, name string) (server.RepositoryIdentity, error) {
 		return server.RepositoryIdentity{ID: int64(f.count), FullName: name}, nil
 	}))
-	f.c = Config{Version: 1, SourceRoot: filepath.Join(root, "backups"), InstanceID: store.InstanceID(), StateDir: filepath.Join(root, "transfer"), RcloneBinary: filepath.Join(root, "rclone"), RcloneConfig: filepath.Join(root, "rclone.conf"), Remote: "cloud:firecontroller", Keep: 1, Timeout: "5s", MaxBundleBytes: 16 << 20}
+	// The transfer timeout is a hang guard, not a speed check: 5 s failed batch
+	// tests under a heavily loaded machine. Timeout tests set their own value.
+	f.c = Config{Version: 1, SourceRoot: filepath.Join(root, "backups"), InstanceID: store.InstanceID(), StateDir: filepath.Join(root, "transfer"), RcloneBinary: filepath.Join(root, "rclone"), RcloneConfig: filepath.Join(root, "rclone.conf"), Remote: "cloud:firecontroller", Keep: 1, Timeout: "2m", MaxBundleBytes: 16 << 20}
 	return f
 }
 func (f *fixture) addProject(t *testing.T) {

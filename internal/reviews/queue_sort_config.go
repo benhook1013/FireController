@@ -29,11 +29,15 @@ func queueSortingConfiguration(ctx context.Context, tx *sql.Tx, project string) 
 	if err != nil {
 		return "", 0, nil, err
 	}
+	raw, err = ResolveQueueConfiguration(ctx, tx, project, raw)
+	if err != nil {
+		return "", 0, nil, err
+	}
 	var c struct {
 		Mode  string  `json:"queue_sort_mode"`
 		Queue []int64 `json:"queue"`
 	}
-	if len(raw) > 8192 || strictjson.Validate([]byte(raw)) != nil || json.Unmarshal([]byte(raw), &c) != nil || revision < 1 || c.Queue == nil || len(c.Queue) > 100 {
+	if strictjson.Validate([]byte(raw)) != nil || json.Unmarshal([]byte(raw), &c) != nil || revision < 1 || c.Queue == nil {
 		return "", 0, nil, core.Fail("storage_unavailable", "Stored queue sorting is unavailable.", 500)
 	}
 	if c.Mode == "" {
@@ -44,7 +48,7 @@ func queueSortingConfiguration(ctx context.Context, tx *sql.Tx, project string) 
 	}
 	seen := map[int64]bool{}
 	for _, n := range c.Queue {
-		if n < 1 || seen[n] {
+		if n < 1 || n > 2147483647 || seen[n] {
 			return "", 0, nil, core.Fail("storage_unavailable", "Stored queue sorting is unavailable.", 500)
 		}
 		seen[n] = true

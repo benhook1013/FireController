@@ -14,19 +14,19 @@ import (
 // PolicyConfiguration is an explicit project preference, not a provider quota.
 // A zero MaxReviewFiles adds no project ceiling and asserts no provider limit.
 type PolicyConfiguration struct {
-	RoundDefaults    *RoundDefaults `json:"round_defaults,omitempty"`
-	ExpectedRevision *int64         `json:"expected_revision"`
-	RequiredChannels []string       `json:"required_channels"`
-	PausedChannels   []string       `json:"paused_channels"`
-	MaxReviewFiles   int64          `json:"max_review_files"`
+	ExpectedRevision               *int64         `json:"expected_revision"`
+	RequiredChannels               []string       `json:"required_channels"`
+	MaxReviewFiles                 int64          `json:"max_review_files"`
+	RoundDefaults                  *RoundDefaults `json:"round_defaults,omitempty"`
+	BlockReviewsOnIncomingFindings bool           `json:"block_reviews_on_incoming_findings,omitempty"`
 }
 
 // Policy omits the previous-revision assertion from the current stored values.
 type Policy struct {
-	RoundDefaults    *RoundDefaults `json:"round_defaults,omitempty"`
-	RequiredChannels []string       `json:"required_channels"`
-	PausedChannels   []string       `json:"paused_channels"`
-	MaxReviewFiles   int64          `json:"max_review_files"`
+	RequiredChannels               []string       `json:"required_channels"`
+	MaxReviewFiles                 int64          `json:"max_review_files"`
+	RoundDefaults                  *RoundDefaults `json:"round_defaults,omitempty"`
+	BlockReviewsOnIncomingFindings bool           `json:"block_reviews_on_incoming_findings,omitempty"`
 }
 
 type PolicyRecord struct {
@@ -38,17 +38,15 @@ type PolicyRecord struct {
 }
 
 func validPolicy(policy Policy) bool {
-	if policy.RequiredChannels == nil || len(policy.RequiredChannels) < 1 || len(policy.RequiredChannels) > 2 || policy.PausedChannels == nil || len(policy.PausedChannels) > 2 || policy.MaxReviewFiles < 0 || policy.MaxReviewFiles > 100000 {
+	if policy.RequiredChannels == nil || len(policy.RequiredChannels) < 1 || len(policy.RequiredChannels) > 2 || policy.MaxReviewFiles < 0 || policy.MaxReviewFiles > 100000 {
 		return false
 	}
-	for _, channels := range [][]string{policy.RequiredChannels, policy.PausedChannels} {
-		seen := map[string]bool{}
-		for _, channel := range channels {
-			if !validChannel(channel) || seen[channel] {
-				return false
-			}
-			seen[channel] = true
+	seen := map[string]bool{}
+	for _, channel := range policy.RequiredChannels {
+		if !validChannel(channel) || seen[channel] {
+			return false
 		}
+		seen[channel] = true
 	}
 	return validRoundDefaults(policy.RoundDefaults)
 }
@@ -67,24 +65,18 @@ func clonePolicyConfiguration(value PolicyConfiguration) PolicyConfiguration {
 		copy(channels, value.RequiredChannels)
 		value.RequiredChannels = channels
 	}
-	if value.PausedChannels != nil {
-		channels := make([]string, len(value.PausedChannels))
-		copy(channels, value.PausedChannels)
-		value.PausedChannels = channels
-	}
 	return value
 }
 
-// ConfigurePolicy stores one immutable administrator-attributed revision. It
+// ConfigurePolicy stores one immutable writer-attributed revision. It
 // performs no admission, provider observation, execution or policy assessment.
 func (e *Engine) ConfigurePolicy(ctx context.Context, scope core.Scope, key string, input PolicyConfiguration) (json.RawMessage, error) {
-	scope = scope.RequireAdministration()
 	// Bound collection copying even for trusted direct callers.
-	if len(input.RequiredChannels) > 2 || len(input.PausedChannels) > 2 {
+	if len(input.RequiredChannels) > 2 {
 		return nil, invalid()
 	}
 	input = clonePolicyConfiguration(input)
-	policy := Policy{RequiredChannels: input.RequiredChannels, PausedChannels: input.PausedChannels, MaxReviewFiles: input.MaxReviewFiles, RoundDefaults: input.RoundDefaults}
+	policy := Policy{RequiredChannels: input.RequiredChannels, MaxReviewFiles: input.MaxReviewFiles, RoundDefaults: input.RoundDefaults, BlockReviewsOnIncomingFindings: input.BlockReviewsOnIncomingFindings}
 	if !identifier.MatchString(scope.ProjectID) || input.ExpectedRevision == nil || *input.ExpectedRevision < 0 || *input.ExpectedRevision == math.MaxInt64 || !validPolicy(policy) {
 		return nil, invalid()
 	}
@@ -112,15 +104,19 @@ func (e *Engine) ConfigurePolicy(ctx context.Context, scope core.Scope, key stri
 func readPolicy(ctx context.Context, tx *sql.Tx, project string) (PolicyRecord, error) {
 	var record PolicyRecord
 	var body string
-	err := tx.QueryRowContext(ctx, `SELECT project_id,revision,actor_id,created_at,body_json FROM review_policy_config WHERE project_id=? ORDER BY revision DESC LIMIT 1`, project).Scan(&record.ProjectID, &record.Revision, &record.ActorID, &record.RecordedAt, &body)
+	var bodyValue, revisionValue any
+	err := tx.QueryRowContext(ctx, `SELECT project_id,revision,actor_id,created_at,body_json FROM review_policy_config WHERE project_id=? ORDER BY revision DESC LIMIT 1`, project).Scan(&record.ProjectID, &revisionValue, &record.ActorID, &record.RecordedAt, &bodyValue)
 	if errors.Is(err, sql.ErrNoRows) {
 		return PolicyRecord{}, core.Fail("reviews_policy_unconfigured", "Configure explicit project review requirements before assessing policy.", 409)
 	}
 	if err != nil {
 		return PolicyRecord{}, err
 	}
-	if len(body) > 1024 || strictjson.Decode([]byte(body), &record.Policy) != nil || !validPolicy(record.Policy) {
-		return PolicyRecord{}, core.Fail("storage_unavailable", "Stored project review policy is unavailable.", 500)
+	var validBody, validRevision bool
+	body, validBody = bodyValue.(string)
+	record.Revision, validRevision = revisionValue.(int64)
+	if !validBody || !validRevision || record.Revision < 1 || len(body) > 1024 || strictjson.Decode([]byte(body), &record.Policy) != nil {
+		return PolicyRecord{}, automaticProjectStateFailure("storage_unavailable", "Stored project review policy is unavailable.", 500)
 	}
 	return record, nil
 }

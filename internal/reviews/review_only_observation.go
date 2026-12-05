@@ -10,9 +10,15 @@ import (
 // Move their catalog placements after the explicit queue and retain their exact
 // immutable bodies and child memberships. Queue positions are not review IDs.
 func (w *historySnapshotWrite) preserveReviewOnly(ctx context.Context, tx *sql.Tx, req ObservationRequest, selected map[string]map[string]bool, totals map[int64]summaryTotals) error {
-	rows, err := tx.QueryContext(ctx, `SELECT c.number,v.delivery_selected,rmm.version_revision FROM review_current_pulls c JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision LEFT JOIN review_current_retired rc ON rc.project_id=c.project_id AND rc.number=c.number
+	delivery := "v.delivery_selected"
+	if w.queueActive {
+		// A retired catalog PR can have its current parent omitted, just as
+		// before migration. Worker-owned history still retains its parent.
+		delivery = "(" + currentQueueContainsCatalogPullSQL + " OR rc.number IS NOT NULL)"
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT c.number,`+delivery+`,rmm.version_revision FROM review_current_pulls c JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision LEFT JOIN review_current_retired rc ON rc.project_id=c.project_id AND rc.number=c.number
  LEFT JOIN review_retired_memberships rmm ON rmm.project_id=rc.project_id AND rmm.number=rc.number AND rmm.start_revision=rc.start_revision
- WHERE c.project_id=? AND (v.delivery_selected=0 OR EXISTS (
+ WHERE c.project_id=? AND (`+delivery+`=0 OR EXISTS (
  SELECT 1 FROM review_current_runs r JOIN review_run_memberships rm ON rm.project_id=r.project_id AND rm.id=r.id AND rm.start_revision=r.start_revision
  JOIN review_run_versions rv ON rv.project_id=rm.project_id AND rv.id=rm.id AND rv.version_revision=rm.version_revision
  WHERE r.project_id=c.project_id AND r.pull_number=c.number AND rv.source=?)) ORDER BY c.position`, w.project, subagentSource)

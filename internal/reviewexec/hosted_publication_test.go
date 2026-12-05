@@ -156,12 +156,18 @@ func TestHostedPublicationRetainedEvidenceAndSharedControls(t *testing.T) {
 	}
 	adjudicationDecide(t, f, retained.ID, "hosted-reject", 1, 1, "rejected")
 	adjudicationDecide(t, f, retained.ID, "hosted-accept-duplicate", 2, 2, "accepted")
+	assertAutoFinalizationAbsent(t, f, retained.ID, 3)
 	evidenceHTTPRequire(t, f.request(http.MethodPost, path+"/finalization", f.writer, "hosted-too-early", `{"expected_revision":3}`), http.StatusConflict, "review_conflict")
 	if attemptState(t, f, a) != journal {
 		t.Fatal("shared hosted controls settled execution")
 	}
 	adjudicationComplete(t, f, a)
-	evidenceHTTPReceipt(t, f.request(http.MethodPost, path+"/finalization", f.writer, "hosted-finalize", `{"expected_revision":3}`), retained.ID, "finalized", 4)
+	assertAutoFinalizedAndPublished(t, f, retained.ID, 4, FindingCounts{Found: 3, Accepted: 2})
+	projection = projectionDigest(t, f, "")
+	assertCurrentFinalizationIsNoop(t, f, a, retained.ID, "hosted-finalize", 4)
+	if projectionDigest(t, f, "") != projection {
+		t.Fatal("explicit finalization confirmation changed the native hosted projection")
+	}
 	for i, index := range []int{0, 2} {
 		fix := fmt.Sprintf(`{"expected_revision":%d,"finding":%d,"expected_sha":"","fix_sha":%q,"proof_note":"Focused hosted proof"}`, 4+i, index, strings.Repeat("f", 40))
 		evidenceHTTPReceipt(t, f.request(http.MethodPost, path+"/fixes", f.writer, fmt.Sprintf("hosted-fix-%d", index), fix), retained.ID, "fix_recorded", int64(5+i))
@@ -223,11 +229,43 @@ func TestHostedPublicationZeroFindingsDoNotCreditCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	adjudicationComplete(t, f, a)
-	body, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "hosted-zero-finalize", retained.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(0)})
-	adjudicationReceipt(t, body, err, retained.ID, "finalized", 1)
+	assertAutoFinalizedAndPublished(t, f, retained.ID, 1, FindingCounts{})
 	detail := cliPublicationDetail(t, f, 2, retained.ID)
 	if detail.Run.Channel != "hosted" || !detail.Run.Finalized || detail.Run.Found != 0 || detail.Run.Accepted != 0 || len(detail.Findings) != 0 {
 		t.Fatal("zero hosted source was lost or fabricated findings", detail)
+	}
+	hostedPublicationComparison(t, f, a)
+}
+
+func TestHostedSubmittedReviewRetainedPublicationAndReplay(t *testing.T) {
+	f, a, in := hostedPublicationFixture(t, false)
+	h := in.Hosted
+	h.PublicationID, h.ProviderAttemptID = "", ""
+	h.ReviewIDs = []int64{201}
+	h.Sources = h.Sources[:1]
+	in.Review.Findings, in.Review.ReportedFindings = in.Review.Findings[:1], 1
+	h.SubmittedReview = &HostedSubmittedReviewMetadata{ProviderRunID: "33333333-3333-3333-3333-333333333333", AcknowledgementCommentID: 102}
+	retained, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, a.ID, in)
+	if err != nil {
+		t.Fatal("submitted source capture failed", err)
+	}
+	replay, err := f.e.RecordReviewEvidence(t.Context(), attemptProject, a.ID, evidenceClone(in))
+	if err != nil || replay != retained {
+		t.Fatal("submitted capture replay changed identity", err)
+	}
+	pull := projectionPull(2)
+	if _, err = f.e.PublishEvidence(t.Context(), attemptProject, retained.ID, &pull); err != nil {
+		t.Fatal(err)
+	}
+	response := f.request(http.MethodGet, "/api/v1/projects/"+attemptProject+"/reviews/evidence/"+retained.ID, f.reader, "", "")
+	evidenceHTTPRequire(t, response, http.StatusOK, "")
+	var exact evidenceResponse
+	if json.Unmarshal(response.Body.Bytes(), &exact) != nil || exact.Capture.Hosted == nil || !reflect.DeepEqual(exact.Capture.Hosted.SubmittedReview, h.SubmittedReview) || exact.Capture.Hosted.PublicationID != "" || exact.Capture.Hosted.ProviderAttemptID != "" || !reflect.DeepEqual(exact.Capture.Hosted.ReviewIDs, h.ReviewIDs) {
+		t.Fatal("HTTP lost real submitted identities or invented batch identities")
+	}
+	detail := cliPublicationDetail(t, f, 2, retained.ID)
+	if detail.Run.Found != 1 || detail.Run.Finalized || detail.Run.Channel != "hosted" || len(detail.Findings) != 1 {
+		t.Fatal("native projection lost submitted findings or invented adjudication")
 	}
 	hostedPublicationComparison(t, f, a)
 }

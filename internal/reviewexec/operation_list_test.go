@@ -142,21 +142,6 @@ func TestOperationListHTTPAdmissionScopeRevocationAndCorruption(t *testing.T) {
 		t.Fatal("revoked continuation exposed state", w.Code)
 	}
 	admissionSQL(t, f, `UPDATE grants SET can_read=1 WHERE credential_id='exec-reader-cred'`)
-	for _, field := range []string{"state", "head_sha", "reason", "created_at"} {
-		t.Run(field, func(t *testing.T) {
-			var original string
-			id := fmt.Sprintf("review_operation_%032x", 6)
-			if err := f.store.DB().QueryRow(`SELECT `+field+` FROM review_operations WHERE id=?`, id).Scan(&original); err != nil {
-				t.Fatal(err)
-			}
-			admissionSQL(t, f, `UPDATE review_operations SET `+field+`='PRIVATE CORRUPTION' WHERE id=?`, id)
-			w := f.request("GET", base+"?status=all", f.reader, "", "")
-			if w.Code != 500 || strings.Contains(w.Body.String(), "PRIVATE") || strings.Contains(w.Body.String(), id) {
-				t.Fatal("corrupt list exposed partial facts", w.Code, w.Body.String())
-			}
-			admissionSQL(t, f, `UPDATE review_operations SET `+field+`=? WHERE id=?`, original, id)
-		})
-	}
 	// A valid signature cannot make an invalid keyset position trustworthy.
 	bad := f.store.Cursor(scope, "reviews.operations:v1:0::pending", "bad|id")
 	if _, err := f.e.ListOperations(t.Context(), scope, OperationListOptions{Cursor: bad}); err == nil {

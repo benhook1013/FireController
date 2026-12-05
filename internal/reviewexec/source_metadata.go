@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
@@ -43,6 +44,9 @@ func publishSourcePlans(ctx context.Context, tx *sql.Tx, scope core.Scope, repo 
 	}
 	observations := make([]reviews.SourceStatus, 0, len(plans))
 	for _, plan := range plans {
+		if plan.retainedMerged || plan.schedulingPaused {
+			continue
+		}
 		if plan.Repository.ID != repo || !sameTarget(plan.Pull, repo, plan.Pull.Number) {
 			return invalid()
 		}
@@ -51,5 +55,33 @@ func publishSourcePlans(ctx context.Context, tx *sql.Tx, scope core.Scope, repo 
 	// Selection obtained these plans through the checked TargetReader path.
 	// Publish verified terminal transitions without claiming CI/merge checks.
 	_, err := reviews.PublishSourceStatus(ctx, tx, scope, repo, pins, observations)
+	return err
+}
+
+// Explicit refreshes reuse their independently collected status in the same
+// transaction as completion. Selection publishes only its verified PR facts.
+func publishSourceRefreshStatus(ctx context.Context, tx *sql.Tx, scope core.Scope, repo int64, pins map[int64]reviews.SourceMetadataPin, plan SourcePlan, ci *reviewprovider.CIObservation, review *reviewprovider.PullReviewObservation) error {
+	if plan.Repository.ID != repo || !sameTarget(plan.Pull, repo, plan.Pull.Number) {
+		return invalid()
+	}
+	mergeability := plan.Pull.Mergeability
+	if mergeability != "mergeable" && mergeability != "conflicting" {
+		mergeability = "unknown"
+	}
+	if review != nil && review.State == "complete" && validSourceReviewState(*review, sourcePlanObservation(plan)) {
+		mergeability = strings.ToLower(review.Mergeable)
+	}
+	mergeState := plan.Pull.MergeStateStatus
+	if review != nil && review.State == "complete" && validSourceReviewState(*review, sourcePlanObservation(plan)) {
+		mergeState = review.MergeStateStatus
+	}
+	if mergeState == "" {
+		mergeState = "UNKNOWN"
+	}
+	status := reviews.SourceStatus{Pull: sourceDisplayPull(plan), Mergeability: mergeability, MergeStateStatus: mergeState}
+	if ci != nil {
+		status.CIState = sourceCIQueueState(ci.State)
+	}
+	_, err := reviews.PublishSourceStatus(ctx, tx, scope, repo, pins, []reviews.SourceStatus{status})
 	return err
 }

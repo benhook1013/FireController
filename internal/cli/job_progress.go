@@ -14,14 +14,14 @@ func parseJobProgress(operation string, args []string) (*mutationInvocation, boo
 	call := &mutationInvocation{operation: "jobs " + operation}
 	allowed := map[string]bool{"--key": true, "--expect-revision": true}
 	if operation == "update" {
-		for _, flag := range []string{"--title", "--brief", "--worker", "--status", "--progress", "--next", "--blocker", "--evidence"} {
+		for _, flag := range []string{"--title", "--brief", "--brief-file", "--worker", "--status", "--progress", "--progress-file", "--next", "--next-file", "--blocker", "--blocker-file", "--evidence", "--blocked-by"} {
 			allowed[flag] = true
 		}
 	} else {
 		allowed["--expect-checklist-revision"], allowed["--items"], allowed["--items-file"] = true, true, true
 	}
 	values := make(map[string]string)
-	var positions, evidence []string
+	var positions, evidence, blockedBy []string
 	for i := 0; i < len(args); i++ {
 		argument := args[i]
 		if !strings.HasPrefix(argument, "-") {
@@ -32,7 +32,7 @@ func parseJobProgress(operation string, args []string) (*mutationInvocation, boo
 		if !allowed[flag] {
 			return nil, false
 		}
-		if _, duplicate := values[flag]; duplicate && flag != "--evidence" {
+		if _, duplicate := values[flag]; duplicate && flag != "--evidence" && flag != "--blocked-by" {
 			return nil, false
 		}
 		if !assigned {
@@ -51,6 +51,12 @@ func parseJobProgress(operation string, args []string) (*mutationInvocation, boo
 				return nil, false
 			}
 		}
+		if flag == "--blocked-by" {
+			blockedBy = append(blockedBy, value)
+			if len(blockedBy) > 20 {
+				return nil, false
+			}
+		}
 		values[flag] = value
 	}
 	if len(positions) != 1 || !validResourceID(positions[0]) || !validMutationKey(values["--key"]) {
@@ -62,7 +68,17 @@ func parseJobProgress(operation string, args []string) (*mutationInvocation, boo
 	}
 	call.id, call.key = positions[0], values["--key"]
 	if operation == "update" {
+		files := map[string]int{"--brief": 32 << 10, "--progress": 8 << 10, "--next": 8 << 10, "--blocker": 4 << 10}
+		if !prepareTextFiles(values, files) {
+			return nil, false
+		}
 		call.patch = client.UpdateJobRequest{ExpectedRevision: revision}
+		if _, ok := values["--blocked-by"]; ok {
+			if len(blockedBy) == 1 && blockedBy[0] == "" {
+				blockedBy = []string{}
+			}
+			call.patch.BlockedBy = &blockedBy
+		}
 		for flag, dst := range map[string]**string{"--title": &call.patch.Title, "--brief": &call.patch.Brief, "--worker": &call.patch.WorkerID, "--status": &call.patch.Status} {
 			if v, ok := values[flag]; ok {
 				value := v
@@ -90,6 +106,19 @@ func parseJobProgress(operation string, args []string) (*mutationInvocation, boo
 		}
 		if progress.Summary != nil || progress.Next != nil || progress.Blocker != nil || progress.Evidence != nil {
 			call.patch.Progress = progress
+		}
+		if client.ValidateJobPatch(call.patch) != nil {
+			return nil, false
+		}
+		if ok, failure := loadTextFiles(values, files); !ok {
+			call.argumentDiagnostic = failure
+			return call, false
+		}
+		for flag, dst := range map[string]**string{"--brief": &call.patch.Brief, "--progress": &progress.Summary, "--next": &progress.Next, "--blocker": &progress.Blocker} {
+			if _, fromFile := values[flag+"-file"]; fromFile {
+				value := values[flag]
+				*dst = &value
+			}
 		}
 		return call, client.ValidateJobPatch(call.patch) == nil
 	}

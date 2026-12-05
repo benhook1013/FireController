@@ -110,6 +110,10 @@ func TestApplicabilityInventoryRejectsResealedRows(t *testing.T) {
 	if immutable == "" {
 		t.Fatal("missing canonical immutability trigger")
 	}
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := applicabilityInventoryFixture(t)
+	before := backupRows(t, f.store.DB())
+	sealed := restoreBundle(t, f)
 	for _, tc := range []struct{ name, sql string }{
 		{"empty-identity", `UPDATE review_applicability SET id=''`},
 		{"wrong-identity", `UPDATE review_applicability SET id='review_applicability_forged'`},
@@ -127,9 +131,7 @@ func TestApplicabilityInventoryRejectsResealedRows(t *testing.T) {
 		{"wrong-inventory", `UPDATE review_applicability SET body_json=replace(body_json,'3333333333333333333333333333333333333333333333333333333333333333','not-a-digest')`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := applicabilityInventoryFixture(t)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, `DROP TRIGGER review_applicability_immutable; `+tc.sql+`; `+immutable)
 			assertCurrentSummaryInventoryRefused(t, bundle, true)
 			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {

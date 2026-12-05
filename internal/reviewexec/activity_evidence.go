@@ -25,12 +25,18 @@ type ActivityEvidence struct {
 	SourceCommentID  int64  `json:"source_comment_id,omitempty"`
 	ProviderRunID    string `json:"provider_run_id,omitempty"`
 	TriggerID        string `json:"trigger_id,omitempty"`
+	CheckRunID       int64  `json:"check_run_id,omitempty"`
+	CheckStartedAt   string `json:"check_started_at,omitempty"`
+}
+
+// HostedActivityKind reports the Hosted signals bound to one posted trigger: a
+// CodeRabbit check run started after it, or the parsed progress comment. The
+// comment carries the provider run ID, so it may replace a check signal.
+func HostedActivityKind(kind string) bool {
+	return kind == "hosted_check_observed" || kind == "hosted_processing_observed"
 }
 
 var activityProviderRun = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
-
-// HostedFinishedIncompleteReason is the retained terminal journal reason.
-const HostedFinishedIncompleteReason = "hosted_finished_incomplete"
 
 func validActivityEvidence(v ActivityEvidence) bool {
 	_, ok := hostedObservationTime(v.ObservedAt)
@@ -43,14 +49,24 @@ func validActivityEvidence(v ActivityEvidence) bool {
 	case "hosted_processing_observed":
 		updated, valid := hostedObservationTime(v.CommentUpdatedAt)
 		observed, _ := hostedObservationTime(v.ObservedAt)
-		trigger, triggerErr := strconv.ParseInt(v.TriggerID, 10, 64)
-		return valid && triggerErr == nil && trigger > 0 && strconv.FormatInt(trigger, 10) == v.TriggerID && !updated.After(observed) && v.ProcessStartedAt == "" && v.SourceCommentID > 0 && activityProviderRun.MatchString(v.ProviderRunID)
+		return valid && activityTrigger(v.TriggerID) && !updated.After(observed) && v.ProcessStartedAt == "" && v.SourceCommentID > 0 && activityProviderRun.MatchString(v.ProviderRunID) && v.CheckRunID == 0 && v.CheckStartedAt == ""
+	case "hosted_check_observed":
+		started, valid := hostedObservationTime(v.CheckStartedAt)
+		observed, _ := hostedObservationTime(v.ObservedAt)
+		return valid && activityTrigger(v.TriggerID) && !started.After(observed) && v.CheckRunID > 0 && v.ProcessStartedAt == "" && v.CommentUpdatedAt == "" && v.SourceCommentID == 0 && v.ProviderRunID == ""
 	}
 	return false
 }
 
+func activityTrigger(id string) bool {
+	trigger, err := strconv.ParseInt(id, 10, 64)
+	return err == nil && trigger > 0 && strconv.FormatInt(trigger, 10) == id
+}
+
 // RecordActivityEvidence retains the first matched signal, idempotently. It is
 // called only by the native runtime at a proven spawn or parsed observation.
+// A parsed Hosted progress comment replaces an earlier check-run signal once,
+// adding the provider run ID; nothing replaces a progress comment.
 func (e *Engine) RecordActivityEvidence(ctx context.Context, project, attemptID string, v ActivityEvidence) error {
 	if !identifier.MatchString(project) || attemptID != v.AttemptID || !validActivityEvidence(v) {
 		return invalid()
@@ -64,7 +80,7 @@ func (e *Engine) RecordActivityEvidence(ctx context.Context, project, attemptID 
 		if err != nil {
 			return err
 		}
-		if o.AttemptID != a.ID || o.HeadSHA != v.HeadSHA || a.Anchor == nil || a.Anchor.CandidateSHA != v.HeadSHA || a.State != "active" || o.Channel == "cli" && v.Kind != "cli_process_spawned" || o.Channel == "hosted" && v.Kind != "hosted_processing_observed" {
+		if o.AttemptID != a.ID || o.HeadSHA != v.HeadSHA || a.Anchor == nil || a.Anchor.CandidateSHA != v.HeadSHA || a.State != "active" || o.Channel == "cli" && v.Kind != "cli_process_spawned" || o.Channel == "hosted" && !HostedActivityKind(v.Kind) {
 			return conflict()
 		}
 		if o.Channel == "hosted" && a.ExternalID != v.TriggerID {
@@ -82,7 +98,7 @@ func (e *Engine) RecordActivityEvidence(ctx context.Context, project, attemptID 
 		if err != nil {
 			return err
 		}
-		inserted, err := tx.ExecContext(ctx, `INSERT INTO review_activity_evidence(attempt_id,project_id,body_json) VALUES(?,?,?) ON CONFLICT(attempt_id) DO NOTHING`, a.ID, project, string(body))
+		inserted, err := tx.ExecContext(ctx, `INSERT INTO review_activity_evidence(attempt_id,project_id,body_json) VALUES(?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET body_json=excluded.body_json WHERE json_extract(review_activity_evidence.body_json,'$.kind')='hosted_check_observed' AND json_extract(excluded.body_json,'$.kind')='hosted_processing_observed'`, a.ID, project, string(body))
 		if err != nil {
 			return err
 		}
@@ -90,7 +106,11 @@ func (e *Engine) RecordActivityEvidence(ctx context.Context, project, attemptID 
 		if err != nil || count == 0 {
 			return err
 		}
-		return core.AppendEvent(ctx, tx, core.Scope{ProjectID: project, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, "review.activity_observed", a.ID, 1, struct{}{})
+		revision := int64(1)
+		if v.Kind == "hosted_processing_observed" {
+			revision = 2
+		}
+		return core.AppendEvent(ctx, tx, core.Scope{ProjectID: project, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, "review.activity_observed", a.ID, revision, struct{}{})
 	})
 }
 
@@ -104,7 +124,7 @@ func readActivityEvidence(ctx context.Context, tx *sql.Tx, project string, numbe
 		return nil, err
 	}
 	var v ActivityEvidence
-	if len(body) > 2048 || !decodeActivityEvidence(body, &v) || !validActivityEvidence(v) || v.AttemptID != attemptID || v.HeadSHA != head || channel == "cli" && v.Kind != "cli_process_spawned" || channel == "hosted" && (v.Kind != "hosted_processing_observed" || v.TriggerID != external) {
+	if len(body) > 2048 || !decodeActivityEvidence(body, &v) || !validActivityEvidence(v) || v.AttemptID != attemptID || v.HeadSHA != head || channel == "cli" && v.Kind != "cli_process_spawned" || channel == "hosted" && (!HostedActivityKind(v.Kind) || v.TriggerID != external) {
 		return nil, hostedObservationUnavailable()
 	}
 	return &v, nil
@@ -137,7 +157,7 @@ func ValidateActivityEvidenceSnapshot(ctx context.Context, tx *sql.Tx) error {
 			return err
 		}
 		var v ActivityEvidence
-		if len(body) > 2048 || !decodeActivityEvidence(body, &v) || !validActivityEvidence(v) || !boundary.Valid || !activityAfterBoundary(v, boundary.String) || v.AttemptID != id || project != owner || v.HeadSHA != head || channel == "cli" && v.Kind != "cli_process_spawned" || channel == "hosted" && (v.Kind != "hosted_processing_observed" || v.TriggerID != external) {
+		if len(body) > 2048 || !decodeActivityEvidence(body, &v) || !validActivityEvidence(v) || !boundary.Valid || !activityAfterBoundary(v, boundary.String) || v.AttemptID != id || project != owner || v.HeadSHA != head || channel == "cli" && v.Kind != "cli_process_spawned" || channel == "hosted" && (!HostedActivityKind(v.Kind) || v.TriggerID != external) {
 			return hostedObservationUnavailable()
 		}
 	}

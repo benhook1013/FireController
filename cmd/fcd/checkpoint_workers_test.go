@@ -124,6 +124,8 @@ func TestCheckpointWorkersStartupFailureCancelsAndJoinsStartedSiblings(t *testin
 }
 
 func TestCheckpointWorkersRuntimeFailureCancelsAndJoinsStartedSiblings(t *testing.T) {
+	// A persistent failure exhausts the restart budget and stays fatal.
+	shortWorkerRestarts(t, 1)
 	store, engine := sourceWorkersFixture(t)
 	provider := &checkpointWorkerProvider{}
 	driver := &sourceStartupObserver{sourceBoundDriver: sourceBoundDriver{reader: provider}, canceled: make(chan struct{}), release: make(chan struct{})}

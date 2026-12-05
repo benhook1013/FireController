@@ -4,28 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/core"
 )
-
-type PullScheduling struct {
-	ProjectID  string `json:"project_id"`
-	PullNumber int64  `json:"pull_number"`
-	Revision   int64  `json:"revision"`
-	Paused     bool   `json:"paused"`
-	Reason     string `json:"reason"`
-	ActorID    string `json:"actor_id,omitempty"`
-	UpdatedAt  string `json:"updated_at,omitempty"`
-}
-
-func validSchedulingReason(s string) bool {
-	return len(s) <= 256 && utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0
-}
-func schedulingUnavailable() error {
-	return core.Fail("storage_unavailable", "Stored review scheduling is unavailable.", 503)
-}
 
 // ValidateSchedulingSnapshot checks retained control/attribution, not current
 // authority: revoked credentials and retired authors remain valid history.

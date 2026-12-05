@@ -24,7 +24,11 @@ type NativeAdjudication struct {
 	UsablePartial bool
 	FrozenCounts  *NativeCounts
 	Findings      []NativeFindingUpdate
+	// Times replaces the run's window; only the audited subagent retime sets it.
+	Times *RunTimes `json:",omitempty"`
 }
+
+type RunTimes struct{ StartedAt, FinishedAt string }
 
 type NativeCounts struct{ Found, Accepted, Routed int64 }
 
@@ -144,17 +148,20 @@ func updateSourceAdjudicationWithCorrection(ctx context.Context, tx *sql.Tx, sco
 		return Receipt{}, false, err
 	}
 	var revision, repositoryID, number, found, accepted, routed, oldFixed int64
-	var previous, observed, runID, outcome string
+	var previous, observed, runID, outcome, startedAt, finishedAt string
 	var finalized, complete bool
-	err = tx.QueryRowContext(ctx, `SELECT w.revision,w.snapshot_id,s.repository_id,s.observed_at,r.pull_number,r.id,r.found,r.accepted,r.routed,r.finalized,r.fixed,r.complete,r.outcome
+	err = tx.QueryRowContext(ctx, `SELECT w.revision,w.snapshot_id,s.repository_id,s.observed_at,r.pull_number,r.id,r.found,r.accepted,r.routed,r.finalized,r.fixed,r.complete,r.outcome,r.started_at,r.finished_at
 		FROM review_workspace w JOIN review_snapshots s ON s.project_id=w.project_id AND s.snapshot_id=w.snapshot_id
 		JOIN review_runs r ON r.project_id=w.project_id AND r.snapshot_id=w.snapshot_id
-		WHERE w.project_id=? AND r.source=? AND r.source_run_id=?`, scope.ProjectID, source, input.SourceRunID).Scan(&revision, &previous, &repositoryID, &observed, &number, &runID, &found, &accepted, &routed, &finalized, &oldFixed, &complete, &outcome)
+		WHERE w.project_id=? AND r.source=? AND r.source_run_id=?`, scope.ProjectID, source, input.SourceRunID).Scan(&revision, &previous, &repositoryID, &observed, &number, &runID, &found, &accepted, &routed, &finalized, &oldFixed, &complete, &outcome, &startedAt, &finishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Receipt{}, false, nil
 	}
 	if err != nil {
 		return Receipt{}, false, err
+	}
+	if input.Times != nil && (source != subagentSource || permit != nil) {
+		return Receipt{}, false, nativeAdjudicationConflict()
 	}
 	if permit != nil && (source != nativeSource || !finalized || !input.Finalized) {
 		return Receipt{}, false, nativeAdjudicationConflict()
@@ -165,7 +172,7 @@ func updateSourceAdjudicationWithCorrection(ctx context.Context, tx *sql.Tx, sco
 		return Receipt{}, false, err
 	}
 	ordered := make([]NativeFindingUpdate, 0, len(input.Findings))
-	changed := finalized != input.Finalized || oldFixed != fixed
+	changed := finalized != input.Finalized || oldFixed != fixed || input.Times != nil && (input.Times.StartedAt != startedAt || input.Times.FinishedAt != finishedAt)
 	usedPermit := false
 	for rows.Next() {
 		var before NativeFindingUpdate
@@ -267,6 +274,9 @@ func updateSourceAdjudicationWithCorrection(ctx context.Context, tx *sql.Tx, sco
 		findings[i] = finding.Finding
 	}
 	run := RunInput{SourceRunID: detail.Run.SourceRunID, Channel: detail.Run.Channel, HeadSHA: detail.Run.HeadSHA, Reviewer: detail.Run.Reviewer, Scope: detail.Run.Scope, Outcome: detail.Run.Outcome, Attributable: detail.Run.Attributable, Complete: detail.Run.Complete, StartedAt: detail.Run.StartedAt, FinishedAt: detail.Run.FinishedAt, Found: found, Accepted: accepted, Routed: routed, Finalized: input.Finalized, CoverageLimits: detail.Run.CoverageLimits, Findings: findings}
+	if input.Times != nil {
+		run.StartedAt, run.FinishedAt = input.Times.StartedAt, input.Times.FinishedAt
+	}
 	for i := range run.Findings {
 		finding := &run.Findings[i]
 		update := updates[finding.SourceFindingID]

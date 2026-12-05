@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"slices"
 )
 
@@ -74,13 +75,17 @@ AND json_valid(c.body_json) AND json_extract(c.body_json,'$.capability_id')=? AN
 			}
 			o, err := readOperation(ctx, tx, c.project, a.OperationID)
 			if err != nil {
-				if isStoredUnavailable(err, storedOperationIdentity) || isRetainedOperationDecodeError(err) || isWaitUnavailable(err) {
+				if isRetainedOperationDecodeError(err) || isWaitUnavailable(err) {
 					continue
 				}
 				return err
 			}
+			c.configuration, err = reviews.ResolveQueueConfiguration(ctx, tx, c.project, c.configuration)
+			if err != nil {
+				continue
+			}
 			var configuration Configuration
-			if len(c.configuration) > 32<<10 || json.Unmarshal([]byte(c.configuration), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != c.configuration || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.CapabilityID != capabilityID || configuration.Paused || !slices.Contains(configuration.Channels, "cli") || !slices.Contains(configuration.Queue, o.PullNumber) || a.Revision < 3 || a.Anchor == nil || !validEvidenceAnchor(*a.Anchor) || a.Anchor.PullNumber != o.PullNumber || a.Anchor.CandidateSHA != o.HeadSHA || a.ExternalID != "" {
+			if json.Unmarshal([]byte(c.configuration), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != c.configuration || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.CapabilityID != capabilityID || configuration.Paused || !slices.Contains(configuration.Channels, "cli") || !slices.Contains(configuration.Queue, o.PullNumber) || a.Revision < 3 || a.Anchor == nil || !validEvidenceAnchor(*a.Anchor) || a.Anchor.PullNumber != o.PullNumber || a.Anchor.CandidateSHA != o.HeadSHA || a.ExternalID != "" {
 				continue // one damaged attempt must not stop other PRs' recovery
 			}
 			var repositoryID int64

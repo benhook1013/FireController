@@ -18,9 +18,12 @@ const (
 	DefaultInterval    = 6 * time.Hour
 	DefaultHistory     = 30 * 24 * time.Hour
 	DefaultDiagnostics = 14 * 24 * time.Hour
-	LastPassKey        = "retention:last_pass"
-	BatchRows          = 500
-	batchYield         = 10 * time.Millisecond
+	// DefaultReviewInternals keeps raw review internals of a closed PR for
+	// ninety days after it closed and the review finished.
+	DefaultReviewInternals = 90 * 24 * time.Hour
+	LastPassKey            = "retention:last_pass"
+	BatchRows              = 500
+	batchYield             = 10 * time.Millisecond
 )
 
 var errPassRecord = errors.New("pass_record_failed")
@@ -32,7 +35,16 @@ type Config struct {
 	JobHistory    time.Duration
 	Receipts      time.Duration
 	Diagnostics   time.Duration
-	PhaseLease    string
+	// ReviewInternals is how long raw review internals (Hosted observation
+	// rows and their events) of a closed PR are kept; zero uses the default.
+	ReviewInternals time.Duration
+	PhaseLease      string
+	// Internals, when set, deletes raw review internals older than the cutoff
+	// (or, in a dry run, counts them) and returns rows per table.
+	Internals func(ctx context.Context, cutoff time.Time, dryRun bool) (map[string]int64, error)
+	// Captures, when set, removes retained capture files that are no longer
+	// needed. It runs under the same backup phase lease, never in a dry run.
+	Captures func(context.Context, time.Time) (int64, error)
 }
 
 type Report struct {
@@ -48,7 +60,7 @@ type Report struct {
 }
 
 func (c Config) Validate() error {
-	if c.Interval < 0 || c.ReviewHistory <= 0 || c.JobHistory <= 0 || c.Receipts <= 0 || c.Diagnostics <= 0 {
+	if c.Interval < 0 || c.ReviewInternals < 0 || c.ReviewHistory <= 0 || c.JobHistory <= 0 || c.Receipts <= 0 || c.Diagnostics <= 0 {
 		return core.Fail("configuration_invalid", "Retention interval must be non-negative and every retention horizon must be positive.", 400)
 	}
 	return nil
@@ -128,6 +140,43 @@ func RunPass(ctx context.Context, store *core.Store, cfg Config, now time.Time) 
 		{"job_history", func() error { return pruneJobHistory(ctx, p, now.Add(-cfg.JobHistory)) }},
 		{"receipts", func() error { return pruneReceipts(ctx, p, now.Add(-cfg.Receipts)) }},
 		{"diagnostics", func() error { return pruneDiagnostics(ctx, p, now.Add(-cfg.Diagnostics)) }},
+	}
+	capturesFailed := false
+	if !cfg.DryRun && cfg.Captures != nil {
+		steps = append(steps, struct {
+			name string
+			run  func() error
+		}{"hosted_captures", func() error {
+			n, err := cfg.Captures(ctx, now)
+			capturesFailed = err != nil
+			if n > 0 {
+				p.deleted["hosted_capture_files"] += n
+			}
+			return err
+		}})
+	}
+	internals := cfg.ReviewInternals
+	if internals == 0 {
+		internals = DefaultReviewInternals
+	}
+	if cfg.Internals != nil {
+		steps = append(steps, struct {
+			name string
+			run  func() error
+		}{"review_internals", func() error {
+			// Observation rows go only after their capture files; a failed file
+			// pass leaves them for the next pass.
+			if capturesFailed {
+				return nil
+			}
+			counts, err := cfg.Internals(ctx, now.Add(-internals), cfg.DryRun)
+			for table, n := range counts {
+				if n > 0 {
+					p.deleted[table] += n
+				}
+			}
+			return err
+		}})
 	}
 	if !cfg.DryRun {
 		steps = append(steps, struct {

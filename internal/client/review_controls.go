@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"math"
 	"net/http"
 	"strconv"
@@ -30,13 +31,13 @@ type ReviewAnchor struct {
 	ObservedAt       string `json:"observed_at"`
 }
 type ReviewHostedPublication struct {
-	SubmittedReview   *ReviewHostedSubmittedReview `json:"submitted_review,omitempty"`
 	PublicationID     string                       `json:"publication_id"`
 	ProviderAttemptID string                       `json:"provider_attempt_id"`
 	TriggerCommentID  int64                        `json:"trigger_comment_id"`
 	ReviewIDs         []int64                      `json:"review_ids"`
 	ObservedBaseSHA   string                       `json:"observed_base_sha"`
 	StandingSummary   *ReviewHostedStandingSummary `json:"standing_summary,omitempty"`
+	SubmittedReview   *ReviewHostedSubmittedReview `json:"submitted_review,omitempty"`
 }
 type ReviewHostedSubmittedReview struct {
 	ProviderRunID            string `json:"provider_run_id"`
@@ -78,32 +79,50 @@ type ReviewEvidenceCapture struct {
 	ReviewedFiles    []string                 `json:"reviewed_files"`
 	Findings         []ReviewEvidenceFinding  `json:"findings"`
 }
+type ReviewEvidenceRecovery struct {
+	PriorFingerprint string `json:"prior_fingerprint"`
+	RecoveredAt      string `json:"recovered_at"`
+	Reason           string `json:"reason"`
+}
 type ReviewEvidence struct {
-	Channel               string                `json:"channel"`
-	ID                    string                `json:"id"`
-	ProjectID             string                `json:"project_id"`
-	AttemptID             string                `json:"attempt_id"`
-	OperationID           string                `json:"operation_id"`
-	CapabilityFingerprint string                `json:"capability_fingerprint"`
-	Anchor                ReviewAnchor          `json:"anchor"`
-	Capture               ReviewEvidenceCapture `json:"capture"`
-	RecordedAt            string                `json:"recorded_at"`
+	Recovery              *ReviewEvidenceRecovery `json:"recovery,omitempty"`
+	Channel               string                  `json:"channel"`
+	ID                    string                  `json:"id"`
+	ProjectID             string                  `json:"project_id"`
+	AttemptID             string                  `json:"attempt_id"`
+	OperationID           string                  `json:"operation_id"`
+	CapabilityFingerprint string                  `json:"capability_fingerprint"`
+	Anchor                ReviewAnchor            `json:"anchor"`
+	Capture               ReviewEvidenceCapture   `json:"capture"`
+	RecordedAt            string                  `json:"recorded_at"`
 }
 type ReviewCounts struct {
 	Found    int64 `json:"found"`
 	Accepted int64 `json:"accepted"`
 	Routed   int64 `json:"routed"`
 }
+type ReviewOperationalProof struct {
+	Digest     string `json:"digest"`
+	Note       string `json:"note"`
+	ActorID    string `json:"actor_id"`
+	RecordedAt string `json:"recorded_at"`
+}
+
+func validReviewOperationalProof(p *ReviewOperationalProof) bool {
+	return p != nil && controlHex(p.Digest, 64) && controlText(p.Note, 2048, true) && validID(p.ActorID) && controlTime(p.RecordedAt)
+}
+
 type ReviewFindingDecision struct {
-	RouteID     string `json:"route_id,omitempty"`
-	Finding     int64  `json:"finding"`
-	Disposition string `json:"disposition"`
-	Reason      string `json:"reason"`
-	ActorID     string `json:"actor_id"`
-	DecidedAt   string `json:"decided_at"`
-	FixSHA      string `json:"fix_sha"`
-	ProofNote   string `json:"proof_note"`
-	FixedAt     string `json:"fixed_at"`
+	OperationalProof *ReviewOperationalProof `json:"operational_proof,omitempty"`
+	RouteID          string                  `json:"route_id,omitempty"`
+	Finding          int64                   `json:"finding"`
+	Disposition      string                  `json:"disposition"`
+	Reason           string                  `json:"reason"`
+	ActorID          string                  `json:"actor_id"`
+	DecidedAt        string                  `json:"decided_at"`
+	FixSHA           string                  `json:"fix_sha"`
+	ProofNote        string                  `json:"proof_note"`
+	FixedAt          string                  `json:"fixed_at"`
 }
 type ReviewAdjudication struct {
 	EvidenceID   string                  `json:"evidence_id"`
@@ -131,6 +150,26 @@ type ReviewFixRequest struct {
 	FixSHA           string `json:"fix_sha"`
 	ProofNote        string `json:"proof_note"`
 }
+type ReviewFixCorrectionRequest struct {
+	ExpectedRevision int64  `json:"expected_revision"`
+	Finding          int64  `json:"finding"`
+	ExpectedSHA      string `json:"expected_sha"`
+	Reason           string `json:"reason"`
+}
+type ReviewOperationalFixRequest struct {
+	ExpectedRevision int64  `json:"expected_revision"`
+	Finding          int64  `json:"finding"`
+	ExpectedDigest   string `json:"expected_digest"`
+	ProofNote        string `json:"proof_note"`
+}
+
+func ValidateReviewOperationalFixRequest(r ReviewOperationalFixRequest) error {
+	if !validControlRevision(r.ExpectedRevision) || r.Finding < 0 || r.Finding >= 100 || r.ExpectedDigest != "" && !controlHex(r.ExpectedDigest, 64) || !controlText(r.ProofNote, 2048, true) {
+		return mutationValidation()
+	}
+	return nil
+}
+
 type ReviewFinalizeRequest struct {
 	ExpectedRevision int64 `json:"expected_revision"`
 }
@@ -159,7 +198,21 @@ func ValidateReviewDecisionRequest(r ReviewDecisionRequest) error {
 	return nil
 }
 func ValidateReviewFixRequest(r ReviewFixRequest) error {
-	if !validControlRevision(r.ExpectedRevision) || r.Finding < 0 || r.Finding >= 100 || r.ExpectedSHA != "" && !controlHex(r.ExpectedSHA, 40) || !controlHex(r.FixSHA, 40) || !controlText(r.ProofNote, 2048, true) {
+	if err := reviewFixSHAValidation("", r.ExpectedSHA, r.FixSHA); err != nil {
+		return err
+	}
+	if !validControlRevision(r.ExpectedRevision) || r.Finding < 0 || r.Finding >= 100 || !controlText(r.ProofNote, 2048, true) {
+		return mutationValidation()
+	}
+	return nil
+}
+func ValidateReviewFixCorrectionRequest(r ReviewFixCorrectionRequest) error {
+	if !controlHex(r.ExpectedSHA, 40) {
+		err := fail("validation_failed", "expected_sha must be exactly 40 lowercase hexadecimal characters.", "Use the finding's full currently recorded fix SHA, not the PR head. No request was sent.", 400)
+		err.Details = map[string]string{"field": "expected_sha", "format": "exactly 40 lowercase hexadecimal characters"}
+		return err
+	}
+	if !validControlRevision(r.ExpectedRevision) || r.Finding < 0 || r.Finding >= 100 || !controlText(r.Reason, 2048, true) {
 		return mutationValidation()
 	}
 	return nil
@@ -214,6 +267,11 @@ func (c *Client) ReviewEvidence(ctx context.Context, id string) (ReviewEvidence,
 	if err := c.requestBounded(ctx, http.MethodGet, c.projectPath("reviews", "evidence", id), nil, true, "", nil, http.StatusOK, false, &value, 4<<20, decodeReviewResponse); err != nil {
 		return ReviewEvidence{}, err
 	}
+	if recovery := value.Recovery; recovery != nil {
+		if value.Channel != "cli" || !controlHex(recovery.PriorFingerprint, 64) || !controlTime(recovery.RecoveredAt) || recovery.Reason != "cli_capture_reparsed" {
+			return ReviewEvidence{}, invalidResponse()
+		}
+	}
 	r := value.Capture
 	captureLimit := int64(24 << 20)
 	if value.Channel == "hosted" {
@@ -245,7 +303,7 @@ func (c *Client) ReviewEvidence(ctx context.Context, id string) (ReviewEvidence,
 		if value.Channel == "cli" && f.Source != nil {
 			return ReviewEvidence{}, invalidResponse()
 		}
-		if f.Finding != int64(i) || !controlText(f.Title, 500, true) || !controlText(f.Detail, 16<<10, false) || !oneReviewOf(f.Severity, "info", "low", "medium", "high", "critical", "unknown") || f.Path != "" && !controlPath(f.Path) || f.StartLine < 0 || f.EndLine < 0 || f.StartLine != 0 && f.EndLine != 0 && f.EndLine < f.StartLine {
+		if f.Finding != int64(i) || !controlText(f.Title, reviewprovider.MaxFindingTitleBytes, true) || !controlText(f.Detail, reviewprovider.MaxFindingDetailBytes, false) || !oneReviewOf(f.Severity, "info", "low", "medium", "high", "critical", "unknown") || f.Path != "" && !controlPath(f.Path) || f.StartLine < 0 || f.EndLine < 0 || f.StartLine != 0 && f.EndLine != 0 && f.EndLine < f.StartLine {
 			return ReviewEvidence{}, invalidResponse()
 		}
 	}
@@ -271,11 +329,13 @@ func validHostedControlCapture(capture ReviewEvidenceCapture, anchor ReviewAncho
 		return updated.After(started) && !updated.After(finished)
 	}
 	if submitted := hosted.SubmittedReview; submitted != nil {
-		if hosted.PublicationID != "" || hosted.ProviderAttemptID != "" || len(hosted.ReviewIDs) != 1 || len(capture.Findings) == 0 || !controlUUID(submitted.ProviderRunID) || submitted.AcknowledgementCommentID <= 0 || submitted.AcknowledgementCommentID == hosted.TriggerCommentID {
+		if hosted.PublicationID != "" || hosted.ProviderAttemptID != "" || len(hosted.ReviewIDs) < 1 || len(hosted.ReviewIDs) > 2 || len(capture.Findings) == 0 || !controlUUID(submitted.ProviderRunID) || submitted.AcknowledgementCommentID <= 0 || submitted.AcknowledgementCommentID == hosted.TriggerCommentID {
 			return false
 		}
-	} else if !controlUUID(hosted.PublicationID) || !controlUUID(hosted.ProviderAttemptID) || len(hosted.ReviewIDs) < 1 || len(hosted.ReviewIDs) > 200 {
-		return false
+	} else {
+		if !controlUUID(hosted.PublicationID) || !controlUUID(hosted.ProviderAttemptID) || len(hosted.ReviewIDs) < 1 || len(hosted.ReviewIDs) > 200 {
+			return false
+		}
 	}
 	reviews := make(map[int64]bool, len(hosted.ReviewIDs))
 	for _, id := range hosted.ReviewIDs {
@@ -285,14 +345,28 @@ func validHostedControlCapture(capture ReviewEvidenceCapture, anchor ReviewAncho
 		reviews[id] = true
 	}
 	fingerprints := make(map[string]bool, len(capture.Findings))
-	// Provenance labels may grow. Review/comment identity and location shape
-	// remain required, independently of that bounded display label.
+	split := hosted.SubmittedReview != nil && len(hosted.ReviewIDs) == 2
+	var firstInline, firstOutside, latestOutside bool
+	// Provenance labels may grow. The review/comment-bound source identity
+	// and location shape remain required, independent of the display label.
 	for _, finding := range capture.Findings {
 		source := finding.Source
 		if source == nil || !controlHex(source.Fingerprint, 24) || fingerprints[source.Fingerprint] || !reviews[source.ReviewID] || !validExecutionIdentifier(source.Kind) || !oneReviewOf(source.Side, "", "LEFT", "RIGHT") || finding.Path == "" {
 			return false
 		}
 		fingerprints[source.Fingerprint] = true
+		if split {
+			switch {
+			case source.Kind == "inline" && source.ReviewID == hosted.ReviewIDs[0]:
+				firstInline = true
+			case source.Kind == "outside_diff" && source.ReviewID == hosted.ReviewIDs[0]:
+				firstOutside = true
+			case source.Kind == "outside_diff" && source.ReviewID == hosted.ReviewIDs[1]:
+				latestOutside = true
+			default:
+				return false
+			}
+		}
 		if source.Kind == "inline" {
 			if source.CommentID <= 0 || source.SourceKey != "hosted-comment:"+strconv.FormatInt(source.CommentID, 10)+":"+source.Fingerprint {
 				return false
@@ -301,7 +375,7 @@ func validHostedControlCapture(capture ReviewEvidenceCapture, anchor ReviewAncho
 			return false
 		}
 	}
-	return true
+	return !split || firstInline && firstOutside && latestOutside
 }
 
 func (c *Client) ReviewAdjudication(ctx context.Context, id string) (ReviewAdjudication, error) {
@@ -330,6 +404,9 @@ func (c *Client) ReviewAdjudication(ctx context.Context, id string) (ReviewAdjud
 				return ReviewAdjudication{}, invalidResponse()
 			}
 		} else if value.Revision == 0 || !controlText(f.Reason, 2048, true) || !validID(f.ActorID) || !controlTime(f.DecidedAt) {
+			return ReviewAdjudication{}, invalidResponse()
+		}
+		if f.OperationalProof != nil && (f.Disposition != "accepted" || f.FixSHA != "" || f.ProofNote != "" || f.FixedAt != "" || !validReviewOperationalProof(f.OperationalProof)) {
 			return ReviewAdjudication{}, invalidResponse()
 		}
 		if f.FixSHA == "" {
@@ -386,6 +463,19 @@ func (c *Client) RecordReviewFix(ctx context.Context, key, id string, request Re
 	}
 	return c.reviewControl(ctx, key, id, "fixes", "fix_recorded", request.ExpectedRevision, request)
 }
+func (c *Client) CorrectReviewFindingFix(ctx context.Context, key, id string, request ReviewFixCorrectionRequest) (ReviewControlReceipt, error) {
+	if err := ValidateReviewFixCorrectionRequest(request); err != nil {
+		return ReviewControlReceipt{}, err
+	}
+	return c.reviewControl(ctx, key, id, "corrections", "adjudication_corrected", request.ExpectedRevision, request)
+}
+func (c *Client) RecordReviewOperationalFix(ctx context.Context, key, id string, request ReviewOperationalFixRequest) (ReviewControlReceipt, error) {
+	if err := ValidateReviewOperationalFixRequest(request); err != nil {
+		return ReviewControlReceipt{}, err
+	}
+	return c.reviewControl(ctx, key, id, "operational-fixes", "operational_fix_recorded", request.ExpectedRevision, request)
+}
+
 func (c *Client) FinalizeReviewSource(ctx context.Context, key, id string, request ReviewFinalizeRequest) (ReviewControlReceipt, error) {
 	if err := ValidateReviewFinalizeRequest(request); err != nil {
 		return ReviewControlReceipt{}, err
@@ -400,7 +490,9 @@ func (c *Client) reviewControl(ctx context.Context, key, id, suffix, state strin
 	if err := c.mutate(ctx, http.MethodPost, c.projectPath("reviews", "evidence", id, suffix), key, request, http.StatusOK, &result); err != nil {
 		return ReviewControlReceipt{}, err
 	}
-	if result.ID != id || result.State != state || result.Revision != expected+1 {
+	validRevision := result.Revision == expected+1 ||
+		suffix == "finalization" && expected > 0 && result.Revision == expected
+	if result.ID != id || result.State != state || !validRevision {
 		return ReviewControlReceipt{}, unknownMutation("invalid_response", "The service returned an invalid review receipt; its outcome is unknown.", http.StatusOK)
 	}
 	return result, nil

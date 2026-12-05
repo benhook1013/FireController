@@ -75,6 +75,7 @@ func TestGitHubBodyReadLoopbackFailuresRemainTransportFailures(t *testing.T) {
 				defer server.Close()
 				defer close(release)
 				g := testGitHub(server, "PRIVATE_TOKEN")
+				g.SetQuotaTelemetry(NewGitHubQuota())
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				switch mode {
@@ -99,6 +100,21 @@ func TestGitHubBodyReadLoopbackFailuresRemainTransportFailures(t *testing.T) {
 					status = http.StatusRequestTimeout
 				}
 				assertGitHubBodyReadDiagnostic(t, err, "provider_unavailable", status, method == http.MethodPost, server.URL)
+				if method == http.MethodGet {
+					got := g.quota.completions[githubCompletionKey{"other", "other"}]
+					if got.Completed != 1 || got.ReadFailed != 1 || mode != "caller-cancellation" && got.BodyFailed != 1 {
+						t.Fatal("body failure lost from completion telemetry", got)
+					}
+					if (status == http.StatusRequestTimeout) != (got.TimedOut == 1) || (mode == "caller-cancellation") != (got.Canceled == 1) {
+						t.Fatal("timeout/cancellation completion identity lost", mode, got)
+					}
+				}
+				if method == http.MethodGet {
+					got := g.quota.completions[githubCompletionKey{"other", "other"}]
+					if (got.CallerDeadline == 1) != (mode == "caller-deadline") || (got.RequestDeadline == 1) != (mode == "client-timeout") || got.TransportTimeout != 0 {
+						t.Fatal("deadline origin lost", mode, got)
+					}
+				}
 				if calls.Load() != 1 {
 					t.Fatal("failed body read retried the request", calls.Load())
 				}
@@ -108,8 +124,15 @@ func TestGitHubBodyReadLoopbackFailuresRemainTransportFailures(t *testing.T) {
 				if mode == "caller-cancellation" && !errors.Is(err, context.Canceled) || mode == "caller-deadline" && !errors.Is(err, context.DeadlineExceeded) {
 					t.Fatal("caller cancellation identity was lost", err)
 				}
-				if mode == "client-timeout" && (ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded)) {
-					t.Fatal("per-request timeout was mislabeled as caller deadline", err)
+				if mode == "client-timeout" {
+					var failure *Error
+					if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || !IsGitHubRequestDeadline(err) ||
+						!errors.As(err, &failure) || failure.RetryableSourceRead() != (method == http.MethodGet) {
+						t.Fatal("individual deadline lost its local identity or existing preparation retry policy", err)
+					}
+				}
+				if GitHubBackoffEligible(err) != (mode == "truncated-body") {
+					t.Fatal("local interruption and transport failure used the wrong backoff policy", mode, err)
 				}
 			})
 		}
@@ -270,5 +293,64 @@ func TestGitHubBodyReadFailureCannotReplaceRetainedConditionalResponse(t *testin
 	}
 	if err := g.getJSON(t.Context(), "/PRIVATE_PATH", nil, &dst); err != nil || calls.Load() != 3 || dst.Value != "old" {
 		t.Fatal("explicit revalidation adopted failed body bytes", err)
+	}
+}
+
+func TestAutomaticGitHubReadBudgetStartsAtDispatch(t *testing.T) {
+	lifetime, shutdown := context.WithCancel(t.Context())
+	defer shutdown()
+	collection, stop := context.WithTimeout(lifetime, 300*time.Millisecond)
+	defer stop()
+	collection = WithGitHubDispatchBudget(collection, lifetime)
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		// The original lifecycle deadline would cancel this same request.
+		<-collection.Done()
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer server.Close()
+	g := testGitHub(server, "")
+	g.SetReadGate(func(context.Context) error {
+		time.Sleep(25 * time.Millisecond)
+		return nil
+	})
+	got, _, _, err := g.requestBytes(collection, http.MethodGet, "/repos/owner/repo", nil, nil)
+	if err != nil || string(got) != "{}" || collection.Err() != context.DeadlineExceeded {
+		t.Fatal("admitted request inherited a nearly exhausted collection deadline", string(got), err)
+	}
+	_, _, _, err = g.requestBytes(collection, http.MethodGet, "/repos/owner/repo", nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || GitHubBackoffEligible(err) || calls.Load() != 1 {
+		t.Fatal("expired collection admitted another call or triggered shared backoff", calls.Load(), err)
+	}
+}
+
+func TestAutomaticGitHubReadPreservesCancellation(t *testing.T) {
+	for _, mode := range []string{"shutdown", "collector_canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			lifetime, stop := context.WithCancel(t.Context())
+			defer stop()
+			collection, cancel := context.WithTimeout(lifetime, time.Minute)
+			defer cancel()
+			collection = WithGitHubDispatchBudget(collection, lifetime)
+			server := httptest.NewServer(http.NotFoundHandler())
+			defer server.Close()
+			g := testGitHub(server, "")
+			// Await cancellation in the transport rather than racing a
+			// successful empty response from the test server.
+			g.httpClient.Transport = ciRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if mode == "shutdown" {
+					stop()
+				} else {
+					cancel()
+				}
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})
+			_, _, _, err := g.requestBytes(collection, http.MethodGet, "/repos/owner/repo", nil, nil)
+			if !errors.Is(err, context.Canceled) || GitHubBackoffEligible(err) {
+				t.Fatal("shutdown or explicit cancellation did not stop the read locally", err)
+			}
+		})
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 const executionOperationID = "review_operation_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -40,9 +42,87 @@ func sampleReviewOperation() client.ReviewOperation {
 	return client.ReviewOperation{ID: executionOperationID, ProjectID: "project-one", ActorID: "principal_one", WorkerID: "other_worker", ConfigurationRevision: 1, PolicyRevision: 1, CapabilityFingerprint: strings.Repeat("a", 64), PullNumber: 2, Channel: "cli", HeadSHA: strings.Repeat("a", 40), State: "queued", Revision: 1, CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-01T00:00:00Z"}
 }
 
+func TestReviewExecutionOutOfOrderWireAndTerminalIntent(t *testing.T) {
+	testReviewBypassWireAndTerminalIntent(t, "allow_out_of_order")
+}
+
+func TestReviewExecutionFileLimitOverrideWireAndTerminalIntent(t *testing.T) {
+	testReviewBypassWireAndTerminalIntent(t, "override_file_limit")
+}
+
+func setReviewBypass(request *client.ReviewRequest, wire string, value bool) {
+	if wire == "override_file_limit" {
+		request.OverrideFileLimit = value
+	} else {
+		request.AllowOutOfOrder = value
+	}
+}
+
+func testReviewBypassWireAndTerminalIntent(t *testing.T, wire string) {
+	for _, requested := range []bool{false, true} {
+		for _, returned := range []bool{false, true} {
+			for _, channel := range []string{"cli", "hosted"} {
+				name := channel + "/default"
+				if requested {
+					name = channel + "/explicit"
+				}
+				if returned != requested {
+					name += "/mismatch"
+				}
+				t.Run(name, func(t *testing.T) {
+					request := client.ReviewRequest{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: channel, HeadSHA: strings.Repeat("a", 40)}
+					setReviewBypass(&request, wire, requested)
+					want := `{"expected_configuration_revision":1,"pull_number":2,"channel":"` + channel + `","head_sha":"` + request.HeadSHA + `"`
+					if requested {
+						want += `,"` + wire + `":true`
+					}
+					want += `}`
+					operation := sampleReviewOperation()
+					operation.WorkerID, operation.State, operation.Channel = "worker-one", "held", channel
+					if wire == "override_file_limit" {
+						operation.OverrideFileLimit = returned
+					} else {
+						operation.AllowOutOfOrder = returned
+					}
+					var posts atomic.Int64
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.URL.Path == "/api/v1/instance" {
+							handshake(w)
+							return
+						}
+						posts.Add(1)
+						body, err := io.ReadAll(r.Body)
+						if err != nil || string(body) != want || r.Method != "POST" || r.URL.Path != "/api/v1/projects/project-one/reviews/requests" || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer "+testToken || r.Header.Get("X-FC-Worker") != "worker-one" || r.Header.Get("X-FC-Instance") != "instance-one" || r.Header.Get("Idempotency-Key") != "same-intent" || r.Header.Get("Prefer") != "wait=2" {
+							t.Error("request bytes, binding or retained action changed", err, string(body))
+						}
+						write(w, http.StatusOK, operation)
+					}))
+					defer server.Close()
+					c := newClient(t, server)
+					got, err := c.RequestReview(t.Context(), "same-intent", request, 2)
+					if posts.Load() != 1 {
+						t.Fatal("request was retried")
+					}
+					if requested != returned {
+						var failure *client.Error
+						if !errors.As(err, &failure) || failure.Code != "invalid_response" || !failure.OutcomeUnknown {
+							t.Fatal("different retained bypass intent accepted", got, err)
+						}
+					} else if err != nil || got.Operation == nil || *got.Operation != operation {
+						t.Fatal("matching terminal intent lost", got, err)
+					}
+				})
+			}
+		}
+	}
+}
+
 func executionFixture(t *testing.T) (*mutationFixture, *reviewexec.Engine) {
 	t.Helper()
 	f := newMutationFixture(t)
+	if err := reviews.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
 	if err := reviewexec.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +135,7 @@ func executionFixture(t *testing.T) (*mutationFixture, *reviewexec.Engine) {
 	e.Register(mux)
 	f.handler = mux
 	base := "/api/v1/projects/" + f.project + "/reviews"
-	f.call(t, "POST", base+"/policy", f.admin, f.sender, map[string]any{"expected_revision": 0, "required_channels": []string{"cli", "hosted"}, "paused_channels": []string{}, "max_review_files": 0})
+	f.call(t, "POST", base+"/policy", f.admin, f.sender, map[string]any{"expected_revision": 0, "required_channels": []string{"cli", "hosted"}, "max_review_files": 0})
 	f.call(t, "POST", base+"/execution/configuration", f.admin, f.sender, map[string]any{"expected_revision": 0, "capability_id": "synthetic-cli", "mode": "independent", "queue": []int64{2, 4}, "channels": []string{"cli"}, "paused": false})
 	return f, e
 }
@@ -107,7 +187,7 @@ func TestReviewExecutionPublicAPIRequestReplayAndLostCommittedResponse(t *testin
 	if err != nil || configuration.ProjectID != f.project || configuration.Revision != 1 || configuration.CapabilityID != "synthetic-cli" || configuration.Paused || executionCounts(t, f) != before {
 		t.Fatal("stored configuration read changed facts", configuration, err)
 	}
-	request := client.ReviewRequest{ExpectedConfigurationRevision: configuration.Revision, PullNumber: 2, Channel: "cli", HeadSHA: strings.Repeat("a", 40)}
+	request := client.ReviewRequest{ExpectedConfigurationRevision: configuration.Revision, PullNumber: 2, Channel: "cli", HeadSHA: strings.Repeat("a", 40), AllowOutOfOrder: true}
 	drop.Store(true)
 	_, err = queuedReviewRequest(t, c, t.Context(), "request-once", request)
 	var failure *client.Error
@@ -124,7 +204,7 @@ func TestReviewExecutionPublicAPIRequestReplayAndLostCommittedResponse(t *testin
 		t.Fatal("exact retry changed request effect", receipt, err)
 	}
 	operation, err := c.ReviewOperation(t.Context(), id)
-	if err != nil || operation.ID != id || operation.ProjectID != f.project || operation.WorkerID != f.sender || operation.PolicyRevision != 1 || operation.State != "queued" || executionCounts(t, f) != committed {
+	if err != nil || operation.ID != id || operation.ProjectID != f.project || operation.WorkerID != f.sender || operation.PolicyRevision != 1 || operation.State != "queued" || !operation.AllowOutOfOrder || executionCounts(t, f) != committed {
 		t.Fatal("operation read changed state or lost attribution", operation, err)
 	}
 	// Another worker in the same project may inspect this operation.
@@ -157,7 +237,7 @@ func TestReviewExecutionPublicAPIRequestReplayAndLostCommittedResponse(t *testin
 	f.call(t, "POST", "/api/v1/projects/"+f.project+"/reviews/execution/configuration", f.admin, f.sender, map[string]any{"expected_revision": 1, "capability_id": "synthetic-cli", "mode": "independent", "queue": []int64{2}, "channels": []string{"cli"}, "paused": false})
 	before = executionCounts(t, f)
 	_, err = queuedReviewRequest(t, c, t.Context(), "stale-new-key", request)
-	checkError(t, err, "review_conflict")
+	checkError(t, err, "review_configuration_revision_conflict")
 	if replay, err := queuedReviewRequest(t, c, t.Context(), "request-once", request); err != nil || replay != receipt {
 		t.Fatal("later configuration changed original request replay", replay, err)
 	}
@@ -167,6 +247,28 @@ func TestReviewExecutionPublicAPIRequestReplayAndLostCommittedResponse(t *testin
 }
 
 func TestReviewExecutionStrictConfigurationWire(t *testing.T) {
+	t.Run("large configured order", func(t *testing.T) {
+		expected := sampleExecutionConfiguration()
+		expected.Queue = make([]int64, 102)
+		for i := range expected.Queue {
+			expected.Queue[i] = int64(i + 1)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/instance" {
+				handshake(w)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(expected)
+		}))
+		defer srv.Close()
+		c := newClient(t, srv)
+		defer c.Close()
+		got, err := c.ReviewExecution(t.Context())
+		if err != nil || len(got.Queue) != 102 || got.Queue[101] != 102 {
+			t.Fatal("configuration lost the enrolled tail", got, err)
+		}
+	})
 	valid, _ := json.Marshal(sampleExecutionConfiguration())
 	for name, change := range map[string]func(string) string{
 		"foreign-project": func(s string) string {
@@ -236,7 +338,18 @@ func TestReviewExecutionStrictOperationWireAndLegacyFacts(t *testing.T) {
 		"bad-time": func(s string) string {
 			return strings.Replace(s, `"updated_at":"2026-01-01T00:00:00Z"`, `"updated_at":"now"`, 1)
 		},
-		"null-reason":    func(s string) string { return strings.Replace(s, `"reason":""`, `"reason":null`, 1) },
+		"null-reason":       func(s string) string { return strings.Replace(s, `"reason":""`, `"reason":null`, 1) },
+		"null-file-limit":   func(s string) string { return strings.TrimSuffix(s, "}") + `,"override_file_limit":null}` },
+		"string-file-limit": func(s string) string { return strings.TrimSuffix(s, "}") + `,"override_file_limit":"true"}` },
+		"duplicate-file-limit": func(s string) string {
+			return strings.TrimSuffix(s, "}") + `,"override_file_limit":true,"override_file_limit":false}`
+		},
+		"null-order":   func(s string) string { return strings.TrimSuffix(s, "}") + `,"allow_out_of_order":null}` },
+		"string-order": func(s string) string { return strings.TrimSuffix(s, "}") + `,"allow_out_of_order":"true"}` },
+		"number-order": func(s string) string { return strings.TrimSuffix(s, "}") + `,"allow_out_of_order":1}` },
+		"duplicate-order": func(s string) string {
+			return strings.TrimSuffix(s, "}") + `,"allow_out_of_order":true,"allow_out_of_order":false}`
+		},
 		"missing-reason": func(s string) string { return strings.Replace(s, `,"reason":""`, "", 1) },
 		"alias": func(s string) string {
 			return strings.Replace(s, `"state":"queued"`, `"state":"queued","State":"completed"`, 1)
@@ -277,6 +390,95 @@ func TestReviewExecutionStrictOperationWireAndLegacyFacts(t *testing.T) {
 	defer c.Close()
 	if got, err := c.ReviewOperation(t.Context(), executionOperationID); err != nil || got != legacy {
 		t.Fatal("retained unbound facts were rewritten or rejected", got, err)
+	}
+}
+
+func TestReviewOperationIntentProgressMatchesServerWire(t *testing.T) {
+	const rootID = "review_operation_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const nextID = "review_operation_cccccccccccccccccccccccccccccccc"
+	const createdAt = "2026-01-01T00:00:00Z"
+	const notBefore = "2026-01-02T00:00:00Z"
+	for _, tt := range []struct {
+		name     string
+		terminal bool
+		intent   *reviewexec.IntentProgress
+	}{
+		{name: "legacy"},
+		{name: "original predecessor", terminal: true, intent: &reviewexec.IntentProgress{RootOperationID: executionOperationID, SuccessorID: nextID, CreatedAt: createdAt, Generation: 1}},
+		{name: "rebound completion", intent: &reviewexec.IntentProgress{RootOperationID: rootID, PredecessorID: rootID, CreatedAt: createdAt, NotBefore: notBefore, Generation: 2}},
+		{name: "middle predecessor", terminal: true, intent: &reviewexec.IntentProgress{RootOperationID: rootID, PredecessorID: rootID, SuccessorID: nextID, CreatedAt: createdAt, NotBefore: notBefore, Generation: 2}},
+		{name: "last permitted generation", intent: &reviewexec.IntentProgress{RootOperationID: rootID, PredecessorID: nextID, CreatedAt: createdAt, Generation: 1001}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			value := reviewexec.Operation{ID: executionOperationID, ProjectID: "project-one", ActorID: "principal_one", WorkerID: "other_worker", ConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: strings.Repeat("a", 40), State: "completed", Revision: 5, CreatedAt: createdAt, UpdatedAt: notBefore, Intent: tt.intent}
+			if tt.terminal {
+				value.State, value.Reason = "cancelled", "source_superseded"
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/instance" {
+					handshake(w)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(value)
+			}))
+			defer srv.Close()
+			c := newClient(t, srv)
+			defer c.Close()
+			got, err := c.ReviewOperation(t.Context(), executionOperationID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := json.Marshal(tt.intent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			actual, err := json.Marshal(client.AgentReviewOperation(got).Intent)
+			if err != nil || string(actual) != string(want) {
+				t.Fatalf("got intent %s, want %s (%v)", actual, want, err)
+			}
+		})
+	}
+}
+
+func TestReviewOperationIntentProgressRejectsInvalidWire(t *testing.T) {
+	const rootID = "review_operation_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	base, err := json.Marshal(sampleReviewOperation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := `{"root_operation_id":"` + rootID + `","predecessor_operation_id":"` + rootID + `","created_at":"2026-01-01T00:00:00Z","generation":2}`
+	for name, intent := range map[string]string{
+		"null":                      `null`,
+		"missing generation":        strings.Replace(valid, `,"generation":2`, "", 1),
+		"over generation bound":     strings.Replace(valid, `"generation":2`, `"generation":1002`, 1),
+		"fractional generation":     strings.Replace(valid, `"generation":2`, `"generation":1.5`, 1),
+		"root is current operation": strings.Replace(valid, rootID, executionOperationID, 1),
+		"missing predecessor":       strings.Replace(valid, `,"predecessor_operation_id":"`+rootID+`"`, "", 1),
+		"malformed time":            strings.Replace(valid, "2026-01-01T00:00:00Z", "now", 1),
+		"malformed wait floor":      strings.TrimSuffix(valid, "}") + `,"not_before":"now"}`,
+		"unexpected successor":      strings.TrimSuffix(valid, "}") + `,"successor_operation_id":"review_operation_cccccccccccccccccccccccccccccccc"}`,
+		"unexpected field":          strings.TrimSuffix(valid, "}") + `,"extra":true}`,
+		"private field value":       strings.Replace(valid, "2026-01-01T00:00:00Z", testToken, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/instance" {
+					handshake(w)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(strings.TrimSuffix(string(base), "}") + `,"intent":` + intent + "}"))
+			}))
+			defer srv.Close()
+			c := newClient(t, srv)
+			defer c.Close()
+			_, err := c.ReviewOperation(t.Context(), executionOperationID)
+			checkError(t, err, "invalid_response")
+			if strings.Contains(err.Error(), testToken) {
+				t.Fatal("private field value was exposed")
+			}
+		})
 	}
 }
 

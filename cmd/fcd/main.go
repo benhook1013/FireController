@@ -12,22 +12,33 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/backup"
+	"github.com/benhook1013/FireController/internal/backuphealth"
+	"github.com/benhook1013/FireController/internal/coordimport"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/githubhook"
+	"github.com/benhook1013/FireController/internal/historycollect"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/instancehealth"
 	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/benhook1013/FireController/internal/mcpadapter"
+	"github.com/benhook1013/FireController/internal/oauth"
+	"github.com/benhook1013/FireController/internal/opvars"
 	"github.com/benhook1013/FireController/internal/presentation"
 	"github.com/benhook1013/FireController/internal/projectmap"
 	"github.com/benhook1013/FireController/internal/publicsite"
+	"github.com/benhook1013/FireController/internal/retention"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewruntime"
 	"github.com/benhook1013/FireController/internal/reviews"
 	"github.com/benhook1013/FireController/internal/server"
+	"github.com/benhook1013/FireController/internal/tracking"
 	"github.com/benhook1013/FireController/internal/webui"
 )
 
@@ -39,8 +50,11 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode int) {
 	stderr = &daemonDiagnosticWriter{writer: stderr}
-	if len(args) > 0 && (args[0] == "backup-push" || args[0] == "backup-fetch" || args[0] == "backup-offsite-status") {
+	if len(args) > 0 && (args[0] == "backup-installation-inspect" || args[0] == "backup-push-batch" || args[0] == "backup-push" || args[0] == "backup-fetch" || args[0] == "backup-offsite-status") {
 		return runOffsiteCommand(ctx, args[0], args[1:], stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "migrate" {
+		return runMigrateCommand(ctx, args[1:], stdout, stderr)
 	}
 	if len(args) > 0 && args[0] == "restore-resume-providers" {
 		return runProviderResumptionCommand(ctx, args[1:], stdout, stderr)
@@ -52,11 +66,40 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	flags.SetOutput(stderr)
 	dataDir := flags.String("data-dir", "", "private local data directory (required)")
 	listen := flags.String("listen", "127.0.0.1:8080", "loopback HTTP listen address")
+	var remoteMCP mcpadapter.RemoteConfig
+	flags.StringVar(&remoteMCP.Origin, "remote-mcp-origin", "", "canonical HTTPS origin; explicitly enables worker-bound Streamable HTTP at /mcp")
+	flags.Func("remote-mcp-allowed-origin", "additional permitted HTTPS Origin header (repeatable)", func(origin string) error {
+		remoteMCP.AllowedOrigins = append(remoteMCP.AllowedOrigins, origin)
+		return nil
+	})
 	tokenFile := flags.String("github-token-file", "", "optional private GitHub credential file")
+	githubWebhookSecretFile := flags.String("github-webhook-secret-file", "", "optional private GitHub webhook secret file; enables signed observation hints")
+	mergeGateConfigPath := flags.String("merge-gate-config", "", "optional private GitHub App configuration for the review merge gate")
+	historyEnabled := flags.Bool("history-collection", false, "enable explicitly requested GitHub history collection")
+	cliParallel := flags.Int("review-cli-parallel", 2, "most CLI reviews one provider account may run at once (1-16); the observed allowance can lower it")
+	queueSortingWrites := flags.Bool("queue-sorting-writes", false, "allow project sorting writes only after compatible backup and rollback readers are qualified")
+	cadenceShadow := flags.Bool("lifecycle-cadence-shadow", false, "enable bounded aggregate lifecycle diagnostics; does not change observation cadence")
+	batchMetadata := flags.Bool("lifecycle-metadata-batching", false, "pair naturally due source metadata reads; preserves polling cadence and CI authority")
+	batchCIWitnesses := flags.Bool("lifecycle-ci-batching", false, "batch same-phase CI witnesses for existing periodic cohorts; preserves polling cadence")
+	qualifyMetadataPair := flags.Bool("lifecycle-metadata-qualification", false, "one bounded natural-cohort metadata compatibility diagnostic per account; does not enable metadata batching")
+	qualifyCIBatching := flags.Bool("lifecycle-ci-batching-qualification", false, "one bounded natural-cohort compatibility diagnostic per account; does not enable batching")
 	reviewCatalog := flags.String("review-catalog", "", "optional private native CLI capability catalog")
 	backupDestination := flags.String("backup-destination", "", "explicit managed backup root")
 	backupInterval := flags.Duration("backup-interval", 0, "managed backup interval, 1m through 720h")
+	backupPhaseLease := flags.String("backup-phase-lease", "", "preprovisioned shared backup storage phase lease file")
+	backupMaxBytes := flags.Int64("backup-max-bytes", 0, "retained managed backup byte budget; default 5 GiB")
 	backupKeep := flags.Int("backup-keep", 0, "managed verified bundles to retain, 1 through 1000")
+	var backupHealthFiles server.BackupHealthFiles
+	flags.Var(&backupHealthFiles, "backup-offsite-health-file", "optional redacted offsite status file (repeatable, maximum eight)")
+	restoreProofFile := flags.String("restore-proof-health-file", "", "optional redacted restore-proof result file written by the host restore-proof unit")
+	healthPushFile := flags.String("health-push-url-file", "", "optional private file holding one https ntfy topic URL for critical instance health pushes")
+	retentionInterval := flags.Duration("retention-interval", retention.DefaultInterval, "database history maintenance interval; 0 disables maintenance")
+	retentionDryRun := flags.Bool("retention-dry-run", false, "report eligible database history without pruning or incremental reclamation")
+	retentionReviewHistory := flags.Duration("retention-review-history", retention.DefaultHistory, "review history horizon (default 720h)")
+	retentionJobHistory := flags.Duration("retention-job-history", retention.DefaultHistory, "job and note history horizon (default 720h)")
+	retentionReceipts := flags.Duration("retention-receipts", retention.DefaultHistory, "idempotency receipt horizon (default 720h)")
+	retentionDiagnostics := flags.Duration("retention-diagnostics", retention.DefaultDiagnostics, "review diagnostic history horizon (default 336h)")
+	retentionReviewInternals := flags.Duration("retention-review-internals", retention.DefaultReviewInternals, "how long raw review internals of a closed PR are kept after it closed and the review finished (default 2160h)")
 	backupTimeout := flags.Duration("backup-timeout", 0, "managed attempt deadline, default 5m and maximum 24h")
 	schemaMigrationTimeout := flags.String("schema-migration-timeout", core.DefaultSchemaMigrationTimeout.String(), "startup deadline per domain schema including backfill, positive and at most 24h (does not change live write deadlines)")
 	if err := flags.Parse(args); err != nil {
@@ -67,6 +110,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	}
 	if flags.NArg() != 0 || *dataDir == "" || !loopback(*listen) {
 		diagnostic(stderr, "configuration_invalid", "Provide --data-dir and a loopback --listen address.")
+		return 2
+	}
+	if err := remoteMCP.Validate(); err != nil {
+		diagnostic(stderr, "configuration_invalid", err.Error())
+		return 2
+	}
+	if *cliParallel < 1 || *cliParallel > 16 {
+		diagnostic(stderr, "configuration_invalid", "Use a --review-cli-parallel value from 1 through 16.")
+		return 2
+	}
+	retentionConfig := retention.Config{Interval: *retentionInterval, DryRun: *retentionDryRun, ReviewHistory: *retentionReviewHistory, JobHistory: *retentionJobHistory, Receipts: *retentionReceipts, Diagnostics: *retentionDiagnostics, ReviewInternals: *retentionReviewInternals, PhaseLease: *backupPhaseLease}
+	if err := retentionConfig.Validate(); err != nil {
+		diagnosticError(stderr, err)
 		return 2
 	}
 	migrationTimeout, parseErr := time.ParseDuration(*schemaMigrationTimeout)
@@ -82,11 +138,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	providedBackupFlags := map[string]bool{}
 	flags.Visit(func(f *flag.Flag) { providedBackupFlags[f.Name] = true })
 	hasSchedule := providedBackupFlags["backup-destination"] || providedBackupFlags["backup-interval"] || providedBackupFlags["backup-keep"]
-	if hasSchedule && (!providedBackupFlags["backup-destination"] || !providedBackupFlags["backup-interval"] || !providedBackupFlags["backup-keep"] || *backupDestination == "" || *backupInterval <= 0 || *backupKeep <= 0) || providedBackupFlags["backup-timeout"] && (!hasSchedule || *backupTimeout <= 0) {
-		diagnostic(stderr, "configuration_invalid", "Configure --backup-destination, --backup-interval and --backup-keep together; --backup-timeout requires a schedule and a positive duration.")
+	if providedBackupFlags["backup-phase-lease"] && (!hasSchedule || *backupPhaseLease == "") || hasSchedule && (!providedBackupFlags["backup-destination"] || !providedBackupFlags["backup-interval"] || !providedBackupFlags["backup-keep"] || *backupDestination == "" || *backupInterval <= 0 || *backupKeep <= 0) || providedBackupFlags["backup-timeout"] && (!hasSchedule || *backupTimeout <= 0) || providedBackupFlags["backup-max-bytes"] && (!hasSchedule || *backupMaxBytes <= 0) {
+		diagnostic(stderr, "configuration_invalid", "Configure --backup-destination, --backup-interval and --backup-keep together; --backup-timeout and --backup-max-bytes require a schedule and positive values.")
 		return 2
 	}
-	schedule, err := backup.ValidateScheduleConfig(*dataDir, backup.ScheduleConfig{Destination: *backupDestination, Interval: *backupInterval, Keep: *backupKeep, Timeout: *backupTimeout})
+	schedule, err := backup.ValidateScheduleConfig(*dataDir, backup.ScheduleConfig{PhaseLease: *backupPhaseLease, Destination: *backupDestination, Interval: *backupInterval, Keep: *backupKeep, Timeout: *backupTimeout, MaxBytes: *backupMaxBytes})
 	if err != nil {
 		diagnosticError(stderr, err)
 		return 2
@@ -123,10 +179,24 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 			return 3
 		}
 	}
+	var webhookSecret []byte
 	var catalog reviewruntime.Catalog
 	var resolver server.RepositoryResolver
+	var historyProvider historycollect.Provider
+	var historyFingerprint string
+	var mergeGate mergeGateConfig
 	if !recovery.ProvidersHeld {
+		webhookSecret, err = loadGitHubWebhookSecret(*githubWebhookSecretFile)
+		if err != nil {
+			diagnosticError(stderr, err)
+			return 3
+		}
 		catalog, err = reviewruntime.LoadCatalog(*reviewCatalog)
+		if err != nil {
+			diagnosticError(stderr, err)
+			return 3
+		}
+		mergeGate, err = loadMergeGateConfig(*mergeGateConfigPath, *dataDir)
 		if err != nil {
 			diagnosticError(stderr, err)
 			return 3
@@ -135,6 +205,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		if err != nil {
 			diagnosticError(stderr, err)
 			return 3
+		}
+		if *historyEnabled {
+			historyProvider, historyFingerprint, err = server.GitHubHistoryReader(*tokenFile)
+			if err != nil {
+				diagnosticError(stderr, err)
+				return 3
+			}
 		}
 	}
 	address := *listen
@@ -148,45 +225,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 			return 3
 		}
 	}
-	if err = jobs.EnsureSchema(ctx, store); err != nil {
-		diagnosticError(stderr, err)
-		return 3
-	}
-	if err = projectmap.EnsureSchema(ctx, store); err != nil {
-		diagnosticError(stderr, err)
-		return 3
-	}
-	if err = presentation.EnsureSchema(ctx, store); err != nil {
-		diagnosticError(stderr, err)
-		return 3
-	}
-	if err = inbox.EnsureSchema(ctx, store); err != nil {
-		diagnosticError(stderr, err)
-		return 3
-	}
-	if err = reviews.EnsureSchema(ctx, store); err != nil {
-		diagnosticError(stderr, err)
-		return 3
-	}
-	if err = reviews.EnsureActiveQueueProjectionSchema(ctx, store); err != nil {
-		diagnosticError(stderr, err)
-		return 3
-	}
-	if err = publicsite.EnsureSchema(ctx, store); err != nil {
-		diagnosticError(stderr, err)
-		return 3
-	}
-	for _, ensure := range []func(context.Context, *core.Store) error{reviewexec.EnsureSchema, reviewexec.EnsureEvidenceSchema, reviewexec.EnsureAdjudicationSchema, reviewexec.EnsurePolicySchema} {
-		if err = ensure(ctx, store); err != nil {
-			diagnosticError(stderr, err)
-			return 3
-		}
-	}
-	if err = backup.EnsureManagedSchema(ctx, store); err != nil {
-		diagnosticError(stderr, err)
-		return 3
-	}
-	if err = store.EnsureIncrementalVacuum(ctx); err != nil {
+	if err = ensureDaemonSchemas(ctx, store); err != nil {
 		diagnosticError(stderr, err)
 		return 3
 	}
@@ -197,12 +236,47 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	}
 	resultWaitLifetime, cancelOperationWaits := context.WithCancel(ctx)
 	defer cancelOperationWaits()
-	execution, drivers, err := buildReviewExecution(store, *dataDir, catalog, reviewexec.WithResultWaitLifetime(resultWaitLifetime))
+	execution, drivers, err := buildReviewExecution(store, *dataDir, catalog, reviewexec.WithResultWaitLifetime(resultWaitLifetime), reviewexec.WithQueueSortingWrites(*queueSortingWrites), reviewexec.WithCLIParallelLimit(*cliParallel))
 	if err != nil {
 		diagnosticError(stderr, err)
 		return 3
 	}
-	mux := newDaemonRoutes(ctx, store, execution, server.WithRepositoryResolver(resolver), server.WithBrowser(webui.Handler()))
+	collection, err := historycollect.New(store, historyProvider, historyFingerprint, historycollect.WithWaitLifetime(resultWaitLifetime))
+	if err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
+	var hook http.Handler
+	if len(webhookSecret) > 0 {
+		hook, err = githubhook.New(webhookSecret, execution.HintGitHub)
+		if err != nil {
+			diagnostic(stderr, "configuration_invalid", "The GitHub webhook configuration is invalid.")
+			return 3
+		}
+	}
+	var pusher *instancehealth.Pusher
+	if *healthPushFile != "" {
+		if pusher, err = instancehealth.LoadPusher(*healthPushFile); err != nil {
+			diagnostic(stderr, "configuration_invalid", "The --health-push-url-file must be an owner-private file holding one https URL.")
+			return 2
+		}
+	}
+	if *restoreProofFile != "" && backuphealth.ValidateFiles([]string{*restoreProofFile}) != nil {
+		diagnostic(stderr, "configuration_invalid", "The --restore-proof-health-file must be a clean absolute path.")
+		return 2
+	}
+	monitor := instancehealth.New(store, instancehealth.Config{DataDir: *dataDir, OffsiteFiles: backupHealthFiles, RestoreProofFile: *restoreProofFile, LocalBackup: backup.ReadHealthRecord, Pusher: pusher, Report: func(err error) { diagnosticError(stderr, err) }})
+	if err = monitor.Boot(ctx); err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
+	// Registered before the worker joins below, so it runs after all of them.
+	defer func() {
+		if err := monitor.CleanShutdown(ctx); err != nil {
+			diagnosticError(stderr, err)
+		}
+	}()
+	mux := newDaemonRoutes(ctx, store, execution, collection, hook, monitor, server.WithRepositoryResolver(resolver), server.WithBrowser(webui.Handler()), server.WithBackupHealthFiles(backupHealthFiles), server.WithBackupHealthReader(backup.ReadHealthRecord))
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(ctx, "tcp", address)
 	if err != nil {
@@ -214,10 +288,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		return 2
 	}
 	defer listener.Close()
+	if remoteMCP.Origin != "" {
+		handler, closeRemote, err := mcpadapter.NewRemoteHandler(ctx, store, remoteMCP, listener.Addr().String())
+		if err != nil {
+			diagnostic(stderr, "configuration_invalid", err.Error())
+			return 2
+		}
+		defer closeRemote()
+		mux.Handle("/mcp", handler)
+		oauth.New(store, remoteMCP.Origin).Register(mux)
+	}
 	reviewCtx, cancelReviews := context.WithCancel(ctx)
 	var reviewDone <-chan error
 	if !recovery.ProvidersHeld {
-		reviewDone, err = startReviewWorkers(reviewCtx, execution, drivers, stderr)
+		reviewDone, err = startReviewWorkers(reviewCtx, execution, drivers, stderr, reviewexec.LifecycleSyncOptions{WebhookHints: len(webhookSecret) > 0, CadenceShadow: *cadenceShadow, BatchMetadata: *batchMetadata, QualifyMetadataPair: *qualifyMetadataPair, BatchCIWitnesses: *batchCIWitnesses, QualifyCIBatching: *qualifyCIBatching})
 	}
 	defer func() {
 		cancelReviews()
@@ -230,7 +314,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 				diagnosticError(stderr, reviewErr)
 				exitCode = 3
 			}
-		case <-time.After(12 * time.Second):
+		case <-time.After(40 * time.Second):
 			diagnostic(stderr, "shutdown_failed", "Native review workers did not settle within the shutdown budget; inspect retained evidence before restarting.")
 			exitCode = 3
 		}
@@ -240,6 +324,71 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnosticError(stderr, err)
 		return 3
 	}
+	mergeGateDone := startMergeGate(reviewCtx, mergeGate, execution, drivers, stderr)
+	defer func() {
+		cancelReviews()
+		if mergeGateDone != nil {
+			select {
+			case <-mergeGateDone:
+			case <-time.After(12 * time.Second):
+				diagnostic(stderr, "shutdown_failed", "The GitHub merge gate did not settle within the shutdown budget.")
+				exitCode = 3
+			}
+		}
+	}()
+	var retentionDone <-chan struct{}
+	if !recovery.ProvidersHeld {
+		// Review capture files are removed with the database maintenance pass:
+		// superseded Hosted polls after 72 hours, and every Hosted and CLI capture
+		// of a finished review after 30 days. Findings and evidence rows stay.
+		var hostedCaptures *reviewruntime.HostedCaptureStore
+		capturesDir := filepath.Join(*dataDir, "hosted-review-captures")
+		if info, statErr := os.Lstat(capturesDir); statErr == nil && info.IsDir() {
+			if captures, captureErr := reviewruntime.NewHostedCaptureStore(capturesDir); captureErr == nil {
+				hostedCaptures = captures
+			}
+		}
+		retentionConfig.Captures = func(ctx context.Context, now time.Time) (int64, error) {
+			hosted, err := reviewruntime.PruneHostedCaptures(ctx, store, hostedCaptures, now)
+			if err != nil {
+				return hosted, err
+			}
+			cli, err := reviewruntime.PruneCLICaptures(ctx, store, *dataDir, now)
+			return hosted + cli, err
+		}
+		retentionConfig.Internals = func(ctx context.Context, cutoff time.Time, dryRun bool) (map[string]int64, error) {
+			counts, err := reviewexec.PruneReviewInternals(ctx, store, cutoff, dryRun)
+			if err != nil {
+				return counts, err
+			}
+			messages, err := inbox.PruneAcknowledgedConversations(ctx, store, cutoff, dryRun)
+			for table, n := range messages {
+				counts[table] += n
+			}
+			return counts, err
+		}
+		retentionDone = retention.Run(reviewCtx, store, retentionConfig, func(report retention.Report) {
+			_ = json.NewEncoder(stderr).Encode(struct {
+				Event        string `json:"event"`
+				FailurePhase string `json:"failure_phase,omitempty"`
+				FailureClass string `json:"failure_class,omitempty"`
+				retention.Report
+			}{Event: "retention_pass", FailurePhase: report.HistoryFailurePhase, FailureClass: report.HistoryFailureClass, Report: report})
+		}, func(err error) {
+			diagnostic(stderr, "retention_unavailable", "Database retention could not acquire the configured backup phase lease.")
+		})
+	}
+	defer func() {
+		cancelReviews()
+		if retentionDone != nil {
+			select {
+			case <-retentionDone:
+			case <-time.After(12 * time.Second):
+				diagnostic(stderr, "shutdown_failed", "Database retention did not settle within the shutdown budget.")
+				exitCode = 3
+			}
+		}
+	}()
 	backupDone := startBackupWorker(reviewCtx, backupManager, schedule.Destination != "", func(err error) { diagnosticError(stderr, err) })
 	defer func() {
 		cancelReviews()
@@ -248,10 +397,44 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 			exitCode = 3
 		}
 	}()
+	healthDone := monitor.Run(reviewCtx)
+	defer func() {
+		cancelReviews()
+		select {
+		case <-healthDone:
+		case <-time.After(12 * time.Second):
+			diagnostic(stderr, "shutdown_failed", "The instance health monitor did not settle within the shutdown budget.")
+			exitCode = 3
+		}
+	}()
+	var collectionDone <-chan error
+	if historyProvider != nil {
+		collectionDone, err = collection.Run(reviewCtx)
+		if err != nil {
+			diagnosticError(stderr, err)
+			return 3
+		}
+	}
+	defer func() {
+		cancelReviews()
+		if collectionDone == nil {
+			return
+		}
+		select {
+		case err := <-collectionDone:
+			if err != nil {
+				diagnosticError(stderr, err)
+				exitCode = 3
+			}
+		case <-time.After(12 * time.Second):
+			diagnostic(stderr, "shutdown_failed", "History collection did not settle within the shutdown budget.")
+			exitCode = 3
+		}
+	}()
 	// Ensure result collectors detach before the worker and HTTP shutdown waits
 	// on every exit path, while ordinary in-flight mutations keep draining.
 	defer cancelOperationWaits()
-	srv := newHTTPServer(ctx, mux)
+	srv := newHTTPServer(ctx, core.CompressJSON(mux))
 	_ = json.NewEncoder(stdout).Encode(map[string]string{"event": "listening", "address": listener.Addr().String(), "instance_id": store.InstanceID()})
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(listener) }()
@@ -294,12 +477,26 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 			diagnostic(stderr, "review_execution_stopped", "The native review supervisor stopped unexpectedly.")
 			return 3
 		}
+	case collectionErr := <-collectionDone:
+		cancelOperationWaits()
+		cancelReviews()
+		shutdownErr := shutdownHTTPServer(srv, 5*time.Second)
+		<-done
+		if collectionErr != nil {
+			diagnosticError(stderr, collectionErr)
+			return 3
+		}
+		if shutdownErr != nil || ctx.Err() == nil {
+			diagnostic(stderr, "history_collection_stopped", "The history collection worker stopped unexpectedly.")
+			return 3
+		}
 	}
 	return 0
 }
 
-// newDaemonRoutes composes the daemon's existing live routes and discovery index.
-func newDaemonRoutes(ctx context.Context, store *core.Store, execution *reviewexec.Engine, options ...server.Option) *apiroutes.Recorder {
+// newDaemonRoutes is the shared production composition, also exercised without
+// listeners, background workers, provider credentials or provider calls in tests.
+func newDaemonRoutes(ctx context.Context, store *core.Store, execution *reviewexec.Engine, collection *historycollect.Engine, hook http.Handler, monitor *instancehealth.Monitor, options ...server.Option) *apiroutes.Recorder {
 	mux := apiroutes.New()
 	server.Register(mux, store, options...)
 	apiroutes.RegisterIndex(mux, store)
@@ -307,11 +504,22 @@ func newDaemonRoutes(ctx context.Context, store *core.Store, execution *reviewex
 		return publicsite.RefreshForJob(ctx, tx, project, job, reviews.PublicSiteReviewFacts)
 	}))
 	projectmap.Register(mux, store)
+	tracking.Register(mux, store)
 	presentation.Register(mux, store)
+	opvars.Register(mux, store)
 	inbox.Register(mux, store)
+	coordimport.Register(mux, store)
+	instancehealth.Register(mux, store, monitor)
 	reviews.Register(mux, store, execution.ObservationHealth)
+	for _, path := range []string{"/about", "/privacy", "/backup-info.css"} {
+		mux.Handle(path, webui.BackupInfoHandler())
+	}
 	publicsite.New(store, reviews.PublicSiteReviewFacts).Register(mux, ctx)
 	execution.Register(mux)
+	if hook != nil {
+		apiroutes.Private(mux).Handle("POST /api/v1/hooks/github", hook)
+	}
+	collection.Register(mux)
 	server.RegisterMessageStream(mux, store, ctx)
 	server.RegisterProjectStream(mux, store, ctx)
 	return mux
@@ -357,8 +565,41 @@ func diagnostic(w io.Writer, code, message string) {
 func diagnosticError(w io.Writer, err error) {
 	var failure *core.Error
 	if errors.As(err, &failure) {
-		diagnostic(w, failure.Code, failure.Message)
+		if details := safePersistenceDetails(failure); len(details) != 0 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": failure.Code, "message": failure.Message, "details": details}})
+		} else {
+			diagnostic(w, failure.Code, failure.Message)
+		}
 	} else {
 		diagnostic(w, "internal_error", "The service could not be started.")
 	}
+}
+
+var persistenceOperationID = regexp.MustCompile(`^review_operation_[0-9a-f]{32}$`)
+var persistenceAttemptID = regexp.MustCompile(`^review_attempt_[0-9a-f]{32}$`)
+
+func safePersistenceDetails(failure *core.Error) map[string]string {
+	if failure.Code != "review_persistence_failed" {
+		return nil
+	}
+	details, ok := failure.Details.(map[string]string)
+	if !ok {
+		return nil
+	}
+	safe := make(map[string]string)
+	switch value := details["stage"]; value {
+	case "pending_read", "attempt_start", "configuration_read", "cooldown_schedule", "admission", "outcome_write":
+		safe["stage"] = value
+	}
+	switch value := details["cause"]; value {
+	case "other", "overloaded", "storage_unavailable", "review_conflict", "validation_failed", "not_found", "review_held", "review_projection_missing":
+		safe["cause"] = value
+	}
+	if value := details["operation_id"]; persistenceOperationID.MatchString(value) {
+		safe["operation_id"] = value
+	}
+	if value := details["attempt_id"]; persistenceAttemptID.MatchString(value) {
+		safe["attempt_id"] = value
+	}
+	return safe
 }

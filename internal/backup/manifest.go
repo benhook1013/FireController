@@ -42,7 +42,12 @@ type Summary struct {
 
 // These are finite first-slice safety bounds, not deployment capacity claims.
 const (
-	maxArtifacts           = 100000
+	maxArtifacts = 100000
+	// maxReviewRows bounds the evidence and observation rows one validation
+	// streams. They are database rows checked one at a time, not files, so they
+	// do not share the artifact bound (5 Dec 2026: 12.8k observations, growing
+	// ~2-3k a week, would have reached 100k around mid-2027).
+	maxReviewRows          = 5000000
 	maxManifestBytes       = 64 << 20
 	maxDatabaseBytes int64 = math.MaxInt64
 

@@ -66,13 +66,13 @@ func TestLifecycleWebhookCoalescesScopedHintsAndForcesFreshCI(t *testing.T) {
 	} {
 		hintLifecycle(t, f, hint)
 	}
-	if s.due[key] != initial || r.calls.Load() != 4 || r.ciCalls.Load() != 1 || !reflect.DeepEqual(before, lifecycleHintCounts(t, f)) {
+	if s.due[key] != initial || r.calls.Load() != 5 || r.ciCalls.Load() != 1 || !reflect.DeepEqual(before, lifecycleHintCounts(t, f)) {
 		t.Fatal("irrelevant hints changed scheduling, database or provider reads")
 	}
 	for range 20 {
 		hintLifecycle(t, f, githubhook.Hint{RepositoryID: 801, PullNumbers: []int64{2}, Metadata: true, HeadSHA: strings.Repeat("d", 40)})
 	}
-	if !reflect.DeepEqual(before, lifecycleHintCounts(t, f)) || r.calls.Load() != 4 {
+	if !reflect.DeepEqual(before, lifecycleHintCounts(t, f)) || r.calls.Load() != 5 {
 		t.Fatal("delivery itself wrote state or fetched provider facts")
 	}
 	target, err := f.e.claimLifecycle(t.Context(), readers, s)
@@ -190,7 +190,7 @@ func TestLifecycleWebhookKeepsCooldownAndRejectsUnavailableOrStaleCI(t *testing.
 	if err != nil || target == nil {
 		t.Fatal(target, err)
 	}
-	s.finish(*target, "open", "", false, false, &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 120})
+	s.finish(*target, "open", "", false, false, &reviewprovider.Error{Code: "provider_rate_limited", Status: 429, RetryAfterSeconds: 120})
 	hintLifecycle(t, f, hint)
 	clock.Add(5 * time.Second)
 	for _, lane := range []lifecycleLane{lifecycleMetadata, lifecycleEnrichment} {
@@ -229,11 +229,13 @@ func TestLifecycleWebhookKeepsCooldownAndRejectsUnavailableOrStaleCI(t *testing.
 	}
 	f.e.lifecycleRunning.Store(true)
 	delete(s.due, key)
-	for n := range 64 * 100 {
-		s.due[lifecycleKey{"bounded-other-project", int64(n + 1)}] = lifecycleDue{}
+	for n := range maxPendingWebhookTargets {
+		d := lifecycleDue{}
+		d.hints[lifecycleMetadata].wanted = 1
+		s.due[lifecycleKey{"bounded-other-project", int64(n + 1)}] = d
 	}
 	if err = f.e.HintGitHub(t.Context(), hint); !lifecycleHintOverloaded(err) {
-		t.Fatal("unbounded scheduling map accepted", err)
+		t.Fatal("unbounded outstanding webhook hints accepted", err)
 	}
 	if got := fmt.Sprint(err); strings.Contains(got, "PRIVATE") {
 		t.Fatal("scheduler error leaked private state")
@@ -278,6 +280,29 @@ func TestLifecycleWebhookFindsEnrolledPRAfterRetainedHistoryAndIgnoresRetirement
 	if len(s.due) != 1 || s.due[key].hints[lifecycleMetadata].wanted != 1 {
 		t.Fatal("history prefix hid enrolled PR or fanned out to history", len(s.due))
 	}
+	// A full periodic observation cache must still accept new pending hints.
+	for n := range maxPendingWebhookTargets {
+		s.due[lifecycleKey{attemptProject, int64(2000 + n)}] = lifecycleDue{}
+	}
+	due := s.due[key]
+	due.hints[lifecycleMetadata].done = 1
+	s.due[key] = due
+	hintLifecycle(t, f, hint)
+	if s.due[key].hints[lifecycleMetadata].wanted != 2 {
+		t.Fatal("periodic queue size blocked an unrelated webhook hint")
+	}
+	// Outstanding webhook work still has its own independent budget.
+	for n := range maxPendingWebhookTargets {
+		pending := lifecycleDue{}
+		pending.hints[lifecycleMetadata].wanted = 1
+		s.due[lifecycleKey{attemptProject, int64(2000 + n)}] = pending
+	}
+	due = s.due[key]
+	due.hints[lifecycleMetadata].done = 2
+	s.due[key] = due
+	if err := f.e.HintGitHub(t.Context(), hint); !lifecycleHintOverloaded(err) {
+		t.Fatal("outstanding hints exceeded their own work budget", err)
+	}
 	// Visibility retirement is independent from the still-enrolled config.
 	revision := int64(2)
 	w := f.request("POST", base+"/queue/edits", f.admin, "webhook-retire", encoded(reviews.QueueEditRequest{ExpectedRevision: &revision, RepositoryID: 801, Source: "synthetic-retirement", Queue: []reviews.QueuePullInput{}, Retired: []reviews.RetiredPull{{Number: 2, Reason: "defunct"}}}))
@@ -285,7 +310,7 @@ func TestLifecycleWebhookFindsEnrolledPRAfterRetainedHistoryAndIgnoresRetirement
 		t.Fatal("canonical retirement failed", w.Code, w.Body.String())
 	}
 	hintLifecycle(t, f, hint)
-	if s.due[key].hints[lifecycleMetadata].wanted != 1 {
+	if s.due[key].hints[lifecycleMetadata].wanted != 2 {
 		t.Fatal("retired PR accepted another hint")
 	}
 }

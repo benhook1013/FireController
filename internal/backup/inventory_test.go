@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/fixturestore"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/reviewexec"
@@ -87,7 +88,7 @@ func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
 	if err = jobs.EnsureSchema(t.Context(), store); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE worker_primary_job_history; DROP TABLE worker_primary_jobs; DROP TABLE job_updates; DROP TABLE job_checklists; DROP TABLE job_checklist_history; DROP TABLE job_checkpoints; UPDATE metadata SET value='1' WHERE key='schema:jobs'`); err != nil {
+	if _, err = store.DB().Exec(`DROP INDEX IF EXISTS jobs_project_worker_status_order; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE worker_wake_locations; DROP TABLE IF EXISTS job_blockers; DROP TABLE job_progress_history; DROP TABLE job_progress; DROP TABLE job_summary_history; DROP TABLE job_summaries; DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE worker_primary_job_history; DROP TABLE worker_primary_jobs; DROP TABLE job_updates; DROP TABLE job_checklists; DROP TABLE job_checklist_history; DROP TABLE job_checkpoints; UPDATE metadata SET value='1' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal(err)
 	}
 	created, err = Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
@@ -101,7 +102,7 @@ func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
 	if !reflect.DeepEqual(before, restoreTree(t, created.Path)) {
 		t.Fatal("old schema migrated during inspection")
 	}
-	for _, change := range []string{`PRAGMA user_version=7`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
+	for _, change := range []string{`PRAGMA user_version=8`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
 		t.Run(change, func(t *testing.T) {
 			fresh, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
 			if err != nil {
@@ -148,13 +149,43 @@ func TestInventoryManifestHashPathPrivacyAndCompletenessFailures(t *testing.T) {
 	}
 }
 func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *testing.T) {
-	for _, kind := range []string{"missing_cli", "changed_cli", "changed_ref_bytes", "changed_ref_hash", "hosted_index_disagrees", "foreign_key", "custom_trigger", "obsolete_canonical_trigger"} {
+	for _, kind := range []string{"missing_cli", "changed_cli", "changed_ref_bytes", "changed_ref_hash", "hosted_index_disagrees", "foreign_key", "custom_trigger", "obsolete_canonical_trigger", "released_unfinished_hosted", "released_recent_cli", "pruned_marker_overlaps"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newRestoreFixture(t)
 			cli, hosted := bundleNativeReferences(t, f)
-			_ = hosted
 			s := restoreBundle(t, f)
 			switch kind {
+			case "released_unfinished_hosted":
+				// A release may only drop a completed review's superseded poll.
+				mutateBundleSQL(t, s.Path, `INSERT INTO review_hosted_capture_releases(attempt_id,capture_sha256,released_at) SELECT attempt_id,capture_sha256,'2026-12-04T00:00:00Z' FROM review_hosted_observations`)
+				os.Remove(filepath.Join(s.Path, filepath.FromSlash(hosted)))
+				resealBundle(t, s.Path, func(m *Manifest) {
+					var keep []Artifact
+					for _, a := range m.Artifacts {
+						if a.Path != hosted {
+							keep = append(keep, a)
+						}
+					}
+					m.Artifacts = keep
+				})
+			case "pruned_marker_overlaps":
+				// A prune marker must cover only deleted observations.
+				mutateBundleSQL(t, s.Path, `UPDATE review_execution_attempts SET state='completed' WHERE id IN (SELECT attempt_id FROM review_hosted_observations)`)
+				mutateBundleSQL(t, s.Path, `INSERT INTO review_hosted_observation_prunes(attempt_id,pruned_through,pruned_at) SELECT attempt_id,1,'2026-12-04T00:00:00Z' FROM review_hosted_observations LIMIT 1`)
+				resealBundle(t, s.Path, func(*Manifest) {})
+			case "released_recent_cli":
+				// A CLI release is valid only 30 days after the attempt finished.
+				mutateBundleSQL(t, s.Path, `INSERT INTO review_cli_capture_releases(attempt_id,released_at) VALUES(?,'2000-01-01T00:00:00Z')`, strings.TrimSuffix(strings.TrimPrefix(cli, "review-captures/"), ".json"))
+				os.Remove(filepath.Join(s.Path, filepath.FromSlash(cli)))
+				resealBundle(t, s.Path, func(m *Manifest) {
+					var keep []Artifact
+					for _, a := range m.Artifacts {
+						if a.Path != cli {
+							keep = append(keep, a)
+						}
+					}
+					m.Artifacts = keep
+				})
 			case "missing_cli":
 				os.Remove(filepath.Join(s.Path, filepath.FromSlash(cli)))
 				resealBundle(t, s.Path, func(m *Manifest) {
@@ -199,6 +230,32 @@ func TestInventoryReferencesCannotBeResealedAroundMissingOrChangedRawBytes(t *te
 		})
 	}
 }
+func TestInventoryAcceptsAgedReleaseOfEveryFinishedHostedCapture(t *testing.T) {
+	f := newRestoreFixture(t)
+	cli, hosted := bundleNativeReferences(t, f)
+	s := restoreBundle(t, f)
+	// Past the retention period every capture of a finished attempt may go,
+	// including the latest observation and the one its evidence came from.
+	mutateBundleSQL(t, s.Path, `UPDATE review_execution_attempts SET state='failed' WHERE (id IN (SELECT attempt_id FROM review_execution_evidence) OR id IN (SELECT attempt_id FROM review_hosted_observations)) AND state NOT IN ('completed','failed','held','cancelled','rate_limited')`)
+	mutateBundleSQL(t, s.Path, `INSERT INTO review_hosted_capture_releases(attempt_id,capture_sha256,released_at) SELECT attempt_id,capture_sha256,'2099-01-01T00:00:00Z' FROM review_hosted_observations`)
+	mutateBundleSQL(t, s.Path, `INSERT INTO review_cli_capture_releases(attempt_id,released_at) VALUES(?,'2099-01-01T00:00:00Z')`, strings.TrimSuffix(strings.TrimPrefix(cli, "review-captures/"), ".json"))
+	for _, gone := range []string{hosted, cli} {
+		os.Remove(filepath.Join(s.Path, filepath.FromSlash(gone)))
+	}
+	resealBundle(t, s.Path, func(m *Manifest) {
+		var keep []Artifact
+		for _, a := range m.Artifacts {
+			if a.Path != hosted && a.Path != cli {
+				keep = append(keep, a)
+			}
+		}
+		m.Artifacts = keep
+	})
+	if _, err := Inspect(t.Context(), s.Path); err != nil {
+		t.Fatal("aged release of a finished attempt rejected", err)
+	}
+}
+
 func TestInventoryExcludesUnrecognizedNonregularEntries(t *testing.T) {
 	f := newRestoreFixture(t)
 	outside := filepath.Join(t.TempDir(), "unrelated-private-file")
@@ -597,26 +654,30 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 	for _, test := range cases {
 		t.Run(test.domain+"/"+string(rune('0'+test.version)), func(t *testing.T) {
 			source := filepath.Join(t.TempDir(), "source")
-			store, err := core.Open(t.Context(), source)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { store.Close() })
-			ensureReviews := reviews.EnsureSchema
+			var store *core.Store
+			var err error
 			if test.domain == "reviews" {
-				ensureReviews = func(ctx context.Context, store *core.Store) error {
-					return installLegacyReviewInventorySchema(ctx, store, test.version)
-				}
-			}
-			for _, ensure := range []func(context.Context, *core.Store) error{jobs.EnsureSchema, inbox.EnsureSchema, ensureReviews, reviewexec.EnsureSchema} {
-				if err = ensure(t.Context(), store); err != nil {
+				if store, err = core.Open(t.Context(), source); err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() { store.Close() })
+				ensureReviews := func(ctx context.Context, store *core.Store) error {
+					return installLegacyReviewInventorySchema(ctx, store, test.version)
+				}
+				for _, ensure := range []func(context.Context, *core.Store) error{jobs.EnsureSchema, inbox.EnsureSchema, ensureReviews, reviewexec.EnsureSchema} {
+					if err = ensure(t.Context(), store); err != nil {
+						t.Fatal(err)
+					}
+				}
+			} else {
+				// The same current schema as a fresh store with these ensures,
+				// built once per process and copied for this case.
+				store = fixturestore.Open(t, source, "backup-restore", jobs.EnsureSchema, inbox.EnsureSchema, reviews.EnsureSchema, reviewexec.EnsureSchema)
 			}
 			var statements []string
 			switch test.domain {
 			case "jobs":
-				statements = []string{`DROP INDEX IF EXISTS jobs_project_worker_status_order`, `DELETE FROM metadata WHERE key='schema:job_progress_retention'`, `DROP TABLE IF EXISTS job_blockers`, `DROP TABLE job_progress_history`, `DROP TABLE job_progress`, `DROP TABLE job_summary_history`, `DROP TABLE job_summaries`, `DROP TABLE note_revisions`, `DROP TABLE notes`}
+				statements = []string{`DROP INDEX IF EXISTS jobs_project_worker_status_order`, `DELETE FROM metadata WHERE key='schema:job_progress_retention'`, `DROP TABLE IF EXISTS worker_role_briefs`, `DROP TABLE worker_wake_locations`, `DROP TABLE IF EXISTS job_blockers`, `DROP TABLE job_progress_history`, `DROP TABLE job_progress`, `DROP TABLE job_summary_history`, `DROP TABLE job_summaries`, `DROP TABLE note_revisions`, `DROP TABLE notes`}
 				if test.version < 5 {
 					statements = append(statements, `DROP TABLE worker_pause_history`, `DROP TABLE worker_pause_state`)
 				}
@@ -630,7 +691,7 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 					statements = append(statements, `DROP TABLE job_checkpoints`)
 				}
 			case "review_execution":
-				statements = []string{`DROP TABLE review_hosted_continuations; DELETE FROM metadata WHERE key='schema:review_hosted_continuations'; DROP TABLE review_source_retries`, `DELETE FROM metadata WHERE key='schema:review_source_retries'`, `DROP TABLE review_operation_waits; DROP INDEX review_transitions_exhaustion_time; DROP INDEX review_transitions_exhaustion_attempt; DROP INDEX IF EXISTS review_operations_draft_probe; UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'`}
+				statements = []string{`DROP TABLE review_hosted_continuations; DELETE FROM metadata WHERE key='schema:review_hosted_continuations'; DROP TABLE review_source_retries`, `DELETE FROM metadata WHERE key='schema:review_source_retries'`, `DROP TABLE review_operation_waits; DROP INDEX review_transitions_exhaustion_time; DROP INDEX review_transitions_exhaustion_attempt; UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'`}
 				// All fixtures start empty. Rebuild from the pre-v9/pre-v10
 				// owning definitions: lowering metadata alone leaves the
 				// newer attempt and reservation uniqueness rules behind.
@@ -667,7 +728,7 @@ func TestInventoryCanonicalForeignKeysRemainSupportedAcrossOlderSchemas(t *testi
 					statements = append(statements, `ALTER TABLE review_operations DROP COLUMN capability_fingerprint`)
 				}
 			case "review_evidence":
-				statements = []string{`DROP TABLE review_cli_evidence_recovery; DROP TABLE review_activity_evidence`, `DROP INDEX review_evidence_hosted_publication`, `DROP INDEX review_evidence_hosted_run`, `DROP TABLE review_hosted_observations`}
+				statements = []string{`DROP TABLE review_cli_evidence_recovery; DROP TABLE review_activity_evidence`, `DROP INDEX review_evidence_hosted_publication`, `DROP INDEX review_evidence_hosted_run`, `DROP TABLE review_hosted_capture_releases; DELETE FROM metadata WHERE key='schema:review_hosted_capture_releases'`, `DROP TABLE review_hosted_observation_prunes; DELETE FROM metadata WHERE key='schema:review_hosted_observation_prunes'`, `DROP TABLE review_hosted_observations`}
 				if test.version == 1 {
 					statements = append(statements, `DROP INDEX review_evidence_operation`)
 				}
@@ -812,7 +873,7 @@ func backupCLIExhaustionArtifact(t *testing.T, f *restoreFixture) (string, []byt
 		Attempt:     reviewexec.Attempt{ID: attempt, OperationID: operation, ProjectID: f.project, Provider: "coderabbit", Account: "fixture-account", State: "preparing", Revision: 1},
 		Observation: reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: at, Remaining: 0, Limit: 5, FullCapacityInMS: 12000, RollingWindowMS: 3600000, ChangedFiles: 2},
 	}
-	store, err := reviewruntime.NewCLIExhaustionStore(filepath.Join(f.dir, "cli-exhaustion-captures"), f.dir)
+	store, err := reviewruntime.NewCLIExhaustionStore(filepath.Join(f.dir, "cli-exhaustion-captures"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -948,7 +1009,7 @@ func TestInventoryCLIExhaustionRestoredPreparingAttemptReplaysWithoutDriver(t *t
 	if _, err := engine.Configure(t.Context(), scope, "replay-config", reviewexec.Configuration{ExpectedRevision: &revision, CapabilityID: "replay-cap", Mode: "independent", Queue: []int64{2}, Channels: []string{"cli"}}); err != nil {
 		t.Fatal("configure", err)
 	}
-	if _, err := engine.ConfigurePolicy(t.Context(), scope, "replay-policy", reviewexec.PolicyConfiguration{ExpectedRevision: &revision, RequiredChannels: []string{"cli"}, PausedChannels: []string{}}); err != nil {
+	if _, err := engine.ConfigurePolicy(t.Context(), scope, "replay-policy", reviewexec.PolicyConfiguration{ExpectedRevision: &revision, RequiredChannels: []string{"cli"}}); err != nil {
 		t.Fatal("policy", err)
 	}
 	raw, err := engine.Enqueue(t.Context(), scope, "pre-sql-exhaustion", reviewexec.Request{ExpectedConfigurationRevision: 2, PullNumber: 2, Channel: "cli", HeadSHA: strings.Repeat("a", 40)})
@@ -970,7 +1031,7 @@ func TestInventoryCLIExhaustionRestoredPreparingAttemptReplaysWithoutDriver(t *t
 	at := time.Now().UTC().Format(time.RFC3339Nano)
 	anchor := reviewexec.Anchor{RepositoryID: 991, Repository: "synthetic/restore", PullNumber: 2, BaseRef: "main", CandidateSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), ParentSHA: strings.Repeat("b", 40), MergeBaseSHA: strings.Repeat("b", 40), PatchSHA256: strings.Repeat("c", 64), ObservedAt: at}
 	record := reviewexec.CLIExhaustionRecovery{Operation: execution.Operation, Attempt: attempt, Observation: reviewexec.CLIAllowanceObservation{Anchor: anchor, ObservedAt: at, Remaining: 0, Limit: 5, FullCapacityInMS: 12000, RollingWindowMS: 3600000, ChangedFiles: 2}}
-	source, err := reviewruntime.NewCLIExhaustionStore(filepath.Join(f.dir, "cli-exhaustion-captures"), f.dir)
+	source, err := reviewruntime.NewCLIExhaustionStore(filepath.Join(f.dir, "cli-exhaustion-captures"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1007,7 +1068,7 @@ func TestInventoryCLIExhaustionRestoredPreparingAttemptReplaysWithoutDriver(t *t
 	if err := StartupGuard(t.Context(), store); err != nil {
 		t.Fatal(err)
 	}
-	recovery, err := reviewruntime.NewCLIExhaustionStore(filepath.Join(destination, "cli-exhaustion-captures"), destination)
+	recovery, err := reviewruntime.NewCLIExhaustionStore(filepath.Join(destination, "cli-exhaustion-captures"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1184,7 +1245,7 @@ func TestJobsWorkerStatusIndexSignedLayoutAndPredecessor(t *testing.T) {
 		backupCode(t, err, "backup_invalid")
 	}
 
-	if _, err := f.store.DB().Exec(`DROP INDEX job_progress_history_retention; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP INDEX jobs_project_worker_status_order; UPDATE metadata SET value='9' WHERE key='schema:jobs'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP INDEX job_progress_history_retention; DELETE FROM metadata WHERE key='schema:job_progress_retention'; DROP TABLE IF EXISTS worker_role_briefs; DROP TABLE worker_wake_locations; DROP INDEX jobs_project_worker_status_order; UPDATE metadata SET value='9' WHERE key='schema:jobs'`); err != nil {
 		t.Fatal(err)
 	}
 	legacy := restoreBundle(t, f)

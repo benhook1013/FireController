@@ -13,10 +13,17 @@ import (
 
 func browserCoreSession(t *testing.T, s *Store) (string, *http.Cookie) {
 	t.Helper()
-	var writable bool
-	if err := s.DB().QueryRow(`SELECT can_write FROM grants WHERE credential_id='credential' AND project_id='project'`).Scan(&writable); err != nil || !writable {
-		t.Fatal("read-only browser fixture requires a writable underlying grant", err)
+	if _, err := s.DB().Exec(`UPDATE grants SET can_write=0 WHERE credential_id='credential'`); err != nil {
+		t.Fatal(err)
 	}
+	// Automatic creation pins the initial grant. Restore the writable
+	// credential before testing the cookie, so its restriction alone is
+	// enough to refuse writes and cannot be widened by a later grant.
+	defer func() {
+		if _, err := s.DB().Exec(`UPDATE grants SET can_write=1 WHERE credential_id='credential' AND project_id='project'`); err != nil {
+			t.Fatal(err)
+		}
+	}()
 	id := strings.Repeat("a", 32)
 	r := httptest.NewRequest("POST", "http://localhost/api/v1/projects/project/browser-session", nil)
 	r.SetPathValue("project_id", "project")

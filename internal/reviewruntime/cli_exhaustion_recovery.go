@@ -9,7 +9,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/strictjson"
@@ -19,51 +18,21 @@ const MaxCLIExhaustionArtifactBytes = 32 << 10
 
 // CLIExhaustionStore is independent of executables, credentials and worktrees.
 // The root is opened lazily: absence is ordinary missing recovery source.
-type CLIExhaustionStore struct{ root, boundary string }
+type CLIExhaustionStore struct{ root string }
 
-func NewCLIExhaustionStore(root, managedRoot string) (*CLIExhaustionStore, error) {
-	if root == "" || managedRoot == "" {
+func NewCLIExhaustionStore(root string) (*CLIExhaustionStore, error) {
+	if root == "" {
 		return nil, configurationError()
 	}
 	absolute, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
 	}
-	// Resolve the longest existing parent, retaining lazy creation of the rest.
-	// Resolving only the immediate parent misses symlinks above missing dirs.
-	parent := filepath.Dir(absolute)
-	missing := []string{filepath.Base(absolute)}
-	for {
-		resolved, resolveErr := filepath.EvalSymlinks(parent)
-		if resolveErr == nil {
-			absolute = resolved
-			for i := len(missing) - 1; i >= 0; i-- {
-				absolute = filepath.Join(absolute, missing[i])
-			}
-			break
-		}
-		if !errors.Is(resolveErr, os.ErrNotExist) || filepath.Dir(parent) == parent {
-			return nil, resolveErr
-		}
-		missing = append(missing, filepath.Base(parent))
-		parent = filepath.Dir(parent)
+	parent, err := filepath.EvalSymlinks(filepath.Dir(absolute))
+	if err == nil {
+		absolute = filepath.Join(parent, filepath.Base(absolute))
 	}
-	// The configured data directory is the stable custody boundary. Its own
-	// provisioning/durability belongs to the caller, not this artifact store.
-	boundary, err := filepath.EvalSymlinks(managedRoot)
-	if err != nil {
-		return nil, err
-	}
-	boundary, err = filepath.Abs(boundary)
-	if err != nil {
-		return nil, err
-	}
-	info, err := os.Stat(boundary)
-	relative, relErr := filepath.Rel(boundary, absolute)
-	if err != nil || !info.IsDir() || relErr != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-		return nil, configurationError()
-	}
-	return &CLIExhaustionStore{root: absolute, boundary: boundary}, nil
+	return &CLIExhaustionStore{root: absolute}, nil
 }
 
 type cliExhaustionEnvelope struct {
@@ -131,15 +100,7 @@ func (s *CLIExhaustionStore) LoadCLIExhaustion(ctx context.Context, id string) (
 	if err != nil {
 		return empty, false, err
 	}
-	if !privateRegular(info) || info.Size() > MaxCLIExhaustionArtifactBytes {
-		return empty, false, captureError("validation_failed")
-	}
-	if !captureMode(info, 0600) {
-		// Lost owner permissions are an unavailable source, not proof that
-		// this otherwise private regular artifact is malformed.
-		if info.Mode().Perm() & ^os.FileMode(0600) == 0 && info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) == 0 {
-			return empty, false, captureError("capture_unavailable")
-		}
+	if !privateRegular(info) || !captureMode(info, 0600) || info.Size() > MaxCLIExhaustionArtifactBytes {
 		return empty, false, captureError("validation_failed")
 	}
 	data, _, err := readPrivateFile(path, MaxCLIExhaustionArtifactBytes)
@@ -167,7 +128,7 @@ func (s *CLIExhaustionStore) Save(ctx context.Context, r reviewexec.CLIExhaustio
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if prepareCLIExhaustionDirectories(s.root, s.boundary, syncCaptureDirectory) != nil {
+	if captureDirectories(s.root, true) != nil {
 		return captureError("capture_unavailable")
 	}
 	final := filepath.Join(s.root, r.Attempt.ID+".json")
@@ -221,42 +182,4 @@ func (s *CLIExhaustionStore) Save(ctx context.Context, r reviewexec.CLIExhaustio
 		return err
 	}
 	return syncCaptureDirectory(s.root)
-}
-
-// prepareCLIExhaustionDirectories durably reconciles the recovery directory chain.
-func prepareCLIExhaustionDirectories(root, boundary string, syncParent func(string) error) error {
-	if root == "" || !filepath.IsAbs(root) || boundary == "" || !filepath.IsAbs(boundary) {
-		return errors.New("directory")
-	}
-	relative, err := filepath.Rel(boundary, root)
-	if err != nil || relative == "." || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-		return errors.New("directory")
-	}
-	info, err := os.Lstat(boundary)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("directory")
-	}
-	var chain []string
-	for path := root; path != boundary; path = filepath.Dir(path) {
-		chain = append(chain, path)
-	}
-	for i := len(chain) - 1; i >= 0; i-- {
-		path := chain[i]
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			if err = os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-				return err
-			}
-			info, err = os.Lstat(path)
-		}
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || i == 0 && !captureMode(info, 0700) {
-			return errors.New("directory")
-		}
-		// Reconcile every directory name on write, including existing ones:
-		// an earlier or concurrent creator may have failed its parent sync.
-		if err = syncParent(filepath.Dir(path)); err != nil {
-			return err
-		}
-	}
-	return nil
 }

@@ -371,8 +371,9 @@ func TestCIWatchWorkflowWarningAccountScope(t *testing.T) {
 		delay time.Duration
 	}{
 		{"local attempt limit", reviewprovider.ErrCIWorkflowAttemptLimit, "", 0},
-		{"incomplete provider inventory", &reviewprovider.Error{Code: "provider_inventory_incomplete"}, "provider_inventory_incomplete", 30 * time.Second},
-		{"unavailable provider", &reviewprovider.Error{Code: "provider_unavailable"}, "provider_unavailable", 30 * time.Second},
+		{"incomplete provider inventory", &reviewprovider.Error{Code: "provider_inventory_incomplete"}, "", 0},
+		{"local deadline", context.DeadlineExceeded, "", 0},
+		{"unavailable provider", &reviewprovider.Error{Code: "provider_unavailable", Status: 503}, "provider_unavailable", 30 * time.Second},
 		{"provider rate limit", &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 120, Status: 429}, "provider_rate_limited", 120 * time.Second},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -478,7 +479,7 @@ func TestCIWatchLocalAttemptLimitPreservesIndependentProviderBackoff(t *testing.
 			code, delay := "provider_rate_limited", 120*time.Second
 			if finalFailure {
 				code, delay = "provider_unavailable", 30*time.Second
-				s.readers["test-capability"] = &ciWatchFinalRepositoryFailureReader{ciWatchWorkflowReader: r, finalError: &reviewprovider.Error{Code: code}}
+				s.readers["test-capability"] = &ciWatchFinalRepositoryFailureReader{ciWatchWorkflowReader: r, finalError: &reviewprovider.Error{Code: code, Status: 503}}
 			}
 			_, stop := startCIWatch(t, f, scope, []CIWatchTarget{{PullNumber: 42, HeadSHA: strings.Repeat("a", 40), FailureWorkflowIDs: []int64{10}}})
 			defer stop()
@@ -508,7 +509,7 @@ func TestCIWatchLocalAttemptLimitPreservesIndependentProviderBackoff(t *testing.
 			if next != clock.Now().Add(ciWatchFallbackInterval) {
 				t.Fatal("local limit changed ordinary watch fallback cadence", next)
 			}
-			if finalFailure && (item.Reason != "ci_provider_unavailable" || item.ObservationKey != "" || len(item.WorkflowFailures) != 0) {
+			if finalFailure && (item.Reason != "ci_provider_server_error" || item.ObservationKey != "" || len(item.WorkflowFailures) != 0) {
 				t.Fatal("local limit bypassed the final provider/source guard", item)
 			}
 		})

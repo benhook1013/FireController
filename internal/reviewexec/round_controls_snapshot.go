@@ -24,6 +24,8 @@ func ValidateRoundSnapshot(ctx context.Context, q EvidenceQuery) error {
 	if err := validateRoundPhysicalVersion(ctx, q, version); err != nil {
 		return err
 	}
+	q, closeQueries := snapshotQueries(q)
+	defer closeQueries()
 	queries := []string{
 		`SELECT EXISTS(SELECT 1 FROM review_round_changes h LEFT JOIN review_round_controls c USING(project_id,pull_number,channel) WHERE c.project_id IS NULL)`,
 		`SELECT EXISTS(SELECT 1 FROM review_round_operation_bindings b LEFT JOIN review_operations o ON o.id=b.operation_id LEFT JOIN review_round_controls c ON c.project_id=b.project_id AND c.pull_number=b.pull_number AND c.channel=b.channel LEFT JOIN review_round_changes g ON g.project_id=b.project_id AND g.pull_number=b.pull_number AND g.channel=b.channel AND g.revision=b.grant_revision AND g.epoch=b.epoch WHERE o.id IS NULL OR c.project_id IS NULL OR o.project_id!=b.project_id OR o.pull_number!=b.pull_number OR o.channel!=b.channel OR g.action IS NULL OR g.action!='grant')`,
@@ -204,21 +206,31 @@ func roundCompletionAuthority(ctx context.Context, q EvidenceQuery, project, ope
 	if err != nil {
 		return "", 0, err
 	}
-	if op.State != "completed" {
+	partial := usablePartialOperation(op)
+	if op.State != "completed" && !partial {
 		return "", 0, nil
 	}
-	proof, err := deriveComparisonProof(ctx, q, project, operationID)
-	if err != nil || proof.evidence == "" {
-		return "", 0, err
+	var proof comparisonProof
+	var evidence ReviewEvidence
+	var state ReviewAdjudication
+	if _, sameTransaction := q.(*occupancyQueries); sameTransaction {
+		proof, evidence, state, err = deriveComparisonProofFromOperation(ctx, q, project, operationID, "2", op)
+		if err == nil {
+			err = ctx.Err()
+		}
+	} else {
+		proof, err = deriveComparisonProof(ctx, q, project, operationID)
+		if err == nil && proof.evidence != "" {
+			evidence, state, err = loadReviewAdjudication(ctx, q, project, proof.evidence)
+		}
 	}
-	evidence, state, err := loadReviewAdjudication(ctx, q, project, proof.evidence)
-	if err != nil {
+	if err != nil || proof.evidence == "" {
 		return "", 0, err
 	}
 	if !state.Finalized {
 		return "", 0, nil
 	}
-	if state.FrozenCounts == nil || evidence.OperationID != operationID || evidence.AttemptID != op.AttemptID || !evidence.Capture.Review.Complete || evidence.Capture.Review.Outcome != "completed" {
+	if state.FrozenCounts == nil || evidence.OperationID != operationID || evidence.AttemptID != op.AttemptID || (!evidence.Capture.Review.Complete || evidence.Capture.Review.Outcome != "completed") && !partial {
 		return "", 0, roundUnavailable()
 	}
 	if external {
@@ -461,6 +473,17 @@ func validateRoundBindings(ctx context.Context, q EvidenceQuery, version int) er
 					if err != nil {
 						return err
 					}
+					return roundUnavailable()
+				}
+			} else if errors.Is(err, sql.ErrNoRows) {
+				// A recovered Hosted review finalizes without credit when its
+				// rounds had no room left (completeRoundControl), so it has no
+				// completion row. Any other finalized binding must have one.
+				operation, err := readOperation(ctx, q, b.project, b.id)
+				if err != nil {
+					return err
+				}
+				if operation.Reason != hostedRecoveredReason {
 					return roundUnavailable()
 				}
 			} else if err != nil || actual != expected || ordinal <= original.Used {

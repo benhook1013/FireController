@@ -282,11 +282,11 @@ func TestHostedObservationSchemaTwoMigrationPreservesFinalEvidenceAndReplay(t *t
 		t.Fatal(err)
 	}
 	before := evidenceState(t, f, a)
+	admissionSQL(t, f, `DROP TABLE review_cli_evidence_recovery`)
+	admissionSQL(t, f, `DROP TABLE review_activity_evidence`)
+	admissionSQL(t, f, `DROP TABLE review_hosted_observations`)
 	admissionSQL(t, f, `DROP INDEX review_evidence_hosted_publication`)
 	admissionSQL(t, f, `DROP INDEX review_evidence_hosted_run`)
-	admissionSQL(t, f, `DROP TABLE review_hosted_observations`)
-	admissionSQL(t, f, `DROP TABLE review_activity_evidence`)
-	admissionSQL(t, f, `DROP TABLE review_cli_evidence_recovery`)
 	admissionSQL(t, f, `UPDATE metadata SET value='2' WHERE key='schema:review_evidence'`)
 	cliAllowanceReopen(t, f)
 	if err := EnsureEvidenceSchema(t.Context(), f.store); err != nil {

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"slices"
 	"time"
 
@@ -88,8 +89,12 @@ AND json_valid(c.body_json) AND json_extract(c.body_json,'$.capability_id')=? OR
 		if err != nil {
 			return err
 		}
+		c.configuration, err = reviews.ResolveQueueConfiguration(ctx, tx, c.project, c.configuration)
+		if err != nil {
+			return err
+		}
 		var configuration Configuration
-		if len(c.configuration) > 32<<10 || json.Unmarshal([]byte(c.configuration), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != c.configuration || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.CapabilityID != capabilityID || configuration.Paused || !slices.Contains(configuration.Channels, "cli") || !slices.Contains(configuration.Queue, o.PullNumber) || a.Anchor == nil || !validEvidenceAnchor(*a.Anchor) || a.Revision < 3 || o.Revision < 1 || o.AttemptID != a.ID || o.State != a.State || o.Channel != "cli" || a.ExternalID != "" {
+		if json.Unmarshal([]byte(c.configuration), &configuration) != nil || validateConfigurationShape(configuration) != nil || encoded(configuration) != c.configuration || *configuration.ExpectedRevision != o.ConfigurationRevision-1 || configuration.CapabilityID != capabilityID || configuration.Paused || !slices.Contains(configuration.Channels, "cli") || !slices.Contains(configuration.Queue, o.PullNumber) || a.Anchor == nil || !validEvidenceAnchor(*a.Anchor) || a.Revision < 3 || o.Revision < 1 || o.AttemptID != a.ID || o.State != a.State || o.Channel != "cli" || a.ExternalID != "" {
 			return adjudicationStorageError()
 		}
 		var id, fingerprint string

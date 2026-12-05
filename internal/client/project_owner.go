@@ -2,9 +2,7 @@ package client
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"github.com/benhook1013/FireController/internal/strictjson"
 	"math"
 	"net/http"
 	"slices"
@@ -14,10 +12,10 @@ import (
 )
 
 type ReviewPolicy struct {
-	PausedChannels   []string             `json:"paused_channels"`
-	RequiredChannels []string             `json:"required_channels"`
-	MaxReviewFiles   int64                `json:"max_review_files"`
-	RoundDefaults    *ReviewRoundDefaults `json:"round_defaults,omitempty"`
+	RequiredChannels               []string             `json:"required_channels"`
+	MaxReviewFiles                 int64                `json:"max_review_files"`
+	RoundDefaults                  *ReviewRoundDefaults `json:"round_defaults,omitempty"`
+	BlockReviewsOnIncomingFindings bool                 `json:"block_reviews_on_incoming_findings,omitempty"`
 }
 type ReviewPolicyRecord struct {
 	ProjectID  string       `json:"project_id"`
@@ -27,37 +25,91 @@ type ReviewPolicyRecord struct {
 	Policy     ReviewPolicy `json:"policy"`
 }
 type ConfigureReviewPolicyRequest struct {
-	ExpectedRevision int64                `json:"expected_revision"`
-	PausedChannels   []string             `json:"paused_channels"`
-	RequiredChannels []string             `json:"required_channels"`
-	MaxReviewFiles   int64                `json:"max_review_files"`
-	RoundDefaults    *ReviewRoundDefaults `json:"round_defaults,omitempty"`
+	ExpectedRevision               int64                `json:"expected_revision"`
+	RequiredChannels               []string             `json:"required_channels"`
+	MaxReviewFiles                 int64                `json:"max_review_files"`
+	RoundDefaults                  *ReviewRoundDefaults `json:"round_defaults,omitempty"`
+	BlockReviewsOnIncomingFindings bool                 `json:"block_reviews_on_incoming_findings,omitempty"`
 }
 type ConfigureReviewExecutionRequest struct {
 	ExpectedRevision int64    `json:"expected_revision"`
 	CapabilityID     string   `json:"capability_id"`
 	Mode             string   `json:"mode"`
+	QueueSortMode    string   `json:"queue_sort_mode,omitempty"`
 	Queue            []int64  `json:"queue"`
 	Channels         []string `json:"channels"`
 	Paused           bool     `json:"paused"`
 }
+type SettleReviewAttemptRequest struct {
+	ExpectedRevision      int64  `json:"expected_revision"`
+	ExpectedRepositoryID  int64  `json:"expected_repository_id"`
+	ExpectedHeadSHA       string `json:"expected_head_sha"`
+	ExpectedExternalID    string `json:"expected_external_id"`
+	ExternalActionStopped bool   `json:"external_action_stopped"`
+	Reason                string `json:"reason"`
+	EvidenceReference     string `json:"evidence_reference"`
+}
+type ReviewAttemptSettlementReceipt struct {
+	AttemptID   string `json:"attempt_id"`
+	OperationID string `json:"operation_id"`
+	Revision    int64  `json:"revision"`
+	State       string `json:"state"`
+	Outcome     string `json:"outcome"`
+}
 type CreateWorkerRequest struct {
 	Name string `json:"name"`
 }
+type RecoverHostedReviewRequest struct {
+	ExpectedRevision int64  `json:"expected_revision"`
+	OperationID      string `json:"operation_id"`
+	CapabilityID     string `json:"capability_id"`
+	RepositoryID     int64  `json:"repository_id"`
+	HeadSHA          string `json:"head_sha"`
+	ExternalID       string `json:"external_id"`
+	CaptureSHA256    string `json:"capture_sha256"`
+}
+
+type HostedReviewRecoveryReceipt struct {
+	AttemptID   string `json:"attempt_id"`
+	OperationID string `json:"operation_id"`
+	EvidenceID  string `json:"evidence_id"`
+	Revision    int64  `json:"revision"`
+	State       string `json:"state"`
+}
+
+// ReleaseUnreadHostedRequest releases the lane hold of a finished Hosted
+// review that could not be imported, without recovering it.
+type ReleaseUnreadHostedRequest struct {
+	ExpectedRevision int64  `json:"expected_revision"`
+	OperationID      string `json:"operation_id"`
+	Reason           string `json:"reason"`
+}
+
+type UnreadHostedReleaseReceipt struct {
+	AttemptID   string `json:"attempt_id"`
+	OperationID string `json:"operation_id"`
+	Revision    int64  `json:"revision"`
+	State       string `json:"state"`
+	Reason      string `json:"reason"`
+	ReleasedAt  string `json:"released_at"`
+}
+
 type WorkerCreateReceipt struct {
 	ID       string `json:"id"`
 	Revision int64  `json:"revision"`
 	Outcome  string `json:"outcome"`
 }
 type GrantProjectCredentialRequest struct {
-	TokenSHA256 string   `json:"token_sha256"`
-	Permissions []string `json:"permissions"`
+	TokenSHA256       string   `json:"token_sha256"`
+	ConnectorWorkerID string   `json:"connector_worker_id,omitempty"`
+	Permissions       []string `json:"permissions"`
 }
 type ProjectCredentialReceipt struct {
-	ID          string `json:"id"`
-	PrincipalID string `json:"principal_id,omitempty"`
-	ProjectID   string `json:"project_id"`
-	Outcome     string `json:"outcome"`
+	ConnectorWorkerID string `json:"connector_worker_id,omitempty"`
+	ID                string `json:"id"`
+	PrincipalID       string `json:"principal_id,omitempty"`
+	ProjectID         string `json:"project_id"`
+	Outcome           string `json:"outcome"`
 }
 
 func ownerChannels(values []string) bool {
@@ -85,13 +137,13 @@ func ownerText(s string, max int, multiline bool) bool {
 	return true
 }
 func ValidateConfigureReviewPolicy(r ConfigureReviewPolicyRequest) error {
-	if r.PausedChannels == nil || len(r.PausedChannels) > 2 || !validPausedChannels(r.PausedChannels) || r.ExpectedRevision < 0 || r.ExpectedRevision == math.MaxInt64 || !ownerChannels(r.RequiredChannels) || r.MaxReviewFiles < 0 || r.MaxReviewFiles > 100000 || !validReviewRoundDefaults(r.RoundDefaults) {
+	if r.ExpectedRevision < 0 || r.ExpectedRevision == math.MaxInt64 || !ownerChannels(r.RequiredChannels) || r.MaxReviewFiles < 0 || r.MaxReviewFiles > 100000 || !validReviewRoundDefaults(r.RoundDefaults) {
 		return mutationValidation()
 	}
 	return nil
 }
 func ValidateConfigureReviewExecution(r ConfigureReviewExecutionRequest) error {
-	if r.ExpectedRevision < 0 || r.ExpectedRevision == math.MaxInt64 || !validExecutionIdentifier(r.CapabilityID) || !oneReviewOf(r.Mode, "independent", "stacked") || len(r.Queue) == 0 || len(r.Queue) > 100 || !ownerChannels(r.Channels) {
+	if r.ExpectedRevision < 0 || r.ExpectedRevision == math.MaxInt64 || !validExecutionIdentifier(r.CapabilityID) || !oneReviewOf(r.Mode, "independent", "stacked") || !oneReviewOf(r.QueueSortMode, "", "auto", "manual") || r.Queue == nil || !ownerChannels(r.Channels) {
 		return mutationValidation()
 	}
 	seen := map[int64]bool{}
@@ -103,7 +155,23 @@ func ValidateConfigureReviewExecution(r ConfigureReviewExecutionRequest) error {
 	}
 	return nil
 }
-
+func settlementText(s string, multiline bool) bool {
+	if !utf8.ValidString(s) || len(s) > 1024 || strings.TrimSpace(s) == "" {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) && !(multiline && (r == '\n' || r == '\t')) {
+			return false
+		}
+	}
+	return true
+}
+func ValidateSettleReviewAttempt(id string, r SettleReviewAttemptRequest) error {
+	if !validReviewOpaqueID(id, "review_attempt_") || r.ExpectedRevision < 1 || r.ExpectedRevision == math.MaxInt64 || r.ExpectedRepositoryID < 1 || len(r.ExpectedHeadSHA) != 40 || !validReviewSHA(r.ExpectedHeadSHA) || r.ExpectedExternalID != "" && !validExecutionIdentifier(r.ExpectedExternalID) || !settlementText(r.Reason, true) || !settlementText(r.EvidenceReference, false) {
+		return mutationValidation()
+	}
+	return nil
+}
 func ValidateCreateWorker(r CreateWorkerRequest) error {
 	if !ownerText(r.Name, 200, false) {
 		return mutationValidation()
@@ -111,7 +179,7 @@ func ValidateCreateWorker(r CreateWorkerRequest) error {
 	return nil
 }
 func ValidateGrantProjectCredential(r GrantProjectCredentialRequest) error {
-	if len(r.TokenSHA256) != 64 || !lowerHex(r.TokenSHA256) || r.Permissions == nil || len(r.Permissions) < 1 || len(r.Permissions) > 3 {
+	if r.ConnectorWorkerID != "" && !validID(r.ConnectorWorkerID) || len(r.TokenSHA256) != 64 || !lowerHex(r.TokenSHA256) || r.Permissions == nil || len(r.Permissions) < 1 || len(r.Permissions) > 3 {
 		return mutationValidation()
 	}
 	seen := map[string]bool{}
@@ -140,7 +208,7 @@ func (c *Client) ReviewPolicy(ctx context.Context) (ReviewPolicyRecord, error) {
 	if err != nil {
 		return v, err
 	}
-	if v.ProjectID != c.identity.ProjectID || v.Revision < 1 || !validID(v.ActorID) || !validJobProgressTime(v.RecordedAt) || !ownerChannels(v.Policy.RequiredChannels) || v.Policy.PausedChannels == nil || !validPausedChannels(v.Policy.PausedChannels) || v.Policy.MaxReviewFiles < 0 || v.Policy.MaxReviewFiles > 100000 || !validReviewRoundDefaults(v.Policy.RoundDefaults) {
+	if v.ProjectID != c.identity.ProjectID || v.Revision < 1 || !validID(v.ActorID) || !validJobProgressTime(v.RecordedAt) || !ownerChannels(v.Policy.RequiredChannels) || v.Policy.MaxReviewFiles < 0 || v.Policy.MaxReviewFiles > 100000 || !validReviewRoundDefaults(v.Policy.RoundDefaults) {
 		return ReviewPolicyRecord{}, invalidResponse()
 	}
 	return v, nil
@@ -171,6 +239,65 @@ func (c *Client) ConfigureReviewExecution(ctx context.Context, key string, r Con
 	}
 	return v, nil
 }
+func (c *Client) SettleReviewAttempt(ctx context.Context, key, id string, r SettleReviewAttemptRequest) (ReviewAttemptSettlementReceipt, error) {
+	var v ReviewAttemptSettlementReceipt
+	if !validMutationKey(key) || ValidateSettleReviewAttempt(id, r) != nil {
+		return v, mutationValidation()
+	}
+	if err := c.mutate(ctx, http.MethodPost, c.projectPath("reviews", "attempts", id, "settlement"), key, r, http.StatusOK, &v); err != nil {
+		return v, err
+	}
+	if v.AttemptID != id || ValidateReviewOperationID(v.OperationID) != nil || v.Revision != r.ExpectedRevision+1 || !oneReviewOf(v.State, "cancelled", "failed") || v.Outcome != "settled" {
+		return ReviewAttemptSettlementReceipt{}, unknownMutation("invalid_response", "The settlement receipt was invalid; retain original attempt and request.", 200)
+	}
+	return v, nil
+}
+func ValidateRecoverHostedReview(id string, r RecoverHostedReviewRequest) error {
+	if !validReviewOpaqueID(id, "review_attempt_") || r.ExpectedRevision < 3 || r.ExpectedRevision == math.MaxInt64 ||
+		ValidateReviewOperationID(r.OperationID) != nil || !validExecutionIdentifier(r.CapabilityID) ||
+		r.RepositoryID < 1 || len(r.HeadSHA) != 40 || !validReviewSHA(r.HeadSHA) ||
+		!validExecutionIdentifier(r.ExternalID) || len(r.CaptureSHA256) != 64 || !lowerHex(r.CaptureSHA256) {
+		return mutationValidation()
+	}
+	return nil
+}
+
+func (c *Client) RecoverHostedReview(ctx context.Context, key, id string, r RecoverHostedReviewRequest) (HostedReviewRecoveryReceipt, error) {
+	var receipt HostedReviewRecoveryReceipt
+	if !validMutationKey(key) || ValidateRecoverHostedReview(id, r) != nil {
+		return receipt, mutationValidation()
+	}
+	if err := c.mutate(ctx, http.MethodPost, c.projectPath("reviews", "attempts", id, "retained-recovery"), key, r, http.StatusOK, &receipt); err != nil {
+		return receipt, err
+	}
+	if receipt.AttemptID != id || receipt.OperationID != r.OperationID || !validReviewOpaqueID(receipt.EvidenceID, "review_evidence_") ||
+		receipt.Revision != r.ExpectedRevision+1 || receipt.State != "completed" {
+		return HostedReviewRecoveryReceipt{}, unknownMutation("invalid_response", "The recovery receipt was invalid; retain the original key and request.", 200)
+	}
+	return receipt, nil
+}
+
+func ValidateReleaseUnreadHosted(id string, r ReleaseUnreadHostedRequest) error {
+	if !validReviewOpaqueID(id, "review_attempt_") || r.ExpectedRevision < 3 || r.ExpectedRevision == math.MaxInt64 ||
+		ValidateReviewOperationID(r.OperationID) != nil || !settlementText(r.Reason, true) {
+		return mutationValidation()
+	}
+	return nil
+}
+
+func (c *Client) ReleaseUnreadHosted(ctx context.Context, key, id string, r ReleaseUnreadHostedRequest) (UnreadHostedReleaseReceipt, error) {
+	var receipt UnreadHostedReleaseReceipt
+	if !validMutationKey(key) || ValidateReleaseUnreadHosted(id, r) != nil {
+		return receipt, mutationValidation()
+	}
+	if err := c.mutate(ctx, http.MethodPost, c.projectPath("reviews", "attempts", id, "unread-release"), key, r, http.StatusOK, &receipt); err != nil {
+		return receipt, err
+	}
+	if receipt.AttemptID != id || receipt.OperationID != r.OperationID || receipt.Revision != r.ExpectedRevision || receipt.State != "released" || receipt.Reason != r.Reason || !controlTime(receipt.ReleasedAt) {
+		return UnreadHostedReleaseReceipt{}, unknownMutation("invalid_response", "The release receipt was invalid; retain the original key and request.", 200)
+	}
+	return receipt, nil
+}
 
 func (c *Client) CreateWorker(ctx context.Context, key string, r CreateWorkerRequest) (WorkerCreateReceipt, error) {
 	var v WorkerCreateReceipt
@@ -193,8 +320,8 @@ func (c *Client) GrantProjectCredential(ctx context.Context, key string, r Grant
 	if err := c.mutate(ctx, http.MethodPost, c.projectPath("credentials"), key, r, http.StatusOK, &v); err != nil {
 		return v, err
 	}
-	if !validID(v.ID) || !validID(v.PrincipalID) || v.ProjectID != c.identity.ProjectID || v.Outcome != "granted" {
-		return ProjectCredentialReceipt{}, unknownMutation("invalid_response", "The credential receipt was invalid; retain the digest, permissions and key.", 200)
+	if !validID(v.ID) || !validID(v.PrincipalID) || v.ProjectID != c.identity.ProjectID || v.ConnectorWorkerID != r.ConnectorWorkerID || v.Outcome != "granted" {
+		return ProjectCredentialReceipt{}, unknownMutation("invalid_response", "The credential receipt was invalid; retain the digest, permissions, selected worker and key.", 200)
 	}
 	return v, nil
 }
@@ -318,58 +445,4 @@ func projectCredentialError(err error, id string) error {
 	e.Message = "The selected credential's project permissions changed."
 	e.Action = "Compare returned current_permissions with the intended change. If still appropriate, use that set as expected_permissions with a new explicit key. This refused request changed no permissions."
 	return e
-}
-
-func validPausedChannels(values []string) bool {
-	seen := map[string]bool{}
-	for _, value := range values {
-		if !oneReviewOf(value, "cli", "hosted") || seen[value] {
-			return false
-		}
-		seen[value] = true
-	}
-	return true
-}
-
-type ReviewRoundBounds struct {
-	Minimum int64 `json:"minimum"`
-	Maximum int64 `json:"maximum"`
-}
-
-// ReviewRoundDefaults affect only the first installation of a PR/channel control.
-type ReviewRoundDefaults struct {
-	Hosted ReviewRoundBounds `json:"hosted"`
-	CLI    ReviewRoundBounds `json:"cli"`
-}
-
-func (d *ReviewRoundDefaults) UnmarshalJSON(body []byte) error {
-	type plain ReviewRoundDefaults
-	var value plain
-	if strictjson.Decode(body, &value) != nil {
-		return strictjson.ErrSyntax
-	}
-	var channels map[string]map[string]json.RawMessage
-	if json.Unmarshal(body, &channels) != nil || len(channels) != 2 {
-		return strictjson.ErrSyntax
-	}
-	for _, channel := range []string{"hosted", "cli"} {
-		bounds := channels[channel]
-		if len(bounds) != 2 || string(bounds["minimum"]) == "null" || len(bounds["minimum"]) == 0 || string(bounds["maximum"]) == "null" || len(bounds["maximum"]) == 0 {
-			return strictjson.ErrSyntax
-		}
-	}
-	*d = ReviewRoundDefaults(value)
-	return nil
-}
-
-func validReviewRoundDefaults(value *ReviewRoundDefaults) bool {
-	if value == nil {
-		return true
-	}
-	for _, bounds := range []ReviewRoundBounds{value.Hosted, value.CLI} {
-		if bounds.Minimum < 0 || bounds.Maximum < 1 || bounds.Maximum > 1000 || bounds.Minimum > bounds.Maximum {
-			return false
-		}
-	}
-	return true
 }

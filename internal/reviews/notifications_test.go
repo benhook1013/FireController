@@ -56,10 +56,10 @@ func noticeCount(t *testing.T, f *apiFixture) int {
 	return n
 }
 
-func TestFollowerNoticesShareScopedPagedDeliveryAndImmutableReplay(t *testing.T) {
+func TestFollowerNoticesReachOnlyTheOwnerWithImmutableReplay(t *testing.T) {
 	f := noticeFixture(t, "open")
-	// Exceed one recipient page, without including muted, retired or merely
-	// acting workers. The same worker identity in another project stays isolated.
+	// Many participants, plus muted, retired and merely acting workers. The
+	// same worker identity in another project stays isolated.
 	for index := range 70 {
 		worker := fmt.Sprintf("paged-%02d", index)
 		if _, err := f.store.DB().Exec(`INSERT INTO workers VALUES(?,?,?)`, f.project, worker, worker); err != nil {
@@ -79,8 +79,13 @@ func TestFollowerNoticesShareScopedPagedDeliveryAndImmutableReplay(t *testing.T)
 			return PublishFollowerNotice(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "original-actor", WorkerID: "uninvolved"}, 1, "immutable-ready-evidence", body)
 		})
 	}
-	if err := publish("Review results ready. Immutable evidence."); err != nil || noticeCount(t, f) != 71 {
-		t.Fatal("paged participant delivery incomplete", noticeCount(t, f), err)
+	// Only the latest participant owns the notice: one event, one message.
+	if err := publish("Review results ready. Immutable evidence."); err != nil || noticeCount(t, f) != 1 {
+		t.Fatal("owner delivery wrong", noticeCount(t, f), err)
+	}
+	var owner string
+	if err := f.store.DB().QueryRow(`SELECT recipient_worker_id FROM inbox_messages`).Scan(&owner); err != nil || owner != "paged-69" {
+		t.Fatal("notice did not reach the latest participant", owner, err)
 	}
 	before := historyMigrationDatabaseDigest(t, f)
 	if err := publish("Review results ready. Immutable evidence."); err != nil || historyMigrationDatabaseDigest(t, f) != before {
@@ -136,6 +141,10 @@ func TestTerminalNoticesVerifiedTransitionReplayReopenAndRecipients(t *testing.T
 		t.Fatal("same terminal state notified again")
 	}
 	noticeState(t, f, "open")
+	var inactive bool
+	if err := f.store.DB().QueryRow(`SELECT inactive FROM inbox_attention WHERE kind=?`, inbox.AttentionTerminal).Scan(&inactive); err != nil || !inactive {
+		t.Fatal("reopening did not supersede old terminal notice", inactive, err)
+	}
 	noticeState(t, f, "closed")
 	if noticeCount(t, f) != 2 {
 		t.Fatal("reopened PR did not produce its new closure")
@@ -319,5 +328,92 @@ func TestNotificationPreferenceValidationRejectsCoercedAndOversizedStorage(t *te
 				t.Fatal("validation repaired corruption")
 			}
 		})
+	}
+}
+
+func TestFollowerNoticeOwnerMovesAndUnownedFallsBackToContact(t *testing.T) {
+	f := noticeFixture(t, "open")
+	recipients := func() []string {
+		t.Helper()
+		rows, err := f.store.DB().Query(`SELECT recipient_worker_id FROM inbox_messages ORDER BY sequence`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var w string
+			if err := rows.Scan(&w); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, w)
+		}
+		return out
+	}
+	write := func(fn func(context.Context, *sql.Tx) error) {
+		t.Helper()
+		if err := f.store.BackgroundWrite(t.Context(), fn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scope := core.Scope{ProjectID: f.project, PrincipalID: "service"}
+	// Later explicit work by another worker moves ownership to it.
+	if _, err := f.store.DB().Exec(`UPDATE review_pr_followers SET updated_at='2026-01-01T00:00:00Z'`); err != nil {
+		t.Fatal(err)
+	}
+	write(func(ctx context.Context, tx *sql.Tx) error {
+		return AutoFollow(ctx, tx, core.Scope{ProjectID: f.project, WorkerID: "uninvolved"}, 1)
+	})
+	write(func(ctx context.Context, tx *sql.Tx) error {
+		return PublishFollowerNotice(ctx, tx, scope, 1, "owner-moved", "ready")
+	})
+	if got := recipients(); len(got) != 1 || got[0] != "uninvolved" {
+		t.Fatal("owner did not move to the latest participant", got)
+	}
+	// PR 2 has no follower: a review notice goes to the default contact, a
+	// merge/close notice stays quiet, and a contact that muted the PR is skipped.
+	write(func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO project_roles VALUES(?,'contact','participant',1,'test','2026-01-01T00:00:00Z')`, f.project)
+		return err
+	})
+	write(func(ctx context.Context, tx *sql.Tx) error {
+		return PublishFollowerNotice(ctx, tx, scope, 2, "unowned-stop", "stopped", inbox.Attention{PullNumber: 2, Kind: inbox.AttentionStop, Lane: "hosted", OperationID: "review_operation_00000000000000000000000000000002"})
+	})
+	write(func(ctx context.Context, tx *sql.Tx) error {
+		return PublishFollowerNotice(ctx, tx, scope, 2, "unowned-merged", "merged", inbox.Attention{PullNumber: 2, Kind: inbox.AttentionTerminal})
+	})
+	if got := recipients(); len(got) != 2 || got[1] != "participant" {
+		t.Fatal("unowned notices routed wrongly", got)
+	}
+	write(func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO review_pr_followers VALUES(?,3,'participant','muted',1,'2026-01-01T00:00:00Z')`, f.project)
+		return err
+	})
+	write(func(ctx context.Context, tx *sql.Tx) error {
+		return PublishFollowerNotice(ctx, tx, scope, 3, "muted-contact", "ready")
+	})
+	if got := recipients(); len(got) != 2 {
+		t.Fatal("muted contact still notified", got)
+	}
+}
+
+// Follows within one millisecond used to tie (julianday keeps milliseconds)
+// and the smaller worker ID won; the later follow must own the notice.
+func TestReviewOwnerOrdersFollowsWithinOneMillisecond(t *testing.T) {
+	f := noticeFixture(t, "open")
+	for _, row := range [][2]string{{"aa-earlier", "2026-12-05T13:00:00.123100Z"}, {"zz-later", "2026-12-05T13:00:00.1235Z"}, {"mm-legacy", "not a time"}} {
+		if _, err := f.store.DB().Exec(`INSERT INTO workers VALUES(?,?,?)`, f.project, row[0], row[0]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.store.DB().Exec(`INSERT INTO review_pr_followers VALUES(?,7,?,'auto',1,?)`, f.project, row[0], row[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var owner string
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) (err error) {
+		owner, err = ReviewOwner(ctx, tx, f.project, 7)
+		return err
+	}); err != nil || owner != "zz-later" {
+		t.Fatal("the later follow within the same millisecond did not own the PR", owner, err)
 	}
 }

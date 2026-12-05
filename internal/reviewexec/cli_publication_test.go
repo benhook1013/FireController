@@ -29,7 +29,12 @@ func (trap *cliPublicationHTTPTrap) RoundTrip(*http.Request) (*http.Response, er
 
 func cliPublicationFixture(t *testing.T, count int, outcome string) (*attemptFixture, Attempt, ReviewEvidence) {
 	t.Helper()
-	f, a, input := evidenceFixture(t, "cli", true)
+	f, a, input := evidenceFixture(t, "cli", false)
+	input.ExpectedAnchor.ParentSHA = input.ExpectedAnchor.BaseSHA
+	a, err := f.e.Admit(t.Context(), attemptProject, a.ID, a.Revision, input.ExpectedAnchor, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := EnsureAdjudicationSchema(context.Background(), f.store); err != nil {
 		t.Fatal(err)
 	}
@@ -157,9 +162,24 @@ func TestPublishEvidencePrepublicationFinalizationAndProofCorrection(t *testing.
 	adjudicationDecide(t, f, evidence.ID, "before-accept", 0, 0, "accepted")
 	adjudicationDecide(t, f, evidence.ID, "before-reject", 1, 1, "rejected")
 	adjudicationComplete(t, f, a)
+	frozen := adjudicationRead(t, f, evidence.ID)
+	if frozen.Revision != 3 || !frozen.Finalized || frozen.FrozenCounts == nil || *frozen.FrozenCounts != (FindingCounts{Found: 2, Accepted: 1}) {
+		t.Fatal("settling fully decided evidence did not freeze its source counts", frozen)
+	}
+	beforeFinalize := attemptState(t, f, a) + snapshotTable(t, f, "review_adjudication_changes")
 	scope := f.scope(t, attemptProject, f.writer, false)
-	body, err := f.e.FinalizeReviewEvidence(ctx, scope, "before-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
+	body, err := f.e.FinalizeReviewEvidence(ctx, scope, "before-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(3)})
 	adjudicationReceipt(t, body, err, evidence.ID, "finalized", 3)
+	if !reflect.DeepEqual(adjudicationRead(t, f, evidence.ID), frozen) ||
+		attemptState(t, f, a)+snapshotTable(t, f, "review_adjudication_changes") != beforeFinalize {
+		t.Fatal("current-revision explicit finalization changed frozen state or audit")
+	}
+	_, err = f.e.FinalizeReviewEvidence(ctx, scope, "stale-before-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
+	attemptCode(t, err, "review_conflict")
+	if !reflect.DeepEqual(adjudicationRead(t, f, evidence.ID), frozen) ||
+		attemptState(t, f, a)+snapshotTable(t, f, "review_adjudication_changes") != beforeFinalize {
+		t.Fatal("stale explicit finalization changed frozen state or audit")
+	}
 	body, err = f.e.RecordFindingFix(ctx, scope, "before-fix", evidence.ID, FindingFixRequest{ExpectedRevision: adjudicationRevision(3), Finding: 0, ExpectedSHA: adjudicationSHA(""), FixSHA: strings.Repeat("f", 40), ProofNote: "Original retained proof"})
 	adjudicationReceipt(t, body, err, evidence.ID, "fix_recorded", 4)
 	body, err = f.e.RecordFindingFix(ctx, scope, "before-fix-correction", evidence.ID, FindingFixRequest{ExpectedRevision: adjudicationRevision(4), Finding: 0, ExpectedSHA: adjudicationSHA(strings.Repeat("f", 40)), FixSHA: strings.Repeat("e", 40), ProofNote: "Corrected retained proof"})
@@ -241,6 +261,11 @@ func TestPublishEvidenceNilMetadataPreservesCurrentFactsWithoutHTTP(t *testing.T
 	}
 	facts := after.Pull
 	facts.RunCount, facts.RunCounts, facts.RecentRuns = before.Pull.RunCount, before.Pull.RunCounts, before.Pull.RecentRuns
+	if after.Pull.AttemptCount != before.Pull.AttemptCount+1 || len(after.Pull.LatestAttempts) != 1 ||
+		after.Pull.LatestAttempts[0].SourceAttemptID != a.ID || after.Pull.LatestAttempts[0].SourceRunID != evidence.ID || after.Pull.LatestAttempts[0].State != "active" {
+		t.Fatal("result publication did not attach the original attempt", after.Pull.LatestAttempts)
+	}
+	facts.AttemptCount, facts.LatestAttempts = before.Pull.AttemptCount, before.Pull.LatestAttempts
 	if !reflect.DeepEqual(facts, before.Pull) || after.ObservedAt != observed || !reflect.DeepEqual(afterMerged.Pull, beforeMerged.Pull) || projectionDigest(t, f, before.SnapshotID) != oldSnapshot || attemptState(t, f, a) != journal {
 		t.Fatal("nil publication replaced current metadata, history, freshness or journal")
 	}
@@ -367,37 +392,9 @@ func TestPublishEvidenceReplayRejectsChangedAndHistoricalOnlyNativeSources(t *te
 			var err error
 			switch mode {
 			case "text":
-				// Payload bytes live in the normalized text parent, not the version row.
-				changed, updateErr := f.store.DB().Exec(`UPDATE review_finding_texts AS t SET detail='replaced'
-WHERE EXISTS (SELECT 1 FROM review_finding_versions v
-WHERE (v.project_id,v.run_id,v.source_finding_id,v.text_revision)=(t.project_id,t.run_id,t.source_finding_id,t.text_revision)
-AND v.project_id=? AND v.run_id=? AND v.run_version_revision=? AND v.position=0)`, attemptProject, runID, version)
-				if updateErr != nil {
-					t.Fatal(updateErr)
-				}
-				if n, err := changed.RowsAffected(); err != nil || n != 1 {
-					t.Fatal("native text mutation did not change exactly one parent", n, err)
-				}
+				_, err = f.store.DB().Exec(`UPDATE review_finding_texts SET detail='replaced' WHERE project_id=? AND run_id=? AND text_revision<=?`, attemptProject, runID, version)
 			case "finding-id":
-				err = f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-					// Keep the normalized FK intact while making the version
-					// disagree with the original evidence's source identity.
-					if _, err := tx.ExecContext(ctx, `INSERT INTO review_finding_texts(project_id,run_id,source_finding_id,text_revision,title,detail,severity)
-SELECT t.project_id,t.run_id,'replaced',t.text_revision,t.title,t.detail,t.severity
-FROM review_finding_versions v JOIN review_finding_texts t
-ON (t.project_id,t.run_id,t.source_finding_id,t.text_revision)=(v.project_id,v.run_id,v.source_finding_id,v.text_revision)
-WHERE v.project_id=? AND v.run_id=? AND v.run_version_revision=? AND v.position=0`, attemptProject, runID, version); err != nil {
-						return err
-					}
-					result, err := tx.ExecContext(ctx, `UPDATE review_finding_versions SET source_finding_id='replaced' WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, attemptProject, runID, version)
-					if err != nil {
-						return err
-					}
-					if n, err := result.RowsAffected(); err != nil || n != 1 {
-						return fmt.Errorf("native identity mutation affected %d rows: %v", n, err)
-					}
-					return nil
-				})
+				err = replaceFindingIdentity(f.store.DB(), runID, version, "replaced")
 			case "head":
 				_, err = f.store.DB().Exec(`UPDATE review_run_versions SET head_sha=? WHERE project_id=? AND id=? AND version_revision=?`, strings.Repeat("9", 40), attemptProject, runID, version)
 			case "counts":
@@ -472,14 +469,14 @@ func TestPublishEvidenceOversizedDetailRollsBackInitialProjection(t *testing.T) 
 	}
 }
 
-// Tampering targets the exact retained native body selected by this snapshot,
-// never every version of a producer or a writable compatibility view.
-func projectionNativeVersion(t *testing.T, f *attemptFixture, snapshot, evidenceID string) (string, int64) {
-	t.Helper()
-	var id string
-	var version int64
-	if err := f.store.DB().QueryRow(`SELECT id,version_revision FROM review_runs WHERE project_id=? AND snapshot_id=? AND source='native-executor' AND source_run_id=?`, attemptProject, snapshot, evidenceID).Scan(&id, &version); err != nil {
-		t.Fatal(err)
+// replaceFindingIdentity rewrites one retained finding identity together with a
+// text row under that identity, so the fixture keeps referential integrity.
+func replaceFindingIdentity(db *sql.DB, runID string, version int64, identity string) error {
+	if _, err := db.Exec(`INSERT OR IGNORE INTO review_finding_texts(project_id,run_id,source_finding_id,text_revision,title,detail,severity)
+ SELECT t.project_id,t.run_id,?,t.text_revision,t.title,t.detail,t.severity FROM review_finding_versions f JOIN review_finding_texts t ON t.project_id=f.project_id AND t.run_id=f.run_id AND t.source_finding_id=f.source_finding_id AND t.text_revision=f.text_revision
+ WHERE f.project_id=? AND f.run_id=? AND f.run_version_revision=? AND f.position=0`, identity, attemptProject, runID, version); err != nil {
+		return err
 	}
-	return id, version
+	_, err := db.Exec(`UPDATE review_finding_versions SET source_finding_id=? WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, identity, attemptProject, runID, version)
+	return err
 }

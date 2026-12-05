@@ -19,6 +19,9 @@ const hostedProcessingStart = "<!-- This is an auto-generated comment: review in
 const hostedProcessingEnd = "<!-- end of auto-generated comment: review in progress by coderabbit.ai -->"
 const hostedProcessingNotice = "> Currently processing new changes in this PR. This may take a few minutes, please wait..."
 
+// CodeRabbit added an animated loading picture to the notice in Dec 2026.
+var hostedProcessingAnimation = regexp.MustCompile(`^> <picture>(?:<source media="\(prefers-color-scheme: (?:dark|light)\)" srcset="https://[^"<>\s]+">){0,2}<img (?:width="[1-9][0-9]{0,3}" )?alt="[^"<>]*" src="https://[^"<>\s]+"></picture>$`)
+
 var hostedProcessingHeading = regexp.MustCompile(`^<summary><strong>(?:ℹ️|` + standingPicture + `) Review info</strong></summary>$`)
 
 // processingSection requires one root-level, visible, closed progress block.
@@ -69,7 +72,8 @@ func parseHostedProcessing(body string) (run, head string, ok bool) {
 	if !p.take("> [!NOTE]") {
 		return "", "", false
 	}
-	for i := 0; i < 3 && p.take(">"); i++ {
+	for i := 0; i < 3 && p.at < len(lines) && (lines[p.at] == ">" || hostedProcessingAnimation.MatchString(lines[p.at])); i++ {
+		p.at++
 	}
 	if !p.take(hostedProcessingNotice, "<details>") || p.at >= len(lines) || !hostedProcessingHeading.MatchString(lines[p.at]) {
 		return "", "", false

@@ -73,7 +73,7 @@ func TestSubagentFirstUseRetainedOutsideDeliveryAndLaterEnrollment(t *testing.T)
 				t.Fatal("duplicate first use")
 			}
 			state := subagentRead(t, f, f.readToken, base+"/"+first.ID)
-			if state.PullNumber != 99 || state.Run.HeadSHA != in.HeadSHA || state.Run.StartedAt != in.StartedAt || state.Run.FinishedAt != in.FinishedAt || state.Findings[0].Detail != in.Findings[0].Detail {
+			if state.PullNumber != 99 || state.Run.HeadSHA != in.HeadSHA || !subagentWindow(state.Run.StartedAt, state.Run.FinishedAt, in.DurationSeconds) || state.Findings[0].Detail != in.Findings[0].Detail {
 				t.Fatal("lost original review", state)
 			}
 			checkQueue := func() {

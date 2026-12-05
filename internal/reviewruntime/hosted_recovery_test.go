@@ -99,6 +99,39 @@ func recoverRuntime(t *testing.T, f *cliEvidenceFixture, captures *HostedCapture
 	return RecoverHosted(t.Context(), reader, captures, f.engine, f.project, a.ID, "runtime-capability", reader.record.PostingActor, reader.record.ProviderActor)
 }
 
+func TestHostedRecoveryBackfillsSubmissionEvidenceWithReusedCapture(t *testing.T) {
+	f, captures, attempt, reader := recoveryRuntimeFixture(t, "posting")
+	reader.record.Snapshot.Reviews = []reviewprovider.HostedReview{}
+	reader.record.Snapshot.ReviewComments = []reviewprovider.ReviewComment{}
+	legacy, _, err := retainHostedObservation(t.Context(), captures, f.engine, attempt, reader.record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt, err = f.engine.Advance(t.Context(), f.project, attempt.ID, attempt.Revision, "active", "trigger_recovered", "100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := reader.record.Snapshot.IssueComments[0].CreatedAt.Format(time.RFC3339Nano)
+	beforeTransitions := recoveryRuntimeCount(t, f, "review_execution_transitions")
+	for pass := 0; pass < 2; pass++ {
+		got, err := recoverRuntime(t, f, captures, attempt, reader)
+		if err != nil || got.State != "active" || got.TriggerCommentID != 100 || got.EvidenceID != "" {
+			t.Fatalf("expected original issued request still waiting: %+v %v", got, err)
+		}
+	}
+	refs, err := f.engine.ReadHostedObservations(t.Context(), f.project, attempt.ID)
+	if err != nil || len(refs) != 1 || refs[0].Input.CaptureSHA256 != legacy.Capture.SHA256 ||
+		recoveryRuntimeCount(t, f, "review_execution_transitions") != beforeTransitions ||
+		recoveryRuntimeCount(t, f, "review_execution_evidence") != 0 ||
+		recoveryRuntimeCount(t, f, "review_hosted_submission_evidence") != 1 {
+		t.Fatalf("diagnostic changed retained source or execution: %+v %v", refs, err)
+	}
+	var recorded string
+	if err := f.store.DB().QueryRow(`SELECT submitted_at FROM review_hosted_submission_evidence WHERE attempt_id=?`, attempt.ID).Scan(&recorded); err != nil || recorded != original {
+		t.Fatalf("expected original request %s, got %s: %v", original, recorded, err)
+	}
+}
+
 func recoveryRuntimeCount(t *testing.T, f *cliEvidenceFixture, table string) int {
 	t.Helper()
 	var n int
@@ -143,7 +176,7 @@ func TestRecoverHostedFinishedInventoryUnprovenPersistsWithoutChurn(t *testing.T
 				t.Fatalf("finished unsupported inventory remained active or settled: %+v %v", got, err)
 			}
 			bound, err := f.engine.ReadHostedRecovery(t.Context(), f.project, a.ID, "runtime-capability")
-			if err != nil || bound.Attempt.State != "uncertain" || bound.Operation.Reason != got.Reason || bound.Attempt.ExternalID != "100" || recoveryRuntimeCount(t, f, "review_execution_reservations") != 1 || recoveryRuntimeCount(t, f, "review_execution_evidence") != 0 || nativeHostedCredit(t, f) != 0 {
+			if err != nil || bound.Attempt.State != "uncertain" || bound.Operation.Reason != got.Reason || bound.Attempt.ExternalID != "100" || recoveryRuntimeCount(t, f, "review_execution_reservations") != 1 || recoveryRuntimeCount(t, f, "review_execution_evidence") != 0 || recoveryRuntimeCount(t, f, "review_round_completions") != 0 {
 				t.Fatal("uncertainty lost original ownership or invented credit", bound, err)
 			}
 			var projectionState, finish string
@@ -598,50 +631,6 @@ func TestRecoverHostedLedgerOnlyRetirementAndReplay(t *testing.T) {
 
 		})
 	}
-}
-
-// Ask the parent's real comparison-coverage contract rather than creating a
-// later round-accounting table in this extracted fixture.
-func nativeHostedCredit(t *testing.T, f *cliEvidenceFixture) int {
-	t.Helper()
-	rows, err := f.store.DB().Query(`SELECT anchor_json FROM review_execution_attempts WHERE project_id=? AND anchor_json IS NOT NULL`, f.project)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var anchors []reviewexec.Anchor
-	for rows.Next() {
-		var body string
-		if err := rows.Scan(&body); err != nil {
-			rows.Close()
-			t.Fatal(err)
-		}
-		if body == "null" || body == "" {
-			continue
-		}
-		var a reviewexec.Anchor
-		if err := json.Unmarshal([]byte(body), &a); err != nil {
-			rows.Close()
-			t.Fatal(err)
-		}
-		anchors = append(anchors, a)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	credit := 0
-	for _, a := range anchors {
-		plan := reviewexec.SourcePlan{Repository: reviewprovider.Repository{ID: a.RepositoryID, FullName: a.Repository, DefaultBranch: a.BaseRef}, Pull: reviewprovider.Pull{RepositoryID: a.RepositoryID, Number: a.PullNumber, HeadSHA: a.CandidateSHA, BaseSHA: a.BaseSHA, BaseRef: a.BaseRef, State: "open", ChangedFiles: 1}, ParentPullNumber: a.ParentPullNumber, ParentSHA: a.ParentSHA, ObservedAt: a.ObservedAt}
-		covered, err := f.engine.Coverage(t.Context(), f.project, plan, "hosted")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if covered {
-			credit++
-		}
-	}
-	return credit
 }
 
 func TestHostedRecoveryObserverReasonPreservesSuccessfulAndKnownStates(t *testing.T) {

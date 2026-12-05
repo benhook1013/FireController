@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -126,5 +127,35 @@ func TestAssignmentNotificationDoesNotWakeMessageOnlyWaiter(t *testing.T) {
 		default:
 			t.Fatal("ordinary message failed to wake a recipient mode")
 		}
+	}
+}
+
+// job.ready is returned only to readers that ask for it, so clients built
+// before it existed never see an event type they would reject.
+func TestReadyEventsOnlyReachReadersThatSelectThem(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "test.ready", Target: "ready", Key: "ready", Request: "ready"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		if err := AppendEvent(ctx, tx, scope, "job.ready", "job-ready", 3, map[string]string{"recipient_worker_id": scope.WorkerID, "sender_worker_id": "dispatcher"}); err != nil {
+			return nil, err
+		}
+		return map[string]string{"id": "ready"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignments, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0, true)
+	if err != nil || len(assignments.Items) != 0 {
+		t.Fatal("assignment-only readers received job.ready", assignments, err)
+	}
+	ready, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0, true, true)
+	if err != nil || len(ready.Items) != 1 || ready.Items[0].Type != "job.ready" || ready.Items[0].ResourceID != "job-ready" {
+		t.Fatal("ready readers missed job.ready", ready, err)
+	}
+	if !strings.Contains(string(ready.Items[0].Payload), `"sender_worker_id":"dispatcher"`) {
+		t.Fatal("job.ready lost its sender", string(ready.Items[0].Payload))
+	}
+	readyOnly, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0, false, true)
+	if err != nil || len(readyOnly.Items) != 0 {
+		t.Fatal("ready without assignments selected job.ready", readyOnly, err)
 	}
 }

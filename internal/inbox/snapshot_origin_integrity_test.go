@@ -1,6 +1,8 @@
 package inbox_test
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -409,6 +411,67 @@ func TestInboxSnapshotRequiresSenderlessControllerHandling(t *testing.T) {
 
 			}
 		})
+	}
+}
+
+type recordingQueryer struct {
+	db      *sql.DB
+	queries []string
+}
+
+func (r *recordingQueryer) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	r.queries = append(r.queries, query)
+	return r.db.QueryContext(ctx, query, args...)
+}
+
+func (r *recordingQueryer) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	r.queries = append(r.queries, query)
+	return r.db.QueryRowContext(ctx, query, args...)
+}
+
+// Without statistics SQLite may drive an events join from inbox_messages and
+// probe every project event per message through events(project_id,sequence).
+// On 3 Dec 2026 that made backup validation exceed its ten-minute budget with
+// only 8k messages and 150k events. Each retained-event check must scan events
+// once and look messages up by primary key; reply checks likewise look the
+// parent up by key instead of rescanning the project's messages.
+func TestInboxSnapshotEventChecksScanEventsOnce(t *testing.T) {
+	f := setup(t)
+	controllerNotice(t, f, "plan-test", f.recipient, "Fixture controller notice")
+	var version int
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:inbox'`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	recorder := &recordingQueryer{db: f.store.DB()}
+	if err := inbox.ValidateSnapshot(t.Context(), recorder, version); err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, query := range recorder.queries {
+		if !strings.Contains(query, "FROM events e") && !strings.Contains(query, "inbox_messages p") {
+			continue
+		}
+		checked++
+		rows, err := f.store.DB().Query("EXPLAIN QUERY PLAN " + query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			// A lookup must use a full key; a project-prefix probe rescans the
+			// project's events or messages for every outer row.
+			if strings.HasPrefix(detail, "SEARCH e USING") || strings.HasPrefix(detail, "SEARCH x USING") && strings.HasSuffix(detail, "(project_id=?)") {
+				t.Errorf("rows probed per outer row instead of looked up by key: %s", detail)
+			}
+		}
+		rows.Close()
+	}
+	if checked < 2 {
+		t.Fatal("expected the retained inbox event checks", checked)
 	}
 }
 

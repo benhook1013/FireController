@@ -578,22 +578,3 @@ func (e *Engine) recordedIntentReplacement(ctx context.Context, operation Operat
 	})
 	return result, err == nil
 }
-
-func automaticOperationSelection(ctx context.Context, tx *sql.Tx, o Operation) (string, error) {
-	lineage, lineageErr := readIntentLineage(ctx, tx, o.ProjectID, o.ID)
-	if lineageErr != nil {
-		return "", lineageErr
-	}
-	if lineage != nil {
-		o.ID = lineage.RootOperationID
-	}
-	var selection string
-	err := tx.QueryRowContext(ctx, `SELECT s.id FROM review_selections s JOIN review_automatic_selections a ON a.selection_id=s.id AND a.project_id=s.project_id WHERE s.project_id=? AND s.operation_id=?`, o.ProjectID, o.ID).Scan(&selection)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
-	return selection, err
-}
-func ensureDecisionHistorySchema(ctx context.Context, s *core.Store) error {
-	return s.EnsureSchema(ctx, "review_selection_decision_history", DecisionHistorySchemaStatements())
-}

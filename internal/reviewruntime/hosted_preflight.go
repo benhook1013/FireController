@@ -68,11 +68,7 @@ func retainHostedAllowance(ctx context.Context, captures *HostedCaptureStore, en
 		want = "cooldown_observed"
 	}
 	if observation.State != want || query.Comment == nil || observation.QueryCommentID != query.Comment.ID {
-		message := "The retained query has no proven available response for this attempt."
-		if cooldown {
-			message = "The retained query has no proven cooldown response for this attempt."
-		}
-		return core.Fail("review_held", message, 409)
+		return core.Fail("review_held", "The retained query has no proven available response for this attempt.", 409)
 	}
 	input := reviewexec.HostedAllowanceInput{QueryID: query.ID, Anchor: anchor,
 		ObservedAt: record.Snapshot.ObservedAt.Format(time.RFC3339Nano), ChangedFiles: changedFiles, CaptureID: reference.ID, CaptureSHA256: reference.SHA256, CaptureBytes: reference.Bytes, Observation: observation}
@@ -151,8 +147,7 @@ func (d *HostedDriver) RecoverPreparation(ctx context.Context, operation reviewe
 		}
 		return nil
 	}
-	// Replay the exact capture boundary used by normal observation. The query
-	// keeps nanoseconds while provider comment timestamps use whole seconds.
+	// Replay the capture's timing boundary, including provider timestamp precision.
 	observation, err := reviewprovider.ResolveHostedAllowance(reviewprovider.HostedAllowanceSnapshot{IssueComments: record.Snapshot.IssueComments, Complete: record.Snapshot.Complete, ObservedAt: record.Snapshot.ObservedAt}, record.Intent, record.PostingActor, record.ProviderActor, record.EarliestPosting)
 	if err != nil || observation.State != "cooldown_observed" {
 		return nil
@@ -168,7 +163,7 @@ func (d *HostedDriver) RecoverPreparation(ctx context.Context, operation reviewe
 		}
 		return nil
 	}
-	files, err := d.manager.ChangedFiles(ctx, workspace)
+	fileCount, err := d.manager.ReviewFileCount(ctx, workspace)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -178,7 +173,7 @@ func (d *HostedDriver) RecoverPreparation(ctx context.Context, operation reviewe
 		}
 		return nil
 	}
-	err = RetainHostedCooldown(ctx, d.captures, d.engine, attempt, anchor, int64(len(files)), reference)
+	err = RetainHostedCooldown(ctx, d.captures, d.engine, attempt, anchor, fileCount, reference)
 	if retryableHostedRetention(err) || ctx.Err() != nil {
 		return err
 	}

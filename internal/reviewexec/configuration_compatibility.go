@@ -3,13 +3,18 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"slices"
 
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
-// Retained requests may survive pause-only or successor-only configuration
-// changes. Every intervening revision must preserve the request's source plan.
+// A waiting operation keeps its original plan. Changes strictly after its
+// target cannot affect its parent/front selection. A pause-only revision defers
+// dispatch without withdrawing intent; other changes through the target still
+// require a deliberate new request.
+// Every intervening revision is checked so a meaningful change cannot be hidden
+// by changing the configuration back before admission.
 func compatibleQueuedConfiguration(ctx context.Context, tx *sql.Tx, o Operation, current Configuration, revision int64, parents ...int64) (bool, error) {
 	if current.Paused || revision < o.ConfigurationRevision {
 		return false, nil
@@ -33,7 +38,14 @@ func compatibleQueuedConfiguration(ctx context.Context, tx *sql.Tx, o Operation,
 		}
 		n, revisionOK := rawRevision.(int64)
 		body, bodyOK := rawBody.(string)
-		if !revisionOK || !bodyOK || n != expected || len(body) > 8192 || strictjson.Decode([]byte(body), &c) != nil || validateConfigurationShape(c) != nil || c.ExpectedRevision == nil || *c.ExpectedRevision != n-1 {
+		if bodyOK {
+			var err error
+			body, err = reviews.ResolveQueueConfiguration(ctx, tx, o.ProjectID, body)
+			if err != nil {
+				return false, err
+			}
+		}
+		if !revisionOK || !bodyOK || n != expected || strictjson.Decode([]byte(body), &c) != nil || validateConfigurationShape(c) != nil {
 			return false, newStoredUnavailable(storedConfigurationHistory, "Stored source refresh is unavailable.")
 		}
 		expected++
@@ -50,7 +62,8 @@ func compatibleQueuedConfiguration(ctx context.Context, tx *sql.Tx, o Operation,
 			if c.Paused {
 				return false, nil
 			}
-			original, previous = c, c
+			original = c
+			previous = c
 			prefix = slices.Clone(c.Queue[:index+1])
 			continue
 		}
@@ -61,7 +74,7 @@ func compatibleQueuedConfiguration(ctx context.Context, tx *sql.Tx, o Operation,
 			previous = c
 			continue
 		}
-		if c.CapabilityID != original.CapabilityID || c.Mode != original.Mode || !sameChannelSet(c.Channels, original.Channels) || !slices.Equal(c.Queue[:index+1], prefix) || slices.Equal(c.Queue, previous.Queue) {
+		if c.CapabilityID != original.CapabilityID || c.Mode != original.Mode || queueSortMode(c) != queueSortMode(original) || !slices.Equal(c.Channels, original.Channels) || !slices.Equal(c.Queue[:index+1], prefix) || slices.Equal(c.Queue, previous.Queue) {
 			return false, nil
 		}
 		previous = c

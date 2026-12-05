@@ -3,7 +3,6 @@ package reviewruntime
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -12,6 +11,8 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviewworkspace"
 )
+
+const cliPartialCoverageLimit = "The CLI reported only part of the admitted comparison's changed paths; full source coverage is not established."
 
 // CapturedCLI describes retained execution evidence, not adjudication, policy
 // sufficiency or merge readiness. Routine status need not expose finding text.
@@ -56,15 +57,28 @@ func RetainCLI(ctx context.Context, captures *CaptureStore, engine *reviewexec.E
 	if !sourceMatches {
 		review.Outcome, review.Complete, reason = "uncertain", false, "source_changed"
 	} else {
-		paths, sourceErr := manager.ChangedFiles(ctx, workspace)
-		if sourceErr != nil {
-			review.Outcome, review.Complete, reason = "uncertain", false, "source_unavailable"
-		} else if review.Complete {
-			reviewed := append([]string(nil), review.ReviewedFiles...)
-			slices.Sort(reviewed)
-			if len(paths) == 0 || !slices.Equal(paths, reviewed) {
-				review.Outcome, review.Complete, reason = "uncertain", false, "coverage_incomplete"
+		if review.Complete {
+			coverage, sourceErr := manager.QualifyChangedFileCoverage(ctx, workspace, review.ReviewedFiles)
+			if sourceErr != nil {
+				review.Outcome, review.Complete, reason = "uncertain", false, "source_unavailable"
+			} else {
+				switch coverage {
+				case reviewworkspace.ChangedFileCoverageComplete:
+				case reviewworkspace.ChangedFileCoveragePartial:
+					if parseErr == nil && review.Outcome == "completed" && capture.ExitCode == 0 && capture.Started && capture.Exited {
+						review.Outcome, review.Complete, reason = "failed", false, reviewexec.CLIUsablePartialReason
+						if len(review.CoverageLimits) < 15 {
+							review.CoverageLimits = append(append([]string(nil), review.CoverageLimits...), cliPartialCoverageLimit)
+						}
+					} else {
+						review.Outcome, review.Complete, reason = "failed", false, "coverage_incomplete"
+					}
+				default:
+					review.Outcome, review.Complete, reason = "failed", false, "coverage_incomplete"
+				}
 			}
+		} else if _, sourceErr := manager.ChangedFiles(ctx, workspace); sourceErr != nil {
+			review.Outcome, review.Complete, reason = "uncertain", false, "source_unavailable"
 		}
 	}
 	input := reviewexec.ReviewEvidenceInput{CaptureID: reference.ID, CaptureSHA256: reference.SHA256, CaptureBytes: reference.Bytes, StartedAt: retained.StartedAt.Format(time.RFC3339Nano), FinishedAt: retained.FinishedAt.Format(time.RFC3339Nano), ExpectedAnchor: anchor, Review: review}

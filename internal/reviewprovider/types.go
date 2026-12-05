@@ -3,9 +3,12 @@
 package reviewprovider
 
 import (
+	"errors"
 	"net/http"
 	"time"
 )
+
+var ErrCombinedPullUnsupported = errors.New("combined pull and repository observation is unsupported")
 
 // Error carries only safe diagnostics. OutcomeUnknown distinguishes a possible
 // external side effect from a rejected request; callers retain its attempt.
@@ -14,22 +17,50 @@ type Error struct {
 	Message           string
 	Status            int
 	RetryAfterSeconds int64
-	// RetryTiming preserves the exact provider floor independently of the legacy hint.
-	RetryTiming    RetryTimingEvidence
-	OutcomeUnknown bool
-	cause          error
-	transport      bool
-	retryDirected  bool
+	// RetryTiming is independent of the legacy rounded/capped scheduling hint.
+	// Only proven evidence supplies a provider floor; it never authorizes retry.
+	RetryTiming     RetryTimingEvidence
+	OutcomeUnknown  bool
+	cause           error
+	transport       bool
+	requestDeadline bool
+	retainedLimit   bool
+	retryDirected   bool
 }
 
 func (e *Error) Error() string { return e.Message }
 
+// RetainedGitHubRateLimit describes an existing quota floor without claiming
+// that a new request was sent or a new account failure occurred.
+func RetainedGitHubRateLimit(message string, seconds int64, timing RetryTimingEvidence) *Error {
+	return &Error{Code: "provider_rate_limited", Message: message, Status: http.StatusTooManyRequests,
+		RetryAfterSeconds: seconds, RetryTiming: timing, retryDirected: true, retainedLimit: true}
+}
+
+// RetryableSourceRead identifies a transient failure of an already known
+// read-only operation, without overriding a provider-directed wait.
+func (e *Error) RetryableSourceRead() bool {
+	return e != nil && e.Code == "provider_unavailable" && !e.OutcomeUnknown &&
+		(e.cause == nil || e.requestDeadline) && !e.retryDirected && e.RetryAfterSeconds == 0 &&
+		e.RetryTiming.State != "proven" && e.RetryTiming.State != "unsupported" &&
+		(e.transport || e.Status == http.StatusRequestTimeout ||
+			e.Status == http.StatusInternalServerError || e.Status == http.StatusBadGateway ||
+			e.Status == http.StatusServiceUnavailable || e.Status == http.StatusGatewayTimeout)
+}
+
 // Unwrap retains only a safe caller-context sentinel, never a transport body or URL.
 func (e *Error) Unwrap() error {
-	if e == nil {
+	if e == nil || e.requestDeadline {
 		return nil
 	}
 	return e.cause
+}
+
+// IsGitHubRequestDeadline distinguishes the adapter's own request timer from
+// an enclosing collector deadline and a timeout reported by the network.
+func IsGitHubRequestDeadline(err error) bool {
+	var failure *Error
+	return errors.As(err, &failure) && failure != nil && failure.requestDeadline
 }
 
 type Author struct {
@@ -107,13 +138,4 @@ type ReviewComment struct {
 type Page[T any] struct {
 	Items    []T
 	NextPage int64
-}
-
-func (e *Error) RetryableSourceRead() bool {
-	return e != nil && e.Code == "provider_unavailable" && !e.OutcomeUnknown &&
-		e.cause == nil && !e.retryDirected && e.RetryAfterSeconds == 0 &&
-		e.RetryTiming.State != "proven" && e.RetryTiming.State != "unsupported" &&
-		(e.transport || e.Status == http.StatusRequestTimeout ||
-			e.Status == http.StatusInternalServerError || e.Status == http.StatusBadGateway ||
-			e.Status == http.StatusServiceUnavailable || e.Status == http.StatusGatewayTimeout)
 }

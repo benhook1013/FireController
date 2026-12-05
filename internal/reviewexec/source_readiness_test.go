@@ -63,7 +63,7 @@ func readinessFixture(t *testing.T) (*attemptFixture, Attempt, string, *readines
 	t.Helper()
 	f, a, id, _ := coverageFixture(t, 0, false)
 	coverageFinalize(t, f, a, id, 0)
-	assessmentPolicy(t, f, 1, []string{"cli"}, []string{})
+	assessmentPolicy(t, f, 1, []string{"cli"})
 	r := newReadinessTestReader()
 	got := collectReadiness(t, f, r, "readiness", 2, 1)
 	return f, a, id, r, got
@@ -112,7 +112,7 @@ func TestSourceReadinessReadyCompactReadAndOptionsReplay(t *testing.T) {
 	}
 	// Execution pauses preserve already earned review credit and source binding.
 	f.configure(t, attemptProject, "test-capability", 1, true)
-	assessmentPolicy(t, f, 2, []string{"cli"}, []string{"cli"})
+	assessmentPolicy(t, f, 2, []string{"cli"})
 	if paused := readReadiness(t, f, r, a, 2); paused.State != "ready_as_observed" || paused.ConfigurationRevision != 2 || paused.PolicyRevision != 3 {
 		t.Fatal(paused)
 	}
@@ -341,7 +341,7 @@ func TestSourceReadinessIncomingObligationsHoldAlreadyCoveredReceiver(t *testing
 	}
 	route := routeCreate(t, f, sourceID, "incoming-readiness-route", routeRequest(0, 0, 4))
 	raw, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "readiness-route-finalize", sourceID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(1)})
-	adjudicationReceipt(t, raw, err, sourceID, "finalized", 2)
+	adjudicationReceipt(t, raw, err, sourceID, "finalized", 1)
 	original := adjudicationRead(t, f, sourceID)
 	for _, step := range []string{"undecided", "accepted", "fixed"} {
 		if step == "accepted" {
@@ -369,7 +369,7 @@ func TestSourceReadinessIncomingObligationsHoldAlreadyCoveredReceiver(t *testing
 
 func TestSourceReadinessPendingNativeCaptureAndRequiredPolicyChange(t *testing.T) {
 	f, a, id, _ := coverageFixture(t, 1, false)
-	assessmentPolicy(t, f, 1, []string{"cli"}, []string{})
+	assessmentPolicy(t, f, 1, []string{"cli"})
 	adjudicationComplete(t, f, a)
 	r := newReadinessTestReader()
 	collectReadiness(t, f, r, "pending-native-readiness", 2, 1)
@@ -379,11 +379,11 @@ func TestSourceReadinessPendingNativeCaptureAndRequiredPolicyChange(t *testing.T
 	}
 	adjudicationDecide(t, f, id, "readiness-reject-native", 0, 0, "rejected")
 	raw, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "readiness-finalize-native", id, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(1)})
-	adjudicationReceipt(t, raw, err, id, "finalized", 2)
+	adjudicationReceipt(t, raw, err, id, "finalized", 1)
 	if got = readReadiness(t, f, r, a, 2); got.State != "ready_as_observed" {
 		t.Fatal(got)
 	}
-	assessmentPolicy(t, f, 2, []string{"cli", "hosted"}, []string{})
+	assessmentPolicy(t, f, 2, []string{"cli", "hosted"})
 	if got = readReadiness(t, f, r, a, 2); got.State != "held" || !slices.Contains(got.Reasons, "review_coverage_missing") || got.PolicyRevision != 3 {
 		t.Fatal(got)
 	}
@@ -556,7 +556,7 @@ func TestSourceReadinessCollectionUsesOneBoundedBudget(t *testing.T) {
 func TestSourceReadinessImportedBrowserHistoryCannotSupplyNativeCredit(t *testing.T) {
 	f := newAttemptFixture(t)
 	f.configure(t, attemptProject, "test-capability", 0, false)
-	assessmentPolicy(t, f, 1, []string{"cli"}, []string{})
+	assessmentPolicy(t, f, 1, []string{"cli"})
 	if err := reviews.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}

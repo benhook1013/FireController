@@ -128,7 +128,7 @@ func newActivationCommandFixture(t *testing.T) activationCommandFixture {
 	if _, err = e.Configure(t.Context(), scope, "activation-config", reviewexec.Configuration{ExpectedRevision: &zero, CapabilityID: "activation-cap", Mode: "independent", Queue: []int64{1, 2, 3, 4, 5}, Channels: []string{"cli", "hosted"}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = e.ConfigurePolicy(t.Context(), scope, "activation-policy", reviewexec.PolicyConfiguration{ExpectedRevision: &zero, RequiredChannels: []string{"cli", "hosted"}, PausedChannels: []string{}, MaxReviewFiles: 0}); err != nil {
+	if _, err = e.ConfigurePolicy(t.Context(), scope, "activation-policy", reviewexec.PolicyConfiguration{ExpectedRevision: &zero, RequiredChannels: []string{"cli", "hosted"}, MaxReviewFiles: 0}); err != nil {
 		t.Fatal(err)
 	}
 	configurationRevision := int64(1)
@@ -171,8 +171,9 @@ func newActivationCommandFixture(t *testing.T) activationCommandFixture {
 	if _, err = e.Advance(t.Context(), project, a.ID, a.Revision, "completed", "capture_completed", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = e.FinalizeReviewEvidence(t.Context(), scope, "activation-finalize", evidence.ID, reviewexec.FinalizeReviewRequest{ExpectedRevision: &zero}); err != nil {
-		t.Fatal(err)
+	settled, err := e.ReadReviewAdjudication(t.Context(), scope, evidence.ID)
+	if err != nil || !settled.Finalized || settled.Revision != 1 {
+		t.Fatal("fixture did not finalize its completed empty review", settled, err)
 	}
 	one := int64(1)
 	if _, err = e.RequestCheckpointPublication(t.Context(), scope, "activation-publication", reviewexec.CheckpointPublicationRequest{EvidenceID: evidence.ID, ExpectedRevision: &one}); err != nil {
@@ -182,9 +183,12 @@ func newActivationCommandFixture(t *testing.T) activationCommandFixture {
 		t.Fatal(err)
 	}
 	preparing := enqueue(2, "cli")
-	if _, err = e.StartAttempt(t.Context(), project, preparing.ID); err != nil {
-		t.Fatal(err)
+	preparingAttempt, err := e.StartAttempt(t.Context(), project, preparing.ID)
+	if err != nil || preparingAttempt.ID == "" || preparingAttempt.State != "preparing" {
+		t.Fatal("fixture did not create its retained preparing attempt", preparingAttempt, err)
 	}
+	// Start the intended preparing action before retaining the separate queued
+	// request: account FIFO correctly leaves later requests undispatched.
 	_ = enqueue(1, "cli")
 	// A second retained account permits a separate uncertain action while the
 	// original account still owns its preparing reservation.

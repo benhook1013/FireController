@@ -71,6 +71,15 @@ func readExternalHostedFrontier(ctx context.Context, q HistoryQuery, project str
 	return cut, nil
 }
 
+// ExternalHostedFrontierReady checks a retained frontier in the reader pool.
+func ExternalHostedFrontierReady(ctx context.Context, tx *sql.Tx, project string, repositoryID, number int64) (bool, error) {
+	_, err := readExternalHostedFrontier(ctx, tx, project, repositoryID, number)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // InitializeExternalHostedFrontier must commit before provider collection. It
 // freezes the latest retained non-observer hosted finish once, not a moving
 // high-water mark. The caller owns configured enrollment and provider binding.

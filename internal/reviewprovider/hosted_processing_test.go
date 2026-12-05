@@ -59,6 +59,9 @@ Reviewing files that changed from the base of the PR and between ` + strings.Rep
 ` + hostedProcessingEnd
 }
 
+// The Dec 2026 notice carries a loading animation line before the text.
+const processingTestAnimation = `> <picture><source media="(prefers-color-scheme: dark)" srcset="https://example.test/loading-dark.gif"><source media="(prefers-color-scheme: light)" srcset="https://example.test/loading-light.gif"><img width="491" alt="CodeRabbit ASCII loading animation" src="https://example.test/loading-light.gif"></picture>`
+
 func processingFixture(t *testing.T) (HostedPublicationSnapshot, HostedPublicationSnapshot, HostedTriggerIntent, Author, Author, time.Time) {
 	t.Helper()
 	intent, poster, earliest, observed, trigger := triggerFixture(t)
@@ -80,6 +83,7 @@ func TestHostedProcessingObservationRetainsExactSourceAndDoesNotGrantCompletion(
 			for _, emoji := range []string{"ℹ️", "⚙️", "📥", "📒"} {
 				body = strings.ReplaceAll(body, emoji, icon)
 			}
+			body = strings.Replace(body, "> [!NOTE]\n>\n", "> [!NOTE]\n"+processingTestAnimation+"\n", 1)
 			s.IssueComments[1].Body = "<!-- coderabbit-ai-generated:v1 -->\n" + strings.ReplaceAll(body, "\n", "\r\n") + "\n<details><summary>Older result</summary>Previously finished review.</details>"
 		}
 		before, _ := json.Marshal([]HostedPublicationSnapshot{s, baseline})
@@ -175,6 +179,9 @@ func TestHostedProcessingRejectsHiddenMalformedOrConflictingBlocks(t *testing.T)
 		"duplicate":      func(b string) string { return b + "\n" + b },
 		"missing end":    func(b string) string { return strings.Replace(b, hostedProcessingEnd, "", 1) },
 		"changed notice": func(b string) string { return strings.Replace(b, "Currently processing", "Not processing", 1) },
+		"scripted animation": func(b string) string {
+			return strings.Replace(b, "> [!NOTE]\n>\n", "> [!NOTE]\n> <picture><img alt=\"\" src=\"https://example.test/x.gif\" onload=\"x\"></picture>\n", 1)
+		},
 		"global head only": func(b string) string {
 			return strings.Replace(b, strings.Repeat("c", 40), strings.Repeat("e", 40), 1) + "\nCurrent head " + strings.Repeat("c", 40)
 		},

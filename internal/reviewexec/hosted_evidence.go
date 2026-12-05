@@ -85,7 +85,7 @@ func validateHostedEvidenceMetadata(h *HostedEvidenceMetadata, anchor Anchor, re
 		return nil
 	}
 	if submitted := h.SubmittedReview; submitted != nil {
-		if h.PublicationID != "" || h.ProviderAttemptID != "" || len(h.ReviewIDs) != 1 || len(h.Sources) == 0 || !hostedEvidenceUUID.MatchString(submitted.ProviderRunID) || submitted.AcknowledgementCommentID <= 0 || submitted.AcknowledgementCommentID == h.TriggerCommentID {
+		if h.PublicationID != "" || h.ProviderAttemptID != "" || len(h.ReviewIDs) < 1 || len(h.ReviewIDs) > 2 || len(h.Sources) == 0 || !hostedEvidenceUUID.MatchString(submitted.ProviderRunID) || submitted.AcknowledgementCommentID <= 0 || submitted.AcknowledgementCommentID == h.TriggerCommentID {
 			return invalid()
 		}
 	} else {
@@ -101,11 +101,25 @@ func validateHostedEvidenceMetadata(h *HostedEvidenceMetadata, anchor Anchor, re
 		reviews[id] = true
 	}
 	fingerprints := make(map[string]bool, len(h.Sources))
+	split := h.SubmittedReview != nil && len(h.ReviewIDs) == 2
+	var firstInline, firstOutside, latestOutside bool
 	for index, source := range h.Sources {
 		if !reviews[source.ReviewID] || !hostedEvidenceFingerprint.MatchString(source.Fingerprint) || fingerprints[source.Fingerprint] || source.Side != "" && source.Side != "LEFT" && source.Side != "RIGHT" {
 			return invalid()
 		}
 		fingerprints[source.Fingerprint] = true
+		if split {
+			switch {
+			case source.Kind == "inline" && source.ReviewID == h.ReviewIDs[0]:
+				firstInline = true
+			case source.Kind == "outside_diff" && source.ReviewID == h.ReviewIDs[0]:
+				firstOutside = true
+			case source.Kind == "outside_diff" && source.ReviewID == h.ReviewIDs[1]:
+				latestOutside = true
+			default:
+				return invalid()
+			}
+		}
 		finding := review.Findings[index]
 		if finding.Path == "" {
 			return invalid()
@@ -117,7 +131,7 @@ func validateHostedEvidenceMetadata(h *HostedEvidenceMetadata, anchor Anchor, re
 				return invalid()
 			}
 			key = "hosted-comment:" + strconv.FormatInt(source.CommentID, 10) + ":" + source.Fingerprint
-		case "outside_diff", "duplicate", "additional":
+		case "outside_diff", "duplicate", "additional", "minor":
 			if source.CommentID != 0 || finding.StartLine <= 0 || finding.EndLine < finding.StartLine {
 				return invalid()
 			}
@@ -128,6 +142,9 @@ func validateHostedEvidenceMetadata(h *HostedEvidenceMetadata, anchor Anchor, re
 		if source.SourceKey != key {
 			return invalid()
 		}
+	}
+	if split && (!firstInline || !firstOutside || !latestOutside) {
+		return invalid()
 	}
 	return nil
 }

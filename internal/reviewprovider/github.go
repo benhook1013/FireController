@@ -35,13 +35,18 @@ const (
 // never discovers repositories or chooses review targets. CI inventory movement
 // permits one bounded recollection of the same immutable commit.
 type GitHub struct {
-	token      string
-	baseURL    string
-	httpClient *http.Client
-	cacheMu    sync.Mutex
-	cache      map[string]conditionalEntry
-	cacheBytes int
-	cacheClock uint64
+	mergeObjects      immutableMergeCache
+	readGate          func(context.Context) error
+	quota             *GitHubQuota
+	token             string
+	baseURL           string
+	httpClient        *http.Client
+	cacheMu           sync.Mutex
+	cache             map[string]conditionalEntry
+	cacheBytes        int
+	cacheClock        uint64
+	conditionalNext   time.Time
+	conditionalCounts map[string]conditionalCount
 }
 
 // NewGitHub creates the production GitHub API adapter. An empty token permits
@@ -50,13 +55,16 @@ func NewGitHub(token string) (*GitHub, error) {
 	if !validToken(token) {
 		return nil, &Error{Code: "provider_unavailable", Message: "The provider credential is invalid."}
 	}
+	// Each adapter owns its bounded idle pool. Fresh metadata windows should
+	// not pay connection setup for every PR; reads and deadlines stay fresh.
 	client := &http.Client{
 		Timeout: githubRequestLimit,
 		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			DisableKeepAlives:     true,
-			TLSHandshakeTimeout:   githubRequestLimit,
-			ResponseHeaderTimeout: githubRequestLimit,
+			Proxy:               http.ProxyFromEnvironment,
+			MaxIdleConns:        8,
+			MaxIdleConnsPerHost: 8,
+			IdleConnTimeout:     30 * time.Second,
+			TLSHandshakeTimeout: githubRequestLimit,
 		},
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -129,6 +137,20 @@ func (g *GitHub) Repository(ctx context.Context, id int64) (Repository, error) {
 func (g *GitHub) Pull(ctx context.Context, repository string, number int64) (Pull, error) {
 	pull, _, err := g.pullWithIdentity(ctx, repository, number)
 	return pull, err
+}
+
+// PullWithRepository returns the validated base repository identity from the
+// same GitHub response as the PR metadata.
+func (g *GitHub) PullWithRepository(ctx context.Context, repository string, number int64) (Pull, Repository, error) {
+	pull, raw, err := g.pullWithIdentity(ctx, repository, number)
+	if err != nil {
+		return Pull{}, Repository{}, err
+	}
+	repo, err := normalizeRepository(raw.Base.Repo, pull.RepositoryID)
+	if err != nil {
+		return Pull{}, Repository{}, invalidResponse(false, http.StatusOK)
+	}
+	return pull, repo, nil
 }
 
 // Keep the ordinary Pull read/normalization identical while letting a bounded
@@ -308,9 +330,15 @@ func (g *GitHub) requestJSON(ctx context.Context, method, path string, query url
 	if g.token != "" {
 		request.Header.Set("Authorization", "Bearer "+g.token)
 	}
-	response, err := g.httpClient.Do(request)
+	requestCtx, finish, err := beginGitHubRead(ctx, path, time.Now(), g.httpClient.Timeout)
 	if err != nil {
-		return providerTransportError(ctx, err, method == http.MethodPost)
+		return err
+	}
+	defer finish(nil)
+	response, err := doGitHubRead(g.httpClient, request, requestCtx)
+	g.quota.observe(ctx, time.Now(), path, response, false, false)
+	if err != nil {
+		return providerTransportError(requestCtx, err, method == http.MethodPost)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != expectedStatus {
@@ -321,7 +349,7 @@ func (g *GitHub) requestJSON(ctx context.Context, method, path string, query url
 		return invalidResponse(method == http.MethodPost, response.StatusCode)
 	}
 	if err != nil {
-		return providerTransportError(ctx, err, method == http.MethodPost)
+		return providerTransportError(requestCtx, err, method == http.MethodPost)
 	}
 	if err := decodeProviderJSON(data, dst); err != nil {
 		return invalidResponse(method == http.MethodPost, response.StatusCode)
@@ -385,8 +413,23 @@ func (g *GitHub) getPages(ctx context.Context, path string, dst any) error {
 }
 
 func (g *GitHub) requestBytes(ctx context.Context, method, path string, query url.Values, body []byte) ([]byte, http.Header, int, error) {
-	if ctx == nil || ctx.Err() != nil {
+	return g.requestBytesWithClient(ctx, g.httpClient, method, path, query, body)
+}
+
+func (g *GitHub) requestBytesWithClient(ctx context.Context, client *http.Client, method, path string, query url.Values, body []byte) (_ []byte, _ http.Header, _ int, resultErr error) {
+	if ctx == nil {
 		return nil, nil, 0, providerTransportError(ctx, nil, false)
+	}
+	if ctx.Err() != nil {
+		_, _, err := beginGitHubRead(ctx, path, time.Now(), client.Timeout)
+		return nil, nil, 0, err
+	}
+	if err := g.checkSourceReadGate(ctx, path); err != nil {
+		return nil, nil, 0, err
+	}
+	if err := g.quota.primaryReadGate(time.Now(), method, path); err != nil {
+		g.quota.observe(ctx, time.Now(), path, nil, false, true)
+		return nil, nil, 0, err
 	}
 	requestURL := strings.TrimRight(g.baseURL, "/") + path + "?" + query.Encode()
 	request, err := http.NewRequestWithContext(ctx, method, requestURL, bytes.NewReader(body))
@@ -400,26 +443,51 @@ func (g *GitHub) requestBytes(ctx context.Context, method, path string, query ur
 		request.Header.Set("Authorization", "Bearer "+g.token)
 	}
 	cached, conditional := g.conditionalRequest(request)
-	response, err := g.httpClient.Do(request)
+	if conditional && query.Has("page") && query.Get("per_page") == strconv.Itoa(githubPageSize) {
+		// An unchanged body cannot prove the list still ends here. A new
+		// page can appear after a full terminal page without changing its ETag.
+		if cached.fullTerminalPage {
+			request.Header.Del("If-None-Match")
+			conditional = false
+			g.recordConditional(path, "terminal_page_bypass")
+		}
+	}
+	started := time.Now()
+	defer func() { g.reportConditional(ctx, time.Now()) }()
+	phase := "headers"
+	requestCtx, finish, err := beginGitHubRead(ctx, path, started, client.Timeout)
 	if err != nil {
-		return nil, nil, 0, providerTransportError(ctx, err, false)
+		return nil, nil, 0, err
+	}
+	defer func() { finish(resultErr) }()
+	defer func() { g.quota.observeReadCompletion(ctx, time.Now(), path, started, phase, resultErr) }()
+	response, err := doGitHubRead(client, request, requestCtx)
+	g.quota.observe(ctx, time.Now(), path, response, conditional, false)
+	if err != nil {
+		return nil, nil, 0, providerTransportError(requestCtx, err, false)
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotModified {
 		if !conditional {
 			return nil, nil, 0, invalidResponse(false, response.StatusCode)
 		}
-		return cached.body, cached.headers.Clone(), http.StatusOK, nil
+		data, err := cached.decodedBody()
+		if err != nil {
+			return nil, nil, 0, invalidResponse(false, response.StatusCode)
+		}
+		g.revalidatedConditional(request, response.Header.Get("Date"))
+		return data, cached.headers.Clone(), http.StatusOK, nil
 	}
 	if response.StatusCode != http.StatusOK {
 		return nil, response.Header.Clone(), response.StatusCode, nil
 	}
+	phase = "body"
 	data, err := io.ReadAll(io.LimitReader(response.Body, githubMaxBody+1))
 	if len(data) > githubMaxBody {
 		return nil, nil, 0, invalidResponse(false, response.StatusCode)
 	}
 	if err != nil {
-		return nil, nil, 0, providerTransportError(ctx, err, false)
+		return nil, nil, 0, providerTransportError(requestCtx, err, false)
 	}
 	g.rememberConditional(request, response, data)
 	return data, response.Header.Clone(), response.StatusCode, nil
@@ -431,7 +499,9 @@ func providerTransportError(ctx context.Context, err error, unknown bool) *Error
 	failure := providerError("provider_unavailable", "The provider request failed.", 0, 0, unknown)
 	if ctx != nil {
 		failure.cause = ctx.Err()
+		failure.requestDeadline = errors.Is(context.Cause(ctx), githubDispatchDeadline)
 	}
+	failure.transport = ctx != nil && failure.cause == nil && err != nil
 	switch {
 	case ctx == nil || errors.Is(failure.cause, context.Canceled):
 		failure.Message = "The provider request was canceled."
@@ -439,7 +509,6 @@ func providerTransportError(ctx context.Context, err error, unknown bool) *Error
 		failure.Status = http.StatusRequestTimeout
 		failure.Message = "The provider request timed out."
 	}
-	failure.transport = true
 	return failure
 }
 
@@ -461,12 +530,12 @@ func statusError(response *http.Response, mutation bool) error {
 	failure := func(code, message string, status int, retry int64, unknown bool) *Error {
 		result := providerError(code, message, status, retry, unknown)
 		result.RetryTiming = retryTiming(response.Header, now)
+		if code == "provider_rate_limited" && !mutation {
+			result.RetryTiming = sourceRetryTiming(response.Header, now)
+		}
 		result.retryDirected = len(response.Header.Values("Retry-After")) > 0
 		for _, remaining := range response.Header.Values("X-RateLimit-Remaining") {
 			result.retryDirected = result.retryDirected || strings.TrimSpace(remaining) == "0"
-		}
-		if code == "provider_rate_limited" && !mutation {
-			result.RetryTiming = sourceRetryTiming(response.Header, now)
 		}
 		return result
 	}
@@ -1196,3 +1265,7 @@ func parseTimestamp(value string) (time.Time, error) {
 	}
 	return parsed, nil
 }
+
+// SetReadGate installs a local pre-read throttle before this adapter is shared.
+// It must never be changed while requests are in flight. Mutations do not retry.
+func (g *GitHub) SetReadGate(gate func(context.Context) error) { g.readGate = gate }

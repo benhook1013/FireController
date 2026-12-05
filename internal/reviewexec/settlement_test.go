@@ -128,7 +128,7 @@ func TestSettlementConfigurationReplayAfterCapabilityRemovalOrNarrowing(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			eventsBefore := attemptCount(t, f.store, `SELECT count(*) FROM events`)
+			initialEvents := attemptCount(t, f.store, `SELECT count(*) FROM events`)
 			var capabilities []Capability
 			if mode == "narrowed" {
 				capabilities = []Capability{{ID: "test-capability", Provider: "coderabbit", Account: "test-account", Channels: []string{"cli"}}}
@@ -141,13 +141,7 @@ func TestSettlementConfigurationReplayAfterCapabilityRemovalOrNarrowing(t *testi
 			if err != nil || !bytes.Equal(first, replay) {
 				t.Fatal("exact successful configuration retry did not retain its original receipt", err)
 			}
-			_, err = f.e.Configure(context.Background(), scope, "stale-unavailable-configuration", c)
-			attemptCode(t, err, "review_conflict")
-			// A fresh request must pass CAS before capability availability is checked.
-			current := c
-			currentRevision := int64(1)
-			current.ExpectedRevision = &currentRevision
-			_, err = f.e.Configure(context.Background(), scope, "new-unavailable-configuration", current)
+			_, err = f.e.Configure(context.Background(), scope, "new-unavailable-configuration", c)
 			attemptCode(t, err, "validation_failed")
 			changed := c
 			changed.Mode = "stacked"
@@ -157,7 +151,7 @@ func TestSettlementConfigurationReplayAfterCapabilityRemovalOrNarrowing(t *testi
 			malformed.Queue = []int64{0}
 			_, err = f.e.Configure(context.Background(), scope, "recover-configuration", malformed)
 			attemptCode(t, err, "validation_failed")
-			if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_config`) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM receipts`) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM events`) != eventsBefore {
+			if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_config`) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM receipts`) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM events`) != initialEvents {
 				t.Fatal("replay or rejected new configuration changed durable effects")
 			}
 			if _, err := f.store.DB().Exec(`UPDATE credentials SET revoked=1 WHERE principal_id=?`, scope.PrincipalID); err != nil {

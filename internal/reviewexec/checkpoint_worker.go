@@ -99,9 +99,11 @@ func (e *Engine) StartCheckpointPublications(ctx context.Context, providers map[
 	}
 	done := make(chan error, 1)
 	go func() {
-		defer e.checkpointRunning.Store(false)
-		defer close(done)
-		done <- e.checkpointLoop(ctx, owned)
+		err := e.checkpointLoop(ctx, owned)
+		// Release ownership before reporting, so an owner may restart it at once.
+		e.checkpointRunning.Store(false)
+		done <- err
+		close(done)
 	}()
 	return done, nil
 }

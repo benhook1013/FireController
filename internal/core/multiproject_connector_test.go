@@ -95,9 +95,9 @@ func TestMultiProjectConnectorBindingsBoundedImmutableAndActive(t *testing.T) {
 	}
 	multiConnectorBind(t, s, 15)
 	// SQLite REPLACE can bypass delete triggers: the insert guard must reject
-	// rebinding the same project before the overall project cap is reached.
-	if _, err := s.DB().Exec(`INSERT OR REPLACE INTO connector_credentials VALUES('connector','project-15','other-worker')`); err == nil {
-		t.Fatal("replacement bypassed immutable project/worker binding")
+	// rebinding the same worker before the overall project cap is reached.
+	if _, err := s.DB().Exec(`INSERT OR REPLACE INTO connector_credentials VALUES('connector','project-15','worker')`); err == nil {
+		t.Fatal("replacement bypassed the binding guard")
 	}
 	// Reverse insertion order must not affect deterministic discovery order.
 	for i := 14; i >= 0; i-- {
@@ -108,15 +108,14 @@ func TestMultiProjectConnectorBindingsBoundedImmutableAndActive(t *testing.T) {
 		t.Fatalf("bounded multi-project access: %+v", access)
 	}
 	for i, binding := range access.Bindings {
-		if binding != (ConnectorBinding{ProjectID: multiConnectorProject(i), WorkerID: "worker", write: true, manage: true}) {
+		if !reflect.DeepEqual(binding, ConnectorBinding{ProjectID: multiConnectorProject(i), WorkerID: "worker", Workers: []string{"worker"}, write: true, manage: true}) {
 			t.Fatalf("discovery order or permission snapshot changed: %+v", access)
 		}
 	}
 	for _, statement := range []string{
 		`UPDATE connector_credentials SET worker_id='other-worker' WHERE project_id='project-00'`,
 		`UPDATE connector_credentials SET project_id='project-16' WHERE project_id='project-00'`,
-		`DELETE FROM connector_credentials WHERE project_id='project-00'`,
-		`INSERT INTO connector_credentials VALUES('connector','project-00','other-worker')`,
+		`INSERT INTO connector_credentials VALUES('connector','project-00','worker')`,
 		`INSERT INTO connector_credentials VALUES('connector','project-16','worker')`,
 	} {
 		if _, err := s.DB().Exec(statement); err == nil {
@@ -179,8 +178,8 @@ func TestMultiProjectConnectorModeUsesHistoricalBindings(t *testing.T) {
 	multiConnectorExec(t, s, `UPDATE grants SET can_write=0,can_manage=0 WHERE credential_id='connector' AND project_id='project-03'`)
 	access := multiConnectorAccess(t, s)
 	want := ConnectorAccess{MultiProject: true, Bindings: []ConnectorBinding{
-		{ProjectID: "project-02", WorkerID: "worker", write: true, manage: true},
-		{ProjectID: "project-03", WorkerID: "worker"},
+		{ProjectID: "project-02", WorkerID: "worker", Workers: []string{"worker"}, write: true, manage: true},
+		{ProjectID: "project-03", WorkerID: "worker", Workers: []string{"worker"}},
 	}}
 	if !reflect.DeepEqual(access, want) {
 		t.Fatalf("inactive bindings or permission changes not isolated: got %+v, want %+v", access, want)
@@ -531,7 +530,7 @@ func multiConnectorV4Fixture(t *testing.T) (*Store, string) {
 	t.Helper()
 	s, dir := multiConnectorFixture(t, 2)
 	for _, statement := range []string{
-		"DROP TRIGGER connector_binding_update", "DROP TRIGGER connector_binding_delete", "DROP TRIGGER connector_binding_insert", "DROP TABLE connector_credentials",
+		"DROP TRIGGER connector_binding_update", "DROP TRIGGER IF EXISTS connector_binding_delete", "DROP TRIGGER connector_binding_insert", "DROP TABLE connector_credentials",
 	} {
 		multiConnectorExec(t, s, statement)
 	}
@@ -595,10 +594,10 @@ func TestMultiProjectConnectorV4MigrationPreservesHistoryAndCanonicalSchema(t *t
 			t.Fatalf("migration changed retained history or unrelated schema: %s", query)
 		}
 	}
-	if got := receiptRows(t, s.DB(), `PRAGMA user_version`); !reflect.DeepEqual(got, [][]string{{"6"}}) {
+	if got := receiptRows(t, s.DB(), `PRAGMA user_version`); !reflect.DeepEqual(got, [][]string{{"7"}}) {
 		t.Fatal("v4 migration did not advance to the current base version", got)
 	}
-	for i, name := range []string{"connector_credentials", "connector_binding_update", "connector_binding_delete", "connector_binding_insert"} {
+	for i, name := range []string{"connector_credentials", "connector_binding_update", "connector_binding_insert"} {
 		var actual string
 		if err := s.DB().QueryRow(`SELECT sql FROM sqlite_schema WHERE name=?`, name).Scan(&actual); err != nil || actual != ConnectorCredentialSchemaSQL()[i] {
 			t.Fatalf("migrated object is not canonical v5: %s: %v", name, err)

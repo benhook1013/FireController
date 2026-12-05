@@ -9,6 +9,8 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
+const maxTransferPullAppearances = 100
+
 func normalizeTransfer(req *TransferRequest) ([]byte, error) {
 	if req.Version != 1 || req.ExpectedRevision == nil || *req.ExpectedRevision < 0 || req.RepositoryID <= 0 || !validText(req.Publisher, 128, true) {
 		return nil, validationError("Provide transfer version one, an expected revision, repository identity and bounded publisher label.")
@@ -38,7 +40,7 @@ func normalizeTransfer(req *TransferRequest) ([]byte, error) {
 			return nil, err
 		}
 		appearances += len(group.Pulls)
-		if appearances > maxQueuePulls {
+		if appearances > maxTransferPullAppearances {
 			return nil, validationError("The transfer exceeds its bounded pull appearance count.")
 		}
 		for _, pull := range group.Pulls {

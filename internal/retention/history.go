@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,8 +36,8 @@ type historyReader interface {
 }
 type fkPart struct{ from, to string }
 type inboundLink struct {
-	table   string
-	columns []fkPart
+	table, onDelete string
+	columns         []fkPart
 }
 type historyReferences map[string][]inboundLink
 
@@ -79,16 +80,16 @@ func discoverHistoryReferences(ctx context.Context, q historyReader) (historyRef
 	}
 	r := make(historyReferences)
 	for _, table := range tables {
-		rows, err = q.QueryContext(ctx, `SELECT id,seq,"table","from","to" FROM pragma_foreign_key_list(?) ORDER BY id,seq`, table)
+		rows, err = q.QueryContext(ctx, `SELECT id,seq,"table","from","to",on_delete FROM pragma_foreign_key_list(?) ORDER BY id,seq`, table)
 		if err != nil {
 			return nil, err
 		}
 		prev := -1
 		for rows.Next() {
 			var id, seq int
-			var target, from string
+			var target, from, onDelete string
 			var to sql.NullString
-			if err = rows.Scan(&id, &seq, &target, &from, &to); err != nil {
+			if err = rows.Scan(&id, &seq, &target, &from, &to, &onDelete); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -105,7 +106,7 @@ func discoverHistoryReferences(ctx context.Context, q historyReader) (historyRef
 				to.String = columns[seq]
 			}
 			if id != prev {
-				r[target] = append(r[target], inboundLink{table: table})
+				r[target] = append(r[target], inboundLink{table: table, onDelete: onDelete})
 				prev = id
 			}
 			last := len(r[target]) - 1
@@ -217,8 +218,18 @@ func versionDelete(refs historyReferences, table, a, fence string, virtual bool)
 	}
 }
 
+// A queue snapshot reference only belongs to its parent snapshot. It shares
+// an immutable queue version with other snapshots and execution revisions.
+func ownedQueueSnapshotLink(link inboundLink) bool {
+	return link.table == "review_queue_snapshots" && link.onDelete == "CASCADE" && len(link.columns) == 2 &&
+		link.columns[0] == (fkPart{"project_id", "project_id"}) && link.columns[1] == (fkPart{"snapshot_id", "snapshot_id"})
+}
+
 func snapshotDelete(refs historyReferences, a, fence string, virtual bool) string {
 	return a + ".revision<" + fence + " AND " + noLinks(refs, "review_snapshots", a, func(link inboundLink, child string) string {
+		if ownedQueueSnapshotLink(link) {
+			return "0"
+		}
 		if !virtual {
 			return ""
 		}
@@ -357,7 +368,27 @@ func pruneHistoryProject(ctx context.Context, p *pass, refs historyReferences, p
 	if err := p.delete(ctx, "review_finding_texts", findingTextOrphan, project); err != nil {
 		return historyFailure("version_delete", err)
 	}
-	return historyFailure("snapshot_batch", pruneHistorySnapshots(ctx, p, refs, project, fence))
+	if err := pruneHistorySnapshots(ctx, p, refs, project, fence); err != nil {
+		return historyFailure("snapshot_batch", err)
+	}
+	return historyFailure("version_delete", pruneUnusedQueueVersions(ctx, p, refs, project))
+}
+
+func pruneUnusedQueueVersions(ctx context.Context, p *pass, refs historyReferences, project string) error {
+	if !slices.ContainsFunc(refs["review_snapshots"], ownedQueueSnapshotLink) {
+		return nil
+	}
+	var active bool
+	err := p.store.DB().QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM metadata WHERE key='review_queue_membership:active' AND value='1')`).Scan(&active)
+	if err != nil || !active {
+		return err
+	}
+	// Execution revisions retain their exact order even after the associated
+	// workspace snapshots age out. Dry-run counts only versions already unused.
+	return p.delete(ctx, "review_queue_versions", `review_queue_versions.project_id=? AND NOT EXISTS(
+ SELECT 1 FROM review_queue_snapshots s WHERE s.project_id=review_queue_versions.project_id AND s.queue_version=review_queue_versions.id)
+ AND review_queue_versions.id NOT IN (SELECT json_extract(body_json,'$.queue') FROM review_execution_config WHERE project_id=?)`, project, project)
 }
 
 func pruneActiveQueueProjections(ctx context.Context, p *pass, project string, floor int64) error {
@@ -451,6 +482,10 @@ func shiftHistoryMemberships(ctx context.Context, p *pass, k historyKind, projec
 func pruneHistorySnapshots(ctx context.Context, p *pass, refs historyReferences, project, fence string) error {
 	where := "s.project_id=? AND " + snapshotDelete(refs, "s", fence, p.dryRun)
 	eventJoin := "e.project_id=s.project_id AND e.event_type='review.observed' AND e.resource_id=s.snapshot_id AND e.revision=s.revision"
+	rowsPerSnapshot := 1
+	if slices.ContainsFunc(refs["review_snapshots"], ownedQueueSnapshotLink) {
+		rowsPerSnapshot++ // Count the owned reference removed by SQLite's cascade.
+	}
 	if p.dryRun {
 		for table, q := range map[string]string{
 			"review_snapshots": "SELECT count(*) FROM review_snapshots s WHERE " + where,
@@ -496,7 +531,7 @@ func pruneHistorySnapshots(ctx context.Context, p *pass, refs historyReferences,
 				}
 				if len(owners) == 0 || owners[len(owners)-1].rowid != id {
 					owners = append(owners, owner{rowid: id})
-					used++
+					used += rowsPerSnapshot
 				}
 				if seq.Valid {
 					owners[len(owners)-1].events = append(owners[len(owners)-1].events, seq.Int64)

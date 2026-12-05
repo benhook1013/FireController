@@ -19,6 +19,7 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/historycollect"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/instancehealth"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/opvars"
 	"github.com/benhook1013/FireController/internal/presentation"
@@ -238,7 +239,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{jobs.ProgressRetentionDomain: 1, reviews.ActiveQueueProjectionDomain: 1, reviews.ActivityIndexDomain: 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 10, "inbox": 6, "review_notifications": 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 4, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{jobs.ProgressRetentionDomain: 1, reviews.ActiveQueueProjectionDomain: 1, reviews.ActivityIndexDomain: 1, reviewexec.HostedCaptureReleaseDomain: 1, reviewexec.CLICaptureReleaseDomain: 1, reviewexec.HostedUnreadReleaseDomain: 1, reviewexec.HostedObservationPruneDomain: 1, "review_hosted_reply_waits": 1, "review_hosted_submission_evidence": 1, "review_hosted_request_times": 1, "review_queue_priority": 1, "review_queue_membership": 2, "review_intent_rebindings": 1, "review_selection_decision_history": 1, "review_hosted_continuations": 1, "review_source_retries": 2, "worker_retirements": 1, "project_archives": 1, "credential_labels": 1, "connector_workers": 1, "review_scheduling": 2, "project_management": 1, "project_handles": 1, "review_adoption_obligations": 2, "coordination_import": 2, "history_collection": 1, "public_site": 1, "project_presentation": 1, "operator_variables": 1, "project_map": 7, "project_tracking": 1, "jobs": 12, "inbox": 6, "inbox_attention": 4, "review_notifications": 1, inbox.RolesDomain: 1, "review_retention_indexes": 1, "reviews": 14, "review_policy": 2, "review_execution": 12, "review_execution_indexes": 3, "review_source_refusals": 4, "review_evidence": 6, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "review_comparison": 2, "review_applicability": 1, "review_route_policy": 2, "review_rounds": 6, "review_round_adoption": 1, "review_selection": 1, "review_fronts": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1, "oauth": 1, instancehealth.Domain: 2}
 var tables = map[string]tableVersion{
 	"review_active_queue_versions":      {reviews.ActiveQueueProjectionDomain, 1, "project_id id member_count gc_pending"},
 	"review_active_queue_positions":     {reviews.ActiveQueueProjectionDomain, 1, "project_id version_id position number"},
@@ -246,15 +247,34 @@ var tables = map[string]tableVersion{
 	"review_hosted_submission_evidence": {"review_hosted_submission_evidence", 1, "attempt_id project_id head_sha trigger_id submitted_at observed_at"},
 
 	"review_queue_priority":             {"review_queue_priority", 1, "project_id revision pulls_json"},
+	"review_queue_versions":             {"review_queue_membership", 1, "project_id id queue_json"},
+	"review_queue_snapshots":            {"review_queue_membership", 1, "project_id snapshot_id queue_version"},
+	"review_hosted_capture_releases":    {reviewexec.HostedCaptureReleaseDomain, 1, "attempt_id capture_sha256 released_at"},
+	"review_cli_capture_releases":       {reviewexec.CLICaptureReleaseDomain, 1, "attempt_id released_at"},
+	"review_hosted_unread_releases":     {reviewexec.HostedUnreadReleaseDomain, 1, "attempt_id project_id operation_id reason actor_id released_at"},
+	"review_hosted_observation_prunes":  {reviewexec.HostedObservationPruneDomain, 1, "attempt_id pruned_through pruned_at"},
+	"review_hosted_reply_waits":         {"review_hosted_reply_waits", 1, "operation_id project_id attempt_id pull_number head_sha capability_fingerprint generation state checks next_check_at deadline_at replacement_operation_id outcome updated_at"},
 	"connector_credentials":             {"", 4, "credential_id project_id worker_id"},
+	"oauth_clients":                     {"oauth", 1, "client_id secret_sha256 auth_method client_name redirect_uris_json created_at"},
+	"oauth_grants":                      {"oauth", 1, "id client_id credential_id refresh_sha256 previous_refresh_sha256 rotated_at refresh_expires_at created_at last_used_at revoked"},
+	"oauth_access_tokens":               {"oauth", 1, "token_sha256 grant_id expires_at"},
+	"instance_health_issues":            {instancehealth.Domain, 1, "id kind subject severity state first_seen_at last_seen_at occurrences detail resolved_at resolution_note notified_at reminders last_reminder_at last_push_at clear_pushed_at"},
+	"instance_health_settings":          {instancehealth.Domain, 1, "id operations_home_project_id actor_id updated_at"},
+	"instance_operators":                {instancehealth.Domain, 1, "project_id worker_id"},
+	"instance_boots":                    {instancehealth.Domain, 1, "id instance_id started_at clean_shutdown stopped_at"},
 	"review_scheduling":                 {"review_scheduling", 1, "project_id revision automatic_hosted actor_id worker_id credential_id updated_at"},
 	"review_pull_scheduling":            {"review_scheduling", 1, "project_id pull_number revision paused reason actor_id updated_at"},
 	"review_automatic_selections":       {"review_scheduling", 1, "selection_id project_id scheduling_revision basis_sha256 settled_basis_sha256 pull_number pull_basis_sha256 actor_id worker_id credential_id"},
 	"worker_retirements":                {"worker_retirements", 1, "project_id worker_id retired_at actor_id"},
+	"project_archives":                  {"project_archives", 1, "project_id archived_at actor_id"},
+	"credential_labels":                 {"credential_labels", 1, "credential_id label updated_at actor_id"},
+	"connector_worker_grants":           {"connector_workers", 1, "credential_id project_id worker_id"},
 	"review_hosted_discovery_state":     {"reviews", 10, "project_id repository_id pull_number cutoff_at initialized_at"},
 	"review_hosted_request_times":       {"review_hosted_request_times", 1, "project_id run_id pull_number head_sha source_run_id requested_at"},
 	"job_blockers":                      {"jobs", 9, "project_id job_id blocker_job_id"},
 	"job_progress":                      {"jobs", 8, "project_id job_id job_revision summary next blocker evidence_json"},
+	"worker_wake_locations":             {"jobs", 11, "project_id worker_id revision kind host target actor_id actor_worker_id claimed_at"},
+	"worker_role_briefs":                {"jobs", 12, "project_id worker_id revision body actor_id actor_worker_id updated_at"},
 	"job_progress_history":              {"jobs", 8, "sequence id project_id job_id job_revision actor_id worker_id summary next blocker evidence_json created_at"},
 	"project_handles":                   {"project_handles", 1, "project_id handle"},
 	"job_summaries":                     {"jobs", 7, "project_id job_id revision job_revision title body actor_id worker_id created_at"},
@@ -323,8 +343,11 @@ var tables = map[string]tableVersion{
 	"managed_backup_bundles":     {"managed_backups", 1, "sequence id destination source_instance_id manifest_sha256 created_at state"},
 	"metadata":                   {"", 1, "key value"}, "projects": {"", 1, "id name github_repository_id repository"}, "workers": {"", 1, "project_id id name"}, "credentials": {"", 1, "id principal_id token_sha256 is_admin revoked"}, "grants": {"", 1, "credential_id project_id can_read can_write"}, "receipts": {"", 1, "principal_id project_id operation target key fingerprint response_json"}, "events": {"", 1, "sequence project_id event_type resource_id revision actor_id payload_json created_at"},
 	"jobs": {"jobs", 1, "project_id id title brief worker_id status revision created_at updated_at"}, "job_history": {"jobs", 1, "project_id job_id revision actor_id state_json created_at"}, "job_checkpoints": {"jobs", 2, "sequence id project_id job_id job_revision actor_id worker_id done next blocker evidence_json created_at"},
-	"review_pr_followers": {"review_notifications", 1, "project_id pull_number worker_id mode revision updated_at"},
-	"inbox_conversations": {"inbox", 1, "project_id id root_message_id"}, "inbox_messages": {"inbox", 1, "sequence project_id id conversation_id sender_worker_id recipient_worker_id reply_to_message_id body created_at"}, "inbox_recipient_state": {"inbox", 1, "project_id message_id worker_id seen acknowledged revision"},
+	"review_pr_followers":  {"review_notifications", 1, "project_id pull_number worker_id mode revision updated_at"},
+	"project_roles":        {inbox.RolesDomain, 1, "project_id role worker_id revision actor_id updated_at"},
+	"project_role_history": {inbox.RolesDomain, 1, "sequence project_id role revision worker_id actor_id actor_worker_id created_at"},
+	"inbox_attention":      {"inbox_attention", 1, "project_id message_id pull_number lane kind operation_id evidence_id inactive"},
+	"inbox_conversations":  {"inbox", 1, "project_id id root_message_id"}, "inbox_messages": {"inbox", 1, "sequence project_id id conversation_id sender_worker_id recipient_worker_id reply_to_message_id body created_at"}, "inbox_recipient_state": {"inbox", 1, "project_id message_id worker_id seen acknowledged revision"},
 	"review_snapshots": {"reviews", 1, "project_id snapshot_id revision repository_id source observed_at recorded_at payload_sha256"}, "review_workspace": {"reviews", 1, "project_id revision snapshot_id"}, "review_pulls": {"reviews", 1, "project_id snapshot_id position number title state head_sha base_ref base_sha ci_state mergeability complete run_count attempt_count recent_runs_json latest_attempts_json"}, "review_runs": {"reviews", 1, "project_id snapshot_id pull_number run_order id source source_run_id channel head_sha reviewer scope outcome attributable complete started_at finished_at found accepted routed finalized fixed coverage_limits_json"}, "review_findings": {"reviews", 1, "project_id snapshot_id pull_number run_id position source_finding_id title detail severity disposition decision_reason actor decided_at fix_sha proof_note resolved_at"}, "review_attempts": {"reviews", 1, "project_id snapshot_id pull_number position source source_attempt_id channel head_sha state started_at finished_at duration_seconds source_run_id trigger_id provider_review_id"}, "review_retired_pulls": {"reviews", 1, "project_id snapshot_id position number reason"},
 	"review_pull_versions":         {"reviews", 4, "project_id number version_revision title state head_sha base_ref base_sha ci_state mergeability complete run_count attempt_count recent_runs_json latest_attempts_json"},
 	"review_run_versions":          {"reviews", 4, "project_id id version_revision pull_number source source_run_id channel head_sha reviewer scope outcome attributable complete started_at finished_at found accepted routed finalized fixed coverage_limits_json"},
@@ -619,7 +642,7 @@ func validateJobUpdateIdentity(ctx context.Context, db sqlReader) error {
 
 func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[string]int, error) {
 	var version int
-	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || (version < 1 || version > 6) {
+	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || (version < 1 || version > 7) {
 		return nil, invalid()
 	}
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 257`)
@@ -647,6 +670,8 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		definitions := core.ConnectorCredentialSchemaSQL()
 		if version == 4 {
 			definitions = core.ConnectorCredentialV4SchemaSQL()
+		} else if version < 7 {
+			definitions = core.ConnectorCredentialV5SchemaSQL()
 		}
 		objects := map[string]physicalSchemaObject{"connector_credentials": {"table", historyDefinitionSQL(definitions[0])}}
 		if err := validatePhysicalSchemaObjects(ctx, db, objects, []string{"connector_credentials"}); err != nil {
@@ -662,7 +687,10 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		var invalidBindings bool
 		if err := db.QueryRowContext(ctx, `SELECT
 			EXISTS(SELECT 1 FROM connector_credentials b JOIN credentials c ON c.id=b.credential_id WHERE c.is_admin<>0)
-			OR EXISTS(SELECT 1 FROM connector_credentials GROUP BY credential_id HAVING count(*)>16)`).Scan(&invalidBindings); err != nil || invalidBindings {
+			OR EXISTS(SELECT 1 FROM connector_credentials GROUP BY credential_id HAVING count(DISTINCT project_id)>16)
+			OR EXISTS(SELECT 1 FROM connector_credentials GROUP BY credential_id,project_id HAVING count(*)>16)
+			OR EXISTS(SELECT 1 FROM connector_credentials b WHERE b.worker_id<>'*' AND NOT EXISTS(SELECT 1 FROM workers w WHERE w.project_id=b.project_id AND w.id=b.worker_id))
+			OR EXISTS(SELECT 1 FROM connector_credentials b WHERE b.worker_id='*' AND EXISTS(SELECT 1 FROM connector_credentials o WHERE o.credential_id=b.credential_id AND o.project_id=b.project_id AND o.worker_id<>'*'))`).Scan(&invalidBindings); err != nil || invalidBindings {
 			if checkContext(ctx) != nil {
 				return nil, unavailable()
 			}
@@ -705,11 +733,16 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if err = validateRetentionMetadata(ctx, db, versions["reviews"]); err != nil {
 		return nil, err
 	}
+	canonicalQueue, err := validateQueueMembershipSchema(ctx, db, versions)
+	if err != nil {
+		return nil, err
+	}
 	hasDeliverySelection, err := historyInventoryHasDeliverySelection(ctx, db, versions["reviews"])
 	if err != nil {
 		return nil, err
 	}
-	if err = validateHistoryViewsForLayout(ctx, db, versions["reviews"], hasDeliverySelection); err != nil {
+	hasDeliverySelection = hasDeliverySelection && !canonicalQueue
+	if err = validateHistoryViewsForLayout(ctx, db, versions["reviews"], hasDeliverySelection, canonicalQueue); err != nil {
 		return nil, err
 	}
 	hasSnapshotReferenceIndexes := versions["review_retention_indexes"] > 0
@@ -717,11 +750,11 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, invalid()
 	}
 	if versions["reviews"] >= 4 {
-		if err = validateHistoryPhysicalSchemaForLayout(ctx, db, versions["reviews"], actual["review_hosted_discovery_state"], hasSnapshotReferenceIndexes, hasDeliverySelection); err != nil {
+		if err = validateHistoryPhysicalSchemaForLayout(ctx, db, versions["reviews"], actual["review_hosted_discovery_state"], hasSnapshotReferenceIndexes, hasDeliverySelection, canonicalQueue); err != nil {
 			return nil, err
 		}
 	}
-	if versions[reviews.ActiveQueueProjectionDomain] > 0 && (versions["reviews"] != 14) {
+	if versions[reviews.ActiveQueueProjectionDomain] > 0 && (versions["reviews"] != 14 || !canonicalQueue) {
 		return nil, invalid()
 	}
 	if err = reviews.ValidateActiveQueueProjectionLayout(ctx, db, versions[reviews.ActiveQueueProjectionDomain] > 0); err != nil {
@@ -779,8 +812,69 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, err
 		}
 	}
+	if versions["inbox_attention"] > 0 {
+		if versions["inbox"] < 5 {
+			return nil, invalid()
+		}
+		if err = validateDomainPhysicalSchema(ctx, db, inbox.AttentionSchemaSQL(versions["inbox_attention"]), "inbox_attention"); err != nil {
+			return nil, err
+		}
+	}
+	if err = validateInboxAttentionObservationIndex(ctx, db, versions["inbox_attention"]); err != nil {
+		return nil, err
+	}
+	if versions[instancehealth.Domain] > 0 {
+		if err = validateDomainPhysicalSchema(ctx, db, instancehealth.SchemaSQL(versions[instancehealth.Domain]), "instance_health_issues", "instance_health_settings", "instance_operators", "instance_boots"); err != nil {
+			return nil, err
+		}
+	}
 	if versions["review_notifications"] > 0 {
 		if err := validateReviewNotificationSchema(ctx, db); err != nil {
+			return nil, err
+		}
+	}
+	if versions[inbox.RolesDomain] > 0 {
+		if err = validateDomainPhysicalSchema(ctx, db, inbox.RolesSchemaSQL(), "project_roles", "project_role_history"); err != nil {
+			return nil, err
+		}
+	}
+	if versions[reviewexec.HostedCaptureReleaseDomain] > 0 {
+		if versions["review_evidence"] < 3 {
+			return nil, invalid()
+		}
+		if err = validateDomainPhysicalSchema(ctx, db, reviewexec.HostedCaptureReleaseSchemaSQL(), reviewexec.HostedCaptureReleaseDomain); err != nil {
+			return nil, err
+		}
+	}
+	if versions[reviewexec.HostedObservationPruneDomain] > 0 {
+		if versions["review_evidence"] < 3 {
+			return nil, invalid()
+		}
+		if err = validateDomainPhysicalSchema(ctx, db, reviewexec.HostedObservationPruneSchemaSQL(), reviewexec.HostedObservationPruneDomain); err != nil {
+			return nil, err
+		}
+	}
+	if versions[reviewexec.CLICaptureReleaseDomain] > 0 {
+		if versions["review_execution"] == 0 {
+			return nil, invalid()
+		}
+		if err = validateDomainPhysicalSchema(ctx, db, reviewexec.CLICaptureReleaseSchemaSQL(), reviewexec.CLICaptureReleaseDomain); err != nil {
+			return nil, err
+		}
+	}
+	if versions[reviewexec.HostedUnreadReleaseDomain] > 0 {
+		if versions["review_execution"] == 0 {
+			return nil, invalid()
+		}
+		if err = validateDomainPhysicalSchema(ctx, db, reviewexec.HostedUnreadReleaseSchemaSQL(), reviewexec.HostedUnreadReleaseDomain); err != nil {
+			return nil, err
+		}
+	}
+	if versions["review_hosted_reply_waits"] > 0 {
+		if versions["review_execution"] == 0 {
+			return nil, invalid()
+		}
+		if err = validateDomainPhysicalSchema(ctx, db, reviewexec.HostedReplyWaitSchemaSQL(), "review_hosted_reply_waits"); err != nil {
 			return nil, err
 		}
 	}
@@ -853,28 +947,25 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, err
 		}
 	}
-	if version == 6 {
-		if err := validateWorkerNameSchema(ctx, db, versions["worker_retirements"] > 0); err != nil {
+	if versions["credential_labels"] > 0 {
+		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{"credential_labels": {"table", core.CredentialLabelsSchemaSQL()}}, []string{"credential_labels"}); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
 			return nil, err
 		}
 	}
-	if versions["review_execution_indexes"] < 4 {
-		var count int
-		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE name='review_operations_draft_probe'`).Scan(&count); err != nil || count != 0 {
+	if versions["project_archives"] > 0 {
+		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{"project_archives": {"table", core.ProjectArchivesSchemaSQL()}}, []string{"project_archives"}); err != nil {
 			if contextErr := checkContext(ctx); contextErr != nil {
 				return nil, contextErr
 			}
-			return nil, invalid()
+			return nil, err
 		}
 	}
-	if versions["review_execution_indexes"] >= 4 {
-		var definition string
-		const canonical = `CREATE INDEX review_operations_draft_probe ON review_operations(id) WHERE state='queued' AND channel='cli' AND reason='cli_draft_wait'`
-		if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='index' AND name='review_operations_draft_probe' AND tbl_name='review_operations'`).Scan(&definition); err != nil || historyDefinitionSQL(definition) != canonical {
-			if contextErr := checkContext(ctx); contextErr != nil {
-				return nil, contextErr
-			}
-			return nil, invalid()
+	if version >= 6 {
+		if err := validateWorkerNameSchema(ctx, db, versions["worker_retirements"] > 0); err != nil {
+			return nil, err
 		}
 	}
 	if versions["review_execution_indexes"] >= 3 && versions["review_execution"] < 9 {
@@ -1256,6 +1347,14 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	if versions["inbox_attention"] > 0 {
+		if err := inbox.ValidateAttentionSnapshot(ctx, tx); err != nil {
+			if checkContext(ctx) != nil {
+				return unavailable()
+			}
+			return invalid()
+		}
+	}
 	if versions["review_notifications"] > 0 {
 		if err := reviews.ValidateNotificationPreferences(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
@@ -1427,7 +1526,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		}
 	}
 	if versions[reviews.ActiveQueueProjectionDomain] > 0 {
-		if err = reviews.ValidateActiveQueueProjectionImage(ctx, tx, false); err != nil {
+		if err = reviews.ValidateActiveQueueProjectionBackup(ctx, tx, true); err != nil {
 			return classifySnapshotCheck(ctx)
 		}
 	}
@@ -1451,18 +1550,41 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			}
 		}
 	}
+	released := captureReleases{ctx: ctx, db: tx}
+	if versions["review_evidence"] >= 3 && versions[reviewexec.HostedCaptureReleaseDomain] > 0 {
+		if err = releasedHostedCaptures(ctx, tx); err != nil {
+			return err
+		}
+		released.hostedTable = true
+	}
+	if versions[reviewexec.CLICaptureReleaseDomain] > 0 {
+		if err = releasedCLICaptures(ctx, tx); err != nil {
+			return err
+		}
+		released.cliTable = true
+	}
+	if versions[reviewexec.HostedObservationPruneDomain] > 0 {
+		if err = prunedHostedObservations(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if versions[reviewexec.HostedUnreadReleaseDomain] > 0 {
+		if err = releasedUnreadHosted(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if versions["review_evidence"] > 0 {
-		if err = validateEvidenceReferences(ctx, tx, refs, versions["review_evidence"]); err != nil {
+		if err = validateEvidenceReferences(ctx, tx, refs, released, versions["review_evidence"]); err != nil {
 			return err
 		}
 	}
 	if versions["review_evidence"] >= 6 {
-		if err = validateCLIEvidenceRecovery(ctx, tx, dataDir, refs); err != nil {
+		if err = validateCLIEvidenceRecovery(ctx, tx, dataDir, refs, released); err != nil {
 			return err
 		}
 	}
 	if versions["review_evidence"] >= 3 {
-		if err = validateObservationReferences(ctx, tx, refs); err != nil {
+		if err = validateObservationReferences(ctx, tx, refs, released); err != nil {
 			return err
 		}
 	}
@@ -1594,6 +1716,12 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return classifySnapshotCheck(ctx)
 		}
 	}
+	if versions["review_queue_membership"] > 0 {
+		diagnostics.next(validationQueueMembership)
+		if err = validateQueueMembershipContent(ctx, tx, versions["review_execution"] > 0); err != nil {
+			return classifySnapshotCheck(ctx)
+		}
+	}
 	diagnostics.next(validationFronts)
 	if versions["review_fronts"] > 0 {
 		if err = reviewexec.ValidateFrontSnapshot(ctx, tx); err != nil {
@@ -1694,7 +1822,13 @@ func reference(refs map[string]Artifact, attempt, captureID, hash string, size i
 	a, ok := refs[path]
 	return ok && size <= limit && a.SHA256 == hash && a.Bytes == size
 }
-func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[string]Artifact, version int) error {
+
+// releasedReference checks a released capture's identifiers without its bytes.
+func releasedReference(attempt, captureID, hash string, size int64) bool {
+	return attemptID.MatchString(attempt) && digest.MatchString(hash) && captureID == "review_capture_"+hash[:32] && size > 0 && size <= maxHostedCaptureBytes
+}
+
+func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[string]Artifact, released captureReleases, version int) error {
 	rows, err := db.QueryContext(ctx, `SELECT id,project_id,attempt_id,operation_id,CASE WHEN length(CAST(body_json AS BLOB))<=2105344 THEN body_json ELSE NULL END,fingerprint FROM review_execution_evidence`)
 	if err != nil {
 		return invalid()
@@ -1703,7 +1837,7 @@ func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[stri
 	count := 0
 	for rows.Next() {
 		count++
-		if count > maxArtifacts {
+		if count > maxReviewRows {
 			return invalid()
 		}
 		if checkContext(ctx) != nil {
@@ -1734,7 +1868,7 @@ func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[stri
 			return invalid()
 		}
 		hash := sha256.Sum256(owned)
-		if !digest.MatchString(fingerprint) || hex.EncodeToString(hash[:]) != fingerprint || !reference(refs, attempt, capture.CaptureID, capture.CaptureSHA256, capture.CaptureBytes, capture.Hosted != nil) {
+		if !digest.MatchString(fingerprint) || hex.EncodeToString(hash[:]) != fingerprint || !reference(refs, attempt, capture.CaptureID, capture.CaptureSHA256, capture.CaptureBytes, capture.Hosted != nil) && !(capture.Hosted != nil && releasedReference(attempt, capture.CaptureID, capture.CaptureSHA256, capture.CaptureBytes) && released.hosted(attempt, capture.CaptureSHA256)) && !(capture.Hosted == nil && releasedCLIReference(attempt, capture.CaptureID, capture.CaptureSHA256, capture.CaptureBytes) && released.cli(attempt)) {
 			return invalid()
 		}
 	}
@@ -1743,7 +1877,96 @@ func validateEvidenceReferences(ctx context.Context, db sqlReader, refs map[stri
 	}
 	return nil
 }
-func validateObservationReferences(ctx context.Context, db sqlReader, refs map[string]Artifact) error {
+
+// releasedHostedCaptures lists captures deliberately removed by retention:
+// a completed attempt's superseded, non-evidence observation, or any capture of
+// a finished attempt released at least the retention period after its last
+// transition. Any other release invalidates the snapshot.
+func releasedHostedCaptures(ctx context.Context, db sqlReader) error {
+	var bad bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_capture_releases r
+JOIN review_hosted_observations o ON o.attempt_id=r.attempt_id AND o.capture_sha256=r.capture_sha256
+LEFT JOIN review_execution_attempts a ON a.id=r.attempt_id
+LEFT JOIN review_execution_evidence e ON e.attempt_id=r.attempt_id
+WHERE NOT COALESCE(`+reviewexec.HostedCaptureReleaseValidSQL+`,0))`).Scan(&bad); err != nil {
+		return classifySnapshotCheck(ctx)
+	}
+	if bad {
+		return invalid()
+	}
+	return nil
+}
+
+// prunedHostedObservations checks every retention marker: a finished attempt
+// whose observations up to pruned_through are gone and whose journal resumes at
+// the next position. Any other marker invalidates the snapshot.
+func prunedHostedObservations(ctx context.Context, db sqlReader) error {
+	var bad bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_observation_prunes p
+LEFT JOIN review_execution_attempts a ON a.id=p.attempt_id
+WHERE NOT COALESCE(`+reviewexec.HostedObservationPruneValidSQL+`,0))`).Scan(&bad); err != nil {
+		return classifySnapshotCheck(ctx)
+	}
+	if bad {
+		return invalid()
+	}
+	return nil
+}
+
+// releasedUnreadHosted checks that every unread-review release names the
+// failed (or later recovered) Hosted operation of its attempt.
+func releasedUnreadHosted(ctx context.Context, db sqlReader) error {
+	var bad bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_unread_releases r
+LEFT JOIN review_operations o ON o.id=r.operation_id
+WHERE NOT COALESCE(`+reviewexec.HostedUnreadReleaseValidSQL+`,0))`).Scan(&bad); err != nil {
+		return classifySnapshotCheck(ctx)
+	}
+	if bad {
+		return invalid()
+	}
+	return nil
+}
+
+// captureReleases answers whether one capture was released, by indexed lookup.
+// Release rows grow with review history, so they are never loaded into memory.
+type captureReleases struct {
+	ctx                   context.Context
+	db                    sqlReader
+	hostedTable, cliTable bool
+}
+
+func (r captureReleases) hosted(attempt, hash string) bool {
+	var found bool
+	return r.hostedTable && r.db.QueryRowContext(r.ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_capture_releases WHERE attempt_id=? AND capture_sha256=?)`, attempt, hash).Scan(&found) == nil && found
+}
+
+func (r captureReleases) cli(attempt string) bool {
+	var found bool
+	return r.cliTable && r.db.QueryRowContext(r.ctx, `SELECT EXISTS(SELECT 1 FROM review_cli_capture_releases WHERE attempt_id=?)`, attempt).Scan(&found) == nil && found
+}
+
+// releasedCLICaptures checks that every CLI release is valid: a finished
+// attempt released at least the retention period after its last transition.
+func releasedCLICaptures(ctx context.Context, db sqlReader) error {
+	var bad bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_cli_capture_releases r
+LEFT JOIN review_execution_attempts a ON a.id=r.attempt_id
+WHERE NOT COALESCE(`+reviewexec.CLICaptureReleaseValidSQL+`,0))`).Scan(&bad); err != nil {
+		return classifySnapshotCheck(ctx)
+	}
+	if bad {
+		return invalid()
+	}
+	return nil
+}
+
+// releasedCLIReference checks a released CLI capture's identifiers without its bytes.
+func releasedCLIReference(attempt, captureID, hash string, size int64) bool {
+	return attemptID.MatchString(attempt) && digest.MatchString(hash) && captureID == "review_capture_"+hash[:32] && size > 0 && size <= maxCLICaptureBytes
+}
+
+func validateObservationReferences(ctx context.Context, db sqlReader, refs map[string]Artifact, released captureReleases) error {
 	rows, err := db.QueryContext(ctx, `SELECT id,project_id,attempt_id,operation_id,position,capture_sha256,capture_bytes,CASE WHEN length(CAST(body_json AS BLOB))<=24576 THEN body_json ELSE NULL END FROM review_hosted_observations`)
 	if err != nil {
 		return invalid()
@@ -1752,7 +1975,7 @@ func validateObservationReferences(ctx context.Context, db sqlReader, refs map[s
 	count := 0
 	for rows.Next() {
 		count++
-		if count > maxArtifacts {
+		if count > maxReviewRows {
 			return invalid()
 		}
 		if checkContext(ctx) != nil {
@@ -1769,7 +1992,7 @@ func validateObservationReferences(ctx context.Context, db sqlReader, refs map[s
 			return invalid()
 		}
 		encoded, e := json.Marshal(observation)
-		if e != nil || string(encoded) != body.String || observation.ID != id || observation.ProjectID != project || observation.AttemptID != attempt || observation.OperationID != operation || observation.Position != position || position < 1 || position > 200 || observation.Input.CaptureSHA256 != hash || observation.Input.CaptureBytes != size || !reference(refs, attempt, observation.Input.CaptureID, hash, size, true) {
+		if e != nil || string(encoded) != body.String || observation.ID != id || observation.ProjectID != project || observation.AttemptID != attempt || observation.OperationID != operation || observation.Position != position || position < 1 || position > 200 || observation.Input.CaptureSHA256 != hash || observation.Input.CaptureBytes != size || !reference(refs, attempt, observation.Input.CaptureID, hash, size, true) && !(releasedReference(attempt, observation.Input.CaptureID, hash, size) && released.hosted(attempt, hash)) {
 			return invalid()
 		}
 	}
@@ -1828,11 +2051,11 @@ func historyInventoryHasDeliverySelection(ctx context.Context, db sqlReader, ver
 }
 
 // The canonical helper is also used by direct current-schema focused tests.
-func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) error {
-	return validateHistoryViewsForLayout(ctx, db, reviewVersion, reviewVersion >= 11)
+func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int, canonicalQueue bool) error {
+	return validateHistoryViewsForLayout(ctx, db, reviewVersion, reviewVersion >= 11 && !canonicalQueue, canonicalQueue)
 }
 
-func validateHistoryViewsForLayout(ctx context.Context, db sqlReader, reviewVersion int, hasDeliverySelection bool) error {
+func validateHistoryViewsForLayout(ctx context.Context, db sqlReader, reviewVersion int, hasDeliverySelection, canonicalQueue bool) error {
 	expected := map[string]string{}
 	if reviewVersion >= 4 {
 		expected = reviews.HistoryReadViewSQLV6()
@@ -1852,7 +2075,11 @@ func validateHistoryViewsForLayout(ctx context.Context, db sqlReader, reviewVers
 			expected = reviews.HistoryReadViewSQL()
 		}
 	}
-	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='view' LIMIT 6`)
+	if canonicalQueue {
+		expected["review_pulls"] = reviews.CanonicalQueuePullViewSQL()
+		expected["review_queue_pulls"] = reviews.CanonicalQueueMembersViewSQL()
+	}
+	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='view' LIMIT ?`, len(expected)+1)
 	if err != nil {
 		return invalid()
 	}
@@ -1908,11 +2135,11 @@ func validateWorkerNameSchema(ctx context.Context, db sqlReader, hasRetirements 
 
 // Exact canonical DDL binds CHECK, PK, UNIQUE, default and partial-index
 // semantics in addition to the independent column/FK inventory below.
-func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version int, hasHostedDiscovery, hasSnapshotReferenceIndexes bool) error {
-	return validateHistoryPhysicalSchemaForLayout(ctx, db, version, hasHostedDiscovery, hasSnapshotReferenceIndexes, version >= 11)
+func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version int, hasHostedDiscovery, hasSnapshotReferenceIndexes, canonicalQueue bool) error {
+	return validateHistoryPhysicalSchemaForLayout(ctx, db, version, hasHostedDiscovery, hasSnapshotReferenceIndexes, version >= 11 && !canonicalQueue, canonicalQueue)
 }
 
-func validateHistoryPhysicalSchemaForLayout(ctx context.Context, db sqlReader, version int, hasHostedDiscovery, hasSnapshotReferenceIndexes, hasDeliverySelection bool) error {
+func validateHistoryPhysicalSchemaForLayout(ctx context.Context, db sqlReader, version int, hasHostedDiscovery, hasSnapshotReferenceIndexes, hasDeliverySelection, canonicalQueue bool) error {
 	expected := map[string]physicalSchemaObject{}
 	var names []string
 	definitions := reviews.HistorySchemaSQLV6()
@@ -1956,6 +2183,9 @@ func validateHistoryPhysicalSchemaForLayout(ctx context.Context, db sqlReader, v
 		expectedObjects += 12
 	}
 	for _, definition := range definitions {
+		if canonicalQueue && strings.HasPrefix(definition, "CREATE TABLE review_pull_versions ") {
+			definition = reviews.CanonicalQueuePullVersionTableSQL()
+		}
 		fields := strings.Fields(definition)
 		if len(fields) < 4 || fields[0] != "CREATE" {
 			return invalid()
@@ -2002,7 +2232,9 @@ func validateTriggers(ctx context.Context, db sqlReader, baseVersion, reviewVers
 	var nativeDefinitions []string
 	if baseVersion == 4 {
 		nativeDefinitions = append(nativeDefinitions, core.ConnectorCredentialV4SchemaSQL()...)
-	} else if baseVersion >= 5 {
+	} else if baseVersion == 5 || baseVersion == 6 {
+		nativeDefinitions = append(nativeDefinitions, core.ConnectorCredentialV5SchemaSQL()...)
+	} else if baseVersion >= 7 {
 		nativeDefinitions = append(nativeDefinitions, core.ConnectorCredentialSchemaSQL()...)
 	}
 	if evidenceVersion >= 6 {
@@ -2139,19 +2371,35 @@ func canonicalFK(table, from, to, onDelete string) foreignKey {
 }
 
 var canonicalForeignKeys = map[string][]foreignKey{
+	"instance_health_settings":          {canonicalFK("projects", "operations_home_project_id", "id", "NO ACTION")},
+	"instance_operators":                {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"review_active_queue_versions":      {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 	"review_active_queue_positions":     {canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "CASCADE")},
 	"review_active_queue_snapshots":     {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE"), canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "NO ACTION")},
+	"oauth_grants":                      {canonicalFK("oauth_clients", "client_id", "client_id", "NO ACTION"), canonicalFK("credentials", "credential_id", "id", "NO ACTION")},
+	"oauth_access_tokens":               {canonicalFK("oauth_grants", "grant_id", "id", "NO ACTION")},
 	"review_hosted_submission_evidence": {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_execution_attempts", "attempt_id", "id", "NO ACTION")},
 
+	"project_roles":                     {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
+	"project_role_history":              {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"review_pr_followers":               {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"review_queue_priority":             {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"review_hosted_capture_releases":    {canonicalFK("review_hosted_observations", "attempt_id,capture_sha256", "attempt_id,capture_sha256", "NO ACTION")},
+	"review_cli_capture_releases":       {canonicalFK("review_execution_attempts", "attempt_id", "id", "NO ACTION")},
+	"review_hosted_unread_releases":     {canonicalFK("review_operations", "operation_id", "id", "NO ACTION"), canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_execution_attempts", "attempt_id", "id", "NO ACTION")},
+	"review_hosted_observation_prunes":  {canonicalFK("review_execution_attempts", "attempt_id", "id", "NO ACTION")},
+	"review_hosted_reply_waits":         {canonicalFK("review_operations", "operation_id", "id", "NO ACTION")},
 	"review_scheduling":                 {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 	"review_pull_scheduling":            {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 	"review_automatic_selections":       {canonicalFK("review_selections", "selection_id", "id", "NO ACTION"), canonicalFK("projects", "project_id", "id", "NO ACTION")},
 	"worker_retirements":                {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
+	"project_archives":                  {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"credential_labels":                 {canonicalFK("credentials", "credential_id", "id", "NO ACTION")},
+	"connector_worker_grants":           {canonicalFK("grants", "credential_id,project_id", "credential_id,project_id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"job_blockers":                      {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("jobs", "project_id,blocker_job_id", "project_id,id", "CASCADE")},
 	"job_progress":                      {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
+	"worker_role_briefs":                {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
+	"worker_wake_locations":             {canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"job_progress_history":              {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
 	"project_handles":                   {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 	"job_summaries":                     {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
@@ -2223,9 +2471,12 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"job_checkpoints":                 {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
 	"inbox_conversations":             {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("inbox_messages", "project_id,root_message_id", "project_id,id", "NO ACTION")},
 	"inbox_messages":                  {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("inbox_conversations", "project_id,conversation_id", "project_id,id", "NO ACTION"), canonicalFK("workers", "project_id,sender_worker_id", "project_id,id", "NO ACTION"), canonicalFK("workers", "project_id,recipient_worker_id", "project_id,id", "NO ACTION"), canonicalFK("inbox_messages", "project_id,reply_to_message_id", "project_id,id", "NO ACTION")},
+	"inbox_attention":                 {canonicalFK("inbox_messages", "project_id,message_id", "project_id,id", "NO ACTION")},
 	"inbox_recipient_state":           {canonicalFK("inbox_messages", "project_id,message_id", "project_id,id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
 	"review_snapshots":                {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"review_workspace":                {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "NO ACTION")},
+	"review_queue_versions":           {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"review_queue_snapshots":          {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE"), canonicalFK("review_queue_versions", "project_id,queue_version", "project_id,id", "NO ACTION")},
 	"review_pulls":                    {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE")},
 	"review_runs":                     {canonicalFK("review_pulls", "project_id,snapshot_id,pull_number", "project_id,snapshot_id,number", "CASCADE")},
 	"review_findings":                 {canonicalFK("review_runs", "project_id,snapshot_id,pull_number,run_id", "project_id,snapshot_id,pull_number,id", "CASCADE")},
@@ -2331,6 +2582,17 @@ func validateForeignKeys(ctx context.Context, db sqlReader, table string) error 
 	}
 	for _, key := range canonicalForeignKeys[table] {
 		expected[key]++
+	}
+	if table == "connector_credentials" {
+		// Base v7 bindings may name every worker ("*"), so they no longer
+		// reference workers; their worker rows are checked in validateSchema.
+		var base int
+		if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&base); err != nil {
+			return invalid()
+		}
+		if base >= 7 {
+			expected[canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")]--
+		}
 	}
 	for _, group := range groups {
 		first, ok := group[0]
@@ -2548,6 +2810,19 @@ func validateDomainPhysicalSchema(ctx context.Context, db sqlReader, statements 
 		return invalid()
 	}
 	return validatePhysicalSchemaObjects(ctx, db, expected, names)
+}
+
+func validateInboxAttentionObservationIndex(ctx context.Context, db sqlReader, version int) error {
+	var definition sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT CASE WHEN type='index' AND tbl_name='events'
+ AND length(CAST(sql AS BLOB))<=4096 THEN sql END FROM sqlite_schema WHERE name='inbox_attention_observed_snapshot'`).Scan(&definition)
+	if version < 2 && errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || version < 2 || !definition.Valid || historyDefinitionSQL(definition.String) != historyDefinitionSQL(inbox.AttentionObservationIndexSQL) {
+		return invalid()
+	}
+	return nil
 }
 
 // Keep administration validation queryable for cancellation and bounded-read proof.

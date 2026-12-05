@@ -64,20 +64,15 @@ func readHostedQuery(ctx context.Context, tx EvidenceQuery, a Attempt, o Operati
 		}
 	}
 	var record HostedAllowanceQuery
-	var storedID sql.NullString
-	var project, attempt, operation, fingerprint, body string
+	var id, project, attempt, operation, fingerprint, body string
 	var revision int64
-	err := tx.QueryRowContext(ctx, `SELECT id,project_id,attempt_id,operation_id,capability_fingerprint,revision,body_json FROM review_hosted_allowance_queries WHERE attempt_id=?`, a.ID).Scan(&storedID, &project, &attempt, &operation, &fingerprint, &revision, &body)
+	err := tx.QueryRowContext(ctx, `SELECT id,project_id,attempt_id,operation_id,capability_fingerprint,revision,body_json FROM review_hosted_allowance_queries WHERE attempt_id=?`, a.ID).Scan(&id, &project, &attempt, &operation, &fingerprint, &revision, &body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return record, core.Fail("not_found", "The hosted allowance query is unavailable in this project.", 404)
 	}
 	if err != nil {
 		return record, err
 	}
-	if !storedID.Valid {
-		return HostedAllowanceQuery{}, hostedQueryUnavailable()
-	}
-	id := storedID.String
 	if len(body) > hostedQueryLimit || strictjson.Validate([]byte(body)) != nil || json.Unmarshal([]byte(body), &record) != nil || encoded(record) != body {
 		return HostedAllowanceQuery{}, hostedQueryUnavailable()
 	}
@@ -152,6 +147,9 @@ func (e *Engine) BeginHostedAllowanceQuery(ctx context.Context, project, attempt
 		if observed.Before(now.Add(-time.Minute)) || observed.After(now.Add(5*time.Second)) {
 			return invalid()
 		}
+		if err := checkHostedChatCooldown(ctx, tx, a.Provider, a.Account, postingActor, providerActor, now); err != nil {
+			return err
+		}
 		result = HostedAllowanceQuery{ID: core.NewID("review_hosted_query"), ProjectID: project, AttemptID: a.ID, OperationID: o.ID, Anchor: anchor, Intent: body, CapabilityFingerprint: o.CapabilityFingerprint, PostingActor: postingActor, ProviderActor: providerActor, EarliestPosting: now.Format(time.RFC3339Nano), Revision: 1}
 		canonical, err := json.Marshal(result)
 		if err != nil || len(canonical) > hostedQueryLimit {
@@ -184,7 +182,7 @@ func (e *Engine) ReadHostedAllowanceQuery(ctx context.Context, project, attemptI
 		if err != nil {
 			return err
 		}
-		o, err := readOperationIdentity(ctx, tx, project, a.OperationID)
+		o, err := readOperation(ctx, tx, project, a.OperationID)
 		if err != nil {
 			return err
 		}
@@ -226,9 +224,6 @@ func (e *Engine) ConfirmHostedAllowanceQuery(ctx context.Context, project, attem
 			}
 			result = prior
 			return nil
-		}
-		if o.AttemptID != a.ID {
-			return conflict()
 		}
 		prior.Revision = 2
 		owned := comment

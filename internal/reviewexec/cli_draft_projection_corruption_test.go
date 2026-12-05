@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-func TestCLIDraftProjectionCorruptOptionalAllowance(t *testing.T) {
-	for _, corruption := range []string{"malformed", "blob", "oversized"} {
+func TestCLIDraftProjectionRetainsUnusedAllowanceHistory(t *testing.T) {
+	for _, corruption := range []string{"valid", "malformed", "blob", "oversized"} {
 		t.Run(corruption, func(t *testing.T) {
 			f := attemptProjectionFixture(t, true)
 			a := f.start(t, attemptProject, f.enqueue(t, attemptProject, "draft-corrupt-projection", "cli", 2, 1))
@@ -17,20 +17,18 @@ func TestCLIDraftProjectionCorruptOptionalAllowance(t *testing.T) {
 			}
 			body := any("{")
 			if corruption == "blob" {
-				var validBody string
-				if err := f.store.DB().QueryRow("SELECT body_json FROM review_cli_preflight WHERE attempt_id=?", a.ID).Scan(&validBody); err != nil {
-					t.Fatal(err)
-				}
-				body = []byte(validBody)
+				body = []byte("{}")
 			}
 			if corruption == "oversized" {
 				body = strings.Repeat("x", 8193)
 			}
-			admissionSQL(t, f, "UPDATE review_cli_preflight SET body_json=? WHERE attempt_id=?", body, a.ID)
+			if corruption != "valid" {
+				admissionSQL(t, f, "UPDATE review_cli_preflight SET body_json=? WHERE attempt_id=?", body, a.ID)
+			}
 			before := snapshotTable(t, f, "review_cli_preflight")
 			held, err := f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", cliDraftWait, "")
 			if err != nil {
-				t.Fatal("optional corrupt allowance rolled back draft detachment", err)
+				t.Fatal("optional allowance rolled back draft detachment", err)
 			}
 			o, err := readOperationBase(t.Context(), f.store.DB(), attemptProject, a.OperationID)
 			if err != nil || o.State != "queued" || o.Reason != cliDraftWait || o.AttemptID != "" {
@@ -42,9 +40,18 @@ func TestCLIDraftProjectionCorruptOptionalAllowance(t *testing.T) {
 			_, projected := projectedAttempt(t, f, held)
 			assertProjectedTimes(t, f, held, projected, true)
 			if after := snapshotTable(t, f, "review_cli_preflight"); after != before {
-				t.Fatal("projection changed corrupt evidence")
+				t.Fatal("projection changed retained allowance evidence")
 			}
-			if _, err := readCLIAllowanceRecord(t.Context(), f.store.DB(), o, held); !storedAllowanceUnavailable(err) {
+			original, historical, err := historicalCLIDraftOperation(t.Context(), f.store.DB(), o, held)
+			if err != nil || !historical {
+				t.Fatal("draft history lost its original binding", err)
+			}
+			record, err := readCLIAllowanceRecord(t.Context(), f.store.DB(), original, held)
+			if corruption == "valid" {
+				if err != nil || record.Observation.Remaining != in.Remaining {
+					t.Fatal("history lost the original positive observation", err)
+				}
+			} else if !storedAllowanceUnavailable(err) {
 				t.Fatal("history projection granted usable allowance", err)
 			}
 			assertCLIWaitNoCredit(t, f)

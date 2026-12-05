@@ -64,23 +64,8 @@ func ComparisonSchemaSQL() []string {
 	return statements
 }
 
-// Rebuilding the attempts table in execution migration nine drops its three
-// dirty-proof triggers. A versioned repair also covers already-upgraded stores;
-// the migration backfill re-derives proofs that may have missed invalidation.
-func comparisonAttemptTriggerRepairSQL() []string {
-	var statements []string
-	const prefix = "CREATE TRIGGER review_comparison_dirty_review_execution_attempts_"
-	for _, statement := range ComparisonSchemaSQL() {
-		if strings.HasPrefix(statement, prefix) {
-			name := strings.Fields(statement)[2]
-			statements = append(statements, "DROP TRIGGER IF EXISTS "+name, statement)
-		}
-	}
-	return statements
-}
-
 func comparisonSchemaMigrations() [][]string {
-	return [][]string{ComparisonSchemaSQL(), comparisonAttemptTriggerRepairSQL()}
+	return [][]string{ComparisonSchemaSQL(), nil}
 }
 
 // Execution migrations can rebuild a table owned by comparison triggers. Refuse
@@ -117,6 +102,8 @@ func retainedComparisonSchema(ctx context.Context, q interface {
 }
 
 func ensureComparisonSchema(ctx context.Context, store *core.Store) error {
+	// Version two rederives source progress after valid routes transfer the
+	// remaining fix obligation to the receiving PR. The physical schema stays v1.
 	if err := store.EnsureSchemaWithBackfill(ctx, "review_comparison", comparisonSchemaMigrations(), backfillComparisonProofs); err != nil {
 		return err
 	}

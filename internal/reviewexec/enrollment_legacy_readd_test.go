@@ -1,7 +1,6 @@
 package reviewexec
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"reflect"
@@ -17,12 +16,21 @@ func TestEnrollmentReaddPreservesRetainedLegacyCoverage(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/finalized=%t", removed, finalized), func(t *testing.T) {
 				// The predecessor fixture has an authentic configuration receipt and
 				// real native capture, but predates automatic round enrollment.
-				f, original, evidence, plan := coverageFixture(t, 0, false)
+				findings := 0
+				if !finalized {
+					findings = 1
+				}
+				f, original, evidence, plan := coverageFixture(t, findings, false)
 				adjudicationComplete(t, f, original)
 				if finalized {
 					roundFinalize(t, f, original, evidence, 0, false)
+				} else {
+					pending := adjudicationRead(t, f, evidence)
+					if pending.Finalized || pending.Revision != 0 || len(pending.Findings) != 1 || pending.Findings[0].Disposition != "unadjudicated" {
+						t.Fatal("legacy pending fixture did not retain a genuine undecided finding", pending)
+					}
 				}
-				assessmentPolicy(t, f, 1, []string{"cli"}, []string{})
+				assessmentPolicy(t, f, 1, []string{"cli"})
 				reader := newReadinessTestReader()
 				collectReadiness(t, f, reader, "legacy-readiness", 2, 1)
 				operation := roundOperation(t, f, original.OperationID)
@@ -41,12 +49,13 @@ func TestEnrollmentReaddPreservesRetainedLegacyCoverage(t *testing.T) {
 				}
 				readd := enrollmentConfiguration(2, []int64{2, 4, 6}, []string{"cli", "hosted"})
 				before := enrollmentState(t, f)
-				_, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.writer, false), "readd-legacy-pair", readd)
+				_, err := f.e.Configure(t.Context(), evidenceReadScope(t, f, attemptProject, f.reader), "readd-legacy-pair", readd)
 				attemptCode(t, err, "forbidden")
 				if enrollmentState(t, f) != before {
-					t.Fatal("unauthorized re-enrollment changed configuration or round history")
+					t.Fatal("read-only re-enrollment changed configuration or round history")
 				}
-				receipt, err := f.e.Configure(t.Context(), scope, "readd-legacy-pair", readd)
+				writer := f.scope(t, attemptProject, f.writer, false)
+				receipt, err := f.e.Configure(t.Context(), writer, "readd-legacy-pair", readd)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -65,8 +74,8 @@ func TestEnrollmentReaddPreservesRetainedLegacyCoverage(t *testing.T) {
 					t.Fatal("re-enrollment rewrote legacy native evidence or awarded round credit")
 				}
 				before = enrollmentState(t, f)
-				replay, err := f.e.Configure(t.Context(), scope, "readd-legacy-pair", readd)
-				if err != nil || !bytes.Equal(receipt, replay) || enrollmentState(t, f) != before {
+				replay, err := f.e.Configure(t.Context(), writer, "readd-legacy-pair", readd)
+				if err != nil || !reflect.DeepEqual(receipt, replay) || enrollmentState(t, f) != before {
 					t.Fatal("re-enrollment replay changed retained allocations", err)
 				}
 
@@ -90,7 +99,12 @@ func TestEnrollmentReaddPreservesRetainedLegacyCoverage(t *testing.T) {
 					if enrollmentState(t, f) != before {
 						t.Fatal("unbound pending grant refusal changed state")
 					}
-					roundFinalize(t, f, original, evidence, 0, false)
+					adjudicationDecide(t, f, evidence, "resolve-retained-legacy-finding", 0, 0, "rejected")
+					finalizedState := adjudicationRead(t, f, evidence)
+					if !finalizedState.Finalized || finalizedState.Revision != 1 {
+						t.Fatal("last legacy decision did not finalize in the same revision", finalizedState)
+					}
+					roundCompleteHook(t, f, original.OperationID)
 					if got := readReadiness(t, f, reader, original, 2); got.State != "ready_as_observed" {
 						t.Fatal("finalization did not recover retained legacy readiness", got)
 					}

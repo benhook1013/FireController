@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 // Preparation is the adapter's verified exact target and action body. Preparing
@@ -82,10 +83,10 @@ func (e *Engine) Start(ctx context.Context, drivers map[string]Driver) (<-chan e
 	return done, nil
 }
 
-// supervise owns two finite work slots. A shared probe permit lets either idle
-// worker probe retained Draft waits without occupying both workers. Provider
-// waits never hold a database transaction. Unreadable startup CLI recovery
-// sources have a separate serialized retry owner, not a provider work slot.
+// supervise owns two finite work slots. Either idle worker can probe a Draft
+// wait, with a shared permit limiting that probe to one worker at a time.
+// Unreadable startup CLI recovery sources have a separate serialized retry
+// owner, not a provider work slot.
 func (e *Engine) supervise(ctx context.Context, owned map[string]Driver, skipped map[string]bool) error {
 	workCtx, cancelWork := context.WithCancel(ctx)
 	defer cancelWork()
@@ -100,7 +101,8 @@ func (e *Engine) supervise(ctx context.Context, owned map[string]Driver, skipped
 			cancelWork()
 		}
 	})
-	for worker := range 2 {
+	// One slot for Hosted and draft probes plus one per parallel CLI run.
+	for range 1 + e.cliLimit() {
 		workers.Go(func() {
 			timer := time.NewTimer(0)
 			defer timer.Stop()
@@ -114,7 +116,7 @@ func (e *Engine) supervise(ctx context.Context, owned map[string]Driver, skipped
 				if workCtx.Err() != nil {
 					return
 				}
-				if err := e.processNextInLane(workCtx, owned, worker); err != nil {
+				if err := e.processNext(workCtx, owned); err != nil {
 					select {
 					case failures <- err:
 					default:
@@ -135,97 +137,23 @@ func (e *Engine) supervise(ctx context.Context, owned map[string]Driver, skipped
 	}
 }
 
-func (e *Engine) pending(ctx context.Context) ([]Operation, error) {
-	return e.pendingForWorker(ctx, true)
+type pendingCandidateID struct{ project, operation string }
+
+type pendingSchedulingCandidate struct {
+	pendingCandidateID
+	channel, reason string
 }
 
-type pendingScanPosition struct{ createdAt, id string }
-
-type pendingExhaustion struct {
-	beforeTimedOut, timedOut pendingScanPosition
-}
-
-// Record the slow row only after retaining the prefix replay cursor. A Draft
-// probe does not advance the ordinary cursor and may be the only returned item.
-func retainPendingExhaustion(advance func(pendingScanPosition), cursor pendingScanPosition, firstOrdinary *pendingScanPosition, before, timedOut pendingScanPosition, receipt *pendingExhaustion) {
-	if firstOrdinary != nil {
-		cursor = *firstOrdinary
+func (e *Engine) pendingCandidates(ctx context.Context) ([]pendingCandidateID, error) {
+	candidates, err := e.pendingSchedulingCandidates(ctx, true)
+	if err != nil {
+		return nil, err
 	}
-	advance(cursor)
-	if receipt != nil {
-		*receipt = pendingExhaustion{before, timedOut}
+	ids := make([]pendingCandidateID, 0, len(candidates))
+	for _, candidate := range candidates {
+		ids = append(ids, candidate.pendingCandidateID)
 	}
-}
-
-// Expiry can surface as an empty, row-local unavailable classification. A
-// nonempty successful validation stays eligible for guarded admission.
-func pendingCandidateReadError(ctx context.Context, o Operation, err error, chargeEmptyExpiry bool) error {
-	if err == nil && o.ID == "" && chargeEmptyExpiry {
-		return ctx.Err()
-	}
-	return pendingScanError(ctx, err)
-}
-
-func (e *Engine) finishPendingBatch(worker int, receipt pendingExhaustion, examined, overloaded bool) {
-	if examined && !overloaded && receipt.timedOut != (pendingScanPosition{}) {
-		e.rewindTimedOutPendingCandidate(worker, receipt.beforeTimedOut, receipt.timedOut)
-	}
-}
-
-// Allow a candidate whose remaining snapshot budget ran out one fresh retry.
-// A second timeout rotates past it for this traversal only; the normal wrap
-// revisits it without changing eligibility or the queued operation.
-func (e *Engine) rewindTimedOutPendingCandidate(worker int, before, candidate pendingScanPosition) {
-	e.pendingScanMu.Lock()
-	defer e.pendingScanMu.Unlock()
-	if e.pendingScanTimeout[worker] == candidate {
-		e.pendingScanTimeout[worker] = pendingScanPosition{}
-		e.pendingScanCursor[worker] = candidate
-		return
-	}
-	e.pendingScanTimeout[worker] = candidate
-	e.pendingScanCursor[worker] = before
-}
-
-func (e *Engine) pendingCandidateHasFreshRetry(worker int, candidate pendingScanPosition) bool {
-	e.pendingScanMu.Lock()
-	defer e.pendingScanMu.Unlock()
-	return e.pendingScanTimeout[worker] == candidate
-}
-
-// A completed candidate validation ends its timeout streak, including when
-// current admission says there is no eligible work for that row.
-func (e *Engine) finishPendingCandidateValidation(worker int, candidate pendingScanPosition) {
-	e.pendingScanMu.Lock()
-	defer e.pendingScanMu.Unlock()
-	if e.pendingScanTimeout[worker] == candidate {
-		e.pendingScanTimeout[worker] = pendingScanPosition{}
-	}
-}
-
-// Transaction rollback caused by this scan's own deadline is not a storage
-// outage. Preserve unrelated failures even if the deadline happens concurrently.
-func pendingScanError(ctx context.Context, err error) error {
-	if ctx.Err() != nil && (errors.Is(err, sql.ErrTxDone) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-		return ctx.Err()
-	}
-	return err
-}
-
-func (e *Engine) pendingForWorker(ctx context.Context, probeDrafts bool) ([]Operation, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	return e.scanPendingForWorker(ctx, probeDrafts, 256)
-}
-
-// scanPendingForWorker separates bounded batch traversal from the worker budget.
-// Callers supply the snapshot deadline and maximum ordinary candidates.
-func (e *Engine) scanPendingForWorker(ctx context.Context, probeDrafts bool, batchLimit int) ([]Operation, error) {
-	worker := 0
-	if probeDrafts {
-		worker = 1
-	}
-	return e.scanPendingInLane(ctx, probeDrafts, batchLimit, worker, nil)
+	return ids, nil
 }
 
 // Bound quota prefiltering independently for each account and for the whole
@@ -251,15 +179,13 @@ func pendingCLIQuotaCheck(scan, budget context.Context, check func(context.Conte
 	return held, err
 }
 
-func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchLimit, worker int, receipt *pendingExhaustion) ([]Operation, error) {
-	return e.scanPendingWithQuotaBudget(ctx, probeDrafts, batchLimit, worker, receipt, pendingCLIQuotaBudget)
+func (e *Engine) pendingSchedulingCandidates(ctx context.Context, probeDrafts bool) ([]pendingSchedulingCandidate, error) {
+	return e.pendingSchedulingCandidatesWithQuotaBudget(ctx, probeDrafts, pendingCLIQuotaBudget)
 }
 
-func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts bool, batchLimit, worker int, receipt *pendingExhaustion, quotaBudget time.Duration) (operations []Operation, resultErr error) {
-	// SQL may report ErrTxDone after the scan deadline rolls back its transaction.
-	defer func() {
-		resultErr = pendingScanError(ctx, resultErr)
-	}()
+func (e *Engine) pendingSchedulingCandidatesWithQuotaBudget(ctx context.Context, probeDrafts bool, quotaBudget time.Duration) ([]pendingSchedulingCandidate, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	// Snapshot candidates and reservations together, without entering writer
 	// admission. StartAttempt still rechecks reservations transactionally.
 	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -268,290 +194,176 @@ func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts boo
 	}
 	defer tx.Rollback()
 	now := e.sampleExecutionTime()
-	args := make([]any, 0, 5*len(e.capabilities)+1)
+	args := make([]any, 0, 6*len(e.capabilities)+3)
 	type accountKey struct{ provider, account string }
 	quotaHeld := make(map[accountKey]bool)
+	// Visit CLI-capable capabilities first so each account's cached hold
+	// includes CLI capacity regardless of map order.
+	ordered := make([]Capability, 0, len(e.capabilities))
+	for _, capability := range e.capabilities {
+		ordered = append(ordered, capability)
+	}
+	slices.SortFunc(ordered, func(a, b Capability) int {
+		ac, bc := slices.Contains(a.Channels, "cli"), slices.Contains(b.Channels, "cli")
+		if ac != bc {
+			if ac {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	// The CLI hold only filters queued CLI operations. Skip the allowance
+	// reads, which scan every retained preflight, when none are queued.
+	var cliQueued bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE state='queued' AND channel='cli')`).Scan(&cliQueued); err != nil {
+		return nil, err
+	}
 	// The child bounds only statements. The parent owns the read-only
 	// transaction so a quota timeout leaves the same snapshot usable.
 	quotaCtx, cancelQuota := context.WithTimeout(ctx, quotaBudget)
 	defer cancelQuota()
-	for _, capability := range e.capabilities {
-		held := false
-		if slices.Contains(capability.Channels, "cli") {
-			key := accountKey{capability.Provider, capability.Account}
-			var checked bool
-			held, checked = quotaHeld[key]
-			if !checked {
-				held, err = pendingCLIQuotaCheck(ctx, quotaCtx, func(account context.Context) (bool, error) {
-					due, err := cliAccountRetryDeadline(account, tx, capability, now)
-					// Retained identity and wait damage hold only this
-					// account; unrelated storage errors fail the scan.
-					if isWaitUnavailable(err) || isStoredUnavailable(err, storedOperationIdentity) || isRetainedOperationDecodeError(err) {
-						return true, nil
-					}
-					if err != nil || now.Before(due) {
-						return err == nil, err
-					}
-					free, err := e.cliAccountFree(account, tx, capability.Provider, capability.Account)
-					if isWaitUnavailable(err) {
-						return true, nil
-					}
-					return free <= 0, err
-				})
-				if err != nil {
-					return nil, err
+	for _, capability := range ordered {
+		key := accountKey{capability.Provider, capability.Account}
+		held, checked := quotaHeld[key]
+		if !checked && cliQueued {
+			held, err = pendingCLIQuotaCheck(ctx, quotaCtx, func(account context.Context) (bool, error) {
+				due, err := cliAccountRetryDeadline(account, tx, capability, now)
+				if isWaitUnavailable(err) {
+					return true, nil
 				}
-				quotaHeld[key] = held
+				if err != nil || now.Before(due) {
+					return err == nil, err
+				}
+				if !slices.Contains(capability.Channels, "cli") {
+					return false, nil
+				}
+				free, err := e.cliAccountFree(account, tx, capability.Provider, capability.Account)
+				if isWaitUnavailable(err) {
+					return true, nil
+				}
+				return free <= 0, err
+			})
+			if err != nil {
+				return nil, err
 			}
+			quotaHeld[key] = held
 		}
-		args = append(args, capability.ID, capability.Provider, capability.Account, capability.Fingerprint, held)
+		args = append(args, capability.ID, capability.Provider, capability.Account, capability.Fingerprint, e.sourceReadGroups[capability.ID], held)
 	}
 	cancelQuota()
-	args = append(args, now.UTC().Format(time.RFC3339Nano))
-
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	args = append(args, stamp, stamp, stamp, stamp)
 	// Only matching retained bindings can be skipped as busy. Missing/changed
 	// capabilities remain candidates for StartAttempt's normal hold handling.
-	query := `WITH installed(id,provider,account,fingerprint,cli_quota_held) AS (VALUES (NULL,NULL,NULL,NULL,0)` + strings.Repeat(`,(?,?,?,?,?)`, len(e.capabilities)) + `)
-	SELECT o.project_id,o.id,o.channel,o.capability_fingerprint,o.created_at FROM review_operations o
+	query := `WITH installed(id,provider,account,fingerprint,source_group,cli_quota_held) AS (VALUES (NULL,NULL,NULL,NULL,NULL,0)` + strings.Repeat(`,(?,?,?,?,?,?)`, len(e.capabilities)) + `),
+ source_limited AS MATERIALIZED (SELECT DISTINCT source_group FROM review_source_retries INDEXED BY review_source_retries_due WHERE julianday(retry_not_before)>julianday(?))
+	SELECT o.project_id,o.id,o.channel,o.reason FROM review_operations o
 	JOIN review_execution_config c ON c.project_id=o.project_id AND c.revision=o.configuration_revision
 	JOIN projects p ON p.id=o.project_id
+	LEFT JOIN review_intent_rebindings li ON li.successor_operation_id=o.id AND li.project_id=o.project_id
 	LEFT JOIN installed i ON i.id=CASE WHEN json_valid(c.body_json) THEN json_extract(c.body_json,'$.capability_id') END AND i.fingerprint=o.capability_fingerprint
 	WHERE o.state='queued'
-	AND NOT (o.channel='cli' AND COALESCE(i.cli_quota_held,0)=1)
-	AND NOT EXISTS (SELECT 1 FROM review_operation_waits w WHERE w.operation_id=o.id AND (w.paused=1 OR (w.retry_not_before<>'' AND julianday(w.retry_not_before)>julianday(?))))
-	AND NOT EXISTS (SELECT 1 FROM review_execution_config latest WHERE latest.project_id=o.project_id AND latest.revision=(SELECT MAX(revision) FROM review_execution_config WHERE project_id=o.project_id) AND json_valid(latest.body_json) AND json_extract(latest.body_json,'$.paused')=1)
-	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.account=i.account AND r.action_class=o.channel AND o.channel='hosted' AND r.repository_id=p.github_repository_id)
-	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.repository_id=p.github_repository_id AND r.pull_number=o.pull_number AND r.action_class=o.channel)`
-	type configurationSnapshot struct {
-		configuration Configuration
-		revision      int64
-	}
-	configurations := map[string]configurationSnapshot{}
-	emptyPredecessors := map[queuePriorityKey]bool{}
-	readCandidate := func(project, operation string) (Operation, error) {
-		o, err := readOperation(ctx, tx, project, operation)
+AND NOT (o.channel='cli' AND COALESCE(i.cli_quota_held,0)=1)
+AND NOT EXISTS (SELECT 1 FROM review_pull_scheduling s WHERE s.project_id=o.project_id AND s.pull_number=o.pull_number AND s.paused=1)
+AND NOT EXISTS (SELECT 1 FROM review_operation_waits w WHERE w.operation_id=o.id AND (w.paused=1 OR (w.retry_not_before<>'' AND julianday(w.retry_not_before)>julianday(?))))
+AND NOT EXISTS (SELECT 1 FROM source_limited WHERE source_group=i.source_group)
+AND NOT EXISTS (SELECT 1 FROM review_source_retries sr WHERE sr.operation_id=o.id AND julianday(sr.retry_not_before)>julianday(?))
+AND (li.not_before IS NULL OR li.not_before='' OR julianday(li.not_before) IS NULL OR julianday(li.not_before)<=julianday(?))
+AND NOT EXISTS (SELECT 1 FROM review_execution_config latest WHERE latest.project_id=o.project_id AND latest.revision=(SELECT MAX(revision) FROM review_execution_config WHERE project_id=o.project_id) AND json_valid(latest.body_json) AND json_extract(latest.body_json,'$.paused')=1)
+	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.account=i.account AND r.action_class=o.channel AND r.execution_ended_at='' AND o.channel='hosted' AND r.repository_id=p.github_repository_id)
+	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.repository_id=p.github_repository_id AND r.pull_number=o.pull_number AND r.action_class=o.channel)
+	`
+	var ids []pendingSchedulingCandidate
+	read := func(suffix string, parameters []any) error {
+		rows, err := tx.QueryContext(ctx, query+suffix, parameters...)
 		if err != nil {
-			if e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
-				return Operation{}, nil
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var candidate pendingSchedulingCandidate
+			if err := rows.Scan(&candidate.project, &candidate.operation, &candidate.channel, &candidate.reason); err != nil {
+				return err
 			}
-			return Operation{}, err
+			ids = append(ids, candidate)
 		}
-		if o.State != "queued" {
-			return Operation{}, nil
-		}
-		configuration, ok := configurations[o.ProjectID]
-		if !ok {
-			c, revision, err := readConfiguration(ctx, tx, o.ProjectID)
-			if err != nil {
-				if e.skipUnavailableConfiguration(ctx, o, err) {
-					return Operation{}, nil
-				}
-				return Operation{}, err
-			}
-			configuration = configurationSnapshot{c, revision}
-			configurations[o.ProjectID] = configuration
-		}
-		c, revision := configuration.configuration, configuration.revision
-		// Filter damaged retained history before returning this candidate. Otherwise
-		// a partial scan can rewind to an intent that final admission always skips.
-		// Ordinary incompatibility still reaches StartAttempt's hold handling.
-		if _, err := compatibleQueuedConfiguration(ctx, tx, o, c, revision); err != nil {
-			if e.skipUnavailableConfiguration(ctx, o, err) {
-				return Operation{}, nil
-			}
-			return Operation{}, err
-		}
-		earlier, err := e.earlierQueuedReviewIntentInSnapshot(ctx, tx, o, c, revision, emptyPredecessors)
-		if err != nil {
-			if e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
-				return Operation{}, nil
-			}
-			return Operation{}, err
-		}
-		if earlier != nil {
-			return Operation{}, nil
-		}
-		return o, nil
+		return rows.Err()
 	}
-	// Draft probes use their own window so a full ordinary queue cannot
-	// conceal a ready Draft, and Drafts cannot fill the dispatch window.
-	var out []Operation
 	if probeDrafts {
 		e.draftProbeMu.Lock()
 		cursor := e.draftProbeCursor
 		e.draftProbeMu.Unlock()
-		// Seek the raw Draft index before evaluating joins and eligibility.
-		// A bounded page must make progress even if every row is ineligible.
-		readPage := func(after string) ([]Operation, error) {
-			rows, err := tx.QueryContext(ctx, `SELECT project_id,id FROM review_operations INDEXED BY review_operations_draft_probe WHERE state='queued' AND channel='cli' AND reason='cli_draft_wait' AND id>? ORDER BY id LIMIT ?`, after, cliDraftProbeCapacity+1)
-			if err != nil {
-				return nil, err
-			}
-			defer rows.Close()
-			var drafts []Operation
-			for rows.Next() {
-				o := Operation{Channel: "cli", Reason: cliDraftWait}
-				if err := rows.Scan(&o.ProjectID, &o.ID); err != nil {
-					return nil, err
-				}
-				drafts = append(drafts, o)
-			}
-			return drafts, rows.Err()
-		}
-		drafts, err := readPage(cursor)
-		if err != nil {
+		draftArgs := append(append([]any(nil), args...), cursor, cliDraftProbeCapacity+1)
+		if err := read(` AND o.channel='cli' AND o.reason='cli_draft_wait' ORDER BY o.id<=?,o.id LIMIT ?`, draftArgs); err != nil {
 			return nil, err
 		}
-		if len(drafts) == 0 && cursor != "" {
-			drafts, err = readPage("")
-			if err != nil {
-				return nil, err
-			}
-		}
-		for _, draft := range drafts {
-			// Advance before any eligibility work that can exhaust the budget.
-			// This is only a scan cursor, never admission or a provider claim.
-			e.draftProbeMu.Lock()
-			e.draftProbeCursor = draft.ID
-			e.draftProbeMu.Unlock()
-			var eligible string
-			filterArgs := append(append([]any(nil), args...), draft.ID)
-			err := tx.QueryRowContext(ctx, `SELECT id FROM (`+query+` AND o.id=?)`, filterArgs...).Scan(&eligible)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			if e.nextDraftProbe([]Operation{draft}) == "" {
-				continue
-			}
-			o, err := readCandidate(draft.ProjectID, draft.ID)
-			if err != nil {
-				return nil, err
-			}
-			if o.ID != "" {
-				out = append(out, o)
-			}
-			break
-		}
 	}
-	// Each supervisor worker retains only a scan position, never eligibility.
-	// Advance before validating a row so a single expensive blocked candidate
-	// cannot restart the same prefix after every bounded-snapshot timeout.
-	e.pendingScanMu.Lock()
-	cursor := e.pendingScanCursor[worker]
-	e.pendingScanMu.Unlock()
-	advance := func(position pendingScanPosition) {
-		e.pendingScanMu.Lock()
-		e.pendingScanCursor[worker] = position
-		e.pendingScanMu.Unlock()
+	if err := read(` AND NOT (o.channel='cli' AND o.reason='cli_draft_wait')
+		ORDER BY COALESCE(li.intent_created_at,o.created_at),o.id LIMIT 256`, args); err != nil {
+		return nil, err
 	}
-	// Read raw ordered candidates first: SQL-side eligibility filters must not
-	// consume the entire snapshot before we can advance the scan cursor.
-	rows, err := tx.QueryContext(ctx, `SELECT o.project_id,o.id,o.channel,o.created_at,o.reason FROM review_operations o WHERE o.state='queued' AND (o.created_at,o.id)>(?,?) ORDER BY o.created_at,o.id`, cursor.createdAt, cursor.id)
+	return ids, nil
+}
+
+// Expand only the reached candidate in a fresh short snapshot. Actual claim
+// still revalidates its complete authority and reservations transactionally.
+func (e *Engine) pendingCandidate(ctx context.Context, id pendingCandidateID) (Operation, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	tx, err := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return Operation{}, false, err
 	}
-	defer rows.Close()
-	// Apply the dispatch bound after filtering known waits and unavailable
-	// accounts. The read transaction supplies the overall scan deadline.
-	limit := len(out) + batchLimit
-	position := cursor
-	var firstReturned *pendingScanPosition
-	resumeReturned := func() {
-		if firstReturned != nil {
-			advance(*firstReturned)
-		}
+	defer tx.Rollback()
+	o, err := readOperation(ctx, tx, id.project, id.operation)
+	if err != nil {
+		return o, false, err
 	}
-	for len(out) < limit && rows.Next() {
-		var project, operation, channel, createdAt, reason string
-		if err := rows.Scan(&project, &operation, &channel, &createdAt, &reason); err != nil {
-			advance(cursor)
-			return nil, err
+	if o.State != "queued" {
+		return Operation{}, false, nil
+	}
+	if ready, err := intentWaitElapsed(ctx, tx, o, e.sampleExecutionTime()); err != nil {
+		return o, false, err
+	} else if !ready {
+		return Operation{}, false, nil
+	}
+	if validChannel(o.Channel) {
+		c, revision, err := readConfiguration(ctx, tx, o.ProjectID)
+		if err != nil {
+			return o, false, err
 		}
-		before := position
-		position = pendingScanPosition{createdAt, operation}
-		advance(position)
-		if channel == "cli" && reason == cliDraftWait {
-			continue
+		if ready, err := e.sourceCandidateDue(ctx, tx, o, c); err != nil {
+			return o, false, err
+		} else if !ready {
+			return Operation{}, false, nil
 		}
-		var eligible string
-		filterArgs := append(append([]any(nil), args...), operation)
-		filterErr := tx.QueryRowContext(ctx, `SELECT id FROM (`+query+` AND o.id=?)`, filterArgs...).Scan(&eligible)
-		if errors.Is(filterErr, sql.ErrNoRows) {
-			e.finishPendingCandidateValidation(worker, position)
-			continue
+		if waiting, err := e.cancelledHostedCooldownPending(ctx, tx, o, c, e.sampleExecutionTime()); err != nil {
+			return o, false, err
+		} else if waiting {
+			return Operation{}, false, nil
 		}
-		if filterErr != nil {
-			filterErr = pendingScanError(ctx, filterErr)
-			if errors.Is(filterErr, context.DeadlineExceeded) {
-				if len(out) == 0 {
-					e.rewindTimedOutPendingCandidate(worker, before, position)
-				} else {
-					advance(before)
+		earlier, err := e.earlierQueuedReviewIntent(ctx, tx, o, c, revision)
+		if err != nil {
+			return o, false, err
+		}
+		if earlier != nil {
+			return Operation{}, false, nil
+		}
+		if o.Channel == "cli" {
+			if capability, ok := e.capabilities[c.CapabilityID]; ok && capability.Fingerprint == o.CapabilityFingerprint {
+				now := e.sampleExecutionTime()
+				due, err := cliAccountRetryDeadline(ctx, tx, capability, now)
+				if err != nil {
+					return o, false, err
 				}
-			} else {
-				advance(cursor)
-			}
-			if len(out) != 0 && errors.Is(filterErr, context.DeadlineExceeded) {
-				retainPendingExhaustion(advance, cursor, firstReturned, before, position, receipt)
-				return out, nil
-			}
-			return nil, filterErr
-		}
-		o, err := readCandidate(project, operation)
-		// Without a returned prefix, a known unavailable row may consume the
-		// budget while classifying its local failure. Keep traversal progress
-		// unless this exact row is already on its recorded fresh retry.
-		chargeEmptyExpiry := len(out) != 0 ||
-			(ctx.Err() != nil && e.pendingCandidateHasFreshRetry(worker, position))
-		if err = pendingCandidateReadError(ctx, o, err, chargeEmptyExpiry); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				if len(out) == 0 {
-					e.rewindTimedOutPendingCandidate(worker, before, position)
-				} else {
-					advance(before)
+				if now.Before(due) {
+					return Operation{}, false, nil
 				}
-			} else {
-				advance(cursor) // Never rotate past an operational storage failure.
 			}
-			if len(out) != 0 && errors.Is(err, context.DeadlineExceeded) {
-				retainPendingExhaustion(advance, cursor, firstReturned, before, position, receipt)
-				return out, nil
-			}
-			return nil, err
-		}
-		e.finishPendingCandidateValidation(worker, position)
-		if o.ID != "" {
-			if firstReturned == nil {
-				firstReturned = &before
-			}
-			out = append(out, o)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		err = pendingScanError(ctx, err)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			advance(cursor)
-		}
-		if len(out) != 0 && errors.Is(err, context.DeadlineExceeded) {
-			resumeReturned()
-			return out, nil
-		}
-		return nil, err
-	}
-	if len(out) < limit {
-		e.pendingScanMu.Lock()
-		e.pendingScanCursor[worker] = pendingScanPosition{}
-		e.pendingScanTimeout[worker] = pendingScanPosition{}
-		e.pendingScanMu.Unlock()
-	} else {
-		// Selection processes at most one returned candidate. Do not rotate past
-		// the unprocessed remainder merely because the scan filled its batch.
-		resumeReturned()
-	} // End of snapshot: wrap to oldest next pass.
-	return out, nil
+	return o, true, nil
 }
 
 // preparationReason exposes only selected stable classifications, never adapter
@@ -559,20 +371,29 @@ func (e *Engine) scanPendingWithQuotaBudget(ctx context.Context, probeDrafts boo
 func preparationReason(err error) string {
 	var failure *core.Error
 	if errors.As(err, &failure) {
-		if failure.Code == "review_evidence_pending" || failure.Code == "review_capacity" {
+		if failure.Code == "review_evidence_pending" || failure.Code == "external_hosted_pending" || failure.Code == "review_capacity" || failure.Code == "pull_scheduling_paused" || failure.Code == "automation_authorization_changed" || roundControlRefusal(failure.Code) {
 			return failure.Code
 		}
 		if details, ok := failure.Details.(map[string]string); failure.Code == "review_held" && ok {
-			if sourceRefusalReason(details["reason"]) {
-				return details["reason"]
+			if details["reason"] == "target_changed" {
+				switch reason := details["stop_reason"]; reason {
+				case "target_merged", "target_closed", "target_superseded":
+					return reason
+				}
 			}
 			switch reason := details["reason"]; reason {
-			case "pull_draft", "source_changed":
+			case "hosted_allowance_history_invalid", "hosted_allowance_history_unavailable", "hosted_allowance_capture_invalid", "hosted_allowance_capture_unavailable", "hosted_allowance_query_post_unproven", "hosted_allowance_query_recording_pending", "hosted_allowance_capture_recording_pending":
 				return reason
-			case "source_obligations_pending", "repository_changed", "allowance_exhausted", "allowance_unavailable", "target_already_covered", "predecessor_identity_changed", "predecessor_unavailable", "predecessor_unfinished", "execution_binding_changed", "preparation_duplicate", "source_unavailable", "workspace_unavailable", "workspace_changed", "comparison_unavailable", "project_file_limit", "provider_activity_unproven", "provider_review_active", "provider_actor_unproven", "hosted_allowance_unproven", "hosted_allowance_cooldown", "standing_baseline_unproven":
+			case "target_merged", "target_closed", "target_superseded", "pull_draft", "provider_activity_rate_limited", "provider_activity_unauthorized", "provider_activity_not_found", "provider_activity_response_invalid", "provider_activity_unavailable", "provider_activity_ambiguous", "provider_activity_state_unknown", "provider_activity_observation_invalid":
+				return reason
+			case "routed_findings_pending", "source_obligations_pending", "repository_changed", "allowance_exhausted", "allowance_unavailable", "allowance_command_not_started", "allowance_timeout", "allowance_command_failed", "allowance_response_unproven", "allowance_provider_lookup_failed", "target_already_covered", "predecessor_identity_changed", "predecessor_unavailable", "predecessor_unfinished", "predecessor_parent_moved", "execution_binding_changed", "preparation_duplicate", "source_changed", "hosted_continuation_changed", "target_changed", "parent_moved", "parent_unavailable", "parent_identity_changed", "default_base_changed", "source_unavailable", "source_fetch_timeout", "workspace_unavailable", "workspace_changed", "comparison_unavailable", "project_file_limit", "provider_activity_unproven", "provider_review_active", "provider_actor_unproven", "hosted_allowance_unproven", "hosted_chat_cooldown", "hosted_allowance_reply_pending", "hosted_allowance_cooldown", "standing_baseline_unproven", hostedCaptureAttentionHold:
 				return reason
 			}
 		}
+	}
+	var diagnostic *preparationFailure
+	if errors.As(err, &diagnostic) {
+		return diagnostic.Error()
 	}
 	return "preparation_failed"
 }
@@ -606,35 +427,6 @@ func (e *Engine) skipUnavailableConfiguration(ctx context.Context, o Operation, 
 	return true
 }
 
-// Invalid retained operation identity refuses only its candidate. Storage and
-// context errors must still fail the scan rather than masquerade as corruption.
-func (e *Engine) skipUnavailableOperation(ctx context.Context, o Operation, err error) bool {
-	if !isStoredUnavailable(err, storedOperationIdentity) && !isRetainedOperationDecodeError(err) {
-		return false
-	}
-	now := e.sampleExecutionTime()
-	e.configurationFailureMu.Lock()
-	defer e.configurationFailureMu.Unlock()
-	key := "operation:" + o.ID
-	if e.configurationFailureNext[key].After(now) {
-		return true
-	}
-	for id, next := range e.configurationFailureNext {
-		if !next.After(now) {
-			delete(e.configurationFailureNext, id)
-		}
-	}
-	if len(e.configurationFailureNext) >= 256 {
-		return true
-	}
-	if e.configurationFailureNext == nil {
-		e.configurationFailureNext = make(map[string]time.Time)
-	}
-	e.configurationFailureNext[key] = now.Add(30 * time.Second)
-	slog.WarnContext(ctx, "Review candidate operation identity unavailable", "project_id", o.ProjectID, "operation_id", o.ID, "reason", "operation_identity_unavailable")
-	return true
-}
-
 // Typed wait validation failures refuse only this candidate and its guarded scope. Real
 // database and context failures retain their normal supervisor behavior.
 func (e *Engine) skipUnavailableWait(ctx context.Context, o Operation, err error) bool {
@@ -665,69 +457,88 @@ func (e *Engine) skipUnavailableWait(ctx context.Context, o Operation, err error
 }
 
 func (e *Engine) processNext(ctx context.Context, drivers map[string]Driver) error {
-	return e.processNextInLane(ctx, drivers, 0)
-}
-
-// Each supervised worker owns its ordinary scan lane across Draft permit changes.
-func (e *Engine) processNextInLane(ctx context.Context, drivers map[string]Driver, worker int) error {
-	probe := e.draftProbePermit.CompareAndSwap(false, true)
-	release := func() {
-		if probe {
+	if !e.beginDispatchWork() {
+		return nil
+	}
+	defer e.endDispatchWork()
+	probeDrafts := e.draftProbePermit.CompareAndSwap(false, true)
+	releaseProbe := func() {
+		if probeDrafts {
 			e.draftProbePermit.Store(false)
-			probe = false
+			probeDrafts = false
 		}
 	}
-	defer release()
-	return e.processNextWithProbe(ctx, drivers, probe, release, worker)
-}
-
-func (e *Engine) processNextForWorker(ctx context.Context, drivers map[string]Driver, probeDrafts bool) error {
-	worker := 0
-	if probeDrafts {
-		worker = 1
-	}
-	return e.processNextWithProbe(ctx, drivers, probeDrafts, func() {}, worker)
-}
-
-func (e *Engine) processNextWithProbe(ctx context.Context, drivers map[string]Driver, probeDrafts bool, releaseProbe func(), worker int) error {
-	scanCtx, cancelScan := context.WithTimeout(ctx, 2*time.Second)
-	var receipt pendingExhaustion
-	operations, err := e.scanPendingInLane(scanCtx, probeDrafts, 256, worker, &receipt)
-	cancelScan()
+	defer releaseProbe()
+	candidates, err := e.pendingSchedulingCandidates(ctx, probeDrafts)
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
 			return nil
 		}
-		return persistenceFailure()
+		// Candidate selection is read-only. A bounded pool/SQLite contention
+		// failure has no action or journal outcome to reconcile; the existing
+		// worker timer may try this local read again.
+		var failure *core.Error
+		if errors.As(core.NormalizeStorageError(err), &failure) && failure.Code == "overloaded" {
+			return nil
+		}
+		return persistenceFailureAt("pending_read", err, "", "")
 	}
-	return e.processPendingBatch(ctx, drivers, releaseProbe, worker, operations, receipt)
-}
-
-func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Driver, releaseProbe func(), worker int, operations []Operation, receipt pendingExhaustion) error {
-	overloaded := false
-	claimed := false
-	for _, o := range operations {
+	// Rotate from lightweight identities before lazy dependency validation.
+	// A damaged selected wait consumes this pass's probe choice, not another
+	// project's eligibility or the next pass's position.
+	probeID := ""
+	if probeDrafts {
+		waits := make([]Operation, 0, len(candidates))
+		for _, candidate := range candidates {
+			waits = append(waits, Operation{ID: candidate.operation, Channel: candidate.channel, Reason: candidate.reason})
+		}
+		probeID = e.nextDraftProbe(waits)
+		if probeID == "" {
+			releaseProbe()
+		}
+	}
+	for _, candidate := range candidates {
+		if candidate.channel == "cli" && candidate.reason == cliDraftWait && candidate.operation != probeID {
+			continue
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
+		if candidate.operation != probeID {
+			releaseProbe()
+		}
+		o, eligible, err := e.pendingCandidate(ctx, candidate.pendingCandidateID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if automaticProjectRefused(err) || e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) {
+				continue
+			}
+			var failure *core.Error
+			if errors.As(core.NormalizeStorageError(err), &failure) && failure.Code == "overloaded" {
+				continue
+			}
+			return persistenceFailureAt("pending_candidate_read", err, candidate.operation, "")
+		}
+		if !eligible {
+			continue
+		}
 		proceed, draftReady, explicitCLI, err := e.checkCLIDraft(ctx, o, drivers)
-		// Selection includes at most one Draft intent, ahead of ordinary work.
-		// Its bounded source read is over; never retain the permit during a
-		// potentially long preparation or dispatch.
+		// A completed readiness probe must not hold the permit during dispatch.
 		releaseProbe()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
+			if automaticProjectRefused(err) || e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) {
 				continue
 			}
 			var refusal *core.Error
 			if errors.As(err, &refusal) && (refusal.Code == "overloaded" || refusal.Code == "review_conflict") {
-				overloaded = overloaded || refusal.Code == "overloaded"
 				continue
 			}
-			return persistenceFailure()
+			return persistenceFailureAt("draft_check", err, o.ID, "")
 		}
 		if !proceed {
 			continue
@@ -736,48 +547,49 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 		if draftReady {
 			draftReadyRevision = o.Revision
 		}
-		a, err := e.startAttempt(ctx, o.ProjectID, o.ID, draftReadyRevision, o.Revision)
+		a, err := e.startAttempt(ctx, o.ProjectID, o.ID, draftReadyRevision)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
+			if automaticProjectRefused(err) || e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) {
 				continue
 			}
 			var failure *core.Error
 			if errors.As(err, &failure) {
 				switch failure.Code {
 				case "review_busy", "review_conflict", "overloaded", "pull_scheduling_paused":
-					overloaded = overloaded || failure.Code == "overloaded"
 					continue
 				}
 			}
-			return persistenceFailure()
+			return persistenceFailureAt("attempt_start", err, o.ID, "")
 		}
 		if a.ID == "" {
 			continue
 		}
-		claimed = true
 		// The operation retained its exact configuration revision; StartAttempt
-		// has already checked that this is still the current configuration.
+		// has checked that any intervening queue changes are strictly after this target.
 		c, err := e.configurationRevision(ctx, o.ProjectID, o.ConfigurationRevision)
 		if err != nil {
 			if ctx.Err() != nil {
 				return e.finishPreparation(a, "cancelled", "supervisor_stopping")
 			}
-			return persistenceFailure()
+			return persistenceFailureAt("configuration_read", err, o.ID, a.ID)
 		}
 		driver := drivers[c.CapabilityID]
 		if driver == nil {
 			return e.finishPreparation(a, "held", "capability_unavailable")
 		}
-		prepareCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		// Cold source retrieval has its own sixty-second bound. Leave room for
+		// source verification, workspace materialization and allowance checks.
+		// Result collection remains independently bounded by the caller's wait.
+		prepareCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		prepared, err := driver.Prepare(prepareCtx, o, c, a)
 		cancel()
 		if err != nil {
-			var sourceChanged *IntentSourceChanged
-			if ctx.Err() == nil && errors.As(err, &sourceChanged) {
-				_, replaceErr := e.replacePreparingIntent(ctx, o, a, sourceChanged.Source)
+			var changed *IntentSourceChanged
+			if errors.As(err, &changed) {
+				_, replaceErr := e.replacePreparingIntent(ctx, o, a, changed.Source)
 				if replaceErr == nil {
 					return nil
 				}
@@ -787,6 +599,10 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 				}
 				return persistenceFailureAt("intent_rebind", replaceErr, o.ID, a.ID)
 			}
+			var recoverable *PreparationRecoveryError
+			if errors.As(err, &recoverable) {
+				return err
+			}
 			if ctx.Err() == nil {
 				deferred, gateErr := e.deferRetainedSourceGate(ctx, a, err)
 				if gateErr != nil {
@@ -795,21 +611,13 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 				if deferred {
 					return nil
 				}
-				scheduled, retryErr := e.ScheduleSourceRetry(ctx, a.ProjectID, a.ID, a.Revision, err)
-				if retryErr != nil {
-					return persistenceFailureAt("source_retry_schedule", retryErr, o.ID, a.ID)
+				scheduled, scheduleErr := e.ScheduleSourceRetry(ctx, o.ProjectID, a.ID, a.Revision, err)
+				if scheduleErr != nil {
+					return persistenceFailureAt("source_retry_schedule", scheduleErr, o.ID, a.ID)
 				}
 				if scheduled {
 					return nil
 				}
-			}
-			var recoverable *PreparationRecoveryError
-			if errors.As(err, &recoverable) {
-				return err
-			}
-			if ctx.Err() == nil && e.skipUnavailableOperation(ctx, o, err) {
-				// The retained identity does not support settling this preparation.
-				continue
 			}
 			state := "held"
 			reason := preparationReason(err)
@@ -846,13 +654,16 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 			if ctx.Err() != nil {
 				return e.finishPreparation(a, "cancelled", "supervisor_stopping")
 			}
-			// Preserve the unused preparation and reservation on damaged retained
-			// history, without stopping unrelated candidates.
-			if e.skipUnavailableConfiguration(ctx, o, err) || e.skipUnavailableWait(ctx, o, err) || e.skipUnavailableOperation(ctx, o, err) {
-				continue
-			}
 			var refusal *core.Error
-			if errors.As(err, &refusal) && (refusal.Code == CLICapacityBusyReason || refusal.Code == "pull_scheduling_paused" || refusal.Code == "automation_authorization_changed" || refusal.Code == "external_hosted_pending") {
+			if errors.As(err, &refusal) && (refusal.Code == "pull_scheduling_paused" || refusal.Code == "automation_authorization_changed" || refusal.Code == CLICapacityBusyReason) {
+				// Admit recorded no intent. Release only this unused attempt and
+				// retain the queued operation's original identity and wait state.
+				return e.finishPreparation(a, "held", refusal.Code)
+			}
+			// A protective source hold may arrive during successful preparation.
+			// Admit has refused before recording intent or invoking Dispatch, so
+			// settle this unused reservation through the normal held transition.
+			if errors.As(err, &refusal) && refusal.Code == "external_hosted_pending" {
 				return e.finishPreparation(a, "held", refusal.Code)
 			}
 			if errors.As(err, &refusal) && refusal.Code == "review_held" {
@@ -861,10 +672,13 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 					return e.finishPreparation(a, "held", reason)
 				}
 			}
+			if errors.As(err, &refusal) && roundControlRefusal(refusal.Code) {
+				return e.finishPreparation(a, "held", refusal.Code)
+			}
 			if errors.As(err, &refusal) && (refusal.Code == "review_conflict" || refusal.Code == "validation_failed") {
 				return e.finishPreparation(a, "held", "admission_changed")
 			}
-			return persistenceFailure()
+			return persistenceFailureAt("admission", err, o.ID, a.ID)
 		}
 		a = admitted
 		var progressMu sync.Mutex
@@ -915,7 +729,6 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 		_, err = e.persistAdvance(a, result.State, result.Reason, result.ExternalID)
 		return err
 	}
-	e.finishPendingBatch(worker, receipt, ctx.Err() == nil && !claimed, overloaded)
 	return nil
 }
 
@@ -925,6 +738,10 @@ func (e *Engine) configurationRevision(ctx context.Context, project string, revi
 	var c Configuration
 	var body string
 	err := e.store.DB().QueryRowContext(ctx, `SELECT body_json FROM review_execution_config WHERE project_id=? AND revision=?`, project, revision).Scan(&body)
+	if err != nil {
+		return c, err
+	}
+	body, err = reviews.ResolveQueueConfiguration(ctx, e.store.DB(), project, body)
 	if err != nil {
 		return c, err
 	}
@@ -940,55 +757,11 @@ func (e *Engine) finishPreparation(a Attempt, state, reason string) error {
 }
 
 func persistenceFailure() error {
-	return core.Fail("review_persistence_failed", "Review execution stopped because an attempt outcome could not be recorded; inspect retained evidence before restarting.", 503)
+	return core.Fail("review_persistence_failed", "Review execution stopped because required local state could not be read or recorded; inspect the retained operation before restarting.", 503)
 }
 
-// Retry only the same guarded local journal transition, never provider work.
-// Reconcile an ambiguous successful commit before considering another write.
-// A finite failure stops the supervisor visibly with reservations retained.
-func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string, refusal ...*SourceRefusal) (Attempt, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	var facts *SourceRefusal
-	if len(refusal) != 0 {
-		facts = refusal[0]
-	}
-	for attempt := range 3 {
-		next, err := e.advanceWithSourceRefusal(ctx, a.ProjectID, a.ID, a.Revision, state, reason, externalID, facts)
-		if err == nil {
-			return next, nil
-		}
-		tx, readErr := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-		if readErr == nil {
-			current, lookupErr := readAttempt(ctx, tx, a.ProjectID, a.ID)
-			var recordedReason, recordedFacts string
-			if lookupErr == nil {
-				lookupErr = tx.QueryRowContext(ctx, `SELECT reason,source_refusal_json FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, current.Revision).Scan(&recordedReason, &recordedFacts)
-			}
-			_ = tx.Rollback()
-			wantID := externalID
-			if wantID == "" {
-				wantID = a.ExternalID
-			}
-			if lookupErr == nil && current.Revision == a.Revision+1 && current.State == state && current.ExternalID == wantID && recordedReason == reason && recordedFacts == sourceRefusalJSON(facts) {
-				e.notifyOperation(a.OperationID)
-				return current, nil
-			}
-		}
-		var failure *core.Error
-		if ctx.Err() != nil || !errors.As(err, &failure) || failure.Code != "overloaded" || attempt == 2 {
-			return Attempt{}, persistenceFailure()
-		}
-		timer := time.NewTimer(time.Duration(attempt+1) * 50 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return Attempt{}, persistenceFailure()
-		case <-timer.C:
-		}
-	}
-	return Attempt{}, persistenceFailure()
-}
+// Keep only bounded, stable classifications at the daemon failure boundary.
+// The original driver/SQL error is deliberately neither wrapped nor serialized.
 func persistenceFailureAt(stage string, cause error, operationID, attemptID string) error {
 	failure := persistenceFailure().(*core.Error)
 	details := map[string]string{"stage": stage, "cause": "other"}
@@ -1007,4 +780,177 @@ func persistenceFailureAt(stage string, cause error, operationID, attemptID stri
 	}
 	failure.Details = details
 	return failure
+}
+
+// Only unavailable provider evidence permits an operation-local hold. Do not
+// turn unrelated database/context errors or a missing attempt into that claim.
+func cooldownEvidenceUnavailable(channel string, err error) bool {
+	if channel == "cli" {
+		return errors.Is(err, errAllowanceObservationAbsent) || storedAllowanceUnavailable(err)
+	}
+	return channel == "hosted" && (errors.Is(err, errAllowanceObservationAbsent) || storedAllowanceUnavailable(err) || isStoredUnavailable(err, storedHostedObservation))
+}
+
+// A proven unused cooldown is already retained before this call. Retry only
+// refused local writer admission or a callback deadline that rolled back before
+// Commit. An ambiguous commit still requires exact retained-state reconciliation.
+func (e *Engine) persistCooldown(ctx context.Context, original Operation, a Attempt) (Attempt, error) {
+	local, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var result Attempt
+	err := retryRunSelectionLocal(local, func() error {
+		entered := false
+		callbackDeadline := false
+		writeErr := e.store.BackgroundWrite(local, func(ctx context.Context, tx *sql.Tx) error {
+			entered = true
+			var err error
+			if original.Channel == "cli" {
+				result, err = e.scheduleCLICooldown(ctx, tx, a.ProjectID, a.ID, a.Revision)
+			} else {
+				result, err = e.scheduleHostedCooldown(ctx, tx, a.ProjectID, a.ID, a.Revision)
+			}
+			// A nonnil callback error makes BackgroundWrite roll back without
+			// invoking Commit. Only its actual child deadline is retryable; a
+			// domain overload or an expired outer budget is not that proof.
+			callbackDeadline = err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) && local.Err() == nil
+			return err
+		})
+		if writeErr == nil {
+			e.notifyOperation(a.OperationID)
+			return nil
+		}
+		var failure *core.Error
+		if (!entered || callbackDeadline) && errors.As(writeErr, &failure) && failure.Code == "overloaded" {
+			return writeErr
+		}
+		// A failed commit may already be present. Only the exact original timer
+		// and guarded attempt transition reconcile that ambiguity without a write.
+		if recovered, ok := e.recordedCooldown(local, original, a); ok {
+			result = recovered
+			e.notifyOperation(a.OperationID)
+			return nil
+		}
+		if cooldownEvidenceUnavailable(original.Channel, writeErr) {
+			return writeErr
+		}
+		if errors.As(writeErr, &failure) && failure.Code == "review_cooldown_elapsed" {
+			return writeErr
+		}
+		return persistenceFailureAt("cooldown_schedule", writeErr, a.OperationID, a.ID)
+	})
+	if err != nil {
+		if cooldownEvidenceUnavailable(original.Channel, err) {
+			return Attempt{}, err
+		}
+		var failure *core.Error
+		if errors.As(err, &failure) && (failure.Code == "review_persistence_failed" || failure.Code == "review_cooldown_elapsed") {
+			return Attempt{}, err
+		}
+		return Attempt{}, persistenceFailureAt("cooldown_schedule", err, a.OperationID, a.ID)
+	}
+	return result, nil
+}
+
+func (e *Engine) recordedCooldown(ctx context.Context, original Operation, a Attempt) (Attempt, bool) {
+	// A commit error can race supervisor shutdown. Reconcile only the exact
+	// durable outcome, with a separate bounded read that survives that caller.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	var result Attempt
+	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		current, err := readAttempt(ctx, tx, a.ProjectID, a.ID)
+		if err != nil {
+			return err
+		}
+		o, err := readOperation(ctx, tx, a.ProjectID, a.OperationID)
+		if err != nil {
+			return err
+		}
+		baseline := a.ID
+		if original.Wait != nil && original.Wait.BaselineAttemptID != "" {
+			baseline = original.Wait.BaselineAttemptID
+		}
+		if current.OperationID != a.OperationID || current.ProjectID != a.ProjectID || current.Provider != a.Provider || current.Account != a.Account || current.Revision != a.Revision+1 || current.State != "held" || current.Anchor != nil || current.Intent != "" || current.ExternalID != "" || o.ID != original.ID || o.ProjectID != original.ProjectID || o.PullNumber != original.PullNumber || o.Channel != original.Channel || o.ActorID != original.ActorID || o.WorkerID != original.WorkerID || o.PolicyRevision != original.PolicyRevision || o.Revision != original.Revision+2 || o.State != "queued" || o.AttemptID != "" || o.Reason != "" || o.HeadSHA != original.HeadSHA || o.ConfigurationRevision != original.ConfigurationRevision || o.CapabilityFingerprint != original.CapabilityFingerprint || o.Wait == nil || o.Wait.BaselineAttemptID != baseline {
+			return conflict()
+		}
+		historical, err := historicalCooldownOperation(ctx, tx, o, current)
+		if err != nil {
+			return err
+		}
+		if original.Channel == "cli" {
+			record, err := readCLIAllowanceRecord(ctx, tx, historical, current)
+			if err != nil || record.Observation.Remaining != 0 {
+				return waitUnavailable()
+			}
+			due, err := cliExhaustionDeadline(ctx, tx, current)
+			if err != nil || o.Wait.RetryNotBefore != due.UTC().Format(time.RFC3339Nano) {
+				return conflict()
+			}
+		} else {
+			record, err := readHostedAllowanceRecord(ctx, tx, historical, current)
+			if err != nil {
+				return err
+			}
+			if record.Input.Observation.State != "cooldown_observed" || o.Wait.RetryNotBefore != record.Input.Observation.RetryNotBefore.UTC().Format(time.RFC3339Nano) {
+				return conflict()
+			}
+		}
+		var reserved bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=?)`, a.ID).Scan(&reserved); err != nil {
+			return err
+		}
+		if reserved {
+			return conflict()
+		}
+		result = current
+		return nil
+	})
+	return result, err == nil
+}
+
+// Retry only the same guarded local journal transition, never provider work.
+// Reconcile an ambiguous successful commit before considering another write.
+// A finite failure stops the supervisor visibly with reservations retained.
+func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string, refusal ...*SourceRefusal) (Attempt, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var facts *SourceRefusal
+	if len(refusal) > 0 {
+		facts = refusal[0]
+	}
+	for attempt := range 3 {
+		next, err := e.advanceWithSourceRefusal(ctx, a.ProjectID, a.ID, a.Revision, state, reason, externalID, facts)
+		if err == nil {
+			return next, nil
+		}
+		tx, readErr := e.store.DB().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if readErr == nil {
+			current, lookupErr := readAttempt(ctx, tx, a.ProjectID, a.ID)
+			var recordedReason, recordedRefusal string
+			if lookupErr == nil {
+				lookupErr = tx.QueryRowContext(ctx, `SELECT reason,source_refusal_json FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, current.Revision).Scan(&recordedReason, &recordedRefusal)
+			}
+			_ = tx.Rollback()
+			wantID := externalID
+			if wantID == "" {
+				wantID = a.ExternalID
+			}
+			if lookupErr == nil && current.Revision == a.Revision+1 && current.State == state && current.ExternalID == wantID && recordedReason == reason && recordedRefusal == sourceRefusalJSON(facts) {
+				e.notifyOperation(a.OperationID)
+				return current, nil
+			}
+		}
+		var failure *core.Error
+		if ctx.Err() != nil || !errors.As(err, &failure) || failure.Code != "overloaded" || attempt == 2 {
+			return Attempt{}, persistenceFailureAt("outcome_write", err, a.OperationID, a.ID)
+		}
+		timer := time.NewTimer(time.Duration(attempt+1) * 50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return Attempt{}, persistenceFailureAt("outcome_write", err, a.OperationID, a.ID)
+		case <-timer.C:
+		}
+	}
+	return Attempt{}, persistenceFailureAt("outcome_write", nil, a.OperationID, a.ID)
 }

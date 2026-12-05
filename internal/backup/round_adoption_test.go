@@ -70,7 +70,10 @@ func roundAdoptionInventoryFixture(t *testing.T, replace bool) *restoreFixture {
 	if _, err = e.Advance(t.Context(), f.project, a.ID, a.Revision, "completed", "captured_native_result", ""); err != nil {
 		t.Fatal(err)
 	}
-	finalizeBackupFixtureReview(t, e, scope, "round-adoption-finalize", evidence.ID, 0, reviewexec.FindingCounts{})
+	state, err := e.ReadReviewAdjudication(t.Context(), scope, evidence.ID)
+	if err != nil || !state.Finalized || state.Revision != 1 || state.FrozenCounts == nil || *state.FrozenCounts != (reviewexec.FindingCounts{}) {
+		t.Fatal("complete zero-finding capture did not finalize on settlement", state, err)
+	}
 	c, err := e.ReadRoundControl(t.Context(), scope, 4, "cli")
 	if err != nil || c.Used != 1 || c.InitialDry != 2 || c.Dry != 3 || !c.Tapered {
 		t.Fatal("real native accounting missing", c, err)

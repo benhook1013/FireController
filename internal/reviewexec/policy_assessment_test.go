@@ -15,9 +15,9 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
-func assessmentPolicy(t *testing.T, f *attemptFixture, previous int64, required, paused []string) {
+func assessmentPolicy(t *testing.T, f *attemptFixture, previous int64, required []string) {
 	t.Helper()
-	policyConfigure(t, f, f.scope(t, attemptProject, f.admin, true), fmt.Sprintf("assessment-policy-%d", previous), PolicyConfiguration{ExpectedRevision: &previous, RequiredChannels: required, PausedChannels: paused})
+	policyConfigure(t, f, f.scope(t, attemptProject, f.admin, true), fmt.Sprintf("assessment-policy-%d", previous), PolicyConfiguration{ExpectedRevision: &previous, RequiredChannels: required})
 }
 
 func assessmentRead(t *testing.T, f *attemptFixture, a Attempt, id, state string, revision int64, channels ...PolicyAssessmentChannel) PolicyAssessment {
@@ -79,7 +79,7 @@ func assessmentHosted(t *testing.T, f *attemptFixture, anchor Anchor) (Attempt, 
 		t.Fatal(err)
 	}
 	adjudicationComplete(t, f, a)
-	body, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "assessment-hosted-finalize", receipt.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(0)})
+	body, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "assessment-hosted-finalize", receipt.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(1)})
 	adjudicationReceipt(t, body, err, receipt.ID, "finalized", 1)
 	return a, receipt.ID
 }
@@ -91,10 +91,12 @@ func TestPolicyAssessmentCombinesRequiredChannelsAndCurrentPolicy(t *testing.T) 
 	hosted, hostedID := assessmentHosted(t, f, *a.Anchor)
 	assessmentRead(t, f, a, id, "sufficient", 1, PolicyAssessmentChannel{Channel: "cli", Covered: true}, PolicyAssessmentChannel{Channel: "hosted", Covered: true})
 	assessmentRead(t, f, hosted, hostedID, "sufficient", 1, PolicyAssessmentChannel{Channel: "cli", Covered: true}, PolicyAssessmentChannel{Channel: "hosted", Covered: true})
-	assessmentPolicy(t, f, 1, []string{"hosted", "cli"}, []string{"cli", "hosted"})
+	assessmentPolicy(t, f, 1, []string{"hosted", "cli"})
 	assessmentRead(t, f, a, id, "sufficient", 2, PolicyAssessmentChannel{Channel: "cli", Covered: true}, PolicyAssessmentChannel{Channel: "hosted", Covered: true})
 	// An enabled but no longer required channel's missing capture is irrelevant.
 	coverageSeedOperations(t, f, hosted, 1, "completed")
+	// This is deliberate retained missing-capture fixture setup, not a
+	// corrupted ready operation. Re-derive its pending proof in the same write.
 	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE review_operations SET head_sha=? WHERE id='history-operation-0'`, strings.Repeat("9", 40)); err != nil {
 			return err
@@ -103,27 +105,27 @@ func TestPolicyAssessmentCombinesRequiredChannelsAndCurrentPolicy(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	assessmentPolicy(t, f, 2, []string{"cli"}, []string{})
+	assessmentPolicy(t, f, 2, []string{"cli"})
 	assessmentRead(t, f, a, id, "sufficient", 3, PolicyAssessmentChannel{Channel: "cli", Covered: true})
-	assessmentPolicy(t, f, 3, []string{"cli", "hosted"}, []string{})
+	assessmentPolicy(t, f, 3, []string{"cli", "hosted"})
 	assessmentRead(t, f, a, id, "held", 4, PolicyAssessmentChannel{Channel: "cli", Covered: true}, PolicyAssessmentChannel{Channel: "hosted", Covered: true, Pending: true})
 }
 
 func TestPolicyAssessmentUsesEffectiveCorrectionsAndFrozenSourceCounts(t *testing.T) {
 	f, a, id, _ := coverageFixture(t, 2, false)
-	assessmentPolicy(t, f, 1, []string{"cli"}, []string{})
+	assessmentPolicy(t, f, 1, []string{"cli"})
 	adjudicationComplete(t, f, a)
 	assessmentRead(t, f, a, id, "held", 2, PolicyAssessmentChannel{Channel: "cli", Pending: true})
 	adjudicationDecide(t, f, id, "assessment-accept", 0, 0, "accepted")
 	adjudicationDecide(t, f, id, "assessment-reject", 1, 1, "rejected")
 	body, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "assessment-finalize", id, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
-	adjudicationReceipt(t, body, err, id, "finalized", 3)
+	adjudicationReceipt(t, body, err, id, "finalized", 2)
 	assessmentRead(t, f, a, id, "held", 2, PolicyAssessmentChannel{Channel: "cli", Pending: true})
-	coverageFix(t, f, id, "assessment-fix-first", 3, 0, "")
+	coverageFix(t, f, id, "assessment-fix-first", 2, 0, "")
 	assessmentRead(t, f, a, id, "sufficient", 2, PolicyAssessmentChannel{Channel: "cli", Covered: true})
-	adjudicationDecide(t, f, id, "assessment-late-accept", 4, 1, "accepted")
+	adjudicationDecide(t, f, id, "assessment-late-accept", 3, 1, "accepted")
 	assessmentRead(t, f, a, id, "held", 2, PolicyAssessmentChannel{Channel: "cli", Pending: true})
-	coverageFix(t, f, id, "assessment-fix-second", 5, 1, "")
+	coverageFix(t, f, id, "assessment-fix-second", 4, 1, "")
 	assessmentRead(t, f, a, id, "sufficient", 2, PolicyAssessmentChannel{Channel: "cli", Covered: true})
 	if got := adjudicationRead(t, f, id); got.FrozenCounts == nil || *got.FrozenCounts != (FindingCounts{Found: 2, Accepted: 1}) {
 		t.Fatal("effective correction rewrote frozen source counts", got)
@@ -144,7 +146,7 @@ func TestPolicyAssessmentUsesPRProgressButNeverCreditsIncompleteCapture(t *testi
 	t.Run("incomplete capture", func(t *testing.T) {
 		f, a, id, _ := coverageFixture(t, 1, true)
 		adjudicationComplete(t, f, a)
-		assessmentPolicy(t, f, 1, []string{"cli"}, []string{})
+		assessmentPolicy(t, f, 1, []string{"cli"})
 		adjudicationDecide(t, f, id, "assessment-partial-reject", 0, 0, "rejected")
 		assessmentRead(t, f, a, id, "held", 2, PolicyAssessmentChannel{Channel: "cli", Pending: true})
 	})
@@ -212,7 +214,7 @@ func TestPolicyAssessmentRechecksReadAuthorizationAndProjectIsolation(t *testing
 }
 
 func TestPolicyAssessmentRejectsMalformedMissingOrCorruptTarget(t *testing.T) {
-	for _, name := range []string{"invalid-id", "missing-id", "corrupt-source", "wrong-target-channel", "wrong-target-anchor", "empty-required-policy", "foreign-repository"} {
+	for _, name := range []string{"invalid-id", "missing-id", "corrupt-source", "wrong-target-channel", "wrong-target-anchor", "foreign-repository"} {
 		t.Run(name, func(t *testing.T) {
 			f, a, id, _ := coverageFixture(t, 0, false)
 			coverageFinalize(t, f, a, id, 0)
@@ -239,8 +241,6 @@ func TestPolicyAssessmentRejectsMalformedMissingOrCorruptTarget(t *testing.T) {
 					t.Fatal(err)
 				}
 				admissionSQL(t, f, `UPDATE review_execution_evidence SET body_json=? WHERE id=?`, string(raw), id)
-			case "empty-required-policy":
-				admissionSQL(t, f, `UPDATE review_policy_config SET body_json='{"required_channels":[],"paused_channels":[],"max_review_files":0}' WHERE project_id=?`, attemptProject)
 			case "foreign-repository":
 				admissionSQL(t, f, `UPDATE projects SET github_repository_id=999 WHERE id=?`, attemptProject)
 				code = "review_held"

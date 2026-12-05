@@ -4,24 +4,47 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"github.com/benhook1013/FireController/internal/adoptionholds"
 	"github.com/benhook1013/FireController/internal/core"
 )
 
 // evaluatedFront is shared with admission. A diagnostic hold retains the actual
 // blocking predecessor, whereas the legacy adapter intentionally returns zero.
 type evaluatedFront struct {
-	state, reason string
-	plan          *SourcePlan
+	state, reason  string
+	plan           *SourcePlan
+	blockingPull   int64
+	blockingReason string
 }
 
-func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan) (evaluatedFront, error) {
+func (f evaluatedFront) holdsPull(number int64) bool {
+	return number != 0 && f.state == "held" && f.plan != nil && f.plan.Pull.Number == number
+}
+
+func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, policy Policy) (evaluatedFront, error) {
+	return e.evaluateFrontPlanWithObligations(ctx, q, r, repo, plan, policy, func(ctx context.Context, number int64) error {
+		return requireSourceObligationsClear(ctx, q, r.ProjectID, number)
+	})
+}
+
+func (e *Engine) evaluateFrontPlanWithObligations(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, policy Policy, requireClear func(context.Context, int64) error) (evaluatedFront, error) {
+	if plan.schedulingPaused {
+		control, err := readPullScheduling(ctx, q, r.ProjectID, plan.Pull.Number)
+		if err != nil {
+			return evaluatedFront{}, err
+		}
+		if !control.Paused {
+			return evaluatedFront{state: "unknown", reason: "source_prefix_incomplete"}, nil
+		}
+		return evaluatedFront{state: "held", reason: "pull_scheduling_paused"}, nil
+	}
 	if plan.Repository.ID != repo || !sameTarget(plan.Pull, repo, plan.Pull.Number) {
 		return evaluatedFront{state: "unknown", reason: "source_unavailable"}, nil
 	}
 	if plan.SourceReason != "" {
 		return evaluatedFront{state: "held", reason: plan.SourceReason, plan: plan}, nil
 	}
-	if err := requireSourceObligationsClear(ctx, q, r.ProjectID, plan.Pull.Number); err != nil {
+	if err := requireClear(ctx, plan.Pull.Number); err != nil {
 		var failure *core.Error
 		if errors.As(err, &failure) {
 			switch failure.Code {
@@ -47,7 +70,7 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 		}
 		return evaluatedFront{}, err
 	}
-	if pending > 0 {
+	if policy.BlockReviewsOnIncomingFindings && pending > 0 {
 		return evaluatedFront{state: "held", reason: "routed_findings_pending", plan: plan}, nil
 	}
 	state, err := channelProgress(ctx, q, r.ProjectID, repo, plan.Pull.Number, r.Channel)
@@ -58,14 +81,11 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 		}
 		return evaluatedFront{}, err
 	}
-	if r.Channel == "hosted" {
-		pending, err := selectionExternalHostedPending(ctx, q, r.ProjectID, repo, plan.Pull.Number)
-		if err != nil {
-			return evaluatedFront{}, err
-		}
-		if pending {
-			return evaluatedFront{state: "held", reason: "external_hosted_pending", plan: plan}, nil
-		}
+	if state.ExternalPending {
+		return evaluatedFront{state: "held", reason: "external_hosted_pending", plan: plan}, nil
+	}
+	if state.CaptureAttention {
+		return evaluatedFront{state: "held", reason: hostedCaptureAttentionHold, plan: plan}, nil
 	}
 	if state.Pending {
 		return evaluatedFront{state: "held", reason: "review_evidence_pending", plan: plan}, nil
@@ -73,21 +93,19 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 	if state.RoundsConfigured && state.RoundsComplete || !state.RoundsConfigured && state.Covered {
 		return evaluatedFront{state: "complete", plan: plan}, nil
 	}
-	if plan.Pull.State == "open" {
-		if err := requirePullScheduling(ctx, q, r.ProjectID, plan.Pull.Number); err != nil {
-			var failure *core.Error
-			if errors.As(err, &failure) && failure.Code == "pull_scheduling_paused" {
-				return evaluatedFront{state: "held", reason: failure.Code, plan: plan}, nil
-			}
-			return evaluatedFront{}, err
-		}
-		suppressed, err := e.automaticPullSuppressed(ctx, q, r, plan)
-		if err != nil {
-			return evaluatedFront{}, err
-		}
-		if suppressed {
-			return evaluatedFront{state: "held", reason: "automatic_intent_already_served", plan: plan}, nil
-		}
+	scheduling, err := readPullScheduling(ctx, q, r.ProjectID, plan.Pull.Number)
+	if err != nil {
+		return evaluatedFront{}, err
+	}
+	if scheduling.Paused {
+		return evaluatedFront{state: "held", reason: "pull_scheduling_paused", plan: plan}, nil
+	}
+	suppressed, err := e.automaticPullSuppressed(ctx, q, r, plan)
+	if err != nil {
+		return evaluatedFront{}, err
+	}
+	if suppressed {
+		return evaluatedFront{state: "held", reason: "automatic_intent_retained", plan: plan}, nil
 	}
 	if plan.Pull.State != "open" {
 		return evaluatedFront{state: "held", reason: "front_unavailable", plan: plan}, nil
@@ -95,15 +113,74 @@ func (e *Engine) evaluateFrontPlan(ctx context.Context, q *sql.Tx, r Run, repo i
 	return evaluatedFront{state: "ready", plan: plan}, nil
 }
 
+// evaluateCandidatePlan shares source-identity checks with lane diagnostics.
+// Ancestor review sufficiency is not permission to review a child's pinned diff.
+func (e *Engine) evaluateCandidatePlan(ctx context.Context, q *sql.Tx, r Run, repo int64, plan *SourcePlan, byNumber map[int64]*SourcePlan, policy Policy) (evaluatedFront, error) {
+	return evaluateCandidateLocalState(plan, byNumber, func(p *SourcePlan) (evaluatedFront, error) { return e.evaluateFrontPlan(ctx, q, r, repo, p, policy) })
+}
+
+func evaluateCandidateLocalState(plan *SourcePlan, byNumber map[int64]*SourcePlan, evaluate func(*SourcePlan) (evaluatedFront, error)) (evaluatedFront, error) {
+	result, err := evaluate(plan)
+	if err != nil || result.state != "ready" {
+		return result, err
+	}
+	seen := map[int64]bool{plan.Pull.Number: true}
+	parentNumber, parentSHA := plan.ParentPullNumber, plan.ParentSHA
+	for parentNumber != 0 {
+		parent := byNumber[parentNumber]
+		reason := ""
+		switch {
+		case seen[parentNumber]:
+			reason = "parent_cycle"
+		case parent == nil:
+			reason = "parent_source_unavailable"
+		case parent.Pull.HeadSHA != parentSHA:
+			reason = "parent_moved"
+		case parent.Repository.ID != plan.Repository.ID || !sameTarget(parent.Pull, plan.Repository.ID, parentNumber):
+			reason = "parent_identity_changed"
+		case parent.SourceReason != "":
+			reason = parent.SourceReason
+		case parent.Pull.IsDraft != nil && *parent.Pull.IsDraft:
+			reason = "pull_draft"
+		case parent.Pull.State != "open" || parent.Pull.Merged:
+			reason = "parent_unavailable"
+		}
+		if reason != "" {
+			return evaluatedFront{state: "held", reason: "predecessor_unfinished", plan: plan, blockingPull: parentNumber, blockingReason: reason}, nil
+		}
+		seen[parentNumber] = true
+		// The parent supplies source identity, not review completion or allowance.
+		// Its findings, rounds and PR pause remain obligations on that parent.
+		parentNumber, parentSHA = parent.ParentPullNumber, parent.ParentSHA
+	}
+	return result, nil
+}
+
 func (e *Engine) evaluateFront(ctx context.Context, q *sql.Tx, r Run, repo int64, prefix []SourcePlan, complete bool) (evaluatedFront, error) {
+	policy, err := readPolicy(ctx, q, r.ProjectID)
+	if err != nil {
+		return evaluatedFront{}, err
+	}
 	byNumber := map[int64]*SourcePlan{}
 	for i := range prefix {
 		byNumber[prefix[i].Pull.Number] = &prefix[i]
 	}
+	// One snapshot reader checks the obligation domain once for the whole
+	// prefix; per-PR facts are still read and validated for every candidate.
+	open := adoptionholds.OpenInSnapshot(q, r.ProjectID)
+	requireClear := func(ctx context.Context, number int64) error {
+		pending, err := open(ctx, number)
+		return requireNoSourceObligations(pending, err)
+	}
 	var firstHeld *evaluatedFront
 	for i := range prefix {
 		plan := &prefix[i]
-		result, err := e.evaluateFrontPlan(ctx, q, r, repo, plan)
+		result, err := evaluateCandidateLocalState(plan, byNumber, func(p *SourcePlan) (evaluatedFront, error) {
+			return e.evaluateFrontPlanWithObligations(ctx, q, r, repo, p, policy.Policy, requireClear)
+		})
+		if err == nil {
+			traceDecision(ctx, plan.Pull.Number, plan.Pull.HeadSHA, result.state, result.reason, result.blockingPull)
+		}
 		if err != nil {
 			return evaluatedFront{}, err
 		}
@@ -114,27 +191,11 @@ func (e *Engine) evaluateFront(ctx context.Context, q *sql.Tx, r Run, repo int64
 			continue
 		}
 		if result.state == "ready" {
-			seen := map[int64]bool{plan.Pull.Number: true}
-			parentNumber, parentSHA := plan.ParentPullNumber, plan.ParentSHA
-			for parentNumber != 0 {
-				parent := byNumber[parentNumber]
-				if seen[parentNumber] || parent == nil || parent.Pull.HeadSHA != parentSHA {
-					result = evaluatedFront{state: "held", reason: "predecessor_unfinished", plan: plan}
-					break
-				}
-				seen[parentNumber] = true
-				parentState, err := e.evaluateFrontPlan(ctx, q, r, repo, parent)
-				if err != nil {
-					return evaluatedFront{}, err
-				}
-				if parentState.state != "complete" {
-					result = evaluatedFront{state: "held", reason: "predecessor_unfinished", plan: plan}
-					break
-				}
-				parentNumber, parentSHA = parent.ParentPullNumber, parent.ParentSHA
-			}
+			return result, nil
 		}
-		if result.state == "ready" {
+		if result.state == "held" && plan.Pull.Number == r.ExpectedPullNumber {
+			// With no earlier ready PR, report the asserted target's own hold.
+			result.plan = plan
 			return result, nil
 		}
 		if firstHeld == nil {
@@ -172,21 +233,4 @@ func (e *Engine) runFront(ctx context.Context, q *sql.Tx, r Run, repo int64, pre
 		return 0, "", nil
 	}
 	return 0, result.reason, nil
-}
-
-// Only verified observer captures still in current membership hold selection.
-// Historical copies reconciled to a native capture no longer participate.
-func selectionExternalHostedPending(ctx context.Context, q EvidenceQuery, project string, repository, pull int64) (bool, error) {
-	var pending bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1
- FROM review_current_runs c
- JOIN review_run_memberships m ON m.project_id=c.project_id AND m.id=c.id AND m.start_revision=c.start_revision
- JOIN review_run_versions v ON v.project_id=m.project_id AND v.id=m.id AND v.version_revision=m.version_revision
- JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=v.version_revision
- WHERE c.project_id=? AND v.source='github-hosted-observer' AND v.channel='hosted'
- AND v.complete=1 AND v.attributable=1 AND v.outcome='completed' AND v.finalized=0 AND s.repository_id=? AND c.pull_number=?
- AND EXISTS(SELECT 1 FROM events e WHERE e.project_id=s.project_id AND e.resource_id=s.snapshot_id AND e.revision=s.revision
- AND e.event_type='review.observed' AND json_extract(e.payload_json,'$.source')='github-hosted-observer'
- AND json_extract(e.payload_json,'$.pull_number')=v.pull_number AND json_type(e.payload_json,'$.native_coverage')='false'))`, project, repository, pull).Scan(&pending)
-	return pending, err
 }

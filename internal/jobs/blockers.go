@@ -151,6 +151,9 @@ func releaseDependents(ctx context.Context, tx *sql.Tx, scope core.Scope, comple
 			map[string]string{"status": item.Status, "worker_id": item.WorkerID, "unblocked_by": completedID}); err != nil {
 			return err
 		}
+		if err = appendReadyEvent(ctx, tx, scope, item.WorkerID, "blocked", item); err != nil {
+			return err
+		}
 		if projection != nil {
 			if err = projection(ctx, tx, scope.ProjectID, id); err != nil {
 				return err

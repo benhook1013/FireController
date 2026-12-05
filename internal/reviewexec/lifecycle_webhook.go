@@ -4,11 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/githubhook"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
@@ -16,6 +16,13 @@ type lifecycleHint struct {
 	wanted, done uint64
 	attemptAt    time.Time
 	head         string
+}
+
+const maxPendingWebhookTargets = 6400
+
+func hasPendingLifecycleHint(d lifecycleDue) bool {
+	return d.hints[lifecycleMetadata].wanted > d.hints[lifecycleMetadata].done ||
+		d.hints[lifecycleEnrichment].wanted > d.hints[lifecycleEnrichment].done
 }
 
 // HintGitHub queues acquisition, never provider facts. Only already enrolled,
@@ -54,7 +61,12 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 				rows.Close()
 				return err
 			}
-			if len(projects) == 64 || len(body) > 8192 || strictjson.Decode([]byte(body), &p.c) != nil || validateConfigurationShape(p.c) != nil {
+			body, err = reviews.ResolveQueueConfiguration(ctx, tx, p.id, body)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			if len(projects) == 64 || strictjson.Decode([]byte(body), &p.c) != nil || validateConfigurationShape(p.c) != nil {
 				rows.Close()
 				return lifecycleHintUnavailable()
 			}
@@ -69,13 +81,11 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 			if len(p.c.Queue) == 0 {
 				continue
 			}
-			args := []any{p.id}
-			slots := make([]string, len(p.c.Queue))
-			for i, number := range p.c.Queue {
-				slots[i] = "?"
-				args = append(args, number)
-			}
-			rows, err := tx.QueryContext(ctx, `SELECT p.number,v.head_sha,v.base_sha,v.base_ref FROM review_current_pulls p JOIN review_pull_memberships m ON m.project_id=p.project_id AND m.number=p.number AND m.start_revision=p.start_revision JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision WHERE p.project_id=? AND p.number IN (`+strings.Join(slots, ",")+`) AND NOT EXISTS(SELECT 1 FROM review_current_retired r WHERE r.project_id=p.project_id AND r.number=p.number) ORDER BY p.position LIMIT 100`, args...)
+			rows, err := tx.QueryContext(ctx, `SELECT p.number,v.head_sha,v.base_sha,v.base_ref FROM json_each(?2) q
+ JOIN review_current_pulls p ON p.project_id=?1 AND p.number=q.value
+ JOIN review_pull_memberships m ON m.project_id=p.project_id AND m.number=p.number AND m.start_revision=p.start_revision
+ JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision
+ WHERE NOT EXISTS(SELECT 1 FROM review_current_retired r WHERE r.project_id=p.project_id AND r.number=p.number) ORDER BY q.key`, p.id, encoded(p.c.Queue))
 			if err != nil {
 				return err
 			}
@@ -85,9 +95,6 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 				if err = rows.Scan(&number, &head, &baseSHA, &base); err != nil {
 					rows.Close()
 					return err
-				}
-				if !slices.Contains(p.c.Queue, number) {
-					continue
 				}
 				sameHead := hint.HeadSHA != "" && hint.HeadSHA == head
 				knownCI := false
@@ -133,14 +140,21 @@ func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 		if s.readers[match.capability] == nil {
 			return lifecycleHintUnavailable()
 		}
-		if _, exists := s.due[match.key]; !exists {
+		if !hasPendingLifecycleHint(s.due[match.key]) {
 			extra++
 		}
 	}
-	// Ordinary observations may already occupy more entries. Existing keys
-	// need no new capacity and must still accept their refresh hints.
-	if extra > 0 && len(s.due)+extra > 64*100 {
-		return lifecycleHintUnavailable()
+	// Periodic observations may track many PRs. Only outstanding webhook
+	// demand consumes this allowance, and repeat hints share an existing slot.
+	if extra > 0 && len(s.due)+extra > maxPendingWebhookTargets {
+		for _, d := range s.due {
+			if hasPendingLifecycleHint(d) {
+				extra++
+			}
+			if extra > maxPendingWebhookTargets {
+				return lifecycleHintUnavailable()
+			}
+		}
 	}
 	// Admission is complete. Mutate both kinds of demand under one lock,
 	// including watches of PRs that are not enrolled in the lifecycle queue.

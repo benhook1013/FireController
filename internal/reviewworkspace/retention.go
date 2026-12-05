@@ -183,6 +183,7 @@ func (m *Manager) StartPruningWithMaintenance(ctx context.Context, disposable fu
 	go func() {
 		defer close(done)
 		defer m.pruning.Store(false)
+		var cachesChecked time.Time
 		for ctx.Err() == nil {
 			pass, cancel := context.WithTimeout(ctx, 20*time.Second)
 			_, err := m.Prune(pass, disposable)
@@ -190,6 +191,13 @@ func (m *Manager) StartPruningWithMaintenance(ctx context.Context, disposable fu
 				err = maintenance(pass)
 			}
 			cancel()
+			// Cache repacks get their own budget and run at most hourly.
+			if now := time.Now(); err == nil && ctx.Err() == nil && now.Sub(cachesChecked) >= cacheIdle {
+				cachesChecked = now
+				span, cancelSpan := context.WithTimeout(ctx, cacheMaintenanceSpan)
+				_, err = m.MaintainCaches(span, now)
+				cancelSpan()
+			}
 			if err != nil && ctx.Err() == nil && report != nil {
 				report(err)
 			}
