@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -519,5 +520,244 @@ func TestPresentationExplicitRepairOfRetainedInvalidProjectName(t *testing.T) {
 	expect(t, replay, 200)
 	if !bytes.Equal(first.Body.Bytes(), replay.Body.Bytes()) || !reflect.DeepEqual(before, f.counts()) || f.read().Presentation.Name != "Later project" {
 		t.Fatal("repair replay changed receipt or later state")
+	}
+}
+
+func TestReviewGroupPresentationHistoryReplayAndProjectIsolation(t *testing.T) {
+	f := setup(t)
+	request := map[string]any{"expected_revision": 0, "presentation": map[string]any{"name": "one", "review_groups": []map[string]any{{"title": "Foundation", "pull_numbers": []int64{1, 2}}}}}
+	first := f.call("PUT", f.base(), f.admin, "groups", request)
+	expect(t, first, 200)
+	state := f.read().Presentation
+	if state.Revision != 1 || len(state.ReviewGroups) != 1 || state.ReviewGroups[0].Title != "Foundation" {
+		t.Fatal(state)
+	}
+	before := f.counts()
+	replay := f.call("PUT", f.base(), f.admin, "groups", request)
+	expect(t, replay, 200)
+	if !bytes.Equal(first.Body.Bytes(), replay.Body.Bytes()) {
+		t.Fatal("review group replay changed the original receipt")
+	}
+	if !reflect.DeepEqual(before, f.counts()) {
+		t.Fatal("replay added effects")
+	}
+	worker := f.worker
+	f.worker = ""
+	other := f.call("GET", "/api/v1/projects/"+f.other+"/presentation", f.admin, "", nil)
+	f.worker = worker
+	expect(t, other, 200)
+	var isolated presentation.Snapshot
+	decode(t, other, &isolated)
+	if len(isolated.Presentation.ReviewGroups) != 0 {
+		t.Fatal("group leaked between projects")
+	}
+	expect(t, f.replace("clear-groups", 1, "one"), 200)
+	if len(f.read().Presentation.ReviewGroups) != 0 {
+		t.Fatal("replacement did not clear groups")
+	}
+	history := f.call("GET", f.base()+"/history/1", f.reader, "", nil)
+	expect(t, history, 200)
+	var original presentation.Revision
+	decode(t, history, &original)
+	if len(original.State.ReviewGroups) != 1 || !reflect.DeepEqual(original.State.ReviewGroups[0].PullNumbers, []int64{1, 2}) {
+		t.Fatal("group history changed", original)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPresentationSnapshotValidatesRetainedWorkerOrder(t *testing.T) {
+	f := setup(t)
+	replace := func(key string, revision int64, name string, order []string) {
+		w := f.call("PUT", f.base(), f.admin, key, map[string]any{"expected_revision": revision, "presentation": map[string]any{"name": name, "worker_order": order}})
+		expect(t, w, 200)
+	}
+	replace("pin", 0, "Pinned", []string{f.worker})
+	replace("unpin", 1, "Unpinned", []string{})
+	if _, err := f.store.DB().Exec(`INSERT INTO worker_retirements(project_id,worker_id,retired_at,actor_id) VALUES(?,?, '2026-01-01T00:00:00Z','operator')`, f.project, f.worker); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatalf("retained presentation rejected an existing retired worker: %v", err)
+	}
+
+	// An ordinary malformed retained pin with no corresponding membership
+	// must not be accepted merely because the current revision is unpinned.
+	var raw string
+	if err := f.store.DB().QueryRow(`SELECT state_json FROM project_presentation_history WHERE project_id=? AND revision=1`, f.project).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var past presentation.State
+	if err := json.Unmarshal([]byte(raw), &past); err != nil {
+		t.Fatal(err)
+	}
+	past.WorkerOrder = []string{"worker_ffffffffffffffffffffffffffffffff"}
+	body, err := json.Marshal(past)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`UPDATE project_presentation_history SET state_json=? WHERE project_id=? AND revision=1`, string(body), f.project); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.validate(); err == nil {
+		t.Fatal("retained presentation accepted a missing worker")
+	}
+}
+
+func TestPresentationWorkerOrderControlsWorkerPagesAndPreservesLegacyCursor(t *testing.T) {
+	f := setup(t)
+	list := "/api/v1/projects/" + f.project + "/workers"
+	makeWorker := func(name string) string {
+		w := f.call("POST", list, f.admin, "display-"+name, map[string]string{"name": name})
+		expect(t, w, 200)
+		var item struct{ ID string }
+		decode(t, w, &item)
+		return item.ID
+	}
+	alpha, zulu := makeWorker("Alpha"), makeWorker("Zulu")
+	// Obtain a genuine signed old-order cursor for the same project/reader
+	// from the existing cursor owner; the position is the lexical first ID.
+	legacyIDs := []string{f.worker, alpha, zulu}
+	sort.Strings(legacyIDs)
+	r := httptest.NewRequest("GET", list, nil)
+	r.SetPathValue("project_id", f.project)
+	r.Header.Set("Authorization", "Bearer "+f.reader)
+	r.Header.Set("X-FC-Instance", f.store.InstanceID())
+	r.Header.Set("X-FC-Worker", f.worker)
+	scope, err := f.store.Scope(r, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyCursor := f.store.Cursor(scope, "workers", legacyIDs[0])
+	w := f.call("PUT", f.base(), f.admin, "display-pins", map[string]any{
+		"expected_revision": 0,
+		"presentation":      map[string]any{"name": "one", "worker_order": []string{legacyIDs[2], legacyIDs[1]}},
+	})
+	expect(t, w, 200)
+	readPage := func(cursor string, want string, more bool) string {
+		t.Helper()
+		path := list + "?limit=1"
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		response := f.call("GET", path, f.reader, "", nil)
+		expect(t, response, 200)
+		var page struct {
+			Items   []struct{ ID string }
+			Cursor  string
+			HasMore bool `json:"has_more"`
+		}
+		decode(t, response, &page)
+		if len(page.Items) != 1 || page.Items[0].ID != want || page.HasMore != more || (page.Cursor != "") != more {
+			t.Fatalf("worker page %+v, want ID %q more=%v", page, want, more)
+		}
+		return page.Cursor
+	}
+	cursor := readPage("", legacyIDs[2], true)
+	cursor = readPage(cursor, legacyIDs[1], true)
+	readPage(cursor, legacyIDs[0], false)
+	legacyCursor = readPage(legacyCursor, legacyIDs[1], true)
+	readPage(legacyCursor, legacyIDs[2], false)
+	expect(t, f.replace("display-clear", 1, "one"), 200)
+	cursor = readPage("", alpha, true)
+	cursor = readPage(cursor, f.worker, true)
+	readPage(cursor, zulu, false)
+}
+
+func TestDefaultWorkerOrderUsesDisplayNameIndexRange(t *testing.T) {
+	f := setup(t)
+	for _, tc := range []struct{ configured, anchor string }{
+		{"[]", ""}, {"[]", "worker-anchor"}, {`["pinned"]`, ""}, {`["pinned"]`, "worker-anchor"},
+	} {
+		statement, args := presentation.AlphabeticalWorkerPageSQL(f.project, false, "alpha", tc.anchor, 2, tc.configured)
+		rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+statement, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan strings.Builder
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			plan.WriteString(detail + "\n")
+		}
+		err = rows.Err()
+		rows.Close()
+		want := "workers_project_display_name (project_id=?"
+		if tc.anchor != "" {
+			want += " AND <expr>>?"
+		}
+		if err != nil || !strings.Contains(plan.String(), "SEARCH w USING INDEX "+want) || strings.Contains(plan.String(), "TEMP B-TREE") {
+			t.Fatalf("alphabetical worker display plan cannot stop at its range and lookahead: %s (%v)", plan.String(), err)
+		}
+	}
+	rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+presentation.ConfiguredWorkerPageSQL, `["pinned"]`, f.project, -1, false, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var orderedPlan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		orderedPlan = append(orderedPlan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(orderedPlan) < 2 || !strings.HasPrefix(orderedPlan[0], "SCAN p VIRTUAL TABLE") ||
+		!strings.HasPrefix(orderedPlan[1], "SEARCH w USING INDEX") ||
+		!strings.Contains(orderedPlan[1], "project_id=? AND id=?") {
+		t.Fatalf("configured worker plan must drive exact worker lookups from bounded JSON: %v", orderedPlan)
+	}
+}
+
+func TestDefaultWorkerIndexMigratesFromPresentationV1(t *testing.T) {
+	f := setup(t)
+	for _, stmt := range []string{
+		"DROP INDEX workers_project_display_name",
+		"UPDATE metadata SET value='1' WHERE key='schema:project_presentation'",
+	} {
+		if _, err := f.store.DB().ExecContext(t.Context(), stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"Zulu", "Alpha"} {
+		response := f.call("POST", "/api/v1/projects/"+f.project+"/workers", f.admin, "v1-worker-"+name, map[string]string{"name": name})
+		expect(t, response, 200)
+	}
+	if err := presentation.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	var version string
+	if err := f.store.DB().QueryRowContext(t.Context(),
+		"SELECT value FROM metadata WHERE key='schema:project_presentation'",
+	).Scan(&version); err != nil || version != "2" {
+		t.Fatalf("presentation stamp = %q, err = %v", version, err)
+	}
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := presentation.ValidateSnapshot(t.Context(), tx); err != nil {
+		_ = tx.Rollback()
+		t.Fatal("current SQLite did not preserve the canonical index:", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	response := f.call("GET", "/api/v1/projects/"+f.project+"/workers?limit=3", f.reader, "", nil)
+	expect(t, response, 200)
+	var page struct{ Items []struct{ Name string } }
+	decode(t, response, &page)
+	if len(page.Items) != 3 || page.Items[0].Name != "Alpha" || page.Items[1].Name != "worker" || page.Items[2].Name != "Zulu" {
+		t.Fatalf("default worker order with no saved presentation: %+v", page.Items)
 	}
 }

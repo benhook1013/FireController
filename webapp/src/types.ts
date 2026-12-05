@@ -10,11 +10,11 @@ export interface JobUpdate {id: string; project_id: string; job_id: string; job_
 export interface ChecklistItem {id: string; text: string; done: boolean}
 export interface JobChecklist {job_id: string; job_revision: number; revision: number; items: ChecklistItem[]}
 export interface ChecklistHistoryEntry {revision: number; job_revision: number; actor_id: string; worker_id: string; items: ChecklistItem[]; created_at: string}
-export type ProjectMapKind = 'workstream'|'return_point';
+export type ProjectMapKind = 'workstream'|'return_point'|'section';
 export interface ProjectMapPhase {id: string; name: string; state: string; archived: boolean}
 export interface ProjectMapLink {label: string; url: string}
 export interface ProjectMapSummary {id: string; kind: ProjectMapKind; title: string; state: string; archived: boolean; revision: number}
-export interface ProjectMapEntry extends ProjectMapSummary {project_id: string; description: string; where: string; next: string; trigger: string; phases: ProjectMapPhase[]; links: ProjectMapLink[]; created_at: string; updated_at: string}
+export interface ProjectMapEntry extends ProjectMapSummary {project_id: string; description: string; where: string; next: string; trigger: string; phases: ProjectMapPhase[]; links: ProjectMapLink[]; position?: number; created_at: string; updated_at: string}
 export interface ProjectMapHistorySummary {revision: number; actor_id: string; created_at: string}
 export interface ProjectMapRevision extends ProjectMapHistorySummary {state: ProjectMapEntry}
 export interface ProjectMapOptions extends PageOptions {kind?: ProjectMapKind; archived?: boolean}
@@ -52,7 +52,7 @@ export interface ReviewAnchor {repository_id: number; repository: string; pull_n
 export interface ReviewPolicyAssessmentChannel {rounds_configured?: boolean; rounds_complete?: boolean; channel: 'cli'|'hosted'; covered: boolean; pending: boolean}
 export interface ReviewPolicyAssessment {source_obligations_pending?:number;incoming_routes_pending?:number;incoming_routes_capacity?:boolean;reason?:string;project_id: string; evidence_id: string; anchor: ReviewAnchor; source: 'captured_comparison'; policy_revision: number; evaluated_at: string; state: 'sufficient'|'held'|'unconfigured'; channels: ReviewPolicyAssessmentChannel[]}
 
-export interface Presentation {project_id: string; revision: number; name: string; brand_name: string; tagline: string; headings: Partial<Record<import('./presentation').HeadingKey, string>>; theme: Partial<Record<import('./presentation').ThemeToken, string>>; updated_at: string}
+export interface Presentation {project_id: string; revision: number; name: string; brand_name: string; tagline: string; headings: Partial<Record<import('./presentation').HeadingKey, string>>; theme: Partial<Record<import('./presentation').ThemeToken, string>>; updated_at: string; review_groups?: {title: string; pull_numbers: number[]}[]; worker_order?: string[]; suggested_max_pr_files?: number}
 export interface PresentationSnapshot {presentation: Presentation; event_cursor: string}
 export interface PresentationRevision {revision: number; actor_id: string; created_at: string; state: Presentation}
 export interface ProjectMetadataEvent {event_type: import('./project-event-types').ProjectEventType; resource_id: string; revision: number; event_cursor: string}
