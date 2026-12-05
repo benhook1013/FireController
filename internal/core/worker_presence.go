@@ -264,11 +264,14 @@ type WorkerPresenceItem struct {
 	LastSeenAt *time.Time `json:"last_seen_at"`
 }
 type WorkerPresence struct {
-	ProjectID     string               `json:"project_id"`
-	EvaluatedAt   time.Time            `json:"evaluated_at"`
-	ObservedSince time.Time            `json:"observed_since"`
-	Complete      bool                 `json:"complete"`
-	Items         []WorkerPresenceItem `json:"items"`
+	ProjectID     string    `json:"project_id"`
+	EvaluatedAt   time.Time `json:"evaluated_at"`
+	ObservedSince time.Time `json:"observed_since"`
+	// Complete is conservative process-wide observation coverage since
+	// ObservedSince. A storage-capacity gap in any project leaves it false
+	// until restart. Items remain scoped to this selected project.
+	Complete bool                 `json:"complete"`
+	Items    []WorkerPresenceItem `json:"items"`
 }
 
 // ValidateWorkerPresenceIDs validates the identity list used by the owning read.

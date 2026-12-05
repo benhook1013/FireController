@@ -310,3 +310,25 @@ func TestBrowserSessionReadsRequireOneExpectedInstanceWithoutChangingBearerBoots
 		t.Fatal("binding checks changed domain state or called provider")
 	}
 }
+
+func TestBrowserSwitchingLoginReportsReadOnlyWithoutWritableTarget(t *testing.T) {
+	f := setup(t)
+	project := f.project(t, "owner/one")
+	token := "synthetic-switching-read-only-token-12345"
+	f.grant(t, project, token, false)
+	route := "/api/v1/projects/" + project + "/browser-session"
+	id := strings.Repeat("a", 32)
+	body := `{"session_id":"` + id + `","allow_writes":true,"project_switching":true}`
+	response := browserRequest(f, "POST", route, token, "", body, "localhost")
+	result := require(t, response, http.StatusOK)
+	cookies := response.Result().Cookies()
+	if result["allow_writes"] != false || result["can_edit_presentation"] != false || len(cookies) != 1 {
+		t.Fatal("switching login did not report its actual read-only ceiling")
+	}
+	require(t, browserRequest(f, "GET", route, "", id, "", "localhost", cookies[0]), http.StatusOK)
+	nonSwitching := browserRequest(f, "POST", route, token, "", `{"session_id":"`+id+`","allow_writes":true}`, "localhost")
+	require(t, nonSwitching, http.StatusForbidden)
+	if len(nonSwitching.Result().Cookies()) != 0 {
+		t.Fatal("refused non-switching login issued a cookie")
+	}
+}

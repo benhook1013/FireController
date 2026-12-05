@@ -1147,3 +1147,35 @@ func TestWorkerPresenceResamplesLifetimeThatEndsBetweenScans(t *testing.T) {
 		t.Fatalf("presence did not retry with one stable lifetime state: %+v err=%v reads=%d", v, err, lifetime.read)
 	}
 }
+
+func TestWorkerPresenceSharesCoverageButNotProjectObservations(t *testing.T) {
+	s, first := workerPresenceFixture(t)
+	otherReq := presenceRequest(t.Context(), "", "")
+	otherReq.SetPathValue("project_id", "other")
+	other, err := s.Scope(otherReq, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := first
+	key.WorkerID, key.clientSession = presenceID(1), strings.Repeat("a", 32)
+	lifetime, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for range workerContactPrincipalRegistrationLimit {
+		if s.observeWorkerContact(lifetime, key) == nil {
+			t.Fatal("fixture could not reach its registration budget")
+		}
+	}
+	initialOther := presenceRead(t, s, other, presenceID(1))
+	if !initialOther.Complete || initialOther.Items[0].Attached || initialOther.Items[0].LastSeenAt != nil {
+		t.Fatal("same worker ID in another project observed private contact or an invented gap")
+	}
+	if s.observeWorkerContact(lifetime, key) != nil {
+		t.Fatal("observation should be refused at capacity")
+	}
+	coveredFirst := presenceRead(t, s, first, presenceID(1))
+	resultOther := presenceRead(t, s, other, presenceID(1))
+	if coveredFirst.Complete || resultOther.Complete || coveredFirst.ObservedSince != resultOther.ObservedSince ||
+		!coveredFirst.Items[0].Attached || resultOther.Items[0].Attached || resultOther.Items[0].LastSeenAt != nil {
+		t.Fatal("process-wide coverage flag or project-local observations changed")
+	}
+}
