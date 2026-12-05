@@ -90,7 +90,7 @@ make check build
 
 Use Node.js 22.22 or newer for development. `make check` type-checks the app and runs focused API/SSE tests alongside Go race/vet and documentation checks. `make build` (or `make browser-build`) writes the browser build to `internal/webui/assets`, which `fcd` embeds. That output is generated, not committed: only a `.gitkeep` placeholder is tracked, and the build restores it. The [Dockerfile](../Dockerfile) builds the browser from the locked `webapp` sources in a Node stage, so images and deployments never depend on a local build, and CI builds it before checks and native packaging that need it. Renovate webapp updates therefore need no asset regeneration. Source maps and package manifests are not served. Bundled notices are available at `/third-party-licenses.txt`.
 
-A direct `go build ./cmd/fcd` or `go install` without a browser build still compiles; that `fcd` answers browser routes with `503 browser_unavailable` until it is rebuilt after `make browser-build`. The development Vite proxy targets `127.0.0.1:8080`; Vite results do not substitute for embedded-service browser proof.
+A direct `go build ./cmd/fcd` or `go install` without a browser build still compiles; that `fcd` answers browser routes with `503 browser_unavailable` until it is rebuilt after `make browser-build`. `npm --prefix webapp run dev` starts the Vite development server, whose proxy targets `127.0.0.1:8080` and keeps the browser's host so sign-in passes the same-origin check; [CONTRIBUTING](../CONTRIBUTING.md#run-the-web-app-locally) has the full local setup. Vite results do not substitute for embedded-service browser proof.
 
 ## Browser coordination views
 

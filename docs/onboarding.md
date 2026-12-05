@@ -16,6 +16,15 @@ Let a user ask their AI to add FireController to an existing project and receive
 
 Onboarding should use a few meaningful questions, not a long setup checklist or repeated permissions for routine reversible steps already authorized. A read-only preview never grants permission to publish private history. Default imported data remains private; enabling public status requires an explicit visibility choice.
 
+## After setup
+
+These steps are optional and separate from registration. Each owner document has the exact commands.
+
+- **Installed clients and skills.** Install the matching `fc`, `fcd` and `fcmcp` bundle and the bundled agent skills from a release with the [client bundle tool](releases.md#install-local-skills). Point launchers at the stable `~/.local/lib/firecontroller/current/bin/fc` path so updates keep working.
+- **Wake-ups.** Run the [wake helper](../tools/wake/README.md) (`tools/wake/install.sh`) on each machine where agent chats live, so a new message or a job becoming ready wakes the worker's chat. It watches profile files one or two folders below `~/.config/firecontroller/`, such as `~/.config/firecontroller/builder/profiles.json`, not the default top-level `profiles.json`, so keep wake-enabled profiles in such a folder. Each chat claims its location once at start with `worker_wake_location_claim` or `fc workers wake-claim`; Claude Code also needs `"crossSessionInbound": "accept"` in `~/.claude/settings.json`. [Worker wake-ups](worker-wake.md) owns the rules.
+- **Hosted agents.** Agents in claude.ai or another hosted client connect through [remote MCP](remote-mcp.md) with OAuth sign-in instead of a local profile.
+- **Health notifications.** An operator can have instance problems pushed to a phone; see [instance health](instance-health.md).
+
 ## Server-side CodeRabbit connections
 
 CodeRabbit authentication is separate from the FireController client profile created below. A local developer login does not become the server's login when an agent connects to a project. A service operator can register one [named CLI authentication profile](review-execution.md#named-cli-authentication-profiles), establish its isolated server-side login with the account owner, and link its capability to one or more projects. Keep credential custody in the private service runtime; project data contains only the capability reference. Registering a connection does not itself authenticate it, prove repository access, grant another developer's allowance or enable automatic failover. The execution owner defines profile validation, account-wide scheduling and the supported manual onboarding boundary; a browser account-connection wizard remains unimplemented.

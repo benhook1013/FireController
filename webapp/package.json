@@ -6,6 +6,7 @@
     "node": ">=22.22.0"
   },
   "scripts": {
+    "dev": "vite",
     "check": "prettier --check \"src/**/*.{ts,tsx}\" && tsc --noEmit && vitest run",
     "format": "prettier --write \"src/**/*.{ts,tsx}\"",
     "build": "vite build && node scripts/restore-embed-placeholder.mjs"

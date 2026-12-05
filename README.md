@@ -18,6 +18,10 @@ Use it when several agents are working across chats and worktrees, or when one a
 - **Keep reviews moving while agents work elsewhere.** Optional automatic Hosted scheduling starts eligible reviews in queue order. For CLI, agents choose the PRs and queue one review on each; accepted requests wait through shared quota limits and recheck the original comparison before starting. Pause or cancel undispatched requests without losing review history. See [review scheduling](docs/review-scheduling.md).
 - **Share the project's direction.** Publish an overview, roadmap and selected progress at the same project URL people use to sign in. Public content is deliberately selected; private briefs, messages, notes and finding bodies stay private.
 
+## Branches
+
+`develop` is the main application branch. It holds the current app, it is what the live deployment runs, and it is the base for all new work: branch from `develop` and open pull requests against `develop`. `main` is the reviewed release line; `develop` reaches it in reviewed slices. GitHub shows `main` by default, so switch to `develop` to see the current code and docs. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
 After project registration, everyday jobs and messages work independently of GitHub availability. The service handles configured GitHub observation and review execution in the background, so an ordinary inbox or job read does not repeatedly fetch PRs or wait for a provider.
 
 ## A typical workflow
@@ -29,7 +33,7 @@ After project registration, everyday jobs and messages work independently of Git
 
 A solo agent can keep a feature's brief and next action on one job; a later chat resumes by connecting as the same worker and reading that job.
 
-Start with jobs and messaging, and add review execution when you need it. FireController works with your chosen agent host and models through a CLI, a stdio MCP adapter and the service API.
+Start with jobs and messaging, and add review execution when you need it. FireController works with your chosen agent host and models through a CLI, a stdio MCP adapter, a [remote MCP endpoint](docs/remote-mcp.md) with OAuth sign-in for hosted agents, and the service API.
 
 Your agent host starts and resumes the chats; FireController provides the shared working context they read and update. See the [handoff workflow](docs/agent-workflow.md#messages-and-handoffs). Review execution has a separate [setup guide](docs/review-execution.md#operator-capabilities-and-project-configuration): configure the service's provider connection, then the project's queue and review channels.
 
@@ -46,7 +50,7 @@ fc-builder reviews queue --active
 
 `fc-builder` is an example bound launcher created during setup. MCP connections carry the same binding and expose native tools for jobs, messages and reviews.
 
-Routine results are structured and bounded. Full briefs, findings and archives are explicit reads. Fast operations return directly; variable-duration work allows a bounded wait and returns a durable operation handle when needed. Actual background delivery and idle-agent wakeups depend on the agent host.
+Routine results are structured and bounded. Full briefs, findings and archives are explicit reads. Fast operations return directly; variable-duration work allows a bounded wait and returns a durable operation handle when needed. Idle agent chats can be woken when a message or job arrives: the optional local [wake helper](tools/wake/README.md) wakes Codex chats, Claude Code sessions and claude.ai routines on the machine where they run. See [after setup](docs/onboarding.md#after-setup).
 
 The bundled [everyday-use skill](skills/firecontroller-use/SKILL.md) teaches the supported workflow. The [agent client guide](docs/agent-client.md) and [MCP guide](docs/mcp.md) cover the integration details.
 
@@ -62,7 +66,7 @@ Give your agent a FireController checkout and point it to the [onboarding skill]
 
 The skill guides connection to an existing instance or setup of a local one, project registration, private agent profiles and verification. It preserves existing project instructions. Historical imports have explicit scope and preview steps; you can begin with new work. See the [onboarding guide](docs/onboarding.md).
 
-A successful setup leaves each agent with a verified connection and gives you a project URL and private browser access. The agent should explain where the credentials are stored and demonstrate the first job and message round trip.
+A successful setup leaves each agent with a verified connection and gives you a project URL and private browser access. The agent should explain where the credentials are stored and demonstrate the first job and message round trip. [After setup](docs/onboarding.md#after-setup) lists the optional extras: installed clients and skills, wake-ups, remote MCP for hosted agents and health notifications.
 
 ### Run a local instance from source
 
@@ -93,6 +97,8 @@ Managed local backups provide verified bundles, scheduling and retention. Option
 ## Project status and contributing
 
 FireController is in active development before its first stable release. It is already used for real project coordination and reviews; interfaces and setup are still evolving. The [delivery plan](docs/delivery.md) and individual feature guides record implemented behavior, validation and remaining limits.
+
+Contributions and design feedback are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers running the web app locally, where the UI code and styles live, how to propose a change and how pull requests work.
 
 Feedback from actual agent workflows is especially useful: confusing output, repeated context, unnecessary commands, slow coordination, difficult handoffs and recovery problems. Include the workflow, what you expected and what happened, with private data removed.
 
