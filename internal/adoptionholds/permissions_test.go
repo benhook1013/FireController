@@ -13,7 +13,7 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
-func TestOrdinaryWriterImportsAndResolvesButRevokedReplayRefuses(t *testing.T) {
+func TestManagedImportAndOrdinaryResolutionRecheckAuthorityOnReplay(t *testing.T) {
 	f := fresh(t)
 	token := "ordinary-adoption-writer"
 	sum := sha256.Sum256([]byte(token))
@@ -35,26 +35,35 @@ func TestOrdinaryWriterImportsAndResolvesButRevokedReplayRefuses(t *testing.T) {
 	readerSum := sha256.Sum256([]byte(readerToken))
 	f.exec(`INSERT INTO credentials VALUES('adoption_reader','reader_principal',?,0,0)`, hex.EncodeToString(readerSum[:]))
 	f.exec(`INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('adoption_reader','project_one',1,0)`)
+	managerToken := "adoption-manager"
+	managerSum := sha256.Sum256([]byte(managerToken))
+	f.exec(`INSERT INTO credentials VALUES('adoption_manager','adoption_manager_principal',?,0,0)`, hex.EncodeToString(managerSum[:]))
+	f.exec(`INSERT INTO grants(credential_id,project_id,can_read,can_write,can_manage) VALUES('adoption_manager','project_one',1,1,1)`)
+	request.Header.Set("Authorization", "Bearer "+managerToken)
+	managerScope, err := f.store.AdminScope(request)
+	if err != nil {
+		t.Fatal(err)
+	}
 	previewPath, applyPath := base+"/preview", base+"/apply"
-	p := decode[m.Preview](t, f.call("POST", previewPath, token, "worker_one", "", batch()), 200)
+	p := decode[m.Preview](t, f.call("POST", previewPath, managerToken, "worker_one", "", batch()), 200)
 	input := m.ApplyRequest{Batch: batch(), PreviewSHA256: p.PreviewSHA256}
-	for _, denied := range []string{readerToken, foreignToken} {
+	for _, denied := range []string{token, readerToken, foreignToken} {
 		decode[map[string]any](t, f.call("POST", previewPath, denied, "worker_one", "", batch()), 403)
 		decode[map[string]any](t, f.call("POST", applyPath, denied, "worker_one", "writer-import", input), 403)
 	}
-	decode[map[string]any](t, f.call("POST", previewPath, token, "", "", batch()), 403)
-	decode[map[string]any](t, f.call("POST", applyPath, token, "", "writer-import", input), 403)
-	decode[map[string]any](t, f.call("POST", previewPath, token, "worker_two", "", batch()), 404)
-	decode[map[string]any](t, f.call("POST", applyPath, token, "worker_two", "writer-import", input), 404)
+	decode[map[string]any](t, f.call("POST", previewPath, managerToken, "", "", batch()), 403)
+	decode[map[string]any](t, f.call("POST", applyPath, managerToken, "", "writer-import", input), 403)
+	decode[map[string]any](t, f.call("POST", previewPath, managerToken, "worker_two", "", batch()), 404)
+	decode[map[string]any](t, f.call("POST", applyPath, managerToken, "worker_two", "writer-import", input), 404)
 	if f.count("receipts") != 0 || f.count("review_adoption_sources") != 0 {
 		t.Fatal("preview or unauthorized import wrote state")
 	}
-	imported := f.call("POST", applyPath, token, "worker_one", "writer-import", input)
+	imported := f.call("POST", applyPath, managerToken, "worker_one", "manager-import", input)
 	if receipt := decode[m.Receipt](t, imported, 200); receipt.Outcome != "imported" || receipt.New != 2 {
-		t.Fatal("writer import failed", receipt)
+		t.Fatal("manager import failed", receipt)
 	}
-	if replay := f.call("POST", applyPath, token, "worker_one", "writer-import", input); replay.Code != 200 || replay.Body.String() != imported.Body.String() {
-		t.Fatal("writer import replay changed", replay.Body.String())
+	if replay := f.call("POST", applyPath, managerToken, "worker_one", "manager-import", input); replay.Code != 200 || replay.Body.String() != imported.Body.String() {
+		t.Fatal("manager import replay changed", replay.Body.String())
 	}
 	id := f.page("?status=all").Items[0].ID
 	one := int64(1)
@@ -97,18 +106,19 @@ func TestOrdinaryWriterImportsAndResolvesButRevokedReplayRefuses(t *testing.T) {
 	decode[map[string]any](t, response, 403)
 	currentBatch := batch()
 	currentBatch.ExpectedRevision = &one
-	if preview, err := f.service.Preview(t.Context(), scope, currentBatch); err != nil || preview.SourceRevision != one {
+	if preview, err := f.service.Preview(t.Context(), managerScope, currentBatch); err != nil || preview.SourceRevision != one {
 		t.Fatalf("current preview before revocation: %+v, %v", preview, err)
 	}
 	before := f.count("receipts")
+	f.exec(`UPDATE grants SET can_manage=0 WHERE credential_id='adoption_manager'`)
 	f.exec(`UPDATE grants SET can_write=0 WHERE credential_id='ordinary_writer'`)
-	decode[map[string]any](t, f.call("POST", applyPath, token, "worker_one", "writer-import", input), 403)
+	decode[map[string]any](t, f.call("POST", applyPath, managerToken, "worker_one", "manager-import", input), 403)
 	var forbidden *core.Error
-	if _, err = f.service.Preview(t.Context(), scope, currentBatch); !errors.As(err, &forbidden) || forbidden.Code != "forbidden" || forbidden.Status != http.StatusForbidden {
-		t.Fatalf("cached scope preview must reject revoked write grant with forbidden, got %v", err)
+	if _, err = f.service.Preview(t.Context(), managerScope, currentBatch); !errors.As(err, &forbidden) || forbidden.Code != "forbidden" || forbidden.Status != http.StatusForbidden {
+		t.Fatalf("cached scope preview must reject revoked management grant with forbidden, got %v", err)
 	}
-	if _, err = f.service.Apply(t.Context(), scope, "writer-import", input); err == nil {
-		t.Fatal("cached scope import replay bypassed revoked write grant")
+	if _, err = f.service.Apply(t.Context(), managerScope, "manager-import", input); err == nil {
+		t.Fatal("cached scope import replay bypassed revoked management grant")
 	}
 	decode[map[string]any](t, f.call("POST", path, token, "worker_one", "resolve", resolution), 403)
 	if _, err = f.service.Resolve(t.Context(), scope, id, "resolve", resolution); err == nil {

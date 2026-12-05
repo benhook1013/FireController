@@ -660,6 +660,8 @@ func TestPresentationWorkerOrderControlsWorkerPagesAndPreservesLegacyCursor(t *t
 	legacyCursor = readPage(legacyCursor, legacyIDs[1], true)
 	readPage(legacyCursor, legacyIDs[2], false)
 	expect(t, f.replace("display-clear", 1, "one"), 200)
+	stale := f.call("GET", list+"?limit=1&cursor="+url.QueryEscape(cursor), f.reader, "", nil)
+	expect(t, stale, 400)
 	cursor = readPage("", alpha, true)
 	cursor = readPage(cursor, f.worker, true)
 	readPage(cursor, zulu, false)

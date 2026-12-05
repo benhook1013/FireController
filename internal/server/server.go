@@ -334,23 +334,18 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	legacyFilter := "workers"
-	filter := presentation.WorkerOrderCursorKind(legacyFilter)
 	if includeRetired {
-		filter += ":include_retired"
 		legacyFilter += ":include_retired"
 	}
-	after, err := a.store.ParseCursor(scope, filter, query.Get("cursor"))
-	// Existing signed cursors continue their original ID-ordered walk. A new
-	// walk always uses presentation order and the distinct display cursor.
+	cursorIn := query.Get("cursor")
+	var after, filter string
+	// Existing ID-ordered cursors retain their original ordering. Display
+	// cursor validation belongs to the same snapshot as the configured order.
 	legacy := false
-	if err != nil {
-		if oldAfter, oldErr := a.store.ParseCursor(scope, legacyFilter, query.Get("cursor")); oldErr == nil {
-			after, filter, legacy, err = oldAfter, legacyFilter, true, nil
+	if cursorIn != "" {
+		if oldAfter, oldErr := a.store.ParseCursor(scope, legacyFilter, cursorIn); oldErr == nil {
+			after, filter, legacy = oldAfter, legacyFilter, true
 		}
-	}
-	if err != nil {
-		core.WriteError(w, err)
-		return
 	}
 	values := make([]workerValue, 0, limit+1)
 	err = a.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
@@ -386,6 +381,12 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 		}
 		if legacy {
 			return scan(`SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND w.id>? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) ORDER BY w.id LIMIT ?`, scope.ProjectID, after, includeRetired, limit+1)
+		}
+		filter = presentation.WorkerOrderCursorKind(legacyFilter, order)
+		var cursorErr error
+		after, cursorErr = a.store.ParseCursor(scope, filter, cursorIn)
+		if cursorErr != nil {
+			return cursorErr
 		}
 		var anchorName, alphabeticalAfter string
 		anchorRank := -1

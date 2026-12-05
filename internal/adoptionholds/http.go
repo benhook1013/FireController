@@ -19,9 +19,15 @@ func (s *Service) Register(mux apiroutes.Registrar) {
 	apiroutes.Client(mux).HandleFunc("POST "+base+"/{id}/retarget", s.retargetHTTP)
 }
 func (s *Service) scope(w http.ResponseWriter, r *http.Request, permission string) (core.Scope, bool) {
-	scope, err := s.store.Scope(r, permission)
-	if err == nil && permission == "write" {
-		err = requireImportWorker(scope)
+	var scope core.Scope
+	var err error
+	if permission == "admin" {
+		scope, err = s.store.AdminScope(r)
+		if err == nil {
+			err = requireImportWorker(scope)
+		}
+	} else {
+		scope, err = s.store.Scope(r, permission)
 	}
 	if err == nil {
 		_, err = core.QueryKeys(r, "validation_failed")
@@ -33,7 +39,7 @@ func (s *Service) scope(w http.ResponseWriter, r *http.Request, permission strin
 	return scope, true
 }
 func (s *Service) previewHTTP(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.scope(w, r, "write")
+	scope, ok := s.scope(w, r, "admin")
 	if !ok {
 		return
 	}
@@ -50,7 +56,7 @@ func (s *Service) previewHTTP(w http.ResponseWriter, r *http.Request) {
 	core.WriteJSON(w, 200, out)
 }
 func (s *Service) applyHTTP(w http.ResponseWriter, r *http.Request) {
-	scope, ok := s.scope(w, r, "write")
+	scope, ok := s.scope(w, r, "admin")
 	if !ok {
 		return
 	}
