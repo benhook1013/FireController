@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Recreates the structural layout seen in a marked review that contains inline
@@ -102,4 +103,40 @@ func TestHostedActionableSourceAnnotationIsNotFindingIdentity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// CodeRabbit splits a large actionable-layout publication over several
+// reviews; only the first carries the summary, which lists every inline
+// comment of the whole publication (FireMUD #3445, FireController #138/#139).
+func TestHostedActionableLayoutSplitPublication(t *testing.T) {
+	split := func(t *testing.T) hfFixture {
+		f := hostedActionableFixture(t)
+		first := &f.snapshot.Reviews[0]
+		first.Body = strings.Replace(first.Body, "batch=1/1", "batch=1/2", 1)
+		second := *first
+		second.ID, second.SubmittedAt = 402, first.SubmittedAt.Add(time.Second)
+		second.Body = "<!-- coderabbit-ai-generated:v1 -->\n\n**Review continued from previous batch...**\n\n<!-- coderabbit-review-publication v1 publication=11111111-1111-1111-1111-111111111111 attempt=22222222-2222-2222-2222-222222222222 batch=2/2 -->"
+		f.snapshot.Reviews = append(f.snapshot.Reviews, second)
+		f.snapshot.ReviewComments[1].ReviewID = 402
+		return f
+	}
+	if got := hfWant(t, split(t), true, 4); got.Findings[1].CommentID != 502 {
+		t.Fatalf("second batch root lost: %+v", got.Findings)
+	}
+	t.Run("unlisted extra root", func(t *testing.T) {
+		f := split(t)
+		extra := f.snapshot.ReviewComments[1]
+		extra.ID = 503
+		f.snapshot.ReviewComments = append(f.snapshot.ReviewComments, extra)
+		if got := f.extract(t); got.Complete {
+			t.Fatal("root missing from the summary list completed")
+		}
+	})
+	t.Run("missing second batch", func(t *testing.T) {
+		f := split(t)
+		f.snapshot.Reviews = f.snapshot.Reviews[:1]
+		if got := f.extract(t); got.Complete {
+			t.Fatal("missing batch completed")
+		}
+	})
 }

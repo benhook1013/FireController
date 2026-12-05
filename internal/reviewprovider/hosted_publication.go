@@ -444,6 +444,9 @@ func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 	}
 	count, ok := publicationRootCount(batches[1].Body)
 	if !ok {
+		count, ok = publicationSplitActionableCount(snapshot, result, batches[1].Body, providerAuthor, intent.HeadSHA)
+	}
+	if !ok {
 		// Omitted counts require one complete batch. Unknown collections and
 		// fresh orphan roots cannot prove positive or empty inventory.
 		completeInventory := total == 1 && snapshot.ReviewComments != nil
@@ -540,4 +543,45 @@ func publicationClosingTime(snapshot HostedPublicationSnapshot, trigger HostedTr
 		}
 	}
 	return closing
+}
+
+// publicationSplitActionableCount proves the root count of a publication in
+// CodeRabbit's actionable-findings layout, which has no count heading, also
+// when it is split over several batches. The first batch lists every
+// actionable inline comment of the whole publication; that list must match the
+// roots of all batches exactly, with no provider root on this head outside
+// the batches.
+func publicationSplitActionableCount(snapshot HostedPublicationSnapshot, result HostedPublication, summary string, provider Author, head string) (int, bool) {
+	if snapshot.ReviewComments == nil || len(result.Roots) == 0 {
+		return 0, false
+	}
+	lines, sound := findingLines(summary)
+	if !sound {
+		return 0, false
+	}
+	layout, listed := false, 0
+	for _, line := range lines {
+		if line.code || line.quote != 0 {
+			continue
+		}
+		if line.text == hostedActionableLayoutMarker {
+			layout = true
+		}
+		if fallbackActionableInline.MatchString(line.text) {
+			listed++
+		}
+	}
+	if !layout || listed != len(result.Roots) {
+		return 0, false
+	}
+	batchIDs := map[int64]bool{}
+	for _, review := range result.Batches {
+		batchIDs[review.ID] = true
+	}
+	for _, root := range snapshot.ReviewComments {
+		if root.InReplyToID == 0 && publicationActor(root.Author, provider) && root.OriginalHeadSHA == head && !batchIDs[root.ReviewID] {
+			return 0, false
+		}
+	}
+	return listed, true
 }
