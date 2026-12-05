@@ -13,10 +13,10 @@ func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
 	if err := tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:project_presentation'`).Scan(&schema); err != nil {
 		return err
 	}
-	if schema != "1" && schema != "2" {
+	if schema != "1" && schema != "2" && schema != "3" {
 		return unavailable()
 	}
-	if schema == "2" {
+	if schema == "2" || schema == "3" {
 		var ddl string
 		if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='workers_project_display_name' AND tbl_name='workers'`).Scan(&ddl); err != nil || ddl != WorkerDisplayNameIndexSQL {
 			return unavailable()
