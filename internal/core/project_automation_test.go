@@ -29,7 +29,6 @@ func automationTx(t *testing.T, s *Store) *sql.Tx {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tx.Rollback() })
 	return tx
 }
 
@@ -69,6 +68,7 @@ func TestAuthenticatedCredentialIDRetainsExactIdentityAndScopeCeilings(t *testin
 			forged := scope
 			tc.change(&forged)
 			tx := automationTx(t, s)
+			defer tx.Rollback()
 			if tc.query != "" {
 				if _, err := tx.ExecContext(t.Context(), tc.query); err != nil {
 					t.Fatal(err)
@@ -93,6 +93,7 @@ func TestAuthenticatedCredentialIDRetainsExactIdentityAndScopeCeilings(t *testin
 		t.Fatal(err)
 	}
 	tx := automationTx(t, browserStore)
+	defer tx.Rollback()
 	credential, err := browserStore.AuthenticatedCredentialID(t.Context(), tx, browser)
 	if err != nil || credential != "credential" || !browser.readOnly || browser.Administrative() {
 		t.Fatal("identity lookup changed the attenuated browser scope", err)
@@ -136,6 +137,7 @@ func TestProjectAutomationScopeRequiresExactCurrentWriteAndActiveWorker(t *testi
 				credential = tc.credential
 			}
 			tx := automationTx(t, s)
+			defer tx.Rollback()
 			if tc.query != "" {
 				if _, err := tx.ExecContext(t.Context(), tc.query); err != nil {
 					t.Fatal(err)
@@ -191,6 +193,11 @@ func TestProjectAutomationScopeReauthorizesAtNormalStoreBoundaries(t *testing.T)
 			t.Fatal(err)
 		}
 		called := false
+		err = s.Read(t.Context(), background, func(context.Context, *sql.Tx) error {
+			called = true
+			return nil
+		})
+		browserCoreCode(t, err, tc.code)
 		_, err = s.Mutate(t.Context(), background, mutation, func(context.Context, *sql.Tx) (any, error) { called = true; return nil, nil })
 		browserCoreCode(t, err, tc.code)
 		_, _, err = s.Replay(t.Context(), background, mutation)

@@ -158,6 +158,11 @@ func (s *Store) checkExpectedInstance(r *http.Request) error {
 }
 
 func (s *Store) authorize(ctx context.Context, q querier, scope Scope, permission string) error {
+	// An automation preflight remains a write-authorized operation even
+	// when the caller needs only to read the current local snapshot.
+	if scope.activeAutomation && permission == "read" {
+		permission = "write"
+	}
 	if scope.sessionProject != "" || scope.readOnly {
 		if scope.expiresAt.IsZero() || !time.Now().Before(scope.expiresAt) {
 			return Fail("unauthorized", "The browser session has expired; connect again.", 401)

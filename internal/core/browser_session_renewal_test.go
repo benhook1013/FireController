@@ -52,7 +52,7 @@ func TestBrowserSessionRenewalOriginalCapabilityCeilingAndCurrentGrants(t *testi
 			r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 			r.Header.Set("X-FC-Instance", s.InstanceID())
 			id := strings.Repeat("a", 32)
-			_, cookie, err := s.CreateBrowserSessionWithOptions(r, id, true, false)
+			_, cookie, err := s.CreateBrowserSessionWithOptions(r, id, kind != "readonly-promoted", false)
 			if err != nil {
 				t.Fatal(err)
 			}

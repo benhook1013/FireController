@@ -78,7 +78,7 @@ func TestBrowserSessionExplicitLoginCapabilitiesAndNoEffects(t *testing.T) {
 	for index, test := range []struct {
 		name, token                                  string
 		approval, writes, settings, explicitReadOnly bool
-	}{{"reader", reader, true, false, false, false}, {"writer", writer, true, true, false, false}, {"administrator", f.admin, true, true, true, false}, {"writer without approval", writer, false, false, false, false}, {"writer explicitly read-only", writer, false, false, false, true}} {
+	}{{"reader write request refused", reader, true, false, false, false}, {"reader", reader, false, false, false, false}, {"writer", writer, true, true, false, false}, {"administrator", f.admin, true, true, true, false}, {"writer without approval", writer, false, false, false, false}, {"writer explicitly read-only", writer, false, false, false, true}} {
 		t.Run(test.name, func(t *testing.T) {
 			id := strings.Repeat(string(rune('a'+index)), 32)
 			path := "/api/v1/projects/" + project + "/browser-session"
@@ -89,6 +89,13 @@ func TestBrowserSessionExplicitLoginCapabilitiesAndNoEffects(t *testing.T) {
 				body = `{"session_id":"` + id + `","allow_writes":false}`
 			}
 			w := browserRequest(f, "POST", path, test.token, "", body, "localhost")
+			if test.token == reader && test.approval {
+				require(t, w, http.StatusForbidden)
+				if len(w.Result().Cookies()) != 0 {
+					t.Fatal("refused write approval emitted a cookie")
+				}
+				return
+			}
 			value := require(t, w, 200)
 			if len(value) != 6 || value["allow_writes"] != test.writes || value["can_edit_presentation"] != test.settings {
 				t.Fatalf("credential capabilities did not respect explicit approval: %#v", value)
@@ -347,9 +354,9 @@ func TestBrowserSessionActionsStrictCreationAndReadOnlyCredential(t *testing.T) 
 		require(t, browserRequest(f, "POST", "/api/v1/projects/"+p+"/browser-session", f.admin, "", `{"session_id":"`+id+`","allow_writes":false`+extra+`}`, "localhost"), 400)
 	}
 	w := browserRequest(f, "POST", "/api/v1/projects/"+p+"/browser-session", token, "", `{"session_id":"`+id+`","allow_writes":true}`, "localhost")
-	v := require(t, w, 200)
-	if v["allow_writes"] != false || v["can_edit_presentation"] != false {
-		t.Fatal("opt-in elevated a read-only credential")
+	require(t, w, http.StatusForbidden)
+	if len(w.Result().Cookies()) != 0 {
+		t.Fatal("refused write approval emitted a cookie")
 	}
 	cookie := browserLogin(t, f, p, token, id, "localhost")
 	current := require(t, browserRequest(f, "GET", "/api/v1/projects/"+p+"/browser-session", "", id, "", "localhost", cookie), 200)

@@ -51,7 +51,7 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	// If admission and its timer became ready together, select may have
 	// acquired the writer after expiry. Do not turn that expired admission
 	// into a fresh transaction budget.
-	if err := mutationAdmissionError(ctx, time.Now()); err != nil {
+	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
 		return nil, normalize(err)
 	}
 	// Queue contention must not consume the transaction's execution budget.
@@ -100,8 +100,10 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	if _, err = tx.ExecContext(ctx, "INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key, fingerprint, string(encoded), ReceiptTimestamp(time.Now())); err != nil {
 		return nil, normalize(err)
 	}
-	if ctx.Err() != nil {
-		return nil, normalize(ctx.Err())
+	// Receipt storage can return before cancellation is delivered. Do not
+	// start commit once the transaction's absolute budget has expired.
+	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
+		return nil, normalize(err)
 	}
 	stage = "commit"
 	if err = tx.Commit(); err != nil {
@@ -112,7 +114,7 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 }
 
 // The timer callback may not have published cancellation when admission wins.
-func mutationAdmissionError(ctx context.Context, now time.Time) error {
+func mutationDeadlineError(ctx context.Context, now time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

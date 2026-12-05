@@ -69,7 +69,7 @@ func testSchemaMigrationAdmissionOutlivesOrdinaryWriteBudget(t *testing.T) {
 			if !errors.As(result.err, &failure) || failure.Code != "overloaded" {
 				t.Fatalf("queued ordinary write did not retain its deadline: %v", result.err)
 			}
-			if result.elapsed < 1500*time.Millisecond || result.elapsed > 3500*time.Millisecond {
+			if result.elapsed != 2*time.Second {
 				t.Fatalf("ordinary write deadline changed from two seconds: %v", result.elapsed)
 			}
 		case <-time.After(3500 * time.Millisecond):

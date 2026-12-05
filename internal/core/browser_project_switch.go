@@ -211,10 +211,6 @@ func (s *Store) SwitchBrowserSession(r *http.Request, project, id string) (Brows
 		return BrowserSession{}, nil, Fail("internal_error", "The browser session could not be switched.", 500)
 	}
 	cookie.Expires = time.Unix(claims.ExpiresAt, 0).UTC()
-	cookie.MaxAge = browserSwitchMaxAge(time.Until(cookie.Expires))
-	if cookie.MaxAge < 1 {
-		return BrowserSession{}, nil, Fail("unauthorized", "The browser session has expired; connect again.", 401)
-	}
 	// Admission must be able to retain both cookies without exceeding the cap.
 	if _, err := s.PruneBrowserSwitchSessions(r, cookie); err != nil {
 		return BrowserSession{}, nil, err
@@ -307,5 +303,12 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 		}
 		expireCookie(candidate.cookie.Name)
 	}
+	// Verify the signed target expiry after all pruning work. The caller can
+	// now emit the current transport age without extending the signed expiry.
+	age := browserSwitchMaxAge(time.Until(current.Expires))
+	if age < 1 {
+		return nil, Fail("unauthorized", "The browser session has expired; connect again.", 401)
+	}
+	current.MaxAge = age
 	return expired, nil
 }

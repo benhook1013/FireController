@@ -141,3 +141,23 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerSchemaV6RejectsObsoleteUniqueNameIndexOnStartup(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	store, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().Exec("CREATE UNIQUE INDEX obsolete_worker_names ON workers(project_id,name)"); err != nil {
+		store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(t.Context(), dir)
+	if reopened != nil {
+		reopened.Close()
+	}
+	browserCoreCode(t, err, "schema_invalid")
+}

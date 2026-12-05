@@ -537,6 +537,11 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || (version < 1 || version > 6) {
 		return nil, invalid()
 	}
+	if version == 6 {
+		if err := core.ValidateWorkerSchemaV6(ctx, db); err != nil {
+			return nil, invalid()
+		}
+	}
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 129`)
 	if err != nil {
 		return nil, invalid()

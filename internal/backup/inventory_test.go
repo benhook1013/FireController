@@ -915,3 +915,13 @@ func TestInventoryCLIExhaustionRestoredPreparingAttemptReplaysWithoutDriver(t *t
 		t.Fatal("replay changed retained artifact", err)
 	}
 }
+
+func TestWorkerRetirementBackupRefusesObsoleteUniqueV6NameIndex(t *testing.T) {
+	_, _, bundle := retirementBackup(t)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	mutateBundleSQL(t, bundle.Path, "CREATE UNIQUE INDEX obsolete_worker_names ON workers(project_id,name)")
+	_, err := Inspect(t.Context(), bundle.Path)
+	backupCode(t, err, "backup_invalid")
+}

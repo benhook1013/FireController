@@ -322,10 +322,10 @@ func TestMutationAdmissionDeadlineWinsBeforeTimerCallback(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("test requires cancellation not to have been published")
 	}
-	if err := mutationAdmissionError(ctx, now.Add(-time.Nanosecond)); err != nil {
+	if err := mutationDeadlineError(ctx, now.Add(-time.Nanosecond)); err != nil {
 		t.Fatalf("unexpired admission was refused: %v", err)
 	}
-	if err := mutationAdmissionError(ctx, now); !errors.Is(err, context.DeadlineExceeded) {
+	if err := mutationDeadlineError(ctx, now); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("elapsed admission received another budget: %v", err)
 	}
 }
