@@ -156,6 +156,8 @@ describe('per-card Scheduling block', () => {
     const html = block(true, ['hosted', 'cli']);
     expect(html).toContain('<h4 class="review-pull-schedule-title">Scheduling</h4>');
     expect(html.match(/class="review-split"/gu)).toHaveLength(2);
+    // Separate buttons stay grouped under their subheadings.
+    expect(html).toMatch(/>Queue<\/p><div class="review-split">[\s\S]*>Rounds<\/p><div class="review-split">/u);
     expect(html).toContain('>Priority</button>');
     expect(html).toContain('<summary>Resume reviews</summary>');
     expect(html.indexOf('<summary>Hosted rounds</summary>')).toBeLessThan(

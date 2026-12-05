@@ -113,7 +113,7 @@
   .review-queue-group{grid-template-columns:minmax(220px,.36fr) minmax(0,1.64fr)}
   .review-queue-group>.review-queue{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:start}
   /* The side column joins its card: card colour, full card height, reaching across the 14px gap to the rail. The card keeps its width. */
-  .review-queue-group>.review-queue>.review-queue-schedule{display:block;grid-column:1;align-self:stretch;min-width:0;margin:0 -14px 0 0;padding:12px 24px 12px 10px;background:var(--fc-accent_soft_background,#f0dfd8)}
+  .review-queue-group>.review-queue>.review-queue-schedule{display:block;grid-column:1;align-self:stretch;min-width:0;margin:0 -14px 0 0;padding:12px 18px 12px 8px;background:var(--fc-accent_soft_background,#f0dfd8)}
   .review-queue-group>.review-queue>.review-queue-schedule:not(:first-child){box-shadow:inset 0 1px 0 var(--fc-surface_border,#cfccc7)}
   .review-queue-group>.review-queue>.review-queue-schedule .review-pull-schedule-box{padding:0;border:0;background:none}
   .review-queue-group>.review-queue>.review-queue-row{grid-column:2}
@@ -123,19 +123,18 @@
 .review-pull-schedule{display:grid;gap:5px;max-width:300px}
 /* At 900px or less the block sits inside the card: Priority | Pause under the pills, rounds at the foot of each lane. */
 .review-queue-content>.review-pull-schedule,.review-lane>.review-lane-rounds{max-width:none;margin-top:8px}
+.review-pull-schedule-group{margin:2px 0 0;color:var(--fc-surface_muted,#666874);font-size:.62rem;font-weight:700;letter-spacing:.06em;line-height:1.2;text-transform:uppercase}
+.review-pull-schedule-group:first-child{margin-top:0}
 .review-pull-schedule-title{margin:0;color:var(--fc-surface_muted,#666874);font-size:.66rem;font-weight:800;letter-spacing:.09em;line-height:1.2;text-transform:uppercase}
-.review-pull-schedule-box{display:grid;gap:7px;padding:9px;border:1px solid var(--fc-surface_border,#c8c7c4);border-radius:6px;background:var(--fc-surface_background,#f7f6f3)}
-.review-split{position:relative;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));row-gap:5px;font-size:.74rem}
+.review-pull-schedule-box{display:grid;gap:4px;padding:6px;border:1px solid var(--fc-surface_border,#c8c7c4);border-radius:0;background:var(--fc-surface_background,#f7f6f3)}
+.review-split{position:relative;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 4px;font-size:.74rem}
 .review-split>.review-pull-priority,.review-split>.review-pull-scheduling{display:contents}
 .review-split>*,.review-split>.review-pull-priority>*,.review-split>.review-pull-scheduling>*{grid-column:1/-1;order:1;margin:0}
 .review-split .review-priority-toggle{grid-column:1;grid-row:1;order:0}
 .review-split .review-pull-scheduling>.review-scheduling-menu{grid-column:2;grid-row:1;order:0}
 .review-split>.review-scheduling-menu{grid-column:auto;order:0}
 .review-split>.review-scheduling-menu:only-child{grid-column:1/-1}
-.review-pull-schedule .review-split :is(.review-priority-toggle,.review-scheduling-menu>summary){display:block;box-sizing:border-box;width:100%;height:1.6rem;margin:0;padding:0 6px;overflow:hidden;border:1px solid var(--fc-surface_border,#c8c7c4);border-radius:0;background:var(--fc-surface_background,#fff);color:var(--fc-surface_text,#252833);font:inherit;font-size:.74rem;font-weight:600;line-height:calc(1.6rem - 2px);text-align:center;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
-.review-pull-schedule .review-split .review-priority-toggle,.review-pull-schedule .review-split>.review-scheduling-menu:first-child>summary{border-radius:5px 0 0 5px}
-.review-pull-schedule .review-split .review-pull-scheduling>.review-scheduling-menu>summary,.review-pull-schedule .review-split>.review-scheduling-menu+.review-scheduling-menu>summary{border-left:0;border-radius:0 5px 5px 0}
-.review-pull-schedule .review-split>.review-scheduling-menu:only-child>summary{border-left:1px solid var(--fc-surface_border,#c8c7c4);border-radius:5px}
+.review-pull-schedule .review-split :is(.review-priority-toggle,.review-scheduling-menu>summary){display:block;box-sizing:border-box;width:100%;height:1.6rem;margin:0;padding:0 4px;overflow:hidden;border:1px solid var(--fc-surface_border,#c8c7c4);border-radius:5px;background:var(--fc-surface_background,#fff);color:var(--fc-surface_text,#252833);font:inherit;font-size:.74rem;font-weight:600;line-height:calc(1.6rem - 2px);text-align:center;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
 .review-pull-schedule .review-split :is(.review-priority-toggle:hover:not(:disabled),.review-scheduling-menu>summary:hover){color:var(--fc-link,#9c2028)}
 .review-pull-schedule .review-split :is(.review-priority-toggle[aria-pressed=true],.review-scheduling-menu[open]>summary){background:color-mix(in srgb,var(--fc-link,#9c2028) 9%,var(--fc-surface_background,#fff));color:var(--fc-link,#9c2028)}
 .review-pull-schedule .review-split .review-priority-toggle:disabled{cursor:default;opacity:.6}

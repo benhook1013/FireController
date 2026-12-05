@@ -673,8 +673,8 @@ export function ReviewRoundsControl({
 }
 
 /**
- * The per-card Scheduling block: [Priority | Pause reviews] and
- * [Hosted rounds | CLI rounds] as split buttons. Read-only viewers see the
+ * The per-card Scheduling block: Priority and Pause reviews under "Queue",
+ * Hosted rounds and CLI rounds under "Rounds", as separate buttons. Read-only viewers see the
  * pause state only.
  */
 export function ReviewPullScheduleBlock({
@@ -702,11 +702,14 @@ export function ReviewPullScheduleBlock({
     <section className="review-pull-schedule" aria-label={`Scheduling for PR #${number}`}>
       <h4 className="review-pull-schedule-title">Scheduling</h4>
       <div className="review-pull-schedule-box">
+        {/* Subheadings keep each pair together now that the buttons stand apart; a lone pair needs none. */}
+        {channels.length > 0 && <p className="review-pull-schedule-group">Queue</p>}
         <div className="review-split">
           <ReviewPullPriorityControl number={number} />
           <ReviewPullSchedulingControl number={number} />
         </div>
-        {writer && channels.length > 0 && (
+        {channels.length > 0 && <p className="review-pull-schedule-group">Rounds</p>}
+        {channels.length > 0 && (
           <div className="review-split">
             {channels.map((channel) => (
               <ReviewRoundsControl

@@ -102,6 +102,8 @@ describe('Scheduling inside the card at 900px or less', () => {
     expect(html.indexOf('>Priority</button>')).toBeGreaterThan(block);
     expect(html.indexOf('>Priority</button>')).toBeLessThan(hostedLane);
     expect(html.match(/class="review-pull-schedule review-lane-rounds"/gu)).toHaveLength(2);
+    // A lone Priority | Pause pair needs no subheading.
+    expect(html).not.toMatch(/>(Queue|Rounds)<\/p>/u);
   });
   it('shows read-only viewers no rounds buttons', () => {
     const html = render(false);
