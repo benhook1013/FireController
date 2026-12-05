@@ -234,7 +234,7 @@ try {
   await page.getByText('Live note detail <literal> updated', {exact:true}).waitFor();
 
   phase = 'live-reviews';
-  await page.getByRole('navigation', {name:'Project navigation'}).getByRole('link', {name:'Reviews', exact:true}).click();
+  await page.getByRole('navigation', {name:'Project navigation'}).getByRole('link', {name:'Review queue', exact:true}).click();
   await page.getByRole('heading', {name:'Review workspace unconfigured', exact:true}).waitFor();
   const pull = (number, state, title) => ({number, title, state, head_sha:'a'.repeat(40), base_ref:'main', base_sha:'b'.repeat(40), ci_state:'unknown', mergeability:'unknown', complete:true, runs:[], attempts:[]});
   const merged = pull(31, 'merged', 'Retained merged smoke PR');

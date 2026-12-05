@@ -201,6 +201,11 @@ func (s *Store) replay(ctx context.Context, tx *sql.Tx, scope Scope, m Mutation,
 					return nil, false, err
 				}
 				if oldFingerprint == legacy {
+					if m.LegacyReplayCheck != nil {
+						if err := m.LegacyReplayCheck(json.RawMessage(response)); err != nil {
+							return nil, false, err
+						}
+					}
 					return json.RawMessage(response), true, nil
 				}
 			}

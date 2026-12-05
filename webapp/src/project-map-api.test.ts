@@ -55,6 +55,22 @@ describe('scoped read-only project map API', () => {
     client.close();
   });
 
+  it('accepts mixed map summaries, a section filter, and positioned details', async () => {
+    const client = await api();
+    const section = { ...summary, kind: 'section', id: 'entry_section', title: 'Section' };
+    const returnPoint = { ...summary, kind: 'return_point', id: 'entry_return' };
+    const detail = { ...entry, ...section, where: '', next: '', trigger: '', phases: [], position: 7 };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/entry_section')) return json(detail);
+      return json({ items: url.searchParams.get('kind') === 'section' ? [section] : [summary, returnPoint, section], has_more: false });
+    }));
+    expect((await client.projectMapEntries()).items).toEqual([summary, returnPoint, section]);
+    expect((await client.projectMapEntries({ kind: 'section' })).items).toEqual([section]);
+    expect(await client.projectMapEntry(section.id)).toEqual(detail);
+    client.close();
+  });
+
   it('rejects malformed full snapshots instead of presenting partial or foreign state', async () => {
     const client = await api();
     const missing = { ...entry } as Partial<ProjectMapEntry>; delete missing.archived;
