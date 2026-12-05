@@ -233,7 +233,7 @@ func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
 		LEFT JOIN job_history cur ON cur.project_id=e.project_id AND cur.job_id=e.resource_id AND cur.revision=e.revision
 		LEFT JOIN job_history prev ON prev.project_id=e.project_id AND prev.job_id=e.resource_id AND prev.revision=e.revision-1
 		WHERE e.event_type IN ('job.assigned','job.unassigned') AND (
-			cur.revision IS NULL OR (e.revision>1 AND prev.revision IS NULL)
+			cur.revision IS NULL OR cur.actor_id IS NOT e.actor_id OR (e.revision>1 AND prev.revision IS NULL)
 			OR (e.event_type='job.assigned' AND (
 				json_extract(cur.state_json,'$.worker_id') IS NOT json_extract(e.payload_json,'$.recipient_worker_id')
 				OR json_extract(prev.state_json,'$.worker_id') IS json_extract(e.payload_json,'$.recipient_worker_id')))
@@ -245,9 +245,12 @@ func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
 		GROUP BY project_id,resource_id,revision,event_type HAVING count(*)>1
 	) OR EXISTS (
 		SELECT 1 FROM (
-			SELECT revision, lag(revision) OVER (PARTITION BY project_id,resource_id ORDER BY sequence) AS prior
+			SELECT revision,event_type,lag(revision) OVER job_events AS prior_revision,
+				lag(event_type) OVER job_events AS prior_type
 			FROM events WHERE event_type IN ('job.assigned','job.unassigned')
-		) WHERE revision<prior
+			WINDOW job_events AS (PARTITION BY project_id,resource_id ORDER BY sequence)
+		) WHERE revision<prior_revision OR
+		    (revision=prior_revision AND event_type='job.unassigned' AND prior_type='job.assigned')
 	)`).Scan(&invalid)
 	if err == nil && invalid {
 		err = strictjson.ErrSyntax
@@ -336,7 +339,7 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 			}
 			if raw, present := assignment["sender_worker_id"]; present {
 				var sender string
-				if json.Unmarshal(raw, &sender) != nil || !validReplayActor(sender) {
+				if json.Unmarshal(raw, &sender) != nil || !validReplayActor(sender) || sender == recipient {
 					return strictjson.ErrSyntax
 				}
 			}
