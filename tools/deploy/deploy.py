@@ -46,7 +46,7 @@ def load_settings(path):
     return values
 INSTALL = REPO / "tools" / "install"
 CONTEXT = (
-    "Dockerfile", ".dockerignore", "go.mod", "go.sum", "LICENSE", "cmd", "internal", "webapp",
+    "Dockerfile", ".dockerignore", "go.mod", "go.sum", "LICENSE", "NOTICE", "cmd", "internal", "webapp",
     "skills/firecontroller-use/SKILL.md", "skills/firecontroller-use/mcp_guidance.go",
 )
 RECEIVER = (
