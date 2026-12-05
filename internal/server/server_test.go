@@ -21,10 +21,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/presentation"
+	"github.com/benhook1013/FireController/internal/publicsite"
 	"github.com/benhook1013/FireController/internal/server"
 )
 
@@ -1035,4 +1037,41 @@ func TestAssignmentSelectionAcrossMessageEventTransports(t *testing.T) {
 		}
 	}
 	request("project-events/stream", "&include_assignments=true", http.StatusBadRequest).Body.Close()
+}
+
+func TestRecordedPublicationRoutesRetainAnonymousReadAndStream(t *testing.T) {
+	f := setup(t)
+	project := f.project(t, "owner/one")
+	worker := f.worker(t, project, "publisher")
+	if err := publicsite.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	routes := apiroutes.New()
+	publicsite.New(f.store, nil).Register(routes, t.Context())
+	base := "/api/v1/projects/" + project + "/publication"
+	content := `"expected_revision":0,"enabled":true,"manifest":{"slug":"test-public","presentation":{"name":"Public test"},"description":"Approved"}`
+	preview := require(t, request(routes, "POST", base+"/preview", f.admin, "", worker, "{"+content+"}"), http.StatusOK)
+	require(t, request(routes, "PUT", base, f.admin, "publish-anonymous-fixture", worker, "{"+content+`,"preview_sha256":"`+preview["preview_sha256"].(string)+`"}`), http.StatusOK)
+
+	publicPath := "/api/v1/public/projects/test-public"
+	snapshot := require(t, request(routes, "GET", publicPath, "", "", "", ""), http.StatusOK)
+	httpServer := httptest.NewServer(routes)
+	defer httpServer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpServer.URL+publicPath+"/events?cursor="+url.QueryEscape(snapshot["cursor"].(string)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := httpServer.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("anonymous recorded stream returned status %d and type %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	if line, err := bufio.NewReader(resp.Body).ReadString('\n'); err != nil || line != ": ready\n" {
+		t.Fatalf("expected native SSE readiness, got %q: %v", line, err)
+	}
 }

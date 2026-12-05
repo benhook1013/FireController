@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/benhook1013/FireController/internal/core"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,9 +17,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/benhook1013/FireController/internal/apiroutes"
-	"github.com/benhook1013/FireController/internal/core"
 )
 
 func TestPublicationStrictHTTPAndScopedPreview(t *testing.T) {
@@ -113,14 +111,7 @@ func TestPublicStreamReplayQuietHintsAndUnpublish(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 	first := f.public(t)
-	routes := apiroutes.New()
-	f.service.Register(routes, t.Context())
-	published := httptest.NewRecorder()
-	routes.ServeHTTP(published, httptest.NewRequest(http.MethodGet, "/api/v1/public/projects/showcase", nil))
-	if published.Code != http.StatusOK {
-		t.Fatalf("recorded public GET lost anonymous access: %d", published.Code)
-	}
-	server := httptest.NewServer(routes)
+	server := httptest.NewServer(f.mux)
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
