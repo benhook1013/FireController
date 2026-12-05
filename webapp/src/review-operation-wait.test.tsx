@@ -66,12 +66,13 @@ describe('retained automatic review waiting', () => {
     const active = renderToStaticMarkup(<ReviewProgressView value={{ ...progress, wait: undefined }} />);
     expect(active).toContain('1 awaiting review result');
   });
-  it('shows CLI quota waiting without presenting the server check as a reset ETA', () => {
+  it('shows CLI quota waiting with the next recheck as the best-guess resume time', () => {
     vi.useFakeTimers();
     vi.setSystemTime('2026-10-30T12:00:00Z');
     const cliProgress: ReviewRoundProgress = { ...progress, channel: 'cli' };
     expect(validRoundProgress(cliProgress, 'cli')).toBe(true);
-    expect(operationWaitLabel(wait, Date.now(), 'cli')).toBe('Quota wait');
+    // Without a provider estimate, the next quota recheck is the best guess.
+    expect(operationWaitLabel(wait, Date.now(), 'cli')).toBe('Quota wait · in 30m');
     const html = renderToStaticMarkup(<ReviewOperationWaitBadge wait={wait} channel="cli" />);
     expect(html).toContain('Quota wait');
     expect(html).toContain('Next quota recheck:');
@@ -125,7 +126,8 @@ describe('retained CLI full-capacity estimate', () => {
     expect(html).toContain('aria-describedby=');
     expect(html).toContain('tabindex="0"');
     expect(html).toContain('hidden="" role="tooltip"');
-    expect(html).toMatch(/<span[^>]+review-quota-label[^>]+>Quota wait<\/span>/u);
+    // CodeRabbit's full-capacity estimate (45m) beats the earlier recheck (15m).
+    expect(html).toMatch(/<span[^>]+review-quota-label[^>]+>Quota wait · in 45m<\/span>/u);
     expect(html).not.toContain('<button');
     expect(html).toContain('>in 45m</time>');
     expect(html).toContain('>in 15m</time>');

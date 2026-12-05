@@ -3164,7 +3164,7 @@ export class Api {
     const headers = this.readHeaders(path, instanceId, worker);
     if (operationWait) {
       headers.set('X-FC-Operation-Wait', '5');
-      headers.set('X-FC-Review-Queue-Details', 'v2');
+      headers.set('X-FC-Review-Queue-Details', 'v3');
     }
     const response = await fetch(urlFor(path), {
       method: 'GET',

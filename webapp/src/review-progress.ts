@@ -110,7 +110,15 @@ function natural(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 function validQueueDetails(value: unknown): value is ReviewQueueDetails {
-  if (!object(value) || Object.keys(value).some((key) => !['ahead', 'holding', 'more'].includes(key))) return false;
+  if (!object(value) || Object.keys(value).some((key) => !['ahead', 'holding', 'more', 'ahead_count'].includes(key)))
+    return false;
+  if (
+    value.ahead_count !== undefined &&
+    (!natural(value.ahead_count) ||
+      value.ahead_count > 100 ||
+      value.ahead_count < ((value.ahead as unknown[] | undefined)?.length ?? 0))
+  )
+    return false;
   const ahead = value.ahead,
     holding = value.holding;
   if (ahead !== undefined && (!progressPulls(ahead) || ahead.length > 5)) return false;

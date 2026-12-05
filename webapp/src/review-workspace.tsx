@@ -1834,15 +1834,30 @@ const ordinal = (n: number) =>
  */
 export function laneLabelText(
   text: string,
-  facts: { waitingOn?: number; queue?: ReviewQueueDetails; parent?: number } = {},
+  facts: {
+    waitingOn?: number;
+    queue?: ReviewQueueDetails;
+    parent?: number;
+    githubRetryAt?: string;
+    routed?: number;
+    now?: number;
+  } = {},
 ): string {
   if (facts.waitingOn) return `Waiting · #${facts.waitingOn}`;
+  if (text === 'Queued' && facts.githubRetryAt) {
+    // A GitHub request limit is delaying source preparation; say when it lifts.
+    const minutes = Math.ceil((Date.parse(facts.githubRetryAt) - (facts.now ?? Date.now())) / 60000);
+    if (minutes > 0)
+      return `GitHub limit · in ${minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`}`;
+  }
+  if (text === 'Findings pending' && facts.routed) return `Routed findings · ${facts.routed}`;
   if (text.startsWith('Waiting for CodeRabbit · '))
     return text.replace('Waiting for CodeRabbit', 'Awaiting CodeRabbit');
   if (text === 'Queued') {
     const queue = facts.queue;
-    // The ahead list is bounded; a truncated list cannot give a place.
-    return queue?.ahead && !queue.more ? `Queued · ${ordinal(queue.ahead.length + 1)}` : 'Queued';
+    // A full count gives the place; otherwise only an untruncated ahead list.
+    const ahead = queue?.ahead_count ?? (queue && !queue.more ? (queue.ahead?.length ?? 0) : undefined);
+    return queue && ahead !== undefined ? `Queued · ${ordinal(ahead + 1)}` : 'Queued';
   }
   if ((text === 'Dependency hold' || text === 'Last stop · Dependency hold') && facts.parent)
     return `Waiting · #${facts.parent}`;
@@ -1915,8 +1930,10 @@ function ReviewLane({
   previewPending,
   announcePreviewLoading,
   sixSlots = false,
+  incomingRoutes,
 }: {
   sixSlots?: boolean;
+  incomingRoutes?: number;
   number: number;
   channel: ReviewChannel;
   title: string;
@@ -2161,7 +2178,13 @@ function ReviewLane({
                   ...notScheduled,
                   text:
                     notScheduled?.text ??
-                    laneLabelText(badge.text, { waitingOn, queue: progress?.queue, parent: parentPullNumber }),
+                    laneLabelText(badge.text, {
+                      waitingOn,
+                      queue: progress?.queue,
+                      parent: parentPullNumber,
+                      githubRetryAt: progress?.source_retry?.retry_not_before,
+                      routed: incomingRoutes,
+                    }),
                 }}
                 submittedAt={badge.text === 'Import incomplete' ? submittedAt : undefined}
               />
@@ -2419,6 +2442,7 @@ export function ReviewRunsView({
       parentPullNumber={parentPullNumber}
       total={channelTotals[channel]}
       progress={progress?.channels.find((item) => item.channel === channel)}
+      incomingRoutes={progress?.incoming_routes_pending}
       hostedLaneHold={progress?.hostedLaneHold}
       positionHint={positions[channel]}
     />

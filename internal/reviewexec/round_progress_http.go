@@ -73,10 +73,12 @@ func (e *Engine) readRoundProgressHTTP(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	stages := query.Get("view") == "stages"
 	queueDetailsVersion := r.Header.Get(reviewQueueDetailsHeader)
-	hostedLaneHold := stages && queueDetailsVersion == "v2"
+	// v3 adds the complete ahead_count to v2's queue details and lane hold.
+	queueCount := stages && queueDetailsVersion == "v3"
+	hostedLaneHold := stages && (queueDetailsVersion == "v2" || queueCount)
 	queueDetails := stages && (queueDetailsVersion == "v1" || hostedLaneHold)
 	progress, err := e.readRoundProgress(r.Context(), scope, numbers, roundProgressView{
-		stages: stages, queuePriority: !queueDetails && r.Header.Get(operationWaitHeader) == "5", queueDetails: queueDetails,
+		stages: stages, queuePriority: !queueDetails && r.Header.Get(operationWaitHeader) == "5", queueDetails: queueDetails, queueCount: queueCount,
 		hostedLaneHold: hostedLaneHold,
 		activity:       query.Get("include_activity_evidence") == "true", sourceRetry: query.Get("include_source_retry") == "true",
 		sourceRetryTiming: query.Get("include_source_retry_timing") == "true",

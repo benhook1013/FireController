@@ -87,7 +87,7 @@ func (e *Engine) ReadRoundProgressStages(ctx context.Context, scope core.Scope, 
 }
 
 type roundProgressView struct {
-	stages, queuePriority, queueDetails, hostedLaneHold, activity, sourceRetry, sourceRetryTiming, replyWait, fixes, incomingRoutes bool
+	stages, queuePriority, queueDetails, queueCount, hostedLaneHold, activity, sourceRetry, sourceRetryTiming, replyWait, fixes, incomingRoutes bool
 }
 
 func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, numbers []int64, view roundProgressView) (RoundProgress, error) {
@@ -204,7 +204,7 @@ func (e *Engine) readRoundProgress(ctx context.Context, scope core.Scope, number
 			// details cannot finish within this read's remaining budget.
 			if deadline, ok := ctx.Deadline(); ok {
 				detailsCtx, cancel := context.WithDeadline(ctx, deadline.Add(-100*time.Millisecond))
-				e.addQueuedReviewPositions(detailsCtx, tx, scope.ProjectID, queueConfig, queueRevision, out.Items)
+				e.addQueuedReviewPositions(detailsCtx, tx, scope.ProjectID, queueConfig, queueRevision, out.Items, view.queueCount)
 				cancel()
 			}
 		}

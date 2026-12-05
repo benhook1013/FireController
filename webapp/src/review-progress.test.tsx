@@ -81,7 +81,7 @@ describe('current round progress', () => {
     expect(String(fetch.mock.calls[0][0])).toContain('/reviews/rounds/progress?pull_numbers=31');
     expect(fetch.mock.calls[0][1]?.method ?? 'GET').toBe('GET');
     expect(new Headers(fetch.mock.calls[0][1]?.headers).get('X-FC-Operation-Wait')).toBe('5');
-    expect(new Headers(fetch.mock.calls[0][1]?.headers).get('X-FC-Review-Queue-Details')).toBe('v2');
+    expect(new Headers(fetch.mock.calls[0][1]?.headers).get('X-FC-Review-Queue-Details')).toBe('v3');
   });
   it('refuses invalid selectors before any network request', async () => {
     const api = await connected();

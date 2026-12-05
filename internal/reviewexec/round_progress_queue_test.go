@@ -52,6 +52,13 @@ func TestQueuedReviewSlotDetailsSeparateHoldersAndPredecessors(t *testing.T) {
 	if queued.Wait != nil || queued.Queue == nil || !slices.Equal(queued.Queue.Ahead, []int64{2, 4}) || len(queued.Queue.Holding) != 0 {
 		t.Fatalf("ordinary queued request or project boundary was misread: %+v", queued.Queue)
 	}
+	if queued.Queue.AheadCount != nil {
+		t.Fatal("v1 reader gained the full queue count", *queued.Queue.AheadCount)
+	}
+	// v3 adds the complete count of earlier queued intents.
+	if counted := read("v3")[0].Channels[0].Queue; counted == nil || counted.AheadCount == nil || *counted.AheadCount != 2 || !slices.Equal(counted.Ahead, []int64{2, 4}) {
+		t.Fatalf("v3 reader lost the full queue count: %+v", counted)
+	}
 	f.start(t, attemptProject, head)
 	queued = read("v1")[0].Channels[0]
 	if queued.Queue == nil || !slices.Equal(queued.Queue.Ahead, []int64{4}) || !slices.Equal(queued.Queue.Holding, []int64{2}) {

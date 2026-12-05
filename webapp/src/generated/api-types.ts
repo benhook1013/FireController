@@ -935,6 +935,7 @@ export interface ReviewQueuedPosition {
   ahead?: number[];
   holding?: number[];
   more?: boolean;
+  ahead_count?: number;
 }
 
 export interface HostedLaneHold {
@@ -1260,7 +1261,7 @@ export const apiShapes = {
   ReviewQueue: { observer: '?@ReviewObserverHealth', head_position: '?i', project_id: 's', configured: 'b', revision: 'i', snapshot_id: 's', source: 's', observed_at: 's', recorded_at: 's', items: '[]@ReviewPullSummary', cursor: '?s', has_more: 'b' },
   ReviewQueuePriority: { pull_number: 'i', head_sha: 's', base_sha: 's', base_ref: 's' },
   ReviewQueuePrioritySettings: { project_id: 's', revision: 'i', priority_pulls: '[]i' },
-  ReviewQueuedPosition: { ahead: '?[]i', holding: '?[]i', more: '?b' },
+  ReviewQueuedPosition: { ahead: '?[]i', holding: '?[]i', more: '?b', ahead_count: '?i' },
   ReviewReplyWait: { operation_id: 's', attempt_id: 's', state: 's', checks: 'i', next_check_at: '?s', deadline_at: 's', replacement_operation_id: '?s', outcome: '?s' },
   ReviewRoundProgress: { submission_evidence: '?@ReviewSubmissionEvidence', activity_evidence: '?@ReviewActivityEvidence', cancelled_wait: '?@ReviewCancelledWait', wait: '?@ReviewOperationWait', queue: '?@ReviewQueuedPosition', source_retry: '?@ReviewSourceRetry', reply_wait: '?@ReviewReplyWait', channel: 's', configured: 'b', revision: 'i', epoch: 'i', closed: 'b', minimum: 'i', maximum: 'i', maximum_unbounded: '?b', taper: 'i', used: 'i', dry: 'i', tapered: 'b', pending: 'i', pending_execution: '?i', retained_adjudication_pending: '?b', fixes_pending: '?b', pending_adjudication: '?i' },
   ReviewRunCounts: { hosted: 'i', cli: 'i', subagent: 'i', manual: 'i' },

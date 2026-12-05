@@ -20,7 +20,14 @@ type QueuedReviewPosition struct {
 	Ahead   []int64 `json:"ahead,omitempty"`
 	Holding []int64 `json:"holding,omitempty"`
 	More    bool    `json:"more,omitempty"`
+	// AheadCount is the full number of earlier queued intents, sent only to
+	// clients that ask for queue details v3 and only when the count is complete.
+	AheadCount *int `json:"ahead_count,omitempty"`
 }
+
+// maxCountedQueuePredecessors bounds the full count; the configured queue holds
+// at most this many PRs, so a longer list cannot occur.
+const maxCountedQueuePredecessors = 100
 
 // HostedLaneHold identifies the same-project reservation that is still holding
 // the configured Hosted account's repository lane. It does not prove activity.
@@ -88,10 +95,11 @@ type queuePositionSnapshot struct {
 	order   []int64
 	loaded  bool
 	binding map[string]bool
+	count   bool
 }
 
-func (e *Engine) addQueuedReviewPositions(ctx context.Context, tx *sql.Tx, project string, c Configuration, revision int64, items []RoundProgressItem) {
-	snapshot := queuePositionSnapshot{binding: make(map[string]bool)}
+func (e *Engine) addQueuedReviewPositions(ctx context.Context, tx *sql.Tx, project string, c Configuration, revision int64, items []RoundProgressItem, count bool) {
+	snapshot := queuePositionSnapshot{binding: make(map[string]bool), count: count}
 	for i := range items {
 		for j := range items[i].Channels {
 			if ctx.Err() != nil {
@@ -143,7 +151,15 @@ func (e *Engine) readQueuedReviewPosition(ctx context.Context, tx *sql.Tx, proje
 	}
 	position := &QueuedReviewPosition{}
 	if !c.Paused && revision >= operation.ConfigurationRevision && slices.Contains(c.Queue, operation.PullNumber) {
-		if earlier, err := e.earlierQueuedReviewIntentsInOrder(ctx, tx, operation, snapshot.order, maxVisibleQueuePredecessors+1, binding); err == nil {
+		limit := maxVisibleQueuePredecessors + 1
+		if snapshot.count {
+			limit = maxCountedQueuePredecessors + 1
+		}
+		if earlier, err := e.earlierQueuedReviewIntentsInOrder(ctx, tx, operation, snapshot.order, limit, binding); err == nil {
+			if snapshot.count && len(earlier) <= maxCountedQueuePredecessors {
+				total := len(earlier)
+				position.AheadCount = &total
+			}
 			position.More = len(earlier) > maxVisibleQueuePredecessors
 			for _, item := range earlier[:min(len(earlier), maxVisibleQueuePredecessors)] {
 				position.Ahead = append(position.Ahead, item.PullNumber)

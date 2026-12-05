@@ -1484,6 +1484,17 @@ describe('queue card strip and lane labels', () => {
     expect(laneLabelText('Queued', { queue: { ahead: [], holding: [5] } })).toBe('Queued · 1st');
     expect(laneLabelText('Queued', { queue: { ahead: [1, 2], more: true } })).toBe('Queued');
     expect(laneLabelText('Queued')).toBe('Queued');
+    // A full server count gives the place even past the five listed PRs.
+    expect(laneLabelText('Queued', { queue: { ahead: [1, 2, 3, 4, 5], more: true, ahead_count: 11 } })).toBe(
+      'Queued · 12th',
+    );
+    // A GitHub source-retry wait names the limit and when it lifts.
+    const now = Date.parse('2026-12-05T06:00:00Z');
+    expect(laneLabelText('Queued', { githubRetryAt: '2026-12-05T06:04:00Z', now })).toBe('GitHub limit · in 4m');
+    expect(laneLabelText('Queued', { githubRetryAt: '2026-12-05T05:59:00Z', now })).toBe('Queued');
+    expect(laneLabelText('Findings pending', { routed: 2 })).toBe('Routed findings · 2');
+    expect(laneLabelText('Findings pending')).toBe('Routed findings');
+    expect(laneLabelText('Results pending', { routed: 2 })).toBe('Routed findings');
     expect(laneLabelText('Paused')).toBe('Paused');
   });
   it('names the real reason instead of "Not scheduled"', () => {

@@ -25,6 +25,8 @@ export interface ReviewQueueDetails {
   ahead?: number[];
   holding?: number[];
   more?: true;
+  /** Full count of earlier queued intents, when the server could count them all. */
+  ahead_count?: number;
 }
 
 export function reviewQueueDescription(details?: ReviewQueueDetails): string | undefined {
@@ -105,9 +107,16 @@ export function operationWaitLabel(wait: ReviewOperationWait, now = Date.now(), 
   if (channel === 'hosted' && wait.queue_ahead_pull_number !== undefined)
     return `Behind #${wait.queue_ahead_pull_number}`;
   if (!wait.retry_not_before) return 'Waiting';
-  // The server recheck is not a resume time and the provider figure is only an
-  // estimate, so the CLI label carries no time; both stay in the detail.
-  if (channel === 'cli') return 'Quota wait';
+  if (channel === 'cli') {
+    // Best guess at resuming: CodeRabbit's full-capacity estimate when it is
+    // still ahead, otherwise the next quota recheck. Both stay in the detail.
+    const allowance = wait.cli_allowance;
+    const estimate = allowance ? Date.parse(allowance.observed_at) + allowance.full_capacity_in_ms : NaN;
+    const resume = estimate > now ? estimate : Date.parse(wait.retry_not_before);
+    const minutes = Math.ceil((resume - now) / 60000);
+    if (!(minutes > 0)) return 'Quota wait';
+    return `Quota wait · in ${minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`}`;
+  }
   const minutes = Math.ceil((Date.parse(wait.retry_not_before) - now) / 60000);
   if (minutes <= 0) return 'Rate limit · retry due';
   const remaining = minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
