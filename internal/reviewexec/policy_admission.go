@@ -240,6 +240,21 @@ func (e *Engine) verifyAction(ctx context.Context, tx *sql.Tx, project, attemptI
 			}
 		}
 	}
+	if operation.Channel == "hosted" {
+		selection, err := automaticOperationSelection(ctx, tx, operation)
+		if err != nil {
+			return err
+		}
+		if selection != "" {
+			unresolved, err := hostedIncompleteHeadExists(ctx, tx, project, operation.PullNumber, operation.HeadSHA, operation.ID)
+			if err != nil {
+				return err
+			}
+			if unresolved {
+				return sourceHold(hostedCaptureAttentionHold)
+			}
+		}
+	}
 	if state.Covered && !current.RoundsConfigured {
 		return &core.Error{Code: "review_held", Message: "This PR already has a completed review in the selected channel.", Status: 409, Details: map[string]string{"reason": "target_already_covered"}}
 	}

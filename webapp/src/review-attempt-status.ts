@@ -162,6 +162,7 @@ export function reviewAttemptCause(attempt: ReviewAttemptSummary): string {
     cli_partial_settled: 'The CLI review ended without full coverage',
     source_rate_limit_wait: 'GitHub rate limit delayed preparation',
     cli_partial_comparison_already_reviewed: 'Automatic CLI is waiting for the comparison to change',
+    hosted_capture_needs_attention: 'Automatic Hosted is waiting: the last review of this head needs import recovery',
     capture_retained: 'Review output is available in history',
     capture_retention_failed: 'The review result could not be retained',
     capture_disk_full: 'The Controller ran out of disk space while saving the review result',

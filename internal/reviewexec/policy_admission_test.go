@@ -654,3 +654,36 @@ func TestPolicyAdmissionRoundContextAndFinalGuards(t *testing.T) {
 		})
 	}
 }
+
+// An automatic Hosted request must not repeat a head whose earlier Hosted
+// review finished but could not be imported (FireMUD #3445 was re-queued 8 s
+// after such a failure). Only that exact head is held, until recovery.
+func TestHostedIncompleteHeadHoldsAutomaticRepeat(t *testing.T) {
+	f := newAttemptFixture(t)
+	f.configure(t, attemptProject, "test-capability", 0, false)
+	first := f.start(t, attemptProject, f.enqueue(t, attemptProject, "hosted-first", "hosted", 2, 1))
+	admissionSQL(t, f, `UPDATE review_execution_attempts SET state='failed' WHERE id=?`, first.ID)
+	admissionSQL(t, f, `UPDATE review_operations SET state='failed', reason=? WHERE id=?`, HostedFinishedIncompleteReason, first.OperationID)
+	var head string
+	if err := f.store.DB().QueryRow(`SELECT head_sha FROM review_operations WHERE id=?`, first.OperationID).Scan(&head); err != nil {
+		t.Fatal(err)
+	}
+	held := func(number int64, head, self string) bool {
+		t.Helper()
+		got, err := hostedIncompleteHeadExists(t.Context(), f.store.DB(), attemptProject, number, head, self)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if !held(2, head, "review_operation_other") {
+		t.Fatal("same-head repeat was not held")
+	}
+	if held(2, strings.Repeat("9", 40), "review_operation_other") || held(3, head, "review_operation_other") || held(2, head, first.OperationID) {
+		t.Fatal("hold leaked to another head, PR or the failed operation itself")
+	}
+	admissionSQL(t, f, `UPDATE review_operations SET state='completed', reason='hosted_evidence_recovered' WHERE id=?`, first.OperationID)
+	if held(2, head, "review_operation_other") {
+		t.Fatal("recovered head is still held")
+	}
+}

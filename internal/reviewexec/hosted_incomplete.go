@@ -10,6 +10,18 @@ import (
 )
 
 const HostedFinishedIncompleteReason = "hosted_finished_incomplete"
+
+// An automatic Hosted request never repeats a head whose earlier Hosted review
+// finished but could not be imported: that review already happened and needs
+// recovery or an explicit request, not a duplicate provider review.
+const hostedCaptureAttentionHold = "hosted_capture_needs_attention"
+
+func hostedIncompleteHeadExists(ctx context.Context, q EvidenceQuery, project string, number int64, head, self string) (bool, error) {
+	var exists bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND pull_number=? AND channel='hosted' AND head_sha=? AND state='failed' AND reason=? AND id!=?)`, project, number, head, HostedFinishedIncompleteReason, self).Scan(&exists)
+	return exists, err
+}
+
 const HostedIncompleteGrace = 2 * time.Minute
 
 // HostedIncompleteCapture identifies the latest immutable source reinterpreted
