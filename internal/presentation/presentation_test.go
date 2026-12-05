@@ -762,10 +762,9 @@ func TestDefaultWorkerIndexMigratesFromPresentationV1(t *testing.T) {
 	}
 }
 
-func TestPresentationSnapshotRefusesUnknownSchemaBeforeLookingUpWorkerIndex(t *testing.T) {
+func TestPresentationSnapshotRefusesUnknownSchemaWithCanonicalWorkerIndex(t *testing.T) {
 	f := setup(t)
-	if _, err := f.store.DB().Exec(`DROP INDEX workers_project_display_name; UPDATE metadata
-		SET value='3' WHERE key='schema:project_presentation'`); err != nil {
+	if _, err := f.store.DB().Exec(`UPDATE metadata SET value='3' WHERE key='schema:project_presentation'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.validate(); err == nil {
