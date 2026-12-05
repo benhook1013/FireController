@@ -737,4 +737,34 @@ func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) 
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
 		t.Fatal("snapshot accepted unreadable assignment metadata")
 	}
+	for _, fixture := range []struct {
+		name, payload string
+		revision      any
+	}{
+		{"fractional revision", string(payload), 1.5},
+		{"missing exact recipient key", `{"Recipient_Worker_ID":` + string(mustAssignmentRecipient(t, f.recipient)) + `}`, 1},
+		{"unexpected origin marker", `{"recipient_worker_id":` + string(mustAssignmentRecipient(t, f.recipient)) + `,"origin_kind":null}`, 1},
+	} {
+		if _, err := db.Exec(`UPDATE events SET revision=?,payload_json=? WHERE sequence=?`, fixture.revision, fixture.payload, seq); err != nil {
+			t.Fatal(err)
+		}
+		if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+			t.Fatal("snapshot accepted", fixture.name)
+		}
+	}
+	if _, err := db.Exec(`UPDATE events SET revision=1,payload_json=? WHERE sequence=?`, string(payload), seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("canonical assignment did not validate:", err)
+	}
+}
+
+func mustAssignmentRecipient(t *testing.T, recipient string) []byte {
+	t.Helper()
+	raw, err := json.Marshal(recipient)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }

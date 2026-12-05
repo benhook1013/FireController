@@ -531,7 +531,7 @@ func (h *handler) transition(w http.ResponseWriter, r *http.Request, ack bool) {
 		if err := tx.QueryRowContext(ctx, "SELECT seen,acknowledged,revision FROM inbox_recipient_state WHERE project_id=? AND message_id=? AND worker_id=?", scope.ProjectID, id, recipientWorker).Scan(&seen, &acknowledged, &revision); err != nil {
 			return nil, err
 		}
-		if revision < 1 || revision > 3 || !seen && revision != 1 || !acknowledged && revision > 2 {
+		if !validReceiptRevision(seen, acknowledged, revision) {
 			return nil, core.Fail("storage_unavailable", "Stored message receipt is unavailable.", 500)
 		}
 
@@ -672,6 +672,11 @@ type messageDelivery struct {
 	Acknowledged      bool   `json:"acknowledged"`
 }
 
+func validReceiptRevision(seen, acknowledged bool, revision int64) bool {
+	return revision >= 1 && revision <= 3 && (seen || revision == 1) &&
+		(!acknowledged || seen) && (acknowledged || revision <= 2)
+}
+
 // Delivery is an explicit project read, independent of the reading worker. A
 // missing receipt is inconsistent storage, never evidence of an unread message.
 func (h *handler) readDelivery(w http.ResponseWriter, r *http.Request) {
@@ -686,13 +691,14 @@ func (h *handler) readDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 	var value messageDelivery
 	var seen, acknowledged sql.NullBool
-	err = h.store.DB().QueryRowContext(r.Context(), `SELECT m.id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,s.seen,s.acknowledged,m.origin_kind FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id WHERE m.project_id=? AND m.id=?`+originSQL(r.Context(), "m."), scope.ProjectID, r.PathValue("message_id")).Scan(&value.ID, &value.SenderWorkerID, &value.RecipientWorkerID, &seen, &acknowledged, &value.OriginKind)
+	var revision sql.NullInt64
+	err = h.store.DB().QueryRowContext(r.Context(), `SELECT m.id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,s.seen,s.acknowledged,CASE WHEN typeof(s.revision)='integer' THEN s.revision END,m.origin_kind FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id WHERE m.project_id=? AND m.id=?`+originSQL(r.Context(), "m."), scope.ProjectID, r.PathValue("message_id")).Scan(&value.ID, &value.SenderWorkerID, &value.RecipientWorkerID, &seen, &acknowledged, &revision, &value.OriginKind)
 	if err != nil {
 		core.WriteError(w, selectedMessageReadError(err))
 		return
 	}
 	value.OriginKind = wireOrigin(value.OriginKind)
-	if !seen.Valid || !acknowledged.Valid || acknowledged.Bool && !seen.Bool || !cleanID(value.ID) || !utf8.ValidString(value.ID) || !validMessageOrigin(value.OriginKind, value.SenderWorkerID) || !cleanID(value.RecipientWorkerID) || !utf8.ValidString(value.RecipientWorkerID) {
+	if !seen.Valid || !acknowledged.Valid || !revision.Valid || !validReceiptRevision(seen.Bool, acknowledged.Bool, revision.Int64) || !cleanID(value.ID) || !utf8.ValidString(value.ID) || !validMessageOrigin(value.OriginKind, value.SenderWorkerID) || !cleanID(value.RecipientWorkerID) || !utf8.ValidString(value.RecipientWorkerID) {
 		core.WriteError(w, core.Fail("storage_unavailable", "Stored message delivery is unavailable.", http.StatusInternalServerError))
 		return
 	}

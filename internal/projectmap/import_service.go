@@ -144,10 +144,14 @@ func existingImportRecord(ctx context.Context, tx *sql.Tx, project, source strin
 	return record, err == nil, err
 }
 
+type retainedImportCapture struct {
+	mapping  ImportMapping
+	editable *Editable // nil for the separate check of the first source mapping.
+}
+
 // Verify each requested capture against the canonical source record. Group by
-// the already verified source revision so even a large shared approval
-// document is traversed only once within the transaction.
-func verifyRetainedImportCaptures(ctx context.Context, tx *sql.Tx, project, source string, captures map[int64]map[string]Editable) error {
+// the already verified source revision; each JSON collection is decoded once.
+func verifyRetainedImportCaptures(ctx context.Context, tx *sql.Tx, project, source string, captures map[int64]map[string]retainedImportCapture) error {
 	for sourceRevision, expected := range captures {
 		keys := make([]string, 0, len(expected))
 		for key := range expected {
@@ -164,13 +168,21 @@ func verifyRetainedImportCaptures(ctx context.Context, tx *sql.Tx, project, sour
 	return nil
 }
 
-func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, source string, revision int64, keys []byte, expected map[string]Editable) error {
-	rows, err := tx.QueryContext(ctx, `SELECT entry_key,CASE WHEN length(CAST(editable AS BLOB))<=? THEN editable END FROM (
-		SELECT json_extract(e.value,'$.source_key') AS entry_key, json_extract(e.value,'$.entry') AS editable
-		FROM project_map_import_history h,
-		    json_each(CASE WHEN length(CAST(h.record_json AS BLOB))<=? AND json_valid(h.record_json) THEN h.record_json ELSE '{}' END,'$.document.entries') e
-		WHERE h.project_id=? AND h.source_key=? AND h.revision=? AND e.type='object'
-	) WHERE entry_key IN (SELECT value FROM json_each(?))`, maxEditableBytes, MaxImportRecordBytes, project, source, revision, string(keys))
+func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, source string, revision int64, keys []byte, expected map[string]retainedImportCapture) error {
+	rows, err := tx.QueryContext(ctx, `WITH requested AS MATERIALIZED (SELECT value AS key FROM json_each(?)),
+		stored AS MATERIALIZED (SELECT CASE WHEN length(CAST(record_json AS BLOB))<=? AND json_valid(record_json) THEN record_json END
+			AS raw FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?),
+		mappings AS MATERIALIZED (
+			SELECT json_extract(m.value,'$.source_key') AS key, m.value AS mapping
+			FROM stored, json_each(stored.raw,'$.mappings') m WHERE m.type='object' AND json_extract(m.value,'$.source_key') IN (SELECT key FROM requested)
+		),
+		items AS MATERIALIZED (
+			SELECT json_extract(i.value,'$.source_key') AS key, json_extract(i.value,'$.entry') AS editable
+			FROM stored, json_each(stored.raw,'$.document.entries') i WHERE i.type='object' AND json_extract(i.value,'$.source_key') IN (SELECT key FROM requested)
+		)
+		SELECT requested.key, CASE WHEN length(CAST(mappings.mapping AS BLOB))<=1024 THEN mappings.mapping END,
+		    CASE WHEN length(CAST(items.editable AS BLOB))<=? THEN items.editable END
+		FROM requested LEFT JOIN mappings ON mappings.key=requested.key LEFT JOIN items ON items.key=requested.key`, string(keys), MaxImportRecordBytes, project, source, revision, maxEditableBytes)
 	if err != nil {
 		return err
 	}
@@ -178,15 +190,22 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 	seen := make(map[string]bool, len(expected))
 	for rows.Next() {
 		var key string
-		var raw sql.NullString
-		if err := rows.Scan(&key, &raw); err != nil {
+		var rawMapping, rawEditable sql.NullString
+		if err := rows.Scan(&key, &rawMapping, &rawEditable); err != nil {
 			return err
 		}
 		captured, ok := expected[key]
-		var approved Editable
-		if !ok || seen[key] || !raw.Valid || strictjson.Decode([]byte(raw.String), &approved) != nil ||
-			validateEditable(approved) != nil || !equalEditable(approved, captured) {
+		var approvedMapping ImportMapping
+		if !ok || seen[key] || !rawMapping.Valid || !rawEditable.Valid ||
+			strictjson.Decode([]byte(rawMapping.String), &approvedMapping) != nil || approvedMapping != captured.mapping {
 			return unavailable()
+		}
+		if captured.editable != nil {
+			var approved Editable
+			if strictjson.Decode([]byte(rawEditable.String), &approved) != nil ||
+				validateEditable(approved) != nil || !equalEditable(approved, *captured.editable) {
+				return unavailable()
+			}
 		}
 		seen[key] = true
 	}
@@ -223,7 +242,15 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		sourceProofs[rev] = true
 		return nil
 	}
-	captures := make(map[int64]map[string]Editable)
+	captures := make(map[int64]map[string]retainedImportCapture)
+	rememberCapture := func(m ImportMapping, item *Editable) {
+		group := captures[m.SourceRevision]
+		if group == nil {
+			group = make(map[string]retainedImportCapture)
+			captures[m.SourceRevision] = group
+		}
+		group[m.SourceKey] = retainedImportCapture{mapping: m, editable: item}
+	}
 	plan := make([]ImportPlanItem, 0, len(doc.Entries))
 	conflicts := 0
 	for n, item := range doc.Entries {
@@ -312,12 +339,15 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 					return nil, 0, mappedEntryError(err)
 				}
 			}
-			group := captures[m.SourceRevision]
-			if group == nil {
-				group = make(map[string]Editable)
-				captures[m.SourceRevision] = group
+			first := ImportMapping{SourceKey: m.SourceKey, EntryID: m.EntryID, EntryRevision: 1, SourceRevision: firstRevision}
+			if firstRevision == m.SourceRevision && first != m {
+				return nil, 0, unavailable()
 			}
-			group[m.SourceKey] = editable(captured.State)
+			if firstRevision != m.SourceRevision {
+				rememberCapture(first, nil)
+			}
+			content := editable(captured.State)
+			rememberCapture(m, &content)
 			p.EntryID = current.ID
 			p.CurrentRevision = current.Revision
 			// The exception is bound to the complete latest approved document

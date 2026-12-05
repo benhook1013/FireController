@@ -313,6 +313,19 @@ func TestMessageReadPreservesFullBodyAndReceiptState(t *testing.T) {
 	}
 }
 
+func TestDeliveryAndTransitionAgreeOnReceiptRevision(t *testing.T) {
+	f := setup(t)
+	sent := f.send(f.a, f.clientA, f.sender, f.recipient, "receipt fixture", "", "")
+	path := f.path(f.a, "messages/"+sent.ID)
+	decode(t, f.request(http.MethodGet, path+"/delivery", f.readonly, "", "", nil), http.StatusOK, nil)
+	// A locally damaged unread receipt cannot already have advanced a revision.
+	if _, err := f.store.DB().Exec(`UPDATE inbox_recipient_state SET revision=2 WHERE project_id=? AND message_id=?`, f.a, sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	errorCode(t, f.request(http.MethodGet, path+"/delivery", f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
+	errorCode(t, f.request(http.MethodPost, path+"/seen", f.clientA, f.recipient, "damaged-receipt", map[string]any{}), http.StatusInternalServerError, "storage_unavailable")
+}
+
 func TestMessageReadScopesAndAdmission(t *testing.T) {
 	f := setup(t)
 	sent := f.send(f.a, f.clientA, f.sender, f.recipient, "selected", "", "")

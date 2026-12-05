@@ -886,3 +886,72 @@ func TestReturningImportChecksOriginalEntryActor(t *testing.T) {
 		t.Fatal("inconsistent original attribution changed retained state")
 	}
 }
+
+func TestReturningImportRequiresExactCanonicalApprovals(t *testing.T) {
+	for _, check := range []string{"first-source", "latest-entry"} {
+		t.Run(check, func(t *testing.T) {
+			f := setup(t)
+			doc := importDocument()
+			keep := doc.Entries[0]
+			keep.SourceKey, keep.Entry.Title = "companion", "Companion"
+			doc.Entries = append(doc.Entries, keep)
+			firstPreview := f.previewImport(doc)
+			f.applyImport(firstPreview, "canonical-first")
+			doc = firstPreview.Document
+			first := f.importRecord(1).Mappings[0]
+			omitted := doc
+			omitted.Entries = []projectmap.ImportItem{doc.Entries[1]}
+			if check == "first-source" {
+				omitted.Source.Snapshot = "canonical-second-omitted"
+				f.applyImport(f.previewImport(omitted), "canonical-second")
+				doc.Source.Snapshot = "canonical-third-returned"
+				f.applyImport(f.previewImport(doc), "canonical-third")
+			} else {
+				doc.Source.Snapshot = "canonical-second-unchanged"
+				f.applyImport(f.previewImport(doc), "canonical-second")
+				omitted.Source.Snapshot = "canonical-third-omitted"
+				f.applyImport(f.previewImport(omitted), "canonical-third")
+				edited := doc.Entries[0].Entry
+				edited.Title = "Temporary edit"
+				expect(t, f.replace(first.EntryID, "canonical-edit", 1, edited), 200)
+				expect(t, f.replace(first.EntryID, "canonical-edit-back", 2, doc.Entries[0].Entry), 200)
+				doc.Entries[0].ExpectedRevision = 3
+			}
+			doc.Source.Snapshot = "canonical-next"
+			prepared := f.previewImport(doc)
+			if !prepared.Ready {
+				t.Fatalf("intact canonical record did not allow preview: %+v", prepared.Plan)
+			}
+			var updates []string
+			if check == "first-source" {
+				updates = []string{
+					"UPDATE project_map_import_membership SET source_revision=2 WHERE project_id=? AND source_key=? AND item_key=? AND source_revision=1",
+					"UPDATE project_map_import_approval_history SET source_revision=2 WHERE project_id=? AND source_key=? AND item_key=? AND source_revision=1",
+				}
+			} else {
+				updates = []string{
+					"UPDATE project_map_import_items SET entry_revision=3 WHERE project_id=? AND source_key=? AND item_key=? AND source_revision=2",
+					"UPDATE project_map_import_approvals SET entry_revision=3 WHERE project_id=? AND source_key=? AND item_key=? AND source_revision=2",
+					"UPDATE project_map_import_approval_history SET entry_revision=3 WHERE project_id=? AND source_key=? AND item_key=? AND source_revision=2",
+				}
+			}
+			// Simulate decay in the derived catalog, leaving the canonical
+			// source records and their proofs intact.
+			for _, statement := range updates {
+				result, err := f.store.DB().Exec(statement, f.project, doc.Source.Key, first.SourceKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+					t.Fatalf("fixture update affected %d rows: %v", rows, err)
+				}
+			}
+			before := f.importState()
+			expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusServiceUnavailable)
+			expect(t, f.call("POST", f.importPath(), f.admin, "canonical-next", projectmap.ImportApplyRequest{Document: prepared.Document, PreviewSHA256: prepared.PreviewSHA256}), http.StatusServiceUnavailable)
+			if !reflect.DeepEqual(before, f.importState()) {
+				t.Fatal("rejected import modified retained state")
+			}
+		})
+	}
+}

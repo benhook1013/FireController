@@ -492,6 +492,22 @@ func TestMapImportLatestUpdatedDocumentNewKeyIsNarrowNoOp(t *testing.T) {
 		t.Fatal(noOp)
 	}
 	after := f.importState()
+	var beforeReceipts, afterReceipts []json.RawMessage
+	if err := json.Unmarshal([]byte(before["receipts"]), &beforeReceipts); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(after["receipts"]), &afterReceipts); err != nil {
+		t.Fatal(err)
+	}
+	if len(afterReceipts) != len(beforeReceipts)+1 || !reflect.DeepEqual(beforeReceipts, afterReceipts[:len(beforeReceipts)]) {
+		t.Fatal("a new-key no-op should append exactly one receipt")
+	}
+	if replay := f.applyImport(repeated, "new-key-exact-update"); !reflect.DeepEqual(replay, noOp) {
+		t.Fatal("a same-key replay did not return the original receipt")
+	}
+	if !reflect.DeepEqual(after, f.importState()) {
+		t.Fatal("a same-key replay changed persisted state")
+	}
 	delete(before, "receipts")
 	delete(after, "receipts")
 	if !reflect.DeepEqual(before, after) {

@@ -77,7 +77,10 @@ func TestControllerInboxRejectsMismatchedConversationRoot(t *testing.T) {
 	if _, err := f.store.DB().Exec(`UPDATE inbox_conversations SET root_message_id=? WHERE project_id=? AND id=?`, controllerRoot, f.a, selected.ConversationID); err != nil {
 		t.Fatal(err)
 	}
-	if response := controllerRead(t, f, path, true); response.Code != http.StatusNotFound || strings.Contains(response.Body.String(), controllerRoot) {
+	response := controllerRead(t, f, path, true)
+	body := response.Body.String()
+	if response.Code != http.StatusNotFound || !strings.Contains(body, `"code":"not_found"`) ||
+		strings.Contains(body, controllerRoot) || strings.Contains(body, "independent thread") {
 		t.Fatal("read did not safely reject an inconsistent root", response.Code)
 	}
 }

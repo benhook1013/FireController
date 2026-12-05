@@ -199,7 +199,7 @@ func validateOutboxProjection(ctx context.Context, q queryer) error {
 // Read one row at a time, including recipient-less legacy audit records;
 // these need not have replay fields but still require unambiguous JSON.
 func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
-	rows, err := q.QueryContext(ctx, `SELECT event_type,CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 THEN payload_json END,
+	rows, err := q.QueryContext(ctx, `SELECT event_type,typeof(revision)='integer' AND revision>0,CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 THEN payload_json END,
  CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 AND json_valid(payload_json) THEN json_extract(payload_json,'$.recipient_worker_id') IS NOT NULL ELSE 0 END,
  CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id ELSE '' END,
  CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at ELSE '' END,
@@ -211,8 +211,8 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 	defer rows.Close()
 	for rows.Next() {
 		var eventType, payload, actor, timestamp string
-		var replayable, sqliteTimestamp bool
-		if err := rows.Scan(&eventType, &payload, &replayable, &actor, &timestamp, &sqliteTimestamp); err != nil {
+		var revisionValid, replayable, sqliteTimestamp bool
+		if err := rows.Scan(&eventType, &revisionValid, &payload, &replayable, &actor, &timestamp, &sqliteTimestamp); err != nil {
 			return err
 		}
 		object := strings.TrimSpace(payload)
@@ -223,10 +223,15 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 			return err
 		}
 		if eventType == "job.assigned" || eventType == "job.unassigned" {
-			var assignment struct {
-				Recipient string `json:"recipient_worker_id"`
+			var assignment map[string]json.RawMessage
+			if !revisionValid || json.Unmarshal([]byte(payload), &assignment) != nil {
+				return strictjson.ErrSyntax
 			}
-			if json.Unmarshal([]byte(payload), &assignment) != nil || !cleanID(assignment.Recipient) {
+			var recipient string
+			if json.Unmarshal(assignment["recipient_worker_id"], &recipient) != nil || !cleanID(recipient) {
+				return strictjson.ErrSyntax
+			}
+			if _, present := assignment["origin_kind"]; present {
 				return strictjson.ErrSyntax
 			}
 		}
