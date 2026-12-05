@@ -788,3 +788,30 @@ class Prune(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WakeHelperRefresh(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.home = Path(self.temporary.name)
+
+    def test_skips_a_machine_without_the_helper(self):
+        with patch.object(Path, "home", return_value=self.home), patch.object(deploy.subprocess, "run") as run:
+            deploy.refresh_wake_helper(NEW)
+        run.assert_not_called()
+
+    def test_rebuilds_an_installed_helper_and_reports_failure(self):
+        unit = self.home / ".config/systemd/user/fc-wake.service"
+        unit.parent.mkdir(parents=True)
+        unit.write_text("[Unit]\n")
+        failed = SimpleNamespace(returncode=1, stderr="build failed")
+        with patch.object(Path, "home", return_value=self.home), \
+                patch.object(deploy, "find_go", return_value="/sdk/go"), \
+                patch.object(deploy.subprocess, "run", return_value=failed) as run, \
+                patch("builtins.print") as printed:
+            deploy.refresh_wake_helper(NEW)
+        command = run.call_args.args[0]
+        self.assertEqual(command[-1], str(deploy.REPO / "tools/wake/install.sh"))
+        self.assertEqual(run.call_args.kwargs["env"]["GO"], "/sdk/go")
+        self.assertIn("NOT refreshed", printed.call_args.args[0])

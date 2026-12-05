@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -181,7 +182,41 @@ def main(argv=None):
         code = subprocess.run(ssh + [shlex.join(host_cmd)]).returncode
         if code == 0:
             install_restore_proof(git, source, tmp, ssh, a.host, remote)
+            refresh_wake_helper(source)
         return code
+
+
+def find_go():
+    """Go on PATH, else the newest SDK under ~/sdk (the usual WSL install)."""
+    found = shutil.which("go")
+    if found:
+        return found
+    sdks = sorted(Path.home().glob("sdk/go*/go/bin/go"))
+    return str(sdks[-1]) if sdks else None
+
+
+def refresh_wake_helper(source):
+    """Rebuild and restart this machine's fc-wake helper from the deployed source.
+
+    deploy.py runs on the machine that hosts the helper, so a verified deploy
+    also brings the helper to the same revision. Nothing happens when the helper
+    was never installed here. A failure is reported but does not undo the
+    verified server deploy.
+    """
+    unit = Path.home() / ".config/systemd/user/fc-wake.service"
+    if not unit.is_file():
+        return
+    go = find_go()
+    if go is None:
+        print("fc-wake NOT refreshed: no Go toolchain found; run tools/wake/install.sh", flush=True)
+        return
+    result = subprocess.run(["sh", str(REPO / "tools/wake/install.sh")], cwd=REPO,
+                            env={**os.environ, "GO": go, "CGO_ENABLED": "0"},
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if result.returncode != 0:
+        print("fc-wake NOT refreshed (install.sh exit %d): %s" % (result.returncode, result.stderr.strip()[-500:]), flush=True)
+        return
+    print("fc-wake refreshed at", source, flush=True)
 
 
 RESTORE_PROOF = ("restore_proof.py", "firecontroller-restore-proof.service", "firecontroller-restore-proof.timer")
