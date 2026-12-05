@@ -684,7 +684,24 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 	}
 	if versions["project_map"] >= 7 {
-		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportApprovalHistorySchemaSQL()}, "project_map_import_approval_history"); err != nil {
+		statements := []string{projectmap.ImportApprovalHistorySchemaSQL()}
+		if versions["project_map"] >= 9 {
+			// Older v9 snapshots predate this derived index. Inspection
+			// leaves them untouched, but when it exists require the same
+			// canonical definition and ownership as the current writer.
+			var hasIndex bool
+			if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
+				WHERE name='project_map_approval_source_revision' COLLATE NOCASE)`).Scan(&hasIndex); err != nil {
+				if contextErr := checkContext(ctx); contextErr != nil {
+					return nil, contextErr
+				}
+				return nil, invalid()
+			}
+			if hasIndex {
+				statements = append(statements, projectmap.ImportApprovalRevisionIndexSchemaSQL())
+			}
+		}
+		if err := validateDomainPhysicalSchema(ctx, db, statements, "project_map_import_approval_history"); err != nil {
 			if contextErr := checkContext(ctx); contextErr != nil {
 				return nil, contextErr
 			}

@@ -1224,6 +1224,36 @@ func TestInventoryStartupTableChecksAgreeForProjectAdministration(t *testing.T) 
 	}
 }
 
+func TestProjectMapBackupApprovalRevisionIndexCompatibility(t *testing.T) {
+	t.Run("pre-index v9", func(t *testing.T) {
+		f, _, _ := mapRestoreFixture(t)
+		bundle := restoreBundle(t, f)
+		mutateBundleSQL(t, bundle.Path, `DROP INDEX project_map_approval_source_revision`)
+		before := restoreTree(t, bundle.Path)
+		if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+			t.Fatal("inspection rewrote the predecessor snapshot")
+		}
+		if _, err := Restore(t.Context(), bundle.Path, filepath.Join(t.TempDir(), "restored")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, ddl := range []string{
+		`CREATE INDEX project_map_approval_source_revision ON project_map_import_approval_history(project_id,source_revision)`,
+		`CREATE INDEX project_map_approval_source_revision ON project_map_import_approvals(project_id,source_key,source_revision)`,
+	} {
+		t.Run(ddl, func(t *testing.T) {
+			f, _, _ := mapRestoreFixture(t)
+			bundle := restoreBundle(t, f)
+			mutateBundleSQL(t, bundle.Path, `DROP INDEX project_map_approval_source_revision; `+ddl)
+			_, err := Inspect(t.Context(), bundle.Path)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
+}
+
 func TestActiveWorkerDisplayBackupValidatesExactProjection(t *testing.T) {
 	ctx := t.Context()
 	f := newRestoreFixture(t)
