@@ -15,6 +15,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/publicsite"
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
@@ -128,9 +129,13 @@ func validateObservationContent(queue []PullInput, retirements []RetiredPull, re
 			if err := validateRunTimes(*run); err != nil {
 				return err
 			}
+			titleLimit := 500
+			if run.Channel == "cli" {
+				titleLimit = reviewprovider.MaxFindingTitleBytes
+			}
 			seenFindings := make(map[string]struct{}, len(run.Findings))
 			for _, finding := range run.Findings {
-				if !validText(finding.SourceFindingID, 256, true) || !validText(finding.Title, 500, true) ||
+				if !validText(finding.SourceFindingID, 256, true) || !validText(finding.Title, titleLimit, true) ||
 					!validText(finding.Detail, 16<<10, false) || !oneOf(finding.Severity, "info", "low", "medium", "high", "critical", "unknown") ||
 					!oneOf(finding.Disposition, "unadjudicated", "accepted", "routed", "rejected") ||
 					!validText(finding.DecisionReason, 2<<10, false) || !validText(finding.Actor, 128, false) ||
@@ -143,6 +148,9 @@ func validateObservationContent(queue []PullInput, retirements []RetiredPull, re
 				seenFindings[finding.SourceFindingID] = struct{}{}
 				if finding.Route != nil && (finding.Disposition != "routed" || !validFindingRoute(finding.Route, pull.Number, false)) {
 					return validationError("A finding route must retain bounded receiving identity, disposition and proof.")
+				}
+				if finding.OperationalProof != nil {
+					return validationError("Operational proof must be recorded through native adjudication.")
 				}
 				if ((finding.FixSHA != "" || finding.ProofNote != "") && finding.Disposition != "accepted") || (finding.ResolvedAt != "" && finding.FixSHA == "") {
 					return validationError("Fix evidence must belong to an accepted finding and include its fix SHA.")
@@ -279,7 +287,7 @@ func runOpaqueID(projectID, source, sourceRunID string) string {
 }
 
 func appendObservation(store *core.Store, w http.ResponseWriter, r *http.Request) {
-	scope, err := store.AdminScope(r)
+	scope, err := store.Scope(r, "write")
 	if err != nil {
 		core.WriteError(w, err)
 		return
@@ -329,7 +337,7 @@ func recordObservation(ctx context.Context, store *core.Store, scope core.Scope,
 	return store.Mutate(ctx, scope, core.Mutation{
 		Operation: "reviews.observe", Target: "workspace", Key: key, Request: req,
 	}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		currentRevision, err := admitObservation(ctx, tx, scope.ProjectID, req)
+		currentRevision, unchanged, stable, err := admitObservationWithRepeat(ctx, tx, scope.ProjectID, req)
 		if err != nil {
 			return nil, err
 		}
@@ -343,8 +351,10 @@ func recordObservation(ctx context.Context, store *core.Store, scope core.Scope,
 			return nil, err
 		}
 		write := newHistorySnapshotWrite(scope.ProjectID, nextRevision)
-		if err := write.observation(ctx, tx, req); err != nil {
-			return nil, err
+		if !unchanged {
+			if err := write.observationWithLayout(ctx, tx, req, stable); err != nil {
+				return nil, err
+			}
 		}
 		if err := write.applyCurrent(ctx, tx, snapshotID, currentRevision); err != nil {
 			return nil, err
@@ -363,82 +373,152 @@ func recordObservation(ctx context.Context, store *core.Store, scope core.Scope,
 // admitObservation performs only SELECTs so preview and apply use the same
 // destination guards, each within its own authorized snapshot.
 func admitObservation(ctx context.Context, tx *sql.Tx, projectID string, req ObservationRequest) (int64, error) {
+	revision, _, _, err := admitObservationWithRepeat(ctx, tx, projectID, req)
+	return revision, err
+}
+
+func admitObservationWithRepeat(ctx context.Context, tx *sql.Tx, projectID string, req ObservationRequest) (int64, bool, bool, error) {
 	var repositoryID int64
 	if err := tx.QueryRowContext(ctx, "SELECT github_repository_id FROM projects WHERE id=?", projectID).Scan(&repositoryID); err != nil {
-		return 0, err
+		return 0, false, false, err
 	}
 	if repositoryID != req.RepositoryID {
-		return 0, validationError("repository_id does not match the configured project repository.")
+		return 0, false, false, validationError("repository_id does not match the configured project repository.")
 	}
-	currentRevision, currentSnapshot, currentObserved := int64(0), "", ""
-	err := tx.QueryRowContext(ctx, `SELECT w.revision,w.snapshot_id,s.observed_at
+	currentRevision, currentSnapshot, currentObserved, currentSource, currentDigest := int64(0), "", "", "", ""
+	err := tx.QueryRowContext(ctx, `SELECT w.revision,w.snapshot_id,s.observed_at,s.source,s.payload_sha256
 		FROM review_workspace w JOIN review_snapshots s ON s.project_id=w.project_id AND s.snapshot_id=w.snapshot_id
-		WHERE w.project_id=?`, projectID).Scan(&currentRevision, &currentSnapshot, &currentObserved)
+		WHERE w.project_id=?`, projectID).Scan(&currentRevision, &currentSnapshot, &currentObserved, &currentSource, &currentDigest)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
+		return 0, false, false, err
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		currentRevision, currentSnapshot, currentObserved = 0, "", ""
 	}
 	if *req.ExpectedRevision != currentRevision {
-		return 0, &core.Error{Code: "revision_conflict", Message: "The review observation revision changed.", Status: http.StatusConflict, Details: map[string]int64{"current_revision": currentRevision}}
+		return 0, false, false, &core.Error{Code: "revision_conflict", Message: "The review observation revision changed.", Status: http.StatusConflict, Details: map[string]int64{"current_revision": currentRevision}}
 	}
 	if currentRevision == int64(^uint64(0)>>1) {
-		return 0, core.Fail("revision_exhausted", "The review workspace revision cannot advance further.", http.StatusConflict)
+		return 0, false, false, core.Fail("revision_exhausted", "The review workspace revision cannot advance further.", http.StatusConflict)
 	}
 	observed, _ := parseTimestamp(req.ObservedAt, true)
 	if currentObserved != "" {
 		previous, parseErr := parseTimestamp(currentObserved, true)
 		if parseErr != nil {
-			return 0, core.Fail("storage_unavailable", "The stored review observation timestamp is invalid.", http.StatusInternalServerError)
+			return 0, false, false, core.Fail("storage_unavailable", "The stored review observation timestamp is invalid.", http.StatusInternalServerError)
 		}
 		if observed.Before(previous) {
-			return 0, core.Fail("stale_observation", "The observation is older than the current project snapshot.", http.StatusConflict)
+			return 0, false, false, core.Fail("stale_observation", "The observation is older than the current project snapshot.", http.StatusConflict)
 		}
 	}
-	previousPulls, previouslyRetired, err := queueNumbersForSnapshot(ctx, tx, projectID, currentSnapshot)
-	if err != nil {
-		return 0, err
-	}
-	if err := validateRetirements(previousPulls, previouslyRetired, req.Queue, req.Retired); err != nil {
-		return 0, err
+	unchanged := matchesAdjacentDeliveryPayload(req, currentRevision, currentObserved, currentSource, currentDigest)
+	stable := false
+	if !unchanged {
+		previousPulls, previouslyRetired, retiredOrder, positionsMatch, err := queueNumbersForSnapshot(ctx, tx, projectID, currentSnapshot)
+		if err != nil {
+			return 0, false, false, err
+		}
+		if err := validateRetirements(previousPulls, previouslyRetired, req.Queue, req.Retired); err != nil {
+			return 0, false, false, err
+		}
+		stable = positionsMatch && len(previousPulls) == len(req.Queue) && len(retiredOrder) == len(req.Retired)
+		if stable {
+			for i, n := range previousPulls {
+				if req.Queue[i].Number != n {
+					stable = false
+					break
+				}
+			}
+		}
+		if stable {
+			for i, n := range retiredOrder {
+				if req.Retired[i].Number != n {
+					stable = false
+					break
+				}
+			}
+		}
+
 	}
 	reads := newHistoryReads(tx)
 	defer reads.close()
-	if err := validateFinalizedCounts(ctx, reads, projectID, req.Source, req.Queue); err != nil {
-		return 0, err
+	if req.Source == externalHostedSource {
+		return 0, false, false, transferNativeConflict()
 	}
-	return currentRevision, nil
+	pending, err := PendingExternalHosted(ctx, reads, projectID, repositoryID, 0, 1)
+	if err != nil {
+		return 0, false, false, err
+	}
+	if len(pending) != 0 {
+		return 0, false, false, core.Fail("external_hosted_pending", "Settle the pending manual Hosted results before replacing the review history snapshot.", http.StatusConflict)
+	}
+	if err := guardSubagentImport(ctx, reads, projectID, req.Source, req.Queue); err != nil {
+		return 0, false, false, err
+	}
+	if req.Source == nativeSource {
+		if err := guardNativeOperationalProofReplacement(ctx, reads, projectID, req.Queue); err != nil {
+			return 0, false, false, err
+		}
+	}
+	if err := validateFinalizedCounts(ctx, reads, projectID, req.Source, req.Queue); err != nil {
+		return 0, false, false, err
+	}
+	return currentRevision, unchanged, stable, nil
+}
+
+// The immediately preceding snapshot's ordinary request digest is a proof of
+// the identical Delivery payload, not a caller-supplied unchanged flag. A
+// different queue, retirement, producer, or intervening publication falls back
+// to the normal membership/admission path. Replay and native/provider guards
+// still run outside this optimization.
+func matchesAdjacentDeliveryPayload(req ObservationRequest, revision int64, observed, source, digest string) bool {
+	if revision <= 0 || observed == "" || req.Source != source || source == nativeSource || source == externalHostedSource || len(digest) != 64 {
+		return false
+	}
+	prev := revision - 1
+	req.ExpectedRevision = &prev
+	req.ObservedAt = observed
+	encoded, err := json.Marshal(req)
+	if err != nil {
+		return false
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:]) == digest
 }
 
 // Queue edits retain retired parents for detail/history. Full replacement only
 // requires reasons for newly hidden visible entries, while current retirement
 // markers remain valid explicit targets even after their parent was omitted.
-func queueNumbersForSnapshot(ctx context.Context, tx *sql.Tx, projectID, snapshotID string) ([]int64, map[int64]bool, error) {
+func queueNumbersForSnapshot(ctx context.Context, tx *sql.Tx, projectID, snapshotID string) ([]int64, map[int64]bool, []int64, bool, error) {
 	retired := make(map[int64]bool)
 	if snapshotID == "" {
-		return []int64{}, retired, nil
+		return []int64{}, retired, nil, true, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT number,0 FROM review_pulls WHERE project_id=? AND snapshot_id=?
- UNION ALL SELECT number,1 FROM review_retired_pulls WHERE project_id=? AND snapshot_id=?`, projectID, snapshotID, projectID, snapshotID)
+	rows, err := tx.QueryContext(ctx, `SELECT number,0,position FROM review_pulls WHERE project_id=? AND snapshot_id=? AND delivery_selected=1
+ UNION ALL SELECT number,1,position FROM review_retired_pulls WHERE project_id=? AND snapshot_id=? ORDER BY 2,3`, projectID, snapshotID, projectID, snapshotID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, false, err
 	}
 	defer rows.Close()
 	out := make([]int64, 0)
+	var retiredOrder []int64
+	dense := true
 	for rows.Next() {
-		var number int64
+		var number, position int64
 		var isRetired bool
-		if err := rows.Scan(&number, &isRetired); err != nil {
-			return nil, nil, err
+		if err := rows.Scan(&number, &isRetired, &position); err != nil {
+			return nil, nil, nil, false, err
 		}
 		if isRetired {
+			dense = dense && position == int64(len(retiredOrder))
+			retiredOrder = append(retiredOrder, number)
 			retired[number] = true
 		} else {
+			dense = dense && position == int64(len(out))
 			out = append(out, number)
 		}
 	}
-	return out, retired, rows.Err()
+	return out, retired, retiredOrder, dense, rows.Err()
 }
 
 func validateRetirements(previous []int64, previouslyRetired map[int64]bool, queue []PullInput, retired []RetiredPull) error {
@@ -508,16 +588,22 @@ func validateFinalizedFindings(ctx context.Context, q HistoryQuery, projectID st
 	for _, finding := range current {
 		currentByID[finding.SourceFindingID] = finding
 	}
-	rows, err := q.QueryContext(ctx, `SELECT source_finding_id,title,detail FROM review_finding_versions
-		WHERE project_id=? AND run_version_revision=? AND pull_number=? AND run_id=?`, projectID, version, pullNumber, runID)
+	rows, err := q.QueryContext(ctx, `SELECT f.source_finding_id,t.title,t.detail,f.operational_proof_json <> 'null' FROM review_finding_versions f`+historyFindingTextJoin+`
+		WHERE f.project_id=? AND f.run_version_revision=? AND f.pull_number=? AND f.run_id=?`, projectID, version, pullNumber, runID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, title, detail string
-		if err := rows.Scan(&id, &title, &detail); err != nil {
+		var nativeProof bool
+		if err := rows.Scan(&id, &title, &detail, &nativeProof); err != nil {
 			return err
+		}
+		// Imported observations cannot author native proof or replace a
+		// finalized copy by silently dropping its retained proof.
+		if nativeProof {
+			return transferNativeConflict()
 		}
 		finding, exists := currentByID[id]
 		if !exists || finding.Title != title || finding.Detail != detail {
@@ -530,7 +616,7 @@ func validateFinalizedFindings(ctx context.Context, q HistoryQuery, projectID st
 func summarizeRun(projectID, source string, pullNumber int64, run RunInput) RunSummary {
 	fixed := int64(0)
 	for _, finding := range run.Findings {
-		if finding.FixSHA != "" {
+		if finding.FixSHA != "" || finding.OperationalProof != nil {
 			fixed++
 		}
 	}
@@ -576,7 +662,7 @@ var findingRouteID = regexp.MustCompile(`^review_route_[0-9a-f]{32}$`)
 var findingRouteActor = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 func validFindingRoute(route *FindingRoute, sourcePull int64, native bool) bool {
-	if route == nil || !findingRouteID.MatchString(route.ID) || route.TargetPullNumber < 1 || route.TargetPullNumber > 2147483647 || sourcePull > 0 && route.TargetPullNumber == sourcePull || route.Revision < 1 || !oneOf(route.State, "active", "superseded") || native && route.State != "active" || !oneOf(route.Disposition, "unadjudicated", "accepted", "rejected") || !nativeAdjudicationText(route.Reason, 2048, false) || !nativeAdjudicationText(route.Actor, 128, false) || !nativeAdjudicationText(route.ProofNote, 2048, false) {
+	if route == nil || !findingRouteID.MatchString(route.ID) || route.TargetPullNumber < 0 || route.TargetPullNumber > 2147483647 || sourcePull > 0 && route.TargetPullNumber == sourcePull || route.Revision < 1 || !oneOf(route.State, "active", "superseded") || native && route.State != "active" || !oneOf(route.Disposition, "unadjudicated", "accepted", "rejected") || !nativeAdjudicationText(route.Reason, 2048, false) || !nativeAdjudicationText(route.Actor, 128, false) || !nativeAdjudicationText(route.ProofNote, 2048, false) {
 		return false
 	}
 	if route.Disposition == "unadjudicated" {
