@@ -12,6 +12,8 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
+const importApplyEnvelopeBytes = len(`{"document":,"preview_sha256":""}`) + 64
+
 func registerImport(mux apiroutes.Registrar, store *core.Store) {
 	base := "/api/v1/projects/{project_id}/map"
 	apiroutes.Private(mux).HandleFunc("POST "+base+"/import/preview", previewPreparedImport(store))
@@ -93,7 +95,10 @@ func applyImportHTTP(store *core.Store) http.HandlerFunc {
 			return
 		}
 		var req ImportApplyRequest
-		if err := core.ReadJSON(w, r, &req); err != nil {
+		// A compact preview omits the normalized document. Allow wrapping
+		// the original preview bytes; normalization still enforces the same
+		// canonical apply-envelope ceiling before any new write.
+		if err := core.ReadJSONLimit(w, r, &req, int64(MaxImportBytes+importApplyEnvelopeBytes)); err != nil {
 			core.WriteError(w, err)
 			return
 		}

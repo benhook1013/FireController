@@ -774,6 +774,27 @@ var preSectionMigrations = [][]string{{
  FOREIGN KEY(project_id,source_key,source_revision) REFERENCES project_map_import_history(project_id,source_key,revision)
  );`}}
 
+func TestMapSectionMigrationCopiesRetainedColumnsByName(t *testing.T) {
+	f := setupWithMapSchema(t, func(ctx context.Context, s *core.Store) error {
+		first := append([]string(nil), preSectionMigrations[0]...)
+		first[0] = strings.Replace(first[0], " title TEXT NOT NULL,\n state TEXT NOT NULL,", " state TEXT NOT NULL,\n title TEXT NOT NULL,", 1)
+		return s.EnsureSchema(ctx, "project_map", first, preSectionMigrations[1])
+	})
+	entry := workstream()
+	entry.Title, entry.State = "Planning", "active"
+	created := f.create("pre-section-named-columns", entry)
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	w := f.call("GET", f.base()+"/"+created.ID, f.reader, "", nil)
+	expect(t, w, 200)
+	var current projectmap.Entry
+	decode(t, w, &current)
+	if current.Title != entry.Title || current.State != entry.State {
+		t.Fatalf("rebuild changed semantic column values: %q, %q", current.Title, current.State)
+	}
+}
+
 func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	f := setupWithMapSchema(t, func(ctx context.Context, s *core.Store) error {
 		return s.EnsureSchema(ctx, "project_map", preSectionMigrations...)

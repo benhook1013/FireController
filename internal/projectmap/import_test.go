@@ -131,6 +131,30 @@ func (f *fixture) importSchemaState(t *testing.T) map[string]string {
 	return result
 }
 
+func TestMapImportCompactPreviewAtOriginalBodyLimitRemainsApplicable(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The original bytes fill the preview request; the normalized title
+	// remains small, and the compact response does not echo its document.
+	doc.Entries[0].Entry.Title = strings.Repeat(" ", projectmap.MaxImportBytes-len(raw)) + doc.Entries[0].Entry.Title
+	raw, err = json.Marshal(doc)
+	if err != nil || len(raw) != projectmap.MaxImportBytes {
+		t.Fatalf("fixture preview body has %d bytes: %v", len(raw), err)
+	}
+	w := f.raw("POST", f.importPath()+"/preview?compact=true", f.admin, "", raw)
+	expect(t, w, 200)
+	var preview projectmap.ImportPreview
+	decode(t, w, &preview)
+	if !preview.Ready || preview.PreviewSHA256 == "" {
+		t.Fatal("compact preview is not ready")
+	}
+	expect(t, f.call("POST", f.importPath(), f.admin, "compact-original-limit", projectmap.ImportApplyRequest{Document: doc, PreviewSHA256: preview.PreviewSHA256}), 200)
+}
+
 func TestMapImportCompactPreviewBindsOriginalInputWithoutEcho(t *testing.T) {
 	f := setup(t)
 	doc := importDocument()
@@ -403,7 +427,7 @@ func TestMapImportApplyRechecksConflictsAndRollsBackAllWrites(t *testing.T) {
 	added.ExpectedRevision = 0
 	changed.Entries = append(changed.Entries, added)
 	preview = f.previewImport(changed)
-	for _, table := range []string{"project_map_import_history", "project_map_import_approvals"} {
+	for _, table := range []string{"project_map_import_history", "project_map_import_approvals", "project_map_import_source_proofs"} {
 		if _, err := f.store.DB().Exec("CREATE TRIGGER fail_import_write BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(ABORT,'synthetic import failure'); END"); err != nil {
 			t.Fatal(err)
 		}
@@ -698,5 +722,14 @@ func TestLegacyMapImportReplayBindsPreviewAndCannotStartWrite(t *testing.T) {
 	expect(t, f.call("POST", f.importPath(), f.admin, "pre-precision-apply", retry), 409)
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("lookup-only path changed application state")
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE receipts SET response_json=? WHERE operation='map.import.apply' AND key='pre-precision-apply'`, strings.Replace(predecessorReceipt, "selected-history", "different-source", 1)); err != nil {
+		t.Fatal(err)
+	}
+	retry.PreviewSHA256 = originalFingerprint
+	damaged := f.importState()
+	expect(t, f.call("POST", f.importPath(), f.admin, "pre-precision-apply", retry), 503)
+	if !reflect.DeepEqual(damaged, f.importState()) {
+		t.Fatal("invalid legacy receipt changed retained state")
 	}
 }

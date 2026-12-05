@@ -527,11 +527,12 @@ func (h *handler) transition(w http.ResponseWriter, r *http.Request, ack bool) {
 			return nil, core.Fail("forbidden", "Only the message recipient can change receipt state.", http.StatusForbidden)
 		}
 		var seen, acknowledged bool
-		var revision int64
-		if err := tx.QueryRowContext(ctx, "SELECT seen,acknowledged,revision FROM inbox_recipient_state WHERE project_id=? AND message_id=? AND worker_id=?", scope.ProjectID, id, recipientWorker).Scan(&seen, &acknowledged, &revision); err != nil {
+		var storedRevision sql.NullInt64
+		if err := tx.QueryRowContext(ctx, "SELECT seen,acknowledged,CASE WHEN typeof(revision)='integer' THEN revision END FROM inbox_recipient_state WHERE project_id=? AND message_id=? AND worker_id=?", scope.ProjectID, id, recipientWorker).Scan(&seen, &acknowledged, &storedRevision); err != nil {
 			return nil, err
 		}
-		if !validReceiptRevision(seen, acknowledged, revision) {
+		revision := storedRevision.Int64
+		if !storedRevision.Valid || !validReceiptRevision(origin, seen, acknowledged, revision) {
 			return nil, core.Fail("storage_unavailable", "Stored message receipt is unavailable.", 500)
 		}
 
@@ -672,7 +673,10 @@ type messageDelivery struct {
 	Acknowledged      bool   `json:"acknowledged"`
 }
 
-func validReceiptRevision(seen, acknowledged bool, revision int64) bool {
+func validReceiptRevision(origin string, seen, acknowledged bool, revision int64) bool {
+	if origin == "controller" && seen && revision == 1 {
+		return false
+	}
 	return revision >= 1 && revision <= 3 && (seen || revision == 1) &&
 		(!acknowledged || seen) && (acknowledged || revision <= 2)
 }
@@ -698,7 +702,7 @@ func (h *handler) readDelivery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	value.OriginKind = wireOrigin(value.OriginKind)
-	if !seen.Valid || !acknowledged.Valid || !revision.Valid || !validReceiptRevision(seen.Bool, acknowledged.Bool, revision.Int64) || !cleanID(value.ID) || !utf8.ValidString(value.ID) || !validMessageOrigin(value.OriginKind, value.SenderWorkerID) || !cleanID(value.RecipientWorkerID) || !utf8.ValidString(value.RecipientWorkerID) {
+	if !seen.Valid || !acknowledged.Valid || !revision.Valid || !validReceiptRevision(value.OriginKind, seen.Bool, acknowledged.Bool, revision.Int64) || !cleanID(value.ID) || !utf8.ValidString(value.ID) || !validMessageOrigin(value.OriginKind, value.SenderWorkerID) || !cleanID(value.RecipientWorkerID) || !utf8.ValidString(value.RecipientWorkerID) {
 		core.WriteError(w, core.Fail("storage_unavailable", "Stored message delivery is unavailable.", http.StatusInternalServerError))
 		return
 	}

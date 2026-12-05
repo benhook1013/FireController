@@ -12,6 +12,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/jobs"
 )
 
 func TestInboxSnapshotPreservesLiteralDefaults(t *testing.T) {
@@ -341,10 +342,14 @@ func TestInboxSnapshotRequiresRetainedHandlingReceipts(t *testing.T) {
 				// receipt trigger updates the outbox cache, so only history
 				// still distinguishes the regressed snapshot.
 				seen := 0
+				revision := 1
 				if action == "ack" {
 					seen = 1
+					// Keep the same native event revision, so the lost
+					// acknowledgement flag itself is what fails inspection.
+					revision = 2
 				}
-				result, err := db.ExecContext(t.Context(), `UPDATE inbox_recipient_state SET seen=?, acknowledged=0, revision=1 WHERE project_id=? AND message_id=? AND worker_id=?`, seen, f.a, id, f.recipient)
+				result, err := db.ExecContext(t.Context(), `UPDATE inbox_recipient_state SET seen=?, acknowledged=0, revision=? WHERE project_id=? AND message_id=? AND worker_id=?`, seen, revision, f.a, id, f.recipient)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -411,6 +416,48 @@ func TestInboxSnapshotRequiresSenderlessControllerHandling(t *testing.T) {
 
 			}
 		})
+	}
+}
+
+func TestControllerHandlingRequiresReachableReceiptAndEventRevisions(t *testing.T) {
+	f := setup(t)
+	id := controllerNotice(t, f, "valid-handling-revision", f.recipient, "Fixture")
+	path := f.path(f.a, "messages/"+id)
+	decode(t, f.request(http.MethodPost, path+"/ack", f.clientA, f.recipient, "valid-direct-ack", map[string]any{}), http.StatusOK, nil)
+	db := f.store.DB()
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("valid direct acknowledgement:", err)
+	}
+	if _, err := db.Exec(`UPDATE inbox_recipient_state SET revision=1 WHERE project_id=? AND message_id=?`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
+	errorCode(t, controllerRead(t, f, path+"/delivery", true), http.StatusInternalServerError, "storage_unavailable")
+	errorCode(t, f.request(http.MethodPost, path+"/ack", f.clientA, f.recipient, "fresh-ack-of-damaged-state", map[string]any{}), http.StatusInternalServerError, "storage_unavailable")
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted a handled initial receipt")
+	}
+	if _, err := db.Exec(`UPDATE inbox_recipient_state SET revision=2 WHERE project_id=? AND message_id=?`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE events SET revision=1 WHERE project_id=? AND resource_id=? AND event_type='message.acknowledged'`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted an acknowledgement at the initial revision")
+	}
+	if _, err := db.Exec(`UPDATE events SET revision=2 WHERE project_id=? AND resource_id=? AND event_type='message.acknowledged'`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("restored canonical acknowledgement:", err)
+	}
+	if _, err := db.Exec(`INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
+		SELECT project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events
+		WHERE project_id=? AND resource_id=? AND event_type='message.acknowledged'`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted duplicate replayable acknowledgement history")
 	}
 }
 
@@ -713,16 +760,18 @@ func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) 
 		t.Fatal(err)
 	}
 	const event = "job.assigned"
-	res, err := db.Exec(`INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
-		VALUES(?,?,'job_fixture',1,'principal_fixture',?,'2026-01-01T00:00:00Z')`, f.a, event, string(payload))
-	if err != nil {
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
+	jobs.Register(f.mux, f.store)
+	var job struct{ ID string }
+	decode(t, f.request(http.MethodPost, f.path(f.a, "jobs"), f.admin, "", "assignment-history-fixture", map[string]any{"title": "Fixture", "worker_id": f.recipient}), http.StatusCreated, &job)
+	decode(t, f.request(http.MethodPatch, f.path(f.a, "jobs/"+job.ID), f.admin, "", "assignment-history-transfer", map[string]any{"expected_revision": 1, "worker_id": f.sender}), http.StatusOK, nil)
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
-		t.Fatal("valid assignment metadata should not block snapshots:", err)
+		t.Fatal("valid first assignment still applies after the transfer:", err)
 	}
-	seq, err := res.LastInsertId()
-	if err != nil {
+	var seq int64
+	if err := db.QueryRow(`SELECT sequence FROM events WHERE project_id=? AND event_type=? AND resource_id=? AND revision=1`, f.a, event, job.ID).Scan(&seq); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE events SET payload_json=json_set(payload_json,'$.recipient_worker_id',1) WHERE sequence=?`, seq); err != nil {
@@ -744,6 +793,8 @@ func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) 
 		{"fractional revision", string(payload), 1.5},
 		{"missing exact recipient key", `{"Recipient_Worker_ID":` + string(mustAssignmentRecipient(t, f.recipient)) + `}`, 1},
 		{"unexpected origin marker", `{"recipient_worker_id":` + string(mustAssignmentRecipient(t, f.recipient)) + `,"origin_kind":null}`, 1},
+		{"nonnative sender", `{"recipient_worker_id":` + string(mustAssignmentRecipient(t, f.recipient)) + `,"sender_worker_id":1}`, 1},
+		{"recipient from a later job revision", `{"recipient_worker_id":` + string(mustAssignmentRecipient(t, f.sender)) + `}`, 1},
 	} {
 		if _, err := db.Exec(`UPDATE events SET revision=?,payload_json=? WHERE sequence=?`, fixture.revision, fixture.payload, seq); err != nil {
 			t.Fatal(err)

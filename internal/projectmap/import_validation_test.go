@@ -487,9 +487,21 @@ func TestMapImportHistoryRejectsGapsAcrossPages(t *testing.T) {
 
 			// The source pointer and its newest history row remain intact.
 			// This fixture simulates retained storage loss, not a normal write.
-			if result, err := f.store.DB().ExecContext(t.Context(), `DELETE FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?`, f.project, doc.Source.Key, missing); err != nil {
+			conn, err := f.store.DB().Conn(t.Context())
+			if err != nil {
 				t.Fatal(err)
-			} else if n, err := result.RowsAffected(); err != nil || n != 1 {
+			}
+			if _, err := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=OFF`); err != nil {
+				conn.Close()
+				t.Fatal(err)
+			}
+			result, deleteErr := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?`, f.project, doc.Source.Key, missing)
+			_, restoreErr := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=ON`)
+			closeErr := conn.Close()
+			if deleteErr != nil || restoreErr != nil || closeErr != nil {
+				t.Fatal("damage fixture and restore foreign-key enforcement", deleteErr, restoreErr, closeErr)
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
 				t.Fatal(n, err)
 			}
 			before := f.importState()
@@ -508,10 +520,11 @@ func TestMapImportHistoryRejectsGapsAcrossPages(t *testing.T) {
 				expectUnavailable(firstPage)
 			}
 			expectUnavailable(continuation)
-			// An explicit retained revision remains usable and a missing
-			// explicit revision retains its ordinary scoped 404.
+			// Existing retained revisions remain individually readable, but
+			// missing issued revisions differ from unissued revisions.
 			expect(t, f.call("GET", path+"/3", f.admin, "", nil), 200)
-			expect(t, f.call("GET", fmt.Sprintf("%s/%d", path, missing), f.admin, "", nil), 404)
+			expectUnavailable(fmt.Sprintf("%s/%d", path, missing))
+			expect(t, f.call("GET", path+"/4", f.admin, "", nil), 404)
 			if !reflect.DeepEqual(before, f.importState()) {
 				t.Fatal("history reads changed durable state")
 			}

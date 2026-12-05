@@ -49,6 +49,14 @@ CREATE TABLE IF NOT EXISTS inbox_recipient_state (
 
 const rootCountIndexSQL = `CREATE INDEX inbox_conversation_roots ON inbox_messages(project_id,conversation_id) WHERE reply_to_message_id IS NULL`
 
+func validateRootCountIndex(ctx context.Context, q queryer) error {
+	var ddl string
+	if err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_conversation_roots' AND tbl_name='inbox_messages'`).Scan(&ddl); err != nil || inboxDefinition(ddl) != inboxDefinition(rootCountIndexSQL) {
+		return core.Fail("schema_invalid", "Inbox conversation root index is unavailable.", 500)
+	}
+	return nil
+}
+
 const recipientWorkerPageIndexSQL = `CREATE INDEX inbox_recipient_worker_page ON inbox_messages(project_id,recipient_worker_id,sequence) WHERE origin_kind='worker'`
 
 func validateRecipientWorkerPageIndex(ctx context.Context, q queryer) error {
@@ -186,6 +194,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL,
 	}, {rootCountIndexSQL}, {recipientWorkerPageIndexSQL}, recipientFilterIndexSQL()}, func(ctx context.Context, conn *sql.Conn, version int) error {
 		rebuilt = version < 2
+		if version >= 5 {
+			if err := validateRootCountIndex(ctx, conn); err != nil {
+				return err
+			}
+		}
 		if version >= 6 {
 			if err := validateRecipientWorkerPageIndex(ctx, conn); err != nil {
 				return err

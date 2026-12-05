@@ -387,12 +387,18 @@ func TestWorkerListRetainsStableLegacyPagesWhenAppearanceIsUnavailable(t *testin
 	project := f.project(t, "owner/one")
 	ids := []string{f.worker(t, project, "one"), f.worker(t, project, "two")}
 	slices.Sort(ids)
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE workers SET name=CASE WHEN id=? THEN 'Zulu' ELSE 'Alpha' END WHERE project_id=?`, ids[0], project); err != nil {
+		t.Fatal(err)
+	}
 	if err := presentation.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
 	path := "/api/v1/projects/" + project + "/workers?limit=1"
 	display := require(t, request(f.handler, "GET", path, f.admin, "", "", ""), 200)
-	if _, err := f.store.DB().ExecContext(t.Context(), `INSERT INTO project_presentations(project_id,revision,state_json) VALUES(?,1,'{}')`, project); err != nil {
+	if item := display["items"].([]any)[0].(map[string]any); item["id"] != ids[1] {
+		t.Fatalf("fixture did not put display order opposite to legacy order: %v", display)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `INSERT INTO project_presentations(project_id,revision,state_json) VALUES(?,1,?)`, project, strings.Repeat(" ", 256<<10)); err != nil {
 		t.Fatal(err)
 	}
 	require(t, request(f.handler, "GET", path+"&cursor="+display["cursor"].(string), f.admin, "", "", ""), 503)
@@ -1047,6 +1053,10 @@ func TestAssignmentSelectionAcrossMessageEventTransports(t *testing.T) {
 			request(path, selection, http.StatusBadRequest).Body.Close()
 		}
 	}
+	cursor = projectStreamCursor(t, f, project, recipient, eventClientToken)
+	projectFeed := request("project-events/stream", "", http.StatusOK)
+	readProjectStreamPage(t, bufio.NewReader(projectFeed.Body))
+	projectFeed.Body.Close()
 	request("project-events/stream", "&include_assignments=true", http.StatusBadRequest).Body.Close()
 }
 

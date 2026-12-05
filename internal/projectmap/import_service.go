@@ -84,6 +84,17 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 		if revision == 0 {
 			return ImportRecord{}, missingImportSource(ctx, tx, project, source)
 		}
+		var head int64
+		lookupErr := tx.QueryRowContext(ctx, `SELECT revision FROM project_map_import_sources WHERE project_id=? AND source_key=?`, project, source).Scan(&head)
+		if errors.Is(lookupErr, sql.ErrNoRows) {
+			return ImportRecord{}, missingImportSource(ctx, tx, project, source)
+		}
+		if lookupErr != nil {
+			return ImportRecord{}, lookupErr
+		}
+		if revision <= head {
+			return ImportRecord{}, unavailable()
+		}
 		return ImportRecord{}, notFound()
 	}
 	if err != nil {
@@ -146,7 +157,7 @@ func existingImportRecord(ctx context.Context, tx *sql.Tx, project, source strin
 
 type retainedImportCapture struct {
 	mapping  ImportMapping
-	editable *Editable // nil for the separate check of the first source mapping.
+	editable Editable
 }
 
 // Verify each requested capture against the canonical source record. Group by
@@ -200,12 +211,10 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 			strictjson.Decode([]byte(rawMapping.String), &approvedMapping) != nil || approvedMapping != captured.mapping {
 			return unavailable()
 		}
-		if captured.editable != nil {
-			var approved Editable
-			if strictjson.Decode([]byte(rawEditable.String), &approved) != nil ||
-				validateEditable(approved) != nil || !equalEditable(approved, *captured.editable) {
-				return unavailable()
-			}
+		var approved Editable
+		if strictjson.Decode([]byte(rawEditable.String), &approved) != nil ||
+			validateEditable(approved) != nil || !equalEditable(approved, captured.editable) {
+			return unavailable()
 		}
 		seen[key] = true
 	}
@@ -243,7 +252,7 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		return nil
 	}
 	captures := make(map[int64]map[string]retainedImportCapture)
-	rememberCapture := func(m ImportMapping, item *Editable) {
+	rememberCapture := func(m ImportMapping, item Editable) {
 		group := captures[m.SourceRevision]
 		if group == nil {
 			group = make(map[string]retainedImportCapture)
@@ -344,10 +353,13 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 				return nil, 0, unavailable()
 			}
 			if firstRevision != m.SourceRevision {
-				rememberCapture(first, nil)
+				initial, err := readCapturedEntryRevision(ctx, tx, project, m.EntryID, 1)
+				if err != nil {
+					return nil, 0, mappedEntryError(err)
+				}
+				rememberCapture(first, editable(initial.State))
 			}
-			content := editable(captured.State)
-			rememberCapture(m, &content)
+			rememberCapture(m, editable(captured.State))
 			p.EntryID = current.ID
 			p.CurrentRevision = current.Revision
 			// The exception is bound to the complete latest approved document
@@ -408,9 +420,6 @@ func importMutation(store *core.Store, scope core.Scope, key, previewSHA string,
 		if err != nil {
 			return err
 		}
-		if old == previewSHA {
-			return nil
-		}
 		// Also accept the bounded v2 binding for document-only receipts. An
 		// actual write used its preceding revision; an unchanged receipt
 		// could be produced by that preview or one from the receipt revision.
@@ -423,6 +432,9 @@ func importMutation(store *core.Store, scope core.Scope, key, previewSHA string,
 			revisions = append(revisions, receipt.Revision)
 		} else if receipt.Outcome != "imported" {
 			return unavailable()
+		}
+		if old == previewSHA {
+			return nil
 		}
 		for _, revision := range revisions {
 			digest, err := importFingerprint(store.InstanceID(), scope, doc, revision)
@@ -438,6 +450,9 @@ func importMutation(store *core.Store, scope core.Scope, key, previewSHA string,
 }
 func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scope, key, previewSHA string, doc ImportDocument) (json.RawMessage, error) {
 	return store.Mutate(ctx, scope, importMutation(store, scope, key, previewSHA, doc), func(ctx context.Context, tx *sql.Tx) (any, error) {
+		if err := core.CheckActiveWorker(ctx, tx, scope.ProjectID, scope.WorkerID); err != nil {
+			return nil, err
+		}
 		current, exists, err := existingImportRecord(ctx, tx, scope.ProjectID, doc.Source.Key)
 		if err != nil {
 			return nil, err

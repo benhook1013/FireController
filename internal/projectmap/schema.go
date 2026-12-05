@@ -142,10 +142,16 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 // temporary tables before dropping the FK children, then rebuild with FKs on.
 // EnsureSchema executes this entire group under one exclusive transaction.
 func sectionMigration(versionOne []string) []string {
-	tables := []string{"project_map_entries", "project_map_entry_history", "job_workstreams", "job_workstream_history", "project_map_import_items"}
+	tables := []struct{ name, columns string }{
+		{"project_map_entries", "project_id,id,kind,title,state,archived,revision,state_json"},
+		{"project_map_entry_history", "project_id,entry_id,revision,actor_id,state_json,created_at"},
+		{"job_workstreams", "project_id,job_id,revision,workstream_id,workstream_title"},
+		{"job_workstream_history", "project_id,job_id,revision,workstream_id,workstream_title,actor_id,job_revision,created_at"},
+		{"project_map_import_items", "project_id,source_key,item_key,entry_id,entry_revision,source_revision"},
+	}
 	statements := make([]string, 0, 32)
 	for _, table := range tables {
-		statements = append(statements, "CREATE TEMP TABLE section_copy_"+table+" AS SELECT * FROM "+table)
+		statements = append(statements, "CREATE TEMP TABLE section_copy_"+table.name+" AS SELECT "+table.columns+" FROM "+table.name)
 	}
 	for _, table := range []string{"project_map_import_items", "job_workstream_history", "job_workstreams", "project_map_entry_history", "project_map_entries"} {
 		statements = append(statements, "DROP TABLE "+table)
@@ -158,7 +164,7 @@ func sectionMigration(versionOne []string) []string {
 	}
 	statements = append(statements, mapImportItemsVersionTwoDDL)
 	for _, table := range tables {
-		statements = append(statements, "INSERT INTO "+table+" SELECT * FROM section_copy_"+table, "DROP TABLE section_copy_"+table)
+		statements = append(statements, "INSERT INTO "+table.name+"("+table.columns+") SELECT "+table.columns+" FROM section_copy_"+table.name, "DROP TABLE section_copy_"+table.name)
 	}
 	// The final v8 index is built once, after all intermediate migrations.
 	return statements
