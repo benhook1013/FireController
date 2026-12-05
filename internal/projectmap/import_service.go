@@ -171,12 +171,15 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 	return record, nil
 }
 
-// A retained proof beyond the live head is evidence of lost history, even
-// if the current row and the remaining history otherwise agree.
+// A proof or approval beyond the live head is evidence of lost history,
+// even if the current row and the remaining source history otherwise agree.
 func requireImportProofHead(ctx context.Context, q importIdentityReader, project, source string, revision int64) error {
 	var newer bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_source_proofs
-		WHERE project_id=? AND source_key=? AND revision>?)`, project, source, revision).Scan(&newer)
+	err := q.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM project_map_import_source_proofs
+			WHERE project_id=?1 AND source_key=?2 AND revision>?3)
+		OR EXISTS(SELECT 1 FROM project_map_import_approval_history INDEXED BY project_map_approval_source_revision
+			WHERE project_id=?1 AND source_key=?2 AND source_revision>?3)`, project, source, revision).Scan(&newer)
 	if err != nil {
 		return err
 	}
@@ -229,6 +232,24 @@ type retainedImportCapture struct {
 	mapping  ImportMapping
 	editable Editable
 	actor    string
+}
+
+// A captured edit, manual or imported, must extend the preceding durable
+// revision. Validate the actual entry transition without inferring its writer
+// from a later import that merely recaptured it.
+func verifyCapturedEntryPredecessor(ctx context.Context, q importIdentityReader, project string, mapping ImportMapping, current Editable) error {
+	if mapping.EntryRevision == 1 {
+		return nil
+	}
+	prior, err := readCapturedEntryRevision(ctx, q, project, mapping.EntryID, mapping.EntryRevision-1)
+	if err != nil {
+		return mappedEntryError(err)
+	}
+	before := editable(prior.State)
+	if before.Kind != current.Kind || !retainsPhases(before, current) || equalEditable(before, current) {
+		return unavailable()
+	}
+	return nil
 }
 
 // Verify each requested capture against the canonical source record. Group by
@@ -285,11 +306,7 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 	}
 	defer rows.Close()
 	seen := make(map[string]bool, len(expected))
-	type priorCapture struct {
-		id, kind string
-		revision int64
-	}
-	var priorCaptures []priorCapture
+	var entriesToVerify []retainedImportCapture
 	proved := false
 	for rows.Next() {
 		var tag int
@@ -319,13 +336,14 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 			strictjson.Decode([]byte(rawMapping.String), &approvedMapping) != nil || approvedMapping != captured.mapping {
 			return unavailable()
 		}
-		// A guarded revision increment wrote this entry; a no-op capture
-		// can intentionally retain a revision authored by a different user.
-		if guard.Int64 > 0 && captured.mapping.EntryRevision-1 == guard.Int64 {
-			if captured.actor != actor.String {
-				return unavailable()
-			}
-			priorCaptures = append(priorCaptures, priorCapture{captured.mapping.EntryID, captured.editable.Kind, guard.Int64})
+		// A guarded increment wrote this entry. An unchanged capture can
+		// intentionally retain a revision authored by a different user.
+		if guard.Int64 > 0 && captured.mapping.EntryRevision-1 == guard.Int64 &&
+			captured.actor != actor.String {
+			return unavailable()
+		}
+		if captured.mapping.EntryRevision > 1 {
+			entriesToVerify = append(entriesToVerify, captured)
 		}
 		var approved Editable
 		if strictjson.Decode([]byte(rawEditable.String), &approved) != nil ||
@@ -343,15 +361,12 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	// Check actual increments only, after closing the bounded group cursor.
-	// A provenance-only capture does not claim to have written a predecessor.
-	for _, prior := range priorCaptures {
-		capture, err := readCapturedEntryRevision(ctx, tx, project, prior.id, prior.revision)
-		if err != nil {
-			return mappedEntryError(err)
-		}
-		if capture.State.Kind != prior.kind {
-			return unavailable()
+	// Check the preceding entry revision after closing the bounded group
+	// cursor. A later provenance-only capture must not stop this exact
+	// keyed verification of the entry edit it still refers to.
+	for _, captured := range entriesToVerify {
+		if err := verifyCapturedEntryPredecessor(ctx, tx, project, captured.mapping, captured.editable); err != nil {
+			return err
 		}
 	}
 	return nil
