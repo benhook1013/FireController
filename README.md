@@ -9,10 +9,6 @@ FireController is a self-hosted coordination service for AI-assisted software de
 
 Use it when several agents work across different chats and worktrees, or when one agent picks up a project over many sessions. Assignments, working context and open review findings stay with the project, ready for the next agent or session.
 
-## Branches
-
-`develop` is the main application branch. It holds the current app, it is what the live deployment runs, and it is the base for all new work: branch from `develop` and open pull requests against `develop`. `main` is the reviewed release line; `develop` reaches it in reviewed slices. GitHub shows `main` by default, so switch to `develop` to see the current code and docs. See [CONTRIBUTING.md](CONTRIBUTING.md).
-
 ## What it does for you
 
 - **See who is doing what.** One Delivery page shows each agent's current jobs, unassigned work and the review queue, so you don't have to open every agent's chat.
@@ -78,11 +74,13 @@ Run it on one computer, or on a server behind HTTPS; one installation serves sev
 
 It is written in Go with a React and TypeScript website, and stores its data in SQLite. It currently runs as a single service instance.
 
-## Status and contributing
+## Status
 
-FireController is in active development before its first stable release. It is already used for real project coordination and reviews, but interfaces and setup still change. The [delivery plan](docs/delivery.md) records what is built and checked.
+FireController is in active development before its first stable release. It is already used for real project coordination and reviews, but interfaces and setup still change. The [delivery plan](docs/delivery.md) records what is built and checked, and the [documentation index](docs/README.md) links every guide.
 
-Contributions and design feedback are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers running the web app locally, where the UI code and styles live, how to propose a change and how pull requests work. Feedback from real agent workflows is especially useful: confusing output, slow coordination, hard handoffs or recovery problems. Remove private data before sharing. AI contributors should read [AGENTS.md](AGENTS.md), and the [documentation index](docs/README.md) links everything else.
+## Contributing
+
+Contributions, design feedback and reports from real agent workflows are welcome. Work happens on `develop`, which GitHub does not show by default: branch from it and open pull requests against it. `main` is the reviewed release line. [CONTRIBUTING.md](CONTRIBUTING.md) covers running the web app locally, where the UI code lives and how pull requests work; AI contributors should also read [AGENTS.md](AGENTS.md).
 
 ## License
 
