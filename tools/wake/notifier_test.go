@@ -1,7 +1,15 @@
 package main
 
 import (
+	"bufio"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -76,5 +84,85 @@ func TestDeliverOnlyWakesChatsThisHelperOwns(t *testing.T) {
 		if err := deliver(t.Context(), config, tc.location, "wake"); !errors.Is(err, tc.want) {
 			t.Errorf("%s: err=%v, want %v", tc.name, err, tc.want)
 		}
+	}
+}
+
+// fakeAppServer serves the app-server control socket protocol: a WebSocket
+// over a Unix socket carrying JSON-RPC. It reports one loaded thread whose
+// latest turn has the given status, and records turn/steer calls.
+func fakeAppServer(t *testing.T, thread, turnStatus string) (string, *[]map[string]any) {
+	t.Helper()
+	socket := filepath.Join(t.TempDir(), "s.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	var steers []map[string]any
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reader := bufio.NewReader(conn)
+		request, err := http.ReadRequest(reader)
+		if err != nil {
+			return
+		}
+		accept := sha1.Sum([]byte(request.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", base64.StdEncoding.EncodeToString(accept[:]))
+		// The server side reuses the client framing; masking is legal to read.
+		rpc := &appServerRPC{conn: conn, reader: reader}
+		_ = rpc.write(map[string]any{"method": "remoteControl/status/changed", "params": map[string]any{}})
+		for {
+			data, err := rpc.read()
+			if err != nil {
+				return
+			}
+			var call struct {
+				ID     *int           `json:"id"`
+				Method string         `json:"method"`
+				Params map[string]any `json:"params"`
+			}
+			_ = json.Unmarshal(data, &call)
+			if call.ID == nil {
+				continue
+			}
+			var result any = map[string]any{}
+			switch call.Method {
+			case "thread/loaded/list":
+				result = map[string]any{"data": []string{thread}}
+			case "thread/turns/list":
+				result = map[string]any{"data": []map[string]any{{"id": "turn-1", "status": turnStatus}}}
+			case "turn/steer":
+				steers = append(steers, call.Params)
+				result = map[string]any{"turnId": "turn-1"}
+			}
+			_ = rpc.write(map[string]any{"id": *call.ID, "result": result})
+		}
+	}()
+	return socket, &steers
+}
+
+func TestSteerCodexOnlySteersARunningTurn(t *testing.T) {
+	socket, steers := fakeAppServer(t, "thread-1", "inProgress")
+	if err := steerCodex(t.Context(), socket, "thread-1", "wake"); err != nil {
+		t.Fatalf("busy chat: %v", err)
+	}
+	if len(*steers) != 1 || (*steers)[0]["expectedTurnId"] != "turn-1" {
+		t.Fatalf("steers = %v", *steers)
+	}
+
+	socket, steers = fakeAppServer(t, "thread-1", "completed")
+	if err := steerCodex(t.Context(), socket, "thread-1", "wake"); !errors.Is(err, errNotSteered) || len(*steers) != 0 {
+		t.Fatalf("idle chat: err=%v steers=%v", err, *steers)
+	}
+	socket, _ = fakeAppServer(t, "thread-1", "inProgress")
+	if err := steerCodex(t.Context(), socket, "thread-2", "wake"); !errors.Is(err, errNotSteered) {
+		t.Fatalf("chat held elsewhere: err=%v", err)
+	}
+	if err := steerCodex(t.Context(), filepath.Join(t.TempDir(), "none"), "thread-1", "wake"); !errors.Is(err, errNotSteered) {
+		t.Fatalf("no shared app-server: err=%v", err)
 	}
 }

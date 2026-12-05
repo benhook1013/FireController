@@ -68,16 +68,26 @@ func deliver(ctx context.Context, config *Config, location client.WakeLocation, 
 	return fmt.Errorf("%w: unknown location kind %q", errPermanent, location.Kind)
 }
 
-// deliverCodex queues the text on an existing Codex thread. Whichever Codex
-// process holds the thread (CLI, desktop app or IDE panel) runs it as a new
-// turn, after any running turn; a thread nobody has open runs it when opened.
-// codexQueueMu serializes the check-then-queue below, so two workers that
-// live in the same chat cannot both queue a wake at once.
+// deliverCodex steers a busy chat on the shared Codex app-server: the text
+// joins the running turn at its next step. Otherwise it queues the text on the
+// thread; whichever Codex process holds the thread (CLI, desktop app or IDE
+// panel) runs it as a new turn, after any running turn, and a thread nobody
+// has open runs it when opened. codexQueueMu serializes the check-then-queue
+// below, so two workers that live in the same chat cannot both queue a wake
+// at once.
 var codexQueueMu sync.Mutex
 
 func deliverCodex(ctx context.Context, thread, text string) error {
 	codexQueueMu.Lock()
 	defer codexQueueMu.Unlock()
+	err := steerCodex(ctx, codexControlSocket(), thread, text)
+	if err == nil {
+		log.Printf("codex: steered wake into the running turn of %s", thread)
+		return nil
+	}
+	if !errors.Is(err, errNotSteered) {
+		log.Printf("codex steer: %v", err)
+	}
 	if waiting, err := codexWakeWaiting(ctx, thread); err != nil {
 		log.Printf("codex queue check: %v", err)
 	} else if waiting {
