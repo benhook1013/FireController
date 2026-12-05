@@ -7,6 +7,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/ci.yml'
+DOCS_SKIPPED = ('linux', 'native-smoke', 'qualification', 'container', 'publish')
 STAND_IN = "needs.changes.outputs.develop_stand_in == 'true'"
 # Only the gate's lane switches for a develop pull request whose push run
 # stands in; it waits on that run instead of repeating it.
@@ -153,9 +154,10 @@ class DevelopmentRun:
     Failure/cancellation gate behavior is exercised by the real shell tests;
     lane rejection and asynchronous cancellation are outside this DAG model.
     """
-    def __init__(self, scheduler, jobs, run, website=False, publish=True, slow=None, stand_in=False):
+    def __init__(self, scheduler, jobs, run, website=False, publish=True, slow=None, stand_in=False, docs=False):
         self.scheduler, self.run = scheduler, run
-        self.jobs, self.website, self.publish = jobs, website, publish
+        self.jobs, self.website, self.publish = jobs, website, publish and not docs
+        self.docs = docs
         self.stand_in = stand_in
         self.slow = slow
         self.done = set()
@@ -170,12 +172,15 @@ class DevelopmentRun:
                 continue
             if self.stand_in and family not in ('changes', 'validate'):
                 continue
+            if self.docs and family in DOCS_SKIPPED:
+                continue
             if family in ('linux', 'native-smoke'):
                 if self.website:
                     continue
             elif family == 'validate':
                 required = {n for n, _, f in self.jobs if f not in ('validate', 'publish')
                             and not (self.website and f in ('linux', 'native-smoke'))
+                            and not (self.docs and f in DOCS_SKIPPED)
                             and not (self.stand_in and f != 'changes')}
                 if not required <= self.done:
                     continue
@@ -219,8 +224,8 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         self.assertFalse(scheduler.rejected)
         self.assertLessEqual(max(map(len, scheduler.snapshots)), 20)
         for run in runs:
-            expected = 2 if run.stand_in else 6 if run.website else 20
-            if not run.publish and not run.stand_in:
+            expected = 2 if run.stand_in else 3 if run.docs else 6 if run.website else 20
+            if not run.publish and not run.stand_in and not run.docs:
                 expected -= 1
             self.assertEqual(len(run.done), expected)
             intervals = {job.name: (start, end) for start, end, job in scheduler.intervals if job.run == run.run}
@@ -255,10 +260,13 @@ class DevelopmentSchedulingTests(unittest.TestCase):
                          'if [ "$behind" = 0 ]; then\n              echo develop_stand_in=true',
                          'echo develop_stand_in=false'):
             self.assertIn(fragment, selector)
-        for job in ('static', 'qualification', 'container'):
-            self.assertIn("    needs: [changes]\n    if: needs.changes.outputs.develop_stand_in != 'true'\n", jobs[job])
+        self.assertIn("    needs: [changes]\n    if: needs.changes.outputs.develop_stand_in != 'true'\n", jobs['static'])
+        for job in ('qualification', 'container'):
+            self.assertIn("    needs: [changes]\n    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'\n", jobs[job])
         for job in ('linux', 'native-smoke'):
-            self.assertIn("    if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'\n", jobs[job])
+            self.assertIn("    if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'\n", jobs[job])
+        self.assertIn("    needs: [changes, validate]\n", jobs['publish'])
+        self.assertIn("&& needs.changes.outputs.docs_only != 'true'\n", jobs['publish'])
         # The gate always runs and mirrors the push run's own validate result
         # for the exact head; it is never a skipped stand-in.
         gate = jobs['validate']
@@ -368,6 +376,13 @@ class DevelopmentSchedulingTests(unittest.TestCase):
         self.assertEqual(run.done, {'Select development checks', 'Source and browser checks',
                                    'Packaged qualification', 'Container runtime', 'validate',
                                    'Publish tested container'})
+
+    def test_docs_only_dag_runs_selector_source_checks_and_gate(self):
+        for publish in (True, False):
+            s = Scheduler()
+            run = DevelopmentRun(s, self.jobs, 'docs', publish=publish, docs=True)
+            self.finish(s, [run])
+            self.assertEqual(run.done, {'Select development checks', 'Source and browser checks', 'validate'})
 
     def test_pr_does_not_publish(self):
         s = Scheduler()

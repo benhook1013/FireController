@@ -29,6 +29,7 @@ jobs:
       actions: read
     outputs:
       website_only: ${{ steps.select.outputs.website_only }}
+      docs_only: ${{ steps.select.outputs.docs_only }}
       develop_stand_in: ${{ steps.stand_in.outputs.develop_stand_in }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -66,22 +67,31 @@ jobs:
           GH_REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           SOURCE_REF: ${{ github.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           base=''
-          if [ "$EVENT_NAME" = push ] && [ "$SOURCE_REF" = refs/heads/develop ]; then
-            base="$(timeout 20s gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=develop&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)"
-            if [[ "$base" =~ ^[0-9a-f]{40}$ ]]; then
-              timeout 30s git fetch --no-tags --depth=1 origin "$base" || base=''
-            else
-              base=''
-            fi
+          website=--no-website
+          if [ "$EVENT_NAME" = push ] && { [ "$SOURCE_REF" = refs/heads/develop ] || [ "$SOURCE_REF" = refs/heads/main ]; }; then
+            # The latest successful push run on the same branch.
+            base="$(timeout 20s gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=${SOURCE_REF#refs/heads/}&event=push&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)"
+            if [ "$SOURCE_REF" = refs/heads/develop ]; then website=--website; fi
+          elif [ "$EVENT_NAME" = pull_request ] && [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            # The PR merge commit against its base tip, only when a push run
+            # already succeeded for exactly that base commit.
+            found="$(timeout 20s gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=push&status=success&head_sha=$PR_BASE_SHA&per_page=1" --jq '.workflow_runs[0].head_sha // empty' 2>/dev/null || true)"
+            if [ "$found" = "$PR_BASE_SHA" ]; then base="$PR_BASE_SHA"; fi
           fi
-          python3 tools/ci/development-checks.py --base "$base" --head "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-          if [ -n "$base" ]; then
-            printf 'Backend qualification reference: `%s`. Website-only changes may reuse it; all other changes require full checks.\n' "$base" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$base" =~ ^[0-9a-f]{40}$ ]]; then
+            timeout 30s git fetch --no-tags --depth=1 origin "$base" || base=''
           else
-            printf 'Full checks selected: no verified development qualification reference is available for this event.\n' >> "$GITHUB_STEP_SUMMARY"
+            base=''
+          fi
+          python3 tools/ci/development-checks.py --base "$base" --head "$GITHUB_SHA" "$website" >> "$GITHUB_OUTPUT"
+          if [ -n "$base" ]; then
+            printf 'Qualified comparison source: `%s`. Documentation-only changes, and on develop pushes website-only changes, may reuse it; all other changes require full checks.\n' "$base" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf 'Full checks selected: no verified qualification reference is available for this event.\n' >> "$GITHUB_STEP_SUMMARY"
           fi
 
   static:
@@ -123,7 +133,7 @@ jobs:
   linux:
     name: Go race (${{ matrix.shard }})
     needs: [changes]
-    if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
+    if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
     concurrency:
       group: firecontroller-ci-slot-${{ matrix.slot }}
       queue: max
@@ -181,7 +191,7 @@ jobs:
   qualification:
     name: Packaged qualification
     needs: [changes]
-    if: needs.changes.outputs.develop_stand_in != 'true'
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
     # Keep the browser dependency baseline explicit across hosted image rollouts.
     concurrency:
       group: firecontroller-ci-slot-3
@@ -257,7 +267,7 @@ jobs:
   container:
     name: Container runtime
     needs: [changes]
-    if: needs.changes.outputs.develop_stand_in != 'true'
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
     concurrency:
       group: firecontroller-ci-slot-8
       queue: max
@@ -308,7 +318,7 @@ jobs:
   native-smoke:
     name: Native smoke (${{ matrix.os }})
     needs: [changes]
-    if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
+    if: needs.changes.outputs.website_only != 'true' && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.develop_stand_in != 'true'
     concurrency:
       group: firecontroller-ci-slot-${{ matrix.slot }}
       queue: max
@@ -426,6 +436,7 @@ jobs:
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           WEBSITE_ONLY: ${{ needs.changes.outputs.website_only }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           EVENT_NAME: ${{ github.event_name }}
           SOURCE_REF: ${{ github.ref }}
           STATIC_RESULT: ${{ needs.static.result }}
@@ -436,6 +447,14 @@ jobs:
         run: |
           test "$CHANGES_RESULT" = success
           test "$STATIC_RESULT" = success
+          if [ "$DOCS_ONLY" = true ]; then
+            # Documentation only: source/browser and documentation checks still run.
+            test "$QUALIFICATION_RESULT" = skipped
+            test "$CONTAINER_RESULT" = skipped
+            test "$LINUX_RESULT" = skipped
+            test "$NATIVE_RESULT" = skipped
+            exit 0
+          fi
           test "$QUALIFICATION_RESULT" = success
           test "$CONTAINER_RESULT" = success
           if [ "$WEBSITE_ONLY" = true ]; then
@@ -450,8 +469,9 @@ jobs:
 
   publish:
     name: Publish tested container
-    needs: [validate]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+    needs: [changes, validate]
+    # A documentation-only push has no new image to publish.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && needs.changes.outputs.docs_only != 'true'
     concurrency:
       group: firecontroller-ci-slot-7
       queue: max
