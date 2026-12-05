@@ -194,8 +194,19 @@ func (e *Engine) ConfigureRoundControl(ctx context.Context, scope core.Scope, ke
 	target := fmt.Sprintf("%d/%s", pull, channel)
 	var cancelled []string
 	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.rounds.configure", Target: target, Key: key, Request: input}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		before, err := readRoundRecord(ctx, tx, scope.ProjectID, pull, channel)
+		if err != nil {
+			return nil, err
+		}
 		receipt, withdrawn, err := e.applyRoundControl(ctx, tx, scope, pull, channel, input)
 		cancelled = withdrawn
+		if err != nil || receipt.Revision == before.Revision {
+			return receipt, err
+		}
+		after, err := readRoundRecord(ctx, tx, scope.ProjectID, pull, channel)
+		if err == nil {
+			err = notifyRoundChange(ctx, tx, scope, pull, channel, before, after)
+		}
 		return receipt, err
 	})
 	if err == nil {

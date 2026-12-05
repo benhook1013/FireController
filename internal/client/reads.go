@@ -156,6 +156,7 @@ func (c *Client) Inbox(ctx context.Context, options PageOptions, filter InboxFil
 	}
 	if filter.Attention {
 		q.Set("attention", "true")
+		q.Set("attention_rounds", "true")
 	}
 	var value Page[InboxItem]
 	if err = c.get(ctx, c.projectPath("inbox", worker), q, true, &value); err != nil {
@@ -185,7 +186,7 @@ func validInboxAttention(item InboxItem, filter InboxFilter) bool {
 	if a == nil {
 		return true
 	}
-	return filter.Attention && item.OriginKind == "controller" && oneReviewOf(a.Kind, "pull_terminal", "automatic_stop", "stop", "capture", "evidence", "health") && a.PullNumber >= 0 && a.PullNumber <= 2147483647 && (a.Lane == "" || oneReviewOf(a.Lane, "cli", "hosted")) && (a.OperationID == "" || cleanText(a.OperationID, 128)) && (a.EvidenceID == "" || ValidateReviewEvidenceID(a.EvidenceID) == nil)
+	return filter.Attention && item.OriginKind == "controller" && oneReviewOf(a.Kind, "pull_terminal", "automatic_stop", "stop", "capture", "evidence", "health", "rounds") && a.PullNumber >= 0 && a.PullNumber <= 2147483647 && (a.Lane == "" || oneReviewOf(a.Lane, "cli", "hosted")) && (a.OperationID == "" || cleanText(a.OperationID, 128)) && (a.EvidenceID == "" || ValidateReviewEvidenceID(a.EvidenceID) == nil)
 }
 func (c *Client) Conversation(ctx context.Context, id string, options PageOptions) (ConversationPage, error) {
 	q, err := pageQuery(options)

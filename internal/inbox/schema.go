@@ -168,7 +168,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err != nil {
 		return err
 	}
-	if err = store.EnsureSchema(ctx, "inbox_attention", AttentionSchemaSQL(1), []string{AttentionObservationIndexSQL}, attentionRebuildSQL()); err != nil {
+	if err = store.EnsureSchema(ctx, "inbox_attention", AttentionSchemaSQL(1), []string{AttentionObservationIndexSQL}, attentionRebuildSQL(attentionV3TableSQL), attentionRebuildSQL(attentionTableSQL)); err != nil {
 		return err
 	}
 	return store.EnsureSchema(ctx, RolesDomain, RolesSchemaSQL())

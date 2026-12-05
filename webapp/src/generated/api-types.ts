@@ -398,7 +398,7 @@ export interface JobWorkstreamHistoryEntry {
 }
 
 export interface InboxItemAttention {
-  kind: 'pull_terminal'|'automatic_stop'|'stop'|'capture'|'evidence'|'health';
+  kind: 'pull_terminal'|'automatic_stop'|'stop'|'capture'|'evidence'|'health'|'rounds';
   pull_number?: number;
   lane?: string;
   operation_id?: string;

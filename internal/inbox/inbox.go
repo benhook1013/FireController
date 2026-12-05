@@ -171,12 +171,18 @@ func (h *handler) listMessages(w http.ResponseWriter, r *http.Request, direction
 		core.WriteError(w, err)
 		return
 	}
-	if _, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "unread", "unacknowledged", "newest", "attention"); err != nil {
+	if _, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "unread", "unacknowledged", "newest", "attention", "attention_rounds"); err != nil {
 		core.WriteError(w, err)
 		return
 	}
 	// attention is opt-in so strict older clients never see the extra field.
 	withAttention, err := boolFilter(r, "attention")
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	// attention_rounds also opts in to review-rounds notices (a newer kind).
+	withRounds, err := boolFilter(r, "attention_rounds")
 	if err != nil {
 		core.WriteError(w, err)
 		return
@@ -213,7 +219,7 @@ func (h *handler) listMessages(w http.ResponseWriter, r *http.Request, direction
 	}
 	page, err := h.messagePage(r.Context(), h.store.DB(), scope, workerID, unread, unacknowledged, newest, filter, limit, after, direction)
 	if err == nil && withAttention && direction == incomingMessages {
-		err = attachAttention(r.Context(), h.store.DB(), scope.ProjectID, page.Items)
+		err = attachAttention(r.Context(), h.store.DB(), scope.ProjectID, page.Items, withRounds)
 	}
 	if err != nil {
 		core.WriteError(w, err)

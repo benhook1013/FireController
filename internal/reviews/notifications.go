@@ -125,31 +125,9 @@ func PublishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, nu
 	if number < 1 || number > 2147483647 || len(attention) > 1 || len(attention) == 1 && attention[0].PullNumber != number {
 		return validationError("Select a positive 32-bit PR number.")
 	}
-	worker, err := inbox.RoleHolder(ctx, tx, scope.ProjectID, inbox.RoleReviewQueueOwner)
-	if err != nil {
+	worker, err := FollowerNoticeRecipient(ctx, tx, scope.ProjectID, number, len(attention) == 1 && attention[0].Kind == inbox.AttentionTerminal)
+	if err != nil || worker == "" {
 		return err
-	}
-	if worker == "" {
-		if worker, err = ReviewOwner(ctx, tx, scope.ProjectID, number); err != nil {
-			return err
-		}
-	}
-	if worker == "" && !(len(attention) == 1 && attention[0].Kind == inbox.AttentionTerminal) {
-		if worker, err = inbox.RoleHolder(ctx, tx, scope.ProjectID, inbox.RoleContact); err != nil {
-			return err
-		}
-		if worker != "" {
-			preference, err := ReadFollowing(ctx, tx, scope.ProjectID, worker, number)
-			if err != nil {
-				return err
-			}
-			if preference.Mode == "muted" {
-				worker = ""
-			}
-		}
-	}
-	if worker == "" {
-		return nil
 	}
 	if len(attention) == 1 {
 		_, err = inbox.PublishControllerAttention(ctx, tx, scope, key, worker, body, attention[0])
@@ -157,6 +135,27 @@ func PublishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, nu
 		_, err = inbox.PublishControllerMessage(ctx, tx, scope, key, worker, body)
 	}
 	return err
+}
+
+// FollowerNoticeRecipient selects the one worker a PR review notice goes to:
+// the review-queue-owner role holder, else the PR's latest live follower, else
+// (except for a merged/closed notice) the contact role unless it muted the PR.
+func FollowerNoticeRecipient(ctx context.Context, tx *sql.Tx, project string, number int64, terminal bool) (string, error) {
+	worker, err := inbox.RoleHolder(ctx, tx, project, inbox.RoleReviewQueueOwner)
+	if err != nil || worker != "" {
+		return worker, err
+	}
+	if worker, err = ReviewOwner(ctx, tx, project, number); err != nil || worker != "" || terminal {
+		return worker, err
+	}
+	if worker, err = inbox.RoleHolder(ctx, tx, project, inbox.RoleContact); err != nil || worker == "" {
+		return worker, err
+	}
+	preference, err := ReadFollowing(ctx, tx, project, worker, number)
+	if err != nil || preference.Mode == "muted" {
+		return "", err
+	}
+	return worker, nil
 }
 
 // ReviewOwner returns the PR's current review owner, or "" when no live

@@ -40,6 +40,12 @@ An inbox insertion failure rolls back the terminal transition, so it can also pr
 
 Focused local tests cover requester-only and automatic-follower routing, pre-attempt holds, draft stops, muted/retired/standalone cases, quiet outcomes, original-request replay, acknowledgment persistence, final-admission round closure, and an injected inbox failure followed by actual database reopen/recovery. No provider review is invoked by these tests. CI failure notifications remain separate; an active pinned CI wait continues to return its own result without creating an inbox notice.
 
+## Review rounds changed
+
+When someone changes a PR lane's review rounds in a way that alters the review worker's next step, that worker gets one notice: the lane was closed, the lane was reopened (closed or used up, and now open again), or the limit was lowered to or below the rounds already taken or in progress. Raising an open lane's limit, lowering it while room remains, and clean-streak target changes stay quiet. The notice goes to the same one owner as other review notices, and never to the worker that made the change. It states the change, the new limit and the rounds taken, and points to `reviews rounds read` for the current state. The service enforces the current limits whether or not the notice has been read.
+
+Rounds notices are attention of kind `rounds`, scoped to project, recipient, PR and lane: a newer one replaces an older pending one, so several edits before the worker reads its inbox leave one notice with the latest state. Inbox listings include this attention only when the request also sets `attention_rounds=true`; current CLI and MCP clients do, and older strict clients see these notices as plain Controller messages.
+
 ## Current inbox attention
 
 The incoming pending and unread views omit superseded Controller notices before pagination. Direct messages and all message bodies, conversation history, delivery events and recipient receipts retain their original meaning. Superseding a notice does not mark it seen or acknowledged. The unfiltered inbox and selected-message reads still expose the original notice.

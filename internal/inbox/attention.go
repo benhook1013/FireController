@@ -16,6 +16,9 @@ const (
 	AttentionCapture       = "capture"
 	AttentionEvidence      = "evidence"
 	AttentionHealth        = "health"
+	// AttentionRounds tells a PR lane's review worker that a person changed
+	// its review rounds; the newest one per lane supersedes older ones.
+	AttentionRounds = "rounds"
 )
 
 // Attention describes trusted notice metadata. It does not change a worker's
@@ -53,9 +56,9 @@ const attentionV1TableSQL = `CREATE TABLE inbox_attention (
    (kind<>'pull_terminal' AND lane<>'' AND operation_id<>'' AND ((kind='evidence')=(evidence_id<>''))))
 );`
 
-// attentionTableSQL adds instance health notices: no pull or lane, and the
+// attentionV3TableSQL adds instance health notices: no pull or lane, and the
 // health issue identity in operation_id so a resolve can supersede them.
-const attentionTableSQL = `CREATE TABLE inbox_attention (
+const attentionV3TableSQL = `CREATE TABLE inbox_attention (
  project_id TEXT NOT NULL,
  message_id TEXT NOT NULL,
  pull_number INTEGER NOT NULL CHECK(pull_number BETWEEN 0 AND 2147483647),
@@ -71,6 +74,25 @@ const attentionTableSQL = `CREATE TABLE inbox_attention (
    (kind NOT IN ('pull_terminal','health') AND pull_number>0 AND lane<>'' AND operation_id<>'' AND ((kind='evidence')=(evidence_id<>''))))
 );`
 
+// attentionTableSQL adds review-rounds notices: one PR lane, no operation or
+// evidence, ranked so only the newest stays pending.
+const attentionTableSQL = `CREATE TABLE inbox_attention (
+ project_id TEXT NOT NULL,
+ message_id TEXT NOT NULL,
+ pull_number INTEGER NOT NULL CHECK(pull_number BETWEEN 0 AND 2147483647),
+ lane TEXT NOT NULL CHECK(lane IN ('','cli','hosted')),
+ kind TEXT NOT NULL CHECK(kind IN ('pull_terminal','automatic_stop','stop','capture','evidence','health','rounds')),
+ operation_id TEXT NOT NULL,
+ evidence_id TEXT NOT NULL,
+ inactive INTEGER NOT NULL CHECK(inactive IN (0,1)),
+ PRIMARY KEY(project_id,message_id),
+ FOREIGN KEY(project_id,message_id) REFERENCES inbox_messages(project_id,id),
+ CHECK((kind='health' AND pull_number=0 AND lane='' AND operation_id<>'' AND evidence_id='') OR
+   (kind='pull_terminal' AND pull_number>0 AND lane='' AND operation_id='' AND evidence_id='') OR
+   (kind='rounds' AND pull_number>0 AND lane<>'' AND operation_id='' AND evidence_id='') OR
+   (kind NOT IN ('pull_terminal','health','rounds') AND pull_number>0 AND lane<>'' AND operation_id<>'' AND ((kind='evidence')=(evidence_id<>''))))
+);`
+
 var attentionIndexSQL = []string{
 	`CREATE INDEX inbox_attention_subject ON inbox_attention(project_id,pull_number,kind,lane) WHERE inactive=0`,
 	`CREATE INDEX inbox_attention_pull_evidence ON inbox_attention(project_id,pull_number,evidence_id) WHERE kind='evidence'`,
@@ -83,17 +105,19 @@ func AttentionSchemaSQL(version int) []string {
 	table := attentionTableSQL
 	if version < 3 {
 		table = attentionV1TableSQL
+	} else if version == 3 {
+		table = attentionV3TableSQL
 	}
 	return append([]string{table}, attentionIndexSQL...)
 }
 
 // attentionRebuildSQL copies rows through a scratch table so the rebuilt table
 // keeps its canonical definition text rather than a renamed one.
-func attentionRebuildSQL() []string {
+func attentionRebuildSQL(table string) []string {
 	return append([]string{
 		`CREATE TEMP TABLE inbox_attention_previous AS SELECT project_id,message_id,pull_number,lane,kind,operation_id,evidence_id,inactive FROM inbox_attention`,
 		`DROP TABLE inbox_attention`,
-		attentionTableSQL,
+		table,
 		`INSERT INTO inbox_attention(project_id,message_id,pull_number,lane,kind,operation_id,evidence_id,inactive) SELECT project_id,message_id,pull_number,lane,kind,operation_id,evidence_id,inactive FROM inbox_attention_previous`,
 		`DROP TABLE inbox_attention_previous`,
 	}, attentionIndexSQL...)
@@ -170,7 +194,8 @@ func registerAttention(ctx context.Context, tx *sql.Tx, project, id, recipient s
 	review := (a.Lane == "cli" || a.Lane == "hosted") && cleanID(a.OperationID) && strings.HasPrefix(a.OperationID, "review_operation_")
 	evidence := a.Kind == AttentionEvidence && cleanID(a.EvidenceID) && strings.HasPrefix(a.EvidenceID, "review_evidence_")
 	status := (a.Kind == AttentionAutomaticStop || a.Kind == AttentionStop || a.Kind == AttentionCapture) && a.EvidenceID == ""
-	if a.PullNumber < 1 || a.PullNumber > 2147483647 || !terminal && !(review && (status || evidence)) ||
+	rounds := a.Kind == AttentionRounds && (a.Lane == "cli" || a.Lane == "hosted") && a.OperationID == "" && a.EvidenceID == ""
+	if a.PullNumber < 1 || a.PullNumber > 2147483647 || !terminal && !rounds && !(review && (status || evidence)) ||
 		a.CaptureDuplicate && (a.Kind != AttentionStop || a.Lane != "hosted") {
 		return core.Fail("validation_failed", "Controller attention subject is invalid.", 400)
 	}
@@ -183,7 +208,7 @@ func registerAttention(ctx context.Context, tx *sql.Tx, project, id, recipient s
 	if err == nil && a.CaptureDuplicate {
 		return SupersedeDuplicateCaptureStop(ctx, tx, project, id, recipient, a.OperationID)
 	}
-	if err != nil || !rank || a.Inactive || !terminal && a.Kind != AttentionAutomaticStop {
+	if err != nil || !rank || a.Inactive || !terminal && !rounds && a.Kind != AttentionAutomaticStop {
 		return err
 	}
 	inserted, err := result.RowsAffected()
@@ -333,7 +358,10 @@ type ItemAttention struct {
 }
 
 // attachAttention adds each Controller notice's attention subject to a listed page.
-func attachAttention(ctx context.Context, db queryer, project string, items []inboxItem) error {
+// Rounds notices carry a newer attention kind; strict older clients reject
+// unknown kinds, so they get those notices as plain Controller messages
+// unless the request opts in.
+func attachAttention(ctx context.Context, db queryer, project string, items []inboxItem, rounds bool) error {
 	ids := make([]any, 0, len(items)+1)
 	ids = append(ids, project)
 	for _, item := range items {
@@ -355,6 +383,9 @@ func attachAttention(ctx context.Context, db queryer, project string, items []in
 		var a ItemAttention
 		if err := rows.Scan(&id, &a.PullNumber, &a.Lane, &a.Kind, &a.OperationID, &a.EvidenceID, &a.Inactive); err != nil {
 			return err
+		}
+		if a.Kind == AttentionRounds && !rounds {
+			continue
 		}
 		found[id] = &a
 	}

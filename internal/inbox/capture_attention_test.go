@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -278,6 +279,42 @@ func TestInboxListAttentionIsOptIn(t *testing.T) {
 		var a inbox.ItemAttention
 		if json.Unmarshal(raw, &a) != nil || a != (inbox.ItemAttention{Kind: inbox.AttentionCapture, PullNumber: 2, Lane: "hosted", OperationID: operation}) {
 			t.Fatalf("attention = %s", raw)
+		}
+	}
+}
+
+// Review-rounds notices are a newer kind: strict older clients that ask only
+// for attention get them as plain notices, and the newest per lane stays pending.
+func TestInboxRoundsAttentionNeedsItsOwnOptInAndSupersedes(t *testing.T) {
+	f := setup(t)
+	publish := func(key string) string {
+		var id string
+		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			id, err = inbox.PublishControllerAttention(ctx, tx, core.Scope{ProjectID: f.a, PrincipalID: "service-test"}, key, f.recipient, "Rounds changed",
+				inbox.Attention{PullNumber: 2, Lane: "cli", Kind: inbox.AttentionRounds})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	publish("review-rounds:2:cli:2")
+	latest := publish("review-rounds:2:cli:3")
+	for _, query := range []string{"&attention=true", "&attention=true&attention_rounds=true"} {
+		w := controllerRead(t, f, f.path(f.a, "inbox/"+f.recipient)+"?limit=10&unacknowledged=true"+query, true)
+		var output struct {
+			Items []struct {
+				ID        string               `json:"id"`
+				Attention *inbox.ItemAttention `json:"attention"`
+			} `json:"items"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &output) != nil || len(output.Items) != 1 || output.Items[0].ID != latest {
+			t.Fatal("the newer rounds notice did not supersede the older one", query, w.Code, w.Body.String())
+		}
+		want := strings.Contains(query, "attention_rounds")
+		if got := output.Items[0].Attention; (got != nil) != want || want && *got != (inbox.ItemAttention{Kind: inbox.AttentionRounds, PullNumber: 2, Lane: "cli"}) {
+			t.Fatal("rounds attention without its opt-in, or wrong subject", query, got)
 		}
 	}
 }
