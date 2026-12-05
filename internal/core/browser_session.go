@@ -109,6 +109,9 @@ func (s *Store) CreateBrowserSessionWithProjectSwitching(r *http.Request, id str
 	if scope.connector {
 		return BrowserSession{}, nil, Fail("forbidden", "A connector credential cannot create a browser session.", 403)
 	}
+	if !ValidRetainedProjectID(scope.ProjectID) {
+		return BrowserSession{}, nil, Fail("validation_failed", "The project identity cannot be used for a browser session.", 400)
+	}
 	expires := time.Now().UTC().Truncate(time.Second).Add(browserSessionLifetime)
 	claims := browserSessionClaims{SessionID: id, InstanceID: s.instanceID, ProjectID: scope.ProjectID, CredentialHash: scope.tokenHash, ExpiresAt: expires.Unix()}
 	var projects *[]BrowserSessionProject
@@ -116,8 +119,10 @@ func (s *Store) CreateBrowserSessionWithProjectSwitching(r *http.Request, id str
 		var err error
 		claims.AllowWrites, claims.CanEditPresentation, err = s.browserCapabilities(ctx, tx, scope, true, true)
 		if err == nil && switching {
-			claims.ProjectGrants, err = s.captureBrowserProjectGrants(ctx, tx, scope)
+			var grants []browserProjectGrant
+			grants, err = s.captureBrowserProjectGrants(ctx, tx, scope)
 			if err == nil {
+				claims.ProjectGrants = s.fitBrowserProjectGrants(browserSessionCookie(r, id).Name, claims, grants)
 				projects, err = s.browserSelectableProjects(ctx, tx, scope, claims)
 			}
 		}
@@ -253,6 +258,9 @@ func (s *Store) authenticateBrowserSession(r *http.Request) (Scope, error) {
 }
 
 func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, error) {
+	if len(r.Header.Values("X-FC-Session")) != 0 {
+		return Scope{}, browserSessionClaims{}, Fail("validation_failed", "Client connection attribution requires bearer authentication.", 400)
+	}
 	bad := Fail("unauthorized", "A valid browser session is required; connect again.", 401)
 	values := r.Header.Values("X-FC-Browser-Session")
 	if len(values) != 1 || !browserSessionID.MatchString(values[0]) {
@@ -271,7 +279,7 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 		return Scope{}, browserSessionClaims{}, bad
 	}
 	var claims browserSessionClaims
-	if s.browserSessionCodec().Decode(cookie.Name, value, &claims) != nil || claims.SessionID != values[0] || claims.InstanceID != s.instanceID || !browserSessionIdentity.MatchString(claims.InstanceID) || !browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || !browserSessionExpiryValid(claims.ExpiresAt, time.Now()) {
+	if s.browserSessionCodec().Decode(cookie.Name, value, &claims) != nil || claims.SessionID != values[0] || claims.InstanceID != s.instanceID || !browserSessionIdentity.MatchString(claims.InstanceID) || !ValidRetainedProjectID(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || !browserSessionExpiryValid(claims.ExpiresAt, time.Now()) {
 		return Scope{}, browserSessionClaims{}, bad
 	}
 	if !browserProjectGrantsValid(claims) {
