@@ -276,6 +276,10 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 	if call.actionsDiagnostic != nil || call.actionsRunDiagnostic != nil {
 		timeout = client.ActionsDiagnosticBudget + 2*serviceTimeout
 	}
+	if call.lifecycle != nil && call.lifecycle.operation == "projects delete" {
+		// Deletion snapshots the whole database before removing the project.
+		timeout = 11 * time.Minute
+	}
 	timeout = max(timeout, 3*serviceTimeout)
 	requestCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

@@ -146,7 +146,11 @@ func (a *api) deleteProject(w http.ResponseWriter, r *http.Request) {
 		if err := a.store.AuthorizeProjectLifecycle(ctx, tx, scope); err != nil {
 			return nil, err
 		}
-		removed, err := core.DeleteProjectRows(ctx, tx, scope.ProjectID)
+		caller, err := a.store.CallerCredentialID(ctx, tx, scope)
+		if err != nil {
+			return nil, err
+		}
+		removed, err := core.DeleteProjectRows(ctx, tx, scope.ProjectID, caller)
 		if err != nil {
 			return nil, err
 		}

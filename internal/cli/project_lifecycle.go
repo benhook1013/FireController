@@ -19,6 +19,7 @@ import (
 //	credentials add CREDENTIAL_ID --permission P... [--worker W]... [--project ID] --key KEY
 //	workers restore WORKER_ID [--project ID] --key KEY
 //	workers wake-clear [WORKER_ID] --key KEY
+//	workers wake-claim [WORKER_ID] --kind K [--host H] --target T --key KEY
 //
 // --project addresses another project the same credential manages, such as
 // one just created; it sends no acting worker there.
@@ -26,12 +27,13 @@ type lifecycleInvocation struct {
 	operation, key, id, project, confirm string
 	archived                             bool
 	create                               client.CreateProjectRequest
+	claim                                client.WakeLocationClaim
 	add                                  client.AddProjectCredentialRequest
 }
 
 func lifecycleOperation(operation string) bool {
 	switch operation {
-	case "projects list", "projects create", "projects archive", "projects restore", "projects delete", "credentials list", "credentials add", "workers restore", "workers wake-clear":
+	case "projects list", "projects create", "projects archive", "projects restore", "projects delete", "credentials list", "credentials add", "workers restore", "workers wake-clear", "workers wake-claim":
 		return true
 	}
 	return false
@@ -59,6 +61,9 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 	case "workers restore":
 		positions = 1
 	case "workers wake-clear":
+		positions = -1
+	case "workers wake-claim":
+		allowed["--kind"], allowed["--host"], allowed["--target"] = true, true, true
 		positions = -1
 	default:
 		return nil, false
@@ -130,9 +135,15 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 		if in.confirm == "" {
 			return nil, false
 		}
-	case "workers wake-clear":
+	case "workers wake-clear", "workers wake-claim":
 		if in.project != "" && in.id == "" || in.id != "" && !validResourceID(in.id) {
 			return nil, false
+		}
+		if operation == "workers wake-claim" {
+			in.claim = client.WakeLocationClaim{Kind: first("--kind"), Host: first("--host"), Target: first("--target")}
+			if client.ValidateWakeLocationClaim(in.claim) != nil {
+				return nil, false
+			}
 		}
 	case "credentials add":
 		in.add = client.AddProjectCredentialRequest{Permissions: values["--permission"], WorkerIDs: values["--worker"]}
@@ -170,6 +181,12 @@ func executeLifecycle(ctx, parent context.Context, c *client.Client, in *lifecyc
 		v, err = target.AddProjectCredential(ctx, in.key, in.id, in.add)
 	case "workers restore":
 		v, err = target.RestoreWorker(ctx, in.key, in.id)
+	case "workers wake-claim":
+		if in.id != "" {
+			v, err = target.ClaimWakeLocation(ctx, in.key, in.claim, in.id)
+		} else {
+			v, err = c.ClaimWakeLocation(ctx, in.key, in.claim)
+		}
 	case "workers wake-clear":
 		if in.id != "" {
 			v, err = target.ClearWakeLocation(ctx, in.key, in.id)
@@ -237,6 +254,11 @@ func lifecycleHelp(operation string) (operationHelpResponse, bool) {
 		out.Usage += " WORKER_ID [--project PROJECT_ID] --key KEY"
 		out.Required, out.Optional = []string{"WORKER_ID", "--key KEY"}, []string{project}
 		out.Semantics = append(out.Semantics, "Project writer: undo a worker retirement if no active worker has its name.")
+	case "workers wake-claim":
+		out.Usage += " [WORKER_ID] --kind codex|claude|routine [--host HOST] --target TARGET [--project PROJECT_ID] --key KEY"
+		out.Required, out.Optional = []string{"--kind codex|claude|routine", "--target (Codex thread ID, Claude Code session ID, or trig_ routine ID)", "--key KEY"}, []string{"--host HOST (hostname; required for codex and claude, omitted for routine)", "WORKER_ID (default: the bound worker; required with --project)", project}
+		out.Semantics = []string{"Project writer: say which chat this worker's agent lives in, so the local wake helper wakes it. The newest claim wins. See docs/worker-wake.md."}
+		out.Documentation = "docs/worker-wake.md"
 	case "workers wake-clear":
 		out.Usage += " [WORKER_ID] [--project PROJECT_ID] --key KEY"
 		out.Required, out.Optional = []string{"--key KEY"}, []string{"WORKER_ID (default: the bound worker; required with --project)", project}

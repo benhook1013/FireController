@@ -181,6 +181,15 @@ func (s *Store) CredentialMayJoin(ctx context.Context, tx *sql.Tx, scope Scope, 
 	return connector, nil
 }
 
+// CallerCredentialID returns the non-administrator credential behind a scope.
+func (s *Store) CallerCredentialID(ctx context.Context, tx *sql.Tx, scope Scope) (string, error) {
+	credential, err := currentCredential(ctx, tx, scope.tokenHash)
+	if err != nil {
+		return "", err
+	}
+	return credential.id, nil
+}
+
 // SnapshotBeforeProjectDeletion writes a full database snapshot to
 // <data dir>/project-deletions and keeps the newest five there.
 func (s *Store) SnapshotBeforeProjectDeletion(ctx context.Context, handle string) (string, error) {
@@ -225,7 +234,7 @@ func (s *Store) SnapshotBeforeProjectDeletion(ctx context.Context, handle string
 // found from the live schema so new tables are covered. Retention triggers
 // that forbid deletes are dropped and recreated with their exact SQL inside
 // this transaction. Credentials left with no active grant are revoked.
-func DeleteProjectRows(ctx context.Context, tx *sql.Tx, project string) (int64, error) {
+func DeleteProjectRows(ctx context.Context, tx *sql.Tx, project, keepCredential string) (int64, error) {
 	var home bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='instance_health_settings')`).Scan(&home); err != nil {
 		return 0, storageError(err)
@@ -338,6 +347,11 @@ func DeleteProjectRows(ctx context.Context, tx *sql.Tx, project string) (int64, 
 		}
 	}
 	for _, id := range credentials {
+		// The deleting credential stays valid with no grants, so it can still
+		// read its own deletion receipt after an uncertain response.
+		if id == keepCredential {
+			continue
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE credentials SET revoked=1 WHERE id=? AND is_admin=0 AND NOT EXISTS(SELECT 1 FROM grants WHERE credential_id=? AND (can_read=1 OR can_write=1 OR can_manage=1))`, id, id); err != nil {
 			return 0, storageError(err)
 		}
