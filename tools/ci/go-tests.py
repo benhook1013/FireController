@@ -393,14 +393,14 @@ def run_workers(go, args, jobs, workers, skip, placement=None):
     temp_dir = None if args.keep_logs else Path(tempfile.mkdtemp(prefix="fc-go-tests-"))
     log_dir = args.keep_logs or temp_dir
     try:
-        return run_logged(go, args, jobs, workers, skip, mode, log_dir)
+        return run_logged(go, args, jobs, workers, skip, mode, log_dir, placement)
     finally:
         # Logs are only read during the run; a kept directory is the caller's.
         if temp_dir:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def run_logged(go, args, jobs, workers, skip, mode, log_dir):
+def run_logged(go, args, jobs, workers, skip, mode, log_dir, placement=None):
     log_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     failed = []
