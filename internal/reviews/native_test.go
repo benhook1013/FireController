@@ -897,3 +897,27 @@ func TestNativeCLIProjectionRecoveryRetainsCurrentRunTotals(t *testing.T) {
 	mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Run: &added})
 	check(3, 0, map[string]bool{fallback.SourceRunID: true, complete.SourceRunID: true, added.SourceRunID: true})
 }
+
+func TestNativeCaptureWithPartialBranchDisplayIdentity(t *testing.T) {
+	f := newAPIFixture(t)
+	pull := nativePull(1)
+	pull.Branches = &PullBranches{HeadRepositoryID: 701, HeadRef: "source-branch", DeliveryRef: "delivery"}
+	initial := nativeRun("native-known-branches")
+	old := mustNativePublish(t, f, NativePublication{Pull: pull, Run: &initial})
+	known := nativeSnapshotBytes(t, f, old.ID)
+	pull.Title = "Fresh capture"
+	pull.Branches.DeliveryRef = ""
+	next := nativeRun("native-partial-branches")
+	mustNativePublish(t, f, NativePublication{Pull: pull, Run: &next})
+	var metadata string
+	if err := f.store.DB().QueryRow(`SELECT p.metadata_json FROM review_pulls p JOIN review_workspace w
+		USING(project_id,snapshot_id) WHERE p.project_id=? AND p.number=1`, f.project).Scan(&metadata); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := ReadPullMetadata(metadata, pull.State); err != nil || m.Branches != nil {
+		t.Fatalf("native capture invented a delivery branch: metadata=%s err=%v", metadata, err)
+	}
+	if nativeSnapshotBytes(t, f, old.ID) != known || channelCountsPull(t, f, "").Pull.RunCount != 2 {
+		t.Fatal("partial display metadata lost native history or altered the retained snapshot")
+	}
+}

@@ -737,3 +737,25 @@ func TestRetainedHostedRecoveryTokenScope(t *testing.T) {
 		t.Fatal("ordinary context allowed recovery")
 	}
 }
+
+func TestPreparedTransferCanCompareAlreadyRetainedExternalHostedRun(t *testing.T) {
+	f := newAPIFixture(t)
+	pull := nativePull(1)
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{pull}), "hosted-transfer-existing-pull")
+	externalInit(t, f)
+	run := externalRun(1)
+	receipt := externalMustPublish(t, f, run)
+	raw := nativeSnapshotBytes(t, f, receipt.ID)
+	id := ExternalHostedRunID(f.project, run.SourceRunID)
+	var before RunDetailResponse
+	nativeRead(t, f, "/runs/"+id, &before)
+	pull.Runs = []RunInput{run}
+	req := transferRequest(receipt.Revision, TransferGroup{Source: externalHostedSource, Pulls: []PullInput{pull}})
+	transferApplyFor(t, f, req, "compare-retained-hosted")
+	var after RunDetailResponse
+	nativeRead(t, f, "/runs/"+id, &after)
+	if !reflect.DeepEqual(before.Run, after.Run) || !reflect.DeepEqual(before.Findings, after.Findings) ||
+		nativeSnapshotBytes(t, f, receipt.ID) != raw {
+		t.Fatal("observer content or original snapshots changed")
+	}
+}

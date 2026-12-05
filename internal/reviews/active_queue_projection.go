@@ -347,8 +347,9 @@ const activeQueueProjectionGC = `DELETE FROM review_active_queue_versions
  WHERE project_id=?1 AND id=?2 AND NOT EXISTS (
  SELECT 1 FROM review_active_queue_snapshots WHERE project_id=?1 AND version_id=?2)`
 
-// Called after installing current references and queue membership in the same transaction. Presence of changed pull/retirement membership is conservative:
-// a fact-only pull update may be rechecked, but unrelated writes are not.
+// Called after installing current references and queue membership in the same transaction.
+// A pull-fact change reuses the projection only when indexed exact membership
+// reads prove its position and eligibility unchanged.
 func stageActiveQueueProjectionFromWriter(ctx context.Context, tx *sql.Tx, w *historySnapshotWrite, snapshot string, previousRevision int64) error {
 	canonical, err := activeQueueProjectionCanonical(ctx, tx)
 	if err != nil {
@@ -379,8 +380,24 @@ func stageActiveQueueProjectionFromWriter(ctx context.Context, tx *sql.Tx, w *hi
 		return stageActiveQueueProjection(ctx, tx, w.project, snapshot)
 	}
 	for _, change := range w.pending {
-		if change.spec.current == historyPullRecord.current || change.spec.current == historyRetiredRecord.current {
-			return stageActiveQueueProjection(ctx, tx, w.project, snapshot)
+		switch change.spec.current {
+		case historyRetiredRecord.current:
+			return stageActiveQueueProjectionMode(ctx, tx, w.project, snapshot, canonical)
+		case historyPullRecord.current:
+			if len(change.keys) != 1 {
+				return historyInconsistent()
+			}
+			earlier, err := activeProjectionPlacement(ctx, tx, w.project, change.keys[0], previousRevision, canonical)
+			if err != nil {
+				return err
+			}
+			next, err := activeProjectionPlacement(ctx, tx, w.project, change.keys[0], w.revision, canonical)
+			if err != nil {
+				return err
+			}
+			if earlier != next {
+				return stageActiveQueueProjectionMode(ctx, tx, w.project, snapshot, canonical)
+			}
 		}
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO review_active_queue_snapshots(project_id,snapshot_id,version_id,snapshot_revision)
@@ -400,6 +417,24 @@ func stageActiveQueueProjectionFromWriter(ctx context.Context, tx *sql.Tx, w *hi
 		return historyInconsistent()
 	}
 	return nil
+}
+
+// Only the latest membership at the exact revision can contribute a
+// position. Closed, omitted and report-only pulls have no active placement.
+func activeProjectionPlacement(ctx context.Context, tx *sql.Tx, project string, number any, revision int64, canonical bool) (int, error) {
+	var position int
+	err := tx.QueryRowContext(ctx, `SELECT m.position FROM review_pull_memberships m
+	JOIN review_pull_versions v ON (v.project_id,v.number,v.version_revision)=(m.project_id,m.number,m.version_revision)
+	WHERE m.project_id=?1 AND m.number=?2 AND m.start_revision=(
+	 SELECT start_revision FROM review_pull_memberships
+	 WHERE project_id=?1 AND number=?2 AND start_revision<=?3
+	 ORDER BY start_revision DESC LIMIT 1)
+	AND (m.end_revision IS NULL OR m.end_revision>?3) AND v.state='open' AND (?4 OR v.delivery_selected=1)`,
+		project, number, revision, canonical).Scan(&position)
+	if errors.Is(err, sql.ErrNoRows) {
+		return -1, nil
+	}
+	return position, err
 }
 
 // Exact snapshot correspondence for an independently authenticated database

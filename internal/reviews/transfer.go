@@ -152,6 +152,9 @@ func publishTransfer(ctx context.Context, tx *sql.Tx, scope core.Scope, req Tran
 		}
 	}
 	for _, group := range req.Groups {
+		if group.Source == externalHostedSource {
+			continue // Already proved exact by admission; observer retains sole write authority.
+		}
 		for _, pull := range group.Pulls {
 			selected := plan.pulls[pull.Number]
 			for _, run := range pull.Runs {

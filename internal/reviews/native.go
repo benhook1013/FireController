@@ -62,6 +62,14 @@ func publishNative(ctx context.Context, tx *sql.Tx, scope core.Scope, p NativePu
 	// The overall observation time stays conservative when only one PR is
 	// refreshed. Recording a new attempt does not refresh every other PR.
 	pull := p.Pull
+	// Native capture can know the exact head repository/ref before it
+	// learns the delivery branch. This is incomplete display information,
+	// not a reason to discard the capture or retain stale topology.
+	partialBranches := pull.Branches != nil && pull.Branches.DeliveryRef == "" &&
+		pull.Branches.HeadRepositoryID > 0 && validText(pull.Branches.HeadRef, 255, true)
+	if partialBranches {
+		pull.Branches = nil
+	}
 	if p.Run != nil {
 		pull.Runs = []RunInput{*p.Run}
 	}
@@ -95,7 +103,7 @@ func publishNative(ctx context.Context, tx *sql.Tx, scope core.Scope, p NativePu
 	if err = preserveRetiredNativeQueueEntry(ctx, tx, write, pull.Number); err != nil {
 		return Receipt{}, err
 	}
-	body, position, lifecycleChanged, err := nativePullBody(ctx, tx, scope.ProjectID, previousID, pull)
+	body, position, lifecycleChanged, err := nativePullBody(ctx, tx, scope.ProjectID, previousID, pull, partialBranches)
 	if err != nil {
 		return Receipt{}, err
 	}
@@ -202,7 +210,7 @@ func retainedPullBody(ctx context.Context, tx *sql.Tx, project, previous string,
 	return body, position, err
 }
 
-func nativePullBody(ctx context.Context, tx *sql.Tx, project, previous string, pull PullInput) ([]any, int, bool, error) {
+func nativePullBody(ctx context.Context, tx *sql.Tx, project, previous string, pull PullInput, partialBranches bool) ([]any, int, bool, error) {
 	body, position, err := retainedPullBody(ctx, tx, project, previous, pull.Number)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, false, err
@@ -210,6 +218,14 @@ func nativePullBody(ctx context.Context, tx *sql.Tx, project, previous string, p
 	metadataJSON, metadataErr := inheritedPullMetadata(body, pull)
 	if metadataErr != nil {
 		return nil, 0, false, metadataErr
+	}
+	if partialBranches {
+		metadata, err := ReadPullMetadata(metadataJSON, pull.State)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		metadata.Branches = nil
+		metadataJSON = mustJSON(metadata)
 	}
 	lifecycleChanged := errors.Is(err, sql.ErrNoRows) || body[1] != pull.State
 	body[12] = metadataJSON
