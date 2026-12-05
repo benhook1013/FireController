@@ -38,6 +38,7 @@ func TestRunSelectionParentPipelineJoinsAndValidates(t *testing.T) {
 	for _, mode := range []string{"success", "foreign", "wrong-number", "error", "slow-suffix", "parent-error", "cancelled", "expired-success", "late-success", "parent-is-next"} {
 		t.Run(mode, func(t *testing.T) {
 			entered := make(chan struct{})
+			prefetched := make(chan struct{})
 			var active atomic.Int32
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -72,6 +73,11 @@ func TestRunSelectionParentPipelineJoinsAndValidates(t *testing.T) {
 					if mode == "slow-suffix" {
 						time.Sleep(20 * time.Millisecond)
 					}
+					if mode == "success" {
+						// Retention requires the speculative read to finish first;
+						// wait for that instead of hoping the scheduler agrees.
+						<-prefetched
+					}
 					if mode == "expired-success" {
 						cancel()
 					}
@@ -91,9 +97,15 @@ func TestRunSelectionParentPipelineJoinsAndValidates(t *testing.T) {
 				},
 			}
 			reads := pipelineReads(reader)
+			if mode == "success" {
+				reads.prefetched = func() { close(prefetched) }
+			}
 			start := time.Now()
 			p, err := reads.ParentPull(ctx, "owner/repo", "branch-1")
-			if active.Load() != 0 || reads.parentHint != nil || time.Since(start) > time.Second {
+			// The blocked readers only return on cancellation, so a join that waited
+			// for the caller's context would hang; the bound only turns that into a
+			// fast failure and must not be a speed claim on a loaded machine.
+			if active.Load() != 0 || reads.parentHint != nil || time.Since(start) > 10*time.Second {
 				t.Fatal("reader leaked", active.Load(), time.Since(start))
 			}
 			if mode == "parent-error" {

@@ -108,6 +108,9 @@ type runReads struct {
 	parents            map[string]reviewprovider.Pull
 	parentHint         *runParentHint
 	parentMismatchRead bool
+	// prefetched, when set by a test, runs after a speculative next read has
+	// delivered its result, so ordering can be fixed without timing.
+	prefetched func()
 }
 
 func (r *runReads) Repository(ctx context.Context, id int64) (reviewprovider.Repository, error) {
@@ -244,6 +247,9 @@ func (r *runReads) ParentPull(ctx context.Context, repository, branch string) (r
 			go func() {
 				pull, err := r.reader.Pull(nextCtx, repository, hint.next)
 				pending <- joinedMetadata{runPullResult: runPullResult{pull: pull, err: err}, completedLive: nextCtx.Err() == nil}
+				if r.prefetched != nil {
+					r.prefetched()
+				}
 			}()
 		}
 	}
