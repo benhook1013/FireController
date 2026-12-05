@@ -2260,47 +2260,50 @@ function ReviewLane({
         tone={laneTone}
         history={lastStopDetail}
       />
-      {placeholders > 0 && announcePreviewLoading && (
-        <span className="visually-hidden" role="status">
-          Loading retained rounds
-        </span>
-      )}
-      {visiblePills.length > 0 || attemptPill || placeholders > 0 ? (
-        <div className={`review-round-pills review-recent-rounds${sixSlots ? ' review-round-slots' : ''}`}>
-          <ReviewRoundPlaceholders count={placeholders} />
-          {visiblePills.map(({ run, snapshot }) => (
-            <CompactRunPill
-              key={run.id}
-              run={run}
-              snapshot={snapshot}
-              head={head}
-              highlights={highlights}
-              closedPull={historical}
-            />
-          ))}
-          {attemptPill && attempt && (
-            <RunningReviewPill
-              key={attempt.source_attempt_id}
-              attemptID={attempt.source_attempt_id}
-              evidence={running}
-              submittedAt={submittedAt}
-              channel={channel}
-              attention={attention}
-              importIncomplete={status?.text === 'Import incomplete'}
-              awaitingStart={(!!holder || liveAttempt) && !running && !attention}
-              stage={running || holder ? undefined : status?.activity?.stage}
-              explanation={running || holder ? undefined : status?.activity?.explanation}
-            />
-          )}
-        </div>
-      ) : loading ? (
-        <ReviewRoundsSkeleton count={total} />
-      ) : null}
-      {(failed || (!loading && !completed.length && returned?.outcome !== 'completed' && total > 0 && !notice)) && (
-        <p className="review-lane-empty">Round history could not be loaded.</p>
-      )}
-      {notice}
-      {controls}
+      {/* One body row, so the tiles of lanes side by side start on the same line. */}
+      <div className="review-lane-body">
+        {placeholders > 0 && announcePreviewLoading && (
+          <span className="visually-hidden" role="status">
+            Loading retained rounds
+          </span>
+        )}
+        {visiblePills.length > 0 || attemptPill || placeholders > 0 ? (
+          <div className={`review-round-pills review-recent-rounds${sixSlots ? ' review-round-slots' : ''}`}>
+            <ReviewRoundPlaceholders count={placeholders} />
+            {visiblePills.map(({ run, snapshot }) => (
+              <CompactRunPill
+                key={run.id}
+                run={run}
+                snapshot={snapshot}
+                head={head}
+                highlights={highlights}
+                closedPull={historical}
+              />
+            ))}
+            {attemptPill && attempt && (
+              <RunningReviewPill
+                key={attempt.source_attempt_id}
+                attemptID={attempt.source_attempt_id}
+                evidence={running}
+                submittedAt={submittedAt}
+                channel={channel}
+                attention={attention}
+                importIncomplete={status?.text === 'Import incomplete'}
+                awaitingStart={(!!holder || liveAttempt) && !running && !attention}
+                stage={running || holder ? undefined : status?.activity?.stage}
+                explanation={running || holder ? undefined : status?.activity?.explanation}
+              />
+            )}
+          </div>
+        ) : loading ? (
+          <ReviewRoundsSkeleton count={total} />
+        ) : null}
+        {(failed || (!loading && !completed.length && returned?.outcome !== 'completed' && total > 0 && !notice)) && (
+          <p className="review-lane-empty">Round history could not be loaded.</p>
+        )}
+        {notice}
+        {controls}
+      </div>
     </ReviewLaneDisplay>
   );
 }

@@ -149,3 +149,14 @@
 .review-rounds-close{justify-self:start}
 .review-pull-schedule-readonly:not(:has(.review-scheduling-warning)){display:none}
 .delivery-hero .review-pull-schedule-title{color:var(--fc-hero_text,#fff);opacity:.85}
+
+/* Lanes side by side share their heading, status and body rows, so run tiles line up across the row. */
+@media(min-width:761px){
+  /* Subgrid needs no layout containment, so these lanes drop the unused inline-size container. */
+  .review-lanes>.review-lane:has(>.review-lane-body){container-type:normal;display:grid;grid-row:span 3;grid-template-rows:subgrid;row-gap:0;align-content:start}
+  .review-lanes>.review-lane>.review-lane-heading{grid-row:1}
+  .review-lanes>.review-lane>.review-lane-state{grid-row:2;margin-bottom:10px}
+  .review-lanes>.review-lane>.review-lane-body{grid-row:3;min-width:0}
+  /* Grid items don't collapse margins; keep the block-flow spacing between the status and the tiles. */
+  .review-lanes>.review-lane>.review-lane-body>:first-child{margin-top:0}
+}
