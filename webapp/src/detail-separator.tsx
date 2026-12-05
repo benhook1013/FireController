@@ -1,8 +1,8 @@
 import { Fragment, type ReactNode } from 'react';
 
-/** The visible gap that replaces " · " on queue cards. The dot stays in the text for copying and assistive tech. */
+/** The visible gap between detail parts on queue cards. Copied text and assistive tech get ", " rather than a dot. */
 export function DetailGap() {
-  return <span className="review-detail-gap"> · </span>;
+  return <span className="review-detail-gap">, </span>;
 }
 
 /** Renders "a · b · c" with spaced gaps and the part after the last separator softer. */

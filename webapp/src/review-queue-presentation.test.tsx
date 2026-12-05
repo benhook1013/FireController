@@ -1458,10 +1458,10 @@ describe('queue card strip and lane labels', () => {
     );
     expect(html).toContain('title="Based on main · 12 files · +34 / −5 lines"');
     expect(html).toContain(
-      '<span class="review-detail-gap"> · </span>12 files<span class="review-detail-gap"> · </span><span class="review-detail-soft">',
+      '<span class="review-detail-gap">, </span>12 files<span class="review-detail-gap">, </span><span class="review-detail-soft">',
     );
     expect(html).toContain(
-      'Required CI: Success<span class="review-detail-gap"> · </span><span class="review-detail-soft">main</span>',
+      'Required CI: Success<span class="review-detail-gap">, </span><span class="review-detail-soft">main</span>',
     );
     // No visible text node carries a raw separator; titles keep the full text.
     expect([...html.matchAll(/>([^<]*)</gu)].some(([, text]) => /\S · \S/u.test(text))).toBe(false);
@@ -1587,7 +1587,7 @@ describe('retained CI explanation', () => {
       observation: { state: 'current', ci_gate_ref: 'main', ci_gate_state: 'unknown', ci_error },
     };
     const html = markup(<ReviewPullFacts pull={value} />);
-    expect(html).toContain(`title="${label} · main. ${explanation}"`);
+    expect(html).toContain(`title="${label}, main. ${explanation}"`);
     expect(html).toContain(`>${label} · main</span>`);
   });
 

@@ -51,7 +51,7 @@ describe('accessible attempt activity details', () => {
     })!;
     const html = renderToStaticMarkup(<ReviewAttemptBadge channel="hosted" status={status} />);
     expect(html).toContain(
-      'Last stop<span class="review-detail-gap"> · </span><span class="review-detail-soft">Process not started</span>',
+      'Last stop<span class="review-detail-gap">, </span><span class="review-detail-soft">Process not started</span>',
     );
     // Phone users tap for the detail a mouse hover shows.
     expect(html).toContain('review-attempt-history');

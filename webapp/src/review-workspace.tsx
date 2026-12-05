@@ -646,7 +646,7 @@ export function ReviewPullFacts({ pull, status }: { pull: ReviewPullSummary; sta
   const missing = missingPullFacts(pull);
   const ci = reviewCIDisplay(pull);
   const ciScope = pull.parent_base_moved ? 'previous base' : pull.observation?.ci_gate_ref;
-  const ciTitle = [[ci.label, ciScope].filter(Boolean).join(' · '), reviewCITooltip(pull, ci)]
+  const ciTitle = [[ci.label, ciScope].filter(Boolean).join(', '), reviewCITooltip(pull, ci)]
     .filter(Boolean)
     .join('. ');
   const base = pull.parent_pull_number
