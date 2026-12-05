@@ -15,7 +15,7 @@ import (
 )
 
 func subagentMCPRecord() map[string]any {
-	return map[string]any{"idempotency_key": "record-once", "pull_number": 2, "head_sha": strings.Repeat("a", 40), "reviewer": "Independent Sol", "scope": "Database invariants", "started_at": "2026-10-15T00:00:00Z", "finished_at": "2026-10-15T00:01:00Z", "findings": []any{map[string]any{"title": "Check invariant", "detail": "Markdown **source proof** at `source.go:12`.", "severity": "high"}}}
+	return map[string]any{"idempotency_key": "record-once", "pull_number": 2, "head_sha": strings.Repeat("a", 40), "reviewer": "Independent Sol", "scope": "Database invariants", "duration_seconds": 60, "findings": []any{map[string]any{"title": "Check invariant", "detail": "Markdown **source proof** at `source.go:12`.", "severity": "high"}}}
 }
 func subagentMCPClone(t *testing.T, in map[string]any) map[string]any {
 	t.Helper()
@@ -82,7 +82,7 @@ func TestSubagentMCPDiscoveryAndInvalidBeforeCredentials(t *testing.T) {
 		t.Fatal("subagent discovery incomplete", found)
 	}
 	base := subagentMCPRecord()
-	for _, missing := range []string{"idempotency_key", "pull_number", "head_sha", "reviewer", "scope", "started_at", "finished_at", "findings"} {
+	for _, missing := range []string{"idempotency_key", "pull_number", "head_sha", "reviewer", "scope", "duration_seconds", "findings"} {
 		bad := subagentMCPClone(t, base)
 		delete(bad, missing)
 		diagnosticResult(t, call(t, session, "review_subagent_record", bad), "invalid_arguments", false)

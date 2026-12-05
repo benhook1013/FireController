@@ -20,7 +20,7 @@ import (
 const subagentCLIRunID = "review_run_0123456789abcdef0123456789abcdef"
 
 func subagentCLIRecord() []byte {
-	return []byte(`{"pull_number":7,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reviewer":"Sol","scope":"Database invariants","started_at":"2026-10-25T01:00:00Z","finished_at":"2026-10-25T01:01:00Z","findings":[{"title":"Source identity","detail":"PRIVATE_SUBAGENT_TEXT","severity":"high"}]}`)
+	return []byte(`{"pull_number":7,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","reviewer":"Sol","scope":"Database invariants","duration_seconds":60,"findings":[{"title":"Source identity","detail":"PRIVATE_SUBAGENT_TEXT","severity":"high"}]}`)
 }
 func TestSubagentCLIValidationAndLocalHelpBeforeCredentials(t *testing.T) {
 	file := importCLIFile(t, subagentCLIRecord())

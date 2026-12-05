@@ -136,7 +136,7 @@ func TestPackagedSubagentReportsSmoke(t *testing.T) {
 	if len(originalRuns.Items) != 2 {
 		t.Fatal("original history fixture missing")
 	}
-	input := client.SubagentRecordRequest{PullNumber: 42, HeadSHA: strings.Repeat("a", 40), Reviewer: "Independent Sol", Scope: "Database invariants", StartedAt: "2026-10-15T00:04:00Z", FinishedAt: "2026-10-15T00:05:00Z", Findings: []client.SubagentFindingInput{{Title: "Preserve database invariant", Detail: "Original **database proof** at `source.go:12`.", Severity: "high"}}}
+	input := client.SubagentRecordRequest{PullNumber: 42, HeadSHA: strings.Repeat("a", 40), Reviewer: "Independent Sol", Scope: "Database invariants", DurationSeconds: 120, Findings: []client.SubagentFindingInput{{Title: "Preserve database invariant", Detail: "Original **database proof** at `source.go:12`.", Severity: "high"}}}
 	inputFile := file("review.json", input)
 	var recorded, replay client.SubagentReceipt
 	decode(t, cli("reviews", "subagent-record", "--file", inputFile, "--key", "record-subagent"), &recorded)

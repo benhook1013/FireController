@@ -195,7 +195,7 @@ func TestExecutionQueueEnrollmentPreservesExplicitRetirement(t *testing.T) {
 }
 func TestExecutionQueuePromotesReviewOnlyEntryWithoutDuplicatingEvidence(t *testing.T) {
 	f := queueEnrollmentFixture(t)
-	in := reviews.SubagentRecordRequest{PullNumber: 7, HeadSHA: strings.Repeat("a", 40), Reviewer: "Independent", Scope: "source", StartedAt: "2026-01-01T01:00:00Z", FinishedAt: "2026-01-01T01:02:00Z", Finalized: true, Findings: []reviews.SubagentFindingInput{}}
+	in := reviews.SubagentRecordRequest{PullNumber: 7, HeadSHA: strings.Repeat("a", 40), Reviewer: "Independent", Scope: "source", DurationSeconds: 120, Finalized: true, Findings: []reviews.SubagentFindingInput{}}
 	w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/subagent-reports", f.writer, "actual-subagent", encoded(in))
 	if w.Code != 201 {
 		t.Fatal(w.Code, w.Body.String())

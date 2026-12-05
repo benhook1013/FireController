@@ -17,7 +17,7 @@ import (
 const subagentRunID = "review_run_0123456789abcdef0123456789abcdef"
 
 func subagentRecord() client.SubagentRecordRequest {
-	return client.SubagentRecordRequest{PullNumber: 7, HeadSHA: strings.Repeat("a", 40), Reviewer: "Sol", Scope: "Database invariants", StartedAt: "2026-10-25T01:00:00Z", FinishedAt: "2026-10-25T01:01:00Z", Findings: []client.SubagentFindingInput{{Title: "Source identity", Detail: "PRIVATE_REPORT_DETAIL", Severity: "high"}}}
+	return client.SubagentRecordRequest{PullNumber: 7, HeadSHA: strings.Repeat("a", 40), Reviewer: "Sol", Scope: "Database invariants", DurationSeconds: 120, Findings: []client.SubagentFindingInput{{Title: "Source identity", Detail: "PRIVATE_REPORT_DETAIL", Severity: "high"}}}
 }
 func subagentReport() client.SubagentReport {
 	return client.SubagentReport{ID: subagentRunID, ProjectID: "project-one", PullNumber: 7, Revision: 17, Run: client.ReviewRunSummary{ID: subagentRunID, Source: "worker-subagent", SourceRunID: "retained-subagent-source", PullNumber: 7, Channel: "subagent", HeadSHA: strings.Repeat("a", 40), Reviewer: "Sol", Scope: "Database invariants", Outcome: "completed", Attributable: true, Complete: true, StartedAt: "2026-10-25T01:00:00Z", FinishedAt: "2026-10-25T01:01:00Z", Found: 1, CoverageLimits: []string{}}, Findings: []client.ReviewFinding{{SourceFindingID: "finding:0", Title: "Source identity", Detail: "PRIVATE_REPORT_DETAIL", Severity: "high", Disposition: "unadjudicated"}}}

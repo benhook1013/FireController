@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func subagentFixture(t *testing.T) (*apiFixture, string, string) {
@@ -33,7 +34,7 @@ func subagentWriter(t *testing.T, f *apiFixture) string {
 	return token
 }
 func subagentInput() SubagentRecordRequest {
-	return SubagentRecordRequest{PullNumber: 7, HeadSHA: strings.Repeat("b", 40), Reviewer: "Independent agent", Scope: "Database invariants", StartedAt: "2026-01-01T01:00:00Z", FinishedAt: "2026-01-01T01:02:00Z", Findings: []SubagentFindingInput{{Title: "Retain owner identity", Detail: "**Proof** in `source.go:12`.", Severity: "high"}}}
+	return SubagentRecordRequest{PullNumber: 7, HeadSHA: strings.Repeat("b", 40), Reviewer: "Independent agent", Scope: "Database invariants", DurationSeconds: 120, Findings: []SubagentFindingInput{{Title: "Retain owner identity", Detail: "**Proof** in `source.go:12`.", Severity: "high"}}}
 }
 func subagentRecord(t *testing.T, f *apiFixture, token, base, key string, in SubagentRecordRequest) SubagentReceipt {
 	t.Helper()
@@ -164,7 +165,7 @@ func TestSubagentZeroAndAtomicValidationAuth(t *testing.T) {
 	original := subagentInput()
 	created := subagentRecord(t, f, token, base, "report", original)
 	before := importDatabaseState(t, f)
-	for _, body := range []string{`null`, `{}`, `{"pull_number":7,"head_sha":null}`, `{"pull_number":7,"head_sha":"` + strings.Repeat("b", 40) + `","reviewer":"x","scope":"x","started_at":"2026-01-01T00:00:00Z","finished_at":"2026-01-01T00:01:00Z","findings":null}`, `{"pull_number":7,"head_sha":"` + strings.Repeat("b", 40) + `","reviewer":"x","scope":"x","started_at":"2026-01-01T00:00:00Z","finished_at":"2026-01-01T00:01:00Z","findings":[{"title":"x","severity":"high"}]}`, `{"provider":"coderabbit"}`} {
+	for _, body := range []string{`null`, `{}`, `{"pull_number":7,"head_sha":null}`, `{"pull_number":7,"head_sha":"` + strings.Repeat("b", 40) + `","reviewer":"x","scope":"x","duration_seconds":60,"findings":null}`, `{"pull_number":7,"head_sha":"` + strings.Repeat("b", 40) + `","reviewer":"x","scope":"x","duration_seconds":60,"findings":[{"title":"x","severity":"high"}]}`, `{"provider":"coderabbit"}`} {
 		if w := f.call("POST", base, token, "invalid", json.RawMessage(body)); w.Code != 400 {
 			t.Fatal("invalid accepted", w.Code)
 		}
@@ -186,7 +187,7 @@ func TestSubagentLiveProducerCannotBeForgedOrOverwrittenByImport(t *testing.T) {
 	in := subagentInput()
 	created := subagentRecord(t, f, token, base, "live", in)
 	state := subagentRead(t, f, f.readToken, base+"/"+created.ID)
-	run := RunInput{SourceRunID: state.Run.SourceRunID, Channel: "subagent", HeadSHA: in.HeadSHA, Reviewer: in.Reviewer, Scope: in.Scope, Outcome: "completed", Attributable: true, Complete: true, StartedAt: in.StartedAt, FinishedAt: in.FinishedAt, Found: 1, Findings: []Finding{state.Findings[0].Finding}}
+	run := RunInput{SourceRunID: state.Run.SourceRunID, Channel: "subagent", HeadSHA: in.HeadSHA, Reviewer: in.Reviewer, Scope: in.Scope, Outcome: "completed", Attributable: true, Complete: true, StartedAt: state.Run.StartedAt, FinishedAt: state.Run.FinishedAt, Found: 1, Findings: []Finding{state.Findings[0].Finding}}
 	pull := samplePull(7, "Independent review target")
 	pull.State = "open"
 	pull.HeadSHA = strings.Repeat("a", 40)
@@ -290,26 +291,76 @@ func TestSubagentReportFollowsPullThroughDeliveryPlacement(t *testing.T) {
 	}
 }
 
-// A local clock time sent as UTC (NZ is UTC+13) must not record a future review.
-func TestSubagentRecordRefusesFutureTimes(t *testing.T) {
+// Agents send relative seconds only; the service stamps the window from its
+// own clock, so a local time labelled UTC cannot record a future review.
+func TestSubagentRecordStampsTimesFromDuration(t *testing.T) {
 	now := "2026-12-05T11:40:00Z"
 	in := subagentInput()
-	in.StartedAt, in.FinishedAt = "2026-12-05T11:30:00Z", "2026-12-05T11:43:00Z"
-	if _, err := subagentRun(in, "validation", "actor", now); err != nil {
-		t.Fatal("past and skew-bounded times refused", err)
+	in.DurationSeconds = 780
+	run, err := subagentRun(in, "validation", "actor", now)
+	if err != nil || run.FinishedAt != now || run.StartedAt != "2026-12-05T11:27:00Z" {
+		t.Fatal("duration window", run.StartedAt, run.FinishedAt, err)
 	}
-	for _, times := range [][2]string{
-		{"2026-12-06T00:30:00Z", "2026-12-06T00:32:00Z"},
-		{"2026-12-05T11:30:00Z", "2026-12-06T00:32:00Z"},
-		{"2026-12-05T11:30:00Z", "2026-12-05T11:46:00Z"},
-	} {
-		in.StartedAt, in.FinishedAt = times[0], times[1]
-		if _, err := subagentRun(in, "validation", "actor", now); err == nil || !strings.Contains(err.Error(), "future") {
-			t.Fatal("future review time accepted", times, err)
+	in.FinishedAgoSeconds = 3600
+	if run, err = subagentRun(in, "validation", "actor", now); err != nil || run.FinishedAt != "2026-12-05T10:40:00Z" || run.StartedAt != "2026-12-05T10:27:00Z" {
+		t.Fatal("late filing window", run.StartedAt, run.FinishedAt, err)
+	}
+	for _, bad := range [][2]int64{{-1, 0}, {86401, 0}, {0, -1}, {0, 2592001}} {
+		in.DurationSeconds, in.FinishedAgoSeconds = bad[0], bad[1]
+		if _, err := subagentRun(in, "validation", "actor", now); err == nil {
+			t.Fatal("out-of-range relative time accepted", bad)
 		}
 	}
-	in.StartedAt, in.FinishedAt = "2026-12-06T00:30:00+13:00", "2026-12-06T00:35:00+13:00"
-	if _, err := subagentRun(in, "validation", "actor", now); err != nil {
-		t.Fatal("explicit offset refused", err)
+}
+
+func TestSubagentRecordRefusesClockTimesByName(t *testing.T) {
+	f, token, base := subagentFixture(t)
+	body := `{"pull_number":7,"head_sha":"` + strings.Repeat("b", 40) + `","reviewer":"x","scope":"x","started_at":"2026-01-01T00:00:00Z","finished_at":"2026-01-01T00:01:00Z","findings":[]}`
+	w := f.call("POST", base, token, "clock", json.RawMessage(body))
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "duration_seconds") {
+		t.Fatal("clock times not refused by name", w.Code, w.Body.String())
 	}
+}
+
+func TestSubagentRetimeIsRelativeAuditedAndLeavesFindings(t *testing.T) {
+	f, token, base := subagentFixture(t)
+	created := subagentRecord(t, f, token, base, "retime-source", subagentInput())
+	before := subagentRead(t, f, f.readToken, base+"/"+created.ID)
+	req := SubagentUpdateRequest{ExpectedRevision: &before.Revision, Retime: &SubagentRetimeInput{FinishedAgoSeconds: 7200, DurationSeconds: 300, Reason: "Recorded in local time labelled UTC"}}
+	w := f.call("POST", base+"/"+created.ID+"/updates", token, "retime", req)
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	after := subagentRead(t, f, f.readToken, base+"/"+created.ID)
+	finished, _ := time.Parse(time.RFC3339Nano, after.Run.FinishedAt)
+	started, _ := time.Parse(time.RFC3339Nano, after.Run.StartedAt)
+	if after.Revision <= before.Revision || finished.Sub(started) != 300*time.Second || time.Since(finished) < 7190*time.Second || time.Since(finished) > 7300*time.Second {
+		t.Fatal("retime window", before.Run, after.Run)
+	}
+	if !reflect.DeepEqual(before.Findings, after.Findings) || after.Run.Found != before.Run.Found {
+		t.Fatal("retime changed findings")
+	}
+	var reason, actor string
+	if err := f.store.DB().QueryRow(`SELECT json_extract(payload_json,'$.reason'),actor_id FROM events WHERE event_type='review.subagent_retimed' AND resource_id=?`, created.ID).Scan(&reason, &actor); err != nil || reason != "Recorded in local time labelled UTC" || actor == "" {
+		t.Fatal("retime not audited", reason, actor, err)
+	}
+	stale := SubagentUpdateRequest{ExpectedRevision: &before.Revision, Retime: &SubagentRetimeInput{DurationSeconds: 60, Reason: "stale"}}
+	if w := f.call("POST", base+"/"+created.ID+"/updates", token, "retime-stale", stale); w.Code != 409 {
+		t.Fatal("stale retime accepted", w.Code, w.Body.String())
+	}
+	for _, bad := range []SubagentRetimeInput{{DurationSeconds: 60}, {DurationSeconds: 86401, Reason: "x"}, {FinishedAgoSeconds: -1, Reason: "x"}} {
+		bad := bad
+		req := SubagentUpdateRequest{ExpectedRevision: &after.Revision, Retime: &bad}
+		if w := f.call("POST", base+"/"+created.ID+"/updates", token, "retime-bad", req); w.Code != 400 {
+			t.Fatal("invalid retime accepted", bad, w.Code)
+		}
+	}
+}
+
+// subagentWindow checks a service-stamped round: a recent finish and the
+// reported duration between start and finish.
+func subagentWindow(started, finished string, duration int64) bool {
+	s, err := time.Parse(time.RFC3339Nano, started)
+	f, err2 := time.Parse(time.RFC3339Nano, finished)
+	return err == nil && err2 == nil && f.Sub(s) == time.Duration(duration)*time.Second && time.Since(f) < time.Minute && time.Since(f) > -time.Second
 }

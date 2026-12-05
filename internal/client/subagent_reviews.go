@@ -7,23 +7,28 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
 const maxSubagentDocument = 256 << 10
 
+// The service stamps subagent times from these relative values.
+const (
+	subagentMaxDuration    = 24 * 60 * 60
+	subagentMaxFinishedAgo = 30 * 24 * 60 * 60
+)
+
 type SubagentRecordRequest struct {
-	PullNumber     int64                  `json:"pull_number"`
-	HeadSHA        string                 `json:"head_sha"`
-	Reviewer       string                 `json:"reviewer"`
-	Scope          string                 `json:"scope"`
-	StartedAt      string                 `json:"started_at"`
-	FinishedAt     string                 `json:"finished_at"`
-	CoverageLimits []string               `json:"coverage_limits,omitempty"`
-	Findings       []SubagentFindingInput `json:"findings"`
-	Finalized      bool                   `json:"finalized,omitempty"`
+	PullNumber         int64                  `json:"pull_number"`
+	HeadSHA            string                 `json:"head_sha"`
+	Reviewer           string                 `json:"reviewer"`
+	Scope              string                 `json:"scope"`
+	DurationSeconds    int64                  `json:"duration_seconds"`
+	FinishedAgoSeconds int64                  `json:"finished_ago_seconds,omitempty"`
+	CoverageLimits     []string               `json:"coverage_limits,omitempty"`
+	Findings           []SubagentFindingInput `json:"findings"`
+	Finalized          bool                   `json:"finalized,omitempty"`
 }
 type SubagentFindingInput struct {
 	Title       string `json:"title"`
@@ -48,6 +53,14 @@ type SubagentUpdateRequest struct {
 	Decisions        []SubagentDecisionInput `json:"decisions,omitempty"`
 	Fixes            []SubagentFixInput      `json:"fixes,omitempty"`
 	Finalize         bool                    `json:"finalize,omitempty"`
+	Retime           *SubagentRetimeInput    `json:"retime,omitempty"`
+}
+
+// SubagentRetimeInput moves a recorded round, relative to the update call.
+type SubagentRetimeInput struct {
+	FinishedAgoSeconds int64  `json:"finished_ago_seconds"`
+	DurationSeconds    int64  `json:"duration_seconds"`
+	Reason             string `json:"reason"`
 }
 type SubagentReceipt struct {
 	ID       string `json:"id"`
@@ -88,16 +101,11 @@ func ValidateSubagentRecordRequest(in SubagentRecordRequest) error {
 	if !controlText(in.Scope, 128, true) {
 		return subagentFieldValidation("scope", "Use a nonblank comparison label of at most 128 UTF-8 bytes; put longer limitations in coverage_limits.")
 	}
-	if !validTimestamp(in.StartedAt) {
-		return subagentFieldValidation("started_at", "Use an RFC3339 timestamp.")
+	if in.DurationSeconds < 0 || in.DurationSeconds > subagentMaxDuration {
+		return subagentFieldValidation("duration_seconds", "Use whole seconds from 0 to 86400.")
 	}
-	if !validTimestamp(in.FinishedAt) {
-		return subagentFieldValidation("finished_at", "Use an RFC3339 timestamp.")
-	}
-	started, _ := time.Parse(time.RFC3339Nano, in.StartedAt)
-	finished, _ := time.Parse(time.RFC3339Nano, in.FinishedAt)
-	if finished.Before(started) {
-		return subagentFieldValidation("finished_at", "Use a timestamp at or after started_at.")
+	if in.FinishedAgoSeconds < 0 || in.FinishedAgoSeconds > subagentMaxFinishedAgo {
+		return subagentFieldValidation("finished_ago_seconds", "Use whole seconds from 0 to 2592000; omit it when the review just finished.")
 	}
 	if in.Findings == nil || len(in.Findings) > 100 {
 		return subagentFieldValidation("findings", "Supply an array of at most 100 findings; use [] for a clean review.")
@@ -149,8 +157,11 @@ func ValidateSubagentRecordRequest(in SubagentRecordRequest) error {
 	return nil
 }
 func ValidateSubagentUpdateRequest(in SubagentUpdateRequest) error {
-	if in.ExpectedRevision == nil || *in.ExpectedRevision < 1 || *in.ExpectedRevision >= math.MaxInt64 || len(in.Decisions) > 100 || len(in.Fixes) > 100 || len(in.Decisions)+len(in.Fixes) == 0 && !in.Finalize {
+	if in.ExpectedRevision == nil || *in.ExpectedRevision < 1 || *in.ExpectedRevision >= math.MaxInt64 || len(in.Decisions) > 100 || len(in.Fixes) > 100 || len(in.Decisions)+len(in.Fixes) == 0 && !in.Finalize && in.Retime == nil {
 		return mutationValidation()
+	}
+	if t := in.Retime; t != nil && (t.DurationSeconds < 0 || t.DurationSeconds > subagentMaxDuration || t.FinishedAgoSeconds < 0 || t.FinishedAgoSeconds > subagentMaxFinishedAgo || !controlText(t.Reason, 1024, true)) {
+		return subagentFieldValidation("retime", "Use finished_ago_seconds 0 to 2592000, duration_seconds 0 to 86400 and a nonblank reason of at most 1024 bytes.")
 	}
 	seen := map[int64]bool{}
 	for _, d := range in.Decisions {
@@ -178,7 +189,10 @@ func ValidateSubagentUpdateRequest(in SubagentUpdateRequest) error {
 // accepted as if the caller supplied them deliberately.
 func DecodeSubagentRecordDocument(document []byte) (SubagentRecordRequest, error) {
 	var value SubagentRecordRequest
-	if !subagentDocument(document, &value, "pull_number", "head_sha", "reviewer", "scope", "started_at", "finished_at", "findings") {
+	if err := subagentClockFields(document); err != nil {
+		return value, err
+	}
+	if !subagentDocument(document, &value, "pull_number", "head_sha", "reviewer", "scope", "duration_seconds", "findings") {
 		return value, subagentRecordShapeError(document)
 	}
 	var fields map[string]json.RawMessage
@@ -199,7 +213,7 @@ func subagentRecordShapeError(document []byte) error {
 	if len(document) > 0 && len(document) <= maxSubagentDocument && strictjson.Validate(document) == nil {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(document, &fields) == nil && fields != nil {
-			for _, name := range []string{"pull_number", "head_sha", "reviewer", "scope", "started_at", "finished_at", "findings"} {
+			for _, name := range []string{"pull_number", "head_sha", "reviewer", "scope", "duration_seconds", "findings"} {
 				if _, ok := fields[name]; !ok {
 					return subagentFieldValidation(name, "Supply this required field; see docs/subagent-reviews.md.")
 				}
@@ -213,6 +227,20 @@ func subagentRecordShapeError(document []byte) error {
 		}
 	}
 	return subagentFieldValidation("document", "Use one strict JSON object with declared, correctly typed fields and no duplicate keys or null values; see docs/subagent-reviews.md.")
+}
+
+// Older documents carried clock times; name the change instead of a generic
+// unknown-field refusal.
+func subagentClockFields(document []byte) error {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(document, &fields) == nil {
+		for _, name := range []string{"started_at", "finished_at"} {
+			if _, ok := fields[name]; ok {
+				return subagentFieldValidation(name, "Clock times are no longer accepted. Send duration_seconds, and finished_ago_seconds when filing late; the service records the times.")
+			}
+		}
+	}
+	return nil
 }
 func DecodeSubagentUpdateDocument(document []byte) (SubagentUpdateRequest, error) {
 	var value SubagentUpdateRequest
@@ -233,6 +261,9 @@ func DecodeSubagentUpdateDocument(document []byte) (SubagentUpdateRequest, error
 				return value, mutationValidation()
 			}
 		}
+	}
+	if retime, ok := fields["retime"]; ok && !subagentRequired(retime, "finished_ago_seconds", "duration_seconds", "reason") {
+		return value, subagentFieldValidation("retime", "Supply finished_ago_seconds, duration_seconds and reason.")
 	}
 	return value, ValidateSubagentUpdateRequest(value)
 }

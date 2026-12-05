@@ -48,6 +48,14 @@ func subagentJSON(w http.ResponseWriter, r *http.Request, dst any, required []st
 	if err := core.ReadJSON(w, r, &raw); err != nil {
 		return err
 	}
+	if _, record := dst.(*SubagentRecordRequest); record {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) == nil {
+			if err := subagentClockFields(fields); err != nil {
+				return err
+			}
+		}
+	}
 	if strictjson.Decode(raw, dst) != nil {
 		return validationError("Use one strict subagent review object with declared fields.")
 	}
@@ -68,7 +76,11 @@ func subagentJSON(w http.ResponseWriter, r *http.Request, dst any, required []st
 		if body, ok := fields[list]; ok {
 			var entries []map[string]json.RawMessage
 			if json.Unmarshal(body, &entries) != nil {
-				return validationError("Use a list of subagent review items.")
+				var single map[string]json.RawMessage
+				if json.Unmarshal(body, &single) != nil || single == nil {
+					return validationError("Use a list of subagent review items.")
+				}
+				entries = []map[string]json.RawMessage{single}
 			}
 			for _, entry := range entries {
 				for _, key := range keys {
@@ -101,15 +113,46 @@ func subagentNonNull(value any) bool {
 	return true
 }
 
-// subagentClockSkew bounds how far ahead of the server a recorded review time may be.
-const subagentClockSkew = 5 * time.Minute
+// maxSubagentDuration bounds one recorded review's reported run time, and
+// maxSubagentFinishedAgo how late a round may be filed or moved back.
+const (
+	maxSubagentDuration    = 24 * 60 * 60
+	maxSubagentFinishedAgo = 30 * 24 * 60 * 60
+)
+
+// subagentTimes derives a round's window from relative seconds and the
+// service clock, so a caller's clock or time zone never enters the record.
+func subagentTimes(at string, finishedAgo, duration int64) (string, string, error) {
+	now, err := time.Parse(time.RFC3339Nano, at)
+	if err != nil || duration < 0 || duration > maxSubagentDuration || finishedAgo < 0 || finishedAgo > maxSubagentFinishedAgo {
+		return "", "", validationError("Use duration_seconds from 0 to 86400 and finished_ago_seconds from 0 to 2592000.")
+	}
+	finished := now.Add(-time.Duration(finishedAgo) * time.Second).UTC()
+	started := finished.Add(-time.Duration(duration) * time.Second)
+	return started.Format(time.RFC3339Nano), finished.Format(time.RFC3339Nano), nil
+}
+
+// Callers once sent clock times; refuse them by name instead of the generic
+// strict-field error so an older client learns what changed.
+func subagentClockFields(fields map[string]json.RawMessage) error {
+	for _, name := range []string{"started_at", "finished_at"} {
+		if _, ok := fields[name]; ok {
+			return validationError("started_at and finished_at are no longer accepted. Send duration_seconds; the service records the finish time.")
+		}
+	}
+	return nil
+}
 
 func fullSubagentSHA(value string) bool {
 	return len(value) == 40 && strings.Trim(value, "0123456789abcdef") == ""
 }
 
 func subagentRun(in SubagentRecordRequest, sourceID, actor, at string) (RunInput, error) {
-	run := RunInput{SourceRunID: sourceID, Channel: "subagent", HeadSHA: in.HeadSHA, Reviewer: in.Reviewer, Scope: in.Scope, Outcome: "completed", Attributable: true, Complete: true, StartedAt: in.StartedAt, FinishedAt: in.FinishedAt, Found: int64(len(in.Findings)), Finalized: in.Finalized, CoverageLimits: in.CoverageLimits, Findings: make([]Finding, len(in.Findings))}
+	started, finished, err := subagentTimes(at, in.FinishedAgoSeconds, in.DurationSeconds)
+	if err != nil {
+		return RunInput{}, err
+	}
+	run := RunInput{SourceRunID: sourceID, Channel: "subagent", HeadSHA: in.HeadSHA, Reviewer: in.Reviewer, Scope: in.Scope, Outcome: "completed", Attributable: true, Complete: true, StartedAt: started, FinishedAt: finished, Found: int64(len(in.Findings)), Finalized: in.Finalized, CoverageLimits: in.CoverageLimits, Findings: make([]Finding, len(in.Findings))}
 	if in.PullNumber < 1 || in.PullNumber > 2147483647 || !fullSubagentSHA(in.HeadSHA) || !nativeAdjudicationText(in.Reviewer, 128, true) || !nativeAdjudicationText(in.Scope, 128, true) || in.Findings == nil || len(in.Findings) > maxRunFindings {
 		return run, validationError("Use a PR, full reviewed SHA, reviewer, scope and at most100 findings.")
 	}
@@ -136,15 +179,6 @@ func subagentRun(in SubagentRecordRequest, sourceID, actor, at string) (RunInput
 	if err := validateObservationContent([]PullInput{pull}, nil, false); err != nil {
 		return run, err
 	}
-	// A local clock time labelled UTC lands hours in the future; refuse it
-	// rather than show a future review. A small skew allowance covers clocks.
-	if now, err := time.Parse(time.RFC3339Nano, at); err == nil {
-		for _, value := range []string{in.StartedAt, in.FinishedAt} {
-			if when, err := time.Parse(time.RFC3339Nano, value); err == nil && when.After(now.Add(subagentClockSkew)) {
-				return run, validationError("Review times are in the future. Send UTC times ending in Z, or include the UTC offset.")
-			}
-		}
-	}
 	return run, nil
 }
 
@@ -155,7 +189,7 @@ func recordSubagentReport(store *core.Store) http.HandlerFunc {
 			return
 		}
 		var in SubagentRecordRequest
-		if err := subagentJSON(w, r, &in, []string{"pull_number", "head_sha", "reviewer", "scope", "started_at", "finished_at", "findings"}, map[string][]string{"findings": {"title", "detail", "severity"}}); err != nil {
+		if err := subagentJSON(w, r, &in, []string{"pull_number", "head_sha", "reviewer", "scope", "duration_seconds", "findings"}, map[string][]string{"findings": {"title", "detail", "severity"}}); err != nil {
 			core.WriteError(w, err)
 			return
 		}
@@ -298,8 +332,16 @@ func readSubagentReportHTTP(store *core.Store) http.HandlerFunc {
 }
 
 func validateSubagentUpdate(in SubagentUpdateRequest) error {
-	if in.ExpectedRevision == nil || *in.ExpectedRevision < 1 || *in.ExpectedRevision == math.MaxInt64 || len(in.Decisions) > 100 || len(in.Fixes) > 100 || len(in.Decisions)+len(in.Fixes) == 0 && !in.Finalize {
-		return validationError("Use the current run revision and at least one bounded decision, fix or finalization.")
+	if in.ExpectedRevision == nil || *in.ExpectedRevision < 1 || *in.ExpectedRevision == math.MaxInt64 || len(in.Decisions) > 100 || len(in.Fixes) > 100 || len(in.Decisions)+len(in.Fixes) == 0 && !in.Finalize && in.Retime == nil {
+		return validationError("Use the current run revision and at least one bounded decision, fix, finalization or retime.")
+	}
+	if t := in.Retime; t != nil {
+		if _, _, err := subagentTimes(time.Now().UTC().Format(time.RFC3339Nano), t.FinishedAgoSeconds, t.DurationSeconds); err != nil {
+			return err
+		}
+		if !nativeAdjudicationText(t.Reason, 1024, true) {
+			return validationError("A retime needs a nonblank reason of at most 1024 bytes.")
+		}
 	}
 	seen := map[int64]bool{}
 	for _, d := range in.Decisions {
@@ -329,7 +371,7 @@ func updateSubagentReportHTTP(store *core.Store) http.HandlerFunc {
 			return
 		}
 		var in SubagentUpdateRequest
-		if err := subagentJSON(w, r, &in, []string{"expected_revision"}, map[string][]string{"decisions": {"finding", "disposition", "reason"}, "fixes": {"finding", "expected_sha", "fix_sha", "proof_note"}}); err != nil {
+		if err := subagentJSON(w, r, &in, []string{"expected_revision"}, map[string][]string{"decisions": {"finding", "disposition", "reason"}, "fixes": {"finding", "expected_sha", "fix_sha", "proof_note"}, "retime": {"finished_ago_seconds", "duration_seconds", "reason"}}); err != nil {
 			core.WriteError(w, err)
 			return
 		}
@@ -390,13 +432,27 @@ func updateSubagentReportHTTP(store *core.Store) http.HandlerFunc {
 					}
 				}
 			}
-			_, _, err = updateSourceAdjudication(ctx, tx, scope, subagentSource, NativeAdjudication{SourceRunID: current.Run.SourceRunID, Finalized: finalized, FrozenCounts: counts, Findings: findings})
+			adjudication := NativeAdjudication{SourceRunID: current.Run.SourceRunID, Finalized: finalized, FrozenCounts: counts, Findings: findings}
+			if t := in.Retime; t != nil {
+				started, finished, err := subagentTimes(at, t.FinishedAgoSeconds, t.DurationSeconds)
+				if err != nil {
+					return nil, err
+				}
+				adjudication.Times = &RunTimes{StartedAt: started, FinishedAt: finished}
+			}
+			_, _, err = updateSourceAdjudication(ctx, tx, scope, subagentSource, adjudication)
 			if err != nil {
 				return nil, err
 			}
 			updated, err := readSubagentReport(ctx, tx, scope.ProjectID, id)
 			if err != nil {
 				return nil, err
+			}
+			if t := in.Retime; t != nil && (updated.Run.StartedAt != current.Run.StartedAt || updated.Run.FinishedAt != current.Run.FinishedAt) {
+				// The retained audit: who moved the round, why, and from/to.
+				if err := core.AppendEvent(ctx, tx, scope, "review.subagent_retimed", id, updated.Revision, map[string]any{"run_id": id, "reason": t.Reason, "previous_started_at": current.Run.StartedAt, "previous_finished_at": current.Run.FinishedAt, "started_at": updated.Run.StartedAt, "finished_at": updated.Run.FinishedAt}); err != nil {
+					return nil, err
+				}
 			}
 			if err := AutoFollow(ctx, tx, scope, updated.Run.PullNumber); err != nil {
 				return nil, err
