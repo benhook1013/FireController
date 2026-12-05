@@ -7,6 +7,8 @@ import { useReloadWindow, validQueueWindow, type QueueWindow } from './reload-wi
 import {
   ReviewSchedulingBar,
   ReviewPullScheduleBlock,
+  ReviewLaneRoundsControl,
+  useInCardSchedule,
   useReviewScheduling,
   useReviewPullPause,
 } from './review-scheduling';
@@ -851,17 +853,31 @@ export function ReviewQueueRow({
       ? progress.incoming_routes_pending
       : undefined;
   const scheduleChannels = (['hosted', 'cli'] as const).filter((channel) => !channels || channels.includes(channel));
+  const roundsProgress = progress?.pull_number === pull.number ? progress.channels : undefined;
+  // Above 900px the Scheduling block sits in a column left of the card. At
+  // 900px or less it moves inside the card: Priority | Pause under the pills,
+  // and each rounds button at the foot of its own lane.
+  const inCard = useInCardSchedule();
   const schedule = scheduling && pull.state === 'open' && (
-    <ReviewPullScheduleBlock
-      number={pull.number}
-      channels={scheduleChannels}
-      progress={progress?.pull_number === pull.number ? progress.channels : undefined}
-    />
+    <ReviewPullScheduleBlock number={pull.number} channels={inCard ? [] : scheduleChannels} progress={roundsProgress} />
   );
+  const laneControls =
+    inCard && schedule
+      ? Object.fromEntries(
+          scheduleChannels.map((channel) => [
+            channel,
+            <ReviewLaneRoundsControl
+              key={channel}
+              number={pull.number}
+              channel={channel}
+              progress={roundsProgress?.find((item) => item.channel === channel)}
+            />,
+          ]),
+        )
+      : undefined;
   return (
     <>
-      {/* The Scheduling block sits left of the card above 900px and above it below. */}
-      {(scheduling || groupTitle) && (
+      {!inCard && (scheduling || groupTitle) && (
         <li className="review-queue-schedule" aria-hidden={schedule || groupTitle ? undefined : true}>
           {groupTitle && (
             <p className="review-queue-group-title review-schedule-group-title" aria-hidden="true">
@@ -898,6 +914,7 @@ export function ReviewQueueRow({
           </div>
         }
       >
+        {inCard && schedule}
         <ReviewRunsView
           summaryPreview={deferPreview ? 'nearby' : 'eager'}
           readingPrefix={anchor ? `review-pr-${pull.number}` : undefined}
@@ -914,6 +931,7 @@ export function ReviewQueueRow({
           channelTotals={pull.run_counts}
           progress={progress}
           positions={{ hosted: channelPosition('hosted'), cli: channelPosition('cli') }}
+          laneControls={laneControls}
         />
       </ReviewRowDisplay>
     </>
@@ -1931,7 +1949,9 @@ function ReviewLane({
   announcePreviewLoading,
   sixSlots = false,
   incomingRoutes,
+  controls,
 }: {
+  controls?: ReactNode;
   sixSlots?: boolean;
   incomingRoutes?: number;
   number: number;
@@ -2260,6 +2280,7 @@ function ReviewLane({
         <p className="review-lane-empty">Round history could not be loaded.</p>
       )}
       {notice}
+      {controls}
     </ReviewLaneDisplay>
   );
 }
@@ -2402,7 +2423,9 @@ export function ReviewRunsView({
   readingPrefix,
   summaryPreview,
   pauseReason,
+  laneControls,
 }: {
+  laneControls?: Partial<Record<ReviewChannel, ReactNode>>;
   pauseReason?: string;
   summaryPreview?: 'eager' | 'nearby';
   historical?: boolean;
@@ -2445,6 +2468,7 @@ export function ReviewRunsView({
       incomingRoutes={progress?.incoming_routes_pending}
       hostedLaneHold={progress?.hostedLaneHold}
       positionHint={positions[channel]}
+      controls={laneControls?.[channel]}
     />
   );
   const otherChannels = (

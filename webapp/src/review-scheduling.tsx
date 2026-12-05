@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ActionNotice, useBrowserAction } from './browser-actions';
 import { signalFor, useWorkspace } from './workspace';
@@ -720,5 +720,46 @@ export function ReviewPullScheduleBlock({
         )}
       </div>
     </section>
+  );
+}
+
+// Same breakpoint as the queue-card CSS that stacks the Scheduling column.
+const inCardScheduleQuery = '(max-width: 900px)';
+function subscribeInCardSchedule(change: () => void) {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {};
+  const media = window.matchMedia(inCardScheduleQuery);
+  media.addEventListener('change', change);
+  return () => media.removeEventListener('change', change);
+}
+/** True at 900px or less, where queue cards hold their own Scheduling controls. */
+export function useInCardSchedule() {
+  return useSyncExternalStore(
+    subscribeInCardSchedule,
+    () =>
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia(inCardScheduleQuery).matches,
+    () => false,
+  );
+}
+
+/** One lane's rounds button, shown at the foot of that lane when cards hold their own controls. */
+export function ReviewLaneRoundsControl({
+  number,
+  channel,
+  progress,
+}: {
+  number: number;
+  channel: RoundChannel;
+  progress?: ReviewRoundProgress;
+}) {
+  const { session } = useWorkspace();
+  if (session.api.browserCapabilities?.allow_writes !== true) return null;
+  return (
+    <div className="review-pull-schedule review-lane-rounds">
+      <div className="review-split">
+        <ReviewRoundsControl number={number} channel={channel} progress={progress} />
+      </div>
+    </div>
   );
 }

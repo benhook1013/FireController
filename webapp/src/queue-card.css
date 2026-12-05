@@ -65,7 +65,10 @@
 .review-pull-facts>.badge.review-position-closed:first-child{background:var(--fc-canvas_text,#252833)}
 .review-pull-facts>.badge.review-state-merged:first-child{background:var(--fc-merged_rail,#7042a0)}
 .review-pull-facts>[data-tone]{border-color:var(--fc-surface_border,#c8c7c4)}
-.review-pull-facts>[data-tone]::before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:.02em}
+/* A dot only while CI is running; it pulses (still with reduced motion). Finished states rely on the pill tone. */
+.review-pull-facts>[data-tone=working]::before{content:"";display:inline-block;width:8px;height:8px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:.02em;animation:review-tone-pulse 1.4s ease-in-out infinite}
+@keyframes review-tone-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.7)}}
+@media(prefers-reduced-motion:reduce){.review-pull-facts>[data-tone=working]::before{animation:none}}
 .review-pull-facts>[data-tone=ok]{background:var(--fc-completed_background,#e1e7db);color:var(--fc-completed_text,#597048)}
 .review-pull-facts>[data-tone=working]{background:var(--fc-active_background,#f3dcd4);color:var(--fc-active_text,#a3382c)}
 .review-pull-facts>[data-tone=bad]{background:var(--fc-blocked_background,#ecd9dc);color:var(--fc-blocked_text,#a32234)}
@@ -102,7 +105,7 @@
   .review-round-slots>.review-round-pill{flex:none;width:auto;min-width:0;max-width:none}
 }
 
-/* 7 Scheduling: per-card block left of the card (above it at 900px or less). */
+/* 7 Scheduling: per-card block left of the card above 900px; inside the card at 900px or less (useInCardSchedule). */
 .review-queue>.review-queue-schedule{display:block;margin:0 0 8px;padding:0;border:0;background:none;list-style:none}
 .review-queue>.review-queue-schedule[aria-hidden=true]{display:none}
 @media(min-width:901px){
@@ -113,15 +116,9 @@
   .review-queue-group>.review-queue-group-title{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   .review-schedule-group-title{margin:0 0 9px}
 }
-@media(max-width:900px){
-  .review-schedule-group-title{display:none}
-  .review-queue-group>.review-queue>.review-queue-schedule{margin:8px 0 6px 42px}
-  .review-queue-group>.review-queue>.review-queue-schedule:not(:has(.review-pull-schedule)){display:none}
-}
-@media(max-width:650px){
-  .review-queue-group>.review-queue>.review-queue-schedule{margin-left:35px}
-}
 .review-pull-schedule{display:grid;gap:5px;max-width:300px}
+/* At 900px or less the block sits inside the card: Priority | Pause under the pills, rounds at the foot of each lane. */
+.review-queue-content>.review-pull-schedule,.review-lane>.review-lane-rounds{max-width:none;margin-top:8px}
 .review-pull-schedule-title{margin:0;color:var(--fc-surface_muted,#666874);font-size:.66rem;font-weight:800;letter-spacing:.09em;line-height:1.2;text-transform:uppercase}
 .review-pull-schedule-box{display:grid;gap:7px;padding:9px;border:1px solid var(--fc-surface_border,#c8c7c4);border-radius:6px;background:var(--fc-surface_background,#f7f6f3)}
 .review-split{position:relative;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));row-gap:5px;font-size:.74rem}
