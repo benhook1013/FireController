@@ -119,8 +119,10 @@ func (s *Store) CreateBrowserSessionWithProjectSwitching(r *http.Request, id str
 		var err error
 		claims.AllowWrites, claims.CanEditPresentation, err = s.browserCapabilities(ctx, tx, scope, true, true)
 		if err == nil && switching {
-			claims.ProjectGrants, err = s.captureBrowserProjectGrants(ctx, tx, scope)
+			var grants []browserProjectGrant
+			grants, err = s.captureBrowserProjectGrants(ctx, tx, scope)
 			if err == nil {
+				claims.ProjectGrants = s.fitBrowserProjectGrants(browserSessionCookie(r, id).Name, claims, grants)
 				projects, err = s.browserSelectableProjects(ctx, tx, scope, claims)
 			}
 		}
