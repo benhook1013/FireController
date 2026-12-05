@@ -215,8 +215,10 @@ func TestSchemaMigrationTimeoutRollsBackDDLAndVersionAfterWrites(t *testing.T) {
 		}
 		defer s.Close()
 		migrations := [][]string{{"CREATE TABLE timeout_after_writes(value TEXT)", "INSERT INTO timeout_after_writes VALUES('written')"}}
+		parent, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
 		started := time.Now()
-		err = s.EnsureSchemaWithBackfill(t.Context(), domain, migrations, func(ctx context.Context, conn *sql.Conn) error {
+		err = s.EnsureSchemaWithBackfill(parent, domain, migrations, func(ctx context.Context, conn *sql.Conn) error {
 			var value, version string
 			if err := conn.QueryRowContext(ctx, "SELECT value FROM timeout_after_writes").Scan(&value); err != nil || value != "written" {
 				t.Fatalf("migration did not reach the staged write: %q %v", value, err)

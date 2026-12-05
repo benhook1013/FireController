@@ -356,8 +356,15 @@ func TestMultiProjectConnectorReauthorizationIsSelectedAndPermissionPinned(t *te
 				t.Fatal("unrelated project change invalidated selected response", err)
 			}
 			current := multiConnectorAccess(t, s)
-			if !current.MultiProject || len(current.Bindings) == 0 {
+			if !current.MultiProject {
 				t.Fatal("remaining project lost its multi-project identity")
+			}
+			var found bool
+			for _, binding := range current.Bindings {
+				found = found || binding == original.Bindings[1]
+			}
+			if !found {
+				t.Fatalf("rediscovery lost the unaffected binding: %+v", current.Bindings)
 			}
 			forged := original.Bindings[1]
 			forged.WorkerID = "other-worker"

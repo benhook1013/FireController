@@ -135,11 +135,26 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 			if err := store.writer.QueryRow(`PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil || foreignKeys != 1 {
 				t.Fatalf("writer foreign keys were not restored: %d %v", foreignKeys, err)
 			}
+			if _, err := store.writer.Exec(`INSERT INTO worker_retirements VALUES('project-a','worker-old','2026-11-01T00:00:00Z','synthetic-actor')`); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := store.writer.Exec(`INSERT INTO workers VALUES('project-a','worker-new','Gameplay')`); err != nil {
 				t.Fatalf("obsolete worker name uniqueness survived migration: %v", err)
 			}
 			if _, err := store.writer.Exec(`INSERT INTO worker_reference VALUES('project-a','missing')`); err == nil || !strings.Contains(err.Error(), "missing worker") {
 				t.Fatalf("dependent trigger stopped referencing workers: %v", err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			var retained int
+			if err := reopened.DB().QueryRow(`SELECT count(*) FROM workers WHERE project_id='project-a' AND name='Gameplay' AND id IN ('worker-old','worker-new')`).Scan(&retained); err != nil || retained != 2 {
+				t.Fatalf("restart did not preserve both worker identities: %d %v", retained, err)
 			}
 		})
 	}
