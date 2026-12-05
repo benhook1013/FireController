@@ -548,7 +548,7 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 			return result(value, false), nil
 		}
 		handlers[tool.name] = handler
-		s.AddTool(&mcp.Tool{Name: tool.name, Description: tool.description, InputSchema: tool.schema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: !write, IdempotentHint: true, DestructiveHint: &destructive, OpenWorldHint: &openWorld}}, handler)
+		s.AddTool(&mcp.Tool{Name: tool.name, Description: tool.description, InputSchema: tool.schema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: !write, IdempotentHint: true, DestructiveHint: &destructive, OpenWorldHint: &openWorld}}, withProgressKeepalive(handler, progressKeepaliveInterval))
 	}
 	addBatchTool(s, handlers, known)
 	// Keep unknown tool errors concise rather than reflecting untrusted names.
