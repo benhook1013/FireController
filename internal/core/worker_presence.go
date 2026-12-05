@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -350,7 +352,12 @@ func ValidateWorkerPresenceIDs(ids []string) error {
 	}
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if !strings.HasPrefix(id, "worker_") || !validClientSession(strings.TrimPrefix(id, "worker_")) || seen[id] {
+		// Creation uses generated IDs; supported earlier layouts also
+		// preserve opaque IDs. The authorized membership query, not the ID's
+		// spelling, establishes that it is a worker in this project.
+		if id == "" || len(id) > 128 || !utf8.ValidString(id) || strings.IndexFunc(id, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) >= 0 || seen[id] {
 			return invalid
 		}
 		seen[id] = true

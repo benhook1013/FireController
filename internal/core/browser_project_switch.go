@@ -370,15 +370,13 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 			!ValidRetainedProjectID(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) {
 			continue
 		}
-		// An authenticated cookie may remain in the browser briefly beyond its
-		// signed expiry. Remove it instead of silently leaving it in the jar.
-		if claims.ExpiresAt <= now.Unix() {
+		// Once verified as ours, an unusable cookie must not remain outside
+		// this switch's cookie accounting, including after a wall-clock change.
+		if !browserSessionExpiryValid(claims.ExpiresAt, now) {
 			expireCookie(cookie.Name)
 			continue
 		}
-		if browserSessionExpiryValid(claims.ExpiresAt, now) {
-			candidates = append(candidates, retained{cookie, claims.ExpiresAt})
-		}
+		candidates = append(candidates, retained{cookie, claims.ExpiresAt})
 	}
 	if bytes > browserSessionCookieBudget || count != 2 {
 		return nil, Fail("conflict", "The browser session cookie budget cannot preserve this switch; connect again.", 409)
