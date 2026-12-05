@@ -23,6 +23,7 @@ func (e *Engine) ciWatchHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "X-FC-CI-Workflow-Details")
 	w.Header().Add("Vary", "X-FC-CI-Failed-Tests")
 	w.Header().Add("Vary", incomingRoutesHeader)
+	w.Header().Add("Vary", ownPendingFixesHeader)
 	watchVersion := r.Header.Get("X-FC-CI-Watch")
 	changeAware := len(r.Header.Values("X-FC-CI-Watch")) == 1 && (watchVersion == "change-v1" || watchVersion == "change-v2" || watchVersion == "change-v3")
 	workflowVersion := r.Header.Get("X-FC-CI-Workflow-Details")
@@ -152,6 +153,17 @@ func (e *Engine) ciWatchHTTP(w http.ResponseWriter, r *http.Request) {
 		counts := e.readIncomingRouteAttention(r.Context(), scope, numbers)
 		for i := range result.Targets {
 			result.Targets[i].IncomingRoutesPending = counts[result.Targets[i].PullNumber]
+		}
+	}
+	if ownPendingFixesRequested(r) {
+		numbers := make([]int64, 0, len(result.Targets))
+		for _, item := range result.Targets {
+			numbers = append(numbers, item.PullNumber)
+		}
+		own := e.readOwnPendingFixAttention(r.Context(), scope, numbers)
+		for i := range result.Targets {
+			v := own[result.Targets[i].PullNumber]
+			result.Targets[i].OwnPendingFixes, result.Targets[i].OwnPendingFixItems = v.count, v.items
 		}
 	}
 	if changeAware && watchVersion == "change-v3" {

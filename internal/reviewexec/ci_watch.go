@@ -51,6 +51,8 @@ type CIWatchItem struct {
 	WorkflowFailures       []reviewprovider.CIWorkflowFailure  `json:"workflow_failures,omitempty"`
 	WorkflowObservations   []CIWorkflowObservation             `json:"workflow_observations,omitempty"`
 	IncomingRoutesPending  int64                               `json:"incoming_routes_pending,omitempty"`
+	OwnPendingFixes        int64                               `json:"own_pending_fixes,omitempty"`
+	OwnPendingFixItems     []OwnPendingFix                     `json:"own_pending_fix_items,omitempty"`
 }
 
 type CIWatchResult struct {

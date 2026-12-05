@@ -418,6 +418,7 @@ type sourceWaitOptions struct {
 	ciFailedJobs       bool
 	ciWorkflowDetails  bool
 	incomingRoutes     bool // Opt into open incoming-route counts on CI and review waits.
+	ownPendingFixes    bool // Opt into the PR's own accepted-unfixed findings on CI and review waits.
 	seconds            int
 	status             *int
 	budget             time.Duration // Optional domain-owned budget; zero preserves existing waits.
@@ -501,6 +502,9 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		}
 		if wait.incomingRoutes {
 			r.Header.Set("X-FC-Incoming-Routes", "1")
+		}
+		if wait.ownPendingFixes {
+			r.Header.Set("X-FC-Own-Pending-Fixes", "1")
 		}
 
 		if wait.reviewBlockers {

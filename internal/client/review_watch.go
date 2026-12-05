@@ -33,6 +33,11 @@ type ReviewWatchResult struct {
 	IncomingRoutesPending int64 `json:"incoming_routes_pending,omitempty"`
 	// Client-composed next step for IncomingRoutesPending; never read from the wire.
 	IncomingRoutesAction string `json:"incoming_routes_action,omitempty"`
+	// The PR's own accepted findings without a fix on a single-PR watch.
+	OwnPendingFixes    int64           `json:"own_pending_fixes,omitempty"`
+	OwnPendingFixItems []OwnPendingFix `json:"own_pending_fix_items,omitempty"`
+	// Client-composed next step for OwnPendingFixes; never read from the wire.
+	OwnPendingFixesAction string `json:"own_pending_fixes_action,omitempty"`
 }
 
 func ValidateReviewWatch(o ReviewWatchOptions, seconds int) error {
@@ -61,7 +66,7 @@ func (c *Client) WatchReviews(ctx context.Context, o ReviewWatchOptions, seconds
 	var status int
 	err := resumeResultWait(ctx, seconds, func(ctx context.Context, remaining int) error {
 		out = ReviewWatchResult{}
-		return c.requestBoundedOptions(ctx, http.MethodGet, c.projectPath("reviews", "watch"), q, true, "", nil, http.StatusOK, false, &out, 256<<10, decodeReviewResponse, &sourceWaitOptions{seconds: remaining, status: &status, reviewWatch: true, incomingRoutes: true})
+		return c.requestBoundedOptions(ctx, http.MethodGet, c.projectPath("reviews", "watch"), q, true, "", nil, http.StatusOK, false, &out, 256<<10, decodeReviewResponse, &sourceWaitOptions{seconds: remaining, status: &status, reviewWatch: true, incomingRoutes: true, ownPendingFixes: true})
 	})
 	if err != nil {
 		var failure *Error
@@ -82,10 +87,14 @@ func (c *Client) WatchReviews(ctx context.Context, o ReviewWatchOptions, seconds
 		return ReviewWatchResult{}, invalidResponse()
 	}
 	out.IncomingRoutesAction = IncomingRoutesAction(o.PullNumber, out.IncomingRoutesPending)
+	out.OwnPendingFixesAction = OwnPendingFixesAction(o.PullNumber, out.OwnPendingFixes, out.OwnPendingFixItems)
 	return out, nil
 }
 func (c *Client) validReviewWatch(v ReviewWatchResult, o ReviewWatchOptions) bool {
 	if v.IncomingRoutesAction != "" || v.IncomingRoutesPending < 0 || v.IncomingRoutesPending > maxIncomingRoutePending || o.PullNumber == 0 && v.IncomingRoutesPending != 0 {
+		return false
+	}
+	if v.OwnPendingFixesAction != "" || !validOwnPendingFixes(v.OwnPendingFixes, v.OwnPendingFixItems) || o.PullNumber == 0 && v.OwnPendingFixes != 0 {
 		return false
 	}
 	if v.ProjectID != c.identity.ProjectID || v.Changes == nil || len(v.Changes) > o.Limit || !validOpaqueCursor(v.EventCursor) {

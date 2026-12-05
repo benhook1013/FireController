@@ -46,6 +46,10 @@ Finalization requires a settled attempt with eligible retained evidence and a de
 
 An eligible native capture finalizes automatically when its attempt has settled and every retained finding has a decision. The last single decision, batch or route can perform both changes in one revision. An eligible zero-finding capture or a capture already fully decided finalizes when the attempt settles. The transaction freezes the source counts and queues the checkpoint once, including when accepted findings still await fixes.
 
+## Agent attention for pending fixes
+
+Because finalization does not wait for fixes, the results agents already wait on also name the PR's own accepted findings that have neither a fix SHA nor an operational proof. A client sending `X-FC-Own-Pending-Fixes: 1` receives `own_pending_fixes` (the exact count across the current attempt of each of the PR's review operations) and `own_pending_fix_items` (at most five `{evidence_id, finding}` handles) on each CI-watch target and on a single-PR review watch. Both are omitted when zero, unknown or not requested. The read happens after the wait finishes, is best effort, and never changes the CI verdict, wake conditions, finalization or counts. Bound CLI and MCP clients send the header and add `own_pending_fixes_action`, which names the handles and the fix controls. Findings routed to the PR from elsewhere are reported separately as [incoming routes](review-routes.md#agent-attention).
+
 Use explicit finalization for an older completed result whose decisions were recorded before automatic finalization. For an already-finalized result it returns a `finalized` receipt at the guarded current revision and retains the original counts and publication. Requests with a stale revision still conflict.
 
 A completed capture can retain provider-reported file coverage limitations. Read those limitations in the run summary or expanded history; they do not alter adjudicated findings, earned rounds or taper. The [provider observation boundary](provider-observations.md) owns source recognition.

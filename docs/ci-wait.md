@@ -9,7 +9,7 @@ fc reviews ci-wait 42
 fc reviews ci-wait --target 42:FULL_HEAD_SHA --target 43:FULL_HEAD_SHA:FULL_BASE_SHA --wait-seconds 300
 ```
 
-Each target also reports open findings routed to that PR from other PRs as `incoming_routes_pending`, independent of the CI result; see [routed-finding agent attention](review-routes.md#agent-attention).
+Each target also reports open findings routed to that PR from other PRs as `incoming_routes_pending`, and the PR's own accepted findings without a fix as `own_pending_fixes`, both independent of the CI result; see [routed-finding agent attention](review-routes.md#agent-attention) and [pending-fix agent attention](review-controls.md#agent-attention-for-pending-fixes).
 
 The default gate comes from the repository's final merge branch, represented by GitHub's default branch. For a stacked PR targeting an unprotected feature branch, this selects the final branch's required contexts while checking the PR's actual head/base or verified test merge. It does not claim the PR was tested against the final branch. Optional preview and deploy workflows do not join the required gate unless that gate requires them; explicit workflow selection below supplies early attention only. The ordinary stored [CI assessment](review-ci.md) continues to describe its selected PR base; the watch reports its distinct `gate_ref` explicitly.
 

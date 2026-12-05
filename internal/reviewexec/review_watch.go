@@ -32,6 +32,9 @@ type ReviewWatchResult struct {
 	TimedOut    bool                `json:"timed_out"`
 	// Only for a single-PR watch whose client opted in; omitted when none are open.
 	IncomingRoutesPending int64 `json:"incoming_routes_pending,omitempty"`
+	// The PR's own accepted findings without a fix, same opt-in rules.
+	OwnPendingFixes    int64           `json:"own_pending_fixes,omitempty"`
+	OwnPendingFixItems []OwnPendingFix `json:"own_pending_fix_items,omitempty"`
 }
 
 func reviewWatchFeed(o ReviewWatchOptions) string {
@@ -228,6 +231,7 @@ func (e *Engine) reviewWatchHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Add("Vary", "Prefer")
 	w.Header().Add("Vary", incomingRoutesHeader)
+	w.Header().Add("Vary", ownPendingFixesHeader)
 	out, err := e.WatchReviews(r.Context(), scope, o, seconds)
 	if err != nil {
 		core.WriteError(w, err)
@@ -235,6 +239,10 @@ func (e *Engine) reviewWatchHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if o.PullNumber != 0 && incomingRoutesRequested(r) {
 		out.IncomingRoutesPending = e.readIncomingRouteAttention(r.Context(), scope, []int64{o.PullNumber})[o.PullNumber]
+	}
+	if o.PullNumber != 0 && ownPendingFixesRequested(r) {
+		v := e.readOwnPendingFixAttention(r.Context(), scope, []int64{o.PullNumber})[o.PullNumber]
+		out.OwnPendingFixes, out.OwnPendingFixItems = v.count, v.items
 	}
 	core.WriteJSON(w, 200, out)
 }

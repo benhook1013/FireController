@@ -198,3 +198,11 @@ func TestAgentCIWatchNamesOpenIncomingRoutesWithoutChangingTheVerdict(t *testing
 		t.Fatalf("%+v", out)
 	}
 }
+
+func TestAgentCIWatchNamesOwnPendingFixesWithoutChangingTheVerdict(t *testing.T) {
+	ev := "review_evidence_" + strings.Repeat("a", 32)
+	out := client.AgentCIWatch(client.CIWatchResult{Targets: []client.CIWatchTargetResult{{PullNumber: 7, State: "passed", OwnPendingFixes: 6, OwnPendingFixItems: []client.OwnPendingFix{{EvidenceID: ev, Finding: 21}}}, {PullNumber: 8, State: "passed"}}})
+	if !out.AllTargetsPassed || !strings.Contains(out.Targets[0].OwnPendingFixesAction, "6 accepted findings have no fix recorded on PR #7: "+ev+" finding 21 (first 1 listed)") || out.Targets[1].OwnPendingFixesAction != "" {
+		t.Fatalf("%+v", out)
+	}
+}

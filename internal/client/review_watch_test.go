@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,7 +18,7 @@ func TestReviewWatchClientStrictReplayAndNoAutomaticPagination(t *testing.T) {
 	var calls atomic.Int64
 	base := client.ReviewWatchResult{ProjectID: "project-one", Changes: []client.ReviewWatchChange{{Sequence: 3, EventType: "review.operation_updated", Revision: 1, Operation: operationListClientItem()}}, EventCursor: "signed-next", HasMore: true}
 	body, _ := json.Marshal(base)
-	for name, raw := range map[string]string{"valid": string(body), "foreign": strings.Replace(string(body), "project-one", "other", 1), "wrong-channel": strings.Replace(string(body), `"channel":"cli"`, `"channel":"hosted"`, 1), "unknown": strings.TrimSuffix(string(body), "}") + `,"private":"PRIVATE_SENTINEL"}`, "future-revision": strings.Replace(string(body), `"revision":1,"operation"`, `"revision":2,"operation"`, 1), "null-changes": strings.Replace(string(body), `"changes":[`+string(mustJSON(t, base.Changes[0]))+`]`, `"changes":null`, 1), "project-wide-incoming": strings.TrimSuffix(string(body), "}") + `,"incoming_routes_pending":2}`, "wire-action": strings.TrimSuffix(string(body), "}") + `,"incoming_routes_action":"PRIVATE_SENTINEL"}`} {
+	for name, raw := range map[string]string{"valid": string(body), "foreign": strings.Replace(string(body), "project-one", "other", 1), "wrong-channel": strings.Replace(string(body), `"channel":"cli"`, `"channel":"hosted"`, 1), "unknown": strings.TrimSuffix(string(body), "}") + `,"private":"PRIVATE_SENTINEL"}`, "future-revision": strings.Replace(string(body), `"revision":1,"operation"`, `"revision":2,"operation"`, 1), "null-changes": strings.Replace(string(body), `"changes":[`+string(mustJSON(t, base.Changes[0]))+`]`, `"changes":null`, 1), "project-wide-incoming": strings.TrimSuffix(string(body), "}") + `,"incoming_routes_pending":2}`, "wire-action": strings.TrimSuffix(string(body), "}") + `,"incoming_routes_action":"PRIVATE_SENTINEL"}`, "project-wide-own-fixes": strings.TrimSuffix(string(body), "}") + `,"own_pending_fixes":1,"own_pending_fix_items":[{"evidence_id":"review_evidence_` + strings.Repeat("a", 32) + `","finding":0}]}`, "wire-own-action": strings.TrimSuffix(string(body), "}") + `,"own_pending_fixes_action":"PRIVATE_SENTINEL"}`} {
 		t.Run(name, func(t *testing.T) {
 			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/api/v1/instance" {
@@ -43,28 +44,29 @@ func TestReviewWatchClientStrictReplayAndNoAutomaticPagination(t *testing.T) {
 			}
 		})
 	}
-	if calls.Load() != 8 {
+	if calls.Load() != 10 {
 		t.Fatal("implicit continuation or retry", calls.Load())
 	}
 }
 func TestReviewWatchClientComposesIncomingRouteAction(t *testing.T) {
 	op := operationListClientItem()
-	base := client.ReviewWatchResult{ProjectID: "project-one", Changes: []client.ReviewWatchChange{{Sequence: 3, EventType: "review.operation_updated", Revision: 1, Operation: op}}, EventCursor: "signed-next", IncomingRoutesPending: 2}
+	ev := "review_evidence_" + strings.Repeat("b", 32)
+	base := client.ReviewWatchResult{ProjectID: "project-one", Changes: []client.ReviewWatchChange{{Sequence: 3, EventType: "review.operation_updated", Revision: 1, Operation: op}}, EventCursor: "signed-next", IncomingRoutesPending: 2, OwnPendingFixes: 1, OwnPendingFixItems: []client.OwnPendingFix{{EvidenceID: ev, Finding: 4}}}
 	body := mustJSON(t, base)
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/instance" {
 			handshake(w)
 			return
 		}
-		if r.Header.Get("X-FC-Incoming-Routes") != "1" {
-			t.Error("incoming-route opt-in not sent")
+		if r.Header.Get("X-FC-Incoming-Routes") != "1" || r.Header.Get("X-FC-Own-Pending-Fixes") != "1" {
+			t.Error("incoming-route or own-fix opt-in not sent")
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(body)
 	}))
 	defer service.Close()
 	v, err := newClient(t, service).WatchReviews(t.Context(), client.ReviewWatchOptions{PullNumber: op.PullNumber, Limit: 1, After: "signed-original"}, 0)
-	if err != nil || v.IncomingRoutesPending != 2 || !strings.Contains(v.IncomingRoutesAction, "2 incoming routed findings are open") {
+	if err != nil || v.IncomingRoutesPending != 2 || !strings.Contains(v.IncomingRoutesAction, "2 incoming routed findings are open") || !strings.Contains(v.OwnPendingFixesAction, "1 accepted finding has no fix recorded on PR #"+strconv.FormatInt(op.PullNumber, 10)+": "+ev+" finding 4.") {
 		t.Fatal(v, err)
 	}
 }
