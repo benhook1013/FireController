@@ -351,6 +351,47 @@ func TestMutationAdmissionDeadlineWinsBeforeTimerCallback(t *testing.T) {
 	}
 }
 
+type admissionCheckpointContext struct {
+	unpublishedAdmissionDeadline
+	afterAcquire func()
+}
+
+func (ctx *admissionCheckpointContext) Err() error {
+	ctx.afterAcquire()
+	return ctx.unpublishedAdmissionDeadline.Err()
+}
+
+func TestMutationAdmissionDeadlineWinsAfterSlotAcquired(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, scope, _ := streamFixture(t)
+		acquired := false
+		deadline := time.Now().Add(20 * time.Millisecond)
+		ctx := &admissionCheckpointContext{
+			unpublishedAdmissionDeadline: unpublishedAdmissionDeadline{t.Context(), deadline},
+			afterAcquire: func() {
+				if !acquired && len(s.admission) == 1 {
+					acquired = true
+					time.Sleep(time.Until(deadline))
+				}
+			},
+		}
+		m := Mutation{Operation: "deadline.probe", Target: "probe", Key: "elapsed-after-acquire"}
+		calls := 0
+		apply := func(context.Context, *sql.Tx) (any, error) {
+			calls++
+			return struct{}{}, nil
+		}
+		_, err := s.Mutate(ctx, scope, m, apply)
+		var overload *mutationOverload
+		if !acquired || !errors.As(err, &overload) || overload.stage != "writer_admission" || overload.cause != "deadline" || calls != 0 {
+			t.Fatalf("expiry after acquisition did not stop at writer admission: acquired=%v calls=%d err=%v", acquired, calls, err)
+		}
+		if _, err := s.Mutate(t.Context(), scope, m, apply); err != nil || calls != 1 {
+			t.Fatalf("next mutation could not acquire the slot: calls=%d err=%v", calls, err)
+		}
+	})
+}
+
 func TestMutationAdmissionWaitsForUnsignaledParentDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, scope, _ := streamFixture(t)

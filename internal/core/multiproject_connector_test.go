@@ -773,6 +773,11 @@ func TestMultiProjectConnectorV4MigrationFailureIsAtomic(t *testing.T) {
 
 func TestMultiProjectConnectorV3UpgradesDirectlyToCompositeBindings(t *testing.T) {
 	old, dir := multiConnectorFixture(t, 2)
+	// Rebuild the predecessor receipts via the original v2 DDL and the
+	// shipped timestamp-column DDL rather than inheriting the fresh v6 table.
+	multiConnectorExec(t, old, `DROP TABLE receipts`)
+	multiConnectorExec(t, old, `CREATE TABLE "receipts"(instance_id TEXT NOT NULL,principal_id TEXT NOT NULL,project_id TEXT NOT NULL,operation TEXT NOT NULL,target TEXT NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,response_json TEXT NOT NULL,PRIMARY KEY(instance_id,principal_id,project_id,operation,target,key))`)
+	multiConnectorExec(t, old, `ALTER TABLE receipts ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`)
 	multiConnectorPredecessorWorkers(t, old)
 	multiConnectorExec(t, old, `DROP TABLE connector_credentials; PRAGMA user_version=3`)
 	if err := old.Close(); err != nil {
