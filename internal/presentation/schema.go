@@ -3,6 +3,7 @@ package presentation
 
 import (
 	"context"
+
 	"github.com/benhook1013/FireController/internal/core"
 )
 
@@ -23,5 +24,5 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
  PRIMARY KEY(project_id,revision),
  FOREIGN KEY(project_id) REFERENCES project_presentations(project_id) ON DELETE CASCADE
  );`,
-	})
+	}, []string{WorkerDisplayNameIndexSQL})
 }
