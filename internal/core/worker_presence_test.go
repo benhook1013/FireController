@@ -383,6 +383,7 @@ func TestWorkerPresenceStreamRecoversAfterCleanupPressure(t *testing.T) {
 	}
 	free()
 	presenceEventually(t, func() bool { return len(s.workerContact.cleanupSlots) == 0 })
+	stopStream := errors.New("stop observed stream")
 	heartbeats := 0
 	err = s.streamMessageEvents(streamCtx, scope, s.Cursor(scope, messageFeed+scope.WorkerID, "0"), 1, func(EventPage) error { return nil }, func() error {
 		heartbeats++
@@ -391,13 +392,14 @@ func TestWorkerPresenceStreamRecoversAfterCleanupPressure(t *testing.T) {
 			if recovered.Complete || !recovered.Items[0].Attached || recovered.Items[0].LastSeenAt == nil {
 				t.Error("live stream did not recover on the same connection or erased history")
 			}
-			cancel()
+			return stopStream
 		}
 		return nil
 	}, 5*time.Millisecond)
-	if !errors.Is(err, context.Canceled) || heartbeats != 2 {
+	if !errors.Is(err, stopStream) || heartbeats != 2 {
 		t.Fatalf("unexpected heartbeat outcome: %v, count=%d", err, heartbeats)
 	}
+	cancel()
 	presenceEventually(t, func() bool { return len(s.workerContact.cleanupSlots) == 0 })
 }
 
