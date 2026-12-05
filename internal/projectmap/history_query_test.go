@@ -1,12 +1,17 @@
 package projectmap
 
 import (
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/jobs"
+	_ "modernc.org/sqlite"
 )
 
 func TestHistoryContinuationUsesRevisionIndexRange(t *testing.T) {
@@ -56,5 +61,317 @@ func TestHistoryContinuationUsesRevisionIndexRange(t *testing.T) {
 				t.Fatalf("history continuation lacks a revision index range: %s", plan)
 			}
 		})
+	}
+}
+
+func TestImportRecordSQLProjectionBoundsStoredBytesBeforeDecoding(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	// Only the SQL projection is under test. Keep rows even when their JSON
+	// is deliberately out of bounds, and compare each exact read path.
+	if _, err = db.ExecContext(ctx, `
+	CREATE TABLE project_map_import_sources(project_id TEXT,source_key TEXT,revision INTEGER,record_json TEXT,PRIMARY KEY(project_id,source_key));
+	CREATE TABLE project_map_import_history(project_id TEXT,source_key TEXT,revision INTEGER,record_json TEXT,actor_id TEXT,worker_id TEXT,created_at TEXT,PRIMARY KEY(project_id,source_key,revision));`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	wantRecord, err := decodeImportRecord(prePositionImportRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inBound := prePositionImportRecord
+	oversized := `{"value":"` + strings.Repeat("界", MaxImportRecordBytes/3) + `"}`
+	if len(oversized) <= MaxImportRecordBytes || utf8.RuneCountInString(oversized) >= MaxImportRecordBytes {
+		t.Fatal("fixture does not distinguish SQL byte and character lengths")
+	}
+	for _, tc := range []struct {
+		source, body string
+		inBounds     bool
+	}{{wantRecord.SourceKey, inBound, true}, {"wide", oversized, false}} {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO project_map_import_sources VALUES('project',?,1,?)`, tc.source, tc.body); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO project_map_import_history VALUES('project',?,1,?,?,?,?)`, tc.source, tc.body, wantRecord.ActorID, wantRecord.WorkerID, wantRecord.CreatedAt); err != nil {
+			t.Fatal(err)
+		}
+		for _, revision := range []int64{0, 1} {
+			var rowRevision int64
+			var raw, actor, worker, at sql.NullString
+			err = importRecordRow(ctx, tx, "project", tc.source, revision).Scan(&rowRevision, &raw, &actor, &worker, &at)
+			if err != nil || rowRevision != 1 || raw.Valid != tc.inBounds || (raw.Valid && raw.String != tc.body) {
+				t.Fatalf("source %s revision %d: SQL returned %d bytes, non-null %v: %v", tc.source, revision, len(raw.String), raw.Valid, err)
+			}
+		}
+	}
+	// A missing current pointer with historical records is storage damage,
+	// but the explicitly requested retained revision still reads its row.
+	_, err = readImportRecord(ctx, tx, "project", wantRecord.SourceKey, 2)
+	var missingRevision *core.Error
+	if !errors.As(err, &missingRevision) || missingRevision.Code != "not_found" {
+		t.Fatalf("unissued exact revision with an intact current pointer: %v", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO project_map_import_history VALUES('project',?,3,?,?,?,?)`,
+		wantRecord.SourceKey, inBound, wantRecord.ActorID, wantRecord.WorkerID, wantRecord.CreatedAt); err != nil {
+		t.Fatal(err)
+	}
+	_, err = readImportRecord(ctx, tx, "project", wantRecord.SourceKey, 2)
+	if !errors.As(err, &missingRevision) || missingRevision.Code != "storage_unavailable" {
+		t.Fatalf("retained later revision did not classify a known gap: %v", err)
+	}
+	_, err = readImportRecord(ctx, tx, "project", wantRecord.SourceKey, 4)
+	if !errors.As(err, &missingRevision) || missingRevision.Code != "not_found" {
+		t.Fatalf("revision above both current and retained history: %v", err)
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM project_map_import_sources WHERE source_key=?`, wantRecord.SourceKey); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key      string
+		revision int64
+		want     string
+	}{{wantRecord.SourceKey, 0, "storage_unavailable"}, {"missing", 0, "not_found"}} {
+		_, err := readImportRecord(ctx, tx, "project", tc.key, tc.revision)
+		var failure *core.Error
+		if !errors.As(err, &failure) || failure.Code != tc.want {
+			t.Fatalf("source %s revision %d got %v, want %s", tc.key, tc.revision, err, tc.want)
+		}
+	}
+	captured, err := readImportRecord(ctx, tx, "project", wantRecord.SourceKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(captured)
+	if err != nil || string(got) != inBound {
+		t.Fatal("exact historical record changed after removing its current pointer", err)
+	}
+}
+
+func TestEditorialPageUsesPositionIndexWithoutSortingBodies(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := core.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = jobs.EnsureSchema(t.Context(), store); err != nil {
+		t.Fatal(err)
+	}
+	if err = EnsureSchema(t.Context(), store); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []struct {
+		name, sql, seek string
+		args            []any
+	}{
+		{"first page", editorialFirstPageQuery, "", []any{maxEntryBytes, "project", 6}},
+		{"same position", editorialSamePositionQuery, "id>?", []any{maxEntryBytes, "project", 7, "map_entry_00000000000000000000000000000000", 6}},
+		{"later positions", editorialLaterPositionQuery, "<expr>>?", []any{maxEntryBytes, "project", 7, 6}},
+	} {
+		t.Run(query.name, func(t *testing.T) {
+			rows, err := store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query.sql, query.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var plans []string
+			for rows.Next() {
+				var id, parent, unused int
+				var detail string
+				if err = rows.Scan(&id, &parent, &unused, &detail); err != nil {
+					t.Fatal(err)
+				}
+				plans = append(plans, detail)
+			}
+			if err = rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			plan := strings.Join(plans, "\n")
+			t.Log(plan)
+			if !strings.Contains(plan, "project_map_entries_editorial_order") || (query.seek != "" && !strings.Contains(plan, query.seek)) || strings.Contains(plan, "TEMP B-TREE") {
+				t.Fatal("editorial page lacks an index, required seek, or sort-free plan", plan)
+			}
+		})
+	}
+}
+
+func TestEditorialPageSQLProjectionBoundsBodiesBeforeDecoding(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	if _, err = db.ExecContext(ctx, `CREATE TABLE projects(id TEXT PRIMARY KEY); INSERT INTO projects VALUES ('project');`+mapEntriesVersionOneDDL); err != nil {
+		t.Fatal(err)
+	}
+	const normal = `{"position":7,"description":"retained intact"}`
+	exact := `{"position":7,"description":"` + strings.Repeat("x", maxEntryBytes-len(`{"position":7,"description":""}`)) + `"}`
+	oversized := `{"position":7,"description":"` + strings.Repeat("界", maxEntryBytes/3) + `"}`
+	if len(oversized) <= maxEntryBytes || len([]rune(oversized)) >= maxEntryBytes {
+		t.Fatal("fixture must distinguish a byte bound from a character bound")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, v := range []struct{ id, body string }{{"exact", exact}, {"normal", normal}, {"oversized", oversized}} {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO project_map_entries VALUES('project',?,'workstream','title','',0,1,?)`, v.id, v.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, query := range []struct {
+		name, sql string
+		args      []any
+	}{
+		{"first page", editorialFirstPageQuery, []any{maxEntryBytes, "project", 3}},
+		{"same position", editorialSamePositionQuery, []any{maxEntryBytes, "project", 7, "before", 3}},
+		{"later position", editorialLaterPositionQuery, []any{maxEntryBytes, "project", 6, 3}},
+	} {
+		t.Run(query.name, func(t *testing.T) {
+			rows, err := tx.QueryContext(t.Context(), query.sql, query.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			for _, want := range []struct {
+				id   string
+				body sql.NullString
+			}{
+				{"exact", sql.NullString{String: exact, Valid: true}},
+				{"normal", sql.NullString{String: normal, Valid: true}},
+				{"oversized", sql.NullString{}},
+			} {
+				if !rows.Next() {
+					t.Fatalf("missing %s row: %v", want.id, rows.Err())
+				}
+				var summary Summary
+				var body sql.NullString
+				var position int64
+				if err := rows.Scan(&summary.ID, &summary.Kind, &summary.Title, &summary.State, &summary.Archived, &summary.Revision, &body, &position); err != nil {
+					t.Fatal(err)
+				}
+				if summary.ID != want.id || body != want.body || position != 7 {
+					t.Fatalf("projection for %s returned id=%s, %d bytes, non-null=%v, position=%d", want.id, summary.ID, len(body.String), body.Valid, position)
+				}
+			}
+			if rows.Next() || rows.Err() != nil {
+				t.Fatalf("unexpected editorial projection tail: %v", rows.Err())
+			}
+		})
+	}
+}
+
+var ValidateImportSnapshotForTest = validateImportSnapshot
+
+func TestImportSQLProjectionsDoNotReturnOversizeBodies(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `
+CREATE TABLE project_map_import_sources(project_id,source_key,revision,record_json);
+CREATE TABLE project_map_import_history(project_id,source_key,revision,actor_id,worker_id,created_at,record_json);
+CREATE TABLE project_map_entry_history(project_id,entry_id,revision,state_json,actor_id,created_at);`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key, importBody, entryBody string
+		visible                    bool
+	}{
+		{"boundary", strings.Repeat("x", MaxImportRecordBytes), strings.Repeat("x", maxEntryBytes), true},
+		{"oversize", strings.Repeat("界", MaxImportRecordBytes/3+1), strings.Repeat("界", maxEntryBytes/3+1), false},
+	} {
+		for _, stmt := range []struct{ query, body string }{
+			{`INSERT INTO project_map_import_sources VALUES('p',?,1,?)`, tc.importBody},
+			{`INSERT INTO project_map_import_history VALUES('p',?,1,'actor','worker','stamp',?)`, tc.importBody},
+			{`INSERT INTO project_map_entry_history VALUES('p',?,1,?,'actor','stamp')`, tc.entryBody},
+		} {
+			if _, err := tx.ExecContext(ctx, stmt.query, tc.key, stmt.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, rev := range []int64{0, 1} {
+			var raw sql.NullString
+			var rowRevision int64
+			var actor, worker, stamp string
+			err := importRecordRow(ctx, tx, "p", tc.key, rev).Scan(&rowRevision, &raw, &actor, &worker, &stamp)
+			if err != nil || rowRevision != 1 || actor != "actor" || worker != "worker" || stamp != "stamp" ||
+				raw.Valid != tc.visible || (raw.Valid && raw.String != tc.importBody) {
+				t.Fatalf("import projection %s revision %d: row=%d visible=%t bytes=%d err=%v", tc.key, rev, rowRevision, raw.Valid, len(raw.String), err)
+			}
+		}
+		var raw sql.NullString
+		var actor, created string
+		var revision int64
+		err := capturedEntryRevisionRow(ctx, tx, "p", tc.key, 1).Scan(&revision, &actor, &created, &raw)
+		if err != nil || revision != 1 || actor != "actor" || created != "stamp" || raw.Valid != tc.visible || (raw.Valid && raw.String != tc.entryBody) {
+			t.Fatalf("captured entry projection %s: visible=%t bytes=%d err=%v", tc.key, raw.Valid, len(raw.String), err)
+		}
+	}
+}
+
+func TestImportFingerprintIsolatesProjectAndInstance(t *testing.T) {
+	record, err := decodeImportRecord(prePositionImportRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := core.Scope{ProjectID: "project-original", PrincipalID: "principal-same", WorkerID: "worker-same"}
+	const instance = "instance-original"
+	baseline, err := importFingerprint(instance, scope, record.Document, record.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newProject := scope
+	newProject.ProjectID = "project-next"
+	for _, tc := range []struct {
+		name, instance string
+		scope          core.Scope
+	}{
+		{"instance", "instance-next", scope},
+		{"project", instance, newProject},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := importFingerprint(tc.instance, tc.scope, record.Document, record.Revision)
+			if err != nil || got == baseline {
+				t.Fatal("preview fingerprint did not bind changed "+tc.name, err)
+			}
+		})
+	}
+}
+
+// Retained bytes emitted by the ordinary predecessor v2 writer at 37d4e7dc
+// before position was added. In this synthetic project all IDs are fixtures.
+const prePositionImportRecord = `{"source_key":"selected-history","revision":1,"document":{"version":1,"source":{"key":"selected-history","repository_id":1,"kind":"prepared","snapshot":"snapshot-one","collected_at":"2026-10-17T00:00:00Z","transformation_version":1,"scope":"Two deliberately selected sources"},"entries":[{"source_key":"track-one","expected_revision":0,"entry":{"kind":"workstream","title":"Selected track","description":"private description\n\t\u003cliteral\u003e","state":"editorial custom state","where":"where","next":"next","trigger":"","phases":[{"id":"phase_one","name":"Phase One","state":"in progress","archived":false},{"id":"phase_two","name":"Phase Two","state":"","archived":false}],"links":[{"label":"reference","url":"https://example.test/private?q=1\u0026x=2"}],"archived":false},"provenance":{"references":["https://example.invalid/source#section"],"inferred":true,"confidence":"medium","uncertainty":"Private inferred proposal, not verified completion \u003cliteral\u003e"}}]},"mappings":[{"source_key":"track-one","entry_id":"map_entry_518d532e88aaf319f7e3937ca659d8e5","entry_revision":1,"source_revision":1}],"actor_id":"principal_e1549905bbf9d6a4bfd422139e900881","worker_id":"worker_c1493f20f6cd354555121befbf0952db","created_at":"2026-12-02T18:13:49.768682856Z"}`
+
+func TestImportRecordReadsAuthenticV2Encoding(t *testing.T) {
+	record, err := decodeImportRecord(prePositionImportRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if record.Document.Entries[0].Entry.Position != 0 {
+		t.Fatal("legacy record did not use default position")
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil || string(encoded) != prePositionImportRecord {
+		t.Fatal("predecessor bytes changed on read", err)
 	}
 }
