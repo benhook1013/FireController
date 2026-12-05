@@ -85,6 +85,7 @@ var roots = []root{
 	{TS: "JobWorkstreamHistoryEntry", Pkg: "internal/projectmap", Go: "JobWorkstreamHistory"},
 
 	// Messages and events.
+	{TS: "InboxItemAttention", Pkg: "internal/inbox", Go: "ItemAttention", Fields: map[string]string{"kind": "'pull_terminal'|'automatic_stop'|'stop'|'capture'|'evidence'|'health'"}},
 	{TS: "InboxItem", Pkg: "internal/inbox", Go: "inboxItem", Fields: map[string]string{"origin_kind": "?" + messageOrigin}},
 	{TS: "InboxPage", Pkg: "internal/inbox", Go: "inboxPage"},
 	{TS: "InboxSnapshot", Pkg: "internal/inbox", Go: "inboxSnapshot"},

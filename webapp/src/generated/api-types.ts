@@ -397,6 +397,15 @@ export interface JobWorkstreamHistoryEntry {
   created_at: string;
 }
 
+export interface InboxItemAttention {
+  kind: 'pull_terminal'|'automatic_stop'|'stop'|'capture'|'evidence'|'health';
+  pull_number?: number;
+  lane?: string;
+  operation_id?: string;
+  evidence_id?: string;
+  inactive?: boolean;
+}
+
 export interface InboxItem {
   origin_kind?: 'controller';
   id: string;
@@ -408,6 +417,7 @@ export interface InboxItem {
   seen: boolean;
   acknowledged: boolean;
   created_at: string;
+  attention?: InboxItemAttention;
 }
 
 export interface InboxPage {
@@ -1173,7 +1183,8 @@ export const apiShapes = {
   DeliverySnapshot: { workers: '@DeliveryPage<DeliveryWorker>', jobs: '@DeliveryPage<DeliveryJob>' },
   DeliveryWorker: { id: 's', project_id: 's', name: 's', primary_job_id: 's', paused: 'b', pause_reason: 's', pause_reason_truncated: 'b' },
   HostedLaneHold: { pull_number: 'i', attempt: '@ReviewAttemptSummary' },
-  InboxItem: { origin_kind: '?s', id: 's', conversation_id: 's', sender_worker_id: 's', recipient_worker_id: 's', preview: 's', preview_truncated: 'b', seen: 'b', acknowledged: 'b', created_at: 's' },
+  InboxItem: { origin_kind: '?s', id: 's', conversation_id: 's', sender_worker_id: 's', recipient_worker_id: 's', preview: 's', preview_truncated: 'b', seen: 'b', acknowledged: 'b', created_at: 's', attention: '?@InboxItemAttention' },
+  InboxItemAttention: { kind: 's', pull_number: '?i', lane: '?s', operation_id: '?s', evidence_id: '?s', inactive: '?b' },
   InboxPage: { items: '[]@InboxItem', cursor: '?s', has_more: 'b' },
   InboxSnapshot: { inbox: '@InboxPage', event_cursor: 's' },
   Job: { id: 's', project_id: 's', title: 's', brief: 's', worker_id: 's', status: 's', revision: 'i', created_at: 's', updated_at: 's', progress: '@JobProgress', checklist: '@JobChecklistSummary', notes: '@NotePage', blocked_by: '?[]s' },
@@ -1294,6 +1305,7 @@ export interface ApiShapeTypes {
   DeliveryWorker: DeliveryWorker;
   HostedLaneHold: HostedLaneHold;
   InboxItem: InboxItem;
+  InboxItemAttention: InboxItemAttention;
   InboxPage: InboxPage;
   InboxSnapshot: InboxSnapshot;
   Job: Job;
