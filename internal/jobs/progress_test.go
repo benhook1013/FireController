@@ -538,7 +538,14 @@ func TestAssignmentEventsOnlyNotifyOtherAffectedWorkers(t *testing.T) {
 		}
 	}
 	create := map[string]any{"title": "PRIVATE_TITLE", "brief": "PRIVATE_BRIEF", "worker_id": second}
-	noteOK(t, a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-assigned", create), 201)
+	created := a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-assigned", create)
+	noteOK(t, created, 201)
+	var receipt struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &receipt); err != nil || receipt.ID == "" {
+		t.Fatalf("creation receipt lacked job identity: %v", err)
+	}
 	noteOK(t, a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-assigned", create), 201)
 	create["worker_id"] = first
 	noteOK(t, a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-self", create), 201)
@@ -546,6 +553,12 @@ func TestAssignmentEventsOnlyNotifyOtherAffectedWorkers(t *testing.T) {
 	if len(events) != 5 || events[4].Type != "job.assigned" || events[4].Revision != 1 || strings.Contains(string(events[4].Payload), "PRIVATE") {
 		t.Fatal("job creation attention was missing, duplicated or leaked text", events)
 	}
+	var createdPayload map[string]string
+	if err := json.Unmarshal(events[4].Payload, &createdPayload); err != nil ||
+		events[4].ResourceID != receipt.ID || createdPayload["recipient_worker_id"] != second || createdPayload["sender_worker_id"] != first {
+		t.Fatalf("creation event did not notify the assigned worker for the new job: %+v %v", events[4], err)
+	}
+
 }
 
 func TestAssignmentEventFailureRollsBackJobHistoryAndReceipt(t *testing.T) {
