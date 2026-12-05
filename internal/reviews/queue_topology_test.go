@@ -84,7 +84,10 @@ func TestQueueTopologyBeforePaging(t *testing.T) {
 	var all []int64
 	parents := map[int64]int64{}
 	seen := map[string]bool{}
-	for cursor := ""; ; {
+	for cursor, requests := "", 0; ; requests++ {
+		if requests >= len(pulls) {
+			t.Fatal("topology paging exceeded its fixture size")
+		}
 		page := get(cursor)
 		if page.HeadPosition == nil || *page.HeadPosition != 2 {
 			t.Fatal("wrong display head", page.HeadPosition)
@@ -100,6 +103,9 @@ func TestQueueTopologyBeforePaging(t *testing.T) {
 		}
 		if !page.HasMore {
 			break
+		}
+		if len(page.Items) == 0 {
+			t.Fatal("topology returned an empty page without completing")
 		}
 		cursor = "&cursor=" + requireQueueContinuation(t, seen, page.Cursor)
 	}
@@ -432,6 +438,12 @@ func TestTopologyUnresolvedComponentsKeepOnlyTheirSlots(t *testing.T) {
 				nodes[1].metadata.Branches.DeliveryRef = "other"
 			}
 			before := slices.Clone(nodes)
+			for i := range before {
+				if b := before[i].metadata.Branches; b != nil {
+					copy := *b
+					before[i].metadata.Branches = &copy
+				}
+			}
 			got, _, complete := topologyOrders(nodes, 701)
 			want := []int64{3, 9, 1, 2}
 			if kind == "conflicting-delivery" {

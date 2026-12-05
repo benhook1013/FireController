@@ -137,6 +137,9 @@ func RetireExecutionPull(ctx context.Context, tx *sql.Tx, scope core.Scope, pull
 	if err != nil {
 		return err
 	}
+	if body[13] != int64(1) {
+		return core.Fail("review_queue_target_missing", "This PR has no visible queue entry to retire.", 409)
+	}
 	if body[1] == "merged" && reason != "superseded" {
 		return core.Fail("review_queue_merged", "Merged PRs stay in completed queue history unless explicitly superseded.", 409)
 	}

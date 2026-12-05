@@ -481,9 +481,15 @@ func TestQueueSortingRevisionInvalidatesPagination(t *testing.T) {
 	f := newAPIFixture(t)
 	pulls := []PullInput{samplePull(1, "one"), samplePull(2, "two"), samplePull(3, "three")}
 	for i := range pulls {
-		pulls[i].State = "open" // execution order applies to active entries
+		pulls[i].State, pulls[i].BaseRef = "open", "develop" // execution order applies to active entries
 	}
+	pulls[2].BaseRef = "one" // automatic topology must put the parent ahead of its child
 	f.observe(t, reviewRequest(0, pulls), "sorting-pages")
+	setTopologyBranches(t, f, map[int64]PullBranches{
+		1: {HeadRepositoryID: 701, HeadRef: "one", DeliveryRef: "develop"},
+		2: {HeadRepositoryID: 701, HeadRef: "two", DeliveryRef: "develop"},
+		3: {HeadRepositoryID: 701, HeadRef: "three", DeliveryRef: "develop"},
+	})
 	_, err := f.store.DB().Exec(`CREATE TABLE review_execution_config(project_id TEXT,revision INTEGER,body_json TEXT)`)
 	if err != nil {
 		t.Fatal(err)
@@ -502,7 +508,7 @@ func TestQueueSortingRevisionInvalidatesPagination(t *testing.T) {
 	}
 	first := get("")
 	var page QueueResponse
-	if first.Code != 200 || json.Unmarshal(first.Body.Bytes(), &page) != nil || !page.HasMore {
+	if first.Code != 200 || json.Unmarshal(first.Body.Bytes(), &page) != nil || !page.HasMore || len(page.Items) != 1 || page.Items[0].Number != 3 {
 		t.Fatal(first.Code, first.Body.String())
 	}
 	continuation := "&cursor=" + url.QueryEscape(page.Cursor)
@@ -520,8 +526,9 @@ func TestQueueSortingRevisionInvalidatesPagination(t *testing.T) {
 		t.Fatalf("old cursor did not report changed sorting: %d %s", stale.Code, stale.Body.String())
 	}
 	fresh := get("")
-	if fresh.Code != 200 {
-		t.Fatal(fresh.Code, fresh.Body.String())
+	var automatic QueueResponse
+	if fresh.Code != 200 || json.Unmarshal(fresh.Body.Bytes(), &automatic) != nil || len(automatic.Items) != 1 || automatic.Items[0].Number != 2 {
+		t.Fatalf("automatic order did not differ from manual: %d %s", fresh.Code, fresh.Body.String())
 	}
 }
 

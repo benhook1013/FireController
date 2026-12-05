@@ -1,9 +1,12 @@
 package reviews
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"github.com/benhook1013/FireController/internal/core"
 	"net/http"
 	"reflect"
@@ -344,6 +347,17 @@ func TestSubagentFirstUseRetainedOutsideDeliveryAndLaterEnrollment(t *testing.T)
 				t.Fatal(err)
 			}
 			beforeRetirement := historyMigrationDatabaseDigest(t, f)
+			scope := transferTestScope(t, f)
+			_, err := f.store.Mutate(t.Context(), scope, core.Mutation{Operation: "test.retire.report-only", Target: "99", Key: "execution-retire-report-only", Request: 99}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+				return nil, RetireExecutionPull(ctx, tx, scope, 99, "defunct")
+			})
+			var failure *core.Error
+			if !errors.As(err, &failure) || failure.Code != "review_queue_target_missing" {
+				t.Fatalf("execution retirement did not require delivery enrollment: %v", err)
+			}
+			order := queueEditRequest(revision, nil, nil)
+			order.Order = []int64{99}
+			requireImportResponse(t, queueEditHTTP(f, order, "order-report-only"), 400, "validation_failed")
 			retire := queueEditRequest(revision, nil, []RetiredPull{{Number: 99, Reason: "defunct"}})
 			requireImportResponse(t, queueEditHTTP(f, retire, "retire-report-only"), 400, "validation_failed")
 			if beforeRetirement != historyMigrationDatabaseDigest(t, f) {

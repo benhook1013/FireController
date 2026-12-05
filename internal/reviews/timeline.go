@@ -60,7 +60,7 @@ const timelineSecondsSQL = `CAST(strftime('%s',substr(timeline_time,1,19)||'Z') 
 const timelineKeySQL = `CASE WHEN timeline_time='' THEN '' ELSE
  (CASE WHEN (` + timelineSecondsSQL + `)<0 THEN '-'||printf('%020d',86400+(` + timelineSecondsSQL + `))
  ELSE printf('%020d',` + timelineSecondsSQL + `) END)
- ||'.'||substr((CASE WHEN substr(timeline_time,20,1)='.' THEN
+ ||'.'||substr((CASE WHEN substr(timeline_time,20,1) IN ('.',',') THEN
  substr(timeline_time,21,length(timeline_time)-20-CASE WHEN substr(timeline_time,-1)='Z' THEN 1 ELSE 6 END)
  ELSE '' END)||'000000000',1,9) END`
 const timelineColumns = `id,pull_number,source,source_run_id,channel,head_sha,reviewer,scope,outcome,attributable,complete,started_at,finished_at,found,accepted,routed,finalized,fixed,coverage_limits_json,run_order`
