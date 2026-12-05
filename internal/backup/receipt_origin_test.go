@@ -73,6 +73,39 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 	return f, db
 }
 
+func TestReceiptOriginUpgradedV2StoreCreatesInspectableBackup(t *testing.T) {
+	f, db := receiptOriginSource(t, 2)
+	legacy := restoreRows(t, db, `SELECT * FROM receipts ORDER BY rowid`)
+	if len(legacy) == 0 {
+		t.Fatal("v2 source has no retained receipt")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := core.Open(t.Context(), f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	var version int
+	if err := upgraded.DB().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 6 {
+		t.Fatalf("expected base v6, got %d: %v", version, err)
+	}
+	if err := ValidateSource(t.Context(), f.dir); err != nil {
+		t.Fatalf("upgraded backup source rejected: %v", err)
+	}
+	bundle, err := Create(t.Context(), upgraded, f.dir, filepath.Join(t.TempDir(), "bundles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatalf("backup from upgraded store cannot be inspected: %v", err)
+	}
+	if got := restoreRows(t, upgraded.DB(), `SELECT instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json FROM receipts ORDER BY rowid`); !reflect.DeepEqual(got, legacy) {
+		t.Fatal("migrating and backing up lost retained receipt history")
+	}
+}
+
 func TestReceiptOriginBackupVersionsInspectRestoreWithoutRelabeling(t *testing.T) {
 	for _, version := range []int{1, 2} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {

@@ -712,6 +712,31 @@ func TestMultiProjectConnectorV4MigrationFailureIsAtomic(t *testing.T) {
 					t.Fatalf("failed migration leaked partial changes: %s", query)
 				}
 			}
+			if change == `CREATE TABLE workers_v6(conflict TEXT)` {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				writable, err := sql.Open("sqlite", filepath.Join(dir, "firecontroller.sqlite"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, dropErr := writable.Exec(`DROP TABLE workers_v6`)
+				if err := writable.Close(); dropErr != nil || err != nil {
+					t.Fatalf("remove migration obstacle: drop=%v close=%v", dropErr, err)
+				}
+				reopened, err := Open(t.Context(), dir)
+				if err != nil {
+					t.Fatalf("retry after worker rebuild conflict: %v", err)
+				}
+				defer reopened.Close()
+				if got := receiptRows(t, reopened.DB(), `PRAGMA user_version`); !reflect.DeepEqual(got, [][]string{{"6"}}) {
+					t.Fatalf("retry did not complete both migrations: %v", got)
+				}
+				if access := multiConnectorAccess(t, reopened); access.MultiProject || len(access.Bindings) != 1 {
+					t.Fatalf("retry changed the original binding: %+v", access)
+				}
+			}
+
 		})
 	}
 }

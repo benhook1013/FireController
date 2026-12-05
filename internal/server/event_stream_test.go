@@ -114,6 +114,57 @@ func TestMessageStreamActualHTTPReadyCommitReplayAndIdleTimeouts(t *testing.T) {
 	}
 }
 
+func TestMessageStreamPresenceFollowsHTTPConnection(t *testing.T) {
+	f, project, sender, recipient, _ := messageSetup(t)
+	cursor := snapshotRequest(t, f, project, recipient)
+	readerRequest := httptest.NewRequest(http.MethodGet, "/", nil)
+	readerRequest.SetPathValue("project_id", project)
+	readerRequest.Header.Set("Authorization", "Bearer "+eventClientToken)
+	readerRequest.Header.Set("X-FC-Worker", sender)
+	reader, err := f.store.Scope(readerRequest, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := streamServer(t, f, t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	url := server.URL + "/api/v1/projects/" + project + "/message-events/stream?cursor=" + url.QueryEscape(cursor)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+eventClientToken)
+	req.Header.Set("X-FC-Worker", recipient)
+	req.Header.Set("X-FC-Session", strings.Repeat("a", 32))
+	response, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	readPage(t, bufio.NewReader(response.Body))
+	readAttached := func() bool {
+		t.Helper()
+		state, err := f.store.ReadWorkerPresence(t.Context(), reader, []string{recipient})
+		if err != nil || len(state.Items) != 1 {
+			t.Fatalf("read stream presence: %+v, %v", state, err)
+		}
+		return state.Items[0].Attached
+	}
+	if !readAttached() {
+		t.Fatal("the authentication context ended presence for a live HTTP stream")
+	}
+	cancel()
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Second); readAttached(); {
+		if time.Now().After(deadline) {
+			t.Fatal("closing the HTTP stream did not release worker presence")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestMessageStreamStopsOnServiceShutdownWithoutAcknowledgingAndReplaysAfterReconnect(t *testing.T) {
 	f, project, sender, recipient, _ := messageSetup(t)
 	cursor := snapshotRequest(t, f, project, recipient)
