@@ -548,6 +548,12 @@ function roundsTakenText(progress: ReviewRoundProgress, stop: unknown) {
   return `${taken}${limit} rounds taken: ${parts.join(', ')}${stop ? ` · ${roundProgressStopReason(progress)}` : ''}. Clean-streak target ${progress.taper}.`;
 }
 
+/** The resulting limit, in the same terms as "rounds taken". */
+function newLimitText(limit: number, open: number) {
+  const start = open === 0 ? 'no new review' : open === 1 ? '1 new review' : `${open} new reviews`;
+  return `New limit: ${limit} total, so ${start} can start.`;
+}
+
 /** Lane runs that hold no round, such as reviews from before the limit was set. */
 function uncountedRunsText(progress: ReviewRoundProgress, runs?: number) {
   if (runs === undefined) return undefined;
@@ -635,7 +641,7 @@ export function ReviewRoundsControl({
             >
               <span className="review-rounds-form-title">Set remaining rounds</span>
               <label>
-                More rounds, up to
+                Rounds after decided ones, up to
                 <input
                   type="number"
                   inputMode="numeric"
@@ -660,7 +666,7 @@ export function ReviewRoundsControl({
                 Set rounds
               </button>
             </form>
-            {grantValid && progress && <p>{`New limit: ${progress.used + max} total (${max} more)`}</p>}
+            {grantValid && progress && <p>{newLimitText(progress.used + max, max - held)}</p>}
             {grantShape && !grantValid && (
               <p>{`${held} ${held === 1 ? 'review already holds a round' : 'reviews already hold a round'}, so set at least ${held} more.`}</p>
             )}

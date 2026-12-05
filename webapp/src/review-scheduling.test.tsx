@@ -176,7 +176,7 @@ describe('per-card Scheduling block', () => {
     );
     expect(html).not.toContain('not counted');
     // The input counts rounds from now; the live line shows the resulting total.
-    expect(html).toContain('New limit: 5 total (1 more)');
+    expect(html).toContain('New limit: 5 total, so 1 new review can start.');
   });
   it('breaks rounds taken into decided, awaiting and running work and names uncounted runs', () => {
     const busy = {
