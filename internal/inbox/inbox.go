@@ -280,7 +280,7 @@ func messagePageSQL(ctx context.Context, projectID, workerID string, unread, una
 		workerColumn = "m.sender_worker_id"
 	}
 	projected := unread || unacknowledged
-	query := `SELECT m.sequence,m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,m.body,m.created_at,s.seen,s.acknowledged,m.origin_kind,CASE WHEN typeof(s.revision)='integer' THEN s.revision END`
+	query := `SELECT m.sequence,m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,CASE WHEN typeof(m.body)='text' THEN m.body END,m.created_at,s.seen,s.acknowledged,m.origin_kind,CASE WHEN typeof(s.revision)='integer' THEN s.revision END`
 	if projected {
 		query += ",m.outbox_state"
 	}
@@ -531,6 +531,9 @@ func (h *handler) transition(w http.ResponseWriter, r *http.Request, ack bool) {
 		var seen, acknowledged bool
 		var storedRevision sql.NullInt64
 		if err := tx.QueryRowContext(ctx, "SELECT seen,acknowledged,CASE WHEN typeof(revision)='integer' THEN revision END FROM inbox_recipient_state WHERE project_id=? AND message_id=? AND worker_id=?", scope.ProjectID, id, recipientWorker).Scan(&seen, &acknowledged, &storedRevision); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, core.Fail("storage_unavailable", "Stored message receipt is unavailable.", 500)
+			}
 			return nil, err
 		}
 		revision := storedRevision.Int64
