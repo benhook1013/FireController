@@ -172,3 +172,50 @@ func claimWakeLocation(store *core.Store) http.HandlerFunc {
 		core.WriteJSON(w, 200, json.RawMessage(result))
 	}
 }
+
+// clearWakeLocation removes a worker's claim so wakes stop going anywhere
+// until the next claim. Clearing an unclaimed worker is unchanged.
+func clearWakeLocation(store *core.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		scope, err := store.Scope(r, "write")
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		worker, ok := wakeLocationWorker(w, r)
+		if !ok {
+			return
+		}
+		var req struct{}
+		if err = core.ReadJSON(w, r, &req); err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		key, err := core.IdempotencyKey(r, "idempotency_key_required")
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		result, err := store.Mutate(r.Context(), scope, core.Mutation{Operation: "workers.wake_location.clear", Target: worker, Key: key, Request: req}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			if err := primaryWorker(ctx, tx, scope.ProjectID, worker); err != nil {
+				return nil, err
+			}
+			current, err := readWakeLocation(ctx, tx, scope.ProjectID, worker)
+			if err != nil {
+				return nil, err
+			}
+			if current.Revision == 0 {
+				return receipt{ID: worker, Outcome: "unchanged"}, nil
+			}
+			if _, err = tx.ExecContext(ctx, `DELETE FROM worker_wake_locations WHERE project_id=? AND worker_id=?`, scope.ProjectID, worker); err != nil {
+				return nil, err
+			}
+			return receipt{ID: worker, Revision: current.Revision, Outcome: "cleared"}, nil
+		})
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		core.WriteJSON(w, 200, json.RawMessage(result))
+	}
+}

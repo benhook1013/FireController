@@ -39,10 +39,18 @@ func TestProjectManagerDelegatesOnlyItsProjectAndCannotCreateInstanceAuthority(t
 		t.Fatal("delegation created global administration", err)
 	}
 	require(t, request(f.handler, "POST", "/api/v1/projects/"+two+"/credentials", manager, "not-other-project", "", body), 403)
-	require(t, request(f.handler, "POST", "/api/v1/projects", manager, "not-global-create", "", `{"name":"Other","repository":"owner/three"}`), 403)
-	require(t, request(f.handler, "GET", "/api/v1/projects", manager, "", "", ""), 403)
+	// A manager may register a project and manages only that new project; it
+	// gains no instance authority and still sees only its own projects.
+	created := require(t, request(f.handler, "POST", "/api/v1/projects", manager, "own-create", "", `{"name":"Other","repository":"owner/three"}`), 200)
+	if err := f.store.DB().QueryRow(`SELECT is_admin FROM credentials WHERE id=?`, id).Scan(&admin); err != nil || admin != 0 {
+		t.Fatal("project registration created global administration", err)
+	}
+	if items := require(t, request(f.handler, "GET", "/api/v1/projects", manager, "", "", ""), 200)["items"].([]any); len(items) != 2 || items[0].(map[string]any)["id"] == two || items[1].(map[string]any)["id"] == two {
+		t.Fatalf("manager listed projects outside its grants: %v (created %v)", items, created["id"])
+	}
 	writer := "synthetic-ordinary-project-writer"
 	f.grant(t, one, writer, true)
+	require(t, request(f.handler, "POST", "/api/v1/projects", writer, "writer-cannot-create", "", `{"name":"Four","repository":"owner/four"}`), 403)
 	require(t, request(f.handler, "POST", "/api/v1/projects/"+one+"/credentials", writer, "writer-cannot-delegate", "", body), 403)
 	// Same-key replay must be reauthorized after management is withdrawn.
 	if _, err := f.store.DB().Exec(`UPDATE grants SET can_manage=0 WHERE credential_id=?`, id); err != nil {
@@ -138,7 +146,9 @@ func TestProjectManagerChangesExistingGrantWithExactPermissionCAS(t *testing.T) 
 	// The retained credential now administers this project's grants itself.
 	sum := sha256.Sum256([]byte("synthetic-delegation-after-promotion"))
 	require(t, request(f.handler, "POST", "/api/v1/projects/"+one+"/credentials", token, "promoted-client-own-project", "", `{"token_sha256":"`+hex.EncodeToString(sum[:])+`","permissions":["read"]}`), 200)
-	require(t, request(f.handler, "GET", "/api/v1/projects", token, "", "", ""), 403)
+	if items := require(t, request(f.handler, "GET", "/api/v1/projects", token, "", "", ""), 200)["items"].([]any); len(items) != 1 {
+		t.Fatalf("client listed projects outside its grants: %v", items)
+	}
 	require(t, request(f.handler, "PUT", path, manager, "stale-permission-guard", "", body), 409)
 	stale := request(f.handler, "PUT", path, manager, "another-stale-permission-guard", "", body)
 	if !strings.Contains(stale.Body.String(), "current_permissions") || strings.Contains(stale.Body.String(), hash) {

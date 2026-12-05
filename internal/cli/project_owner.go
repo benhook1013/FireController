@@ -17,6 +17,7 @@ import (
 
 type ownerManagementInvocation struct {
 	operation, key, id, file, credentialFile string
+	project                                  string
 	policy                                   client.ConfigureReviewPolicyRequest
 	execution                                client.ConfigureReviewExecutionRequest
 	settlement                               client.SettleReviewAttemptRequest
@@ -59,7 +60,7 @@ func parseOwnerManagement(operation string, args []string) (*ownerManagementInvo
 		}
 		flag, value, assigned := strings.Cut(args[i], "=")
 		switch flag {
-		case "--file", "--key", "--name", "--token-sha256", "--credential-file", "--permission", "--connector-worker":
+		case "--file", "--key", "--name", "--token-sha256", "--credential-file", "--permission", "--connector-worker", "--project":
 		default:
 			return nil, false
 		}
@@ -86,6 +87,14 @@ func parseOwnerManagement(operation string, args []string) (*ownerManagementInvo
 		return nil, false
 	}
 	allowed := map[string]bool{"--key": true}
+	in.project = values["--project"]
+	switch operation {
+	case "workers create", "workers retire", "credentials grant", "credentials revoke", "credentials update":
+		allowed["--project"] = true
+		if in.project != "" && !validResourceID(in.project) {
+			return nil, false
+		}
+	}
 	idRequired := operation == "workers retire" || operation == "reviews attempt-settle" || operation == "reviews hosted-recover" || operation == "credentials revoke" || operation == "credentials update"
 	if idRequired {
 		if len(positions) != 1 || !validResourceID(positions[0]) {
@@ -211,6 +220,11 @@ func prepareOwnerManagement(ctx context.Context, in *ownerManagementInvocation) 
 func executeOwnerManagement(ctx, parent context.Context, c *client.Client, in *ownerManagementInvocation, stdout, stderr io.Writer) int {
 	var v any
 	var err error
+	if in.project != "" {
+		if c, err = c.ForProject(in.project); err != nil {
+			return reportClientError(stderr, err, parent)
+		}
+	}
 	switch in.operation {
 	case "reviews operation-control":
 		v, err = c.ControlReviewOperation(ctx, in.key, in.id, in.control)

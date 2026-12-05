@@ -41,6 +41,9 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 	if help, ok := ownerManagementHelp(operation); ok {
 		return help, true
 	}
+	if help, ok := lifecycleHelp(operation); ok {
+		return help, true
+	}
 	guard := "Use the current resource --expect-revision. Omitted fields stay unchanged; at least one edit is required."
 	recovery := "Use an explicit --key (1-128 printable ASCII bytes without surrounding whitespace). After uncertain output retry the same key, exact request and binding; never invent a replacement key."
 	evidenceID := "EVIDENCE_ID (review_evidence_ followed by exactly 32 lowercase hexadecimal characters)"
@@ -48,7 +51,7 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 	switch operation {
 	case "workers help":
 		out.Usage = "<bound launcher> workers help"
-		out.Optional = []string{"workers create --help", "workers retirement --help", "workers retire --help", "workers list --help", "workers pause-state --help", "workers pause --help", "workers resume --help", "workers pause-history --help"}
+		out.Optional = []string{"workers create --help", "workers retirement --help", "workers retire --help", "workers restore --help", "workers wake-clear --help", "workers list --help", "workers pause-state --help", "workers pause --help", "workers resume --help", "workers pause-history --help"}
 		out.Semantics = []string{"Worker discovery stays in the bound project. Pause reads and changes target the bound worker, independently of job status, primary focus and review execution.", "All help is local; no profile, credential or network reads."}
 		out.Example = "<bound launcher> workers list --help"
 		out.Documentation = "docs/worker-pause.md"

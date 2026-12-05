@@ -7,8 +7,9 @@ import "strings"
 // Privileged setup/import commands are public, not hidden worker operations.
 var discoveryGroups = map[string]string{
 	"profile":                   "create launcher",
-	"workers":                   "create retirement retire list pause-state pause resume pause-history",
-	"credentials":               "grant update revoke",
+	"workers":                   "create retirement retire restore wake-clear list pause-state pause resume pause-history",
+	"credentials":               "list grant add update revoke",
+	"projects":                  "list create archive restore delete",
 	"jobs":                      "create list assigned status read revision history progress-history summary summary-set checklist checklist-set checklist-item checklist-history primary primary-set primary-clear primary-history workstream workstream-set workstream-history update",
 	"inbox":                     "list sent delivery snapshot events wait thread read send seen ack",
 	"notes":                     "list read revision history add update",

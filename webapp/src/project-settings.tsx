@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { ProjectLifecyclePanels } from './project-lifecycle';
 import type { FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError } from './api';
@@ -103,6 +104,7 @@ export function ProjectSettings() {
           )}
         </ReadState>
       )}
+      {manager && <ProjectLifecyclePanels />}
     </>
   );
 }

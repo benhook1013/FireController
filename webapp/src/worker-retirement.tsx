@@ -100,6 +100,7 @@ export function WorkerRetirementPanel({ worker }: { worker: Worker }) {
               Retirement hides this worker from active choices. It does not erase or reassign work, acknowledge
               messages, or revoke credentials.
             </p>
+            {canWrite && preview.data.retired && <WorkerRestoreButton worker={worker} />}
             {canWrite && (action.locked || !preview.data.retired) && (
               <button
                 type="button"
@@ -189,6 +190,28 @@ function RetirementAcknowledgement({
       </button>
       <ActionNotice error={action.error} done={action.done}>
         Message acknowledged.
+      </ActionNotice>
+    </div>
+  );
+}
+
+function WorkerRestoreButton({ worker }: { worker: Worker }) {
+  const { session, key } = useWorkspace();
+  const client = useQueryClient();
+  const action = useBrowserAction<{ actor: string }, unknown>(
+    JSON.stringify(['restore', worker.id]),
+    (input, actionKey, signal) => session.api.restoreWorker(worker.id, input.actor, actionKey, signal),
+    async () => {
+      await refreshRetirementViews(client, key, worker.id);
+    },
+  );
+  return (
+    <div>
+      <button type="button" disabled={action.busy} onClick={() => void action.run({ actor: session.worker?.id ?? '' })}>
+        {action.busy ? 'Restoring…' : `Restore ${worker.name}`}
+      </button>
+      <ActionNotice error={action.error} done={action.done}>
+        Worker restored.
       </ActionNotice>
     </div>
   );

@@ -19,22 +19,29 @@ Use the installed `fc` and `fcd` binaries. If unavailable, build the matching ap
 
 Create only missing server resources. An existing project or worker skips its creation step; if this agent still needs a credential, complete the secret creation and credential registration below before private client setup. Proceed directly to private client setup only when the selected binding and a suitable private credential file already exist.
 
-Listing and registering projects need the instance administrator credential; a worker or connector credential cannot do either. When you lack it, hand the human one script for these administrator calls instead of stopping at each step. An existing credential cannot gain a grant on a new project: the human's browser sign-in and any multi-project connector need a newly issued credential that lists every project (`POST /api/v1/operator/browser-credentials` or `/operator/connector-credentials`), or a fresh OAuth consent.
+A project manager does the whole setup with their own credential and `fc` (or the matching MCP tools); no administrator credential is needed. The [project lifecycle](https://github.com/benhook1013/FireController/blob/main/docs/project-lifecycle.md) contract owns the details:
+
+1. `projects list` shows the projects you can read; `projects create --name NAME --repository OWNER/REPO --worker WORKER_NAME --key KEY` registers the repository, makes your credential its manager and creates the first worker. `repository_already_configured` means another project owns it: ask its manager for access instead of registering again.
+2. `credentials grant --project PROJECT_ID --credential-file /private/worker.token --permission read --permission write --key KEY` registers the new worker's own credential. `--project` addresses the new project with the same manager credential.
+3. To let an existing login or connector reach the new project, find its ID with `credentials list` in a project you already manage, then `credentials add CREDENTIAL_ID --project PROJECT_ID --permission read --permission write [--worker WORKER_ID] --key KEY`. A connector needs `--worker`; a browser sign-in sees the project after signing in again.
+
+If your credential manages no project, ask the human for a manager login or for the instance administrator to register the project.
 
 For a local installation, start `fcd --data-dir PRIVATE_ABSOLUTE_DIRECTORY --listen 127.0.0.1:PORT` with one persistent owner-private data directory and one writer. The listening record contains the instance ID. The administrator credential is in `bootstrap-admin.token` inside that directory; it is never printed. Keep the service running through the host's supported process mechanism. A temporary background command is not a durable boot service. Remote hosting needs deployment-owned HTTPS in front of the loopback listener; see [hosting](https://github.com/benhook1013/FireController/blob/main/docs/hosting.md).
 
-The implemented setup operations use HTTP JSON. Use a client that reads credentials from private files into request headers without putting them in shell arguments, URLs, logs or output. Authenticate `GET /api/v1/instance`, verify the intended instance, then supply `X-FC-Instance` on subsequent requests. Every setup mutation needs an explicit `Idempotency-Key`; retain the exact key, request and binding for an uncertain retry.
+Prefer the `fc` commands above. The underlying setup operations use HTTP JSON; a raw HTTP client must read credentials from private files into request headers without putting them in shell arguments, URLs, logs or output. Authenticate `GET /api/v1/instance`, verify the intended instance, then supply `X-FC-Instance` on subsequent requests. Every setup mutation needs an explicit `Idempotency-Key`; retain the exact key, request and binding for an uncertain retry.
 
 | Operation | Endpoint and JSON body |
 | --- | --- |
-| Find existing projects, administrator | `GET /api/v1/projects`; follow `has_more`/`cursor` pagination. |
-| Register project, administrator | `POST /api/v1/projects` with `{name, repository}`. |
+| Find your projects | `GET /api/v1/projects`; follow `has_more`/`cursor` pagination. |
+| Register project, manager of any project | `POST /api/v1/projects` with `{name, repository, worker_name?}`. |
 | Inspect selected project | `GET /api/v1/projects/PROJECT_ID`. |
 | Find workers | `GET /api/v1/projects/PROJECT_ID/workers`; follow pagination. |
 | Create worker, project write permission | `POST /api/v1/projects/PROJECT_ID/workers` with `{name}`. |
-| Register client access, administrator | `POST /api/v1/projects/PROJECT_ID/credentials` with `{token_sha256, permissions}`. |
+| Register client access, project manager | `POST /api/v1/projects/PROJECT_ID/credentials` with `{token_sha256, permissions}`. |
+| Add an existing credential, project manager | `POST /api/v1/projects/PROJECT_ID/credentials/CREDENTIAL_ID` with `{permissions, worker_ids?}`. |
 
-Project registration verifies stable GitHub repository identity. If `repository_already_configured` returns `details.project_id`, inspect that accessible project and connect to it; never invent another binding or recreate the installation. A provider failure does not mean the project was created. A worker-name collision requires selecting the intended existing worker or a different name, rather than assuming two agents should share an inbox.
+Project registration verifies stable GitHub repository identity. If `repository_already_configured` returns, connect to that project through its manager; never invent another binding or recreate the installation. A provider failure does not mean the project was created. A worker-name collision requires selecting the intended existing worker or a different name, rather than assuming two agents should share an inbox.
 
 Generate a high-entropy secret into a new owner-private credential file without replacing an existing secret, and register only its lowercase SHA-256 digest. An uncertain retry keeps that same secret and registration key. Select the permissions needed by the agent, normally `read` and `write` for a worker; a browser-only reader needs only `read`. Each credential creates a separate principal. Keep administrator access out of ordinary worker profiles. Service receipts contain resource IDs rather than the raw secret.
 

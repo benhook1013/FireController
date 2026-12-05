@@ -526,7 +526,10 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		r.Header.Set("Idempotency-Key", key)
 	}
 	if scoped {
-		r.Header.Set("X-FC-Worker", c.identity.WorkerID)
+		// A manager's ForProject client has no acting worker there.
+		if c.identity.WorkerID != "" {
+			r.Header.Set("X-FC-Worker", c.identity.WorkerID)
+		}
 		r.Header.Set("X-FC-Session", c.sessionID)
 	}
 	if err := ctx.Err(); err != nil {
@@ -770,6 +773,18 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 			if blockers, ok := result.Details.(WorkerRetirementBlockers); ok && blockers.Messages.Count > 0 {
 				result.Action += " Select Controller notices using X-FC-Inbox-Origin: controller-v1 on HTTP reads and check origin_kind."
 			}
+		case "project_archived":
+			result.Message = "This project is archived and read-only."
+			result.Action = "A project manager can restore it with projects restore (MCP project_restore); reads still work."
+		case "credential_already_granted":
+			result.Message = "This credential already has access to the project."
+			result.Action = "Change its permissions with credentials update (MCP project_credential_update), or its connector workers with the worker-list replacement."
+		case "project_is_operations_home":
+			result.Message = "This project receives instance health alerts."
+			result.Action = "Ask the instance administrator to choose another operations home before deleting it."
+		case "repository_already_configured":
+			result.Message = "This repository already belongs to a project."
+			result.Action = "Ask that project's manager to add your credential (credentials add), or have them delete the project first to reuse the repository. An archived project keeps its repository."
 		case "worker_retired":
 			result.Message = "This worker is retired."
 			result.Action = "Select an active worker for new assignments or messages; retained historical records remain readable."
@@ -783,6 +798,10 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 			result.Message = "The record changed since the selected revision."
 			result.Action = "Read the current record, preserve concurrent edits, and reapply only the intended change with its current revision and a new idempotency key."
 		}
+	}
+	if result.Code == "confirmation_mismatch" {
+		result.Message = "The confirmation did not match the project's handle."
+		result.Action = "Read the handle with projects list (MCP project_list) and pass exactly that handle to confirm deletion."
 	}
 	if result.Code == "review_configuration_revision_conflict" {
 		result.Message = "The review execution configuration changed since the supplied revision."

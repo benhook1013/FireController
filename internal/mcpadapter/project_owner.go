@@ -12,6 +12,11 @@ import (
 
 type ownerManagementInvocation struct {
 	name, key, id string
+	project       string
+	archived      bool
+	confirm       string
+	create        client.CreateProjectRequest
+	add           client.AddProjectCredentialRequest
 	policy        client.ConfigureReviewPolicyRequest
 	execution     client.ConfigureReviewExecutionRequest
 	settlement    client.SettleReviewAttemptRequest
@@ -24,16 +29,26 @@ type ownerManagementInvocation struct {
 
 func ownerManagementTool(name string) bool {
 	switch name {
-	case "review_operation_control", "review_policy_read", "review_policy_configure", "review_execution_configure", "review_attempt_settle", "review_hosted_recover", "worker_create", "worker_retirement_read", "worker_retire", "project_credential_grant", "project_credential_revoke", "project_credential_update":
+	case "review_operation_control", "review_policy_read", "review_policy_configure", "review_execution_configure", "review_attempt_settle", "review_hosted_recover", "worker_create", "worker_retirement_read", "worker_retire", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_list", "project_create", "project_archive", "project_restore", "project_delete", "project_credentials_list", "project_credential_add", "worker_restore", "worker_wake_location_clear":
 		return true
 	}
 	return false
 }
 func ownerManagementWrite(name string) bool {
-	return ownerManagementTool(name) && name != "review_policy_read" && name != "worker_retirement_read"
+	return ownerManagementTool(name) && name != "review_policy_read" && name != "worker_retirement_read" && name != "project_list" && name != "project_credentials_list"
 }
 func ownerManagementDestructive(name string) bool {
-	return ownerManagementWrite(name) && name != "worker_create" && name != "project_credential_grant"
+	return ownerManagementWrite(name) && name != "worker_create" && name != "project_credential_grant" && name != "project_create" && name != "project_credential_add" && name != "project_restore" && name != "worker_restore"
+}
+
+// targetProjectTool lists tools that accept target_project: another project
+// the same credential manages, addressed without an acting worker.
+func targetProjectTool(name string) bool {
+	switch name {
+	case "worker_create", "worker_retire", "worker_restore", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_credential_add", "project_credentials_list", "project_archive", "project_restore", "project_delete":
+		return true
+	}
+	return false
 }
 func ownerDecode(raw json.RawMessage, out any, required ...string) bool {
 	if len(raw) == 0 {
@@ -79,6 +94,28 @@ func ownerManagementArguments(name string, raw json.RawMessage) (arguments, erro
 		args.ownerManagement = in
 		return args, nil
 	}
+	if name == "project_list" {
+		var input struct {
+			IncludeArchived bool `json:"include_archived"`
+		}
+		if !ownerDecode(raw, &input) {
+			return args, invalidArguments()
+		}
+		in.archived = input.IncludeArchived
+		args.ownerManagement = in
+		return args, nil
+	}
+	if name == "project_credentials_list" {
+		var input struct {
+			TargetProject string `json:"target_project"`
+		}
+		if !ownerDecode(raw, &input) || input.TargetProject != "" && !validID(input.TargetProject) {
+			return args, invalidArguments()
+		}
+		in.project = input.TargetProject
+		args.ownerManagement = in
+		return args, nil
+	}
 	if len(raw) > 32<<10 || strictjson.Validate(raw) != nil {
 		return args, invalidArguments()
 	}
@@ -90,14 +127,24 @@ func ownerManagementArguments(name string, raw json.RawMessage) (arguments, erro
 		return args, invalidArguments()
 	}
 	delete(fields, "idempotency_key")
+	if targetProjectTool(name) {
+		if raw, ok := fields["target_project"]; ok {
+			if json.Unmarshal(raw, &in.project) != nil || !validID(in.project) {
+				return args, invalidArguments()
+			}
+			delete(fields, "target_project")
+		}
+	}
 	idField := ""
 	switch name {
 	case "review_operation_control":
 		idField = "operation_id"
 	case "review_attempt_settle", "review_hosted_recover":
 		idField = "attempt_id"
-	case "worker_retire":
+	case "worker_retire", "worker_restore":
 		idField = "worker_id"
+	case "project_credential_add":
+		idField = "credential_id"
 	case "project_credential_revoke", "project_credential_update":
 		idField = "credential_id"
 	}
@@ -124,8 +171,24 @@ func ownerManagementArguments(name string, raw json.RawMessage) (arguments, erro
 		valid = ownerDecode(body, &in.worker, "name") && client.ValidateCreateWorker(in.worker) == nil
 	case "project_credential_grant":
 		valid = ownerDecode(body, &in.grant, "token_sha256", "permissions") && (fields["connector_worker_id"] == nil || validID(in.grant.ConnectorWorkerID)) && client.ValidateGrantProjectCredential(in.grant) == nil
-	case "worker_retire", "project_credential_revoke":
+	case "worker_retire", "project_credential_revoke", "worker_restore", "project_archive", "project_restore":
 		valid = ownerDecode(body, &struct{}{})
+	case "project_create":
+		valid = ownerDecode(body, &in.create, "name", "repository") && client.ValidateCreateProject(in.create) == nil
+	case "project_delete":
+		var input struct {
+			ConfirmHandle string `json:"confirm_handle"`
+		}
+		valid = ownerDecode(body, &input, "confirm_handle") && input.ConfirmHandle != ""
+		in.confirm = input.ConfirmHandle
+	case "project_credential_add":
+		valid = ownerDecode(body, &in.add, "permissions") && client.ValidateAddProjectCredential(in.id, in.add) == nil
+	case "worker_wake_location_clear":
+		var input struct {
+			WorkerID string `json:"worker_id"`
+		}
+		valid = ownerDecode(body, &input) && (input.WorkerID == "" || validID(input.WorkerID))
+		in.id = input.WorkerID
 	case "project_credential_update":
 		valid = ownerDecode(body, &in.update, "expected_permissions", "permissions") && client.ValidateUpdateProjectCredential(in.id, in.update) == nil
 	}
@@ -136,7 +199,34 @@ func ownerManagementArguments(name string, raw json.RawMessage) (arguments, erro
 	return args, nil
 }
 func executeOwnerManagement(ctx context.Context, c *client.Client, in *ownerManagementInvocation) (any, error) {
+	if in.project != "" {
+		var err error
+		if c, err = c.ForProject(in.project); err != nil {
+			return nil, err
+		}
+	}
 	switch in.name {
+	case "project_list":
+		return c.ListProjects(ctx, in.archived, client.PageOptions{Limit: 100})
+	case "project_create":
+		return c.CreateProject(ctx, in.key, in.create)
+	case "project_archive":
+		return c.ArchiveProject(ctx, in.key)
+	case "project_restore":
+		return c.RestoreProject(ctx, in.key)
+	case "project_delete":
+		return c.DeleteProject(ctx, in.key, in.confirm)
+	case "project_credentials_list":
+		return c.ProjectCredentials(ctx)
+	case "project_credential_add":
+		return c.AddProjectCredential(ctx, in.key, in.id, in.add)
+	case "worker_restore":
+		return c.RestoreWorker(ctx, in.key, in.id)
+	case "worker_wake_location_clear":
+		if in.id != "" {
+			return c.ClearWakeLocation(ctx, in.key, in.id)
+		}
+		return c.ClearWakeLocation(ctx, in.key)
 	case "review_operation_control":
 		return c.ControlReviewOperation(ctx, in.key, in.id, in.control)
 	case "review_policy_read":
@@ -201,7 +291,27 @@ func ownerManagementDefinitions() []definition {
 	add("worker_retire", "Project writer: retire one worker after atomic unfinished-job, pending-note and unacknowledged-message checks. One-way, preserves historical references; never reassigns work, acknowledges messages, deletes credentials or changes acting identity. Use retirement preview first. Exact-key replay is retained; no automatic mutation retry.", map[string]any{"worker_id": text(128), "idempotency_key": key}, "worker_id", "idempotency_key")
 	add("worker_create", "Project writer: create one named worker in this bound project. Returns its ID; does not switch the acting worker, create credentials or start an agent.", map[string]any{"idempotency_key": key, "name": text(200)}, "idempotency_key", "name")
 	add("project_credential_grant", "Project manager: grant this project to a distinct non-admin credential using only its lowercase SHA-256 digest. Raw tokens never enter tool arguments/output; generate/store credentials privately through onboarding. manage implies read/write. Select connector_worker_id to bind one active worker immutably. Explicit key; no other-project or instance authority.", map[string]any{"idempotency_key": key, "token_sha256": digest, "permissions": permissions, "connector_worker_id": text(128)}, "idempotency_key", "token_sha256", "permissions")
+	target := text(128)
+	target["description"] = "Optional: another project ID your credential manages (such as one just created), addressed without an acting worker. Omit for this project."
+	workerList := map[string]any{"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": text(128)}
+	add("project_list", "List projects your credential can read (the instance administrator sees all). Archived projects are hidden unless include_archived.", map[string]any{"include_archived": map[string]any{"type": "boolean"}})
+	add("project_create", "Project manager: register a GitHub repository as a new project with your own (non-connector) credential, which becomes its manager. Optional worker_name creates the first worker. One repository belongs to one project. See docs/project-lifecycle.md.", map[string]any{"idempotency_key": key, "name": text(200), "repository": text(140), "handle": text(63), "worker_name": text(200)}, "idempotency_key", "name", "repository")
+	add("project_archive", "Project manager: hide a project and make it read-only for everyone, keeping all data and its repository. project_restore undoes it.", map[string]any{"idempotency_key": key, "target_project": target}, "idempotency_key")
+	add("project_restore", "Project manager: make an archived project visible and writable again.", map[string]any{"idempotency_key": key, "target_project": target}, "idempotency_key")
+	add("project_delete", "Project manager: permanently delete a project and every record in it, freeing its repository. confirm_handle must equal the project's handle. The server snapshots the whole database first. Credentials left with no project are revoked.", map[string]any{"idempotency_key": key, "confirm_handle": text(63), "target_project": target}, "idempotency_key", "confirm_handle")
+	add("project_credentials_list", "Project manager: list active credential grants (kind personal or connector, permissions, connector workers, OAuth app, other shared projects) to find a credential_id.", map[string]any{"target_project": target})
+	add("project_credential_add", "Project manager: give an existing login or connector (including an OAuth app) access to this project, keeping its token. Allowed for your own credential or one in another project you manage. A connector needs worker_ids (or [\"*\"] for all workers); a personal login takes none.", map[string]any{"idempotency_key": key, "credential_id": text(128), "permissions": permissions, "worker_ids": workerList, "target_project": target}, "idempotency_key", "credential_id", "permissions")
+	add("worker_restore", "Project writer: undo a worker retirement if no active worker has its name.", map[string]any{"idempotency_key": key, "worker_id": text(128), "target_project": target}, "idempotency_key", "worker_id")
+	add("worker_wake_location_clear", "Project writer: remove a worker's wake claim (default: the acting worker) so wakes stop until the next claim.", map[string]any{"idempotency_key": key, "worker_id": text(128)}, "idempotency_key")
 	add("project_credential_revoke", "Project manager: revoke a known credential's access to this project only. Preserves its other-project grants; no token or acting identity change. Explicit key, original ID retained after unknown outcome.", map[string]any{"idempotency_key": key, "credential_id": text(128)}, "idempotency_key", "credential_id")
 	add("project_credential_update", "Project manager: replace one existing non-admin credential's permissions in this project under an exact expected_permissions guard. Preserves credential, principal, token and worker binding; changes no other project. manage implies read/write. No hidden role or identity switching.", map[string]any{"idempotency_key": key, "credential_id": text(128), "expected_permissions": permissions, "permissions": permissions}, "idempotency_key", "credential_id", "expected_permissions", "permissions")
+	for _, d := range defs {
+		if targetProjectTool(d.name) {
+			props := d.schema["properties"].(map[string]any)
+			if _, ok := props["target_project"]; !ok {
+				props["target_project"] = target
+			}
+		}
+	}
 	return defs
 }

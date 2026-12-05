@@ -10,7 +10,7 @@ func ownerManagementHelp(operation string) (operationHelpResponse, bool) {
 		out.Semantics = []string{"Project writer: abandon_reply_wait ends the automatic CodeRabbit reply recheck of a held hosted_allowance_reply_pending operation so one fresh request can post a new query; it keeps the operation and revision unchanged. The other actions control only a queued, undispatched operation. Read reviews operation for current revision and wait metadata. Pause retains the automatic retry deadline; resume allows the same operation to retry when due. Cancel withdraws only this undispatched intent, never a provider request.", "No change to grants, taper, findings or project pause. Preserve exact request and key after unknown outcome. Posting, active or uncertain provider work cannot be controlled here. Pause/resume cannot edit head or out-of-order intent. An authorized comparison/order change requires successful queued-only cancellation, then a fresh current-head/configuration request/key after any known cooldown; its timer is not transferred. The out-of-order flag bypasses predecessor dependencies, not earlier queued review priority. A held target_changed is terminal; qualify the intended current open head and use a fresh authorized request/key, respecting known cooldowns."}
 
 	case "credentials help":
-		out.Optional = []string{"credentials grant --help", "credentials update --help", "credentials revoke --help"}
+		out.Optional = []string{"credentials list --help", "credentials grant --help", "credentials add --help", "credentials update --help", "credentials revoke --help"}
 		out.Semantics = []string{"Project-manager access changes use this bound project. Grant accepts only a digest or local private credential-file reference; update preserves an existing binding under an exact permission-set guard. No raw token arguments or instance administration."}
 		out.Documentation = "docs/local-api.md"
 	case "reviews policy":
@@ -74,6 +74,10 @@ func ownerManagementHelp(operation string) (operationHelpResponse, bool) {
 		out.Documentation = "docs/local-api.md"
 	default:
 		return operationHelpResponse{}, false
+	}
+	switch operation {
+	case "workers create", "workers retire", "credentials grant", "credentials revoke", "credentials update":
+		out.Optional = append(out.Optional, "--project PROJECT_ID (another project your credential manages, such as one just created; no acting worker is sent)")
 	}
 	return out, true
 }

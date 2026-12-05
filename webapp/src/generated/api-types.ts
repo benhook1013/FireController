@@ -9,6 +9,7 @@ export interface Project {
   name: string;
   github_repository_id: number;
   repository: string;
+  archived_at?: string;
 }
 
 export interface Worker {
@@ -1190,7 +1191,7 @@ export const apiShapes = {
   PresentationModelConfig: { name: 's', brand_name: 's', tagline: 's', headings: '{}s', theme: '{}s', review_groups: '?[]@ReviewGroup', suggested_max_pr_files: '?i', worker_order: '?[]s' },
   PresentationRevision: { revision: 'i', actor_id: 's', created_at: 's', state: '@Presentation' },
   PresentationSnapshot: { presentation: '@Presentation', event_cursor: 's' },
-  Project: { id: 's', handle: '?s', name: 's', github_repository_id: 'i', repository: 's' },
+  Project: { id: 's', handle: '?s', name: 's', github_repository_id: 'i', repository: 's', archived_at: '?s' },
   ProjectMapEntry: { id: 's', project_id: 's', revision: 'i', kind: 's', title: 's', description: 's', state: 's', where: 's', next: 's', trigger: 's', phases: '[]@ProjectMapPhase', links: '[]@ProjectMapLink', archived: 'b', created_at: 's', updated_at: 's', position: '?i' },
   ProjectMapHistorySummary: { revision: 'i', actor_id: 's', created_at: 's' },
   ProjectMapLink: { label: 's', url: 's' },

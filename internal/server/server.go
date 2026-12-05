@@ -93,6 +93,12 @@ func Register(mux apiroutes.Registrar, store *core.Store, options ...Option) {
 	apiroutes.Private(mux).HandleFunc("PUT /api/v1/projects/{project_id}/credentials/{credential_id}", a.replaceGrant)
 	apiroutes.Private(mux).HandleFunc("DELETE /api/v1/projects/{project_id}/credentials/{credential_id}", a.revoke)
 	apiroutes.Private(mux).HandleFunc("PUT /api/v1/projects/{project_id}/credentials/{credential_id}/workers", a.replaceConnectorWorkers)
+	apiroutes.Private(mux).HandleFunc("GET /api/v1/projects/{project_id}/credentials", a.listCredentials)
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/credentials/{credential_id}", a.addCredential)
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/archive", a.archiveProject)
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/restore", a.restoreProject)
+	apiroutes.Private(mux).HandleFunc("DELETE /api/v1/projects/{project_id}", a.deleteProject)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/workers/{worker_id}/restore", a.restoreWorker)
 	if a.browser != nil {
 		mux.Handle("/", a.browser)
 	} else {
@@ -132,6 +138,7 @@ type projectValue struct {
 	Name         string `json:"name"`
 	RepositoryID int64  `json:"github_repository_id"`
 	Repository   string `json:"repository"`
+	ArchivedAt   string `json:"archived_at,omitempty"`
 }
 type workerValue struct {
 	ID        string `json:"id"`
@@ -141,7 +148,7 @@ type workerValue struct {
 }
 
 func (a *api) createProject(w http.ResponseWriter, r *http.Request) {
-	scope, err := a.store.AdminScope(r)
+	scope, err := a.store.ProjectCreatorScope(r)
 	if err != nil {
 		core.WriteError(w, err)
 		return
@@ -150,13 +157,14 @@ func (a *api) createProject(w http.ResponseWriter, r *http.Request) {
 		Name       string `json:"name"`
 		Repository string `json:"repository"`
 		Handle     string `json:"handle,omitempty"`
+		WorkerName string `json:"worker_name,omitempty"`
 	}
 	if err = core.ReadJSON(w, r, &request); err != nil {
 		core.WriteError(w, err)
 		return
 	}
-	if !boundedText(request.Name, 200) || strings.IndexFunc(request.Name, unicode.IsControl) >= 0 || !validRepository(request.Repository) || request.Handle != "" && !core.ValidProjectHandle(request.Handle) {
-		core.WriteError(w, core.Fail("validation_failed", "Provide a bounded project name, an owner/repository GitHub reference, and an optional lowercase handle.", 400))
+	if !boundedText(request.Name, 200) || strings.IndexFunc(request.Name, unicode.IsControl) >= 0 || !validRepository(request.Repository) || request.Handle != "" && !core.ValidProjectHandle(request.Handle) || request.WorkerName != "" && !validWorkerName(request.WorkerName) {
+		core.WriteError(w, core.Fail("validation_failed", "Provide a bounded project name, an owner/repository GitHub reference, an optional lowercase handle and an optional first worker name.", 400))
 		return
 	}
 	k, err := key(r)
@@ -210,6 +218,10 @@ func (a *api) createProject(w http.ResponseWriter, r *http.Request) {
 		var existing string
 		err := tx.QueryRowContext(ctx, "SELECT id FROM projects WHERE github_repository_id=?", identity.ID).Scan(&existing)
 		if err == nil {
+			// Only the instance administrator learns another project's ID.
+			if !scope.Administrative() {
+				return nil, core.Fail("repository_already_configured", "This repository already belongs to a project; ask its manager for access, or delete that project first.", 409)
+			}
 			return nil, &core.Error{Code: "repository_already_configured", Message: "This repository already belongs to a project.", Status: 409, Details: map[string]string{"project_id": existing}}
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -228,7 +240,22 @@ func (a *api) createProject(w http.ResponseWriter, r *http.Request) {
 		if err = core.AppendEvent(ctx, tx, eventScope, "projects.created", id, 1, map[string]string{"id": id}); err != nil {
 			return nil, err
 		}
-		return map[string]any{"id": id, "handle": handle, "revision": 1, "outcome": "created"}, nil
+		receipt := map[string]any{"id": id, "handle": handle, "revision": 1, "outcome": "created"}
+		manager, err := a.store.GrantProjectCreator(ctx, tx, scope, id)
+		if err != nil {
+			return nil, err
+		}
+		if manager != "" {
+			receipt["manager_credential_id"] = manager
+		}
+		if request.WorkerName != "" {
+			worker, err := insertWorker(ctx, tx, eventScope, request.WorkerName)
+			if err != nil {
+				return nil, err
+			}
+			receipt["worker_id"] = worker
+		}
+		return receipt, nil
 	})
 	complete(w, result, err)
 }
@@ -240,19 +267,28 @@ func (a *api) project(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var value projectValue
-	err = a.store.DB().QueryRowContext(r.Context(), "SELECT p.id,h.handle,p.name,p.github_repository_id,p.repository FROM projects p JOIN project_handles h ON h.project_id=p.id WHERE p.id=?", scope.ProjectID).Scan(&value.ID, &value.Handle, &value.Name, &value.RepositoryID, &value.Repository)
+	err = a.store.DB().QueryRowContext(r.Context(), "SELECT p.id,h.handle,p.name,p.github_repository_id,p.repository,COALESCE(a.archived_at,'') FROM projects p JOIN project_handles h ON h.project_id=p.id LEFT JOIN project_archives a ON a.project_id=p.id WHERE p.id=?", scope.ProjectID).Scan(&value.ID, &value.Handle, &value.Name, &value.RepositoryID, &value.Repository, &value.ArchivedAt)
 	complete(w, value, err)
 }
 
 func (a *api) listProjects(w http.ResponseWriter, r *http.Request) {
-	scope, err := a.store.AdminScope(r)
+	scope, credential, err := a.store.ProjectListScope(r)
 	if err != nil {
 		core.WriteError(w, err)
 		return
 	}
-	query, err := listQuery(r)
+	if len(r.URL.RawQuery) > 16<<10 {
+		core.WriteError(w, core.Fail("validation_failed", "Use only one limit and one cursor query parameter.", 400))
+		return
+	}
+	query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "include_archived")
 	if err != nil {
 		core.WriteError(w, err)
+		return
+	}
+	includeArchived := query.Get("include_archived") == "true"
+	if _, set := query["include_archived"]; set && !includeArchived {
+		core.WriteError(w, core.Fail("validation_failed", "Use include_archived=true to include archived projects.", 400))
 		return
 	}
 	limit, err := core.PageLimit(r)
@@ -265,7 +301,10 @@ func (a *api) listProjects(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	rows, err := a.store.DB().QueryContext(r.Context(), "SELECT p.id,h.handle,p.name,p.github_repository_id,p.repository FROM projects p JOIN project_handles h ON h.project_id=p.id WHERE p.id>? ORDER BY p.id LIMIT ?", after, limit+1)
+	rows, err := a.store.DB().QueryContext(r.Context(), `SELECT p.id,h.handle,p.name,p.github_repository_id,p.repository,COALESCE(a.archived_at,'')
+		FROM projects p JOIN project_handles h ON h.project_id=p.id LEFT JOIN project_archives a ON a.project_id=p.id
+		WHERE p.id>? AND (?='' OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=? AND g.project_id=p.id AND g.can_read=1))
+		AND (? OR a.project_id IS NULL) ORDER BY p.id LIMIT ?`, after, credential, credential, includeArchived, limit+1)
 	if err != nil {
 		core.WriteError(w, err)
 		return
@@ -274,7 +313,7 @@ func (a *api) listProjects(w http.ResponseWriter, r *http.Request) {
 	values := make([]projectValue, 0, limit+1)
 	for rows.Next() {
 		var value projectValue
-		if err = rows.Scan(&value.ID, &value.Handle, &value.Name, &value.RepositoryID, &value.Repository); err != nil {
+		if err = rows.Scan(&value.ID, &value.Handle, &value.Name, &value.RepositoryID, &value.Repository, &value.ArchivedAt); err != nil {
 			core.WriteError(w, err)
 			return
 		}
@@ -310,7 +349,7 @@ func (a *api) createWorker(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	if !boundedText(request.Name, 200) {
+	if !validWorkerName(request.Name) {
 		core.WriteError(w, core.Fail("validation_failed", "Provide a bounded worker name without surrounding whitespace.", 400))
 		return
 	}
@@ -320,19 +359,30 @@ func (a *api) createWorker(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := a.store.Mutate(r.Context(), scope, core.Mutation{Operation: "workers.create", Target: "workers", Key: k, Request: request}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		if err := checkWorkerNameAvailable(ctx, tx, scope.ProjectID, request.Name); err != nil {
-			return nil, err
-		}
-		id := core.NewID("worker")
-		if _, err := tx.ExecContext(ctx, "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", scope.ProjectID, id, request.Name); err != nil {
-			return nil, err
-		}
-		if err := core.AppendEvent(ctx, tx, scope, "workers.created", id, 1, map[string]string{"id": id}); err != nil {
+		id, err := insertWorker(ctx, tx, scope, request.Name)
+		if err != nil {
 			return nil, err
 		}
 		return map[string]any{"id": id, "revision": 1, "outcome": "created"}, nil
 	})
 	complete(w, result, err)
+}
+
+func validWorkerName(name string) bool { return boundedText(name, 200) }
+
+// insertWorker creates one active worker in scope.ProjectID.
+func insertWorker(ctx context.Context, tx *sql.Tx, scope core.Scope, name string) (string, error) {
+	if err := checkWorkerNameAvailable(ctx, tx, scope.ProjectID, name); err != nil {
+		return "", err
+	}
+	id := core.NewID("worker")
+	if _, err := tx.ExecContext(ctx, "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", scope.ProjectID, id, name); err != nil {
+		return "", err
+	}
+	if err := core.AppendEvent(ctx, tx, scope, "workers.created", id, 1, map[string]string{"id": id}); err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {

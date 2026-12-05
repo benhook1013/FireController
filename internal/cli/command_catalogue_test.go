@@ -24,6 +24,7 @@ var commandDispatchSelectors = map[string]map[string]string{
 	"parseInvocation":               {`call.command + " " + call.subcommand`: "", "operationArgs[0]": "reviews rounds "},
 	"isMutation":                    {`command + " " + operation`: ""},
 	"ownerManagementOperation":      {"operation": ""},
+	"lifecycleOperation":            {"operation": ""},
 	"parseReview":                   {"call.subcommand": "reviews "},
 	"parseProfileSetup":             {"command": "profile "},
 	"parseProjectMap":               {`command + " " + operation`: ""},
@@ -398,6 +399,7 @@ var internalCatalogueParsers = map[string]string{
 	"parseReviewQueueChange":        "parseInvocation owns queue-add/move/remove/restore/reorder",
 	"parseReviewRun":                "parseReview owns start/run-read",
 	"parseOwnerManagement":          "ownerManagementOperation owns registration",
+	"parseLifecycle":                "lifecycleOperation owns registration",
 	"parseAdoptionObligationsAdopt": "adopt-preview/adopt-apply are internal; args[0] is registered separately",
 }
 

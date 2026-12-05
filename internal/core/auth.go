@@ -204,6 +204,9 @@ func (s *Store) authorize(ctx context.Context, q rowsQuerier, scope Scope, permi
 		if permission == "write" && !binding.write || permission == "admin" && (!binding.write || !binding.manage) {
 			return Fail("forbidden", "The credential does not grant this project operation.", 403)
 		}
+		if permission != "read" && !scope.allowArchived {
+			return checkProjectNotArchived(ctx, q, scope.ProjectID)
+		}
 		// currentConnectorAccess already requires an active bound worker.
 		return nil
 	}
@@ -216,6 +219,11 @@ func (s *Store) authorize(ctx context.Context, q rowsQuerier, scope Scope, permi
 			return Fail("not_found", "The selected project is unavailable.", 404)
 		} else if err != nil {
 			return storageError(err)
+		}
+		if permission != "read" && !scope.allowArchived {
+			if err = checkProjectNotArchived(ctx, q, scope.ProjectID); err != nil {
+				return err
+			}
 		}
 		if !credential.admin {
 			var read, write, manage int

@@ -140,6 +140,24 @@ const serverErrorCodes = new Set([
   'pull_scheduling_paused',
 ]);
 
+export type ProjectRecord = {
+  id: string;
+  handle: string;
+  name: string;
+  repository: string;
+  github_repository_id: number;
+  archived_at?: string;
+};
+export type ProjectCredential = {
+  id: string;
+  kind: 'personal' | 'connector';
+  permissions: string[];
+  worker_ids?: string[];
+  oauth_client?: string;
+  yours?: boolean;
+  other_projects?: string[];
+};
+
 export class ApiError extends Error {
   readonly code: string;
   readonly status: number;
@@ -1643,7 +1661,7 @@ export class Api {
 
   private async browserMutation<T>(
     path: string,
-    method: 'POST' | 'PUT',
+    method: 'POST' | 'PUT' | 'DELETE',
     worker: string,
     key: string,
     body: unknown,
@@ -1651,13 +1669,14 @@ export class Api {
     validate: (value: unknown) => value is T,
     signal?: AbortSignal,
     presentation = false,
+    budgetMs = 5000,
   ): Promise<T> {
     this.ensureOpen();
     if (!this.browserSessionID || !this.verifiedInstanceId)
       throw new ApiError('not_connected', 'Verify the browser session before changing this project.');
     if (!this.capabilities.allow_writes || (presentation && !this.capabilities.can_edit_presentation))
       throw new ApiError('forbidden', 'This browser session does not permit this action.', 403);
-    const budget = requestBudget([signal, this.session.signal], 5000);
+    const budget = requestBudget([signal, this.session.signal], budgetMs);
     let dispatched = false,
       knownRefusal = false;
     try {
@@ -1805,6 +1824,139 @@ export class Api {
       200,
       (value): value is WorkerRetirementReceipt =>
         record(value) && value.id === workerId && (value.outcome === 'retired' || value.outcome === 'unchanged'),
+      signal,
+    );
+  }
+  // Project lifecycle and access for managers (docs/project-lifecycle.md).
+  async projectRecord(signal?: AbortSignal): Promise<ProjectRecord> {
+    const value = await this.finiteGet(this.projectRoute(''), signal, undefined, 4096, assessmentJSON);
+    if (
+      !record(value) ||
+      value.id !== this.projectId ||
+      !text(value.handle, 63) ||
+      !text(value.name, 200) ||
+      !text(value.repository, 200) ||
+      (value.archived_at !== undefined && !text(value.archived_at, 40))
+    )
+      throw new ApiError('invalid_response', 'The service returned an invalid project.');
+    return value as ProjectRecord;
+  }
+  async setProjectArchived(archive: boolean, actingWorker: string, key: string, signal?: AbortSignal) {
+    if ((actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
+      throw new ApiError('invalid_request', 'Use the original archive action key.');
+    return this.browserMutation(
+      this.projectRoute(archive ? 'archive' : 'restore'),
+      'POST',
+      actingWorker,
+      key,
+      {},
+      200,
+      (value): value is { id: string; archived: boolean; outcome: string } =>
+        record(value) && value.id === this.projectId && value.archived === archive,
+      signal,
+    );
+  }
+  async deleteProject(confirmHandle: string, actingWorker: string, key: string, signal?: AbortSignal) {
+    if (!text(confirmHandle, 63) || (actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
+      throw new ApiError('invalid_request', 'Type the project handle to confirm deletion.');
+    return this.browserMutation(
+      this.projectRoute(''),
+      'DELETE',
+      actingWorker,
+      key,
+      { confirm_handle: confirmHandle },
+      200,
+      (value): value is { id: string; outcome: 'deleted'; snapshot: string } =>
+        record(value) &&
+        value.id === this.projectId &&
+        value.outcome === 'deleted' &&
+        typeof value.snapshot === 'string',
+      signal,
+      false,
+      // Deletion snapshots the whole database first.
+      600000,
+    );
+  }
+  async projectCredentials(signal?: AbortSignal): Promise<ProjectCredential[]> {
+    const value = await this.finiteGet(this.projectRoute('credentials'), signal, undefined, 262144, assessmentJSON);
+    if (
+      !record(value) ||
+      !Array.isArray(value.items) ||
+      !value.items.every(
+        (item) =>
+          record(item) &&
+          id(item.id) &&
+          (item.kind === 'personal' || item.kind === 'connector') &&
+          Array.isArray(item.permissions),
+      )
+    )
+      throw new ApiError('invalid_response', 'The service returned an invalid credential list.');
+    return value.items as ProjectCredential[];
+  }
+  async revokeProjectCredential(credentialId: string, actingWorker: string, key: string, signal?: AbortSignal) {
+    if (!id(credentialId) || (actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
+      throw new ApiError('invalid_request', 'Use a credential and the original revoke key.');
+    return this.browserMutation(
+      this.projectRoute(`credentials/${encodeURIComponent(credentialId)}`),
+      'DELETE',
+      actingWorker,
+      key,
+      {},
+      200,
+      (value): value is { id: string; outcome: 'revoked' } =>
+        record(value) && value.id === credentialId && value.outcome === 'revoked',
+      signal,
+    );
+  }
+  async addProjectCredential(
+    credentialId: string,
+    permissions: string[],
+    workerIds: string[],
+    actingWorker: string,
+    key: string,
+    signal?: AbortSignal,
+  ) {
+    if (!id(credentialId) || (actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
+      throw new ApiError('invalid_request', 'Use a credential ID and the original key.');
+    return this.browserMutation(
+      this.projectRoute(`credentials/${encodeURIComponent(credentialId)}`),
+      'POST',
+      actingWorker,
+      key,
+      workerIds.length ? { permissions, worker_ids: workerIds } : { permissions },
+      200,
+      (value): value is { id: string; outcome: 'added' } =>
+        record(value) && value.id === credentialId && value.outcome === 'added',
+      signal,
+    );
+  }
+  async createWorker(name: string, actingWorker: string, key: string, signal?: AbortSignal) {
+    if (!text(name, 200) || name.trim() !== name || (actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
+      throw new ApiError('invalid_request', 'Use a worker name without surrounding spaces.');
+    return this.browserMutation(
+      this.projectRoute('workers'),
+      'POST',
+      actingWorker,
+      key,
+      { name },
+      200,
+      (value): value is { id: string; outcome: 'created' } =>
+        record(value) && id(value.id) && value.outcome === 'created',
+      signal,
+    );
+  }
+  async restoreWorker(workerId: string, actingWorker: string, key: string, signal?: AbortSignal) {
+    if (!id(workerId) || (actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
+      throw new ApiError('invalid_request', 'Use a worker and the original restore key.');
+    return this.browserMutation(
+      this.projectRoute(`workers/${encodeURIComponent(workerId)}/restore`),
+      'POST',
+      actingWorker,
+      key,
+      {},
+      200,
+      (value): value is { id: string; outcome: 'restored' | 'unchanged' } =>
+        record(value) && value.id === workerId && (value.outcome === 'restored' || value.outcome === 'unchanged'),
       signal,
     );
   }

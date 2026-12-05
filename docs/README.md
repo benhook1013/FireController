@@ -64,6 +64,7 @@ The service implements project-scoped jobs, durable messages and native CLI/host
 - [Source refresh and observed policy](review-source.md): explicit background source reads, retained observations and provider-free policy assessment.
 - [Job state](job-state.md): one current progress record, partial updates, default working-context reads and existing-data conversion.
 - [Job checklists](job-progress.md): optional ordered plans with guarded history.
+- [Project lifecycle](project-lifecycle.md): manager-run project registration, sharing existing logins and connectors, archive, restore and delete with a snapshot.
 - [Worker retirement](worker-retirement.md): guarded retirement after unfinished jobs, notes and messages are settled, with retained history.
 - [Worker pause state](worker-pause.md): explicit coordination pause independent of job status, focus and execution.
 - [Worker wake-ups](worker-wake.md): where each worker's agent lives, and the local helper that wakes it.

@@ -58,7 +58,11 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	// Both phases remain independently bounded, and the original caller's
 	// cancellation/deadline still wins. BackgroundWrite keeps its total bound.
 	cancelAdmission()
-	ctx, cancel := context.WithTimeout(parent, writeTimeout)
+	budget := writeTimeout
+	if m.Budget > writeTimeout {
+		budget = min(m.Budget, time.Minute)
+	}
+	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 	changes := &eventChanges{topics: make(map[messageTopic]struct{})}
 	ctx = context.WithValue(ctx, eventChangesKey{}, changes)

@@ -60,8 +60,8 @@ Startup upgrades older base schemas in one exclusive transaction, preserving rec
 
 | Endpoint | Request or result |
 | --- | --- |
-| `POST /api/v1/projects` | Administrator sends `{name, repository}` using `owner/repository`; returns compact project receipt. |
-| `GET /api/v1/projects` | Administrator reads a bounded project page. |
+| `POST /api/v1/projects` | Administrator, or a personal credential that manages a project, sends `{name, repository, handle?, worker_name?}` using `owner/repository`; returns compact project receipt. A non-administrator creator becomes the new project's manager. See [project lifecycle](project-lifecycle.md). |
+| `GET /api/v1/projects` | Bounded project page: all projects for the administrator, otherwise those the credential holds a grant in. Archived projects need `include_archived=true`. |
 | `GET /api/v1/projects/{project_id}` | Scoped project detail. |
 | `POST /api/v1/projects/{project_id}/workers` | Scoped write sends `{name}`; returns compact worker receipt. |
 | `GET /api/v1/projects/{project_id}/workers` | Scoped bounded worker page, configured pins first then alphabetical name/ID order; see [worker ordering](project-presentation.md#worker-ordering). |
@@ -69,6 +69,11 @@ Startup upgrades older base schemas in one exclusive transaction, preserving rec
 | `GET/PUT /api/v1/projects/{project_id}/vars...` | [Operator variables](operator-variables.md): effective list, one key, guarded or last-write-wins administrator writes and per-scope history. |
 | `GET/PUT/PATCH/POST /api/v1/projects/{project_id}/tracking/...` | [Project tracking](tracking.md): milestones, items, typed links, batch declarations and per-record history, with an optional revision guard. |
 | `POST /api/v1/projects/{project_id}/workers/{worker_id}/rename` | Project management. Send `{expected_name,name}` with an idempotency key. Worker creation and rename require a unique display name among active workers in the project. Returns `{id,name}`. A stale name, active duplicate or retired target returns a conflict. The worker ID and its references are preserved. |
+| `GET /api/v1/projects/{project_id}/credentials` | Project manager lists active credential grants. See [project lifecycle](project-lifecycle.md#adding-an-existing-login-or-connector). |
+| `POST /api/v1/projects/{project_id}/credentials/{credential_id}` | Project manager adds an existing credential with `{permissions, worker_ids?}`, keeping its token. See [project lifecycle](project-lifecycle.md#adding-an-existing-login-or-connector). |
+| `POST /api/v1/projects/{project_id}/archive`, `/restore` | Project manager archives (hidden, read-only) or restores the project. See [project lifecycle](project-lifecycle.md#archive-and-restore). |
+| `DELETE /api/v1/projects/{project_id}` | Project manager deletes the project after a snapshot, with `{confirm_handle}`. See [project lifecycle](project-lifecycle.md#delete). |
+| `POST /api/v1/projects/{project_id}/workers/{worker_id}/restore` | Project writer undoes a worker retirement. |
 | `POST /api/v1/projects/{project_id}/credentials` | Project manager or instance administrator sends `{token_sha256, permissions}` with optional `connector_worker_id`; returns credential/principal IDs and project ID, plus the worker binding for a connector. |
 | `PUT /api/v1/projects/{project_id}/credentials/{credential_id}/workers` | Project manager or instance administrator replaces the workers an existing connector credential may act as in this project, for hand-made connector tokens that Connected apps does not list. Sends `{expected_worker_ids, worker_ids}`: one to sixteen distinct active workers, or `["*"]` for all workers including new ones. A stale `expected_worker_ids` returns `409 connector_workers_changed` with `current_worker_ids`. Token, principal and permissions are kept. Requires an idempotency key. |
 | `POST /api/v1/operator/connector-credentials` | Instance administrator issues one non-admin Remote MCP credential with a bounded set of explicit [project and worker bindings](remote-mcp.md#operator-setup). Requires an idempotency key. |
