@@ -906,3 +906,13 @@ class LocalClientRefresh(unittest.TestCase):
         with patch.object(deploy, "_refresh_local_clients") as inner:
             deploy.refresh_local_clients("f" * 40, {"clients": {"root": str(self.root)}})
         inner.assert_not_called()
+
+
+class ScriptEntry(unittest.TestCase):
+    def test_main_guard_runs_after_every_definition(self):
+        # Run as a script, main() can call only names defined above the guard.
+        import ast
+        tree = ast.parse(Path(deploy.__file__).read_text())
+        guard = [i for i, node in enumerate(tree.body) if isinstance(node, ast.If)
+                 and isinstance(node.test, ast.Compare) and getattr(node.test.left, "id", "") == "__name__"]
+        self.assertEqual(guard, [len(tree.body) - 1])

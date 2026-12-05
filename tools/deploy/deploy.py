@@ -297,9 +297,6 @@ def install_restore_proof(git, source, tmp, ssh, host, remote, data_root=DATA_RO
     print("restore-proof unit installed", flush=True)
 
 
-if __name__ == "__main__":
-    sys.exit(main())
-
 
 RELEASE_DIR = re.compile(r"[0-9a-f]{40}")
 PINNED_LAUNCHER = r"/[0-9a-f]{40}/bin/"
@@ -437,3 +434,7 @@ def prune_releases(root, current, keep):
             shutil.rmtree(release)
             removed += 1
     return removed
+
+
+if __name__ == "__main__":
+    sys.exit(main())
