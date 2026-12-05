@@ -2,7 +2,9 @@ package presentation
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"strings"
 
@@ -75,9 +77,12 @@ const WorkerOrderTail = ` WHERE (?='' OR (w.worker_rank,lower(w.name),w.id) >
  (SELECT worker_rank,lower(name),id FROM ordered_workers WHERE id=?))
  ORDER BY w.worker_rank,lower(w.name),w.id LIMIT ?`
 
-// WorkerOrderCursorKind keeps the selected display ordering distinct from
-// other collections while leaving project/principal binding to core cursors.
-func WorkerOrderCursorKind(collection string) string { return collection + ":display:v1" }
+// WorkerOrderCursorKind binds a display walk to the exact configured sequence.
+// A changed sequence requires a fresh walk; legacy ID ordering is separate.
+func WorkerOrderCursorKind(collection, order string) string {
+	sum := sha256.Sum256([]byte(order))
+	return collection + ":display:v2:" + hex.EncodeToString(sum[:])
+}
 
 // DefaultWorkerPageSQL binds the original display order to an index range.
 func DefaultWorkerPageSQL(project string, includeRetired bool, anchorName, after string, limit int) (string, []any) {

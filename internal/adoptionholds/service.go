@@ -14,8 +14,8 @@ type Service struct{ store *core.Store }
 
 func New(store *core.Store) *Service { return &Service{store: store} }
 func requireImportWorker(scope core.Scope) error {
-	if scope.WorkerID == "" {
-		return core.Fail("forbidden", "Project worker attribution is required.", 403)
+	if !scope.Administrative() || scope.WorkerID == "" {
+		return core.Fail("forbidden", "Project management permission and worker attribution are required to import obligations.", 403)
 	}
 	return nil
 }

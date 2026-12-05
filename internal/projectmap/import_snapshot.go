@@ -190,11 +190,14 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 		for n, m := range record.Mappings {
 			item := record.Document.Entries[n]
 			previous, existed := latest[m.SourceKey]
-			if seed != nil {
+			switch {
+			case seed != nil:
 				previous, existed, err = readImportApprovalHistory(ctx, tx, project, source, m.SourceKey, 0)
-				if err != nil {
-					return err
-				}
+			case requireApprovalHistory:
+				previous, existed, err = readImportApprovalHistoryBefore(ctx, tx, project, source, m.SourceKey, rev)
+			}
+			if err != nil {
+				return err
 			}
 			captured, err := readCapturedEntryRevision(ctx, tx, project, m.EntryID, m.EntryRevision)
 			if err != nil {
@@ -217,16 +220,16 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 			}
 			if requireMembership && !existed {
 				switch {
-				case seed == nil:
-					firstOrder = append(firstOrder, m)
-				case seedMembership:
+				case seed != nil && seedMembership:
 					if _, err := seed.ExecContext(ctx, insertImportMembership, project, source, m.SourceKey, m.EntryID, m.SourceRevision); err != nil {
 						return err
 					}
-				default:
+				case requireApprovalHistory:
 					if err := verifyImportMembership(ctx, tx, project, source, m); err != nil {
 						return err
 					}
+				default:
+					firstOrder = append(firstOrder, m)
 				}
 			}
 			if requireApprovalHistory {
@@ -245,7 +248,7 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 					expectedApprovals++
 				}
 			}
-			if seed == nil {
+			if !requireApprovalHistory {
 				latest[m.SourceKey] = m
 			}
 		}
@@ -302,7 +305,7 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 			return err
 		}
 		expected, exists := latest[m.SourceKey]
-		if seed != nil {
+		if requireApprovalHistory {
 			expected, exists, err = readImportApprovalHistory(ctx, tx, project, source, m.SourceKey, 0)
 			if err != nil {
 				return err
@@ -322,7 +325,7 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 	if err = bindings.Err(); err != nil {
 		return err
 	}
-	if seed != nil {
+	if requireApprovalHistory {
 		return verifySeededImportCardinality(ctx, tx, project, source, seen)
 	}
 	if seen != len(latest) {
