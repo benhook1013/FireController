@@ -17,7 +17,7 @@ func TestOwnerManagementSchemasNeverEmitNullRequired(t *testing.T) {
 				t.Fatal(err)
 			}
 			required, present := decoded["required"]
-			if def.name == "review_policy_read" {
+			if def.name == "review_policy_read" || def.name == "project_list" || def.name == "project_credentials_list" {
 				if present {
 					t.Fatalf("argument-free tool unexpectedly has required: %v", required)
 				}
