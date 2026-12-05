@@ -898,6 +898,11 @@ func TestMapImportExactReadDoesNotHideLostHistoryWithRetainedProof(t *testing.T)
 		_, damageErr = conn.ExecContext(t.Context(), `DELETE FROM project_map_import_source_proofs WHERE project_id=? AND source_key=? AND revision=2`, f.project, first.Document.Source.Key)
 	}
 	if damageErr == nil {
+		// The third-revision proof is the only later witness in this fixture.
+		_, damageErr = conn.ExecContext(t.Context(), `DELETE FROM project_map_import_approval_history
+			WHERE project_id=? AND source_key=? AND source_revision IN (2,3)`, f.project, first.Document.Source.Key)
+	}
+	if damageErr == nil {
 		result, err := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision IN (2,3)`, f.project, first.Document.Source.Key)
 		if err == nil {
 			deleted, err = result.RowsAffected()
@@ -909,6 +914,7 @@ func TestMapImportExactReadDoesNotHideLostHistoryWithRetainedProof(t *testing.T)
 	if damageErr != nil || restoreErr != nil || closeErr != nil || deleted != 2 {
 		t.Fatal("damage fixture and restore foreign-key enforcement", damageErr, restoreErr, closeErr, deleted)
 	}
+	expect(t, f.call("GET", strings.TrimSuffix(path, "/history/"), f.admin, "", nil), http.StatusServiceUnavailable)
 	expect(t, f.call("GET", path+"1", f.admin, "", nil), http.StatusOK)
 	expect(t, f.call("GET", path+"2", f.admin, "", nil), http.StatusServiceUnavailable)
 	expect(t, f.call("GET", path+"3", f.admin, "", nil), http.StatusServiceUnavailable)
@@ -1337,8 +1343,23 @@ func TestMapV9RefusesMissingPredecessorOfImportWrittenRevision(t *testing.T) {
 	if !plan.Ready || plan.Plan[0].Action != "unchanged" {
 		t.Fatal(plan)
 	}
+	f.applyImport(plan, "provenance-only-capture")
+	if got := f.importRecord(3).Mappings[0].EntryRevision; got != 3 {
+		t.Fatalf("provenance-only approval must keep entry revision 3, got %d", got)
+	}
+	doc.Source.Snapshot = "next-after-provenance-only"
+	plan = f.previewImport(doc)
+	if !plan.Ready || plan.Plan[0].Action != "unchanged" {
+		t.Fatal(plan)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("complete history must pass full snapshot validation", err)
+	}
 	if _, err := db.Exec(`DELETE FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=2`, f.project, id); err != nil {
 		t.Fatal(err)
+	}
+	if err := f.validate(); err == nil {
+		t.Fatal("full snapshot accepted a gap in retained entry history")
 	}
 	before := f.importState()
 	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", plan.Document), http.StatusServiceUnavailable)
@@ -1433,7 +1454,7 @@ func TestMapV9ProofLayoutAgreesAtStartupAndSnapshot(t *testing.T) {
 	}
 }
 
-func TestMapImportHeadRefusesInconsistentRetainedProofInventory(t *testing.T) {
+func TestMapImportHeadRefusesLaterApprovalWithoutSourceProof(t *testing.T) {
 	f := setup(t)
 	first := f.previewImport(importDocument())
 	f.applyImport(first, "import-inventory-head-first")
@@ -1446,8 +1467,8 @@ func TestMapImportHeadRefusesInconsistentRetainedProofInventory(t *testing.T) {
 	}
 
 	// Simulate an inconsistent retained inventory after storage damage.
-	// Keep the older pointer/history pair intact; only the newer proof
-	// remains as evidence that a revision was lost.
+	// Keep the older pointer/history pair intact; only the newer approval
+	// history remains as evidence that a source revision was lost.
 	conn, err := f.store.DB().Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -1464,6 +1485,10 @@ func TestMapImportHeadRefusesInconsistentRetainedProofInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err = conn.ExecContext(t.Context(), `DELETE FROM project_map_import_history
+		WHERE project_id=? AND source_key=? AND revision=2`, f.project, first.Document.Source.Key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = conn.ExecContext(t.Context(), `DELETE FROM project_map_import_source_proofs
 		WHERE project_id=? AND source_key=? AND revision=2`, f.project, first.Document.Source.Key); err != nil {
 		t.Fatal(err)
 	}

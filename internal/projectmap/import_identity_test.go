@@ -885,6 +885,11 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	if _, err := f.store.DB().Exec(projectmap.ImportSourceProofSchemaSQL()); err != nil {
 		t.Fatal(err)
 	}
+	// The test temporarily uses the current writer to author fixture data.
+	// Install its current approval lookup; dropping the table below removes it.
+	if _, err := f.store.DB().Exec(projectmap.ImportApprovalRevisionIndexSchemaSQL()); err != nil {
+		t.Fatal(err)
+	}
 	doc := importDocument()
 	preview := f.previewImport(doc)
 	receipt := f.applyImport(preview, "pre-section-import")

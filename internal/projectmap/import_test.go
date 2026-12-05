@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"reflect"
 	"strings"
@@ -529,6 +530,46 @@ func TestMapImportProvenanceOnlyRevisionAndChangedKeyConflict(t *testing.T) {
 	}
 }
 
+func TestMapImportLaterNoOpRetainsManualEntryAuthor(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "original-author")
+	id := f.importRecord(1).Mappings[0].EntryID
+	manual := doc.Entries[0].Entry
+	manual.Title = "Manual workstream edit"
+	expect(t, f.replace(id, "manual-revision-two", 1, manual), http.StatusOK)
+	capturedPath := f.base() + "/" + id + "/history/2"
+	history := f.call("GET", capturedPath, f.reader, "", nil)
+	expect(t, history, http.StatusOK)
+	var original projectmap.Revision
+	decode(t, history, &original)
+	doc.Entries[0].ExpectedRevision = 2
+	doc.Entries[0].Entry = manual
+	for i, snapshot := range []string{"first provenance capture", "later provenance capture"} {
+		doc.Source.Snapshot = snapshot
+		preview := f.previewImport(doc)
+		if !preview.Ready || preview.Plan[0].Action != "unchanged" {
+			t.Fatal("ordinary manual revision was not eligible for a provenance capture", preview)
+		}
+		receipt := f.applyImport(preview, fmt.Sprintf("provenance-capture-%d", i))
+		capture := f.importRecord(receipt.Revision)
+		if receipt.Revision != int64(i+2) || receipt.Updated != 0 || receipt.Unchanged != 1 ||
+			capture.Mappings[0].EntryRevision != original.Revision || capture.ActorID == original.ActorID {
+			t.Fatal("the import reassigned a manual edit or rewrote its revision", receipt, capture)
+		}
+	}
+	history = f.call("GET", capturedPath, f.reader, "", nil)
+	expect(t, history, http.StatusOK)
+	var retained projectmap.Revision
+	decode(t, history, &retained)
+	if !reflect.DeepEqual(retained, original) {
+		t.Fatal("provenance copies altered the retained manual edit")
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("the same manual and import history is valid in a full snapshot", err)
+	}
+}
+
 func TestMapImportLatestUpdatedDocumentNewKeyIsNarrowNoOp(t *testing.T) {
 	f := setup(t)
 	first := f.previewImport(importDocument())
@@ -671,9 +712,12 @@ func TestMapImportDoesNotRecreateKeyWithSurvivingCatalog(t *testing.T) {
 	}
 	_, pointerErr := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_sources WHERE project_id=? AND source_key=?`, f.project, next.Source.Key)
 	_, historyErr := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_history WHERE project_id=? AND source_key=?`, f.project, next.Source.Key)
+	// Leave only catalog facts as witnesses; a retained source proof would
+	// mask whether this test exercises the catalog fallback.
+	_, proofErr := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_source_proofs WHERE project_id=? AND source_key=?`, f.project, next.Source.Key)
 	_, fkErr := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=ON`)
-	if closeErr := conn.Close(); pointerErr != nil || historyErr != nil || fkErr != nil || closeErr != nil {
-		t.Fatal("damage fixture and restore integrity", pointerErr, historyErr, fkErr, closeErr)
+	if closeErr := conn.Close(); pointerErr != nil || historyErr != nil || proofErr != nil || fkErr != nil || closeErr != nil {
+		t.Fatal("damage fixture and restore integrity", pointerErr, historyErr, proofErr, fkErr, closeErr)
 	}
 	before := f.importState()
 	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", next), 503)
