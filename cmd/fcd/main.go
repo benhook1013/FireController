@@ -357,7 +357,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 			return hosted + cli, err
 		}
 		retentionConfig.Internals = func(ctx context.Context, cutoff time.Time, dryRun bool) (map[string]int64, error) {
-			return reviewexec.PruneReviewInternals(ctx, store, cutoff, dryRun)
+			counts, err := reviewexec.PruneReviewInternals(ctx, store, cutoff, dryRun)
+			if err != nil {
+				return counts, err
+			}
+			messages, err := inbox.PruneAcknowledgedConversations(ctx, store, cutoff, dryRun)
+			for table, n := range messages {
+				counts[table] += n
+			}
+			return counts, err
 		}
 		retentionDone = retention.Run(reviewCtx, store, retentionConfig, func(report retention.Report) {
 			_ = json.NewEncoder(stderr).Encode(struct {
