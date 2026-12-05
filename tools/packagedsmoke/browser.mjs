@@ -72,9 +72,11 @@ try {
       return {status:response.status, view:response.status === 200 ? await response.json() : null, binding};
     }, {prefix, bindingKey, sessionID:posted.session_id, project:config.project, instance:config.instance});
     const view = current.view, binding = current.binding;
-    const fields = ['session_id', 'instance_id', 'project_id', 'expires_at', 'allow_writes', 'can_edit_presentation'];
+    const fields = ['session_id', 'instance_id', 'project_id', 'expires_at', 'allow_writes', 'can_edit_presentation', 'projects'];
     const bindingFields = ['version', 'projectID', 'projectHandle', 'instanceID', 'sessionID', 'expiresAt', 'selectedworkerID'];
     need(current.status === 200 && view && typeof view === 'object' && !Array.isArray(view) && Object.keys(view).length === fields.length && fields.every(field => Object.hasOwn(view, field)));
+    need(Array.isArray(view.projects) && view.projects.length >= 1 && view.projects.length <= 8 && view.projects.every(p => p && Object.keys(p).length === 3 && ['id', 'handle', 'name'].every(k => typeof p[k] === 'string')));
+    need(view.projects.some(p => p.id === config.project && p.handle === handle));
     need(view.session_id === posted.session_id && view.project_id === config.project && view.instance_id === config.instance && view.allow_writes === allowWrites && view.can_edit_presentation === canEditPresentation);
     need(typeof view.expires_at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u.test(view.expires_at) && Number.isFinite(Date.parse(view.expires_at)) && Date.parse(view.expires_at) > Date.now() && Date.parse(view.expires_at) <= Date.now() + 86400000 + 300000);
     need(binding.version === 1 && Object.keys(binding).length === bindingFields.length && bindingFields.every(field => Object.hasOwn(binding, field)) && binding.projectHandle === handle && binding.expiresAt === view.expires_at && typeof binding.selectedworkerID === 'string' && (binding.selectedworkerID === '' || /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(binding.selectedworkerID)));
