@@ -151,7 +151,11 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 	if err = tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repository); err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT revision,actor_id,worker_id,created_at,CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json ELSE NULL END FROM project_map_import_history WHERE project_id=? AND source_key=? ORDER BY revision`, MaxImportRecordBytes, project, source)
+	rows, err := tx.QueryContext(ctx, `SELECT revision,
+ CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id END,
+ CASE WHEN length(CAST(worker_id AS BLOB))<=128 THEN worker_id END,
+ CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at END,
+ CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json END FROM project_map_import_history WHERE project_id=? AND source_key=? ORDER BY revision`, MaxImportRecordBytes, project, source)
 	if err != nil {
 		return err
 	}
@@ -165,14 +169,14 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 			return err
 		}
 		var rev int64
-		var actor, worker, at string
-		var raw sql.NullString
-		if err = rows.Scan(&rev, &actor, &worker, &at, &raw); err != nil {
+		var storedActor, storedWorker, storedAt, raw sql.NullString
+		if err = rows.Scan(&rev, &storedActor, &storedWorker, &storedAt, &raw); err != nil {
 			return err
 		}
-		if !raw.Valid {
+		if !storedActor.Valid || !storedWorker.Valid || !storedAt.Valid || !raw.Valid {
 			return unavailable()
 		}
+		actor, worker, at := storedActor.String, storedWorker.String, storedAt.String
 		record, err := decodeImportRecord(raw.String)
 		if err != nil {
 			return err

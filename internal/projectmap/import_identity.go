@@ -48,19 +48,26 @@ func backfillImportIndexes(ctx context.Context, c *sql.Conn, requireIdentities b
 	var revision, repository int64
 	var previousDoc ImportDocument
 	for {
-		var nextProject, nextSource, actor, worker, at string
+		var nextProject, nextSource string
 		var nextRevision int64
-		var raw sql.NullString
-		err := c.QueryRowContext(ctx, `SELECT project_id,source_key,revision,actor_id,worker_id,created_at,
+		var storedActor, storedWorker, storedAt, raw sql.NullString
+		err := c.QueryRowContext(ctx, `SELECT project_id,source_key,revision,
+ CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id END,
+ CASE WHEN length(CAST(worker_id AS BLOB))<=128 THEN worker_id END,
+ CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at END,
  CASE WHEN length(CAST(record_json AS BLOB))<=? THEN record_json END
  FROM project_map_import_history WHERE (project_id,source_key,revision)>(?,?,?)
- ORDER BY project_id,source_key,revision LIMIT 1`, MaxImportRecordBytes, project, source, revision).Scan(&nextProject, &nextSource, &nextRevision, &actor, &worker, &at, &raw)
+ ORDER BY project_id,source_key,revision LIMIT 1`, MaxImportRecordBytes, project, source, revision).Scan(&nextProject, &nextSource, &nextRevision, &storedActor, &storedWorker, &storedAt, &raw)
 		if errors.Is(err, sql.ErrNoRows) {
 			return verifyImportApprovalBackfill(ctx, c)
 		}
 		if err != nil {
 			return err
 		}
+		if !storedActor.Valid || !storedWorker.Valid || !storedAt.Valid || !raw.Valid {
+			return unavailable()
+		}
+		actor, worker, at := storedActor.String, storedWorker.String, storedAt.String
 		// A source starts at revision one, and every subsequent retained
 		// revision must follow it without gaps, as in snapshot inspection.
 		expected := int64(1)
