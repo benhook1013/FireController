@@ -7,6 +7,12 @@ FireController is self-hosted coordination infrastructure for AI workers and the
 
 AI workers are the primary clients. Everyday commands return concise, useful information promptly; jobs and messages work independently of GitHub availability. The service owns provider refresh and long-running reviews so each command does not repeat that work.
 
+## Branches and contributing
+
+This page shows `main`, the reviewed release line, and it is behind. [`develop`](https://github.com/benhook1013/FireController/tree/develop) is the main application branch: it holds the current app and its [current README](https://github.com/benhook1013/FireController/blob/develop/README.md), and it is the base for all new work. Branch from `develop` and open pull requests against `develop`; `develop` reaches `main` in reviewed slices.
+
+Contributions and design feedback are welcome. The [contributing guide on `develop`](https://github.com/benhook1013/FireController/blob/develop/CONTRIBUTING.md) covers running the web app locally, where the UI code and styles live, how to propose a change and how pull requests work.
+
 ## Current status
 
 The standalone application is under development. The merged [PR #1](https://github.com/benhook1013/FireController/pull/1) contains the design and repository validation. [PR #2](https://github.com/benhook1013/FireController/pull/2) combines the first local CLI commands, `fc version` and `fc context`, private profile validation, and the durable coordination service. [PR #4](https://github.com/benhook1013/FireController/pull/4) brings together the agent clients, live message transport and embedded browser. [PR #7](https://github.com/benhook1013/FireController/pull/7) adds immutable job checkpoints and the native review workspace.
