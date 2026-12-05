@@ -1121,3 +1121,41 @@ func TestMapV9EditorialIndexFormattingMatchesBothValidators(t *testing.T) {
 		t.Fatal("startup rejected the same index accepted by backup:", err)
 	}
 }
+
+func TestMapImportGroupedCaptureRequiresEveryRetainedSourceProof(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	second := doc.Entries[0]
+	second.SourceKey = "second-group"
+	second.Entry.Title = "Second independently approved entry"
+	doc.Entries = append(doc.Entries, second)
+	first := f.previewImport(doc)
+	f.applyImport(first, "grouped-first")
+	next := first.Document
+	next.Source.Snapshot = "selected-second-entry-only"
+	next.Entries = append([]projectmap.ImportItem(nil), next.Entries[1:]...)
+	next.Entries[0].ExpectedRevision = 1
+	next.Entries[0].Entry.Title = "Independently updated second entry"
+	f.applyImport(f.previewImport(next), "grouped-second")
+	combined := first.Document
+	combined.Source.Snapshot = "combined-ordinary-review"
+	combined.Entries[0].ExpectedRevision = 1
+	combined.Entries[1] = next.Entries[0]
+	combined.Entries[1].ExpectedRevision = 2
+	preview := f.previewImport(combined)
+	if !preview.Ready {
+		t.Fatal("ordinary cross-revision selection was not admitted")
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(),
+		"DELETE FROM project_map_import_source_proofs WHERE project_id=? AND source_key=? AND revision=1", f.project, first.Document.Source.Key,
+	); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", preview.Document), http.StatusServiceUnavailable)
+	expect(t, f.call("POST", f.importPath(), f.admin, "missing-grouped-proof",
+		projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}), http.StatusServiceUnavailable)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("a missing historical group proof changed durable state")
+	}
+}

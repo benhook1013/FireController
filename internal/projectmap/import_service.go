@@ -193,7 +193,7 @@ type retainedImportCapture struct {
 }
 
 // Verify each requested capture against the canonical source record. Group by
-// the already verified source revision; each JSON collection is decoded once.
+// source revision; each bounded history row supplies both integrity and capture evidence once.
 func verifyRetainedImportCaptures(ctx context.Context, tx *sql.Tx, project, source string, captures map[int64]map[string]retainedImportCapture) error {
 	for sourceRevision, expected := range captures {
 		keys := make([]string, 0, len(expected))
@@ -212,10 +212,20 @@ func verifyRetainedImportCaptures(ctx context.Context, tx *sql.Tx, project, sour
 }
 
 func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, source string, revision int64, keys []byte, expected map[string]retainedImportCapture) error {
+	// Share the same bounded row between the byte proof and the selected
+	// projections. Exactly one proof row is sent to Go even when the revision
+	// contains multiple requested keys. No whole-record JSON decode is added.
 	rows, err := tx.QueryContext(ctx, `WITH requested AS MATERIALIZED (SELECT value AS key FROM json_each(?)),
-		stored AS MATERIALIZED (SELECT CASE WHEN length(CAST(record_json AS BLOB))<=? AND json_valid(record_json) THEN record_json END
-			AS raw,CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id END AS actor
-			FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=?),
+		stored AS MATERIALIZED (
+			SELECT CASE WHEN length(CAST(h.record_json AS BLOB))<=? AND json_valid(h.record_json) THEN h.record_json END AS raw,
+				CASE WHEN length(CAST(h.actor_id AS BLOB))<=128 THEN h.actor_id END AS actor,
+				CASE WHEN length(CAST(h.worker_id AS BLOB))<=128 THEN h.worker_id END AS worker,
+				CASE WHEN length(CAST(h.created_at AS BLOB))<=64 THEN h.created_at END AS created,
+				CASE WHEN length(CAST(p.record_sha256 AS BLOB))=64 THEN p.record_sha256 END AS proof
+			FROM project_map_import_history h
+			LEFT JOIN project_map_import_source_proofs p USING(project_id,source_key,revision)
+			WHERE h.project_id=? AND h.source_key=? AND h.revision=?
+		),
 		mappings AS MATERIALIZED (
 			SELECT json_extract(m.value,'$.source_key') AS key, m.value AS mapping
 			FROM stored, json_each(stored.raw,'$.mappings') m WHERE m.type='object' AND json_extract(m.value,'$.source_key') IN (SELECT key FROM requested)
@@ -226,24 +236,42 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 				stored.actor AS actor
 			FROM stored, json_each(stored.raw,'$.document.entries') i WHERE i.type='object' AND json_extract(i.value,'$.source_key') IN (SELECT key FROM requested)
 		)
-		SELECT requested.key, CASE WHEN length(CAST(mappings.mapping AS BLOB))<=1024 THEN mappings.mapping END,
-		    CASE WHEN length(CAST(items.editable AS BLOB))<=? THEN items.editable END, items.guard, items.actor
+		SELECT 0, NULL, NULL, NULL, NULL, actor, raw, worker, created, proof FROM stored
+		UNION ALL
+		SELECT 1, requested.key, CASE WHEN length(CAST(mappings.mapping AS BLOB))<=1024 THEN mappings.mapping END,
+			CASE WHEN length(CAST(items.editable AS BLOB))<=? THEN items.editable END, items.guard, items.actor, NULL, NULL, NULL, NULL
 		FROM requested LEFT JOIN mappings ON mappings.key=requested.key LEFT JOIN items ON items.key=requested.key`, string(keys), MaxImportRecordBytes, project, source, revision, maxEditableBytes)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	seen := make(map[string]bool, len(expected))
+	proved := false
 	for rows.Next() {
-		var key string
-		var rawMapping, rawEditable, actor sql.NullString
+		var tag int
+		var key, rawMapping, rawEditable, actor, raw, worker, created, proof sql.NullString
 		var guard sql.NullInt64
-		if err := rows.Scan(&key, &rawMapping, &rawEditable, &guard, &actor); err != nil {
+		if err := rows.Scan(&tag, &key, &rawMapping, &rawEditable, &guard, &actor, &raw, &worker, &created, &proof); err != nil {
 			return err
 		}
-		captured, ok := expected[key]
+		switch tag {
+		case 0:
+			if proved || !raw.Valid || !actor.Valid || !worker.Valid || !created.Valid || !proof.Valid ||
+				proof.String != importSourceProof(raw.String, actor.String, worker.String, created.String) {
+				return unavailable()
+			}
+			proved = true
+			continue
+		case 1:
+			if !key.Valid {
+				return unavailable()
+			}
+		default:
+			return unavailable()
+		}
+		captured, ok := expected[key.String]
 		var approvedMapping ImportMapping
-		if !ok || seen[key] || !rawMapping.Valid || !rawEditable.Valid || !guard.Valid || !actor.Valid || !validID(actor.String) ||
+		if !ok || seen[key.String] || !rawMapping.Valid || !rawEditable.Valid || !guard.Valid || !actor.Valid || !validID(actor.String) ||
 			strictjson.Decode([]byte(rawMapping.String), &approvedMapping) != nil || approvedMapping != captured.mapping {
 			return unavailable()
 		}
@@ -257,12 +285,12 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 			validateEditable(approved) != nil || !equalEditable(approved, captured.editable) {
 			return unavailable()
 		}
-		seen[key] = true
+		seen[key.String] = true
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if len(seen) != len(expected) {
+	if !proved || len(seen) != len(expected) {
 		return unavailable()
 	}
 	return nil
@@ -280,17 +308,6 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 	retainedMappings := make(map[string]ImportMapping, len(retained.Mappings))
 	for _, mapping := range retained.Mappings {
 		retainedMappings[mapping.SourceKey] = mapping
-	}
-	sourceProofs := make(map[int64]bool)
-	verifySource := func(rev int64) error {
-		if sourceProofs[rev] {
-			return nil
-		}
-		if err := verifyImportSourceProof(ctx, tx, project, doc.Source.Key, rev); err != nil {
-			return err
-		}
-		sourceProofs[rev] = true
-		return nil
 	}
 	captures := make(map[int64]map[string]retainedImportCapture)
 	rememberCapture := func(m ImportMapping, revision Revision) {
@@ -340,14 +357,6 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		}
 		if hasHistory != exists || (exists && historical != m) {
 			return nil, 0, unavailable()
-		}
-		if member {
-			if err := verifySource(firstRevision); err != nil {
-				return nil, 0, err
-			}
-			if err := verifySource(historical.SourceRevision); err != nil {
-				return nil, 0, err
-			}
 		}
 		if expected, inLatest := retainedMappings[item.SourceKey]; inLatest {
 			if !exists || m != expected {
