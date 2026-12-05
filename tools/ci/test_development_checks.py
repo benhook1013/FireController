@@ -90,15 +90,24 @@ class DevelopmentChecksTests(unittest.TestCase):
                 # Listing a documentation folder reads every file in it.
                 if re.search(r"(ReadDir|WalkDir|DirFS|readdir|listdir|scandir|glob|walk)\(", line, re.I) and re.search(r"""["'/]docs\b""", line):
                     offenders.add((name, "docs/ (folder listing)"))
+                # Root-relative reads, such as os.ReadFile("docs/x.md") or cat docs/x.md.
+                if re.search(r"ReadFile|readFile|read_text|read_bytes|open\(|Open\(|\bcat\s", line):
+                    targets += re.findall(r"""(?<![\w./(-])((?:docs/)?[\w./-]+\.md)\b""", line)
                 if line.lstrip().startswith("//go:embed"):
-                    targets += [t for t in line.split()[1:] if t.endswith(".md")]
+                    embeds = line.split()[1:]
+                    targets += [t for t in embeds if t.endswith(".md")]
+                    if any(t.startswith("docs") or "*" in t and "md" in t for t in embeds):
+                        offenders.add((name, "go:embed " + " ".join(embeds)))
                 for target in targets:
-                    path = os.path.normpath(os.path.join(here, target))
-                    if path in names and SELECT.DOCS_PATH.fullmatch(path):
-                        found.add(path)
-                        if SELECT.docs_eligible(path):
-                            offenders.add((name, path))
-        self.assertEqual(offenders, set(), "add these to CODE_READ_DOCS")
+                    # Relative to the reading file, or to the repository root (a process working directory).
+                    for path in {os.path.normpath(os.path.join(here, target)), os.path.normpath(target)}:
+                        if path in names and SELECT.DOCS_PATH.fullmatch(path):
+                            found.add(path)
+                            if SELECT.docs_eligible(path):
+                                offenders.add((name, path))
+        # Reviewed matches that read a fixture copy, not the repository file.
+        fixture_reads = {("tools/release/test_package_clients.py", "docs/review-scheduling.md")}
+        self.assertEqual(offenders - fixture_reads, set(), "add these to CODE_READ_DOCS")
         # The scan itself still sees the known reads, so it has not gone blind.
         self.assertTrue(SELECT.CODE_READ_DOCS <= found, found)
 
@@ -114,7 +123,12 @@ class DevelopmentChecksTests(unittest.TestCase):
                          'if [[ "$base" =~ ^[0-9a-f]{40}$ ]]; then',
                          'python3 tools/ci/development-checks.py --base "$base" --head "$GITHUB_SHA"'):
             self.assertIn(fragment, selector)
-        self.assertEqual(selector.count("base="), 5, "every assignment of the comparison source is reviewed here")
+        assignments = [line.strip() for line in selector.splitlines()
+                       if re.search(r"(?<![\w$])(?:export\s+|local\s+|declare\s+)?base\s*=", line)]
+        reviewed = ["base=''", "base=\"$(timeout 20s gh api", 'if [ "$found" = "$PR_BASE_SHA" ]; then base="$PR_BASE_SHA"; fi',
+                    "timeout 30s git fetch --no-tags --depth=1 origin \"$base\" || base=''"]
+        for line in assignments:
+            self.assertTrue(any(line.startswith(prefix) for prefix in reviewed), "unreviewed comparison source: " + line)
         # Every skippable test family depends on the selector and skips only on docs_only.
         for job in ("linux", "qualification", "native-smoke") + (("container",) if "container" in jobs else ()):
             self.assertRegex(jobs[job], r"(?m)^    needs: \[changes\]\n    if: .*needs\.changes\.outputs\.docs_only != 'true'")
