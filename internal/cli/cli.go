@@ -459,7 +459,7 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 	case call.command == "inbox" && call.subcommand == "delivery":
 		value, err = service.MessageDelivery(requestCtx, call.position[0])
 	case call.command == "inbox" && call.subcommand == "list":
-		value, err = service.Inbox(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, client.InboxFilter{Unread: call.unread, Unacknowledged: call.unack, Newest: call.newest}, call.worker)
+		value, err = service.Inbox(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, client.InboxFilter{Unread: call.unread, Unacknowledged: call.unack, Newest: call.newest, Attention: true}, call.worker)
 	case call.command == "inbox" && call.subcommand == "snapshot":
 		value, err = service.InboxSnapshot(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, client.InboxFilter{Unread: call.unread, Unacknowledged: call.unack, Newest: call.newest})
 	case call.command == "inbox" && call.subcommand == "wait":

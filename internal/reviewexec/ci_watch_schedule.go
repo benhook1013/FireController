@@ -209,9 +209,13 @@ func (s *lifecycleSchedule) ciWatchResult(sub *ciWatchSubscription) CIWatchResul
 			item.Checks = []SourceCIContext{}
 		}
 		item.CIWatchTarget = target
-		if !target.IncludeFailedTests || item.State != "failed" {
+		if !target.IncludeFailedTests && !target.IncludeFailedJobs || item.State != "failed" {
 			item.FailedJobTests = nil
 			item.FailureDetailState = ""
+		}
+		item.FailedJobTests = ciWatchFailedJobRows(item.FailedJobTests, target, item.failedJobRepository)
+		if target.IncludeFailedJobs && !target.IncludeFailedTests && len(item.FailedJobTests) > 0 {
+			item.FailureDetailState = "unavailable"
 		}
 		if item.State != "pending" || item.Reason != "ci_merge_base_mismatch" {
 			item.MergeBaseMismatch = nil

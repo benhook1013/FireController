@@ -249,3 +249,35 @@ func TestClosedPullRetiresStopAndCaptureNotices(t *testing.T) {
 		t.Fatalf("history lost retired notices: %v", all)
 	}
 }
+
+// Listing a Controller notice with attention=true returns its exact subject, so
+// a worker never copies an ID out of a cut preview. Without it the field is absent.
+func TestInboxListAttentionIsOptIn(t *testing.T) {
+	f := setup(t)
+	operation := core.NewID("review_operation")
+	id := publishCaptureAttentionFixture(t, f, f.recipient, operation, inbox.AttentionCapture, false)
+	for _, opt := range []bool{false, true} {
+		path := f.path(f.a, "inbox/"+f.recipient) + "?limit=10"
+		if opt {
+			path += "&attention=true"
+		}
+		w := controllerRead(t, f, path, true)
+		var output struct {
+			Items []map[string]json.RawMessage `json:"items"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &output) != nil || len(output.Items) != 1 || string(output.Items[0]["id"]) != `"`+id+`"` {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		raw, present := output.Items[0]["attention"]
+		if present != opt {
+			t.Fatalf("attention present=%v with opt-in %v", present, opt)
+		}
+		if !opt {
+			continue
+		}
+		var a inbox.ItemAttention
+		if json.Unmarshal(raw, &a) != nil || a != (inbox.ItemAttention{Kind: inbox.AttentionCapture, PullNumber: 2, Lane: "hosted", OperationID: operation}) {
+			t.Fatalf("attention = %s", raw)
+		}
+	}
+}

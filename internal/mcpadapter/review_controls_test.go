@@ -301,6 +301,9 @@ func TestReviewControlsStdioSchemasAndLocalContext(t *testing.T) {
 		if tool.Name == "review_finding_decide" {
 			expectedProperties++
 		}
+		if tool.Name == "review_evidence_read" {
+			expectedProperties += 3 // optional finding_from, finding_limit, compact
+		}
 		if json.Unmarshal(data, &schema) != nil || schema.Additional || len(schema.Properties) != expectedProperties || strings.Join(schema.Required, ",") != strings.Join(required, ",") {
 			t.Fatal("review control schema changed required keys or permits overrides")
 		}
@@ -765,5 +768,40 @@ func TestReviewControlsRPCDrainWaitsForCompleteDeliveredResponses(t *testing.T) 
 	}
 	if err := drain.wait(ctx); err != nil {
 		t.Fatal("complete responses did not drain", err)
+	}
+}
+
+// A rejected argument names its field from the declared schema, without
+// echoing the submitted value, so an agent can correct it in one step.
+func TestInvalidArgumentsNameTheField(t *testing.T) {
+	var requests atomic.Int64
+	service := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests.Add(1) }))
+	defer service.Close()
+	c := localContext()
+	c.ServerURL = service.URL
+	path := profiles(t, map[string]profile.Context{"alpha": c}, "missing-private-credential")
+	session := reviewControlsStdio(t, path, "alpha")
+	cut := "review_evidence_aafdece5d826de3232d5c6e4" // a preview-cut ID, 8 hex short
+	full := "review_evidence_" + strings.Repeat("a", 32)
+	for _, tc := range []struct {
+		tool, field, message string
+		args                 map[string]any
+	}{
+		{"review_adjudication_read", "evidence_id", "evidence_id must be a string, matching ^review_evidence_[a-f0-9]{32}$, exactly 48 characters long.", map[string]any{"evidence_id": cut}},
+		{"review_adjudication_read", "evidence_id", "evidence_id is required.", map[string]any{}},
+		{"review_evidence_read", "finding_limit", "finding_limit must be an integer from 1 through 100.", map[string]any{"evidence_id": full, "finding_limit": 0}},
+		{"review_evidence_read", "", "An undeclared field was sent.", map[string]any{"evidence_id": full, "findings": 3}},
+	} {
+		result := diagnosticResult(t, call(t, session, tc.tool, tc.args), "invalid_arguments", false)
+		if result.Message != tc.message || strings.Contains(result.Message, "aafdece5") || strings.Contains(result.Message, "findings") {
+			t.Errorf("%s %v: message %q, want %q", tc.tool, tc.args, result.Message, tc.message)
+		}
+		details, _ := result.Details.(map[string]any)
+		if tc.field != "" && details["field"] != tc.field {
+			t.Errorf("%s %v: details %v do not name %s", tc.tool, tc.args, result.Details, tc.field)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatal("invalid arguments reached the service")
 	}
 }

@@ -415,6 +415,7 @@ type sourceWaitOptions struct {
 	sourceRefusalV4    bool
 	ciWatchChange      bool
 	ciFailedTests      bool
+	ciFailedJobs       bool
 	ciWorkflowDetails  bool
 	incomingRoutes     bool // Opt into open incoming-route counts on CI and review waits.
 	seconds            int
@@ -491,6 +492,9 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		}
 		if wait.ciFailedTests {
 			r.Header.Set("X-FC-CI-Failed-Tests", "1")
+		}
+		if wait.ciFailedJobs {
+			r.Header.Set("X-FC-CI-Failed-Jobs", "1")
 		}
 		if wait.ciWorkflowDetails {
 			r.Header.Set("X-FC-CI-Workflow-Details", "3")

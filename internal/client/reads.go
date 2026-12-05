@@ -154,6 +154,9 @@ func (c *Client) Inbox(ctx context.Context, options PageOptions, filter InboxFil
 	if filter.Unacknowledged {
 		q.Set("unacknowledged", "true")
 	}
+	if filter.Attention {
+		q.Set("attention", "true")
+	}
 	var value Page[InboxItem]
 	if err = c.get(ctx, c.projectPath("inbox", worker), q, true, &value); err != nil {
 		return Page[InboxItem]{}, err
@@ -174,7 +177,15 @@ func (c *Client) validInboxItem(item InboxItem, filter InboxFilter, selectedWork
 	if len(selectedWorker) > 0 {
 		worker = selectedWorker[0]
 	}
-	return validID(item.ID) && validID(item.ConversationID) && validMessageOrigin(item.OriginKind, item.SenderWorkerID) && item.RecipientWorkerID == worker && utf8.RuneCountInString(item.Preview) <= 160 && !(item.Acknowledged && !item.Seen) && cleanText(item.CreatedAt, 64) && (!filter.Unread || !item.Seen) && (!filter.Unacknowledged || !item.Acknowledged)
+	return validID(item.ID) && validID(item.ConversationID) && validMessageOrigin(item.OriginKind, item.SenderWorkerID) && item.RecipientWorkerID == worker && utf8.RuneCountInString(item.Preview) <= 160 && !(item.Acknowledged && !item.Seen) && cleanText(item.CreatedAt, 64) && (!filter.Unread || !item.Seen) && (!filter.Unacknowledged || !item.Acknowledged) && validInboxAttention(item, filter)
+}
+
+func validInboxAttention(item InboxItem, filter InboxFilter) bool {
+	a := item.Attention
+	if a == nil {
+		return true
+	}
+	return filter.Attention && item.OriginKind == "controller" && oneReviewOf(a.Kind, "pull_terminal", "automatic_stop", "stop", "capture", "evidence", "health") && a.PullNumber >= 0 && a.PullNumber <= 2147483647 && (a.Lane == "" || oneReviewOf(a.Lane, "cli", "hosted")) && (a.OperationID == "" || cleanText(a.OperationID, 128)) && (a.EvidenceID == "" || ValidateReviewEvidenceID(a.EvidenceID) == nil)
 }
 func (c *Client) Conversation(ctx context.Context, id string, options PageOptions) (ConversationPage, error) {
 	q, err := pageQuery(options)

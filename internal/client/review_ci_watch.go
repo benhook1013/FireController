@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -39,6 +40,9 @@ type CIWatchFailedJob struct {
 	CheckRunID     int64    `json:"check_run_id"`
 	GateCheckRunID int64    `json:"gate_check_run_id"`
 	Tests          []string `json:"tests,omitempty"`
+	// Name and URL are present only on WatchCIWithFailedJobs reads.
+	Name string `json:"name,omitempty"`
+	URL  string `json:"url,omitempty"`
 }
 
 type CIWatchTargetResult struct {
@@ -114,15 +118,22 @@ func validateCIWatchTargets(targets []CIWatchTarget, allowResolve bool) error {
 // WatchCI collects fresh CI facts for exact commit pins. This POST is a read:
 // it has no idempotency key, enrollment, mutation retry or unknown-write result.
 func (c *Client) WatchCI(ctx context.Context, targets []CIWatchTarget, seconds int) (CIWatchResult, error) {
-	return c.watchCI(ctx, targets, seconds, false, false)
+	return c.watchCI(ctx, targets, seconds, false, false, false)
+}
+
+// WatchCIWithFailedJobs is the agent read: a failed target names up to three
+// failed Actions jobs with GitHub links, and a single-target wait also asks
+// for bounded failed test names. Optional details never change the verdict.
+func (c *Client) WatchCIWithFailedJobs(ctx context.Context, targets []CIWatchTarget, seconds int) (CIWatchResult, error) {
+	return c.watchCI(ctx, targets, seconds, false, len(targets) == 1, true)
 }
 
 // WatchCIWithFailedTests opts a single-target agent CLI call into bounded diagnostics.
 func (c *Client) WatchCIWithFailedTests(ctx context.Context, targets []CIWatchTarget, seconds int) (CIWatchResult, error) {
-	return c.watchCI(ctx, targets, seconds, true, len(targets) == 1)
+	return c.watchCI(ctx, targets, seconds, true, len(targets) == 1, true)
 }
 
-func (c *Client) watchCI(ctx context.Context, targets []CIWatchTarget, seconds int, allowResolve, failedTests bool) (CIWatchResult, error) {
+func (c *Client) watchCI(ctx context.Context, targets []CIWatchTarget, seconds int, allowResolve, failedTests, failedJobs bool) (CIWatchResult, error) {
 	if validateCIWatchTargets(targets, allowResolve) != nil || ValidateReviewOperationWait(seconds) != nil {
 		return CIWatchResult{}, validation()
 	}
@@ -160,7 +171,7 @@ func (c *Client) watchCI(ctx context.Context, targets []CIWatchTarget, seconds i
 	var status int
 	read := func(ctx context.Context, remaining int) error {
 		value = CIWatchResult{}
-		return c.requestBoundedOptions(ctx, http.MethodPost, c.projectPath("reviews", "ci", "watch"), nil, true, "", body, http.StatusOK, false, &value, 512<<10, decodeReviewResponse, &sourceWaitOptions{seconds: remaining, status: &status, ciWatchChange: true, ciFailedTests: failedTests, ciWorkflowDetails: workflowDetails, incomingRoutes: true})
+		return c.requestBoundedOptions(ctx, http.MethodPost, c.projectPath("reviews", "ci", "watch"), nil, true, "", body, http.StatusOK, false, &value, 512<<10, decodeReviewResponse, &sourceWaitOptions{seconds: remaining, status: &status, ciWatchChange: true, ciFailedTests: failedTests, ciFailedJobs: failedJobs, ciWorkflowDetails: workflowDetails, incomingRoutes: true})
 	}
 	if explicitBases {
 		err = resumeTracedResultWait(ctx, requested, seconds, read)
@@ -189,11 +200,11 @@ func (c *Client) watchCI(ctx context.Context, targets []CIWatchTarget, seconds i
 	for i := range value.Targets {
 		item := &value.Targets[i]
 		// Optional details are never allowed to invalidate a CI verdict.
-		if !failedTests || !validCIWatchFailedTests(*item) {
+		if !failedTests && !failedJobs || !validCIWatchFailedTests(*item, failedJobs) {
 			item.FailedJobTests = nil
 			item.FailureDetailState = ""
 		}
-		if failedTests && item.State == "failed" && !item.WaitingForChange && item.FailureDetailState == "" {
+		if (failedTests || failedJobs) && item.State == "failed" && !item.WaitingForChange && item.FailureDetailState == "" {
 			item.FailureDetailState = "unavailable"
 		}
 	}
@@ -202,7 +213,7 @@ func (c *Client) watchCI(ctx context.Context, targets []CIWatchTarget, seconds i
 
 var ciFailureName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.$]{0,161}$`)
 
-func validCIWatchFailedTests(item CIWatchTargetResult) bool {
+func validCIWatchFailedTests(item CIWatchTargetResult, jobDetails bool) bool {
 	if item.State != "failed" || item.WaitingForChange || len(item.FailedJobTests) > 3 || !oneReviewOf(item.FailureDetailState, "available", "unavailable") {
 		return false
 	}
@@ -210,6 +221,9 @@ func validCIWatchFailedTests(item CIWatchTargetResult) bool {
 	seen := map[int64]bool{}
 	for _, row := range item.FailedJobTests {
 		if row.WorkflowID <= 0 || row.RunID <= 0 || row.RunAttempt <= 0 || row.JobID <= 0 || row.CheckRunID <= 0 || row.GateCheckRunID <= 0 || seen[row.CheckRunID] || len(row.Tests) > 8 {
+			return false
+		}
+		if !jobDetails && (row.Name != "" || row.URL != "") || row.Name != "" && !cleanText(row.Name, 800) || row.URL != "" && !validCIFailedJobURL(row.URL, row.RunID, row.JobID) {
 			return false
 		}
 		seen[row.CheckRunID] = true
@@ -363,4 +377,11 @@ func validCIWatchWorkflowFailures(item CIWatchTargetResult, pin CIWatchTarget) b
 		workflows[failure.WorkflowID], jobs[failure.JobID], checks[failure.CheckRunID] = true, true, true
 	}
 	return true
+}
+
+var ciFailedJobURL = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/actions/runs/([0-9]+)/job/([0-9]+)$`)
+
+func validCIFailedJobURL(value string, run, job int64) bool {
+	m := ciFailedJobURL.FindStringSubmatch(value)
+	return m != nil && m[1] == strconv.FormatInt(run, 10) && m[2] == strconv.FormatInt(job, 10)
 }

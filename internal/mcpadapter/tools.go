@@ -80,6 +80,7 @@ type arguments struct {
 	reviewSource               client.ReviewSourceRequest
 	reviewSourceWait           int
 	reviewCIDiagnostics        bool
+	evidenceView               client.ReviewEvidenceViewOptions
 	ciWatchTargets             []client.CIWatchTarget
 	reviewActivity             client.ReviewActivityOptions
 	reviewScheduling           client.ConfigureReviewSchedulingRequest
@@ -204,7 +205,7 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 				args, err = parseArguments(tool.name, raw)
 			}
 			if err != nil {
-				return resultFailure(err), nil
+				return resultFailure(explainInvalidArguments(err, tool.schema, raw)), nil
 			}
 			binding := stdioBinding
 			var connector *connectorRequest
@@ -385,7 +386,7 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 					value, err = service.ConfigureReviewPullScheduling(ctx, args.key, args.pullNumber, args.reviewPullScheduling)
 				case "wait_for_ci":
 					var watch client.CIWatchResult
-					watch, err = service.WatchCI(ctx, args.ciWatchTargets, args.reviewSourceWait)
+					watch, err = service.WatchCIWithFailedJobs(ctx, args.ciWatchTargets, args.reviewSourceWait)
 					value = client.AgentCIWatch(watch)
 				case "review_queue":
 					if args.reviewActiveQueue {
@@ -408,7 +409,12 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 					assessment, err = service.ReviewPolicyAssessment(ctx, args.id)
 					value = client.AgentReviewPolicy(assessment)
 				case "review_evidence_read":
-					value, err = service.ReviewEvidence(ctx, args.id)
+					var evidence client.ReviewEvidence
+					evidence, err = service.ReviewEvidence(ctx, args.id)
+					value = evidence
+					if err == nil && args.evidenceView.Active() {
+						value = client.ViewReviewEvidence(evidence, args.evidenceView)
+					}
 				case "review_adjudication_read":
 					value, err = service.ReviewAdjudication(ctx, args.id)
 				case "review_finding_route":
@@ -498,7 +504,7 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 				case "inbox_delivery_read":
 					value, err = service.MessageDelivery(ctx, args.id)
 				case "inbox_list":
-					value, err = service.Inbox(ctx, options, client.InboxFilter{Unread: args.unread, Unacknowledged: args.unack, Newest: args.newest}, args.worker)
+					value, err = service.Inbox(ctx, options, client.InboxFilter{Unread: args.unread, Unacknowledged: args.unack, Newest: args.newest, Attention: true}, args.worker)
 				case "inbox_snapshot":
 					value, err = service.InboxSnapshot(ctx, options, client.InboxFilter{Unread: args.unread, Unacknowledged: args.unack, Newest: args.newest})
 				case "inbox_events":

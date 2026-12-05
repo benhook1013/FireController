@@ -149,7 +149,10 @@ type inboxItem struct {
 	Seen              bool   `json:"seen"`
 	Acknowledged      bool   `json:"acknowledged"`
 	CreatedAt         string `json:"created_at"`
-	sequence          int64
+	// Attention carries a Controller notice's structured subject, so a worker
+	// never has to copy IDs out of a cut preview. Present only on request.
+	Attention *ItemAttention `json:"attention,omitempty"`
+	sequence  int64
 }
 
 type inboxPage struct {
@@ -168,7 +171,13 @@ func (h *handler) listMessages(w http.ResponseWriter, r *http.Request, direction
 		core.WriteError(w, err)
 		return
 	}
-	if _, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "unread", "unacknowledged", "newest"); err != nil {
+	if _, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "unread", "unacknowledged", "newest", "attention"); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	// attention is opt-in so strict older clients never see the extra field.
+	withAttention, err := boolFilter(r, "attention")
+	if err != nil {
 		core.WriteError(w, err)
 		return
 	}
@@ -203,6 +212,9 @@ func (h *handler) listMessages(w http.ResponseWriter, r *http.Request, direction
 		return
 	}
 	page, err := h.messagePage(r.Context(), h.store.DB(), scope, workerID, unread, unacknowledged, newest, filter, limit, after, direction)
+	if err == nil && withAttention && direction == incomingMessages {
+		err = attachAttention(r.Context(), h.store.DB(), scope.ProjectID, page.Items)
+	}
 	if err != nil {
 		core.WriteError(w, err)
 		return

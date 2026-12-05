@@ -102,7 +102,7 @@ func (e *Engine) ciWatchHTTP(w http.ResponseWriter, r *http.Request) {
 			core.WriteError(w, invalid())
 			return
 		}
-		targets = append(targets, CIWatchTarget{IncludeFailedTests: len(input.Targets) == 1 && len(r.Header.Values("X-FC-CI-Failed-Tests")) == 1 && r.Header.Get("X-FC-CI-Failed-Tests") == "1", AllowPassedRearm: changeAware && watchVersion == "change-v3", PullNumber: value.PullNumber, HeadSHA: head, BaseSHA: base, AfterObservationKey: after, FailureWorkflowIDs: workflows, AllowHeadAttention: headAttention && len(workflows) > 0, AllowHistoricalAttention: headAttention && watchVersion == "change-v3" && workflowVersion == "3" && len(workflows) > 0})
+		targets = append(targets, CIWatchTarget{IncludeFailedTests: len(input.Targets) == 1 && len(r.Header.Values("X-FC-CI-Failed-Tests")) == 1 && r.Header.Get("X-FC-CI-Failed-Tests") == "1", IncludeFailedJobs: len(r.Header.Values("X-FC-CI-Failed-Jobs")) == 1 && r.Header.Get("X-FC-CI-Failed-Jobs") == "1", AllowPassedRearm: changeAware && watchVersion == "change-v3", PullNumber: value.PullNumber, HeadSHA: head, BaseSHA: base, AfterObservationKey: after, FailureWorkflowIDs: workflows, AllowHeadAttention: headAttention && len(workflows) > 0, AllowHistoricalAttention: headAttention && watchVersion == "change-v3" && workflowVersion == "3" && len(workflows) > 0})
 	}
 	if !validCIWatchTargets(targets) {
 		core.WriteError(w, invalid())

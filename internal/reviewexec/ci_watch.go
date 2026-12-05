@@ -13,6 +13,7 @@ import (
 
 type CIWatchTarget struct {
 	IncludeFailedTests       bool    `json:"-"`
+	IncludeFailedJobs        bool    `json:"-"`
 	AllowPassedRearm         bool    `json:"-"`
 	AllowHeadAttention       bool    `json:"-"`
 	AllowHistoricalAttention bool    `json:"-"`
@@ -204,7 +205,7 @@ func (e *Engine) watchCIFromProjected(ctx context.Context, scope core.Scope, tar
 	defer s.unregisterCIWatch(sub)
 	complete := func(value CIWatchResult) (CIWatchResult, error) {
 		if len(value.Targets) != 1 || !targets[0].IncludeFailedTests || value.State != "failed" {
-			if len(value.Targets) == 1 {
+			if len(value.Targets) == 1 && !targets[0].IncludeFailedJobs {
 				value.Targets[0].FailedJobTests = nil
 			}
 			return bounded(value)

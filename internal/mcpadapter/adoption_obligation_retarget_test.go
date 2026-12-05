@@ -100,7 +100,8 @@ func TestAdoptionObligationRetargetMCPRevisionBounds(t *testing.T) {
 	for _, revision := range []int64{-1, 0, math.MaxInt64} {
 		args := map[string]any{"obligation_id": "adoption_obligation_" + strings.Repeat("a", 32), "expected_revision": revision, "target_pull_number": 0, "reason": "Keep receiving work open", "idempotency_key": "retarget-bounds"}
 		result := diagnosticResult(t, call(t, session, "review_obligation_retarget", args), "invalid_arguments", false)
-		if result.Message != "Use only the declared tool fields with valid bounded values and required keys or revisions." {
+		// The schema check names the field; values beyond float precision fall back to the generic bound.
+		if !strings.HasPrefix(result.Message, "expected_revision must be an integer from 1 through") && result.Message != "Use only the declared tool fields with valid bounded values and required keys or revisions." {
 			t.Errorf("revision %d reached native document validation instead of argument bounds: %s", revision, result.Message)
 		}
 	}

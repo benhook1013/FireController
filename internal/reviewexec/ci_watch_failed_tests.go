@@ -2,8 +2,12 @@ package reviewexec
 
 import (
 	"context"
+	"fmt"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
@@ -18,6 +22,9 @@ type CIWatchFailedJob struct {
 	CheckRunID     int64    `json:"check_run_id"`
 	GateCheckRunID int64    `json:"gate_check_run_id"`
 	Tests          []string `json:"tests,omitempty"`
+	// Name and URL are sent only to callers that opt in with X-FC-CI-Failed-Jobs.
+	Name string `json:"name,omitempty"`
+	URL  string `json:"url,omitempty"`
 }
 
 type ciFailureNamesReader interface {
@@ -78,7 +85,7 @@ func ciWatchFailedJobDetails(o reviewprovider.CIObservation, checks []SourceCICo
 				}
 				seenJobs[j.ID] = true
 				seenChecks[j.CheckRunID] = true
-				row := CIWatchFailedJob{WorkflowID: attempt.WorkflowID, RunID: attempt.RunID, RunAttempt: attempt.RunAttempt, JobID: j.ID, CheckRunID: j.CheckRunID, GateCheckRunID: gate}
+				row := CIWatchFailedJob{WorkflowID: attempt.WorkflowID, RunID: attempt.RunID, RunAttempt: attempt.RunAttempt, JobID: j.ID, CheckRunID: j.CheckRunID, GateCheckRunID: gate, Name: j.Name}
 				out = append(out, row)
 			}
 		}
@@ -130,4 +137,43 @@ func enrichCIWatchFailures(ctx context.Context, reader ciFailureNamesReader, ite
 			item.FailureDetailState = "available"
 		}
 	}
+}
+
+// ciWatchFailedJobRows returns a copy of the failed job rows for one target.
+// Job names and GitHub links are added only for callers that opted in, so
+// strict older clients never receive fields they do not know.
+func ciWatchFailedJobRows(rows []CIWatchFailedJob, target CIWatchTarget, repository string) []CIWatchFailedJob {
+	if len(rows) == 0 {
+		return nil
+	}
+	out := make([]CIWatchFailedJob, len(rows))
+	for i, row := range rows {
+		row.Tests = append([]string(nil), row.Tests...)
+		if len(row.Tests) == 0 {
+			row.Tests = nil
+		}
+		row.Name, row.URL = "", ""
+		if target.IncludeFailedJobs {
+			row.Name = ciWatchJobName(rows[i].Name)
+			if ciWatchRepository.MatchString(repository) {
+				row.URL = fmt.Sprintf("https://github.com/%s/actions/runs/%d/job/%d", repository, row.RunID, row.JobID)
+			}
+		}
+		out[i] = row
+	}
+	return out
+}
+
+var ciWatchRepository = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$`)
+
+// ciWatchJobName keeps a provider job name short and printable.
+func ciWatchJobName(name string) string {
+	name = strings.TrimSpace(name)
+	if !utf8.ValidString(name) || strings.ContainsFunc(name, unicode.IsControl) {
+		return ""
+	}
+	if r := []rune(name); len(r) > 200 {
+		name = string(r[:200])
+	}
+	return name
 }

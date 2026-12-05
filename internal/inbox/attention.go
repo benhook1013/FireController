@@ -321,3 +321,48 @@ func attentionWriteError(ctx context.Context, tx *sql.Tx, err error) error {
 	}
 	return err
 }
+
+// ItemAttention is the listed form of a Controller notice's attention row.
+type ItemAttention struct {
+	Kind        string `json:"kind"`
+	PullNumber  int64  `json:"pull_number,omitempty"`
+	Lane        string `json:"lane,omitempty"`
+	OperationID string `json:"operation_id,omitempty"`
+	EvidenceID  string `json:"evidence_id,omitempty"`
+	Inactive    bool   `json:"inactive,omitempty"`
+}
+
+// attachAttention adds each Controller notice's attention subject to a listed page.
+func attachAttention(ctx context.Context, db queryer, project string, items []inboxItem) error {
+	ids := make([]any, 0, len(items)+1)
+	ids = append(ids, project)
+	for _, item := range items {
+		if item.OriginKind == "controller" {
+			ids = append(ids, item.ID)
+		}
+	}
+	if len(ids) == 1 {
+		return nil
+	}
+	rows, err := db.QueryContext(ctx, `SELECT message_id,pull_number,lane,kind,operation_id,evidence_id,inactive FROM inbox_attention WHERE project_id=? AND message_id IN (?`+strings.Repeat(",?", len(ids)-2)+`)`, ids...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	found := make(map[string]*ItemAttention, len(ids)-1)
+	for rows.Next() {
+		var id string
+		var a ItemAttention
+		if err := rows.Scan(&id, &a.PullNumber, &a.Lane, &a.Kind, &a.OperationID, &a.EvidenceID, &a.Inactive); err != nil {
+			return err
+		}
+		found[id] = &a
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range items {
+		items[i].Attention = found[items[i].ID]
+	}
+	return nil
+}
