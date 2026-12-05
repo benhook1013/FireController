@@ -532,7 +532,11 @@ func TestWorkerOnlyInboxMigrationUsesPartialSequenceSeek(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.open()
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 6); err != nil {
+	var version int
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:inbox'`).Scan(&version); err != nil || version != 7 {
+		t.Fatalf("index-only migration stamp=%d, err=%v", version, err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), version); err != nil {
 		t.Fatal("index-only v5 migration", err)
 	}
 	var sequence int64
