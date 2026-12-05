@@ -31,9 +31,18 @@ func browserRequest(f *fixture, method, path, token, id, body, host string, cook
 
 func browserLogin(t *testing.T, f *fixture, project, token, id, host string) *http.Cookie {
 	t.Helper()
-	w := browserRequest(f, "POST", "/api/v1/projects/"+project+"/browser-session", token, "", `{"session_id":"`+id+`"}`, host)
+	return browserLoginCapabilities(t, f, project, token, id, host, false, false)
+}
+
+func browserLoginCapabilities(t *testing.T, f *fixture, project, token, id, host string, writes, settings bool) *http.Cookie {
+	t.Helper()
+	body := `{"session_id":"` + id + `"}`
+	if writes {
+		body = `{"session_id":"` + id + `","allow_writes":true}`
+	}
+	w := browserRequest(f, "POST", "/api/v1/projects/"+project+"/browser-session", token, "", body, host)
 	v := require(t, w, 200)
-	if len(v) != 6 || v["allow_writes"] != false || v["can_edit_presentation"] != false || v["session_id"] != id || v["project_id"] != project || v["instance_id"] != f.store.InstanceID() {
+	if len(v) != 6 || v["allow_writes"] != writes || v["can_edit_presentation"] != settings || v["session_id"] != id || v["project_id"] != project || v["instance_id"] != f.store.InstanceID() {
 		t.Fatal("session response shape mismatch")
 	}
 	if expiry, err := time.Parse(time.RFC3339, v["expires_at"].(string)); err != nil || time.Until(expiry) < 23*time.Hour || time.Until(expiry) > 24*time.Hour {
@@ -62,7 +71,7 @@ func TestBrowserSessionPublicReadOnlyIsolationAndRestart(t *testing.T) {
 	events, receipts, calls := count(t, f.store, "events"), count(t, f.store, "receipts"), f.calls.Load()
 	for i, token := range []string{read, write, f.admin} {
 		id := strings.Repeat(string(rune('a'+i)), 32)
-		cookie := browserLogin(t, f, p, token, id, "localhost")
+		cookie := browserLoginCapabilities(t, f, p, token, id, "localhost", i != 0, i == 2)
 		if cookie.Secure || cookie.Name != "fc-local-browser-"+id {
 			t.Fatal("loopback HTTP cookie flags invalid")
 		}
@@ -77,7 +86,7 @@ func TestBrowserSessionPublicReadOnlyIsolationAndRestart(t *testing.T) {
 	}
 	id1, id2 := strings.Repeat("d", 32), strings.Repeat("e", 32)
 	c1 := browserLogin(t, f, p, read, id1, "localhost")
-	c2 := browserLogin(t, f, other, f.admin, id2, "localhost")
+	c2 := browserLoginCapabilities(t, f, other, f.admin, id2, "localhost", true, true)
 	require(t, browserRequest(f, "GET", "/api/v1/projects/"+p, "", id1, "", "localhost", c1, c2), 200)
 	require(t, browserRequest(f, "GET", "/api/v1/projects/"+p, "", id2, "", "localhost", c1, c2), 403)
 	w := browserRequest(f, "DELETE", "/api/v1/projects/"+p+"/browser-session", "", id1, `{}`, "localhost", c1, c2)
@@ -126,7 +135,7 @@ func TestBrowserSessionStrictOriginProxyAndAuthenticationFailures(t *testing.T) 
 	f := setup(t)
 	p := f.project(t, "owner/one")
 	id := strings.Repeat("a", 32)
-	proxyCookie := browserLogin(t, f, p, f.admin, id, "preview.example")
+	proxyCookie := browserLoginCapabilities(t, f, p, f.admin, id, "preview.example", true, true)
 	if !proxyCookie.Secure || proxyCookie.Name != "__Host-fc-browser-"+id {
 		t.Fatal("public proxy weakened cookie")
 	}
@@ -190,7 +199,7 @@ func TestBrowserSessionStrictOriginProxyAndAuthenticationFailures(t *testing.T) 
 	if !w.Result().Cookies()[0].Secure {
 		t.Fatal("proxy cookie not secure")
 	}
-	cookie := browserLogin(t, f, p, f.admin, id, "localhost")
+	cookie := browserLoginCapabilities(t, f, p, f.admin, id, "localhost", true, true)
 	for _, name := range []string{"ambient", "bad_bearer", "ambiguous", "duplicate_cookie", "duplicate_selector", "tamper"} {
 		t.Run(name, func(t *testing.T) {
 			r := httptest.NewRequest("GET", "http://localhost/api/v1/projects/"+p, nil)
@@ -299,5 +308,44 @@ func TestBrowserSessionReadsRequireOneExpectedInstanceWithoutChangingBearerBoots
 	}
 	if count(t, f.store, "events") != events || count(t, f.store, "receipts") != receipts || f.calls.Load() != calls {
 		t.Fatal("binding checks changed domain state or called provider")
+	}
+}
+
+func TestBrowserSwitchingLoginReportsReadOnlyWithoutWritableTarget(t *testing.T) {
+	f := setup(t)
+	project := f.project(t, "owner/one")
+	token := "synthetic-switching-read-only-token-12345"
+	credential := f.grant(t, project, token, false)
+	route := "/api/v1/projects/" + project + "/browser-session"
+	id := strings.Repeat("a", 32)
+	body := `{"session_id":"` + id + `","allow_writes":true,"project_switching":true}`
+	response := browserRequest(f, "POST", route, token, "", body, "localhost")
+	result := require(t, response, http.StatusOK)
+	cookies := response.Result().Cookies()
+	if result["allow_writes"] != false || result["can_edit_presentation"] != false || len(cookies) != 1 {
+		t.Fatal("switching login did not report its actual read-only ceiling")
+	}
+	require(t, browserRequest(f, "GET", route, "", id, "", "localhost", cookies[0]), http.StatusOK)
+	nonSwitching := browserRequest(f, "POST", route, token, "", `{"session_id":"`+id+`","allow_writes":true}`, "localhost")
+	require(t, nonSwitching, http.StatusForbidden)
+	if len(nonSwitching.Result().Cookies()) != 0 {
+		t.Fatal("refused non-switching login issued a cookie")
+	}
+	if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=1 WHERE project_id=? AND credential_id=?`, project, credential); err != nil {
+		t.Fatal(err)
+	}
+	old := require(t, browserRequest(f, "GET", route, "", id, "", "localhost", cookies[0]), http.StatusOK)
+	if old["allow_writes"] != false {
+		t.Fatal("grant promotion changed the ceiling of the original cookie")
+	}
+	freshResponse := browserRequest(f, "POST", route, token, "", body, "localhost")
+	fresh := require(t, freshResponse, http.StatusOK)
+	freshCookies := freshResponse.Result().Cookies()
+	if fresh["allow_writes"] != true || len(freshCookies) != 1 {
+		t.Fatal("explicitly approved new login did not issue a writable session")
+	}
+	freshSession := require(t, browserRequest(f, "GET", route, "", id, "", "localhost", freshCookies[0]), http.StatusOK)
+	if freshSession["allow_writes"] != true {
+		t.Fatal("the issued cookie did not preserve the approved write ceiling")
 	}
 }

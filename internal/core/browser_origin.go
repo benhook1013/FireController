@@ -3,6 +3,7 @@ package core
 import (
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -46,6 +47,16 @@ func browserMutationAllowed(r *http.Request, project string) bool {
 	if r.URL.Path == base+"messages" {
 		return true
 	}
+	if r.URL.Path == base+"reviews/scheduling" || r.URL.Path == base+"reviews/queue-sorting" || r.URL.Path == base+"reviews/queue-priority" {
+		return true
+	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, base), "/")
-	return strings.HasPrefix(r.URL.Path, base) && len(parts) == 3 && parts[0] == "messages" && browserSessionIdentity.MatchString(parts[1]) && (parts[2] == "seen" || parts[2] == "ack")
+	if strings.HasPrefix(r.URL.Path, base) && len(parts) == 4 && parts[0] == "reviews" && parts[1] == "pulls" && parts[3] == "scheduling" {
+		pull, err := strconv.ParseInt(parts[2], 10, 32)
+		return err == nil && pull > 0 && strconv.FormatInt(pull, 10) == parts[2]
+	}
+	if strings.HasPrefix(r.URL.Path, base) && len(parts) == 3 && parts[0] == "workers" && browserRouteIdentity.MatchString(parts[1]) && (parts[2] == "retire" || parts[2] == "rename") {
+		return true
+	}
+	return strings.HasPrefix(r.URL.Path, base) && len(parts) == 3 && parts[0] == "messages" && browserRouteIdentity.MatchString(parts[1]) && (parts[2] == "seen" || parts[2] == "ack")
 }

@@ -3,6 +3,7 @@ package backup
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -23,7 +24,11 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 	if err := f.store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(f.dir, "firecontroller.sqlite"))
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(f.dir, "firecontroller.sqlite")), RawQuery: "mode=rw"}
+	if !strings.HasPrefix(u.Path, "/") {
+		u.Path = "/" + u.Path
+	}
+	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +62,13 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = tx.Exec(`DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
+		// Base v1/v2 did not have connector bindings. Validate the synthetic
+		// fixture has no such retained rows before removing the later table.
+		var bindings int
+		if err = tx.QueryRow(`SELECT count(*) FROM connector_credentials`).Scan(&bindings); err != nil || bindings != 0 {
+			t.Fatal("legacy receipt fixture unexpectedly contains connector bindings", err)
+		}
+		if _, err = tx.Exec(`DROP TABLE connector_credentials; DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
 			t.Fatal(err)
 		}
 		if err = tx.Commit(); err != nil {
@@ -65,6 +76,39 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 		}
 	}
 	return f, db
+}
+
+func TestReceiptOriginUpgradedV2StoreCreatesInspectableBackup(t *testing.T) {
+	f, db := receiptOriginSource(t, 2)
+	legacy := restoreRows(t, db, `SELECT * FROM receipts ORDER BY rowid`)
+	if len(legacy) == 0 {
+		t.Fatal("v2 source has no retained receipt")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := core.Open(t.Context(), f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	var version int
+	if err := upgraded.DB().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 6 {
+		t.Fatalf("expected base v6, got %d: %v", version, err)
+	}
+	if err := ValidateSource(t.Context(), f.dir); err != nil {
+		t.Fatalf("upgraded backup source rejected: %v", err)
+	}
+	bundle, err := Create(t.Context(), upgraded, f.dir, filepath.Join(t.TempDir(), "bundles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatalf("backup from upgraded store cannot be inspected: %v", err)
+	}
+	if got := restoreRows(t, upgraded.DB(), `SELECT instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json FROM receipts ORDER BY rowid`); !reflect.DeepEqual(got, legacy) {
+		t.Fatal("migrating and backing up lost retained receipt history")
+	}
 }
 
 func TestReceiptOriginBackupVersionsInspectRestoreWithoutRelabeling(t *testing.T) {

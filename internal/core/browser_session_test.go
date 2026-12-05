@@ -13,13 +13,17 @@ import (
 
 func browserCoreSession(t *testing.T, s *Store) (string, *http.Cookie) {
 	t.Helper()
+	var writable bool
+	if err := s.DB().QueryRow(`SELECT can_write FROM grants WHERE credential_id='credential' AND project_id='project'`).Scan(&writable); err != nil || !writable {
+		t.Fatal("read-only browser fixture requires a writable underlying grant", err)
+	}
 	id := strings.Repeat("a", 32)
 	r := httptest.NewRequest("POST", "http://localhost/api/v1/projects/project/browser-session", nil)
 	r.SetPathValue("project_id", "project")
 	r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 	r.Header.Set("X-FC-Instance", s.InstanceID())
-	response, cookie, err := s.CreateBrowserSession(r, id, false)
-	if err != nil || response.ProjectID != "project" || response.SessionID != id {
+	response, cookie, err := s.CreateBrowserSession(r, id)
+	if err != nil || response.ProjectID != "project" || response.SessionID != id || response.AllowWrites || response.CanEditPresentation {
 		t.Fatal("create session failed", err)
 	}
 	return id, cookie

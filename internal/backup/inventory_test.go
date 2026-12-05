@@ -101,7 +101,7 @@ func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
 	if !reflect.DeepEqual(before, restoreTree(t, created.Path)) {
 		t.Fatal("old schema migrated during inspection")
 	}
-	for _, change := range []string{`PRAGMA user_version=3`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
+	for _, change := range []string{`PRAGMA user_version=99`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
 		t.Run(change, func(t *testing.T) {
 			fresh, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
 			if err != nil {
@@ -914,4 +914,33 @@ func TestInventoryCLIExhaustionRestoredPreparingAttemptReplaysWithoutDriver(t *t
 	if err != nil || string(original) != string(copied) {
 		t.Fatal("replay changed retained artifact", err)
 	}
+}
+
+func TestWorkerRetirementBackupRefusesObsoleteUniqueV6NameIndex(t *testing.T) {
+	_, _, bundle := retirementBackup(t)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	mutateBundleSQL(t, bundle.Path, "CREATE UNIQUE INDEX obsolete_worker_names ON workers(project_id,name)")
+	_, err := Inspect(t.Context(), bundle.Path)
+	backupCode(t, err, "backup_invalid")
+}
+
+func TestWorkerRetirementBackupAllowsRetiredNameReuseButRejectsTwoActiveWorkers(t *testing.T) {
+	_, retired, bundle := retirementBackup(t)
+	mutateBundleSQL(t, bundle.Path, `INSERT INTO workers(project_id,id,name)
+		SELECT project_id,'worker-name-reused',name FROM workers WHERE id='`+retired+`'`)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal("same name with one retired identity refused", err)
+	}
+	accepted := filepath.Join(t.TempDir(), "accepted-inactive")
+	if _, err := Restore(t.Context(), bundle.Path, accepted); err != nil {
+		t.Fatal("retired name reuse did not restore", err)
+	}
+	mutateBundleSQL(t, bundle.Path, `DELETE FROM worker_retirements WHERE worker_id='`+retired+`'`)
+	_, err := Inspect(t.Context(), bundle.Path)
+	backupCode(t, err, "backup_invalid")
+	refused := filepath.Join(t.TempDir(), "refused-inactive")
+	_, err = Restore(t.Context(), bundle.Path, refused)
+	backupCode(t, err, "backup_invalid")
 }

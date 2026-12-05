@@ -12,46 +12,101 @@ import (
 	"time"
 )
 
-func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(context.Context, *sql.Tx) (any, error)) (json.RawMessage, error) {
+// ReceiptTimestamp encodes UTC receipt ages for bytewise SQLite comparison.
+func ReceiptTimestamp(t time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
+}
+
+func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(context.Context, *sql.Tx) (any, error)) (_ json.RawMessage, failure error) {
+	started, stage := time.Now(), "validation"
+	var admission time.Duration
+	var cause error
+	defer func() {
+		failure = observeMutationOverload(failure, cause, stage, time.Since(started), admission)
+	}()
+	normalize := func(err error) error {
+		cause = err
+		return mutationError(ctx, err)
+	}
 	if err := ctx.Err(); err != nil {
-		return nil, storageError(err)
+		return nil, normalize(err)
 	}
 	fingerprint, err := mutationFingerprint(scope, m)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	parent := ctx
+	stage = "writer_admission"
+	waiting := time.Now()
+	admissionDeadline := waiting.Add(writeTimeout)
+	if deadline, ok := parent.Deadline(); ok && deadline.Before(admissionDeadline) {
+		admissionDeadline = deadline
+	}
+	if !waiting.Before(admissionDeadline) {
+		return nil, normalize(context.DeadlineExceeded)
+	}
+	// Wait independently of when the parent publishes cancellation. A parent
+	// with an earlier deadline can cause WithTimeout to inherit its timer.
+	timer := time.NewTimer(time.Until(admissionDeadline))
+	defer timer.Stop()
+	select {
+	case s.admission <- struct{}{}:
+		admission = time.Since(waiting)
+		defer func() { <-s.admission }()
+	case <-parent.Done():
+		admission = time.Since(waiting)
+		return nil, normalize(parent.Err())
+	case <-timer.C:
+		admission = time.Since(waiting)
+		if err := parent.Err(); err != nil {
+			return nil, normalize(err)
+		}
+		return nil, normalize(context.DeadlineExceeded)
+	}
+	// Simultaneous readiness must not turn expired admission into a fresh
+	// transaction budget. The transaction has its own bound after admission.
+	timer.Stop()
+	if err := parent.Err(); err != nil {
+		return nil, normalize(err)
+	}
+	if !time.Now().Before(admissionDeadline) {
+		return nil, normalize(context.DeadlineExceeded)
+	}
+	workDeadline := time.Now().Add(writeTimeout)
+	if deadline, ok := parent.Deadline(); ok && deadline.Before(workDeadline) {
+		workDeadline = deadline
+	}
+	ctx, cancel := context.WithDeadline(mutationDeadlineParent{parent}, workDeadline)
 	defer cancel()
 	changes := &eventChanges{topics: make(map[messageTopic]struct{})}
 	ctx = context.WithValue(ctx, eventChangesKey{}, changes)
-	select {
-	case s.admission <- struct{}{}:
-		defer func() { <-s.admission }()
-	case <-ctx.Done():
-		return nil, storageError(ctx.Err())
-	}
+	stage = "begin"
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, mutationError(ctx, err)
+		return nil, normalize(err)
 	}
 	defer tx.Rollback()
+	stage = "reauthorize_replay"
 	response, found, err := s.replay(ctx, tx, scope, m, fingerprint)
-	if ctx.Err() != nil {
-		return nil, storageError(ctx.Err())
+	if deadlineErr := mutationDeadlineError(ctx, time.Now()); deadlineErr != nil {
+		return nil, normalize(deadlineErr)
 	}
 	if err != nil || found {
+		cause = err
 		return response, err
 	}
+	stage = "apply"
 	value, err := fn(ctx, tx)
-	if ctx.Err() != nil {
-		return nil, storageError(ctx.Err())
+	if deadlineErr := mutationDeadlineError(ctx, time.Now()); deadlineErr != nil {
+		return nil, normalize(deadlineErr)
 	}
 	if err != nil {
-		return nil, mutationError(ctx, err)
+		return nil, normalize(err)
 	}
+	stage = "encode_receipt"
 	encoded, err := json.Marshal(value)
-	if ctx.Err() != nil {
-		return nil, storageError(ctx.Err())
+	if deadlineErr := mutationDeadlineError(ctx, time.Now()); deadlineErr != nil {
+		return nil, normalize(deadlineErr)
 	}
 	if err != nil {
 		return nil, Fail("internal_error", "The mutation receipt could not be encoded.", 500)
@@ -59,17 +114,38 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	if len(encoded) > 256<<10 {
 		return nil, Fail("internal_error", "The mutation receipt exceeds its bounded size.", 500)
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json) VALUES(?,?,?,?,?,?,?,?)", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key, fingerprint, string(encoded)); err != nil {
-		return nil, mutationError(ctx, err)
+	stage = "store_receipt"
+	if _, err = tx.ExecContext(ctx, "INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key, fingerprint, string(encoded), ReceiptTimestamp(time.Now())); err != nil {
+		return nil, normalize(err)
 	}
-	if ctx.Err() != nil {
-		return nil, storageError(ctx.Err())
+	// Receipt storage can return before cancellation is delivered. Reject
+	// a deadline already expired at this final pre-commit time sample.
+	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
+		return nil, normalize(err)
 	}
+	stage = "commit"
 	if err = tx.Commit(); err != nil {
-		return nil, mutationError(ctx, err)
+		return nil, normalize(err)
 	}
 	s.notifyEvents(changes)
 	return encoded, nil
+}
+
+// Present cancellation and values unchanged, but let the transaction own its
+// timer even when the caller advertises a deadline without signaling it yet.
+type mutationDeadlineParent struct{ context.Context }
+
+func (mutationDeadlineParent) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+// The timer callback may not have published cancellation when admission wins.
+func mutationDeadlineError(ctx context.Context, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // The transaction deadline is authoritative even when the driver reports an
@@ -128,6 +204,16 @@ func (s *Store) replay(ctx context.Context, tx *sql.Tx, scope Scope, m Mutation,
 	err := tx.QueryRowContext(ctx, "SELECT fingerprint,response_json FROM receipts WHERE instance_id=? AND principal_id=? AND project_id=? AND operation=? AND target=? AND key=?", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key).Scan(&oldFingerprint, &response)
 	if err == nil {
 		if oldFingerprint != fingerprint {
+			if m.LegacyReplayRequest != nil {
+				m.Request = m.LegacyReplayRequest
+				legacy, err := mutationFingerprint(scope, m)
+				if err != nil {
+					return nil, false, err
+				}
+				if oldFingerprint == legacy {
+					return json.RawMessage(response), true, nil
+				}
+			}
 			return nil, false, Fail("idempotency_conflict", "The mutation key was already used for a different request.", 409)
 		}
 		return json.RawMessage(response), true, nil
@@ -154,12 +240,17 @@ func AppendEvent(ctx context.Context, tx *sql.Tx, scope Scope, eventType, resour
 		if projectEventType(eventType) {
 			changes.topics[messageTopic{project: scope.ProjectID, feed: projectFeed}] = struct{}{}
 		}
-		if eventType == "message.sent" || eventType == "message.seen" || eventType == "message.acknowledged" {
+		assignment := eventType == "job.assigned" || eventType == "job.unassigned"
+		if assignment || eventType == inboxResyncEvent || eventType == "message.sent" || eventType == "message.seen" || eventType == "message.acknowledged" {
 			var recipient struct {
 				Worker string `json:"recipient_worker_id"`
 			}
 			if json.Unmarshal(data, &recipient) == nil && recipient.Worker != "" {
-				changes.topics[messageTopic{project: scope.ProjectID, worker: recipient.Worker, feed: messageFeed}] = struct{}{}
+				target := Scope{ProjectID: scope.ProjectID, WorkerID: recipient.Worker}
+				changes.topics[messageNotificationTopic(target, true)] = struct{}{}
+				if !assignment {
+					changes.topics[messageNotificationTopic(target, false)] = struct{}{}
+				}
 			}
 		}
 	}

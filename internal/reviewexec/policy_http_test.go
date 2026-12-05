@@ -108,9 +108,12 @@ func TestPolicyHTTPAuthorizationCookieInstanceAndRevocation(t *testing.T) {
 	login.Header.Set("Authorization", "Bearer "+f.admin)
 	login.Header.Set("X-FC-Instance", f.store.InstanceID())
 	id := strings.Repeat("a", 32)
-	_, cookie, err := f.store.CreateBrowserSession(login, id, false)
+	session, cookie, err := f.store.CreateBrowserSessionWithOptions(login, id, false, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if session.AllowWrites || session.CanEditPresentation {
+		t.Fatal("administrator cookie did not honor explicit read-only ceiling")
 	}
 	before = policyState(t, f)
 	for _, x := range []struct {
@@ -122,6 +125,7 @@ func TestPolicyHTTPAuthorizationCookieInstanceAndRevocation(t *testing.T) {
 		r.Header.Set("X-FC-Browser-Session", id)
 		r.Header.Set("X-FC-Instance", f.store.InstanceID())
 		r.Header.Set("Idempotency-Key", "cookie-denied")
+		r.Header.Set("Origin", "http://localhost")
 		r.AddCookie(cookie)
 		w := httptest.NewRecorder()
 		f.handler.ServeHTTP(w, r)

@@ -264,15 +264,28 @@ func TestProjectStreamSlowFlushUsesSharedDeadline(t *testing.T) {
 }
 
 func TestProjectStreamHTTPBrowserSessionReadAuthority(t *testing.T) {
+	t.Run("read-only", func(t *testing.T) { assertProjectStreamHTTPBrowserSessionReadAuthority(t, false) })
+	t.Run("writes-enabled", func(t *testing.T) { assertProjectStreamHTTPBrowserSessionReadAuthority(t, true) })
+}
+
+func assertProjectStreamHTTPBrowserSessionReadAuthority(t *testing.T, writes bool) {
+	t.Helper()
 	f, project, _, _, _ := messageSetup(t)
-	cursor := projectStreamCursor(t, f, project, "", eventClientToken)
 	s := projectStreamServer(t, f, context.Background())
 	base, err := url.Parse(s.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sessionID := strings.Repeat("a", 32)
-	cookie := browserLogin(t, f, project, eventClientToken, sessionID, base.Host)
+	token := eventClientToken
+	if !writes {
+		// Exercise a genuinely read-only underlying credential even on
+		// automatic-session variants of the service.
+		token = "synthetic-project-stream-read-token-1234567"
+		f.grant(t, project, token, false)
+	}
+	cursor := projectStreamCursor(t, f, project, "", token)
+	cookie := browserLoginCapabilities(t, f, project, token, sessionID, base.Host, writes, false)
 	receipts, events := count(t, f.store, "receipts"), count(t, f.store, "events")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

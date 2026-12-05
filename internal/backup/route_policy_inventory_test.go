@@ -165,7 +165,7 @@ func TestRoutePolicyInventoryRehashedFactAndInvalidationDamageRefused(t *testing
 		{"forged-inactive", `UPDATE review_route_policy_facts SET active=0,pending=0`, true, false},
 		{"stale-revision", `UPDATE review_route_policy_facts SET revision=revision+1`, true, false},
 		{"wrong-target", `UPDATE review_route_policy_facts SET target_pull_number=target_pull_number+1`, true, false},
-		{"wrong-project", `INSERT INTO projects VALUES('unrelated-route-project','Other',992,'synthetic/other'); UPDATE review_route_policy_facts SET project_id='unrelated-route-project'`, true, false},
+		{"wrong-project", `INSERT INTO projects VALUES('unrelated-route-project','Other',992,'synthetic/other'); INSERT INTO project_handles(project_id,handle) VALUES('unrelated-route-project','other'); UPDATE review_route_policy_facts SET project_id='unrelated-route-project'`, true, false},
 		{"missing-fact", `DROP TRIGGER review_route_policy_facts_retain; DELETE FROM review_route_policy_facts; ` + retain, true, false},
 		{"orphan-fact", `INSERT INTO review_route_policy_facts SELECT 'review_route_00000000000000000000000000000000',project_id,target_pull_number,revision,active,pending FROM review_route_policy_facts`, true, true},
 		{"dirty-apparently-resolved", `UPDATE review_finding_routes SET body_json=replace(body_json,'Resolved at receiver','Raw changed receiver'); UPDATE review_finding_route_revisions SET body_json=replace(body_json,'Resolved at receiver','Raw changed receiver') WHERE revision=2`, true, false},

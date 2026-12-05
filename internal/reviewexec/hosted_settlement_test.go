@@ -301,17 +301,39 @@ func TestHostedSettlementRequiresCurrentAdminIncludingReplayAndTransaction(t *te
 	create.SetPathValue("project_id", attemptProject)
 	create.Header.Set("Authorization", "Bearer "+f.admin)
 	create.Header.Set("X-FC-Instance", f.store.InstanceID())
-	session, cookie, err := f.store.CreateBrowserSession(create, strings.Repeat("a", 32), false)
-	if err != nil {
-		t.Fatal(err)
+	session, cookie, err := f.store.CreateBrowserSessionWithOptions(create, strings.Repeat("a", 32), true, false)
+	if err != nil || cookie == nil || !session.AllowWrites {
+		t.Fatal("browser fixture did not establish a writable session", err)
 	}
-	browser := httptest.NewRequest("POST", "http://127.0.0.1"+hostedSettlementPath(attemptProject, a), strings.NewReader(encoded(hostedSettlementBody(a))))
-	browser.Header.Set("X-FC-Browser-Session", session.SessionID)
-	browser.Header.Set("X-FC-Instance", f.store.InstanceID())
-	browser.AddCookie(cookie)
+	browserRequest := func(path, body string) *http.Request {
+		r := httptest.NewRequest("POST", "http://127.0.0.1"+path, strings.NewReader(body))
+		r.Header.Set("Origin", "http://127.0.0.1")
+		r.Header.Set("X-FC-Browser-Session", session.SessionID)
+		r.Header.Set("X-FC-Instance", f.store.InstanceID())
+		r.AddCookie(cookie)
+		return r
+	}
+	// Verify the same cookie can authenticate an ordinary same-origin write
+	// without sending a message or altering the settlement fixture.
+	allowed := browserRequest("/api/v1/projects/"+attemptProject+"/messages", "")
+	allowed.SetPathValue("project_id", attemptProject)
+	if scope, err := f.store.Scope(allowed, "write"); err != nil || scope.ProjectID != attemptProject {
+		t.Fatal("writable browser fixture failed the ordinary project-write control", err)
+	}
+	browser := browserRequest(hostedSettlementPath(attemptProject, a), encoded(hostedSettlementBody(a)))
+	browser.Header.Set("Content-Type", "application/json")
+	browser.Header.Set("Idempotency-Key", "denied-browser-settlement")
 	w := httptest.NewRecorder()
 	f.handler.ServeHTTP(w, browser)
 	settlementError(t, w, 403, "forbidden")
+	var refusal struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &refusal); err != nil || refusal.Error.Message != "The browser session does not permit this operation." {
+		t.Fatal("settlement denial did not come from the browser operation boundary")
+	}
 	wrong := httptest.NewRequest("POST", hostedSettlementPath(attemptProject, a), strings.NewReader(encoded(hostedSettlementBody(a))))
 	wrong.Header.Set("Authorization", "Bearer "+f.admin)
 	wrong.Header.Set("X-FC-Instance", "different-instance")
