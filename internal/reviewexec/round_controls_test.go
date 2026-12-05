@@ -538,3 +538,14 @@ func TestRoundControlsCompletionFailureRollsBackNativeFinalization(t *testing.T)
 		t.Fatal("recovered native finalization duplicated completion")
 	}
 }
+
+// A grant replaces the remaining limits rather than adding to them, so a
+// writer can lower a channel's maximum (PR 150: CLI 2 lowered to 1).
+func TestRoundGrantLowersMaximum(t *testing.T) {
+	f := roundFixture(t)
+	roundGrant(t, f, 2, "cli", 0, 0, 2, "open-two")
+	roundGrant(t, f, 2, "cli", 1, 0, 1, "lower-to-one")
+	if c := roundRead(t, f, 2, "cli"); c.Maximum != 1 || c.Minimum != 0 || c.Closed {
+		t.Fatal("grant did not lower the maximum", c)
+	}
+}
