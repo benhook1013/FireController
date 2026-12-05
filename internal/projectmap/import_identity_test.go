@@ -798,6 +798,26 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	doc := importDocument()
 	preview := f.previewImport(doc)
 	receipt := f.applyImport(preview, "pre-section-import")
+	var predecessorPrincipal string
+	if err := f.store.DB().QueryRow(`SELECT principal_id FROM credentials WHERE is_admin=1`).Scan(&predecessorPrincipal); err != nil {
+		t.Fatal(err)
+	}
+	// Rebuild the predecessor's literal preview wire contract independently
+	// of the current preview handler, at source revision zero.
+	predecessorPreview, err := json.Marshal(struct {
+		Domain         string                    `json:"domain"`
+		Instance       string                    `json:"instance"`
+		Project        string                    `json:"project"`
+		Principal      string                    `json:"principal"`
+		Worker         string                    `json:"worker"`
+		Document       projectmap.ImportDocument `json:"document"`
+		SourceRevision int64                     `json:"source_revision"`
+	}{"firecontroller.map-import.preview/v2", f.store.InstanceID(), f.project, predecessorPrincipal, f.worker, preview.Document, 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalPreview := preview
+	originalPreview.PreviewSHA256 = fmt.Sprintf("%x", sha256.Sum256(predecessorPreview))
 	// The v2 writer at 37d4e7dc keyed the receipt on the normalized
 	// document (plus the core worker binding), not the preview wrapper.
 	// Seed that retained wire row independently of the current writer.
@@ -898,7 +918,7 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	if !reflect.DeepEqual(unchanged, f.importState()) {
 		t.Fatal("restart changed data")
 	}
-	if replayed := f.applyImport(preview, "pre-section-import"); replayed != receipt {
+	if replayed := f.applyImport(originalPreview, "pre-section-import"); replayed != receipt {
 		t.Fatalf("original v2-layout receipt changed across restart: got %+v want %+v", replayed, receipt)
 	}
 	if !reflect.DeepEqual(unchanged, f.importState()) {

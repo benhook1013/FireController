@@ -160,6 +160,20 @@ func TestMapImportCompactPreviewBindsOriginalInputWithoutEcho(t *testing.T) {
 	if err := encoder.Encode(decoded); err != nil {
 		t.Fatal(err)
 	}
+	var planItems []map[string]json.RawMessage
+	if err := json.Unmarshal(raw["plan"], &planItems); err != nil || len(planItems) != len(doc.Entries) {
+		t.Fatalf("cannot inspect compact plan fields: %v", err)
+	}
+	for _, item := range planItems {
+		if len(item) != 5 {
+			t.Fatal("compact plan returned unexpected fields")
+		}
+		for _, key := range []string{"source_key", "action", "entry_id", "current_revision", "reason"} {
+			if _, ok := item[key]; !ok {
+				t.Fatalf("compact plan is missing %s", key)
+			}
+		}
+	}
 	if strings.Contains(unescaped.String(), doc.Entries[0].Provenance.Uncertainty) ||
 		compact.PreviewSHA256 != expanded.PreviewSHA256 || compact.Ready != expanded.Ready || !reflect.DeepEqual(compact.Plan, expanded.Plan) || compact.Conflicts != expanded.Conflicts {
 		t.Fatal("compact preview altered the binding or exposed source text")
@@ -628,14 +642,22 @@ func TestLegacyMapImportReplayBindsPreviewAndCannotStartWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE receipts SET fingerprint=? WHERE operation='map.import.apply' AND key='pre-precision-apply'`, fmt.Sprintf("%x", sha256.Sum256(request))); err != nil {
+	const predecessorReceipt = `{"source_key":"selected-history","revision":1,"outcome":"imported","created":1,"updated":0,"unchanged":0}`
+	result, err := f.store.DB().ExecContext(t.Context(), `UPDATE receipts SET fingerprint=?,response_json=? WHERE operation='map.import.apply' AND key='pre-precision-apply'`, fmt.Sprintf("%x", sha256.Sum256(request)), predecessorReceipt)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("historical wire receipt fixture count=%d: %v", n, err)
 	}
 	doc.Source.CollectedAt = "2026-10-17T00:00:00.1234567891Z"
 	retry := projectmap.ImportApplyRequest{Document: doc, PreviewSHA256: originalFingerprint}
 	before := f.importState()
 	got := f.call("POST", f.importPath(), f.admin, "pre-precision-apply", retry)
 	expect(t, got, 200)
+	if strings.TrimSpace(got.Body.String()) != predecessorReceipt {
+		t.Fatalf("historical receipt response did not retain predecessor bytes: %s", got.Body.String())
+	}
 	var recovered projectmap.ImportReceipt
 	decode(t, got, &recovered)
 	if recovered != receipt {

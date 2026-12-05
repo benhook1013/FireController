@@ -655,6 +655,55 @@ func TestNativeJobAssignmentReplayReachesBothRecipients(t *testing.T) {
 	wantEvent(first, prior, "job.unassigned", 3)
 	wantEvent(second, next, "job.assigned", 3)
 	before = cursor(second)
-	noteOK(t, a.call(http.MethodPatch, jobPath, a.admin, "admin-unassignment", map[string]any{"expected_revision": 3, "worker_id": ""}), http.StatusOK)
+	third := a.createWorker(project, "third recipient")
+	thirdBefore := cursor(third)
+	noteOK(t, a.call(http.MethodPatch, jobPath, a.admin, "admin-third-assignment", map[string]any{"expected_revision": 3, "worker_id": third}), http.StatusOK)
 	wantEvent(second, before, "job.unassigned", 4)
+	wantEvent(third, thirdBefore, "job.assigned", 4)
+
+	var late core.EventPage
+	w := a.callWorker(http.MethodGet, eventsPath+"?include_assignments=true&cursor="+url.QueryEscape(next), token, second, "", nil)
+	noteOK(t, w, http.StatusOK)
+	decodeResponse(t, w, &late)
+	if len(late.Items) != 2 || late.Items[0].Type != "job.assigned" || late.Items[0].Revision != 3 ||
+		late.Items[1].Type != "job.unassigned" || late.Items[1].Revision != 4 ||
+		late.Items[0].ResourceID != late.Items[1].ResourceID {
+		t.Fatalf("late replay did not retain both transitions in order: %+v", late.Items)
+	}
+}
+
+func TestSecondAssignmentEventFailureRollsBackTransfer(t *testing.T) {
+	a, project, _, first, path := progressFixture(t)
+	second := a.createWorker(project, "second recipient")
+	initial := map[string]any{"expected_revision": 1, "worker_id": first}
+	noteOK(t, a.call(http.MethodPatch, path, a.admin, "seed-assignment-for-transfer", initial), http.StatusOK)
+	if _, err := a.store.DB().Exec(`CREATE TRIGGER fail_transfer_assignment BEFORE INSERT ON events WHEN NEW.event_type='job.assigned' BEGIN SELECT RAISE(ABORT,'synthetic second-event failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	before := progressState(t, a)
+	transfer := map[string]any{"expected_revision": 2, "worker_id": second}
+	failure := a.call(http.MethodPatch, path, a.admin, "transfer-after-failure", transfer)
+	if failure.Code != http.StatusInternalServerError {
+		t.Fatalf("second event failure did not fail transfer: %d", failure.Code)
+	}
+	id := strings.TrimPrefix(path, "/api/v1/projects/"+project+"/jobs/")
+	var owner string
+	var revision int
+	if err := a.store.DB().QueryRow(`SELECT worker_id,revision FROM jobs WHERE project_id=? AND id=?`, project, id).Scan(&owner, &revision); err != nil || owner != first || revision != 2 {
+		t.Fatalf("failed transfer changed job: %q at %d: %v", owner, revision, err)
+	}
+	after := progressState(t, a)
+	for table, count := range before {
+		if after[table] != count {
+			t.Fatalf("failed transfer left partial writes in %s", table)
+		}
+	}
+	if _, err := a.store.DB().Exec(`DROP TRIGGER fail_transfer_assignment`); err != nil {
+		t.Fatal(err)
+	}
+	noteOK(t, a.call(http.MethodPatch, path, a.admin, "transfer-after-failure", transfer), http.StatusOK)
+	events := assignmentEvents(t, a)
+	if len(events) != 3 || events[1].Revision != 3 || events[1].Type != "job.unassigned" || events[2].Revision != 3 || events[2].Type != "job.assigned" {
+		t.Fatalf("same-key transfer retry did not publish exactly one event pair: %+v", events)
+	}
 }

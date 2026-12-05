@@ -84,6 +84,17 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 		if revision == 0 {
 			return ImportRecord{}, missingImportSource(ctx, tx, project, source)
 		}
+		var current int64
+		err := tx.QueryRowContext(ctx, `SELECT revision FROM project_map_import_sources WHERE project_id=? AND source_key=?`, project, source).Scan(&current)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ImportRecord{}, missingImportSource(ctx, tx, project, source)
+		}
+		if err != nil {
+			return ImportRecord{}, err
+		}
+		if current < 1 || revision <= current {
+			return ImportRecord{}, unavailable()
+		}
 		return ImportRecord{}, notFound()
 	}
 	if err != nil {

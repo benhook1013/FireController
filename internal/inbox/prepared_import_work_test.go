@@ -16,12 +16,14 @@ import (
 type preparedWorkReader struct {
 	tx                                  *sql.Tx
 	graph, native, receipts, rootChecks int
+	lastGraphCache                      string
 }
 
 func (r *preparedWorkReader) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	switch {
 	case strings.HasPrefix(query, "WITH RECURSIVE ancestry"):
 		r.graph++
+		r.lastGraphCache, _ = args[3].(string)
 		if rootProved, _ := args[6].(bool); !rootProved {
 			r.rootChecks++
 		}
@@ -373,6 +375,8 @@ func TestPreparedMessageBatchCachesNearUnselectedAncestor(t *testing.T) {
 		t.Fatal(err)
 	}
 	batch := NewPreparedMessageBatch(tx, "p")
+	reads := &preparedWorkReader{tx: tx}
+	batch.reader = reads
 	if err := batch.TrackRetained([]string{"m5", "sibling"}); err != nil {
 		t.Fatal(err)
 	}
@@ -393,6 +397,10 @@ func TestPreparedMessageBatchCachesNearUnselectedAncestor(t *testing.T) {
 	}
 	if err := batch.ValidateSnapshot(ctx, "sibling", "conversation", "m4", sibling); err != nil {
 		t.Fatal(err)
+	}
+	var actualCache map[string]int64
+	if err := json.Unmarshal([]byte(reads.lastGraphCache), &actualCache); err != nil || reads.graph != 2 || actualCache["m4"] != sequence {
+		t.Fatalf("actual second branch did not pass the cached ancestor into its walk: reads=%d cache=%v err=%v", reads.graph, actualCache, err)
 	}
 }
 

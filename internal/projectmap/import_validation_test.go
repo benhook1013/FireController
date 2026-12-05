@@ -157,15 +157,26 @@ func TestMapImportHashBindsWorkerPrincipalAndDestination(t *testing.T) {
 	}
 	decode(t, w, &otherWorker)
 	request := projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}
+	assertPreviewMismatch := func(w *httptest.ResponseRecorder) {
+		t.Helper()
+		expect(t, w, http.StatusConflict)
+		var failure struct {
+			Error core.Error `json:"error"`
+		}
+		decode(t, w, &failure)
+		if failure.Error.Code != "import_preview_mismatch" {
+			t.Fatalf("refusal happened outside the preview binding: %+v", failure.Error)
+		}
+	}
 	oldWorker := f.worker
 	f.worker = otherWorker.ID
-	expect(t, f.call("POST", f.importPath(), f.admin, "changed-worker", request), 409)
+	assertPreviewMismatch(f.call("POST", f.importPath(), f.admin, "changed-worker", request))
 	f.worker = oldWorker
 	sum := sha256.Sum256([]byte(f.token))
 	if _, err := f.store.DB().Exec(`UPDATE credentials SET is_admin=1 WHERE token_sha256=?`, hex.EncodeToString(sum[:])); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, f.call("POST", f.importPath(), f.token, "changed-principal", request), 409)
+	assertPreviewMismatch(f.call("POST", f.importPath(), f.token, "changed-principal", request))
 	// This case changes the destination (project and bound worker) together.
 	// TestImportFingerprintIsolatesProjectAndInstance varies only project.
 	f.worker = ""
@@ -173,7 +184,7 @@ func TestMapImportHashBindsWorkerPrincipalAndDestination(t *testing.T) {
 	expect(t, w, 200)
 	decode(t, w, &otherWorker)
 	f.worker = otherWorker.ID
-	expect(t, f.call("POST", "/api/v1/projects/"+f.other+"/map/import", f.admin, "changed-destination", request), 409)
+	assertPreviewMismatch(f.call("POST", "/api/v1/projects/"+f.other+"/map/import", f.admin, "changed-destination", request))
 	f.worker = oldWorker
 	// Even an explicitly write-enabled cookie cannot use administrator import.
 	w = f.call("POST", "/api/v1/projects/"+f.project+"/browser-session", f.admin, "", map[string]any{"session_id": strings.Repeat("a", 32), "allow_writes": true})
@@ -413,12 +424,14 @@ func TestMapImportMissingLatestHistoryReturnsSafeUnavailableWithoutWrites(t *tes
 	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 		t.Fatal("fixture must remove exactly the latest history record", rows, err)
 	}
+	expect(t, f.call("GET", path+"/history/3", f.admin, "", nil), http.StatusNotFound)
 	before := f.importState()
 	for _, request := range []struct {
 		name, method, path, key string
 		body                    any
 	}{
 		{"latest", "GET", path, "", nil},
+		{"missing retained revision", "GET", path + "/history/2", "", nil},
 		{"history-first", "GET", firstPageRequest, "", nil},
 		{"history-continuation", "GET", nextPageRequest, "", nil},
 		{"preview", "POST", f.importPath() + "/preview", "", prepared.Document},
@@ -653,7 +666,7 @@ func TestMapImportSnapshotRequiresActorOnlyForWrittenRevisions(t *testing.T) {
 	// Replay the legitimate v4 history through the migration as well as
 	// snapshot validation. The manual actor on the provenance-only capture
 	// must not prevent reconstructing its approval.
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {

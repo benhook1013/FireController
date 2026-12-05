@@ -252,6 +252,10 @@ func TestControllerInboxMigrationPreservesRowsReceiptsAndSequence(t *testing.T) 
 			if err = inbox.EnsureSchema(t.Context(), store); err != nil {
 				t.Fatal(err)
 			}
+			var version int
+			if err := store.DB().QueryRowContext(t.Context(), "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil || version != 7 {
+				t.Fatalf("successful migration did not reach schema v7: %d, %v", version, err)
+			}
 		})
 	}
 }

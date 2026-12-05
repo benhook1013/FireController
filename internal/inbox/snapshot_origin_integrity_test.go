@@ -127,13 +127,13 @@ func TestControllerOriginFirstSnapshotCursorSurvivesNewestContinuation(t *testin
 		t.Fatalf("first selected cursor missed Controller events: %+v", replay)
 	}
 	var conversation string
+	if err := f.store.DB().QueryRowContext(t.Context(), "SELECT conversation_id FROM inbox_messages WHERE project_id=? AND id=?", f.a, notice).Scan(&conversation); err != nil || conversation == "" {
+		t.Fatalf("missing conversation for retained Controller notice: %q, %v", conversation, err)
+	}
 	for i, item := range replay.Items {
 		var payload map[string]string
 		if err := json.Unmarshal(item.Payload, &payload); err != nil {
 			t.Fatal(err)
-		}
-		if i == 0 {
-			conversation = payload["conversation_id"]
 		}
 		sender, hasSender := payload["sender_worker_id"]
 		if item.Type != wantKinds[i] || item.ResourceID != notice || payload["origin_kind"] != "controller" ||
