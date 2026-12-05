@@ -30,12 +30,18 @@ var standingIgnored = regexp.MustCompile(`^<summary><strong>(?:⛔|` + standingP
 var standingNoReviewable = regexp.MustCompile(`^<summary><strong>(?:💤|` + standingPicture + `) Files with no reviewable changes: (0|[1-9][0-9]{0,4})</strong></summary>$`)
 var standingFile = regexp.MustCompile("^\\* `([^`]+)`$")
 var standingIgnoredFile = regexp.MustCompile("^\\* `([^`]+)` is excluded by `[^`\\r\\n]+`(?:, `[^`\\r\\n]+`)*$")
-var standingCoverage = regexp.MustCompile(`^<!-- final_review_risk_coverage:\{"sourceCommitId":"([a-f0-9]{40})","coveredCommitId":"([a-f0-9]{40})","kind":"reviewed"\} -->$`)
+
+// Since late November 2026 CodeRabbit marks a review whose path filters
+// excluded changed files: the coverage gains "pathFiltersExcludedFiles":true
+// and the Merge Risk label ends " · assessed changes only". The excluded files
+// are the ones Recent review info lists as ignored, so the pair is accepted
+// only together and only with a non-empty ignored list.
+var standingCoverage = regexp.MustCompile(`^<!-- final_review_risk_coverage:\{"sourceCommitId":"([a-f0-9]{40})","coveredCommitId":"([a-f0-9]{40})","kind":"reviewed"(,"pathFiltersExcludedFiles":true)?\} -->$`)
 var standingAckInvocation = regexp.MustCompile(`^<!-- CodeRabbit review command invocation: v2:[a-f0-9]{64} -->$`)
 var standingAvailability = regexp.MustCompile(`^\*\*Included review availability:\*\* This review used your included allowance\. Your plan provides up to [1-9][0-9]{0,4} included reviews? per hour; (0|[1-9][0-9]{0,4}) remain after this review\.$`)
 var standingConfigurationLink = regexp.MustCompile(`^\[([^\[\]\r\n]+)\]\((?:<([^<>\r\n]+)>|([^()<>\r\n]+))\)$`)
 var standingFindingClaim = regexp.MustCompile(`(?i)\b(?:comments?|findings?)\s*[:(]\s*[0-9]`)
-var standingRiskLabel = regexp.MustCompile(`^<summary><strong>Merge Risk:</strong> <strong>(?:🔵 Low|⚪ Minimal|🟡 Moderate|` + standingPicture + ` (?:Low|Minimal|Moderate))</strong> · (?:up to|previous review) <code>([a-f0-9]{5})</code></summary>$`)
+var standingRiskLabel = regexp.MustCompile(`^<summary><strong>Merge Risk:</strong> <strong>(?:🔵 Low|⚪ Minimal|🟡 Moderate|` + standingPicture + ` (?:Low|Minimal|Moderate))</strong> · (?:up to|previous review) <code>([a-f0-9]{5})</code>( · assessed changes only)?</summary>$`)
 
 const standingRecentStart = "<!-- recent_review_start -->"
 const standingRecentEnd = "<!-- recent_review_end -->"
@@ -51,6 +57,7 @@ type standingRiskParser struct {
 	prefix, coverage string
 	complete         bool
 	bodyBreak        bool
+	assessedOnly     bool
 }
 
 // line recognizes only the observed root Merge Risk details/dl/dd envelope.
@@ -63,7 +70,7 @@ func (p *standingRiskParser) line(line string, stack []string) (handled, ok bool
 	ancestry := strings.Join(stack, "/")
 	if strings.HasPrefix(line, "<!-- final_review_risk_coverage:") {
 		proof := standingCoverage.FindStringSubmatch(line)
-		if p.phase != 5 || ancestry != "details/dl/dd" || proof == nil || !strings.HasPrefix(proof[1], p.prefix) || proof[1] != proof[2] {
+		if p.phase != 5 || ancestry != "details/dl/dd" || proof == nil || !strings.HasPrefix(proof[1], p.prefix) || proof[1] != proof[2] || (proof[3] != "") != p.assessedOnly {
 			return false, false
 		}
 		p.coverage, p.phase = line, 6
@@ -90,7 +97,7 @@ func (p *standingRiskParser) line(line string, stack []string) (handled, ok bool
 	case 1:
 		label := standingRiskLabel.FindStringSubmatch(line)
 		if ancestry == "details" && label != nil {
-			p.prefix, p.phase = label[1], 2
+			p.prefix, p.phase, p.assessedOnly = label[1], 2, label[2] != ""
 		} else {
 			p.phase = 0
 		}
@@ -133,7 +140,7 @@ func (p *standingRiskParser) line(line string, stack []string) (handled, ok bool
 		p.phase, p.complete = 0, true
 	}
 	if ancestry == "" && line == "<details>" {
-		p.phase, p.prefix, p.bodyBreak = 1, "", false
+		p.phase, p.prefix, p.bodyBreak, p.assessedOnly = 1, "", false, false
 	}
 	return false, true
 }
@@ -727,7 +734,7 @@ func parseStandingMetadata(body string, requireZero bool) (zero HostedStandingZe
 		return zero, false
 	}
 	proof := standingCoverage.FindStringSubmatch(coverage)
-	return zero, proof != nil && proof[1] == zero.HeadSHA && proof[2] == zero.HeadSHA
+	return zero, proof != nil && proof[1] == zero.HeadSHA && proof[2] == zero.HeadSHA && (proof[3] == "" || zero.IgnoredFiles > 0)
 }
 
 func standingActionableLayout(line findingLine) bool {

@@ -1047,3 +1047,41 @@ func TestHostedStandingZeroHistoricalCheckpointEnvelopeContinuity(t *testing.T) 
 		})
 	}
 }
+
+// Since late November 2026 CodeRabbit marks a clean review whose path filters
+// excluded changed files (FireController #144). The label suffix and the
+// coverage flag must appear together, with the excluded files listed.
+func TestHostedStandingZeroPathFilteredCoverage(t *testing.T) {
+	const suffix = " · assessed changes only</summary>"
+	const flag = `"kind":"reviewed","pathFiltersExcludedFiles":true}`
+	const note = "\nPath filters excluded changed files. This rating applies only to the assessed changes.\n<!-- final_review_risk_end -->"
+	for _, tc := range []struct {
+		name               string
+		label, cover, none bool
+		complete           bool
+	}{
+		{"marked pair", true, true, false, true},
+		{"label without flag", true, false, false, false},
+		{"flag without label", false, true, false, false},
+		{"flag without ignored files", true, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, intent, poster, bot, earliest := standingTestFixture(t)
+			body := strings.Replace(s.IssueComments[1].Body, "\n<!-- final_review_risk_end -->", note, 1)
+			if tc.label {
+				body = strings.Replace(body, "</code></summary>", "</code>"+suffix, 1)
+			}
+			if tc.cover {
+				body = strings.Replace(body, `"kind":"reviewed"}`, flag, 1)
+			}
+			if tc.none {
+				body = strings.Replace(body, standingTestIgnoredBlock(t, body), "", 1)
+			}
+			s.IssueComments[1].Body = body
+			inventory, err := ExtractHostedFindings(s, intent, poster, bot, earliest)
+			if err != nil || inventory.Complete != tc.complete || tc.complete && (inventory.Publication.StandingZero == nil || inventory.Publication.StandingZero.IgnoredFiles != 1) {
+				t.Fatalf("complete=%v reason=%s err=%v", inventory.Complete, inventory.Reason, err)
+			}
+		})
+	}
+}
