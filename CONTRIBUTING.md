@@ -4,7 +4,7 @@ Thanks for helping. Design feedback, bug reports, documentation fixes and code c
 
 ## Branches
 
-- `develop` is the main application branch: the current app and the base for all work. Branch from `develop` and open pull requests against `develop`.
+- `develop` is the working branch: the current app and the base for all work. Branch from `develop` and open pull requests against `develop`.
 - `main` is the reviewed release line. `develop` reaches it in reviewed slices; do not open pull requests against `main`.
 
 GitHub shows `main` by default, so pick `develop` in the branch menu (or when choosing the base of a pull request).
@@ -19,7 +19,7 @@ GitHub shows `main` by default, so pick `develop` in the branch menu (or when ch
 
 The web app is a React and TypeScript single-page app in [`webapp/`](webapp/), built with Vite. In production it is embedded in the Go service `fcd`. For design work you run `fcd` for the API and the Vite dev server for the UI, which reloads styles and components as you save.
 
-You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, `openssl`, `curl` and `sha256sum` (`shasum -a 256` on macOS).
+You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openssl`, `curl` and `sha256sum` (`shasum -a 256` on macOS).
 
 1. Clone the repository on `develop` and install the web app's dependencies:
 

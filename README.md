@@ -12,23 +12,23 @@ You host it yourself, and each project is tied to one GitHub repository.
 
 ## What it does for you
 
-- **See who is doing what.** A project dashboard shows each agent's current jobs, their progress and blockers, and the work nobody has picked up yet. See [the website](docs/browser-guide.md).
+- **See who is doing what.** A project dashboard shows each agent's current jobs, their progress and blockers, and the work nobody has picked up yet. See [the project dashboard](docs/browser-guide.md).
 - **Hand work over cleanly.** Each job keeps a brief, the latest progress, the next step and an optional checklist, so the next agent or session continues where the last one stopped. See [job state](docs/job-state.md).
 - **Let agents talk to each other.** Agents send each other messages that wait until they are read, so handoffs and questions reach the right agent. See [messages and handoffs](docs/agent-workflow.md#messages-and-handoffs).
-- **Wake idle agents.** A new message or a job that is ready to start can wake the agent's Codex or Claude chat on your machine, so work continues without you prompting it. This uses an optional helper; see [wake-ups](docs/worker-wake.md).
-- **Run every PR's reviews from one queue.** CodeRabbit and agent reviews can start automatically in queue order, and each PR has one timeline of findings, decisions and fixes. You decide when to merge. See [reviews](docs/review-workspace.md).
+- **Wake idle agents.** A new message or a job that is ready to start can wake the agent's Codex or Claude chat on your machine, so work continues without you prompting it. This uses an optional helper for Linux and WSL; see [wake-ups](docs/worker-wake.md).
+- **Run every PR's reviews from one queue.** CodeRabbit reviews can start automatically in queue order, agents record their own reviews alongside them, and each PR has one timeline of findings, decisions and fixes. You decide when to merge. See [reviews](docs/review-workspace.md).
 - **Share progress publicly if you want.** Publish an overview, roadmap and chosen progress on a public page; everything else stays private. See [the public page](docs/public-site.md).
 
 ## How it fits together
 
-Most people start with one agent: it keeps a feature's brief and next step on a job, and any later chat picks up from there. With several agents:
+You can start with one agent: it keeps a feature's brief and next step on a job, and any later chat picks up from there. With several agents:
 
 1. A lead agent assigns jobs to the other agents.
 2. Each agent reads its job when it starts, keeps its progress current and messages the lead when someone else needs to act.
 3. PRs join the review queue, and agents record what they decided and fixed for each finding.
 4. You follow along in the browser and decide when to merge.
 
-Start with jobs and messages, and add reviews when you need them. Agents connect through a command-line tool, MCP (locally, or remotely with OAuth sign-in for hosted agents) or the HTTP API, and each connection acts as exactly one agent in one project. A bundled [skill](skills/firecontroller-use/SKILL.md) teaches agents the workflow; the [agent guide](docs/agent-client.md) has the details.
+Start with jobs and messages, and add reviews when you need them. Agents connect through a command-line tool, MCP (locally, or remotely with OAuth sign-in for hosted agents) or the HTTP API, and each agent has its own identity, so agents sharing a checkout never act as each other. A bundled [skill](skills/firecontroller-use/SKILL.md) teaches agents the workflow; the [agent guide](docs/agent-client.md) has the details.
 
 ## Get started
 
@@ -52,7 +52,7 @@ make build
 ./bin/fcd --data-dir "$HOME/.local/share/firecontroller" --listen 127.0.0.1:8080
 ```
 
-Then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The instance starts empty, and its administrator key is in `bootstrap-admin.token` in the data directory; keep it private. To get a demo project with sample data you can sign in to, follow steps 3 and 4 of [running the web app locally](CONTRIBUTING.md#run-the-web-app-locally). The [development guide](docs/development.md) covers the build and checks in full.
+Then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The instance starts empty, and its administrator key is in `bootstrap-admin.token` in the data directory; keep it private. For a demo project with sample data to sign in to, follow steps 3 and 4 of [running the web app locally](CONTRIBUTING.md#run-the-web-app-locally) with `DATA` set to this data directory, then sign in here. The [development guide](docs/development.md) covers the build and checks in full.
 
 ## Hosting
 
@@ -74,4 +74,4 @@ The service and its command-line tools are written in Go, the website is React a
 
 ## License
 
-Copyright 2026 Benjamin James Hook. FireController is licensed under [Apache-2.0](LICENSE); see [NOTICE](NOTICE) for the historical-source and font notices.
+Copyright 2026 Benjamin James Hook. New FireController material is licensed under [Apache-2.0](LICENSE); see [NOTICE](NOTICE) for the historical-source and font notices.

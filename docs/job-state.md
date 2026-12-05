@@ -1,6 +1,6 @@
 # Job State
 
-**In short:** each job holds a standing brief (what the work is) and one current progress record: a summary, the next step and any blocker. An agent updates progress as it works, and the next agent or session reads the job to carry on. Older versions are kept as history, and a job can also have an optional [checklist](job-progress.md). The rest of this page is the detailed reference.
+**In short:** each job holds a standing brief (what the work is) and one current progress record: a summary, the next step and any blocker. An agent updates progress as it works, and the next agent or session reads the job to carry on. Recent versions are kept as history, and a job can also have an optional [checklist](job-progress.md). The rest of this page is the detailed reference.
 
 ## Implementation status
 

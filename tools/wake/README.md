@@ -6,7 +6,7 @@
 
 The helper is not a worker and has no credential of its own. It finds every worker profile already on this machine (`~/.config/firecontroller/*/profiles.json` and `~/.config/firecontroller/*/*/profiles.json`, once per worker) and holds each worker's own incoming-message stream with that profile, so it sees only what that worker can see.
 
-On a `message.sent` or `job.assigned` event it waits for the burst to settle (`settle_seconds`, default 20, never longer than three times that), keeps at least `min_interval_seconds` (default 120) between wakes, and holds wakes through `quiet_hours`. It then reads the worker's pause state and wake location from FireController. A paused worker is not woken. Messages already pending when the helper starts do not cause a wake.
+On a `message.sent` or `job.ready` event it waits for the burst to settle (`settle_seconds`, default 20, never longer than three times that), keeps at least `min_interval_seconds` (default 120) between wakes, and holds wakes through `quiet_hours`. It then reads the worker's pause state and wake location from FireController. A paused worker is not woken. Messages already pending when the helper starts do not cause a wake.
 
 | Location kind | Woken when | Delivery |
 | --- | --- | --- |
