@@ -9,6 +9,7 @@ The host verifies the package before starting the guarded rollout.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -104,11 +105,21 @@ def main(argv=None):
     a.remote_root = settings.get("deploy_root", REMOTE_ROOT)
     a.data_root = settings.get("data_root", DATA_ROOT)
     a.host_settings = {k: v for k, v in settings.items() if k in HOST_ONLY_SETTINGS}
-    sys.path.insert(0, str(REPO / "tools" / "ci"))
-    import machine_lock
     # Image builds and rollouts queue behind other heavy local work and deploys.
-    with machine_lock.held("deploy.py " + " ".join(sys.argv[1:] if argv is None else argv)):
+    with local_machine_lock().held("deploy.py " + " ".join(sys.argv[1:] if argv is None else argv)):
         return deploy(a)
+
+
+def local_machine_lock():
+    """Load the workstation lock from tools/ci at run time.
+
+    deploy.py ships inside the generation package, whose modules may import only
+    the standard library and each other, so the local-only lock is loaded by path.
+    """
+    spec = importlib.util.spec_from_file_location("fc_machine_lock", REPO / "tools" / "ci" / "machine_lock.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def deploy(a):

@@ -25,6 +25,13 @@ class DeploymentPackageTests(unittest.TestCase):
                 if change == 'syntax': data['kubernetes'] = b'def invalid('
                 with self.assertRaises(p.Invalid): p.inspect_sources(data)
 
+    def test_tracked_deploy_sources_pass_the_package_import_rules(self):
+        # The real tools/deploy modules must import only the standard library and
+        # each other, or deploy.py's assemble step refuses the release.
+        root = Path(__file__).resolve().parents[2] / 'tools' / 'deploy'
+        data = {name: (root / (name + '.py')).read_bytes() for name in p.MODULES}
+        p.inspect_sources(data)
+
     def test_deterministic_complete_archive_and_false_authority(self):
         data = self.sources()
         data['kubernetes'] = b'import artifact_operation\n'
