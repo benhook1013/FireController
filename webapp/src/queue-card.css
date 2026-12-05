@@ -55,6 +55,7 @@
 .review-pull-facts{gap:0;row-gap:4px}
 .review-pull-facts>:is(.badge,.review-merged-age){box-sizing:border-box;min-width:0;margin:0;padding:3px 8px;overflow:hidden;border:1px solid var(--fc-surface_border,#c8c7c4);border-left-width:0;border-radius:0;font-size:.68rem;font-weight:600;line-height:1.45;letter-spacing:normal;text-overflow:ellipsis;text-transform:none;white-space:nowrap}
 .review-pull-facts>:is(.badge,.review-merged-age):first-child{border-left-width:1px;border-radius:6px 0 0 6px}
+@media(min-width:651px){.review-pull-facts>:is(.badge,.review-merged-age){text-align:center;align-content:center}}
 .review-pull-facts>:nth-last-child(1 of .badge,.review-merged-age){border-radius:0 6px 6px 0}
 .review-pull-facts>:is(.badge,.review-merged-age):first-child:nth-last-child(1 of .badge,.review-merged-age){border-radius:6px}
 .review-pull-facts>.review-merged-age,.review-pull-facts>.review-priority-badge,.review-pull-facts>.review-observation-badge{background:var(--fc-surface_background,#f7f6f3)}
