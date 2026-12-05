@@ -8,6 +8,9 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
+const ReviewObservedEventIndexDomain = "review_observed_event_index"
+const ReviewObservedEventIndexSQL = `CREATE INDEX review_observed_event_owner ON events(project_id,resource_id,revision) WHERE event_type='review.observed'`
+
 func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if _, err := retainedComparisonSchema(ctx, store.DB()); err != nil {
 		return err
@@ -74,6 +77,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		`CREATE INDEX review_transitions_exhaustion_time ON review_execution_transitions(rtrim(created_at,'Z') DESC,attempt_id,revision) WHERE state='held' AND reason='allowance_exhausted'`,
 		`CREATE INDEX review_transitions_exhaustion_attempt ON review_execution_transitions(attempt_id,rtrim(created_at,'Z')) WHERE state='held' AND reason='allowance_exhausted'`,
 	}, []string{`CREATE INDEX review_operations_draft_probe ON review_operations(id) WHERE state='queued' AND channel='cli' AND reason='cli_draft_wait'`}); err != nil {
+		return err
+	}
+	// Retention deletion probes each transaction's bounded owner set, not
+	// the project's full retained event stream.
+	if err := store.EnsureSchema(ctx, ReviewObservedEventIndexDomain, []string{ReviewObservedEventIndexSQL}); err != nil {
 		return err
 	}
 	if err := EnsureEvidenceSchema(ctx, store); err != nil {

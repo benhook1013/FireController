@@ -260,17 +260,19 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 		return Operation{}, false, err
 	}
 	stopped := scheduling && reason == "supervisor_stopping"
-	draft := reason == cliDraftWait
+	if reason == cliDraftWait {
+		return historicalCLIDraftOperation(ctx, q, o, a)
+	}
 	transient := scheduling && transientCLISourceReason(reason) && o.Channel == "cli"
 	gated := reason == sourceGateReason
-	if !gated && !draft && !transient && !stopped && !(scheduling && (reason == "pull_scheduling_paused" || reason == "automation_authorization_changed")) {
+	if !gated && !transient && !stopped && reason != "pull_scheduling_paused" && reason != "automation_authorization_changed" {
 		return Operation{}, false, nil
 	}
 	expectedState := "held"
 	if stopped {
 		expectedState = "cancelled"
 	}
-	if draft && o.Channel != "cli" || a.OperationID != o.ID || a.ProjectID != o.ProjectID || a.ID == o.AttemptID || a.State != expectedState || a.Revision != 2 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" {
+	if a.OperationID != o.ID || a.ProjectID != o.ProjectID || a.ID == o.AttemptID || a.State != expectedState || a.Revision != 2 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" {
 		return Operation{}, false, waitUnavailable()
 	}
 	if transient || stopped {
@@ -312,16 +314,5 @@ func historicalUnusedPreparationOperation(ctx context.Context, q EvidenceQuery, 
 		}
 	}
 	o.AttemptID, o.State, o.Reason, o.Wait = a.ID, a.State, reason, nil
-	if draft {
-		// A fresh draft observation can detach an unused positive permit.
-		// Damaged optional allowance does not prevent historical attribution.
-		record, err := readCLIAllowanceRecord(ctx, q, o, a)
-		if err != nil && !errors.Is(err, errAllowanceObservationAbsent) && !storedAllowanceUnavailable(err) {
-			return Operation{}, false, err
-		}
-		if err == nil && record.Observation.Remaining <= 0 {
-			return Operation{}, false, waitUnavailable()
-		}
-	}
 	return o, true, nil
 }

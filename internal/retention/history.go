@@ -217,7 +217,7 @@ func versionDelete(refs historyReferences, table, a, fence string, virtual bool)
 	}
 }
 
-func snapshotDelete(refs historyReferences, a, fence string, virtual bool) string {
+func snapshotDelete(refs historyReferences, a, fence string, virtual, projectionEnabled bool) string {
 	return a + ".revision<" + fence + " AND " + noLinks(refs, "review_snapshots", a, func(link inboundLink, child string) string {
 		if !virtual {
 			return ""
@@ -225,6 +225,11 @@ func snapshotDelete(refs historyReferences, a, fence string, virtual bool) strin
 		if membershipTable(link.table) {
 			return "0"
 		} // surviving interval endpoints after collapse are all >=F
+		if projectionEnabled && link.table == "review_active_queue_snapshots" {
+			// The owner is already constrained below F, exactly the live
+			// projection detachment predicate. Never ignore other links.
+			return "0"
+		}
 		if isPrunedVersion(link.table) {
 			return "NOT " + versionDelete(refs, link.table, child, fence, true)
 		}
@@ -449,7 +454,15 @@ func shiftHistoryMemberships(ctx context.Context, p *pass, k historyKind, projec
 }
 
 func pruneHistorySnapshots(ctx context.Context, p *pass, refs historyReferences, project, fence string) error {
-	where := "s.project_id=? AND " + snapshotDelete(refs, "s", fence, p.dryRun)
+	var projectionEnabled bool
+	if p.dryRun {
+		var err error
+		projectionEnabled, err = reviewqueueprojection.Enabled(ctx, p.store.DB())
+		if err != nil {
+			return err
+		}
+	}
+	where := "s.project_id=? AND " + snapshotDelete(refs, "s", fence, p.dryRun, projectionEnabled)
 	eventJoin := "e.project_id=s.project_id AND e.event_type='review.observed' AND e.resource_id=s.snapshot_id AND e.revision=s.revision"
 	if p.dryRun {
 		for table, q := range map[string]string{
@@ -464,20 +477,35 @@ func pruneHistorySnapshots(ctx context.Context, p *pass, refs historyReferences,
 		}
 		return nil
 	}
+	// Older layouts retain their existing bounded-owner fallback. When the
+	// partial index exists, each owner can probe only its own matching events.
+	var eventOwnerIndexed bool
+	if err := p.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='review_observed_event_owner' AND tbl_name='events')`).Scan(&eventOwnerIndexed); err != nil {
+		return err
+	}
 	for {
 		var snapshots, events int64
 		err := p.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
-			// Materialize the bounded owners, then scan the project's event
-			// index once and probe the small owner set. A nested LEFT JOIN
-			// would rescan the full project event range for every snapshot.
-			q := "WITH batch AS MATERIALIZED (SELECT s.rowid AS row_id,s.project_id,s.snapshot_id,s.revision FROM review_snapshots s WHERE " + where + ` ORDER BY s.rowid LIMIT ?),
- matching AS MATERIALIZED (
-   SELECT b.row_id,e.sequence FROM events e CROSS JOIN batch b
-   ON e.resource_id=b.snapshot_id AND e.revision=b.revision
-   WHERE e.project_id=? AND e.event_type='review.observed'
- )
- SELECT b.row_id,e.sequence FROM batch b LEFT JOIN matching e ON e.row_id=b.row_id ORDER BY b.row_id,e.sequence`
-			rows, err := tx.QueryContext(ctx, q, project, BatchRows, project)
+			// Materialize bounded owners. Older layouts scan the project's
+			// event range once rather than repeating it per snapshot.
+			q := "WITH batch AS MATERIALIZED (SELECT s.rowid AS row_id,s.project_id,s.snapshot_id,s.revision FROM review_snapshots s WHERE " + where + ` ORDER BY s.rowid LIMIT ?),`
+			args := []any{project, BatchRows}
+			if eventOwnerIndexed {
+				q += ` matching AS MATERIALIZED (
+					SELECT b.row_id,e.sequence FROM batch b CROSS JOIN events e INDEXED BY review_observed_event_owner
+					ON e.project_id=b.project_id AND e.resource_id=b.snapshot_id AND e.revision=b.revision
+					WHERE e.event_type='review.observed'
+				)`
+			} else {
+				q += ` matching AS MATERIALIZED (
+					SELECT b.row_id,e.sequence FROM events e CROSS JOIN batch b
+					ON e.resource_id=b.snapshot_id AND e.revision=b.revision
+					WHERE e.project_id=? AND e.event_type='review.observed'
+				)`
+				args = append(args, project)
+			}
+			q += ` SELECT b.row_id,e.sequence FROM batch b LEFT JOIN matching e ON e.row_id=b.row_id ORDER BY b.row_id,e.sequence`
+			rows, err := tx.QueryContext(ctx, q, args...)
 			if err != nil {
 				return err
 			}

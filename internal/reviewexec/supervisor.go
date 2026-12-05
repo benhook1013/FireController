@@ -797,6 +797,10 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 				}
 				scheduled, retryErr := e.ScheduleSourceRetry(ctx, a.ProjectID, a.ID, a.Revision, err)
 				if retryErr != nil {
+					var stopping *unusedSourceRetryShutdown
+					if errors.As(retryErr, &stopping) {
+						return e.finishPreparation(a, "cancelled", "supervisor_stopping")
+					}
 					return persistenceFailureAt("source_retry_schedule", retryErr, o.ID, a.ID)
 				}
 				if scheduled {

@@ -251,3 +251,37 @@ func TestParallelCLIConsumptionSurvivesProcessExitAndSettlement(t *testing.T) {
 	countAt(snapshot, 1)
 	countAt(snapshot.Add(3*time.Second), 0)
 }
+
+func TestParallelCLICapacityBusyRetainsZeroObservationWithoutPermission(t *testing.T) {
+	f := attemptProjectionFixture(t, true)
+	receipt := f.enqueue(t, attemptProject, "history-busy-zero", "cli", 2, 1)
+	a := f.start(t, attemptProject, receipt)
+	anchor := attemptAnchor(attemptProject, 2)
+	anchor.ParentSHA = anchor.BaseSHA
+	observed := CLIAllowanceObservation{Anchor: anchor, ObservedAt: stamp(), Limit: 3, FullCapacityInMS: 1000, RollingWindowMS: 3600000, ChangedFiles: 1}
+	if err := f.e.RecordCLIExhaustion(t.Context(), attemptProject, a.ID, a.Revision, observed); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.e.Admit(t.Context(), attemptProject, a.ID, a.Revision, anchor, "")
+	attemptCode(t, err, CLICapacityBusyReason)
+	a, err = f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", CLICapacityBusyReason, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, err := readOperation(t.Context(), f.store.DB(), attemptProject, receipt.ID)
+	if err != nil || op.State != "queued" || op.AttemptID != "" {
+		t.Fatalf("zero allowance was not held without dispatch: %+v, %v", op, err)
+	}
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	got, err := readCLIAllowanceRecord(t.Context(), tx, op, a)
+	if err != nil || got.Observation != observed {
+		t.Fatalf("zero observation did not survive provenance read: %+v, %v", got, err)
+	}
+	if err := ValidateOperationWaitsSnapshot(t.Context(), tx); err != nil {
+		t.Fatalf("snapshot rejected proven zero allowance history: %v", err)
+	}
+}

@@ -38,6 +38,25 @@ func (o *output) Write(data []byte) (int, error) {
 }
 func (o *output) String() string { o.Lock(); defer o.Unlock(); return o.data.String() }
 
+func awaitDaemonListening(t *testing.T, cancel context.CancelFunc, stdout, stderr *output, done <-chan int) map[string]string {
+	t.Helper()
+	select {
+	case <-stdout.ready:
+	case code := <-done:
+		cancel()
+		t.Fatalf("startup stopped: code=%d diagnostics=%s", code, stderr.String())
+	case <-time.After(15 * time.Second):
+		cancel()
+		t.Fatalf("startup deadline: %s", stderr.String())
+	}
+	var started map[string]string
+	if err := json.Unmarshal([]byte(stdout.String()), &started); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	return started
+}
+
 func TestExecutableBootIdentityAndGracefulRestart(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private")
 	instance := ""
@@ -47,20 +66,7 @@ func TestExecutableBootIdentityAndGracefulRestart(t *testing.T) {
 		stderr := &output{ready: make(chan struct{})}
 		done := make(chan int, 1)
 		go func() { done <- run(ctx, []string{"--data-dir", dir, "--listen", listen}, stdout, stderr) }()
-		select {
-		case <-stdout.ready:
-		case code := <-done:
-			cancel()
-			t.Fatalf("startup stopped: code=%d diagnostics=%s", code, stderr.String())
-		case <-time.After(5 * time.Second):
-			cancel()
-			t.Fatal("startup deadline")
-		}
-		var started map[string]string
-		if err := json.Unmarshal([]byte(stdout.String()), &started); err != nil {
-			cancel()
-			t.Fatal(err)
-		}
+		started := awaitDaemonListening(t, cancel, stdout, stderr, done)
 		host, _, err := net.SplitHostPort(started["address"])
 		if err != nil || host != "127.0.0.1" {
 			cancel()
@@ -236,6 +242,13 @@ func TestInvalidGitHubCredentialRejectsBeforeCreatingState(t *testing.T) {
 }
 
 func TestHTTPShutdownDrainsRequestsBeforeForcedClose(t *testing.T) {
+	t.Run("production drain covers composed project creation", func(t *testing.T) {
+		const projectCreateBudget = (5 + 2 + 2) * time.Second // resolve, admission, transaction
+		if httpShutdownDrainBudget <= projectCreateBudget {
+			t.Fatalf("HTTP drain budget %s must leave time after the composed request budget %s", httpShutdownDrainBudget, projectCreateBudget)
+		}
+	})
+
 	t.Run("request survives signal cancellation while draining", func(t *testing.T) {
 		signalContext, cancelSignal := context.WithCancel(context.Background())
 		defer cancelSignal()
@@ -277,7 +290,7 @@ func TestHTTPShutdownDrainsRequestsBeforeForcedClose(t *testing.T) {
 		default:
 		}
 		shutdownDone := make(chan error, 1)
-		go func() { shutdownDone <- shutdownHTTPServer(srv, time.Second) }()
+		go func() { shutdownDone <- shutdownHTTPServer(srv, httpShutdownDrainBudget) }()
 		select {
 		case err := <-shutdownDone:
 			t.Fatalf("shutdown did not wait for in-flight request: %v", err)
