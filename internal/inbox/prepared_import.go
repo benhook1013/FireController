@@ -24,6 +24,10 @@ var preparedMessageID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 func preparedMessageInvalid() error {
 	return core.Fail("validation_failed", "Prepared message snapshot is invalid.", 400)
 }
+func preparedMessageWorkLimit() error {
+	return core.Fail("prepared_import_work_limit", "Prepared inbox history needs more work than one import can safely perform. Submit a smaller selection; if an individual retained conversation still cannot be prepared, ask an operator to inspect its history.", 409)
+}
+
 func preparedMessageKey(value string) bool {
 	return len(value) <= 200 && utf8.ValidString(value) && strings.TrimSpace(value) != ""
 }
@@ -123,16 +127,20 @@ func preparedMessageSelection(project, message, conversation, reply string, item
 // The importer may append native rows through Insert; it must not edit existing
 // message ancestry, conversations, or workers while this proof is live.
 type PreparedMessageBatch struct {
-	tx          *sql.Tx
-	project     string
-	reader      PreparedMessageSnapshotReader
-	proved      map[preparedProofKey]int64
-	frontier    map[preparedProofKey]int64
-	uniqueRoots map[string]bool
-	tracked     string
+	tx                *sql.Tx
+	project           string
+	reader            PreparedMessageSnapshotReader
+	proved            map[preparedProofKey]int64
+	frontier          map[preparedProofKey]int64
+	uniqueRoots       map[string]bool
+	tracked           string
+	remainingAncestry *int64
 }
 
-const preparedFrontierLimit = 800
+const (
+	preparedFrontierLimit        = 800
+	preparedAncestryVisits int64 = 65_536
+)
 
 type preparedProofKey struct {
 	conversation, message, first, second string
@@ -157,15 +165,16 @@ func (b *PreparedMessageBatch) TrackRetained(ids []string) error {
 			return preparedMessageInvalid()
 		}
 	}
-	if len(ids) == 0 {
-		b.tracked = "[]"
-		return nil
+	if ids == nil {
+		ids = []string{}
 	}
 	encoded, err := json.Marshal(ids)
 	if err != nil {
 		return err
 	}
 	b.tracked = string(encoded)
+	remaining := preparedAncestryVisits
+	b.remainingAncestry = &remaining
 	return nil
 }
 
@@ -223,7 +232,11 @@ func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnaps
 	// Subsequent sparse walks still check their ancestry and participants, but
 	// need not scan the same conversation range to count its roots again.
 	rootProved := b != nil && b.uniqueRoots[conversation]
-	sequence, witnessed, nearby, err := preparedMessageGraph(ctx, q, project, conversation, reference, item, tracked, cached, rootProved, b != nil && b.tracked != "")
+	var budget *int64
+	if b != nil {
+		budget = b.remainingAncestry
+	}
+	sequence, witnessed, nearby, err := preparedMessageGraph(ctx, q, project, conversation, reference, item, tracked, cached, rootProved, b != nil && b.tracked != "", budget)
 	if err != nil {
 		return 0, err
 	}
@@ -254,9 +267,18 @@ func (b *PreparedMessageBatch) prove(ctx context.Context, q PreparedMessageSnaps
 // preparedMessageGraph follows strictly decreasing insertion sequences. A
 // corrupt cycle terminates as invalid; an absent/foreign ancestor cannot reach
 // the one root of this same-project, same-participant conversation.
-func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference string, item PreparedMessage, tracked, cached string, rootProved, cacheFrontier bool) (int64, map[string]int64, map[string]int64, error) {
+func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, project, conversation, reference string, item PreparedMessage, tracked, cached string, rootProved, cacheFrontier bool, budget *int64) (int64, map[string]int64, map[string]int64, error) {
+	// The extra row is lookahead only. Never treat a truncated path as
+	// rooted, cache any part of it, or write based on it.
+	limit := int64(-1)
+	if budget != nil {
+		if *budget < 1 {
+			return 0, nil, nil, preparedMessageWorkLimit()
+		}
+		limit = *budget + 1
+	}
 	var valid bool
-	var sequence int64
+	var sequence, visited int64
 	var witnessed, nearby string
 	// Keep one sample near the verified endpoint as well as the midpoint
 	// and shallow prefix. Deep branches may join a long common suffix
@@ -270,10 +292,11 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
   typeof(p.id)='text' AND typeof(p.sequence)='integer' AND p.sequence>0 AND p.sequence<a.sequence AND typeof(p.conversation_id)='text' AND typeof(p.sender_worker_id)='text' AND typeof(p.recipient_worker_id)='text' AND (p.reply_to_message_id IS NULL OR typeof(p.reply_to_message_id)='text')
  FROM ancestry a JOIN inbox_messages p ON p.project_id=? AND p.id=a.parent WHERE a.parent IS NOT NULL AND a.valid=1
   AND NOT EXISTS(SELECT 1 FROM cached c WHERE a.id=c.id AND a.sequence=c.sequence)
+ LIMIT ?
  ), cached(id,sequence) AS MATERIALIZED (SELECT key,value FROM json_each(?))
  SELECT
  (SELECT count(*) FROM inbox_conversations WHERE project_id=? AND id=?)=1
- AND CASE WHEN ? THEN 1 ELSE (SELECT count(*) FROM inbox_messages WHERE project_id=? AND conversation_id=? AND reply_to_message_id IS NULL)=1 END
+ AND CASE WHEN ? THEN 1 ELSE (SELECT count(*) FROM (SELECT 1 FROM inbox_messages WHERE project_id=? AND conversation_id=? AND reply_to_message_id IS NULL LIMIT 2))=1 END
  AND (EXISTS(SELECT 1 FROM ancestry a JOIN inbox_conversations c ON c.project_id=? AND c.id=? AND c.root_message_id=a.id WHERE a.parent IS NULL)
    OR EXISTS(SELECT 1 FROM ancestry a JOIN cached c ON a.id=c.id AND a.sequence=c.sequence))
  AND NOT EXISTS(SELECT 1 FROM ancestry WHERE valid<>1 OR conversation<>? OR NOT ((sender=? AND recipient=?) OR (sender=? AND recipient=?)))
@@ -283,10 +306,20 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
  (SELECT json_group_object(id,sequence) FROM ancestry WHERE id IN (SELECT value FROM json_each(?))),
  CASE WHEN ? THEN (SELECT json_group_object(id,sequence) FROM ancestry
   CROSS JOIN (SELECT max(depth) AS last FROM ancestry) d
-  WHERE depth IN (0,1,2,3,8,max(128,d.last/2),max(0,d.last-max(8,d.last/8)),max(0,d.last-min(128,max(8,d.last/8))))) ELSE '{}' END`,
-		project, reference, project, cached, project, conversation, rootProved, project, conversation, project, conversation, conversation, item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID, project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked, cacheFrontier).Scan(&valid, &sequence, &witnessed, &nearby)
+  WHERE depth IN (0,1,2,3,8,max(128,d.last/2),max(0,d.last-max(8,d.last/8)),max(0,d.last-min(128,max(8,d.last/8))))) ELSE '{}' END, (SELECT count(*) FROM ancestry)`,
+		project, reference, project, limit, cached,
+		project, conversation, rootProved, project, conversation, project, conversation, conversation,
+		item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID,
+		project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked, cacheFrontier).Scan(&valid, &sequence, &witnessed, &nearby, &visited)
 	if err != nil {
 		return 0, nil, nil, err
+	}
+	if budget != nil {
+		if visited > *budget {
+			*budget = 0
+			return 0, nil, nil, preparedMessageWorkLimit()
+		}
+		*budget -= visited
 	}
 	if !valid {
 		return 0, nil, nil, preparedMessageInvalid()
