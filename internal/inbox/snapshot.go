@@ -91,6 +91,8 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	}
 	// The feed selects events by a retained recipient, even in Inbox 1.
 	// Recipient-less legacy worker events are intentionally not replayable.
+	// A replayable native send proves an unread initial receipt. Prepared
+	// imports may retain seen revision-one receipts but do not mint sent events.
 	query := `SELECT EXISTS(SELECT 1 FROM inbox_conversations c LEFT JOIN inbox_messages r ON r.project_id=c.project_id AND r.id=c.root_message_id WHERE r.id IS NULL OR r.conversation_id<>c.id OR r.reply_to_message_id IS NOT NULL)
  OR EXISTS(SELECT 1 FROM inbox_recipient_state r WHERE typeof(r.revision)<>'integer' OR r.revision NOT BETWEEN 1 AND 3 OR (r.seen=0 AND r.revision<>1) OR (r.acknowledged=0 AND r.revision>2))
  OR EXISTS(SELECT 1 FROM inbox_messages m LEFT JOIN inbox_conversations c ON c.project_id=m.project_id AND c.id=m.conversation_id WHERE typeof(m.sequence)<>'integer' OR m.sequence<1 OR c.id IS NULL OR NOT EXISTS(SELECT 1 FROM inbox_recipient_state s WHERE s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id)
@@ -111,6 +113,10 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
     OR json_type(e.payload_json,'$.origin_kind') IS NOT NULL
     OR (e.event_type='message.sent' AND (json_type(e.payload_json,'$.sender_worker_id') IS NOT 'text' OR json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id))
     OR (e.event_type<>'message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT NULL)))))
+ OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+  JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
+  WHERE e.event_type='message.sent' AND ` + origin + `='worker'
+  AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL AND r.revision=1 AND r.seen=1)
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged')
     AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
