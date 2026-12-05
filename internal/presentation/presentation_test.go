@@ -672,7 +672,7 @@ func TestDefaultWorkerOrderUsesDisplayNameIndexRange(t *testing.T) {
 	for _, tc := range []struct{ configured, anchor string }{
 		{"[]", ""}, {"[]", "worker-anchor"}, {`["pinned"]`, ""}, {`["pinned"]`, "worker-anchor"},
 	} {
-		statement, args := presentation.AlphabeticalWorkerPageSQL(f.project, false, "alpha", tc.anchor, 2, tc.configured)
+		statement, args := presentation.ActiveAlphabeticalWorkerPageSQL(f.project, "alpha", tc.anchor, 2, tc.configured)
 		rows, err := f.store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+statement, args...)
 		if err != nil {
 			t.Fatal(err)
@@ -689,7 +689,7 @@ func TestDefaultWorkerOrderUsesDisplayNameIndexRange(t *testing.T) {
 		}
 		err = rows.Err()
 		rows.Close()
-		want := "workers_project_display_name (project_id=?"
+		want := "active_worker_display_order (project_id=?"
 		if tc.anchor != "" {
 			want += " AND <expr>>?"
 		}
@@ -724,6 +724,11 @@ func TestDefaultWorkerOrderUsesDisplayNameIndexRange(t *testing.T) {
 func TestDefaultWorkerIndexMigratesFromPresentationV1(t *testing.T) {
 	f := setup(t)
 	for _, stmt := range []string{
+		"DROP TRIGGER active_worker_display_create",
+		"DROP TRIGGER active_worker_display_rename",
+		"DROP TRIGGER active_worker_display_retire",
+		"DROP TRIGGER active_worker_display_unretire",
+		"DROP TABLE active_worker_display",
 		"DROP INDEX workers_project_display_name",
 		"UPDATE metadata SET value='1' WHERE key='schema:project_presentation'",
 	} {
@@ -731,9 +736,17 @@ func TestDefaultWorkerIndexMigratesFromPresentationV1(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"Zulu", "Alpha"} {
+	for _, name := range []string{"Zulu", "Alpha", "Aardvark"} {
 		response := f.call("POST", "/api/v1/projects/"+f.project+"/workers", f.admin, "v1-worker-"+name, map[string]string{"name": name})
 		expect(t, response, 200)
+		if name == "Aardvark" {
+			var worker struct{ ID string }
+			decode(t, response, &worker)
+			if _, err := f.store.DB().ExecContext(t.Context(), `INSERT INTO worker_retirements(project_id,worker_id,retired_at,actor_id) VALUES(?,?,?,?)`,
+				f.project, worker.ID, "2026-12-05T21:58:00Z", "test"); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	if err := presentation.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
@@ -741,7 +754,7 @@ func TestDefaultWorkerIndexMigratesFromPresentationV1(t *testing.T) {
 	var version string
 	if err := f.store.DB().QueryRowContext(t.Context(),
 		"SELECT value FROM metadata WHERE key='schema:project_presentation'",
-	).Scan(&version); err != nil || version != "2" {
+	).Scan(&version); err != nil || version != "3" {
 		t.Fatalf("presentation stamp = %q, err = %v", version, err)
 	}
 	tx, err := f.store.DB().BeginTx(t.Context(), nil)
@@ -764,9 +777,59 @@ func TestDefaultWorkerIndexMigratesFromPresentationV1(t *testing.T) {
 	}
 }
 
+func TestActiveWorkerPageKeepsCursorAcrossRetirement(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	path := "/api/v1/projects/" + f.project + "/workers"
+	create := func(name string) string {
+		t.Helper()
+		w := f.call("POST", path, f.admin, "worker-"+name, map[string]string{"name": name})
+		expect(t, w, 200)
+		var row struct{ ID string }
+		decode(t, w, &row)
+		return row.ID
+	}
+	alpha := create("Alpha")
+	beta := create("beta")
+	type pageType struct {
+		Items []struct {
+			ID      string
+			Retired bool
+		}
+		Cursor string
+	}
+	read := func(query string) pageType {
+		t.Helper()
+		w := f.call("GET", path+"?"+query, f.reader, "", nil)
+		expect(t, w, 200)
+		var page pageType
+		decode(t, w, &page)
+		return page
+	}
+	first := read("limit=1")
+	if len(first.Items) != 1 || first.Items[0].ID != alpha || first.Cursor == "" {
+		t.Fatalf("first page is not Alpha: %+v", first)
+	}
+	if _, err := f.store.DB().ExecContext(ctx, `INSERT INTO worker_retirements(project_id,worker_id,retired_at,actor_id) VALUES(?,?,?,?)`, f.project, alpha, "2026-12-05T21:58:00Z", "test"); err != nil {
+		t.Fatal(err)
+	}
+	next := read("limit=1&cursor=" + url.QueryEscape(first.Cursor))
+	if len(next.Items) != 1 || next.Items[0].ID != beta || next.Items[0].Retired {
+		t.Fatalf("archived anchor did not advance to beta: %+v", next)
+	}
+	fresh := read("limit=1")
+	if len(fresh.Items) != 1 || fresh.Items[0].ID != beta {
+		t.Fatalf("fresh active page retained retired prefix: %+v", fresh)
+	}
+	archive := read("limit=1&include_retired=true")
+	if len(archive.Items) != 1 || archive.Items[0].ID != alpha || !archive.Items[0].Retired {
+		t.Fatalf("archive did not retain retired Alpha: %+v", archive)
+	}
+}
+
 func TestPresentationSnapshotRefusesUnknownSchemaWithCanonicalWorkerIndex(t *testing.T) {
 	f := setup(t)
-	if _, err := f.store.DB().Exec(`UPDATE metadata SET value='3' WHERE key='schema:project_presentation'`); err != nil {
+	if _, err := f.store.DB().Exec(`UPDATE metadata SET value='4' WHERE key='schema:project_presentation'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.validate(); err == nil {

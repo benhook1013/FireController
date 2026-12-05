@@ -95,7 +95,17 @@ func DefaultWorkerPageSQL(project string, includeRetired bool, anchorName, after
 // range; configured workers have already been considered in the prefix.
 func AlphabeticalWorkerPageSQL(project string, includeRetired bool, anchorName, after string, limit int, configured string) (string, []any) {
 	statement := `SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id))`
-	args := []any{project, includeRetired}
+	return alphabeticalWorkerTail(statement, []any{project, includeRetired}, anchorName, after, limit, configured)
+}
+
+// ActiveAlphabeticalWorkerPageSQL walks the ordered projection without scanning
+// a retired prefix. Its cursor can still advance from a retired worker's position.
+func ActiveAlphabeticalWorkerPageSQL(project, anchorName, after string, limit int, configured string) (string, []any) {
+	const statement = `SELECT w.id,w.project_id,w.name,0 FROM active_worker_display w INDEXED BY active_worker_display_order WHERE w.project_id=?`
+	return alphabeticalWorkerTail(statement, []any{project}, anchorName, after, limit, configured)
+}
+
+func alphabeticalWorkerTail(statement string, args []any, anchorName, after string, limit int, configured string) (string, []any) {
 	if configured != "[]" {
 		statement += ` AND NOT EXISTS(SELECT 1 FROM json_each(?) p WHERE p.value=w.id)`
 		args = append(args, configured)
