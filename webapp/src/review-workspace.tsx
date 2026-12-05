@@ -813,6 +813,7 @@ export function ReviewQueueRow({
   rail,
   deferPreview = false,
   groupTitle,
+  scheduling = true,
 }: {
   pull: ReviewPullSummary;
   snapshot: string;
@@ -825,6 +826,7 @@ export function ReviewQueueRow({
   rail?: boolean;
   deferPreview?: boolean;
   groupTitle?: string;
+  scheduling?: boolean;
 }) {
   const { session, home } = useWorkspace();
   const highlight = useSemanticHighlight(pullDisplayFingerprint(pull));
@@ -849,7 +851,7 @@ export function ReviewQueueRow({
       ? progress.incoming_routes_pending
       : undefined;
   const scheduleChannels = (['hosted', 'cli'] as const).filter((channel) => !channels || channels.includes(channel));
-  const schedule = pull.state === 'open' && (
+  const schedule = scheduling && pull.state === 'open' && (
     <ReviewPullScheduleBlock
       number={pull.number}
       channels={scheduleChannels}
@@ -859,14 +861,16 @@ export function ReviewQueueRow({
   return (
     <>
       {/* The Scheduling block sits left of the card above 900px and above it below. */}
-      <li className="review-queue-schedule" aria-hidden={schedule || groupTitle ? undefined : true}>
-        {groupTitle && (
-          <p className="review-queue-group-title review-schedule-group-title" aria-hidden="true">
-            {groupTitle}
-          </p>
-        )}
-        {schedule}
-      </li>
+      {(scheduling || groupTitle) && (
+        <li className="review-queue-schedule" aria-hidden={schedule || groupTitle ? undefined : true}>
+          {groupTitle && (
+            <p className="review-queue-group-title review-schedule-group-title" aria-hidden="true">
+              {groupTitle}
+            </p>
+          )}
+          {schedule}
+        </li>
+      )}
       <ReviewRowDisplay
         id={anchor ? `review-pr-${pull.number}` : undefined}
         lifecycle={pull.state}

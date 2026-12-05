@@ -607,6 +607,8 @@ describe('stored merge head and review summaries', () => {
     };
     const html = markup(<MergeHeadContent queue={value} home={home} fronts={fronts} />);
     expect(html).toContain('review-pull-facts"><span class="badge review-position-front"');
+    // The hero is a summary; scheduling controls live on the queue cards.
+    expect(html).not.toContain('review-pull-schedule');
     expect(html.match(/>Review front<\/span>/gu)).toHaveLength(1);
     expect(html).not.toContain('>Open</span>');
     expect(

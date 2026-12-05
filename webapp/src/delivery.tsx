@@ -285,6 +285,8 @@ export function MergeHeadContent({
             channels={channels ?? (fronts?.configured ? fronts.channels.map((channel) => channel.channel) : undefined)}
             footer={jump}
             anchor={false}
+            // The hero is a summary; the queue below holds the scheduling controls.
+            scheduling={false}
           />
         </ul>
       ) : (
