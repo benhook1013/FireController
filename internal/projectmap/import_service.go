@@ -140,6 +140,11 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 		return ImportRecord{}, unavailable()
 	}
 	if requireProof {
+		if revision == 0 {
+			if err := requireImportProofHead(ctx, tx, project, source, rowRevision); err != nil {
+				return ImportRecord{}, err
+			}
+		}
 		var digest sql.NullString
 		err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(record_sha256 AS BLOB))=64 THEN record_sha256 END
 			FROM project_map_import_source_proofs WHERE project_id=? AND source_key=? AND revision=?`, project, source, rowRevision).Scan(&digest)
@@ -161,6 +166,21 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 		return ImportRecord{}, unavailable()
 	}
 	return record, nil
+}
+
+// A retained proof beyond the live head is evidence of lost history, even
+// if the current row and the remaining history otherwise agree.
+func requireImportProofHead(ctx context.Context, q importIdentityReader, project, source string, revision int64) error {
+	var newer bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_source_proofs
+		WHERE project_id=? AND source_key=? AND revision>?)`, project, source, revision).Scan(&newer)
+	if err != nil {
+		return err
+	}
+	if newer {
+		return unavailable()
+	}
+	return nil
 }
 
 // A source is new only when there is no retained authority for its key.

@@ -216,6 +216,9 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 			if current < 1 || !latest.Valid || current != latest.Int64 {
 				return unavailable()
 			}
+			if err := requireImportProofHead(ctx, tx, scope.ProjectID, source, current); err != nil {
+				return err
+			}
 			expected := current
 			if before > 0 {
 				var retainedAnchor bool
