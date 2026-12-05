@@ -842,8 +842,12 @@ func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) 
 	if _, err := db.Exec(`UPDATE events SET sequence=? WHERE sequence=?`, seq, late); err != nil {
 		t.Fatal(err)
 	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("ordered real assignment history did not validate:", err)
+	}
 	if _, err := db.Exec(`INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
-		SELECT project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE sequence=?`, seq); err != nil {
+		SELECT project_id,event_type,resource_id,revision,actor_id,payload_json,created_at
+		FROM events WHERE project_id=? AND event_type=? AND resource_id=? AND revision=2`, f.a, event, job.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {

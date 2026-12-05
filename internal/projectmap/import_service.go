@@ -282,6 +282,11 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 	}
 	defer rows.Close()
 	seen := make(map[string]bool, len(expected))
+	type priorCapture struct {
+		id, kind string
+		revision int64
+	}
+	var priorCaptures []priorCapture
 	proved := false
 	for rows.Next() {
 		var tag int
@@ -313,8 +318,11 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 		}
 		// A guarded revision increment wrote this entry; a no-op capture
 		// can intentionally retain a revision authored by a different user.
-		if guard.Int64 > 0 && captured.mapping.EntryRevision-1 == guard.Int64 && captured.actor != actor.String {
-			return unavailable()
+		if guard.Int64 > 0 && captured.mapping.EntryRevision-1 == guard.Int64 {
+			if captured.actor != actor.String {
+				return unavailable()
+			}
+			priorCaptures = append(priorCaptures, priorCapture{captured.mapping.EntryID, captured.editable.Kind, guard.Int64})
 		}
 		var approved Editable
 		if strictjson.Decode([]byte(rawEditable.String), &approved) != nil ||
@@ -328,6 +336,20 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 	}
 	if !proved || len(seen) != len(expected) {
 		return unavailable()
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	// Check actual increments only, after closing the bounded group cursor.
+	// A provenance-only capture does not claim to have written a predecessor.
+	for _, prior := range priorCaptures {
+		capture, err := readCapturedEntryRevision(ctx, tx, project, prior.id, prior.revision)
+		if err != nil {
+			return mappedEntryError(err)
+		}
+		if capture.State.Kind != prior.kind {
+			return unavailable()
+		}
 	}
 	return nil
 }

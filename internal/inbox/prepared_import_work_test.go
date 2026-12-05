@@ -93,15 +93,26 @@ func TestPreparedMessageAdmissionMatchesRetainedConversationGrammar(t *testing.T
 	if err := batch.Insert(t.Context(), "_unreadable", "conversation", "", items[0]); err == nil {
 		t.Fatal("insert admitted an unreadable message ID")
 	}
-	if err := batch.Insert(t.Context(), "m1", "conversation", "_unreadable", items[1]); err == nil {
-		t.Fatal("insert admitted an unreadable reply ID")
-	}
 	var messages int
 	if err := tx.QueryRow(`SELECT count(*) FROM inbox_messages`).Scan(&messages); err != nil || messages != 0 {
 		t.Fatalf("refused fixture wrote messages: %d %v", messages, err)
 	}
+	// Seed an existing parent so a missing-row failure cannot hide a
+	// regression in the preparation layer's identifier validation.
+	if _, err := tx.Exec(`INSERT INTO inbox_conversations(project_id,id,root_message_id)
+		VALUES('p','legacy-conversation','_unreadable');
+		INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,body,created_at)
+		VALUES('p','_unreadable','legacy-conversation','alice','bob','Retained root','2024-02-03T04:05:06Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Insert(t.Context(), "m1", "legacy-conversation", "_unreadable", items[1]); err == nil {
+		t.Fatal("insert admitted an unreadable reply ID for an existing parent")
+	}
 	if err := batch.Insert(t.Context(), "m0", "conversation", "", items[0]); err != nil {
 		t.Fatal("valid retained conversation:", err)
+	}
+	if err := batch.Insert(t.Context(), "m1", "conversation", "m0", items[1]); err != nil {
+		t.Fatal("valid retained reply:", err)
 	}
 }
 
