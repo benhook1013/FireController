@@ -1081,7 +1081,19 @@ func TestReturningImportRejectsMissingApprovalSourceHistory(t *testing.T) {
 	if err := f.store.DB().QueryRow(`SELECT record_json FROM project_map_import_history WHERE project_id=? AND source_key=? AND revision=1`, f.project, doc.Source.Key).Scan(&canonical); err != nil {
 		t.Fatal(err)
 	}
-	for _, damage := range []string{`{}`, canonical + " "} {
+	var changed projectmap.ImportRecord
+	if err := json.Unmarshal([]byte(canonical), &changed); err != nil {
+		t.Fatal(err)
+	}
+	changed.Document.Source.Snapshot = "different archived snapshot"
+	changedCanonical, err := json.Marshal(changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := projectmap.DecodeImportRecordForTest(string(changedCanonical)); err != nil || string(changedCanonical) == canonical {
+		t.Fatalf("fixture must change the raw record but still satisfy its canonical decoder: %v", err)
+	}
+	for _, damage := range []string{`{}`, canonical + " ", string(changedCanonical)} {
 		if _, err := f.store.DB().Exec(`UPDATE project_map_import_history SET record_json=? WHERE project_id=? AND source_key=? AND revision=1`, damage, f.project, doc.Source.Key); err != nil {
 			t.Fatal(err)
 		}

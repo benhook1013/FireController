@@ -14,6 +14,8 @@ import (
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
+const controllerAckReceiptMismatch = `e.event_type='message.acknowledged' AND (r.acknowledged IS NOT 1 OR e.revision NOT IN (2,3) OR e.revision<>r.revision)`
+
 func inboxDefinition(sql string) string {
 	sql = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
 	// SQLite strips IF NOT EXISTS when storing CREATE statements and quotes
@@ -185,7 +187,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
   JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND m.origin_kind='controller'
   AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.seen' AND e.revision<>2)
-   OR (e.event_type='message.acknowledged' AND (r.acknowledged IS NOT 1 OR e.revision NOT IN (2,3) OR e.revision<>r.revision))))
+   OR (`+controllerAckReceiptMismatch+`)))
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   WHERE m.origin_kind='controller' AND e.event_type IN ('message.seen','message.acknowledged')
   GROUP BY e.project_id,e.resource_id,e.revision HAVING count(*)>1)
@@ -310,7 +312,7 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
  CASE WHEN length(CAST(resource_id AS BLOB))<=128 THEN resource_id ELSE '' END,
  CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at ELSE '' END,
  CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN julianday(created_at) IS NOT NULL ELSE 0 END
- FROM events WHERE event_type IN ('message.sent','message.seen','message.acknowledged','job.assigned','job.unassigned')`)
+ FROM events WHERE event_type IN ('message.sent','message.seen','message.acknowledged','job.assigned','job.unassigned','inbox.resync')`)
 	if err != nil {
 		return err
 	}
@@ -327,6 +329,17 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 		}
 		if err := strictjson.Validate([]byte(payload)); err != nil {
 			return err
+		}
+		if eventType == "inbox.resync" {
+			var marker struct {
+				Recipient string `json:"recipient_worker_id"`
+			}
+			// Unlike historical recipient-less audit rows, the only
+			// supported resync producer always names the selected worker.
+			if !revisionValid || !replayable || strictjson.Decode([]byte(payload), &marker) != nil ||
+				!validReplayActor(marker.Recipient) || marker.Recipient != resource {
+				return strictjson.ErrSyntax
+			}
 		}
 		if eventType == "job.assigned" || eventType == "job.unassigned" {
 			var assignment map[string]json.RawMessage

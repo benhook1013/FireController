@@ -46,7 +46,9 @@ func TestOutboxDiscoveryAndSelectedDeliveryKeepRecipientStateExplicit(t *testing
 		t.Fatalf("initial inbox read = HTTP %d, want %d", incoming.Code, http.StatusOK)
 	}
 	events := f.eventCount(f.a)
-	all := outbox(t, f, f.sender, "")
+	response := f.request(http.MethodGet, f.path(f.a, "outbox/"+f.sender), f.readonly, "", "", nil)
+	var all page
+	decode(t, response, http.StatusOK, &all)
 	if len(all.Items) != 3 || all.HasMore || all.Items[0].ID != first.ID || all.Items[1].ID != seen.ID || all.Items[2].ID != handled.ID || all.Items[0].Preview != strings.Repeat("é", 160) || !all.Items[0].PreviewTruncated {
 		t.Fatal("sender discovery lost original order or bounded preview", all)
 	}
@@ -55,8 +57,20 @@ func TestOutboxDiscoveryAndSelectedDeliveryKeepRecipientStateExplicit(t *testing
 			t.Fatal("outbox leaked full text or lost identities", item)
 		}
 	}
-	if all.Items[0].Seen || all.Items[0].Acknowledged || !all.Items[1].Seen || all.Items[1].Acknowledged || !all.Items[2].Seen || !all.Items[2].Acknowledged {
-		t.Fatal("sender view does not expose actual recipient state")
+	var flags struct {
+		Items []struct {
+			Seen         *bool `json:"seen"`
+			Acknowledged *bool `json:"acknowledged"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &flags); err != nil || len(flags.Items) != len(all.Items) {
+		t.Fatalf("read raw outbox receipt flags: %v", err)
+	}
+	for i, want := range [][2]bool{{false, false}, {true, false}, {true, true}} {
+		item := flags.Items[i]
+		if item.Seen == nil || item.Acknowledged == nil || *item.Seen != want[0] || *item.Acknowledged != want[1] {
+			t.Fatalf("outbox item %d lost explicit receipt flags", i)
+		}
 	}
 	unread := outbox(t, f, f.sender, "?unread=true")
 	pending := outbox(t, f, f.sender, "?unacknowledged=true&newest=true")
@@ -144,6 +158,50 @@ func TestOutboxContinuationIsBoundToSenderDirectionFiltersAndPrincipal(t *testin
 	}
 	decode(t, f.request(http.MethodGet, f.path(f.a, "outbox/"+f.sender)+"?cursor="+url.QueryEscape(oldest.Cursor), f.clientA, "", "", nil), http.StatusBadRequest, nil)
 	decode(t, f.request(http.MethodGet, f.path(f.b, "outbox/"+f.bSender)+"?cursor="+url.QueryEscape(oldest.Cursor), f.clientB, "", "", nil), http.StatusBadRequest, nil)
+	// Vary only the signed project, leaving the authenticated principal,
+	// sender filter, ordering and continuation unchanged.
+	request := httptest.NewRequest(http.MethodGet, f.path(f.a, "outbox/"+f.sender), nil)
+	request.SetPathValue("project_id", f.a)
+	request.Header.Set("Authorization", "Bearer "+f.readonly)
+	scope, err := f.store.Scope(request, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	filter := "outbox:" + f.sender + ":unread=false:unacknowledged=false"
+	after, err := f.store.ParseCursor(scope, filter, oldest.Cursor)
+	if err != nil || after == "" {
+		t.Fatalf("get exact signed continuation: %v", err)
+	}
+	scope.ProjectID = f.b
+	otherProject := f.store.Cursor(scope, filter, after)
+	decode(t, f.request(http.MethodGet, f.path(f.a, "outbox/"+f.sender)+"?cursor="+url.QueryEscape(otherProject), f.readonly, "", "", nil), http.StatusBadRequest, nil)
+}
+
+func TestNewPreparedMessageRequiresBrowserWorkerIDsWithoutRenamingLegacy(t *testing.T) {
+	f := setup(t)
+	item := preparedMessage(f)
+	item.SenderWorkerID, item.RecipientWorkerID = "sender_1", "receiver-2"
+	if got, err := inbox.NormalizeNewPreparedMessage(item); err != nil || got != item {
+		t.Fatalf("valid worker IDs changed: %+v %v", got, err)
+	}
+	for _, tc := range []struct {
+		name, sender, recipient string
+	}{
+		{"legacy sender", "_sender", item.RecipientWorkerID},
+		{"legacy recipient", item.SenderWorkerID, "_recipient"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy := item
+			legacy.SenderWorkerID, legacy.RecipientWorkerID = tc.sender, tc.recipient
+			if got, err := inbox.NormalizePreparedMessage(legacy); err != nil || got != legacy {
+				t.Fatalf("retained fact no longer normalizes exactly: %+v %v", got, err)
+			}
+			var fault *core.Error
+			if _, err := inbox.NormalizeNewPreparedMessage(legacy); !errors.As(err, &fault) || fault.Code != "validation_failed" {
+				t.Fatalf("new admission did not require explicit worker mapping: %v", err)
+			}
+		})
+	}
 }
 
 func TestOutgoingReadAuthorizationAdmissionAndMissingReceiptRefusal(t *testing.T) {

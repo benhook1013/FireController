@@ -84,13 +84,16 @@ func NormalizePreparedMessage(item PreparedMessage) (PreparedMessage, error) {
 	return item, nil
 }
 
-// NormalizeNewPreparedMessage applies the current wire offset bounds only to
-// newly admitted facts. Retained originals and exact replays keep their old
-// canonical bytes, including timestamp precision beyond nanoseconds.
+// NormalizeNewPreparedMessage applies the current browser identity and wire
+// offset bounds only to newly admitted facts. Retained originals and exact
+// replays keep their old canonical bytes, including sub-nanosecond precision.
 func NormalizeNewPreparedMessage(item PreparedMessage) (PreparedMessage, error) {
 	item, err := NormalizePreparedMessage(item)
 	if err != nil {
 		return PreparedMessage{}, err
+	}
+	if !browserConversationID.MatchString(item.SenderWorkerID) || !browserConversationID.MatchString(item.RecipientWorkerID) {
+		return PreparedMessage{}, core.Fail("validation_failed", "Prepared messages require browser-compatible worker IDs. Explicitly map any legacy sender or recipient before importing.", 400)
 	}
 	for _, stamp := range []string{item.CreatedAt, item.SeenAt, item.AcknowledgedAt} {
 		if stamp == "" {

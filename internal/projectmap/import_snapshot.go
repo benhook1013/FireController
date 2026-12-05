@@ -110,14 +110,7 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 			return unavailable()
 		}
 	}
-	// A destination entry is created for one source item, never rebound to a
-	// second identity. Check this once across the inventory, not per source.
-	var duplicate int
-	err = tx.QueryRowContext(ctx, `SELECT 1 FROM project_map_import_items GROUP BY project_id,entry_id HAVING count(*)>1 LIMIT 1`).Scan(&duplicate)
-	if err == nil {
-		return unavailable()
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err := validateImportBindingUniqueness(ctx, tx, seedProofs != nil && requireApprovalHistory); err != nil {
 		return err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT project_id,source_key FROM project_map_import_sources ORDER BY project_id,source_key`)
@@ -142,6 +135,31 @@ func validateImportInventory(ctx context.Context, tx importInventoryReader, seed
 	}
 	return rows.Err()
 }
+
+// A canonical identity table enforces uniqueness across source keys within
+// each project. Startup also checks every live binding against its exact
+// identity, so only that combination can replace a catalog-wide duplicate scan.
+func validateImportBindingUniqueness(ctx context.Context, tx importInventoryReader, startupWithBindingChecks bool) error {
+	if startupWithBindingChecks {
+		exact, err := mapSchemaDefinitionMatches(ctx, tx, "project_map_import_identities", "table", ImportIdentitySchemaSQL())
+		if err != nil {
+			return err
+		}
+		if exact {
+			return nil
+		}
+	}
+	var duplicate int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM project_map_import_items GROUP BY project_id,entry_id HAVING count(*)>1 LIMIT 1`).Scan(&duplicate)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err == nil {
+		return unavailable()
+	}
+	return err
+}
+
 func validateImportHistory(ctx context.Context, tx importInventoryReader, project, source string, requireIdentities, requireApprovals, requireMembership, requireApprovalHistory bool, seed *sql.Conn, seedMembership, requireSourceProofs bool, seedProofs *sql.Conn) error {
 	current, err := readImportRecord(ctx, tx, project, source, 0)
 	if err != nil {
