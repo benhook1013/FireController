@@ -338,8 +338,14 @@ func TestBrowserSwitchingLoginReportsReadOnlyWithoutWritableTarget(t *testing.T)
 	if old["allow_writes"] != false {
 		t.Fatal("grant promotion changed the ceiling of the original cookie")
 	}
-	fresh := require(t, browserRequest(f, "POST", route, token, "", body, "localhost"), http.StatusOK)
-	if fresh["allow_writes"] != true {
-		t.Fatal("explicitly approved new login did not use the promoted grant")
+	freshResponse := browserRequest(f, "POST", route, token, "", body, "localhost")
+	fresh := require(t, freshResponse, http.StatusOK)
+	freshCookies := freshResponse.Result().Cookies()
+	if fresh["allow_writes"] != true || len(freshCookies) != 1 {
+		t.Fatal("explicitly approved new login did not issue a writable session")
+	}
+	freshSession := require(t, browserRequest(f, "GET", route, "", id, "", "localhost", freshCookies[0]), http.StatusOK)
+	if freshSession["allow_writes"] != true {
+		t.Fatal("the issued cookie did not preserve the approved write ceiling")
 	}
 }
