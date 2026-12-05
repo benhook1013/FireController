@@ -655,35 +655,59 @@ func TestPolicyAdmissionRoundContextAndFinalGuards(t *testing.T) {
 	}
 }
 
-// An automatic Hosted request must not repeat a head whose earlier Hosted
-// review finished but could not be imported (FireMUD #3445 was re-queued 8 s
-// after such a failure). Only that exact head is held, until recovery.
-func TestHostedIncompleteHeadHoldsAutomaticRepeat(t *testing.T) {
+// A Hosted review that finished but could not be imported holds the PR's
+// Hosted lane on every head, for every request, until it is recovered or its
+// capture is released (FireMUD #3445 ran two more Hosted reviews on newer heads
+// while two such results were unread).
+func TestHostedUnreadImportHoldsTheLane(t *testing.T) {
 	f := newAttemptFixture(t)
 	f.configure(t, attemptProject, "test-capability", 0, false)
 	first := f.start(t, attemptProject, f.enqueue(t, attemptProject, "hosted-first", "hosted", 2, 1))
 	admissionSQL(t, f, `UPDATE review_execution_attempts SET state='failed' WHERE id=?`, first.ID)
 	admissionSQL(t, f, `UPDATE review_operations SET state='failed', reason=? WHERE id=?`, HostedFinishedIncompleteReason, first.OperationID)
-	var head string
-	if err := f.store.DB().QueryRow(`SELECT head_sha FROM review_operations WHERE id=?`, first.OperationID).Scan(&head); err != nil {
-		t.Fatal(err)
-	}
-	held := func(number int64, head, self string) bool {
+	held := func(number int64) bool {
 		t.Helper()
-		got, err := hostedIncompleteHeadExists(t.Context(), f.store.DB(), attemptProject, number, head, self)
+		got, err := hostedUnreadImportExists(t.Context(), f.store.DB(), attemptProject, number)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return got
 	}
-	if !held(2, head, "review_operation_other") {
-		t.Fatal("same-head repeat was not held")
+	if !held(2) {
+		t.Fatal("unread import did not hold its PR")
 	}
-	if held(2, strings.Repeat("9", 40), "review_operation_other") || held(3, head, "review_operation_other") || held(2, head, first.OperationID) {
-		t.Fatal("hold leaked to another head, PR or the failed operation itself")
+	if held(3) {
+		t.Fatal("hold leaked to another PR")
 	}
+	admissionSQL(t, f, `INSERT INTO review_hosted_observations(id,project_id,attempt_id,operation_id,position,capture_sha256,capture_bytes,body_json) VALUES(?,?,?,?,1,?,1,'{}')`, "review_hosted_observation_unread", attemptProject, first.ID, first.OperationID, strings.Repeat("a", 64))
+	if !held(2) {
+		t.Fatal("retained capture did not hold its PR")
+	}
+	admissionSQL(t, f, `INSERT INTO review_hosted_capture_releases(attempt_id,capture_sha256,released_at) VALUES(?,?,?)`, first.ID, strings.Repeat("a", 64), stamp())
+	if held(2) {
+		t.Fatal("released capture still holds its PR")
+	}
+	admissionSQL(t, f, `DELETE FROM review_hosted_capture_releases WHERE attempt_id=?`, first.ID)
 	admissionSQL(t, f, `UPDATE review_operations SET state='completed', reason='hosted_evidence_recovered' WHERE id=?`, first.OperationID)
-	if held(2, head, "review_operation_other") {
-		t.Fatal("recovered head is still held")
+	if held(2) {
+		t.Fatal("recovered import still holds its PR")
 	}
+}
+
+func TestHostedUnreadImportHoldsAdmissionOnANewerHead(t *testing.T) {
+	hostedAdmissionNoHTTP(t)
+	f := newAttemptFixture(t)
+	f.configure(t, attemptProject, "test-capability", 0, false)
+	old := attemptAnchor(attemptProject, 2)
+	old.CandidateSHA = strings.Repeat("9", 40)
+	failed := hostedAdmissionAttempt(t, f, "unread-old-head", "hosted", 1, old)
+	admissionSQL(t, f, `UPDATE review_execution_attempts SET state='failed' WHERE id=?`, failed.ID)
+	admissionSQL(t, f, `UPDATE review_operations SET state='failed', reason=? WHERE id=?`, HostedFinishedIncompleteReason, failed.OperationID)
+	admissionSQL(t, f, `DELETE FROM review_execution_reservations WHERE attempt_id=?`, failed.ID)
+	next := hostedAdmissionAttempt(t, f, "explicit-new-head", "hosted", 1, attemptAnchor(attemptProject, 2))
+	hostedAdmissionVerify(t, f, next, "review_held", hostedCaptureAttentionHold)
+	// Once the capture is released the review can no longer be read.
+	admissionSQL(t, f, `INSERT INTO review_hosted_observations(id,project_id,attempt_id,operation_id,position,capture_sha256,capture_bytes,body_json) VALUES(?,?,?,?,1,?,1,'{}')`, "review_hosted_observation_released", attemptProject, failed.ID, failed.OperationID, strings.Repeat("b", 64))
+	admissionSQL(t, f, `INSERT INTO review_hosted_capture_releases(attempt_id,capture_sha256,released_at) VALUES(?,?,?)`, failed.ID, strings.Repeat("b", 64), stamp())
+	hostedAdmissionVerify(t, f, next, "", "")
 }

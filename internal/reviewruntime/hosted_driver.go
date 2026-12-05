@@ -222,7 +222,7 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 		return preparation, err
 	}
 	// Hold before the allowance query: no provider comment for a duplicate.
-	if held, err := d.engine.HostedAutomaticRepeatHeld(ctx, current.Operation, plan.Pull.HeadSHA); err != nil {
+	if held, err := d.engine.HostedUnreadImportHeld(ctx, current.Operation); err != nil {
 		return preparation, reviewexec.PreparationFailureAt("execution_context", err)
 	} else if held {
 		return preparation, reviewHold("hosted_capture_needs_attention")

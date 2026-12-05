@@ -25,6 +25,7 @@ type ComparisonState struct {
 	Covered          bool
 	Pending          bool
 	ExternalPending  bool
+	CaptureAttention bool
 	RoundsConfigured bool
 	RoundsComplete   bool
 }
@@ -139,7 +140,10 @@ func channelProgress(ctx context.Context, tx *sql.Tx, project string, repository
 			return ComparisonState{}, err
 		}
 		result.ExternalPending = len(ids) > 0
-		result.Pending = result.Pending || result.ExternalPending
+		if result.CaptureAttention, err = hostedUnreadImportExists(ctx, tx, project, number); err != nil {
+			return ComparisonState{}, err
+		}
+		result.Pending = result.Pending || result.ExternalPending || result.CaptureAttention
 		if !result.Covered {
 			// A deliberately counted and fixed batch supplies earned channel
 			// coverage for its original repository, across later head movement.

@@ -220,6 +220,9 @@ func (e *Engine) verifyAction(ctx context.Context, tx *sql.Tx, project, attemptI
 	if state.ExternalPending {
 		return requireExternalHostedSettled(ctx, tx, project, operation.PullNumber, operation.Channel)
 	}
+	if state.CaptureAttention {
+		return sourceHold(hostedCaptureAttentionHold)
+	}
 	if state.Pending {
 		return core.Fail("review_evidence_pending", "Resolve retained native evidence in the selected channel before starting another review.", 409)
 	}
@@ -237,21 +240,6 @@ func (e *Engine) verifyAction(ctx context.Context, tx *sql.Tx, project, attemptI
 			}
 			if repeat {
 				return sourceHold("cli_partial_comparison_already_reviewed")
-			}
-		}
-	}
-	if operation.Channel == "hosted" {
-		selection, err := automaticOperationSelection(ctx, tx, operation)
-		if err != nil {
-			return err
-		}
-		if selection != "" {
-			unresolved, err := hostedIncompleteHeadExists(ctx, tx, project, operation.PullNumber, operation.HeadSHA, operation.ID)
-			if err != nil {
-				return err
-			}
-			if unresolved {
-				return sourceHold(hostedCaptureAttentionHold)
 			}
 		}
 	}

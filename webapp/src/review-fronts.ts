@@ -71,6 +71,10 @@ const frontHolds = new Map<string, ReviewChannelPosition>([
     { text: 'Manual results pending', description: 'Finish the captured manual review in Review history.' },
   ],
   [
+    'hosted_capture_needs_attention',
+    { text: 'Import pending', description: 'A finished Hosted review of this PR needs import recovery.' },
+  ],
+  [
     'review_evidence_pending',
     { text: 'Results pending', description: 'Check for captured results or decisions in Review history.' },
   ],

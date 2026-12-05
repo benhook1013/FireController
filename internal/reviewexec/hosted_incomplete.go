@@ -11,14 +11,27 @@ import (
 
 const HostedFinishedIncompleteReason = "hosted_finished_incomplete"
 
-// An automatic Hosted request never repeats a head whose earlier Hosted review
-// finished but could not be imported: that review already happened and needs
-// recovery or an explicit request, not a duplicate provider review.
+// A Hosted review that finished but could not be imported is an unread review
+// of this PR. While its capture is retained it holds the PR's Hosted lane on
+// every head, for automatic and explicit requests alike: the result needs
+// recovery and adjudication before another Hosted review starts. Only a
+// released capture (HostedCaptureRetention) ends the hold without recovery.
+// A legacy continuation receipt (minted before December 2026) hands its root to
+// that one child; the root holds again once the child finishes.
 const hostedCaptureAttentionHold = "hosted_capture_needs_attention"
 
-func hostedIncompleteHeadExists(ctx context.Context, q EvidenceQuery, project string, number int64, head, self string) (bool, error) {
+const hostedUnreadImportSQL = `SELECT EXISTS(SELECT 1 FROM review_operations o
+ WHERE o.project_id=? AND o.pull_number=? AND o.channel='hosted' AND o.state='failed' AND o.reason=?
+ AND NOT EXISTS(SELECT 1 FROM review_hosted_continuations c WHERE c.root_operation=o.id
+  AND NOT EXISTS(SELECT 1 FROM review_operations child WHERE child.id=c.child_operation AND child.state IN ('completed','failed','cancelled')))
+ AND NOT EXISTS(SELECT 1 FROM review_hosted_observations h
+  JOIN review_hosted_capture_releases r ON r.attempt_id=h.attempt_id AND r.capture_sha256=h.capture_sha256
+  WHERE h.attempt_id=o.attempt_id
+  AND h.position=(SELECT max(l.position) FROM review_hosted_observations l WHERE l.attempt_id=o.attempt_id)))`
+
+func hostedUnreadImportExists(ctx context.Context, q EvidenceQuery, project string, number int64) (bool, error) {
 	var exists bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND pull_number=? AND channel='hosted' AND head_sha=? AND state='failed' AND reason=? AND id!=?)`, project, number, head, HostedFinishedIncompleteReason, self).Scan(&exists)
+	err := q.QueryRowContext(ctx, hostedUnreadImportSQL, project, number, HostedFinishedIncompleteReason).Scan(&exists)
 	return exists, err
 }
 
@@ -117,17 +130,13 @@ func (e *Engine) ReleaseFinishedHosted(ctx context.Context, project, attemptID s
 	})
 }
 
-// HostedAutomaticRepeatHeld reports, before any provider comment is posted,
-// whether an automatic Hosted request targets a head whose earlier Hosted
-// review could not be imported. Explicit requests are never held.
-func (e *Engine) HostedAutomaticRepeatHeld(ctx context.Context, o Operation, head string) (bool, error) {
+// HostedUnreadImportHeld reports, before any provider comment is posted,
+// whether this PR has a finished Hosted review that could not be imported.
+func (e *Engine) HostedUnreadImportHeld(ctx context.Context, o Operation) (bool, error) {
 	held := false
 	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		selection, err := automaticOperationSelection(ctx, tx, o)
-		if err != nil || selection == "" {
-			return err
-		}
-		held, err = hostedIncompleteHeadExists(ctx, tx, o.ProjectID, o.PullNumber, head, o.ID)
+		var err error
+		held, err = hostedUnreadImportExists(ctx, tx, o.ProjectID, o.PullNumber)
 		return err
 	})
 	return held, err

@@ -84,6 +84,9 @@ func (e *Engine) evaluateFrontPlanWithObligations(ctx context.Context, q *sql.Tx
 	if state.ExternalPending {
 		return evaluatedFront{state: "held", reason: "external_hosted_pending", plan: plan}, nil
 	}
+	if state.CaptureAttention {
+		return evaluatedFront{state: "held", reason: hostedCaptureAttentionHold, plan: plan}, nil
+	}
 	if state.Pending {
 		return evaluatedFront{state: "held", reason: "review_evidence_pending", plan: plan}, nil
 	}
