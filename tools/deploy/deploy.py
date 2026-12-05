@@ -272,29 +272,38 @@ def refresh_wake_helper(source, settings=None):
 
 
 RESTORE_PROOF = ("restore_proof.py", "firecontroller-restore-proof.service", "firecontroller-restore-proof.timer")
+HEARTBEAT = ("heartbeat.py", "firecontroller-heartbeat.service", "firecontroller-heartbeat.timer")
 
 
 def install_restore_proof(git, source, tmp, ssh, host, remote, data_root=DATA_ROOT):
-    """Install the weekly restore-proof host unit from the deployed source."""
+    """Install the weekly restore-proof and the heartbeat host units from the deployed source.
+
+    The heartbeat timer runs every five minutes but its service is skipped
+    until the owner-private ping URL file exists on the host.
+    """
     local = tmp / "restore-proof"
     local.mkdir()
-    for filename in RESTORE_PROOF:
+    sources = [("tools/restore-proof/", f) for f in RESTORE_PROOF] + [("tools/heartbeat/", f) for f in HEARTBEAT]
+    for directory, filename in sources:
         with (local / filename).open("wb") as stream:
-            run(git + ["show", source + ":tools/restore-proof/" + filename], stdout=stream)
+            run(git + ["show", source + ":" + directory + filename], stdout=stream)
         if data_root != DATA_ROOT and filename.endswith(".service"):
             # The unit names its paths literally; move them to this host's data root.
             unit = local / filename
             unit.write_text(unit.read_text().replace(DATA_ROOT, data_root))
-    run(["scp", "-q", "-o", "BatchMode=yes"] + [str(local / f) for f in RESTORE_PROOF] + [host + ":" + remote + "/"])
-    staged = [shlex.quote(remote + "/" + f) for f in RESTORE_PROOF]
+    names = [f for _, f in sources]
+    run(["scp", "-q", "-o", "BatchMode=yes"] + [str(local / f) for f in names] + [host + ":" + remote + "/"])
+    staged = {f: shlex.quote(remote + "/" + f) for f in names}
+    tools = shlex.quote(data_root + "/operator-health-tools")
     run(ssh + [" && ".join([
-        "install -d -m 0700 " + shlex.quote(data_root + "/restore-proof-work") + " " + shlex.quote(data_root + "/operator-health-tools"),
-        "install -m 0700 " + staged[0] + " " + shlex.quote(data_root + "/operator-health-tools/restore_proof.py"),
-        "install -m 0644 " + staged[1] + " " + staged[2] + " /etc/systemd/system/",
+        "install -d -m 0700 " + shlex.quote(data_root + "/restore-proof-work") + " " + tools + " " + shlex.quote(data_root + "/operator-heartbeat"),
+        "install -m 0700 " + staged[RESTORE_PROOF[0]] + " " + shlex.quote(data_root + "/operator-health-tools/restore_proof.py"),
+        "install -m 0700 " + staged[HEARTBEAT[0]] + " " + shlex.quote(data_root + "/operator-health-tools/heartbeat.py"),
+        "install -m 0644 " + " ".join(staged[f] for f in RESTORE_PROOF[1:] + HEARTBEAT[1:]) + " /etc/systemd/system/",
         "systemctl daemon-reload",
-        "systemctl enable --now firecontroller-restore-proof.timer",
+        "systemctl enable --now firecontroller-restore-proof.timer firecontroller-heartbeat.timer",
     ])])
-    print("restore-proof unit installed", flush=True)
+    print("restore-proof and heartbeat units installed", flush=True)
 
 
 

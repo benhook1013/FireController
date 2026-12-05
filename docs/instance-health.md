@@ -40,7 +40,11 @@ The issue list answers `visible: false` with no issues (not 403) to a caller wit
 
 ## Restore proof
 
-A weekly host timer (`tools/restore-proof/`, installed by every `tools/deploy/deploy.py` run) fetches the newest offsite bundle with `fcd backup-fetch`, runs `fcd backup-inspect`, restores it inactive into a scratch directory with `fcd restore`, runs SQLite `integrity_check` and `foreign_key_check` and a few representative reads (jobs, grants, a review), then deletes the scratch copy. It writes a redacted mirror (`version`, `instance_id`, `observed_at`, `state`, `last_success_at`, `last_attempt_at`, `reason`, `bundle_bytes`) that the daemon reads through `--restore-proof-health-file`, the same pattern as offsite health mirrors. It runs at `Nice=19`, idle I/O priority, with memory and CPU caps.
+A weekly host timer (`tools/restore-proof/`, installed by every `tools/deploy/deploy.py` run) fetches the newest offsite bundle with `fcd backup-fetch`, runs `fcd backup-inspect`, restores it inactive into a scratch directory with `fcd restore`, runs SQLite `integrity_check` and `foreign_key_check` and a few representative reads (jobs, grants, a review), then deletes the scratch copy. It writes a redacted mirror (`version`, `instance_id`, `observed_at`, `state`, `last_success_at`, `last_attempt_at`, `reason`, `bundle_bytes`) that the daemon reads through `--restore-proof-health-file`, the same pattern as offsite health mirrors. It runs as a host unit outside the controller container's CPU and memory limits, at `Nice=19`, idle I/O priority, with its own memory and CPU caps.
+
+## Heartbeats
+
+Instance health cannot report its own death, so a host timer (`tools/heartbeat/`, installed by every `tools/deploy/deploy.py` run) also sends dead-man pings to an external monitor such as healthchecks.io every five minutes. The reachability check pings when the public `/readyz` answers 200 and sends the `/fail` ping otherwise. The backup check pings when every offsite health mirror is fresh and each destination's newest upload is within its own maximum age, and sends `/fail` with the stale destinations otherwise. When the host or its network is down no ping arrives and the monitor alerts after its grace time. The monitor owns the alert channel (for example the same ntfy topic). The two ping URLs live in the owner-private host file `operator-heartbeat/heartbeats.json` (`reachability_ping_url`, `backup_ping_url`); until it exists the service is skipped. The script makes no model or provider calls and never prints the URLs.
 
 ## Limits
 
