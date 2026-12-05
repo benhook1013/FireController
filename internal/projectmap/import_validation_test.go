@@ -190,13 +190,21 @@ func TestMapImportHashBindsWorkerPrincipalAndDestination(t *testing.T) {
 	r.Header.Set("X-FC-Browser-Session", strings.Repeat("a", 32))
 	r.Header.Set("X-FC-Instance", f.store.InstanceID())
 	r.Header.Set("X-FC-Worker", f.worker)
-	r.Header.Set("Origin", "http://localhost")
+	r.Header.Set("Origin", "http://"+r.Host)
 	for _, c := range w.Result().Cookies() {
 		r.AddCookie(c)
 	}
 	out := httptest.NewRecorder()
 	f.mux.ServeHTTP(out, r)
 	expect(t, out, http.StatusForbidden)
+	var failure struct {
+		Error core.Error `json:"error"`
+	}
+	decode(t, out, &failure)
+	if failure.Error.Code != "forbidden" || failure.Error.Message != "The browser session does not permit this operation." {
+		t.Fatalf("unexpected refusal boundary: %+v", failure.Error)
+	}
+
 }
 func TestMapImportHTTPPreviewHashBindsInstanceAlone(t *testing.T) {
 	f := setup(t)
@@ -670,6 +678,40 @@ func TestMapImportSnapshotRequiresActorOnlyForWrittenRevisions(t *testing.T) {
 		}
 		if _, err := f.store.DB().Exec(`UPDATE project_map_entry_history SET actor_id=? WHERE entry_id=? AND revision=?`, original, id, revision); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestMapImportLiveReadsAndPlanningRequireCurrentSourceProof(t *testing.T) {
+	f := setup(t)
+	first := f.previewImport(importDocument())
+	f.applyImport(first, "source-proof-original")
+	next := first.Document
+	next.Source.Snapshot = "snapshot-two"
+	prepared := f.previewImport(next)
+	path := f.importPath() + "s/" + first.Document.Source.Key
+	expect(t, f.call("GET", path, f.admin, "", nil), http.StatusOK)
+	if _, err := f.store.DB().ExecContext(t.Context(), `DELETE FROM project_map_import_source_proofs WHERE project_id=? AND source_key=? AND revision=1`, f.project, first.Document.Source.Key); err != nil {
+		t.Fatal(err)
+	}
+	before := f.importState()
+	for _, tc := range []struct {
+		method, path, key string
+		body              any
+	}{
+		{"GET", path, "", nil},
+		{"GET", path + "/history/1", "", nil},
+		{"POST", f.importPath() + "/preview", "", prepared.Document},
+		{"POST", f.importPath(), "source-proof-missing", projectmap.ImportApplyRequest{Document: prepared.Document, PreviewSHA256: prepared.PreviewSHA256}},
+	} {
+		w := f.call(tc.method, tc.path, f.admin, tc.key, tc.body)
+		expect(t, w, http.StatusServiceUnavailable)
+		var failure struct {
+			Error core.Error `json:"error"`
+		}
+		decode(t, w, &failure)
+		if failure.Error.Code != "storage_unavailable" || !reflect.DeepEqual(before, f.importState()) {
+			t.Fatalf("missing proof did not fail safely without writes: %s %s", tc.method, tc.path)
 		}
 	}
 }
