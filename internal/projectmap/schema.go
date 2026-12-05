@@ -111,6 +111,9 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		// v8 installed this index, and v9 does not rebuild it. Prove its
 		// retained layout before applying any further DDL or version stamp.
 		if version >= 8 {
+			if err := requireSectionTable(ctx, c); err != nil {
+				return err
+			}
 			if err := requireCurrentEditorialIndex(ctx, c); err != nil {
 				return err
 			}
@@ -163,6 +166,17 @@ func mapSchemaDefinitionMatches(ctx context.Context, q mapSchemaReader, name, ki
 		return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(sql), ";")), " ")
 	}
 	return ddl.Valid && normalize(ddl.String) == normalize(expected), nil
+}
+
+func requireSectionTable(ctx context.Context, q mapSchemaReader) error {
+	ok, err := mapSchemaDefinitionMatches(ctx, q, "project_map_entries", "table", mapEntriesSectionDDL())
+	if err != nil {
+		return core.NormalizeStorageError(err)
+	}
+	if !ok {
+		return core.Fail("schema_invalid", "The required project-map section table is missing or incompatible.", 500)
+	}
+	return nil
 }
 
 func requireCurrentEditorialIndex(ctx context.Context, q mapSchemaReader) error {

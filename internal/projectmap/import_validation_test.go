@@ -1120,6 +1120,24 @@ func TestReturningImportRequiresExactCanonicalApprovals(t *testing.T) {
 	}
 }
 
+func TestMapV9MigrationSeedsProofForRetainedImport(t *testing.T) {
+	f := setup(t)
+	first := f.previewImport(importDocument())
+	f.applyImport(first, "retained-proof-v8")
+	db := f.store.DB()
+	if _, err := db.ExecContext(t.Context(), `DROP TABLE project_map_import_source_proofs; UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	path := f.importPath() + "s/" + first.Document.Source.Key + "/history/1"
+	expect(t, f.call("GET", path, f.admin, "", nil), http.StatusOK)
+	if err := f.validate(); err != nil {
+		t.Fatal("upgraded snapshot lacks its retained source proof", err)
+	}
+}
+
 func TestMapV9MigrationRefusesMissingCanonicalIndexBeforeStamp(t *testing.T) {
 	f := setup(t)
 	db := f.store.DB()

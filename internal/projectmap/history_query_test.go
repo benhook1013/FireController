@@ -211,6 +211,45 @@ func TestEditorialPageUsesPositionIndexWithoutSortingBodies(t *testing.T) {
 	}
 }
 
+func TestProjectMapStartupRejectsPreSectionTableWithCanonicalIndex(t *testing.T) {
+	for _, version := range []string{"8", "9"} {
+		t.Run(version, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			store, err := core.Open(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			if err := jobs.EnsureSchema(t.Context(), store); err != nil {
+				t.Fatal(err)
+			}
+			if err := EnsureSchema(t.Context(), store); err != nil {
+				t.Fatal(err)
+			}
+			db := store.DB()
+			if _, err := db.ExecContext(t.Context(), `DROP TABLE project_map_entries;`+mapEntriesVersionOneDDL+editorialIndexDDL); err != nil {
+				t.Fatal(err)
+			}
+			if version == "8" {
+				if _, err := db.ExecContext(t.Context(), `DROP TABLE project_map_import_source_proofs; UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var failure *core.Error
+			if err := EnsureSchema(t.Context(), store); !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+				t.Fatalf("v%s startup accepted the pre-section CHECK: %v", version, err)
+			}
+			var stamp string
+			if err := db.QueryRowContext(t.Context(), `SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&stamp); err != nil || stamp != version {
+				t.Fatalf("failed startup changed v%s stamp to %q: %v", version, stamp, err)
+			}
+		})
+	}
+}
+
 func TestEditorialPageSQLProjectionBoundsBodiesBeforeDecoding(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
