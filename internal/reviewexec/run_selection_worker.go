@@ -1199,7 +1199,7 @@ func nextFairSelection(ctx context.Context, tx *sql.Tx) *sql.Row {
  SELECT s.project_id,s.id,`+selectionClaimRevision+` FROM eligible s CROSS JOIN manual
  ORDER BY CASE WHEN manual.waiting THEN 0 ELSE EXISTS(SELECT 1 FROM review_selections a WHERE a.project_id=s.project_id AND a.state='selecting') END,
  CASE WHEN manual.waiting THEN 0 ELSE julianday(s.updated_at) END,
- CASE WHEN manual.waiting THEN '' ELSE s.updated_at END,
+ CASE WHEN manual.waiting THEN '' ELSE `+subMillisecondOrderSQL("s.updated_at")+` END,
  s.created_at,s.id LIMIT 1`, requestGlobalCapacity, requestProjectCapacity)
 }
 

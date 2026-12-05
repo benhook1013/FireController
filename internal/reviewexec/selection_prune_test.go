@@ -1,6 +1,7 @@
 package reviewexec
 
 import (
+	"database/sql"
 	"strings"
 	"testing"
 	"time"
@@ -86,5 +87,28 @@ func TestPruneSourceRefreshesKeepsLatestCompletedOfClosedPR(t *testing.T) {
 	}
 	if latest := refreshRead(t, f, second.ID); latest.State != "completed" || attemptCount(t, f.store, `SELECT count(*) FROM review_source_refreshes WHERE id=?`, first.ID) != 0 {
 		t.Fatal("latest refresh lost or superseded kept", latest)
+	}
+}
+
+// Two selections in the same millisecond tie under julianday; the newer one
+// by its full stored time must be the one kept.
+func TestNewestChannelSelectionsOrdersWithinOneMillisecond(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE review_selections(project_id TEXT,channel TEXT,id TEXT,created_at TEXT);
+INSERT INTO review_selections VALUES('p','cli','z-earlier','2026-12-05T13:00:00.1231Z'),('p','cli','a-later','2026-12-05T13:00:00.1235Z')`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	got, err := newestChannelSelections(t.Context(), tx)
+	if err != nil || got != `["a-later"]` {
+		t.Fatal("same-millisecond selections chose the wrong newest", got, err)
 	}
 }

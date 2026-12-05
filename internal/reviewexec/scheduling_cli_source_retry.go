@@ -160,7 +160,7 @@ func legacyCLISourceRecovered(ctx context.Context, tx *sql.Tx, o Operation, f fr
 	var id string
 	err := tx.QueryRowContext(ctx, `SELECT id FROM review_source_refreshes WHERE project_id=? AND repository_id=?
 		AND pull_number=? AND head_sha=? AND configuration_revision=? AND capability_fingerprint=?
-		AND state='completed' AND julianday(updated_at)>=julianday(?) ORDER BY julianday(updated_at) DESC LIMIT 1`,
+		AND state='completed' AND julianday(updated_at)>=julianday(?) ORDER BY julianday(updated_at) DESC,`+subMillisecondOrderSQL("updated_at")+` DESC,id LIMIT 1`,
 		o.ProjectID, f.repository, o.PullNumber, o.HeadSHA, f.configuration, o.CapabilityFingerprint, o.UpdatedAt).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

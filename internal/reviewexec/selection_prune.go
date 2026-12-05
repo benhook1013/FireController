@@ -135,7 +135,7 @@ func PruneHeldSelections(ctx context.Context, store *core.Store, cutoff time.Tim
 // newestChannelSelections returns, as a JSON array, the newest selection of
 // every project and channel.
 func newestChannelSelections(ctx context.Context, tx *sql.Tx) (string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT (SELECT n.id FROM review_selections n WHERE n.project_id=k.project_id AND n.channel=k.channel ORDER BY julianday(n.created_at) DESC,n.id DESC LIMIT 1) FROM (SELECT DISTINCT project_id,channel FROM review_selections) k`)
+	rows, err := tx.QueryContext(ctx, `SELECT (SELECT n.id FROM review_selections n WHERE n.project_id=k.project_id AND n.channel=k.channel ORDER BY julianday(n.created_at) DESC,`+subMillisecondOrderSQL("n.created_at")+` DESC,n.id DESC LIMIT 1) FROM (SELECT DISTINCT project_id,channel FROM review_selections) k`)
 	if err != nil {
 		return "", err
 	}
