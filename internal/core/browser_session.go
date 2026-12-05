@@ -305,14 +305,6 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 	if !browserProjectGrantsValid(claims) {
 		return Scope{}, browserSessionClaims{}, bad
 	}
-	var principal string
-	err := s.db.QueryRowContext(r.Context(), `SELECT principal_id FROM credentials WHERE token_sha256=? AND revoked=0 AND NOT EXISTS (SELECT 1 FROM connector_credentials WHERE credential_id=credentials.id)`, claims.CredentialHash).Scan(&principal)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Scope{}, browserSessionClaims{}, bad
-	}
-	if err != nil {
-		return Scope{}, browserSessionClaims{}, storageError(err)
-	}
 	worker := r.Header.Get("X-FC-Worker")
 	if len(r.Header.Values("X-FC-Worker")) > 1 || len(worker) > 128 {
 		return Scope{}, browserSessionClaims{}, Fail("validation_failed", "Select at most one valid worker identity.", 400)
@@ -322,6 +314,14 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 	}
 	if err := s.checkExpectedInstance(r); err != nil {
 		return Scope{}, browserSessionClaims{}, err
+	}
+	var principal string
+	err := s.db.QueryRowContext(r.Context(), `SELECT principal_id FROM credentials WHERE token_sha256=? AND revoked=0 AND NOT EXISTS (SELECT 1 FROM connector_credentials WHERE credential_id=credentials.id)`, claims.CredentialHash).Scan(&principal)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Scope{}, browserSessionClaims{}, bad
+	}
+	if err != nil {
+		return Scope{}, browserSessionClaims{}, storageError(err)
 	}
 	projectReference := r.PathValue("project_id")
 	project := projectReference

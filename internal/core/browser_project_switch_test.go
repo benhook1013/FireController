@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -434,6 +435,43 @@ func TestBrowserProjectSwitchPrunesSignedExpiredCookieStillInHeader(t *testing.T
 	if err != nil || len(pruned) != 1 || pruned[0].Name != stale.Name || pruned[0].MaxAge >= 0 || !pruned[0].Expires.Before(time.Now()) {
 		t.Fatalf("switch must expire only the verified stale cookie, got %v: %v", pruned, err)
 	}
+}
+
+func TestBrowserProjectSwitchPrunesVerifiedEnvelopeAfterCodecAgeLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := browserSwitchFixture(t)
+		_, stale := browserSwitchLogin(t, s, "project", strings.Repeat("c", 32), true)
+		time.Sleep(browserSessionLifetime + 2*time.Second)
+		var expired browserSessionClaims
+		if err := s.browserSessionCodec().Decode(stale.Name, stale.Value, &expired); err == nil {
+			t.Fatal("fixture did not exceed the envelope age limit")
+		}
+		id := strings.Repeat("a", 32)
+		_, source := browserSwitchLogin(t, s, "project", id, true)
+		r := browserSwitchRequest(s, "project", id, source)
+		r.AddCookie(stale)
+		_, next, err := s.SwitchBrowserSession(r, "manage", strings.Repeat("b", 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pruned, err := s.PruneBrowserSwitchSessions(r, next)
+		if err != nil || len(pruned) != 1 || pruned[0].Name != stale.Name || pruned[0].MaxAge >= 0 || !pruned[0].Expires.Before(time.Now()) {
+			t.Fatalf("expected only the verified age-expired cookie to be cleared: %v, %v", pruned, err)
+		}
+	})
+}
+
+func TestBrowserScopeReportsInstanceMismatchBeforeCredentialRead(t *testing.T) {
+	s := browserSwitchFixture(t)
+	id := strings.Repeat("a", 32)
+	_, cookie := browserSwitchLogin(t, s, "project", id, true)
+	req := browserSwitchRequest(s, "project", id, cookie)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req = req.WithContext(ctx)
+	req.Header.Set("X-FC-Instance", "instance_other")
+	_, _, err := s.browserScope(req)
+	browserCoreCode(t, err, "instance_mismatch")
 }
 
 func TestBrowserProjectSwitchRejectsMalformedFrozenGrantsAndConnector(t *testing.T) {

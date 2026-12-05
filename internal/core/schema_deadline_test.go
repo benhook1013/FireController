@@ -81,6 +81,8 @@ func testSchemaMigrationAdmissionOutlivesOrdinaryWriteBudget(t *testing.T) {
 		t.Fatal("an ordinary callback ran without admission")
 	default:
 	}
+	time.Sleep(time.Millisecond) // step beyond the ordinary admission boundary
+	synctest.Wait()
 	select {
 	case err := <-migration:
 		t.Fatalf("startup migration exhausted the ordinary write budget: %v", err)
