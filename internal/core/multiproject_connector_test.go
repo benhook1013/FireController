@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -572,7 +573,8 @@ func TestMultiProjectConnectorV4MigrationPreservesHistoryAndCanonicalSchema(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = old.Mutate(t.Context(), scope, Mutation{Operation: "fixture.save", Target: "v4-history", Key: "v4-history"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+	mutation := Mutation{Operation: "fixture.save", Target: "v4-history", Key: "v4-history"}
+	original, err := old.Mutate(t.Context(), scope, mutation, func(ctx context.Context, tx *sql.Tx) (any, error) {
 		return struct{}{}, AppendEvent(ctx, tx, scope, "fixture.saved", "v4-history", 1, struct{}{})
 	})
 	if err != nil {
@@ -609,6 +611,17 @@ func TestMultiProjectConnectorV4MigrationPreservesHistoryAndCanonicalSchema(t *t
 		if !reflect.DeepEqual(receiptRows(t, s.DB(), query), before[i]) {
 			t.Fatalf("migration changed retained history or unrelated schema: %s", query)
 		}
+	}
+	scope, err = s.Scope(multiConnectorRequest(s, "project-00", "worker"), "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := s.Mutate(t.Context(), scope, mutation, func(context.Context, *sql.Tx) (any, error) {
+		t.Fatal("receipt replay executed the mutation again")
+		return nil, nil
+	})
+	if err != nil || !bytes.Equal(replayed, original) {
+		t.Fatalf("retained receipt replay returned %s, want %s: %v", replayed, original, err)
 	}
 	if got := receiptRows(t, s.DB(), `PRAGMA user_version`); !reflect.DeepEqual(got, [][]string{{"6"}}) {
 		t.Fatal("v4 migration did not advance to the current base version", got)

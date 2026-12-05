@@ -100,8 +100,8 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	if _, err = tx.ExecContext(ctx, "INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key, fingerprint, string(encoded), ReceiptTimestamp(time.Now())); err != nil {
 		return nil, normalize(err)
 	}
-	// Receipt storage can return before cancellation is delivered. Do not
-	// start commit once the transaction's absolute budget has expired.
+	// Receipt storage can return before cancellation is delivered. Reject
+	// a deadline already expired at this final pre-commit time sample.
 	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
 		return nil, normalize(err)
 	}
