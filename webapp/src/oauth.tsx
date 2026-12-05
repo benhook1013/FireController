@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import flameEmber from './flame-ember.svg?no-inline';
 import './oauth.css';
+import { RelativeTime } from './relative-time';
 
 // These pages use only the browser-wide sign-in cookie: no tab selector, no
 // credential and no project binding. The service rechecks management access.
@@ -354,7 +355,7 @@ function AppProjectWorkers({
   const [all, setAll] = useState(project.all_workers);
   const [chosen, setChosen] = useState(project.worker_ids);
   const [busy, setBusy] = useState(false);
-  const names = project.all_workers ? 'all workers, including new ones' : [...project.worker_names].sort().join(', ');
+  const names = project.all_workers ? 'All workers, including new ones' : [...project.worker_names].sort().join(', ');
   async function save() {
     setBusy(true);
     try {
@@ -371,42 +372,52 @@ function AppProjectWorkers({
     }
   }
   return (
-    <li>
-      {project.name} as {names} · {project.access === 'write' ? 'read and write' : 'read only'}{' '}
-      {project.available_workers && !editing && (
-        <button type="button" className="link-button" onClick={() => setEditing(true)}>
-          Change workers
-        </button>
-      )}
+    <>
+      <tr>
+        <th scope="row">{project.name}</th>
+        <td data-label="Acts as">{names}</td>
+        <td data-label="Access">{project.access === 'write' ? 'Read and write' : 'Read only'}</td>
+        <td>
+          {project.available_workers && !editing && (
+            <button type="button" className="link-button" onClick={() => setEditing(true)}>
+              Change workers
+            </button>
+          )}
+        </td>
+      </tr>
       {editing && project.available_workers && (
-        <div className="oauth-app-edit">
-          <WorkerPicker
-            workers={project.available_workers}
-            all={all}
-            chosen={chosen}
-            disabled={busy}
-            onChange={(nextAll, nextWorkers) => {
-              setAll(nextAll);
-              setChosen(nextWorkers);
-            }}
-          />
-          <button type="button" disabled={busy || (!all && chosen.length === 0)} onClick={() => void save()}>
-            {busy ? 'Saving…' : 'Save'}
-          </button>{' '}
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => {
-              setEditing(false);
-              setAll(project.all_workers);
-              setChosen(project.worker_ids);
-            }}
-          >
-            Cancel
-          </button>
-        </div>
+        <tr className="oauth-grant-edit">
+          <td colSpan={4}>
+            <div className="oauth-app-edit">
+              <WorkerPicker
+                workers={project.available_workers}
+                all={all}
+                chosen={chosen}
+                disabled={busy}
+                onChange={(nextAll, nextWorkers) => {
+                  setAll(nextAll);
+                  setChosen(nextWorkers);
+                }}
+              />
+              <button type="button" disabled={busy || (!all && chosen.length === 0)} onClick={() => void save()}>
+                {busy ? 'Saving…' : 'Save'}
+              </button>{' '}
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setEditing(false);
+                  setAll(project.all_workers);
+                  setChosen(project.worker_ids);
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </td>
+        </tr>
       )}
-    </li>
+    </>
   );
 }
 
@@ -458,9 +469,30 @@ export function ConnectedApps() {
           <ul className="oauth-app-list">
             {apps.map((app) => (
               <li key={app.id}>
-                <div>
-                  <strong>{app.client_name}</strong> <small className="muted">returns to {app.redirect_host}</small>
-                  <ul>
+                <div className="oauth-app-head">
+                  <span>
+                    <strong>{app.client_name}</strong> <small className="muted">returns to {app.redirect_host}</small>
+                  </span>
+                  {app.can_disconnect ? (
+                    <button type="button" disabled={busy !== ''} onClick={() => void disconnect(app)}>
+                      {busy === app.id ? 'Disconnecting…' : 'Disconnect'}
+                    </button>
+                  ) : (
+                    <small className="muted">Covers a project you do not manage</small>
+                  )}
+                </div>
+                <table className="oauth-grant-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Project</th>
+                      <th scope="col">Acts as</th>
+                      <th scope="col">Access</th>
+                      <th scope="col">
+                        <span className="visually-hidden">Actions</span>
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
                     {app.projects.map((project) => (
                       <AppProjectWorkers
                         key={project.project_id}
@@ -470,18 +502,16 @@ export function ConnectedApps() {
                         onFailure={setFailure}
                       />
                     ))}
-                  </ul>
-                  <small className="muted">
-                    Approved {when(app.created_at)} · last refreshed {when(app.last_used_at)}
+                  </tbody>
+                </table>
+                <p className="oauth-app-times">
+                  <small className="muted" title={when(app.created_at)}>
+                    Approved <RelativeTime value={app.created_at} />
                   </small>
-                </div>
-                {app.can_disconnect ? (
-                  <button type="button" disabled={busy !== ''} onClick={() => void disconnect(app)}>
-                    {busy === app.id ? 'Disconnecting…' : 'Disconnect'}
-                  </button>
-                ) : (
-                  <small className="muted">Covers a project you do not manage</small>
-                )}
+                  <small className="muted" title={when(app.last_used_at)}>
+                    Last refreshed <RelativeTime value={app.last_used_at} />
+                  </small>
+                </p>
               </li>
             ))}
           </ul>
