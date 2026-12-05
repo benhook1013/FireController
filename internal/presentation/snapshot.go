@@ -9,6 +9,19 @@ import (
 // ValidateSnapshot checks all retained presentation bindings in the caller's
 // read transaction. It performs no migrations and makes no wall-clock claims.
 func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
+	var schema string
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:project_presentation'`).Scan(&schema); err != nil {
+		return err
+	}
+	if schema != "1" && schema != "2" {
+		return unavailable()
+	}
+	if schema == "2" {
+		var ddl string
+		if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='workers_project_display_name' AND tbl_name='workers'`).Scan(&ddl); err != nil || ddl != WorkerDisplayNameIndexSQL {
+			return unavailable()
+		}
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT project_id FROM project_presentations ORDER BY project_id`)
 	if err != nil {
 		return err
@@ -71,6 +84,12 @@ func validateHistory(ctx context.Context, tx *sql.Tx, current State) error {
 		}
 		if count == current.Revision || rev != count+1 || s.Revision != rev || s.ProjectID != current.ProjectID || !validID(actor) || at != s.UpdatedAt || rev > 1 && equalConfig(previous.Config(), s.Config()) {
 			return unavailable()
+		}
+		// The final revision is compared exactly with current below. Validate
+		// every retained order against project membership, including retired
+		// worker identities; retirement does not delete those members.
+		if err := validateWorkerOrder(ctx, tx, current.ProjectID, s.WorkerOrder); err != nil {
+			return err
 		}
 		previous = s
 		count = rev
