@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -57,8 +58,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		}
 	}
 	if version >= 5 {
-		var ddl string
-		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_conversation_roots' AND tbl_name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(rootCountIndexSQL) {
+		if err := validateRootCountIndex(ctx, q); err != nil {
 			return invalid()
 		}
 	}
@@ -81,6 +81,9 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		return invalid()
 	}
 	if err := validateRetainedConversationIDs(ctx, q); err != nil {
+		return invalid()
+	}
+	if err := validateRetainedAssignmentHistory(ctx, q); err != nil {
 		return invalid()
 	}
 	origin := "'worker'"
@@ -110,9 +113,9 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
     OR (e.event_type='message.sent' AND (json_type(e.payload_json,'$.sender_worker_id') IS NOT 'text' OR json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id))
     OR (e.event_type<>'message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT NULL)))))
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
-  WHERE e.event_type='message.sent' AND ` + origin + `='worker'
+  WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged')
     AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
-  GROUP BY e.project_id,e.resource_id HAVING count(*)>1)
+  GROUP BY e.project_id,e.resource_id,e.event_type HAVING count(*)>1)
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND ` + origin + `='worker'
@@ -133,6 +136,8 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  FROM events e CROSS JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
  WHERE e.event_type='message.sent' AND m.origin_kind='controller' GROUP BY e.project_id,e.resource_id)
  SELECT EXISTS(SELECT 1 FROM inbox_messages m LEFT JOIN sent s ON s.project_id=m.project_id AND s.resource_id=m.id WHERE m.origin_kind='controller' AND (coalesce(s.total,0)<>1 OR coalesce(s.valid,0)<>1))
+ OR EXISTS(SELECT 1 FROM inbox_messages m JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
+  WHERE m.origin_kind='controller' AND (r.acknowledged IS NOT 0 AND r.seen IS NOT 1 OR r.seen=1 AND r.revision=1))
  OR EXISTS(SELECT 1 FROM events e LEFT JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged') AND json_extract(e.payload_json,'$.origin_kind')='controller' AND m.origin_kind IS NOT 'controller')
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
@@ -147,7 +152,8 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND m.origin_kind='controller'
-  AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.acknowledged' AND r.acknowledged IS NOT 1)))
+  AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.seen' AND e.revision<>2)
+   OR (e.event_type='message.acknowledged' AND (r.acknowledged IS NOT 1 OR e.revision NOT IN (2,3)))))
  OR EXISTS(SELECT 1 FROM inbox_messages x JOIN inbox_messages p ON p.project_id=x.project_id AND p.id=x.reply_to_message_id WHERE p.origin_kind='controller')`).Scan(&bad)
 		if err != nil || bad {
 			return invalid()
@@ -156,8 +162,37 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	return nil
 }
 
+var browserConversationID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
+	var hasAssignments bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE event_type IN ('job.assigned','job.unassigned'))`).Scan(&hasAssignments); err != nil || !hasAssignments {
+		return err
+	}
+	// Compare immutable job revisions, not today's owner. History keys
+	// perform the lookup even when a later worker now owns the job.
+	var invalid bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM events e
+		LEFT JOIN job_history cur ON cur.project_id=e.project_id AND cur.job_id=e.resource_id AND cur.revision=e.revision
+		LEFT JOIN job_history prev ON prev.project_id=e.project_id AND prev.job_id=e.resource_id AND prev.revision=e.revision-1
+		WHERE e.event_type IN ('job.assigned','job.unassigned') AND (
+			cur.revision IS NULL OR (e.revision>1 AND prev.revision IS NULL)
+			OR (e.event_type='job.assigned' AND (
+				json_extract(cur.state_json,'$.worker_id') IS NOT json_extract(e.payload_json,'$.recipient_worker_id')
+				OR json_extract(prev.state_json,'$.worker_id') IS json_extract(e.payload_json,'$.recipient_worker_id')))
+			OR (e.event_type='job.unassigned' AND (
+				json_extract(prev.state_json,'$.worker_id') IS NOT json_extract(e.payload_json,'$.recipient_worker_id')
+				OR json_extract(cur.state_json,'$.worker_id') IS json_extract(e.payload_json,'$.recipient_worker_id')))
+		))`).Scan(&invalid)
+	if err == nil && invalid {
+		err = strictjson.ErrSyntax
+	}
+	return err
+}
+
 func validateRetainedConversationIDs(ctx context.Context, q queryer) error {
-	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB)) BETWEEN 1 AND 256
+	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB)) BETWEEN 1 AND 128
 		THEN id END FROM inbox_conversations`)
 	if err != nil {
 		return err
@@ -168,7 +203,7 @@ func validateRetainedConversationIDs(ctx context.Context, q queryer) error {
 		if err := rows.Scan(&id); err != nil {
 			return err
 		}
-		if !id.Valid || !cleanID(id.String) || !utf8.ValidString(id.String) {
+		if !id.Valid || !browserConversationID.MatchString(id.String) {
 			return strictjson.ErrSyntax
 		}
 	}
@@ -202,6 +237,7 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 	rows, err := q.QueryContext(ctx, `SELECT event_type,typeof(revision)='integer' AND revision>0,CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 THEN payload_json END,
  CASE WHEN length(CAST(payload_json AS BLOB)) <= 4096 AND json_valid(payload_json) THEN json_extract(payload_json,'$.recipient_worker_id') IS NOT NULL ELSE 0 END,
  CASE WHEN length(CAST(actor_id AS BLOB))<=128 THEN actor_id ELSE '' END,
+ CASE WHEN length(CAST(resource_id AS BLOB))<=128 THEN resource_id ELSE '' END,
  CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN created_at ELSE '' END,
  CASE WHEN length(CAST(created_at AS BLOB))<=64 THEN julianday(created_at) IS NOT NULL ELSE 0 END
  FROM events WHERE event_type IN ('message.sent','message.seen','message.acknowledged','job.assigned','job.unassigned')`)
@@ -210,9 +246,9 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var eventType, payload, actor, timestamp string
+		var eventType, payload, actor, resource, timestamp string
 		var revisionValid, replayable, sqliteTimestamp bool
-		if err := rows.Scan(&eventType, &revisionValid, &payload, &replayable, &actor, &timestamp, &sqliteTimestamp); err != nil {
+		if err := rows.Scan(&eventType, &revisionValid, &payload, &replayable, &actor, &resource, &timestamp, &sqliteTimestamp); err != nil {
 			return err
 		}
 		object := strings.TrimSpace(payload)
@@ -234,11 +270,17 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 			if _, present := assignment["origin_kind"]; present {
 				return strictjson.ErrSyntax
 			}
+			if raw, present := assignment["sender_worker_id"]; present {
+				var sender string
+				if json.Unmarshal(raw, &sender) != nil || !validReplayActor(sender) {
+					return strictjson.ErrSyntax
+				}
+			}
 		}
 		if replayable {
 			// Replay expiration uses SQLite's julianday; a valid Go
 			// timestamp alone does not guarantee SQL can expire the event.
-			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || !sqliteTimestamp || !validReplayActor(actor) {
+			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || !sqliteTimestamp || !validReplayActor(actor) || !validReplayActor(resource) {
 				return strictjson.ErrSyntax
 			}
 		}

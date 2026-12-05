@@ -78,6 +78,18 @@ func TestOutboxDiscoveryAndSelectedDeliveryKeepRecipientStateExplicit(t *testing
 	if after.Body.String() != incoming.Body.String() || f.eventCount(f.a) != events || f.providerCalls != 2 {
 		t.Fatal("outgoing reads changed incoming wire output, events or providers")
 	}
+	for _, fixture := range []struct {
+		id                 string
+		seen, acknowledged bool
+		revision           int
+	}{{first.ID, false, false, 1}, {seen.ID, true, false, 2}, {handled.ID, true, true, 2}} {
+		var seen, acknowledged bool
+		var revision int
+		err := f.store.DB().QueryRow(`SELECT seen,acknowledged,revision FROM inbox_recipient_state WHERE project_id=? AND message_id=? AND worker_id=?`, f.a, fixture.id, f.recipient).Scan(&seen, &acknowledged, &revision)
+		if err != nil || seen != fixture.seen || acknowledged != fixture.acknowledged || revision != fixture.revision {
+			t.Fatalf("outgoing reads changed the recipient receipt: %v", err)
+		}
+	}
 	// Recipient writes remain explicit. A sender cannot acknowledge its handoff.
 	errorCode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+first.ID+"/ack"), f.clientA, f.sender, "sender-ack-refused", struct{}{}), http.StatusForbidden, "forbidden")
 	f.transition(f.a, f.clientA, f.recipient, first.ID, "ack", "")
@@ -200,7 +212,11 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.open()
-	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 6); err != nil {
+	var version int
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:inbox'`).Scan(&version); err != nil || version != 7 {
+		t.Fatalf("migrated inbox stamp=%d, err=%v", version, err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), version); err != nil {
 		t.Fatal("migrated snapshot", err)
 	}
 	for _, spec := range []struct {
@@ -324,6 +340,24 @@ func TestDeliveryAndTransitionAgreeOnReceiptRevision(t *testing.T) {
 	}
 	errorCode(t, f.request(http.MethodGet, path+"/delivery", f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
 	errorCode(t, f.request(http.MethodPost, path+"/seen", f.clientA, f.recipient, "damaged-receipt", map[string]any{}), http.StatusInternalServerError, "storage_unavailable")
+	if _, err := f.store.DB().Exec(`UPDATE inbox_recipient_state SET revision=? WHERE project_id=? AND message_id=?`, []byte("1"), f.a, sent.ID); err != nil {
+		t.Fatal(err)
+	}
+	errorCode(t, f.request(http.MethodGet, path+"/delivery", f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
+	errorCode(t, f.request(http.MethodPost, path+"/seen", f.clientA, f.recipient, "damaged-receipt-type", map[string]any{}), http.StatusInternalServerError, "storage_unavailable")
+}
+
+func TestInboxStartupRequiresCanonicalConversationRootIndex(t *testing.T) {
+	f := setup(t)
+	if err := inbox.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`DROP INDEX inbox_conversation_roots`); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.EnsureSchema(t.Context(), f.store); err == nil {
+		t.Fatal("stamped inbox without its root index was accepted")
+	}
 }
 
 func TestMessageReadScopesAndAdmission(t *testing.T) {
@@ -992,7 +1026,7 @@ func TestNewPreparedMessageRejectsInvalidOffsetsWithoutChangingRetainedBytes(t *
 	if err != nil || got != original {
 		t.Fatal("valid new original changed:", err)
 	}
-	for _, stamp := range []string{"2024-02-03T04:05:06+24:00", "2024-02-03T04:05:06+00:60", "2024-02-03T04:05:06-24:00"} {
+	for _, stamp := range []string{"2024-02-03T04:05:06+24:00", "2024-02-03T04:05:06+00:60", "2024-02-03T04:05:06-24:00", "2024-02-03T04:05:06,5Z", "2024-02-03T04:05:06,5+13:00"} {
 		old := original
 		old.CreatedAt = stamp
 		got, err := inbox.NormalizePreparedMessage(old)
@@ -1000,7 +1034,7 @@ func TestNewPreparedMessageRejectsInvalidOffsetsWithoutChangingRetainedBytes(t *
 			t.Fatalf("legacy original %q changed: %v", stamp, err)
 		}
 		if _, err := inbox.NormalizeNewPreparedMessage(old); err == nil {
-			t.Fatalf("invalid new offset admitted: %q", stamp)
+			t.Fatalf("noncanonical new timestamp admitted: %q", stamp)
 		}
 	}
 }

@@ -384,7 +384,7 @@ func readCapturedEntryRevision(ctx context.Context, q importIdentityReader, proj
 	if err != nil {
 		return Revision{}, err
 	}
-	if value.Revision != rev || value.State.ID != id || value.State.ProjectID != project || value.State.Revision != rev || value.State.UpdatedAt != value.CreatedAt || !validID(value.ActorID) {
+	if value.Revision != rev || value.State.ID != id || value.State.ProjectID != project || value.State.Revision != rev || value.State.UpdatedAt != value.CreatedAt || (rev == 1 && value.State.CreatedAt != value.CreatedAt) || !validID(value.ActorID) {
 		return Revision{}, unavailable()
 	}
 	return value, nil

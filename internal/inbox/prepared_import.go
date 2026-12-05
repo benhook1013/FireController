@@ -89,6 +89,9 @@ func NormalizeNewPreparedMessage(item PreparedMessage) (PreparedMessage, error) 
 		return PreparedMessage{}, err
 	}
 	for _, stamp := range []string{item.CreatedAt, item.SeenAt, item.AcknowledgedAt} {
+		if strings.ContainsRune(stamp, ',') {
+			return PreparedMessage{}, preparedMessageInvalid()
+		}
 		if stamp == "" || strings.HasSuffix(stamp, "Z") {
 			continue
 		}
