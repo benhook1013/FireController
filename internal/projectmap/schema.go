@@ -3,13 +3,14 @@ package projectmap
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"strings"
+
 	"github.com/benhook1013/FireController/internal/core"
 )
 
-// EnsureSchema runs during exclusive startup, after jobs.EnsureSchema.
-func EnsureSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, "project_map", []string{
-		`CREATE TABLE project_map_entries (
+const mapEntriesVersionOneDDL = `CREATE TABLE project_map_entries (
  project_id TEXT NOT NULL,
  id TEXT NOT NULL,
  kind TEXT NOT NULL CHECK(kind IN ('workstream','return_point')),
@@ -20,7 +21,31 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
  state_json TEXT NOT NULL,
  PRIMARY KEY(project_id,id),
  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
- );`,
+ );`
+const mapImportItemsVersionTwoDDL = `CREATE TABLE project_map_import_items (
+ project_id TEXT NOT NULL,
+ source_key TEXT NOT NULL,
+ item_key TEXT NOT NULL,
+ entry_id TEXT NOT NULL,
+ entry_revision INTEGER NOT NULL CHECK(entry_revision>=1),
+ source_revision INTEGER NOT NULL CHECK(source_revision>=1),
+ PRIMARY KEY(project_id,source_key,item_key),
+ FOREIGN KEY(project_id,source_key) REFERENCES project_map_import_sources(project_id,source_key) ON DELETE CASCADE,
+ FOREIGN KEY(project_id,entry_id,entry_revision) REFERENCES project_map_entry_history(project_id,entry_id,revision),
+ FOREIGN KEY(project_id,source_key,source_revision) REFERENCES project_map_import_history(project_id,source_key,revision)
+ );`
+
+const editorialLegacyIndexDDL = `CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id);`
+const editorialIndexDDL = `CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,` + editorialPositionSQL + `,id);`
+
+func mapEntriesSectionDDL() string {
+	return strings.Replace(mapEntriesVersionOneDDL, "CHECK(kind IN ('workstream','return_point'))", "CHECK(kind IN ('workstream','return_point','section'))", 1)
+}
+
+// EnsureSchema runs during exclusive startup, after jobs.EnsureSchema.
+func EnsureSchema(ctx context.Context, store *core.Store) error {
+	migrations := [][]string{{
+		mapEntriesVersionOneDDL,
 		`CREATE INDEX project_map_entries_order ON project_map_entries(project_id,archived,id);`,
 		`CREATE INDEX project_map_entries_kind_order ON project_map_entries(project_id,archived,kind,id);`,
 		`CREATE TABLE project_map_entry_history (
@@ -56,5 +81,99 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
  FOREIGN KEY(project_id,job_id) REFERENCES jobs(project_id,id) ON DELETE CASCADE,
  FOREIGN KEY(project_id,workstream_id) REFERENCES project_map_entries(project_id,id)
  );`,
+	}, {
+		`CREATE TABLE project_map_import_sources (
+ project_id TEXT NOT NULL,
+ source_key TEXT NOT NULL,
+ revision INTEGER NOT NULL CHECK(revision>=1),
+ record_json TEXT NOT NULL,
+ PRIMARY KEY(project_id,source_key),
+ FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+ );
+ CREATE TABLE project_map_import_history (
+ project_id TEXT NOT NULL,
+ source_key TEXT NOT NULL,
+ revision INTEGER NOT NULL CHECK(revision>=1),
+ actor_id TEXT NOT NULL,
+ worker_id TEXT NOT NULL,
+ record_json TEXT NOT NULL,
+ created_at TEXT NOT NULL,
+ PRIMARY KEY(project_id,source_key,revision),
+ FOREIGN KEY(project_id,source_key) REFERENCES project_map_import_sources(project_id,source_key) ON DELETE CASCADE
+ );`,
+		mapImportItemsVersionTwoDDL,
+	}}
+	migrations = append(migrations, sectionMigration(migrations[0]))
+	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()}, []string{ImportApprovalHistorySchemaSQL()}, []string{"DROP INDEX IF EXISTS project_map_entries_editorial_order", editorialIndexDDL}, []string{ImportSourceProofSchemaSQL()})
+	var predecessor int
+	return store.EnsureSchemaWithCompatibility(ctx, "project_map", migrations, func(ctx context.Context, c *sql.Conn, version int) error {
+		predecessor = version
+		if version == 9 {
+			var ddl sql.NullString
+			err := c.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema
+				WHERE type='table' AND name='project_map_import_source_proofs'`).Scan(&ddl)
+			canonical := strings.TrimSuffix(strings.TrimSpace(ImportSourceProofSchemaSQL()), ";")
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return core.NormalizeStorageError(err)
+			}
+			if err != nil || !ddl.Valid || strings.TrimSpace(ddl.String) != canonical {
+				return core.Fail("schema_invalid", "The required project-map import proof table is missing or incompatible.", 500)
+			}
+			err = c.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema
+				WHERE type='index' AND name='project_map_entries_editorial_order' AND tbl_name='project_map_entries'`).Scan(&ddl)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return core.NormalizeStorageError(err)
+			}
+			if err != nil || !ddl.Valid || strings.TrimSpace(ddl.String) != strings.TrimSuffix(editorialIndexDDL, ";") {
+				return core.Fail("schema_invalid", "The required project-map editorial index is missing or incompatible.", 500)
+			}
+		}
+		return nil
+	}, func(ctx context.Context, c *sql.Conn) error {
+		if predecessor >= 9 {
+			return nil
+		}
+		if predecessor < 5 {
+			if err := backfillImportIndexes(ctx, c, predecessor >= 4); err != nil {
+				return err
+			}
+		}
+		var seedApprovals *sql.Conn
+		if predecessor < 7 {
+			seedApprovals = c
+		}
+		return validateImportInventory(ctx, c, seedApprovals, predecessor < 6, c)
 	})
+}
+
+// SQLite cannot widen a CHECK in place. Keep every dependent row in private
+// temporary tables before dropping the FK children, then rebuild with FKs on.
+// EnsureSchema executes this entire group under one exclusive transaction.
+func sectionMigration(versionOne []string) []string {
+	tables := []struct{ name, columns string }{
+		{"project_map_entries", "project_id,id,kind,title,state,archived,revision,state_json"},
+		{"project_map_entry_history", "project_id,entry_id,revision,actor_id,state_json,created_at"},
+		{"job_workstreams", "project_id,job_id,revision,workstream_id,workstream_title"},
+		{"job_workstream_history", "project_id,job_id,revision,workstream_id,workstream_title,actor_id,job_revision,created_at"},
+		{"project_map_import_items", "project_id,source_key,item_key,entry_id,entry_revision,source_revision"},
+	}
+	statements := make([]string, 0, 32)
+	for _, table := range tables {
+		statements = append(statements, "CREATE TEMP TABLE section_copy_"+table.name+" AS SELECT "+table.columns+" FROM "+table.name)
+	}
+	for _, table := range []string{"project_map_import_items", "job_workstream_history", "job_workstreams", "project_map_entry_history", "project_map_entries"} {
+		statements = append(statements, "DROP TABLE "+table)
+	}
+	for _, statement := range versionOne {
+		if statement == mapEntriesVersionOneDDL {
+			statement = mapEntriesSectionDDL()
+		}
+		statements = append(statements, statement)
+	}
+	statements = append(statements, mapImportItemsVersionTwoDDL)
+	for _, table := range tables {
+		statements = append(statements, "INSERT INTO "+table.name+"("+table.columns+") SELECT "+table.columns+" FROM section_copy_"+table.name, "DROP TABLE section_copy_"+table.name)
+	}
+	// The final v8 index is built once, after all intermediate migrations.
+	return statements
 }
