@@ -39,4 +39,23 @@ func TestPublicationRejectsForeignHandleAfterCanonicalStartup(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatal("available slug failed on fresh store", w.Code, w.Body.String())
 	}
+	// Check the reverse order on the same retained namespace. Both direct
+	// assignment and startup backfill use this shared allocator.
+	tx, err = f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(t.Context(), "DELETE FROM project_handles WHERE project_id=?", f.other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := core.AssignProjectHandle(t.Context(), tx, f.other, "Unique Public", manifest.Slug); err == nil {
+		t.Fatal("explicit handle took a foreign publication reservation")
+	} else {
+		requirePublicationError(t, err, "project_handle_conflict")
+	}
+	if derived, err := core.AssignProjectHandle(t.Context(), tx, f.other, "Unique Public", ""); err != nil || !strings.HasPrefix(derived, manifest.Slug+"-") {
+		t.Fatalf("derived handle did not avoid the public slug: %q, %v", derived, err)
+	}
+
 }

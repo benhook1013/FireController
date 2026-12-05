@@ -3,11 +3,14 @@ package reviewexec
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func evidenceHTTPFixture(t *testing.T, findings int) (*attemptFixture, Attempt, string, string) {
@@ -209,7 +212,14 @@ func TestEvidenceHTTPAuthorizationInstanceAndReadOnlyCookie(t *testing.T) {
 			login.Header.Set("Authorization", "Bearer "+tc.credential)
 			login.Header.Set("X-FC-Instance", f.store.InstanceID())
 			id := strings.Repeat("a", 32)
-			session, cookie, err := f.store.CreateBrowserSessionWithOptions(login, id, tc.approval, false)
+			if tc.approval {
+				_, refusedCookie, err := f.store.CreateBrowserSessionWithOptions(login, id, true, false)
+				var failure *core.Error
+				if !errors.As(err, &failure) || failure.Code != "forbidden" || refusedCookie != nil {
+					t.Fatalf("explicit write approval from a reader: cookie issued=%t, err=%v", refusedCookie != nil, err)
+				}
+			}
+			session, cookie, err := f.store.CreateBrowserSessionWithOptions(login, id, false, false)
 			if err != nil {
 				t.Fatal(err)
 			}

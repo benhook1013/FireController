@@ -464,6 +464,8 @@ func TestMultiProjectConnectorRejectsNonConnectorAndMalformedBearers(t *testing.
 		{"duplicate Authorization fields", []string{bearer, bearer}},
 		{"comma in retained credential", []string{"Bearer " + commaToken}},
 		{"trailing space", []string{bearer + " "}},
+		{"empty after separator", []string{"Bearer   "}},
+		{"tab after space", []string{"Bearer \t" + multiConnectorToken}},
 		{"ordinary credential", []string{"Bearer synthetic-ordinary-token"}},
 		{"administrator credential", []string{"Bearer synthetic-admin-token"}},
 	} {
@@ -480,12 +482,12 @@ func TestMultiProjectConnectorRejectsNonConnectorAndMalformedBearers(t *testing.
 			}
 		})
 	}
-	for _, scheme := range []string{"Bearer", "bearer", "bEaReR"} {
+	for _, prefix := range []string{"Bearer ", "bearer ", "bEaReR ", "Bearer   "} {
 		r := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-		r.Header.Set("Authorization", scheme+" "+multiConnectorToken)
+		r.Header.Set("Authorization", prefix+multiConnectorToken)
 		access, token, err := s.AuthenticateConnector(r)
 		if err != nil || token != multiConnectorToken || len(access.Bindings) != 1 || access.Bindings[0].ProjectID != "project-00" {
-			t.Fatalf("%s did not retain ordinary connector authentication: %v", scheme, err)
+			t.Fatalf("%s did not retain ordinary connector authentication: %v", prefix, err)
 		}
 	}
 

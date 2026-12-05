@@ -61,12 +61,16 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
         FROM sqlite_schema WHERE type='table' AND name='worker_retirements'
         AND EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements')`).Scan(&definition)
 	if errors.Is(err, sql.ErrNoRows) {
-		var stamped bool
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements')`).Scan(&stamped); err != nil {
+		var stamped, hasObject bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements'),
+            EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='worker_retirements')`).Scan(&stamped, &hasObject); err != nil {
 			return storageError(err)
 		}
 		if stamped {
 			return Fail("schema_invalid", "The worker retirement schema is missing.", 500)
+		}
+		if hasObject {
+			return Fail("schema_invalid", "The worker retirement schema has no version stamp.", 500)
 		}
 	} else if err != nil {
 		return storageError(err)
