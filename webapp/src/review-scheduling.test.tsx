@@ -164,7 +164,7 @@ describe('per-card Scheduling block', () => {
       html.indexOf('<summary>CLI rounds</summary>'),
     );
     // Each menu offers more rounds, the clean-streak target and closing the lane.
-    for (const text of ['Add rounds', 'Clean-streak target', 'Close Hosted lane', 'Close CLI lane'])
+    for (const text of ['Set remaining rounds', 'Clean-streak target', 'Close Hosted lane', 'Close CLI lane'])
       expect(html).toContain(text);
     expect(html).toContain('4 of 4 used · Rounds used up. Clean-streak target 2.');
   });

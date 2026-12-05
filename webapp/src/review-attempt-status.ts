@@ -400,5 +400,5 @@ const cleanStreakMet: ReviewAttemptStatus = {
 };
 const exhaustedRounds: ReviewAttemptStatus = {
   text: 'Cap reached',
-  description: 'Rounds used up (your limit). Add rounds to continue.',
+  description: 'Rounds used up (your limit). Set more rounds to continue.',
 };

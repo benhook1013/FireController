@@ -1536,7 +1536,7 @@ export class Api {
       throw new ApiError('invalid_response', 'The service returned invalid queue priority settings.');
     return value;
   }
-  /** One guarded per-PR Hosted/CLI round change: grant more rounds, close the lane or set the clean-streak target. */
+  /** One guarded per-PR Hosted/CLI round change: set the remaining rounds (raise or lower), close the lane or set the clean-streak target. */
   async configureReviewRounds(
     number: number,
     channel: 'hosted' | 'cli',

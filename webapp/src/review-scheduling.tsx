@@ -534,7 +534,7 @@ function PullSchedulingEditor({
 type RoundChannel = 'hosted' | 'cli';
 type RoundInput = { revision: number; change: ReviewRoundChange };
 
-/** Hosted or CLI round controls for one PR: add rounds, close the lane or change the clean-streak target. */
+/** Hosted or CLI round controls for one PR: set the remaining rounds, close the lane or change the clean-streak target. */
 export function ReviewRoundsControl({
   number,
   channel,
@@ -590,6 +590,9 @@ export function ReviewRoundsControl({
             ? `${progress.used}${progress.maximum_unbounded ? '' : ` of ${progress.maximum}`} used${stop ? ` · ${roundProgressStopReason(progress)}` : ''}. Clean-streak target ${progress.taper}.`
             : 'No round limit is set for this lane yet.'}
         </p>
+        <p>
+          Setting rounds replaces the current limit, counted from reviews already done, so it can raise or lower it.
+        </p>
         {revision === undefined && <p role="alert">Current round limits are still loading.</p>}
         {retained ? (
           <button type="button" disabled={action.busy} onClick={() => void action.run(retained)}>
@@ -604,7 +607,7 @@ export function ReviewRoundsControl({
                 if (grantValid) run({ action: 'grant', minimum: min, maximum: max });
               }}
             >
-              <span className="review-rounds-form-title">Add rounds</span>
+              <span className="review-rounds-form-title">Set remaining rounds</span>
               <label>
                 Up to
                 <input
@@ -615,6 +618,7 @@ export function ReviewRoundsControl({
                   value={maximum}
                   onChange={(event) => setMaximum(event.target.value)}
                 />
+                more
               </label>
               <label>
                 At least
@@ -628,7 +632,7 @@ export function ReviewRoundsControl({
                 />
               </label>
               <button type="submit" disabled={blocked || !grantValid}>
-                Add rounds
+                Set rounds
               </button>
             </form>
             <form
