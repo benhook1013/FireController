@@ -345,3 +345,45 @@ func TestConnectedAppsListAndDisconnect(t *testing.T) {
 		t.Fatal("disconnected app still listed")
 	}
 }
+
+// A project the sign-in came to manage after signing in counts at once on the
+// Connected apps page, so its grants can be disconnected without signing in again.
+func TestConnectedAppsUseCurrentManagementNotTheFrozenSignIn(t *testing.T) {
+	f := newFixture(t)
+	client := f.register(`{"redirect_uris":["https://client.test/cb"],"token_endpoint_auth_method":"none","client_name":"Synthetic"}`)["client_id"].(string)
+	code := redirectParams(t, f.decide(authorizeQuery(client, nil), "approve", `[{"project_id":"managed","worker_id":"agent","access":"write"}]`, true)).Get("code")
+	f.token(url.Values{"grant_type": {"authorization_code"}, "code": {code}, "client_id": {client}, "code_verifier": {verifier}})
+	var credential string
+	if err := f.store.DB().QueryRow(`SELECT credential_id FROM oauth_grants`).Scan(&credential); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`INSERT INTO grants(credential_id,project_id,can_read,can_write,can_manage) VALUES('` + credential + `','readable',1,1,0)`,
+		`INSERT INTO connector_credentials(credential_id,project_id,worker_id) VALUES('` + credential + `','readable','*')`,
+	} {
+		if _, err := f.store.DB().Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func() map[string]any {
+		r := httptest.NewRequest(http.MethodGet, origin+"/api/v1/oauth/apps", nil)
+		r.AddCookie(f.cookie)
+		return decode(t, f.do(r))["apps"].([]any)[0].(map[string]any)
+	}
+	if app := list(); app["can_disconnect"] != false {
+		t.Fatalf("grant covering an unmanaged project: %v", app)
+	}
+	if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=1,can_manage=1 WHERE credential_id='human' AND project_id='readable'`); err != nil {
+		t.Fatal(err)
+	}
+	app := list()
+	if app["can_disconnect"] != true {
+		t.Fatalf("management gained after sign-in not honoured: %v", app)
+	}
+	r := httptest.NewRequest(http.MethodDelete, "https://fc.test/api/v1/oauth/apps/"+app["id"].(string), nil)
+	r.Header.Set("Origin", origin)
+	r.AddCookie(f.cookie)
+	if w := f.do(r); w.Code != 200 {
+		t.Fatalf("disconnect: %d %s", w.Code, w.Body.String())
+	}
+}

@@ -192,6 +192,18 @@ func (a OAuthApprover) scope(s *Store, project string) Scope {
 // OAuthConsentProjects lists projects the browser sign-in manages: the login
 // must hold a management ceiling and its credential current management grant.
 func (s *Store) OAuthConsentProjects(r *http.Request) (OAuthApprover, []OAuthProject, error) {
+	return s.oauthManagedProjects(r, false)
+}
+
+// oauthAppProjects lists projects the signed-in credential manages now. The
+// Connected apps page uses it instead of the frozen sign-in ceiling: it only
+// shows, narrows or revokes grants, so a project the credential came to manage
+// after signing in must not leave its grants stuck as "not managed".
+func (s *Store) oauthAppProjects(r *http.Request) (OAuthApprover, []OAuthProject, error) {
+	return s.oauthManagedProjects(r, true)
+}
+
+func (s *Store) oauthManagedProjects(r *http.Request, current bool) (OAuthApprover, []OAuthProject, error) {
 	login, err := s.CurrentBrowserLogin(r)
 	if err != nil {
 		return OAuthApprover{}, nil, err
@@ -199,23 +211,49 @@ func (s *Store) OAuthConsentProjects(r *http.Request) (OAuthApprover, []OAuthPro
 	approver := OAuthApprover{principal: login.scope.PrincipalID, credentialHash: login.claims.CredentialHash}
 	var projects []OAuthProject
 	err = s.Read(r.Context(), login.scope, func(ctx context.Context, tx *sql.Tx) error {
-		for _, grant := range login.grants() {
-			if !grant.presentation {
-				continue
+		var candidates []string
+		if current {
+			rows, err := tx.QueryContext(ctx, `SELECT p.id FROM projects p JOIN credentials c ON c.token_sha256=?
+				WHERE c.revoked=0 AND NOT EXISTS(SELECT 1 FROM connector_credentials b WHERE b.credential_id=c.id)
+				AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=p.id AND g.can_manage=1))
+				ORDER BY p.id LIMIT 200`, approver.credentialHash)
+			if err != nil {
+				return err
 			}
-			if err := s.authorize(ctx, tx, approver.scope(s, grant.id), "admin"); err != nil {
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return err
+				}
+				candidates = append(candidates, id)
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return err
+			}
+		} else {
+			for _, grant := range login.grants() {
+				if grant.presentation {
+					candidates = append(candidates, grant.id)
+				}
+			}
+		}
+		for _, id := range candidates {
+			if err := s.authorize(ctx, tx, approver.scope(s, id), "admin"); err != nil {
 				var e *Error
 				if errors.As(err, &e) && e.Status < 500 {
 					continue
 				}
 				return err
 			}
-			project := OAuthProject{ID: grant.id, Workers: []OAuthWorker{}}
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(h.handle,p.id),p.name FROM projects p LEFT JOIN project_handles h ON h.project_id=p.id WHERE p.id=?`, grant.id).Scan(&project.Handle, &project.Name); err != nil {
+			project := OAuthProject{ID: id, Workers: []OAuthWorker{}}
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(h.handle,p.id),p.name FROM projects p LEFT JOIN project_handles h ON h.project_id=p.id WHERE p.id=?`, id).Scan(&project.Handle, &project.Name); err != nil {
 				return err
 			}
 			rows, err := tx.QueryContext(ctx, `SELECT w.id,w.name FROM workers w WHERE w.project_id=?
-				AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) ORDER BY w.name,w.id LIMIT 200`, grant.id)
+				AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) ORDER BY w.name,w.id LIMIT 200`, id)
 			if err != nil {
 				return err
 			}
@@ -527,7 +565,7 @@ func oauthTime(stamp string) string {
 // ListOAuthApps lists active grants bound to any project the browser sign-in
 // manages. Disconnect requires managing every project the grant covers.
 func (s *Store) ListOAuthApps(r *http.Request) ([]OAuthApp, error) {
-	_, managed, err := s.OAuthConsentProjects(r)
+	_, managed, err := s.oauthAppProjects(r)
 	if err != nil {
 		return nil, err
 	}
@@ -638,7 +676,7 @@ func (s *Store) ChangeOAuthAppWorkers(r *http.Request, id, project string, all b
 	if err := BrowserSessionOrigin(r, true); err != nil {
 		return err
 	}
-	_, managed, err := s.OAuthConsentProjects(r)
+	_, managed, err := s.oauthAppProjects(r)
 	if err != nil {
 		return err
 	}
@@ -668,7 +706,7 @@ func (s *Store) ChangeOAuthAppWorkers(r *http.Request, id, project string, all b
 	if at < 0 || !slices.ContainsFunc(apps[at].Projects, func(p OAuthAppProject) bool { return p.ProjectID == project }) {
 		return Fail("not_found", "This connected app is unavailable.", 404)
 	}
-	approver, _, err := s.OAuthConsentProjects(r)
+	approver, _, err := s.oauthAppProjects(r)
 	if err != nil {
 		return err
 	}
