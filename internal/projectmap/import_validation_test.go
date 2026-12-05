@@ -1054,3 +1054,23 @@ func TestReturningImportRequiresExactCanonicalApprovals(t *testing.T) {
 		})
 	}
 }
+
+func TestMapV9MigrationRefusesMissingCanonicalIndexBeforeStamp(t *testing.T) {
+	f := setup(t)
+	db := f.store.DB()
+	if _, err := db.Exec(`DROP TABLE project_map_import_source_proofs;
+		DROP INDEX project_map_entries_editorial_order;
+		UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
+		t.Fatal(err)
+	}
+	var failure *core.Error
+	if err := projectmap.EnsureSchema(t.Context(), f.store); !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+		t.Fatalf("v8 upgrade did not refuse the missing index: %v", err)
+	}
+	var stamp, v9Objects int
+	if err := db.QueryRow(`SELECT CAST(value AS INTEGER),
+		(SELECT count(*) FROM sqlite_schema WHERE name='project_map_import_source_proofs')
+		FROM metadata WHERE key='schema:project_map'`).Scan(&stamp, &v9Objects); err != nil || stamp != 8 || v9Objects != 0 {
+		t.Fatalf("failed upgrade changed the stamp or proof layout: stamp=%d new objects=%d err=%v", stamp, v9Objects, err)
+	}
+}

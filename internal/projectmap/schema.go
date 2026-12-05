@@ -108,6 +108,13 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	var predecessor int
 	return store.EnsureSchemaWithCompatibility(ctx, "project_map", migrations, func(ctx context.Context, c *sql.Conn, version int) error {
 		predecessor = version
+		// v8 installed this index, and v9 does not rebuild it. Prove its
+		// retained layout before applying any further DDL or version stamp.
+		if version >= 8 {
+			if err := requireCurrentEditorialIndex(ctx, c); err != nil {
+				return err
+			}
+		}
 		if version == 9 {
 			var ddl sql.NullString
 			err := c.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema
@@ -119,19 +126,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 			if err != nil || !ddl.Valid || strings.TrimSpace(ddl.String) != canonical {
 				return core.Fail("schema_invalid", "The required project-map import proof table is missing or incompatible.", 500)
 			}
-			err = c.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema
-				WHERE type='index' AND name='project_map_entries_editorial_order' AND tbl_name='project_map_entries'`).Scan(&ddl)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return core.NormalizeStorageError(err)
-			}
-			if err != nil || !ddl.Valid || strings.TrimSpace(ddl.String) != strings.TrimSuffix(editorialIndexDDL, ";") {
-				return core.Fail("schema_invalid", "The required project-map editorial index is missing or incompatible.", 500)
-			}
 		}
 		return nil
 	}, func(ctx context.Context, c *sql.Conn) error {
-		if predecessor >= 9 {
-			return nil
+		if err := requireCurrentEditorialIndex(ctx, c); err != nil {
+			return err
 		}
 		if predecessor < 5 {
 			if err := backfillImportIndexes(ctx, c, predecessor >= 4); err != nil {
@@ -144,6 +143,37 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		}
 		return validateImportInventory(ctx, c, seedApprovals, predecessor < 6, c)
 	})
+}
+
+type mapSchemaReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func mapSchemaDefinitionMatches(ctx context.Context, q mapSchemaReader, name, kind, expected string) (bool, error) {
+	var ddl sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
+		FROM sqlite_schema WHERE name=? AND type=? AND tbl_name='project_map_entries'`, name, kind).Scan(&ddl)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	normalize := func(sql string) string {
+		return strings.Join(strings.Fields(strings.TrimSuffix(strings.TrimSpace(sql), ";")), " ")
+	}
+	return ddl.Valid && normalize(ddl.String) == normalize(expected), nil
+}
+
+func requireCurrentEditorialIndex(ctx context.Context, q mapSchemaReader) error {
+	ok, err := mapSchemaDefinitionMatches(ctx, q, "project_map_entries_editorial_order", "index", editorialIndexDDL)
+	if err != nil {
+		return core.NormalizeStorageError(err)
+	}
+	if !ok {
+		return core.Fail("schema_invalid", "The required project-map editorial index is missing or incompatible.", 500)
+	}
+	return nil
 }
 
 // SQLite cannot widen a CHECK in place. Keep every dependent row in private
