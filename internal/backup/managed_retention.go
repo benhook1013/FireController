@@ -192,8 +192,12 @@ func (m *Manager) verifyKeepersObserved(ctx context.Context, keep int, verified 
 	if err != nil {
 		return unavailable()
 	}
-	for _, b := range keepers {
-		if _, _, err := m.verifyOwnedBundleForRetention(ctx, b, true); err != nil {
+	// The newest keeper is the safety floor and must pass current restore
+	// validation. Older keepers recheck every byte against their registered
+	// manifest only: full validation of each is minutes per gigabyte, and a
+	// phase budget it can never finish blocks every later snapshot.
+	for i, b := range keepers {
+		if _, _, err := m.verifyOwnedBundleForRetention(ctx, b, i == 0); err != nil {
 			return err
 		}
 		if verified != nil {
