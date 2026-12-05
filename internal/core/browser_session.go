@@ -109,6 +109,9 @@ func (s *Store) CreateBrowserSessionWithProjectSwitching(r *http.Request, id str
 	if scope.connector {
 		return BrowserSession{}, nil, Fail("forbidden", "A connector credential cannot create a browser session.", 403)
 	}
+	if !ValidRetainedProjectID(scope.ProjectID) {
+		return BrowserSession{}, nil, Fail("validation_failed", "The project identity cannot be used for a browser session.", 400)
+	}
 	expires := time.Now().UTC().Truncate(time.Second).Add(browserSessionLifetime)
 	claims := browserSessionClaims{SessionID: id, InstanceID: s.instanceID, ProjectID: scope.ProjectID, CredentialHash: scope.tokenHash, ExpiresAt: expires.Unix()}
 	var projects *[]BrowserSessionProject
@@ -271,7 +274,7 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 		return Scope{}, browserSessionClaims{}, bad
 	}
 	var claims browserSessionClaims
-	if s.browserSessionCodec().Decode(cookie.Name, value, &claims) != nil || claims.SessionID != values[0] || claims.InstanceID != s.instanceID || !browserSessionIdentity.MatchString(claims.InstanceID) || !browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || !browserSessionExpiryValid(claims.ExpiresAt, time.Now()) {
+	if s.browserSessionCodec().Decode(cookie.Name, value, &claims) != nil || claims.SessionID != values[0] || claims.InstanceID != s.instanceID || !browserSessionIdentity.MatchString(claims.InstanceID) || !ValidRetainedProjectID(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || !browserSessionExpiryValid(claims.ExpiresAt, time.Now()) {
 		return Scope{}, browserSessionClaims{}, bad
 	}
 	if !browserProjectGrantsValid(claims) {

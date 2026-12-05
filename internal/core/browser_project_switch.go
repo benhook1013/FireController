@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"net/http"
 	"slices"
@@ -21,7 +22,8 @@ type BrowserSessionProject struct {
 // Only identities and role ceilings belong in the encrypted cookie. Names and
 // handles are looked up under current authorization, never retained as grants.
 // The compact signed field is a comma-separated list of opaque-id:role entries;
-// role 0 is read, 1 adds write, and 3 adds presentation management.
+// role 0 is read, 1 adds write, and 3 adds presentation management. v2 grants
+// percent-free base64url identities allow retained IDs containing separators.
 type browserProjectGrant struct {
 	id           string
 	writes       bool
@@ -32,7 +34,8 @@ func browserProjectGrants(claims browserSessionClaims) ([]browserProjectGrant, b
 	if claims.ProjectGrants == "" {
 		return nil, true
 	}
-	parts := strings.Split(claims.ProjectGrants, ",")
+	encoded, v2 := strings.CutPrefix(claims.ProjectGrants, "v2;")
+	parts := strings.Split(encoded, ",")
 	if len(parts) > browserProjectLimit {
 		return nil, false
 	}
@@ -40,7 +43,14 @@ func browserProjectGrants(claims browserSessionClaims) ([]browserProjectGrant, b
 	seen, current := map[string]bool{}, false
 	for _, part := range parts {
 		id, role, ok := strings.Cut(part, ":")
-		if !ok || !browserSessionIdentity.MatchString(id) || seen[id] || role != "0" && role != "1" && role != "3" {
+		if v2 {
+			decoded, err := base64.RawURLEncoding.Strict().DecodeString(id)
+			if err != nil || base64.RawURLEncoding.EncodeToString(decoded) != id {
+				return nil, false
+			}
+			id = string(decoded)
+		}
+		if !ok || !ValidRetainedProjectID(id) || seen[id] || role != "0" && role != "1" && role != "3" {
 			return nil, false
 		}
 		seen[id] = true
@@ -87,10 +97,14 @@ func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, sco
 		return "", nil
 	}
 	var entries []string
+	v2 := false
+	for _, id := range ids {
+		v2 = v2 || strings.ContainsAny(id, ",:") || strings.HasPrefix(id, "v2;")
+	}
 	for _, id := range ids {
 		projectScope := scope
 		projectScope.ProjectID, projectScope.WorkerID = id, ""
-		if !browserSessionIdentity.MatchString(id) {
+		if !ValidRetainedProjectID(id) {
 			return "", Fail("internal_error", "The browser project selection could not be created.", 500)
 		}
 		if err := s.authorize(ctx, tx, projectScope, "read"); err != nil {
@@ -107,9 +121,16 @@ func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, sco
 		if presentation {
 			role = "3"
 		}
+		if v2 {
+			id = base64.RawURLEncoding.EncodeToString([]byte(id))
+		}
 		entries = append(entries, id+":"+role)
 	}
-	return strings.Join(entries, ","), nil
+	encoded := strings.Join(entries, ",")
+	if v2 {
+		encoded = "v2;" + encoded
+	}
+	return encoded, nil
 }
 
 // This explicit path is used only with verified encrypted grants. It creates a
@@ -159,7 +180,7 @@ func (s *Store) SwitchBrowserSession(r *http.Request, project, id string) (Brows
 	if err := BrowserSessionOrigin(r, true); err != nil {
 		return BrowserSession{}, nil, err
 	}
-	if !browserSessionID.MatchString(id) || !browserSessionIdentity.MatchString(project) {
+	if !browserSessionID.MatchString(id) || !ValidRetainedProjectID(project) {
 		return BrowserSession{}, nil, Fail("validation_failed", "Provide an exact project identity and a new 32-character lowercase hexadecimal session identity.", 400)
 	}
 	readRequest := r.Clone(r.Context())
@@ -283,7 +304,7 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 		var claims browserSessionClaims
 		if !strings.HasPrefix(cookie.Name, prefix) || !browserSessionID.MatchString(id) ||
 			codec.Decode(cookie.Name, cookie.Value, &claims) != nil || claims.SessionID != id || claims.InstanceID != s.instanceID ||
-			!browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) {
+			!ValidRetainedProjectID(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) {
 			continue
 		}
 		// An authenticated cookie may remain in the browser briefly beyond its
