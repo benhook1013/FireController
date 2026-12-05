@@ -71,6 +71,12 @@ func admitTransfer(ctx context.Context, transaction *sql.Tx, project string, req
 		}
 	}
 	for _, group := range req.Groups {
+		if group.Source == externalHostedSource {
+			return plan, transferNativeConflict()
+		}
+		if err := guardSubagentImport(ctx, tx, project, group.Source, group.Pulls); err != nil {
+			return plan, err
+		}
 		if err := validateFinalizedCounts(ctx, tx, project, group.Source, group.Pulls); err != nil {
 			return plan, err
 		}
@@ -155,7 +161,7 @@ func planTransferPull(ctx context.Context, tx HistoryQuery, project, snapshot st
 		if retired != 0 {
 			return nil, transferConflict("A retired PR requires explicit queue reactivation before historical transfer.")
 		}
-		body = append(metadata, int64(0), int64(0), int64(0), "[]", "[]", mustJSON(pullMetadata(pull)))
+		body = append(metadata, int64(0), int64(0), int64(0), "[]", "[]", mustJSON(pullMetadata(pull)), int64(1))
 		position = next
 	} else if err != nil {
 		return nil, err
@@ -167,8 +173,21 @@ func planTransferPull(ctx context.Context, tx HistoryQuery, project, snapshot st
 		if retired != 0 {
 			return nil, transferConflict("A retired PR requires explicit queue reactivation before historical transfer.")
 		}
-		if mustJSON(pullMetadata(pull)) != "{}" && body[12] != mustJSON(pullMetadata(pull)) {
-			return nil, transferConflict("Selected display metadata differs from the current workspace.")
+		submitted := pullMetadata(pull)
+		submitted.Branches = nil // Internal observation-only identity is not part of transfer JSON.
+		if expected := mustJSON(submitted); expected != "{}" {
+			raw, ok := body[12].(string)
+			if !ok {
+				return nil, historyInconsistent()
+			}
+			stored, err := ReadPullMetadata(raw, pull.State)
+			if err != nil {
+				return nil, err
+			}
+			stored.Branches = nil
+			if mustJSON(stored) != expected {
+				return nil, transferConflict("Selected display metadata differs from the current workspace.")
+			}
 		}
 		if !reflect.DeepEqual(body[:7], metadata) {
 			return nil, transferConflict("Selected PR metadata differs from the current workspace; prepare the batch with current metadata.")
