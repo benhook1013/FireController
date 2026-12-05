@@ -276,9 +276,14 @@ func TestInboxResyncMarkerWakesBothMessageModesAndStopsPageBeforeMarker(t *testi
 
 func commitAssignmentEvent(t *testing.T, s *Store, scope Scope, recipient, key string, rollback bool) {
 	t.Helper()
+	commitAssignmentChange(t, s, scope, "job.assigned", recipient, key, rollback)
+}
+
+func commitAssignmentChange(t *testing.T, s *Store, scope Scope, eventType, recipient, key string, rollback bool) {
+	t.Helper()
 	rolledBack := errors.New("synthetic rollback")
 	_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "test.assignment", Target: key, Key: key, Request: key}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		if err := AppendEvent(ctx, tx, scope, "job.assigned", key, 2, map[string]string{"recipient_worker_id": recipient, "sender_worker_id": "dispatcher"}); err != nil {
+		if err := AppendEvent(ctx, tx, scope, eventType, key, 2, map[string]string{"recipient_worker_id": recipient, "sender_worker_id": "dispatcher"}); err != nil {
 			return nil, err
 		}
 		if rollback {
@@ -328,6 +333,15 @@ func TestAssignmentEventsWakeActiveStreamAndReplayOnlySelectedSuffix(t *testing.
 	case <-ctx.Done():
 		t.Fatal("committed assignment did not wake the active stream")
 	}
+	commitAssignmentChange(t, s, scope, "job.unassigned", scope.WorkerID, "relevant-unassignment", false)
+	select {
+	case page := <-delivery:
+		if len(page.Items) != 1 || page.Items[0].ResourceID != "relevant-unassignment" || page.Items[0].Type != "job.unassigned" {
+			t.Fatal("unassignment did not deliver the addressed event", page)
+		}
+	case <-ctx.Done():
+		t.Fatal("committed unassignment did not wake the active stream")
+	}
 	cancel()
 	select {
 	case err := <-done:
@@ -338,7 +352,7 @@ func TestAssignmentEventsWakeActiveStreamAndReplayOnlySelectedSuffix(t *testing.
 		t.Fatal("assignment stream did not return after cancel")
 	}
 	selected, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0, true)
-	if err != nil || len(selected.Items) != 1 || selected.Items[0].Type != "job.assigned" {
+	if err != nil || len(selected.Items) != 2 || selected.Items[0].Type != "job.assigned" || selected.Items[1].Type != "job.unassigned" {
 		t.Fatal("durable assignment replay failed", selected, err)
 	}
 	legacy, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0)

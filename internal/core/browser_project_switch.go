@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -73,53 +74,63 @@ func browserProjectGrantsValid(claims browserSessionClaims) bool {
 	return valid
 }
 
-func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, scope Scope, allowWrites bool) (string, error) {
+func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, scope Scope, allowWrites bool) ([]browserProjectGrant, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT p.id FROM projects p JOIN credentials c ON c.token_sha256=?
 		WHERE c.revoked=0 AND NOT EXISTS(SELECT 1 FROM connector_credentials b WHERE b.credential_id=c.id)
 		AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=p.id AND g.can_read=1))
 		ORDER BY p.id<>?,p.id LIMIT ?`, scope.tokenHash, scope.ProjectID, browserProjectLimit)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
-			return "", err
+			return nil, err
 		}
 		ids = append(ids, id)
 	}
 	err = rows.Err()
 	_ = rows.Close()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if len(ids) < 2 {
-		return "", nil
+		return nil, nil
 	}
-	var entries []string
-	v2 := slices.ContainsFunc(ids, func(id string) bool {
-		return strings.ContainsAny(id, ",:") || strings.HasPrefix(id, "v2;")
-	})
+	grants := make([]browserProjectGrant, 0, len(ids))
 	for _, id := range ids {
 		projectScope := scope
 		projectScope.ProjectID, projectScope.WorkerID = id, ""
 		if !ValidRetainedProjectID(id) {
-			return "", Fail("internal_error", "The browser project selection could not be created.", 500)
+			return nil, Fail("internal_error", "The browser project selection could not be created.", 500)
 		}
 		if err := s.authorize(ctx, tx, projectScope, "read"); err != nil {
-			return "", err
+			return nil, err
 		}
 		writes, presentation, err := s.browserCapabilities(ctx, tx, projectScope, allowWrites, true)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		role := "0"
-		if writes {
+		grants = append(grants, browserProjectGrant{id: id, writes: writes, presentation: presentation})
+	}
+	return grants, nil
+}
+
+func encodeBrowserProjectGrants(grants []browserProjectGrant) string {
+	v2 := slices.ContainsFunc(grants, func(grant browserProjectGrant) bool {
+		id := grant.id
+		wire, _ := json.Marshal(id)
+		return len(wire) != len(id)+2 || strings.ContainsAny(id, ",:") || strings.HasPrefix(id, "v2;")
+	})
+	entries := make([]string, 0, len(grants))
+	for _, grant := range grants {
+		id, role := grant.id, "0"
+		if grant.writes {
 			role = "1"
 		}
-		if presentation {
+		if grant.presentation {
 			role = "3"
 		}
 		if v2 {
@@ -131,7 +142,47 @@ func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, sco
 	if v2 {
 		encoded = "v2;" + encoded
 	}
-	return encoded, nil
+	return encoded
+}
+
+// Each selected project can become a source after switching. Bound the worst
+// pair, not just the initial cookie, before advertising any targets. The
+// session IDs and cookie names at a given origin have fixed lengths; encoding
+// actual claims accounts for JSON escaping and the secure-cookie envelope.
+func (s *Store) fitBrowserProjectGrants(cookieName string, claims browserSessionClaims, grants []browserProjectGrant) string {
+	if len(grants) < 2 {
+		return ""
+	}
+	selected := append([]browserProjectGrant(nil), grants[0])
+	codec := s.browserSessionCodec()
+	encoded := ""
+	for _, target := range grants[1:] {
+		candidate := append(selected, target)
+		trial := claims
+		trial.ProjectGrants = encodeBrowserProjectGrants(candidate)
+		var largest, second int
+		fits := true
+		for _, grant := range candidate {
+			trial.ProjectID = grant.id
+			trial.AllowWrites, trial.CanEditPresentation = grant.writes, grant.presentation
+			value, err := codec.Encode(cookieName, trial)
+			if err != nil {
+				fits = false
+				break
+			}
+			size := len(cookieName) + 1 + len(value)
+			if size >= largest {
+				largest, second = size, largest
+			} else if size > second {
+				second = size
+			}
+		}
+		if fits && largest+second+2 <= browserSessionCookieBudget {
+			selected = candidate
+			encoded = trial.ProjectGrants
+		}
+	}
+	return encoded
 }
 
 // This explicit path is used only with verified encrypted grants. It creates a

@@ -576,3 +576,43 @@ func TestBrowserProjectSessionsAcceptCanonicalRetainedIdentities(t *testing.T) {
 		t.Fatalf("switched session lost canonical binding: %+v, %v", got, err)
 	}
 }
+
+func TestBrowserProjectLoginAdvertisesOnlyPairBudgetedRetainedProjects(t *testing.T) {
+	s := browserSwitchFixture(t)
+	const firstHandle = "retained-browser-1"
+	var first string
+	for i := 1; i <= browserProjectLimit; i++ {
+		handle := fmt.Sprintf("retained-browser-%d", i)
+		id := handle + "&docs-" + strings.Repeat("x", 128-len(handle)-len("&docs-"))
+		multiConnectorExec(t, s, `INSERT INTO projects VALUES(?,?,?,?)`, id, "Retained project", 100+i, "synthetic/"+handle)
+		multiConnectorExec(t, s, `INSERT INTO project_handles VALUES(?,?)`, id, handle)
+		multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential',?,1,1,0)`, id)
+		if i == 1 {
+			first = id
+		}
+	}
+	id := strings.Repeat("a", 32)
+	login, source := browserSwitchLogin(t, s, firstHandle, id, true)
+	if login.ProjectID != first || login.Projects == nil || len(*login.Projects) < 3 || len(*login.Projects) > browserProjectLimit {
+		t.Fatal("login did not retain the current project and a bounded list of selectable targets")
+	}
+	if claims := renewalClaims(t, s, source); !strings.HasPrefix(claims.ProjectGrants, "v2;") {
+		t.Fatal("JSON-escaped retained identity did not use the compact grant encoding")
+	}
+	for _, middle := range (*login.Projects)[1:] {
+		initial := browserSwitchRequest(s, firstHandle, id, source)
+		_, target, err := s.SwitchBrowserSession(initial, middle.ID, strings.Repeat("b", 32))
+		if err != nil {
+			t.Fatalf("advertised target cannot be selected: %v", err)
+		}
+		for _, next := range *login.Projects {
+			if next.ID == middle.ID {
+				continue
+			}
+			r := browserSwitchRequest(s, middle.Handle, strings.Repeat("b", 32), target)
+			if _, _, err = s.SwitchBrowserSession(r, next.ID, strings.Repeat("c", 32)); err != nil {
+				t.Fatalf("retained project pair did not fit the advertised budget: %v", err)
+			}
+		}
+	}
+}
