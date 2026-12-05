@@ -25,7 +25,10 @@ import (
 // it cannot place, or a recognised count that disagrees, fails the decode so
 // the import blocks for attention instead of dropping a finding.
 
-var fallbackMarker = regexp.MustCompile(`^<!-- cr-comment:v1:([a-f0-9]{24}) -->(?:</li>|</div>|</blockquote>|</details>|\s)*$`)
+// CodeRabbit may follow a fingerprint with one attribution label naming what
+// prompted the finding ("Source: Path instructions", "Source: Learnings",
+// "Source: Pipeline failures"). The label is not part of the finding identity.
+var fallbackMarker = regexp.MustCompile(`^<!-- cr-comment:v1:([a-f0-9]{24}) -->(?:<div><em>Source: [^<>]{1,120}</em></div>)?(?:</li>|</div>|</blockquote>|</details>|\s)*$`)
 var fallbackStrong = regexp.MustCompile(`<strong>(.+?)</strong>`)
 var fallbackTag = regexp.MustCompile(`<[^<>]*>`)
 var fallbackHTMLLocation = regexp.MustCompile(`<code>([^<>\s]+)</code>,? lines? <code>([0-9]+)(?:\s*(?:-|–|to)\s*([0-9]+))?</code>`)

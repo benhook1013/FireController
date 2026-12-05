@@ -77,3 +77,29 @@ func TestHostedMarkedActionableGroupsRequireCompleteInventory(t *testing.T) {
 		})
 	}
 }
+
+func TestHostedActionableSourceAnnotationIsNotFindingIdentity(t *testing.T) {
+	const suffix = "<div><em>Source: Path instructions</em></div>"
+	for _, test := range []struct {
+		name, replacement string
+		complete          bool
+	}{
+		{"known annotation", hfMarker(3) + suffix + "</li>", true},
+		{"other source label", hfMarker(3) + "<div><em>Source: Learnings</em></div></li>", true},
+		{"not a source label", hfMarker(3) + "<div><em>Unplaced text</em></div></li>", false},
+		{"missing fingerprint", suffix + "</li>", false},
+		{"duplicate annotation", hfMarker(3) + suffix + suffix + "</li>", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := hostedActionableFixture(t)
+			f.snapshot.Reviews[0].Body = strings.Replace(f.snapshot.Reviews[0].Body, hfMarker(3)+"</li>", test.replacement, 1)
+			got := f.extract(t)
+			if got.Complete != test.complete {
+				t.Fatalf("complete=%v, reason=%s", got.Complete, got.Reason)
+			}
+			if test.complete && (len(got.Findings) != 4 || got.Findings[2].Kind != "outside_diff" || got.Findings[2].Fingerprint != fmt.Sprintf("%024x", 3)) {
+				t.Fatalf("annotation changed inventory identity: %+v", got.Findings)
+			}
+		})
+	}
+}
