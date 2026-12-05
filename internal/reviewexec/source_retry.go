@@ -244,7 +244,16 @@ func sourceGroupRetry(ctx context.Context, q EvidenceQuery, group string) (*Sour
 	if err != nil {
 		return nil, err
 	}
-	return readSourceRetry(ctx, q, o)
+	return projectedSourceRetry(o), nil
+}
+
+// projectedSourceRetry reuses the retry already validated by a strict
+// readOperationBase call in the same transaction.
+func projectedSourceRetry(o Operation) *SourceRetry {
+	if o.Wait == nil {
+		return nil
+	}
+	return o.Wait.SourceRetry
 }
 
 func (e *Engine) sourceCandidateDue(ctx context.Context, q EvidenceQuery, o Operation, c Configuration) (bool, error) {
@@ -263,7 +272,8 @@ func (e *Engine) sourceCandidateDue(ctx context.Context, q EvidenceQuery, o Oper
 }
 
 // deferRetainedSourceGate detaches only an unused preparation with the
-// same installed credential and the exact retained floor observed by the read.
+// same installed credential and a still-active retained floor at least as
+// restrictive as the one that blocked the read.
 func (e *Engine) deferRetainedSourceGate(ctx context.Context, a Attempt, failure error) (bool, error) {
 	var stage *preparationFailure
 	var gate *retainedSourceGate
@@ -294,7 +304,11 @@ func (e *Engine) deferRetainedSourceGate(ctx context.Context, a Attempt, failure
 		if err != nil {
 			return err
 		}
-		if retry == nil || *retry != gate.retry {
+		if retry == nil {
+			return waitUnavailable()
+		}
+		due := mustWaitTime(retry.RetryNotBefore)
+		if !e.sampleExecutionTime().Before(due) || due.Before(mustWaitTime(gate.retry.RetryNotBefore)) {
 			return waitUnavailable()
 		}
 		return nil
@@ -398,10 +412,7 @@ func (e *Engine) scheduleSourceRetryWithWrite(ctx context.Context, project, atte
 		if !hash.MatchString(group) {
 			return nil
 		}
-		previous, err := readSourceRetry(ctx, tx, o)
-		if err != nil {
-			return err
-		}
+		previous := projectedSourceRetry(o)
 		sequence := 1
 		if previous != nil {
 			sequence = previous.Sequence + 1
@@ -472,11 +483,13 @@ func (e *Engine) scheduleSourceRetryWithWrite(ctx context.Context, project, atte
 	local, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	var unreconciled error
+	enteredAny := false
 	err := retryRunSelectionLocal(local, func() error {
 		scheduled = false
 		entered := false
 		writeErr := write(local, func(ctx context.Context, tx *sql.Tx) error {
 			entered = true
+			enteredAny = true
 			return apply(ctx, tx)
 		})
 		if writeErr == nil {
@@ -496,7 +509,15 @@ func (e *Engine) scheduleSourceRetryWithWrite(ctx context.Context, project, atte
 		return nil
 	})
 	if unreconciled != nil {
+		if !enteredAny && ctx.Err() != nil {
+			return false, nil
+		}
 		return false, unreconciled
+	}
+	if err != nil && !enteredAny && ctx.Err() != nil {
+		// No write callback ran; the supervisor can settle its unused
+		// preparation through the ordinary shutdown path.
+		return false, nil
 	}
 	if err == nil && scheduled {
 		e.notifyOperation(operationID)
@@ -517,10 +538,7 @@ func (e *Engine) recordedSourceRetry(ctx context.Context, project, operationID, 
 		if o.State != "queued" || o.Reason != sourceRetryReason || o.AttemptID != "" {
 			return conflict()
 		}
-		r, err := readSourceRetry(ctx, tx, o)
-		if err != nil {
-			return err
-		}
+		r := projectedSourceRetry(o)
 		if r == nil || r.AttemptID != attemptID || r.ObservedAt != timing.ObservedAt.UTC().Format(time.RFC3339Nano) || r.RetryNotBefore != timing.NotBefore.UTC().Format(time.RFC3339Nano) {
 			return conflict()
 		}
@@ -565,10 +583,7 @@ func ValidateSourceRetriesSnapshot(ctx context.Context, tx *sql.Tx) error {
 		if err != nil {
 			return err
 		}
-		r, err := readSourceRetry(ctx, tx, o)
-		if err != nil {
-			return err
-		}
+		r := projectedSourceRetry(o)
 		if r == nil {
 			return waitUnavailable()
 		}

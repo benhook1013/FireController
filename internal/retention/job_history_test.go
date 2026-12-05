@@ -165,6 +165,30 @@ func TestJobHistoryPassDryRunAndIdempotence(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// One archive can reject deletion without fencing unrelated histories.
+	if _, err := store.DB().ExecContext(ctx, `CREATE TRIGGER fail_progress_retention BEFORE DELETE ON job_progress_history
+		BEGIN SELECT RAISE(ABORT,'private progress retention failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	probe := &pass{store: store, deleted: map[string]int64{}, yield: time.Millisecond}
+	if err := pruneJobHistory(ctx, probe, cutoff); err == nil || probe.deleted["job_summary_history"] == 0 || probe.deleted["note_revisions"] == 0 || probe.deleted["job_progress_history"] != 0 {
+		t.Fatalf("table-local failure blocked healthy archive or removed failed rows: deleted=%v err=%v", probe.deleted, err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DROP TRIGGER fail_progress_retention`); err != nil {
+		t.Fatal(err)
+	}
+	// Refill the deleted rows for the dry-run and idempotence cases below.
+	for _, spec := range jobHistoryPolicies {
+		if spec.table == "job_progress_history" {
+			continue
+		}
+		fill := fmt.Sprintf(`WITH RECURSIVE rev(n) AS (SELECT 2 UNION ALL SELECT n+1 FROM rev WHERE n<?)
+			INSERT INTO %s(project_id,%s,%s,%s) SELECT 'one','owner',n,? FROM rev`, spec.table, spec.owner, spec.revision, spec.timestamp)
+		if _, err := store.DB().ExecContext(ctx, fill, rowCount-retainedJobHistoryRevisions, cutoff.Add(-time.Hour).Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	for _, test := range []struct {
 		dry            bool
 		deleted, alive int

@@ -452,7 +452,7 @@ func historicalIntentReplacement(ctx context.Context, q EvidenceQuery, o Operati
 	if reason != "intent_source_changed" {
 		return false, nil
 	}
-	if o.State != "cancelled" || o.Reason != "source_superseded" || a.State != "held" || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" || a.OperationID != o.ID || a.ProjectID != o.ProjectID {
+	if o.State != "cancelled" || o.Reason != "source_superseded" || a.State != "held" || a.Revision != 2 || a.Anchor != nil || a.Intent != "" || a.ExternalID != "" || a.OperationID != o.ID || a.ProjectID != o.ProjectID {
 		return false, waitUnavailable()
 	}
 	var successor string
@@ -463,7 +463,10 @@ func historicalIntentReplacement(ctx context.Context, q EvidenceQuery, o Operati
 		return false, err
 	}
 	var occupied bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=?) OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?) OR EXISTS(SELECT 1 FROM review_hosted_allowance_queries WHERE attempt_id=?)`, a.ID, a.ID, a.ID).Scan(&occupied); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=?1 AND revision=1 AND state='preparing' AND reason='preparing' AND external_id='')
+		OR NOT EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=?1 AND revision=2 AND state='held' AND reason='intent_source_changed' AND external_id='')
+		OR EXISTS(SELECT 1 FROM review_execution_transitions WHERE attempt_id=?1 AND revision NOT IN (1,2))
+		OR EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=?1) OR EXISTS(SELECT 1 FROM review_execution_evidence WHERE attempt_id=?1) OR EXISTS(SELECT 1 FROM review_hosted_allowance_queries WHERE attempt_id=?1)`, a.ID).Scan(&occupied); err != nil {
 		return false, err
 	}
 	if occupied {

@@ -97,8 +97,13 @@ func TestQueuedIntentRebindRefusesClaimedOperation(t *testing.T) {
 	if _, err := f.e.rebindQueuedIntent(t.Context(), old, freshIntentSource(old)); err == nil {
 		t.Fatal("rebound a claimed attempt")
 	}
-	if a.ID == "" {
-		t.Fatal("fixture did not claim")
+	current := cliWaitRead(t, f, old.ID)
+	if a.ID == "" || current.AttemptID != a.ID || current.State != "preparing" {
+		t.Fatalf("refused rebind lost its original claim: %+v", current)
+	}
+	var reserved bool
+	if err := f.store.DB().QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM review_execution_reservations WHERE attempt_id=?)`, a.ID).Scan(&reserved); err != nil || !reserved {
+		t.Fatalf("refused rebind lost its reservation: reserved=%t err=%v", reserved, err)
 	}
 }
 

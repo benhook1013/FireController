@@ -31,10 +31,15 @@ func pruneJobHistory(ctx context.Context, p *pass, cutoff time.Time) error {
 	if err := p.store.DB().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_publications')").Scan(&publications); err != nil {
 		return err
 	}
+	var failures []error
 	for _, spec := range jobHistoryPolicies {
+		if ctx.Err() != nil {
+			failures = append(failures, ctx.Err())
+			break
+		}
 		if spec.table == "job_progress_history" {
 			if err := pruneProgressHistory(ctx, p, cutoff); err != nil {
-				return fmt.Errorf("prune %s: %w", spec.table, err)
+				failures = append(failures, fmt.Errorf("prune %s: %w", spec.table, err))
 			}
 			continue
 		}
@@ -43,10 +48,10 @@ func pruneJobHistory(ctx context.Context, p *pass, cutoff time.Time) error {
 			where += publicationSummaryGuard
 		}
 		if err := p.delete(ctx, spec.table, where, cutoff.Unix(), cutoff.Nanosecond()); err != nil {
-			return fmt.Errorf("prune %s: %w", spec.table, err)
+			failures = append(failures, fmt.Errorf("prune %s: %w", spec.table, err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 func historyTimeTuple(at string) string {

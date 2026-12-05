@@ -45,6 +45,7 @@ type Report struct {
 	// Scheduled operator diagnostics only; the durable five-field report stays stable.
 	HistoryFailurePhase string `json:"-"`
 	HistoryFailureClass string `json:"-"`
+	additionalFailures  []string
 }
 
 func (c Config) Validate() error {
@@ -93,6 +94,9 @@ func Run(ctx context.Context, store *core.Store, cfg Config, report func(Report)
 				report(r)
 			}
 			if err != nil && failed != nil {
+				for _, phase := range r.additionalFailures {
+					failed(errors.New(phase))
+				}
 				if errors.Is(err, errPassRecord) {
 					failed(errPassRecord)
 				} else if r.Error == "" {
@@ -149,6 +153,8 @@ func RunPass(ctx context.Context, store *core.Store, cfg Config, now time.Time) 
 					r.HistoryFailurePhase = failure.phase
 					r.HistoryFailureClass = historyErrorClass(failure.cause)
 				}
+			} else {
+				r.additionalFailures = append(r.additionalFailures, step.name+"_failed")
 			}
 		}
 	}

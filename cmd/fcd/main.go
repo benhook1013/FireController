@@ -31,6 +31,11 @@ import (
 	"github.com/benhook1013/FireController/internal/webui"
 )
 
+// Allow in-flight mutations to finish their composed route budgets: a project
+// creation can spend five seconds resolving its repository, then two seconds
+// each waiting for writer admission and running the transaction.
+const httpShutdownDrainBudget = 10 * time.Second
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -263,7 +268,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		}
 	case <-ctx.Done():
 		cancelOperationWaits()
-		if err = shutdownHTTPServer(srv, 5*time.Second); err != nil {
+		if err = shutdownHTTPServer(srv, httpShutdownDrainBudget); err != nil {
 			diagnostic(stderr, "shutdown_failed", "The HTTP service required forced shutdown.")
 			return 3
 		}
@@ -271,7 +276,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	case backupErr := <-backupDone:
 		cancelOperationWaits()
 		cancelReviews()
-		shutdownErr := shutdownHTTPServer(srv, 5*time.Second)
+		shutdownErr := shutdownHTTPServer(srv, httpShutdownDrainBudget)
 		<-done
 		if backupErr != nil {
 			diagnosticError(stderr, backupErr)
@@ -284,7 +289,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 	case reviewErr := <-reviewDone:
 		cancelOperationWaits()
 		cancelReviews()
-		shutdownErr := shutdownHTTPServer(srv, 5*time.Second)
+		shutdownErr := shutdownHTTPServer(srv, httpShutdownDrainBudget)
 		<-done
 		if reviewErr != nil {
 			diagnosticError(stderr, reviewErr)

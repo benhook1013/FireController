@@ -53,12 +53,24 @@ func TestRetainedSchedulingDomains(t *testing.T) {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO review_scheduling(project_id,revision,automatic_hosted,actor_id,worker_id,credential_id,updated_at) VALUES(?,1,0,'actor','','',?)`, project, now); err != nil {
 					return err
 				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
+					VALUES(?1,'review.scheduling_updated',?1,1,'actor','{"automatic_hosted":false}',?2)`, project, now); err != nil {
+					return err
+				}
+
 				if _, err := tx.ExecContext(ctx, `INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,?,?,?,?,?,?,1)`, project, "hosted", d.Phase, hex.EncodeToString(hash[:]), string(body), now, now); err != nil {
 					return err
 				}
 				if err := ValidateSchedulingSnapshot(ctx, tx); err != nil {
 					return err
 				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE project_id=? AND event_type='review.scheduling_updated'`, project); err != nil {
+					return err
+				}
+				if err := ValidateSchedulingSnapshot(ctx, tx); err == nil {
+					t.Fatal("snapshot admitted scheduling without its exact audit")
+				}
+
 				if err := ValidateDecisionHistorySnapshot(ctx, tx); err != nil {
 					return err
 				}
@@ -224,5 +236,68 @@ func TestDecisionHistoryExactFractionCutoffForReadAndPrune(t *testing.T) {
 	var count int
 	if err := f.store.DB().QueryRowContext(ctx, `SELECT count(*) FROM review_selection_decision_history WHERE project_id=? AND channel='hosted' AND last_seen_at!=?`, scope.ProjectID, now.Format(time.RFC3339Nano)).Scan(&count); err != nil || count != 3 {
 		t.Fatalf("incorrect chronological pruning: %d %v", count, err)
+	}
+}
+
+func TestRetainedHostedBasisAllowsOnlySameChannelHistory(t *testing.T) {
+	f := newAttemptFixture(t)
+	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at) VALUES
+			(?1,'review.scheduling_updated',?1,2,'actor','{"automatic_hosted":true,"automatic_cli":true,"hosted_basis_revision":1,"cli_basis_revision":2}',?2),
+			(?1,'review.scheduling_updated',?1,3,'actor','{"automatic_hosted":true,"automatic_cli":true,"hosted_basis_revision":3,"cli_basis_revision":2}',?2)`,
+			attemptProject, stamp()); err != nil {
+			return err
+		}
+		for _, tc := range []struct {
+			revision int64
+			want     bool
+		}{{2, true}, {3, false}, {4, false}} {
+			got, err := retainedHostedBasisContainsRelease(ctx, tx, attemptProject, tc.revision, 1)
+			if err != nil || got != tc.want {
+				t.Fatalf("revision=%d: accepted=%t want=%t err=%v", tc.revision, got, tc.want, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+func TestSchedulingCheckpointDurableChildBothLanes(t *testing.T) {
+	for _, channel := range []string{"hosted", "cli"} {
+		t.Run(channel, func(t *testing.T) {
+			f := selectionFixtureWithQueue(t, []int64{2, 4})
+			ctx := t.Context()
+			scope := selectionScope(t, f, attemptProject, f.writer, "write")
+			zero, yes := int64(0), true
+			hosted, cli := channel == "hosted", channel == "cli"
+			if _, err := f.e.ConfigurePullScheduling(ctx, scope, "checkpoint-pause", 2, PullSchedulingRequest{ExpectedRevision: &zero, Paused: &yes, Reason: "Finishing fixes"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.e.ConfigureScheduling(ctx, scope, "checkpoint-enable", SchedulingRequest{ExpectedRevision: &zero, AutomaticHosted: &hosted, AutomaticCLI: &cli}); err != nil {
+				t.Fatal(err)
+			}
+			reader := &refreshTestReader{}
+			providers := map[string]TargetReader{"test-capability": reader}
+			generated, err := f.e.coordinateAutomaticHosted(ctx, providers)
+			if err != nil || !generated {
+				t.Fatalf("automatic generation failed: %v %v", generated, err)
+			}
+			selectionNext(t, f, reader)
+			if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				var actualChannel, state, operationID, pullBasis string
+				var pull int64
+				if err := tx.QueryRowContext(ctx, `SELECT s.channel,s.state,s.operation_id,a.pull_number,a.pull_basis_sha256
+                FROM review_selections s JOIN review_automatic_selections a ON s.id=a.selection_id WHERE s.project_id=?`, attemptProject).Scan(&actualChannel, &state, &operationID, &pull, &pullBasis); err != nil {
+					return err
+				}
+				if actualChannel != channel || state != "selected" || operationID == "" || pull != 4 || len(pullBasis) != 64 {
+					t.Errorf("unexpected retained child: %s %s %s %d", actualChannel, state, operationID, pull)
+				}
+				return ValidateSchedulingSnapshot(ctx, tx)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
