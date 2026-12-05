@@ -361,6 +361,46 @@ func TestWorkerPresenceQuietStreamHeartbeatAndRevocation(t *testing.T) {
 	presenceEventually(t, func() bool { return presenceAttached(s) == 0 })
 }
 
+func TestWorkerPresenceStreamRecoversAfterCleanupPressure(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	s.workerContact.cleanupSlots = make(chan struct{}, 1)
+	occupiedCtx, free := context.WithCancel(t.Context())
+	defer free()
+	other := reader
+	other.WorkerID, other.clientSession = presenceID(2), strings.Repeat("a", 32)
+	if s.observeWorkerContact(occupiedCtx, other) == nil {
+		t.Fatal("fixture did not occupy the only callback slot")
+	}
+	streamCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	scope, err := s.ScopeWithLifetime(presenceRequest(streamCtx, presenceID(1), strings.Repeat("b", 32)), "read", streamCtx)
+	if err != nil || scope.workerContact != nil {
+		t.Fatalf("stream authorization should succeed while tracking declines admission: %v", err)
+	}
+	initial := presenceRead(t, s, reader, presenceID(1))
+	if initial.Complete || initial.Items[0].Attached {
+		t.Fatal("tracking refusal was not visible")
+	}
+	free()
+	presenceEventually(t, func() bool { return len(s.workerContact.cleanupSlots) == 0 })
+	heartbeats := 0
+	err = s.streamMessageEvents(streamCtx, scope, s.Cursor(scope, messageFeed+scope.WorkerID, "0"), 1, func(EventPage) error { return nil }, func() error {
+		heartbeats++
+		if heartbeats == 2 {
+			recovered := presenceRead(t, s, reader, presenceID(1))
+			if recovered.Complete || !recovered.Items[0].Attached || recovered.Items[0].LastSeenAt == nil {
+				t.Error("live stream did not recover on the same connection or erased history")
+			}
+			cancel()
+		}
+		return nil
+	}, 5*time.Millisecond)
+	if !errors.Is(err, context.Canceled) || heartbeats != 2 {
+		t.Fatalf("unexpected heartbeat outcome: %v, count=%d", err, heartbeats)
+	}
+	presenceEventually(t, func() bool { return len(s.workerContact.cleanupSlots) == 0 })
+}
+
 func completedPresenceContact(t *testing.T, s *Store, project, worker string, client int) (workerContactKey, time.Time) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1254,6 +1294,48 @@ func TestWorkerPresencePrincipalRefusalDoesNotSweepGlobalRegistrations(t *testin
 	defer p.mu.Unlock()
 	if _, found := p.registrations[stale]; !found {
 		t.Fatal("principal refusal swept unrelated global registrations")
+	}
+}
+
+func TestWorkerPresenceLocalKeyEvictionDoesNotSweepGlobalRegistrations(t *testing.T) {
+	s, scope := workerPresenceFixture(t)
+	p := &s.workerContact
+	live, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scope.WorkerID, scope.clientSession = presenceID(1), strings.Repeat("a", 32)
+	other := scope
+	other.PrincipalID += "-other"
+	otherCtx, cancelOther := context.WithCancel(t.Context())
+	defer cancelOther()
+	stale := s.observeWorkerContact(otherCtx, other)
+	if stale == nil || !stale.stop() {
+		t.Fatal("failed to hold unrelated ended registration")
+	}
+	defer func() {
+		p.mu.Lock()
+		p.retireRegistrationLocked(stale)
+		p.mu.Unlock()
+	}()
+	cancelOther()
+	oldest := workerContactKey{scope.ProjectID, scope.WorkerID, scope.PrincipalID, fmt.Sprintf("%032x", 0)}
+	p.mu.Lock()
+	now := time.Now()
+	for i := range workerContactLimit - 1 {
+		key := oldest
+		key.client = fmt.Sprintf("%032x", i)
+		if i >= workerContactPrincipalLimit {
+			key.principal = fmt.Sprintf("padding-principal-%d", i/workerContactPrincipalLimit)
+		}
+		p.insert(key, &workerContactEntry{lastSeen: now.Add(time.Duration(i-workerContactLimit) * time.Microsecond)})
+	}
+	p.mu.Unlock()
+	if s.observeWorkerContact(live, scope) == nil {
+		t.Fatal("incoming key did not reclaim an inactive local entry")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, swept := p.registrations[stale]; !swept || p.entries[oldest] != nil || len(p.entries) != workerContactLimit {
+		t.Fatal("local reclaim scanned unrelated registrations or changed the key bound")
 	}
 }
 

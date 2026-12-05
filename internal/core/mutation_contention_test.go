@@ -365,7 +365,7 @@ func TestMutationAdmissionWaitsForUnsignaledParentDeadline(t *testing.T) {
 }
 
 // This synthetic parent exposes a deadline whose timer has not published
-// cancellation. A sufficiently short parent deadline is inherited by Mutate.
+// cancellation. Mutate must enforce it independently.
 type unsignaledApplyDeadline struct {
 	context.Context
 	expires time.Time
@@ -373,7 +373,7 @@ type unsignaledApplyDeadline struct {
 
 func (ctx unsignaledApplyDeadline) Deadline() (time.Time, bool) { return ctx.expires, true }
 
-func TestMutationApplyDeadlineWinsBeforeTimerCallback(t *testing.T) {
+func TestMutationApplySignalsUnpublishedParentDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, scope, _ := streamFixture(t)
 		deadline := time.Now().Add(writeTimeout / 2)
@@ -388,10 +388,17 @@ func TestMutationApplyDeadlineWinsBeforeTimerCallback(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			inherited, _ := ctx.Deadline()
-			time.Sleep(time.Until(deadline) + time.Nanosecond)
-			if ctx.Err() != nil || !inherited.Equal(deadline) || !time.Now().After(deadline) {
-				t.Fatal("fixture did not expose an expired but uncanceled transaction")
+			inherited, ok := ctx.Deadline()
+			if !ok || !inherited.Equal(deadline) {
+				t.Errorf("transaction deadline is not the earlier parent deadline: %v", inherited)
+			}
+			select {
+			case <-ctx.Done():
+				if !errors.Is(ctx.Err(), context.DeadlineExceeded) || parent.Err() != nil {
+					t.Errorf("transaction did not enforce the unpublished parent deadline: %v / %v", ctx.Err(), parent.Err())
+				}
+			case <-time.After(time.Until(deadline) + time.Millisecond):
+				t.Error("transaction did not wake a waiting callback at the deadline")
 			}
 			return value, nil
 		})

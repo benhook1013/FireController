@@ -109,7 +109,7 @@ func TestProjectAutomationScopeRequiresExactCurrentWriteAndActiveWorker(t *testi
 	}{
 		{name: "valid"},
 		{name: "writer-without-manage", query: `UPDATE grants SET can_manage=0 WHERE credential_id='credential'`},
-		{name: "instance-administrator", query: `UPDATE grants SET can_manage=0 WHERE credential_id='credential'; UPDATE credentials SET is_admin=1 WHERE id='credential'`},
+		{name: "instance-administrator-without-project-grant", query: `DELETE FROM grants WHERE credential_id='credential' AND project_id='project'; UPDATE credentials SET is_admin=1 WHERE id='credential'`},
 		{name: "missing-credential", credential: "missing", code: "forbidden"},
 		{name: "wrong-principal", principal: "another-principal", code: "forbidden"},
 		{name: "foreign-credential", credential: "alternate", code: "forbidden"},

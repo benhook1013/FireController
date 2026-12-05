@@ -32,6 +32,8 @@ func (s *Store) AuthenticatedCredentialID(ctx context.Context, tx *sql.Tx, scope
 // grant project write and its attributed worker must remain active. Subsequent
 // Store operations reauthorize the returned scope at their boundary, requiring
 // current write authority even for reads used as automation preflight.
+// Instance administrators meet the same project write check through their
+// instance authority, without needing a duplicate project grant.
 func (s *Store) ProjectAutomationScope(ctx context.Context, tx *sql.Tx, project, principal, worker, credential string) (Scope, error) {
 	if project == "" || principal == "" || worker == "" || credential == "" {
 		return Scope{}, Fail("forbidden", "Current project automation authorization is required.", 403)

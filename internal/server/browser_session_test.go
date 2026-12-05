@@ -315,7 +315,7 @@ func TestBrowserSwitchingLoginReportsReadOnlyWithoutWritableTarget(t *testing.T)
 	f := setup(t)
 	project := f.project(t, "owner/one")
 	token := "synthetic-switching-read-only-token-12345"
-	f.grant(t, project, token, false)
+	credential := f.grant(t, project, token, false)
 	route := "/api/v1/projects/" + project + "/browser-session"
 	id := strings.Repeat("a", 32)
 	body := `{"session_id":"` + id + `","allow_writes":true,"project_switching":true}`
@@ -330,5 +330,16 @@ func TestBrowserSwitchingLoginReportsReadOnlyWithoutWritableTarget(t *testing.T)
 	require(t, nonSwitching, http.StatusForbidden)
 	if len(nonSwitching.Result().Cookies()) != 0 {
 		t.Fatal("refused non-switching login issued a cookie")
+	}
+	if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=1 WHERE project_id=? AND credential_id=?`, project, credential); err != nil {
+		t.Fatal(err)
+	}
+	old := require(t, browserRequest(f, "GET", route, "", id, "", "localhost", cookies[0]), http.StatusOK)
+	if old["allow_writes"] != false {
+		t.Fatal("grant promotion changed the ceiling of the original cookie")
+	}
+	fresh := require(t, browserRequest(f, "POST", route, token, "", body, "localhost"), http.StatusOK)
+	if fresh["allow_writes"] != true {
+		t.Fatal("explicitly approved new login did not use the promoted grant")
 	}
 }
