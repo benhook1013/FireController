@@ -45,7 +45,7 @@ func ownerManagementDestructive(name string) bool {
 // the same credential manages, addressed without an acting worker.
 func targetProjectTool(name string) bool {
 	switch name {
-	case "worker_create", "worker_retire", "worker_restore", "project_credential_label", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_credential_add", "project_credentials_list", "project_archive", "project_restore", "project_delete":
+	case "review_execution_configure", "worker_create", "worker_retire", "worker_restore", "project_credential_label", "project_credential_grant", "project_credential_revoke", "project_credential_update", "project_credential_add", "project_credentials_list", "project_archive", "project_restore", "project_delete":
 		return true
 	}
 	return false

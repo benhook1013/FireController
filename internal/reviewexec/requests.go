@@ -87,8 +87,13 @@ func (e *Engine) Configure(ctx context.Context, scope core.Scope, key string, c 
 			if err != nil {
 				return nil, err
 			}
+			if !operator && e.managerSelectable[c.CapabilityID] {
+				// A project manager may bind a capability the operator
+				// marked manager_selectable; other bindings stay operator-only.
+				operator = e.store.AuthorizeProjectManager(ctx, tx, scope) == nil
+			}
 			if !operator {
-				return nil, core.Fail("operator_capability_binding_required", "A service operator must establish or change this project's provider capability; preserve its current capability_id.", 403)
+				return nil, core.Fail("operator_capability_binding_required", "A service operator must establish or change this project's provider capability unless it is marked manager-selectable and you manage this project; preserve its current capability_id.", 403)
 			}
 		}
 		if err := e.validateConfiguration(c); err != nil {

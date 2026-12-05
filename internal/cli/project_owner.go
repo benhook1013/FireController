@@ -89,7 +89,7 @@ func parseOwnerManagement(operation string, args []string) (*ownerManagementInvo
 	allowed := map[string]bool{"--key": true}
 	in.project = values["--project"]
 	switch operation {
-	case "workers create", "workers retire", "credentials grant", "credentials revoke", "credentials update":
+	case "workers create", "workers retire", "credentials grant", "credentials revoke", "credentials update", "reviews execution-configure":
 		allowed["--project"] = true
 		if in.project != "" && !validResourceID(in.project) {
 			return nil, false

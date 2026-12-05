@@ -154,6 +154,12 @@ func (scope Scope) ProjectlessScope() Scope {
 	return scope
 }
 
+// AuthorizeProjectManager checks, inside a transaction, that the scope's
+// credential manages its project (or is the instance administrator).
+func (s *Store) AuthorizeProjectManager(ctx context.Context, tx *sql.Tx, scope Scope) error {
+	return s.authorize(ctx, tx, scope, "admin")
+}
+
 // AuthorizeProjectLifecycle rechecks project management inside a transaction.
 func (s *Store) AuthorizeProjectLifecycle(ctx context.Context, tx *sql.Tx, scope Scope) error {
 	scope.allowArchived = true

@@ -76,7 +76,7 @@ func ownerManagementHelp(operation string) (operationHelpResponse, bool) {
 		return operationHelpResponse{}, false
 	}
 	switch operation {
-	case "workers create", "workers retire", "credentials grant", "credentials revoke", "credentials update":
+	case "workers create", "workers retire", "credentials grant", "credentials revoke", "credentials update", "reviews execution-configure":
 		out.Optional = append(out.Optional, "--project PROJECT_ID (another project your credential manages, such as one just created; no acting worker is sent)")
 	}
 	return out, true

@@ -27,6 +27,8 @@ A project manager does the whole setup with their own credential and `fc` (or th
 
 4. Create the worker's private profile, then `profile launcher --executable` pointing at the stable client path (for example `~/.local/lib/firecontroller/current/bin/fc`) so client updates keep working. The agent claims its wakes with `workers wake-claim --kind codex --host "$(hostname)" --target "$CODEX_THREAD_ID" --key KEY` (or MCP `worker_wake_location_claim`).
 
+5. To turn reviews on, configure the new project's review execution with a `manager_selectable` capability (see the project lifecycle contract). If none is marked, ask the instance administrator to bind one.
+
 If your credential manages no project, ask the human for a manager login or for the instance administrator to register the project.
 
 For a local installation, start `fcd --data-dir PRIVATE_ABSOLUTE_DIRECTORY --listen 127.0.0.1:PORT` with one persistent owner-private data directory and one writer. The listening record contains the instance ID. The administrator credential is in `bootstrap-admin.token` inside that directory; it is never printed. Keep the service running through the host's supported process mechanism. A temporary background command is not a durable boot service. Remote hosting needs deployment-owned HTTPS in front of the loopback listener; see [hosting](https://github.com/benhook1013/FireController/blob/main/docs/hosting.md).

@@ -71,7 +71,11 @@ type OperatorCapability struct {
 	AuthenticationEnvironment  map[string]string `json:"-"`
 	Fingerprint                string            `json:"fingerprint"`
 	Hosted                     *HostedSettings   `json:"-"`
-	githubCredential           string
+	// ManagerSelectable lets a project manager bind this capability to a
+	// project themselves. It is operator policy, not provider identity, so it
+	// is outside the fingerprint and changing it never holds queued work.
+	ManagerSelectable bool `json:"-"`
+	githubCredential  string
 }
 
 func (c OperatorCapability) String() string           { return fmt.Sprintf("OperatorCapability{id:%q}", c.ID) }
@@ -106,6 +110,7 @@ type capabilityFile struct {
 	AuthenticationEnvironment  map[string]string `json:"authentication_environment"`
 	CLIAuthenticationProfile   string            `json:"cli_authentication_profile,omitempty"`
 	Hosted                     *HostedSettings   `json:"hosted,omitempty"`
+	ManagerSelectable          bool              `json:"manager_selectable,omitempty"`
 }
 
 var allowedAuthenticationEnvironment = map[string]bool{
@@ -189,7 +194,7 @@ func validateCapabilityShapes(data []byte, capabilities []capabilityFile) error 
 				return errors.New("shape")
 			}
 		}
-		for _, name := range []string{"github_credential_file", "cli_executable", "authentication_environment", "cli_authentication_profile", "hosted", "cli_allowance_timeout_seconds"} {
+		for _, name := range []string{"github_credential_file", "cli_executable", "authentication_environment", "cli_authentication_profile", "hosted", "cli_allowance_timeout_seconds", "manager_selectable"} {
 			if value, ok := fields[name]; ok && isNull(value) {
 				return errors.New("shape")
 			}
@@ -330,7 +335,7 @@ func loadCapability(input capabilityFile, catalogDirectory string) (OperatorCapa
 	if len(token) > maxCredentialTokenBytes || containsWhitespaceOrControl(token) {
 		return empty, configurationError()
 	}
-	capability := OperatorCapability{ID: input.ID, Account: input.Account, Organization: input.Organization, Channels: channels, GitExecutable: input.GitExecutable, CLIExecutable: input.CLIExecutable, CLIAllowanceTimeoutSeconds: timeoutSeconds, AuthenticationEnvironment: environment, githubCredential: token}
+	capability := OperatorCapability{ID: input.ID, Account: input.Account, Organization: input.Organization, Channels: channels, GitExecutable: input.GitExecutable, CLIExecutable: input.CLIExecutable, CLIAllowanceTimeoutSeconds: timeoutSeconds, AuthenticationEnvironment: environment, ManagerSelectable: input.ManagerSelectable, githubCredential: token}
 	if input.Hosted != nil {
 		owned := *input.Hosted
 		capability.Hosted = &owned

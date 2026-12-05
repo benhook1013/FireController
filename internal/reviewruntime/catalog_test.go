@@ -520,3 +520,25 @@ func TestCatalogCLIAllowanceTimeoutDefaultAndBounds(t *testing.T) {
 		}
 	}
 }
+
+// manager_selectable is operator policy, outside the provider fingerprint.
+func TestCatalogManagerSelectableKeepsFingerprint(t *testing.T) {
+	dir := t.TempDir()
+	baseline, err := LoadCatalog(writeCatalog(t, dir, publicCatalog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := strings.Replace(publicCatalog, `"cli_executable":"coderabbit"`, `"cli_executable":"coderabbit","manager_selectable":true`, 1)
+	got, err := LoadCatalog(writeCatalog(t, dir, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Capabilities[0].ManagerSelectable || baseline.Capabilities[0].ManagerSelectable || got.Capabilities[0].Fingerprint != baseline.Capabilities[0].Fingerprint {
+		t.Fatal("manager_selectable changed identity or was not loaded")
+	}
+	for _, bad := range []string{"null", `"true"`, "1"} {
+		if _, err := LoadCatalog(writeCatalog(t, dir, strings.Replace(publicCatalog, `"cli_executable":"coderabbit"`, `"cli_executable":"coderabbit","manager_selectable":`+bad, 1))); err == nil {
+			t.Fatal("invalid manager_selectable accepted", bad)
+		}
+	}
+}

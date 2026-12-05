@@ -21,7 +21,11 @@ import (
 func buildReviewExecution(store *core.Store, dataDir string, catalog reviewruntime.Catalog, options ...reviewexec.EngineOption) (*reviewexec.Engine, map[string]reviewexec.Driver, error) {
 	groups := make(map[string]string, len(catalog.Capabilities))
 	capabilities := make([]reviewexec.Capability, 0, len(catalog.Capabilities))
+	var selectable []string
 	for _, capability := range catalog.Capabilities {
+		if capability.ManagerSelectable {
+			selectable = append(selectable, capability.ID)
+		}
 		digest := sha256.Sum256([]byte("firecontroller-source-read-v1\x00" + capability.GitHubCredential()))
 		groups[capability.ID] = hex.EncodeToString(digest[:])
 		capabilities = append(capabilities, reviewexec.Capability{ID: capability.ID, Provider: "coderabbit", Account: capability.Account, Channels: capability.Channels, Fingerprint: capability.Fingerprint})
@@ -38,7 +42,7 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 			break
 		}
 	}
-	options = append(options, reviewexec.WithNativeProjection(), reviewexec.WithSourceReadGroups(groups))
+	options = append(options, reviewexec.WithNativeProjection(), reviewexec.WithSourceReadGroups(groups), reviewexec.WithManagerSelectableCapabilities(selectable))
 	recoveryStore, err := reviewruntime.NewCLIExhaustionStore(filepath.Join(dataDir, "cli-exhaustion-captures"))
 	if err != nil {
 		return nil, nil, err

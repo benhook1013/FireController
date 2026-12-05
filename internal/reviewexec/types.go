@@ -175,6 +175,7 @@ type Engine struct {
 	checkpointWaiterCount      int
 	store                      *core.Store
 	capabilities               map[string]Capability
+	managerSelectable          map[string]bool
 	wake                       chan struct{}
 	sourceWake                 chan struct{}
 	sourceRunning              atomic.Bool
@@ -194,6 +195,17 @@ type Engine struct {
 // EngineOption composes trusted application integrations before an engine is
 // exposed to handlers or supervised workers.
 type EngineOption func(*Engine)
+
+// WithManagerSelectableCapabilities names the operator capabilities that a
+// project manager may bind to their own project (docs/review-execution.md).
+func WithManagerSelectableCapabilities(ids []string) EngineOption {
+	return func(e *Engine) {
+		e.managerSelectable = make(map[string]bool, len(ids))
+		for _, id := range ids {
+			e.managerSelectable[id] = true
+		}
+	}
+}
 
 // WithQueueSortingWrites enables new retained sorting fields only after the operator
 // has qualified the backup/restore and rollback reader generation. Default is off.
