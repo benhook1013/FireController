@@ -1,5 +1,7 @@
 # Public Project Website
 
+**In short:** a project manager can publish a public page for a project, with an overview, roadmap and selected progress and review summaries, that anyone can open without signing in. Projects stay private until published, and private briefs, messages, notes and finding text are never shown. The rest of this page is the detailed reference.
+
 ## Implementation status
 
 The service implements project-manager-controlled publication, a separate anonymous current/history API and public event stream, and an embedded public browser. Projects remain private until explicitly published. Both selected installed publications are now enabled from previewed exact map and job-summary revisions, with an optional derived worker lane. Focused SQLite, HTTP, SSE, backup and browser tests, full repository validation, packaged CLI/browser checks and actual installed anonymous/authenticated browser checks pass at the checkpoints below. This document owns the selected public/private boundary. The [browser contract](browser.md) owns the shared presentation and private application.

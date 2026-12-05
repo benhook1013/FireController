@@ -1,5 +1,7 @@
 # Native Review Workspace
 
+**In short:** the Reviews pages show every PR in the project's review queue. Each PR has one timeline of its CodeRabbit and agent reviews, with their findings, the decision made on each and the fixes that resolved them. Reviews can start automatically in queue order (see [review scheduling](review-scheduling.md)), and merging stays with you. The rest of this page is the detailed reference.
+
 ## Implemented boundary
 
 The service stores project-scoped review observations and serves queue, PR history, run, finding, decision and fix-proof views from its own indexed database. Importing an observation is an explicit project-write action. Actual [Subagent reviews](subagent-reviews.md) use normal worker recording and guarded updates over the same history and browser views. Ordinary reads and browser refresh make no provider calls and do not construct another controller or renderer. Jobs and messaging do not depend on the reviews domain.

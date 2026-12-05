@@ -1,5 +1,7 @@
 # Embedded Browser Guide
 
+**In short:** every FireController service has its own website. Sign in with a project and a credential to see the Delivery dashboard (each agent's jobs, progress and blockers), job details, agents, inboxes and the review queue. A project can also publish a [public page](public-site.md) that needs no sign-in. The rest of this page is the detailed reference.
+
 ## Implemented boundary
 
 `fcd` serves an authenticated workspace with credential-based browser permissions and a separately published [public project website](public-site.md) from the same origin as its API. The default Delivery homepage shows worker lanes and Unassigned work, open jobs with concise Progress/Next/Blocker previews and links to full details, and a bounded stored review queue. Its merge-head hero uses the first known open PR in queue order, with separate Hosted/CLI summaries; incomplete queue coverage stays explicit. Paginated job management, full briefs and progress, worker details, inboxes and conversations remain separate views. The [native review workspace](review-workspace.md) provides stored queue, PR/run history, findings and fix proof. Incoming messages update through the persistent [message stream](message-events.md). Reads never mark messages seen or acknowledged, edit jobs or contact GitHub. Current operational authority and the frozen predecessor reference site are recorded in [development runtime](delivery.md#development-runtime).
