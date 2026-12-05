@@ -115,3 +115,39 @@ WHERE b.credential_id=? AND b.project_id=?`
 	req("GET", "/api/v1/projects/"+one, token, "", worker1, "", http.StatusUnauthorized)
 	req("GET", "/api/v1/projects/"+two, token, "", worker2, "", http.StatusOK)
 }
+
+// A project manager can change which workers a hand-made connector token acts
+// as, without a new token, guarded by the current list.
+func TestProjectManagerReplacesConnectorWorkers(t *testing.T) {
+	f := setup(t)
+	one, two := f.project(t, "owner/one"), f.project(t, "owner/two")
+	first, second, other := f.worker(t, one, "First"), f.worker(t, one, "Second"), f.worker(t, two, "Other")
+	const token, manager = "synthetic-static-connector", "synthetic-manager"
+	created := require(t, request(f.handler, "POST", multiProjectConnectorPath, f.admin, "connector", "",
+		connectorGrantBody(t, token, testConnectorGrant{one, first, []string{"read", "write"}}, testConnectorGrant{two, other, []string{"read"}})), http.StatusOK)
+	id := created["id"].(string)
+	projectManagerGrant(t, f, one, manager)
+	path := "/api/v1/projects/" + one + "/credentials/" + id + "/workers"
+	body := func(expected, next string) string { return `{"expected_worker_ids":` + expected + `,"worker_ids":` + next + `}` }
+	both := `["` + first + `","` + second + `"]`
+
+	require(t, request(f.handler, "PUT", path, token, "connector-self", first, body(`["`+first+`"]`, both)), http.StatusForbidden)
+	require(t, request(f.handler, "PUT", path, manager, "bad-mixed-all", "", body(`["`+first+`"]`, `["*","`+first+`"]`)), http.StatusBadRequest)
+	require(t, request(f.handler, "PUT", path, manager, "bad-duplicate", "", body(`["`+first+`"]`, `["`+first+`","`+first+`"]`)), http.StatusBadRequest)
+	require(t, request(f.handler, "PUT", path, manager, "stale", "", body(both, `["`+first+`"]`)), http.StatusConflict)
+	require(t, request(f.handler, "PUT", path, manager, "other-project-worker", "", body(`["`+first+`"]`, `["`+first+`","`+other+`"]`)), http.StatusNotFound)
+	if w := request(f.handler, "GET", "/api/v1/projects/"+one+"/workers", token, "", second, ""); w.Code == http.StatusOK {
+		t.Fatal("connector acted as a worker it was not given")
+	}
+	updated := require(t, request(f.handler, "PUT", path, manager, "add-second", "", body(`["`+first+`"]`, both)), http.StatusOK)
+	if updated["outcome"] != "updated" {
+		t.Fatal("worker change was not applied", updated)
+	}
+	require(t, request(f.handler, "GET", "/api/v1/projects/"+one+"/workers", token, "", second, ""), http.StatusOK)
+	again := require(t, request(f.handler, "PUT", path, manager, "add-second-again", "", body(both, both)), http.StatusOK)
+	if again["outcome"] != "unchanged" {
+		t.Fatal("an unchanged list reported a change", again)
+	}
+	require(t, request(f.handler, "PUT", path, manager, "all", "", body(both, `["*"]`)), http.StatusOK)
+	require(t, request(f.handler, "PUT", "/api/v1/projects/"+two+"/credentials/"+id+"/workers", manager, "not-manager-there", "", body(`["`+other+`"]`, `["*"]`)), http.StatusForbidden)
+}
