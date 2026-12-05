@@ -131,7 +131,8 @@ func TestBrowserProjectSwitchOptInFrozenCredentialDiscoveryAndLegacyWire(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	browserSwitchProjects(t, current, "project", "manage", "read")
+	// A project the credential gained after signing in is listed straight away.
+	browserSwitchProjects(t, current, "project", "manage", "read", "late")
 	if (*current.Projects)[2].Name != "Current name" || (*current.Projects)[2].Handle != "current-read" {
 		t.Fatal("project metadata was frozen instead of current-authorized")
 	}
@@ -139,12 +140,46 @@ func TestBrowserProjectSwitchOptInFrozenCredentialDiscoveryAndLegacyWire(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	browserSwitchProjects(t, renewed, "project", "manage", "read")
+	browserSwitchProjects(t, renewed, "project", "manage", "read", "late")
 	if renewalClaims(t, s, next).ProjectGrants != initial.ProjectGrants {
-		t.Fatal("renewal widened frozen grants")
+		t.Fatal("renewal rewrote the saved grants")
 	}
-	_, _, err = s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "late", strings.Repeat("c", 32))
+	late, lateCookie, err := s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "late", strings.Repeat("c", 32))
+	if err != nil || !late.AllowWrites || !late.CanEditPresentation || lateCookie == nil {
+		t.Fatal("switch to a later project did not use its current ceiling", err)
+	}
+	// Losing that grant removes it again, from the list and from switching.
+	multiConnectorExec(t, s, `DELETE FROM grants WHERE credential_id='credential' AND project_id='late'`)
+	current, err = s.CurrentBrowserSession(browserCoreRequest(s, id, cookie))
+	if err != nil {
+		t.Fatal(err)
+	}
+	browserSwitchProjects(t, current, "project", "manage", "read")
+	_, _, err = s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "late", strings.Repeat("d", 32))
 	browserCoreCode(t, err, "forbidden")
+	if _, err := s.CurrentBrowserSession(browserCoreRequest(s, strings.Repeat("c", 32), lateCookie)); err == nil {
+		t.Fatal("tab on a revoked later project stayed signed in")
+	}
+}
+
+// A switching sign-in with one readable project keeps switching on, so a
+// project the credential gains later appears without signing in again.
+func TestBrowserProjectSwitchOneProjectSignInPicksUpLaterProjects(t *testing.T) {
+	s := browserSwitchFixture(t)
+	multiConnectorExec(t, s, `DELETE FROM grants WHERE credential_id='credential' AND project_id IN ('read','manage')`)
+	id := strings.Repeat("e", 32)
+	out, cookie := browserSwitchLogin(t, s, "project", id, true)
+	browserSwitchProjects(t, out, "project")
+	multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential','read',1,0,0)`)
+	current, err := s.CurrentBrowserSession(browserCoreRequest(s, id, cookie))
+	if err != nil {
+		t.Fatal(err)
+	}
+	browserSwitchProjects(t, current, "project", "read")
+	read, _, err := s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "read", strings.Repeat("f", 32))
+	if err != nil || read.AllowWrites || read.CanEditPresentation {
+		t.Fatal("switch to a later read-only project widened its ceiling", err)
+	}
 }
 
 func TestBrowserProjectSwitchIndependentTargetCeilingsAndProjectIsolation(t *testing.T) {

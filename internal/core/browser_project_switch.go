@@ -62,54 +62,105 @@ func browserProjectGrantsValid(claims browserSessionClaims) bool {
 }
 
 func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, scope Scope) (string, error) {
+	grants, err := s.credentialBrowserProjectGrants(ctx, tx, scope, nil)
+	if err != nil {
+		return "", err
+	}
+	// A one-project sign-in still records its entry, so switching stays on and
+	// projects the credential gains later can appear without signing in again.
+	entries := make([]string, 0, len(grants))
+	for _, grant := range grants {
+		role := "0"
+		if grant.writes {
+			role = "1"
+		}
+		if grant.presentation {
+			role = "3"
+		}
+		entries = append(entries, grant.id+":"+role)
+	}
+	return strings.Join(entries, ","), nil
+}
+
+// credentialBrowserProjectGrants lists the projects the credential can read
+// now, current project first, with their current capability ceilings. Projects
+// in skip are left out without being probed.
+func (s *Store) credentialBrowserProjectGrants(ctx context.Context, tx *sql.Tx, scope Scope, skip map[string]bool) ([]browserProjectGrant, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT p.id FROM projects p JOIN credentials c ON c.token_sha256=?
 		WHERE c.revoked=0 AND NOT EXISTS(SELECT 1 FROM connector_credentials b WHERE b.credential_id=c.id)
 		AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=p.id AND g.can_read=1))
-		ORDER BY p.id<>?,p.id LIMIT ?`, scope.tokenHash, scope.ProjectID, browserProjectLimit)
+		ORDER BY p.id<>?,p.id LIMIT ?`, scope.tokenHash, scope.ProjectID, browserProjectLimit+len(skip))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
-			return "", err
+			return nil, err
 		}
-		ids = append(ids, id)
+		if !skip[id] {
+			ids = append(ids, id)
+		}
 	}
 	err = rows.Err()
 	_ = rows.Close()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if len(ids) < 2 {
-		return "", nil
-	}
-	var entries []string
+	var grants []browserProjectGrant
 	for _, id := range ids {
 		projectScope := scope
 		projectScope.ProjectID, projectScope.WorkerID = id, ""
 		if !browserSessionIdentity.MatchString(id) {
-			return "", Fail("internal_error", "The browser project selection could not be created.", 500)
+			return nil, Fail("internal_error", "The browser project selection could not be created.", 500)
 		}
 		if err := s.authorize(ctx, tx, projectScope, "read"); err != nil {
-			return "", err
+			var e *Error
+			if skip != nil && errors.As(err, &e) && (e.Code == "forbidden" || e.Code == "not_found") {
+				continue
+			}
+			return nil, err
 		}
 		writes, presentation, err := s.browserCapabilities(ctx, tx, projectScope, true, true)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		role := "0"
-		if writes {
-			role = "1"
-		}
-		if presentation {
-			role = "3"
-		}
-		entries = append(entries, id+":"+role)
+		grants = append(grants, browserProjectGrant{id: id, writes: writes, presentation: presentation})
 	}
-	return strings.Join(entries, ","), nil
+	return grants, nil
+}
+
+// browserCurrentGrants is the switching sign-in's project list: its saved
+// grants, with their saved ceilings, followed by projects the credential came
+// to read after signing in, at their current ceilings. A project the credential
+// lost is dropped later by the per-project authorization.
+func (s *Store) browserCurrentGrants(ctx context.Context, tx *sql.Tx, source Scope, claims browserSessionClaims) ([]browserProjectGrant, error) {
+	if claims.ProjectGrants == "" {
+		return nil, nil
+	}
+	grants, valid := browserProjectGrants(claims)
+	if !valid {
+		return nil, Fail("unauthorized", "A valid browser session is required; connect again.", 401)
+	}
+	if len(grants) >= browserProjectLimit {
+		return grants, nil
+	}
+	saved := map[string]bool{}
+	for _, grant := range grants {
+		saved[grant.id] = true
+	}
+	probe := Scope{PrincipalID: source.PrincipalID, ProjectID: claims.ProjectID, tokenHash: claims.CredentialHash,
+		instanceID: claims.InstanceID, expiresAt: time.Unix(claims.ExpiresAt, 0)}
+	later, err := s.credentialBrowserProjectGrants(ctx, tx, probe, saved)
+	if err != nil {
+		return nil, err
+	}
+	if room := browserProjectLimit - len(grants); len(later) > room {
+		later = later[:room]
+	}
+	return append(grants, later...), nil
 }
 
 // This explicit path is used only with verified encrypted grants. It creates a
@@ -125,9 +176,9 @@ func (s *Store) browserSelectableProjects(ctx context.Context, tx *sql.Tx, sourc
 	if claims.ProjectGrants == "" {
 		return nil, nil
 	}
-	grants, valid := browserProjectGrants(claims)
-	if !valid {
-		return nil, Fail("unauthorized", "A valid browser session is required; connect again.", 401)
+	grants, err := s.browserCurrentGrants(ctx, tx, source, claims)
+	if err != nil {
+		return nil, err
 	}
 	projects := make([]BrowserSessionProject, 0, len(grants))
 	for _, grant := range grants {
@@ -149,8 +200,8 @@ func (s *Store) browserSelectableProjects(ctx context.Context, tx *sql.Tx, sourc
 	return &projects, nil
 }
 
-// SwitchBrowserSession mints a new independently project-bound cookie from one
-// of the original frozen grants. It does not renew expiry or revoke the source;
+// SwitchBrowserSession mints a new independently project-bound cookie for one
+// of the sign-in's current grants (see browserCurrentGrants). It does not renew expiry or revoke the source;
 // a lost response must leave that source available for client recovery.
 func (s *Store) SwitchBrowserSession(r *http.Request, project, id string) (BrowserSession, *http.Cookie, error) {
 	if len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("X-FC-Browser-Session")) != 1 {
@@ -171,13 +222,19 @@ func (s *Store) SwitchBrowserSession(r *http.Request, project, id string) (Brows
 	if id == claims.SessionID || project == claims.ProjectID {
 		return BrowserSession{}, nil, Fail("validation_failed", "Select a different project and a new session identity.", 400)
 	}
-	grants, _ := browserProjectGrants(claims)
 	var target *browserProjectGrant
-	for i := range grants {
-		if grants[i].id == project {
-			target = &grants[i]
-			break
+	err = s.Read(r.Context(), source, func(ctx context.Context, tx *sql.Tx) error {
+		grants, err := s.browserCurrentGrants(ctx, tx, source, claims)
+		for i := range grants {
+			if grants[i].id == project {
+				target = &grants[i]
+				break
+			}
 		}
+		return err
+	})
+	if err != nil {
+		return BrowserSession{}, nil, err
 	}
 	if target == nil {
 		return BrowserSession{}, nil, Fail("forbidden", "The browser session does not permit this project selection.", 403)

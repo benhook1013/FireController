@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"slices"
@@ -97,14 +99,13 @@ func (s *Store) CurrentBrowserLogin(r *http.Request) (BrowserLogin, error) {
 	return s.browserLogin(r)
 }
 
-// browserLoginGrants lists the login's frozen project grants, including a
-// single-project session that was created without project switching.
-func (l BrowserLogin) grants() []browserProjectGrant {
+// grants lists the login's current project grants (see browserCurrentGrants),
+// or its one project for a session created without project switching.
+func (s *Store) loginGrants(ctx context.Context, tx *sql.Tx, l BrowserLogin) ([]browserProjectGrant, error) {
 	if l.claims.ProjectGrants == "" {
-		return []browserProjectGrant{{id: l.claims.ProjectID, writes: l.claims.AllowWrites, presentation: l.claims.CanEditPresentation}}
+		return []browserProjectGrant{{id: l.claims.ProjectID, writes: l.claims.AllowWrites, presentation: l.claims.CanEditPresentation}}, nil
 	}
-	grants, _ := browserProjectGrants(l.claims)
-	return grants
+	return s.browserCurrentGrants(ctx, tx, l.scope, l.claims)
 }
 
 // AdoptBrowserSession gives a tab without a selector its own session from the
@@ -130,12 +131,24 @@ func (s *Store) AdoptBrowserSession(r *http.Request, projectReference, id string
 			return BrowserSession{}, nil, err
 		}
 	}
-	for _, grant := range login.grants() {
-		if grant.id == project {
-			return s.mintBrowserProjectSession(r, login.scope, login.claims, grant, id)
+	var target *browserProjectGrant
+	err = s.Read(r.Context(), login.scope, func(ctx context.Context, tx *sql.Tx) error {
+		grants, err := s.loginGrants(ctx, tx, login)
+		for i := range grants {
+			if grants[i].id == project {
+				target = &grants[i]
+				break
+			}
 		}
+		return err
+	})
+	if err != nil {
+		return BrowserSession{}, nil, err
 	}
-	return BrowserSession{}, nil, Fail("forbidden", "The browser sign-in does not include this project.", 403)
+	if target == nil {
+		return BrowserSession{}, nil, Fail("forbidden", "The browser sign-in does not include this project.", 403)
+	}
+	return s.mintBrowserProjectSession(r, login.scope, login.claims, *target, id)
 }
 
 // ExpireBrowserSessions signs this browser out everywhere: it expires every

@@ -234,7 +234,11 @@ func (s *Store) oauthManagedProjects(r *http.Request, current bool) (OAuthApprov
 				return err
 			}
 		} else {
-			for _, grant := range login.grants() {
+			grants, err := s.loginGrants(ctx, tx, login)
+			if err != nil {
+				return err
+			}
+			for _, grant := range grants {
 				if grant.presentation {
 					candidates = append(candidates, grant.id)
 				}
