@@ -17,7 +17,24 @@ var projectHandleSchema = [][]string{{
 }}
 
 func (s *Store) ensureProjectHandles(ctx context.Context) error {
-	return s.EnsureSchemaWithBackfill(ctx, "project_handles", projectHandleSchema, backfillProjectHandles)
+	return s.EnsureSchemaWithCompatibility(ctx, "project_handles", projectHandleSchema, validateProjectHandleLayout, backfillProjectHandles)
+}
+
+func validateProjectHandleLayout(ctx context.Context, conn *sql.Conn, version int) error {
+	if version == 0 {
+		return nil
+	}
+	var valid bool
+	err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
+		WHERE type='table' AND name='project_handles'
+		AND length(CAST(sql AS BLOB))<=16384 AND sql=?)`, projectHandleSchema[0][0]).Scan(&valid)
+	if err != nil {
+		return storageError(err)
+	}
+	if !valid {
+		return Fail("schema_invalid", "The installed project handle schema is missing or incompatible.", 500)
+	}
+	return nil
 }
 
 const projectHandleBackfillBatchSize = 128
