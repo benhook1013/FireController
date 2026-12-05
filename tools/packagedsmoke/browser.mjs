@@ -74,7 +74,11 @@ try {
     const view = current.view, binding = current.binding;
     const fields = ['session_id', 'instance_id', 'project_id', 'expires_at', 'allow_writes', 'can_edit_presentation'];
     const bindingFields = ['version', 'projectID', 'projectHandle', 'instanceID', 'sessionID', 'expiresAt', 'selectedworkerID'];
-    need(current.status === 200 && view && typeof view === 'object' && !Array.isArray(view) && Object.keys(view).length === fields.length && fields.every(field => Object.hasOwn(view, field)));
+    // A project-switching sign-in also lists its selectable projects, current
+    // project first, even when it can read only one project so far.
+    const projects = view?.projects;
+    need(current.status === 200 && view && typeof view === 'object' && !Array.isArray(view) && Object.keys(view).length === fields.length + 1 && fields.every(field => Object.hasOwn(view, field)));
+    need(Array.isArray(projects) && projects.length >= 1 && projects[0].id === config.project && projects.every(item => item && Object.keys(item).length === 3 && typeof item.id === 'string' && typeof item.handle === 'string' && typeof item.name === 'string'));
     need(view.session_id === posted.session_id && view.project_id === config.project && view.instance_id === config.instance && view.allow_writes === allowWrites && view.can_edit_presentation === canEditPresentation);
     need(typeof view.expires_at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u.test(view.expires_at) && Number.isFinite(Date.parse(view.expires_at)) && Date.parse(view.expires_at) > Date.now() && Date.parse(view.expires_at) <= Date.now() + 86400000 + 300000);
     need(binding.version === 1 && Object.keys(binding).length === bindingFields.length && bindingFields.every(field => Object.hasOwn(binding, field)) && binding.projectHandle === handle && binding.expiresAt === view.expires_at && typeof binding.selectedworkerID === 'string' && (binding.selectedworkerID === '' || /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(binding.selectedworkerID)));
@@ -976,7 +980,7 @@ try {
   const hostedSourceLane = sourceRow.getByRole('region',{name:'Hosted CodeRabbit',exact:true});
   const cliSourceLane = sourceRow.getByRole('region',{name:'CLI CodeRabbit',exact:true});
   // A GitHub source retry names the limit and when it lifts, not a bare Queued.
-  await expect(hostedSourceLane.getByLabel('hosted current review state',{exact:true})).toHaveText(/^GitHub limit · in (?:\d+h )?\d+m$/u);
+  await expect(hostedSourceLane.getByLabel('hosted current review state',{exact:true})).toHaveText(/^GitHub limit, in (?:\d+h )?\d+m$/u);
   await expect(hostedSourceLane).not.toContainText('GitHub rate limit');
   // With no current round state to show, the stop stays the label; its cause opens on hover, focus or tap.
   await expect(cliSourceLane.getByRole('button',{name:'cli execution: GitHub limit',exact:true})).toBeVisible();
@@ -1121,7 +1125,7 @@ try {
   await expect(resultCLI).not.toContainText(/Previous attempt/u);
   // Process attention is separate from the captured partial result's adjudication.
   checkpoint = 'result-process-attention';
-  await expect(resultCLI.getByLabel('cli current review state', {exact:true}).locator('.review-attempt-state')).toHaveText('Last stop · Capture retained');
+  await expect(resultCLI.getByLabel('cli current review state', {exact:true}).locator('.review-attempt-state')).toHaveText('Last stop, Capture retained');
   const partialLink = resultCLI.getByRole('link',{name:/^Open cli run live-cli-partial: 3\/\?\/\? .*Partial review/});
   checkpoint = 'result-partial-link';
   await expect(partialLink).toHaveCount(1);
@@ -1192,7 +1196,7 @@ try {
   const openFacts = deliveryQueue.locator('#review-pr-32 .review-pull-facts');
   await expect(mergedFacts.locator('.review-mergeability')).toHaveCount(0);
   await expect(mergedFacts).not.toContainText('Required CI:');
-  await expect(mergedFacts.locator('.review-diff')).toHaveText('Based on main · 73 files · +6,160 / −136 lines');
+  await expect(mergedFacts.locator('.review-diff')).toHaveText('Based on main, 73 files, +6,160 / −136 lines');
   await expect(mergedFacts.locator('.review-merged-age time')).toHaveAttribute('datetime', merged.merged_at);
   await expect(mergedFacts).not.toContainText('Draft');
   await expect(mergedFacts.locator('.review-ci')).toHaveCount(0);
@@ -1394,7 +1398,7 @@ try {
   const publishCurrent = (revision, extra) => write('POST','/reviews/observations',observation(revision,[merged,{...open,title:'Live review updated',runs:[run,partial,...extra],attempts:[hostedReturned,cliReturned,uncertainAttempt]}]),201);
   await publishCurrent(4,[corrected]);
   const currentLink = () => page.locator('#review-pr-32').getByRole('link',{name:/^Open hosted run current-fix-correction:/});
-  await expect(currentLink().locator('.review-pill-status')).toHaveText('Fixes due · 1');
+  await expect(currentLink().locator('.review-pill-status')).toHaveText('Fixes due, 1');
   const pendingURL = await currentLink().getAttribute('href');
   await currentLink().click();
   await expect(page.locator('.review-run-summary .review-pill-status')).toHaveText('Fixes pending');
@@ -1425,7 +1429,7 @@ try {
   const zeroLink = () => page.locator('#review-pr-32').getByRole('link',{name:/^Open hosted run current-zero-correction:/});
   await expect(zeroLink()).toHaveClass(/review-pill-zero/u);
   await publishCurrent(7,[rejected,{...zero,findings:[finding('new-acceptance','accepted')]}]);
-  await expect(zeroLink().locator('.review-pill-status')).toHaveText('Fixes due · 1');
+  await expect(zeroLink().locator('.review-pill-status')).toHaveText('Fixes due, 1');
   // Captured with none accepted; its finding is now accepted, so the round shows one.
   await expect(zeroLink().locator('strong')).toHaveText('1/1/0');
   await expect(zeroLink()).not.toHaveClass(/review-pill-zero/u);
@@ -1524,7 +1528,8 @@ try {
   const originalBinding = JSON.parse(selectedBinding);
   const fields = ['session_id', 'instance_id', 'project_id', 'expires_at', 'allow_writes', 'can_edit_presentation'];
   const currentObject = !!currentView && typeof currentView === 'object' && !Array.isArray(currentView);
-  const currentShape = currentObject && Object.keys(currentView).length === fields.length && fields.every(field => Object.hasOwn(currentView, field));
+  // A project-switching sign-in also lists its selectable projects.
+  const currentShape = currentObject && Object.keys(currentView).length === fields.length + 1 && fields.every(field => Object.hasOwn(currentView, field)) && Array.isArray(currentView.projects) && currentView.projects[0]?.id === config.project;
   const currentExpiry = typeof currentView?.expires_at === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u.test(currentView.expires_at) && Number.isFinite(Date.parse(currentView.expires_at));
   renewalProof = {
     renewal_response_received:true,
