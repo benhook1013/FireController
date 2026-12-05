@@ -234,7 +234,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 2, "project_map": 9, "jobs": 6, "inbox": 7, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 9, "jobs": 6, "inbox": 7, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_front_frames":                 {"review_fronts", 1, "project_id channel repository_id configuration_revision checked_at source_observed_at complete source_reason prefix_json"},
 	"review_operation_waits":              {"review_execution", 9, "operation_id baseline_attempt_id retry_not_before paused"},
@@ -262,6 +262,7 @@ var tables = map[string]tableVersion{
 	"managed_backup_publication_holds":    {"managed_backup_publications", 1, "bundle_id destination source_instance_id manifest_sha256 summary_json"},
 	"project_presentations":               {"project_presentation", 1, "project_id revision state_json"},
 	"project_presentation_history":        {"project_presentation", 1, "project_id revision actor_id state_json created_at"},
+	"active_worker_display":               {"project_presentation", 3, "project_id id name"},
 	"project_map_entries":                 {"project_map", 1, "project_id id kind title state archived revision state_json"},
 	"project_map_entry_history":           {"project_map", 1, "project_id entry_id revision actor_id state_json created_at"},
 	"job_workstreams":                     {"project_map", 1, "project_id job_id revision workstream_id workstream_title"},
@@ -420,6 +421,18 @@ func projectMapColumn(table, column, kind string, notnull, pk int, defaultValue 
 func presentationColumn(table, column, kind string, notnull, pk int, defaultValue any) bool {
 	if defaultValue != nil {
 		return false
+	}
+	if table == "active_worker_display" {
+		switch column {
+		case "project_id":
+			return kind == "TEXT" && notnull == 1 && pk == 1
+		case "id":
+			return kind == "TEXT" && notnull == 1 && pk == 2
+		case "name":
+			return kind == "TEXT" && notnull == 1 && pk == 0
+		default:
+			return false
+		}
 	}
 	expectedKind, expectedPK := "TEXT", 0
 	switch column {
@@ -686,7 +699,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, err
 		}
 	}
-	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], versions["inbox"], connectorDefinitions); err != nil {
+	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], versions["inbox"], versions["project_presentation"], connectorDefinitions); err != nil {
 		return nil, err
 	}
 	if err = validateHistoryViews(ctx, db, versions["reviews"]); err != nil {
@@ -716,6 +729,14 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if versions["worker_retirements"] > 0 {
 		if valid, err := core.WorkerRetirementTableValid(ctx, db); err != nil || !valid {
 			return nil, schemaInventoryError(ctx)
+		}
+	}
+	if versions["project_presentation"] >= 3 {
+		if versions["worker_retirements"] < 1 {
+			return nil, invalid()
+		}
+		if err := validateDomainPhysicalSchema(ctx, db, presentation.ActiveWorkerDisplaySchemaSQL(), "active_worker_display"); err != nil {
+			return nil, err
 		}
 	}
 	if versions["review_execution_indexes"] < 4 {
@@ -962,6 +983,11 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		err = db.QueryRowContext(ctx, `SELECT 1 FROM receipts WHERE instance_id='' LIMIT 1`).Scan(&empty)
 		if !errors.Is(err, sql.ErrNoRows) {
 			return nil, invalid()
+		}
+	}
+	if versions["project_presentation"] >= 3 {
+		if err = validateActiveWorkerDisplayRows(ctx, db); err != nil {
+			return nil, err
 		}
 	}
 	status, err := readRecoveryStatus(ctx, db)
@@ -1322,10 +1348,10 @@ func validateObservationReferences(ctx context.Context, db sqlReader, refs map[s
 	return nil
 }
 
-// Historical reviews and the two native derived domains own exact triggers.
+// Historical reviews and native derived domains own exact triggers.
 // Exact text and table binding are required; inspection never executes custom
 // trigger programs, and restore must reject them before rotating credentials.
-func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion, inboxVersion int, connectorDefinitions []string) error {
+func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion, inboxVersion, presentationVersion int, connectorDefinitions []string) error {
 	expected := map[string]string{}
 	expectedTables := map[string]string{}
 	if reviewVersion >= 2 && reviewVersion <= 3 {
@@ -1346,6 +1372,9 @@ func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparis
 		nativeDefinitions = append(nativeDefinitions, adoptionholds.SchemaV1SQL()...)
 	} else if adoptionVersion > 1 {
 		nativeDefinitions = append(nativeDefinitions, adoptionholds.SchemaSQL()...)
+	}
+	if presentationVersion >= 3 {
+		nativeDefinitions = append(nativeDefinitions, presentation.ActiveWorkerDisplaySchemaSQL()...)
 	}
 	for _, statement := range nativeDefinitions {
 		fields := strings.Fields(statement)
@@ -1426,6 +1455,7 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"public_project_snapshots":            {canonicalFK("project_publications", "project_id", "project_id", "CASCADE")},
 	"project_presentations":               {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"project_presentation_history":        {canonicalFK("project_presentations", "project_id", "project_id", "CASCADE")},
+	"active_worker_display":               {canonicalFK("workers", "project_id,id", "project_id,id", "CASCADE")},
 	"project_map_entries":                 {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"project_map_entry_history":           {canonicalFK("project_map_entries", "project_id,entry_id", "project_id,id", "CASCADE")},
 	"project_map_import_sources":          {canonicalFK("projects", "project_id", "id", "CASCADE")},
@@ -1790,6 +1820,28 @@ func validateExternalHostedEvidenceIndexes(ctx context.Context, db sqlReader, ve
 		seen[name] = true
 	}
 	if rows.Err() != nil || len(seen) != len(expected) {
+		return invalid()
+	}
+	return nil
+}
+
+// Require an exact derived copy in both directions: active workers cannot be
+// omitted, and no unknown, retired or differently named worker can be listed.
+// This is a read-only check in the same snapshot as the schema validation.
+func validateActiveWorkerDisplayRows(ctx context.Context, db sqlReader) error {
+	var mismatch bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM workers w
+		WHERE NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)
+		AND NOT EXISTS(SELECT 1 FROM active_worker_display a WHERE a.project_id=w.project_id AND a.id=w.id))
+		OR EXISTS(
+		SELECT 1 FROM active_worker_display a
+		LEFT JOIN workers w ON w.project_id=a.project_id AND w.id=a.id
+		WHERE w.id IS NULL OR a.name IS NOT w.name COLLATE BINARY
+		OR EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=a.project_id AND r.worker_id=a.id))`).Scan(&mismatch); err != nil || mismatch {
+		if checkContext(ctx) != nil {
+			return unavailable()
+		}
 		return invalid()
 	}
 	return nil

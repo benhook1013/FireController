@@ -379,7 +379,16 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 				legacy, filter = true, legacyFilter
 			}
 		}
+		var activeDisplay bool
+		if !includeRetired {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_presentation' AND value='3')`).Scan(&activeDisplay); err != nil {
+				return err
+			}
+		}
 		if legacy {
+			if activeDisplay {
+				return scan(`SELECT id,project_id,name,0 FROM active_worker_display WHERE project_id=? AND id>? ORDER BY id LIMIT ?`, scope.ProjectID, after, limit+1)
+			}
 			return scan(`SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND w.id>? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) ORDER BY w.id LIMIT ?`, scope.ProjectID, after, includeRetired, limit+1)
 		}
 		filter = presentation.WorkerOrderCursorKind(legacyFilter, order)
@@ -413,6 +422,10 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 		remaining := limit + 1 - len(values)
 		if remaining == 0 {
 			return nil
+		}
+		if activeDisplay {
+			statement, args := presentation.ActiveAlphabeticalWorkerPageSQL(scope.ProjectID, anchorName, alphabeticalAfter, remaining, order)
+			return scan(statement, args...)
 		}
 		statement, args := presentation.AlphabeticalWorkerPageSQL(scope.ProjectID, includeRetired, anchorName, alphabeticalAfter, remaining, order)
 		return scan(statement, args...)
