@@ -224,6 +224,9 @@ func TestWorkerRetirementLongBlockersRemainDefinitive(t *testing.T) {
 				}
 				checkError(t, err, "worker_retirement_blocked")
 				failure := err.(*client.Error)
+				if !strings.Contains(failure.Action, "X-FC-Inbox-Origin: controller-v1") {
+					t.Fatal("typed client lost Controller cleanup guidance", failure)
+				}
 				if failure.Status != http.StatusConflict || failure.OutcomeUnknown || failure.RequestID != "request-long-blockers" || !reflect.DeepEqual(failure.Details, blocks) {
 					t.Fatal("definitive refusal lost bounded blocker handles", failure)
 				}

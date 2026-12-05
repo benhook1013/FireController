@@ -169,6 +169,9 @@ func createJob(store *core.Store) http.HandlerFunc {
 				map[string]string{"status": created.Status, "worker_id": created.WorkerID}); err != nil {
 				return nil, err
 			}
+			if err := appendAssignmentEvents(ctx, tx, scope, "", created); err != nil {
+				return nil, err
+			}
 			return receipt{ID: created.ID, Revision: 1, Outcome: "created"}, nil
 		})
 		if err != nil {
@@ -364,6 +367,9 @@ func editJob(store *core.Store) http.HandlerFunc {
 				map[string]string{"status": next.Status, "worker_id": next.WorkerID}); err != nil {
 				return nil, err
 			}
+			if err := appendAssignmentEvents(ctx, tx, scope, current.WorkerID, next); err != nil {
+				return nil, err
+			}
 			return receipt{ID: next.ID, Revision: next.Revision, Outcome: "updated"}, nil
 		})
 		if err != nil {
@@ -528,3 +534,24 @@ func normalizeEdit(req *editRequest) {
 }
 
 func timestamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+
+// Assignment attention is committed with ownership, without manufacturing an
+// inbox message or notifying the worker who just performed the change.
+func appendAssignmentEvents(ctx context.Context, tx *sql.Tx, scope core.Scope, previousWorker string, next job) error {
+	if previousWorker == next.WorkerID {
+		return nil
+	}
+	for _, change := range []struct{ kind, worker string }{{"job.unassigned", previousWorker}, {"job.assigned", next.WorkerID}} {
+		if change.worker == "" || change.worker == scope.WorkerID {
+			continue
+		}
+		payload := struct {
+			RecipientWorkerID string `json:"recipient_worker_id"`
+			SenderWorkerID    string `json:"sender_worker_id,omitempty"`
+		}{change.worker, scope.WorkerID}
+		if err := core.AppendEvent(ctx, tx, scope, change.kind, next.ID, next.Revision, payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
