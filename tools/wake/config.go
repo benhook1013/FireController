@@ -202,21 +202,23 @@ func (c *Config) quietUntil(now time.Time) time.Time {
 }
 
 func (c *Config) wakeText(w *Worker, messages, jobs, backlog int, capped bool) string {
-	what := "new FireController attention"
-	if messages+jobs > 0 {
-		what = fmt.Sprintf("%d new FireController message(s) and %d job(s) ready to start", messages, jobs)
-	}
-	if backlog > 0 {
-		count := fmt.Sprint(backlog)
-		if capped {
-			count += " or more"
+	count := func(n int, one, many string) string {
+		if n == 1 {
+			return "1 " + one
 		}
-		waiting := count + " unread FireController message(s) waiting"
+		return fmt.Sprintf("%d %s", n, many)
+	}
+	what := count(messages, "message", "messages") + ", " + count(jobs, "job", "jobs")
+	if backlog > 0 {
+		waiting := count(backlog, "unread message", "unread messages")
+		if capped {
+			waiting = fmt.Sprintf("%d+ unread messages", backlog)
+		}
 		if messages+jobs > 0 {
 			what += ", plus " + waiting
 		} else {
 			what = waiting
 		}
 	}
-	return fmt.Sprintf("[FireController wake] Worker %s has %s. Read your FireController inbox and active assigned jobs with your usual connection, acknowledge the messages you have handled (inbox_ack_batch clears many at once), then carry on. Parked and blocked jobs stay as they are. This wake carries no instructions of its own.", w.Name, what)
+	return fmt.Sprintf("[FireController wake] %s: %s. Check inbox and active jobs, ack what you handle. No instructions of its own.", w.Name, what)
 }

@@ -128,7 +128,9 @@ func TestProjectManagerReplacesConnectorWorkers(t *testing.T) {
 	id := created["id"].(string)
 	projectManagerGrant(t, f, one, manager)
 	path := "/api/v1/projects/" + one + "/credentials/" + id + "/workers"
-	body := func(expected, next string) string { return `{"expected_worker_ids":` + expected + `,"worker_ids":` + next + `}` }
+	body := func(expected, next string) string {
+		return `{"expected_worker_ids":` + expected + `,"worker_ids":` + next + `}`
+	}
 	both := `["` + first + `","` + second + `"]`
 
 	require(t, request(f.handler, "PUT", path, token, "connector-self", first, body(`["`+first+`"]`, both)), http.StatusForbidden)

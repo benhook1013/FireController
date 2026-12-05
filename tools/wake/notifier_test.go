@@ -178,3 +178,22 @@ func TestSteerCodexOnlySteersARunningTurn(t *testing.T) {
 		t.Fatalf("no shared app-server: err=%v", err)
 	}
 }
+
+func TestWakeTextIsShort(t *testing.T) {
+	c := &Config{}
+	w := &Worker{Name: "firemud-dispatch"}
+	for _, tc := range []struct {
+		messages, jobs, backlog int
+		capped                  bool
+		want                    string
+	}{
+		{1, 0, 0, false, "[FireController wake] firemud-dispatch: 1 message, 0 jobs. Check inbox and active jobs, ack what you handle. No instructions of its own."},
+		{3, 1, 0, false, "[FireController wake] firemud-dispatch: 3 messages, 1 job. Check inbox and active jobs, ack what you handle. No instructions of its own."},
+		{0, 0, 12, true, "[FireController wake] firemud-dispatch: 12+ unread messages. Check inbox and active jobs, ack what you handle. No instructions of its own."},
+		{1, 0, 1, false, "[FireController wake] firemud-dispatch: 1 message, 0 jobs, plus 1 unread message. Check inbox and active jobs, ack what you handle. No instructions of its own."},
+	} {
+		if got := c.wakeText(w, tc.messages, tc.jobs, tc.backlog, tc.capped); got != tc.want {
+			t.Errorf("wakeText(%d,%d,%d,%v) = %q", tc.messages, tc.jobs, tc.backlog, tc.capped, got)
+		}
+	}
+}
