@@ -369,7 +369,14 @@ func (e *Engine) ControlOperation(ctx context.Context, scope core.Scope, key, id
 		return nil, invalid()
 	}
 	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.operation.control", Target: id, Key: key, Request: input}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-		o, err := readOperationBase(ctx, tx, scope.ProjectID, id)
+		read := readOperationBase
+		if input.Action == "cancel" {
+			// Terminal cancellation cannot grant provider admission. Keep
+			// the ordinary wait and revision checks, but do not depend on
+			// valid source retry history to withdraw undispatched work.
+			read = readOperationWithWait
+		}
+		o, err := read(ctx, tx, scope.ProjectID, id)
 		if err != nil {
 			return nil, err
 		}

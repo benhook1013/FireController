@@ -82,7 +82,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 	foundDraft := false
 	foundBusy := false
 	foundSource := false
-	foundGate := false
+	foundGate, foundUnused := false, false
 	for _, id := range ids {
 		a, err := readAttempt(ctx, tx, o.ProjectID, id)
 		if err != nil {
@@ -93,6 +93,11 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 				return waitUnavailable()
 			}
 			foundCurrent = true
+			continue
+		}
+		if replacement, err := historicalIntentReplacement(ctx, tx, o, a); err != nil {
+			return waitDependencyError(err)
+		} else if replacement {
 			continue
 		}
 		if a.State == "cancelled" && hasBaseline {
@@ -108,12 +113,9 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 		if busy {
 			// The parallel limit can refuse before allowance is read. An
 			// existing record is history, not proof for another preparation.
-			record, err := readCLIAllowanceRecord(ctx, tx, busyOperation, a)
+			_, err := readCLIAllowanceRecord(ctx, tx, busyOperation, a)
 			if err != nil && !errors.Is(err, errAllowanceObservationAbsent) {
 				return waitDependencyError(err)
-			}
-			if err == nil && record.Observation.Remaining <= 0 {
-				return waitUnavailable()
 			}
 			foundBusy = true
 			continue
@@ -135,10 +137,11 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			foundSource = true
 			continue
 		}
-		if _, gated, err := historicalUnusedPreparationOperation(ctx, tx, o, a, false); err != nil {
+		if original, unused, err := historicalUnusedPreparationOperation(ctx, tx, o, a, false); err != nil {
 			return err
-		} else if gated {
-			foundGate = true
+		} else if unused {
+			foundUnused = true
+			foundGate = foundGate || original.Reason == sourceGateReason
 			continue
 		}
 		if !hasBaseline {
@@ -208,7 +211,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return waitUnavailable()
 		}
 	}
-	if !foundCurrent || o.Reason == sourceGateReason && !foundGate || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundDraft && !foundSource && !foundBusy && !foundGate {
+	if !foundCurrent || o.Reason == sourceGateReason && !foundGate || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundDraft && !foundSource && !foundBusy && !foundUnused {
 		return waitUnavailable()
 	}
 	if hasBaseline {

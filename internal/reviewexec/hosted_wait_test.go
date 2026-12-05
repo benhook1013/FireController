@@ -1101,3 +1101,60 @@ func TestRetainedHostedSelectionKeepsExternalSettlementWait(t *testing.T) {
 		t.Fatal("an already-owned operation cannot be resumed as a read-only selection")
 	}
 }
+
+func TestHostedContinuationSupersessionUsesAcceptedEventFloor(t *testing.T) {
+	for _, kind := range []string{"native request", "explicit selection"} {
+		t.Run(kind, func(t *testing.T) {
+			f := selectionFixture(t)
+			const front int64 = 2
+			request := func(key string) string {
+				t.Helper()
+				if kind == "explicit selection" {
+					expected := front
+					receipt, _ := selectionEnqueue(t, f, key, "hosted", &expected)
+					return receipt.ID
+				}
+				receipt := f.enqueue(t, attemptProject, key, "hosted", front, 1)
+				timerControl(t, f, receipt.ID, "cancel", "cancel-"+key)
+				return receipt.ID
+			}
+			prior := request("same-target-before")
+			if kind == "explicit selection" {
+				selectionNext(t, f, &refreshTestReader{})
+				run := selectionRead(t, f, prior)
+				if run.State != "selected" || run.OperationID == "" {
+					t.Fatal("expected a selected same-target operation", run)
+				}
+				timerControl(t, f, run.OperationID, "cancel", "cancel-before-floor")
+			}
+			var accepted int64
+			if err := f.store.DB().QueryRow(`SELECT sequence FROM events WHERE project_id=? AND resource_id=?
+				AND event_type IN('review.requested','review.selection_requested')`, attemptProject, prior).Scan(&accepted); err != nil || accepted <= 0 {
+				t.Fatalf("fixture did not identify the accepted event: %d %v", accepted, err)
+			}
+			check := func(floor int64, want bool) {
+				t.Helper()
+				tx, err := f.store.DB().BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				got, err := hostedContinuationSuperseded(t.Context(), tx, &hostedContinuation{Project: attemptProject, Event: floor}, front)
+				if err != nil || got != want {
+					t.Fatalf("event floor %d: superseded=%t, want %t, err=%v", floor, got, want, err)
+				}
+			}
+			var floor int64
+			if err := f.store.DB().QueryRow("SELECT max(sequence) FROM events").Scan(&floor); err != nil || floor < accepted {
+				t.Fatalf("missing archived cutoff: %d %v", floor, err)
+			}
+			if kind == "native request" {
+				check(accepted, false)
+			}
+			check(floor, false)
+			check(floor+1, false)
+			request("same-target-after")
+			check(floor, true)
+		})
+	}
+}

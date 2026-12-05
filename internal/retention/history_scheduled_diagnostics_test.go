@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"maps"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviews"
 	"modernc.org/sqlite"
 )
@@ -28,12 +31,13 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name, expr, class string
-		failRecord        bool
+		name, expr, class       string
+		failRecord, failArchive bool
 	}{
-		{"storage", "RAISE(ABORT,'" + marker + "')", "storage", false},
-		{"storage_and_report", "RAISE(ABORT,'" + marker + "')", "storage", true},
-		{"deadline", name + "()", "deadline_or_busy", false},
+		{"storage", "RAISE(ABORT,'" + marker + "')", "storage", false, false},
+		{"storage_and_report", "RAISE(ABORT,'" + marker + "')", "storage", true, false},
+		{"storage_and_archive", "RAISE(ABORT,'" + marker + "')", "storage", false, true},
+		{"deadline", name + "()", "deadline_or_busy", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -46,8 +50,10 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
-			if err = reviews.EnsureSchema(t.Context(), db); err != nil {
-				t.Fatal(err)
+			for _, ensure := range []func(context.Context, *core.Store) error{reviews.EnsureSchema, jobs.EnsureSchema} {
+				if err = ensure(t.Context(), db); err != nil {
+					t.Fatal(err)
+				}
 			}
 			a, b, c := core.NewID("review_snapshot"), core.NewID("review_snapshot"), core.NewID("review_snapshot")
 			old := stamp(time.Now().Add(-31 * 24 * time.Hour))
@@ -62,6 +68,9 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 			put("INSERT INTO review_snapshots VALUES('p-ret',?,1,1,'fixture',?,?,printf('%064d',1)),('p-ret',?,2,1,'fixture',?,?,printf('%064d',2)),('p-ret',?,3,1,'fixture',?,?,printf('%064d',3))", a, old, old, b, old, old, c, now, now)
 			put("INSERT INTO review_workspace VALUES('p-ret',3,?)", c)
 			put("INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at) VALUES('p-ret','review.observed',?,1,'fixture','{}',?)", a, old)
+			if tc.failRecord {
+				put(reviewexec.ReviewObservedEventIndexSQL)
+			}
 			put("CREATE TRIGGER test_snapshot_failure AFTER DELETE ON review_snapshots WHEN OLD.project_id='p-ret' AND OLD.revision=1 BEGIN SELECT " + tc.expr + "; END")
 			put("INSERT INTO projects(id,name,github_repository_id,repository) VALUES('p-z','Healthy',2,'test/healthy')")
 			healthyOld, healthyFloor, healthyCurrent := core.NewID("review_snapshot"), core.NewID("review_snapshot"), core.NewID("review_snapshot")
@@ -69,6 +78,9 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 			put("INSERT INTO review_workspace VALUES('p-z',3,?)", healthyCurrent)
 			put("CREATE TABLE IF NOT EXISTS review_selection_decision_history(sequence INTEGER PRIMARY KEY,last_seen_at TEXT NOT NULL)")
 			put("INSERT INTO review_selection_decision_history(sequence,last_seen_at) VALUES(99,?)", old)
+			if tc.failArchive {
+				put("DROP TABLE job_progress_history")
+			}
 			const priorReport = `{"previous":true}`
 			if tc.failRecord {
 				put("INSERT INTO metadata(key,value) VALUES(?,?)", LastPassKey, priorReport)
@@ -115,14 +127,20 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 			if report.Error != "review_history_failed" || report.HistoryFailurePhase != "snapshot_batch" || report.HistoryFailureClass != tc.class {
 				t.Fatalf("unexpected report: %+v", report)
 			}
+			wantFailure := ""
+			if tc.failRecord {
+				wantFailure = "pass_record_failed"
+			} else if tc.failArchive {
+				wantFailure = "job_history_failed"
+			}
 			select {
 			case err := <-failures:
-				if !tc.failRecord || err.Error() != "pass_record_failed" {
-					t.Fatalf("unexpected generic failure: %v", err)
+				if err.Error() != wantFailure {
+					t.Fatalf("unexpected failure: %v, wanted %q", err, wantFailure)
 				}
 			default:
-				if tc.failRecord {
-					t.Fatal("report persistence failure was not reported separately")
+				if wantFailure != "" {
+					t.Fatalf("secondary phase failure %q was not reported", wantFailure)
 				}
 			}
 			var count int
@@ -157,5 +175,43 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type historyDiagnosticTestError int
+
+func (e historyDiagnosticTestError) Error() string { return "private diagnostic" }
+func (e historyDiagnosticTestError) Code() int     { return int(e) }
+
+func TestHistoryFailureDiagnosticsStayOutOfDurableReport(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{context.DeadlineExceeded, "deadline"},
+		{context.Canceled, "cancelled"},
+		{core.Fail("overloaded", "private context", 503), "deadline_or_busy"},
+		{core.Fail("storage_unavailable", "private context", 500), "storage"},
+		{historyDiagnosticTestError(787), "constraint"},
+		{historyDiagnosticTestError(5), "busy"},
+		{historyDiagnosticTestError(9), "interrupted"},
+		{errors.New("private context"), "other"},
+	} {
+		err := historyFailure("snapshot_batch", tc.err)
+		var phase *historyPhaseError
+		if !errors.As(err, &phase) || !errors.Is(err, tc.err) || strings.Contains(err.Error(), "private") ||
+			historyErrorClass(err) != tc.want {
+			t.Fatalf("classification mismatch for %s", tc.want)
+		}
+	}
+	r := Report{Deleted: map[string]int64{}, Error: "review_history_failed", HistoryFailurePhase: "snapshot_batch", HistoryFailureClass: "deadline_or_busy"}
+	raw, err := json.Marshal(r)
+	var fields map[string]json.RawMessage
+	if err != nil || json.Unmarshal(raw, &fields) != nil || len(fields) != 5 ||
+		string(fields["error"]) != "\"review_history_failed\"" {
+		t.Fatal("durable retention report format changed")
+	}
+	if historyFailure("snapshot_batch", nil) != nil {
+		t.Fatal("successful history phase reported a failure")
 	}
 }

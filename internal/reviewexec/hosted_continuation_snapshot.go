@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/strictjson"
 	"time"
 )
 
@@ -82,6 +83,13 @@ func ValidateHostedContinuationsSnapshot(ctx context.Context, tx *sql.Tx) error 
 		if a.OperationID != o.ID || a.Anchor == nil || encoded(*a.Anchor) != c.AnchorJSON || o.Channel != "hosted" || a.Revision < c.Revision || o.ConfigurationRevision != c.Configuration || o.PolicyRevision != c.Policy {
 			return waitUnavailable()
 		}
+		var capture string
+		if err := tx.QueryRowContext(ctx, `SELECT capture_sha256 FROM review_hosted_observations WHERE attempt_id=? ORDER BY position DESC LIMIT 1`, c.Root).Scan(&capture); err != nil {
+			return waitDependencyError(err)
+		}
+		if capture != c.Capture {
+			return waitUnavailable()
+		}
 		if err := validateContinuationAudit(ctx, tx, c); err != nil {
 			return err
 		}
@@ -112,8 +120,17 @@ func ValidateHostedContinuationsSnapshot(ctx context.Context, tx *sql.Tx) error 
 			if err = tx.QueryRowContext(ctx, `SELECT basis_sha256,scheduling_revision FROM review_automatic_selections WHERE project_id=? AND selection_id=?`, c.Project, c.Selection).Scan(&basis, &scheduling); err != nil {
 				return err
 			}
-			if basis != continuationBasis(c) || scheduling != c.Scheduling {
+			if basis != continuationBasis(c) || scheduling < c.Scheduling {
 				return waitUnavailable()
+			}
+			if scheduling > c.Scheduling {
+				same, err := retainedHostedBasisContainsRelease(ctx, tx, c.Project, scheduling, c.Scheduling)
+				if err != nil {
+					return err
+				}
+				if !same {
+					return waitUnavailable()
+				}
 			}
 		} else if c.Child != "" {
 			return waitUnavailable()
@@ -129,6 +146,37 @@ func ValidateHostedContinuationsSnapshot(ctx context.Context, tx *sql.Tx) error 
 		}
 	}
 	return nil
+}
+
+// Read the selected child's historical scheduling audit rather than comparing
+// with current settings, which may legitimately have withdrawn Hosted since.
+func retainedHostedBasisContainsRelease(ctx context.Context, tx *sql.Tx, project string, child, release int64) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN typeof(payload_json)='text' AND length(CAST(payload_json AS BLOB))<=4096 THEN payload_json END
+		FROM events WHERE project_id=? AND event_type='review.scheduling_updated' AND resource_id=? AND revision=? LIMIT 2`, project, project, child)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var count int
+	var continuous bool
+	for rows.Next() {
+		count++
+		var payload sql.NullString
+		if err := rows.Scan(&payload); err != nil {
+			return false, err
+		}
+		var event struct {
+			Hosted      *bool  `json:"automatic_hosted"`
+			CLI         *bool  `json:"automatic_cli"`
+			HostedBasis *int64 `json:"hosted_basis_revision"`
+			CLIBasis    *int64 `json:"cli_basis_revision"`
+		}
+		if payload.Valid && strictjson.Decode([]byte(payload.String), &event) == nil && event.Hosted != nil && *event.Hosted &&
+			event.HostedBasis != nil && event.CLIBasis != nil && *event.HostedBasis > 0 && *event.HostedBasis <= release && *event.CLIBasis > 0 && *event.CLIBasis <= child {
+			continuous = true
+		}
+	}
+	return count == 1 && continuous, rows.Err()
 }
 
 func validateContinuationAudit(ctx context.Context, q EvidenceQuery, c *hostedContinuation) error {

@@ -40,6 +40,7 @@ func automaticChannelContinuous(ctx context.Context, tx *sql.Tx, r Run, revision
 		return false, err
 	}
 	defer rows.Close()
+	requireSameAuthorizer := r.State != "selected" || r.OperationID == ""
 	expected := revision
 	for rows.Next() {
 		var retainedRevision any
@@ -49,7 +50,7 @@ func automaticChannelContinuous(ctx context.Context, tx *sql.Tx, r Run, revision
 			return false, err
 		}
 		recorded, validRevision := retainedRevision.(int64)
-		if !validRevision || recorded != expected || recorded == revision && actor != originalActor || recorded == current.Revision && actor != current.actor {
+		if !validRevision || recorded != expected || (requireSameAuthorizer || recorded == revision) && actor != originalActor || recorded == current.Revision && actor != current.actor {
 			return false, nil
 		}
 		var settings struct {

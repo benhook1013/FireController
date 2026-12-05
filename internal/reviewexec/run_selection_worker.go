@@ -530,6 +530,9 @@ func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (
 		return true, nil
 	}
 	if readErr != nil {
+		if automaticProjectRefused(readErr) {
+			return true, e.holdRetainedFront(ctx, r)
+		}
 		var failure *core.Error
 		if errors.As(readErr, &failure) && failure.Code == "local_read_unavailable" {
 			// The basis read exhausted its bounded budget before producing a
@@ -548,6 +551,20 @@ func (e *Engine) runNext(ctx context.Context, readers map[string]TargetReader) (
 		return true, readErr
 	}
 	return e.finishRunChoice(ctx, r, repo, metadataPins, choice)
+}
+
+// Keep this malformed project held without stopping independent projects.
+// Ordinary query and transaction errors still propagate.
+func (e *Engine) holdRetainedFront(ctx context.Context, r Run) error {
+	return retryRunSelectionLocal(ctx, func() error {
+		return e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			current, err := readRun(ctx, tx, r.ProjectID, r.ID)
+			if err != nil || current.State != r.State || current.Revision != r.Revision {
+				return err
+			}
+			return updateRun(ctx, tx, current, "held", "retained_front_unavailable", "")
+		})
+	})
 }
 
 // finishRunChoice validates and records a source selection in one local write.
@@ -700,6 +717,10 @@ func (e *Engine) finishRunChoice(ctx context.Context, r Run, repo int64, metadat
 			return nil
 		})
 	})
+	// The failed write has rolled back; record only the local hold.
+	if automaticProjectRefused(err) {
+		err = e.holdRetainedFront(ctx, r)
+	}
 	if err == nil {
 		e.notifyOperation(r.ID)
 		select {

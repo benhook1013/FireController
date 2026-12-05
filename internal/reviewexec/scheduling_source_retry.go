@@ -18,6 +18,7 @@ var automaticSourceHoldReasons = [...]string{
 	"source_fetch_timeout",
 	"source_provider_unavailable",
 	automaticLocalReadHold,
+	"selection_changed",
 }
 
 // The selection's retained monotonic revision is a conservative transition
@@ -196,9 +197,9 @@ func automaticSourceRetryHistory(ctx context.Context, tx *sql.Tx, r Run) (bool, 
 	err := tx.QueryRowContext(ctx, `SELECT count(*),count(DISTINCT revision),COALESCE(min(revision),0),COALESCE(max(revision),0),COALESCE(sum(
  CASE WHEN typeof(revision)='integer' AND json_valid(payload_json) THEN
   CASE WHEN json_extract(payload_json,'$.state') IN ('queued','selecting') AND json_extract(payload_json,'$.reason')='' THEN 0
-   WHEN revision IN (3,6) AND json_extract(payload_json,'$.state')='held' AND json_extract(payload_json,'$.reason') IN (?,?,?,?,?) THEN 0 ELSE 1 END
+   WHEN revision IN (3,6) AND json_extract(payload_json,'$.state')='held' AND json_extract(payload_json,'$.reason') IN (?,?,?,?,?,?) THEN 0 ELSE 1 END
  ELSE 1 END),0),COALESCE(sum(CASE WHEN json_valid(payload_json) THEN CASE WHEN json_extract(payload_json,'$.state')='held' THEN 1 ELSE 0 END ELSE 0 END),0),COALESCE(sum(CASE WHEN json_valid(payload_json) THEN CASE WHEN revision=? AND json_extract(payload_json,'$.state')='held' AND json_extract(payload_json,'$.reason')=? THEN 1 ELSE 0 END ELSE 0 END),0)
- FROM events WHERE project_id=? AND resource_id=? AND event_type='review.selection_updated' AND revision BETWEEN 2 AND ?`, automaticSourceHoldReasons[0], automaticSourceHoldReasons[1], automaticSourceHoldReasons[2], automaticSourceHoldReasons[3], automaticSourceHoldReasons[4], r.Revision, r.Reason, r.ProjectID, r.ID, r.Revision).Scan(&count, &distinct, &first, &last, &invalid, &holds, &currentHold)
+ FROM events WHERE project_id=? AND resource_id=? AND event_type='review.selection_updated' AND revision BETWEEN 2 AND ?`, automaticSourceHoldReasons[0], automaticSourceHoldReasons[1], automaticSourceHoldReasons[2], automaticSourceHoldReasons[3], automaticSourceHoldReasons[4], automaticSourceHoldReasons[5], r.Revision, r.Reason, r.ProjectID, r.ID, r.Revision).Scan(&count, &distinct, &first, &last, &invalid, &holds, &currentHold)
 	if err != nil {
 		return false, err
 	}
