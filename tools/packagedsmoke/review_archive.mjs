@@ -532,16 +532,12 @@ try {
         await expect(moved.locator('.review-ci')).toHaveText('Required CI: Success · previous base');
         await expect(moved.locator('.review-ci')).toHaveCSS('background-color', successColor);
         await expect(moved.locator('.review-mergeability')).toHaveText('Merge: Waiting');
-        const streak = moved.getByText('Clean streak 1/2', {exact:true});
-        const adjudication = moved.getByText('1 awaiting adjudication', {exact:true});
-        await expect(streak).toBeVisible();
-        await expect(adjudication).toBeVisible();
-        const typography = locator => locator.evaluate(element => {
-          const style = getComputedStyle(element);
-          return [style.fontFamily, style.fontWeight, style.fontSize, style.lineHeight, style.fontVariantNumeric];
-        });
-        expect(await typography(streak)).toEqual(await typography(adjudication));
-        expect((await typography(streak)).at(-1)).toBe('tabular-nums');
+        // The lane box's second line carries the round summary, its last part softer.
+        const summary = moved.locator('.review-lane-state-summary [role="button"]').filter({hasText:'Clean streak 1/2'});
+        await expect(summary).toBeVisible();
+        await expect(summary).toContainText('1 awaiting adjudication');
+        await expect(summary.locator('.review-detail-soft')).toHaveText('1 awaiting adjudication');
+        expect(await summary.evaluate(element => getComputedStyle(element).fontVariantNumeric)).toBe('tabular-nums');
         movedChecked = true;
       }
       if (width === 1440 && direction === 'Next') {
@@ -573,7 +569,7 @@ try {
   need(await retainedPill.evaluate((node, old) => node === old, retainedNode));
   updateQueueFinding = true;
   await refresh.click();
-  await expect(retainedPill).toContainText('Fixes pending');
+  await expect(retainedPill).toContainText('Fixes due');
   await expect(retainedPill).toHaveClass(/semantic-change/u);
   need(await retainedPill.evaluate((node, old) => node === old, retainedNode));
   await retainedNode.dispose();

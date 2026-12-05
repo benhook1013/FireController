@@ -160,7 +160,7 @@ try {
   need(domainWrites===0&&errors===0&&sessionPosts===1&&sessionAdoptions===1&&signedOutAdoptions===1);
   const ended=page.waitForResponse(response=>response.request().method()==='DELETE'&&new URL(response.url()).pathname===prefix+'/browser-session');
   const unavailable=page.waitForResponse(response=>response.status()===404&&response.request().method()==='GET'&&unpublishedLocation(response.url()));
-  await page.getByRole('button',{name:'Sign out',exact:true}).click();await unavailable;await page.getByRole('button',{name:'Connect to project',exact:true}).waitFor();need((await ended).status()===200&&sessionDeletes===1&&unpublishedReads===1&&unpublishedConsole<=1&&errors===0);
+  await page.locator('.header-menu > summary').click();await page.getByRole('button',{name:'Sign out',exact:true}).click();await unavailable;await page.getByRole('button',{name:'Connect to project',exact:true}).waitFor();need((await ended).status()===200&&sessionDeletes===1&&unpublishedReads===1&&unpublishedConsole<=1&&errors===0);
   await context.close();
 
   // This separate, explicit fixture writer approves only authored public prose.

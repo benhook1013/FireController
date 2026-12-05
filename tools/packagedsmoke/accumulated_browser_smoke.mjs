@@ -127,7 +127,7 @@ try {
  checks.push('Transient current-session outage preserves retry and selected worker; past expiry hint still restores valid server cookie');
 
  phase='public private transitions';await page.getByRole('navigation',{name:'Project navigation'}).getByRole('link',{name:'Project',exact:true}).click();await page.getByRole('link',{name:'View public version',exact:false}).click();await expect(page.getByRole('heading',{name:'Audit published project',exact:true})).toBeVisible();
- await page.getByRole('button',{name:'Sign out',exact:true}).click();
+ await page.locator('.header-menu > summary').click();await page.getByRole('button',{name:'Sign out',exact:true}).click();
  // Sign-out now waits for the server to confirm before navigating home.
  await page.waitForURL((url)=>url.pathname===home,{timeout:10000}).catch(()=>{throw new Error('signout route');});await expect(page.getByRole('heading',{name:'Audit published project',exact:true})).toBeVisible();
  await publicPrivacy();

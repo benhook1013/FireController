@@ -36,7 +36,7 @@ func TestScheduledRetentionSnapshotFailureDiagnostics(t *testing.T) {
 		{"deadline", name + "()", "deadline_or_busy", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
+			dir := privateTempDir(t)
 			lease := filepath.Join(dir, "phase.lock")
 			if err := os.WriteFile(lease, nil, 0600); err != nil {
 				t.Fatal(err)

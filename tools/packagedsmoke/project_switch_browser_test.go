@@ -368,7 +368,7 @@ try {
       await expect(chooser()).toHaveValue(p.id);
       await expect(chooser().locator('option:checked')).toHaveText(p.name);
       await expect(page.getByRole('link',{name:p.name+' home',exact:true})).toHaveAttribute('href',p.home);
-      const byline=page.locator('.workspace-mast .mast-byline');
+      const byline=page.locator('.workspace-mast .mast-app');
       await expect(byline).toHaveText('FireController');
       const secondarySize=await byline.evaluate(element=>parseFloat(getComputedStyle(element).fontSize));
       need(await chooser().evaluate(element=>parseFloat(getComputedStyle(element).fontSize))>secondarySize);
@@ -378,7 +378,8 @@ try {
       const authority=await page.evaluate(async({prefix,key})=>{const s=JSON.parse(sessionStorage.getItem(key));const r=await fetch(prefix+'/browser-session',{credentials:'same-origin',headers:{'X-FC-Instance':s.instanceID,'X-FC-Browser-Session':s.sessionID}});return {status:r.status,value:await r.json()};},{prefix:p.prefix,key});
       need(authority.status===200&&authority.value.project_id===p.id&&authority.value.instance_id===config.instance&&authority.value.session_id===saved.sessionID&&authority.value.allow_writes===(p.id===a.id)&&authority.value.can_edit_presentation===(p.id===a.id));
       if(p.id===a.id)await expect(nav('Settings')).toBeVisible();else await expect(nav('Settings')).toHaveCount(0);
-      await expect(page.getByRole('status',{name:'Project updates: connected',exact:true})).toBeVisible();
+      // The connection status lives in the header menu, so it is present but folded away.
+      await expect(page.locator('.mast .connection-live[aria-label="Project updates: connected"]')).toHaveCount(1);
       const qa=await page.evaluate(()=>window.__switchQA);need(!qa.leaks&&!qa.forms);
       need(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
       await safe();return saved;
@@ -424,7 +425,7 @@ try {
     need(logins===1&&switches===4);
     phase='logout';await page.evaluate(()=>{window.__switchQA.watch=false;});
     const ended=page.waitForResponse(response=>response.request().method()==='DELETE'&&new URL(response.url()).pathname===a.prefix+'/browser-session');
-    await page.getByRole('button',{name:'Sign out',exact:true}).click();need((await ended).status()===200);facts.logouts++;
+    await page.locator('.header-menu > summary').click();await page.getByRole('button',{name:'Sign out',exact:true}).click();need((await ended).status()===200);facts.logouts++;
     await expect(page.getByRole('button',{name:'Connect to project',exact:true})).toBeVisible();
     need(await binding()===null);
     const html=await page.content();need(![a.title,a.brief,a.worker_name,b.title,b.brief,b.worker_name,token,admin].some(s=>html.includes(s)));

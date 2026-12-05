@@ -52,7 +52,7 @@ try {
  for(const [item,other] of [[a,b],[b,a]]){await item.page.bringToFront();await item.page.getByRole('navigation',{name:'Project navigation'}).getByRole('link',{name:'Jobs',exact:true}).click();await item.page.getByRole('link',{name:item.tag+' private job',exact:true}).click();await expect(item.page.getByText(item.tag+' private brief',{exact:true})).toBeVisible();await expect(item.page.getByText(item.tag+' private note',{exact:true})).toBeVisible();await privateScope(item,other);}
  checks.push('Switching tabs and navigating job detail retain own private job and note context');
  phase='sign out ends every tab';
- const ended=a.page.waitForResponse(r=>r.request().method()==='DELETE'&&new URL(r.url()).pathname===a.prefix+'/browser-session');await a.page.getByRole('button',{name:'Sign out',exact:true}).click();need((await ended).status()===200);await expect(a.page.getByRole('heading',{name:a.tag+' approved public',exact:true})).toBeVisible();await publicScope(a);
+ const ended=a.page.waitForResponse(r=>r.request().method()==='DELETE'&&new URL(r.url()).pathname===a.prefix+'/browser-session');await a.page.locator('.header-menu > summary').click();await a.page.getByRole('button',{name:'Sign out',exact:true}).click();need((await ended).status()===200);await expect(a.page.getByRole('heading',{name:a.tag+' approved public',exact:true})).toBeVisible();await publicScope(a);
  need(!(await context.cookies()).some(c=>[aBinding.sessionID,bBinding.sessionID].some(id=>c.name.endsWith(id))));
  // The other tab is still on its private job route: reload asks it to sign in.
  await b.page.reload();await expect(b.page.getByRole('button',{name:'Connect to project',exact:true})).toBeVisible();await publicScope(b);

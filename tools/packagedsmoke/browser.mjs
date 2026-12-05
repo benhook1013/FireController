@@ -332,7 +332,7 @@ try {
     await route.continue();
   });
   const appearance = () => page.evaluate(() => ({
-    title: document.title, brand: (document.querySelector('.mast-byline') ?? document.querySelector('.brand'))?.textContent.trim(),
+    title: document.title, brand: (document.querySelector('.mast-app') ?? document.querySelector('.brand'))?.textContent.trim(),
     background: getComputedStyle(document.documentElement).backgroundColor,
     overrides: [...document.documentElement.style].filter(name => name.startsWith('--fc-')),
     accent: document.documentElement.style.getPropertyValue('--fc-accent_text'),
@@ -343,7 +343,8 @@ try {
     connectionText: getComputedStyle(document.querySelector('.mast .header-utilities .connection-note')).color,
     canvas: getComputedStyle(document.documentElement).backgroundColor,
     header: getComputedStyle(document.querySelector('.mast')).backgroundColor,
-    connectionSurface: getComputedStyle(document.querySelector('.mast')).backgroundColor,
+    // The connection status sits in the header menu panel, on its surface.
+    connectionSurface: getComputedStyle(document.querySelector('.mast .header-menu-panel')).backgroundColor,
     status: getComputedStyle(document.querySelector('.feed-card .status-dot')).backgroundColor,
     online: document.querySelector('.feed-card .status-dot').classList.contains('online'),
     surface: getComputedStyle(document.querySelector('.feed-card')).backgroundColor,
@@ -647,7 +648,7 @@ try {
   checkpoint = 'default-indicator-colors';
   const defaultIndicators = await indicatorColors();
   checkpoint = 'default-indicator-contrast';
-  need(defaultIndicators.connection === 'rgba(0, 0, 0, 0)' && defaultIndicators.connectionBorder === 'rgb(243, 203, 200)' && defaultIndicators.connectionText === 'rgb(243, 203, 200)' && defaultIndicators.connectionText !== defaultIndicators.connectionSurface && defaultIndicators.status === (defaultIndicators.online ? 'rgb(103, 128, 93)' : 'rgb(169, 164, 160)'));
+  need(defaultIndicators.connection === 'rgba(0, 0, 0, 0)' && defaultIndicators.connectionBorder === defaultIndicators.connectionText && defaultIndicators.connectionText !== defaultIndicators.connectionSurface && defaultIndicators.status === (defaultIndicators.online ? 'rgb(103, 128, 93)' : 'rgb(169, 164, 160)'));
   phase = 'metadata-failure';
   checkpoint = 'metadata-notice';
   const reconnect = page.getByRole('button', {name:'Reconnect project updates', exact:true});
@@ -963,7 +964,7 @@ try {
     if (channel) channel.source_retry = {attempt_id:sourceAttempt.source_attempt_id,observed_at:sourceObserved,retry_not_before:sourceDeadline,sequence:1};
     const queued = payload.items.find(item => item.pull_number === 32)?.channels.find(item => item.channel === 'hosted');
     if (queued) {
-      need(route.request().headers()['x-fc-review-queue-details'] === 'v2');
+      need(route.request().headers()['x-fc-review-queue-details'] === 'v3');
       Object.assign(queued, {configured:true,revision:1,epoch:1,maximum:3,taper:2,pending:1,pending_execution:1,pending_adjudication:0,
         queue:{holding:[29],ahead:[30,31]}});
     }
@@ -974,11 +975,14 @@ try {
   const sourceRow = page.locator('#review-pr-33');
   const hostedSourceLane = sourceRow.getByRole('region',{name:'Hosted CodeRabbit',exact:true});
   const cliSourceLane = sourceRow.getByRole('region',{name:'CLI CodeRabbit',exact:true});
-  await expect(hostedSourceLane.getByText('Queued',{exact:true})).toBeVisible();
+  // A GitHub source retry names the limit and when it lifts, not a bare Queued.
+  await expect(hostedSourceLane.getByLabel('hosted current review state',{exact:true})).toHaveText(/^GitHub limit · in (?:\d+h )?\d+m$/u);
   await expect(hostedSourceLane).not.toContainText('GitHub rate limit');
-  await expect(cliSourceLane.getByText('Last stop · GitHub rate limit',{exact:true})).toHaveAttribute('title', /GitHub rate limit. The review did not start./u);
+  // With no current round state to show, the stop stays the label; its cause opens on hover, focus or tap.
+  await expect(cliSourceLane.getByRole('button',{name:'cli execution: GitHub limit',exact:true})).toBeVisible();
+  await expect(cliSourceLane.locator('.review-activity-details')).toContainText('GitHub rate limit. The review did not start.');
   const queuedLane = page.locator('#review-pr-32').getByRole('region',{name:'Hosted CodeRabbit',exact:true});
-  const queuedBadge = queuedLane.getByRole('button',{name:'hosted execution: Queued',exact:true});
+  const queuedBadge = queuedLane.getByRole('button',{name:'hosted execution: Queued · 3rd',exact:true});
   const queuedDetails = queuedLane.getByRole('tooltip');
   await queuedBadge.hover();
   await expect(queuedDetails).toHaveText('Holding a slot: #29. Ahead in queue: #30, #31.');
@@ -1095,7 +1099,7 @@ try {
   const hostedReturned = {...activityAttempt('hosted'),state:'completed',finished_at:finished,source_run_id:run.source_run_id};
   const reasonCode = 'hosted_finished_inventory_unproven';
   const uncertainAt = new Date(Date.parse(finished) + 1000).toISOString();
-  const importIncompleteLabel = 'Import incomplete';
+  const importIncompleteLabel = 'Import failed';
   const reasonText = 'CodeRabbit finished. FireController could not verify all findings.';
   const reasonPillText = `${reasonText} Reconcile the attempt before retrying. Retained attempt: uncertain (${reasonCode}). See Attempts in review details.`;
   const uncertainAttempt = {source_attempt_id:'live-hosted-uncertain',channel:'hosted',head_sha:open.head_sha,state:'uncertain',started_at:uncertainAt,finished_at:'',duration_seconds:null,source_run_id:'',trigger_id:'',provider_review_id:'',reason:reasonCode};
@@ -1163,8 +1167,9 @@ try {
   for (const pill of reasonPills) {
     await expect(pill).toHaveCount(1);
     await expect(pill).toHaveText(importIncompleteLabel);
-    await expect(pill).toHaveAttribute('title',reasonPillText);
-    await expect(pill).toHaveAttribute('aria-label',`hosted execution: ${importIncompleteLabel}. ${reasonPillText}`);
+    // The reason opens on hover, focus or tap in the badge's own detail.
+    await expect(pill.locator('xpath=following-sibling::*[1]')).toHaveText(reasonPillText);
+    await expect(pill).toHaveAttribute('aria-label',`hosted execution: ${importIncompleteLabel}`);
   }
   checkpoint = 'attempt-visible-reason';
   // The unfinished attempt keeps its own unknown-count pill; its reason stays
@@ -1222,7 +1227,8 @@ try {
   await write('POST', '/reviews/rounds/32/hosted', {expected_revision:1,action:'close'}, 200);
   for (const [surface,limits] of [['hero',hero.locator('[aria-label="Current hosted round limits"]')], ['queue',queueHosted.locator('[aria-label="Current hosted round limits"]')]]) {
     checkpoint=`current-round-close-${surface}-reason`;
-    await expect(limits.locator('.review-progress-state')).toHaveText('Closed manually');
+    // Line 1 keeps the lane's current status; the round summary on line 2 gives the stop.
+    await expect(limits.locator('.review-lane-state-summary [role="button"]')).toHaveText(/^Closed manually/u);
     await expect(limits.locator('summary')).toHaveCount(0);
   }
   await expect(queueHosted.locator('.review-lane-heading')).toContainText('1 run');
@@ -1235,12 +1241,12 @@ try {
     for (const pill of reasonPills) {
       checkpoint = 'layout-reason-text';
       await expect(pill).toHaveText(importIncompleteLabel);
+      // The lane status is plain bold text inside one state box tinted by its tone.
       const geometry = await pill.evaluate(element => {
         const lane = element.closest('.review-lane');
-        const round = lane.querySelector('.review-round-pill');
+        const box = element.closest('.review-lane-state');
+        const boxStyle = getComputedStyle(box);
         const label = getComputedStyle(element);
-        const card = getComputedStyle(round);
-        const cardStatus = getComputedStyle(round.querySelector('.review-pill-status'));
         const canvas = document.createElement('canvas');
         canvas.width = canvas.height = 1;
         const context = canvas.getContext('2d');
@@ -1250,19 +1256,18 @@ try {
           context.fillRect(0, 0, 1, 1);
           return context.getImageData(0, 0, 1, 1).data;
         };
-        const fill = pixel(label.backgroundColor);
+        const fill = pixel(boxStyle.backgroundColor);
         const laneFill = pixel(getComputedStyle(lane).backgroundColor);
-        const border = pixel(label.borderTopColor);
-        const box = element.getBoundingClientRect();
-        const laneBox = lane.getBoundingClientRect();
+        const border = pixel(boxStyle.borderTopColor);
+        const rect = element.getBoundingClientRect();
+        const boxRect = box.getBoundingClientRect();
         return {
-          square: ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomLeftRadius', 'borderBottomRightRadius'].every(corner => label[corner] === '0px'),
-          border: label.borderTopStyle === 'solid' && label.borderTopWidth === '1px' && border[3] > 0,
+          plain: label.borderTopWidth === '0px' && pixel(label.backgroundColor)[3] === 0,
+          border: boxStyle.borderTopStyle === 'solid' && boxStyle.borderTopWidth === '1px' && border[3] > 0,
           fill: fill[3] === 255 && fill.some((value, index) => value !== laneFill[index]),
-          compact: label.textTransform === 'none' && parseFloat(label.fontSize) <= parseFloat(getComputedStyle(element.closest('h4')).fontSize),
-          bounds: box.left >= laneBox.left - 1 && box.right <= laneBox.right + 1,
+          compact: label.textTransform === 'none' && parseFloat(label.fontWeight) >= 700,
+          bounds: rect.left >= boxRect.left - 1 && rect.right <= boxRect.right + 1,
           noOverflow: element.scrollWidth <= element.clientWidth + 1 && element.scrollHeight <= element.clientHeight + 1,
-          card: parseFloat(card.borderTopLeftRadius) > 0 && cardStatus.borderTopWidth === '0px',
         };
       });
       for (const [check, passed] of Object.entries(geometry)) {
@@ -1271,7 +1276,8 @@ try {
       }
     }
     const progressColors=await page.evaluate(()=>{
-      const luminance=value=>{const c=value.match(/[\d.]+/g).slice(0,3).map(v=>{const n=Number(v)/255;return n<=0.04045?n/12.92:((n+0.055)/1.055)**2.4;});return 0.2126*c[0]+0.7152*c[1]+0.0722*c[2];};
+      // color-mix() colours compute as color(srgb r g b) in 0-1 rather than rgb() in 0-255.
+      const luminance=value=>{const scale=value.startsWith('color(srgb')?1:255;const c=value.match(/[\d.]+/g).slice(0,3).map(v=>{const n=Number(v)/scale;return n<=0.04045?n/12.92:((n+0.055)/1.055)**2.4;});return 0.2126*c[0]+0.7152*c[1]+0.0722*c[2];};
       const contrast=(a,b)=>{const x=luminance(a),y=luminance(b);return (Math.max(x,y)+0.05)/(Math.min(x,y)+0.05);};
       return ['.delivery-merge-head','#review-pr-32'].flatMap(root=>['hosted','cli'].map(channel=>{
         const node=document.querySelector(root).querySelector(`[aria-label="Current ${channel} round limits"]`);
@@ -1282,7 +1288,8 @@ try {
       }));
     });
     checkpoint='layout-progress-contrast';
-    need(progressColors.length===4&&progressColors.every(value=>value.text===`rgb(${configuredInk})`&&value.border===value.text&&value.textContrast>=4.5&&value.borderContrast>=3));
+    // The lane state box carries its tone: readable text, and a border that separates it from its tinted fill.
+    need(progressColors.length===4&&progressColors.every(value=>value.textContrast>=4.5&&value.border!==value.background&&value.borderContrast>1));
     checkpoint='layout-progress-consistency';
     for(let channel=0;channel<2;channel++)need(JSON.stringify(progressColors[channel])===JSON.stringify(progressColors[channel+2]));
     checkpoint='layout-no-extra-reads';
@@ -1387,7 +1394,7 @@ try {
   const publishCurrent = (revision, extra) => write('POST','/reviews/observations',observation(revision,[merged,{...open,title:'Live review updated',runs:[run,partial,...extra],attempts:[hostedReturned,cliReturned,uncertainAttempt]}]),201);
   await publishCurrent(4,[corrected]);
   const currentLink = () => page.locator('#review-pr-32').getByRole('link',{name:/^Open hosted run current-fix-correction:/});
-  await expect(currentLink().locator('.review-pill-status')).toHaveText('Fixes pending');
+  await expect(currentLink().locator('.review-pill-status')).toHaveText('Fixes due · 1');
   const pendingURL = await currentLink().getAttribute('href');
   await currentLink().click();
   await expect(page.locator('.review-run-summary .review-pill-status')).toHaveText('Fixes pending');
@@ -1418,7 +1425,7 @@ try {
   const zeroLink = () => page.locator('#review-pr-32').getByRole('link',{name:/^Open hosted run current-zero-correction:/});
   await expect(zeroLink()).toHaveClass(/review-pill-zero/u);
   await publishCurrent(7,[rejected,{...zero,findings:[finding('new-acceptance','accepted')]}]);
-  await expect(zeroLink().locator('.review-pill-status')).toHaveText('Fixes pending');
+  await expect(zeroLink().locator('.review-pill-status')).toHaveText('Fixes due · 1');
   // Captured with none accepted; its finding is now accepted, so the round shows one.
   await expect(zeroLink().locator('strong')).toHaveText('1/1/0');
   await expect(zeroLink()).not.toHaveClass(/review-pill-zero/u);
@@ -1552,7 +1559,7 @@ try {
   checkpoint = 'reload-sidebar-absent';
   need(await page.locator('.sidebar').count() === 0);
   checkpoint = 'reload-connection-live';
-  await page.locator('.mast .connection-live').waitFor();
+  await page.locator('.mast .connection-live').waitFor({state:'attached'});
 
   checkpoint = 'reload-metadata-live';
   await expect(page.getByRole('status').filter({hasText:/^Project updates disconnected/})).toHaveCount(0);
@@ -1586,7 +1593,7 @@ try {
   need(!privateStorage.includes(token) && !privateStorage.includes(admin) && !privateStorage.includes('allow_writes') && !privateStorage.includes('can_edit_presentation'));
 
   phase = 'disconnect';
-  await page.getByRole('button', {name:'Sign out', exact:true}).click();
+  await page.locator('.header-menu > summary').click();await page.getByRole('button',{name:'Sign out',exact:true}).click();
   await page.getByRole('button', {name:'Connect to project', exact:true}).waitFor();
   await expect.poll(async () => (await context.cookies()).some(value => value.name === cookieName), {timeout:5000}).toBe(false);
   await defaults();
@@ -1805,7 +1812,7 @@ try {
   await page.getByText('Uncertain browser message',{exact:true}).waitFor();
   need(await page.getByText('Uncertain browser message',{exact:true}).count()===1);
   controlledMessageFailure=false; checkpoint = 'disconnect';
-  await page.getByRole('button',{name:'Sign out',exact:true}).click();
+  await page.locator('.header-menu > summary').click();await page.getByRole('button',{name:'Sign out',exact:true}).click();
   await page.getByRole('button',{name:'Connect to project',exact:true}).waitFor();
   checkpoint = 'action-counters';
   // Sign-out clears the tab first; its session DELETE follows under the cookie lock.
@@ -1841,7 +1848,7 @@ try {
   // A painted heading can precede canonical navigation and live setup. Bind
   // the deliberate missing-cookie experiment to the completed current session.
   await page.waitForURL(config.origin+home);
-  await page.locator('.mast .connection-live').waitFor();
+  await page.locator('.mast .connection-live').waitFor({state:'attached'});
   const missingBinding = JSON.parse(await page.evaluate(key => sessionStorage.getItem(key), bindingKey));
   expectedMissingSession=missingBinding?.sessionID;
   const beforeRemoval=await authSnapshot('before-cookie-removal');
