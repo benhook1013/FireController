@@ -310,7 +310,7 @@ func TestPreparedMessageBatchBoundsSparseAncestryProof(t *testing.T) {
 		// The witnessed suffix at the same exact proved sequence excludes
 		// m0, even when the SQL request explicitly asks to retain that ID.
 		m3Seq := batch.proved[preparedKey("conversation", "m3", items[3])]
-		_, witnessed, err := preparedMessageGraph(ctx, reader, "p", "conversation", "m5", items[5], `["m0","m3","m5"]`, `{"m3":`+strconv.FormatInt(m3Seq, 10)+`}`, true)
+		_, witnessed, _, err := preparedMessageGraph(ctx, reader, "p", "conversation", "m5", items[5], `["m0","m3","m5"]`, `{"m3":`+strconv.FormatInt(m3Seq, 10)+`}`, true, false)
 		if err != nil || len(witnessed) != 2 || witnessed["m0"] != 0 || witnessed["m3"] != m3Seq || witnessed["m5"] <= m3Seq {
 			t.Fatalf("walk did not stop at exact proven ancestor: %v (%v)", witnessed, err)
 		}
@@ -349,4 +349,48 @@ func InboxPageSQLForTest(ctx context.Context, project, worker string, newest boo
 
 func FilteredInboxPageSQLForTest(ctx context.Context, project, worker string, unread, pending, newest bool, limit int, after int64) (string, []any) {
 	return messagePageSQL(ctx, project, worker, unread, pending, newest, limit, after, incomingMessages)
+}
+
+func TestPreparedMessageBatchCachesNearUnselectedAncestor(t *testing.T) {
+	ctx := t.Context()
+	store, items := preparedMessageWorkFixture(t)
+	tx, err := store.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	writer := NewPreparedMessageBatch(tx, "p")
+	for i, item := range items {
+		id, parent := preparedMessageWorkID(i)
+		if err := writer.Insert(ctx, id, "conversation", parent, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sibling := items[5]
+	sibling.SourceKey = "separate sibling"
+	if err := writer.Insert(ctx, "sibling", "conversation", "m4", sibling); err != nil {
+		t.Fatal(err)
+	}
+	batch := NewPreparedMessageBatch(tx, "p")
+	if err := batch.TrackRetained([]string{"m5", "sibling"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.ValidateSnapshot(ctx, "m5", "conversation", "m4", items[5]); err != nil {
+		t.Fatal(err)
+	}
+	shared := preparedKey("conversation", "m4", sibling)
+	sequence := batch.frontier[shared]
+	if sequence <= 0 || batch.proved[shared] != 0 || len(batch.frontier) > 8 {
+		t.Fatal("shared unselected path did not seed the bounded walk prefix")
+	}
+	// A second branch now reaches the shared ancestor without re-reading
+	// the older suffix. Its native retained-state and receipt checks still run.
+	cached := `{"m4":` + strconv.FormatInt(sequence, 10) + `}`
+	_, witnessed, _, err := preparedMessageGraph(ctx, tx, "p", "conversation", "sibling", sibling, `["m0","m4","sibling"]`, cached, true, true)
+	if err != nil || witnessed["m0"] != 0 || witnessed["m4"] != sequence || witnessed["sibling"] <= sequence {
+		t.Fatalf("shared-anchor traversal did not stop on the cached prefix: %v, %v", witnessed, err)
+	}
+	if err := batch.ValidateSnapshot(ctx, "sibling", "conversation", "m4", sibling); err != nil {
+		t.Fatal(err)
+	}
 }

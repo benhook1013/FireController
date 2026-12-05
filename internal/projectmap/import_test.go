@@ -336,8 +336,9 @@ func TestMapImportStableMappingProvenanceOmissionReplayAndHistory(t *testing.T) 
 	if _, err := f.store.DB().ExecContext(t.Context(), "UPDATE receipts SET fingerprint=? WHERE operation=? AND key=?", fmt.Sprintf("%x", sha256.Sum256(legacyBytes)), "map.import.apply", "initial-import"); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.applyImport(first, "initial-import"); got != receipt {
-		t.Fatal("legacy document-only receipt was not replayable", got)
+	beforeLegacyReplay := f.importState()
+	if got := f.applyImport(first, "initial-import"); got != receipt || !reflect.DeepEqual(beforeLegacyReplay, f.importState()) {
+		t.Fatal("legacy document-only receipt did not replay inertly", got)
 	}
 }
 func TestMapImportApplyRechecksConflictsAndRollsBackAllWrites(t *testing.T) {

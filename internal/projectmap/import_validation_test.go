@@ -351,6 +351,8 @@ func TestMapImportPreviewNormalizesOnlyValidOffsets(t *testing.T) {
 		doc.Source.CollectedAt = "2026-10-17T12:00:00" + suffix
 		expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusBadRequest)
 	}
+	doc.Source.CollectedAt = "0001-01-01T00:30:00+01:00"
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", doc), http.StatusBadRequest)
 	doc.Source.CollectedAt = "2026-10-17T12:00:00+01:00"
 	valid := f.previewImport(doc)
 	doc.Source.CollectedAt = "2026-10-17T11:00:00Z"
