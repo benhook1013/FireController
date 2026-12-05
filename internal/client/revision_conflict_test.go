@@ -17,7 +17,7 @@ func TestGuardedRevisionConflictsExplainRecovery(t *testing.T) {
 		"revision_conflict", "checklist_revision_conflict", "job_workstream_revision_conflict",
 		"note_revision_conflict", "primary_job_revision_conflict", "project_presentation_revision_conflict",
 		"publication_revision_conflict", "review_attempt_revision_conflict", "review_round_revision_conflict",
-		"summary_revision_conflict", "worker_pause_revision_conflict", "idempotency_conflict", "forbidden", "future_revision_conflict",
+		"summary_revision_conflict", "worker_pause_revision_conflict", "role_brief_revision_conflict", "idempotency_conflict", "forbidden", "future_revision_conflict",
 	} {
 		t.Run(code, func(t *testing.T) {
 			var calls atomic.Int64

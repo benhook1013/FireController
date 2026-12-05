@@ -789,6 +789,18 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 		case "repository_already_configured":
 			result.Message = "This repository already belongs to a project."
 			result.Action = "Ask that project's manager to add your credential (credentials add), or have them delete the project first to reuse the repository. An archived project keeps its repository."
+		case "no_role_holder":
+			result.Message = "That role has no active holder in this project, so nothing was sent."
+			result.Action = "List roles with roles list (MCP project_roles_list). Address a worker directly, or set the role with roles set (MCP project_role_set) first."
+		case "job_unassigned":
+			result.Message = "That job has no assignee, so nothing was sent."
+			result.Action = "Read the job (jobs read) and address a worker or role:NAME instead, or assign the job first."
+		case "role_revision_conflict":
+			result.Message = "The role changed since the selected revision."
+			result.Action = "Read it with roles list (MCP project_roles_list) and retry with its current revision and a new idempotency key if the move is still intended."
+		case "role_limit":
+			result.Message = "This project already has the maximum of 64 roles."
+			result.Action = "Reuse or vacate an existing role (roles list, roles set NAME --vacate)."
 		case "worker_retired":
 			result.Message = "This worker is retired."
 			result.Action = "Select an active worker for new assignments or messages; retained historical records remain readable."
@@ -798,10 +810,27 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 		case "reviews_source_unavailable":
 			result.Message = "No completed stored source observation is available for this PR."
 			result.Action = "Collect any already-pending original refresh with review_source_refresh_read (CLI: reviews source-operation). Otherwise request review_source_refresh (CLI: reviews source-refresh) using the current configuration/head, then collect its result. Reassess after the refresh completes. Assessment only reads stored data; it does not refresh GitHub or start a review. Do not change credentials or submit duplicate refreshes."
-		case "revision_conflict", "checklist_revision_conflict", "job_workstream_revision_conflict", "note_revision_conflict", "primary_job_revision_conflict", "project_presentation_revision_conflict", "publication_revision_conflict", "review_attempt_revision_conflict", "review_round_revision_conflict", "summary_revision_conflict", "worker_pause_revision_conflict", "review_configuration_revision_conflict":
+		case "revision_conflict", "checklist_revision_conflict", "job_workstream_revision_conflict", "note_revision_conflict", "primary_job_revision_conflict", "project_presentation_revision_conflict", "publication_revision_conflict", "review_attempt_revision_conflict", "review_round_revision_conflict", "summary_revision_conflict", "worker_pause_revision_conflict", "review_configuration_revision_conflict", "role_brief_revision_conflict":
 			result.Message = "The record changed since the selected revision."
 			result.Action = "Read the current record, preserve concurrent edits, and reapply only the intended change with its current revision and a new idempotency key."
 		}
+	}
+	switch {
+	case status == http.StatusNotFound && (result.Code == "not_found" || result.Code == "job_not_found" || result.Code == "note_not_found"):
+		result.Message = "The selected resource does not exist in this project."
+		result.Action = "Check the ID and the selected project; list the resources to find the current ID."
+	case status == http.StatusConflict && result.Code == "primary_job_assignment_conflict":
+		result.Message = "That job is not assigned to the selected worker."
+		result.Action = "Pick a job assigned to the worker (jobs assigned), or reassign the job first."
+	case status == http.StatusBadRequest && result.Code == "empty_edit":
+		result.Message = "The edit changed no fields."
+		result.Action = "Supply at least one field to change."
+	case status == http.StatusBadRequest && result.Code == "invalid_blocked_by":
+		result.Message = "The blocked-by list is invalid."
+		result.Action = "List at most 20 other existing job IDs in this project, without the job itself or a cycle."
+	case status == http.StatusGone && result.Code == "job_append_retired":
+		result.Message = "The old job append operation is retired."
+		result.Action = "Record new progress with jobs update (MCP job_update)."
 	}
 	if result.Code == "confirmation_mismatch" {
 		result.Message = "The confirmation did not match the project's handle."
