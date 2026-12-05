@@ -658,6 +658,20 @@ func TestMapPartialUpdateStrictRefusalsScopeAndPhaseRetention(t *testing.T) {
 	if !reflect.DeepEqual(result.Phases, wantPhases) || result.Description == "" {
 		t.Fatal(result)
 	}
+	rp := f.create("return-point", projectmap.Editable{Kind: "return_point", Title: "Next visit", Trigger: "before the visit"})
+	rpPath := f.base() + "/" + rp.ID
+	change := map[string]any{"expected_revision": 1, "changes": map[string]any{"trigger": "  after the visit  "}}
+	expect(t, f.call("PATCH", rpPath, f.token, "update-return-point-trigger", change), 200)
+	if latest := f.read(rp.ID); latest.Trigger != "  after the visit  " || latest.Revision != 2 || latest.Kind != "return_point" {
+		t.Fatalf("selected trigger update did not persist: %+v", latest)
+	}
+	history := f.call("GET", rpPath+"/history/1", f.reader, "", nil)
+	expect(t, history, 200)
+	var initial projectmap.Revision
+	decode(t, history, &initial)
+	if initial.State.Trigger != "before the visit" {
+		t.Fatal("editing the trigger changed prior immutable state")
+	}
 }
 
 func TestMapPartialUpdateMergedBudgetAndAtomicRollback(t *testing.T) {
@@ -871,7 +885,7 @@ func TestMapEditorialPagesFullBodiesAndReadConservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, raw := range []string{`{}`, `{"position":null,"id":"` + want[0].ID + `"}`, `{"position":-1,"id":"` + want[0].ID + `"}`, `{"position":1,"id":"bad"}`, `{"position":0,"id":"` + want[0].ID + `","extra":1}`} {
+	for _, raw := range []string{"", `{}`, `{"position":null,"id":"` + want[0].ID + `"}`, `{"position":-1,"id":"` + want[0].ID + `"}`, `{"position":1,"id":"bad"}`, `{"position":0,"id":"` + want[0].ID + `","extra":1}`} {
 		bad := f.store.Cursor(scope, "map.editorial:position-id-asc:v1", raw)
 		expect(t, f.call("GET", endpoint+"?cursor="+url.QueryEscape(bad), f.reader, "", nil), 400)
 	}

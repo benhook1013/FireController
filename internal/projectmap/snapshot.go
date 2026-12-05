@@ -194,6 +194,11 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 	if version == "8" || version == "9" {
 		index = editorialIndexDDL
 	}
+	if version == "9" {
+		if err := validateImportProofSchema(ctx, tx); err != nil {
+			return unavailable()
+		}
+	}
 	for _, object := range []struct{ name, kind, sql string }{
 		{"project_map_entries", "table", mapEntriesSectionDDL()},
 		{"project_map_entries_editorial_order", "index", index},

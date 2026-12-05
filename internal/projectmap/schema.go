@@ -109,16 +109,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	return store.EnsureSchemaWithCompatibility(ctx, "project_map", migrations, func(ctx context.Context, c *sql.Conn, version int) error {
 		predecessor = version
 		if version == 9 {
-			var ddl sql.NullString
-			err := c.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema
-				WHERE type='table' AND name='project_map_import_source_proofs'`).Scan(&ddl)
-			canonical := strings.TrimSuffix(strings.TrimSpace(ImportSourceProofSchemaSQL()), ";")
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return core.NormalizeStorageError(err)
-			}
-			if err != nil || !ddl.Valid || strings.TrimSpace(ddl.String) != canonical {
-				return core.Fail("schema_invalid", "The required project-map import proof table is missing or incompatible.", 500)
-			}
+			return validateImportProofSchema(ctx, c)
 		}
 		return nil
 	}, func(ctx context.Context, c *sql.Conn) error {
@@ -136,6 +127,20 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		}
 		return validateImportInventory(ctx, c, seedApprovals, predecessor < 6, c)
 	})
+}
+
+func validateImportProofSchema(ctx context.Context, q importIdentityReader) error {
+	var ddl sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema
+		WHERE type='table' AND name='project_map_import_source_proofs'`).Scan(&ddl)
+	canonical := strings.TrimSuffix(strings.TrimSpace(ImportSourceProofSchemaSQL()), ";")
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return core.NormalizeStorageError(err)
+	}
+	if err != nil || !ddl.Valid || strings.TrimSpace(ddl.String) != canonical {
+		return core.Fail("schema_invalid", "The required project-map import proof table is missing or incompatible.", 500)
+	}
+	return nil
 }
 
 // SQLite cannot widen a CHECK in place. Keep every dependent row in private

@@ -214,6 +214,14 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 			}
 			expected := current
 			if before > 0 {
+				var retainedAnchor bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_history
+					WHERE project_id=? AND source_key=? AND revision=?)`, scope.ProjectID, source, before).Scan(&retainedAnchor); err != nil {
+					return err
+				}
+				if !retainedAnchor || before > current {
+					return unavailable()
+				}
 				expected = before - 1
 			}
 			// Check attribution against the same retained proof used by

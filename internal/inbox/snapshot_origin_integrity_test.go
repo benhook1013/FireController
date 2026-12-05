@@ -493,6 +493,14 @@ func TestInboxSnapshotRequiresPositiveNativeReceiptRevision(t *testing.T) {
 				}
 			}
 			check(true)
+			if _, err := db.ExecContext(ctx, `UPDATE events SET revision=2 WHERE project_id=? AND resource_id=? AND event_type='message.sent'`, f.a, id); err != nil {
+				t.Fatal(err)
+			}
+			check(false)
+			if _, err := db.ExecContext(ctx, `UPDATE events SET revision=1 WHERE project_id=? AND resource_id=? AND event_type='message.sent'`, f.a, id); err != nil {
+				t.Fatal(err)
+			}
+			check(true)
 			set(2.5)
 			check(false)
 			set(1)
@@ -808,6 +816,31 @@ func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) 
 	}
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
 		t.Fatal("canonical assignment did not validate:", err)
+	}
+	if _, err := db.Exec(`INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
+		SELECT project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE sequence=?`, seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted duplicate assignment attention")
+	}
+}
+
+func TestInboxSnapshotRejectsIncompatibleControllerHandlingHistory(t *testing.T) {
+	f := setup(t)
+	id := controllerNotice(t, f, "native-handling-pair", f.recipient, "Fixture")
+	for _, action := range []string{"seen", "ack"} {
+		decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/"+action), f.clientA, f.recipient, "native-handling-pair-"+action, map[string]any{}), http.StatusOK, nil)
+	}
+	db := f.store.DB()
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("valid seen/ack pair:", err)
+	}
+	if _, err := db.Exec(`UPDATE events SET revision=2 WHERE project_id=? AND resource_id=? AND event_type='message.acknowledged'`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("snapshot accepted two distinct handling events at one revision")
 	}
 }
 
