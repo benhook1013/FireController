@@ -432,7 +432,7 @@ func validReviewFinding(value ReviewFinding) bool {
 	if value.Route != nil && (value.Disposition != "routed" || !validFindingRoute(*value.Route)) {
 		return false
 	}
-	if !cleanReviewText(value.SourceFindingID, 256, true) || !cleanReviewText(value.Title, reviewprovider.MaxFindingTitleBytes, true) || !cleanReviewText(value.Detail, 16<<10, false) ||
+	if !cleanReviewText(value.SourceFindingID, 256, true) || !cleanReviewText(value.Title, reviewprovider.MaxFindingTitleBytes, true) || !cleanReviewText(value.Detail, reviewprovider.MaxFindingDetailBytes, false) ||
 		!oneReviewOf(value.Severity, "info", "low", "medium", "high", "critical", "unknown") || !oneReviewOf(value.Disposition, "unadjudicated", "accepted", "routed", "rejected") ||
 		!cleanReviewText(value.DecisionReason, 2<<10, false) || !cleanReviewText(value.Actor, 128, false) || !validReviewSHA(value.FixSHA) || !cleanReviewText(value.ProofNote, 2<<10, false) {
 		return false

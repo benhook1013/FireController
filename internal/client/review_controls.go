@@ -303,7 +303,7 @@ func (c *Client) ReviewEvidence(ctx context.Context, id string) (ReviewEvidence,
 		if value.Channel == "cli" && f.Source != nil {
 			return ReviewEvidence{}, invalidResponse()
 		}
-		if f.Finding != int64(i) || !controlText(f.Title, reviewprovider.MaxFindingTitleBytes, true) || !controlText(f.Detail, 16<<10, false) || !oneReviewOf(f.Severity, "info", "low", "medium", "high", "critical", "unknown") || f.Path != "" && !controlPath(f.Path) || f.StartLine < 0 || f.EndLine < 0 || f.StartLine != 0 && f.EndLine != 0 && f.EndLine < f.StartLine {
+		if f.Finding != int64(i) || !controlText(f.Title, reviewprovider.MaxFindingTitleBytes, true) || !controlText(f.Detail, reviewprovider.MaxFindingDetailBytes, false) || !oneReviewOf(f.Severity, "info", "low", "medium", "high", "critical", "unknown") || f.Path != "" && !controlPath(f.Path) || f.StartLine < 0 || f.EndLine < 0 || f.StartLine != 0 && f.EndLine != 0 && f.EndLine < f.StartLine {
 			return ReviewEvidence{}, invalidResponse()
 		}
 	}

@@ -129,7 +129,7 @@ func validateReviewEvidence(in ReviewEvidenceInput) error {
 		titleLimit = reviewprovider.MaxFindingTitleBytes
 	}
 	for _, f := range r.Findings {
-		if !safeText(f.Title, titleLimit) || strings.TrimSpace(f.Title) == "" || !safeText(f.Detail, 16<<10) || f.Path != "" && !validEvidencePath(f.Path) || f.StartLine < 0 || f.EndLine < 0 || f.StartLine != 0 && f.EndLine != 0 && f.EndLine < f.StartLine {
+		if !safeText(f.Title, titleLimit) || strings.TrimSpace(f.Title) == "" || !safeText(f.Detail, reviewprovider.MaxFindingDetailBytes) || f.Path != "" && !validEvidencePath(f.Path) || f.StartLine < 0 || f.EndLine < 0 || f.StartLine != 0 && f.EndLine != 0 && f.EndLine < f.StartLine {
 			return invalid()
 		}
 		switch f.Severity {

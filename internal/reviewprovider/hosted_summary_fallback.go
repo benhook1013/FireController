@@ -230,9 +230,6 @@ func (f *summaryFallback) emit(first, last, rangeLine int, fingerprint string) {
 		last--
 	}
 	start, end := f.lines[first].start, f.lines[last].end
-	if end-start > 16<<10 {
-		start = end - 16<<10
-	}
 	text := body[start:end]
 	finding := HostedFinding{Kind: f.kind, ReviewID: f.review.ID, Severity: f.severity, Title: f.title(first, last)}
 	// A fingerprinted item embedded in an actionable severity list is a

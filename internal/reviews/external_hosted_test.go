@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"reflect"
 	"strings"
 	"sync"
@@ -168,7 +169,7 @@ func TestExternalHostedExactImportedIdentityAndRefusals(t *testing.T) {
 	imported.HeadSHA = strings.Repeat("e", 40)
 	_, _, err := externalPublish(f, imported)
 	nativeErrorCode(t, err, "observation_conflict")
-	for _, mutate := range []func(*RunInput){func(r *RunInput) { r.Finalized = true }, func(r *RunInput) { r.Complete = false }, func(r *RunInput) { r.Outcome = "uncertain" }, func(r *RunInput) { r.Accepted = 1 }, func(r *RunInput) { r.SourceRunID = "unprefixed" }, func(r *RunInput) { r.Findings[0].Disposition = "rejected" }, func(r *RunInput) { r.FinishedAt = "0001-01-01T00:00:00Z"; r.StartedAt = "" }, func(r *RunInput) { r.Findings[0].Detail = strings.Repeat("x", (16<<10)+1) }} {
+	for _, mutate := range []func(*RunInput){func(r *RunInput) { r.Finalized = true }, func(r *RunInput) { r.Complete = false }, func(r *RunInput) { r.Outcome = "uncertain" }, func(r *RunInput) { r.Accepted = 1 }, func(r *RunInput) { r.SourceRunID = "unprefixed" }, func(r *RunInput) { r.Findings[0].Disposition = "rejected" }, func(r *RunInput) { r.FinishedAt = "0001-01-01T00:00:00Z"; r.StartedAt = "" }, func(r *RunInput) { r.Findings[0].Detail = strings.Repeat("x", reviewprovider.MaxFindingDetailBytes+1) }} {
 		r := externalRun(3)
 		mutate(&r)
 		_, _, err := externalPublish(f, r)

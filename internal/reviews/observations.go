@@ -133,7 +133,7 @@ func validateObservationContent(queue []PullInput, retirements []RetiredPull, re
 			seenFindings := make(map[string]struct{}, len(run.Findings))
 			for _, finding := range run.Findings {
 				if !validText(finding.SourceFindingID, 256, true) || !validText(finding.Title, titleLimit, true) ||
-					!validText(finding.Detail, 16<<10, false) || !oneOf(finding.Severity, "info", "low", "medium", "high", "critical", "unknown") ||
+					!validText(finding.Detail, reviewprovider.MaxFindingDetailBytes, false) || !oneOf(finding.Severity, "info", "low", "medium", "high", "critical", "unknown") ||
 					!oneOf(finding.Disposition, "unadjudicated", "accepted", "routed", "rejected") ||
 					!validText(finding.DecisionReason, 2<<10, false) || !validText(finding.Actor, 128, false) ||
 					!validSHA(finding.FixSHA) || !validText(finding.ProofNote, 2<<10, false) {

@@ -211,7 +211,7 @@ func (d *findingDecoder) record(body string, start, end int, f HostedFinding) {
 		d.fail("finding_title_limit")
 		return
 	}
-	if end-start > 16<<10 {
+	if end-start > MaxFindingDetailBytes {
 		d.fail("finding_detail_limit")
 		return
 	}

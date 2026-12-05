@@ -42,6 +42,12 @@ const (
 // MaxFindingTitleBytes retains full provider titles under a bounded shared budget.
 const MaxFindingTitleBytes = 4 << 10
 
+// MaxFindingDetailBytes bounds one finding's retained text. It is generous so
+// no provider finding is cut or refused for length alone (a CodeRabbit comment
+// with attached CI logs reached 26 KB); the 2 MiB evidence budget per review
+// remains the aggregate guard and fails visibly instead of dropping text.
+const MaxFindingDetailBytes = 1 << 20
+
 const (
 	cliCaptureMax       = 16 << 20
 	cliLineMax          = 256 << 10
@@ -153,7 +159,7 @@ func parseCLIReview(capture []byte, exitCode int, expected CLIContext, bindWorks
 			if contexts == 0 {
 				findingsBeforeContext = true
 			}
-			if _, exists := fields["comment"]; !exists || !cliProse(text["title"], MaxFindingTitleBytes, true) || !cliProse(text["comment"], 16<<10, false) || !cliProse(text["severity"], cliLineMax, false) || !cliPortablePath(text["fileName"], true) || numbers["endLine"] != 0 && numbers["startLine"] > numbers["endLine"] {
+			if _, exists := fields["comment"]; !exists || !cliProse(text["title"], MaxFindingTitleBytes, true) || !cliProse(text["comment"], MaxFindingDetailBytes, false) || !cliProse(text["severity"], cliLineMax, false) || !cliPortablePath(text["fileName"], true) || numbers["endLine"] != 0 && numbers["startLine"] > numbers["endLine"] {
 				return invalid()
 			}
 			result.Findings = append(result.Findings, ParsedFinding{Title: text["title"], Detail: text["comment"], Severity: cliSeverity(text["severity"]), Path: text["fileName"], StartLine: numbers["startLine"], EndLine: numbers["endLine"]})

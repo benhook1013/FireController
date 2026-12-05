@@ -376,8 +376,10 @@ func TestCLIEvidenceValidationIsBoundedAndAtomic(t *testing.T) {
 		"title_large": func(x *ReviewEvidenceInput) {
 			x.Review.Findings[0].Title = strings.Repeat("é", reviewprovider.MaxFindingTitleBytes/2+1)
 		},
-		"title_utf8":     func(x *ReviewEvidenceInput) { x.Review.Findings[0].Title = "raw\xff" },
-		"detail_large":   func(x *ReviewEvidenceInput) { x.Review.Findings[0].Detail = strings.Repeat("x", 16<<10+1) },
+		"title_utf8": func(x *ReviewEvidenceInput) { x.Review.Findings[0].Title = "raw\xff" },
+		"detail_large": func(x *ReviewEvidenceInput) {
+			x.Review.Findings[0].Detail = strings.Repeat("x", reviewprovider.MaxFindingDetailBytes+1)
+		},
 		"detail_utf8":    func(x *ReviewEvidenceInput) { x.Review.Findings[0].Detail = "raw\xff" },
 		"detail_control": func(x *ReviewEvidenceInput) { x.Review.Findings[0].Detail = "raw\x00" },
 		"severity":       func(x *ReviewEvidenceInput) { x.Review.Findings[0].Severity = "urgent" },
