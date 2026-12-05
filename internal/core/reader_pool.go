@@ -47,20 +47,22 @@ func init() {
 	}()
 }
 
-func (r *readerPoolReport) observe(db *sql.DB, now time.Time) {
+func (r *readerPoolReport) observe(db *sql.DB, clock func() time.Time) {
 	if !r.mu.TryLock() {
 		return
 	}
 	defer r.mu.Unlock()
-	if r.started.IsZero() {
-		stats := db.Stats()
-		r.started, r.waits, r.waitTime = now, stats.WaitCount, stats.WaitDuration
-		return
-	}
-	if now.Sub(r.started) < readerPoolReportWindow {
+	if !r.started.IsZero() && clock().Sub(r.started) < readerPoolReportWindow {
 		return
 	}
 	stats := db.Stats()
+	// The cutoff check may precede a wait for database/sql's stats lock.
+	// Advance this window with a timestamp paired with the counters read.
+	now := clock()
+	if r.started.IsZero() {
+		r.started, r.waits, r.waitTime = now, stats.WaitCount, stats.WaitDuration
+		return
+	}
 	waits, waitTime := stats.WaitCount-r.waits, stats.WaitDuration-r.waitTime
 	window := now.Sub(r.started)
 	r.started, r.waits, r.waitTime = now, stats.WaitCount, stats.WaitDuration

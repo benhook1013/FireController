@@ -47,7 +47,7 @@ func newHTTPFixtureWithPolicy(t *testing.T, configured bool) *httpFixture {
 	}
 	f := &httpFixture{store: store, admin: strings.TrimSpace(string(adminBytes)), writer: "exec-writer-test-token-000000000000", reader: "exec-reader-test-token-000000000000", other: "exec-other-test-token-000000000000"}
 	for i, project := range []string{"exec-project-one", "exec-project-two"} {
-		if _, err := store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)`, project, project, 801+i, "owner/repo"); err != nil {
+		if _, err := store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?); INSERT INTO project_handles VALUES(?,?)`, project, project, 801+i, "owner/repo", project, project); err != nil {
 			t.Fatalf("fixture seed rows after %s: %v", time.Since(phaseStarted), err)
 		}
 	}

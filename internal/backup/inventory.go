@@ -1784,18 +1784,17 @@ func validateProjectHandleRows(ctx context.Context, db sqlReader, publications b
 		}
 	}()
 
-	var bad int
-	err := db.QueryRowContext(ctx, `SELECT 1 FROM projects p LEFT JOIN project_handles h ON h.project_id=p.id WHERE h.project_id IS NULL LIMIT 1`).Scan(&bad)
-	if !errors.Is(err, sql.ErrNoRows) {
+	bindingsValid, err := core.ProjectHandleBindingsValid(ctx, db)
+	if err != nil || !bindingsValid {
 		return invalid()
 	}
-	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN typeof(project_id)='text' AND length(CAST(project_id AS BLOB))<=128 THEN project_id END,CASE WHEN typeof(handle)='text' AND length(CAST(handle AS BLOB))<=63 THEN handle END FROM project_handles`)
+	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN typeof(handle)='text' AND length(CAST(handle AS BLOB))<=63 THEN handle END FROM project_handles`)
 	if err != nil {
 		return invalid()
 	}
 	for rows.Next() {
-		var project, handle string
-		if rows.Scan(&project, &handle) != nil || !core.ValidRetainedProjectID(project) || !core.ValidProjectHandle(handle) {
+		var handle string
+		if rows.Scan(&handle) != nil || !core.ValidProjectHandle(handle) {
 			rows.Close()
 			return invalid()
 		}
@@ -1805,6 +1804,7 @@ func validateProjectHandleRows(ctx context.Context, db sqlReader, publications b
 	if err != nil {
 		return invalid()
 	}
+	var bad int
 	err = db.QueryRowContext(ctx, `SELECT 1 FROM project_handles h JOIN projects p ON p.id=h.handle WHERE p.id<>h.project_id LIMIT 1`).Scan(&bad)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return invalid()

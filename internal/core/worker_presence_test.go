@@ -38,7 +38,7 @@ func workerPresenceFixture(t *testing.T) (*Store, Scope) {
 	}{
 		{"UPDATE workers SET id=?", []any{presenceID(1)}},
 		{"INSERT INTO workers VALUES('project',?,'second')", []any{presenceID(2)}},
-		{"INSERT INTO projects VALUES('other','other',2,'synthetic/other')", nil},
+		{"INSERT INTO projects VALUES('other','other',2,'synthetic/other'); INSERT INTO project_handles VALUES('other','other'),('project','project')", nil},
 		{"INSERT INTO workers VALUES('other',?,'other')", []any{presenceID(1)}},
 		{"INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('credential','other',1,1)", nil},
 	} {

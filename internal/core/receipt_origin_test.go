@@ -55,6 +55,9 @@ func receiptCode(t *testing.T, err error, code string) {
 func receiptLegacyFixture(t *testing.T) (string, *Store, Scope, Mutation) {
 	t.Helper()
 	s, scope, _ := streamFixture(t)
+	if _, err := s.DB().Exec(`INSERT INTO project_handles VALUES('project','project')`); err != nil {
+		t.Fatal(err)
+	}
 	mutation := Mutation{Operation: "origin.probe", Target: "resource", Key: "origin-key", Request: map[string]string{"value": "original"}}
 	for _, key := range []string{mutation.Key, "second-key"} {
 		m := mutation
@@ -355,6 +358,9 @@ func TestNegativeBaseSchemaVersionLeavesPredecessorUnchanged(t *testing.T) {
 
 func TestReceiptTimestampMigrationAndReplay(t *testing.T) {
 	s, scope, _ := streamFixture(t)
+	if _, err := s.DB().Exec(`INSERT INTO project_handles VALUES('project','project')`); err != nil {
+		t.Fatal(err)
+	}
 	var seq int
 	var name, path string
 	if err := s.DB().QueryRow(`PRAGMA database_list`).Scan(&seq, &name, &path); err != nil {
@@ -368,6 +374,7 @@ func TestReceiptTimestampMigrationAndReplay(t *testing.T) {
 	}
 	start := time.Now()
 	original, err := s.Mutate(t.Context(), scope, m, apply)
+	mutationFinish := time.Now()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,7 +388,7 @@ func TestReceiptTimestampMigrationAndReplay(t *testing.T) {
 	}
 	stamp := readTimestamp(s)
 	at, parseErr := time.Parse(time.RFC3339Nano, stamp)
-	if parseErr != nil || stamp != ReceiptTimestamp(at) || at.Before(start) || at.After(time.Now()) {
+	if parseErr != nil || stamp != ReceiptTimestamp(at) || at.Before(start) || at.After(mutationFinish) {
 		t.Fatalf("new receipt timestamp outside mutation window: %q", stamp)
 	}
 	got, err := s.Mutate(t.Context(), scope, m, apply)
@@ -396,6 +403,7 @@ func TestReceiptTimestampMigrationAndReplay(t *testing.T) {
 	}
 	migrationStart := time.Now()
 	opened, err := Open(t.Context(), filepath.Dir(path))
+	migrationFinish := time.Now()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,7 +414,7 @@ func TestReceiptTimestampMigrationAndReplay(t *testing.T) {
 	}
 	migratedStamp := readTimestamp(opened)
 	migratedAt, parseErr := time.Parse(time.RFC3339Nano, migratedStamp)
-	if parseErr != nil || migratedStamp != ReceiptTimestamp(migratedAt) || migratedAt.Before(migrationStart) || migratedAt.After(time.Now()) {
+	if parseErr != nil || migratedStamp != ReceiptTimestamp(migratedAt) || migratedAt.Before(migrationStart) || migratedAt.After(migrationFinish) {
 		t.Fatalf("legacy receipt was not stamped at migration: %q", migratedStamp)
 	}
 	replayed, found, err := opened.Replay(t.Context(), scope, m)

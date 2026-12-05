@@ -36,6 +36,7 @@ func multiConnectorFixture(t *testing.T, projects int) (*Store, string) {
 			args  []any
 		}{
 			{`INSERT INTO projects VALUES(?,?,?,?)`, []any{project, project, i + 1, "synthetic/" + project}},
+			{`INSERT INTO project_handles VALUES(?,?)`, []any{project, project}},
 			{`INSERT INTO workers VALUES(?,'worker','Worker'),(?,'other-worker','Other worker')`, []any{project, project}},
 			{`INSERT INTO grants(credential_id,project_id,can_read,can_write,can_manage) VALUES('connector',?,1,1,1)`, []any{project}},
 		} {

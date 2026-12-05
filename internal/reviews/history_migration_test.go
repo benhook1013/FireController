@@ -128,7 +128,7 @@ func historyMigrationLegacyFixture(t *testing.T) (*apiFixture, []string, string,
 	}
 	historyMigrationExec(t, tx, `INSERT INTO review_workspace VALUES(?,9,?)`, f.project, snapshots[2])
 	// Interleaved revisions catch an accidental LEAD without project partition.
-	historyMigrationExec(t, tx, `INSERT INTO projects VALUES('migration-other','Other',702,'owner/other')`)
+	historyMigrationExec(t, tx, `INSERT INTO projects VALUES('migration-other','Other',702,'owner/other'); INSERT INTO project_handles VALUES('migration-other','migration-other')`)
 	for _, revision := range []int{2, 6} {
 		historyMigrationSnapshot(t, tx, "migration-other", fmt.Sprintf("other-%d", revision), revision)
 	}

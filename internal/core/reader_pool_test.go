@@ -80,8 +80,24 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 	}
-	report.observe(store.db, start.Add(4*readerPoolReportWindow))
-	expectLog("waits=1 wait_ms_total=0")
+	checkAt := start.Add(4 * readerPoolReportWindow)
+	sampleAt := checkAt.Add(17 * time.Millisecond)
+	clockCalls := 0
+	report.observe(store.db, func() time.Time {
+		if report.mu.TryLock() {
+			report.mu.Unlock()
+			t.Fatal("sample clock called without the observer lock")
+		}
+		clockCalls++
+		if clockCalls == 1 {
+			return checkAt
+		}
+		return sampleAt
+	})
+	if report.started != sampleAt {
+		t.Fatalf("sampling window started at %v, want the counter sample at %v", report.started, sampleAt)
+	}
+	expectLog("window_ms=" + strconv.FormatInt(sampleAt.Sub(start).Milliseconds(), 10) + " waits=1 wait_ms_total=0")
 	// WaitDuration advances on release, after the wait count was reported.
 	time.Sleep(2 * time.Millisecond)
 	for _, conn := range conns {
@@ -90,7 +106,7 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	report.observe(store.db, start.Add(6*readerPoolReportWindow))
+	report.observe(store.db, func() time.Time { return start.Add(6 * readerPoolReportWindow) })
 	entry := expectLog("waits=0 wait_ms_total=")
 	_, duration, _ := strings.Cut(entry, "wait_ms_total=")
 	fields := strings.Fields(duration)
@@ -101,7 +117,7 @@ func TestReaderPoolReportsOnlyWindowsWithWaits(t *testing.T) {
 	if err != nil || millis < 1 {
 		t.Fatalf("completed wait report did not contain a positive duration: %s", entry)
 	}
-	report.observe(store.db, start.Add(8*readerPoolReportWindow))
+	report.observe(store.db, func() time.Time { return start.Add(8 * readerPoolReportWindow) })
 	expectQuiet()
 }
 
@@ -166,6 +182,14 @@ func TestReadForWriteGuardsAndRestoresPreviewConnection(t *testing.T) {
 			if err := tx.QueryRowContext(ctx, "SELECT 1").Scan(&value); err != nil || value != 1 {
 				t.Fatalf("preview SELECT = %d, err = %v", value, err)
 			}
+			// A valid mutation must fail specifically at SQLite's read-only
+			// boundary, not only disappear when the preview rolls back.
+			const probeKey = "test:preview_write_probe"
+			_, err := tx.ExecContext(ctx, "INSERT INTO metadata(key,value) VALUES(?,?)", probeKey, "unchanged")
+			var sqlite interface{ Code() int }
+			if !errors.As(err, &sqlite) || sqlite.Code()&255 != 8 { // SQLITE_READONLY
+				t.Fatalf("preview write did not fail read-only: %v", err)
+			}
 			if cancelPreview {
 				cancel()
 			}
@@ -175,6 +199,10 @@ func TestReadForWriteGuardsAndRestoresPreviewConnection(t *testing.T) {
 		var failure *Error
 		if (cancelPreview && (!errors.As(err, &failure) || failure.Code != "overloaded")) || (!cancelPreview && err != nil) {
 			t.Fatalf("preview canceled=%v: %v", cancelPreview, err)
+		}
+		var count int
+		if err := store.DB().QueryRowContext(t.Context(), "SELECT count(*) FROM metadata WHERE key = 'test:preview_write_probe'").Scan(&count); err != nil || count != 0 {
+			t.Fatalf("preview storage changed: rows=%d, err=%v", count, err)
 		}
 		var queryOnly int
 		if err := store.DB().QueryRowContext(t.Context(), "PRAGMA query_only").Scan(&queryOnly); err != nil || queryOnly != 0 {

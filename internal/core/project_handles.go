@@ -14,8 +14,8 @@ import (
 
 const maxProjectHandleBytes = 63
 
-// ValidRetainedProjectID recognizes canonical project identities from existing
-// databases, which need not have the syntax of newly allocated identities.
+// ValidRetainedProjectID checks whether a retained project identity can be
+// carried in browser sessions. It is not a stored project ID format.
 func ValidRetainedProjectID(value string) bool {
 	return value != "" && len(value) <= 128 && utf8.ValidString(value) && value != "." && value != ".." && !strings.ContainsAny(value, "/\\%?#") && strings.IndexFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
 }
@@ -30,6 +30,15 @@ func (s *Store) ensureProjectHandles(ctx context.Context) error {
 
 func validateProjectHandleLayout(ctx context.Context, conn *sql.Conn, version int) error {
 	if version == 0 {
+		// The earlier storage schema permits opaque text identities. Invalid
+		// SQLite storage classes cannot survive string scanning and rebinding.
+		var invalid bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE `+invalidStoredProjectID+`)`).Scan(&invalid); err != nil {
+			return storageError(err)
+		}
+		if invalid {
+			return Fail("schema_invalid", "The retained project identities are invalid.", 500)
+		}
 		return nil
 	}
 	var valid bool
@@ -42,7 +51,30 @@ func validateProjectHandleLayout(ctx context.Context, conn *sql.Conn, version in
 	if !valid {
 		return Fail("schema_invalid", "The installed project handle schema is missing or incompatible.", 500)
 	}
+	valid, err = ProjectHandleBindingsValid(ctx, conn)
+	if err != nil {
+		return storageError(err)
+	}
+	if !valid {
+		return Fail("schema_invalid", "The installed project handle bindings are incomplete or incompatible.", 500)
+	}
 	return nil
+}
+
+const invalidStoredProjectID = `typeof(id)<>'text' OR length(CAST(id AS BLOB))=0`
+
+// ProjectHandleBindingsValid checks the one-to-one bindings of the canonical
+// layout using exact stored identities, not the browser transport grammar.
+func ProjectHandleBindingsValid(ctx context.Context, q projectHandleReader) (bool, error) {
+	var valid bool
+	err := q.QueryRowContext(ctx, `SELECT NOT EXISTS(
+		SELECT 1 FROM projects p WHERE `+invalidStoredProjectID+`
+		OR NOT EXISTS(SELECT 1 FROM project_handles h WHERE h.project_id=p.id)
+	) AND NOT EXISTS(
+		SELECT 1 FROM project_handles h WHERE typeof(h.project_id)<>'text'
+		OR NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=h.project_id)
+	)`).Scan(&valid)
+	return valid, err
 }
 
 const projectHandleBackfillBatchSize = 128
@@ -148,9 +180,13 @@ func AssignProjectHandle(ctx context.Context, tx *sql.Tx, projectID, name, expli
 	return assignProjectHandle(ctx, tx, projectID, name, explicit)
 }
 
-type projectHandleQuerier interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
+type projectHandleReader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+type projectHandleQuerier interface {
+	projectHandleReader
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
 func assignProjectHandle(ctx context.Context, q projectHandleQuerier, projectID, name, explicit string) (string, error) {

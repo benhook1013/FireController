@@ -60,7 +60,7 @@ func ProjectGrantsDefinitionMatches(definition string, current bool) bool {
 func (s *Store) ensureProjectManagement(ctx context.Context) error {
 	return s.EnsureSchemaWithCompatibility(ctx, "project_management", [][]string{{
 		`ALTER TABLE grants ADD COLUMN ` + projectManageGrantColumnV1,
-	}}, checkProjectManagementPredecessor, func(ctx context.Context, conn *sql.Conn) error {
+	}}, checkAdministrationVersions, func(ctx context.Context, conn *sql.Conn) error {
 		// SQLite preserves the predecessor formatting when it appends the
 		// column. Validate the actual stored definition before the exclusive
 		// transaction commits either the ALTER or its version stamp.
@@ -72,21 +72,6 @@ func (s *Store) ensureProjectManagement(ctx context.Context) error {
 	})
 }
 
-func checkProjectManagementPredecessor(ctx context.Context, conn *sql.Conn, version int) error {
-	if err := checkAdministrationVersions(ctx, conn, version); err != nil || version != 0 {
-		return err
-	}
-	var size int
-	if err := conn.QueryRowContext(ctx, `SELECT length(CAST(sql AS BLOB)) FROM sqlite_schema WHERE type='table' AND name='grants'`).Scan(&size); err != nil {
-		return storageError(err)
-	}
-	// SQLite adds the column text and its comma and space separator.
-	if size > maxProjectGrantsDefinitionBytes-len(", "+projectManageGrantColumnV1) {
-		return Fail("schema_invalid", "The legacy project grants definition is too large to migrate.", 500)
-	}
-	return nil
-}
-
 func checkProjectGrantsDefinition(definition sql.NullString, current bool) error {
 	if !definition.Valid || !ProjectGrantsDefinitionMatches(definition.String, current) {
 		return Fail("schema_invalid", "The project management schema layout is invalid.", 500)
@@ -94,8 +79,8 @@ func checkProjectGrantsDefinition(definition sql.NullString, current bool) error
 	return nil
 }
 
-// Before each administration migration writes, check both formats under its own
-// exclusive writer transaction. This preserves independent domain commits.
+// Check retained administration layouts before the base upgrade and again
+// under each administration migration's exclusive writer transaction.
 func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) error {
 	for _, domain := range []string{"project_management", "worker_retirements"} {
 		var raw string
@@ -127,6 +112,12 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
 	}
 	if err = checkProjectGrantsDefinition(grantsDefinition, managementStamped); err != nil {
 		return err
+	}
+	// SQLite retains the predecessor SQL and appends the new column with a
+	// comma and space. Reject a legacy definition that cannot fit before
+	// any base schema changes can be committed.
+	if !managementStamped && len(grantsDefinition.String) > maxProjectGrantsDefinitionBytes-len(", "+projectManageGrantColumnV1) {
+		return Fail("schema_invalid", "The legacy project grants definition is too large to migrate.", 500)
 	}
 	// A version stamp is insufficient when the retirement table has been
 	// omitted or replaced. Keep runtime startup aligned with backup validation.
