@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -341,4 +342,51 @@ func TestMutationAdmissionDeadlineWinsBeforeTimerCallback(t *testing.T) {
 	if _, err := s.Mutate(t.Context(), scope, m, apply); err != nil || calls != 1 {
 		t.Fatalf("valid retry could not acquire released admission: calls=%d err=%v", calls, err)
 	}
+}
+
+// This synthetic parent exposes a deadline whose timer has not published
+// cancellation. A sufficiently short parent deadline is inherited by Mutate.
+type unsignaledApplyDeadline struct {
+	context.Context
+	expires atomic.Pointer[time.Time]
+}
+
+func (ctx *unsignaledApplyDeadline) Deadline() (time.Time, bool) { return *ctx.expires.Load(), true }
+
+func TestMutationApplyDeadlineWinsBeforeTimerCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, scope, _ := streamFixture(t)
+		parent := &unsignaledApplyDeadline{Context: t.Context()}
+		initial := time.Now().Add(writeTimeout / 2)
+		parent.expires.Store(&initial)
+		mutation := Mutation{Operation: "bounded.apply", Target: "probe", Key: "deadline-pending-publication"}
+		apply := func(ctx context.Context, tx *sql.Tx) (any, error) {
+			_, err := tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('unpublished-apply','saved')`)
+			return "saved", err
+		}
+		_, err := s.Mutate(parent, scope, mutation, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			value, err := apply(ctx, tx)
+			if err != nil {
+				return nil, err
+			}
+			deadline := time.Now().Add(-time.Nanosecond)
+			parent.expires.Store(&deadline)
+			inherited, _ := ctx.Deadline()
+			if ctx.Err() != nil || !inherited.Equal(deadline) {
+				t.Fatal("fixture did not expose an expired but uncanceled transaction")
+			}
+			return value, nil
+		})
+		var observation *mutationOverload
+		if !errors.As(err, &observation) || observation.stage != "apply" || observation.cause != "deadline" {
+			t.Fatalf("apply did not reject the elapsed unpublished deadline: %v", err)
+		}
+		var committed int
+		if err := s.DB().QueryRow(`SELECT (SELECT count(*) FROM metadata WHERE key='unpublished-apply')+(SELECT count(*) FROM receipts)`).Scan(&committed); err != nil || committed != 0 {
+			t.Fatalf("late apply committed state: rows=%d err=%v", committed, err)
+		}
+		if _, err := s.Mutate(t.Context(), scope, mutation, apply); err != nil {
+			t.Fatalf("rolled-back mutation could not retry under its original key: %v", err)
+		}
+	})
 }

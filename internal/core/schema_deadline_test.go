@@ -102,6 +102,12 @@ func testSchemaMigrationAdmissionOutlivesOrdinaryWriteBudget(t *testing.T) {
 	if err := s.DB().QueryRow("SELECT value FROM metadata WHERE key='schema:deadline_probe'").Scan(&version); err != nil || version != "1" {
 		t.Fatalf("migration version was not committed atomically: %q, %v", version, err)
 	}
+	if err := s.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "UPDATE schema_deadline_probe SET value='written after migration'")
+		return err
+	}); err != nil {
+		t.Fatalf("successful startup migration did not release writer admission: %v", err)
+	}
 }
 
 func TestSchemaMigrationParentCancellationReleasesAdmission(t *testing.T) {
@@ -197,6 +203,7 @@ func TestSchemaMigrationTimeoutRollsBackDDLAndVersionAfterWrites(t *testing.T) {
 		}
 		defer s.Close()
 		migrations := [][]string{{"CREATE TABLE timeout_after_writes(value TEXT)", "INSERT INTO timeout_after_writes VALUES('written')"}}
+		started := time.Now()
 		err = s.EnsureSchemaWithBackfill(t.Context(), domain, migrations, func(ctx context.Context, conn *sql.Conn) error {
 			var value, version string
 			if err := conn.QueryRowContext(ctx, "SELECT value FROM timeout_after_writes").Scan(&value); err != nil || value != "written" {
@@ -211,6 +218,9 @@ func TestSchemaMigrationTimeoutRollsBackDDLAndVersionAfterWrites(t *testing.T) {
 		var failure *Error
 		if !errors.As(err, &failure) || failure.Code != "schema_migration_timeout" {
 			t.Fatalf("migration did not report an exclusive startup timeout: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed != 50*time.Millisecond {
+			t.Fatalf("migration returned after %s, want the configured 50ms budget", elapsed)
 		}
 		var count int
 		if err := s.DB().QueryRowContext(t.Context(), `SELECT

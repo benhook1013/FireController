@@ -75,17 +75,20 @@ func browserProjectGrantsValid(claims browserSessionClaims) bool {
 }
 
 func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, scope Scope, allowWrites bool) ([]browserProjectGrant, error) {
+	// The source has already been authorized in this snapshot. Stream the
+	// remaining IDs in index order, stopping after enough canonical IDs.
+	// A SQL row cap would count unusable retained IDs against that limit.
 	rows, err := tx.QueryContext(ctx, `SELECT p.id FROM projects p JOIN credentials c ON c.token_sha256=?
 		WHERE c.revoked=0 AND NOT EXISTS(SELECT 1 FROM connector_credentials b WHERE b.credential_id=c.id)
 		AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=p.id AND g.can_read=1))
-		AND (p.id=? OR (length(CAST(p.id AS BLOB)) BETWEEN 1 AND 128
-		    AND instr(p.id,'/')=0 AND instr(p.id,char(92))=0 AND instr(p.id,'%')=0
-		    AND instr(p.id,'?')=0 AND instr(p.id,'#')=0 AND p.id NOT IN ('.','..')))
-		ORDER BY p.id<>?,p.id LIMIT ?`, scope.tokenHash, scope.ProjectID, scope.ProjectID, browserProjectLimit*8)
+		AND p.id<>? AND length(CAST(p.id AS BLOB)) BETWEEN 1 AND 128
+		AND instr(p.id,'/')=0 AND instr(p.id,char(92))=0 AND instr(p.id,'%')=0
+		AND instr(p.id,'?')=0 AND instr(p.id,'#')=0 AND p.id NOT IN ('.','..')
+		ORDER BY p.id`, scope.tokenHash, scope.ProjectID)
 	if err != nil {
 		return nil, err
 	}
-	var ids []string
+	ids := []string{scope.ProjectID}
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {

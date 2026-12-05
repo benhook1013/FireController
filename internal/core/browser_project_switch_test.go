@@ -627,3 +627,18 @@ func TestBrowserSwitchLoginSkipsUnrepresentableInactiveTargets(t *testing.T) {
 	login, _ := browserSwitchLogin(t, s, "project", strings.Repeat("a", 32), true)
 	browserSwitchProjects(t, login, "project", "manage", "read")
 }
+
+func TestBrowserProjectSwitchLimitCountsOnlyCanonicalIDs(t *testing.T) {
+	s, _, _ := streamFixture(t)
+	multiConnectorExec(t, s, `INSERT INTO project_handles VALUES('project','handle-project')`)
+	for i := range browserProjectLimit * 8 {
+		id := fmt.Sprintf("retained id %03d", i)
+		multiConnectorExec(t, s, `INSERT INTO projects VALUES(?,?,?,?)`, id, id, i+100, fmt.Sprintf("synthetic/p%d", i))
+		multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential',?,1,0,0)`, id)
+	}
+	multiConnectorExec(t, s, `INSERT INTO projects VALUES('z-target','Target',500,'synthetic/target');
+		INSERT INTO project_handles VALUES('z-target','z-target');
+		INSERT INTO grants VALUES('credential','z-target',1,0,0)`)
+	out, _ := browserSwitchLogin(t, s, "project", strings.Repeat("b", 32), true)
+	browserSwitchProjects(t, out, "project", "z-target")
+}

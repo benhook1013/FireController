@@ -187,9 +187,22 @@ func TestBrowserRenewalChecksClockAfterCurrentAuthorization(t *testing.T) {
 	id := strings.Repeat("a", 32)
 	_, cookie := browserSwitchLogin(t, s, "project", id, false)
 	expiry := time.Unix(renewalClaims(t, s, cookie).ExpiresAt, 0)
+	// Isolate the read-transaction admission sample from fixture setup.
+	// The initial cookie lookup uses the pool directly, without this sample.
+	s.readerPool.mu.Lock()
+	s.readerPool.started = time.Time{}
+	s.readerPool.mu.Unlock()
 	calls := 0
 	_, successor, err := s.renewBrowserSession(browserSwitchRequest(s, "project", id, cookie), func() time.Time {
 		calls++
+		s.readerPool.mu.Lock()
+		admitted := !s.readerPool.started.IsZero()
+		s.readerPool.mu.Unlock()
+		// A sample taken before authorization finishes must see an
+		// unexpired cookie and must not satisfy this regression.
+		if !admitted || s.db.Stats().InUse != 0 {
+			return expiry.Add(-time.Second)
+		}
 		return expiry
 	})
 	browserCoreCode(t, err, "unauthorized")

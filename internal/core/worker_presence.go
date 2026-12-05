@@ -111,12 +111,20 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 		p.expire(now)
 	}
 	needsEntry := p.entries[key] == nil
-	switch {
-	case len(p.registrations) >= workerContactRegistrationLimit || needsEntry && len(p.entries) >= workerContactLimit:
+	principalRegs := p.principalRegistrations[key.principal]
+	if len(principalRegs) >= workerContactPrincipalRegistrationLimit ||
+		needsEntry && p.principals[key.principal] >= workerContactPrincipalLimit {
+		sweep(principalRegs)
+	}
+	// Another principal's registrations cannot free this principal's
+	// registration slot. Avoid a global sweep on those refusals.
+	if len(principalRegs) >= workerContactPrincipalRegistrationLimit {
+		p.incomplete = true
+		p.mu.Unlock()
+		return nil
+	}
+	if len(p.registrations) >= workerContactRegistrationLimit || needsEntry && len(p.entries) >= workerContactLimit {
 		sweep(p.registrations)
-	case len(p.principalRegistrations[key.principal]) >= workerContactPrincipalRegistrationLimit ||
-		needsEntry && p.principals[key.principal] >= workerContactPrincipalLimit:
-		sweep(p.principalRegistrations[key.principal])
 	}
 	if ctx.Err() != nil {
 		p.mu.Unlock()

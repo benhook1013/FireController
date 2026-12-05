@@ -34,8 +34,14 @@ func TestJSONCeilingIncludesTrailingNewline(t *testing.T) {
 				if w.Code != status || w.Body.Len() != MaxResponseBytes || w.Body.Bytes()[w.Body.Len()-1] != '\n' {
 					t.Fatalf("body ending on the limit: status=%d bytes=%d", w.Code, w.Body.Len())
 				}
-			} else if w.Code != http.StatusInternalServerError || w.Body.Len() >= 1024 || !strings.Contains(w.Body.String(), fallback) {
-				t.Fatalf("over-limit body did not use its bounded fallback: status=%d bytes=%d", w.Code, w.Body.Len())
+			} else {
+				var response struct {
+					Error Error `json:"error"`
+				}
+				err := json.Unmarshal(w.Body.Bytes(), &response)
+				if w.Code != http.StatusInternalServerError || w.Body.Len() >= 1024 || err != nil || response.Error.Code != fallback {
+					t.Fatalf("over-limit body did not use its bounded fallback: status=%d bytes=%d code=%q err=%v", w.Code, w.Body.Len(), response.Error.Code, err)
+				}
 			}
 		}
 	}

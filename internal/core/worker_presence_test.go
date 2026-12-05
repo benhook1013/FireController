@@ -1210,3 +1210,50 @@ func TestWorkerPresenceCleanupSlotStaysUntilCallbackCompletes(t *testing.T) {
 		t.Fatal("completed callback did not free capacity")
 	}
 }
+
+func TestWorkerPresencePrincipalRefusalDoesNotSweepGlobalRegistrations(t *testing.T) {
+	s, scope := workerPresenceFixture(t)
+	scope.WorkerID, scope.clientSession = presenceID(1), strings.Repeat("a", 32)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	for range workerContactPrincipalRegistrationLimit {
+		if s.observeWorkerContact(ctx, scope) == nil {
+			t.Fatal("failed to fill principal registration capacity")
+		}
+	}
+	other := scope
+	other.PrincipalID += "-other"
+	otherCtx, cancelOther := context.WithCancel(t.Context())
+	defer cancelOther()
+	stale := s.observeWorkerContact(otherCtx, other)
+	if stale == nil || !stale.stop() {
+		t.Fatal("failed to hold unrelated canceled registration")
+	}
+	p := &s.workerContact
+	p.mu.Lock()
+	padding := make([]*workerContactRegistration, 0, workerContactRegistrationLimit-len(p.registrations))
+	for i := len(p.registrations); i < workerContactRegistrationLimit; i++ {
+		reg := &workerContactRegistration{key: stale.key, entry: stale.entry, lifetime: ctx}
+		p.registrations[reg] = struct{}{}
+		padding = append(padding, reg)
+	}
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, reg := range padding {
+			delete(p.registrations, reg)
+		}
+		p.retireRegistrationLocked(stale)
+	}()
+	cancelOther()
+
+	if s.observeWorkerContact(ctx, scope) != nil {
+		t.Fatal("admitted over the principal limit")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, found := p.registrations[stale]; !found {
+		t.Fatal("principal refusal swept unrelated global registrations")
+	}
+}
