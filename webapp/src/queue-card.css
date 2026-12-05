@@ -160,3 +160,12 @@
   /* Grid items don't collapse margins; keep the block-flow spacing between the status and the tiles. */
   .review-lanes>.review-lane>.review-lane-body>:first-child{margin-top:0}
 }
+
+/* A tile's status word never breaks mid-word ("Adjudicating"). Narrow slot and phone tiles tighten it like the count above it. */
+.review-round-pill .review-pill-status{overflow-wrap:normal;word-break:normal;letter-spacing:-.025em}
+.review-round-slots>.review-round-pill{padding-inline:3px}
+.review-round-slots>.review-round-pill .review-pill-status{font-size:.55rem}
+@media(max-width:760px){
+  .review-round-pills>.review-round-pill{padding-inline:3px}
+  .review-round-pills>.review-round-pill .review-pill-status{font-size:.55rem}
+}
