@@ -74,6 +74,41 @@ func activationOpen(t *testing.T, dir string) *core.Store {
 	return s
 }
 
+func TestActivationPreservesGrantsWithEquivalentPredecessorFormatting(t *testing.T) {
+	source := newRestoreFixture(t)
+	bundle := restoreBundle(t, source)
+	mutateBundleSQL(t, bundle.Path, `DELETE FROM metadata WHERE key='schema:project_management';
+		ALTER TABLE grants DROP COLUMN can_manage;
+		PRAGMA writable_schema=ON;
+		UPDATE sqlite_schema SET sql=replace(sql,'grants(','grants (') WHERE name='grants';
+		PRAGMA writable_schema=OFF`)
+	dir := filepath.Join(t.TempDir(), "inactive")
+	restored, err := Restore(t.Context(), bundle.Path, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(t.TempDir(), "admin.token")
+	if err = os.WriteFile(tokenFile, []byte("synthetic-fresh-activation-token-9876543210\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := activationRows(t, dir)["grants"]
+	summary, err := Activate(t.Context(), dir, ActivationRequest{
+		ExpectedInstanceID: restored.InstanceID, FencedPredecessorID: restored.SourceInstanceID, AdminTokenFile: tokenFile,
+	})
+	if err != nil || !summary.ProvidersHeld {
+		t.Fatal("compatible local activation did not retain the provider hold", summary, err)
+	}
+	after := activationRows(t, dir)["grants"]
+	if len(before) == 0 || len(before) != len(after) {
+		t.Fatal("predecessor grant rows were not retained")
+	}
+	for i, row := range after {
+		if len(row) != 5 || !reflect.DeepEqual(row[:4], before[i]) || row[4] != int64(0) {
+			t.Fatal("predecessor grant changed or gained management permission")
+		}
+	}
+}
+
 func TestActivationPreservesHistoryRotatesAccessAndReplaysReadOnly(t *testing.T) {
 	f := activationTestFixture(t)
 	before := activationRows(t, f.dir)
