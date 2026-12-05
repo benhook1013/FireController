@@ -14,7 +14,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
-func TestReviewQueueEditMCPActualAPIAdminLostReceiptAndReplay(t *testing.T) {
+func TestReviewQueueEditMCPActualAPIWriteLostReceiptAndReplay(t *testing.T) {
 	f := mutationFixture(t)
 	if err := reviews.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
@@ -56,14 +56,17 @@ func TestReviewQueueEditMCPActualAPIAdminLostReceiptAndReplay(t *testing.T) {
 	for n := 1; n <= 100; n++ {
 		entries = append(entries, map[string]any{"number": n, "title": fmt.Sprintf("Merged retained %d ", n) + strings.Repeat("x", 200), "state": "merged", "ci_state": "not_required", "mergeability": "unknown"})
 	}
-	document := map[string]any{"expected_revision": 0, "repository_id": 1, "source": "selected admin queue editor", "queue": entries}
+	document := map[string]any{"expected_revision": 0, "repository_id": 1, "source": "selected project queue editor", "queue": entries}
 	input := map[string]any{"document": document, "idempotency_key": "original-queue-edit"}
 	encoded, _ := json.Marshal(input)
 	if len(encoded) <= 16<<10 {
 		t.Fatal("fixture did not exercise full native document budget")
 	}
+	if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=0 WHERE project_id=?`, f.project); err != nil {
+		t.Fatal(err)
+	}
 	diagnosticResult(t, call(t, session, "review_queue_edit", input), "forbidden", false)
-	if _, err := f.store.DB().Exec(`UPDATE credentials SET is_admin=1 WHERE is_admin=0`); err != nil {
+	if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=1 WHERE project_id=?`, f.project); err != nil {
 		t.Fatal(err)
 	}
 	diagnosticResult(t, call(t, session, "review_queue_edit", input), "invalid_response", true)
