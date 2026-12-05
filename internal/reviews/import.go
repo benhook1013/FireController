@@ -64,7 +64,7 @@ func previewImport(store *core.Store) http.HandlerFunc {
 			return
 		}
 		var response ImportPreview
-		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		err = store.ReadForWrite(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := admitObservation(ctx, tx, scope.ProjectID, req); err != nil {
 				return err
 			}
