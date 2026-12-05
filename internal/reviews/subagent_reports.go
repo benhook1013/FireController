@@ -100,6 +100,10 @@ func subagentNonNull(value any) bool {
 	}
 	return true
 }
+
+// subagentClockSkew bounds how far ahead of the server a recorded review time may be.
+const subagentClockSkew = 5 * time.Minute
+
 func fullSubagentSHA(value string) bool {
 	return len(value) == 40 && strings.Trim(value, "0123456789abcdef") == ""
 }
@@ -131,6 +135,15 @@ func subagentRun(in SubagentRecordRequest, sourceID, actor, at string) (RunInput
 	pull := PullInput{Number: in.PullNumber, Title: "Subagent review", State: "open", CIState: "unknown", Mergeability: "unknown", Runs: []RunInput{run}}
 	if err := validateObservationContent([]PullInput{pull}, nil, false); err != nil {
 		return run, err
+	}
+	// A local clock time labelled UTC lands hours in the future; refuse it
+	// rather than show a future review. A small skew allowance covers clocks.
+	if now, err := time.Parse(time.RFC3339Nano, at); err == nil {
+		for _, value := range []string{in.StartedAt, in.FinishedAt} {
+			if when, err := time.Parse(time.RFC3339Nano, value); err == nil && when.After(now.Add(subagentClockSkew)) {
+				return run, validationError("Review times are in the future. Send UTC times ending in Z, or include the UTC offset.")
+			}
+		}
 	}
 	return run, nil
 }

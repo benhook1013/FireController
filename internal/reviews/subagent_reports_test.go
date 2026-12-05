@@ -289,3 +289,27 @@ func TestSubagentReportFollowsPullThroughDeliveryPlacement(t *testing.T) {
 		t.Fatalf("explicit enrollment left retirement marker: count=%d err=%v", markers, err)
 	}
 }
+
+// A local clock time sent as UTC (NZ is UTC+13) must not record a future review.
+func TestSubagentRecordRefusesFutureTimes(t *testing.T) {
+	now := "2026-12-05T11:40:00Z"
+	in := subagentInput()
+	in.StartedAt, in.FinishedAt = "2026-12-05T11:30:00Z", "2026-12-05T11:43:00Z"
+	if _, err := subagentRun(in, "validation", "actor", now); err != nil {
+		t.Fatal("past and skew-bounded times refused", err)
+	}
+	for _, times := range [][2]string{
+		{"2026-12-06T00:30:00Z", "2026-12-06T00:32:00Z"},
+		{"2026-12-05T11:30:00Z", "2026-12-06T00:32:00Z"},
+		{"2026-12-05T11:30:00Z", "2026-12-05T11:46:00Z"},
+	} {
+		in.StartedAt, in.FinishedAt = times[0], times[1]
+		if _, err := subagentRun(in, "validation", "actor", now); err == nil || !strings.Contains(err.Error(), "future") {
+			t.Fatal("future review time accepted", times, err)
+		}
+	}
+	in.StartedAt, in.FinishedAt = "2026-12-06T00:30:00+13:00", "2026-12-06T00:35:00+13:00"
+	if _, err := subagentRun(in, "validation", "actor", now); err != nil {
+		t.Fatal("explicit offset refused", err)
+	}
+}
