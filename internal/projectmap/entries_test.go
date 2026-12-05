@@ -468,6 +468,13 @@ func TestMapPaginationCASAndEventRollback(t *testing.T) {
 	if f.read(id).Revision != 2 {
 		t.Fatal("failed transition retained")
 	}
+	if _, err := f.store.DB().Exec(`DROP TRIGGER fail_map_event`); err != nil {
+		t.Fatal(err)
+	}
+	// Retry the identical requests so the injected event fault, rather
+	// than any earlier validation or idempotency failure, explains the 500s.
+	expect(t, f.replace(id, "fail", 2, v), http.StatusOK)
+	expect(t, f.call("POST", f.base(), f.token, "fail-create", v), http.StatusCreated)
 }
 
 func TestMapBoundsCancellationAndCurrentArchiveSeparation(t *testing.T) {

@@ -608,3 +608,25 @@ func TestSnapshotReplayableSentIDsUseJSONText(t *testing.T) {
 		}
 	}
 }
+
+func TestInboxSnapshotAllowsLegacyAuditButRejectsDuplicateReplay(t *testing.T) {
+	f := setup(t)
+	item := f.send(f.a, f.clientA, f.sender, f.recipient, "one delivery", "", "")
+	db := f.store.DB()
+	const copySent = `INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at)
+		SELECT project_id,event_type,resource_id,revision,actor_id,
+		CASE WHEN ? THEN json_remove(payload_json,'$.recipient_worker_id') ELSE payload_json END,created_at
+		FROM events WHERE project_id=? AND resource_id=? AND event_type='message.sent' ORDER BY sequence LIMIT 1`
+	if _, err := db.Exec(copySent, true, f.a, item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("legacy audit must not count as another delivery", err)
+	}
+	if _, err := db.Exec(copySent, false, f.a, item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("duplicate replayable send was accepted")
+	}
+}

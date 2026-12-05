@@ -529,3 +529,45 @@ func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestControllerNoticeRejectsActorOutsideReplayContract(t *testing.T) {
+	f := setup(t)
+	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		_, err := inbox.PublishControllerMessage(ctx, tx, core.Scope{ProjectID: f.a, PrincipalID: "service/lifecycle-sync"}, "test-invalid-service-actor", f.recipient, "A notice")
+		return err
+	})
+	var failure *core.Error
+	if !errors.As(err, &failure) || failure.Code != "validation_failed" {
+		t.Fatalf("invalid actor error = %v", err)
+	}
+	if rows := controllerRows(t, f.store.DB(), `SELECT id FROM inbox_messages WHERE origin_kind='controller'`); len(rows) != 0 {
+		t.Fatal("invalid actor retained a notice")
+	}
+	controllerNotice(t, f, "test-valid-service-actor", f.recipient, "A notice")
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), 7); err != nil {
+		t.Fatal("valid actor must produce a replayable notice", err)
+	}
+}
+
+func TestInboxStampedV7ChecksRecipientFilterDefinition(t *testing.T) {
+	f := setup(t)
+	const name = "inbox_recipient_pending_page"
+	if err := inbox.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("canonical schema must remain valid", err)
+	}
+	if _, err := f.store.DB().Exec("DROP INDEX " + name); err != nil {
+		t.Fatal(err)
+	}
+	assertReject := func() {
+		t.Helper()
+		var failure *core.Error
+		if err := inbox.EnsureSchema(t.Context(), f.store); !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+			t.Fatalf("stamped inbox v7 index validation returned %v", err)
+		}
+	}
+	assertReject()
+	if _, err := f.store.DB().Exec("CREATE INDEX " + name + " ON inbox_messages(project_id,recipient_worker_id,sequence) WHERE outbox_state<2"); err != nil {
+		t.Fatal(err)
+	}
+	assertReject()
+}

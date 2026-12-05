@@ -68,12 +68,8 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	}
 
 	if version >= 7 {
-		definitions := recipientFilterIndexSQL()
-		for i, index := range recipientFilterIndexes {
-			var ddl string
-			if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name=? AND tbl_name='inbox_messages'`, index.name).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(definitions[i]) {
-				return invalid()
-			}
+		if err := validateRecipientFilterIndexes(ctx, q); err != nil {
+			return invalid()
 		}
 	}
 
@@ -109,6 +105,10 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
     OR json_type(e.payload_json,'$.origin_kind') IS NOT NULL
     OR (e.event_type='message.sent' AND (json_type(e.payload_json,'$.sender_worker_id') IS NOT 'text' OR json_extract(e.payload_json,'$.sender_worker_id') IS NOT m.sender_worker_id))
     OR (e.event_type<>'message.sent' AND json_extract(e.payload_json,'$.sender_worker_id') IS NOT NULL)))))
+ OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+  WHERE e.event_type='message.sent' AND ` + origin + `='worker'
+    AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
+  GROUP BY e.project_id,e.resource_id HAVING count(*)>1)
  OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
   JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND ` + origin + `='worker'

@@ -3,6 +3,7 @@ package inbox
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -69,6 +70,22 @@ func recipientFilterIndexSQL() []string {
 		ddl = append(ddl, "CREATE INDEX "+index.name+" ON inbox_messages(project_id,recipient_worker_id,sequence) WHERE "+index.predicate)
 	}
 	return ddl
+}
+
+func validateRecipientFilterIndexes(ctx context.Context, q queryer) error {
+	definitions := recipientFilterIndexSQL()
+	for i, index := range recipientFilterIndexes {
+		var ddl string
+		err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
+			FROM sqlite_schema WHERE type='index' AND name=? AND tbl_name='inbox_messages'`, index.name).Scan(&ddl)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if errors.Is(err, sql.ErrNoRows) || inboxDefinition(ddl) != inboxDefinition(definitions[i]) {
+			return core.Fail("schema_invalid", "A required inbox recipient index is missing or incompatible.", 500)
+		}
+	}
+	return nil
 }
 
 const senderPageIndexSQL = `CREATE INDEX inbox_sender_page ON inbox_messages(project_id,sender_worker_id,sequence)`
@@ -160,6 +177,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL,
 	}, {rootCountIndexSQL}, {recipientWorkerPageIndexSQL}, recipientFilterIndexSQL()}, func(ctx context.Context, conn *sql.Conn, version int) error {
 		rebuilt = version < 2
+		if version >= 7 {
+			if err := validateRecipientFilterIndexes(ctx, conn); err != nil {
+				return err
+			}
+		}
 		// The partial indexes can hide mismatched rows before any reader sees them.
 		// Validate existing projections in the exclusive startup transaction.
 		if version >= 4 {

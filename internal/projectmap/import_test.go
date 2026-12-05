@@ -385,16 +385,18 @@ func TestMapImportApplyRechecksConflictsAndRollsBackAllWrites(t *testing.T) {
 	added.ExpectedRevision = 0
 	changed.Entries = append(changed.Entries, added)
 	preview = f.previewImport(changed)
-	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_import_history BEFORE INSERT ON project_map_import_history BEGIN SELECT RAISE(ABORT,'synthetic import failure'); END`); err != nil {
-		t.Fatal(err)
-	}
-	before = f.importState()
-	expect(t, f.call("POST", f.importPath(), f.admin, "rollback-import", projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}), 500)
-	if !reflect.DeepEqual(before, f.importState()) {
-		t.Fatal("failed source history left partial map/provenance/events/receipt")
-	}
-	if _, err := f.store.DB().Exec(`DROP TRIGGER fail_import_history`); err != nil {
-		t.Fatal(err)
+	for _, table := range []string{"project_map_import_history", "project_map_import_approvals"} {
+		if _, err := f.store.DB().Exec("CREATE TRIGGER fail_import_write BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(ABORT,'synthetic import failure'); END"); err != nil {
+			t.Fatal(err)
+		}
+		before = f.importState()
+		expect(t, f.call("POST", f.importPath(), f.admin, "rollback-import", projectmap.ImportApplyRequest{Document: preview.Document, PreviewSHA256: preview.PreviewSHA256}), 500)
+		if !reflect.DeepEqual(before, f.importState()) {
+			t.Fatalf("failed write to %s left partial map, provenance, events or receipt", table)
+		}
+		if _, err := f.store.DB().Exec(`DROP TRIGGER fail_import_write`); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if result := f.applyImport(preview, "rollback-import"); result.Updated != 1 || result.Created != 1 {
 		t.Fatal(result)
