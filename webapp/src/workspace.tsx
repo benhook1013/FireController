@@ -44,6 +44,8 @@ export function errorText(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.status === 401 || error.status === 403 || error.code === 'unauthorized' || error.code === 'forbidden')
       return 'Access ended. Connect again with a credential that can read this project.';
+    if (error.code === 'not_permitted')
+      return 'This connection cannot manage this project. Sign in with a manager login to use these settings.';
     if (error.code === 'instance_mismatch')
       return 'The service identity changed. Connect again to verify this project.';
     if (error.code === 'invalid_binding') return 'Enter a valid project ID and project credential.';

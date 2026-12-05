@@ -17,7 +17,7 @@ A manager is a credential with a `manage` grant on a project. The instance admin
 | Restore a retired worker | Project writer | `workers restore` | `worker_restore` |
 | Clear a wake claim | Project writer | `workers wake-clear` | `worker_wake_location_clear` |
 
-The browser settings page offers archive, restore and delete, the access list with revoke and add, worker creation and worker restore to a manager's browser session. Registering a project stays an `fc` or MCP operation because a browser session is scoped to one project.
+The browser settings page offers archive, restore and delete, the access list with revoke and add, worker creation and worker restore to a manager's browser session. Registering a project stays an `fc` or MCP operation because a browser session is scoped to one project. A browser session reaches these routes only when it was opened with manage access; any other session gets 403, which the settings panels report as "cannot manage this project" without ending the session.
 
 ## Registering a project
 

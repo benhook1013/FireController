@@ -1874,8 +1874,52 @@ export class Api {
       signal,
     );
   }
+  // A refusal from a manager panel means this action is not permitted here,
+  // never that the browser session ended; keep the connection.
+  private async panel<T>(work: Promise<T>): Promise<T> {
+    try {
+      return await work;
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 403 || error.code === 'forbidden'))
+        throw new ApiError('not_permitted', 'This connection cannot manage this project.', 400, error.outcomeUnknown);
+      throw error;
+    }
+  }
+  projectRecord(signal?: AbortSignal) {
+    return this.panel(this.projectRecordUnchecked(signal));
+  }
+  setProjectArchived(archive: boolean, actingWorker: string, key: string, signal?: AbortSignal) {
+    return this.panel(this.setProjectArchivedUnchecked(archive, actingWorker, key, signal));
+  }
+  deleteProject(confirmHandle: string, actingWorker: string, key: string, signal?: AbortSignal) {
+    return this.panel(this.deleteProjectUnchecked(confirmHandle, actingWorker, key, signal));
+  }
+  projectCredentials(signal?: AbortSignal) {
+    return this.panel(this.projectCredentialsUnchecked(signal));
+  }
+  revokeProjectCredential(credentialId: string, actingWorker: string, key: string, signal?: AbortSignal) {
+    return this.panel(this.revokeProjectCredentialUnchecked(credentialId, actingWorker, key, signal));
+  }
+  addProjectCredential(
+    credentialId: string,
+    permissions: string[],
+    workerIds: string[],
+    actingWorker: string,
+    key: string,
+    signal?: AbortSignal,
+  ) {
+    return this.panel(
+      this.addProjectCredentialUnchecked(credentialId, permissions, workerIds, actingWorker, key, signal),
+    );
+  }
+  createWorker(name: string, actingWorker: string, key: string, signal?: AbortSignal) {
+    return this.panel(this.createWorkerUnchecked(name, actingWorker, key, signal));
+  }
+  restoreWorker(workerId: string, actingWorker: string, key: string, signal?: AbortSignal) {
+    return this.panel(this.restoreWorkerUnchecked(workerId, actingWorker, key, signal));
+  }
   // Project lifecycle and access for managers (docs/project-lifecycle.md).
-  async projectRecord(signal?: AbortSignal): Promise<ProjectRecord> {
+  private async projectRecordUnchecked(signal?: AbortSignal): Promise<ProjectRecord> {
     const value = await this.finiteGet(this.projectRoute(''), signal, undefined, 4096, assessmentJSON);
     if (
       !record(value) ||
@@ -1888,7 +1932,7 @@ export class Api {
       throw new ApiError('invalid_response', 'The service returned an invalid project.');
     return value as ProjectRecord;
   }
-  async setProjectArchived(archive: boolean, actingWorker: string, key: string, signal?: AbortSignal) {
+  private async setProjectArchivedUnchecked(archive: boolean, actingWorker: string, key: string, signal?: AbortSignal) {
     if ((actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
       throw new ApiError('invalid_request', 'Use the original archive action key.');
     return this.browserMutation(
@@ -1903,7 +1947,7 @@ export class Api {
       signal,
     );
   }
-  async deleteProject(confirmHandle: string, actingWorker: string, key: string, signal?: AbortSignal) {
+  private async deleteProjectUnchecked(confirmHandle: string, actingWorker: string, key: string, signal?: AbortSignal) {
     if (!text(confirmHandle, 63) || (actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
       throw new ApiError('invalid_request', 'Type the project handle to confirm deletion.');
     return this.browserMutation(
@@ -1924,7 +1968,7 @@ export class Api {
       600000,
     );
   }
-  async projectCredentials(signal?: AbortSignal): Promise<ProjectCredential[]> {
+  private async projectCredentialsUnchecked(signal?: AbortSignal): Promise<ProjectCredential[]> {
     const value = await this.finiteGet(this.projectRoute('credentials'), signal, undefined, 262144, assessmentJSON);
     if (
       !record(value) ||
@@ -1940,7 +1984,12 @@ export class Api {
       throw new ApiError('invalid_response', 'The service returned an invalid credential list.');
     return value.items as ProjectCredential[];
   }
-  async revokeProjectCredential(credentialId: string, actingWorker: string, key: string, signal?: AbortSignal) {
+  private async revokeProjectCredentialUnchecked(
+    credentialId: string,
+    actingWorker: string,
+    key: string,
+    signal?: AbortSignal,
+  ) {
     if (!id(credentialId) || (actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
       throw new ApiError('invalid_request', 'Use a credential and the original revoke key.');
     return this.browserMutation(
@@ -1955,7 +2004,7 @@ export class Api {
       signal,
     );
   }
-  async addProjectCredential(
+  private async addProjectCredentialUnchecked(
     credentialId: string,
     permissions: string[],
     workerIds: string[],
@@ -1977,7 +2026,7 @@ export class Api {
       signal,
     );
   }
-  async createWorker(name: string, actingWorker: string, key: string, signal?: AbortSignal) {
+  private async createWorkerUnchecked(name: string, actingWorker: string, key: string, signal?: AbortSignal) {
     if (!text(name, 200) || name.trim() !== name || (actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
       throw new ApiError('invalid_request', 'Use a worker name without surrounding spaces.');
     return this.browserMutation(
@@ -1992,7 +2041,7 @@ export class Api {
       signal,
     );
   }
-  async restoreWorker(workerId: string, actingWorker: string, key: string, signal?: AbortSignal) {
+  private async restoreWorkerUnchecked(workerId: string, actingWorker: string, key: string, signal?: AbortSignal) {
     if (!id(workerId) || (actingWorker !== '' && !id(actingWorker)) || !mutationKey(key))
       throw new ApiError('invalid_request', 'Use a worker and the original restore key.');
     return this.browserMutation(

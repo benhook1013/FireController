@@ -238,13 +238,13 @@ func TestBrowserSessionActionsCSRFRouteAllowlistAndReadPreservation(t *testing.T
 		})
 	}
 	for _, route := range []struct{ method, path, body string }{
-		{"POST", base + "/workers", `{"name":"blocked"}`},
 		{"POST", base + "/credentials", `{}`},
-		{"DELETE", base + "/credentials/synthetic", `{}`},
 		{"POST", "/api/v1/projects", `{}`},
 	} {
 		require(t, serveBrowserAction(f, browserActionRequest(f, route.method, route.path, id, cookie, a, core.NewID("key"), route.body)), 403)
 	}
+	// Manager lifecycle routes (docs/project-lifecycle.md) reach their handler.
+	require(t, serveBrowserAction(f, browserActionRequest(f, "DELETE", base+"/credentials/synthetic", id, cookie, a, core.NewID("key"), `{}`)), 404)
 	require(t, browserRequest(f, "GET", "/api/v1/projects", "", id, "", "localhost", cookie), 403)
 	require(t, browserRequest(f, "GET", base, "", id, "", "localhost", cookie), 200)
 	if count(t, f.store, "receipts") != before || count(t, f.store, "inbox_messages") != 0 {

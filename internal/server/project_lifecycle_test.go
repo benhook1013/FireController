@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -169,5 +170,41 @@ func TestWorkerRestoreAndWakeClear(t *testing.T) {
 	f.worker(t, project, "Overseer")
 	if code := errorCode(t, require(t, request(f.handler, "POST", base+"/restore", f.admin, "r2", "", `{}`), 409)); code != "worker_already_configured" {
 		t.Fatalf("restore over an active name: %s", code)
+	}
+}
+
+// A manager's browser session can use the settings lifecycle panels; a
+// writer's cannot, and neither reaches them through another path.
+func TestBrowserManagerLifecycleRoutes(t *testing.T) {
+	f := browserActionsFixture(t)
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	project := f.project(t, "owner/one")
+	manager, writer := "browser-lifecycle-manager-token-0123456789", "browser-lifecycle-writer-token-01234567890"
+	f.grantWith(t, project, manager, `"permissions":["manage"]`)
+	writerID := f.grantWith(t, project, writer, `"permissions":["read","write"]`)
+	base := "/api/v1/projects/" + project
+	writerCookie := browserActionsLogin(t, f, project, writer, strings.Repeat("a", 32), false)
+	for _, call := range [][2]string{{"GET", base + "/credentials"}, {"POST", base + "/archive"}, {"POST", base + "/workers"}, {"DELETE", base + "/credentials/" + writerID}} {
+		require(t, serveBrowserAction(f, browserActionRequest(f, call[0], call[1], strings.Repeat("a", 32), writerCookie, "", "w-"+call[0]+call[1][len(base):], `{"name":"X"}`)), 403)
+	}
+	cookie := browserActionsLogin(t, f, project, manager, strings.Repeat("b", 32), true)
+	act := func(method, path, key, body string, status int) map[string]any {
+		t.Helper()
+		return require(t, serveBrowserAction(f, browserActionRequest(f, method, path, strings.Repeat("b", 32), cookie, "", key, body)), status)
+	}
+	if items := act("GET", base+"/credentials", "", "", 200)["items"].([]any); len(items) != 2 {
+		t.Fatalf("credentials: %v", items)
+	}
+	worker := act("POST", base+"/workers", "m1", `{"name":"Helper"}`, 200)["id"].(string)
+	act("POST", base+"/archive", "m2", `{}`, 200)
+	act("POST", base+"/workers", "m3", `{"name":"Other"}`, 409)
+	act("POST", base+"/restore", "m4", `{}`, 200)
+	act("DELETE", base+"/credentials/"+writerID, "m5", `{}`, 200)
+	act("POST", base+"/workers/"+worker+"/retire", "m6", `{}`, 200)
+	act("POST", base+"/workers/"+worker+"/restore", "m7", `{}`, 200)
+	if act("DELETE", base, "m8", `{"confirm_handle":"project"}`, 200)["outcome"] != "deleted" {
+		t.Fatal("browser delete failed")
 	}
 }

@@ -134,8 +134,12 @@ func (s *Store) ProjectLifecycleScope(r *http.Request) (Scope, error) {
 
 // ProjectlessScope keeps a lifecycle scope's identity but drops the project,
 // so a deletion receipt does not belong to the deleted project.
+// It only keys the receipt; the deletion itself rechecks the full scope with
+// AuthorizeProjectLifecycle, so a browser session's project limits are not
+// needed for the receipt lookup.
 func (scope Scope) ProjectlessScope() Scope {
 	scope.ProjectID, scope.WorkerID, scope.admin = "", "", false
+	scope.sessionProject, scope.sessionManage, scope.readOnly = "", false, false
 	return scope
 }
 

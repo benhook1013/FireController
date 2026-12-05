@@ -314,7 +314,19 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 	// Every read remains attenuated, including /instance and administrator
 	// credentials. Only these explicit mutation routes can widen to write.
 	permission := "read"
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+	if browserManagerRoute(r, projectReference) {
+		// Manager-only lifecycle routes: the handler checks management (and
+		// may act on an archived project), so authorize only a read here.
+		if !claims.AllowWrites || !claims.CanEditPresentation {
+			return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session does not permit this operation.", 403)
+		}
+		if r.Method != http.MethodGet {
+			if err = BrowserSessionOrigin(r, true); err != nil {
+				return Scope{}, browserSessionClaims{}, err
+			}
+		}
+		scope.readOnly = false
+	} else if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		if !claims.AllowWrites || !browserMutationAllowed(r, projectReference) || r.Method == http.MethodPut && !claims.CanEditPresentation {
 			return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session does not permit this operation.", 403)
 		}
