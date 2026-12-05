@@ -1,0 +1,101 @@
+diff --git a/internal/core/mutation.go b/internal/core/mutation.go
+index 67b0b67..2ac70ac 100644
+--- a/internal/core/mutation.go
++++ b/internal/core/mutation.go
+@@ -51,7 +51,7 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
+ 	// If admission and its timer became ready together, select may have
+ 	// acquired the writer after expiry. Do not turn that expired admission
+ 	// into a fresh transaction budget.
+-	if err := mutationAdmissionError(ctx, time.Now()); err != nil {
++	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
+ 		return nil, normalize(err)
+ 	}
+ 	// Queue contention must not consume the transaction's execution budget.
+@@ -100,8 +100,10 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
+ 	if _, err = tx.ExecContext(ctx, "INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key, fingerprint, string(encoded), ReceiptTimestamp(time.Now())); err != nil {
+ 		return nil, normalize(err)
+ 	}
+-	if ctx.Err() != nil {
+-		return nil, normalize(ctx.Err())
++	// Receipt storage can return before cancellation is delivered. Do not
++	// start commit once the transaction's absolute budget has expired.
++	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
++		return nil, normalize(err)
+ 	}
+ 	stage = "commit"
+ 	if err = tx.Commit(); err != nil {
+@@ -112,7 +114,7 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
+ }
+ 
+ // The timer callback may not have published cancellation when admission wins.
+-func mutationAdmissionError(ctx context.Context, now time.Time) error {
++func mutationDeadlineError(ctx context.Context, now time.Time) error {
+ 	if err := ctx.Err(); err != nil {
+ 		return err
+ 	}
+diff --git a/internal/core/mutation_contention_test.go b/internal/core/mutation_contention_test.go
+index 838e8e6..d4580d9 100644
+--- a/internal/core/mutation_contention_test.go
++++ b/internal/core/mutation_contention_test.go
+@@ -322,10 +322,10 @@ func TestMutationAdmissionDeadlineWinsBeforeTimerCallback(t *testing.T) {
+ 	if ctx.Err() != nil {
+ 		t.Fatal("test requires cancellation not to have been published")
+ 	}
+-	if err := mutationAdmissionError(ctx, now.Add(-time.Nanosecond)); err != nil {
++	if err := mutationDeadlineError(ctx, now.Add(-time.Nanosecond)); err != nil {
+ 		t.Fatalf("unexpired admission was refused: %v", err)
+ 	}
+-	if err := mutationAdmissionError(ctx, now); !errors.Is(err, context.DeadlineExceeded) {
++	if err := mutationDeadlineError(ctx, now); !errors.Is(err, context.DeadlineExceeded) {
+ 		t.Fatalf("elapsed admission received another budget: %v", err)
+ 	}
+ }
+diff --git a/internal/core/project_automation_test.go b/internal/core/project_automation_test.go
+index 26d7003..a9c02fb 100644
+--- a/internal/core/project_automation_test.go
++++ b/internal/core/project_automation_test.go
+@@ -29,7 +29,6 @@ func automationTx(t *testing.T, s *Store) *sql.Tx {
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	t.Cleanup(func() { _ = tx.Rollback() })
+ 	return tx
+ }
+ 
+@@ -69,6 +68,7 @@ func TestAuthenticatedCredentialIDRetainsExactIdentityAndScopeCeilings(t *testin
+ 			forged := scope
+ 			tc.change(&forged)
+ 			tx := automationTx(t, s)
++			defer tx.Rollback()
+ 			if tc.query != "" {
+ 				if _, err := tx.ExecContext(t.Context(), tc.query); err != nil {
+ 					t.Fatal(err)
+@@ -93,6 +93,7 @@ func TestAuthenticatedCredentialIDRetainsExactIdentityAndScopeCeilings(t *testin
+ 		t.Fatal(err)
+ 	}
+ 	tx := automationTx(t, browserStore)
++	defer tx.Rollback()
+ 	credential, err := browserStore.AuthenticatedCredentialID(t.Context(), tx, browser)
+ 	if err != nil || credential != "credential" || !browser.readOnly || browser.Administrative() {
+ 		t.Fatal("identity lookup changed the attenuated browser scope", err)
+@@ -136,6 +137,7 @@ func TestProjectAutomationScopeRequiresExactCurrentWriteAndActiveWorker(t *testi
+ 				credential = tc.credential
+ 			}
+ 			tx := automationTx(t, s)
++			defer tx.Rollback()
+ 			if tc.query != "" {
+ 				if _, err := tx.ExecContext(t.Context(), tc.query); err != nil {
+ 					t.Fatal(err)
+diff --git a/internal/core/schema_deadline_test.go b/internal/core/schema_deadline_test.go
+index be5dc1f..b085388 100644
+--- a/internal/core/schema_deadline_test.go
++++ b/internal/core/schema_deadline_test.go
+@@ -69,7 +69,7 @@ func testSchemaMigrationAdmissionOutlivesOrdinaryWriteBudget(t *testing.T) {
+ 			if !errors.As(result.err, &failure) || failure.Code != "overloaded" {
+ 				t.Fatalf("queued ordinary write did not retain its deadline: %v", result.err)
+ 			}
+-			if result.elapsed < 1500*time.Millisecond || result.elapsed > 3500*time.Millisecond {
++			if result.elapsed != 2*time.Second {
+ 				t.Fatalf("ordinary write deadline changed from two seconds: %v", result.elapsed)
+ 			}
+ 		case <-time.After(3500 * time.Millisecond):
