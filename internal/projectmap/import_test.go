@@ -631,6 +631,42 @@ func TestMapImportHistoryDistinguishesMissingCurrentPointer(t *testing.T) {
 	expect(t, f.call("GET", path+"/history/1", f.admin, "", nil), 200)
 }
 
+func TestMapImportDoesNotRecreateKeyWithSurvivingCatalog(t *testing.T) {
+	f := setup(t)
+	original := f.previewImport(importDocument())
+	f.applyImport(original, "existing-catalog")
+	next := importDocument()
+	next.Source.Snapshot = "new-snapshot"
+	next.Entries = next.Entries[:1]
+	next.Entries[0].SourceKey = "new-entry-key"
+	prepared := f.previewImport(next)
+	conn, err := f.store.DB().Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=OFF`); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	_, pointerErr := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_sources WHERE project_id=? AND source_key=?`, f.project, next.Source.Key)
+	_, historyErr := conn.ExecContext(t.Context(), `DELETE FROM project_map_import_history WHERE project_id=? AND source_key=?`, f.project, next.Source.Key)
+	_, fkErr := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=ON`)
+	if closeErr := conn.Close(); pointerErr != nil || historyErr != nil || fkErr != nil || closeErr != nil {
+		t.Fatal("damage fixture and restore integrity", pointerErr, historyErr, fkErr, closeErr)
+	}
+	before := f.importState()
+	expect(t, f.call("POST", f.importPath()+"/preview", f.admin, "", next), 503)
+	expect(t, f.call("POST", f.importPath(), f.admin, "reject-recreate",
+		projectmap.ImportApplyRequest{Document: prepared.Document, PreviewSHA256: prepared.PreviewSHA256}), 503)
+	if !reflect.DeepEqual(before, f.importState()) {
+		t.Fatal("catalog-only source was recreated")
+	}
+	next.Source.Key = "genuinely-new-source"
+	if fresh := f.previewImport(next); !fresh.Ready {
+		t.Fatal("source with no retained authority was refused", fresh)
+	}
+}
+
 func TestMapImportPreviewRejectsLossyCollectionTimestamp(t *testing.T) {
 	f := setup(t)
 	doc := importDocument()

@@ -843,6 +843,11 @@ func TestInboxSnapshotRejectsIncompatibleControllerHandlingHistory(t *testing.T)
 	if _, err := db.Exec(`UPDATE events SET revision=2 WHERE project_id=? AND resource_id=? AND event_type='message.acknowledged'`, f.a, id); err != nil {
 		t.Fatal(err)
 	}
+	// Keep the receipt aligned with the ACK revision so that only the
+	// cross-event revision check can reject the pair.
+	if _, err := db.Exec(`UPDATE inbox_recipient_state SET revision=2 WHERE project_id=? AND message_id=?`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
 		t.Fatal("snapshot accepted two distinct handling events at one revision")
 	}
@@ -898,6 +903,26 @@ func TestControllerSnapshotRejectsUnpageableSequenceAndBlankBody(t *testing.T) {
 				t.Fatal("snapshot admitted a retained notice that cannot be read")
 			}
 		})
+	}
+}
+
+func TestWorkerSnapshotRejectsBlankBodyWithoutChangingValidText(t *testing.T) {
+	f := setup(t)
+	const body = "  retained text with spacing  "
+	id := f.send(f.a, f.clientA, f.sender, f.recipient, body, "", "").ID
+	db := f.store.DB()
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("valid nonblank worker message did not validate:", err)
+	}
+	var stored string
+	if err := db.QueryRow(`SELECT body FROM inbox_messages WHERE project_id=? AND id=?`, f.a, id).Scan(&stored); err != nil || stored != body {
+		t.Fatalf("validation changed retained body %q: %v", stored, err)
+	}
+	if _, err := db.Exec(`UPDATE inbox_messages SET body=' ' WHERE project_id=? AND id=?`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("blank worker body was accepted")
 	}
 }
 

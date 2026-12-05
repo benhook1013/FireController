@@ -76,7 +76,7 @@ func revisionCursor(store *core.Store, scope core.Scope, filter string, r *http.
 	}
 	return n, nil
 }
-func readEntry(ctx context.Context, tx *sql.Tx, project, id string) (Entry, error) {
+func readEntry(ctx context.Context, tx importIdentityReader, project, id string) (Entry, error) {
 	var summary Summary
 	var raw sql.NullString
 	err := tx.QueryRowContext(ctx, `SELECT id,kind,title,state,archived,revision,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_map_entries WHERE project_id=? AND id=?`, maxEntryBytes, project, id).Scan(&summary.ID, &summary.Kind, &summary.Title, &summary.State, &summary.Archived, &summary.Revision, &raw)

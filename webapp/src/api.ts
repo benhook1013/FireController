@@ -281,7 +281,8 @@ function validMapEntry(value: unknown, project: string, expected: string): value
     seen.add(phase.id);
   }
   if (!value.links.every(link => record(link) && keys(link, ['label', 'url']) && mapName(link.label, 120) && projectMapLinkText(link.url))) return false;
-  if (value.kind === 'workstream' ? value.trigger !== '' : value.where !== '' || value.next !== '' || value.phases.length !== 0) return false;
+  if (value.kind !== 'return_point' && value.trigger !== '') return false;
+  if (value.kind !== 'workstream' && (value.where !== '' || value.next !== '' || value.phases.length !== 0)) return false;
   const editable = { kind: value.kind, title: value.title, description: value.description, state: value.state, where: value.where, next: value.next, trigger: value.trigger, phases: value.phases, links: value.links, archived: value.archived };
   // Match the service's encoded editable budget, including Go's HTML escapes.
   return new TextEncoder().encode(JSON.stringify(editable).replace(/[<>&\u2028\u2029]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)).byteLength <= 64 << 10;

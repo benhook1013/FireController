@@ -33,6 +33,26 @@ func mappedEntryError(err error) error {
 	return err
 }
 
+// A mapped live entry may be newer than the approved import after an ordinary
+// editorial update, but it must still match its own retained immutable state.
+func readCoherentMappedEntry(ctx context.Context, tx importIdentityReader, project string, m ImportMapping) (Entry, Revision, error) {
+	current, err := readEntry(ctx, tx, project, m.EntryID)
+	if err != nil {
+		return Entry{}, Revision{}, mappedEntryError(err)
+	}
+	if current.Revision < m.EntryRevision {
+		return Entry{}, Revision{}, unavailable()
+	}
+	history, err := readCapturedEntryRevision(ctx, tx, project, current.ID, current.Revision)
+	if err != nil {
+		return Entry{}, Revision{}, mappedEntryError(err)
+	}
+	if history.State.CreatedAt != current.CreatedAt || history.State.UpdatedAt != current.UpdatedAt || !equalEditable(editable(history.State), editable(current)) {
+		return Entry{}, Revision{}, unavailable()
+	}
+	return current, history, nil
+}
+
 func decodeImportRecord(raw string) (ImportRecord, error) {
 	var record ImportRecord
 	if len(raw) > MaxImportRecordBytes || strictjson.Decode([]byte(raw), &record) != nil || record.Revision < 1 || !importKey.MatchString(record.SourceKey) || record.SourceKey != record.Document.Source.Key || !validID(record.ActorID) || !validID(record.WorkerID) || !validStamp(record.CreatedAt) {
@@ -82,7 +102,7 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 	err := importRecordRow(ctx, tx, project, source, revision).Scan(&rowRevision, &raw, &actor, &worker, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		if revision == 0 {
-			return ImportRecord{}, missingImportSource(ctx, tx, project, source)
+			return ImportRecord{}, missingImportSource(ctx, tx, project, source, requireProof)
 		}
 		var head, newest sql.NullInt64
 		lookupErr := tx.QueryRowContext(ctx, `SELECT
@@ -127,14 +147,25 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 	return record, nil
 }
 
-// A source without a current pointer is unknown only if no history remains.
-// This uses the indexed project/source prefix without decoding records.
-func missingImportSource(ctx context.Context, tx importIdentityReader, project, source string) error {
-	var history bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM project_map_import_history WHERE project_id=? AND source_key=?)`, project, source).Scan(&history); err != nil {
+// A source is new only when there is no retained authority for its key.
+// Each EXISTS uses the indexed project/source prefix without decoding records.
+// Historical snapshot callers only consult catalogs available in their version.
+func missingImportSource(ctx context.Context, tx importIdentityReader, project, source string, currentSchema bool) error {
+	query := `SELECT EXISTS(SELECT 1 FROM project_map_import_history WHERE project_id=?1 AND source_key=?2)`
+	if currentSchema {
+		query += `
+ OR EXISTS(SELECT 1 FROM project_map_import_items WHERE project_id=?1 AND source_key=?2)
+ OR EXISTS(SELECT 1 FROM project_map_import_identities WHERE project_id=?1 AND source_key=?2)
+ OR EXISTS(SELECT 1 FROM project_map_import_membership WHERE project_id=?1 AND source_key=?2)
+ OR EXISTS(SELECT 1 FROM project_map_import_approvals WHERE project_id=?1 AND source_key=?2)
+ OR EXISTS(SELECT 1 FROM project_map_import_approval_history WHERE project_id=?1 AND source_key=?2)
+ OR EXISTS(SELECT 1 FROM project_map_import_source_proofs WHERE project_id=?1 AND source_key=?2)`
+	}
+	var retained bool
+	if err := tx.QueryRowContext(ctx, query, project, source).Scan(&retained); err != nil {
 		return err
 	}
-	if history {
+	if retained {
 		return unavailable()
 	}
 	return notFound()
@@ -333,23 +364,9 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 				p.Reason = "unmapped_source_item"
 			}
 		} else {
-			current, err := readEntry(ctx, tx, project, m.EntryID)
+			current, history, err := readCoherentMappedEntry(ctx, tx, project, m)
 			if err != nil {
-				return nil, 0, mappedEntryError(err)
-			}
-			// Manual edits may be newer than the approval, but a live row
-			// behind it cannot satisfy the retained approval contract.
-			if current.Revision < m.EntryRevision {
-				return nil, 0, unavailable()
-			}
-			// The catalog is already mapped. Verify its current immutable
-			// state before an approval can capture this revision as unchanged.
-			history, err := ReadRevision(ctx, tx, project, current.ID, current.Revision)
-			if err != nil {
-				return nil, 0, mappedEntryError(err)
-			}
-			if history.State.CreatedAt != current.CreatedAt || history.State.UpdatedAt != current.UpdatedAt || !equalEditable(editable(history.State), editable(current)) {
-				return nil, 0, unavailable()
+				return nil, 0, err
 			}
 			captured := history
 			if current.Revision > m.EntryRevision {

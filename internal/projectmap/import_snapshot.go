@@ -303,6 +303,9 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 		if !exists || m != expected {
 			return unavailable()
 		}
+		if _, _, err := readCoherentMappedEntry(ctx, tx, project, m); err != nil {
+			return err
+		}
 		seen++
 	}
 	if err = bindings.Err(); err != nil {

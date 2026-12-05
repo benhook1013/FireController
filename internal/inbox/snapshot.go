@@ -126,10 +126,10 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	if err := q.QueryRowContext(ctx, query).Scan(&bad); err != nil || bad {
 		return invalid()
 	}
+	if err := validateRetainedMessageBodies(ctx, q); err != nil {
+		return invalid()
+	}
 	if version >= 2 {
-		if err := validateRetainedControllerBodies(ctx, q); err != nil {
-			return invalid()
-		}
 		// Controller-origin messages and explicit origin markers first
 		// appeared in Inbox 2. Their own proof is additional to worker replay.
 		// Retained handling events imply monotonic receipt flags. Do not
@@ -185,9 +185,9 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	return nil
 }
 
-func validateRetainedControllerBodies(ctx context.Context, q queryer) error {
+func validateRetainedMessageBodies(ctx context.Context, q queryer) error {
 	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN typeof(body)='text' AND length(CAST(body AS BLOB))<=? THEN body END
-		FROM inbox_messages WHERE origin_kind='controller'`, MaxBodyBytes)
+		FROM inbox_messages`, MaxBodyBytes)
 	if err != nil {
 		return err
 	}

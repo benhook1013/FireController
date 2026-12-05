@@ -663,6 +663,8 @@ func TestMapImportV6ApprovalMigrationChecksCapturedRowMetadata(t *testing.T) {
 	doc.Entries[0].Entry.Title = "Later imported title"
 	f.applyImport(f.previewImport(doc), "v6-captured-metadata-second")
 	m := f.importRecord(2).Mappings[0]
+	entryPath := "/api/v1/projects/" + f.project + "/map/entries/" + m.EntryID
+	expect(t, f.call("PATCH", entryPath, f.admin, "later-manual-title", map[string]any{"expected_revision": 2, "changes": map[string]any{"title": "Later legitimate manual title"}}), 200)
 	db := f.store.DB()
 	var stamp string
 	if err := db.QueryRowContext(t.Context(), `SELECT created_at FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=?`, f.project, m.EntryID, m.EntryRevision).Scan(&stamp); err != nil {
@@ -707,6 +709,38 @@ func TestMapImportV6ApprovalMigrationChecksCapturedRowMetadata(t *testing.T) {
 		original, f.project, m.EntryID, m.EntryRevision); err != nil {
 		t.Fatal(err)
 	}
+	var liveRaw, firstRaw string
+	var liveTitle string
+	if err := db.QueryRow(`SELECT title,state_json FROM project_map_entries WHERE project_id=? AND id=?`, f.project, m.EntryID).Scan(&liveTitle, &liveRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT state_json FROM project_map_entry_history WHERE project_id=? AND entry_id=? AND revision=1`, f.project, m.EntryID).Scan(&firstRaw); err != nil {
+		t.Fatal(err)
+	}
+	writeLive := func(revision int, title, raw string) {
+		t.Helper()
+		if _, err := db.Exec(`UPDATE project_map_entries SET revision=?,title=?,state_json=? WHERE project_id=? AND id=?`, revision, title, raw, f.project, m.EntryID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertRefused := func(label string) {
+		t.Helper()
+		before := f.importState()
+		if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil || !reflect.DeepEqual(f.importState(), before) {
+			t.Fatalf("v6 migration accepted %s or changed predecessor: %v", label, err)
+		}
+	}
+	const corruptTitle = "Different unrecorded title"
+	writeLive(3, corruptTitle, strings.Replace(liveRaw, liveTitle, corruptTitle, 1))
+	assertRefused("live title that disagrees with its same-revision capture")
+	var first projectmap.Entry
+	if err := json.Unmarshal([]byte(firstRaw), &first); err != nil {
+		t.Fatal(err)
+	}
+	writeLive(1, first.Title, firstRaw)
+	assertRefused("coherent live revision behind the retained approval")
+	// A coherent, legitimately newer manual revision remains valid.
+	writeLive(3, liveTitle, liveRaw)
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal("repaired capture failed migration", err)
 	}

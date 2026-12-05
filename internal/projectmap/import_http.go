@@ -207,7 +207,7 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
  ORDER BY h.revision DESC LIMIT 1)
  FROM project_map_import_sources s WHERE s.project_id=? AND s.source_key=?`, scope.ProjectID, source).Scan(&current, &latest)
 			if err == sql.ErrNoRows {
-				return missingImportSource(ctx, tx, scope.ProjectID, source)
+				return missingImportSource(ctx, tx, scope.ProjectID, source, true)
 			}
 			if err != nil {
 				return err
