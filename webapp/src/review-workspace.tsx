@@ -6,8 +6,7 @@ import { useReviewPillCapacity } from './review-pill-capacity';
 import { useReloadWindow, validQueueWindow, type QueueWindow } from './reload-window';
 import {
   ReviewSchedulingBar,
-  ReviewPullSchedulingControl,
-  ReviewPullPriorityControl,
+  ReviewPullScheduleBlock,
   useReviewScheduling,
   useReviewPullPause,
 } from './review-scheduling';
@@ -45,14 +44,15 @@ import {
   useReviewQueuePaginationScroll,
 } from './review-queue-navigation';
 export { reviewQueueHashTarget } from './review-queue-navigation';
-import { RelativeTime } from './relative-time';
+import { RelativeTime, relativeAge } from './relative-time';
 import { ReviewLaneDisplay, ReviewRoundPillDisplay, ReviewRowDisplay, reviewRoundCountText } from './review-display';
 import { EditorialMarkdown } from './editorial-markdown';
 import { githubRepositoryURL } from './github-links';
 import { githubThreadContext } from './review-source-readiness';
+import { DetailGap, DetailParts } from './detail-separator';
 import './review-queue.css';
 import './review-history.css';
-import { useReviewProgress, ReviewProgressView } from './review-progress-view';
+import { useReviewProgress, ReviewProgressView, type ReviewLaneTone } from './review-progress-view';
 import {
   roundProgressStop,
   type HostedLaneHold,
@@ -86,8 +86,9 @@ import type {
 } from './types';
 
 const pageSize = 20;
+// GUI times stay relative to now, never a clock time.
 function time(value: string): string {
-  return new Date(value).toLocaleString();
+  return relativeAge(value);
 }
 function terminal(error: unknown): boolean {
   return error instanceof ApiError && terminalBrowserSession(error);
@@ -445,10 +446,11 @@ function ReviewObservationBadge({ value }: { value: ReviewPullSummary['observati
   const reason = hostedOnly
     ? 'See CodeRabbit on GitHub for the full review history.'
     : (local?.[1] ?? reasons[value.error ?? '']);
-  const title = [reason, checked].filter(Boolean).join(' ') || undefined;
+  const text = hostedOnly ? 'Hosted history: Incomplete' : (local?.[0] ?? `GitHub: ${reviewLabel(value.state)}`);
+  const title = [text, reason, checked].filter(Boolean).join(' ');
   return (
-    <span className="badge neutral" title={title}>
-      {hostedOnly ? 'Hosted history: Incomplete' : (local?.[0] ?? `GitHub: ${reviewLabel(value.state)}`)}
+    <span className="badge neutral review-observation-badge" title={title}>
+      {text}
     </span>
   );
 }
@@ -475,7 +477,17 @@ function reviewCIVerdict(state: string | undefined) {
   return undefined;
 }
 
-function reviewCIDisplay(pull: ReviewPullSummary) {
+export type ReviewCITone = 'ok' | 'working' | 'bad' | 'waiting' | 'none';
+// One colour per real state: a verdict keeps its colour (even when stale),
+// running or first checks are working, blocked/unverified reads wait.
+export function reviewCITone(display: { state: string; label: string }): ReviewCITone {
+  if (display.state === 'success') return 'ok';
+  if (display.state === 'failure') return 'bad';
+  if (display.state === 'not_required') return 'none';
+  if (display.label === 'Checking CI' || display.label === 'CI pending') return 'working';
+  return 'waiting';
+}
+export function reviewCIDisplay(pull: ReviewPullSummary) {
   const observation = pull.observation;
   if (pull.parent_base_moved) {
     const previous = reviewCIVerdict(observation?.ci_gate_state) ?? reviewCIVerdict(pull.ci_state);
@@ -544,7 +556,8 @@ export function ReviewMergeStatus({ pull }: { pull: ReviewPullSummary }) {
   if (pull.parent_base_moved && status.state === 'ready')
     return (
       <span
-        title="Waiting for verified checks on the updated comparison."
+        title="Merge: Waiting. Waiting for verified checks on the updated comparison."
+        data-tone="waiting"
         className="badge review-fact-pill review-mergeability review-fact-pending"
       >
         Merge: Waiting
@@ -560,6 +573,8 @@ export function ReviewMergeStatus({ pull }: { pull: ReviewPullSummary }) {
   };
   const states = { ready: 'Ready', blocked: 'Blocked', pending: 'Waiting', unknown: 'Unknown' };
   const colours = { ready: 'mergeable', blocked: 'conflicting', pending: 'pending', unknown: 'unknown' };
+  const tones = { ready: 'ok', blocked: 'bad', pending: 'waiting', unknown: 'none' };
+  const text = `Merge: ${labels[status.reason] ?? states[status.state]}`;
   const reasons: Record<string, string> = {
     github_blocked: 'Open the PR on GitHub to see what’s blocking the merge.',
     github_behind: 'This PR needs changes from its base branch.',
@@ -568,10 +583,11 @@ export function ReviewMergeStatus({ pull }: { pull: ReviewPullSummary }) {
   };
   return (
     <span
-      title={reasons[status.reason]}
+      title={[text, reasons[status.reason]].filter(Boolean).join('. ')}
+      data-tone={tones[status.state]}
       className={`badge review-fact-pill review-mergeability review-fact-${colours[status.state]}`}
     >
-      Merge: {labels[status.reason] ?? states[status.state]}
+      {text}
     </span>
   );
 }
@@ -625,14 +641,29 @@ export function ReviewPullFacts({ pull, status }: { pull: ReviewPullSummary; sta
   const missing = missingPullFacts(pull);
   const ci = reviewCIDisplay(pull);
   const ciScope = pull.parent_base_moved ? 'previous base' : pull.observation?.ci_gate_ref;
+  const ciTitle = [[ci.label, ciScope].filter(Boolean).join(' · '), reviewCITooltip(pull, ci)]
+    .filter(Boolean)
+    .join('. ');
+  const base = pull.parent_pull_number
+    ? `Based on PR #${pull.parent_pull_number}`
+    : pull.base_ref.trim()
+      ? `Based on ${pull.base_ref.trim()}`
+      : 'Base unknown';
+  const diffTitle = pull.diff
+    ? `${base} · ${pull.diff.files.toLocaleString('en-US')} files · +${pull.diff.additions.toLocaleString('en-US')} / −${pull.diff.deletions.toLocaleString('en-US')} lines`
+    : base;
   const primaryStatus = (
     <>
       {pull.state === 'merged' || pull.state === 'closed' ? (
-        <span className={`badge review-state-${pull.state}`}>{reviewLabel(pull.state)}</span>
+        <span className={`badge review-state-${pull.state}`} title={reviewLabel(pull.state)}>
+          {reviewLabel(pull.state)}
+        </span>
       ) : pull.state === 'open' && pull.is_draft ? (
-        <span className="badge review-state-draft">Draft</span>
+        <span className="badge review-state-draft" title="Draft">
+          Draft
+        </span>
       ) : pull.state === 'open' && status ? (
-        <span className={`badge review-position-${status.kind}`} title={status.description}>
+        <span className={`badge review-position-${status.kind}`} title={`${status.text}. ${status.description}`}>
           {status.text}
         </span>
       ) : null}
@@ -651,12 +682,11 @@ export function ReviewPullFacts({ pull, status }: { pull: ReviewPullSummary; sta
           <RelativeTime value={pull.merged_at} />
         </strong>
       )}
-      <span className="badge review-fact-pill review-diff">
+      <span className="badge review-fact-pill review-diff" title={diffTitle}>
         <ReviewBaseTarget pull={pull} />
         {pull.diff && (
           <>
-            {' '}
-            ·{' '}
+            <DetailGap />
             {pull.review_size ? (
               <span
                 className={`review-file-count${pull.review_size.above_suggested || pull.review_size.excess_files ? ' review-size-exceeded' : ''}`}
@@ -667,15 +697,28 @@ export function ReviewPullFacts({ pull, status }: { pull: ReviewPullSummary; sta
             ) : (
               pull.diff.files.toLocaleString('en-US')
             )}{' '}
-            files · <strong className="review-additions">+{pull.diff.additions.toLocaleString('en-US')}</strong> /{' '}
-            <strong className="review-deletions">−{pull.diff.deletions.toLocaleString('en-US')}</strong> lines
+            files
+            <DetailGap />
+            <span className="review-detail-soft">
+              <strong className="review-additions">+{pull.diff.additions.toLocaleString('en-US')}</strong> /{' '}
+              <strong className="review-deletions">−{pull.diff.deletions.toLocaleString('en-US')}</strong> lines
+            </span>
           </>
         )}
       </span>
       {pull.state !== 'merged' && (
-        <span title={reviewCITooltip(pull, ci)} className={`badge review-fact-pill review-ci review-fact-${ci.state}`}>
+        <span
+          title={ciTitle}
+          data-tone={reviewCITone(ci)}
+          className={`badge review-fact-pill review-ci review-fact-${ci.state}`}
+        >
           {ci.label}
-          {ciScope ? ` · ${ciScope}` : ''}
+          {ciScope ? (
+            <>
+              <DetailGap />
+              <span className="review-detail-soft">{ciScope}</span>
+            </>
+          ) : null}
           {'stale' in ci && ci.stale && (
             <span className="review-ci-stale" role="img" aria-label="Latest check didn’t finish" />
           )}
@@ -766,6 +809,7 @@ export function ReviewQueueRow({
   anchor = true,
   rail,
   deferPreview = false,
+  groupTitle,
 }: {
   pull: ReviewPullSummary;
   snapshot: string;
@@ -777,6 +821,7 @@ export function ReviewQueueRow({
   anchor?: boolean;
   rail?: boolean;
   deferPreview?: boolean;
+  groupTitle?: string;
 }) {
   const { session, home } = useWorkspace();
   const highlight = useSemanticHighlight(pullDisplayFingerprint(pull));
@@ -800,58 +845,71 @@ export function ReviewQueueRow({
     anchor && pull.state === 'open' && progress?.pull_number === pull.number
       ? progress.incoming_routes_pending
       : undefined;
-  return (
-    <ReviewRowDisplay
-      id={anchor ? `review-pr-${pull.number}` : undefined}
-      lifecycle={pull.state}
-      rail={rail ?? !!order}
-      position={position}
-      positionLabel={
-        order &&
-        (order.distance === undefined
-          ? `Stored order ${position} on this page`
-          : `Queue distance ${position}${front ? ': first open PR' : ''}`)
-      }
+  const scheduleChannels = (['hosted', 'cli'] as const).filter((channel) => !channels || channels.includes(channel));
+  const schedule = pull.state === 'open' && (
+    <ReviewPullScheduleBlock
       number={pull.number}
-      title={pull.title}
-      url={external}
-      className={`${pull.state === 'open' && pull.is_draft ? 'review-row-draft ' : ''}${front ? 'review-row-front ' : ''}${badge ? `review-status-${badge.kind} ` : ''}${highlight}`}
-      facts={<ReviewPullFacts pull={pull} status={badge} />}
-      footer={
-        <div className="review-row-footer-controls">
-          {pull.state === 'open' && (
-            <>
-              <ReviewPullPriorityControl number={pull.number} />
-              <ReviewPullSchedulingControl number={pull.number} />
-            </>
-          )}
-          {incoming !== undefined && incoming > 0 && (
-            <Link className="review-details-link" to={reviewLink(home, 'pulls', pull.number, snapshot)}>
-              {incoming} incoming routed {incoming === 1 ? 'finding' : 'findings'}
-            </Link>
-          )}
-          {footer === undefined ? <ReviewHistoryLink number={pull.number} snapshot={snapshot} /> : footer}
-        </div>
-      }
-    >
-      <ReviewRunsView
-        summaryPreview={deferPreview ? 'nearby' : 'eager'}
-        readingPrefix={anchor ? `review-pr-${pull.number}` : undefined}
+      channels={scheduleChannels}
+      progress={progress?.pull_number === pull.number ? progress.channels : undefined}
+    />
+  );
+  return (
+    <>
+      {/* The Scheduling block sits left of the card above 900px and above it below. */}
+      <li className="review-queue-schedule" aria-hidden={schedule || groupTitle ? undefined : true}>
+        {groupTitle && (
+          <p className="review-queue-group-title review-schedule-group-title" aria-hidden="true">
+            {groupTitle}
+          </p>
+        )}
+        {schedule}
+      </li>
+      <ReviewRowDisplay
+        id={anchor ? `review-pr-${pull.number}` : undefined}
+        lifecycle={pull.state}
+        rail={rail ?? !!order}
+        position={position}
+        positionLabel={
+          order &&
+          (order.distance === undefined
+            ? `Stored order ${position} on this page`
+            : `Queue distance ${position}${front ? ': first open PR' : ''}`)
+        }
         number={pull.number}
-        snapshot={snapshot}
-        head={pull.head_sha}
-        parentBaseMoved={pull.parent_base_moved === true}
-        parentPullNumber={pull.parent_pull_number}
-        historical={pull.state === 'merged' || pull.state === 'closed'}
-        pauseReason={pauseReason}
-        attempts={pull.latest_attempts}
-        recentRuns={pull.recent_runs}
-        expected={pull.run_count}
-        channelTotals={pull.run_counts}
-        progress={progress}
-        positions={{ hosted: channelPosition('hosted'), cli: channelPosition('cli') }}
-      />
-    </ReviewRowDisplay>
+        title={pull.title}
+        url={external}
+        className={`${pull.state === 'open' && pull.is_draft ? 'review-row-draft ' : ''}${front ? 'review-row-front ' : ''}${badge ? `review-status-${badge.kind} ` : ''}${highlight}`}
+        facts={<ReviewPullFacts pull={pull} status={badge} />}
+        footer={
+          <div className="review-row-footer-controls">
+            {incoming !== undefined && incoming > 0 && (
+              <Link className="review-details-link" to={reviewLink(home, 'pulls', pull.number, snapshot)}>
+                {incoming} incoming routed {incoming === 1 ? 'finding' : 'findings'}
+              </Link>
+            )}
+            {footer === undefined ? <ReviewHistoryLink number={pull.number} snapshot={snapshot} /> : footer}
+          </div>
+        }
+      >
+        <ReviewRunsView
+          summaryPreview={deferPreview ? 'nearby' : 'eager'}
+          readingPrefix={anchor ? `review-pr-${pull.number}` : undefined}
+          number={pull.number}
+          snapshot={snapshot}
+          head={pull.head_sha}
+          parentBaseMoved={pull.parent_base_moved === true}
+          parentPullNumber={pull.parent_pull_number}
+          historical={pull.state === 'merged' || pull.state === 'closed'}
+          pauseReason={pauseReason}
+          attempts={pull.latest_attempts}
+          recentRuns={pull.recent_runs}
+          expected={pull.run_count}
+          channelTotals={pull.run_counts}
+          progress={progress}
+          positions={{ hosted: channelPosition('hosted'), cli: channelPosition('cli') }}
+        />
+      </ReviewRowDisplay>
+    </>
   );
 }
 export function reviewQueueQuery(
@@ -1056,9 +1114,10 @@ function ReviewQueueWindow({
                           </h3>
                         )}
                         <ul className="review-queue">
-                          {section.rows.map(({ pull, index }) => (
+                          {section.rows.map(({ pull, index }, rowIndex) => (
                             <ReviewQueueRow
                               key={pull.number}
+                              groupTitle={rowIndex === 0 ? section.title : undefined}
                               deferPreview
                               pull={pull}
                               snapshot={page.snapshot_id}
@@ -1579,7 +1638,7 @@ function CompactRunPill({
       found={run.found}
       accepted={accepted}
       routed={routed}
-      className={`review-pill-${partial ? 'partial' : run.outcome} ${highlight}`}
+      className={`review-pill-${partial ? 'partial' : run.outcome} ${status === 'Finished' ? 'review-pill-finished' : 'review-pill-waiting'} ${highlight}`}
       status={status === 'Needs adjudication' ? 'Adjudicating' : status}
       zeroAccepted={
         run.outcome === 'completed' &&
@@ -1721,6 +1780,42 @@ const laneAttemptLabels: Partial<Record<string, { text?: string; tone?: 'active'
   'Attempt cancelled': { text: 'Cancelled' },
 };
 
+// "Not scheduled" never explains itself: name the real reason instead.
+export function notScheduledReason(
+  channel: ReviewChannel,
+  attempt: ReviewAttemptSummary | undefined,
+  runs: ReviewRunSummary[],
+  head: string,
+): { text: string; description: string } {
+  const name = channel === 'cli' ? 'CLI' : 'Hosted';
+  if (
+    attempt &&
+    attempt.head_sha === head &&
+    ['held', 'rate_limited'].includes(attempt.state) &&
+    ['allowance_exhausted', 'hosted_allowance_cooldown'].includes(attempt.reason ?? '')
+  )
+    return channel === 'cli'
+      ? {
+          text: 'Quota wait',
+          description:
+            'The last automatic attempt on this commit stopped because the CLI quota was used up. Automatic CLI tries again when the commit or review state changes, or request a review.',
+        }
+      : {
+          text: 'Rate limit',
+          description:
+            'The last automatic attempt on this commit stopped on CodeRabbit’s rate limit. Automatic Hosted tries again when the commit or review state changes, or request a review.',
+        };
+  if (runs.some((run) => run.channel === channel && run.head_sha === head && run.outcome === 'completed'))
+    return {
+      text: 'Reviewed this commit',
+      description: `Automatic ${name} already reviewed this commit. It runs again after a new push or a review state change, or request a review.`,
+    };
+  return {
+    text: 'Tried this commit',
+    description: `Automatic ${name} already tried this commit and the attempt stopped before a review started. It runs again after a new push or a review state change, or request a review.`,
+  };
+}
+
 function ReviewLane({
   number,
   channel,
@@ -1750,7 +1845,9 @@ function ReviewLane({
   currentTotal,
   previewPending,
   announcePreviewLoading,
+  sixSlots = false,
 }: {
+  sixSlots?: boolean;
   number: number;
   channel: ReviewChannel;
   title: string;
@@ -1853,7 +1950,12 @@ function ReviewLane({
       : undefined;
   // Terminal round controls already appear in the lane progress summary.
   // Keep actionable waits and unfinished work, not a duplicate unknown-count pill.
-  const terminalStatus = status?.text === 'Closed' || status?.text === 'Cap reached';
+  const terminalStatus = ['Closed', 'Cap reached', 'Clean streak met'].includes(status?.text ?? '');
+  // A stale "Last stop" is history: the lane shows its current state and the
+  // old stop moves into the tap/hover detail. Without a current state to show
+  // (no round progress or queue position), the stop stays the label.
+  const lastStop =
+    status?.kind === 'history' && !historical && (positionHint || progress?.configured) ? status : undefined;
   const candidateBadge =
     (returned && (status?.activity || status?.text === 'Import incomplete')) ||
     providerPill ||
@@ -1861,7 +1963,9 @@ function ReviewLane({
     // The attempt pill's middle row carries a live attempt's moving stage.
     (liveAttempt && status?.activity)
       ? undefined
-      : status;
+      : lastStop
+        ? positionHint
+        : status;
   const paused = !historical && pauseReason !== undefined;
   const pauseOnly = paused && !activeAttempt && attempt?.state !== 'uncertain';
   const roundStop = roundProgressStop(progress);
@@ -1877,7 +1981,7 @@ function ReviewLane({
     !roundStop &&
     !terminalStatus &&
     (!candidateBadge ||
-      candidateBadge.kind === 'history' ||
+      ('kind' in candidateBadge && candidateBadge.kind === 'history') ||
       ['Queued', 'Up next', 'Not scheduled', 'Ready to request', 'Queue position', 'Source unverified'].includes(
         candidateBadge.text,
       ));
@@ -1923,8 +2027,40 @@ function ReviewLane({
         badge.text,
       ));
   const label = badge && laneAttemptLabels[badge.text];
+  const notScheduled = badge?.text === 'Not scheduled' ? notScheduledReason(channel, attempt, runs, head) : undefined;
   const waitingOn = badge === candidateBadge || badge === positionHint ? badge?.waitingOn : undefined;
   const queueDetails = !historical && badge?.text === 'Queued' ? reviewQueueDescription(progress?.queue) : undefined;
+  const laneTone: ReviewLaneTone = paused
+    ? 'muted'
+    : notScheduled
+      ? ['Quota wait', 'Rate limit'].includes(notScheduled.text)
+        ? 'waiting'
+        : 'muted'
+      : waiting
+        ? waiting.paused
+          ? 'muted'
+          : waiting.retry_not_before
+            ? 'waiting'
+            : 'muted'
+        : (badge && 'kind' in badge && badge.kind === 'attention') || label?.tone === 'alert'
+          ? 'blocked'
+          : label?.tone === 'active' || checking
+            ? 'working'
+            : resultStatus || ['Needs adjudication', 'Fixes pending', 'Pending'].includes(badge?.text ?? '')
+              ? 'waiting'
+              : badge || waitingOnHosted
+                ? 'muted'
+                : roundStop && roundStop !== 'closed'
+                  ? 'ok'
+                  : liveAttempt || providerPill
+                    ? 'working'
+                    : 'muted';
+  const sentence = (text?: string) => (text && !/[.!?]$/u.test(text) ? `${text}.` : text);
+  const lastStopDetail = lastStop
+    ? [`Last stop: ${lastStop.text.replace(/^Last stop · /u, '')}.`, sentence(lastStop.cause), lastStop.description]
+        .filter(Boolean)
+        .join(' ')
+    : undefined;
   const currentStatus = (paused || (!providerPill && (waiting || badge || waitingOnHosted))) && (
     <span className="review-lane-current-state" aria-label={`${channel} current review state`}>
       {paused && (
@@ -1951,7 +2087,11 @@ function ReviewLane({
             ) : (
               <ReviewAttemptBadge
                 channel={channel}
-                status={{ ...badge, text: label?.text ?? (waitingOn ? `Waiting on #${waitingOn}` : badge.text) }}
+                status={{
+                  ...badge,
+                  ...notScheduled,
+                  text: notScheduled?.text ?? label?.text ?? (waitingOn ? `Waiting on #${waitingOn}` : badge.text),
+                }}
                 submittedAt={badge.text === 'Import incomplete' ? submittedAt : undefined}
               />
             )}
@@ -1970,26 +2110,29 @@ function ReviewLane({
       readingAnchor={readingAnchor}
       title={title}
       status={
-        <>
-          {updateFailed && (
-            <span className="badge review-lane-update-failed" title="Refresh to retry loading review history.">
-              Update failed
-            </span>
-          )}
-          {currentStatus}
-        </>
+        updateFailed && (
+          <span className="badge review-lane-update-failed" title="Refresh to retry loading review history.">
+            Update failed
+          </span>
+        )
       }
       metadata={`${completedTotal} ${completedTotal === 1 ? 'run' : 'runs'}`}
       metadataTitle="Past reviews stay in history when the PR changes."
     >
-      <ReviewProgressView value={progress} queued={badge?.text === 'Queued' || checking} />
+      <ReviewProgressView
+        value={progress}
+        queued={badge?.text === 'Queued' || checking}
+        status={currentStatus || undefined}
+        tone={laneTone}
+        history={lastStopDetail}
+      />
       {placeholders > 0 && announcePreviewLoading && (
         <span className="visually-hidden" role="status">
           Loading retained rounds
         </span>
       )}
       {visiblePills.length > 0 || attemptPill || placeholders > 0 ? (
-        <div className="review-round-pills review-recent-rounds">
+        <div className={`review-round-pills review-recent-rounds${sixSlots ? ' review-round-slots' : ''}`}>
           <ReviewRoundPlaceholders count={placeholders} />
           {visiblePills.map(({ run, snapshot }) => (
             <CompactRunPill
@@ -2061,7 +2204,13 @@ function ChannelReviewLane({
   | 'previewPending'
   | 'announcePreviewLoading'
 > & { number: number; summaryPreview?: boolean; inRange?: boolean }) {
-  const { ref, capacity, measured } = useReviewPillCapacity();
+  // Hosted and CLI lanes always show the six most recent rounds in six equal
+  // slots; older rounds stay in Review history. Other lanes keep measuring.
+  // Narrow lanes (the delivery hero) keep measuring so tiles stay readable.
+  const pillCapacity = useReviewPillCapacity();
+  const { ref, measured } = pillCapacity;
+  const sixSlots = (props.channel === 'hosted' || props.channel === 'cli') && (!measured || pillCapacity.capacity >= 5);
+  const capacity = sixSlots ? 6 : pillCapacity.capacity;
   // The retained mixed preview is a newest-first prefix of this same snapshot.
   // A short prefix can render immediately even when the lane needs more.
   const wanted = Math.min(capacity, props.total);
@@ -2106,6 +2255,7 @@ function ChannelReviewLane({
       number={number}
       laneRef={ref}
       capacity={capacity}
+      sixSlots={sixSlots}
       total={archive.expected}
       snapshot={summaryPreview ? props.snapshot : archive.snapshot}
       runs={runs}

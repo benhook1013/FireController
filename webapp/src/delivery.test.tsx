@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToStaticMarkup } from './detail-markup.test-support';
 import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
 import {
@@ -759,7 +759,7 @@ describe('stored merge head and review summaries', () => {
       expect(beforeRefresh).toContain('Change 2');
       expect(beforeRefresh).not.toContain('Closed manually');
       client.setQueryData([...progressKey, [[2, next.head_sha, next.base_sha, next.base_ref]]], closed);
-      expect(render().match(/Closed manually/gu)).toHaveLength(2);
+      expect(render().match(/>Closed manually</gu)).toHaveLength(2);
     } finally {
       client.clear();
     }

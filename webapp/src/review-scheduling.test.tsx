@@ -3,7 +3,13 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { WorkspaceContext, type Session } from './workspace';
 import { BrowserActionMemory } from './browser-actions';
-import { ReviewSchedulingBar, ReviewPullSchedulingControl, reviewSchedulingKey } from './review-scheduling';
+import {
+  ReviewSchedulingBar,
+  ReviewPullSchedulingControl,
+  ReviewPullScheduleBlock,
+  reviewSchedulingKey,
+} from './review-scheduling';
+import type { ReviewRoundProgress } from './review-progress';
 
 function fixture(writes: boolean, manager: boolean) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -101,5 +107,71 @@ describe('compact review scheduling controls', () => {
     } finally {
       f.client.clear();
     }
+  });
+});
+
+describe('per-card Scheduling block', () => {
+  const lane = (channel: 'hosted' | 'cli'): ReviewRoundProgress => ({
+    channel,
+    configured: true,
+    revision: 5,
+    epoch: 1,
+    closed: false,
+    minimum: 1,
+    maximum: 4,
+    taper: 2,
+    used: 4,
+    dry: 0,
+    tapered: false,
+    pending: 0,
+  });
+  const block = (writes: boolean, channels: ('hosted' | 'cli')[]) => {
+    const f = fixture(writes, false);
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={f.client}>
+        <WorkspaceContext.Provider
+          value={{
+            session: {
+              api: f.api,
+              project: { id: 'project_one' },
+              worker: null,
+              controller: new AbortController(),
+              actions: new BrowserActionMemory(),
+            } as unknown as Session,
+            key: ['scheduling', 'project_one'],
+            home: '/projects/project_one',
+            ready: true,
+            fail: vi.fn(),
+            selectWorker: vi.fn(),
+          }}
+        >
+          <ReviewPullScheduleBlock number={7} channels={channels} progress={[lane('hosted'), lane('cli')]} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>,
+    );
+    f.client.clear();
+    return html;
+  };
+  it('puts Priority | Pause and Hosted | CLI rounds into two split buttons for writers', () => {
+    const html = block(true, ['hosted', 'cli']);
+    expect(html).toContain('<h4 class="review-pull-schedule-title">Scheduling</h4>');
+    expect(html.match(/class="review-split"/gu)).toHaveLength(2);
+    expect(html).toContain('>Priority</button>');
+    expect(html).toContain('<summary>Resume reviews</summary>');
+    expect(html.indexOf('<summary>Hosted rounds</summary>')).toBeLessThan(
+      html.indexOf('<summary>CLI rounds</summary>'),
+    );
+    // Each menu offers more rounds, the clean-streak target and closing the lane.
+    for (const text of ['Add rounds', 'Clean-streak target', 'Close Hosted lane', 'Close CLI lane'])
+      expect(html).toContain(text);
+    expect(html).toContain('4 of 4 used · Rounds used up. Clean-streak target 2.');
+  });
+  it('hides a lane button the PR does not have and all controls for read-only viewers', () => {
+    const hostedOnly = block(true, ['hosted']);
+    expect(hostedOnly).toContain('<summary>Hosted rounds</summary>');
+    expect(hostedOnly).not.toContain('CLI rounds');
+    const readonly = block(false, ['hosted', 'cli']);
+    expect(readonly).not.toMatch(/rounds<\/summary>|>Priority</u);
+    expect(readonly).toContain('Reviews paused');
   });
 });

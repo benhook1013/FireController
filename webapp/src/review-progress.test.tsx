@@ -2,7 +2,7 @@ import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { refreshProjectMetadata } from './project-metadata';
 import { validMetadataPage } from './presentation';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToStaticMarkup } from './detail-markup.test-support';
 import { Api } from './api';
 import {
   roundProgressAllowance,
@@ -272,8 +272,9 @@ describe('current round progress', () => {
       const html = renderToStaticMarkup(<ReviewProgressView value={value} />);
       expect(html).toContain('1 to 5 more reviews');
       expect(html).toContain('Clean streak target met');
+      // The streak detail opens on hover, focus or tap.
       expect(html).toContain(
-        `title="${dry} reviews in a row with no accepted findings. This can end reviews once the minimum is met.`,
+        `${dry} reviews in a row with no accepted findings. This can end reviews once the minimum is met.`,
       );
       expect(html).not.toMatch(/Clean streak [12]\/1|No reviews remaining|Clean streak met/u);
     }
@@ -355,19 +356,42 @@ describe('current round progress', () => {
     expect(html).not.toMatch(/Clean streak met|Clean streak target met|No reviews remaining/u);
   });
 
+  it('derives the lane label and summary from one state so a stopped lane never offers more reviews', () => {
+    // With a current status on line 1, line 2 still leads with the stop.
+    const html = renderToStaticMarkup(
+      <ReviewProgressView value={{ ...current, used: 5 }} status={<span>Needs adjudication</span>} />,
+    );
+    expect(html).toContain('>Needs adjudication</span>');
+    expect(html).toContain('Rounds used up');
+    expect(html).not.toMatch(/more review|Clean streak \d/u);
+    const open = renderToStaticMarkup(<ReviewProgressView value={current} status={<span>Queued</span>} />);
+    expect(open).toContain('1 to 3 more reviews');
+    // Tone follows the state: a met limit reads done, a manual close is muted.
+    expect(renderToStaticMarkup(<ReviewProgressView value={{ ...current, used: 5 }} />)).toContain(
+      'review-lane-state-ok',
+    );
+    expect(renderToStaticMarkup(<ReviewProgressView value={{ ...current, closed: true }} />)).toContain(
+      'review-lane-state-muted',
+    );
+  });
+
   it('shows each channel stop inline as one label', () => {
     const cases: [ReviewRoundProgress, string][] = [
       [{ ...current, closed: true }, 'Closed manually'],
       [{ ...current, tapered: true, dry: 1 }, 'Clean streak met'],
-      [{ ...current, used: 5 }, 'Rounds used up (your limit) · add rounds to continue'],
-      [{ ...current, closed: true, used: 5 }, 'Rounds used up (your limit) · add rounds to continue'],
+      [{ ...current, used: 5 }, 'Rounds used up'],
+      [{ ...current, closed: true, used: 5 }, 'Rounds used up'],
+      [{ ...current, closed: true, tapered: true, dry: 1 }, 'Clean streak met'],
     ];
     for (const [value, reason] of cases) {
       const html = renderToStaticMarkup(<ReviewProgressView value={value} />);
       expect(roundProgressState(value)).toBe('No reviews remaining');
       expect(roundProgressAllowance(value)).toBe('No reviews remaining');
       expect(roundProgressStopReason(value)).toBe(reason);
-      expect(html).toContain(`<span class="review-progress-state">${reason}</span>`);
+      expect(html).toContain('class="review-lane-state-label review-progress-state"');
+      expect(html).toContain(`>${reason}</span>`);
+      // A used-up or met limit is never reported as a manual close.
+      if (reason !== 'Closed manually') expect(html).not.toContain('Closed manually');
       expect(html).not.toMatch(/<details|No reviews remaining/u);
       expect(html).not.toMatch(/Up to|At least|Clean streak 0\/1|Review closed/);
     }

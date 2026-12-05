@@ -55,6 +55,11 @@ func browserMutationAllowed(r *http.Request, project string) bool {
 		pull, err := strconv.ParseInt(parts[2], 10, 32)
 		return err == nil && pull > 0 && strconv.FormatInt(pull, 10) == parts[2]
 	}
+	// Per-PR Hosted/CLI round controls (grant, close, taper) from the queue card.
+	if strings.HasPrefix(r.URL.Path, base) && len(parts) == 4 && parts[0] == "reviews" && parts[1] == "rounds" && (parts[3] == "hosted" || parts[3] == "cli") {
+		pull, err := strconv.ParseInt(parts[2], 10, 32)
+		return err == nil && pull > 0 && strconv.FormatInt(pull, 10) == parts[2]
+	}
 	if strings.HasPrefix(r.URL.Path, base) && len(parts) == 3 && parts[0] == "workers" && browserSessionIdentity.MatchString(parts[1]) && (parts[2] == "retire" || parts[2] == "rename") {
 		return true
 	}

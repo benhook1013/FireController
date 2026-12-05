@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToStaticMarkup } from './detail-markup.test-support';
 import {
   ReviewOperationWaitBadge,
   operationWaitLabel,
@@ -40,9 +40,9 @@ describe('retained automatic review waiting', () => {
     expect(operationWaitLabel(wait)).toBe('Rate limit · retry in 30m');
     const future = renderToStaticMarkup(<ReviewOperationWaitBadge wait={wait} />);
     expect(future).toContain('Rate limit · retry in 30m');
-    expect(future).toContain(
-      'rate limit is used up, so no review has started. FireController checks again at or after',
-    );
+    expect(future).toContain('rate limit is used up, so no review has started. FireController checks again in 30m.');
+    // Times stay relative to now, never a clock time.
+    expect(future).not.toMatch(/\d{1,2}:\d{2}/u);
     expect(future).toContain('data-lane-label-tone="timed"');
     vi.setSystemTime('2026-10-30T12:30:01Z');
     expect(operationWaitLabel(wait)).toBe('Rate limit · retry due');

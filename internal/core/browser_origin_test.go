@@ -80,6 +80,13 @@ func TestQueueSortingBrowserRouteIsNarrow(t *testing.T) {
 		{http.MethodPost, "reviews/queue-sorting/history", false},
 		{http.MethodPut, "reviews/queue-priority", false},
 		{http.MethodPost, "reviews/execution/configuration", false},
+		{http.MethodPost, "reviews/rounds/12/hosted", true},
+		{http.MethodPost, "reviews/rounds/12/cli", true},
+		{http.MethodPost, "reviews/rounds/12/subagent", false},
+		{http.MethodPost, "reviews/rounds/012/cli", false},
+		{http.MethodPost, "reviews/rounds/0/cli", false},
+		{http.MethodPost, "reviews/rounds/12/cli/extra", false},
+		{http.MethodPut, "reviews/rounds/12/cli", false},
 	} {
 		r := httptest.NewRequest(tc.method, "http://localhost/api/v1/projects/project/"+tc.path, nil)
 		if got := browserMutationAllowed(r, "project"); got != tc.allowed {

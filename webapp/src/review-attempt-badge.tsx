@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { ReviewAttemptStatus } from './review-attempt-status';
-import { RelativeTime } from './relative-time';
+import { RelativeTime, relativeAge } from './relative-time';
+import { DetailParts } from './detail-separator';
 
 export function ReviewAttemptBadge({
   channel,
@@ -16,15 +17,26 @@ export function ReviewAttemptBadge({
     : 'badge review-channel-position';
   if (!status.activity) {
     const cause = status.cause && !/[.!?]$/u.test(status.cause) ? `${status.cause}.` : status.cause;
-    const requestTime = submittedAt ? `Request acknowledged ${new Date(submittedAt).toLocaleString()}.` : undefined;
+    const requestTime = submittedAt ? `Request acknowledged ${relativeAge(submittedAt)}.` : undefined;
     const description = [cause, requestTime, status.description].filter(Boolean).join(' ') || undefined;
+    // Tap opens the same detail a mouse hover shows.
+    if (description && !submittedAt)
+      return (
+        <ReviewLaneDetailsBadge
+          channel={channel}
+          text={status.text}
+          className={status.kind ? `review-attempt-state review-attempt-${status.kind}` : undefined}
+        >
+          <span>{description}</span>
+        </ReviewLaneDetailsBadge>
+      );
     return (
       <span
         className={className}
         title={description}
         aria-label={status.kind ? `${channel} execution: ${status.text}. ${description ?? ''}` : undefined}
       >
-        {status.text}
+        <DetailParts text={status.text} />
         {submittedAt && (
           <>
             {' '}
@@ -49,10 +61,7 @@ export function ReviewAttemptBadge({
       <span>{activity.explanation}</span>
       {timing && (
         <span>
-          {timing.label}:{' '}
-          <time dateTime={timing.value}>
-            {new Date(timing.value).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
-          </time>
+          {timing.label}: <time dateTime={timing.value}>{relativeAge(timing.value)}</time>
         </span>
       )}
     </ReviewLaneDetailsBadge>
@@ -63,10 +72,12 @@ export function ReviewLaneDetailsBadge({
   channel,
   text,
   children,
+  className,
 }: {
   channel: string;
   text: string;
   children: ReactNode;
+  className?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [placement, setPlacement] = useState({ left: 8, top: 8, width: 360 });
@@ -132,7 +143,7 @@ export function ReviewLaneDetailsBadge({
         ref={trigger}
         role="button"
         tabIndex={0}
-        className="badge review-channel-position review-activity-label"
+        className={`badge review-channel-position ${className ? `${className} ` : ''}review-activity-label`}
         aria-label={`${channel} execution: ${text}`}
         aria-describedby={detailsID}
         aria-controls={detailsID}
@@ -152,7 +163,7 @@ export function ReviewLaneDetailsBadge({
           }
         }}
       >
-        {text}
+        <DetailParts text={text} />
       </span>
       <span
         ref={details}

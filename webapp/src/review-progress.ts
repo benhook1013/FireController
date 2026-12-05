@@ -356,9 +356,11 @@ export function roundProgressState(c: ReviewRoundProgress): string {
   return roundProgressStop(c) ? 'No reviews remaining' : 'More rounds allowed';
 }
 
+// One stop reason per lane. Used-up rounds and a met clean streak are never
+// reported as a manual close, even when a close is also recorded.
 export function roundProgressStop(c?: ReviewRoundProgress): 'tapered' | 'exhausted' | 'closed' | undefined {
   if (!c?.configured) return undefined;
-  if (c.tapered && !c.closed) return 'tapered';
+  if (c.tapered) return 'tapered';
   if (!c.maximum_unbounded && c.used >= c.maximum) return 'exhausted';
   if (c.closed) return 'closed';
 }
@@ -368,9 +370,23 @@ export function roundProgressStopReason(c: ReviewRoundProgress): string | undefi
     case 'tapered':
       return 'Clean streak met';
     case 'exhausted':
-      return 'Rounds used up (your limit) · add rounds to continue';
+      return 'Rounds used up';
     case 'closed':
       return 'Closed manually';
+  }
+}
+
+// Tap/hover detail for the short stop label.
+export function roundProgressStopDetail(c: ReviewRoundProgress): string | undefined {
+  switch (roundProgressStop(c)) {
+    case 'tapered':
+      return `${c.dry} reviews in a row had no accepted findings, meeting your clean-streak target of ${c.taper}. Add rounds or raise the target to continue.`;
+    case 'exhausted':
+      return c.maximum > 0
+        ? `Rounds used up (your limit): ${c.used} of ${c.maximum} used. Add rounds to continue.`
+        : 'Rounds used up (your limit). Add rounds to continue.';
+    case 'closed':
+      return 'Closed manually. Add rounds to reopen this lane.';
   }
 }
 

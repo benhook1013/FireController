@@ -3,6 +3,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ActionNotice, useBrowserAction } from './browser-actions';
 import { signalFor, useWorkspace } from './workspace';
 import type { PullScheduling, ReviewScheduling, SchedulingReceipt, ReviewQueuePrioritySettings, Worker } from './types';
+import type { ReviewRoundChange, ReviewRoundReceipt } from './api';
+import { roundProgressStop, roundProgressStopReason, type ReviewRoundProgress } from './review-progress';
 import './review-scheduling.css';
 
 export const reviewSchedulingKey = (key: readonly string[]) => [...key, 'review-scheduling'];
@@ -526,5 +528,197 @@ function PullSchedulingEditor({
       )}
       <ActionNotice error={action.error} done={action.done} />
     </form>
+  );
+}
+
+type RoundChannel = 'hosted' | 'cli';
+type RoundInput = { revision: number; change: ReviewRoundChange };
+
+/** Hosted or CLI round controls for one PR: add rounds, close the lane or change the clean-streak target. */
+export function ReviewRoundsControl({
+  number,
+  channel,
+  progress,
+}: {
+  number: number;
+  channel: RoundChannel;
+  progress?: ReviewRoundProgress;
+}) {
+  const { session, key } = useWorkspace();
+  const client = useQueryClient();
+  const name = channel === 'cli' ? 'CLI' : 'Hosted';
+  const [maximum, setMaximum] = useState('1');
+  const [minimum, setMinimum] = useState('0');
+  const [taper, setTaper] = useState('');
+  const [editEpoch, setEditEpoch] = useState(0);
+  const action = useBrowserAction<RoundInput, ReviewRoundReceipt>(
+    `review-rounds-${number}-${channel}`,
+    (input, actionKey, signal) =>
+      session.api.configureReviewRounds(number, channel, input.revision, input.change, actionKey, signal),
+    async () => {
+      await client.invalidateQueries({ queryKey: [...key, 'reviews'] });
+    },
+  );
+  const retained = action.retained?.input;
+  const revision = progress?.revision;
+  const stop = progress ? roundProgressStop(progress) : undefined;
+  const run = (change: ReviewRoundChange) => {
+    if (retained) void action.run(retained);
+    else if (revision !== undefined) void action.run({ revision, change });
+  };
+  const max = Number(maximum),
+    min = Number(minimum),
+    streak = Number(taper || progress?.taper || 2);
+  const grantValid =
+    Number.isSafeInteger(max) && max >= 1 && max <= 1000 && Number.isSafeInteger(min) && min >= 0 && min <= max;
+  const taperValid = Number.isSafeInteger(streak) && streak >= 1 && streak <= 1000;
+  const blocked = action.busy || revision === undefined;
+  return (
+    <SchedulingDetails
+      label={`${name} rounds`}
+      onOpen={() => {
+        setEditEpoch((epoch) => epoch + 1);
+        action.clearNotice();
+      }}
+    >
+      <div className="review-rounds-editor" key={editEpoch}>
+        <strong>
+          {name} rounds for PR #{number}
+        </strong>
+        <p>
+          {progress?.configured
+            ? `${progress.used}${progress.maximum_unbounded ? '' : ` of ${progress.maximum}`} used${stop ? ` · ${roundProgressStopReason(progress)}` : ''}. Clean-streak target ${progress.taper}.`
+            : 'No round limit is set for this lane yet.'}
+        </p>
+        {revision === undefined && <p role="alert">Current round limits are still loading.</p>}
+        {retained ? (
+          <button type="button" disabled={action.busy} onClick={() => void action.run(retained)}>
+            {action.busy ? 'Saving…' : 'Retry exact round change'}
+          </button>
+        ) : (
+          <>
+            <form
+              className="review-rounds-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (grantValid) run({ action: 'grant', minimum: min, maximum: max });
+              }}
+            >
+              <span className="review-rounds-form-title">Add rounds</span>
+              <label>
+                Up to
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={1000}
+                  value={maximum}
+                  onChange={(event) => setMaximum(event.target.value)}
+                />
+              </label>
+              <label>
+                At least
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={0}
+                  max={1000}
+                  value={minimum}
+                  onChange={(event) => setMinimum(event.target.value)}
+                />
+              </label>
+              <button type="submit" disabled={blocked || !grantValid}>
+                Add rounds
+              </button>
+            </form>
+            <form
+              className="review-rounds-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (taperValid) run({ action: 'taper', taper: streak });
+              }}
+            >
+              <span className="review-rounds-form-title">Clean-streak target</span>
+              <label>
+                Clean reviews in a row
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={1000}
+                  value={taper || String(progress?.taper ?? '')}
+                  onChange={(event) => setTaper(event.target.value)}
+                />
+              </label>
+              <button type="submit" disabled={blocked || !taperValid || !progress?.configured}>
+                Set target
+              </button>
+            </form>
+            <button
+              type="button"
+              className="review-rounds-close"
+              disabled={blocked || progress?.closed === true}
+              onClick={() => run({ action: 'close' })}
+            >
+              {progress?.closed ? 'Lane closed' : `Close ${name} lane`}
+            </button>
+          </>
+        )}
+        <ActionNotice error={action.error} done={action.done}>
+          Round change saved.
+        </ActionNotice>
+      </div>
+    </SchedulingDetails>
+  );
+}
+
+/**
+ * The per-card Scheduling block: [Priority | Pause reviews] and
+ * [Hosted rounds | CLI rounds] as split buttons. Read-only viewers see the
+ * pause state only.
+ */
+export function ReviewPullScheduleBlock({
+  number,
+  channels,
+  progress,
+}: {
+  number: number;
+  channels: RoundChannel[];
+  progress?: ReviewRoundProgress[];
+}) {
+  const { session } = useWorkspace();
+  const writer = session.api.browserCapabilities?.allow_writes === true;
+  // Read-only viewers have no controls; the pause state still shows.
+  if (!writer)
+    return (
+      <section
+        className="review-pull-schedule review-pull-schedule-readonly"
+        aria-label={`Scheduling for PR #${number}`}
+      >
+        <ReviewPullSchedulingControl number={number} />
+      </section>
+    );
+  return (
+    <section className="review-pull-schedule" aria-label={`Scheduling for PR #${number}`}>
+      <h4 className="review-pull-schedule-title">Scheduling</h4>
+      <div className="review-pull-schedule-box">
+        <div className="review-split">
+          <ReviewPullPriorityControl number={number} />
+          <ReviewPullSchedulingControl number={number} />
+        </div>
+        {writer && channels.length > 0 && (
+          <div className="review-split">
+            {channels.map((channel) => (
+              <ReviewRoundsControl
+                key={channel}
+                number={number}
+                channel={channel}
+                progress={progress?.find((item) => item.channel === channel)}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
   );
 }

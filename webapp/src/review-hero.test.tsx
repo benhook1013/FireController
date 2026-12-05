@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToStaticMarkup } from './detail-markup.test-support';
 import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ReviewAttempts, ReviewQueueRow, ReviewRunsView } from './review-workspace';
@@ -410,9 +410,14 @@ describe('retained attempt diagnostics', () => {
       archive.hasMore = false;
       const compact = markup(true, [value]);
       expect(compact).toContain(`Retained attempt: ${state} (${reason})`);
-      expect(compact).toContain(reason.startsWith('hosted_finished_') ? '>Import incomplete</span>' : '>Last stop · ');
+      const importIncomplete = reason.startsWith('hosted_finished_');
+      // A stale stop moves into the lane's tap/hover detail; the label shows the current state.
+      expect(compact).toContain(importIncomplete ? '>Import incomplete</span>' : 'Last stop: ');
+      expect(compact).not.toContain('>Last stop<');
       expect(compact).not.toContain(`>${label}</span>`);
-      expect(compact.match(/class="badge review-channel-position review-attempt-state /gu)).toHaveLength(1);
+      expect(compact.match(/class="badge review-channel-position review-attempt-state /gu) ?? []).toHaveLength(
+        importIncomplete ? 1 : 0,
+      );
       archive.items = [value];
       const expanded = markup(false, [], true);
       expect(expanded).toContain(`<small>Reason</small><span title="${reason}">${text}</span>`);
@@ -556,7 +561,7 @@ it('shows closed native rounds instead of historical Held while preserving unfin
   expect(render(closed)).toContain('Closed manually');
   expect(render(undefined)).toContain('>Status unavailable<');
   expect(render(undefined)).not.toContain('>Check attempt<');
-  expect(render({ ...closed, closed: false })).toContain('>Last stop · Hosted allowance cooldown<');
+  expect(render({ ...closed, closed: false })).toContain('Last stop: Hosted allowance cooldown.');
   expect(render({ ...closed, pending: 1, pending_execution: 0, pending_adjudication: 1 })).toContain(
     '1 awaiting adjudication',
   );

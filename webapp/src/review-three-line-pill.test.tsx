@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToStaticMarkup } from './detail-markup.test-support';
 import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ReviewRunsView, reviewRunPillStatus } from './review-workspace';
@@ -225,8 +225,9 @@ describe('three-line review state pills', () => {
       [{ ...attempt, state: 'failed', finished_at: partial.finished_at, reason: 'capture_retained' }],
     );
     expect(html).toContain('>Adjudicating</span>');
+    // No round progress to show, so the stop stays the label with its detail on tap.
     expect(html).toContain('aria-label="cli current review state"');
-    expect(html).toContain('Last stop · Capture retained');
+    expect(html).toContain('>Last stop · Capture retained<');
     expect(html).toContain('0 runs');
     expect(html).not.toContain('review-pill-running');
     const compact = markup(
@@ -488,7 +489,7 @@ it('keeps additional pending adjudications in the round summary', () => {
 });
 
 describe('lane state never displaces actual review history', () => {
-  it.each([1, 2, 4, 6, 8, 12])('preserves all %i measured slots for real captures', (capacity) => {
+  it.each([1, 2, 4, 6, 8, 12])('fills %i measured slots (six fixed slots once five fit)', (capacity) => {
     sizing.capacity = capacity;
     const runs = Array.from({ length: 12 }, (_, i) => ({ ...completed, id: `run-${i}`, source_run_id: `source-${i}` }));
     for (const state of [
@@ -498,7 +499,7 @@ describe('lane state never displaces actual review history', () => {
       { pending: 1, pending_adjudication: 1 },
     ]) {
       const html = markup(runs, [], { ...progress, ...state });
-      expect([...html.matchAll(/aria-label="Open cli run /gu)]).toHaveLength(capacity);
+      expect([...html.matchAll(/aria-label="Open cli run /gu)]).toHaveLength(capacity >= 5 ? 6 : capacity);
       expect(html).not.toContain('review-pill-current');
       expect(html).not.toContain('<strong>?/?/?</strong>');
     }

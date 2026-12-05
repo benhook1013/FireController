@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToStaticMarkup } from './detail-markup.test-support';
+import { renderToStaticMarkup as rawMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { WorkspaceContext, type Session } from './workspace';
@@ -13,6 +14,9 @@ import {
   formatQueueDistance,
   groupReviewQueue,
   missingPullFacts,
+  notScheduledReason,
+  reviewCIDisplay,
+  reviewCITone,
   reviewQueueDistances,
   reviewQueueHashTarget,
   reviewQueueQuery,
@@ -156,14 +160,14 @@ describe('truthful stored review presentation', () => {
         />,
       );
       expect(html).toMatch(
-        /class="badge review-fact-pill review-diff"><a class="review-base-target"[^>]*>Based on PR #1<\/a> · 12 files/,
+        /class="badge review-fact-pill review-diff"[^>]*><a class="review-base-target"[^>]*>Based on PR #1<\/a> · 12 files/,
       );
-      expect(html.match(/Based on/g)).toHaveLength(1);
+      expect(html.match(/>Based on/g)).toHaveLength(1);
       expect(html).toContain('+34');
     }
     const unknownSize = markup(<ReviewPullFacts pull={pull(2)} />);
     expect(unknownSize).toMatch(
-      /class="badge review-fact-pill review-diff"><a class="review-base-target"[^>]*>Based on main<\/a><\/span>/,
+      /class="badge review-fact-pill review-diff"[^>]*><a class="review-base-target"[^>]*>Based on main<\/a><\/span>/,
     );
     expect(unknownSize).not.toContain('0 files');
   });
@@ -204,7 +208,7 @@ describe('truthful stored review presentation', () => {
     expect(html.indexOf('Change 89')).toBeLessThan(html.indexOf('Change 88'));
   });
 
-  it('uses the standard channel badge for process attention and keeps quota reasons noninteractive', () => {
+  it('uses the standard channel badge for process attention with a tap detail', () => {
     const attempt = {
       channel: 'cli',
       state: 'failed',
@@ -221,10 +225,11 @@ describe('truthful stored review presentation', () => {
         channelTotals={pull(2).run_counts}
       />,
     );
-    expect(html).toContain('class="badge review-channel-position review-attempt-state review-attempt-history"');
-    expect(html).toContain('title="Included CLI quota was exhausted');
-    expect(html).not.toContain('>Included CLI quota was exhausted<');
-    expect(html).not.toMatch(/<details|<summary|<button|tabindex=/u);
+    expect(html).toContain('class="badge review-channel-position review-attempt-state review-attempt-history');
+    // Hover, focus and tap all open the same detail.
+    expect(html).toMatch(/role="tooltip"[^>]*><span>Included CLI quota was exhausted/u);
+    expect(html).toContain('tabindex="0"');
+    expect(html).not.toMatch(/<details|<summary|<button/u);
   });
 
   it('shows current recovery instead of a failed PR verdict while retaining six completed rounds', () => {
@@ -266,12 +271,13 @@ describe('truthful stored review presentation', () => {
       ],
     };
     const stopped = markup(<ReviewQueueRow pull={row} snapshot="snapshot" progress={rounds} />);
-    expect(stopped).toContain('>Last stop · Admission changed</span>');
+    // The lane shows its current state; the stale stop moves into the detail.
+    expect(stopped).toContain('>1 more review</span>');
+    expect(stopped).not.toContain('>Last stop ·');
+    expect(stopped).toContain('Last stop: Admission changed. Review eligibility changed before start.');
     expect(stopped).toContain('failed (admission_changed)');
     expect(stopped).not.toContain('>Failed</span>');
     expect(stopped).toContain('6 runs');
-    expect(stopped).toContain('title="Review eligibility changed before start');
-    expect(stopped).not.toContain('>Review eligibility changed before start<');
     const retry = markup(
       <ReviewQueueRow
         pull={row}
@@ -295,8 +301,8 @@ describe('truthful stored review presentation', () => {
         progress={rounds}
       />,
     );
-    expect(held).toContain('>Last stop · Dependency hold</span>');
-    expect(held).toContain('title="Waiting for earlier PR work');
+    expect(held).toContain('Last stop: Dependency hold.');
+    expect(held).toContain('Last stop: Dependency hold. Waiting for earlier PR work.');
     expect(held).toContain('No retry is confirmed');
     expect(held).not.toContain('>Failed</span>');
   });
@@ -520,7 +526,7 @@ describe('truthful stored review presentation', () => {
         progress={progress}
       />,
     );
-    expect(unrelated).toContain('>Last stop · Hosted allowance cooldown</span>');
+    expect(unrelated).toContain('Last stop: Hosted allowance cooldown.');
     expect(unrelated).not.toContain('>Request cancelled</span>');
   });
 
@@ -712,7 +718,7 @@ describe('truthful stored review presentation', () => {
     held.channels.push({ ...held.channels[0], channel: 'cli', state: 'ready', reason: undefined });
     const html = markup(<ReviewQueueView />, queue([pull(2)]), undefined, { fronts: held });
     expect(html).toMatch(
-      /aria-label="hosted current review state"[\s\S]*?title="[^"]*holds new reviews[^"]*">Carried work<\/span>/u,
+      /aria-label="hosted current review state"[\s\S]*?>Carried work<\/span>[\s\S]*?holds new reviews/u,
     );
     expect(html).toContain(
       'aria-label="cli current review state"><span data-lane-label-tone="active"><span class="badge review-channel-position">Up next</span></span></span>',
@@ -902,7 +908,7 @@ describe('truthful stored review presentation', () => {
     const rows = [...html.matchAll(/<li id="review-pr-\d+"[\s\S]*?<\/li>/gu)].map((match) => match[0]);
     expect(rows).toHaveLength(3);
     expect(rows[0]).toContain('review-state-merged');
-    expect(rows[1]).toContain('review-pull-facts"><span class="badge review-state-draft">Draft</span>');
+    expect(rows[1]).toContain('review-pull-facts"><span class="badge review-state-draft" title="Draft">Draft</span>');
     expect(rows[1]).not.toContain('>Review front</span>');
     expect(rows[2].match(/>Review queue<\/span>/gu)).toHaveLength(1);
     // A lane owing reviews behind the front names the PR it waits on.
@@ -955,12 +961,12 @@ describe('truthful stored review presentation', () => {
     const held = markup(<ReviewQueueView />, queue([child]), undefined, { fronts: stackedFronts() });
     const row = held.match(/<li id="review-pr-3"[\s\S]*?<\/li>/u)![0];
     expect(row).not.toContain('review-position-held');
-    expect(row).toContain('title="Parent PR #2 changed; this child still targets its earlier base."');
+    expect(row).toContain('Parent PR #2 changed; this child still targets its earlier base.');
     expect(row).toMatch(
-      /aria-label="hosted current review state"><span data-lane-label-tone="alert"><span[^>]*>Parent changed<\/span>/u,
+      /aria-label="hosted current review state"><span data-lane-label-tone="alert">[\s\S]*?>Parent changed<\/span>/u,
     );
     expect(row).toMatch(
-      /aria-label="cli current review state"><span data-lane-label-tone="alert"><span[^>]*>Parent changed<\/span>/u,
+      /aria-label="cli current review state"><span data-lane-label-tone="alert">[\s\S]*?>Parent changed<\/span>/u,
     );
     expect(row.match(/>Review queue<\/span>/gu)).toHaveLength(1);
 
@@ -987,7 +993,7 @@ describe('truthful stored review presentation', () => {
     const html = markup(<ReviewPullFacts pull={moved} />);
     expect(html).toContain('>Required CI: Success · previous base</span>');
     expect(html).toContain('review-ci review-fact-success');
-    expect(html).toContain('title="Checks for the base this PR still targets. Last checked');
+    expect(html).toContain('Checks for the base this PR still targets. Last checked');
     expect(html).toContain('>Merge: Waiting</span>');
     expect(html).not.toContain('>Merge: Ready</span>');
     expect(html).not.toContain('Parent changed');
@@ -1087,7 +1093,7 @@ describe('truthful stored review presentation', () => {
     expect(live).toContain('>1/1/0</strong>');
     expect(live).toContain('1 incoming routed finding');
     expect(live).toMatch(
-      /aria-label="cli current review state"><span data-lane-label-tone="alert"><span[^>]*>Parent changed<\/span>/u,
+      /aria-label="cli current review state"><span data-lane-label-tone="alert">[\s\S]*?>Parent changed<\/span>/u,
     );
 
     const closedProgress: ReviewProgressItem = {
@@ -1237,7 +1243,9 @@ describe('truthful stored review presentation', () => {
     expect(html).toContain('review-row-merged');
     expect(html).toContain('Queue distance −01');
     expect(html).toContain('Queue distance +01: first open PR');
-    expect(html.match(/Foundation &lt;literal&gt;/gu)).toHaveLength(2);
+    // The group title also heads the first Scheduling cell (hidden from assistive tech).
+    expect(html.match(/Foundation &lt;literal&gt;/gu)).toHaveLength(4);
+    expect(html).toContain('review-schedule-group-title" aria-hidden="true">Foundation &lt;literal&gt;');
     expect(html).toContain('href="https://github.com/example/project/pull/2"');
     expect(html).toMatch(/<a\b[^>]*aria-label="Review history for PR #2"[^>]*>Review history ↗<\/a>/u);
     expect(html).not.toContain('review-link-arrow');
@@ -1323,7 +1331,8 @@ describe('truthful stored review presentation', () => {
         attempts={[{ ...attempt, channel: 'hosted', state: 'held', reason: 'hosted_allowance_cooldown' }]}
       />,
     );
-    expect(held).toContain('>Last stop · Hosted allowance cooldown</span>');
+    // With no current round state to show, the stop stays the lane label.
+    expect(held).toContain('>Last stop · Hosted allowance cooldown<');
     expect(held).toContain('held (hosted_allowance_cooldown)');
     expect(held).not.toContain('>Rate limit · retry in ');
   });
@@ -1396,6 +1405,91 @@ describe('compact PR sizing display', () => {
   });
 });
 
+describe('queue card strip and lane labels', () => {
+  it('colours the CI pill by its real state, never a stuck grey after a verdict', () => {
+    const tone = (value: ReviewPullSummary) => reviewCITone(reviewCIDisplay(value));
+    const observed = (gate: 'pending' | 'success' | 'unknown', error?: string): ReviewPullSummary => ({
+      ...pull(7),
+      ci_state: gate === 'pending' ? 'pending' : 'unknown',
+      observation: {
+        state: 'current',
+        ci_gate_ref: 'main',
+        ci_gate_state: gate,
+        ...(error ? { ci_error: error } : {}),
+      },
+    });
+    expect(tone({ ...pull(7), ci_state: 'success' })).toBe('ok');
+    expect(tone({ ...pull(7), ci_state: 'failure' })).toBe('bad');
+    expect(tone({ ...pull(7), ci_state: 'not_required' })).toBe('none');
+    expect(tone({ ...pull(7), ci_state: 'pending' })).toBe('working');
+    expect(tone(observed('pending', 'ci_required_check_awaiting_workflow'))).toBe('working');
+    expect(tone(observed('success'))).toBe('ok');
+    expect(tone(observed('unknown', 'ci_provider_timeout'))).toBe('waiting');
+    const html = markup(<ReviewPullFacts pull={observed('success')} />);
+    expect(html).toContain('data-tone="ok" class="badge review-fact-pill review-ci review-fact-success"');
+    expect(html).toMatch(/data-tone="none" class="badge review-fact-pill review-mergeability/u);
+  });
+  it('joins the PR facts into one strip with spaced gaps, softer last parts and full text in titles', () => {
+    const value: ReviewPullSummary = {
+      ...pull(7),
+      ci_state: 'success',
+      diff: { files: 12, additions: 34, deletions: 5 },
+      observation: { state: 'current', ci_gate_ref: 'main', ci_gate_state: 'success' },
+    };
+    const html = rawMarkup(
+      <MemoryRouter>
+        <WorkspaceContext.Provider
+          value={{
+            session: { project: { id: 'project', repository: 'example/project' } } as unknown as Session,
+            key: ['test'],
+            home: '/projects/project',
+            ready: true,
+            fail: () => {},
+            selectWorker: () => {},
+          }}
+        >
+          <ReviewPullFacts pull={value} status={{ kind: 'queued', text: 'Review queue', description: 'Behind.' }} />
+        </WorkspaceContext.Provider>
+      </MemoryRouter>,
+    );
+    expect(html).toContain(
+      '<span class="badge review-position-queued" title="Review queue. Behind.">Review queue</span>',
+    );
+    expect(html).toContain('title="Based on main · 12 files · +34 / −5 lines"');
+    expect(html).toContain(
+      '<span class="review-detail-gap"> · </span>12 files<span class="review-detail-gap"> · </span><span class="review-detail-soft">',
+    );
+    expect(html).toContain(
+      'Required CI: Success<span class="review-detail-gap"> · </span><span class="review-detail-soft">main</span>',
+    );
+    // No visible text node carries a raw separator; titles keep the full text.
+    expect([...html.matchAll(/>([^<]*)</gu)].some(([, text]) => /\S · \S/u.test(text))).toBe(false);
+  });
+  it('names the real reason instead of "Not scheduled"', () => {
+    const head = 'a'.repeat(40);
+    const held = {
+      channel: 'cli',
+      state: 'held',
+      reason: 'allowance_exhausted',
+      head_sha: head,
+    } as ReviewAttemptSummary;
+    expect(notScheduledReason('cli', held, [], head).text).toBe('Quota wait');
+    expect(
+      notScheduledReason('hosted', { ...held, channel: 'hosted', reason: 'hosted_allowance_cooldown' }, [], head).text,
+    ).toBe('Rate limit');
+    const reviewed = [{ channel: 'cli', head_sha: head, outcome: 'completed' }] as ReviewRunSummary[];
+    expect(notScheduledReason('cli', undefined, reviewed, head)).toMatchObject({
+      text: 'Reviewed this commit',
+      description: expect.stringContaining('already reviewed this commit'),
+    });
+    expect(notScheduledReason('cli', undefined, [], head).text).toBe('Tried this commit');
+    // An older commit's quota stop is not a reason for this commit.
+    expect(notScheduledReason('cli', { ...held, head_sha: 'b'.repeat(40) }, reviewed, head).text).toBe(
+      'Reviewed this commit',
+    );
+  });
+});
+
 describe('retained CI explanation', () => {
   it('reserves CI pending for an observed required-check verdict, including a comparison-bound final gate', () => {
     const value: ReviewPullSummary = { ...pull(7), ci_state: 'pending' };
@@ -1461,7 +1555,7 @@ describe('retained CI explanation', () => {
       observation: { state: 'current', ci_gate_ref: 'main', ci_gate_state: 'unknown', ci_error },
     };
     const html = markup(<ReviewPullFacts pull={value} />);
-    expect(html).toContain(`title="${explanation}"`);
+    expect(html).toContain(`title="${label} · main. ${explanation}"`);
     expect(html).toContain(`>${label} · main</span>`);
   });
 

@@ -1,6 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { sessionExpiry } from './browser-session';
 import { relativeAge } from './relative-time';
+import { ReviewLaneDetailsBadge } from './review-attempt-badge';
+import { DetailParts } from './detail-separator';
 
 export interface CLIAllowance {
   kind: 'cli_exhausted';
@@ -110,6 +112,14 @@ export function operationWaitLabel(wait: ReviewOperationWait, now = Date.now(), 
   return `Rate limit · retry in ${remaining}`;
 }
 
+// Times stay relative to now in the GUI, never a clock time.
+export function relativeWhen(value: string, now = Date.now()): string {
+  const minutes = Math.ceil((Date.parse(value) - now) / 60000);
+  if (!Number.isFinite(minutes)) return 'at an unknown time';
+  if (minutes <= 0) return 'now';
+  return `in ${minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`}`;
+}
+
 export function reviewWaitExpandedForKey(key: string, expanded: boolean): boolean | undefined {
   if (key === 'Escape') return false;
   if (key === 'Enter' || key === ' ') return !expanded;
@@ -164,13 +174,11 @@ export function ReviewOperationWaitBadge({
     return () => clearInterval(timer);
   }, [behind, wait.retry_not_before]);
   if (behind) {
-    const recheck = wait.retry_not_before
-      ? ` Earliest recheck: ${new Date(wait.retry_not_before).toLocaleString()}.`
-      : '';
+    const recheck = wait.retry_not_before ? ` Earliest recheck: ${relativeWhen(wait.retry_not_before, now)}.` : '';
     return (
-      <span className="badge review-channel-position" title={`Waiting for that PR’s Hosted review request.${recheck}`}>
-        {operationWaitLabel(wait, now, channel)}
-      </span>
+      <ReviewLaneDetailsBadge channel={channel} text={operationWaitLabel(wait, now, channel)}>
+        <span>Waiting for that PR’s Hosted review request.{recheck}</span>
+      </ReviewLaneDetailsBadge>
     );
   }
   const description = wait.paused
@@ -178,7 +186,7 @@ export function ReviewOperationWaitBadge({
     : channel === 'cli' && wait.retry_not_before
       ? 'The review is queued while CLI quota is exhausted.'
       : wait.retry_not_before
-        ? `CodeRabbit’s rate limit is used up, so no review has started. FireController checks again at or after ${new Date(wait.retry_not_before).toLocaleString()}.`
+        ? `CodeRabbit’s rate limit is used up, so no review has started. FireController checks again ${relativeWhen(wait.retry_not_before, now)}.`
         : undefined;
   const allowance = channel === 'cli' ? wait.cli_allowance : undefined;
   const estimate = allowance ? Date.parse(allowance.observed_at) + allowance.full_capacity_in_ms : undefined;
@@ -186,9 +194,17 @@ export function ReviewOperationWaitBadge({
   const position = reviewQueueDescription(queue);
   const explanation = [description, position].filter(Boolean).join(' ') || undefined;
   if (channel !== 'cli' || !wait.retry_not_before) {
+    if (explanation)
+      return (
+        <span data-lane-label-tone={tone}>
+          <ReviewLaneDetailsBadge channel={channel} text={operationWaitLabel(wait, now, channel)}>
+            <span>{explanation}</span>
+          </ReviewLaneDetailsBadge>
+        </span>
+      );
     return (
-      <span className="badge review-channel-position" data-lane-label-tone={tone} title={explanation}>
-        {operationWaitLabel(wait, now, channel)}
+      <span className="badge review-channel-position" data-lane-label-tone={tone}>
+        <DetailParts text={operationWaitLabel(wait, now, channel)} />
       </span>
     );
   }
@@ -246,7 +262,7 @@ export function ReviewOperationWaitBadge({
           }
         }}
       >
-        {operationWaitLabel(wait, now, channel)}
+        <DetailParts text={operationWaitLabel(wait, now, channel)} />
       </span>
       <span
         id={detailsID}
@@ -261,18 +277,14 @@ export function ReviewOperationWaitBadge({
           {estimate !== undefined && (
             <span>
               Provider full-capacity estimate:{' '}
-              <time dateTime={new Date(estimate).toISOString()} title={new Date(estimate).toLocaleString()}>
-                {relative(estimate)}
-              </time>
-              {estimate <= now ? ' (past estimate)' : ''}. <small>{new Date(estimate).toLocaleString()}</small>
+              <time dateTime={new Date(estimate).toISOString()}>{relative(estimate)}</time>
+              {estimate <= now ? ' (past estimate)' : ''}.
             </span>
           )}
           <span>
             {wait.paused ? 'Retained recheck' : 'Next quota recheck'}:{' '}
-            <time dateTime={wait.retry_not_before} title={new Date(retry).toLocaleString()}>
-              {relative(retry)}
-            </time>
-            {retry <= now ? ' (awaiting recheck)' : ''}. <small>{new Date(retry).toLocaleString()}</small>
+            <time dateTime={wait.retry_not_before}>{relative(retry)}</time>
+            {retry <= now ? ' (awaiting recheck)' : ''}.
           </span>
           <span>Review starts depend on quota at the recheck.</span>
         </span>

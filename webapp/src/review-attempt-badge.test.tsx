@@ -42,7 +42,7 @@ describe('accessible attempt activity details', () => {
     expect(html).toContain('Waiting for confirmation that the review started.');
     expect(html).not.toContain('<time');
   });
-  it('shows the last stop reason without adding a focus stop', () => {
+  it('shows the last stop reason with a tap detail', () => {
     const status = reviewAttemptStatus({
       ...attempt,
       state: 'failed',
@@ -50,8 +50,13 @@ describe('accessible attempt activity details', () => {
       reason: 'process_not_started',
     })!;
     const html = renderToStaticMarkup(<ReviewAttemptBadge channel="hosted" status={status} />);
-    expect(html).toContain('Last stop · Process not started');
+    expect(html).toContain(
+      'Last stop<span class="review-detail-gap"> · </span><span class="review-detail-soft">Process not started</span>',
+    );
+    // Phone users tap for the detail a mouse hover shows.
     expect(html).toContain('review-attempt-history');
-    expect(html).not.toMatch(/tabindex|role="button"|role="tooltip"/u);
+    expect(html).toMatch(/role="button" tabindex="0"/u);
+    expect(html).toContain('role="tooltip"');
+    expect(html).toContain('The review process could not start');
   });
 });

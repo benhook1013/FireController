@@ -130,6 +130,46 @@ describe('review scheduling browser API', () => {
     });
     expect(writes).toBe(2);
   });
+  it('sends one guarded Hosted/CLI round change with the current revision and retained key', async () => {
+    const api = await connected();
+    const bodies: unknown[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        expect(init?.method).toBe('POST');
+        expect(headers.get('idempotency-key')).toBe('key-rounds');
+        expect(headers.has('authorization')).toBe(false);
+        const url = new URL(String(input));
+        const [, channel] = url.pathname.match(/\/reviews\/rounds\/7\/(hosted|cli)$/u) ?? [];
+        expect(channel).toBeTruthy();
+        const body = JSON.parse(String(init?.body));
+        bodies.push(body);
+        const outcome = body.action === 'grant' ? 'granted' : body.action === 'close' ? 'closed' : 'taper_updated';
+        return json({ pull_number: 7, channel, revision: 4, epoch: 1, outcome });
+      }),
+    );
+    await expect(
+      api.configureReviewRounds(7, 'hosted', 3, { action: 'grant', minimum: 0, maximum: 2 }, 'key-rounds'),
+    ).resolves.toMatchObject({ outcome: 'granted', revision: 4 });
+    await api.configureReviewRounds(7, 'cli', 3, { action: 'close' }, 'key-rounds');
+    await api.configureReviewRounds(7, 'cli', 3, { action: 'taper', taper: 4 }, 'key-rounds');
+    expect(bodies).toEqual([
+      { expected_revision: 3, action: 'grant', minimum: 0, maximum: 2 },
+      { expected_revision: 3, action: 'close' },
+      { expected_revision: 3, action: 'taper', taper: 4 },
+    ]);
+    // Invalid values never reach the network.
+    for (const change of [
+      { action: 'grant', minimum: 3, maximum: 2 },
+      { action: 'grant', minimum: 0, maximum: 1001 },
+      { action: 'taper', taper: 0 },
+    ] as const)
+      await expect(api.configureReviewRounds(7, 'cli', 3, change, 'key-rounds')).rejects.toMatchObject({
+        code: 'invalid_request',
+      });
+    expect(bodies).toHaveLength(3);
+  });
   it('keeps unknown mutation outcomes for exact-key recovery without automatic retry', async () => {
     const api = await connected();
     let requests = 0;

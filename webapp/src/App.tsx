@@ -844,6 +844,7 @@ function PrivateApp() {
       <header className="mast workspace-mast">
         <div className="mast-inner">
           <div className="mast-identity">
+            <span className="mast-app">{brandName}</span>
             <div className="mast-title">
               <Link
                 className="brand"
@@ -863,7 +864,6 @@ function PrivateApp() {
                 />
               )}
             </div>
-            {projectName && projectName !== brandName && <span className="mast-byline">{brandName}</span>}
           </div>
           <div className="mast-meta">
             {!connected && routeProject && !restoring && !resumable && (
@@ -1237,6 +1237,12 @@ export function ProjectSwitcher({
   return (
     <label className="project-switcher">
       <span className="visually-hidden">Switch project</span>
+      <span className="project-switcher-name" aria-hidden="true">
+        {options.find((project) => project.id === projectID)?.name}
+      </span>
+      <span className="project-switcher-chevron" aria-hidden="true">
+        ▾
+      </span>
       <select
         aria-label="Switch project"
         value={projectID}
@@ -1270,24 +1276,50 @@ export function ProjectHeaderUtilities({
   refresh(): void;
   disconnect(): void;
 }) {
+  const menu = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const close = (event: Event) => {
+      const element = menu.current;
+      if (!element?.open) return;
+      if (event instanceof KeyboardEvent ? event.key === 'Escape' : !element.contains(event.target as Node))
+        element.open = false;
+    };
+    document.addEventListener('pointerdown', close);
+    document.addEventListener('keydown', close);
+    return () => {
+      document.removeEventListener('pointerdown', close);
+      document.removeEventListener('keydown', close);
+    };
+  }, []);
   return (
     <div className="header-utilities" role="group" aria-label="Project utilities">
-      <ProjectConnectionStatus status={status} />
       <button
         type="button"
+        className="header-icon-button"
         aria-label="Refresh visible data"
+        title={refreshing ? 'Refreshing…' : 'Refresh'}
         aria-busy={refreshing}
         disabled={refreshing || busy}
         onClick={refresh}
       >
-        {refreshing ? 'Refreshing…' : 'Refresh'}
+        <span aria-hidden="true">↻</span>
+        <span className="visually-hidden">{refreshing ? 'Refreshing…' : 'Refresh'}</span>
       </button>
-      <a className="header-utility-link" href="/oauth/apps" target="_blank" rel="noopener">
-        Connected apps
-      </a>
-      <button type="button" onClick={disconnect}>
-        Sign out
-      </button>
+      <details ref={menu} className="header-menu">
+        <summary className="header-icon-button" aria-label="Project menu" title="Menu">
+          <span aria-hidden="true">☰</span>
+          <span className={`header-menu-dot connection-dot-${status}`} aria-hidden="true" />
+        </summary>
+        <div className="header-menu-panel">
+          <ProjectConnectionStatus status={status} />
+          <a className="header-utility-link" href="/oauth/apps" target="_blank" rel="noopener">
+            Connected apps
+          </a>
+          <button type="button" onClick={disconnect}>
+            Sign out
+          </button>
+        </div>
+      </details>
     </div>
   );
 }

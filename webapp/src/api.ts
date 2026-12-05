@@ -1533,6 +1533,52 @@ export class Api {
       throw new ApiError('invalid_response', 'The service returned invalid queue priority settings.');
     return value;
   }
+  /** One guarded per-PR Hosted/CLI round change: grant more rounds, close the lane or set the clean-streak target. */
+  async configureReviewRounds(
+    number: number,
+    channel: 'hosted' | 'cli',
+    revision: number,
+    change: ReviewRoundChange,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<ReviewRoundReceipt> {
+    const valid =
+      pullNumber(number) &&
+      (channel === 'hosted' || channel === 'cli') &&
+      nonnegative(revision) &&
+      revision < Number.MAX_SAFE_INTEGER &&
+      mutationKey(key) &&
+      (change.action === 'close' ||
+        (change.action === 'taper' &&
+          Number.isSafeInteger(change.taper) &&
+          change.taper >= 1 &&
+          change.taper <= 1000) ||
+        (change.action === 'grant' &&
+          Number.isSafeInteger(change.maximum) &&
+          Number.isSafeInteger(change.minimum) &&
+          change.maximum >= 1 &&
+          change.maximum <= 1000 &&
+          change.minimum >= 0 &&
+          change.minimum <= change.maximum));
+    if (!valid) throw new ApiError('invalid_request', 'Use the current round revision and valid round values.');
+    return this.browserMutation(
+      this.projectRoute(`reviews/rounds/${number}/${channel}`),
+      'POST',
+      '',
+      key,
+      { expected_revision: revision, ...change },
+      200,
+      (value): value is ReviewRoundReceipt =>
+        typeof value === 'object' &&
+        value !== null &&
+        (value as ReviewRoundReceipt).pull_number === number &&
+        (value as ReviewRoundReceipt).channel === channel &&
+        Number.isSafeInteger((value as ReviewRoundReceipt).revision) &&
+        (value as ReviewRoundReceipt).revision >= revision &&
+        ['granted', 'closed', 'taper_updated'].includes((value as ReviewRoundReceipt).outcome),
+      signal,
+    );
+  }
   async setReviewQueuePriority(
     revision: number,
     numbers: number[],
@@ -3216,4 +3262,14 @@ function validObligationDetail(value: unknown, project: string, selected: string
     numbers(value.affected_pull_numbers) &&
     (value.resolution === null || record(value.resolution))
   );
+}
+
+export type ReviewRoundChange =
+  { action: 'grant'; minimum: number; maximum: number } | { action: 'close' } | { action: 'taper'; taper: number };
+export interface ReviewRoundReceipt {
+  pull_number: number;
+  channel: 'hosted' | 'cli';
+  revision: number;
+  epoch: number;
+  outcome: 'granted' | 'closed' | 'taper_updated';
 }

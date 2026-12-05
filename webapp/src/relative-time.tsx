@@ -20,7 +20,7 @@ export function RelativeTime({ value, label }: { value: string; label?: string }
     return () => clearInterval(timer);
   }, []);
   return (
-    <time dateTime={value} title={`${label ? `${label}: ` : ''}${new Date(value).toLocaleString()}`}>
+    <time dateTime={value} title={label ? `${label}: ${relativeAge(value)}` : undefined}>
       {relativeAge(value)}
     </time>
   );

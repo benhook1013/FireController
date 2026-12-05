@@ -441,7 +441,7 @@ describe('project selector and local safety', () => {
     ).toContain('One &lt;literal&gt; · one');
     expect(html).not.toContain('disabled');
     expect(html).not.toContain('credential');
-    tree.props.children[1].props.onChange({ target: { value: projects[1].id } });
+    tree.props.children[3].props.onChange({ target: { value: projects[1].id } });
     expect(props.select).toHaveBeenCalledWith(projects[1].id);
     expect(renderToStaticMarkup(<ProjectSwitcher {...props} busy />)).toContain('disabled="" aria-busy="true"');
     for (const options of [

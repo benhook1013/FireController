@@ -14,7 +14,8 @@ describe('project header utilities', () => {
     expect(html).toContain('>Connected</span>');
     expect(html).toContain('aria-label="Refresh visible data"');
     expect(html).toContain('aria-busy="false"');
-    expect(html).toContain('>Refresh</button>');
+    expect(html).toContain('>Refresh</span></button>');
+    expect(html).toContain('aria-label="Project menu"');
     expect(html).toContain('>Sign out</button>');
     expect(html).not.toContain('disabled');
     expect(html).not.toMatch(/connection-card|hero-actions|Project updates disconnected/u);
@@ -27,7 +28,7 @@ describe('project header utilities', () => {
       expect(html).toContain(`connection-${status}`);
       expect(html.match(/role="status"/gu)).toHaveLength(1);
       expect(html).toContain('aria-busy="true" disabled=""');
-      expect(html).toContain('>Refreshing…</button>');
+      expect(html).toContain('>Refreshing…</span></button>');
       expect(html).toContain('>Sign out</button>');
       expect(html).not.toContain('may be stale');
     }

@@ -284,6 +284,8 @@ describe('shared width-sized review previews', () => {
     for (const capacity of [8, 3, 6, 12])
       it(`renders the newest ${capacity} rounds (compact=${compact}), preserving full-history access`, () => {
         sizing.capacity = capacity;
+        // Hosted and CLI lanes wide enough for five tiles show six equal slots.
+        const shown = capacity >= 5 ? 6 : capacity;
         fixture.items = [...rounds].reverse();
         const client = new QueryClient();
         try {
@@ -316,13 +318,13 @@ describe('shared width-sized review previews', () => {
           );
           expect(
             [...html.matchAll(/aria-label="Open cli run round_(\d+):/gu)].map((match) => Number(match[1])),
-          ).toEqual(rounds.slice(-capacity).map((run) => run.found));
+          ).toEqual(rounds.slice(-shown).map((run) => run.found));
           expect(html).toContain('12 runs');
           const query = client
             .getQueryCache()
             .getAll()
             .find((query) => query.queryKey.includes('cli'))!;
-          expect(query.queryKey.at(-1)).toBe(capacity);
+          expect(query.queryKey.at(-1)).toBe(shown);
           expect((query.options as { enabled?: boolean }).enabled).toBe(true);
           const publicRounds: PublicRound[] = rounds.map((run) => ({
             key: run.id,

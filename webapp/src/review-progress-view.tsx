@@ -1,7 +1,15 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { signalFor, useWorkspace, type Session } from './workspace';
-import { roundProgressAllowance, roundProgressStopReason, type ReviewRoundProgress } from './review-progress';
+import {
+  roundProgressAllowance,
+  roundProgressStop,
+  roundProgressStopDetail,
+  roundProgressStopReason,
+  type ReviewRoundProgress,
+} from './review-progress';
+import { ReviewLaneDetailsBadge } from './review-attempt-badge';
+import { DetailParts } from './detail-separator';
 import { useRetainedRead } from './retained-read';
 import type { ReviewPullSummary } from './types';
 
@@ -37,37 +45,89 @@ export function useReviewProgress(pulls: readonly ReviewProgressPull[]) {
   }, [retained]);
   return { ...query, data };
 }
-export function ReviewProgressView({ value, queued = false }: { value?: ReviewRoundProgress; queued?: boolean }) {
-  if (!value?.configured) return null;
+export type ReviewLaneTone = 'ok' | 'working' | 'waiting' | 'blocked' | 'muted';
+
+function laneSummary(value: ReviewRoundProgress, queued: boolean) {
   const stopReason = roundProgressStopReason(value);
-  const finished = !!stopReason;
+  const lead = stopReason ?? roundProgressAllowance(value);
+  const leadDetail = stopReason
+    ? roundProgressStopDetail(value)
+    : value.maximum_unbounded
+      ? `${value.used} rounds used; no maximum is set.`
+      : `${value.used} of ${value.maximum} rounds used${value.minimum ? `, at least ${value.minimum} required` : ''}.`;
+  const rest: { text: string; detail?: string }[] = [];
+  if (!stopReason)
+    rest.push({
+      text: value.dry >= value.taper ? 'Clean streak target met' : `Clean streak ${value.dry}/${value.taper}`,
+      detail: `${value.dry} reviews in a row with no accepted findings. This can end reviews once the minimum is met.`,
+    });
+  if (value.pending_execution !== undefined && value.pending_adjudication !== undefined) {
+    if (!value.wait && value.pending_execution > 0)
+      rest.push({
+        text: `${value.pending_execution} ${queued ? `review request${value.pending_execution === 1 ? '' : 's'} pending` : 'awaiting review result'}`,
+      });
+    if (value.pending_adjudication > 0) rest.push({ text: `${value.pending_adjudication} awaiting adjudication` });
+  } else if (!value.wait && value.pending > 0) rest.push({ text: `${value.pending} review pending` });
+  // A met limit reads as done; a manual close is idle.
+  return { stopped: !!stopReason && roundProgressStop(value) !== 'closed', lead, leadDetail, rest };
+}
+
+/**
+ * One lane state box: line 1 is the lane status, line 2 the round summary.
+ * Both come from the same retained progress, so a stopped lane can never say
+ * it has reviews left. Every line opens its detail on hover, focus or tap.
+ */
+export function ReviewProgressView({
+  value,
+  queued = false,
+  status,
+  tone,
+  history,
+}: {
+  value?: ReviewRoundProgress;
+  queued?: boolean;
+  status?: ReactNode;
+  tone?: ReviewLaneTone;
+  history?: string;
+}) {
+  const summary = value?.configured ? laneSummary(value, queued) : undefined;
+  if (!summary && !status) return null;
+  const channel = value?.channel ?? 'lane';
+  const line2 = summary
+    ? status
+      ? [{ text: summary.lead, detail: summary.leadDetail }, ...summary.rest]
+      : summary.rest
+    : [];
+  // The old stop detail sits with line 1 when line 1 is the round summary.
+  const details = [...line2.map((part) => part.detail), status ? history : undefined].filter(Boolean);
+  const resolvedTone = tone ?? (summary?.stopped ? 'ok' : 'muted');
   return (
-    <div className="review-current-progress" aria-label={`Current ${value.channel} round limits`}>
-      {finished ? (
-        <span className="review-progress-state">{stopReason}</span>
-      ) : (
-        <span className="review-progress-state">{roundProgressAllowance(value)}</span>
-      )}
-      {!finished && (
-        <span
-          title={`${value.dry} reviews in a row with no accepted findings. This can end reviews once the minimum is met.`}
-        >
-          {value.dry >= value.taper ? 'Clean streak target met' : `Clean streak ${value.dry}/${value.taper}`}
-        </span>
-      )}
-      {value.pending_execution !== undefined && value.pending_adjudication !== undefined ? (
-        <>
-          {!value.wait && value.pending_execution > 0 && (
-            <span>
-              {value.pending_execution}{' '}
-              {queued ? `review request${value.pending_execution === 1 ? '' : 's'} pending` : 'awaiting review result'}
-            </span>
-          )}
-          {value.pending_adjudication > 0 && <span>{value.pending_adjudication} awaiting adjudication</span>}
-        </>
-      ) : (
-        !value.wait && value.pending > 0 && <span>{value.pending} review pending</span>
-      )}
+    <div
+      className={`review-current-progress review-lane-state review-lane-state-${resolvedTone}`}
+      aria-label={value?.configured ? `Current ${value.channel} round limits` : undefined}
+    >
+      <span className="review-lane-state-label review-progress-state">
+        {status ??
+          (summary && (
+            <ReviewLaneDetailsBadge channel={channel} text={summary.lead}>
+              <span>{[summary.leadDetail, history].filter(Boolean).join(' ')}</span>
+            </ReviewLaneDetailsBadge>
+          ))}
+      </span>
+      {line2.length > 0 &&
+        (details.length > 0 ? (
+          <span className="review-lane-state-summary">
+            <ReviewLaneDetailsBadge channel={channel} text={line2.map((part) => part.text).join(' · ')}>
+              {details.map((detail) => (
+                <span key={detail}>{detail}</span>
+              ))}
+            </ReviewLaneDetailsBadge>
+          </span>
+        ) : (
+          <span className="review-lane-state-summary">
+            <DetailParts text={line2.map((part) => part.text).join(' · ')} />
+          </span>
+        ))}
     </div>
   );
 }

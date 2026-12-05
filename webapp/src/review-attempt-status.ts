@@ -257,6 +257,7 @@ export function reviewAttemptStatus(
     if ((progress.pending_adjudication ?? 0) > 0) return { text: 'Needs adjudication' };
     if (progress.fixes_pending) return reviewFixesPending;
     if (roundStop === 'exhausted') return exhaustedRounds;
+    if (roundStop === 'tapered') return cleanStreakMet;
     return { text: 'Closed' };
   }
   if (!roundStop && progress?.source_retry && !progress.wait?.paused) return { text: 'Queued' };
@@ -387,16 +388,16 @@ export function reviewAttemptStatus(
   if (attempt?.state === 'unknown')
     return { text: 'Status unknown', kind: 'attention', cause: reviewAttemptCause(attempt), description: diagnostic };
   if (roundStop === 'exhausted') return exhaustedRounds;
-  if (roundStop === 'tapered')
-    return {
-      text: 'Closed',
-      description: 'The configured dry-round taper is satisfied; no further review is selected under this grant.',
-    };
+  if (roundStop === 'tapered') return cleanStreakMet;
   if (position) return position;
   if (attempt?.state === 'cancelled') return { text: 'Attempt cancelled', kind: 'history', description: diagnostic };
   return undefined;
 }
 
+const cleanStreakMet: ReviewAttemptStatus = {
+  text: 'Clean streak met',
+  description: 'The configured dry-round taper is satisfied; no further review is selected under this grant.',
+};
 const exhaustedRounds: ReviewAttemptStatus = {
   text: 'Cap reached',
   description: 'Rounds used up (your limit). Add rounds to continue.',
