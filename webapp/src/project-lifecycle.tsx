@@ -104,7 +104,8 @@ function CredentialRow({ item }: { item: ProjectCredential }) {
   );
   return (
     <li>
-      <code>{item.id}</code> <span>{describe(item)}</span>{' '}
+      {item.label && <strong>{item.label}</strong>} <code>{item.id}</code> <span>{describe(item)}</span>{' '}
+      <CredentialLabelEditor item={item} />{' '}
       {!item.yours &&
         (confirming ? (
           <>
@@ -128,6 +129,48 @@ function CredentialRow({ item }: { item: ProjectCredential }) {
         Access revoked.
       </ActionNotice>
     </li>
+  );
+}
+
+function CredentialLabelEditor({ item }: { item: ProjectCredential }) {
+  const { session, key } = useWorkspace();
+  const client = useQueryClient();
+  const [editing, setEditing] = useState(false);
+  const [label, setLabel] = useState(item.label ?? '');
+  const action = useBrowserAction<{ label: string; actor: string }, unknown>(
+    JSON.stringify(['credential-label', item.id]),
+    (input, actionKey, signal) =>
+      session.api.labelProjectCredential(item.id, input.label, input.actor, actionKey, signal),
+    async () => {
+      setEditing(false);
+      await client.invalidateQueries({ queryKey: [...key, 'project-credentials'] });
+    },
+  );
+  if (!editing)
+    return (
+      <button type="button" onClick={() => setEditing(true)}>
+        {item.label ? 'Rename' : 'Add label'}
+      </button>
+    );
+  return (
+    <form
+      className="inline-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void action.run({ label: label.trim(), actor: session.worker?.id ?? '' });
+      }}
+    >
+      <input aria-label="Label" maxLength={80} value={label} onChange={(event) => setLabel(event.target.value)} />
+      <button type="submit" disabled={action.busy}>
+        {action.busy ? 'Saving…' : 'Save'}
+      </button>
+      <button type="button" onClick={() => setEditing(false)}>
+        Cancel
+      </button>
+      <ActionNotice error={action.error} done={action.done}>
+        Label saved.
+      </ActionNotice>
+    </form>
   );
 }
 

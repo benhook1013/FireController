@@ -16,6 +16,7 @@ import (
 //	projects archive|restore [--project ID] --key KEY
 //	projects delete --confirm HANDLE [--project ID] --key KEY
 //	credentials list [--project ID]
+//	credentials label CREDENTIAL_ID (--label TEXT | --clear) [--project ID] --key KEY
 //	credentials add CREDENTIAL_ID --permission P... [--worker W]... [--project ID] --key KEY
 //	workers restore WORKER_ID [--project ID] --key KEY
 //	workers wake-clear [WORKER_ID] --key KEY
@@ -25,6 +26,7 @@ import (
 // one just created; it sends no acting worker there.
 type lifecycleInvocation struct {
 	operation, key, id, project, confirm string
+	label                                string
 	archived                             bool
 	create                               client.CreateProjectRequest
 	claim                                client.WakeLocationClaim
@@ -33,7 +35,7 @@ type lifecycleInvocation struct {
 
 func lifecycleOperation(operation string) bool {
 	switch operation {
-	case "projects list", "projects create", "projects archive", "projects restore", "projects delete", "credentials list", "credentials add", "workers restore", "workers wake-clear", "workers wake-claim":
+	case "projects list", "projects create", "projects archive", "projects restore", "projects delete", "credentials list", "credentials add", "credentials label", "workers restore", "workers wake-clear", "workers wake-claim":
 		return true
 	}
 	return false
@@ -60,6 +62,9 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 		positions = 1
 	case "workers restore":
 		positions = 1
+	case "credentials label":
+		allowed["--label"], allowed["--clear"] = true, true
+		positions = 1
 	case "workers wake-clear":
 		positions = -1
 	case "workers wake-claim":
@@ -79,7 +84,7 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 		if !allowed[flag] || len(values[flag]) > 0 && !repeat[flag] {
 			return nil, false
 		}
-		if flag == "--archived" {
+		if flag == "--archived" || flag == "--clear" {
 			if assigned {
 				return nil, false
 			}
@@ -145,6 +150,11 @@ func parseLifecycle(operation string, args []string) (*lifecycleInvocation, bool
 				return nil, false
 			}
 		}
+	case "credentials label":
+		in.label = first("--label")
+		if (in.label == "") == (first("--clear") == "") || client.ValidateCredentialLabel(in.id, in.label) != nil {
+			return nil, false
+		}
 	case "credentials add":
 		in.add = client.AddProjectCredentialRequest{Permissions: values["--permission"], WorkerIDs: values["--worker"]}
 		if client.ValidateAddProjectCredential(in.id, in.add) != nil {
@@ -179,6 +189,8 @@ func executeLifecycle(ctx, parent context.Context, c *client.Client, in *lifecyc
 		v, err = target.ProjectCredentials(ctx)
 	case "credentials add":
 		v, err = target.AddProjectCredential(ctx, in.key, in.id, in.add)
+	case "credentials label":
+		v, err = target.LabelProjectCredential(ctx, in.key, in.id, in.label)
 	case "workers restore":
 		v, err = target.RestoreWorker(ctx, in.key, in.id)
 	case "workers wake-claim":
@@ -250,6 +262,10 @@ func lifecycleHelp(operation string) (operationHelpResponse, bool) {
 		out.Required = []string{"CREDENTIAL_ID (from credentials list in a project you manage)", "--permission (repeat)", "--key KEY"}
 		out.Optional = []string{"--worker WORKER_ID or * (required for a connector: the workers it may act as here)", project}
 		out.Semantics = append(out.Semantics, "Give an existing login or connector (including an OAuth app) access to this project, keeping its token. Allowed for your own credential or one in another project you manage. A browser sign-in picks up the new project after signing in again; a connector sees it on its next call.")
+	case "credentials label":
+		out.Usage += " CREDENTIAL_ID (--label TEXT | --clear) [--project PROJECT_ID] --key KEY"
+		out.Required, out.Optional = []string{"CREDENTIAL_ID", "--label TEXT (1-80 characters) or --clear", "--key KEY"}, []string{project}
+		out.Semantics = append(out.Semantics, "Project manager: name a login or connector that has access here so it can be told apart in credentials list and the Access panel. The label is shared across projects and grants nothing.")
 	case "workers restore":
 		out.Usage += " WORKER_ID [--project PROJECT_ID] --key KEY"
 		out.Required, out.Optional = []string{"WORKER_ID", "--key KEY"}, []string{project}

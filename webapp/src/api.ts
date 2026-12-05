@@ -151,6 +151,7 @@ export type ProjectRecord = {
 };
 export type ProjectCredential = {
   id: string;
+  label?: string;
   kind: 'personal' | 'connector';
   permissions: string[];
   worker_ids?: string[];
@@ -1910,6 +1911,29 @@ export class Api {
   ) {
     return this.panel(
       this.addProjectCredentialUnchecked(credentialId, permissions, workerIds, actingWorker, key, signal),
+    );
+  }
+  labelProjectCredential(credentialId: string, label: string, actingWorker: string, key: string, signal?: AbortSignal) {
+    if (
+      !id(credentialId) ||
+      label.length > 80 ||
+      label.trim() !== label ||
+      (actingWorker !== '' && !id(actingWorker)) ||
+      !mutationKey(key)
+    )
+      throw new ApiError('invalid_request', 'Use a label of up to 80 characters without surrounding spaces.');
+    return this.panel(
+      this.browserMutation(
+        this.projectRoute(`credentials/${encodeURIComponent(credentialId)}/label`),
+        'PUT',
+        actingWorker,
+        key,
+        { label },
+        200,
+        (value): value is { id: string; outcome: string } => record(value) && value.id === credentialId,
+        signal,
+        true,
+      ),
     );
   }
   createWorker(name: string, actingWorker: string, key: string, signal?: AbortSignal) {

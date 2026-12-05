@@ -65,6 +65,7 @@ type ProjectDeleteReceipt struct {
 
 type ProjectCredential struct {
 	ID            string   `json:"id"`
+	Label         string   `json:"label,omitempty"`
 	Kind          string   `json:"kind"`
 	Permissions   []string `json:"permissions"`
 	WorkerIDs     []string `json:"worker_ids,omitempty"`
@@ -275,4 +276,36 @@ func (c *Client) mutateUnscoped(ctx context.Context, method string, segments []s
 		return mutationValidation()
 	}
 	return c.request(ctx, method, segments, url.Values(nil), false, key, body, http.StatusOK, true, receipt)
+}
+
+type CredentialLabelReceipt struct {
+	ID      string `json:"id"`
+	Outcome string `json:"outcome"`
+	Label   string `json:"label,omitempty"`
+}
+
+// ValidateCredentialLabel accepts 1-80 characters without surrounding spaces,
+// or an empty label to clear it.
+func ValidateCredentialLabel(id, label string) error {
+	if !validID(id) || label != "" && !ownerText(label, 80, false) {
+		return validation()
+	}
+	return nil
+}
+
+func (c *Client) LabelProjectCredential(ctx context.Context, key, id, label string) (CredentialLabelReceipt, error) {
+	var v CredentialLabelReceipt
+	if !validMutationKey(key) || ValidateCredentialLabel(id, label) != nil {
+		return v, mutationValidation()
+	}
+	body := struct {
+		Label string `json:"label"`
+	}{label}
+	if err := c.mutate(ctx, http.MethodPut, c.projectPath("credentials", id, "label"), key, body, http.StatusOK, &v); err != nil {
+		return v, err
+	}
+	if v.ID != id || v.Outcome != "labeled" && v.Outcome != "cleared" {
+		return CredentialLabelReceipt{}, unknownMutation("invalid_response", "The label receipt was invalid; retain the credential ID, label and key.", 200)
+	}
+	return v, nil
 }

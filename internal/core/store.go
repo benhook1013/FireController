@@ -146,6 +146,10 @@ func Open(ctx context.Context, dataDir string, options ...OpenOption) (*Store, e
 		_ = s.Close()
 		return nil, err
 	}
+	if err = s.ensureCredentialLabels(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	s.dataDir = filepath.Dir(absolute)
 	return s, nil
 }

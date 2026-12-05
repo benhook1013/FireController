@@ -6,7 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/benhook1013/FireController/internal/core"
 )
@@ -161,6 +163,7 @@ func (a *api) deleteProject(w http.ResponseWriter, r *http.Request) {
 
 type projectCredential struct {
 	ID          string   `json:"id"`
+	Label       string   `json:"label,omitempty"`
 	Kind        string   `json:"kind"`
 	Permissions []string `json:"permissions"`
 	WorkerIDs   []string `json:"worker_ids,omitempty"`
@@ -198,7 +201,8 @@ func (a *api) listCredentials(w http.ResponseWriter, r *http.Request) {
 			client = `COALESCE((SELECT oc.client_name FROM oauth_grants o JOIN oauth_clients oc ON oc.client_id=o.client_id WHERE o.credential_id=c.id AND o.revoked=0 LIMIT 1),'')`
 		}
 		rows, err := tx.QueryContext(ctx, `SELECT c.id,g.can_read,g.can_write,g.can_manage,
-			EXISTS(SELECT 1 FROM connector_credentials b WHERE b.credential_id=c.id),`+client+`
+			EXISTS(SELECT 1 FROM connector_credentials b WHERE b.credential_id=c.id),`+client+`,
+			COALESCE((SELECT l.label FROM credential_labels l WHERE l.credential_id=c.id),'')
 			FROM grants g JOIN credentials c ON c.id=g.credential_id
 			WHERE g.project_id=? AND c.is_admin=0 AND c.revoked=0 AND g.can_read=1 ORDER BY c.id LIMIT 200`, scope.ProjectID)
 		if err != nil {
@@ -208,7 +212,7 @@ func (a *api) listCredentials(w http.ResponseWriter, r *http.Request) {
 			var item projectCredential
 			var read, write, manage int
 			var connector bool
-			if err = rows.Scan(&item.ID, &read, &write, &manage, &connector, &item.OAuthClient); err != nil {
+			if err = rows.Scan(&item.ID, &read, &write, &manage, &connector, &item.OAuthClient, &item.Label); err != nil {
 				rows.Close()
 				return err
 			}
@@ -413,6 +417,65 @@ func (a *api) restoreWorker(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		return map[string]any{"id": id, "outcome": "restored"}, nil
+	})
+	complete(w, result, err)
+}
+
+// labelCredential sets or clears the display label of a credential that has
+// access to this project. The label is instance-wide and grants nothing.
+func (a *api) labelCredential(w http.ResponseWriter, r *http.Request) {
+	scope, err := a.store.AdminScope(r)
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	if _, err = core.QueryKeys(r, "validation_failed"); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	var request struct {
+		Label string `json:"label"`
+	}
+	if err = core.ReadJSON(w, r, &request); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	if request.Label != "" && (!boundedText(request.Label, 80) || strings.IndexFunc(request.Label, unicode.IsControl) >= 0) {
+		core.WriteError(w, core.Fail("validation_failed", "Use a label of 1-80 characters without surrounding spaces, or an empty label to clear it.", 400))
+		return
+	}
+	k, err := key(r)
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	id := r.PathValue("credential_id")
+	result, err := a.store.Mutate(r.Context(), scope, core.Mutation{Operation: "credentials.label", Target: id, Key: k, Request: request}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		var granted bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM grants g JOIN credentials c ON c.id=g.credential_id WHERE g.credential_id=? AND g.project_id=? AND g.can_read=1 AND c.revoked=0 AND c.is_admin=0)`, id, scope.ProjectID).Scan(&granted); err != nil {
+			return nil, err
+		}
+		if !granted {
+			return nil, core.Fail("not_found", "The active credential grant is unavailable in this project.", 404)
+		}
+		if request.Label == "" {
+			_, err = tx.ExecContext(ctx, `DELETE FROM credential_labels WHERE credential_id=?`, id)
+		} else {
+			_, err = tx.ExecContext(ctx, `INSERT INTO credential_labels(credential_id,label,updated_at,actor_id) VALUES(?,?,?,?) ON CONFLICT(credential_id) DO UPDATE SET label=excluded.label,updated_at=excluded.updated_at,actor_id=excluded.actor_id`, id, request.Label, time.Now().UTC().Format(time.RFC3339Nano), scope.PrincipalID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err = core.AppendEvent(ctx, tx, scope, "credentials.labeled", id, 1, map[string]string{"id": id}); err != nil {
+			return nil, err
+		}
+		receipt := map[string]any{"id": id, "outcome": "labeled"}
+		if request.Label == "" {
+			receipt["outcome"] = "cleared"
+		} else {
+			receipt["label"] = request.Label
+		}
+		return receipt, nil
 	})
 	complete(w, result, err)
 }

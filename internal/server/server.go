@@ -95,6 +95,7 @@ func Register(mux apiroutes.Registrar, store *core.Store, options ...Option) {
 	apiroutes.Private(mux).HandleFunc("PUT /api/v1/projects/{project_id}/credentials/{credential_id}/workers", a.replaceConnectorWorkers)
 	apiroutes.Private(mux).HandleFunc("GET /api/v1/projects/{project_id}/credentials", a.listCredentials)
 	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/credentials/{credential_id}", a.addCredential)
+	apiroutes.Private(mux).HandleFunc("PUT /api/v1/projects/{project_id}/credentials/{credential_id}/label", a.labelCredential)
 	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/archive", a.archiveProject)
 	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/restore", a.restoreProject)
 	apiroutes.Private(mux).HandleFunc("DELETE /api/v1/projects/{project_id}", a.deleteProject)

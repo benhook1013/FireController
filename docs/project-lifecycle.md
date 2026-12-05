@@ -13,6 +13,7 @@ A manager is a credential with a `manage` grant on a project. The instance admin
 | Archive, restore | Manager of that project | `projects archive`, `projects restore` | `project_archive`, `project_restore` |
 | Delete | Manager of that project, confirming its handle | `projects delete --confirm HANDLE` | `project_delete` |
 | List a project's credentials | Manager | `credentials list` | `project_credentials_list` |
+| Label a credential | Manager, for a credential with access to that project | `credentials label` | `project_credential_label` |
 | Add an existing credential | Manager, for their own credential or one in another project they manage | `credentials add` | `project_credential_add` |
 | Restore a retired worker | Project writer | `workers restore` | `worker_restore` |
 | Clear a wake claim | Project writer | `workers wake-clear` | `worker_wake_location_clear` |
@@ -29,9 +30,13 @@ Setup calls in the new project use the same credential. `fc` and MCP address it 
 
 `POST /api/v1/projects/{project_id}/credentials/{credential_id}` with `{permissions, worker_ids?}` gives an existing credential access to the project and keeps its token. It works for personal logins, static connector tokens and OAuth app connectors. A connector needs `worker_ids` (one to sixteen active workers, or `["*"]` for all workers including later ones); a personal login takes none. The caller must manage the target project and either be that credential or manage another project where the credential already has access, so a manager can only extend credentials they can already see. A credential that already has access here returns `credential_already_granted`; change it with the permission or worker-list updates instead. A previously revoked grant row is reused.
 
-`GET /api/v1/projects/{project_id}/credentials` lists active grants for a manager: ID, `kind` (`personal` or `connector`), permissions, connector worker IDs, OAuth app name, whether it is the caller, and the handles of the credential's other projects that the caller can also read. Credentials carry no secrets or labels in this list.
+`GET /api/v1/projects/{project_id}/credentials` lists active grants for a manager: ID, label, `kind` (`personal` or `connector`), permissions, connector worker IDs, OAuth app name, whether it is the caller, and the handles of the credential's other projects that the caller can also read. Credentials carry no secrets or labels in this list.
 
 A browser sign-in fixes its project list when it signs in, so it sees a newly added project after signing in again. A connector sees it on its next call through `connector_projects`.
+
+## Labels
+
+`PUT /api/v1/projects/{project_id}/credentials/{credential_id}/label` with `{label}` names a login or connector that has access to the project (1-80 characters; an empty label clears it). The label is stored per credential in `credential_labels`, so every project's credential list and Access panel shows the same name. It is display text only and grants nothing.
 
 ## Archive and restore
 

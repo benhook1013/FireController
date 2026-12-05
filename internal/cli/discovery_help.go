@@ -8,7 +8,7 @@ import "strings"
 var discoveryGroups = map[string]string{
 	"profile":                   "create launcher",
 	"workers":                   "create retirement retire restore wake-claim wake-clear list pause-state pause resume pause-history",
-	"credentials":               "list grant add update revoke",
+	"credentials":               "list grant add label update revoke",
 	"projects":                  "list create archive restore delete",
 	"jobs":                      "create list assigned status read revision history progress-history summary summary-set checklist checklist-set checklist-item checklist-history primary primary-set primary-clear primary-history workstream workstream-set workstream-history update",
 	"inbox":                     "list sent delivery snapshot events wait thread read send seen ack",

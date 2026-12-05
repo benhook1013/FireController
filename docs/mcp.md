@@ -234,6 +234,7 @@ The combined `job_update` body supports the API's 384 KiB encoded JSON limit, in
 | `project_delete` | Project manager: permanently delete a project after a full database snapshot; confirm_handle must equal its handle. |
 | `project_credentials_list` | Project manager: active credential grants with kind, permissions, connector workers, OAuth app and shared projects. |
 | `project_credential_add` | Project manager: give an existing login or connector access to this project, keeping its token; a connector needs worker_ids. |
+| `project_credential_label` | Project manager: set or clear a display label on a login or connector with access here, so it can be told apart. Shared across projects; grants nothing. |
 | `worker_restore` | Project writer: undo a worker retirement if its name is free. |
 | `worker_wake_location_clear` | Project writer: remove a worker's wake claim. |
 | `project_credential_revoke` | Project manager: revoke a known credential's access to this project only. Preserves its other-project grants; no token or acting identity change. Explicit key, original ID retained after unknown outcome. |

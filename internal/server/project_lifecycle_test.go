@@ -87,6 +87,18 @@ func TestManagerProjectLifecycle(t *testing.T) {
 	}
 	require(t, request(f.handler, "GET", "/api/v1/projects/"+project+"/credentials", connector, "", overseer, ""), 403)
 
+	// Labels name a credential everywhere it has access; they grant nothing.
+	labelPath := "/api/v1/projects/" + project + "/credentials/" + connectorID + "/label"
+	require(t, request(f.handler, "PUT", labelPath, writer, "l0", "", `{"label":"Generic"}`), 403)
+	require(t, request(f.handler, "PUT", labelPath, manager, "l1", "", `{"label":" padded "}`), 400)
+	require(t, request(f.handler, "PUT", labelPath, manager, "l2", "", `{"label":"Generic ChatGPT"}`), 200)
+	for _, item := range require(t, request(f.handler, "GET", "/api/v1/projects/"+base+"/credentials", manager, "", "", ""), 200)["items"].([]any) {
+		if row := item.(map[string]any); row["id"] == connectorID && row["label"] != "Generic ChatGPT" {
+			t.Fatalf("label not shown in another project: %v", row)
+		}
+	}
+	require(t, request(f.handler, "PUT", "/api/v1/projects/"+project+"/credentials/credential_missing/label", manager, "l3", "", `{"label":"x"}`), 404)
+
 	// A credential the manager shares no project with stays hidden.
 	other := f.project(t, "owner/three")
 	strangerID := f.grantWith(t, other, "stranger-token-0123456789abcdef0123456789", `"permissions":["read"]`)
@@ -201,6 +213,7 @@ func TestBrowserManagerLifecycleRoutes(t *testing.T) {
 	act("POST", base+"/archive", "m2", `{}`, 200)
 	act("POST", base+"/workers", "m3", `{"name":"Other"}`, 409)
 	act("POST", base+"/restore", "m4", `{}`, 200)
+	act("PUT", base+"/credentials/"+writerID+"/label", "m45", `{"label":"Writer"}`, 200)
 	act("DELETE", base+"/credentials/"+writerID, "m5", `{}`, 200)
 	act("POST", base+"/workers/"+worker+"/retire", "m6", `{}`, 200)
 	act("POST", base+"/workers/"+worker+"/restore", "m7", `{}`, 200)
