@@ -397,7 +397,7 @@ func TestWorkerPresenceCompletedClientChurnPreservesLatestContact(t *testing.T) 
 	if !v.Complete || v.Items[0].Attached || v.Items[0].LastSeenAt == nil || !v.Items[0].LastSeenAt.Equal(latest) {
 		t.Fatal("completed CLI key churn lost contact coverage or latest timestamp")
 	}
-	if len(s.workerContact.entries) != workerContactPrincipalLimit || s.workerContact.principals[reader.PrincipalID] != workerContactPrincipalLimit {
+	if len(s.workerContact.entries) != workerContactPrincipalLimit || len(s.workerContact.entriesByPrincipal[reader.PrincipalID]) != workerContactPrincipalLimit {
 		t.Fatal("completed CLI key churn exceeded the principal budget")
 	}
 	if before != presenceDurableHash(t, s) {
@@ -467,7 +467,7 @@ func TestWorkerPresenceEvictionRequiresRetainedWorkerCoverage(t *testing.T) {
 			if presenceRead(t, s, reader, presenceID(1)).Complete != tc.retainedSameWorker {
 				t.Fatal("later covered admission forgot a genuine sticky gap")
 			}
-			if len(p.entries) != workerContactPrincipalLimit || p.principals[reader.PrincipalID] != workerContactPrincipalLimit || before != presenceDurableHash(t, s) {
+			if len(p.entries) != workerContactPrincipalLimit || len(p.entriesByPrincipal[reader.PrincipalID]) != workerContactPrincipalLimit || before != presenceDurableHash(t, s) {
 				t.Fatal("eviction changed memory bounds or durable state")
 			}
 		})
@@ -487,7 +487,7 @@ func TestWorkerPresencePrincipalCapacityEvictionExpiryAndGenerations(t *testing.
 		scope.clientSession = fmt.Sprintf("%032x", i)
 		s.observeWorkerContact(ctx, scope)
 	}
-	if len(p.entries) != 256 || p.principals[reader.PrincipalID] != 256 {
+	if len(p.entries) != 256 || len(p.entriesByPrincipal[reader.PrincipalID]) != 256 {
 		t.Fatal("principal bound")
 	}
 	scope.clientSession = fmt.Sprintf("%032x", 256)
@@ -498,7 +498,7 @@ func TestWorkerPresencePrincipalCapacityEvictionExpiryAndGenerations(t *testing.
 	// Another principal with identical connection labels remains independent.
 	scope.PrincipalID = "second-principal"
 	s.observeWorkerContact(ctx, scope)
-	if len(p.entries) != 257 || p.principals[scope.PrincipalID] != 1 {
+	if len(p.entries) != 257 || len(p.entriesByPrincipal[scope.PrincipalID]) != 1 {
 		t.Fatal("principal isolation")
 	}
 	cancel()
@@ -776,8 +776,7 @@ func TestWorkerPresenceEntryCapacityWithRegistrationRoom(t *testing.T) {
 	p.mu.Lock()
 	for i := 0; i < workerContactLimit; i++ {
 		key := workerContactKey{reader.ProjectID, presenceID(1), fmt.Sprintf("principal-%d", i/workerContactPrincipalLimit), fmt.Sprintf("%032x", i)}
-		p.entries[key] = &workerContactEntry{lastSeen: at.Add(time.Duration(i))}
-		p.principals[key.principal]++
+		p.insert(key, &workerContactEntry{lastSeen: at.Add(time.Duration(i))})
 	}
 	p.mu.Unlock()
 
@@ -1102,7 +1101,7 @@ func TestWorkerPresenceReclaimsCanceledKeyAtPrincipalCapacity(t *testing.T) {
 	p.mu.Lock()
 	_, stillTracked := p.entries[stale.key]
 	p.retireRegistrationLocked(stale)
-	principalKeys := p.principals[reader.PrincipalID]
+	principalKeys := len(p.entriesByPrincipal[reader.PrincipalID])
 	p.mu.Unlock()
 	if v := presenceRead(t, s, reader, presenceID(1)); stillTracked || !v.Complete ||
 		principalKeys != workerContactPrincipalLimit || presenceAttached(s) != workerContactPrincipalLimit {
@@ -1139,8 +1138,8 @@ func TestWorkerPresenceResamplesLifetimeThatEndsBetweenScans(t *testing.T) {
 	entry := &workerContactEntry{lastSeen: now.Add(-workerContactRetention - time.Second), attached: 1}
 	reg := &workerContactRegistration{key: key, entry: entry, lifetime: lifetime, stop: func() bool { return true }}
 	s.workerContact.mu.Lock()
-	s.workerContact.entries[key], s.workerContact.registrations[reg] = entry, struct{}{}
-	s.workerContact.principals[key.principal]++
+	s.workerContact.insert(key, entry)
+	s.workerContact.registrations[reg] = struct{}{}
 	s.workerContact.mu.Unlock()
 	v, err := s.sampleWorkerPresence("project", []string{presenceID(1)})
 	if err != nil || len(v.Items) != 1 || v.Items[0].Attached || v.Items[0].LastSeenAt != nil || lifetime.read < 3 {
@@ -1255,5 +1254,31 @@ func TestWorkerPresencePrincipalRefusalDoesNotSweepGlobalRegistrations(t *testin
 	defer p.mu.Unlock()
 	if _, found := p.registrations[stale]; !found {
 		t.Fatal("principal refusal swept unrelated global registrations")
+	}
+}
+
+func TestWorkerPresenceCanceledPrincipalRefusalDoesNotMarkIncomplete(t *testing.T) {
+	s, scope := workerPresenceFixture(t)
+	scope.WorkerID, scope.clientSession = presenceID(1), strings.Repeat("a", 32)
+	live, stop := context.WithCancel(t.Context())
+	defer stop()
+	for range workerContactPrincipalRegistrationLimit {
+		if s.observeWorkerContact(live, scope) == nil {
+			t.Fatal("failed to fill principal registration capacity")
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Initial and locked admission samples see a live request. The sample
+	// after sweeping the principal observes the cancellation.
+	incoming := &cancelOnSecondPresenceObservation{Context: ctx, cancel: cancel, read: -1}
+	if got := s.observeWorkerContact(incoming, scope); got != nil || ctx.Err() == nil {
+		t.Fatal("the canceled request did not stop before refusal")
+	}
+	if !presenceRead(t, s, scope, presenceID(1)).Complete {
+		t.Fatal("refused canceled request made presence incomplete")
+	}
+	if s.observeWorkerContact(live, scope) != nil || presenceRead(t, s, scope, presenceID(1)).Complete {
+		t.Fatal("live capacity refusal did not mark the visibility gap")
 	}
 }

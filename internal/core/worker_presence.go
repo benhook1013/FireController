@@ -34,7 +34,7 @@ type workerContactState struct {
 	nextExpiry             time.Time
 	since                  time.Time
 	entries                map[workerContactKey]*workerContactEntry
-	principals             map[string]int
+	entriesByPrincipal     map[string]map[workerContactKey]struct{}
 	registrations          map[*workerContactRegistration]struct{}
 	principalRegistrations map[string]map[*workerContactRegistration]struct{}
 	cleanupSlots           chan struct{}
@@ -42,7 +42,7 @@ type workerContactState struct {
 }
 
 func newWorkerContactState(now time.Time) workerContactState {
-	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), principals: make(map[string]int), registrations: make(map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]map[*workerContactRegistration]struct{}), cleanupSlots: make(chan struct{}, workerContactRegistrationLimit)}
+	return workerContactState{since: now, entries: make(map[workerContactKey]*workerContactEntry), entriesByPrincipal: make(map[string]map[workerContactKey]struct{}), registrations: make(map[*workerContactRegistration]struct{}), principalRegistrations: make(map[string]map[*workerContactRegistration]struct{}), cleanupSlots: make(chan struct{}, workerContactRegistrationLimit)}
 }
 
 func validClientSession(value string) bool {
@@ -65,10 +65,21 @@ func contactKey(scope Scope) (workerContactKey, bool) {
 
 func (p *workerContactState) remove(key workerContactKey) {
 	delete(p.entries, key)
-	p.principals[key.principal]--
-	if p.principals[key.principal] == 0 {
-		delete(p.principals, key.principal)
+	keys := p.entriesByPrincipal[key.principal]
+	delete(keys, key)
+	if len(keys) == 0 {
+		delete(p.entriesByPrincipal, key.principal)
 	}
+}
+
+func (p *workerContactState) insert(key workerContactKey, entry *workerContactEntry) {
+	p.entries[key] = entry
+	keys := p.entriesByPrincipal[key.principal]
+	if keys == nil {
+		keys = make(map[workerContactKey]struct{})
+		p.entriesByPrincipal[key.principal] = keys
+	}
+	keys[key] = struct{}{}
 }
 func (p *workerContactState) expire(now time.Time) {
 	if p.nextExpiry.After(now) {
@@ -113,11 +124,15 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 	needsEntry := p.entries[key] == nil
 	principalRegs := p.principalRegistrations[key.principal]
 	if len(principalRegs) >= workerContactPrincipalRegistrationLimit ||
-		needsEntry && p.principals[key.principal] >= workerContactPrincipalLimit {
+		needsEntry && len(p.entriesByPrincipal[key.principal]) >= workerContactPrincipalLimit {
 		sweep(principalRegs)
 	}
 	// Another principal's registrations cannot free this principal's
 	// registration slot. Avoid a global sweep on those refusals.
+	if ctx.Err() != nil {
+		p.mu.Unlock()
+		return nil
+	}
 	if len(principalRegs) >= workerContactPrincipalRegistrationLimit {
 		p.incomplete = true
 		p.mu.Unlock()
@@ -140,15 +155,21 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 	if entry == nil {
 		// An exhausted principal must reclaim one of its own inactive keys;
 		// reclaiming someone else's would not admit the requested observation.
-		if len(p.entries) >= workerContactLimit || p.principals[key.principal] >= workerContactPrincipalLimit {
+		if len(p.entries) >= workerContactLimit || len(p.entriesByPrincipal[key.principal]) >= workerContactPrincipalLimit {
 			var oldest workerContactKey
 			var candidate *workerContactEntry
-			for existing, e := range p.entries {
-				if e.attached != 0 || p.principals[key.principal] >= workerContactPrincipalLimit && existing.principal != key.principal {
-					continue
-				}
-				if candidate == nil || e.lastSeen.Before(candidate.lastSeen) {
+			consider := func(existing workerContactKey, e *workerContactEntry) {
+				if e.attached == 0 && (candidate == nil || e.lastSeen.Before(candidate.lastSeen)) {
 					oldest, candidate = existing, e
+				}
+			}
+			if keys := p.entriesByPrincipal[key.principal]; len(keys) >= workerContactPrincipalLimit {
+				for existing := range keys {
+					consider(existing, p.entries[existing])
+				}
+			} else {
+				for existing, e := range p.entries {
+					consider(existing, e)
 				}
 			}
 			if candidate == nil {
@@ -174,8 +195,7 @@ func (s *Store) observeWorkerContact(ctx context.Context, scope Scope) *workerCo
 			p.remove(oldest)
 		}
 		entry = &workerContactEntry{}
-		p.entries[key] = entry
-		p.principals[key.principal]++
+		p.insert(key, entry)
 	}
 	entry.lastSeen = now
 	entry.attached++
@@ -278,7 +298,7 @@ func (s *Store) closeWorkerContact() {
 	clear(p.registrations)
 	clear(p.principalRegistrations)
 	clear(p.entries)
-	clear(p.principals)
+	clear(p.entriesByPrincipal)
 }
 
 type WorkerPresenceItem struct {

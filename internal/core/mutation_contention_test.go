@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -348,17 +347,16 @@ func TestMutationAdmissionDeadlineWinsBeforeTimerCallback(t *testing.T) {
 // cancellation. A sufficiently short parent deadline is inherited by Mutate.
 type unsignaledApplyDeadline struct {
 	context.Context
-	expires atomic.Pointer[time.Time]
+	expires time.Time
 }
 
-func (ctx *unsignaledApplyDeadline) Deadline() (time.Time, bool) { return *ctx.expires.Load(), true }
+func (ctx unsignaledApplyDeadline) Deadline() (time.Time, bool) { return ctx.expires, true }
 
 func TestMutationApplyDeadlineWinsBeforeTimerCallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, scope, _ := streamFixture(t)
-		parent := &unsignaledApplyDeadline{Context: t.Context()}
-		initial := time.Now().Add(writeTimeout / 2)
-		parent.expires.Store(&initial)
+		deadline := time.Now().Add(writeTimeout / 2)
+		parent := unsignaledApplyDeadline{Context: t.Context(), expires: deadline}
 		mutation := Mutation{Operation: "bounded.apply", Target: "probe", Key: "deadline-pending-publication"}
 		apply := func(ctx context.Context, tx *sql.Tx) (any, error) {
 			_, err := tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('unpublished-apply','saved')`)
@@ -369,10 +367,9 @@ func TestMutationApplyDeadlineWinsBeforeTimerCallback(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			deadline := time.Now().Add(-time.Nanosecond)
-			parent.expires.Store(&deadline)
 			inherited, _ := ctx.Deadline()
-			if ctx.Err() != nil || !inherited.Equal(deadline) {
+			time.Sleep(time.Until(deadline) + time.Nanosecond)
+			if ctx.Err() != nil || !inherited.Equal(deadline) || !time.Now().After(deadline) {
 				t.Fatal("fixture did not expose an expired but uncanceled transaction")
 			}
 			return value, nil
