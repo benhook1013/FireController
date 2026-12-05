@@ -51,7 +51,7 @@ func newAPIFixtureWithSchema(t *testing.T, install func(context.Context, *core.S
 		t.Fatal(err)
 	}
 	f := &apiFixture{store: store, admin: strings.TrimSpace(string(data)), readToken: "reviews-read-test-token-000000000000"}
-	if _, err := store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('project-review-test','Review test',701,'owner/reviews')`); err != nil {
+	if _, err := store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('project-review-test','Review test',701,'owner/reviews'); INSERT INTO project_handles VALUES('project-review-test','project-review-test')`); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte(f.readToken))

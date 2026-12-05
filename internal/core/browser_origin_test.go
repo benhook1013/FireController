@@ -1,6 +1,7 @@
 package core
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
 )
@@ -57,6 +58,9 @@ func TestBrowserSessionMutationAllowlistDoesNotGrowWithOtherHandlers(t *testing.
 	}{
 		{"POST", "messages", true}, {"POST", "messages/msg_123/seen", true}, {"POST", "messages/msg_123/ack", true}, {"PUT", "presentation", true},
 		{"POST", "jobs", false}, {"PUT", "jobs/job_123", false}, {"POST", "workers", false},
+		{"POST", "workers/worker_123/retire", true}, {"POST", "workers/retained%20worker/retire", true},
+		{"POST", "workers/worker_123/rename", true}, {"POST", "workers/retained%20worker/rename", false},
+		{"POST", "workers/team/worker/retire", false}, {"POST", "workers/retained%20worker/retirement", false},
 		{"POST", "credentials", false}, {"POST", "publication", false}, {"POST", "review-source/refresh", false},
 		{"POST", "messages/msg_123/delete", false}, {"DELETE", "messages/msg_123", false},
 		{"POST", "messages/msg_123/ack/extra", false}, {"PUT", "presentation/history", false},
@@ -66,5 +70,59 @@ func TestBrowserSessionMutationAllowlistDoesNotGrowWithOtherHandlers(t *testing.
 		if browserMutationAllowed(r, "project") != test.allowed || browserMutationAllowed(r, "other") {
 			t.Fatalf("unexpected cookie route admission: %s %s", test.method, test.tail)
 		}
+	}
+}
+
+func TestQueueSortingBrowserRouteIsNarrow(t *testing.T) {
+	for _, tc := range []struct {
+		method, path string
+		allowed      bool
+	}{
+		{http.MethodPost, "reviews/queue-sorting", true},
+		{http.MethodPost, "reviews/queue-priority", true},
+		{http.MethodPost, "reviews/queue-sorting/history", false},
+		{http.MethodPut, "reviews/queue-priority", false},
+		{http.MethodPost, "reviews/execution/configuration", false},
+	} {
+		r := httptest.NewRequest(tc.method, "http://localhost/api/v1/projects/project/"+tc.path, nil)
+		if got := browserMutationAllowed(r, "project"); got != tc.allowed {
+			t.Fatal(tc.method, tc.path, got)
+		}
+	}
+}
+
+func TestQueueSortingBrowserRoutesHonorWriteScope(t *testing.T) {
+	s, _, _ := streamFixture(t)
+	writableID, writable := browserCoreWritableSession(t, s)
+	readOnlyID, readOnly := browserCoreSession(t, s)
+	for _, path := range []string{"reviews/queue-sorting", "reviews/queue-priority"} {
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, project, origin, id string
+				cookie                    *http.Cookie
+			}{
+				{"same-origin writable", "project", "http://localhost", writableID, writable},
+				{"read-only", "project", "http://localhost", readOnlyID, readOnly},
+				{"different project", "other", "http://localhost", writableID, writable},
+				{"missing origin", "project", "", writableID, writable},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					r := browserCoreWriteRequest(s, tc.id, tc.cookie)
+					r.URL.Path = "/api/v1/projects/" + tc.project + "/" + path
+					r.SetPathValue("project_id", tc.project)
+					if tc.origin == "" {
+						r.Header.Del("Origin")
+					}
+					_, err := s.Scope(r, "write")
+					if tc.name == "same-origin writable" {
+						if err != nil {
+							t.Fatalf("authorized scope was refused: %v", err)
+						}
+					} else if err == nil {
+						t.Fatal("disallowed write scope was admitted")
+					}
+				})
+			}
+		})
 	}
 }

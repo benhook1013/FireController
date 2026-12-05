@@ -6,10 +6,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +74,102 @@ func activationOpen(t *testing.T, dir string) *core.Store {
 	}
 	t.Cleanup(func() { s.Close() })
 	return s
+}
+
+type providerCommitCancellation struct {
+	context.Context
+	cancel              context.CancelFunc
+	cancelAfterDecision bool
+	reached             bool
+}
+
+func (c *providerCommitCancellation) Err() error {
+	err := c.Context.Err()
+	pc, _, _, ok := runtime.Caller(1)
+	if ok && strings.HasSuffix(runtime.FuncForPC(pc).Name(), ".(*providerResumptionCommitGuard).authorize") {
+		c.reached = true
+		c.cancel()
+		if !c.cancelAfterDecision {
+			return c.Context.Err()
+		}
+	}
+	return err
+}
+
+func TestProviderResumptionCancellationAtSQLiteCommitDecision(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		name := "before-decision"
+		if after {
+			name = "after-decision"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, in, _ := resumptionFixture(t)
+			before := activationRows(t, f.dir)
+			base, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := &providerCommitCancellation{Context: base, cancel: cancel, cancelAfterDecision: after}
+			out, err := ResumeProviders(ctx, f.dir, in)
+			if !ctx.reached || !errors.Is(base.Err(), context.Canceled) {
+				t.Fatal("cancellation did not reach the SQLite commit decision")
+			}
+			if after {
+				if err != nil || out.ProvidersHeld || out.ReleasedAt == "" || out.Counts.Attempts != 1 {
+					t.Fatal("a successful commit was reported as interrupted", out, err)
+				}
+				replayed, err := ResumeProviders(t.Context(), f.dir, in)
+				if err != nil || replayed != out {
+					t.Fatal("late cancellation lost the committed release receipt", replayed, err)
+				}
+				return
+			}
+			var failure *core.Error
+			if !errors.As(err, &failure) || failure.Code != "restore_reconciliation_interrupted" || failure.Status != 503 || out != (ProviderResumptionSummary{}) {
+				t.Fatal("a vetoed commit did not return the retryable interruption", out, err)
+			}
+			if !reflect.DeepEqual(before, activationRows(t, f.dir)) {
+				t.Fatal("a vetoed commit changed provider hold or other retained rows")
+			}
+			retried, err := ResumeProviders(t.Context(), f.dir, in)
+			if err != nil || retried.ProvidersHeld || retried.ReleasedAt == "" || retried.Counts.Attempts != 1 {
+				t.Fatal("immediate exact retry did not reconcile unchanged work", retried, err)
+			}
+		})
+	}
+}
+
+func TestActivationPreservesGrantsWithEquivalentPredecessorFormatting(t *testing.T) {
+	source := newRestoreFixture(t)
+	bundle := restoreBundle(t, source)
+	mutateBundleSQL(t, bundle.Path, `DELETE FROM metadata WHERE key='schema:project_management';
+		ALTER TABLE grants DROP COLUMN can_manage;
+		PRAGMA writable_schema=ON;
+		UPDATE sqlite_schema SET sql=replace(sql,'grants(','grants (') WHERE name='grants';
+		PRAGMA writable_schema=OFF`)
+	dir := filepath.Join(t.TempDir(), "inactive")
+	restored, err := Restore(t.Context(), bundle.Path, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(t.TempDir(), "admin.token")
+	if err = os.WriteFile(tokenFile, []byte("synthetic-fresh-activation-token-9876543210\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := activationRows(t, dir)["grants"]
+	summary, err := Activate(t.Context(), dir, ActivationRequest{
+		ExpectedInstanceID: restored.InstanceID, FencedPredecessorID: restored.SourceInstanceID, AdminTokenFile: tokenFile,
+	})
+	if err != nil || !summary.ProvidersHeld {
+		t.Fatal("compatible local activation did not retain the provider hold", summary, err)
+	}
+	after := activationRows(t, dir)["grants"]
+	if len(before) == 0 || len(before) != len(after) {
+		t.Fatal("predecessor grant rows were not retained")
+	}
+	for i, row := range after {
+		if len(row) != 5 || !reflect.DeepEqual(row[:4], before[i]) || row[4] != int64(0) {
+			t.Fatal("predecessor grant changed or gained management permission")
+		}
+	}
 }
 
 func TestActivationPreservesHistoryRotatesAccessAndReplaysReadOnly(t *testing.T) {
@@ -216,7 +314,7 @@ func TestActivationRefusalsDoNotMutateRestore(t *testing.T) {
 			case "unrevoked predecessor":
 				activationExec(t, f.dir, `UPDATE credentials SET revoked=0 WHERE is_admin=1`)
 			case "newer schema":
-				activationExec(t, f.dir, `PRAGMA user_version=3`)
+				activationExec(t, f.dir, `PRAGMA user_version=99`)
 			case "canceled":
 				c, cancel := context.WithCancel(ctx)
 				cancel()
@@ -339,8 +437,12 @@ func TestActivationMigratesV1ReceiptOriginsWithoutRewritingHistory(t *testing.T)
 		t.Fatal("v1 receipts lost")
 	}
 	for i, row := range after["receipts"] {
-		if row[0] != source.store.InstanceID() || !reflect.DeepEqual(row[1:], before["receipts"][i]) {
+		if len(row) != len(before["receipts"][i])+2 || row[0] != source.store.InstanceID() ||
+			!reflect.DeepEqual(row[1:len(row)-1], before["receipts"][i]) {
 			t.Fatal("v1 predecessor receipts relabeled or rewritten")
+		}
+		if _, err := time.Parse(time.RFC3339Nano, row[len(row)-1].(string)); err != nil {
+			t.Fatalf("v1 predecessor receipt missing migration timestamp: %v", err)
 		}
 	}
 }

@@ -3,6 +3,7 @@ package backup
 import (
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -23,7 +24,11 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 	if err := f.store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", filepath.Join(f.dir, "firecontroller.sqlite"))
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(f.dir, "firecontroller.sqlite")), RawQuery: "mode=rw"}
+	if !strings.HasPrefix(u.Path, "/") {
+		u.Path = "/" + u.Path
+	}
+	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +62,13 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = tx.Exec(`DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
+		// Base v1/v2 did not have connector bindings. Validate the synthetic
+		// fixture has no such retained rows before removing the later table.
+		var bindings int
+		if err = tx.QueryRow(`SELECT count(*) FROM connector_credentials`).Scan(&bindings); err != nil || bindings != 0 {
+			t.Fatal("legacy receipt fixture unexpectedly contains connector bindings", err)
+		}
+		if _, err = tx.Exec(`DROP TABLE connector_credentials; DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
 			t.Fatal(err)
 		}
 		if err = tx.Commit(); err != nil {
@@ -65,6 +76,39 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 		}
 	}
 	return f, db
+}
+
+func TestReceiptOriginUpgradedV2StoreCreatesInspectableBackup(t *testing.T) {
+	f, db := receiptOriginSource(t, 2)
+	legacy := restoreRows(t, db, `SELECT * FROM receipts ORDER BY rowid`)
+	if len(legacy) == 0 {
+		t.Fatal("v2 source has no retained receipt")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := core.Open(t.Context(), f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	var version int
+	if err := upgraded.DB().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 6 {
+		t.Fatalf("expected base v6, got %d: %v", version, err)
+	}
+	if err := ValidateSource(t.Context(), f.dir); err != nil {
+		t.Fatalf("upgraded backup source rejected: %v", err)
+	}
+	bundle, err := Create(t.Context(), upgraded, f.dir, filepath.Join(t.TempDir(), "bundles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatalf("backup from upgraded store cannot be inspected: %v", err)
+	}
+	if got := restoreRows(t, upgraded.DB(), `SELECT instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json FROM receipts ORDER BY rowid`); !reflect.DeepEqual(got, legacy) {
+		t.Fatal("migrating and backing up lost retained receipt history")
+	}
 }
 
 func TestReceiptOriginBackupVersionsInspectRestoreWithoutRelabeling(t *testing.T) {
@@ -147,6 +191,87 @@ func TestReceiptOriginBackupVersionsInspectRestoreWithoutRelabeling(t *testing.T
 				t.Fatal("restore changed source or original bundle")
 			}
 		})
+	}
+}
+
+func TestProjectHandleBackupPreservesOpaquePredecessorIdentity(t *testing.T) {
+	ctx := t.Context()
+	f, db := receiptOriginSource(t, 2)
+	const projectID = "retained/project name"
+	if core.ValidRetainedProjectID(projectID) {
+		t.Fatal("fixture must differ from accepted browser session identifiers")
+	}
+	if _, err := db.ExecContext(ctx, `DROP TABLE project_handles;
+		DELETE FROM metadata WHERE key='schema:project_handles';
+		INSERT INTO projects VALUES(?,'Retained Opaque',992,'synthetic/opaque');
+		INSERT INTO workers VALUES(?,'retained-worker','Retained Worker')`, projectID, projectID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertIdentity := func(db *sql.DB) {
+		t.Helper()
+		var owner, workerProject string
+		if err := db.QueryRowContext(ctx, `SELECT p.id,w.project_id FROM projects p
+			JOIN workers w ON w.project_id=p.id WHERE w.id='retained-worker'`).Scan(&owner, &workerProject); err != nil ||
+			owner != projectID || workerProject != projectID {
+			t.Fatalf("retained project identity or worker ownership changed: %q %q %v", owner, workerProject, err)
+		}
+	}
+	destination := filepath.Join(t.TempDir(), "bundles")
+	predecessor, err := CreateFromDirectory(ctx, f.dir, destination)
+	if err != nil {
+		t.Fatal("compatible predecessor source could not be backed up", err)
+	}
+	predecessorBefore := restoreTree(t, predecessor.Path)
+	inactive := filepath.Join(t.TempDir(), "restored-v2")
+	if restored, err := Restore(ctx, predecessor.Path, inactive); err != nil || restored.State != "inactive" {
+		t.Fatal("predecessor bundle could not be restored inactively", err)
+	}
+	copyDB, err := openSnapshot(ctx, filepath.Join(inactive, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer copyDB.Close()
+	assertIdentity(copyDB)
+	var version, handleObjects int
+	if err = copyDB.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 2 {
+		t.Fatalf("restore relabeled the predecessor schema: %d %v", version, err)
+	}
+	if err = copyDB.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema WHERE name='project_handles'`).Scan(&handleObjects); err != nil || handleObjects != 0 {
+		t.Fatalf("restore silently assigned project handles: %d %v", handleObjects, err)
+	}
+	if !reflect.DeepEqual(predecessorBefore, restoreTree(t, predecessor.Path)) {
+		t.Fatal("restore changed the immutable predecessor bundle")
+	}
+
+	upgraded, err := core.Open(ctx, f.dir)
+	if err != nil {
+		t.Fatal("compatible predecessor did not backfill handles", err)
+	}
+	defer upgraded.Close()
+	assertIdentity(upgraded.DB())
+	if handle, err := upgraded.ProjectHandle(ctx, projectID); err != nil || handle != "retained-opaque" {
+		t.Fatalf("retained project did not receive its stable canonical handle: %q %v", handle, err)
+	}
+	current, err := Create(ctx, upgraded, f.dir, destination)
+	if err != nil {
+		t.Fatal("backup rejected opaque retained identity after backfill", err)
+	}
+	inactive = filepath.Join(t.TempDir(), "restored-current")
+	if restored, err := Restore(ctx, current.Path, inactive); err != nil || restored.State != "inactive" {
+		t.Fatal("current bundle could not be restored inactively", err)
+	}
+	currentDB, err := openSnapshot(ctx, filepath.Join(inactive, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer currentDB.Close()
+	assertIdentity(currentDB)
+	var handle string
+	if err = currentDB.QueryRowContext(ctx, `SELECT handle FROM project_handles WHERE project_id=?`, projectID).Scan(&handle); err != nil || handle != "retained-opaque" {
+		t.Fatalf("current restore changed the exact identity handle: %q %v", handle, err)
 	}
 }
 

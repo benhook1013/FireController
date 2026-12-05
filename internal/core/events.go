@@ -9,6 +9,16 @@ import (
 )
 
 const messageFeed = "events:incoming-messages:"
+const inboxResyncEvent = "inbox.resync"
+
+// AppendInboxResync invalidates pre-import cursors without representing
+// retained historical inbox items as live sends. The marker is never sent as
+// an event; it reuses the selected worker's existing snapshot recovery.
+func AppendInboxResync(ctx context.Context, tx *sql.Tx, scope Scope, recipient string, importRevision int64) error {
+	return AppendEvent(ctx, tx, scope, inboxResyncEvent, recipient, importRevision, struct {
+		Recipient string `json:"recipient_worker_id"`
+	}{recipient})
+}
 
 // MessageEventCursor is taken in the caller's already-authorized snapshot.
 // It covers all project changes, including gaps filtered from this worker feed.
@@ -43,7 +53,7 @@ type EventPage struct {
 
 // readMessageEvents rechecks current authorization in the same read transaction
 // as both the retained events and the returned watermark.
-func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64, limit int) (EventPage, error) {
+func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64, limit int, includeAssignments bool) (EventPage, error) {
 	page := EventPage{Items: make([]Event, 0, limit)}
 	err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
 		var head int64
@@ -63,7 +73,15 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 		if expired {
 			return Fail("resync_required", "The event replay window expired; obtain a new scoped snapshot.", 409)
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT sequence,project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE project_id=? AND sequence>? AND event_type IN ('message.sent','message.seen','message.acknowledged') AND json_extract(payload_json,'$.recipient_worker_id')=? ORDER BY sequence LIMIT ?`, scope.ProjectID, after, scope.WorkerID, limit+1)
+		kinds := "'message.sent','message.seen','message.acknowledged','" + inboxResyncEvent + "'"
+		if includeAssignments {
+			kinds += ",'job.assigned','job.unassigned'"
+		}
+		query := `SELECT sequence,project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE project_id=? AND sequence>? AND event_type IN (` + kinds + `) AND json_extract(payload_json,'$.recipient_worker_id')=?`
+		if !IncludesControllerInbox(ctx) {
+			query += ` AND json_extract(payload_json,'$.origin_kind') IS NULL`
+		}
+		rows, err := tx.QueryContext(ctx, query+` ORDER BY sequence LIMIT ?`, scope.ProjectID, after, scope.WorkerID, limit+1)
 		if err != nil {
 			return err
 		}
@@ -74,7 +92,16 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 			if err := rows.Scan(&event.Sequence, &event.ProjectID, &event.Type, &event.ResourceID, &event.Revision, &event.ActorID, &payload, &event.CreatedAt); err != nil {
 				return err
 			}
-			event.Payload, err = messageFeedPayload(event.Type, payload)
+			if event.Type == inboxResyncEvent {
+				if len(page.Items) == limit {
+					// The extra row is a pagination probe; do not cross it.
+					page.HasMore = true
+					break
+				}
+				page = EventPage{}
+				return Fail("resync_required", "Pending inbox history was imported; obtain a new scoped snapshot.", 409)
+			}
+			event.Payload, err = messageFeedPayload(event.Type, payload, IncludesControllerInbox(ctx))
 			if err != nil {
 				return err
 			}
@@ -83,7 +110,7 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		page.HasMore = len(page.Items) > limit
+		page.HasMore = page.HasMore || len(page.Items) > limit
 		if page.HasMore {
 			page.Items = page.Items[:limit]
 			head = page.Items[len(page.Items)-1].Sequence
@@ -94,16 +121,33 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 	return page, err
 }
 
-// Preserve the existing feed bytes and bounds unless the new peer-ACK audit
-// field needs attenuation. The true actor remains in durable event storage.
-func messageFeedPayload(kind, payload string) (json.RawMessage, error) {
+// The incoming feed exposes delivery metadata, never extra durable audit facts.
+func messageFeedPayload(kind, payload string, controller ...bool) (json.RawMessage, error) {
 	var retained map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(payload), &retained); err != nil {
 		return nil, err
 	}
-	if _, ok := retained["actor_worker_id"]; !ok {
-		return json.RawMessage(payload), nil
+	if raw, present := retained["origin_kind"]; present {
+		var origin string
+		if len(controller) == 0 || !controller[0] || json.Unmarshal(raw, &origin) != nil || origin != "controller" {
+			return nil, Fail("storage_unavailable", "Stored message origin is unavailable.", 500)
+		}
 	}
-	delete(retained, "actor_worker_id")
-	return json.Marshal(retained)
+	fields := []string{"recipient_worker_id"}
+	if len(controller) > 0 && controller[0] {
+		fields = append(fields, "origin_kind")
+	}
+	if kind == "message.sent" || kind == "message.seen" || kind == "message.acknowledged" {
+		fields = append(fields, "conversation_id")
+	}
+	if kind == "message.sent" || kind == "job.assigned" || kind == "job.unassigned" {
+		fields = append(fields, "sender_worker_id")
+	}
+	public := make(map[string]json.RawMessage, len(fields))
+	for _, field := range fields {
+		if value, ok := retained[field]; ok {
+			public[field] = value
+		}
+	}
+	return json.Marshal(public)
 }

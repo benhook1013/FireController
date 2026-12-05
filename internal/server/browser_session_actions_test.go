@@ -63,6 +63,69 @@ func serveBrowserAction(f *fixture, r *http.Request) *httptest.ResponseRecorder 
 	return w
 }
 
+func TestBrowserSessionExplicitLoginCapabilitiesAndNoEffects(t *testing.T) {
+	f := browserActionsFixture(t)
+	project := f.project(t, "owner/one")
+	reader, writer := "synthetic-auto-browser-read-token-1234567", "synthetic-auto-browser-write-token-1234567"
+	f.grant(t, project, reader, false)
+	f.grant(t, project, writer, true)
+	sender, recipient := f.worker(t, project, "Sender"), f.worker(t, project, "Recipient")
+	before := map[string]int{}
+	for _, table := range []string{"projects", "workers", "credentials", "grants", "receipts", "events", "inbox_messages", "project_presentations", "project_presentation_history"} {
+		before[table] = count(t, f.store, table)
+	}
+	providers := f.calls.Load()
+	for index, test := range []struct {
+		name, token                                  string
+		approval, writes, settings, explicitReadOnly bool
+	}{{"reader write request refused", reader, true, false, false, false}, {"reader", reader, false, false, false, false}, {"writer", writer, true, true, false, false}, {"administrator", f.admin, true, true, true, false}, {"writer without approval", writer, false, false, false, false}, {"writer explicitly read-only", writer, false, false, false, true}} {
+		t.Run(test.name, func(t *testing.T) {
+			id := strings.Repeat(string(rune('a'+index)), 32)
+			path := "/api/v1/projects/" + project + "/browser-session"
+			body := `{"session_id":"` + id + `"}`
+			if test.approval {
+				body = `{"session_id":"` + id + `","allow_writes":true}`
+			} else if test.explicitReadOnly {
+				body = `{"session_id":"` + id + `","allow_writes":false}`
+			}
+			w := browserRequest(f, "POST", path, test.token, "", body, "localhost")
+			if test.token == reader && test.approval {
+				require(t, w, http.StatusForbidden)
+				if len(w.Result().Cookies()) != 0 {
+					t.Fatal("refused write approval emitted a cookie")
+				}
+				return
+			}
+			value := require(t, w, 200)
+			if len(value) != 6 || value["allow_writes"] != test.writes || value["can_edit_presentation"] != test.settings {
+				t.Fatalf("credential capabilities did not respect explicit approval: %#v", value)
+			}
+			cookies := w.Result().Cookies()
+			if len(cookies) != 1 {
+				t.Fatal("login did not return exactly one selected cookie")
+			}
+			current := require(t, browserRequest(f, "GET", path, "", id, "", "localhost", cookies[0]), 200)
+			if current["allow_writes"] != test.writes || current["can_edit_presentation"] != test.settings {
+				t.Fatal("current session changed initial credential capabilities")
+			}
+			if test.token == writer && !test.approval {
+				// A live write grant does not replace the browser's explicit consent.
+				message := `{"recipient_worker_id":"` + recipient + `","body":"Synthetic unapproved message"}`
+				r := browserActionRequest(f, "POST", "/api/v1/projects/"+project+"/messages", id, cookies[0], sender, core.NewID("key"), message)
+				require(t, serveBrowserAction(f, r), http.StatusForbidden)
+			}
+		})
+	}
+	for table, expected := range before {
+		if count(t, f.store, table) != expected {
+			t.Fatalf("login wrote domain state in %s", table)
+		}
+	}
+	if f.calls.Load() != providers {
+		t.Fatal("login contacted provider")
+	}
+}
+
 func TestBrowserSessionActionsSendReplyHandlingAndExactRetry(t *testing.T) {
 	f := browserActionsFixture(t)
 	p := f.project(t, "owner/one")
@@ -77,12 +140,25 @@ func TestBrowserSessionActionsSendReplyHandlingAndExactRetry(t *testing.T) {
 	body := `{"recipient_worker_id":"` + b + `","body":"Synthetic browser message"}`
 	key := "browser-message-key"
 	calls := f.calls.Load()
-	w := serveBrowserAction(f, browserActionRequest(f, "POST", base+"/messages", id, cookie, a, key, body))
+	// A stable project handle accepted by the browser route must bind the
+	// same project and idempotency namespace as the canonical ID.
+	var handle string
+	if err := f.store.DB().QueryRow(`SELECT handle FROM project_handles WHERE project_id=?`, p).Scan(&handle); err != nil || handle == "" || handle == p {
+		t.Fatalf("project fixture lacks a distinct canonical handle: %q, %v", handle, err)
+	}
+	handlePath := "/api/v1/projects/" + handle + "/messages"
+
+	w := serveBrowserAction(f, browserActionRequest(f, "POST", handlePath, id, cookie, a, key, body))
 	sent := require(t, w, 201)
 	msg, conv := sent["id"].(string), sent["conversation_id"].(string)
 	if sent["outcome"] != "sent" {
 		t.Fatal("send receipt mismatch")
 	}
+	var project string
+	if err := f.store.DB().QueryRow(`SELECT project_id FROM inbox_messages WHERE id=?`, msg).Scan(&project); err != nil || project != p {
+		t.Fatalf("handle send was not stored for the canonical project: %q, %v", project, err)
+	}
+
 	beforeEvents, beforeReceipts := count(t, f.store, "events"), count(t, f.store, "receipts")
 	retried := serveBrowserAction(f, browserActionRequest(f, "POST", base+"/messages", id, cookie, a, key, body))
 	require(t, retried, 201)
@@ -194,7 +270,9 @@ func TestBrowserSessionActionsCSRFRouteAllowlistAndReadPreservation(t *testing.T
 	if count(t, f.store, "receipts") != before || count(t, f.store, "inbox_messages") != 0 {
 		t.Fatal("forbidden action committed state")
 	}
-	readonly := browserLogin(t, f, p, f.admin, strings.Repeat("c", 32), "localhost")
+	readToken := "synthetic-browser-actions-read-token-1234567"
+	f.grant(t, p, readToken, false)
+	readonly := browserLogin(t, f, p, readToken, strings.Repeat("c", 32), "localhost")
 	require(t, serveBrowserAction(f, browserActionRequest(f, "POST", base+"/messages", strings.Repeat("c", 32), readonly, a, "readonly-action", body)), 403)
 }
 
@@ -276,9 +354,9 @@ func TestBrowserSessionActionsStrictCreationAndReadOnlyCredential(t *testing.T) 
 		require(t, browserRequest(f, "POST", "/api/v1/projects/"+p+"/browser-session", f.admin, "", `{"session_id":"`+id+`","allow_writes":false`+extra+`}`, "localhost"), 400)
 	}
 	w := browserRequest(f, "POST", "/api/v1/projects/"+p+"/browser-session", token, "", `{"session_id":"`+id+`","allow_writes":true}`, "localhost")
-	require(t, w, 403)
+	require(t, w, http.StatusForbidden)
 	if len(w.Result().Cookies()) != 0 {
-		t.Fatal("denied write connection installed cookie")
+		t.Fatal("refused write approval emitted a cookie")
 	}
 	cookie := browserLogin(t, f, p, token, id, "localhost")
 	current := require(t, browserRequest(f, "GET", "/api/v1/projects/"+p+"/browser-session", "", id, "", "localhost", cookie), 200)

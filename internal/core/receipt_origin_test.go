@@ -55,6 +55,9 @@ func receiptCode(t *testing.T, err error, code string) {
 func receiptLegacyFixture(t *testing.T) (string, *Store, Scope, Mutation) {
 	t.Helper()
 	s, scope, _ := streamFixture(t)
+	if _, err := s.DB().Exec(`INSERT INTO project_handles VALUES('project','project')`); err != nil {
+		t.Fatal(err)
+	}
 	mutation := Mutation{Operation: "origin.probe", Target: "resource", Key: "origin-key", Request: map[string]string{"value": "original"}}
 	for _, key := range []string{mutation.Key, "second-key"} {
 		m := mutation
@@ -82,7 +85,7 @@ func receiptLegacyFixture(t *testing.T) (string, *Store, Scope, Mutation) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`ALTER TABLE receipts RENAME TO receipts_new`, receiptV1DDL, `INSERT INTO receipts SELECT principal_id,project_id,operation,target,key,fingerprint,response_json FROM receipts_new`, `DROP TABLE receipts_new`, `PRAGMA user_version=1`} {
+	for _, q := range []string{`ALTER TABLE receipts RENAME TO receipts_new`, receiptV1DDL, `INSERT INTO receipts SELECT principal_id,project_id,operation,target,key,fingerprint,response_json FROM receipts_new`, `DROP TABLE receipts_new`, `DROP TABLE connector_credentials`, `PRAGMA user_version=1`} {
 		if _, err = tx.ExecContext(t.Context(), q); err != nil {
 			t.Fatal(err)
 		}
@@ -136,7 +139,9 @@ func TestReceiptOriginMigratesV1BytesAndInactiveProvenance(t *testing.T) {
 			if err := old.Close(); err != nil {
 				t.Fatal(err)
 			}
+			started := time.Now()
 			s, err := Open(t.Context(), dir)
+			finished := time.Now()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -150,8 +155,16 @@ func TestReceiptOriginMigratesV1BytesAndInactiveProvenance(t *testing.T) {
 			if got := receiptRows(t, s.DB(), `SELECT DISTINCT instance_id FROM receipts`); !reflect.DeepEqual(got, [][]string{{origin}}) {
 				t.Fatal("predecessor receipts relabeled", got)
 			}
-			if got := receiptRows(t, s.DB(), `PRAGMA user_version`); !reflect.DeepEqual(got, [][]string{{"2"}}) {
+			if got := receiptRows(t, s.DB(), `PRAGMA user_version`); !reflect.DeepEqual(got, [][]string{{"6"}}) {
 				t.Fatal("base version not advanced")
+			}
+			stamps := receiptRows(t, s.DB(), `SELECT DISTINCT created_at FROM receipts`)
+			if len(stamps) != 1 {
+				t.Fatalf("existing v1 receipt timestamps not backfilled once: %v", stamps)
+			}
+			at, err := time.Parse(time.RFC3339Nano, stamps[0][0])
+			if err != nil || ReceiptTimestamp(at) != stamps[0][0] || at.Before(started) || at.After(finished) {
+				t.Fatalf("migration timestamp %q outside [%v, %v] or noncanonical: %v", stamps[0][0], started, finished, err)
 			}
 			for i, q := range queries {
 				if !reflect.DeepEqual(receiptRows(t, s.DB(), q), unchanged[i]) {
@@ -167,7 +180,7 @@ func TestReceiptOriginMigratesV1BytesAndInactiveProvenance(t *testing.T) {
 				_, _, err := s.Replay(t.Context(), scope, mutation)
 				receiptCode(t, err, "unauthorized") // No credential is revived by migration.
 			}
-			// Reopening v2 never relabels rows, even with retained restore metadata.
+			// Reopening the current schema never relabels rows, even with retained restore metadata.
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -263,7 +276,7 @@ func TestReceiptOriginInvalidRestoreAndSQLFailureRollBack(t *testing.T) {
 		"malformed global key":  `UPDATE metadata SET value='bad' WHERE key='signing_key'`,
 		"missing global key":    `DELETE FROM metadata WHERE key='signing_key'`,
 		"copy SQL failure":      `ALTER TABLE receipts RENAME COLUMN response_json TO broken_response`,
-		"newer schema":          `PRAGMA user_version=3`,
+		"newer schema":          `PRAGMA user_version=7`,
 	}
 	for name, change := range changes {
 		t.Run(name, func(t *testing.T) {
@@ -303,11 +316,109 @@ func TestReceiptOriginInvalidRestoreAndSQLFailureRollBack(t *testing.T) {
 			}
 			version := "1"
 			if name == "newer schema" {
-				version = "3"
+				version = "7"
 			}
 			if got := receiptRows(t, db, `PRAGMA user_version`); !reflect.DeepEqual(got, [][]string{{version}}) {
 				t.Fatal("failed migration advanced base version")
 			}
 		})
+	}
+}
+
+func TestNegativeBaseSchemaVersionLeavesPredecessorUnchanged(t *testing.T) {
+	dir, old, _, _ := receiptLegacyFixture(t)
+	queries := []string{`SELECT sql FROM sqlite_schema WHERE type='table' AND name='receipts'`, `SELECT * FROM receipts ORDER BY key`, `PRAGMA user_version`}
+	if _, err := old.DB().Exec(`PRAGMA user_version=-1`); err != nil {
+		t.Fatal(err)
+	}
+	want := make([][][]string, len(queries))
+	for i, query := range queries {
+		want[i] = receiptRows(t, old.DB(), query)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := Open(t.Context(), dir)
+	if err == nil {
+		opened.Close()
+		t.Fatal("opened predecessor with an invalid version")
+	}
+	receiptCode(t, err, "schema_unsupported")
+	db, err := sql.Open("sqlite", filepath.Join(dir, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for i, query := range queries {
+		if got := receiptRows(t, db, query); !reflect.DeepEqual(got, want[i]) {
+			t.Fatalf("rejected version changed predecessor state through %s: %v", query, got)
+		}
+	}
+}
+
+func TestReceiptTimestampMigrationAndReplay(t *testing.T) {
+	s, scope, _ := streamFixture(t)
+	if _, err := s.DB().Exec(`INSERT INTO project_handles VALUES('project','project')`); err != nil {
+		t.Fatal(err)
+	}
+	var seq int
+	var name, path string
+	if err := s.DB().QueryRow(`PRAGMA database_list`).Scan(&seq, &name, &path); err != nil {
+		t.Fatal(err)
+	}
+	m := Mutation{Operation: "receipt.timestamp", Target: "target", Key: "same-key"}
+	calls := 0
+	apply := func(context.Context, *sql.Tx) (any, error) {
+		calls++
+		return map[string]string{"value": "exact bytes"}, nil
+	}
+	start := time.Now()
+	original, err := s.Mutate(t.Context(), scope, m, apply)
+	mutationFinish := time.Now()
+	if err != nil {
+		t.Fatal(err)
+	}
+	readTimestamp := func(store *Store) string {
+		t.Helper()
+		var stamp string
+		if err := store.DB().QueryRow(`SELECT created_at FROM receipts WHERE key=?`, m.Key).Scan(&stamp); err != nil {
+			t.Fatal(err)
+		}
+		return stamp
+	}
+	stamp := readTimestamp(s)
+	at, parseErr := time.Parse(time.RFC3339Nano, stamp)
+	if parseErr != nil || stamp != ReceiptTimestamp(at) || at.Before(start) || at.After(mutationFinish) {
+		t.Fatalf("new receipt timestamp outside mutation window: %q", stamp)
+	}
+	got, err := s.Mutate(t.Context(), scope, m, apply)
+	if err != nil || string(got) != string(original) || readTimestamp(s) != stamp || calls != 1 {
+		t.Fatalf("exact replay changed the timestamp, response or callback: %d %s %v", calls, got, err)
+	}
+	if _, err := s.DB().Exec(`ALTER TABLE receipts DROP COLUMN created_at; DROP TABLE connector_credentials; PRAGMA user_version=2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	migrationStart := time.Now()
+	opened, err := Open(t.Context(), filepath.Dir(path))
+	migrationFinish := time.Now()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	var version int
+	if err := opened.DB().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("base v2 was not upgraded: version=%d err=%v", version, err)
+	}
+	migratedStamp := readTimestamp(opened)
+	migratedAt, parseErr := time.Parse(time.RFC3339Nano, migratedStamp)
+	if parseErr != nil || migratedStamp != ReceiptTimestamp(migratedAt) || migratedAt.Before(migrationStart) || migratedAt.After(migrationFinish) {
+		t.Fatalf("legacy receipt was not stamped at migration: %q", migratedStamp)
+	}
+	replayed, found, err := opened.Replay(t.Context(), scope, m)
+	if err != nil || !found || string(replayed) != string(original) || readTimestamp(opened) != migratedStamp {
+		t.Fatalf("migration changed the response or replay refreshed timestamp: %s %v", replayed, err)
 	}
 }

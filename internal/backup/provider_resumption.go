@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/strictjson"
+	"modernc.org/sqlite"
 )
 
 type ProviderResumptionRequest struct {
@@ -116,13 +118,23 @@ func ResumeProviders(ctx context.Context, dataDir string, in ProviderResumptionR
 	}
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(absolute)}
 	u.RawQuery = url.Values{"mode": {"rw"}, "_pragma": {"foreign_keys(1)", "synchronous(FULL)", "busy_timeout(0)"}, "_txlock": {"immediate"}}.Encode()
-	db, err := sql.Open("sqlite", u.String())
-	if err != nil {
-		return zero, unavailable()
-	}
+	// A private driver and a single physical connection keep this command's
+	// commit guard separate from all Store connections and registered hooks.
+	db := sql.OpenDB(providerResumptionConnector{dsn: u.String(), backend: new(sqlite.Driver)})
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	tx, err := beginProviderResumption(ctx, db)
+	db.SetMaxIdleConns(0)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return zero, providerResumptionValidationError(ctx, unavailable())
+	}
+	defer conn.Close()
+	guard := providerResumptionCommitGuard{ctx: ctx}
+	if err := setProviderResumptionCommitHook(conn, guard.authorize); err != nil {
+		return zero, unavailable()
+	}
+	defer setProviderResumptionCommitHook(conn, nil)
+	tx, err := beginProviderResumption(ctx, conn)
 	if err != nil {
 		return zero, providerResumptionValidationError(ctx, unavailable())
 	}
@@ -187,20 +199,73 @@ func ResumeProviders(ctx context.Context, dataDir string, in ProviderResumptionR
 		return zero, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE metadata SET value='released' WHERE key='restore:provider_state'`); err != nil {
-		return zero, unavailable()
+		return zero, providerResumptionValidationError(ctx, unavailable())
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('restore:provider_release',?)`, string(body)); err != nil {
-		return zero, unavailable()
+		return zero, providerResumptionValidationError(ctx, unavailable())
+	}
+	if err = ctx.Err(); err != nil {
+		return zero, providerResumptionValidationError(ctx, err)
 	}
 	if err = tx.Commit(); err != nil {
+		if guard.veto != nil {
+			return zero, providerResumptionValidationError(ctx, guard.veto)
+		}
 		return zero, unavailable()
 	}
 	return resumptionSummary(status, release), nil
 }
 
+type providerResumptionConnector struct {
+	dsn     string
+	backend *sqlite.Driver
+}
+
+func (c providerResumptionConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.backend.Open(c.dsn)
+}
+
+func (c providerResumptionConnector) Driver() driver.Driver { return c.backend }
+
+type providerResumptionCommitGuard struct {
+	ctx  context.Context
+	veto error
+}
+
+// SQLite calls this synchronously at its commit decision. Returning nonzero
+// causes SQLite itself to roll back the write, so only this affirmative veto
+// may convert a failed commit into the retryable interruption diagnostic.
+func (g *providerResumptionCommitGuard) authorize() int32 {
+	g.veto = g.ctx.Err()
+	if g.veto != nil {
+		return 1
+	}
+	return 0
+}
+
+func setProviderResumptionCommitHook(conn *sql.Conn, hook sqlite.CommitHookFn) error {
+	return conn.Raw(func(raw any) error {
+		register, ok := raw.(sqlite.HookRegisterer)
+		if !ok {
+			return unavailable()
+		}
+		register.RegisterCommitHook(hook)
+		return nil
+	})
+}
+
 // Retry lock acquisition only, before any reconciliation statement. SQLite's
 // own busy wait cannot honor an early cancellation on this driver.
-func beginProviderResumption(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
+//
+// The transaction itself is not bound to ctx: database/sql rolls back a
+// cancelled transaction on a background goroutine, so the write lock could
+// outlive ResumeProviders and refuse an immediate retry or read. Statements
+// still observe ctx; the deferred Rollback then releases the lock before the
+// call returns.
+func beginProviderResumption(ctx context.Context, conn *sql.Conn) (*sql.Tx, error) {
 	limit := time.NewTimer(5 * time.Second)
 	defer limit.Stop()
 	retry := time.NewTicker(10 * time.Millisecond)
@@ -209,7 +274,7 @@ func beginProviderResumption(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
 		if ctx.Err() != nil {
 			return nil, unavailable()
 		}
-		tx, err := db.BeginTx(ctx, nil)
+		tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
 		if err == nil {
 			return tx, nil
 		}
