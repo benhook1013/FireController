@@ -52,7 +52,10 @@ HELPER_UNITS = {
     "offsite-batch": "firecontroller-offsite-batch.service",
 }
 KEEP_SNAPSHOTS = 2
-KUBECTL = ["k3s", "kubectl", "-n", "firecontroller"]
+KUBECTL_COMMAND = ["k3s", "kubectl"]
+NAMESPACE = "firecontroller"
+DEPLOYMENT = "firecontroller"
+KUBECTL = KUBECTL_COMMAND + ["-n", NAMESPACE]
 SHA = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
@@ -473,6 +476,51 @@ def _reconcile_pending_helpers_locked(selector, releases, observed_source, obser
 HEALTH_HOST_FILES = (Path("/var/lib/firecontroller/operator-hosted-v1/health-push.url"),
                      Path("/var/lib/firecontroller/operator-health/restore-proof.json"))
 
+# Host settings deploy.py may send (see tools/deploy/README.md "Settings").
+# Anything left out keeps the value above, which is the reference setup.
+HOST_SETTINGS = ("data_root", "deploy_root", "instance_file", "url", "kubectl", "namespace", "deployment", "keep_snapshots")
+
+
+def apply_settings(values):
+    """Point this run at another host layout. Unknown keys are refused."""
+    global DATA_DB, SNAPSHOTS, WORK, HELPER_RELEASES, PHASE_LOCK, HELPER_ROOT, HELPER_LAUNCHER, HELPER_SELECTOR
+    global DEPLOY_LOCK, INSTANCE_FILE, CREDENTIAL, URL, KUBECTL_COMMAND, NAMESPACE, DEPLOYMENT, KUBECTL
+    global KEEP_SNAPSHOTS, HEALTH_HOST_FILES
+    unknown = set(values) - set(HOST_SETTINGS)
+    if unknown:
+        raise DeployError("unknown host settings: " + ", ".join(sorted(unknown)))
+    if "data_root" in values:
+        root = Path(values["data_root"])
+        if not root.is_absolute():
+            raise DeployError("data_root must be an absolute path")
+        DATA_DB = root / "data" / "firecontroller.sqlite"
+        CREDENTIAL = root / "data" / "bootstrap-admin.token"
+        SNAPSHOTS, WORK = root / "predeploy", root / "predeploy-work"
+        HELPER_RELEASES = root / "operator-offsite-v1" / "releases"
+        PHASE_LOCK = root / "operator-offsite-v1" / "coordination" / "phase.lock"
+        HELPER_ROOT = HELPER_RELEASES.parent
+        HELPER_LAUNCHER, HELPER_SELECTOR = HELPER_ROOT / "helper_generation.py", HELPER_ROOT / "helper-generation.json"
+        HEALTH_HOST_FILES = (root / "operator-hosted-v1" / "health-push.url", root / "operator-health" / "restore-proof.json")
+    if "deploy_root" in values:
+        DEPLOY_LOCK = Path(values["deploy_root"]) / "deploy.lock"
+    if "instance_file" in values:
+        INSTANCE_FILE = Path(values["instance_file"])
+    if "url" in values:
+        if not re.fullmatch(r"https?://[^/\s]+", values["url"]):
+            raise DeployError("url must be an origin such as https://controller.example.net")
+        URL = values["url"]
+    if "kubectl" in values:
+        if not isinstance(values["kubectl"], list) or not values["kubectl"] or not all(isinstance(v, str) and v for v in values["kubectl"]):
+            raise DeployError("kubectl must be a command list such as [\"k3s\", \"kubectl\"]")
+        KUBECTL_COMMAND = list(values["kubectl"])
+    NAMESPACE = values.get("namespace", NAMESPACE)
+    DEPLOYMENT = values.get("deployment", DEPLOYMENT)
+    KUBECTL = KUBECTL_COMMAND + ["-n", NAMESPACE]
+    if "keep_snapshots" in values:
+        if not isinstance(values["keep_snapshots"], int) or values["keep_snapshots"] < 1:
+            raise DeployError("keep_snapshots must be at least 1")
+        KEEP_SNAPSHOTS = values["keep_snapshots"]
+
 
 def instance_health_mode(requested, current_args, present):
     """Keep instance health on without a flag: enable it when both staged host
@@ -497,7 +545,7 @@ def controller_image(deployment):
 
 
 def verify(source, image):
-    d = kubectl_json("get", "deployment", "firecontroller")
+    d = kubectl_json("get", "deployment", DEPLOYMENT)
     annotations = d["spec"]["template"]["metadata"].get("annotations", {})
     if annotations.get("firecontroller.dev/source-commit") != source or controller_image(d) != image:
         raise DeployError("deployment does not name the new source and image")
@@ -609,6 +657,7 @@ def main(argv=None):
     p.add_argument("--drain-seconds", type=int, default=600)
     p.add_argument("--recover-crashloop", action="store_true")
     p.add_argument("--lock-wait", type=int, default=1200, help="seconds to wait for a running backup")
+    p.add_argument("--settings", type=Path, help="host settings JSON from deploy.py; omitted keys keep the reference setup")
     p.add_argument("--memory-limit", default="1536Mi", help="controller container memory limit, applied with the image")
     p.add_argument("--retention-mode", choices=["dry-run", "enabled"])
     p.add_argument("--backup-max-bytes", type=int)
@@ -617,6 +666,8 @@ def main(argv=None):
     p.add_argument("--confirm-prior-outcome", action="store_true",
                    help="confirm the pending replacement ended and the recorded prior image is authoritative")
     a = p.parse_args(argv)
+    if a.settings is not None:
+        apply_settings(json.loads(a.settings.read_text()))
     if not SHA.fullmatch(a.source) or not HEX64.fullmatch(a.fcd_sha256) or not re.fullmatch(r"localhost/[a-z0-9._/-]+@sha256:[0-9a-f]{64}", a.image):
         p.error("source, fcd hash or image reference is malformed")
     if sha256(a.fcd) != a.fcd_sha256:
@@ -635,7 +686,7 @@ def main(argv=None):
         helper_lock = held.enter_context(flock_wait(generation_lease, a.lock_wait))
         log("waiting_for_backup_phase_lock")
         backup_lock = held.enter_context(flock_wait(PHASE_LOCK, max(0, lock_deadline - time.monotonic())))
-        before = kubectl_json("get", "deployment", "firecontroller")
+        before = kubectl_json("get", "deployment", DEPLOYMENT)
         old_source = before["spec"]["template"]["metadata"].get("annotations", {}).get("firecontroller.dev/source-commit", "unknown")
         old_image = controller_image(before)
         controller = [c for c in before["spec"]["template"]["spec"]["containers"] if c.get("name") == "controller"]
@@ -646,12 +697,13 @@ def main(argv=None):
             return 0
 
         label = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + old_source[:8]
-        snap = snapshot(DATA_DB, SNAPSHOTS, label)
+        snap = snapshot(DATA_DB, SNAPSHOTS, label, keep=KEEP_SNAPSHOTS)
         log("snapshot", path=str(snap), bytes=snap.stat().st_size)
 
-        log("migration_rehearsed", **rehearse_migration(a.fcd, snap))
+        log("migration_rehearsed", **rehearse_migration(a.fcd, snap, work_root=WORK))
 
-        log("helpers_staged", wrappers_updated=_install_helpers_locked(a.fcd, a.source, a.fcd_sha256))
+        log("helpers_staged", wrappers_updated=_install_helpers_locked(a.fcd, a.source, a.fcd_sha256,
+                                                                       releases=HELPER_RELEASES, dropins=DROPINS))
 
         instance = INSTANCE_FILE.read_text().strip()
         rollout_cmd = [sys.executable, "-I", str(HERE / "kubernetes.py"), "--image", a.image, "--source-revision", a.source,
@@ -667,7 +719,7 @@ def main(argv=None):
             rollout_cmd.extend(["--instance-health-mode", health_mode])
         if a.recover_crashloop:
             rollout_cmd.append("--recover-crashloop")
-        rollout_cmd.extend(["--kubectl", "k3s", "kubectl"])
+        rollout_cmd.extend(["--namespace", NAMESPACE, "--deployment", DEPLOYMENT, "--kubectl", *KUBECTL_COMMAND])
         _begin_helper_rollout_locked(HELPER_SELECTOR, HELPER_RELEASES, old_source, old_image,
                                     a.source, a.fcd_sha256, a.image)
         try:

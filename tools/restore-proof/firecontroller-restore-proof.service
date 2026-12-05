@@ -24,4 +24,4 @@ RestrictSUIDSGID=yes
 ReadOnlyPaths=/var/lib/firecontroller/operator-offsite-v1
 ReadWritePaths=/var/lib/firecontroller/restore-proof-work /var/lib/firecontroller/operator-health /var/lib/firecontroller/operator-offsite-v1/s3/state
 InaccessiblePaths=/var/lib/firecontroller/data /var/lib/firecontroller/managed-backups
-ExecStart=/usr/bin/python3 -I /var/lib/firecontroller/operator-health-tools/restore_proof.py --config /var/lib/firecontroller/operator-offsite-v1/s3/offsite.json --work /var/lib/firecontroller/restore-proof-work --mirror /var/lib/firecontroller/operator-health/restore-proof.json --mirror-uid 65532
+ExecStart=/usr/bin/python3 -I /var/lib/firecontroller/operator-health-tools/restore_proof.py --config /var/lib/firecontroller/operator-offsite-v1/s3/offsite.json --work /var/lib/firecontroller/restore-proof-work --mirror /var/lib/firecontroller/operator-health/restore-proof.json --mirror-uid 65532 --selector /var/lib/firecontroller/operator-offsite-v1/helper-generation.json --releases /var/lib/firecontroller/operator-offsite-v1/releases

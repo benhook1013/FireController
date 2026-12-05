@@ -54,6 +54,30 @@ A container with a read-only root filesystem also needs writable temporary stora
 
 The implemented browser feed uses SSE over HTTPS. Disable response buffering and allow idle intervals longer than its fifteen-second transport keepalive at every proxy. Verify actual frame delivery through the deployed route; a successful page load alone does not prove streaming. The optional [remote MCP endpoint](remote-mcp.md) requires its own route and installed proxy proof. WebSocket transport remains unimplemented.
 
+## One-command deploy and its settings
+
+`python3 tools/deploy/deploy.py` deploys the clean, pushed `develop` head from the operator's machine over SSH: it builds the image locally, imports it on the host, and `tools/deploy/deploy_host.py` snapshots the database, rehearses migrations on a copy, swaps the image and verifies it. After a verified deploy the same command brings this machine up to the deployed revision: it rebuilds the fc, fcd and fcmcp clients into `<clients root>/<revision>`, moves `current` to it, moves launchers that pinned an older release to `current`, installs the operational skills, prunes old client releases, and rebuilds and restarts the [wake helper](worker-wake.md) when it is installed. Open chats keep their running `fcmcp` and loaded skills until restarted; the command says so. A local step that fails is reported and does not undo the server deploy.
+
+Every setup-specific value has a default matching the reference installation and can be changed in an optional JSON settings file, `~/.config/firecontroller/deploy.json` (or `--settings PATH`, or `FIRECONTROLLER_DEPLOY_SETTINGS`). Unknown keys are refused. `--host` still overrides `host`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `host` | `root@77.42.29.156` | SSH target of the server |
+| `deploy_root` | `/root/firecontroller-deploy` | staging folder and deploy lock on the server |
+| `data_root` | `/var/lib/firecontroller` | server data: database (`data/`), snapshots, backup helper (`operator-offsite-v1/`), health and restore-proof files |
+| `instance_file` | `/root/firecontroller-operations/dot-deploy/instance` | file holding the instance ID |
+| `url` | `https://controller.firedevops.net` | public origin used to verify the rollout |
+| `kubectl` | `["k3s", "kubectl"]` | kubectl command on the server |
+| `namespace`, `deployment` | `firecontroller` | Kubernetes namespace and deployment |
+| `keep_snapshots` | `2` | pre-deploy database snapshots kept |
+| `go` | Go on `PATH`, else newest `~/sdk/go*/go/bin/go` | Go used for the local clients and wake helper |
+| `wake_unit` | `~/.config/systemd/user/fc-wake.service` | the wake helper is refreshed only when this unit exists |
+| `clients` | see below | local client refresh |
+
+`clients` takes `root` (default `~/.local/lib/firecontroller`; the refresh runs only when `<root>/current` is a link), `launcher_dirs` (default `~/.local/bin` and `~/.config/firecontroller`), `keep` (client releases kept, default 3; a release any launcher still names is never removed) and `skills`, a list of `{client, scope_root, managed}` scopes for `package-clients.py install-skills` (default: the Claude Code links under `~/.claude/skills` when present). For example, a Windows Codex app reached from WSL adds `{"client": "codex-legacy", "scope_root": "/mnt/c/Users/<name>"}`.
+
+The SSH push is the current transport. Building the image in CI and having the server pull it from a registry is planned separately.
+
 ## Remote MCP route
 
 Install and verify the [exact Nginx location](../examples/remote-mcp.nginx.conf) for the canonical HTTPS host while remote MCP is still disabled in the daemon. Use the installation's loopback daemon port. Keep the outer ingress and proxy on the same Host and body limits, preserve the bearer header, forward `/.well-known/oauth-*` and `/oauth/*` to the daemon for [OAuth sign-in](remote-mcp.md#oauth-sign-in), and disable response buffering for this location. Allow 935 seconds for upstream reads. Sanitize or disable access and diagnostic logging for the route at every hop. A catch-all proxy route can otherwise forward `/mcp` as soon as the daemon enables it.

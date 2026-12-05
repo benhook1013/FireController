@@ -815,3 +815,94 @@ class WakeHelperRefresh(unittest.TestCase):
         self.assertEqual(command[-1], str(deploy.REPO / "tools/wake/install.sh"))
         self.assertEqual(run.call_args.kwargs["env"]["GO"], "/sdk/go")
         self.assertIn("NOT refreshed", printed.call_args.args[0])
+
+
+class DeploySettings(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def test_absent_file_keeps_reference_setup(self):
+        self.assertEqual(deploy.load_settings(self.root / "missing.json"), {})
+
+    def test_unknown_key_is_refused(self):
+        path = self.root / "deploy.json"
+        path.write_text('{"hots": "typo"}')
+        with self.assertRaisesRegex(SystemExit, "hots"):
+            deploy.load_settings(path)
+
+    def test_host_settings_move_every_path(self):
+        saved = {name: getattr(h, name) for name in ("DATA_DB", "SNAPSHOTS", "WORK", "HELPER_RELEASES", "PHASE_LOCK", "HELPER_ROOT",
+                                                     "HELPER_LAUNCHER", "HELPER_SELECTOR", "DEPLOY_LOCK", "INSTANCE_FILE", "CREDENTIAL",
+                                                     "URL", "KUBECTL_COMMAND", "NAMESPACE", "DEPLOYMENT", "KUBECTL", "KEEP_SNAPSHOTS",
+                                                     "HEALTH_HOST_FILES")}
+        self.addCleanup(lambda: [setattr(h, name, value) for name, value in saved.items()])
+        h.apply_settings({"data_root": "/srv/fc", "deploy_root": "/srv/deploy", "instance_file": "/srv/instance",
+                          "url": "https://fc.example.net", "kubectl": ["kubectl", "--context", "x"], "namespace": "fc",
+                          "deployment": "controller", "keep_snapshots": 4})
+        self.assertEqual(h.DATA_DB, Path("/srv/fc/data/firecontroller.sqlite"))
+        self.assertEqual(h.PHASE_LOCK, Path("/srv/fc/operator-offsite-v1/coordination/phase.lock"))
+        self.assertEqual(h.HELPER_SELECTOR, Path("/srv/fc/operator-offsite-v1/helper-generation.json"))
+        self.assertEqual(h.DEPLOY_LOCK, Path("/srv/deploy/deploy.lock"))
+        self.assertEqual(h.KUBECTL, ["kubectl", "--context", "x", "-n", "fc"])
+        self.assertEqual((h.URL, h.DEPLOYMENT, h.KEEP_SNAPSHOTS), ("https://fc.example.net", "controller", 4))
+        self.assertTrue(all(str(path).startswith("/srv/fc/") for path in h.HEALTH_HOST_FILES))
+        with self.assertRaises(h.DeployError):
+            h.apply_settings({"data_root": "relative"})
+        with self.assertRaises(h.DeployError):
+            h.apply_settings({"mystery": 1})
+
+    def test_reference_defaults_unchanged(self):
+        self.assertEqual(h.DATA_DB, Path("/var/lib/firecontroller/data/firecontroller.sqlite"))
+        self.assertEqual(h.KUBECTL, ["k3s", "kubectl", "-n", "firecontroller"])
+        self.assertEqual(deploy.HOST, "root@77.42.29.156")
+
+
+class LocalClientRefresh(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.home = Path(self.temporary.name)
+        self.root = self.home / ".local/lib/firecontroller"
+        self.root.mkdir(parents=True)
+
+    def release(self, name, age):
+        path = self.root / name
+        (path / "bin").mkdir(parents=True)
+        os.utime(path, (time.time() - age, time.time() - age))
+        return path
+
+    def test_repin_moves_old_launchers_to_current(self):
+        bin_dir = self.home / ".local/bin"
+        bin_dir.mkdir(parents=True)
+        pinned = bin_dir / "fcmcp-dot"
+        pinned.write_text("#!/bin/sh\nexec %s/%s/bin/fcmcp --profile x \"$@\"\n" % (self.root, "b" * 40))
+        pinned.chmod(0o755)
+        other = bin_dir / "unrelated"
+        other.write_text("%s/%s/bin/fc\n" % (self.root, "b" * 40))
+        changed = deploy.repin_launchers(self.root, [bin_dir])
+        self.assertEqual(changed, [str(pinned)])
+        self.assertIn(str(self.root / "current/bin/fcmcp"), pinned.read_text())
+        self.assertEqual(pinned.stat().st_mode & 0o777, 0o755)
+        self.assertIn("b" * 40, other.read_text())
+
+    def test_prune_keeps_current_newest_and_pinned(self):
+        active = self.release("a" * 40, 1000)
+        newest = self.release("c" * 40, 10)
+        old = self.release("d" * 40, 500)
+        pinned = self.release("e" * 40, 900)
+        (self.root / "current").symlink_to(active.name)
+        launcher = self.home / ".local/bin/fc-legacy"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("exec %s/bin/fc\n" % pinned)
+        with patch.object(Path, "home", return_value=self.home):
+            removed = deploy.prune_releases(self.root, self.root / "current", 2)
+        self.assertEqual(removed, 1)
+        self.assertFalse(old.exists())
+        self.assertTrue(active.exists() and newest.exists() and pinned.exists())
+
+    def test_skips_machine_without_clients(self):
+        with patch.object(deploy, "_refresh_local_clients") as inner:
+            deploy.refresh_local_clients("f" * 40, {"clients": {"root": str(self.root)}})
+        inner.assert_not_called()
