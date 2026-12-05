@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { compactCss } from './css-source.test-support';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { Api } from './api';
@@ -133,8 +134,8 @@ describe('project appearance and metadata boundary', () => {
   });
   it('preserves the approved fallback colors and layout and covers the shared token vocabulary', async () => {
     const fs = await vi.importActual<{ readFileSync(path: URL, encoding: 'utf8'): string }>('node:fs');
-    const styles = fs.readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
-    const base = styles.split('\n/* Bounded presentation text. */')[0];
+    const styles = compactCss(fs.readFileSync(new URL('./styles.css', import.meta.url), 'utf8'));
+    const base = styles.split('/* Bounded presentation text. */')[0];
     // Baseline keeps the selected Inter 600 header/five-pixel gap and removes
     // the redundant left hero eyebrow and permission pill as requested. The
     // mobile title now scales below 390px so ordinary words fit at 320px;
@@ -145,9 +146,9 @@ describe('project appearance and metadata boundary', () => {
     const original = base.replace(/var\(--fc-[a-z_]+,([^()]+)\)/gu, '$1');
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(original));
     expect(Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('')).toBe(
-      '6f487960c9f661dbf78b508dc55083debae0c1e339bf49d228ffa893c0106ede',
+      '668046bbb0eb4f2c5698a4870f290266ba485da092e4d9814903f4ba180a041b',
     );
-    const modularStyles = styles + fs.readFileSync(new URL('./review-queue.css', import.meta.url), 'utf8');
+    const modularStyles = styles + compactCss(fs.readFileSync(new URL('./review-queue.css', import.meta.url), 'utf8'));
     const tokens = new Set(Array.from(modularStyles.matchAll(/--fc-([a-z_]+)/gu), (match) => match[1]));
     expect([...tokens].sort()).toEqual(Object.keys(presentationDefaults.theme).sort());
     // Decorative shadows may stay literal. All informative declarations use
@@ -366,7 +367,7 @@ describe('project appearance and metadata boundary', () => {
 
   it('pairs every review-card label and count with its status background while preserving default colors', async () => {
     const fs = await vi.importActual<{ readFileSync(path: URL, encoding: 'utf8'): string }>('node:fs');
-    const styles = fs.readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
+    const styles = compactCss(fs.readFileSync(new URL('./styles.css', import.meta.url), 'utf8'));
     const theme: Record<string, string> = {
       focus: '#808080',
       accent_background: '#ffffff',

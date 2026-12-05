@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { compactCss } from './css-source.test-support';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -411,7 +412,7 @@ describe('current routed findings', () => {
     expect(html).toContain('&lt;img');
     expect(html).not.toContain('<img');
     const fs = await vi.importActual<{ readFileSync(path: URL, encoding: 'utf8'): string }>('node:fs');
-    const styles = fs.readFileSync(new URL('./review-routed-findings.css', import.meta.url), 'utf8');
+    const styles = compactCss(fs.readFileSync(new URL('./review-routed-findings.css', import.meta.url), 'utf8'));
     expect(styles).toMatch(/\.review-routed-findings\{[^}]*border-radius:0/);
     expect(styles).toMatch(/\.review-routed-item\{[^}]*border-radius:7px/);
     expect(styles).toContain('overflow-wrap:anywhere');
