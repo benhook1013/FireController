@@ -133,6 +133,44 @@ class DevelopmentChecksTests(unittest.TestCase):
         for job in ("linux", "qualification", "native-smoke") + (("container",) if "container" in jobs else ()):
             self.assertRegex(jobs[job], r"(?m)^    needs: \[changes\]\n    if: .*needs\.changes\.outputs\.docs_only != 'true'")
 
+    def run_selector(self, event, ref, gh_out="", gh_code=0, fetch_code=0, pr_base=""):
+        """Execute the workflow's source-selection step with stubbed gh and git."""
+        workflow = (SCRIPT.parents[2] / ".github/workflows/ci.yml").read_text()
+        step = workflow.split("      - name: Select checks against a successfully qualified source\n", 1)[1]
+        body = step.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
+        script = "\n".join(line[10:] for line in body.splitlines())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            (root / "bin/gh").write_text(f"#!/bin/sh\nprintf '%s' '{gh_out}'\nexit {gh_code}\n")
+            (root / "bin/git").write_text(f"#!/bin/sh\nexit {fetch_code}\n")
+            (root / "tools/ci").mkdir(parents=True)
+            (root / "tools/ci/development-checks.py").write_text("import sys\nprint('args=' + ' '.join(sys.argv[1:]))\n")
+            for stub in ("bin/gh", "bin/git"):
+                (root / stub).chmod(0o755)
+            env = dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}", GH_TOKEN="x", GH_REPO="o/r",
+                       EVENT_NAME=event, SOURCE_REF=ref, PR_BASE_SHA=pr_base, GITHUB_SHA="h" * 40,
+                       GITHUB_OUTPUT=str(root / "out"), GITHUB_STEP_SUMMARY=str(root / "summary"))
+            subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env, check=True)
+            args = (root / "out").read_text().split("args=", 1)[1].split()
+            return args[args.index("--base") + 1] if args[args.index("--base") + 1] != "--head" else "", args
+
+    def test_selector_step_picks_only_a_verified_source(self):
+        good, other = "a" * 40, "b" * 40
+        for ref in ("refs/heads/develop", "refs/heads/main"):
+            base, args = self.run_selector("push", ref, gh_out=good)
+            self.assertEqual(base, good, ref)
+            self.assertEqual("--website" in args, ref.endswith("develop") and "--no-website" not in args)
+            self.assertEqual(self.run_selector("push", ref, gh_out=good, fetch_code=1)[0], "", ref)
+            self.assertEqual(self.run_selector("push", ref, gh_out="", gh_code=1)[0], "", ref)
+            self.assertEqual(self.run_selector("push", ref, gh_out="not-a-sha")[0], "", ref)
+        self.assertEqual(self.run_selector("push", "refs/heads/feature", gh_out=good)[0], "")
+        self.assertEqual(self.run_selector("pull_request", "refs/pull/7/merge", gh_out=good, pr_base=good)[0], good)
+        self.assertEqual(self.run_selector("pull_request", "refs/pull/7/merge", gh_out=other, pr_base=good)[0], "")
+        self.assertEqual(self.run_selector("pull_request", "refs/pull/7/merge", gh_out="", gh_code=1, pr_base=good)[0], "")
+        self.assertEqual(self.run_selector("pull_request", "refs/pull/7/merge", gh_out=good, pr_base="bad")[0], "")
+        self.assertEqual(self.run_selector("pull_request", "refs/pull/7/merge", gh_out=good, pr_base=good, fetch_code=1)[0], "")
+
     def test_actual_git_diff_selects_docs_only(self):
         with tempfile.TemporaryDirectory() as directory:
             def git(*args):
