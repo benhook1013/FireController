@@ -104,3 +104,19 @@ func (e *Engine) ReleaseFinishedHosted(ctx context.Context, project, attemptID s
 		}{o.ID, a.ExternalID, source.CaptureID, source.SHA256, firstObserved, now.Format(time.RFC3339Nano)})
 	})
 }
+
+// HostedAutomaticRepeatHeld reports, before any provider comment is posted,
+// whether an automatic Hosted request targets a head whose earlier Hosted
+// review could not be imported. Explicit requests are never held.
+func (e *Engine) HostedAutomaticRepeatHeld(ctx context.Context, o Operation, head string) (bool, error) {
+	held := false
+	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		selection, err := automaticOperationSelection(ctx, tx, o)
+		if err != nil || selection == "" {
+			return err
+		}
+		held, err = hostedIncompleteHeadExists(ctx, tx, o.ProjectID, o.PullNumber, head, o.ID)
+		return err
+	})
+	return held, err
+}

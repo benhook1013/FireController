@@ -221,6 +221,12 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 	if err := d.checkIdle(ctx, plan); err != nil {
 		return preparation, err
 	}
+	// Hold before the allowance query: no provider comment for a duplicate.
+	if held, err := d.engine.HostedAutomaticRepeatHeld(ctx, current.Operation, plan.Pull.HeadSHA); err != nil {
+		return preparation, reviewexec.PreparationFailureAt("execution_context", err)
+	} else if held {
+		return preparation, reviewHold("hosted_capture_needs_attention")
+	}
 	workspace, fileCount, err := prepareReviewWorkspace(ctx, d.fetch, d.verify, d.manager, d.capability.GitHubCredential(), current, plan, attempt.ID)
 	if err != nil {
 		return preparation, reviewexec.PreparationFailureAt("workspace", err)
