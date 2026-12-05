@@ -81,8 +81,12 @@ def pack(units, bins):
     return result
 
 
-def invocations(units, skip):
-    """Merge one bin's units into `go test` calls: one per package and kind."""
+def invocations(units, skip, package_skip=None):
+    """Merge one bin's units into `go test` calls: one per package and kind.
+
+    package_skip adds exact top-level names to every call of that package.
+    """
+    package_skip = package_skip or {}
     whole, tests, rest = {}, {}, {}
     for unit in units:
         package = unit["package"]
@@ -94,14 +98,44 @@ def invocations(units, skip):
         else:
             entry = whole.setdefault(package, [0.0, None])
         entry[0] += unit["seconds"]
+    def skips(package, *names):
+        return sorted(set(skip).union(package_skip.get(package, ()), *names))
+
     calls = []
     for package, (seconds, _) in whole.items():
-        calls.append({"package": package, "run": ".", "skip": skip, "seconds": seconds})
+        calls.append({"package": package, "run": ".", "skip": skips(package), "seconds": seconds})
     for package, (seconds, names) in tests.items():
-        calls.append({"package": package, "run": anchored(names), "skip": skip, "seconds": seconds})
+        calls.append({"package": package, "run": anchored(names), "skip": skips(package), "seconds": seconds})
     for package, (seconds, known) in rest.items():
-        calls.append({"package": package, "run": ".", "skip": sorted(set(known) | set(skip)), "seconds": seconds})
-    return sorted(calls, key=lambda call: (-call["seconds"], call["package"], call["run"]))
+        calls.append({"package": package, "run": ".", "skip": skips(package, known), "seconds": seconds, "remainder": True})
+    # Remainders hold unrecorded tests whose real length is unknown; run them
+    # first so a long one does not finish alone after every other call.
+    return sorted(calls, key=lambda call: (not call.get("remainder"), -call["seconds"], call["package"], call["run"]))
+
+
+def predeploy_split(packages, durations, changed, slow, race):
+    """Split check-predeploy between a plain and a race run.
+
+    In changed packages, tests recorded at `slow` race seconds or more run
+    without race instrumentation and every other test runs with it.
+    Unchanged packages run whole in the plain run only. Returns this run's
+    packages, planning durations, per-package extra skips and extra
+    single-test units.
+    """
+    changed = set(changed)
+    slow_names = {p: sorted(n for n, s in durations.get(p, {}).get("tests", {}).items() if s >= slow) for p in changed}
+    if race:
+        selected = [p for p in packages if p in changed]
+        adjusted = dict(durations)
+        for p in selected:
+            if slow_names[p]:
+                record = durations[p]
+                tests = {n: s for n, s in record["tests"].items() if n not in slow_names[p]}
+                adjusted[p] = {"seconds": max(0.0, record["seconds"] - sum(record["tests"][n] for n in slow_names[p])), "tests": tests}
+        return selected, adjusted, {p: names for p, names in slow_names.items() if names}, []
+    selected = [p for p in packages if p not in changed]
+    units = [{"package": p, "test": n, "seconds": durations[p]["tests"][n]} for p in packages if p in changed for n in slow_names[p]]
+    return selected, durations, {}, units
 
 
 def go_packages(go, patterns):
@@ -128,8 +162,8 @@ def changed_packages(go, packages, base):
     return selected
 
 
-def run_call(go, call, race, timeout, log_dir, index):
-    command = [go, "test", "-json", "-count=1", f"-timeout={timeout}", "-run", call["run"]]
+def run_call(go, call, race, timeout, log_dir, index, cache=False):
+    command = [go, "test", "-json", *([] if cache else ["-count=1"]), f"-timeout={timeout}", "-run", call["run"]]
     if race:
         command.append("-race")
     if call["skip"]:
@@ -202,9 +236,12 @@ def main():
         p.add_argument("--skip", default="", help="exact top-level test names to skip, separated by |")
         p.add_argument("--changed-since", metavar="REF", help="only packages with changes since REF, including uncommitted work")
         p.add_argument("--durations", type=Path, default=DURATIONS)
+        p.add_argument("--predeploy-base", metavar="REF", help="check-predeploy split: with --race, changed packages minus slow tests; with --no-race, unchanged packages plus the slow tests of changed ones")
+        p.add_argument("--slow-seconds", type=float, default=10.0, help="recorded race seconds from which --predeploy-base runs a test without race")
     run_parser.add_argument("--timeout", default="20m")
     run_parser.add_argument("--keep-logs", type=Path, help="write go test -json logs here")
     run_parser.add_argument("--record", action="store_true", help="update the durations file from this run")
+    run_parser.add_argument("--cache", action="store_true", help="allow go test result caching (local reruns); CI always runs fresh")
     args = parser.parse_args()
     go = os.environ.get("GO", "go")
     if args.shards < 1 or not 0 <= args.shard < args.shards:
@@ -213,6 +250,8 @@ def main():
     skip = [name for name in args.skip.split("|") if name]
     if any(not NAME.fullmatch(name) for name in skip):
         parser.error("--skip takes exact top-level test names")
+    if args.predeploy_base and (args.changed_since or args.run != "." or args.shards != 1):
+        parser.error("--predeploy-base excludes --changed-since, --run and sharding")
     packages = go_packages(go, args.packages.split())
     if args.changed_since:
         packages = changed_packages(go, packages, args.changed_since)
@@ -222,8 +261,15 @@ def main():
     durations = load_durations(args.durations)
     if args.run != ".":
         durations = {p: {"seconds": r["seconds"], "tests": {}} for p, r in durations.items()}
-    shard_units = pack(units_for(packages, durations, args.shards * jobs), args.shards)[args.shard]
-    workers = [invocations(units, skip) for units in pack(shard_units, jobs)]
+    package_skip, extra_units = {}, []
+    if args.predeploy_base:
+        changed = changed_packages(go, packages, args.predeploy_base)
+        packages, durations, package_skip, extra_units = predeploy_split(packages, durations, changed, args.slow_seconds, args.race)
+        if not packages and not extra_units:
+            print("No Go tests for this half of check-predeploy")
+            return 0
+    shard_units = pack(units_for(packages, durations, args.shards * jobs) + extra_units, args.shards)[args.shard]
+    workers = [invocations(units, skip, package_skip) for units in pack(shard_units, jobs)]
     if args.run != ".":
         workers = [[dict(call, run=args.run) for call in calls] for calls in workers]
     if args.command == "plan":
@@ -257,7 +303,7 @@ def run_workers(go, args, jobs, workers, skip):
     def worker(calls):
         results = []
         for call in calls:
-            code, seconds, log = run_call(go, call, args.race, args.timeout, log_dir, next(counter))
+            code, seconds, log = run_call(go, call, args.race, args.timeout, log_dir, next(counter), args.cache)
             label = call["package"][len(PREFIX):] + ("" if call["run"] == "." and len(call["skip"]) <= len(skip) else " (slice)")
             print(f"{'ok  ' if code == 0 else 'FAIL'} {label} {seconds:.0f}s", flush=True)
             results.append((code, call, log))

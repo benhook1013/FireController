@@ -89,6 +89,35 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(loaded["tests"], {"TestOne": 1.5, "TestTwo": 2.0})
             self.assertEqual(loaded["seconds"], 4.0)
 
+    def test_remainder_calls_run_first_in_their_worker(self):
+        for workers in plan(self.packages, durations(), 1, 4):
+            for calls in workers:
+                flags = [bool(call.get("remainder")) for call in calls]
+                self.assertEqual(flags, sorted(flags, reverse=True))
+
+    def test_predeploy_split_runs_every_test_once_and_slow_tests_plain(self):
+        record = durations()
+        actual = {p: set(r["tests"]) for p, r in record.items()}
+        actual[P + "internal/big"] |= {"TestBigNew"}
+        actual[P + "internal/new"] = {"TestNew"}
+        changed = [P + "internal/big", P + "cmd/fc", P + "internal/new"]
+        slow = 6.0
+        for jobs in (1, 4, 8):
+            seen = {}
+            for race in (False, True):
+                packages, adjusted, package_skip, extra = GO.predeploy_split(self.packages, record, changed, slow, race)
+                for units in GO.pack(GO.units_for(packages, adjusted, jobs) + extra, jobs):
+                    for call in GO.invocations(units, ["TestBudget"], package_skip):
+                        for name in self.selected(call, actual[call["package"]]):
+                            seen.setdefault((call["package"], name), []).append(race)
+            expected = {(p, n) for p, names in actual.items() for n in names}
+            self.assertEqual(set(seen), expected, jobs)
+            for (package, name), runs in seen.items():
+                self.assertEqual(len(runs), 1, (package, name))
+                recorded = record.get(package, {}).get("tests", {}).get(name)
+                want_race = package in changed and not (recorded is not None and recorded >= slow)
+                self.assertEqual(runs[0], want_race, (package, name))
+
     def test_committed_durations_load(self):
         record = GO.load_durations()
         self.assertTrue(record)

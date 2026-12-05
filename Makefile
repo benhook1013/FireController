@@ -6,8 +6,10 @@ GO_TEST_RUN ?= .
 GO_TEST_JOBS ?= 0
 GO_TEST_SHARDS ?= 1
 GO_TEST_SHARD ?= 0
-# Base for the race half of check-predeploy: packages changed since this ref.
+# Base for the race half of check-predeploy and for test-changed: packages changed since this ref.
 RACE_BASE ?= origin/develop
+# check-predeploy runs tests recorded at this many race seconds or more without race; CI races them.
+PREDEPLOY_SLOW_SECONDS ?= 10
 GO_TESTS := GO="$(GO)" python3 tools/ci/go-tests.py
 RCLONE ?= rclone
 REVIEW_TRANSFER_BUDGET_TEST := TestReviewTransferMaximumBatchUsesOrdinaryWriteBudget
@@ -20,7 +22,7 @@ ORDINARY_BUDGET_TESTS := $(REVIEW_TRANSFER_BUDGET_TEST)|$(REVIEW_OBSERVATION_BUD
 COHORT_INTEGRATION_TESTS := TestLifecycleBatchedCohortDoesNotCreditLateWatch|TestLifecycleBatchedCohortStopsPartnerAfterProviderLimit|TestLifecycleCohortRealProviderPublication|TestLifecycleMetadataPairActualProviderPublication|TestLifecycleMetadataQualificationActualProvider|TestLifecycleRequiredCIBatchActualPublication|TestLifecycleSuiteQualificationLimitPreservesCooldownAndEvidence|TestLifecycleSuiteQualificationUsesActualCredentialAndReservation
 ACTIONLINT ?= $(GO) run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
-.PHONY: check check-steps check-predeploy check-predeploy-steps test-predeploy workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke legacyimport migration-smoke source-converter-check offsite-smoke
+.PHONY: check check-steps check-predeploy check-predeploy-steps test-predeploy test-changed workflow-check ci-selection-check fmt-check test test-race test-budgets test-cohort-integration vet build docs-check browser-types browser-check browser-build smoke browser-smoke legacyimport migration-smoke source-converter-check offsite-smoke
 
 # Heavy local gates queue behind one machine-wide lock; see tools/ci/README.md#machine-lock.
 MACHINE_LOCK := python3 tools/ci/machine_lock.py run --
@@ -30,8 +32,9 @@ check:
 
 check-steps: workflow-check ci-selection-check browser-check fmt-check test docs-check source-converter-check
 
-# Lighter local gate before a deploy: every test without race instrumentation,
-# plus race on the packages changed since RACE_BASE. CI runs the full race suite.
+# Lighter local gate before a deploy, run once on the integrated tree: race on the
+# packages changed since RACE_BASE except their slow tests, every other test without
+# race. Results are cached between local reruns. CI runs the full race suite fresh.
 check-predeploy:
 	$(MACHINE_LOCK) $(MAKE) check-predeploy-steps
 
@@ -60,10 +63,14 @@ test-race:
 	$(GO_TESTS) run --race --jobs $(GO_TEST_JOBS) --shards $(GO_TEST_SHARDS) --shard $(GO_TEST_SHARD) --packages '$(GO_TEST_PACKAGES)' --run '$(GO_TEST_RUN)' --skip '$(ORDINARY_BUDGET_TESTS)'
 
 test-predeploy:
-	$(GO_TESTS) run --no-race --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --skip '$(ORDINARY_BUDGET_TESTS)'
-	$(GO_TESTS) run --race --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --changed-since '$(RACE_BASE)' --skip '$(ORDINARY_BUDGET_TESTS)'
+	$(GO_TESTS) run --no-race --cache --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --predeploy-base '$(RACE_BASE)' --slow-seconds $(PREDEPLOY_SLOW_SECONDS) --skip '$(ORDINARY_BUDGET_TESTS)'
+	$(GO_TESTS) run --race --cache --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --predeploy-base '$(RACE_BASE)' --slow-seconds $(PREDEPLOY_SLOW_SECONDS) --skip '$(ORDINARY_BUDGET_TESTS)'
 	$(MAKE) test-budgets
 	$(MAKE) vet
+
+# Quick check while developing: plain, cached tests of the packages changed since RACE_BASE.
+test-changed:
+	$(GO_TESTS) run --no-race --cache --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --changed-since '$(RACE_BASE)' --skip '$(ORDINARY_BUDGET_TESTS)'
 
 # Loopback-only tagged provider/publication fixtures are absent from ordinary race discovery.
 test-cohort-integration:
