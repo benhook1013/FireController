@@ -262,12 +262,8 @@ func resolve(ctx context.Context, tx *sql.Tx, ops operators, issue Issue, at, no
 			return err
 		}
 	}
-	if issue.NotifiedAt != "" {
-		issue.Detail = "Resolved " + at + ": " + note + "."
-		if _, err := notify(ctx, tx, ops, issue, "resolved", short(fmt.Sprintf("FireController health resolved: %s (%s). %s No action needed.", issue.Name(), issue.ID, issue.Detail), 2000)); err != nil {
-			return err
-		}
-	}
+	// No resolved notice: it needs no action, and every inbox message wakes
+	// its recipient. Superseding the open notices is the whole signal.
 	_, err := tx.ExecContext(ctx, `UPDATE instance_health_issues SET state='resolved',resolved_at=?,resolution_note=? WHERE id=? AND state='open'`, at, short(note, 400), issue.ID)
 	return err
 }

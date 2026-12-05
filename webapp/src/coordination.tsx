@@ -4,6 +4,7 @@ import { Link, useParams, useSearchParams } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import { Pager, ReadState, signalFor, usePaging, useWorkspace } from './workspace';
 import { WorkerRoleBriefPanel } from './worker-role-brief';
+import { ProjectRolesPanel } from './project-roles';
 import type {
   Note,
   NoteHistorySummary,
@@ -103,6 +104,12 @@ function WorkerDetails({ workerId }: { workerId: string }) {
       </section>
       {worker.data && (
         <WorkerRoleBriefPanel
+          workerId={workerId}
+          editable={!worker.data.retired && session.api.browserCapabilities.allow_writes}
+        />
+      )}
+      {worker.data && (
+        <ProjectRolesPanel
           workerId={workerId}
           editable={!worker.data.retired && session.api.browserCapabilities.allow_writes}
         />

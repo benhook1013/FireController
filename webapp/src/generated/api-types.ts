@@ -77,6 +77,14 @@ export interface WorkerRoleBrief {
   updated_at?: string;
 }
 
+export interface ProjectRole {
+  role: string;
+  worker_id: string;
+  state: 'held'|'vacant'|'vacant_holder_retired';
+  revision: number;
+  updated_at?: string;
+}
+
 export interface JobSummary {
   id: string;
   title: string;
@@ -1200,6 +1208,7 @@ export const apiShapes = {
   ProjectMapSummary: { id: 's', kind: 's', title: 's', state: 's', archived: 'b', revision: 'i' },
   ProjectMetadataEvent: { event_type: 's', resource_id: 's', revision: 'i', event_cursor: 's' },
   ProjectMetadataPage: { items: '[]@ProjectMetadataEvent', event_cursor: 's', has_more: 'b' },
+  ProjectRole: { role: 's', worker_id: 's', state: 's', revision: 'i', updated_at: '?s' },
   PublicCard: { key: 's', title: 's', description: 's', phase: 's', status: 's', links: '[]@PublicLink' },
   PublicChange: { revision: 'i', published_at: 's', cursor: 's' },
   PublicContent: { slug: 's', presentation: '@PresentationModelConfig', description: 's', links: '[]@PublicLink', project_map: '[]@PublicCard', progress: '[]@PublicCard', worker_lanes: '[]@PublicLane', reviews: '[]@PublicReview' },
@@ -1319,6 +1328,7 @@ export interface ApiShapeTypes {
   ProjectMapSummary: ProjectMapSummary;
   ProjectMetadataEvent: ProjectMetadataEvent;
   ProjectMetadataPage: ProjectMetadataPage;
+  ProjectRole: ProjectRole;
   PublicCard: PublicCard;
   PublicChange: PublicChange;
   PublicContent: PublicContent;

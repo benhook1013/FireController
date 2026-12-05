@@ -68,6 +68,7 @@ The service implements project-scoped jobs, durable messages and native CLI/host
 - [Worker retirement](worker-retirement.md): guarded retirement after unfinished jobs, notes and messages are settled, with retained history.
 - [Worker pause state](worker-pause.md): explicit coordination pause independent of job status, focus and execution.
 - [Worker wake-ups](worker-wake.md): where each worker's agent lives, and the local helper that wakes it.
+- [Project roles](project-roles.md): named responsibilities (contact, review-queue-owner, any slug) that each point at one worker; message a role or a job.
 - [Worker role brief](worker-role.md): one standing free-text 'who I am and how I work' per worker, loaded by doctor.
 - [Worker primary job](worker-focus.md): selected optional resume-focus contract, independent of concurrent jobs and status.
 - [Deferred notes](notes.md): scoped reminder/source records, compact reads and guarded history; the owning contract records validation status.

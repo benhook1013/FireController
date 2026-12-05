@@ -101,7 +101,15 @@ func attentionRebuildSQL() []string {
 
 // PublishControllerAttention publishes the same durable notice and updates the
 // pending projection in its producer's transaction.
+// A generic Hosted stop whose recipient already got the capture notice for the
+// same operation is not sent: one event, one notice.
 func PublishControllerAttention(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipient, body string, a Attention) (string, error) {
+	if a.CaptureDuplicate {
+		told, err := captureNoticeSent(ctx, tx, scope.ProjectID, recipient, a.OperationID)
+		if err != nil || told {
+			return "", err
+		}
+	}
 	id, err := PublishControllerMessage(ctx, tx, scope, key, recipient, body)
 	if err != nil || id == "" {
 		return id, err

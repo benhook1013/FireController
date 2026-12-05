@@ -51,8 +51,9 @@ func ReadFollowing(ctx context.Context, q HistoryQuery, project, worker string, 
 	return v, err
 }
 
-// AutoFollow records actual explicit participation. An existing explicit mute
-// wins permanently until that worker deliberately follows again.
+// AutoFollow records actual explicit participation and refreshes its time, so
+// the latest participant owns the PR's notices. An existing explicit mute wins
+// permanently until that worker deliberately follows again.
 func AutoFollow(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64) error {
 	if scope.WorkerID == "" {
 		return nil
@@ -63,7 +64,7 @@ func AutoFollow(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64)
 	_, err := tx.ExecContext(ctx, `INSERT INTO review_pr_followers(project_id,pull_number,worker_id,mode,revision,updated_at)
  SELECT ?,?,w.id,'auto',1,? FROM workers w WHERE w.project_id=? AND w.id=?
  AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)
- ON CONFLICT(project_id,pull_number,worker_id) DO NOTHING`, scope.ProjectID, number, time.Now().UTC().Format(time.RFC3339Nano), scope.ProjectID, scope.WorkerID)
+ ON CONFLICT(project_id,pull_number,worker_id) DO UPDATE SET updated_at=excluded.updated_at WHERE mode<>'muted'`, scope.ProjectID, number, time.Now().UTC().Format(time.RFC3339Nano), scope.ProjectID, scope.WorkerID)
 	return err
 }
 
@@ -113,50 +114,59 @@ func publishTerminalNotices(ctx context.Context, tx *sql.Tx, scope core.Scope, s
 	return PublishFollowerNotice(ctx, tx, scope, number, key, body, inbox.Attention{PullNumber: number, Kind: inbox.AttentionTerminal})
 }
 
-// PublishFollowerNotice delivers trusted transactional PR notices to actual
-// participants. Explicit mutes and retirement apply to every notice producer;
-// the scope's acting worker never becomes an inferred recipient.
+// PublishFollowerNotice delivers a trusted transactional PR notice to one
+// worker: the project's review-queue-owner role holder, else the PR's latest
+// live follower (explicit review work or deliberate follow). Explicit mutes and retirement apply to
+// every notice producer; the scope's acting worker never becomes an inferred
+// recipient. A review notice with neither goes to the contact role holder
+// unless that worker muted the PR; merge and close notices
+// for unowned PRs stay quiet. See docs/review-notifications.md.
 func PublishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, key, body string, attention ...inbox.Attention) error {
 	if number < 1 || number > 2147483647 || len(attention) > 1 || len(attention) == 1 && attention[0].PullNumber != number {
 		return validationError("Select a positive 32-bit PR number.")
 	}
-	project := scope.ProjectID
-	// Keyset pages keep recipient buffers bounded without truncating delivery.
-	after := ""
-	for {
-		rows, err := tx.QueryContext(ctx, `SELECT f.worker_id FROM review_pr_followers f WHERE f.project_id=? AND f.pull_number=? AND f.mode IN ('auto','follow') AND f.worker_id>?
- AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=f.project_id AND r.worker_id=f.worker_id) ORDER BY f.worker_id LIMIT 64`, project, number, after)
-		if err != nil {
+	worker, err := inbox.RoleHolder(ctx, tx, scope.ProjectID, inbox.RoleReviewQueueOwner)
+	if err != nil {
+		return err
+	}
+	if worker == "" {
+		if worker, err = ReviewOwner(ctx, tx, scope.ProjectID, number); err != nil {
 			return err
 		}
-		workers := []string{}
-		for rows.Next() {
-			var worker string
-			if err = rows.Scan(&worker); err != nil {
-				break
-			}
-			workers = append(workers, worker)
-		}
-		if err == nil {
-			err = rows.Err()
-		}
-		rows.Close()
-		if err != nil {
+	}
+	if worker == "" && !(len(attention) == 1 && attention[0].Kind == inbox.AttentionTerminal) {
+		if worker, err = inbox.RoleHolder(ctx, tx, scope.ProjectID, inbox.RoleContact); err != nil {
 			return err
 		}
-		for _, worker := range workers {
-			if len(attention) == 1 {
-				_, err = inbox.PublishControllerAttention(ctx, tx, scope, key, worker, body, attention[0])
-			} else {
-				_, err = inbox.PublishControllerMessage(ctx, tx, scope, key, worker, body)
-			}
+		if worker != "" {
+			preference, err := ReadFollowing(ctx, tx, scope.ProjectID, worker, number)
 			if err != nil {
 				return err
 			}
-			after = worker
-		}
-		if len(workers) < 64 {
-			return nil
+			if preference.Mode == "muted" {
+				worker = ""
+			}
 		}
 	}
+	if worker == "" {
+		return nil
+	}
+	if len(attention) == 1 {
+		_, err = inbox.PublishControllerAttention(ctx, tx, scope, key, worker, body, attention[0])
+	} else {
+		_, err = inbox.PublishControllerMessage(ctx, tx, scope, key, worker, body)
+	}
+	return err
+}
+
+// ReviewOwner returns the PR's current review owner, or "" when no live
+// worker follows it.
+func ReviewOwner(ctx context.Context, tx *sql.Tx, project string, number int64) (string, error) {
+	var worker string
+	err := tx.QueryRowContext(ctx, `SELECT f.worker_id FROM review_pr_followers f WHERE f.project_id=? AND f.pull_number=? AND f.mode IN ('auto','follow')
+ AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=f.project_id AND r.worker_id=f.worker_id) ORDER BY julianday(f.updated_at) DESC,f.worker_id LIMIT 1`, project, number).Scan(&worker)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return worker, err
 }

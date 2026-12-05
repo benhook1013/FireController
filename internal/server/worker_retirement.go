@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 )
 
 type workerRetirementItems struct {
@@ -135,6 +136,10 @@ func (a *api) retireWorker(w http.ResponseWriter, r *http.Request) {
 				return nil, err
 			}
 			if err := core.AppendEvent(ctx, tx, scope, "workers.retired", id, 2, map[string]string{"worker_id": id}); err != nil {
+				return nil, err
+			}
+			// Roles the worker held become vacant; tell the contact.
+			if err := inbox.NotifyRolesVacated(ctx, tx, scope, id); err != nil {
 				return nil, err
 			}
 			outcome = "retired"

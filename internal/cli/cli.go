@@ -75,6 +75,7 @@ type invocation struct {
 	tracking              *trackingInvocation
 	presentation          *presentationInvocation
 	vars                  *varsInvocation
+	roles                 *rolesInvocation
 	health                *healthInvocation
 	publication           *publicationInvocation
 	helpOperation         string
@@ -307,6 +308,9 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 	if call.presentation != nil {
 		return executePresentation(requestCtx, ctx, service, call.presentation, stdout, stderr)
 	}
+	if call.roles != nil {
+		return executeRoles(requestCtx, ctx, service, call.roles, stdout, stderr)
+	}
 	if call.vars != nil {
 		return executeVars(requestCtx, ctx, service, call.vars, stdout, stderr)
 	}
@@ -520,7 +524,7 @@ func parseInvocation(args []string) (invocation, bool) {
 		call.command, call.helpOperation = "help", operation
 		return call, validHelpOptions(call.options)
 	}
-	if len(remaining) == 2 && ((call.command == "reviews" || call.command == "jobs" || call.command == "workers" || call.command == "credentials" || call.command == "projects" || call.command == "inbox" || call.command == "notes" || call.command == "vars" || call.command == "health") && (remaining[1] == "help" || remaining[1] == "--help") || remaining[0] == "help" && (remaining[1] == "reviews" || remaining[1] == "jobs" || remaining[1] == "workers" || remaining[1] == "credentials" || remaining[1] == "projects" || remaining[1] == "inbox" || remaining[1] == "notes" || remaining[1] == "vars" || remaining[1] == "health")) {
+	if len(remaining) == 2 && ((call.command == "reviews" || call.command == "jobs" || call.command == "workers" || call.command == "credentials" || call.command == "projects" || call.command == "inbox" || call.command == "notes" || call.command == "vars" || call.command == "roles" || call.command == "health") && (remaining[1] == "help" || remaining[1] == "--help") || remaining[0] == "help" && (remaining[1] == "reviews" || remaining[1] == "jobs" || remaining[1] == "workers" || remaining[1] == "credentials" || remaining[1] == "projects" || remaining[1] == "inbox" || remaining[1] == "notes" || remaining[1] == "vars" || remaining[1] == "roles" || remaining[1] == "health")) {
 		group := call.command
 		if group == "help" {
 			group = remaining[1]
@@ -553,7 +557,7 @@ func parseInvocation(args []string) (invocation, bool) {
 		call.setup, ok = parseProfileSetup(call.subcommand, remaining[2:])
 		return call, ok && (!call.hasProfile || validSetupText(call.profile)) && (!call.hasProfilesFile || validSetupText(call.profilesFile))
 	}
-	if call.command != "workers" && call.command != "jobs" && call.command != "inbox" && call.command != "reviews" && call.command != "notes" && call.command != "map" && call.command != "presentation" && call.command != "vars" && call.command != "health" && call.command != "publication" && call.command != "history" && call.command != "import" && call.command != "credentials" && call.command != "projects" && !trackingCommand(call.command) || len(remaining) < 2 {
+	if call.command != "workers" && call.command != "jobs" && call.command != "inbox" && call.command != "reviews" && call.command != "notes" && call.command != "map" && call.command != "presentation" && call.command != "vars" && call.command != "roles" && call.command != "health" && call.command != "publication" && call.command != "history" && call.command != "import" && call.command != "credentials" && call.command != "projects" && !trackingCommand(call.command) || len(remaining) < 2 {
 		return call, false
 	}
 	call.subcommand = remaining[1]
@@ -594,6 +598,11 @@ func parseInvocation(args []string) (invocation, bool) {
 	if call.command == "vars" {
 		var ok bool
 		call.vars, ok = parseVars(call.subcommand, operationArgs)
+		return call, ok
+	}
+	if call.command == "roles" {
+		var ok bool
+		call.roles, ok = parseRoles(call.subcommand, operationArgs)
 		return call, ok
 	}
 	if call.command == "health" {

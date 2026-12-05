@@ -8,11 +8,26 @@ import (
 )
 
 func wakeLocationTool(name string) bool {
-	return name == "worker_wake_location_read" || name == "worker_wake_location_claim" || name == "worker_role_read" || name == "worker_role_replace"
+	return name == "worker_wake_location_read" || name == "worker_wake_location_claim" || name == "worker_role_read" || name == "worker_role_replace" || name == "project_roles_list" || name == "project_role_set" || name == "project_role_history"
 }
 
 func wakeLocationArguments(name string, data json.RawMessage) (arguments, error) {
 	var args arguments
+	if name == "project_role_set" {
+		// worker_id here is the new holder, and empty vacates the role.
+		var in struct {
+			Key      string  `json:"idempotency_key"`
+			Role     string  `json:"role"`
+			Worker   *string `json:"worker_id"`
+			Revision *int64  `json:"expected_revision"`
+		}
+		if len(data) > 16<<10 || strictjson.Decode(data, &in) != nil || !validKey(in.Key) || !client.ValidRoleName(in.Role) || in.Worker == nil || *in.Worker != "" && !validID(*in.Worker) || in.Revision == nil || *in.Revision < 0 {
+			return args, invalidArguments()
+		}
+		args.role, args.key = in.Role, in.Key
+		args.roleSet = client.SetProjectRoleRequest{ExpectedRevision: *in.Revision, WorkerID: *in.Worker}
+		return args, nil
+	}
 	cleaned, worker, ok := selectedWorkerArguments(data)
 	if !ok {
 		return args, invalidArguments()
@@ -38,6 +53,25 @@ func wakeLocationArguments(name string, data json.RawMessage) (arguments, error)
 			return args, invalidArguments()
 		}
 		args.key = in.Key
+		return args, nil
+	}
+	if name == "project_role_history" {
+		var in struct {
+			Role   string `json:"role"`
+			Limit  int    `json:"limit,omitempty"`
+			Cursor string `json:"cursor,omitempty"`
+		}
+		if worker != "" || strictjson.Decode(cleaned, &in) != nil || !client.ValidRoleName(in.Role) || in.Limit < 0 || in.Limit > 100 || len(in.Cursor) > 32 {
+			return args, invalidArguments()
+		}
+		args.role = in.Role
+		args.limit, args.cursor = in.Limit, in.Cursor
+		return args, nil
+	}
+	if name == "project_roles_list" {
+		if worker != "" || strictjson.Decode(cleaned, &struct{}{}) != nil {
+			return args, invalidArguments()
+		}
 		return args, nil
 	}
 	if name == "worker_wake_location_read" || name == "worker_role_read" {
@@ -76,6 +110,18 @@ func wakeLocationDefinitions() []definition {
 			"expected_revision": map[string]any{"type": "integer", "minimum": 0},
 			"body":              map[string]any{"type": "string", "maxLength": 8192},
 		}, "required": []string{"idempotency_key", "expected_revision", "body"}, "additionalProperties": false}},
+		{"project_roles_list", "List this project's roles: named responsibilities (for example contact, review-queue-owner) each pointing at one worker, with state held, vacant or vacant_holder_retired. Message a role with recipient_worker_id role:NAME (project = role:contact).", map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false}},
+		{"project_role_set", "Move a role to an active worker of this project (or vacate it with worker_id \"\"), with an explicit expected_revision (0 for a new role) and idempotency key. One change moves every message and notice addressed to the role; history keeps each move. contact receives messages sent to project and notices nobody owns; review-queue-owner receives every review notice.", map[string]any{"type": "object", "properties": map[string]any{
+			"role":              map[string]any{"type": "string", "pattern": "^[a-z][a-z0-9-]{0,62}$"},
+			"worker_id":         map[string]any{"type": "string", "maxLength": 128},
+			"idempotency_key":   map[string]any{"type": "string", "minLength": 1, "maxLength": 128},
+			"expected_revision": map[string]any{"type": "integer", "minimum": 0},
+		}, "required": []string{"role", "worker_id", "idempotency_key", "expected_revision"}, "additionalProperties": false}},
+		{"project_role_history", "Read one role's moves, newest first, one page at a time.", map[string]any{"type": "object", "properties": map[string]any{
+			"role":   map[string]any{"type": "string", "pattern": "^[a-z][a-z0-9-]{0,62}$"},
+			"limit":  map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
+			"cursor": map[string]any{"type": "string", "minLength": 1, "maxLength": 32},
+		}, "required": []string{"role"}, "additionalProperties": false}},
 		{"worker_wake_location_read", "Read where the selected same-project worker (default bound worker) last said its agent lives, so a local wake helper can wake that chat. Revision 0 means no claim.", map[string]any{"type": "object", "properties": map[string]any{"worker_id": worker}, "additionalProperties": false}},
 		{"worker_wake_location_claim", "Say where this worker's agent lives now so FireController messages and job assignments can wake this chat. Call it once at chat start. Codex: kind codex, target $CODEX_THREAD_ID, host from `hostname`. Claude Code: kind claude, target $CLAUDE_CODE_SESSION_ID, host from `hostname`. claude.ai session: kind routine, target the trig_ id of the routine pinned to this session, no host. The newest claim wins and replaces any other chat; repeating the current claim is unchanged.", map[string]any{"type": "object", "properties": map[string]any{
 			"worker_id":       worker,

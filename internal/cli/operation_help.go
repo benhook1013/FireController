@@ -555,6 +555,12 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 		out.Semantics = []string{"Operator variables are opaque strings that FireController stores and never interprets. A project override replaces the instance-wide value for that project.", "Any project credential reads; set and unset require administration, and instance-wide writes require an instance administrator. doctor includes the effective values.", "Keys: 1-64 bytes of a-z, 0-9, _ . - starting with a letter or digit. Values: 1-240 UTF-8 bytes. At most 32 set keys per scope.", "All help is local; no profile, credential, file or network reads."}
 		out.Example = "<bound launcher> vars set provider_mode codex-low"
 		out.Documentation = "docs/operator-variables.md"
+	case "roles help":
+		out.Usage = "<bound launcher> roles list | set NAME WORKER_ID --expect-revision N | set NAME --vacate --expect-revision N | history NAME"
+		out.Optional = []string{"--key IDEMPOTENCY_KEY (set; generated when omitted)", "--limit N --cursor CURSOR (history)"}
+		out.Semantics = []string{"A role is a named responsibility pointing at one worker. contact receives messages sent to project and notices nobody owns; review-queue-owner receives every review notice.", "inbox send --to role:NAME, project or job:JOB_ID reaches the current holder or assignee. Moving a role is one change, kept in history.", "All help is local; no profile, credential, file or network reads."}
+		out.Example = "<bound launcher> roles set contact worker_0123 --expect-revision 0"
+		out.Documentation = "docs/project-roles.md"
 	case "health help":
 		out.Usage = "<bound launcher> health list | read ISSUE_ID | resolve ISSUE_ID --note TEXT | settings | settings-set --home PROJECT_ID --operator WORKER_ID | test-push | report wake_failed --state open"
 		out.Optional = []string{"--all --limit N (list)", "--key IDEMPOTENCY_KEY (resolve/settings-set/test-push; generated when omitted)"}
@@ -622,7 +628,7 @@ func operationHelp(operation string) (operationHelpResponse, bool) {
 		out.Usage = "<bound launcher> inbox send --to WORKER_ID (--body TEXT | --body-file PATH) --key KEY [--reply-to MESSAGE_ID]"
 		out.Required = []string{"--to WORKER_ID", "--body TEXT | --body-file PATH", "--key KEY"}
 		out.Optional = []string{"--reply-to MESSAGE_ID"}
-		out.Semantics = []string{"The body must be nonblank UTF-8 and at most 16 KiB. Body files preserve exact text and must be regular with owner-private POSIX permissions. Inline and file forms are mutually exclusive.", "Send to a worker in this project. --reply-to retains the existing conversation; reads never mark a message seen or acknowledged.", recovery}
+		out.Semantics = []string{"The body must be nonblank UTF-8 and at most 16 KiB. Body files preserve exact text and must be regular with owner-private POSIX permissions. Inline and file forms are mutually exclusive.", "Send to a worker in this project, or to role:NAME (that role's holder), project (the contact role) or job:JOB_ID (the job's assignee); use a message rather than a job note when you need an answer. --reply-to retains the existing conversation; reads never mark a message seen or acknowledged.", recovery}
 		out.Example = "<bound launcher> inbox send --to WORKER_ID --body-file /private/message.md --key message-1"
 		out.Documentation = "docs/development.md"
 	case "inbox wait":

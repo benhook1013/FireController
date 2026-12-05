@@ -57,7 +57,7 @@ func captureAttentionIDs(t *testing.T, f *fixture, pending bool) []string {
 	return ids
 }
 
-func TestCaptureNoticeSupersedesOnlyItsExactGenericStop(t *testing.T) {
+func TestCaptureNoticeReplacesOnlyItsExactGenericStop(t *testing.T) {
 	for _, test := range []struct {
 		name                                string
 		otherRecipient, otherOperation      bool
@@ -97,16 +97,24 @@ func TestCaptureNoticeSupersedesOnlyItsExactGenericStop(t *testing.T) {
 			if got := publishCaptureAttentionFixture(t, f, f.recipient, operation, inbox.AttentionStop, true); got != stop {
 				t.Fatal("replay changed notice identity")
 			}
-			pending := captureAttentionIDs(t, f, true)
-			if slices.Contains(pending, stop) != test.pendingStop {
-				t.Fatal("generic stop has wrong pending state", pending)
+			// One event, one notice: a recipient who already got the capture
+			// notice gets no generic stop at all.
+			if (stop != "") != test.pendingStop {
+				t.Fatal("generic stop sent wrongly", stop)
 			}
+			pending := captureAttentionIDs(t, f, true)
 			if slices.Contains(pending, capture) != !(test.acknowledged || test.inactive || test.otherRecipient) {
 				t.Fatal("capture notice has wrong pending state", pending)
 			}
 			history := captureAttentionIDs(t, f, false)
-			if !slices.Contains(history, stop) || slices.Contains(history, capture) == test.otherRecipient {
+			if slices.Contains(history, capture) == test.otherRecipient {
 				t.Fatal("history changed", history)
+			}
+			if stop == "" {
+				return
+			}
+			if !slices.Contains(pending, stop) || !slices.Contains(history, stop) {
+				t.Fatal("generic stop missing", pending, history)
 			}
 			var seen, acknowledged bool
 			if err := f.store.DB().QueryRow(`SELECT seen,acknowledged FROM inbox_recipient_state WHERE message_id=?`, stop).Scan(&seen, &acknowledged); err != nil || seen || acknowledged {

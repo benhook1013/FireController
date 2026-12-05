@@ -47,6 +47,9 @@ type MessageReceipt struct {
 	ID             string `json:"id"`
 	ConversationID string `json:"conversation_id"`
 	Outcome        string `json:"outcome"`
+	// RecipientWorkerID names the default contact a message sent to
+	// "project" reached.
+	RecipientWorkerID string `json:"recipient_worker_id,omitempty"`
 }
 
 type PageOptions struct {

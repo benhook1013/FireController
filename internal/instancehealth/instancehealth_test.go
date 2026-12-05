@@ -229,7 +229,7 @@ func TestInstanceHealthLifecycle(t *testing.T) {
 	}
 
 	// A day later the restore proof passes: it resolves, its pending open
-	// notice is superseded, one resolved notice and one clear push are sent.
+	// notice is superseded with no resolved notice, and one clear push is sent.
 	// The still-open memory issue gets its first reminder, which supersedes
 	// its open notice; the unclean restart resolves after 24h quiet.
 	now = now.Add(25 * time.Hour)
@@ -245,7 +245,7 @@ func TestInstanceHealthLifecycle(t *testing.T) {
 		t.Fatal("clear push wrong", pushes.Load(), lastTitle.Load())
 	}
 	bodies := strings.Join(pending(t, f.store, f.operator), "\n")
-	if strings.Contains(bodies, "issue opened") || !strings.Contains(bodies, "resolved: restore_proof") || !strings.Contains(bodies, "reminder 1 of 3") {
+	if strings.Contains(bodies, "issue opened") || strings.Contains(bodies, "resolved") || !strings.Contains(bodies, "reminder 1 of 3") {
 		t.Fatal("superseded notices still pending", bodies)
 	}
 

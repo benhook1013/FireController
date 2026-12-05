@@ -25,3 +25,12 @@ func SupersedeDuplicateCaptureStop(ctx context.Context, tx *sql.Tx, project, sto
  )`, project, stopID, operation, captureID, recipient)
 	return err
 }
+
+// captureNoticeSent reports whether the recipient already has the Hosted
+// capture notice for the operation, acknowledged or not.
+func captureNoticeSent(ctx context.Context, tx *sql.Tx, project, recipient, operation string) (bool, error) {
+	captureID, _ := controllerMessageIdentifiers(project, recipient, "review-capture-attention:"+operation+":hosted_finished_inventory_unproven")
+	var sent bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM inbox_messages WHERE project_id=? AND id=? AND recipient_worker_id=? AND origin_kind='controller')`, project, captureID, recipient).Scan(&sent)
+	return sent, err
+}

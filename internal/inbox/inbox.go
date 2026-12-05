@@ -25,6 +25,9 @@ const (
 func Register(mux apiroutes.Registrar, store *core.Store) {
 	h := &handler{store: store}
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages", h.send)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/roles", h.listRolesHTTP)
+	apiroutes.Client(mux).HandleFunc("PUT /api/v1/projects/{project_id}/roles/{role}", h.setRoleHTTP)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/roles/{role}/history", h.roleHistoryHTTP)
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/messages/{message_id}", originRead(h.readMessage))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/messages/{message_id}/delivery", originRead(h.readDelivery))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/inbox/{worker_id}", originRead(h.list))
@@ -49,6 +52,9 @@ type receipt struct {
 	ID             string `json:"id"`
 	ConversationID string `json:"conversation_id"`
 	Outcome        string `json:"outcome"`
+	// RecipientWorkerID names the worker a role or job address resolved to;
+	// omitted for messages sent to a named worker.
+	RecipientWorkerID string `json:"recipient_worker_id,omitempty"`
 }
 
 func (h *handler) send(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +89,11 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 		if err := core.CheckActiveWorker(ctx, tx, scope.ProjectID, scope.WorkerID); err != nil {
 			return nil, err
 		}
+		worker, alias, err := resolveRecipient(ctx, tx, scope.ProjectID, request.RecipientWorkerID)
+		if err != nil {
+			return nil, err
+		}
+		request.RecipientWorkerID = worker
 		if err := core.CheckActiveWorker(ctx, tx, scope.ProjectID, request.RecipientWorkerID); err != nil {
 			return nil, err
 		}
@@ -114,7 +125,11 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 		if err := core.AppendEvent(ctx, tx, scope, "message.sent", id, 1, map[string]string{"conversation_id": conversationID, "sender_worker_id": scope.WorkerID, "recipient_worker_id": request.RecipientWorkerID}); err != nil {
 			return nil, err
 		}
-		return receipt{ID: id, ConversationID: conversationID, Outcome: "sent"}, nil
+		sent := receipt{ID: id, ConversationID: conversationID, Outcome: "sent"}
+		if alias {
+			sent.RecipientWorkerID = request.RecipientWorkerID
+		}
+		return sent, nil
 	})
 	if err != nil {
 		core.WriteError(w, err)

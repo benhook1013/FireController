@@ -12,6 +12,7 @@ import type {
   WorkerPrimaryHistoryEntry,
   WorkerPause,
   WorkerRoleBrief,
+  ProjectRole,
   WorkerPauseHistoryEntry,
   NoteOptions,
   NoteSummary,
@@ -2070,6 +2071,56 @@ export class Api {
       200,
       (value): value is { id: string; revision: number; outcome: string } =>
         record(value) && value.id === workerId && typeof value.revision === 'number',
+      signal,
+      true,
+    );
+  }
+  async projectRoles(signal?: AbortSignal): Promise<ProjectRole[]> {
+    const value = await this.finiteGet(this.projectRoute('roles'), signal);
+    if (
+      !record(value) ||
+      !Array.isArray(value.items) ||
+      value.items.length > 64 ||
+      !value.items.every(
+        (item) =>
+          record(item) &&
+          typeof item.role === 'string' &&
+          typeof item.worker_id === 'string' &&
+          ['held', 'vacant', 'vacant_holder_retired'].includes(item.state as string) &&
+          typeof item.revision === 'number',
+      )
+    )
+      throw new ApiError('invalid_response', 'The service returned invalid project roles.');
+    return value.items as unknown as ProjectRole[];
+  }
+  async setProjectRole(
+    role: string,
+    actingWorker: string,
+    expectedRevision: number,
+    workerId: string,
+    key: string,
+    signal?: AbortSignal,
+  ): Promise<ProjectRole> {
+    if (
+      !/^[a-z][a-z0-9-]{0,62}$/.test(role) ||
+      (actingWorker !== '' && !id(actingWorker)) ||
+      (workerId !== '' && !id(workerId)) ||
+      !Number.isSafeInteger(expectedRevision) ||
+      expectedRevision < 0 ||
+      !mutationKey(key)
+    )
+      throw new ApiError(
+        'invalid_request',
+        'Role names are lowercase letters, digits and hyphens, starting with a letter.',
+      );
+    return this.browserMutation(
+      this.projectRoute(`roles/${encodeURIComponent(role)}`),
+      'PUT',
+      actingWorker,
+      key,
+      { expected_revision: expectedRevision, worker_id: workerId },
+      200,
+      (value): value is ProjectRole => record(value) && value.role === role && typeof value.revision === 'number',
       signal,
       true,
     );

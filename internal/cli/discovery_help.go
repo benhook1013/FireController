@@ -19,6 +19,7 @@ var discoveryGroups = map[string]string{
 	"presentation":              "read history revision replace",
 	"publication":               "read preview prepare apply unpublish",
 	"vars":                      "list get set unset history",
+	"roles":                     "list set history",
 	"health":                    "list read resolve settings settings-set test-push report",
 	"history":                   "collect collection pages export-page resume cancel",
 	"import":                    "state preview apply",
@@ -211,6 +212,15 @@ func discoveryOperationHelp(operation string) (operationHelpResponse, bool) {
 			args = "KEY [--project] [--limit N] [--cursor CURSOR]"
 		}
 		semantics += " Set/unset generate a key when omitted; --project selects the bound project's override for writes/history."
+	case "roles list", "roles set", "roles history":
+		out.Documentation = "docs/project-roles.md"
+		semantics = "Project roles: named responsibilities (contact, review-queue-owner or any lowercase slug) each pointing at one worker. Message a role as role:NAME (project = role:contact) or a job as job:JOB_ID with inbox send. Set needs write access and generates a key when omitted."
+		switch strings.TrimPrefix(operation, "roles ") {
+		case "set":
+			args = "NAME WORKER_ID --expect-revision N [--key KEY] (or NAME --vacate --expect-revision N)"
+		case "history":
+			args = "NAME [--limit N] [--cursor CURSOR]"
+		}
 	case "health list", "health read", "health resolve", "health settings", "health settings-set", "health test-push", "health report":
 		out.Documentation = "docs/instance-health.md"
 		semantics = "Instance health issues (backups, unclean restarts, stuck review operations, disk, memory, restore proof). Visible to instance administrators and, in the operations home project, to its operator workers and managers. settings-set needs an instance administrator. Writes generate a key when omitted."

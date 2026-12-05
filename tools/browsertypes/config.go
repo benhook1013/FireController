@@ -46,6 +46,7 @@ var roots = []root{
 	{TS: "WorkerPause", Pkg: "internal/jobs", Go: "workerPause"},
 	{TS: "WorkerPauseHistoryEntry", Pkg: "internal/jobs", Go: "workerPauseEntry"},
 	{TS: "WorkerRoleBrief", Pkg: "internal/jobs", Go: "roleBrief"},
+	{TS: "ProjectRole", Pkg: "internal/inbox", Go: "Role", Fields: map[string]string{"state": "'held'|'vacant'|'vacant_holder_retired'"}},
 
 	// Jobs.
 	{TS: "JobSummary", Pkg: "internal/jobs", Go: "compactJob", Fields: map[string]string{"status": "JobStatus"}},
