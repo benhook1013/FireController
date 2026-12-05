@@ -27,6 +27,13 @@ DURATIONS = Path(__file__).with_name("go-test-durations.json")
 UNKNOWN_PACKAGE_SECONDS = 30.0
 UNKNOWN_TESTS_SECONDS = 10.0
 NAME = re.compile(r"(?:Test|Example|Fuzz)\w*")
+# Local runs keep test temp files (mostly SQLite stores, fsync-heavy) in RAM:
+# on the WSL disk two SQLite-heavy packages took 35-106 s, on tmpfs about 5 s.
+SHM = Path("/dev/shm")
+SHM_PREFIX = "fc-go-tests-"
+SHM_MIN_FREE = 1536 << 20  # use RAM only while this much tmpfs stays free
+SHM_RUN_CAP = 1 << 30  # new calls fall back to disk once a run holds this much
+STALE_SECONDS = 24 * 3600
 
 
 def anchored(names):
@@ -163,7 +170,82 @@ def changed_packages(go, packages, base):
     return selected
 
 
-def run_call(go, call, race, timeout, log_dir, index, cache=False):
+class TempPlacement:
+    """Choose each go test call's TMPDIR: a per-run tmpfs directory while it
+    has room, otherwise the default disk temp directory. Build files stay on
+    disk through GOTMPDIR. CI (CI=true) always uses the default."""
+
+    def __init__(self, enabled=True, shm=SHM, min_free=SHM_MIN_FREE, cap=SHM_RUN_CAP):
+        self.shm, self.min_free, self.cap = shm, min_free, cap
+        self.dir = None
+        if enabled and os.environ.get("CI") != "true" and shm.is_dir() and os.access(shm, os.W_OK):
+            clean_stale_runs(shm)
+            if self.free() >= min_free:
+                self.dir = Path(tempfile.mkdtemp(prefix=f"{SHM_PREFIX}{os.getpid()}-", dir=shm))
+
+    def free(self):
+        stats = os.statvfs(self.shm)
+        return stats.f_bavail * stats.f_frsize
+
+    def env(self):
+        """Environment for the next call, or None for the inherited one."""
+        if self.dir is None or directory_bytes(self.dir) >= self.cap or self.free() < self.min_free:
+            return None
+        return {**os.environ, "TMPDIR": str(self.dir), "GOTMPDIR": os.environ.get("GOTMPDIR") or tempfile.gettempdir()}
+
+    def close(self):
+        if self.dir is not None:
+            shutil.rmtree(self.dir, ignore_errors=True)
+            self.dir = None
+
+
+def directory_bytes(path):
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def clean_stale_runs(shm=SHM):
+    """Remove tmpfs directories of runs that are no longer alive (a killed run cannot clean up)."""
+    for entry in shm.glob(SHM_PREFIX + "*"):
+        match = re.fullmatch(re.escape(SHM_PREFIX) + r"(\d+)-.*", entry.name)
+        if match and entry.is_dir() and not entry.is_symlink() and entry.stat().st_uid == os.getuid() and not pid_alive(int(match[1])):
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def clean_stale_temp(root=None, now=None, age=STALE_SECONDS):
+    """Remove this user's Test* and go-build* temp leftovers older than a day."""
+    root = Path(root or tempfile.gettempdir())
+    now = time.time() if now is None else now
+    removed = 0
+    for pattern in ("Test*", "go-build*"):
+        for entry in root.glob(pattern):
+            try:
+                info = entry.lstat()
+            except OSError:
+                continue
+            if entry.is_dir() and not entry.is_symlink() and info.st_uid == os.getuid() and now - info.st_mtime > age:
+                shutil.rmtree(entry, ignore_errors=True)
+                removed += 1
+    return removed
+
+
+def run_call(go, call, race, timeout, log_dir, index, cache=False, env=None):
     command = [go, "test", "-json", *([] if cache else ["-count=1"]), f"-timeout={timeout}", "-run", call["run"]]
     if race:
         command.append("-race")
@@ -173,7 +255,7 @@ def run_call(go, call, race, timeout, log_dir, index, cache=False):
     log = Path(log_dir) / f"{index:04}.json"
     started = time.monotonic()
     with log.open("w", encoding="utf-8") as output:
-        code = subprocess.run(command, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT).returncode
+        code = subprocess.run(command, cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, env=env).returncode
     return code, time.monotonic() - started, log
 
 
@@ -246,6 +328,7 @@ def main():
     run_parser.add_argument("--keep-logs", type=Path, help="write go test -json logs here")
     run_parser.add_argument("--record", action="store_true", help="update the durations file from this run")
     run_parser.add_argument("--cache", action="store_true", help="allow go test result caching (local reruns); CI always runs fresh")
+    run_parser.add_argument("--disk-temp", action="store_true", help="keep test temp files on disk instead of a capped tmpfs directory")
     args = parser.parse_args()
     if args.command == "record":
         record(args.logs, args.durations)
@@ -290,10 +373,16 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import machine_lock
     with machine_lock.held("go-tests.py " + " ".join(sys.argv[1:])):
-        return run_workers(go, args, jobs, workers, skip)
+        if os.environ.get("CI") != "true":
+            clean_stale_temp()
+        placement = TempPlacement(enabled=not args.disk_temp)
+        try:
+            return run_workers(go, args, jobs, workers, skip, placement)
+        finally:
+            placement.close()
 
 
-def run_workers(go, args, jobs, workers, skip):
+def run_workers(go, args, jobs, workers, skip, placement=None):
     mode = "race" if args.race else "plain"
     all_packages = sorted({call["package"] for calls in workers for call in calls})
     print(f"Building {len(all_packages)} {mode} test packages", flush=True)
@@ -320,7 +409,8 @@ def run_logged(go, args, jobs, workers, skip, mode, log_dir):
     def worker(calls):
         results = []
         for call in calls:
-            code, seconds, log = run_call(go, call, args.race, args.timeout, log_dir, next(counter), args.cache)
+            env = placement.env() if placement else None
+            code, seconds, log = run_call(go, call, args.race, args.timeout, log_dir, next(counter), args.cache, env)
             label = call["package"][len(PREFIX):] + ("" if call["run"] == "." and len(call["skip"]) <= len(skip) else " (slice)")
             print(f"{'ok  ' if code == 0 else 'FAIL'} {label} {seconds:.0f}s", flush=True)
             results.append((code, call, log))

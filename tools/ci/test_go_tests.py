@@ -1,5 +1,9 @@
 import importlib.util
 import json
+import os
+import subprocess
+import time
+from unittest import mock
 import re
 import tempfile
 import unittest
@@ -117,6 +121,48 @@ class PlanTests(unittest.TestCase):
                 recorded = record.get(package, {}).get("tests", {}).get(name)
                 want_race = package in changed and not (recorded is not None and recorded >= slow)
                 self.assertEqual(runs[0], want_race, (package, name))
+
+    def test_temp_placement_uses_tmpfs_until_the_cap_then_disk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shm = Path(directory)
+            env = dict(os.environ)
+            env.pop("CI", None)
+            with mock.patch.dict(os.environ, env, clear=True):
+                placement = GO.TempPlacement(shm=shm, min_free=0, cap=1000)
+                try:
+                    first = placement.env()
+                    self.assertEqual(Path(first["TMPDIR"]).parent, shm)
+                    self.assertTrue(Path(first["TMPDIR"]).name.startswith(f"{GO.SHM_PREFIX}{os.getpid()}-"))
+                    self.assertNotEqual(first["GOTMPDIR"], first["TMPDIR"])
+                    (Path(first["TMPDIR"]) / "store.sqlite").write_bytes(b"x" * 1000)
+                    self.assertIsNone(placement.env())
+                finally:
+                    placement.close()
+                self.assertEqual(list(shm.iterdir()), [])
+                # Too little free tmpfs, or CI, keeps the default temp directory.
+                self.assertIsNone(GO.TempPlacement(shm=shm, min_free=1 << 62).env())
+            with mock.patch.dict(os.environ, {**env, "CI": "true"}, clear=True):
+                self.assertIsNone(GO.TempPlacement(shm=shm, min_free=0).env())
+            self.assertIsNone(GO.TempPlacement(enabled=False, shm=shm, min_free=0).env())
+
+    def test_stale_cleanup_removes_dead_runs_and_old_leftovers_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dead = subprocess.Popen(["true"])
+            dead.wait()
+            for name in (f"{GO.SHM_PREFIX}{dead.pid}-x", f"{GO.SHM_PREFIX}{os.getpid()}-y", "other"):
+                (root / name).mkdir()
+            GO.clean_stale_runs(root)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), sorted([f"{GO.SHM_PREFIX}{os.getpid()}-y", "other"]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("TestOld1", "go-build1", "TestNew2", "keep-old"):
+                (root / name).mkdir()
+            old = time.time() - 2 * GO.STALE_SECONDS
+            for name in ("TestOld1", "go-build1", "keep-old"):
+                os.utime(root / name, (old, old))
+            self.assertEqual(GO.clean_stale_temp(root), 2)
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["TestNew2", "keep-old"])
 
     def test_committed_durations_load(self):
         record = GO.load_durations()
