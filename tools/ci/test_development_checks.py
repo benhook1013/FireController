@@ -85,8 +85,11 @@ class DevelopmentChecksTests(unittest.TestCase):
             here = os.path.dirname(name)
             for line in text.splitlines():
                 targets = relative.findall(line)
-                if "Join(" in line and ".md\"" in line:
+                if "join(" in line.lower() and ".md\"" in line:
                     targets.append(os.path.join(*literal.findall(line)))
+                # Listing a documentation folder reads every file in it.
+                if re.search(r"(ReadDir|WalkDir|DirFS|readdir|listdir|scandir|glob|walk)\(", line, re.I) and re.search(r"""["'/]docs\b""", line):
+                    offenders.add((name, "docs/ (folder listing)"))
                 if line.lstrip().startswith("//go:embed"):
                     targets += [t for t in line.split()[1:] if t.endswith(".md")]
                 for target in targets:
@@ -98,6 +101,23 @@ class DevelopmentChecksTests(unittest.TestCase):
         self.assertEqual(offenders, set(), "add these to CODE_READ_DOCS")
         # The scan itself still sees the known reads, so it has not gone blind.
         self.assertTrue(SELECT.CODE_READ_DOCS <= found, found)
+
+    def test_workflow_selects_only_from_an_exact_successful_source(self):
+        workflow = (SCRIPT.parents[2] / ".github/workflows/ci.yml").read_text()
+        body = workflow.split("\njobs:\n", 1)[1]
+        jobs = dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", body, re.M | re.S))
+        selector = jobs["changes"]
+        for fragment in ('&event=push&status=success&per_page=1" --jq \'.workflow_runs[0].head_sha // empty\'',
+                         'runs?event=push&status=success&head_sha=$PR_BASE_SHA&per_page=1"',
+                         'if [ "$found" = "$PR_BASE_SHA" ]; then base="$PR_BASE_SHA"; fi',
+                         "timeout 30s git fetch --no-tags --depth=1 origin \"$base\" || base=''",
+                         'if [[ "$base" =~ ^[0-9a-f]{40}$ ]]; then',
+                         'python3 tools/ci/development-checks.py --base "$base" --head "$GITHUB_SHA"'):
+            self.assertIn(fragment, selector)
+        self.assertEqual(selector.count("base="), 5, "every assignment of the comparison source is reviewed here")
+        # Every skippable test family depends on the selector and skips only on docs_only.
+        for job in ("linux", "qualification", "native-smoke") + (("container",) if "container" in jobs else ()):
+            self.assertRegex(jobs[job], r"(?m)^    needs: \[changes\]\n    if: .*needs\.changes\.outputs\.docs_only != 'true'")
 
     def test_actual_git_diff_selects_docs_only(self):
         with tempfile.TemporaryDirectory() as directory:
