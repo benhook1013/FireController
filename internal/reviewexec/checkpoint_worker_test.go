@@ -171,6 +171,27 @@ func TestCheckpointWorkerHappyHistoricalPublicationAndNoRepost(t *testing.T) {
 	if posts != 1 {
 		t.Fatal("published recovery reposted")
 	}
+	// Retention keeps revision one and the current revision of a closed PR's
+	// publication; the publication still reads and replays.
+	revisions := attemptCount(t, f.store, `SELECT count(*) FROM review_checkpoint_revisions WHERE publication_id=?`, r.ID)
+	if revisions < 3 {
+		t.Fatal("fixture has no intermediate revisions", revisions)
+	}
+	var pull int64
+	if err := f.store.DB().QueryRow(`SELECT o.pull_number FROM review_operations o WHERE o.attempt_id=?`, a.ID).Scan(&pull); err != nil {
+		t.Fatal(err)
+	}
+	closePullForRetention(t, f.store, attemptProject, pull)
+	report := InternalsPruneReport{}
+	if err := PruneCheckpointRevisions(t.Context(), f.store, time.Now().Add(time.Hour), false, report); err != nil || report["review_checkpoint_revisions"] != int64(revisions-2) || report["events"] != int64(revisions-2) {
+		t.Fatal("intermediate revisions not pruned", report, err)
+	}
+	if replay, err := f.e.RequestCheckpointPublication(t.Context(), f.scope(t, attemptProject, f.writer, false), "happy", CheckpointPublicationRequest{EvidenceID: id, ExpectedRevision: adjudicationRevision(2)}); err != nil || string(replay) != string(raw) {
+		t.Fatal("pruned publication does not replay", err)
+	}
+	if after := checkpointTerminal(t, f, r.ID); encoded(after) != encoded(v) {
+		t.Fatal("pruned publication reads differently", after)
+	}
 }
 func TestCheckpointWorkerLostPostRecoveryAndRestart(t *testing.T) {
 	f, _, id := checkpointFixture(t, 0)

@@ -246,6 +246,17 @@ func PruneReviewInternals(ctx context.Context, store *core.Store, cutoff time.Ti
 	s, err := PruneHeldSelections(ctx, store, cutoff, dryRun)
 	counts["review_selections"], counts["review_automatic_selections"] = s.Selections, s.Automatic
 	counts["events"] += s.Events
+	if err != nil {
+		return counts, err
+	}
+	report := InternalsPruneReport{}
+	err = PruneCheckpointRevisions(ctx, store, cutoff, dryRun, report)
+	if err == nil {
+		err = PruneSourceRefreshes(ctx, store, cutoff, dryRun, report)
+	}
+	for table, n := range report {
+		counts[table] += n
+	}
 	return counts, err
 }
 
