@@ -1,5 +1,7 @@
 # Build Publication and Deployment
 
+**In short:** there are no tagged releases yet. CI builds a tested container image and native client bundles for each green `develop` and `main` push, and the maintainer deploys `develop` with `tools/deploy/deploy.py`. The rest of this page is the detailed reference.
+
 ## Fast pre-v1 development
 
 Pre-v1 development deploys the pushed `develop` commit with one fixed command, run from a checkout with SSH access to the serving node:

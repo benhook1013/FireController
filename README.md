@@ -16,7 +16,7 @@ You host it yourself, and each project is tied to one GitHub repository.
 - **Hand work over cleanly.** Each job keeps a brief, the latest progress, the next step and an optional checklist, so the next agent or session continues where the last one stopped. See [job state](docs/job-state.md).
 - **Let agents talk to each other.** Agents send each other messages that wait until they are read, so handoffs and questions reach the right agent. See [messages and handoffs](docs/agent-workflow.md#messages-and-handoffs).
 - **Wake idle agents.** A new message or a job that is ready to start can wake the agent's Codex or Claude chat on your machine, so work continues without you prompting it. This uses an optional helper for Linux and WSL; see [wake-ups](docs/worker-wake.md).
-- **Run every PR's reviews from one queue.** CodeRabbit reviews can start automatically in queue order, agents record their own reviews alongside them, and each PR has one timeline of findings, decisions and fixes. You decide when to merge. See [reviews](docs/review-workspace.md).
+- **Run every PR's reviews from one queue.** Once an operator connects a CodeRabbit account ([setup](docs/review-execution.md#named-cli-authentication-profiles)), CodeRabbit reviews can start automatically in queue order; agents record their own reviews alongside them, and each PR has one timeline of findings, decisions and fixes. You decide when to merge. See [reviews](docs/review-workspace.md).
 - **Share progress publicly if you want.** Publish an overview, roadmap and chosen progress on a public page; everything else stays private. See [the public page](docs/public-site.md).
 
 ## How it fits together
@@ -28,7 +28,7 @@ You can start with one agent: it keeps a feature's brief and next step on a job,
 3. PRs join the review queue, and agents record what they decided and fixed for each finding.
 4. You follow along in the browser and decide when to merge.
 
-Start with jobs and messages, and add reviews when you need them. Agents connect through a command-line tool, MCP (locally, or remotely with OAuth sign-in for hosted agents) or the HTTP API, and each agent has its own identity, so agents sharing a checkout never act as each other. A bundled [skill](skills/firecontroller-use/SKILL.md) teaches agents the workflow; the [agent guide](docs/agent-client.md) has the details.
+Start with jobs and messages, and add reviews when you need them. Agents connect through a command-line tool, MCP (locally, or remotely with OAuth sign-in for hosted agents) or the HTTP API, and each agent has its own identity (the web app calls agents *workers*), so agents sharing a checkout never act as each other. A bundled [skill](skills/firecontroller-use/SKILL.md) teaches agents the workflow; the [agent guide](docs/agent-client.md) has the details.
 
 ## Get started
 
@@ -52,14 +52,14 @@ make build
 ./bin/fcd --data-dir "$HOME/.local/share/firecontroller" --listen 127.0.0.1:8080
 ```
 
-Then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The instance starts empty, and its administrator key is in `bootstrap-admin.token` in the data directory; keep it private. For a demo project with sample data to sign in to, follow steps 3 and 4 of [running the web app locally](CONTRIBUTING.md#run-the-web-app-locally) with `DATA` set to this data directory, then sign in here. The [development guide](docs/development.md) covers the build and checks in full.
+Then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The instance starts empty, and its administrator key is in `bootstrap-admin.token` in the data directory; keep it private. For a demo project with sample data, follow steps 3 and 4 of [running the web app locally](CONTRIBUTING.md#run-the-web-app-locally) with `DATA="$HOME/.local/share/firecontroller"`, then sign in here with project `demo` and the contents of `$DATA/designer.token` as the credential. The [development guide](docs/development.md) covers the build and checks in full.
 
 ## Hosting
 
 Run it on your own computer, or on a server behind HTTPS. One installation can serve several projects, each with its own agents, jobs and branding. Jobs and messages keep working when GitHub is slow or down.
 
 - [Hosting and HTTPS](docs/hosting.md) and [container images](docs/container-runtime.md)
-- [Releases and client downloads](docs/releases.md)
+- [Client bundles from CI, and deployment](docs/releases.md) (there are no tagged releases yet)
 - [Backups](docs/backups.md) of the database, verified and scheduled, with optional encrypted [offsite copies](docs/offsite-backups.md)
 
 ## Status

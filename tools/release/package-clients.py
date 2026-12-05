@@ -126,7 +126,7 @@ def package(binary_dir, platform, destination, revision):
         if "vcs.revision=" + revision + "\n" not in metadata or "vcs.modified=false\n" not in metadata:
             raise ValueError("binary does not identify a clean build of the selected revision: " + name)
         binaries[name + suffix] = path.read_bytes()
-    public = subprocess.check_output(["git", "archive", revision, "LICENSE", "docs", "skills"], cwd=root, **artifact_lease_options())
+    public = subprocess.check_output(["git", "archive", revision, "LICENSE", "NOTICE", "docs", "skills"], cwd=root, **artifact_lease_options())
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     archive = destination / ("firecontroller-" + platform + ".tar.gz")

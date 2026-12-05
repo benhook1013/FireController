@@ -1,5 +1,7 @@
 # AI-Guided Onboarding
 
+**In short:** the bundled onboarding skill lets your coding agent set FireController up for you: it connects to an instance or starts a local one, registers your project, creates a private connection for each agent and checks that jobs and messages work. You choose which history to import and what to make public. The rest of this page is the detailed reference.
+
 ## Goal and implementation status
 
 Let a user ask their AI to add FireController to an existing project and receive a working, verified setup with clear ownership of the imported information. Local private profile creation and POSIX bound launcher commands are implemented. The bundled [onboarding skill](../skills/firecontroller-onboard/SKILL.md) guides the implemented API, client setup and prepared review/map imports; a dedicated onboarding wizard remains unimplemented and the [selected historical provider collector](history-collection.md) provides explicit acquisition, retained checkpoints and private export. The [prepared map import](map-import.md) implements additive preview/apply with stable source mappings and private provenance; its owning contract records proof and limits. The [prepared review import](review-import.md) preview/apply boundary uses the existing administrator observation API; its owning contract records current proof and limits. This is a first-release usability requirement; broad importer coverage is delivered incrementally.

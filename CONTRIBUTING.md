@@ -76,12 +76,12 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
 
    Sign in with project `demo` and the contents of `designer.token` as the credential. Each idempotency key belongs to one request, so use new keys if you change a request.
 
-To see the app exactly as it ships, run `make build` (it builds the web app into the service) and open `fcd` directly at [http://127.0.0.1:8080](http://127.0.0.1:8080).
+To see the app exactly as it ships, stop `fcd`, run `make build` (it builds the web app into the service), start `./bin/fcd` again with the same flags and open [http://127.0.0.1:8080](http://127.0.0.1:8080).
 
 ## Where the UI lives
 
 - [`webapp/src/`](webapp/src/) holds every page and component. [`App.tsx`](webapp/src/App.tsx) sets up the routes and [`workspace.tsx`](webapp/src/workspace.tsx) the signed-in shell; most views are named after their page, such as [`delivery.tsx`](webapp/src/delivery.tsx), [`review-workspace.tsx`](webapp/src/review-workspace.tsx) and [`public-site.tsx`](webapp/src/public-site.tsx).
-- Styles are plain CSS files next to the components. [`styles.css`](webapp/src/styles.css) has the base layout and typography; files such as [`delivery.css`](webapp/src/delivery.css) and [`review-queue.css`](webapp/src/review-queue.css) cover one area each.
+- Styles are plain CSS files next to the components. Many rules are written compactly on long lines; change only the rules you need and do not reformat whole files in a design PR. [`styles.css`](webapp/src/styles.css) has the base layout and typography; files such as [`delivery.css`](webapp/src/delivery.css) and [`review-queue.css`](webapp/src/review-queue.css) cover one area each.
 - Colours come from `--fc-*` custom properties with the default red fire palette as fallbacks. Projects can override the palette in **Settings**; the reference values live in [`internal/presentationmodel/defaults.json`](internal/presentationmodel/defaults.json) and overrides must keep text contrast at 4.5:1 or better. See [project presentation](docs/project-presentation.md).
 - Check both a desktop width and a phone width (about 390px) for any layout change.
 

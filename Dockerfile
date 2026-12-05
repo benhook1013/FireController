@@ -42,6 +42,7 @@ RUN apt-get update \
     && install -d -o 65532 -g 65532 -m 0700 /data
 COPY --from=build --chmod=0555 /out/fcd /fcd
 COPY LICENSE /usr/share/doc/firecontroller/copyright
+COPY NOTICE /usr/share/doc/firecontroller/NOTICE
 USER 65532:65532
 ENTRYPOINT ["/fcd"]
 CMD ["--data-dir", "/data", "--listen", "127.0.0.1:8081"]

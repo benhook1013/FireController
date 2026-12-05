@@ -1,5 +1,7 @@
 # Hosting and HTTPS
 
+**In short:** run `fcd` on one machine with a local data directory. To reach it from other machines, put an HTTPS reverse proxy in front of it; agents and browsers then use the HTTPS address. The rest of this page is the detailed reference.
+
 ## Supported boundary
 
 One FireController service serves the API, live event transport and embedded browser. Local and remote installations use the same application and project permissions. Hosting remotely does not make private project data public. The [public project website](public-site.md) implements an explicit opt-in projection; private hosting or a service upgrade alone does not publish project data.

@@ -1,6 +1,6 @@
 # Native Review Workspace
 
-**In short:** the Reviews pages show every PR in the project's review queue. Each PR has one timeline of its CodeRabbit and agent reviews, with their findings, the decision made on each and the fixes that resolved them. Reviews can start automatically in queue order (see [review scheduling](review-scheduling.md)), and merging stays with you. The rest of this page is the detailed reference.
+**In short:** the Review queue page shows every PR in the project's review queue. Each PR has one timeline of its CodeRabbit and agent reviews, with their findings, the decision made on each and the fixes that resolved them. Reviews can start automatically in queue order (see [review scheduling](review-scheduling.md)), and merging stays with you. The rest of this page is the detailed reference.
 
 ## Implemented boundary
 

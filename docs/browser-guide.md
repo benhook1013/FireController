@@ -1,6 +1,6 @@
 # Embedded Browser Guide
 
-**In short:** every FireController service has its own website. Sign in with a project and a credential to see the Delivery dashboard (each agent's jobs, progress and blockers), job details, agents, inboxes and the review queue. A project can also publish a [public page](public-site.md) that needs no sign-in. The rest of this page is the detailed reference.
+**In short:** every FireController service has its own website. Sign in with a project and a credential (from [onboarding](onboarding.md), or the [local demo setup](../CONTRIBUTING.md#run-the-web-app-locally)) to see the Delivery dashboard (each agent's jobs, progress and blockers), job details, agents, inboxes and the review queue. A project can also publish a [public page](public-site.md) that needs no sign-in. The rest of this page is the detailed reference.
 
 ## Implemented boundary
 
