@@ -76,7 +76,8 @@ describe('scoped read-only project map API', () => {
     const missing = { ...entry } as Partial<ProjectMapEntry>; delete missing.archived;
     for (const value of [
       { ...entry, project_id: 'other_project' }, { ...entry, id: 'entry_two' }, { ...entry, revision: 0 }, { ...entry, revision: Number.MAX_SAFE_INTEGER + 1 },
-      { ...entry, kind: 'unknown' }, { ...entry, kind: 'return_point' }, { ...entry, phases: null }, { ...entry, links: null }, missing,
+      { ...entry, kind: 'unknown' }, { ...entry, kind: 'return_point' },
+      { ...entry, kind: 'section', where: '', next: '', phases: [], trigger: 'resume' }, { ...entry, phases: null }, { ...entry, links: null }, missing,
       { ...entry, archived: null }, { ...entry, private_extra: 'not an allowed field' }, { ...entry, state: 'Two\nlines' }, { ...entry, description: 'Invalid\rprose' }, { ...entry, description: '\u0085' },
       { ...entry, title: '\ud800' }, { ...entry, created_at: '2026-02-30T00:00:00Z' }, { ...entry, updated_at: '0001-01-01T00:00:00Z' },
       { ...entry, phases: [entry.phases[0], entry.phases[0]] }, { ...entry, phases: [{ id: 'Upper', name: 'Proof', state: '', archived: false }] },

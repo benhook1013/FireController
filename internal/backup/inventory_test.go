@@ -969,9 +969,23 @@ func TestInventoryCanonicalInboxOneRemainsReadableWithoutOutbox(t *testing.T) {
 	if err != nil {
 		t.Fatal("canonical Inbox 1 creation", err)
 	}
+	checkBundleVersion := func() {
+		t.Helper()
+		db, err := openSnapshot(ctx, filepath.Join(bundle.Path, "firecontroller.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var version string
+		if err := db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil || version != "1" {
+			t.Fatalf("backup copy is not Inbox 1: %q, %v", version, err)
+		}
+	}
+	checkBundleVersion()
 	if _, err := Inspect(ctx, bundle.Path); err != nil {
 		t.Fatal("canonical Inbox 1 inspection", err)
 	}
+	checkBundleVersion()
 	var version string
 	if err := store.DB().QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil || version != "1" {
 		t.Fatalf("inspection migrated original Inbox 1: %q, %v", version, err)

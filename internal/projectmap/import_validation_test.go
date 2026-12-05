@@ -315,6 +315,10 @@ func TestMapImportConcurrentNewKeysCreateOnlyOneSourceMapping(t *testing.T) {
 	if created != 1 || unchanged != 1 {
 		t.Fatal("concurrent imports duplicated mapped entry")
 	}
+	var entries int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM project_map_entries WHERE project_id=?`, f.project).Scan(&entries); err != nil || entries != 1 {
+		t.Fatalf("two applies must commit one map entry: count=%d err=%v", entries, err)
+	}
 	if err := f.validate(); err != nil {
 		t.Fatal(err)
 	}

@@ -843,6 +843,11 @@ func TestInboxSnapshotRejectsIncompatibleControllerHandlingHistory(t *testing.T)
 	if _, err := db.Exec(`UPDATE events SET revision=2 WHERE project_id=? AND resource_id=? AND event_type='message.acknowledged'`, f.a, id); err != nil {
 		t.Fatal(err)
 	}
+	// Keep the receipt aligned with the ACK revision so that only the
+	// cross-event revision check can reject the pair.
+	if _, err := db.Exec(`UPDATE inbox_recipient_state SET revision=2 WHERE project_id=? AND message_id=?`, f.a, id); err != nil {
+		t.Fatal(err)
+	}
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
 		t.Fatal("snapshot accepted two distinct handling events at one revision")
 	}
