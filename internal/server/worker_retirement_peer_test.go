@@ -84,3 +84,48 @@ func TestWorkerRetirementPeerBrowserOriginalManagementCeiling(t *testing.T) {
 	require(t, serveBrowserAction(f, browserActionRequest(f, http.MethodPost, path, managerID, managerCookie, actor, "original-key", body)), 403)
 	require(t, request(f.handler, http.MethodPost, path, f.admin, "bearer-admin", actor, body), 200)
 }
+
+func TestNativeConnectorRecoversOnlyExactSelfRetirementReceipt(t *testing.T) {
+	f, project, peer, self := retirementFixture(t)
+	const token = "synthetic-self-retirement-connector"
+	credential := f.grant(t, project, token, true)
+	if _, err := f.store.DB().ExecContext(t.Context(), "INSERT INTO connector_credentials(credential_id,project_id,worker_id) VALUES(?,?,?)", credential, project, self); err != nil {
+		t.Fatal(err)
+	}
+	workers := "/api/v1/projects/" + project + "/workers"
+	const exactKey = "self-retirement"
+	path := workers + "/" + self + "/retire"
+	retire := func(path, key, body string) *httptest.ResponseRecorder {
+		return request(f.handler, http.MethodPost, path, token, key, self, body)
+	}
+	first := retire(path, exactKey, "{}")
+	if value := require(t, first, http.StatusOK); value["id"] != self || value["outcome"] != "retired" {
+		t.Fatal("unexpected retirement receipt", value)
+	}
+	receipts, events := count(t, f.store, "receipts"), count(t, f.store, "events")
+	replay := retire(path, exactKey, "{}")
+	require(t, replay, http.StatusOK)
+	if first.Body.String() != replay.Body.String() {
+		t.Fatal("exact recovery changed the receipt")
+	}
+	require(t, retire(path, "another-retirement", "{}"), http.StatusUnauthorized)
+	require(t, retire(path, exactKey, `{"reason":"another request"}`), http.StatusUnauthorized)
+	require(t, retire(workers+"/"+peer+"/retire", exactKey, "{}"), http.StatusUnauthorized)
+	require(t, request(f.handler, http.MethodGet, workers, token, "", self, ""), http.StatusUnauthorized)
+	require(t, request(f.handler, http.MethodPost, workers, token, exactKey, self, `{"name":"New worker"}`), http.StatusUnauthorized)
+
+	if _, err := f.store.DB().ExecContext(t.Context(), "UPDATE grants SET can_write=0 WHERE credential_id=? AND project_id=?", credential, project); err != nil {
+		t.Fatal(err)
+	}
+	require(t, retire(path, exactKey, "{}"), http.StatusUnauthorized)
+	if _, err := f.store.DB().ExecContext(t.Context(), "UPDATE grants SET can_write=1 WHERE credential_id=? AND project_id=?", credential, project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), "UPDATE credentials SET revoked=1 WHERE id=?", credential); err != nil {
+		t.Fatal(err)
+	}
+	require(t, retire(path, exactKey, "{}"), http.StatusUnauthorized)
+	if receipts != count(t, f.store, "receipts") || events != count(t, f.store, "events") || count(t, f.store, "worker_retirements") != 1 {
+		t.Fatal("retirement recovery or refused operations changed state")
+	}
+}

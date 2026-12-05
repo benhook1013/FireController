@@ -418,6 +418,46 @@ func TestMutationAdmissionWaitsForUnsignaledParentDeadline(t *testing.T) {
 	})
 }
 
+type delayedWorkDeadlineContext struct {
+	context.Context
+	calls int
+}
+
+func (ctx *delayedWorkDeadlineContext) Deadline() (time.Time, bool) {
+	ctx.calls++
+	if ctx.calls == 2 {
+		// Model being descheduled between writer admission and attempting
+		// the transaction, after the local work deadline has been fixed.
+		time.Sleep(writeTimeout + time.Nanosecond)
+	}
+	return time.Time{}, false
+}
+
+func TestMutationWorkDeadlineExpiredBeforeBegin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, scope, _ := streamFixture(t)
+		ctx := &delayedWorkDeadlineContext{Context: t.Context()}
+		m := Mutation{Operation: "deadline.probe", Target: "probe", Key: "elapsed-before-begin"}
+		calls := 0
+		apply := func(context.Context, *sql.Tx) (any, error) {
+			calls++
+			return struct{}{}, nil
+		}
+		_, err := s.Mutate(ctx, scope, m, apply)
+		var overload *mutationOverload
+		if !errors.As(err, &overload) || overload.stage != "writer_admission" || overload.cause != "deadline" || calls != 0 {
+			t.Fatalf("expired work reached BeginTx: calls=%d err=%v", calls, err)
+		}
+		var receipts int
+		if err := s.DB().QueryRow("SELECT count(*) FROM receipts").Scan(&receipts); err != nil || receipts != 0 {
+			t.Fatalf("expired work wrote a receipt: count=%d err=%v", receipts, err)
+		}
+		if _, err := s.Mutate(t.Context(), scope, m, apply); err != nil || calls != 1 {
+			t.Fatalf("valid retry did not enter the released writer slot: calls=%d err=%v", calls, err)
+		}
+	})
+}
+
 // This synthetic parent exposes a deadline whose timer has not published
 // cancellation. Mutate must enforce it independently.
 type unsignaledApplyDeadline struct {

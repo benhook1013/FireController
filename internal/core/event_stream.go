@@ -45,11 +45,19 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 		return err
 	}
 	defer release()
+	contactCtx := ctx
+	if scope.workerContact == nil {
+		// Own only registrations recovered by this stream. A registration
+		// already in scope remains owned by its caller's lifetime.
+		var cancelContact context.CancelFunc
+		contactCtx, cancelContact = context.WithCancel(ctx)
+		defer cancelContact()
+	}
 	observeContact := func() {
 		if scope.workerContact == nil {
 			// A successful authorized transport contact can recover admission
 			// after temporary pressure without erasing the coverage gap.
-			scope.workerContact = s.observeWorkerContact(ctx, scope)
+			scope.workerContact = s.observeWorkerContact(contactCtx, scope)
 			return
 		}
 		s.touchWorkerContact(scope)

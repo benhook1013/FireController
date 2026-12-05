@@ -55,8 +55,16 @@ func browserMutationAllowed(r *http.Request, project string) bool {
 		pull, err := strconv.ParseInt(parts[2], 10, 32)
 		return err == nil && pull > 0 && strconv.FormatInt(pull, 10) == parts[2]
 	}
-	if strings.HasPrefix(r.URL.Path, base) && len(parts) == 3 && parts[0] == "workers" && browserRouteIdentity.MatchString(parts[1]) && (parts[2] == "retire" || parts[2] == "rename") {
-		return true
+	if strings.HasPrefix(r.URL.Path, base) && len(parts) == 3 && parts[0] == "workers" {
+		switch parts[2] {
+		case "retire":
+			// Earlier layouts retain opaque worker IDs. Use the retained
+			// worker bounds and keep the ID within one safe path segment.
+			id := parts[1]
+			return id != "." && id != ".." && !strings.ContainsAny(id, "/\\%?#") && ValidateWorkerPresenceIDs(parts[1:2]) == nil
+		case "rename":
+			return browserRouteIdentity.MatchString(parts[1])
+		}
 	}
 	return strings.HasPrefix(r.URL.Path, base) && len(parts) == 3 && parts[0] == "messages" && browserRouteIdentity.MatchString(parts[1]) && (parts[2] == "seen" || parts[2] == "ack")
 }

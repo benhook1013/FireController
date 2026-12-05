@@ -3,6 +3,9 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
 	"strings"
 	"time"
 	"unicode"
@@ -66,4 +69,47 @@ func ValidateWorkerRetirementsSnapshot(ctx context.Context, tx interface {
 		}
 	}
 	return rows.Err()
+}
+
+// ReplayRetiredConnectorSelfRetirement recovers only the already-committed
+// receipt for a native connector's own retirement. The handler must not
+// return the receipt before validating the empty request. This never grants a Scope or
+// authorizes any new mutation under a retired worker binding.
+func (s *Store) ReplayRetiredConnectorSelfRetirement(r *http.Request, key string) (json.RawMessage, error) {
+	if r.Method != http.MethodPost || len(r.Header.Values("X-FC-Browser-Session")) != 0 {
+		return nil, invalidBearer()
+	}
+	scope, err := s.authenticate(r)
+	if err != nil {
+		return nil, err
+	}
+	if !scope.connector || scope.ProjectID == "" || scope.WorkerID == "" || r.PathValue("worker_id") != scope.WorkerID {
+		return nil, invalidBearer()
+	}
+	const operation = "workers.retire"
+	fingerprint, err := mutationFingerprint(scope, Mutation{Operation: operation, Target: scope.WorkerID, Key: key, Request: struct{}{}})
+	if err != nil {
+		return nil, err
+	}
+	// All current authority and exact receipt provenance share one read
+	// snapshot. The retained retirement must have been performed by this
+	// principal, not merely observed after another principal retired it.
+	var response string
+	err = s.db.QueryRowContext(r.Context(), `SELECT x.response_json
+		FROM credentials c
+		JOIN connector_credentials b ON b.credential_id=c.id AND b.project_id=? AND b.worker_id=?
+		JOIN workers w ON w.project_id=b.project_id AND w.id=b.worker_id
+		JOIN grants g ON g.credential_id=c.id AND g.project_id=b.project_id AND g.can_read=1 AND g.can_write=1
+		JOIN worker_retirements r ON r.project_id=b.project_id AND r.worker_id=b.worker_id AND r.actor_id=c.principal_id
+		JOIN receipts x ON x.instance_id=? AND x.principal_id=c.principal_id AND x.project_id=b.project_id
+			AND x.operation=? AND x.target=b.worker_id AND x.key=? AND x.fingerprint=?
+		WHERE c.token_sha256=? AND c.principal_id=? AND c.revoked=0 AND c.is_admin=0`,
+		scope.ProjectID, scope.WorkerID, s.instanceID, operation, key, fingerprint, scope.tokenHash, scope.PrincipalID).Scan(&response)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, invalidBearer()
+	}
+	if err != nil {
+		return nil, storageError(err)
+	}
+	return json.RawMessage(response), nil
 }

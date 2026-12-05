@@ -365,6 +365,9 @@ func TestWorkerPresenceQuietStreamHeartbeatAndRevocation(t *testing.T) {
 	if heartbeats != 2 {
 		t.Fatal("revoked stream remained open")
 	}
+	if streamCtx.Err() != nil || presenceAttached(s) != 1 {
+		t.Fatal("returning from the stream detached the caller's contact")
+	}
 	cancelStream()
 	presenceEventually(t, func() bool { return presenceAttached(s) == 0 })
 }
@@ -389,13 +392,21 @@ func TestWorkerPresenceStreamRecoversAfterCleanupPressure(t *testing.T) {
 	if initial.Complete || initial.Items[0].Attached {
 		t.Fatal("tracking refusal was not visible")
 	}
-	free()
-	presenceEventually(t, func() bool { return len(s.workerContact.cleanupSlots) == 0 })
 	stopStream := errors.New("stop observed stream")
 	heartbeats := 0
 	err = s.streamMessageEvents(streamCtx, scope, s.Cursor(scope, messageFeed+scope.WorkerID, "0"), 1, func(EventPage) error { return nil }, func() error {
 		heartbeats++
-		if heartbeats == 2 {
+		switch heartbeats {
+		case 2:
+			// Let the first successful heartbeat finish its retry while
+			// the only cleanup slot is still occupied.
+			blocked := presenceRead(t, s, reader, presenceID(1))
+			if blocked.Complete || blocked.Items[0].Attached || len(s.workerContact.cleanupSlots) != 1 {
+				t.Error("first heartbeat did not retain the tracking refusal")
+			}
+			free()
+			presenceEventually(t, func() bool { return len(s.workerContact.cleanupSlots) == 0 })
+		case 3:
 			recovered := presenceRead(t, s, reader, presenceID(1))
 			if recovered.Complete || !recovered.Items[0].Attached || recovered.Items[0].LastSeenAt == nil {
 				t.Error("live stream did not recover on the same connection or erased history")
@@ -404,10 +415,13 @@ func TestWorkerPresenceStreamRecoversAfterCleanupPressure(t *testing.T) {
 		}
 		return nil
 	}, 5*time.Millisecond)
-	if !errors.Is(err, stopStream) || heartbeats != 2 {
+	if !errors.Is(err, stopStream) || heartbeats != 3 {
 		t.Fatalf("unexpected heartbeat outcome: %v, count=%d", err, heartbeats)
 	}
-	cancel()
+	after := presenceRead(t, s, reader, presenceID(1))
+	if streamCtx.Err() != nil || after.Complete || after.Items[0].Attached || after.Items[0].LastSeenAt == nil {
+		t.Fatal("return did not detach the stream-owned contact while its caller was still live")
+	}
 	presenceEventually(t, func() bool { return len(s.workerContact.cleanupSlots) == 0 })
 }
 

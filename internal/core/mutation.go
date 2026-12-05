@@ -69,10 +69,13 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	if err := parent.Err(); err != nil {
 		return nil, normalize(err)
 	}
-	if !time.Now().Before(admissionDeadline) {
+	admittedAt := time.Now()
+	if !admittedAt.Before(admissionDeadline) {
 		return nil, normalize(context.DeadlineExceeded)
 	}
-	workDeadline := time.Now().Add(writeTimeout)
+	// Both decisions use the same sample: scheduling between them cannot
+	// extend the two-phase foreground write budget.
+	workDeadline := admittedAt.Add(writeTimeout)
 	if deadline, ok := parent.Deadline(); ok && deadline.Before(workDeadline) {
 		workDeadline = deadline
 	}
@@ -80,6 +83,9 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	defer cancel()
 	changes := &eventChanges{topics: make(map[messageTopic]struct{})}
 	ctx = context.WithValue(ctx, eventChangesKey{}, changes)
+	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
+		return nil, normalize(err)
+	}
 	stage = "begin"
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {

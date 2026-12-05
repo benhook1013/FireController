@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"time"
 
@@ -96,24 +97,63 @@ func (a *api) workerRetirement(w http.ResponseWriter, r *http.Request) {
 	complete(w, status, err)
 }
 
+func retirementAuthorizationFailed(err error) bool {
+	var failure *core.Error
+	return errors.As(err, &failure) && failure.Code == "unauthorized"
+}
+
 func (a *api) retireWorker(w http.ResponseWriter, r *http.Request) {
-	scope, err := a.store.Scope(r, "write")
-	if err != nil {
-		core.WriteError(w, err)
+	scope, scopeErr := a.store.Scope(r, "write")
+	if scopeErr != nil && !retirementAuthorizationFailed(scopeErr) {
+		core.WriteError(w, scopeErr)
 		return
 	}
-	if _, err := core.QueryKeys(r, "validation_failed"); err != nil {
+	if scopeErr != nil {
+		// Keep authentication ahead of consuming the body. This preflight
+		// discards the receipt; recoverReceipt rechecks current access after
+		// the handler has validated the exact request.
+		k, err := key(r)
+		if err != nil {
+			core.WriteError(w, scopeErr)
+			return
+		}
+		if _, err = a.store.ReplayRetiredConnectorSelfRetirement(r, k); err != nil {
+			if retirementAuthorizationFailed(err) {
+				err = scopeErr
+			}
+			core.WriteError(w, err)
+			return
+		}
+	}
+	invalid := func(err error) {
+		if scopeErr != nil {
+			err = scopeErr
+		}
 		core.WriteError(w, err)
+	}
+	if _, err := core.QueryKeys(r, "validation_failed"); err != nil {
+		invalid(err)
 		return
 	}
 	var request struct{}
 	if err := core.ReadJSON(w, r, &request); err != nil {
-		core.WriteError(w, err)
+		invalid(err)
 		return
 	}
 	k, err := key(r)
 	if err != nil {
-		core.WriteError(w, err)
+		invalid(err)
+		return
+	}
+	recoverReceipt := func(original error) {
+		result, err := a.store.ReplayRetiredConnectorSelfRetirement(r, k)
+		if retirementAuthorizationFailed(err) {
+			err = original
+		}
+		complete(w, result, err)
+	}
+	if scopeErr != nil {
+		recoverReceipt(scopeErr)
 		return
 	}
 	id := r.PathValue("worker_id")
@@ -137,5 +177,11 @@ func (a *api) retireWorker(w http.ResponseWriter, r *http.Request) {
 		}
 		return map[string]any{"id": id, "revision": 2, "outcome": outcome}, nil
 	})
+	// A concurrent exact request may have retired the caller after request
+	// authorization but before the mutation transaction started.
+	if retirementAuthorizationFailed(err) {
+		recoverReceipt(err)
+		return
+	}
 	complete(w, result, err)
 }

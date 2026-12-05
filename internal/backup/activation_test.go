@@ -6,10 +6,12 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +74,67 @@ func activationOpen(t *testing.T, dir string) *core.Store {
 	}
 	t.Cleanup(func() { s.Close() })
 	return s
+}
+
+type providerCommitCancellation struct {
+	context.Context
+	cancel              context.CancelFunc
+	cancelAfterDecision bool
+	reached             bool
+}
+
+func (c *providerCommitCancellation) Err() error {
+	err := c.Context.Err()
+	pc, _, _, ok := runtime.Caller(1)
+	if ok && strings.HasSuffix(runtime.FuncForPC(pc).Name(), ".(*providerResumptionCommitGuard).authorize") {
+		c.reached = true
+		c.cancel()
+		if !c.cancelAfterDecision {
+			return c.Context.Err()
+		}
+	}
+	return err
+}
+
+func TestProviderResumptionCancellationAtSQLiteCommitDecision(t *testing.T) {
+	for _, after := range []bool{false, true} {
+		name := "before-decision"
+		if after {
+			name = "after-decision"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, in, _ := resumptionFixture(t)
+			before := activationRows(t, f.dir)
+			base, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := &providerCommitCancellation{Context: base, cancel: cancel, cancelAfterDecision: after}
+			out, err := ResumeProviders(ctx, f.dir, in)
+			if !ctx.reached || !errors.Is(base.Err(), context.Canceled) {
+				t.Fatal("cancellation did not reach the SQLite commit decision")
+			}
+			if after {
+				if err != nil || out.ProvidersHeld || out.ReleasedAt == "" || out.Counts.Attempts != 1 {
+					t.Fatal("a successful commit was reported as interrupted", out, err)
+				}
+				replayed, err := ResumeProviders(t.Context(), f.dir, in)
+				if err != nil || replayed != out {
+					t.Fatal("late cancellation lost the committed release receipt", replayed, err)
+				}
+				return
+			}
+			var failure *core.Error
+			if !errors.As(err, &failure) || failure.Code != "restore_reconciliation_interrupted" || failure.Status != 503 || out != (ProviderResumptionSummary{}) {
+				t.Fatal("a vetoed commit did not return the retryable interruption", out, err)
+			}
+			if !reflect.DeepEqual(before, activationRows(t, f.dir)) {
+				t.Fatal("a vetoed commit changed provider hold or other retained rows")
+			}
+			retried, err := ResumeProviders(t.Context(), f.dir, in)
+			if err != nil || retried.ProvidersHeld || retried.ReleasedAt == "" || retried.Counts.Attempts != 1 {
+				t.Fatal("immediate exact retry did not reconcile unchanged work", retried, err)
+			}
+		})
+	}
 }
 
 func TestActivationPreservesGrantsWithEquivalentPredecessorFormatting(t *testing.T) {
