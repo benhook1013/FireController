@@ -25,11 +25,20 @@ func waitRuntimeDraftState(t *testing.T, f *cliDriverFixture, driver reviewexec.
 		cancel()
 		t.Fatal(err)
 	}
-	waitSeconds := 3
-	if channel == "cli" {
-		waitSeconds = 1
+	// A CLI Draft wait is not terminal, so poll until the supervisor has
+	// recorded it rather than reading whatever state one second reached; a
+	// loaded machine was still "preparing" then. The deadline is a hang guard.
+	var operation reviewexec.Operation
+	var terminal bool
+	var readErr error
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		operation, terminal, readErr = f.engine.WaitOperation(t.Context(), f.scope(t, f.writer, false), id, 1)
+		// Hosted waits for its terminal hold; CLI for its recorded Draft wait.
+		cliSettled := channel == "cli" && (operation.Reason == "cli_draft_wait" || operation.State != "queued" && operation.State != "preparing")
+		if readErr != nil || terminal || cliSettled || time.Now().After(deadline) {
+			break
+		}
 	}
-	operation, terminal, readErr := f.engine.WaitOperation(t.Context(), f.scope(t, f.writer, false), id, waitSeconds)
 	cancel()
 	select {
 	case err := <-done:

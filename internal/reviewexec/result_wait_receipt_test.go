@@ -162,7 +162,7 @@ func TestResultWaitLifetimeHTTPDoesNotMaskFailedFreshRead(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+		response, err := (&http.Client{Timeout: 30 * time.Second}).Do(request)
 		done <- result{response, err}
 	}()
 	operationWaitRegistered(t, f.e, 1)
@@ -188,7 +188,9 @@ func TestResultWaitLifetimeHTTPDoesNotMaskFailedFreshRead(t *testing.T) {
 		if got.response.StatusCode != http.StatusInternalServerError || !strings.Contains(string(data), `"outcome_unknown":true`) || strings.Contains(string(data), "review_operation_") {
 			t.Fatal("failed fresh read was masked", got.response.StatusCode, string(data))
 		}
-	case <-time.After(time.Second):
+	// Detaching is proven by returning before the 900 s wait the request asked
+	// for; the bound is a hang guard, since 1 s failed under load.
+	case <-time.After(20 * time.Second):
 		t.Fatal("failed-read POST did not detach")
 	}
 	operationWaitRegistered(t, f.e, 0)

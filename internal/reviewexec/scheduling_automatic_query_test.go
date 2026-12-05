@@ -241,10 +241,13 @@ func TestAutomaticIdlePlanningDoesNotEnterWriter(t *testing.T) {
 				}()
 				select {
 				case <-entered:
-				case <-time.After(time.Second):
+				case <-time.After(10 * time.Second):
 					t.Fatal("writer not held")
 				}
-				ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+				// The writer stays held until release, so planning that entered it
+				// would block until this deadline. 150 ms also failed slow but
+				// correct planning under race on a loaded machine.
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				worked, err := generate(ctx, readers)
 				if err != nil || worked || ctx.Err() != nil {

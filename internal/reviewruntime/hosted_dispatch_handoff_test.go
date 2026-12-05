@@ -431,7 +431,7 @@ func TestHostedDispatchHandoffFreesBothSupervisorSlotsForCLI(t *testing.T) {
 	for _, entered := range []chan struct{}{p1.entered, p2.entered} {
 		select {
 		case <-entered:
-		case <-time.After(3 * time.Second):
+		case <-time.After(30 * time.Second):
 			t.Fatal("two real hosted dispatches did not occupy the supervisor slots")
 		}
 	}
@@ -453,7 +453,10 @@ func TestHostedDispatchHandoffFreesBothSupervisorSlotsForCLI(t *testing.T) {
 	thirdID := handoffEnqueue(t, f3, 4, "cli")
 	releasedAt := time.Now()
 	close(release)
-	deadline := time.NewTimer(3 * time.Second)
+	// Hang guards only: under race instrumentation on a loaded machine these
+	// steps took longer than 3 s. A slot still held fails at once through
+	// unexpectedWait.
+	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()
@@ -488,7 +491,7 @@ func TestHostedDispatchHandoffFreesBothSupervisorSlotsForCLI(t *testing.T) {
 	handoffElapsed := time.Since(releasedAt)
 	// Keep actual end-to-end completion and cleanup as a separate finite
 	// functional check. Application admission/transaction deadlines are unchanged.
-	completion := time.NewTimer(10 * time.Second)
+	completion := time.NewTimer(60 * time.Second)
 	defer completion.Stop()
 	for {
 		operation, err := f.engine.ReadOperation(t.Context(), f3.scopeWithAccess(t, f3.reader, false, "read"), thirdID)
