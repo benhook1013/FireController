@@ -12,6 +12,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -300,7 +301,17 @@ def run_workers(go, args, jobs, workers, skip):
     if subprocess.run(build, cwd=ROOT, stdout=subprocess.DEVNULL).returncode != 0:
         subprocess.run(build, cwd=ROOT)
         return 1
-    log_dir = args.keep_logs or Path(tempfile.mkdtemp(prefix="fc-go-tests-"))
+    temp_dir = None if args.keep_logs else Path(tempfile.mkdtemp(prefix="fc-go-tests-"))
+    log_dir = args.keep_logs or temp_dir
+    try:
+        return run_logged(go, args, jobs, workers, skip, mode, log_dir)
+    finally:
+        # Logs are only read during the run; a kept directory is the caller's.
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def run_logged(go, args, jobs, workers, skip, mode, log_dir):
     log_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     failed = []
