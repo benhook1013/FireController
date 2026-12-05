@@ -293,8 +293,9 @@ func TestMessageStreamSlowNativeSocketWriteHasDeadline(t *testing.T) {
 	start := time.Now()
 	select {
 	case <-done:
-		if time.Since(start) < 1500*time.Millisecond || time.Since(start) > 4*time.Second || status.Load() != 200 || attempted.Load() < 1<<19 {
-			t.Fatal("write deadline exceeded")
+		elapsed := time.Since(start)
+		if elapsed < 1500*time.Millisecond || elapsed > 4*time.Second || status.Load() != 200 || attempted.Load() < 1<<19 {
+			t.Fatalf("native write deadline: elapsed=%s status=%d attempted_bytes=%d", elapsed, status.Load(), attempted.Load())
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("non-reading socket retained stream beyond write bound")

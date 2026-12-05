@@ -309,18 +309,21 @@ func TestMultiProjectConnectorNativeMutationAfterUnrelatedGrantDowngrade(t *test
 	// The other project remains readable. Downgrading it must not affect
 	// this already authorized project's legitimate native write.
 	multiConnectorExec(t, s, `UPDATE grants SET can_write=0,can_manage=0 WHERE credential_id='connector' AND project_id='project-00'`)
-	called := false
 	_, err = s.Mutate(t.Context(), scope, Mutation{
 		Operation: "test.native-connector-write",
 		Target:    "project-01",
 		Key:       "unaffected-native-write",
 		Request:   struct{}{},
-	}, func(context.Context, *sql.Tx) (any, error) {
-		called = true
-		return struct{}{}, nil
+	}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		_, err := tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('test:unaffected-native-write','committed')`)
+		return struct{}{}, err
 	})
-	if err != nil || !called {
-		t.Fatalf("the unaffected project's native write did not commit: callback=%v, error=%v", called, err)
+	if err != nil {
+		t.Fatal("authorized native mutation failed:", err)
+	}
+	var marker string
+	if err := s.DB().QueryRowContext(t.Context(), `SELECT value FROM metadata WHERE key='test:unaffected-native-write'`).Scan(&marker); err != nil || marker != "committed" {
+		t.Fatalf("native mutation did not commit a durable marker: %q, %v", marker, err)
 	}
 }
 
