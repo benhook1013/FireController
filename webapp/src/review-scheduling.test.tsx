@@ -167,6 +167,8 @@ describe('per-card Scheduling block', () => {
     for (const text of ['Set remaining rounds', 'Clean-streak target', 'Close Hosted lane', 'Close CLI lane'])
       expect(html).toContain(text);
     expect(html).toContain('4 of 4 used · Rounds used up. Clean-streak target 2.');
+    // The input counts rounds from now; the live line shows the resulting total.
+    expect(html).toContain('New limit: 5 total (1 more)');
   });
   it('hides a lane button the PR does not have and all controls for read-only viewers', () => {
     const hostedOnly = block(true, ['hosted']);

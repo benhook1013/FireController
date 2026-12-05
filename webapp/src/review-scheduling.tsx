@@ -635,6 +635,7 @@ export function ReviewRoundsControl({
                 Set rounds
               </button>
             </form>
+            {grantValid && progress && <p>{`New limit: ${progress.used + max} total (${max} more)`}</p>}
             <form
               className="review-rounds-form"
               onSubmit={(event) => {
