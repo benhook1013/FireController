@@ -534,15 +534,40 @@ function PullSchedulingEditor({
 type RoundChannel = 'hosted' | 'cli';
 type RoundInput = { revision: number; change: ReviewRoundChange };
 
+/**
+ * Rounds taken, as the scheduler counts them: decided rounds plus review work
+ * still holding a slot (running, or complete and awaiting adjudication).
+ */
+function roundsTakenText(progress: ReviewRoundProgress, stop: unknown) {
+  const running = progress.pending_execution ?? 0;
+  const awaiting = progress.pending_adjudication ?? progress.pending - running;
+  const taken = progress.used + running + awaiting;
+  const limit = progress.maximum_unbounded ? '' : ` of ${progress.maximum}`;
+  const parts = [`${progress.used} decided`, `${awaiting} awaiting adjudication`];
+  if (running > 0) parts.push(`${running} running`);
+  return `${taken}${limit} rounds taken: ${parts.join(', ')}${stop ? ` · ${roundProgressStopReason(progress)}` : ''}. Clean-streak target ${progress.taper}.`;
+}
+
+/** Lane runs that hold no round, such as reviews from before the limit was set. */
+function uncountedRunsText(progress: ReviewRoundProgress, runs?: number) {
+  if (runs === undefined) return undefined;
+  const awaiting = progress.pending_adjudication ?? progress.pending - (progress.pending_execution ?? 0);
+  const uncounted = runs - progress.used - awaiting;
+  return uncounted > 0 ? `${uncounted} ${uncounted === 1 ? 'run' : 'runs'} not counted` : undefined;
+}
+
 /** Hosted or CLI round controls for one PR: set the remaining rounds, close the lane or change the clean-streak target. */
 export function ReviewRoundsControl({
   number,
   channel,
   progress,
+  runs,
 }: {
   number: number;
   channel: RoundChannel;
   progress?: ReviewRoundProgress;
+  /** Review runs shown as pills for this lane, when known. */
+  runs?: number;
 }) {
   const { session, key } = useWorkspace();
   const client = useQueryClient();
@@ -569,8 +594,12 @@ export function ReviewRoundsControl({
   const max = Number(maximum),
     min = Number(minimum),
     streak = Number(taper || progress?.taper || 2);
-  const grantValid =
+  // Work already running or awaiting adjudication keeps its round, so the
+  // service refuses a maximum below it.
+  const held = progress?.pending ?? 0;
+  const grantShape =
     Number.isSafeInteger(max) && max >= 1 && max <= 1000 && Number.isSafeInteger(min) && min >= 0 && min <= max;
+  const grantValid = grantShape && max >= held;
   const taperValid = Number.isSafeInteger(streak) && streak >= 1 && streak <= 1000;
   const blocked = action.busy || revision === undefined;
   return (
@@ -585,11 +614,8 @@ export function ReviewRoundsControl({
         <strong>
           {name} rounds for PR #{number}
         </strong>
-        <p>
-          {progress?.configured
-            ? `${progress.used}${progress.maximum_unbounded ? '' : ` of ${progress.maximum}`} used${stop ? ` · ${roundProgressStopReason(progress)}` : ''}. Clean-streak target ${progress.taper}.`
-            : 'No round limit is set for this lane yet.'}
-        </p>
+        <p>{progress?.configured ? roundsTakenText(progress, stop) : 'No round limit is set for this lane yet.'}</p>
+        {progress?.configured && uncountedRunsText(progress, runs) && <p>{uncountedRunsText(progress, runs)}</p>}
         <p>
           Setting rounds replaces the current limit, counted from reviews already done, so it can raise or lower it.
         </p>
@@ -636,6 +662,9 @@ export function ReviewRoundsControl({
               </button>
             </form>
             {grantValid && progress && <p>{`New limit: ${progress.used + max} total (${max} more)`}</p>}
+            {grantShape && !grantValid && (
+              <p>{`${held} ${held === 1 ? 'review already holds a round' : 'reviews already hold a round'}, so set at least ${held} more.`}</p>
+            )}
             <form
               className="review-rounds-form"
               onSubmit={(event) => {
@@ -686,10 +715,13 @@ export function ReviewPullScheduleBlock({
   number,
   channels,
   progress,
+  runCounts,
 }: {
   number: number;
   channels: RoundChannel[];
   progress?: ReviewRoundProgress[];
+  /** Completed review runs per lane, as shown in its pills. */
+  runCounts?: Partial<Record<RoundChannel, number>>;
 }) {
   const { session } = useWorkspace();
   const writer = session.api.browserCapabilities?.allow_writes === true;
@@ -722,6 +754,7 @@ export function ReviewPullScheduleBlock({
                 number={number}
                 channel={channel}
                 progress={progress?.find((item) => item.channel === channel)}
+                runs={runCounts?.[channel]}
               />
             ))}
           </div>
@@ -756,17 +789,19 @@ export function ReviewLaneRoundsControl({
   number,
   channel,
   progress,
+  runs,
 }: {
   number: number;
   channel: RoundChannel;
   progress?: ReviewRoundProgress;
+  runs?: number;
 }) {
   const { session } = useWorkspace();
   if (session.api.browserCapabilities?.allow_writes !== true) return null;
   return (
     <div className="review-pull-schedule review-lane-rounds">
       <div className="review-split">
-        <ReviewRoundsControl number={number} channel={channel} progress={progress} />
+        <ReviewRoundsControl number={number} channel={channel} progress={progress} runs={runs} />
       </div>
     </div>
   );

@@ -125,7 +125,12 @@ describe('per-card Scheduling block', () => {
     tapered: false,
     pending: 0,
   });
-  const block = (writes: boolean, channels: ('hosted' | 'cli')[]) => {
+  const block = (
+    writes: boolean,
+    channels: ('hosted' | 'cli')[],
+    lanes: ReviewRoundProgress[] = [lane('hosted'), lane('cli')],
+    runCounts?: { hosted?: number; cli?: number },
+  ) => {
     const f = fixture(writes, false);
     const html = renderToStaticMarkup(
       <QueryClientProvider client={f.client}>
@@ -145,7 +150,7 @@ describe('per-card Scheduling block', () => {
             selectWorker: vi.fn(),
           }}
         >
-          <ReviewPullScheduleBlock number={7} channels={channels} progress={[lane('hosted'), lane('cli')]} />
+          <ReviewPullScheduleBlock number={7} channels={channels} progress={lanes} runCounts={runCounts} />
         </WorkspaceContext.Provider>
       </QueryClientProvider>,
     );
@@ -166,9 +171,32 @@ describe('per-card Scheduling block', () => {
     // Each menu offers more rounds, the clean-streak target and closing the lane.
     for (const text of ['Set remaining rounds', 'Clean-streak target', 'Close Hosted lane', 'Close CLI lane'])
       expect(html).toContain(text);
-    expect(html).toContain('4 of 4 used · Rounds used up. Clean-streak target 2.');
+    expect(html).toContain(
+      '4 of 4 rounds taken: 4 decided, 0 awaiting adjudication · Rounds used up. Clean-streak target 2.',
+    );
+    expect(html).not.toContain('not counted');
     // The input counts rounds from now; the live line shows the resulting total.
     expect(html).toContain('New limit: 5 total (1 more)');
+  });
+  it('breaks rounds taken into decided, awaiting and running work and names uncounted runs', () => {
+    const busy = {
+      ...lane('hosted'),
+      maximum: 33,
+      used: 29,
+      pending: 3,
+      pending_execution: 1,
+      pending_adjudication: 2,
+    };
+    const html = block(true, ['hosted'], [busy], { hosted: 33 });
+    expect(html).toContain(
+      '32 of 33 rounds taken: 29 decided, 2 awaiting adjudication, 1 running. Clean-streak target 2.',
+    );
+    expect(html).toContain('<p>2 runs not counted</p>');
+    // One more is below the three reviews already holding a round.
+    expect(html).toContain('3 reviews already hold a round, so set at least 3 more.');
+    expect(html).not.toContain('New limit');
+    // Matching counts add no line.
+    expect(block(true, ['hosted'], [busy], { hosted: 31 })).not.toContain('not counted');
   });
   it('hides a lane button the PR does not have and all controls for read-only viewers', () => {
     const hostedOnly = block(true, ['hosted']);

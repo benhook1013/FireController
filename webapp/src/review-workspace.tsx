@@ -875,7 +875,12 @@ export function ReviewQueueRow({
   // and each rounds button at the foot of its own lane.
   const inCard = useInCardSchedule();
   const schedule = scheduling && pull.state === 'open' && (
-    <ReviewPullScheduleBlock number={pull.number} channels={inCard ? [] : scheduleChannels} progress={roundsProgress} />
+    <ReviewPullScheduleBlock
+      number={pull.number}
+      channels={inCard ? [] : scheduleChannels}
+      progress={roundsProgress}
+      runCounts={pull.run_counts}
+    />
   );
   const laneControls =
     inCard && schedule
@@ -887,6 +892,7 @@ export function ReviewQueueRow({
               number={pull.number}
               channel={channel}
               progress={roundsProgress?.find((item) => item.channel === channel)}
+              runs={pull.run_counts?.[channel]}
             />,
           ]),
         )
