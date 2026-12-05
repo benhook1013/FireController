@@ -104,8 +104,8 @@ func (c *Config) validate() error {
 		}
 	}
 	for _, id := range c.RoutineRuns {
-		if !strings.HasPrefix(id, "trig_") {
-			return fmt.Errorf("routine_runs: %q is not a trig_ id", id)
+		if id != "*" && !strings.HasPrefix(id, "trig_") {
+			return fmt.Errorf("routine_runs: %q is not a trig_ id or *", id)
 		}
 	}
 	if c.Host == "" {

@@ -85,6 +85,18 @@ func TestDeliverOnlyWakesChatsThisHelperOwns(t *testing.T) {
 			t.Errorf("%s: err=%v, want %v", tc.name, err, tc.want)
 		}
 	}
+	config.RoutineRuns = []string{"*"}
+	for _, tc := range []struct {
+		name     string
+		location client.WakeLocation
+		want     error
+	}{
+		{"any routine with *", client.WakeLocation{Revision: 1, Kind: "routine", Target: "trig_other"}, errPermanent},
+	} {
+		if err := deliver(t.Context(), config, tc.location, "wake"); !errors.Is(err, tc.want) {
+			t.Errorf("%s: err=%v, want %v", tc.name, err, tc.want)
+		}
+	}
 }
 
 // fakeAppServer serves the app-server control socket protocol: a WebSocket

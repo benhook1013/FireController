@@ -60,7 +60,7 @@ func deliver(ctx context.Context, config *Config, location client.WakeLocation, 
 		if file, ok := config.RoutineTokens[location.Target]; ok {
 			return deliverRoutine(ctx, location.Target, file, text)
 		}
-		if slices.Contains(config.RoutineRuns, location.Target) {
+		if slices.Contains(config.RoutineRuns, location.Target) || slices.Contains(config.RoutineRuns, "*") {
 			return deliverRoutineRun(ctx, location.Target)
 		}
 		return fmt.Errorf("%w: no token or login for routine %s", errElsewhere, location.Target)
