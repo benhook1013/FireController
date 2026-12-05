@@ -112,7 +112,7 @@ func (r *Recorder) register(pattern string, handler http.Handler, kind classific
 	// cannot disguise a v1 registration. The ordinary "/" fallback stays
 	// distinct from an API namespace route.
 	coversV1 := apiNamespace && (wildcard(second) || path == "/api/" || firstSeparator && rest == "") ||
-		wildcard(first) && (strings.HasSuffix(first, "...}") || firstSeparator && (v1Segment || wildcard(second)))
+		wildcard(first) && (strings.HasSuffix(first, "...}") || firstSeparator && (rest == "" || v1Segment || wildcard(second)))
 	if (v1 || decodedV1 || coversV1) && kind == "" {
 		panic("apiroutes: unclassified v1 registration: " + pattern)
 	}

@@ -6,9 +6,11 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/presentationmodel"
 )
 
 // WorkerOrderJSON reads the optional presentation module inside the caller's
@@ -54,8 +56,8 @@ func validateWorkerOrder(ctx context.Context, tx *sql.Tx, project string, ids []
 // WorkerDisplayNameIndexSQL retains SQLite's existing lower(name) ordering.
 const WorkerDisplayNameIndexSQL = `CREATE INDEX workers_project_display_name ON workers(project_id,lower(name),id)`
 
-// UnconfiguredWorkerRank is above every allowed presentation rank (0 to 99).
-const UnconfiguredWorkerRank = 100
+// UnconfiguredWorkerRank is above every allowed zero-based presentation rank.
+const UnconfiguredWorkerRank = presentationmodel.MaxWorkerOrderEntries
 
 // ConfiguredWorkerPageSQL seeks only the bounded override list, not every
 // project worker. CROSS JOIN keeps the JSON order list the outer loop.
@@ -68,8 +70,8 @@ const ConfiguredWorkerPageSQL = `SELECT w.id,w.project_id,w.name,
 
 // WorkerOrderCTE and WorkerOrderTail retain the delivery projection contract.
 // The ordinary worker listing uses the bounded page selectors above.
-const WorkerOrderCTE = `WITH ordered_workers AS (
- SELECT w.id,w.project_id,w.name,COALESCE(CAST(p.key AS INTEGER),100) AS worker_rank
+var WorkerOrderCTE = `WITH ordered_workers AS (
+ SELECT w.id,w.project_id,w.name,COALESCE(CAST(p.key AS INTEGER),` + strconv.Itoa(UnconfiguredWorkerRank) + `) AS worker_rank
  FROM workers w LEFT JOIN json_each(?) p ON p.value=w.id WHERE w.project_id=?
 ) `
 

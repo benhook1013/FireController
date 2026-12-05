@@ -170,6 +170,9 @@ func TestOutgoingReadAuthorizationAdmissionAndMissingReceiptRefusal(t *testing.T
 	for _, suffix := range []string{"outbox/" + f.sender, "outbox/" + f.sender + "?unread=true", "outbox/" + f.sender + "?unacknowledged=true", "messages/" + sent.ID + "/delivery"} {
 		errorCode(t, f.request(http.MethodGet, f.path(f.a, suffix), f.readonly, "", "", nil), http.StatusInternalServerError, "storage_unavailable")
 	}
+	for _, action := range []string{"seen", "ack"} {
+		errorCode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+sent.ID+"/"+action), f.clientA, f.recipient, "missing-receipt-"+action, map[string]any{}), http.StatusInternalServerError, "storage_unavailable")
+	}
 	decode(t, f.request(http.MethodDelete, f.path(f.a, "credentials/"+f.credentialA), f.admin, "", "outbox-revoke", nil), http.StatusOK, nil)
 	errorCode(t, f.request(http.MethodGet, f.path(f.a, "outbox/"+f.sender), f.clientA, "", "", nil), http.StatusUnauthorized, "unauthorized")
 }
