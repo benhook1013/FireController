@@ -380,7 +380,8 @@ func TestReceiptTimestampMigrationAndReplay(t *testing.T) {
 		return stamp
 	}
 	stamp := readTimestamp(s)
-	if stamp < ReceiptTimestamp(start) || stamp > ReceiptTimestamp(time.Now()) {
+	at, parseErr := time.Parse(time.RFC3339Nano, stamp)
+	if parseErr != nil || stamp != ReceiptTimestamp(at) || at.Before(start) || at.After(time.Now()) {
 		t.Fatalf("new receipt timestamp outside mutation window: %q", stamp)
 	}
 	got, err := s.Mutate(t.Context(), scope, m, apply)
@@ -404,7 +405,8 @@ func TestReceiptTimestampMigrationAndReplay(t *testing.T) {
 		t.Fatalf("base v2 was not upgraded: version=%d err=%v", version, err)
 	}
 	migratedStamp := readTimestamp(opened)
-	if migratedStamp < ReceiptTimestamp(migrationStart) || migratedStamp > ReceiptTimestamp(time.Now()) {
+	migratedAt, parseErr := time.Parse(time.RFC3339Nano, migratedStamp)
+	if parseErr != nil || migratedStamp != ReceiptTimestamp(migratedAt) || migratedAt.Before(migrationStart) || migratedAt.After(time.Now()) {
 		t.Fatalf("legacy receipt was not stamped at migration: %q", migratedStamp)
 	}
 	replayed, found, err := opened.Replay(t.Context(), scope, m)

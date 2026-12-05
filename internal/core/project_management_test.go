@@ -153,6 +153,29 @@ func TestAdministrationMigrationChecksBothVersionsBeforeChangingSchema(t *testin
 	}
 }
 
+func TestAdministrationRejectsIncompatibleUnstampedGrantsBeforeMigration(t *testing.T) {
+	s, err := Open(t.Context(), filepath.Join(t.TempDir(), "private"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, statement := range []string{
+		`DELETE FROM metadata WHERE key='schema:project_management'`,
+		`ALTER TABLE grants DROP COLUMN can_manage`,
+		`ALTER TABLE grants ADD COLUMN unrelated TEXT`,
+	} {
+		if _, err := s.DB().Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	browserCoreCode(t, s.ensureProjectManagement(t.Context()), "schema_invalid")
+	var stamped, added bool
+	if err := s.DB().QueryRow(`SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_management'),
+		EXISTS(SELECT 1 FROM pragma_table_xinfo('grants') WHERE name='can_manage')`).Scan(&stamped, &added); err != nil || stamped || added {
+		t.Fatalf("refusal changed retained schema or metadata: stamped=%v added=%v err=%v", stamped, added, err)
+	}
+}
+
 func TestCurrentAdministrationMigrationStillChecksCompanionVersion(t *testing.T) {
 	for _, target := range []string{"project_management", "worker_retirements"} {
 		t.Run(target, func(t *testing.T) {

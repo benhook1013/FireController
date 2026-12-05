@@ -9,7 +9,9 @@ import (
 
 const projectManageGrantColumnV1 = `can_manage INTEGER NOT NULL DEFAULT 0 CHECK(can_manage IN(0,1) AND (can_manage=0 OR (can_read=1 AND can_write=1)))`
 
-const projectManageGrantsTableV1 = `CREATE TABLE grants(credential_id TEXT NOT NULL REFERENCES credentials(id),project_id TEXT NOT NULL REFERENCES projects(id),can_read INTEGER NOT NULL CHECK(can_read IN(0,1)),can_write INTEGER NOT NULL CHECK(can_write IN(0,1)), ` + projectManageGrantColumnV1 + `,PRIMARY KEY(credential_id,project_id))`
+const projectGrantsTablePrefix = `CREATE TABLE grants(credential_id TEXT NOT NULL REFERENCES credentials(id),project_id TEXT NOT NULL REFERENCES projects(id),can_read INTEGER NOT NULL CHECK(can_read IN(0,1)),can_write INTEGER NOT NULL CHECK(can_write IN(0,1)),`
+const projectLegacyGrantsTable = projectGrantsTablePrefix + `PRIMARY KEY(credential_id,project_id))`
+const projectManageGrantsTableV1 = projectGrantsTablePrefix + ` ` + projectManageGrantColumnV1 + `,PRIMARY KEY(credential_id,project_id))`
 
 // Project management is an explicit grant alongside read/write, never an
 // instance-administrator credential or an automatic upgrade of existing writers.
@@ -46,8 +48,9 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
         WHEN EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_management')
           THEN EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grants'
             AND length(CAST(sql AS BLOB))<=16384 AND sql=?)
-        ELSE NOT EXISTS(SELECT 1 FROM pragma_table_xinfo('grants') WHERE lower(name)='can_manage')
-        END`, projectManageGrantsTableV1).Scan(&validManagementLayout)
+        ELSE EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='grants'
+            AND length(CAST(sql AS BLOB))<=16384 AND sql=?)
+        END`, projectManageGrantsTableV1, projectLegacyGrantsTable).Scan(&validManagementLayout)
 	if err != nil {
 		return storageError(err)
 	}
