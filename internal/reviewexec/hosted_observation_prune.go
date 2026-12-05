@@ -239,7 +239,14 @@ func PruneHostedObservations(ctx context.Context, store *core.Store, cutoff time
 // returns rows per table, for the maintenance pass.
 func PruneReviewInternals(ctx context.Context, store *core.Store, cutoff time.Time, dryRun bool) (map[string]int64, error) {
 	n, err := PruneHostedObservations(ctx, store, cutoff, dryRun)
-	return map[string]int64{"review_hosted_observations": n.Observations, "review_hosted_capture_releases": n.Releases, "events": n.Events}, err
+	counts := map[string]int64{"review_hosted_observations": n.Observations, "review_hosted_capture_releases": n.Releases, "events": n.Events}
+	if err != nil {
+		return counts, err
+	}
+	s, err := PruneHeldSelections(ctx, store, cutoff, dryRun)
+	counts["review_selections"], counts["review_automatic_selections"] = s.Selections, s.Automatic
+	counts["events"] += s.Events
+	return counts, err
 }
 
 func readTx(ctx context.Context, store *core.Store, run func(context.Context, *sql.Tx) error) error {
