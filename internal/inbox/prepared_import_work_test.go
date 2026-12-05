@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -323,12 +324,16 @@ func TestPreparedMessageBatchSpendsOneBudgetAcrossRetainedSelection(t *testing.T
 	if remaining := *batch.remainingAncestry; remaining != 1 {
 		t.Fatalf("visited rows not charged to the shared budget: remaining=%d", remaining)
 	}
+	frontier := maps.Clone(batch.frontier)
 	var limit *core.Error
 	if err := batch.ValidateSnapshot(ctx, "m5", "conversation", "m4", items[5]); !errors.As(err, &limit) || limit.Code != "prepared_import_work_limit" {
 		t.Fatalf("expected bounded refusal for remaining proof, got %v", err)
 	}
 	if *batch.remainingAncestry != 0 || batch.proved[preparedKey("conversation", "m5", items[5])] != 0 {
 		t.Fatal("truncated proof was reusable or did not consume its remaining budget")
+	}
+	if !maps.Equal(batch.frontier, frontier) {
+		t.Fatal("truncated proof changed the reusable ancestry frontier")
 	}
 
 	// A fresh selection of the same retained row still works when it has

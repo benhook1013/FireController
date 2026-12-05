@@ -349,8 +349,8 @@ func TestInboxSnapshotRequiresRetainedHandlingReceipts(t *testing.T) {
 				revision := 1
 				if action == "ack" {
 					seen = 1
-					// Keep the same native event revision, so the lost
-					// acknowledgement flag itself is what fails inspection.
+					// Keep the native revision while clearing the ACK. The
+					// separate predicate test isolates it from the seen history.
 					revision = 2
 				}
 				result, err := db.ExecContext(t.Context(), `UPDATE inbox_recipient_state SET seen=?, acknowledged=0, revision=? WHERE project_id=? AND message_id=? AND worker_id=?`, seen, revision, f.a, id, f.recipient)
@@ -687,6 +687,36 @@ func TestInboxSnapshotAllowsLegacyAuditButRejectsDuplicateReplay(t *testing.T) {
 	}
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
 		t.Fatal("duplicate replayable send was accepted")
+	}
+}
+
+func TestInboxSnapshotRequiresCanonicalResyncMarker(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	scope := core.Scope{ProjectID: f.a, PrincipalID: "fixture-principal"}
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return core.AppendInboxResync(ctx, tx, scope, f.recipient, 1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db := f.store.DB()
+	if err := inbox.ValidateSnapshot(ctx, db, 7); err != nil {
+		t.Fatal("ordinary producer marker did not validate:", err)
+	}
+	for _, tc := range []struct{ name, payload string }{
+		{"missing recipient", "{}"},
+		{"non-text recipient", `{"recipient_worker_id":1}`},
+		{"mismatched recipient", `{"recipient_worker_id":"` + f.sender + `"}`},
+		{"truncated record", "{"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := db.ExecContext(ctx, `UPDATE events SET payload_json=? WHERE project_id=? AND event_type='inbox.resync'`, tc.payload, f.a); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, db, 7); err == nil {
+				t.Fatal("invalid retained resync marker passed backup validation")
+			}
+		})
 	}
 }
 

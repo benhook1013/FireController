@@ -11,7 +11,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/jobs"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 func TestHistoryContinuationUsesRevisionIndexRange(t *testing.T) {
@@ -465,3 +465,68 @@ func TestImportRecordReadsAuthenticV2Encoding(t *testing.T) {
 
 var CapturedEntryRevisionRowForTest = capturedEntryRevisionRow
 var ImportRecordRowForTest = importRecordRow
+var DecodeImportRecordForTest = decodeImportRecord
+
+func TestImportBindingDuplicateScanRequiresExactStartupWitness(t *testing.T) {
+	canonical := ImportIdentitySchemaSQL()
+	altered := strings.Replace(canonical, "UNIQUE(project_id,entry_id)", "UNIQUE(project_id,source_key,entry_id)", 1)
+	if altered == canonical {
+		t.Fatal("fixture must change the indexed identity scope")
+	}
+	for _, tc := range []struct {
+		name, ddl          string
+		startup, duplicate bool
+		wantScan           bool
+	}{
+		{"canonical startup", canonical, true, false, false},
+		{"canonical backup", canonical, false, true, true},
+		{"weaker uniqueness at startup", altered, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := sql.Open("sqlite", ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			conn, err := db.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := conn.ExecContext(t.Context(), tc.ddl+
+				`CREATE TABLE project_map_import_items(project_id TEXT NOT NULL, source_key TEXT NOT NULL, item_key TEXT NOT NULL, entry_id TEXT NOT NULL, PRIMARY KEY(project_id,source_key,item_key));`); err != nil {
+				t.Fatal(err)
+			}
+			entry := "other"
+			if tc.duplicate {
+				entry = "shared"
+			}
+			if _, err := conn.ExecContext(t.Context(), `INSERT INTO project_map_import_items VALUES('project','source-one','item','shared'),('project','source-two','item',?)`, entry); err != nil {
+				t.Fatal(err)
+			}
+			readCatalog := false
+			if err := conn.Raw(func(driverConn any) error {
+				return driverConn.(sqlite.AuthorizerRegisterer).RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, arg1, _, _, _ string) sqlite.AuthorizerReturnCode {
+					if action == sqlite.AuthRead && arg1 == "project_map_import_items" {
+						readCatalog = true
+					}
+					return sqlite.AuthorizerOK
+				})
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err = validateImportBindingUniqueness(t.Context(), conn, tc.startup)
+			if tc.duplicate {
+				var classified *core.Error
+				if !errors.As(err, &classified) || classified.Code != "storage_unavailable" {
+					t.Fatalf("duplicate binding lost storage refusal: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if readCatalog != tc.wantScan {
+				t.Fatalf("catalog read=%t, want %t", readCatalog, tc.wantScan)
+			}
+		})
+	}
+}
