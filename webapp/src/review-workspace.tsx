@@ -84,6 +84,7 @@ import type {
   ReviewAttemptItem,
   ReviewFinding,
   ReviewPullSummary,
+  ReviewAcceptedSeverity,
   ReviewRunSummary,
   ReviewSnapshot,
 } from './types';
@@ -316,6 +317,8 @@ export function runDisplayFingerprint(run: ReviewRunSummary, head: string): stri
     run.retained_undecided,
     run.current_accepted,
     run.current_pending_fixes,
+    run.current_routed,
+    run.current_accepted_severity,
     run.finished_at,
     reviewStart(run),
     Boolean(head && run.head_sha),
@@ -383,7 +386,7 @@ function visibleReviewCounts(run: ReviewRunSummary) {
   // rejected no longer counts. The capture-time count stays in the details.
   return {
     accepted: settled ? (run.current_accepted ?? run.accepted) : ('?' as const),
-    routed: settled ? run.routed : ('?' as const),
+    routed: settled ? (run.current_routed ?? run.routed) : ('?' as const),
   };
 }
 function acceptedChangedText(run: ReviewRunSummary): string | undefined {
@@ -425,7 +428,8 @@ function RunPill({ run, snapshot, head }: { run: ReviewRunSummary; snapshot: str
         {reviewRunPillStatus(run)}
       </span>
       <small title={acceptedChangedText(run)}>
-        Accepted: {accepted} · Routed: {routed} · {run.fixed} fixed
+        Accepted: {accepted}
+        {acceptedChangedText(run) && ` (was ${run.accepted})`} · Routed: {routed} · {run.fixed} fixed
         {partial && partialPendingText(run.retained_undecided)}
       </small>
       {!run.complete && !partial && <span className="review-warning">Incomplete record</span>}
@@ -2648,13 +2652,24 @@ export function ReviewAcceptedCounts({ run }: { run: ReviewRunSummary }) {
       </span>
     );
   const changed = acceptedChangedText(run);
-  if (changed)
-    // The severity breakdown describes the capture; show the current count.
+  if (changed) {
+    // Later decisions changed the accepted set: show the current split.
+    const current = run.current_accepted_severity;
+    const was = <small className="review-count-was"> (was {run.accepted})</small>;
+    if (!current?.complete)
+      return (
+        <span className="review-count review-count-accepted" title={changed}>
+          Accepted: <strong>{run.current_accepted}</strong>
+          {was}
+        </span>
+      );
     return (
-      <span className="review-count review-count-accepted" title={changed}>
-        Accepted: <strong>{run.current_accepted}</strong>
+      <span className="review-count review-count-accepted" title={`${changed} · Major / Minor / Trivial`}>
+        Accepted: <AcceptedSplit counts={current} />
+        {was}
       </span>
     );
+  }
   const counts = run.accepted_severity;
   if (!counts?.complete)
     return (
@@ -2667,13 +2682,19 @@ export function ReviewAcceptedCounts({ run }: { run: ReviewRunSummary }) {
     );
   return (
     <span className="review-count review-count-accepted" title={`${run.accepted} accepted · Major / Minor / Trivial`}>
-      Accepted:{' '}
+      Accepted: <AcceptedSplit counts={counts} />
+    </span>
+  );
+}
+function AcceptedSplit({ counts }: { counts: ReviewAcceptedSeverity }) {
+  return (
+    <>
       <strong>
         {counts.major}/{counts.minor}/{counts.trivial}
       </strong>
       {counts.critical > 0 && <> · {counts.critical} Critical</>}
       {counts.unknown > 0 && <> · {counts.unknown} severity unknown</>}
-    </span>
+    </>
   );
 }
 export function ReviewHistoryRow({

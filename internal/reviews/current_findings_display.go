@@ -47,7 +47,8 @@ func attachCurrentFindings(ctx context.Context, tx *sql.Tx, project, snapshot st
 	rows, err := tx.QueryContext(ctx, `SELECT r.id,count(f.source_finding_id),
  coalesce(sum(CASE WHEN f.disposition='accepted' THEN 1 ELSE 0 END),0),
  coalesce(sum(CASE WHEN f.disposition='accepted' AND f.fix_sha='' AND f.operational_proof_json='null' THEN 1 ELSE 0 END),0),
- coalesce(sum(CASE WHEN f.disposition='unadjudicated' THEN 1 ELSE 0 END),0)
+ coalesce(sum(CASE WHEN f.disposition='unadjudicated' THEN 1 ELSE 0 END),0),
+ coalesce(sum(CASE WHEN f.disposition='routed' THEN 1 ELSE 0 END),0)
  FROM json_each(?) selected JOIN review_runs r ON r.id=selected.value
  LEFT JOIN review_finding_versions f ON f.project_id=r.project_id AND f.run_id=r.id
  AND f.pull_number=r.pull_number AND f.run_version_revision=r.version_revision
@@ -58,8 +59,8 @@ func attachCurrentFindings(ctx context.Context, tx *sql.Tx, project, snapshot st
 	defer rows.Close()
 	for rows.Next() {
 		var id string
-		var total, accepted, pending, undecided int64
-		if err := rows.Scan(&id, &total, &accepted, &pending, &undecided); err != nil {
+		var total, accepted, pending, undecided, routed int64
+		if err := rows.Scan(&id, &total, &accepted, &pending, &undecided, &routed); err != nil {
 			return err
 		}
 		for _, run := range runs[id] {
@@ -70,8 +71,8 @@ func attachCurrentFindings(ctx context.Context, tx *sql.Tx, project, snapshot st
 			}
 			if !partialOnly && (run.Complete && total == run.Found || partial) {
 				// Partial CLI projections describe retained findings only, not a completed round.
-				currentAccepted, currentPending := accepted, pending
-				run.CurrentAccepted, run.CurrentPendingFixes = &currentAccepted, &currentPending
+				currentAccepted, currentPending, currentRouted := accepted, pending, routed
+				run.CurrentAccepted, run.CurrentPendingFixes, run.CurrentRouted = &currentAccepted, &currentPending, &currentRouted
 			}
 		}
 	}

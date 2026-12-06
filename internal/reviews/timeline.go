@@ -222,6 +222,45 @@ func enrichTimelineSeverity(ctx context.Context, tx *sql.Tx, project, snapshot s
 	if len(items) == 0 {
 		return nil
 	}
+	totals, accepted, buckets, err := acceptedSeverityBuckets(ctx, tx, project, snapshot, number, items, timelineFindingRevisionSQL)
+	if err != nil {
+		return err
+	}
+	changed := []RunSummary{}
+	changedIndex := []int{}
+	for i := range items {
+		partial := isPartialCLIResult(items[i])
+		// A partial run can reconcile all recorded accepted findings even if
+		// the provider reported additional findings that were never retained.
+		if (partial || items[i].Complete && totals[i] == items[i].Found) && accepted[i] == items[i].Accepted {
+			buckets[i].Complete = true
+			items[i].AcceptedSeverity = &buckets[i]
+		} else {
+			items[i].AcceptedSeverity = &AcceptedSeverity{Complete: false}
+		}
+		if items[i].CurrentAccepted != nil && *items[i].CurrentAccepted != items[i].Accepted {
+			changed = append(changed, items[i])
+			changedIndex = append(changedIndex, i)
+		}
+	}
+	if len(changed) == 0 {
+		return nil
+	}
+	// Later decisions changed the accepted set: bucket the current version too.
+	_, current, currentBuckets, err := acceptedSeverityBuckets(ctx, tx, project, snapshot, number, changed, "r.version_revision")
+	if err != nil {
+		return err
+	}
+	for j, i := range changedIndex {
+		if current[j] == *items[i].CurrentAccepted {
+			currentBuckets[j].Complete = true
+			items[i].CurrentAcceptedSeverity = &currentBuckets[j]
+		}
+	}
+	return nil
+}
+
+func acceptedSeverityBuckets(ctx context.Context, tx *sql.Tx, project, snapshot string, number int64, items []RunSummary, revisionSQL string) ([]int64, []int64, []AcceptedSeverity, error) {
 	args := []any{}
 	hosted := []string{}
 	ids := []string{}
@@ -240,7 +279,7 @@ func enrichTimelineSeverity(ctx context.Context, tx *sql.Tx, project, snapshot s
 	}
 	query := `SELECT f.run_id,t.severity,f.disposition,` + prefix + ` FROM review_runs r
  JOIN review_finding_versions f ON f.project_id=r.project_id AND f.run_id=r.id
- AND f.pull_number=r.pull_number AND f.run_version_revision=(` + timelineFindingRevisionSQL + `)` + historyFindingTextJoin + `
+ AND f.pull_number=r.pull_number AND f.run_version_revision=(` + revisionSQL + `)` + historyFindingTextJoin + `
  WHERE r.project_id=? AND r.snapshot_id=? AND r.pull_number=? AND r.id IN (` + strings.Join(ids, ",") + `)`
 	args = append(args, project, snapshot, number)
 	for _, item := range items {
@@ -248,7 +287,7 @@ func enrichTimelineSeverity(ctx context.Context, tx *sql.Tx, project, snapshot s
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 	defer rows.Close()
 	totals := make([]int64, len(items))
@@ -258,7 +297,7 @@ func enrichTimelineSeverity(ctx context.Context, tx *sql.Tx, project, snapshot s
 		var id, severity, disposition string
 		var detail []byte
 		if err = rows.Scan(&id, &severity, &disposition, &detail); err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 		i := index[id]
 		totals[i]++
@@ -283,19 +322,5 @@ func enrichTimelineSeverity(ctx context.Context, tx *sql.Tx, project, snapshot s
 			buckets[i].Unknown++
 		}
 	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	for i := range items {
-		partial := isPartialCLIResult(items[i])
-		// A partial run can reconcile all recorded accepted findings even if
-		// the provider reported additional findings that were never retained.
-		if (partial || items[i].Complete && totals[i] == items[i].Found) && accepted[i] == items[i].Accepted {
-			buckets[i].Complete = true
-			items[i].AcceptedSeverity = &buckets[i]
-		} else {
-			items[i].AcceptedSeverity = &AcceptedSeverity{Complete: false}
-		}
-	}
-	return nil
+	return totals, accepted, buckets, rows.Err()
 }
