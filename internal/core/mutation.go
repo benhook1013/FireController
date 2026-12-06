@@ -83,10 +83,10 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	defer cancel()
 	changes := &eventChanges{topics: make(map[messageTopic]struct{})}
 	ctx = context.WithValue(ctx, eventChangesKey{}, changes)
+	stage = "begin"
 	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
 		return nil, normalize(err)
 	}
-	stage = "begin"
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, normalize(err)

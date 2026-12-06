@@ -15,6 +15,7 @@ import (
 )
 
 const browserProjectLimit = 8
+const browserProjectDiscoveryBudget = browserProjectLimit * 32
 
 type BrowserSessionProject struct {
 	ID     string `json:"id"`
@@ -75,9 +76,9 @@ func browserProjectGrantsValid(claims browserSessionClaims) bool {
 }
 
 func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, scope Scope, allowWrites bool) ([]browserProjectGrant, error) {
-	// The source has already been authorized in this snapshot. Stream the
-	// remaining IDs in index order, stopping after enough canonical IDs.
-	// A SQL row cap would count unusable retained IDs against that limit.
+	// The selected source is already authorized in this snapshot. Bound
+	// optional discovery at the indexed raw project/grant range, before
+	// filtering out disallowed or unrepresentable retained identities.
 	credential, err := currentCredential(ctx, tx, scope.tokenHash)
 	if err != nil {
 		return nil, err
@@ -85,38 +86,30 @@ func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, sco
 	if credential.connector {
 		return nil, invalidBearer()
 	}
-	// Restricted credentials walk their own ordered grant range, not all
-	// projects in the instance. Keep the project join for retained identity.
-	source, args := "projects p", []any{scope.ProjectID}
+	raw := `SELECT id,1 AS can_read FROM projects WHERE id<>? ORDER BY id LIMIT ?`
+	args := []any{scope.ProjectID, browserProjectDiscoveryBudget}
 	if !credential.admin {
-		source = "grants g CROSS JOIN projects p ON p.id=g.project_id"
-		args = []any{credential.id, scope.ProjectID}
+		raw = `SELECT project_id AS id,can_read FROM grants
+			WHERE credential_id=? AND project_id<>? ORDER BY project_id LIMIT ?`
+		args = []any{credential.id, scope.ProjectID, browserProjectDiscoveryBudget}
 	}
-	where, order := "", "p.id"
-	if !credential.admin {
-		where, order = "g.credential_id=? AND g.can_read=1 AND ", "g.project_id"
-	}
-	rows, err := tx.QueryContext(ctx, `SELECT p.id FROM `+source+` WHERE `+where+`p.id<>?
-		AND length(CAST(p.id AS BLOB)) BETWEEN 1 AND 128
-		AND instr(p.id,'/')=0 AND instr(p.id,char(92))=0 AND instr(p.id,'%')=0
-		AND instr(p.id,'?')=0 AND instr(p.id,'#')=0 AND p.id NOT IN ('.','..')
-		ORDER BY `+order, args...)
+	rows, err := tx.QueryContext(ctx, `WITH bounded AS MATERIALIZED (`+raw+`)
+		SELECT CASE WHEN length(CAST(p.id AS BLOB)) BETWEEN 1 AND 128 THEN p.id END
+		FROM bounded b CROSS JOIN projects p ON p.id=b.id WHERE b.can_read=1 ORDER BY b.id`, args...)
 	if err != nil {
 		return nil, err
 	}
 	ids := []string{scope.ProjectID}
 	for rows.Next() {
-		var id string
+		var id sql.NullString
 		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		// Historical imported identities that cannot appear in a browser
-		// claim must not disable login to a different, valid project.
-		if !ValidRetainedProjectID(id) {
+		if !id.Valid || !ValidRetainedProjectID(id.String) {
 			continue
 		}
-		ids = append(ids, id)
+		ids = append(ids, id.String)
 		if len(ids) == browserProjectLimit {
 			break
 		}
@@ -373,14 +366,16 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 		if !strings.HasPrefix(cookie.Name, prefix) || !browserSessionID.MatchString(id) {
 			continue
 		}
+		agedOut := false
 		if err := codec.Decode(cookie.Name, cookie.Value, &claims); err != nil {
 			if expiryCodec == nil {
 				expiryCodec = s.browserSessionCodec().MaxAge(0)
 			}
 			claims = browserSessionClaims{}
-			if expiryCodec.Decode(cookie.Name, cookie.Value, &claims) != nil || claims.ExpiresAt > now.Unix() {
+			if expiryCodec.Decode(cookie.Name, cookie.Value, &claims) != nil {
 				continue
 			}
+			agedOut = true
 		}
 		if claims.SessionID != id || claims.InstanceID != s.instanceID ||
 			!ValidRetainedProjectID(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) {
@@ -388,7 +383,7 @@ func (s *Store) PruneBrowserSwitchSessions(r *http.Request, current *http.Cookie
 		}
 		// Once verified as ours, an unusable cookie must not remain outside
 		// this switch's cookie accounting, including after a wall-clock change.
-		if !browserSessionExpiryValid(claims.ExpiresAt, now) {
+		if agedOut || !browserSessionExpiryValid(claims.ExpiresAt, now) {
 			expireCookie(cookie.Name)
 			continue
 		}

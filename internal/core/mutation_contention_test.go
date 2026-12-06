@@ -440,7 +440,7 @@ func TestMutationWorkDeadlineExpiredBeforeBegin(t *testing.T) {
 		}
 		_, err := s.Mutate(ctx, scope, m, apply)
 		var overload *mutationOverload
-		if !errors.As(err, &overload) || overload.stage != "writer_admission" || overload.cause != "deadline" || calls != 0 {
+		if !errors.As(err, &overload) || overload.stage != "begin" || overload.cause != "deadline" || calls != 0 {
 			t.Fatalf("expired work reached BeginTx: calls=%d err=%v", calls, err)
 		}
 		var receipts int

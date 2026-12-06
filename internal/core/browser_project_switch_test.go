@@ -441,7 +441,22 @@ func TestBrowserProjectSwitchPrunesVerifiedEnvelopeAfterCodecAgeLimit(t *testing
 	synctest.Test(t, func(t *testing.T) {
 		s := browserSwitchFixture(t)
 		_, stale := browserSwitchLogin(t, s, "project", strings.Repeat("c", 32), true)
+		var signed browserSessionClaims
+		if err := s.browserSessionCodec().Decode(stale.Name, stale.Value, &signed); err != nil {
+			t.Fatal(err)
+		}
+		// The cleanup time sample may predate the normal age rejection.
+		// Establish the split using this fixture's own signing key.
+		signed.ExpiresAt += 5
+		var err error
+		stale.Value, err = s.browserSessionCodec().Encode(stale.Name, signed)
+		if err != nil {
+			t.Fatal(err)
+		}
 		time.Sleep(browserSessionLifetime + 2*time.Second)
+		if signed.ExpiresAt <= time.Now().Unix() {
+			t.Fatal("test must distinguish age rejection from signed expiry")
+		}
 		var expired browserSessionClaims
 		if err := s.browserSessionCodec().Decode(stale.Name, stale.Value, &expired); err == nil {
 			t.Fatal("fixture did not exceed the envelope age limit")
@@ -750,4 +765,26 @@ func TestBrowserProjectSwitchLimitCountsOnlyCanonicalIDs(t *testing.T) {
 		INSERT INTO grants VALUES('credential','z-target',1,0,0)`)
 	out, _ := browserSwitchLogin(t, s, "project", strings.Repeat("b", 32), true)
 	browserSwitchProjects(t, out, "project", "z-target")
+}
+
+func TestOptionalBrowserDiscoveryStopsAtRawGrantBudget(t *testing.T) {
+	s, _, _ := streamFixture(t)
+	multiConnectorExec(t, s, `INSERT INTO project_handles VALUES('project','project')`)
+	for i := range browserProjectDiscoveryBudget {
+		id := fmt.Sprintf("archive-project-%03d", i)
+		multiConnectorExec(t, s, `INSERT INTO projects VALUES(?,?,?,?)`, id, id, 100+i, "synthetic/"+id)
+		multiConnectorExec(t, s, `INSERT INTO project_handles VALUES(?,?)`, id, id)
+		multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential',?,0,0,0)`, id)
+	}
+	multiConnectorExec(t, s, `INSERT INTO projects VALUES('z-target','Target',5000,'synthetic/target');
+		INSERT INTO project_handles VALUES('z-target','z-target');
+		INSERT INTO grants VALUES('credential','z-target',1,1,0)`)
+	selected, _ := browserSwitchLogin(t, s, "project", strings.Repeat("a", 32), true)
+	if selected.ProjectID != "project" || selected.Projects != nil {
+		t.Fatalf("optional discovery expanded beyond its budget or refused the selected project: %+v", selected)
+	}
+	other, _ := browserSwitchLogin(t, s, "z-target", strings.Repeat("b", 32), false)
+	if other.ProjectID != "z-target" {
+		t.Fatalf("the undiscovered project remains directly selectable: %+v", other)
+	}
 }

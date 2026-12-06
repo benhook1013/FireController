@@ -93,6 +93,22 @@ func TestQueueSortingBrowserRouteIsNarrow(t *testing.T) {
 
 func TestQueueSortingBrowserRoutesHonorWriteScope(t *testing.T) {
 	s, _, _ := streamFixture(t)
+	if _, err := s.DB().Exec(`INSERT INTO projects VALUES('other','Other',2,'synthetic/other');
+		INSERT INTO project_handles VALUES('project','project'),('other','other');
+		INSERT INTO workers VALUES('other','worker','Other worker');
+		INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('credential','other',1,1);`); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"reviews/queue-sorting", "reviews/queue-priority"} {
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/projects/other/"+path, nil)
+		r.SetPathValue("project_id", "other")
+		r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
+		r.Header.Set("X-FC-Instance", s.InstanceID())
+		r.Header.Set("X-FC-Worker", "worker")
+		if scope, err := s.Scope(r, "write"); err != nil || scope.ProjectID != "other" || scope.WorkerID != "worker" {
+			t.Fatalf("bearer write control refused: %+v %v", scope, err)
+		}
+	}
 	writableID, writable := browserCoreWritableSession(t, s)
 	readOnlyID, readOnly := browserCoreSession(t, s)
 	for _, path := range []string{"reviews/queue-sorting", "reviews/queue-priority"} {

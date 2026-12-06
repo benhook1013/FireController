@@ -283,7 +283,7 @@ func populatedOriginalSchema(t *testing.T) (*fixture, map[string]string) {
 		t.Fatal(err)
 	}
 	f.token = strings.TrimSpace(string(credential))
-	f.exec(`INSERT INTO projects VALUES('project_one','One',17,'owner/one')`)
+	f.exec(`INSERT INTO projects VALUES('project_one','One',17,'owner/one'); INSERT INTO project_handles(project_id,handle) VALUES('project_one','project-one')`)
 	f.exec(`INSERT INTO workers VALUES('project_one','worker_one','One')`)
 	f.service, f.mux = h.New(f.store), http.NewServeMux()
 	f.service.Register(f.mux)
