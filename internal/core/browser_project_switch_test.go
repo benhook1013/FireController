@@ -176,9 +176,18 @@ func TestBrowserProjectSwitchOneProjectSignInPicksUpLaterProjects(t *testing.T) 
 		t.Fatal(err)
 	}
 	browserSwitchProjects(t, current, "project", "read")
-	read, _, err := s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "read", strings.Repeat("f", 32))
+	read, readCookie, err := s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "read", strings.Repeat("f", 32))
 	if err != nil || read.AllowWrites || read.CanEditPresentation {
 		t.Fatal("switch to a later read-only project widened its ceiling", err)
+	}
+	// The new tab's cookie must be usable, and the list stays switchable.
+	opened, err := s.CurrentBrowserSession(browserSwitchRequestAsRead(s, "read", read.SessionID, readCookie))
+	if err != nil {
+		t.Fatal("tab switched to a later project was refused", err)
+	}
+	browserSwitchProjects(t, opened, "project", "read")
+	if _, _, err := s.SwitchBrowserSession(browserSwitchRequest(s, "read", read.SessionID, readCookie), "project", strings.Repeat("9", 32)); err != nil {
+		t.Fatal("switch back from a later project failed", err)
 	}
 }
 

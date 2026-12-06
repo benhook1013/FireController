@@ -70,16 +70,36 @@ func (s *Store) captureBrowserProjectGrants(ctx context.Context, tx *sql.Tx, sco
 	// projects the credential gains later can appear without signing in again.
 	entries := make([]string, 0, len(grants))
 	for _, grant := range grants {
-		role := "0"
-		if grant.writes {
-			role = "1"
-		}
-		if grant.presentation {
-			role = "3"
-		}
-		entries = append(entries, grant.id+":"+role)
+		entries = append(entries, grant.entry())
 	}
 	return strings.Join(entries, ","), nil
+}
+
+// entry is the grant's saved form in a sign-in's project list.
+func (g browserProjectGrant) entry() string {
+	role := "0"
+	if g.writes {
+		role = "1"
+	}
+	if g.presentation {
+		role = "3"
+	}
+	return g.id + ":" + role
+}
+
+// withBrowserProjectGrant saves a project picked up after sign-in into the
+// list, with the ceiling it was opened at. Every session's project must be on
+// its saved list, or the new tab's cookie is refused on first use.
+func withBrowserProjectGrant(grants string, target browserProjectGrant) string {
+	if grants == "" {
+		return grants
+	}
+	for _, part := range strings.Split(grants, ",") {
+		if id, _, _ := strings.Cut(part, ":"); id == target.id {
+			return grants
+		}
+	}
+	return grants + "," + target.entry()
 }
 
 // credentialBrowserProjectGrants lists the projects the credential can read
@@ -275,6 +295,7 @@ func (s *Store) mintBrowserProjectSession(r *http.Request, source Scope, claims 
 	if err != nil {
 		return BrowserSession{}, nil, err
 	}
+	claims.ProjectGrants = withBrowserProjectGrant(claims.ProjectGrants, target)
 	claims.SessionID, claims.ProjectID = id, target.id
 	claims.AllowWrites, claims.CanEditPresentation = target.writes, target.presentation
 	cookie.Value, err = s.browserSessionCodec().Encode(cookie.Name, claims)
