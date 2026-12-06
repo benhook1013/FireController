@@ -574,6 +574,14 @@ func (e *Engine) processNext(ctx context.Context, drivers map[string]Driver) err
 			if ctx.Err() != nil {
 				return e.finishPreparation(a, "cancelled", "supervisor_stopping")
 			}
+			// Reader-pool saturation that outlasts the bounded retry is local
+			// load, not lost state. Release this unused reservation the same way
+			// a stop before dispatch does (retried once under its selection)
+			// instead of stopping the daemon and every phase it is running.
+			var failure *core.Error
+			if errors.As(err, &failure) && failure.Code == "overloaded" {
+				return e.finishPreparation(a, "cancelled", "supervisor_stopping")
+			}
 			return persistenceFailureAt("configuration_read", err, o.ID, a.ID)
 		}
 		driver := drivers[c.CapabilityID]
@@ -732,7 +740,19 @@ func (e *Engine) processNext(ctx context.Context, drivers map[string]Driver) err
 	return nil
 }
 
+// configurationRevision retries only transient local read admission, each try
+// with its own two-second bound; the revision row itself never changes.
 func (e *Engine) configurationRevision(ctx context.Context, project string, revision int64) (Configuration, error) {
+	var c Configuration
+	err := retryRunSelectionLocal(ctx, func() error {
+		var err error
+		c, err = e.readConfigurationRevision(ctx, project, revision)
+		return core.NormalizeStorageError(err)
+	})
+	return c, err
+}
+
+func (e *Engine) readConfigurationRevision(ctx context.Context, project string, revision int64) (Configuration, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	var c Configuration
