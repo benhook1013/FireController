@@ -32,30 +32,7 @@ func preparedMessageKey(value string) bool {
 	return len(value) <= 200 && utf8.ValidString(value) && strings.TrimSpace(value) != ""
 }
 func preparedMessageTime(value string) (time.Time, bool) {
-	at, err := time.Parse(time.RFC3339Nano, value)
-	return at, len(value) <= 64 && err == nil && (!at.IsZero() || preparedMessageFraction(value) != "")
-}
-
-// preparedMessageFraction retains digits beyond Go's nanosecond precision.
-func preparedMessageFraction(raw string) string {
-	i := strings.IndexAny(raw, ".,")
-	if i < 0 {
-		return ""
-	}
-	end := i + 1
-	for end < len(raw) && raw[end] >= '0' && raw[end] <= '9' {
-		end++
-	}
-	return strings.TrimRight(raw[i+1:end], "0")
-}
-
-// time.Parse retains only nanoseconds. A tie still needs the full fraction of
-// the original spelling, compared as digits with insignificant zeroes removed.
-func preparedMessageBefore(a time.Time, rawA string, b time.Time, rawB string) bool {
-	if !a.Equal(b) {
-		return a.Before(b)
-	}
-	return preparedMessageFraction(rawA) < preparedMessageFraction(rawB)
+	return coordimportmodel.ParseRetainedMessageTime(value)
 }
 
 // NormalizePreparedMessage validates without changing original text or times.
@@ -71,13 +48,13 @@ func NormalizePreparedMessage(item PreparedMessage) (PreparedMessage, error) {
 	var seen time.Time
 	if item.SeenAt != "" {
 		seen, ok = preparedMessageTime(item.SeenAt)
-		if !ok || preparedMessageBefore(seen, item.SeenAt, created, item.CreatedAt) {
+		if !ok || coordimportmodel.RetainedMessageBefore(seen, item.SeenAt, created, item.CreatedAt) {
 			return PreparedMessage{}, preparedMessageInvalid()
 		}
 	}
 	if item.AcknowledgedAt != "" {
 		ack, valid := preparedMessageTime(item.AcknowledgedAt)
-		if item.SeenAt == "" || !valid || preparedMessageBefore(ack, item.AcknowledgedAt, seen, item.SeenAt) {
+		if item.SeenAt == "" || !valid || coordimportmodel.RetainedMessageBefore(ack, item.AcknowledgedAt, seen, item.SeenAt) {
 			return PreparedMessage{}, preparedMessageInvalid()
 		}
 	}

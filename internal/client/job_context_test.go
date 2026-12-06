@@ -2,6 +2,7 @@ package client_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
+	"github.com/benhook1013/FireController/internal/inbox"
 )
 
 func TestJobContextClientOneSnapshotAndExplicitContinuation(t *testing.T) {
@@ -100,6 +102,73 @@ func TestJobContextClientOneSnapshotAndExplicitContinuation(t *testing.T) {
 	}
 	if f.providerCalls.Load() != 1 {
 		t.Fatal("context used provider")
+	}
+}
+
+func TestJobContextClientRetainedInboxTimestamp(t *testing.T) {
+	const retained = "0001-01-01T00:00:00.0000000001Z"
+	f := newMutationFixture(t)
+	var corrupt atomic.Int32
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mode := corrupt.Load()
+		if mode == 0 || !strings.HasSuffix(r.URL.Path, "/context") {
+			f.handler.ServeHTTP(w, r)
+			return
+		}
+		out := httptest.NewRecorder()
+		f.handler.ServeHTTP(out, r)
+		if out.Code != http.StatusOK {
+			t.Errorf("expected native context before wire substitution: %d %s", out.Code, out.Body)
+			w.WriteHeader(out.Code)
+			return
+		}
+		var response client.JobContextResult
+		if err := json.Unmarshal(out.Body.Bytes(), &response); err != nil {
+			t.Errorf("native context decode: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		switch mode {
+		case 1:
+			response.Inbox.Items[0].CreatedAt = "0001-01-01T00:00:00.0000000000Z"
+		case 2:
+			response.Inbox.Items[0].CreatedAt = "not-a-timestamp"
+		case 3:
+			response.Job.CreatedAt = retained
+		case 4:
+			response.Checkpoint.CreatedAt = retained
+		}
+		for key, values := range out.Header() {
+			w.Header()[key] = values
+		}
+		w.Header().Del("Content-Length")
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer service.Close()
+	c := f.newClient(t, f.admin, f.recipient, service.URL)
+	job, err := c.CreateJob(t.Context(), "retained-context-job", client.CreateJobRequest{Title: "Retained message context"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AppendCheckpoint(t.Context(), "retained-context-checkpoint", job.ID, client.AppendCheckpointRequest{ExpectedJobRevision: 1, Done: "Original", Next: "Continue", Evidence: []string{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		item := inbox.PreparedMessage{SourceKey: "historical", SenderWorkerID: f.sender, RecipientWorkerID: f.recipient, Body: "Original pending message", CreatedAt: retained}
+		return inbox.InsertPreparedMessage(ctx, tx, f.project, "historical-message", "historical-conversation", "", item)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.JobContext(t.Context(), job.ID, 1)
+	if err != nil || len(got.Inbox.Items) != 1 || got.Inbox.Items[0].CreatedAt != retained {
+		t.Fatalf("retained timestamp not preserved by native job context: %+v, %v", got.Inbox, err)
+	}
+	for i, name := range []string{"actual zero inbox", "malformed inbox", "job precision unchanged", "checkpoint precision unchanged"} {
+		t.Run(name, func(t *testing.T) {
+			corrupt.Store(int32(i + 1))
+			_, err := c.JobContext(t.Context(), job.ID, 1)
+			checkError(t, err, "invalid_response")
+		})
 	}
 }
 
