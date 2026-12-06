@@ -599,6 +599,7 @@ func TestMapPartialUpdateStrictRefusalsScopeAndPhaseRetention(t *testing.T) {
 	f := setup(t)
 	created := f.create("original", workstream())
 	path := f.base() + "/" + created.ID
+	beforeEntry := f.read(created.ID)
 	before := f.counts()
 	invalid := []string{
 		`{}`, `{"expected_revision":1}`, `{"expected_revision":null,"changes":{"state":"x"}}`,
@@ -648,6 +649,9 @@ func TestMapPartialUpdateStrictRefusalsScopeAndPhaseRetention(t *testing.T) {
 	}
 	if !reflect.DeepEqual(before, f.counts()) {
 		t.Fatal("refusals mutated state")
+	}
+	if updated := f.read(created.ID); !reflect.DeepEqual(updated, beforeEntry) {
+		t.Fatalf("refusals changed the live entry: before=%+v after=%+v", beforeEntry, updated)
 	}
 	// Phase replacement can reorder/rename/archive but retains stable IDs.
 	phases := []projectmap.Phase{{ID: "phase_two", Name: "  Renamed  ", Archived: true}, {ID: "phase_one", Name: "One"}}

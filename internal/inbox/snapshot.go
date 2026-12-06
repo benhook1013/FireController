@@ -200,7 +200,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 }
 
 func validateRetainedMessages(ctx context.Context, q queryer) error {
-	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB))<=256 THEN id END,
+	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB)) BETWEEN 1 AND 128 THEN id END,
 		CASE WHEN typeof(body)='text' AND length(CAST(body AS BLOB))<=? THEN body END,
 		CASE WHEN typeof(created_at)='text' AND length(CAST(created_at AS BLOB))<=64 THEN created_at END
 		FROM inbox_messages`, MaxBodyBytes)
@@ -214,8 +214,9 @@ func validateRetainedMessages(ctx context.Context, q queryer) error {
 			return err
 		}
 		_, validTime := preparedMessageTime(createdAt.String)
-		// Delivery reads the ID even for an eventless imported message.
-		if !id.Valid || !cleanID(id.String) || !utf8.ValidString(id.String) ||
+		// The browser needs readable IDs even for eventless imported rows,
+		// including the message referenced as a conversation root.
+		if !id.Valid || !browserInboxID.MatchString(id.String) ||
 			!body.Valid || !validStoredBody(body.String) || !createdAt.Valid || !validTime {
 			return strictjson.ErrSyntax
 		}
@@ -223,7 +224,7 @@ func validateRetainedMessages(ctx context.Context, q queryer) error {
 	return rows.Err()
 }
 
-var browserConversationID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+var browserInboxID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
 	var hasAssignments bool
@@ -275,7 +276,7 @@ func validateRetainedConversationIDs(ctx context.Context, q queryer) error {
 		if err := rows.Scan(&id); err != nil {
 			return err
 		}
-		if !id.Valid || !browserConversationID.MatchString(id.String) {
+		if !id.Valid || !browserInboxID.MatchString(id.String) {
 			return strictjson.ErrSyntax
 		}
 	}

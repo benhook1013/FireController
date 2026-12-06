@@ -92,7 +92,7 @@ func NormalizeNewPreparedMessage(item PreparedMessage) (PreparedMessage, error) 
 	if err != nil {
 		return PreparedMessage{}, err
 	}
-	if !browserConversationID.MatchString(item.SenderWorkerID) || !browserConversationID.MatchString(item.RecipientWorkerID) {
+	if !browserInboxID.MatchString(item.SenderWorkerID) || !browserInboxID.MatchString(item.RecipientWorkerID) {
 		return PreparedMessage{}, core.Fail("validation_failed", "Prepared messages require browser-compatible worker IDs. Explicitly map any legacy sender or recipient before importing.", 400)
 	}
 	for _, stamp := range []string{item.CreatedAt, item.SeenAt, item.AcknowledgedAt} {
@@ -120,7 +120,7 @@ func NormalizeNewPreparedMessage(item PreparedMessage) (PreparedMessage, error) 
 }
 
 func preparedMessageSelection(project, message, conversation, reply string, item PreparedMessage) error {
-	if !preparedMessageID.MatchString(project) || !browserConversationID.MatchString(message) || !browserConversationID.MatchString(conversation) || reply != "" && !browserConversationID.MatchString(reply) || reply == message || (item.ReplyToSourceKey == "") != (reply == "") {
+	if !preparedMessageID.MatchString(project) || !browserInboxID.MatchString(message) || !browserInboxID.MatchString(conversation) || reply != "" && !browserInboxID.MatchString(reply) || reply == message || (item.ReplyToSourceKey == "") != (reply == "") {
 		return preparedMessageInvalid()
 	}
 	return nil

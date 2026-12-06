@@ -673,26 +673,35 @@ func TestNativeJobAssignmentReplayReachesBothRecipients(t *testing.T) {
 }
 
 func TestSecondAssignmentEventFailureRollsBackTransfer(t *testing.T) {
-	a, project, _, first, path := progressFixture(t)
+	a, project, token, first, path := progressFixture(t)
 	second := a.createWorker(project, "second recipient")
 	initial := map[string]any{"expected_revision": 1, "worker_id": first}
 	noteOK(t, a.call(http.MethodPatch, path, a.admin, "seed-assignment-for-transfer", initial), http.StatusOK)
+	id := strings.TrimPrefix(path, "/api/v1/projects/"+project+"/jobs/")
+	focusPath := primaryPath(project, first)
+	noteOK(t, a.callWorker(http.MethodPut, focusPath, token, first, "focus-before-transfer", primaryRequest(0, id)), http.StatusOK)
+	wantFocus := primaryValue{WorkerID: first, Revision: 1, JobID: id}
+	if got := primaryRead(t, a, focusPath, token); got != wantFocus {
+		t.Fatalf("transfer did not start with the job selected as primary: %+v", got)
+	}
 	if _, err := a.store.DB().Exec(`CREATE TRIGGER fail_transfer_assignment BEFORE INSERT ON events WHEN NEW.event_type='job.assigned' BEGIN SELECT RAISE(ABORT,'synthetic second-event failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	before := progressState(t, a)
+	before := primaryCounts(t, a)
 	transfer := map[string]any{"expected_revision": 2, "worker_id": second}
 	failure := a.call(http.MethodPatch, path, a.admin, "transfer-after-failure", transfer)
 	if failure.Code != http.StatusInternalServerError {
 		t.Fatalf("second event failure did not fail transfer: %d", failure.Code)
 	}
-	id := strings.TrimPrefix(path, "/api/v1/projects/"+project+"/jobs/")
 	var owner string
 	var revision int
 	if err := a.store.DB().QueryRow(`SELECT worker_id,revision FROM jobs WHERE project_id=? AND id=?`, project, id).Scan(&owner, &revision); err != nil || owner != first || revision != 2 {
 		t.Fatalf("failed transfer changed job: %q at %d: %v", owner, revision, err)
 	}
-	after := progressState(t, a)
+	if got := primaryRead(t, a, focusPath, token); got != wantFocus {
+		t.Fatalf("failed transfer changed primary job or revision: %+v", got)
+	}
+	after := primaryCounts(t, a)
 	for table, count := range before {
 		if after[table] != count {
 			t.Fatalf("failed transfer left partial writes in %s", table)
@@ -702,6 +711,9 @@ func TestSecondAssignmentEventFailureRollsBackTransfer(t *testing.T) {
 		t.Fatal(err)
 	}
 	noteOK(t, a.call(http.MethodPatch, path, a.admin, "transfer-after-failure", transfer), http.StatusOK)
+	if got := primaryRead(t, a, focusPath, token); got != (primaryValue{WorkerID: first, Revision: 2}) {
+		t.Fatalf("same-key transfer retry did not clear and advance the primary job exactly once: %+v", got)
+	}
 	events := assignmentEvents(t, a)
 	if len(events) != 3 || events[1].Revision != 3 || events[1].Type != "job.unassigned" || events[2].Revision != 3 || events[2].Type != "job.assigned" {
 		t.Fatalf("same-key transfer retry did not publish exactly one event pair: %+v", events)
