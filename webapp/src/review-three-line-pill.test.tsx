@@ -819,6 +819,8 @@ it('shows an older Hosted capacity holder and identifies it from another waiting
   expect(blocked).not.toContain('>Running</span>');
   const waiting = markup([], [], current, undefined, { pull_number: 87, attempt: holder });
   expect(waiting).toContain('Waiting · #87');
+  // Every "Waiting #N" path uses the one waiting colour.
+  expect(waiting).toContain('review-lane-state-waiting');
   expect(waiting).toContain('CodeRabbit finished #87, but its results could not be verified.');
   expect(waiting).not.toContain('review-pill-status">Import incomplete');
   expect(markup([], [], { ...current, closed: true }, undefined, { pull_number: 87, attempt: holder })).not.toContain(

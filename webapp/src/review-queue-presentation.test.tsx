@@ -914,6 +914,7 @@ describe('truthful stored review presentation', () => {
     expect(rows[2].match(/>Review queue<\/span>/gu)).toHaveLength(1);
     // A lane owing reviews behind the front names the PR it waits on.
     expect(rows[2]).toContain('>Waiting · #2</span>');
+    expect(rows[2]).toMatch(/review-lane-state-waiting[^>]*>(?:(?!review-lane-state ).)*Waiting · #2/su);
     const atFront = markup(<ReviewQueueRow pull={pull(2)} snapshot="snapshot" fronts={fronts()} />);
     expect(atFront).toContain('review-pull-facts"><span class="badge review-position-front"');
     for (const row of rows) expect(row.slice(0, row.indexOf('review-pull-facts'))).not.toContain('review-position-');

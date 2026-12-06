@@ -2178,33 +2178,43 @@ function ReviewLane({
   const notScheduled = badge?.text === 'Not scheduled' ? notScheduledReason(channel, attempt, runs, head) : undefined;
   const waitingOn = badge === candidateBadge || badge === positionHint ? badge?.waitingOn : undefined;
   const queueDetails = !historical && badge?.text === 'Queued' ? reviewQueueDescription(progress?.queue) : undefined;
+  // "Waiting #N" is one state with one colour (parked amber, build spec
+  // section 2), whichever path names the PR it waits on: a Hosted hold, a
+  // queue position or a dependency hold.
+  const waitingOnPull =
+    !!waitingOnHosted ||
+    (!!badge &&
+      !notScheduled &&
+      laneLabelText(badge.text, { waitingOn, parent: parentPullNumber }).startsWith('Waiting · #'));
   const laneTone: ReviewLaneTone = paused
     ? 'muted'
-    : notScheduled
-      ? ['Quota wait', 'Rate limit'].includes(notScheduled.text)
-        ? 'waiting'
-        : notScheduled.text === 'Too many files'
-          ? 'blocked'
-          : 'muted'
-      : waiting
-        ? waiting.paused
-          ? 'muted'
-          : waiting.retry_not_before
-            ? 'waiting'
+    : waitingOnPull
+      ? 'waiting'
+      : notScheduled
+        ? ['Quota wait', 'Rate limit'].includes(notScheduled.text)
+          ? 'waiting'
+          : notScheduled.text === 'Too many files'
+            ? 'blocked'
             : 'muted'
-        : (badge && 'kind' in badge && badge.kind === 'attention') || label?.tone === 'alert'
-          ? 'blocked'
-          : label?.tone === 'active' || checking
-            ? 'working'
-            : resultStatus || ['Needs adjudication', 'Fixes pending', 'Pending'].includes(badge?.text ?? '')
+        : waiting
+          ? waiting.paused
+            ? 'muted'
+            : waiting.retry_not_before
               ? 'waiting'
-              : badge || waitingOnHosted
-                ? 'muted'
-                : roundStop
-                  ? 'ok'
-                  : liveAttempt || providerPill
-                    ? 'working'
-                    : 'muted';
+              : 'muted'
+          : (badge && 'kind' in badge && badge.kind === 'attention') || label?.tone === 'alert'
+            ? 'blocked'
+            : label?.tone === 'active' || checking
+              ? 'working'
+              : resultStatus || ['Needs adjudication', 'Fixes pending', 'Pending'].includes(badge?.text ?? '')
+                ? 'waiting'
+                : badge || waitingOnHosted
+                  ? 'muted'
+                  : roundStop
+                    ? 'ok'
+                    : liveAttempt || providerPill
+                      ? 'working'
+                      : 'muted';
   const sentence = (text?: string) => (text && !/[.!?]$/u.test(text) ? `${text}.` : text);
   const lastStopDetail = lastStop
     ? [`Last stop: ${lastStop.text.replace(/^Last stop · /u, '')}.`, sentence(lastStop.cause), lastStop.description]
