@@ -39,3 +39,28 @@ func TestHostedRootsStampedInTheNextSecondBelongToTheirReview(t *testing.T) {
 		t.Fatalf("late root accepted: complete=%v reason=%s err=%v", got.Complete, got.Publication.Reason, err)
 	}
 }
+
+// A real marked actionable-findings-layout review (FireController #134) that
+// lists nine inline findings plus one embedded finding, while two of the
+// inline findings share one root comment. The list is matched against the
+// findings the roots decode to, so the inventory is complete with ten.
+func TestHostedActionableListMatchesFindingsInSharedRoots(t *testing.T) {
+	raw, err := os.ReadFile("testdata/coderabbit-hosted-shared-root.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c realHostedCapture
+	if err := json.Unmarshal(raw, &c); err != nil {
+		t.Fatal(err)
+	}
+	roots := 0
+	for _, root := range c.Snapshot.ReviewComments {
+		if root.ReviewID == c.Snapshot.Reviews[0].ID && root.InReplyToID == 0 {
+			roots++
+		}
+	}
+	got, err := ExtractHostedFindings(c.Snapshot, c.Intent, c.PostingActor, c.ProviderActor, c.EarliestPosting)
+	if roots != 8 || err != nil || !got.Complete || got.Publication.Reason != "publication_inventory_attributed" || len(got.Findings) != 10 {
+		t.Fatalf("roots=%d complete=%v reason=%s/%s findings=%d err=%v", roots, got.Complete, got.Reason, got.Publication.Reason, len(got.Findings), err)
+	}
+}

@@ -580,7 +580,10 @@ func publicationSplitActionableCount(snapshot HostedPublicationSnapshot, result 
 			listed++
 		}
 	}
-	if !layout || listed != len(result.Roots) {
+	// One inline root may carry several listed findings (FireController #134,
+	// 6 Dec 2026: two schema.go findings in one root), so compare the list
+	// with the findings the roots decode to, not the number of roots.
+	if !layout || !hostedInlineCountMatches(result.Roots, listed) {
 		return 0, false
 	}
 	batchIDs := map[int64]bool{}
