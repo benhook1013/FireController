@@ -33,6 +33,10 @@ func roundGrant(t *testing.T, f *attemptFixture, pull int64, channel string, rev
 	if json.Unmarshal(body, &receipt) != nil || receipt.PullNumber != pull || receipt.Channel != channel || receipt.Revision != revision+1 || receipt.Outcome != "granted" {
 		t.Fatal("invalid grant receipt")
 	}
+	// Every grant echoes lifetime totals: completed plus the requested bounds.
+	if receipt.MinimumTotal != receipt.Completed+minimum || receipt.MaximumTotal != receipt.Completed+maximum || !strings.Contains(receipt.Summary, fmt.Sprintf("Lifetime cap now %d = %d completed + %d more", receipt.MaximumTotal, receipt.Completed, maximum)) {
+		t.Fatal("grant receipt does not echo lifetime totals", string(body))
+	}
 	return receipt
 }
 func roundRead(t *testing.T, f *attemptFixture, pull int64, channel string) RoundControl {

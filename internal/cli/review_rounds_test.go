@@ -76,7 +76,7 @@ func TestReviewRoundsCLIRealHTTPGrantReadCloseAndReplay(t *testing.T) {
 	beforeProvider := f.resolverHit.Load()
 	before := calls.Load()
 	first := roundSuccess(t, path, "builder", args...)
-	if len(first) != 5 || first["outcome"] != "granted" || calls.Load() != before+2 {
+	if first["outcome"] != "granted" || first["maximum_total"] != float64(8) || calls.Load() != before+2 {
 		t.Fatal("expanded receipt or extra requests", first)
 	}
 	if encodeString(first) != encodeString(roundSuccess(t, path, "builder", args...)) {
@@ -141,7 +141,7 @@ func roundSuccess(t *testing.T, path, profile string, args ...string) map[string
 	t.Helper()
 	code, out, stderr := mutationInvoke(t, path, profile, args...)
 	var receipt map[string]any
-	if code != cli.ExitSuccess || stderr != "" || strings.Count(out, "\n") != 1 || json.Unmarshal([]byte(out), &receipt) != nil || len(receipt) != 5 {
+	if code != cli.ExitSuccess || stderr != "" || strings.Count(out, "\n") != 1 || json.Unmarshal([]byte(out), &receipt) != nil || len(receipt) != 5 && (receipt["outcome"] != "granted" || receipt["summary"] == nil || len(receipt) > 9) {
 		t.Fatal("bad round receipt", code, out, stderr)
 	}
 	return receipt

@@ -54,6 +54,19 @@ type RoundControlReceipt struct {
 	Revision   int64  `json:"revision"`
 	Epoch      int64  `json:"epoch"`
 	Outcome    string `json:"outcome"`
+	// A grant echoes the lifetime limits it produced, because its minimum and
+	// maximum are counted from the rounds already completed, not from zero.
+	Completed    int64  `json:"completed,omitempty"`
+	MinimumTotal int64  `json:"minimum_total,omitempty"`
+	MaximumTotal int64  `json:"maximum_total,omitempty"`
+	Summary      string `json:"summary,omitempty"`
+}
+
+// grantedRoundReceipt spells out completed + requested = lifetime limit.
+func grantedRoundReceipt(c RoundControl, minimum, maximum int64) RoundControlReceipt {
+	used, low, high := c.Used, c.Minimum, c.Maximum
+	return RoundControlReceipt{PullNumber: c.PullNumber, Channel: c.Channel, Revision: c.Revision, Epoch: c.Epoch, Outcome: "granted", Completed: used, MinimumTotal: low, MaximumTotal: high,
+		Summary: fmt.Sprintf("Lifetime cap now %d = %d completed + %d more allowed; lifetime minimum %d = %d completed + %d more required.", high, used, maximum, low, used, minimum)}
 }
 
 type roundRecord struct {
@@ -365,14 +378,17 @@ func (e *Engine) applyRoundControl(ctx context.Context, tx *sql.Tx, scope core.S
 		if err = core.AppendEvent(ctx, tx, scope, "reviews.rounds_configured", target, c.Revision, map[string]any{"pull_number": pull, "channel": channel, "revision": c.Revision}); err != nil {
 			return RoundControlReceipt{}, err
 		}
-		outcome := "granted"
+		if input.Action == "grant" {
+			return grantedRoundReceipt(c.RoundControl, *input.Minimum, *input.Maximum), nil
+		}
+		outcome := ""
 		if input.Action == "close" {
 			cancelled, err = e.cancelClosedRoundQueue(ctx, tx, scope, pull, channel)
 			if err != nil {
 				return RoundControlReceipt{}, err
 			}
 			outcome = "closed"
-		} else if input.Action == "taper" {
+		} else {
 			outcome = "taper_updated"
 		}
 		return RoundControlReceipt{PullNumber: pull, Channel: channel, Revision: c.Revision, Epoch: c.Epoch, Outcome: outcome}, nil

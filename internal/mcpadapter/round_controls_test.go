@@ -83,7 +83,7 @@ func TestReviewRoundsMCPActualAuthorityGrantCloseAndReplay(t *testing.T) {
 	var receipt, replay client.ReviewRoundControlReceipt
 	decodeResult(t, call(t, session, "review_rounds_configure", grant), &receipt)
 	decodeResult(t, call(t, session, "review_rounds_configure", grant), &replay)
-	if receipt != replay || receipt.Revision != 2 || receipt.Epoch != 1 || receipt.Outcome != "granted" {
+	if receipt != replay || receipt.MaximumTotal != 5 || receipt.Revision != 2 || receipt.Epoch != 1 || receipt.Outcome != "granted" {
 		t.Fatal("grant replay changed receipt")
 	}
 	var configured client.ReviewRoundControl

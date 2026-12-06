@@ -558,6 +558,14 @@ function roundsTakenText(progress: ReviewRoundProgress, stop: unknown) {
 }
 
 /** The resulting limit, in the same terms as "rounds taken". */
+// Grants count from rounds already done, so spell out the lifetime totals
+// before saving: "13 more on top of 19 done: cap 32 total, minimum 19 (unchanged)".
+export function grantPreviewText(used: number, max: number, min: number, previousMinimum: number) {
+  const minimum = used + min;
+  const change = minimum === previousMinimum ? 'unchanged' : `was ${previousMinimum}`;
+  return `${max} more on top of ${used} done: cap ${used + max} total, minimum ${minimum} total (${change}).`;
+}
+
 function newLimitText(limit: number, open: number, held: number) {
   if (held === 0) {
     const start = open === 0 ? 'no new review' : open === 1 ? '1 new review' : `${open} new reviews`;
@@ -662,7 +670,7 @@ export function ReviewRoundsControl({
             >
               <span className="review-rounds-form-title">Set remaining rounds</span>
               <label>
-                Rounds after decided ones, up to
+                {`More rounds on top of the ${progress?.used ?? 0} done, up to`}
                 <input
                   type="number"
                   inputMode="numeric"
@@ -674,7 +682,7 @@ export function ReviewRoundsControl({
                 />
               </label>
               <label>
-                At least
+                At least this many more
                 <input
                   type="number"
                   inputMode="numeric"
@@ -689,7 +697,12 @@ export function ReviewRoundsControl({
                 Set rounds
               </button>
             </form>
-            {grantValid && progress && <p>{newLimitText(progress.used + max, max - held, held)}</p>}
+            {grantValid && progress && (
+              <p>
+                {grantPreviewText(progress.used, max, min, progress.minimum)}{' '}
+                {newLimitText(progress.used + max, max - held, held)}
+              </p>
+            )}
             {grantShape && !grantValid && (
               <p>{`${held} ${held === 1 ? 'review already holds a round' : 'reviews already hold a round'}, so set at least ${held} more.`}</p>
             )}
