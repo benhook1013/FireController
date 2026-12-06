@@ -140,7 +140,10 @@ function ReviewNotice({ history = false }: { history?: boolean }) {
         </div>
         <div>
           <dt>Waiting #N</dt>
-          <dd>This channel reviews one PR at a time in queue order; it starts here once that PR’s rounds are done.</dd>
+          <dd>
+            This channel takes the first PR in queue order that is ready for a review. That PR is #N, so this one starts
+            once no earlier PR is ready.
+          </dd>
         </div>
         <div>
           <dt>Last stop</dt>

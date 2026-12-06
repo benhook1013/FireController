@@ -157,11 +157,15 @@ export function reviewChannelPosition(
         front.state === 'held' && !['reviews_paused', 'local_queue_position'].includes(front.reason ?? '')
           ? (frontHolds.get(front.reason ?? '')?.text ?? (front.reason ? formatReviewReason(front.reason) : 'Held'))
           : undefined;
-      const state = hold ? ` It is held: ${hold.charAt(0).toLowerCase()}${hold.slice(1)}.` : '';
+      // Selection takes the first ready PR from the top; a held PR is skipped
+      // (front_evaluator.go evaluateFront), so name what this lane waits on.
+      const why = hold
+        ? `#${front.pull_number} is held (${hold.charAt(0).toLowerCase()}${hold.slice(1)}), and no PR after it is ready yet.`
+        : `#${front.pull_number} is that PR now.`;
       return {
         text: 'Queued',
         waitingOn: front.pull_number,
-        description: `${name} reviews go one PR at a time in queue order, and #${front.pull_number} is first.${state} This PR's ${name} review starts when #${front.pull_number}'s ${name} rounds are done.`,
+        description: `${name} reviews take the first PR in queue order that is ready for one, starting from the top. ${why} This PR's ${name} review starts once no earlier PR is ready for one.`,
       };
     }
     return { text: 'Queued', description: 'An earlier PR goes first. Source checks are still outstanding.' };
