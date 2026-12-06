@@ -4,7 +4,8 @@
 Every run sends two pings, each to its own check:
 
 - reachability: the public /readyz answered 200, so the host, its network,
-  TLS, the proxy and the controller are up. Otherwise the /fail ping.
+  TLS, the proxy and the controller are up. Otherwise, after retrying for
+  --ready-retry-seconds (a deploy's pod swap takes a few seconds), /fail.
 - backup: every offsite destination mirror is fresh and its newest uploaded
   snapshot is within that destination's own maximum age. Otherwise /fail.
 
@@ -19,6 +20,7 @@ import glob
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -55,12 +57,23 @@ def backup_problems(health_dir, now):
     return problems
 
 
-def ready(url, timeout):
+def ready_once(url, timeout):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             return response.status == 200
     except (urllib.error.URLError, OSError, ValueError):
         return False
+
+
+def ready(url, timeout, retry_seconds, interval):
+    """Retry within retry_seconds so a deploy's few-second pod swap is not an outage."""
+    deadline = time.monotonic() + retry_seconds
+    while True:
+        if ready_once(url, timeout):
+            return True
+        if time.monotonic() + interval > deadline:
+            return False
+        time.sleep(interval)
 
 
 def ping(url, ok, body, timeout):
@@ -83,6 +96,9 @@ def main(argv=None, now=None):
     p.add_argument("--health", required=True, help="directory of redacted offsite health mirrors")
     p.add_argument("--readyz", required=True, help="public readiness URL")
     p.add_argument("--timeout", type=float, default=10)
+    p.add_argument("--ready-retry-seconds", type=float, default=45,
+                   help="keep retrying /readyz this long before sending the reachability /fail ping")
+    p.add_argument("--ready-retry-interval", type=float, default=15)
     a = p.parse_args(argv)
     try:
         with open(a.config, encoding="utf-8") as f:
@@ -95,7 +111,7 @@ def main(argv=None, now=None):
     failed = False
     url = config.get("reachability_ping_url", "")
     if url:
-        up = ready(a.readyz, a.timeout)
+        up = ready(a.readyz, a.timeout, a.ready_retry_seconds, a.ready_retry_interval)
         sent = ping(url, up, "readyz ok" if up else "readyz did not answer 200", a.timeout)
         report["reachability"] = {"ok": up, "sent": sent}
         failed = failed or not sent

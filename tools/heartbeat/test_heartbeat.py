@@ -21,11 +21,12 @@ class Server:
 
     def __init__(self, ready_status=200):
         self.pings = []
+        statuses = list(ready_status) if isinstance(ready_status, list) else [ready_status]
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                self.send_response(ready_status)
+                self.send_response(statuses.pop(0) if len(statuses) > 1 else statuses[0])
                 self.end_headers()
 
             def do_POST(self):
@@ -60,10 +61,10 @@ class HeartbeatTests(unittest.TestCase):
         with open(os.path.join(self.health, name), "w") as f:
             json.dump(value, f)
 
-    def run_once(self, server):
+    def run_once(self, server, retry=0):
         with open(self.config, "w") as f:
             json.dump({"reachability_ping_url": server.url + "/r", "backup_ping_url": server.url + "/b"}, f)
-        return heartbeat.main(["--config", self.config, "--health", self.health, "--readyz", server.url + "/readyz", "--timeout", "5"], now=NOW)
+        return heartbeat.main(["--config", self.config, "--health", self.health, "--readyz", server.url + "/readyz", "--timeout", "5", "--ready-retry-seconds", str(retry), "--ready-retry-interval", "0.05"], now=NOW)
 
     def test_healthy_sends_success_pings(self):
         self.write("s3.json", mirror(1, 60))
@@ -82,6 +83,15 @@ class HeartbeatTests(unittest.TestCase):
         pings = dict(server.pings)
         self.assertIn("/r/fail", pings)
         self.assertEqual(pings["/b/fail"], "Google Drive: health mirror stale\nS3: newest upload 200 min old")
+
+    def test_brief_readyz_gap_is_retried_not_reported(self):
+        # A deploy's pod swap: /readyz fails briefly, then answers again.
+        self.write("s3.json", mirror(1, 60))
+        server = Server(ready_status=[503, 503, 200])
+        self.addCleanup(server.close)
+        self.assertEqual(self.run_once(server, retry=1), 0)
+        self.assertIn("/r", dict(server.pings))
+        self.assertNotIn("/r/fail", dict(server.pings))
 
     def test_missing_config_does_nothing(self):
         self.assertEqual(heartbeat.main(["--config", self.config, "--health", self.health, "--readyz", "http://127.0.0.1:1/"], now=NOW), 0)
