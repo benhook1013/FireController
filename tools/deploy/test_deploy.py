@@ -742,7 +742,7 @@ class HelperActivation(unittest.TestCase):
                     patch.object(h, "HELPER_SELECTOR", selector), \
                     patch.object(h, "HELPER_RELEASES", releases), \
                     patch.object(h, "HELPER_LAUNCHER", root / "operator" / "helper_generation.py"), \
-                    patch.object(h, "INSTANCE_FILE", instance), \
+                    patch.object(h, "INSTANCE_FILE", instance), patch.object(h, "URL", "https://fc.example.net"), \
                     patch.object(h, "_ensure_helper_generation_lease", return_value=root / "lease"), \
                     patch.object(h, "flock_wait", side_effect=lambda *args: contextlib.nullcontext(Mock(fileno=lambda: 10))), \
                     patch.object(h, "kubectl_json", return_value=before), \
@@ -856,7 +856,8 @@ class DeploySettings(unittest.TestCase):
     def test_reference_defaults_unchanged(self):
         self.assertEqual(h.DATA_DB, Path("/var/lib/firecontroller/data/firecontroller.sqlite"))
         self.assertEqual(h.KUBECTL, ["k3s", "kubectl", "-n", "firecontroller"])
-        self.assertEqual(deploy.HOST, "root@77.42.29.156")
+        self.assertIsNone(deploy.HOST)
+        self.assertIsNone(h.URL)
 
 
 class LocalClientRefresh(unittest.TestCase):

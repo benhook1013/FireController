@@ -60,15 +60,15 @@ The implemented browser feed uses SSE over HTTPS. Disable response buffering and
 
 `python3 tools/deploy/deploy.py` deploys the clean, pushed `develop` head from the operator's machine over SSH: it builds the image locally, imports it on the host, and `tools/deploy/deploy_host.py` snapshots the database, rehearses migrations on a copy, swaps the image and verifies it. After a verified deploy the same command brings this machine up to the deployed revision: it rebuilds the fc, fcd and fcmcp clients into `<clients root>/<revision>`, moves `current` to it, moves launchers that pinned an older release to `current`, installs the operational skills, prunes old client releases, and rebuilds and restarts the [wake helper](worker-wake.md) when it is installed. Open chats keep their running `fcmcp` and loaded skills until restarted; the command says so. A local step that fails is reported and does not undo the server deploy.
 
-Every setup-specific value has a default matching the reference installation and can be changed in an optional JSON settings file, `~/.config/firecontroller/deploy.json` (or `--settings PATH`, or `FIRECONTROLLER_DEPLOY_SETTINGS`). Unknown keys are refused. `--host` still overrides `host`.
+`host`, `url` and `instance_file` are required. Every other setup-specific value has a default and can be changed in the JSON settings file, `~/.config/firecontroller/deploy.json` (or `--settings PATH`, or `FIRECONTROLLER_DEPLOY_SETTINGS`). Unknown keys are refused. `--host` still overrides `host`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `host` | `root@77.42.29.156` | SSH target of the server |
+| `host` | required | SSH target of the server |
 | `deploy_root` | `/root/firecontroller-deploy` | staging folder and deploy lock on the server |
 | `data_root` | `/var/lib/firecontroller` | server data: database (`data/`), snapshots, backup helper (`operator-offsite-v1/`), health and restore-proof files |
-| `instance_file` | `/root/firecontroller-operations/dot-deploy/instance` | file holding the instance ID |
-| `url` | `https://controller.firedevops.net` | public origin used to verify the rollout |
+| `instance_file` | required | file on the server holding the instance ID |
+| `url` | required | public origin used to verify the rollout and by the heartbeat `/readyz` check |
 | `kubectl` | `["k3s", "kubectl"]` | kubectl command on the server |
 | `namespace`, `deployment` | `firecontroller` | Kubernetes namespace and deployment |
 | `keep_snapshots` | `2` | pre-deploy database snapshots kept |

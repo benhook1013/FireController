@@ -53,7 +53,7 @@ The combined `job_update` body supports the API's 384 KiB encoded JSON limit, in
 | `health_issue_resolve` | `issue_id`, `note`, `idempotency_key`; closes an open issue by hand and supersedes its pending notices. |
 | `health_settings_read` | No input; operations home project, operator workers and whether a push topic is configured. Read-only. |
 | `health_settings_replace` | `home_project`, `operators`, `idempotency_key`; instance administrators only. |
-| `health_issue_report` | `kind` (`controller_fault`, `wake_failed` or `wake_stuck`), `state` (`open` or `resolved`), optional `detail`, optional `reference` (one FireController ID, `controller_fault` only), `idempotency_key`; opens or resolves the bound worker's one issue of that kind and reference. `controller_fault` is how an agent in any project tells whoever runs FireController that FireController misbehaved. |
+| `health_issue_report` | `kind` (`controller_fault`, `wake_failed` or `wake_stuck`), `state` (`open` or `resolved`), optional `detail`, optional `reference` (one FireController ID, `controller_fault` only), `idempotency_key`; opens or resolves the bound worker's one issue of that kind and reference. `controller_fault` is how an agent in any project tells whoever runs FireController that FireController misbehaved or that the agent needs access it lacks. |
 | `health_test_push` | `idempotency_key`; sends one test phone push, at most once a minute. |
 | `workers_list` | Optional limit/cursor; one compact worker page. |
 | `worker_pause_read` | Optional worker_id in the bound project; defaults to the acting worker. Reads explicit pause, reason and independent revision without switching identity. |

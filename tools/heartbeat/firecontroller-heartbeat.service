@@ -23,4 +23,4 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 ReadOnlyPaths=/var/lib/firecontroller/operator-heartbeat /var/lib/firecontroller/operator-health
 InaccessiblePaths=/var/lib/firecontroller/data /var/lib/firecontroller/managed-backups /var/lib/firecontroller/operator-offsite-v1
-ExecStart=/usr/bin/python3 -I /var/lib/firecontroller/operator-health-tools/heartbeat.py --config /var/lib/firecontroller/operator-heartbeat/heartbeats.json --health /var/lib/firecontroller/operator-health --readyz https://controller.firedevops.net/readyz
+ExecStart=/usr/bin/python3 -I /var/lib/firecontroller/operator-health-tools/heartbeat.py --config /var/lib/firecontroller/operator-heartbeat/heartbeats.json --health /var/lib/firecontroller/operator-health --readyz https://controller.example.net/readyz

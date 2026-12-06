@@ -179,7 +179,10 @@ class RemoteMCPForwardingTests(unittest.TestCase):
                 # Never queue a unit test behind real heavy work on this machine.
                 stack.enter_context(mock.patch.dict(os.environ, {"FIRECONTROLLER_MACHINE_LOCK": "off"}))
                 stack.enter_context(mock.patch.object(deploy, "refresh_local_clients"))
-                stack.enter_context(mock.patch.object(deploy, "SETTINGS_FILE", Path("/nonexistent/deploy.json")))
+                settings = Path(stack.enter_context(tempfile.TemporaryDirectory())) / "deploy.json"
+                settings.write_text(json.dumps({"host": "root@fc.example.net", "url": "https://fc.example.net",
+                                                "instance_file": "/srv/fc/instance"}))
+                stack.enter_context(mock.patch.object(deploy, "SETTINGS_FILE", settings))
                 stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 argv = ["--dry-run"] if dry_run else []
                 if mode is not None:
@@ -221,6 +224,7 @@ class RemoteMCPForwardingTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(deploy_host, "DEPLOY_LOCK", root / "deploy.lock"))
                 stack.enter_context(mock.patch.object(deploy_host, "_ensure_helper_generation_lease", return_value=root / "helper.lease"))
                 stack.enter_context(mock.patch.object(deploy_host, "INSTANCE_FILE", instance))
+                stack.enter_context(mock.patch.object(deploy_host, "URL", "https://fc.example.net"))
                 stack.enter_context(mock.patch.object(deploy_host, "sha256", return_value=digest))
                 held = [contextlib.nullcontext(mock.Mock(fileno=lambda fd=fd: fd)) for fd in (10, 11, 12)]
                 stack.enter_context(mock.patch.object(deploy_host, "flock_wait", side_effect=held))

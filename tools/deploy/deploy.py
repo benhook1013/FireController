@@ -23,13 +23,15 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-HOST = "root@77.42.29.156"
+HOST = None  # required: "host" in the settings file or --host
 REMOTE_ROOT = "/root/firecontroller-deploy"
 DATA_ROOT = "/var/lib/firecontroller"
-# Settings file (see tools/deploy/README.md "Settings"). Missing keys keep the
-# reference setup above; host keys go to deploy_host.py --settings.
+# Settings file (see docs/hosting.md). host, url and instance_file are
+# required; other missing keys keep the defaults above. Host keys go to
+# deploy_host.py --settings.
 SETTINGS_FILE = Path(os.environ.get("FIRECONTROLLER_DEPLOY_SETTINGS", str(Path.home() / ".config/firecontroller/deploy.json")))
 LOCAL_SETTINGS = ("host", "go", "wake_unit", "clients")
+REQUIRED_HOST_SETTINGS = ("url", "instance_file")
 HOST_ONLY_SETTINGS = ("data_root", "deploy_root", "instance_file", "url", "kubectl", "namespace", "deployment", "keep_snapshots")
 
 
@@ -87,8 +89,8 @@ def parse_digest(listing, name):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--host", help="ssh target; overrides the settings file (default %s)" % HOST)
-    p.add_argument("--settings", type=Path, default=SETTINGS_FILE, help="deploy settings JSON (default %(default)s, optional)")
+    p.add_argument("--host", help="ssh target; overrides the settings file")
+    p.add_argument("--settings", type=Path, default=SETTINGS_FILE, help="deploy settings JSON (default %(default)s)")
     p.add_argument("--dry-run", action="store_true", help="build and verify the image and package locally")
     p.add_argument("--drain-seconds", type=int, default=600)
     p.add_argument("--recover-crashloop", action="store_true", help="replace a verified offline, crash-looping Controller")
@@ -101,6 +103,9 @@ def main(argv=None):
     a = p.parse_args(argv)
     settings = load_settings(a.settings)
     a.host = a.host or settings.get("host", HOST)
+    missing = [k for k in ("host",) + REQUIRED_HOST_SETTINGS if not (a.host if k == "host" else settings.get(k))]
+    if missing and not a.dry_run:
+        raise SystemExit("deploy settings %s must set: %s (see docs/hosting.md)" % (a.settings, ", ".join(missing)))
     a.settings_values = settings
     a.remote_root = settings.get("deploy_root", REMOTE_ROOT)
     a.data_root = settings.get("data_root", DATA_ROOT)
@@ -229,7 +234,7 @@ def deploy(a):
             host_cmd.append("--confirm-prior-outcome")
         code = subprocess.run(ssh + [shlex.join(host_cmd)]).returncode
         if code == 0:
-            install_restore_proof(git, source, tmp, ssh, a.host, remote, a.data_root)
+            install_restore_proof(git, source, tmp, ssh, a.host, remote, a.data_root, settings_url(a))
             refresh_local_clients(source, a.settings_values)
             refresh_wake_helper(source, a.settings_values)
         return code
@@ -275,7 +280,14 @@ RESTORE_PROOF = ("restore_proof.py", "firecontroller-restore-proof.service", "fi
 HEARTBEAT = ("heartbeat.py", "firecontroller-heartbeat.service", "firecontroller-heartbeat.timer")
 
 
-def install_restore_proof(git, source, tmp, ssh, host, remote, data_root=DATA_ROOT):
+HEARTBEAT_URL = "https://controller.example.net"  # placeholder in the heartbeat unit
+
+
+def settings_url(a):
+    return a.settings_values.get("url", HEARTBEAT_URL)
+
+
+def install_restore_proof(git, source, tmp, ssh, host, remote, data_root=DATA_ROOT, url=HEARTBEAT_URL):
     """Install the weekly restore-proof and the heartbeat host units from the deployed source.
 
     The heartbeat timer runs every five minutes but its service is skipped
@@ -287,10 +299,10 @@ def install_restore_proof(git, source, tmp, ssh, host, remote, data_root=DATA_RO
     for directory, filename in sources:
         with (local / filename).open("wb") as stream:
             run(git + ["show", source + ":" + directory + filename], stdout=stream)
-        if data_root != DATA_ROOT and filename.endswith(".service"):
-            # The unit names its paths literally; move them to this host's data root.
+        if filename.endswith(".service"):
+            # The unit names its paths and public origin literally; point them at this host.
             unit = local / filename
-            unit.write_text(unit.read_text().replace(DATA_ROOT, data_root))
+            unit.write_text(unit.read_text().replace(DATA_ROOT, data_root).replace(HEARTBEAT_URL, url))
     names = [f for _, f in sources]
     run(["scp", "-q", "-o", "BatchMode=yes"] + [str(local / f) for f in names] + [host + ":" + remote + "/"])
     staged = {f: shlex.quote(remote + "/" + f) for f in names}

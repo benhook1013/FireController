@@ -28,8 +28,8 @@ const (
 	stuckAfter          = 2 * time.Hour
 	stuckLimit          = 50
 	// An unread Hosted review is a controller fault the PR's owner cannot
-	// fix, so it is reported to the operators on the next check (Ben, 6 Dec
-	// 2026) and pushed once its issue has been open unreadEscalate.
+	// fix, so it is reported to the operators on the next check and pushed once its issue has been open
+	// unreadEscalate.
 	unreadAfter         = 0
 	unreadEscalate      = 3 * time.Hour
 	diskWarnPercent     = 15

@@ -40,9 +40,9 @@ HELPER_ROOT = HELPER_RELEASES.parent
 HELPER_LAUNCHER = HELPER_ROOT / "helper_generation.py"
 HELPER_SELECTOR = HELPER_ROOT / "helper-generation.json"
 DEPLOY_LOCK = Path("/root/firecontroller-deploy/deploy.lock")
-INSTANCE_FILE = Path("/root/firecontroller-operations/dot-deploy/instance")
+INSTANCE_FILE = None  # required setting instance_file
 CREDENTIAL = Path("/var/lib/firecontroller/data/bootstrap-admin.token")
-URL = "https://controller.firedevops.net"
+URL = None  # required setting url
 DROPINS = {
     "backup-health": Path("/etc/systemd/system/firecontroller-backup-health.service.d/50-develop-release.conf"),
     "offsite-batch": Path("/etc/systemd/system/firecontroller-offsite-batch.service.d/60-backup-phase.conf"),
@@ -697,6 +697,8 @@ def main(argv=None):
             return 0
 
         label = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + old_source[:8]
+        if INSTANCE_FILE is None or URL is None:
+            raise DeployError("deploy settings must give url and instance_file")
         snap = snapshot(DATA_DB, SNAPSHOTS, label, keep=KEEP_SNAPSHOTS)
         log("snapshot", path=str(snap), bytes=snap.stat().st_size)
 

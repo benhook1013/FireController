@@ -48,6 +48,8 @@ Prefer the `fc` commands above. The underlying setup operations use HTTP JSON; a
 
 Project registration verifies stable GitHub repository identity. If `repository_already_configured` returns, connect to that project through its manager; never invent another binding or recreate the installation. A provider failure does not mean the project was created. A worker-name collision requires selecting the intended existing worker or a different name, rather than assuming two agents should share an inbox.
 
+On a new installation an instance administrator also sets the instance health operators (`fc health settings-set` / `health_settings_replace`) to the worker that runs FireController; until then agents' `controller_fault` reports and health notices reach nobody.
+
 A new project has no roles. Set `contact` to the project's coordinating worker, normally the first worker you create, so messages addressed to `project` and review notices nobody owns have somewhere to go. Set `review-queue-owner` too when one worker runs the review queue. Leave existing roles alone unless the user asks. See [project roles](https://github.com/benhook1013/FireController/blob/main/docs/project-roles.md).
 
 Generate a high-entropy secret into a new owner-private credential file without replacing an existing secret, and register only its lowercase SHA-256 digest. An uncertain retry keeps that same secret and registration key. Select the permissions needed by the agent, normally `read` and `write` for a worker; a browser-only reader needs only `read`. Each credential creates a separate principal. Keep administrator access out of ordinary worker profiles. Service receipts contain resource IDs rather than the raw secret.

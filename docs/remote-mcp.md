@@ -2,7 +2,7 @@
 
 ## Status and owner
 
-This document owns the Streamable HTTP, worker-bound credential and OAuth sign-in contract. The daemon implements the opt-in transport, native credential provisioning and OAuth sign-in alongside the [local stdio adapter](mcp.md). The hosted installation serves it at `https://controller.firedevops.net/mcp`: Claude.ai uses a static connector token, and a Codex cloud plugin connected through OAuth on 2 December 2026 (tool discovery, `connector_projects` and `doctor` for two projects).
+This document owns the Streamable HTTP, worker-bound credential and OAuth sign-in contract. The daemon implements the opt-in transport, native credential provisioning and OAuth sign-in alongside the [local stdio adapter](mcp.md). A hosted installation serves it at `https://<your-origin>/mcp`: Claude.ai uses a static connector token, and a Codex cloud plugin connected through OAuth on 2 December 2026 (tool discovery, `connector_projects` and `doctor` for two projects).
 
 ## Resource and connector
 
