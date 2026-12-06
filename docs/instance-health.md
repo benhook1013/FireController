@@ -16,7 +16,7 @@ One daemon goroutine checks 30 seconds after start and then every 5 minutes, wit
 | --- | --- | --- | --- |
 | `backup_local`, `backup_offsite:<label>` | failed or overdue; unknown for more than 1 hour | warning, critical after 24 hours open | healthy |
 | `unclean_restart` | a previous boot of this instance without a clean shutdown | warning; critical at 3 or more in 1 hour | 24 hours without a new one |
-| `stuck_review_operation:<operation>` | preparing, posting, active or uncertain with no change, attempt transition or live hosted reply wait for 2 hours (at most 50); or a finished Hosted review on an open PR that could not be read, undecided for 2 hours (at most 50) | warning; an unread review becomes critical after 1 hour open | when it moves, is recovered or is released |
+| `stuck_review_operation:<operation>` | preparing, posting, active or uncertain with no change, attempt transition or live hosted reply wait for 2 hours (at most 50); or a finished Hosted review on an open PR that could not be read, reported on the next check because it is a controller fault its PR owner cannot fix (at most 50) | warning; an unread review becomes critical after 3 hours open | when it moves, is recovered or is released |
 | `disk_low` | data volume below 15% free | warning; critical below 5% | above 15% |
 | `memory_high` | cgroup working set (usage minus inactive file cache) above 85% of `memory.max` for 3 checks | warning | at or below 85% |
 | `wake_failed`, `wake_stuck` (subject `<project>/<worker>`) | reported open by the worker wake helper | warning, critical after 24 hours open | reported resolved |

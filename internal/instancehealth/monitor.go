@@ -27,10 +27,11 @@ const (
 	crashLoopCount      = 3
 	stuckAfter          = 2 * time.Hour
 	stuckLimit          = 50
-	// An unread Hosted review is reported after unreadAfter and pushed once
-	// its issue has been open unreadEscalate longer.
-	unreadAfter         = 2 * time.Hour
-	unreadEscalate      = time.Hour
+	// An unread Hosted review is a controller fault the PR's owner cannot
+	// fix, so it is reported to the operators on the next check (Ben, 6 Dec
+	// 2026) and pushed once its issue has been open unreadEscalate.
+	unreadAfter         = 0
+	unreadEscalate      = 3 * time.Hour
 	diskWarnPercent     = 15
 	diskCriticalPercent = 5
 	memoryWarnPercent   = 85
@@ -437,7 +438,7 @@ func stuckOperations(ctx context.Context, tx *sql.Tx, now time.Time) (finding, e
 		if err = unread.Scan(&id, &project, &pull, &updated); err != nil {
 			return f, err
 		}
-		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", escalate: unreadEscalate, detail: fmt.Sprintf("%s PR #%d: a Hosted review that finished %s could not be read. Its Hosted lane is held until an agent recovers it or releases the hold with a reason.", project, pull, ago(now, updated))})
+		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", escalate: unreadEscalate, detail: fmt.Sprintf("%s PR #%d: a Hosted review that finished %s could not be read. This is a FireController import fault: fix the decoder and recover the capture (review_hosted_recover); the Hosted lane is held until then or until the hold is released with a reason.", project, pull, ago(now, updated))})
 	}
 	return f, unread.Err()
 }
