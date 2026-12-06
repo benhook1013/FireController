@@ -21,6 +21,7 @@ export interface ReviewFrontChannel {
   source_observed_at?: string;
   checked_at?: string;
   selection?: 'automatic' | 'retained' | 'manual';
+  busy_pull_number?: number;
 }
 export interface ReviewFronts {
   project_id: string;
@@ -180,6 +181,19 @@ export function reviewChannelPosition(
   }
   if (front.head_sha !== pull.head_sha || front.base_sha !== pull.base_sha || front.base_ref !== pull.base_ref)
     return undefined;
+  if (front.state === 'held' && front.reason === 'cli_lane_busy')
+    // The shared CLI account's slots are all in use by running reviews.
+    return front.busy_pull_number
+      ? {
+          text: 'Queued',
+          waitingOn: front.busy_pull_number,
+          description: `The CodeRabbit CLI account is busy with #${front.busy_pull_number}'s review. This PR's CLI review starts when it finishes.`,
+        }
+      : {
+          text: 'Waiting',
+          description:
+            'Another project’s CLI review is using the shared CodeRabbit CLI account. This PR’s CLI review starts when it finishes.',
+        };
   if (front.state === 'held' && !['reviews_paused', 'local_queue_position'].includes(front.reason ?? '')) {
     const label = frontHolds.get(front.reason ?? '') ?? {
       text: front.reason ? formatReviewReason(front.reason) : 'Held',

@@ -2218,7 +2218,9 @@ function ReviewLane({
             : label?.tone === 'active' || checking
               ? 'working'
               : resultStatus ||
-                  ['Needs adjudication', 'Fixes pending', 'Pending', 'Quota wait'].includes(badge?.text ?? '')
+                  ['Needs adjudication', 'Fixes pending', 'Pending', 'Quota wait', 'Waiting'].includes(
+                    badge?.text ?? '',
+                  )
                 ? 'waiting'
                 : badge || waitingOnHosted
                   ? 'muted'

@@ -499,3 +499,13 @@ describe('unread Hosted review hold', () => {
     expect(reviewChannelPosition(pull(1), snapshot, 'cli', value(), progress)?.text).not.toBe('Import pending');
   });
 });
+
+it('names the CLI quota wait and a busy CLI account instead of Up next', () => {
+  const v = value();
+  v.channels = [{ ...front('cli', 4), state: 'held', reason: 'cli_quota_wait' }];
+  expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)?.text).toBe('Quota wait');
+  v.channels = [{ ...front('cli', 4), state: 'held', reason: 'cli_lane_busy', busy_pull_number: 2 }];
+  expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)).toMatchObject({ text: 'Queued', waitingOn: 2 });
+  v.channels = [{ ...front('cli', 4), state: 'held', reason: 'cli_lane_busy' }];
+  expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)?.text).toBe('Waiting');
+});

@@ -56,6 +56,10 @@ type FrontChannel struct {
 	// it), retained (an earlier automatic selection already consumed this
 	// exact PR state), or manual (automatic scheduling is off for the lane).
 	Selection string `json:"selection,omitempty"`
+	// BusyPullNumber names this project's PR whose CLI review is using the
+	// shared CLI account when reason is cli_lane_busy; zero means another
+	// project's review is using it.
+	BusyPullNumber int64 `json:"busy_pull_number,omitempty"`
 }
 
 // ReadFronts reuses the admission evaluator against current local policy and
@@ -220,6 +224,18 @@ func (e *Engine) ReadFronts(ctx context.Context, scope core.Scope) (FrontSnapsho
 					}
 					if e.sampleExecutionTime().Before(due) {
 						value.State, value.Reason, value.Selection = "held", "cli_quota_wait", ""
+					} else if free, err := e.cliAccountFree(ctx, tx, capability.Provider, capability.Account); err != nil {
+						return err
+					} else if free <= 0 {
+						// Planning also stops while the account's running reviews use
+						// all its slots (provider_lane_busy). Name this project's PR.
+						var busy int64
+						if err := tx.QueryRowContext(ctx, `SELECT pull_number FROM review_operations WHERE project_id=? AND channel='cli' AND state IN ('preparing','posting','active') ORDER BY updated_at,id LIMIT 1`, scope.ProjectID).Scan(&busy); err != nil && !errors.Is(err, sql.ErrNoRows) {
+							return err
+						}
+						if busy != value.PullNumber {
+							value.State, value.Reason, value.Selection, value.BusyPullNumber = "held", "cli_lane_busy", "", busy
+						}
 					}
 				}
 			}
