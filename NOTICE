@@ -3,6 +3,8 @@ Copyright 2026 Benjamin James Hook
 
 New FireController material is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-Referenced historical source retains its original license.
+The historical source referenced in docs/source-inventory.json is FireMUD at commit 28263335caa23ef0706a8dc79add7eec4d0fcc53. Its original source license is in the pinned snapshot:
+https://github.com/benhook1013/FireMUD/blob/28263335caa23ef0706a8dc79add7eec4d0fcc53/LICENSE.md
 
-The bundled Inter header font uses the SIL Open Font License. Its copyright and license are in webapp/public/fonts/Inter-OFL.txt and accompany the packaged website.
+The Inter header font in the packaged website uses the SIL Open Font License. Its copyright and license are in the develop source and accompany the packaged website:
+https://github.com/benhook1013/FireController/blob/develop/webapp/public/fonts/Inter-OFL.txt

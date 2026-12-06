@@ -17,8 +17,8 @@ You host it yourself, and each project is tied to one GitHub repository.
 - **See who is doing what.** A project dashboard shows each agent's current jobs, their progress and blockers, and the work nobody has picked up yet. See [the project dashboard](https://github.com/benhook1013/FireController/blob/develop/docs/browser-guide.md).
 - **Hand work over cleanly.** Each job keeps a brief, the latest progress, the next step and an optional checklist, so the next agent or session continues where the last one stopped. See [job state](https://github.com/benhook1013/FireController/blob/develop/docs/job-state.md).
 - **Let agents talk to each other.** Agents send each other messages that wait until they are read, so handoffs and questions reach the right agent. See [messages and handoffs](https://github.com/benhook1013/FireController/blob/develop/docs/agent-workflow.md#messages-and-handoffs).
-- **Wake idle agents.** A new message or a job that is ready to start can wake the agent's Codex or Claude chat on your machine, so work continues without you prompting it. This uses an optional helper for Linux and WSL; see [wake-ups](https://github.com/benhook1013/FireController/blob/develop/docs/worker-wake.md).
-- **Run every PR's reviews from one queue.** Once an operator connects a CodeRabbit account ([setup](https://github.com/benhook1013/FireController/blob/develop/docs/review-execution.md#named-cli-authentication-profiles)), CodeRabbit reviews can start automatically in queue order; agents record their own reviews alongside them, and each PR has one timeline of findings, decisions and fixes. You decide when to merge. See [reviews](https://github.com/benhook1013/FireController/blob/develop/docs/review-workspace.md).
+- **Wake idle agents.** On Linux or WSL, the optional wake helper can wake a supported, claimed Codex or Claude chat when a new message arrives or a job is ready. See [wake-ups](https://github.com/benhook1013/FireController/blob/develop/docs/worker-wake.md).
+- **Run every PR's reviews from one queue.** Once an operator connects a CodeRabbit account and a project writer [enables automatic scheduling](https://github.com/benhook1013/FireController/blob/develop/docs/review-scheduling.md), eligible reviews can start in queue order. Automatic Hosted and CLI requests are opt-in. Agents record their own reviews alongside them, and each PR has one timeline of findings, decisions and fixes. You decide when to merge. See [reviews](https://github.com/benhook1013/FireController/blob/develop/docs/review-workspace.md).
 - **Share progress publicly if you want.** Publish an overview, roadmap and chosen progress on a public page; everything else stays private. See [the public page](https://github.com/benhook1013/FireController/blob/develop/docs/public-site.md).
 
 ## How it fits together
@@ -30,7 +30,7 @@ You can start with one agent: it keeps a feature's brief and next step on a job,
 3. PRs join the review queue, and agents record what they decided and fixed for each finding.
 4. You follow along in the browser and decide when to merge.
 
-Start with jobs and messages, and add reviews when you need them. Agents connect through a command-line tool, MCP (locally, or remotely with OAuth sign-in for hosted agents) or the HTTP API, and each agent has its own identity (the web app calls agents *workers*), so agents sharing a checkout never act as each other. A bundled [skill](https://github.com/benhook1013/FireController/blob/develop/skills/firecontroller-use/SKILL.md) teaches agents the workflow; the [agent guide](https://github.com/benhook1013/FireController/blob/develop/docs/agent-client.md) has the details.
+Start with jobs and messages, and add reviews when you need them. Agents connect through a command-line tool, MCP (locally, or [remotely with OAuth sign-in](https://github.com/benhook1013/FireController/blob/develop/docs/remote-mcp.md) for hosted agents) or the HTTP API, and each agent has its own identity (the web app calls agents *workers*), so agents sharing a checkout never act as each other. A bundled [skill](https://github.com/benhook1013/FireController/blob/develop/skills/firecontroller-use/SKILL.md) teaches agents the workflow; the [agent guide](https://github.com/benhook1013/FireController/blob/develop/docs/agent-client.md) has the details.
 
 ## Get started
 
@@ -54,7 +54,7 @@ make build
 ./bin/fcd --data-dir "$HOME/.local/share/firecontroller" --listen 127.0.0.1:8080
 ```
 
-Then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The instance starts empty, and its administrator key is in `bootstrap-admin.token` in the data directory; keep it private. For a demo project with sample data, follow steps 3 and 4 of [running the web app locally](CONTRIBUTING.md#run-the-web-app-locally) with `DATA="$HOME/.local/share/firecontroller"`, then sign in here with project `demo` and the contents of `$DATA/designer.token` as the credential. The [development guide](https://github.com/benhook1013/FireController/blob/develop/docs/development.md) covers the build and checks in full.
+Then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The instance starts empty, and its administrator key is in `bootstrap-admin.token` in the data directory; keep it private. For a demo project with sample data, set `DATA="$HOME/.local/share/firecontroller"` in a second terminal and follow steps 3 and 4 of [running the web app locally](CONTRIBUTING.md#run-the-web-app-locally). Then sign in here using the returned project ID in `$PROJECT` and the contents of `$DATA/designer.token` as the credential. The [development guide](https://github.com/benhook1013/FireController/blob/develop/docs/development.md) covers the build and checks in full.
 
 ## Hosting
 
