@@ -14,6 +14,12 @@ const MaxFiles = 8
 const MaxMirrorBytes = 8 << 10
 const ReporterMaxAge = 5 * time.Minute
 
+// PhaseWaitAllowance covers a due local backup waiting on the shared backup
+// phase lease: the hourly offsite batch (usually 15-25 min) and a deploy's
+// predeploy snapshot take it, and a deploy can queue behind the offsite batch.
+// Without it a healthy backup that waited read as overdue (6 Dec 2026).
+const PhaseWaitAllowance = 40 * time.Minute
+
 var instancePattern = regexp.MustCompile(`^instance_[0-9a-f]{32}$`)
 var reasonPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,79}$`)
 
@@ -203,7 +209,7 @@ func Local(record LocalRecord, instance string, now time.Time) Row {
 		return r
 	}
 	snapshot, _ := timestamp(r.LastSuccessAt)
-	if now.Sub(snapshot) > record.Interval+record.Timeout+ReporterMaxAge {
+	if now.Sub(snapshot) > record.Interval+record.Timeout+PhaseWaitAllowance+ReporterMaxAge {
 		r.State = "overdue"
 	} else {
 		r.State = "healthy"

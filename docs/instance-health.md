@@ -23,6 +23,8 @@ One daemon goroutine checks 30 seconds after start and then every 5 minutes, wit
 | `controller_fault` (subject `<project>/<worker>[/<reference>]`) | reported open by an agent in any project when FireController itself misbehaves or it needs access it lacks | warning, critical after 24 hours open | reported resolved, or an operator resolves it |
 | `restore_proof` | no result for this instance, or no success for more than 8 days | warning; critical when the last proof failed | a recent success |
 
+A local backup counts as overdue only after interval + attempt timeout + 40 minutes + 5 minutes reporter age: a due backup may wait that long on the shared backup phase lease behind the offsite batch or a deploy.
+
 ## Notices and pushes
 
 On open each operator gets one Controller message (key `health:<issue>:open`). While the issue stays open a reminder follows 24 hours after the last notice (`health:<issue>:reminder:<n>`), at most 3. Each newer notice takes the older ones for that issue out of the recipient's pending inbox; on resolve every pending notice for the issue is superseded and no resolved notice is sent, because it needs no action and every message wakes its recipient. The issue list keeps the resolution. With no operator configured issues are still recorded and critical ones still pushed. A notice gained after operators are configured is sent on the next check.
