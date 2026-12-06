@@ -89,6 +89,10 @@ export function BackupHealthView({
     </details>
   );
 }
+/** While a check is in flight the last known status keeps its age, so only a check that fails reads as unavailable. */
+export function backupStatusClock(health: BackupHealth | undefined, checking: boolean, now: number): number {
+  return checking && health ? Math.min(now, Date.parse(health.checked_at)) : now;
+}
 export function BackupHealthIndicator({ session }: { session: Session }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -102,5 +106,22 @@ export function BackupHealthIndicator({ session }: { session: Session }) {
     refetchInterval: 60000,
     retry: false,
   });
-  return <BackupHealthView health={query.data} unavailable={query.isError} now={now} />;
+  const { refetch } = query;
+  // A woken phone has a stale clock and paused polling: check again at once.
+  useEffect(() => {
+    const visible = () => {
+      if (document.visibilityState !== 'visible') return;
+      setNow(Date.now());
+      void refetch();
+    };
+    document.addEventListener('visibilitychange', visible);
+    return () => document.removeEventListener('visibilitychange', visible);
+  }, [refetch]);
+  return (
+    <BackupHealthView
+      health={query.data}
+      unavailable={query.isError}
+      now={backupStatusClock(query.data, query.isFetching, now)}
+    />
+  );
 }

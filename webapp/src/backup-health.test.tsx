@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { BackupHealthView, dismissBackupHealth } from './backup-health';
+import { BackupHealthView, backupStatusClock, dismissBackupHealth } from './backup-health';
 import { backupHeadline, validBackupHealth, type BackupHealth } from './backup-health-model';
 const now = Date.parse('2026-10-23T10:00:00Z');
 const health: BackupHealth = {
@@ -32,6 +32,12 @@ describe('private recorded backup status', () => {
     const html = renderToStaticMarkup(<BackupHealthView health={health} unavailable now={now} />);
     expect(html).not.toContain('OneDrive');
     expect(html).toContain('could not be checked');
+  });
+  it('keeps the last known status while a fresh check runs after the app wakes', () => {
+    const woke = now + 10 * 60000;
+    expect(backupHeadline(health, false, backupStatusClock(health, true, woke)).label).toBe('Backups current');
+    expect(backupHeadline(health, false, backupStatusClock(health, false, woke)).tone).toBe('unknown');
+    expect(backupStatusClock(undefined, true, woke)).toBe(woke);
   });
   it('rejects invalid states, labels and timestamps but accepts added fields', () => {
     for (const bad of [
