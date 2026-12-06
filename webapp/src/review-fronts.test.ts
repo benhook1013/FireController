@@ -502,10 +502,24 @@ describe('unread Hosted review hold', () => {
 
 it('names the CLI quota wait and a busy CLI account instead of Up next', () => {
   const v = value();
-  v.channels = [{ ...front('cli', 4), state: 'held', reason: 'cli_quota_wait' }];
+  v.channels = [{ ...front('cli', 4), state: 'held', reason: 'cli_quota_wait', account_wait: 'quota' }];
   expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)?.text).toBe('Quota wait');
-  v.channels = [{ ...front('cli', 4), state: 'held', reason: 'cli_lane_busy', busy_pull_number: 2 }];
+  v.channels = [
+    { ...front('cli', 4), state: 'held', reason: 'cli_lane_busy', account_wait: 'busy', busy_pull_number: 2 },
+  ];
   expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)).toMatchObject({ text: 'Queued', waitingOn: 2 });
-  v.channels = [{ ...front('cli', 4), state: 'held', reason: 'cli_lane_busy' }];
+  v.channels = [{ ...front('cli', 4), state: 'held', reason: 'cli_lane_busy', account_wait: 'busy' }];
   expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)?.text).toBe('Waiting');
+  // The account state reaches every CLI lane owing reviews, not only the front.
+  const now = Date.parse('2026-12-06T10:00:00Z');
+  v.channels = [
+    {
+      ...front('cli', 2),
+      state: 'held',
+      reason: 'review_evidence_pending',
+      account_wait: 'quota',
+      account_retry_at: '2026-12-06T10:35:00Z',
+    },
+  ];
+  expect(reviewChannelPosition(pull(4), snapshot, 'cli', v, undefined, now)?.text).toBe('Quota wait · in 35m');
 });

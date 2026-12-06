@@ -897,6 +897,8 @@ export interface ReviewFrontChannel {
   source_observed_at?: string;
   checked_at?: string;
   selection?: string;
+  account_wait?: string;
+  account_retry_at?: string;
   busy_pull_number?: number;
 }
 
@@ -1248,7 +1250,7 @@ export const apiShapes = {
   ReviewCancelledWait: { baseline_attempt_id: 's', head_sha: 's', cancelled_at: 's' },
   ReviewFinding: { operational_proof: '?@ReviewOperationalProof', route: '?@ReviewFindingRoute', source_finding_id: 's', title: 's', detail: 's', severity: 's', disposition: 's', decision_reason: 's', actor: 's', decided_at: 's', fix_sha: 's', proof_note: 's', resolved_at: 's', display_severity: '?s' },
   ReviewFindingRoute: { id: 's', target_pull_number: 'i', revision: 'i', state: 's', disposition: 's', reason: 's', actor: 's', decided_at: 's', fix_sha: 's', proof_note: 's', fixed_at: 's' },
-  ReviewFrontChannel: { queued_priority: '?@ReviewQueuePriority', source_progress: '?@ReviewFrontSourceProgress', review_size: '?@ReviewSize', channel: 's', state: 's', reason: '?s', pull_number: '?i', head_sha: '?s', base_sha: '?s', base_ref: '?s', source_observed_at: '?s', checked_at: '?s', selection: '?s', busy_pull_number: '?i' },
+  ReviewFrontChannel: { queued_priority: '?@ReviewQueuePriority', source_progress: '?@ReviewFrontSourceProgress', review_size: '?@ReviewSize', channel: 's', state: 's', reason: '?s', pull_number: '?i', head_sha: '?s', base_sha: '?s', base_ref: '?s', source_observed_at: '?s', checked_at: '?s', selection: '?s', account_wait: '?s', account_retry_at: '?s', busy_pull_number: '?i' },
   ReviewFrontSourceProgress: { verified_pull_count: 'i', queue_pull_count: 'i', next_unverified_pull_number: '?i' },
   ReviewFronts: { project_id: 's', configured: 'b', repository_id: 'i', configuration_revision: 'i', policy_revision: 'i', snapshot_id: '?s', queue: '[]i', channels: '[]@ReviewFrontChannel' },
   ReviewGroup: { title: 's', pull_numbers: '[]i' },

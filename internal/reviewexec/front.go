@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviews"
@@ -56,9 +57,12 @@ type FrontChannel struct {
 	// it), retained (an earlier automatic selection already consumed this
 	// exact PR state), or manual (automatic scheduling is off for the lane).
 	Selection string `json:"selection,omitempty"`
+	// AccountWait reports a CLI account state that stops every CLI start:
+	// "quota" (retry at AccountRetryAt) or "busy" (all slots in use).
+	AccountWait    string `json:"account_wait,omitempty"`
+	AccountRetryAt string `json:"account_retry_at,omitempty"`
 	// BusyPullNumber names this project's PR whose CLI review is using the
-	// shared CLI account when reason is cli_lane_busy; zero means another
-	// project's review is using it.
+	// busy account; zero means another project's review is using it.
 	BusyPullNumber int64 `json:"busy_pull_number,omitempty"`
 }
 
@@ -214,29 +218,31 @@ func (e *Engine) ReadFronts(ctx context.Context, scope core.Scope) (FrontSnapsho
 					value.QueuedPriority = &FrontQueuePriority{PullNumber: local.PullNumber, HeadSHA: local.HeadSHA, BaseSHA: local.BaseSHA, BaseRef: local.BaseRef}
 				}
 			}
-			// A CLI quota wait stops every CLI start before source checks, so the
-			// front would otherwise read as up next while nothing can run.
-			if channel == "cli" && value.PullNumber > 0 && (value.State == "ready" || value.State == "held" && value.Reason == "local_queue_position") {
-				if capability, ok := e.capabilities[c.CapabilityID]; ok {
-					due, err := cliAccountRetryDeadline(ctx, tx, capability, e.sampleExecutionTime())
-					if err != nil {
+			// A CLI quota wait, or every account slot in use, stops every CLI
+			// start before source checks (scheduling_automatic.go). It applies to
+			// every CLI lane, so report it for the channel, and a ready or
+			// first-in-line front would otherwise read as up next.
+			if capability, ok := e.capabilities[c.CapabilityID]; ok && channel == "cli" {
+				now := e.sampleExecutionTime()
+				due, err := cliAccountRetryDeadline(ctx, tx, capability, now)
+				if err != nil {
+					return err
+				}
+				if now.Before(due) {
+					value.AccountWait, value.AccountRetryAt = "quota", due.UTC().Format(time.RFC3339Nano)
+				} else if free, err := e.cliAccountFree(ctx, tx, capability.Provider, capability.Account); err != nil {
+					return err
+				} else if free <= 0 {
+					value.AccountWait = "busy"
+					if err := tx.QueryRowContext(ctx, `SELECT pull_number FROM review_operations WHERE project_id=? AND channel='cli' AND state IN ('preparing','posting','active') ORDER BY updated_at,id LIMIT 1`, scope.ProjectID).Scan(&value.BusyPullNumber); err != nil && !errors.Is(err, sql.ErrNoRows) {
 						return err
 					}
-					if e.sampleExecutionTime().Before(due) {
-						value.State, value.Reason, value.Selection = "held", "cli_quota_wait", ""
-					} else if free, err := e.cliAccountFree(ctx, tx, capability.Provider, capability.Account); err != nil {
-						return err
-					} else if free <= 0 {
-						// Planning also stops while the account's running reviews use
-						// all its slots (provider_lane_busy). Name this project's PR.
-						var busy int64
-						if err := tx.QueryRowContext(ctx, `SELECT pull_number FROM review_operations WHERE project_id=? AND channel='cli' AND state IN ('preparing','posting','active') ORDER BY updated_at,id LIMIT 1`, scope.ProjectID).Scan(&busy); err != nil && !errors.Is(err, sql.ErrNoRows) {
-							return err
-						}
-						if busy != value.PullNumber {
-							value.State, value.Reason, value.Selection, value.BusyPullNumber = "held", "cli_lane_busy", "", busy
-						}
-					}
+				}
+				front := value.PullNumber > 0 && (value.State == "ready" || value.State == "held" && value.Reason == "local_queue_position")
+				if front && value.AccountWait == "quota" {
+					value.State, value.Reason, value.Selection = "held", "cli_quota_wait", ""
+				} else if front && value.AccountWait == "busy" && value.BusyPullNumber != value.PullNumber {
+					value.State, value.Reason, value.Selection = "held", "cli_lane_busy", ""
 				}
 			}
 			if value.Reason == "review_evidence_pending" && value.PullNumber > 0 {

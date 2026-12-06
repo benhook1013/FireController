@@ -2219,7 +2219,7 @@ function ReviewLane({
               ? 'working'
               : resultStatus ||
                   ['Needs adjudication', 'Fixes pending', 'Pending', 'Quota wait', 'Waiting'].includes(
-                    badge?.text ?? '',
+                    badge?.text.split(' · ')[0] ?? '',
                   )
                 ? 'waiting'
                 : badge || waitingOnHosted

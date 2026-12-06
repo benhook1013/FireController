@@ -626,7 +626,7 @@ func TestFrontsCLIQuotaWaitHoldsTheFront(t *testing.T) {
 	f.configure(t, otherAttemptProject, "test-capability", 0, false)
 	a := f.start(t, otherAttemptProject, f.enqueue(t, otherAttemptProject, "front-quota-other", "cli", 2, 1))
 	// While that review runs it uses the account's slot; it is not this project's PR.
-	if got := frontChannel(t, frontRead(t, f), "cli"); got.State != "held" || got.Reason != "cli_lane_busy" || got.PullNumber != 4 || got.BusyPullNumber != 0 {
+	if got := frontChannel(t, frontRead(t, f), "cli"); got.State != "held" || got.Reason != "cli_lane_busy" || got.AccountWait != "busy" || got.PullNumber != 4 || got.BusyPullNumber != 0 {
 		t.Fatal("busy CLI account read as up next", got)
 	}
 	in := CLIAllowanceObservation{Anchor: attemptAnchor(otherAttemptProject, 2), ObservedAt: stamp(), Remaining: 0, Limit: 3, FullCapacityInMS: 86400000, RollingWindowMS: 86400000, ChangedFiles: 2}
@@ -637,10 +637,10 @@ func TestFrontsCLIQuotaWaitHoldsTheFront(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := frontChannel(t, frontRead(t, f), "cli")
-	if got.State != "held" || got.Reason != "cli_quota_wait" || got.PullNumber != 4 || got.Selection != "" {
+	if got.State != "held" || got.Reason != "cli_quota_wait" || got.AccountWait != "quota" || got.AccountRetryAt == "" || got.PullNumber != 4 || got.Selection != "" {
 		t.Fatal("quota wait read as up next", got)
 	}
-	if hosted := frontChannel(t, frontRead(t, f), "hosted"); hosted.Reason == "cli_quota_wait" {
+	if hosted := frontChannel(t, frontRead(t, f), "hosted"); hosted.Reason == "cli_quota_wait" || hosted.AccountWait != "" {
 		t.Fatal("CLI quota held the Hosted front", hosted)
 	}
 }

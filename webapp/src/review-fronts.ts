@@ -21,6 +21,8 @@ export interface ReviewFrontChannel {
   source_observed_at?: string;
   checked_at?: string;
   selection?: 'automatic' | 'retained' | 'manual';
+  account_wait?: 'quota' | 'busy';
+  account_retry_at?: string;
   busy_pull_number?: number;
 }
 export interface ReviewFronts {
@@ -99,6 +101,30 @@ const frontHolds = new Map<string, ReviewChannelPosition>([
 const firstInLineUnchecked =
   'First in queue order. FireController has not yet confirmed this PR’s current branch and parent PR on GitHub; it does that when the lane is free to start a review.';
 
+function cliAccountPosition(front: ReviewFrontChannel, now: number): ReviewChannelPosition {
+  if (front.account_wait === 'busy')
+    return front.busy_pull_number
+      ? {
+          text: 'Queued',
+          waitingOn: front.busy_pull_number,
+          description: `The CodeRabbit CLI account is busy with #${front.busy_pull_number}'s review. This PR's CLI review can start when it finishes.`,
+        }
+      : {
+          text: 'Waiting',
+          description:
+            'Another project’s CLI review is using the shared CodeRabbit CLI account. This PR’s CLI review can start when it finishes.',
+        };
+  const minutes = front.account_retry_at ? Math.ceil((Date.parse(front.account_retry_at) - now) / 60000) : NaN;
+  return {
+    text:
+      minutes > 0
+        ? `Quota wait · in ${minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`}`
+        : 'Quota wait',
+    description:
+      'The CodeRabbit CLI quota is used up, so no CLI review can start yet. FireController checks again automatically.',
+  };
+}
+
 export function parentBaseMovedDescription(parentPullNumber?: number): string {
   return parentPullNumber
     ? `Parent PR #${parentPullNumber} changed; this child still targets its earlier base.`
@@ -113,6 +139,7 @@ export function reviewChannelPosition(
   channel: 'hosted' | 'cli',
   fronts?: ReviewFronts,
   progress?: ReviewProgressItem,
+  now = Date.now(),
 ): ReviewChannelPosition | undefined {
   if (
     pull.state !== 'open' ||
@@ -156,6 +183,9 @@ export function reviewChannelPosition(
     progress?.pull_number === pull.number ? progress.channels.find((item) => item.channel === channel) : undefined;
   // A lane with no rounds left waits on nobody; its findings show on its cards.
   if (roundProgressStop(rounds)) return undefined;
+  // The shared CLI account's quota wait or full slots stop every CLI start, so
+  // every CLI lane still owing reviews names it, as Hosted lanes name theirs.
+  if (channel === 'cli' && front.account_wait) return cliAccountPosition(front, now);
   if (front.pull_number !== pull.number) {
     const priority = front.queued_priority;
     const ahead = priority ? fronts.queue.indexOf(priority.pull_number) : -1;
@@ -181,19 +211,6 @@ export function reviewChannelPosition(
   }
   if (front.head_sha !== pull.head_sha || front.base_sha !== pull.base_sha || front.base_ref !== pull.base_ref)
     return undefined;
-  if (front.state === 'held' && front.reason === 'cli_lane_busy')
-    // The shared CLI account's slots are all in use by running reviews.
-    return front.busy_pull_number
-      ? {
-          text: 'Queued',
-          waitingOn: front.busy_pull_number,
-          description: `The CodeRabbit CLI account is busy with #${front.busy_pull_number}'s review. This PR's CLI review starts when it finishes.`,
-        }
-      : {
-          text: 'Waiting',
-          description:
-            'Another project’s CLI review is using the shared CodeRabbit CLI account. This PR’s CLI review starts when it finishes.',
-        };
   if (front.state === 'held' && !['reviews_paused', 'local_queue_position'].includes(front.reason ?? '')) {
     const label = frontHolds.get(front.reason ?? '') ?? {
       text: front.reason ? formatReviewReason(front.reason) : 'Held',

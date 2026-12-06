@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { ReviewAttemptStatus } from './review-attempt-status';
 import { RelativeTime, relativeAge } from './relative-time';
-import { DetailParts } from './detail-separator';
+import { DetailGap, DetailParts } from './detail-separator';
 
 export function ReviewAttemptBadge({
   channel,
@@ -39,8 +39,10 @@ export function ReviewAttemptBadge({
         <DetailParts text={status.text} />
         {submittedAt && (
           <>
-            {' '}
-            · <RelativeTime value={submittedAt} label="Request acknowledged" />
+            <DetailGap />
+            <span className="review-detail-soft">
+              <RelativeTime value={submittedAt} label="Request acknowledged" />
+            </span>
           </>
         )}
       </span>
