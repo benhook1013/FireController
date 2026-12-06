@@ -114,6 +114,33 @@ func publishTerminalNotices(ctx context.Context, tx *sql.Tx, scope core.Scope, s
 	return PublishFollowerNotice(ctx, tx, scope, number, key, body, inbox.Attention{PullNumber: number, Kind: inbox.AttentionTerminal})
 }
 
+// publishCINotice tells the PR's owner that required CI finished on a head.
+// The key and body depend only on the repository, PR, head and result, so a
+// repeated observation of the same head result never sends a second message.
+// Unowned PRs stay quiet, like merge and close notices.
+func publishCINotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, head, state string) error {
+	var repository string
+	if err := tx.QueryRowContext(ctx, `SELECT repository FROM projects WHERE id=?`, scope.ProjectID).Scan(&repository); err != nil {
+		return err
+	}
+	result := "passed"
+	if state == "failure" {
+		result = "failed"
+	}
+	short := head
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	body := fmt.Sprintf("Required CI %s on PR #%d at head %s.\nhttps://github.com/%s/pull/%d", result, number, short, repository, number)
+	key := fmt.Sprintf("pr-ci:%s:%d:%s:%s", repository, number, head, state)
+	worker, err := FollowerNoticeRecipient(ctx, tx, scope.ProjectID, number, true)
+	if err != nil || worker == "" {
+		return err
+	}
+	_, err = inbox.PublishControllerMessage(ctx, tx, scope, key, worker, body)
+	return err
+}
+
 // PublishFollowerNotice delivers a trusted transactional PR notice to one
 // worker: the project's review-queue-owner role holder, else the PR's latest
 // live follower (explicit review work or deliberate follow). Explicit mutes and retirement apply to

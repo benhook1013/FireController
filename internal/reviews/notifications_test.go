@@ -417,3 +417,38 @@ func TestReviewOwnerOrdersFollowsWithinOneMillisecond(t *testing.T) {
 		t.Fatal("the later follow within the same millisecond did not own the PR", owner, err)
 	}
 }
+
+// Required CI finishing on a head notifies the PR owner once per head result:
+// pending and repeated results stay quiet, a rerun's new result and a new
+// head's result each notify once.
+func TestCINoticesOncePerHeadResult(t *testing.T) {
+	f := noticeFixture(t, "open")
+	p := sourcePull(1, "CI title")
+	headA := p.HeadSHA
+	step := func(head, ci string, want int) {
+		t.Helper()
+		p.HeadSHA = head
+		if _, err := publishStatus(t, f, sourcePins(t, f, 1), p, ci, "unknown"); err != nil {
+			t.Fatal(err)
+		}
+		if got := noticeCount(t, f); got != want {
+			t.Fatalf("head %s ci %s: %d notices, want %d", head, ci, got, want)
+		}
+	}
+	step(headA, "pending", 0)
+	step(headA, "failure", 1)
+	step(headA, "failure", 1)
+	step(headA, "unknown", 1)
+	step(headA, "failure", 1) // same head result after a cleared verdict
+	step(headA, "success", 2) // rerun passed
+	headB := strings.Repeat("b", len(headA))
+	step(headB, "pending", 2)
+	step(headB, "success", 3)
+	var recipient, body string
+	if err := f.store.DB().QueryRow(`SELECT recipient_worker_id,body FROM inbox_messages ORDER BY created_at DESC LIMIT 1`).Scan(&recipient, &body); err != nil {
+		t.Fatal(err)
+	}
+	if recipient != "participant" || !strings.Contains(body, "Required CI passed on PR #1 at head bbbbbbbbbbbb") || !strings.Contains(body, "https://github.com/owner/reviews/pull/1") {
+		t.Fatal(recipient, body)
+	}
+}

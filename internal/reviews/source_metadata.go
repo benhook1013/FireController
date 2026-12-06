@@ -104,6 +104,7 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 		position        int
 		body            []any
 		notice          bool
+		ciNotice        bool
 		stateTransition string
 	}
 	changes := []change{}
@@ -189,6 +190,10 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 				c.stateTransition = pull.State
 				c.notice = old[1] == "open" && (pull.State == "merged" || pull.State == "closed") || old[1] == "closed" && pull.State == "merged"
 			}
+			// Required CI finishing on a head (pass or fail) wakes its owner once.
+			if status, ok := statuses[pull.Number]; ok && pull.State == "open" && (status.CIState == "success" || status.CIState == "failure") && (old[2] != pull.HeadSHA || old[5] != status.CIState) {
+				c.ciNotice = true
+			}
 			changes = append(changes, c)
 		}
 	}
@@ -236,6 +241,11 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 				return SourcePublication{}, err
 			}
 			if err := inbox.RefreshPullEvidenceAttention(ctx, tx, scope.ProjectID, c.number); err != nil {
+				return SourcePublication{}, err
+			}
+		}
+		if c.ciNotice {
+			if err := publishCINotice(ctx, tx, scope, c.number, c.body[2].(string), c.body[5].(string)); err != nil {
 				return SourcePublication{}, err
 			}
 		}
