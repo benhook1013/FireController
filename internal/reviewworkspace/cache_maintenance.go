@@ -65,7 +65,10 @@ func (m *Manager) MaintainCaches(ctx context.Context, now time.Time) (int, error
 		}
 		// -A loosens recently unreachable objects instead of dropping them, and
 		// prune then removes only loose unreachable objects past the expiry.
-		if _, err := m.output(ctx, cache, "--git-dir="+cache, "repack", "-A", "-d", "-q", "--unpack-unreachable="+cacheUnreachableExpiry); err != nil {
+		// One pack thread: delta reuse makes extra threads no faster (live
+		// FireMUD cache, ~12 s, ~300 MB peak either way), and Git would
+		// otherwise start one per host CPU against the pod's CPU limit.
+		if _, err := m.output(ctx, cache, "--git-dir="+cache, "-c", "pack.threads=1", "repack", "-A", "-d", "-q", "--unpack-unreachable="+cacheUnreachableExpiry); err != nil {
 			return repacked, err
 		}
 		if _, err := m.output(ctx, cache, "--git-dir="+cache, "prune", "--expire="+cacheUnreachableExpiry); err != nil {
