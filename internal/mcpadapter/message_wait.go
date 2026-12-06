@@ -40,7 +40,7 @@ func messageWaitArguments(data json.RawMessage) (arguments, error) {
 	if strictjson.Decode(data, &in) != nil {
 		return args, invalidArguments()
 	}
-	args.cursor, args.limit, args.messageWaitSeconds = in.Cursor, client.MessageWaitDefaultLimit, client.MessageWaitDefaultSeconds
+	args.cursor, args.limit, args.messageWaitSeconds = in.Cursor, client.MessageWaitDefaultLimit, toolWaitDefault(client.MessageWaitDefaultSeconds)
 	if in.Limit != nil {
 		args.limit = *in.Limit
 	}
@@ -48,7 +48,7 @@ func messageWaitArguments(data json.RawMessage) (arguments, error) {
 		args.messageWaitSeconds = *in.WaitSeconds
 	}
 	if args.messageWaitSeconds < 1 || args.messageWaitSeconds > maxToolWaitSeconds {
-		err := diagnostic("invalid_arguments", fmt.Sprintf("wait_seconds must be from 1 to %d seconds for wait_for_messages.", maxToolWaitSeconds), fmt.Sprintf("Use 1–%d seconds (default %d), or inbox_snapshot for an immediate inbox read. No request was sent.", maxToolWaitSeconds, client.MessageWaitDefaultSeconds))
+		err := diagnostic("invalid_arguments", fmt.Sprintf("wait_seconds must be from 1 to %d seconds for wait_for_messages.", maxToolWaitSeconds), fmt.Sprintf("Use 1–%d seconds (default %d), or inbox_snapshot for an immediate inbox read. No request was sent.", maxToolWaitSeconds, toolWaitDefault(client.MessageWaitDefaultSeconds)))
 		err.Details = map[string]any{"field": "wait_seconds", "minimum": 1, "maximum": maxToolWaitSeconds}
 		return args, err
 	}
@@ -59,5 +59,5 @@ func messageWaitArguments(data json.RawMessage) (arguments, error) {
 }
 
 func messageWaitDefinition() definition {
-	return definition{"wait_for_messages", fmt.Sprintf("Wait for new incoming-message events after the bound-worker cursor; one compact page or timeout (1–%ds, default %ds). Use inbox_message_read for one full body, or inbox_thread for conversation context. No acknowledgments or provider work. Temporary disconnects may reconnect from the last validated cursor within the original call budget. Subsequent waits are explicit calls. Background delivery depends on host.", maxToolWaitSeconds, client.MessageWaitDefaultSeconds), map[string]any{"type": "object", "properties": map[string]any{"cursor": map[string]any{"type": "string", "minLength": 1, "maxLength": 4096, "description": "Required incoming-message event cursor from inbox_snapshot.event_cursor or a successful wait; inbox.cursor is pagination, not an event cursor."}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": client.MessageWaitMaxLimit}, "wait_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": maxToolWaitSeconds, "default": client.MessageWaitDefaultSeconds}}, "required": []string{"cursor"}, "additionalProperties": false}}
+	return definition{"wait_for_messages", fmt.Sprintf("Wait for new incoming-message events after the bound-worker cursor; one compact page or timeout (1–%ds, default %ds). Use inbox_message_read for one full body, or inbox_thread for conversation context. No acknowledgments or provider work. Temporary disconnects may reconnect from the last validated cursor within the original call budget. Over MCP a wait runs at most 180 seconds; a longer request is shortened and the result carries wait_capped. Subsequent waits are explicit calls: call again with the returned cursor or run the CLI inbox wait in a background shell. Background delivery depends on host.", maxToolWaitSeconds, toolWaitDefault(client.MessageWaitDefaultSeconds)), map[string]any{"type": "object", "properties": map[string]any{"cursor": map[string]any{"type": "string", "minLength": 1, "maxLength": 4096, "description": "Required incoming-message event cursor from inbox_snapshot.event_cursor or a successful wait; inbox.cursor is pagination, not an event cursor."}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": client.MessageWaitMaxLimit}, "wait_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": maxToolWaitSeconds, "default": toolWaitDefault(client.MessageWaitDefaultSeconds)}}, "required": []string{"cursor"}, "additionalProperties": false}}
 }

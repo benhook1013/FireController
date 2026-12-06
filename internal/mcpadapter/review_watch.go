@@ -3,6 +3,7 @@ package mcpadapter
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/strictjson"
@@ -33,7 +34,7 @@ func reviewWatchArguments(data json.RawMessage) (arguments, error) {
 		}
 	}
 	a.reviewWatch.Limit = 20
-	a.reviewSourceWait = client.ReviewWatchDefaultSeconds
+	a.reviewSourceWait = toolWaitDefault(client.ReviewWatchDefaultSeconds)
 	if in.Pull != nil {
 		if *in.Pull < 1 {
 			return a, invalidArguments()
@@ -64,7 +65,7 @@ func reviewWatchArguments(data json.RawMessage) (arguments, error) {
 	return a, nil
 }
 func reviewWatchDefinition() definition {
-	return definition{"wait_for_reviews", "Watch for native review activity. Read a bounded initial attention snapshot and event_cursor, then use after to wait quietly for request and lifecycle changes in this project, optionally for one PR/channel. Includes terminal holds/failures even after they leave attention. Retain the same filters and event_cursor; snapshot.cursor is only pagination. Default 300s, maximum 900s, zero reads immediately. No provider calls, reviews, inbox messages or ownership inference. Requires matching service/client release; background and idle-chat delivery depend on host. See docs/review-operations.md.", map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
-		"pull_number": map[string]any{"type": "integer", "minimum": 1, "maximum": 2147483647}, "channel": map[string]any{"type": "string", "enum": []string{"cli", "hosted"}}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "default": 20}, "after": map[string]any{"type": "string", "minLength": 1, "maxLength": 4096}, "wait_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 900, "default": 300},
+	return definition{"wait_for_reviews", fmt.Sprintf("Watch for native review activity. Read a bounded initial attention snapshot and event_cursor, then use after to wait quietly for request and lifecycle changes in this project, optionally for one PR/channel. Includes terminal holds/failures even after they leave attention. Retain the same filters and event_cursor; snapshot.cursor is only pagination. Default %ds; MCP waits run at most %ds (wait_capped says when a request up to 900 was shortened), zero reads immediately; for longer, call again with event_cursor or run the CLI reviews watch in a background shell. No provider calls, reviews, inbox messages or ownership inference. Requires matching service/client release; background and idle-chat delivery depend on host. See docs/review-operations.md.", toolWaitDefault(client.ReviewWatchDefaultSeconds), mcpWaitCeilingSeconds), map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
+		"pull_number": map[string]any{"type": "integer", "minimum": 1, "maximum": 2147483647}, "channel": map[string]any{"type": "string", "enum": []string{"cli", "hosted"}}, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "default": 20}, "after": map[string]any{"type": "string", "minLength": 1, "maxLength": 4096}, "wait_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": maxToolWaitSeconds, "default": toolWaitDefault(client.ReviewWatchDefaultSeconds)},
 	}}}
 }

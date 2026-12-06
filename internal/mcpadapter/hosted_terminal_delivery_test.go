@@ -98,7 +98,7 @@ func TestHostedTerminalDeliveryAndAcknowledgementDuringLongSDKWait(t *testing.T)
 		if r.URL.Path == "/api/v1/projects/"+f.project+"/reviews/operations/"+receipt.ID+"/status" {
 			operationReads.Add(1)
 			seconds, err := strconv.Atoi(strings.TrimPrefix(r.Header.Get("Prefer"), "wait="))
-			if err != nil || seconds < 890 || seconds > 900 || r.Method != http.MethodGet {
+			if err != nil || seconds < 170 || seconds > 180 || r.Method != http.MethodGet {
 				t.Error("long SDK wait did not reach the real native wait", r.Header.Get("Prefer"))
 			}
 			started <- struct{}{}
@@ -189,7 +189,7 @@ func TestHostedTerminalDeliveryAndAcknowledgementDuringLongSDKWait(t *testing.T)
 			t.Fatal("terminal SDK delivery lost native evidence identity", status)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("committed Hosted completion did not wake the 900-second SDK wait promptly")
+		t.Fatal("committed Hosted completion did not wake the 180-second SDK wait promptly")
 	}
 	if operationReads.Load() != 1 || acknowledgements.Load() != 2 || f.providers.Load() != 1 {
 		t.Fatal("unexpected repeated operation reads, acknowledgement calls or provider work", operationReads.Load(), acknowledgements.Load(), f.providers.Load())

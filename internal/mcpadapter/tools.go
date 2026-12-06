@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -19,6 +20,49 @@ import (
 
 // Quiet waits are finite and share the CLI result-wait ceiling.
 const maxToolWaitSeconds = 900
+
+// MCP waits run at most this long, well under the claude.ai connector cutoff:
+// on 6 Dec 2026 its replies arrived for 220-second waits and were lost for
+// 290-second ones, while a direct client got a 450-second reply. A longer
+// request is shortened and its normal result says so; the CLI keeps 900.
+const mcpWaitCeilingSeconds = 180
+
+// MCP waits whose shared client default is longer start at the MCP ceiling.
+func toolWaitDefault(clientDefault int) int { return min(clientDefault, mcpWaitCeilingSeconds) }
+
+// capToolWait shortens an in-range wait_seconds above the MCP ceiling and
+// returns the requested value; out-of-range values reach the parser unchanged.
+func capToolWait(raw json.RawMessage) (json.RawMessage, int) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields["wait_seconds"] == nil {
+		return raw, 0
+	}
+	var requested int
+	if json.Unmarshal(fields["wait_seconds"], &requested) != nil || requested <= mcpWaitCeilingSeconds || requested > maxToolWaitSeconds {
+		return raw, 0
+	}
+	fields["wait_seconds"] = json.RawMessage(fmt.Sprint(mcpWaitCeilingSeconds))
+	capped, err := json.Marshal(fields)
+	if err != nil {
+		return raw, 0
+	}
+	return capped, requested
+}
+
+// noteWaitCap adds wait_capped to a successful object result so the caller
+// knows the wait was shortened and calls again rather than assuming it ran.
+func noteWaitCap(response *mcp.CallToolResult, requested int) *mcp.CallToolResult {
+	if response == nil || response.IsError || requested == 0 {
+		return response
+	}
+	data, err := json.Marshal(response.StructuredContent)
+	var fields map[string]any
+	if err != nil || json.Unmarshal(data, &fields) != nil || fields == nil {
+		return response
+	}
+	fields["wait_capped"] = map[string]any{"requested_seconds": requested, "applied_seconds": mcpWaitCeilingSeconds, "next_action": fmt.Sprintf("MCP waits run at most %d seconds. If nothing changed, call again with the returned cursor or observation_key to keep waiting, or run the CLI wait (up to %d seconds) in a background shell.", mcpWaitCeilingSeconds, maxToolWaitSeconds)}
+	return result(fields, false)
+}
 
 type arguments struct {
 	actionsDiagnostic          client.ActionsDiagnosticOptions
@@ -183,6 +227,11 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 				if err != nil {
 					return resultFailure(err), nil
 				}
+			}
+			var requestedWait int
+			raw, requestedWait = capToolWait(raw)
+			if requestedWait > 0 {
+				defer func() { response = noteWaitCap(response, requestedWait) }()
 			}
 			if tool.name == connectorProjectsTool {
 				// Reuse the existing strict zero-argument contract.

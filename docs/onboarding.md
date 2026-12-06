@@ -89,7 +89,7 @@ Ask whether the project needs a shareable anonymous view. Private is the default
 
 ### MCP wait configuration
 
-The packaged tools support message and result waits up to 900 seconds, with a 300-second default quiet inbox wait. Configure each selected Codex MCP server with `tool_timeout_sec = 930` to accommodate that range, including identity and response headroom. Reconnect the affected host connection after installing a new client or changing its configuration; changing the launcher alone does not replace an existing process. See [agent transport and host proof](records/agent-client.md#installed-codex-host-long-wait-proof) and [message waiting](message-wait.md) for the verified boundaries.
+The packaged MCP tools run message and result waits for at most 180 seconds (longer requests are shortened and say so in `wait_capped`); the CLI supports up to 900. Configure each selected Codex MCP server with `tool_timeout_sec = 210` to accommodate that range, including identity and response headroom. Reconnect the affected host connection after installing a new client or changing its configuration; changing the launcher alone does not replace an existing process. See [agent transport and host proof](records/agent-client.md#installed-codex-host-long-wait-proof) and [message waiting](message-wait.md) for the verified boundaries.
 
 ## Proof records
 

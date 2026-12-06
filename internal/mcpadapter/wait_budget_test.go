@@ -98,7 +98,7 @@ func TestModelWaitBoundsAndIdentityBudget(t *testing.T) {
 		t.Fatal("CLI/client wait bounds diverged")
 	}
 	args, err := messageWaitArguments(json.RawMessage(`{"cursor":"cursor"}`))
-	if err != nil || args.messageWaitSeconds != 300 {
+	if err != nil || args.messageWaitSeconds != 180 {
 		t.Fatal("inbox default changed", args.messageWaitSeconds, err)
 	}
 }
