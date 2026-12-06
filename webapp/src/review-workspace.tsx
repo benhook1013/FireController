@@ -883,13 +883,16 @@ export function ReviewQueueRow({
       runCounts={pull.run_counts}
     />
   );
-  // A lane the project's review setup leaves out has no rounds to set; say so
-  // instead of showing an empty lane with no controls.
-  const unconfigured = (['hosted', 'cli'] as const).filter(
-    (channel) => pull.state === 'open' && channels && !channels.includes(channel) && !pull.run_counts?.[channel],
+  // A lane the project's review setup leaves out, with nothing recorded, is not shown.
+  const hiddenChannels = (['hosted', 'cli'] as const).filter(
+    (channel) =>
+      channels &&
+      !channels.includes(channel) &&
+      !pull.run_counts?.[channel] &&
+      !pull.latest_attempts.some((attempt) => attempt.channel === channel),
   );
-  const laneControls: Partial<Record<'hosted' | 'cli', ReactNode>> = {
-    ...(inCard && schedule
+  const laneControls =
+    inCard && schedule
       ? Object.fromEntries(
           scheduleChannels.map((channel) => [
             channel,
@@ -902,16 +905,7 @@ export function ReviewQueueRow({
             />,
           ]),
         )
-      : {}),
-    ...Object.fromEntries(
-      unconfigured.map((channel) => [
-        channel,
-        <p key={channel} className="review-lane-empty">
-          {channel === 'cli' ? 'CLI' : 'Hosted'} reviews are not set up for this project.
-        </p>,
-      ]),
-    ),
-  };
+      : undefined;
   return (
     <>
       {!inCard && (scheduling || groupTitle) && (
@@ -969,6 +963,7 @@ export function ReviewQueueRow({
           progress={progress}
           positions={{ hosted: channelPosition('hosted'), cli: channelPosition('cli') }}
           laneControls={laneControls}
+          hiddenChannels={hiddenChannels}
         />
       </ReviewRowDisplay>
     </>
@@ -2476,8 +2471,11 @@ export function ReviewRunsView({
   summaryPreview,
   pauseReason,
   laneControls,
+  hiddenChannels = [],
 }: {
   laneControls?: Partial<Record<ReviewChannel, ReactNode>>;
+  /** Lanes the project's review setup leaves out and that have nothing recorded. */
+  hiddenChannels?: readonly ReviewChannel[];
   pauseReason?: string;
   summaryPreview?: 'eager' | 'nearby';
   historical?: boolean;
@@ -2542,8 +2540,8 @@ export function ReviewRunsView({
         </div>
       )}
       <div className="review-lanes">
-        {lane('hosted', 'Hosted CodeRabbit')}
-        {lane('cli', 'CLI CodeRabbit')}
+        {!hiddenChannels.includes('hosted') && lane('hosted', 'Hosted CodeRabbit')}
+        {!hiddenChannels.includes('cli') && lane('cli', 'CLI CodeRabbit')}
         {!compact && otherChannels.map(([channel, title]) => lane(channel, title))}
       </div>
     </section>

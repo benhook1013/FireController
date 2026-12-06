@@ -105,14 +105,12 @@ describe('Scheduling inside the card at 900px or less', () => {
     // A lone Priority | Pause pair needs no subheading.
     expect(html).not.toMatch(/>(Queue|Rounds)<\/p>/u);
   });
-  it('says a lane is not set up instead of showing it empty with no rounds button', () => {
+  it('leaves out a lane the project has not set up', () => {
     const html = render(true, progress, ['hosted']);
+    expect(html).toContain('aria-label="Hosted CodeRabbit"');
     expect(html).toContain('<summary>Hosted rounds</summary>');
+    expect(html).not.toContain('aria-label="CLI CodeRabbit"');
     expect(html).not.toContain('<summary>CLI rounds</summary>');
-    expect(html.indexOf('CLI reviews are not set up for this project.')).toBeGreaterThan(
-      html.indexOf('aria-label="CLI CodeRabbit"'),
-    );
-    expect(html).not.toContain('Hosted reviews are not set up');
   });
   it('shows read-only viewers no rounds buttons', () => {
     const html = render(false);
