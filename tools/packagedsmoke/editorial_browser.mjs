@@ -61,11 +61,10 @@ try {
   page.on('pageerror',()=>errors++);page.on('console',message=>{if(message.type()==='error'){if(unpublishedLocation(message.location().url)&&/^Failed to load resource: the server responded with a status of 404 \(Not Found\)$/u.test(message.text()))unpublishedConsole++;else if(!(sessionAdoption(message.location().url)&&/status of 401 \(Unauthorized\)$/u.test(message.text())))errors++;}});page.on('response',response=>{if(response.status()===404&&response.request().method()==='GET'&&unpublishedLocation(response.url()))unpublishedReads++;else if(response.status()===401&&sessionAdoption(response.url()))signedOutAdoptions++;else if(response.status()>=400)errors++;});
   phase = 'connect'; checkpoint = 'connect-form';
   await page.goto(config.origin);
-  await page.getByLabel('Project',{exact:true}).fill(config.project);
-  await page.getByLabel('Project credential',{exact:true}).fill(token);
+  await page.getByLabel('Credential',{exact:true}).fill(token);
   const resolved=page.waitForResponse(value=>value.request().method()==='GET'&&new URL(value.url()).pathname===prefix);
   const connected = page.waitForResponse(value => value.request().method() === 'POST' && new URL(value.url()).pathname === prefix + '/browser-session');
-  await page.getByRole('button',{name:'Connect to project',exact:true}).click();
+  await page.getByRole('button',{name:'Sign in',exact:true}).click();
   need((await connected).status() === 200);
   const identityResponse=await resolved,identity=await identityResponse.json();need(identityResponse.status()===200&&identity.id===config.project&&typeof identity.handle==='string');
   unpublishedPath='/api/v1/public/project-locations/'+identity.handle;

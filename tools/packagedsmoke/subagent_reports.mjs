@@ -22,9 +22,8 @@ try {
   page.on('request',request=>{const url=new URL(request.url());if(url.origin!==config.origin){external++;return;}if(request.method()!=='GET'&&!url.pathname.endsWith('/browser-session')&&!url.pathname.endsWith('/browser-session/renew')&&!(request.method()==='POST'&&adoption(request.url())))writes++;});
   phase='login';
   await page.goto(config.origin);
-  await page.getByLabel('Project',{exact:true}).fill(config.project);
-  await page.getByLabel('Project credential',{exact:true}).fill(token);
-  await page.getByRole('button',{name:'Connect to project',exact:true}).click();
+  await page.getByLabel('Credential',{exact:true}).fill(token);
+  await page.getByRole('button',{name:'Sign in',exact:true}).click();
   const queue=page.locator('#review-queue');await queue.waitFor();
   phase='queue';
   const row=queue.locator('#review-pr-42');await row.waitFor();

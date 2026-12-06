@@ -380,14 +380,14 @@ try {
   phase = 'connect';
   checkpoint = 'root';
   await page.goto(config.origin);
-  checkpoint = 'project-input';
-  await page.getByLabel('Project', {exact:true}).fill(config.project);
+  checkpoint = 'credential-only';
+  await expect(page.getByLabel('Project', {exact:true})).toHaveCount(0);
   checkpoint = 'credential-input';
-  await page.getByLabel('Project credential', {exact:true}).fill(token);
+  await page.getByLabel('Credential', {exact:true}).fill(token);
   need(await page.getByRole('checkbox').count() === 0);
   checkpoint = 'submit';
   const readOnlyLogin=page.waitForResponse(response=>response.request().method()==='POST' && new URL(response.url()).pathname===prefix+'/browser-session');
-  await page.getByRole('button', {name:'Connect to project', exact:true}).click();
+  await page.getByRole('button', {name:'Sign in', exact:true}).click();
   checkpoint = 'session-response';
   const readOnlyResponse=await readOnlyLogin; lastHTTPStatus=readOnlyResponse.status();
   // The fresh context's only adoption probe was the refused signed-out one.
@@ -1618,16 +1618,14 @@ try {
  await rootBrand.click();
  await page.waitForURL(config.origin + '/');
  checkpoint='root-form';
- await expect(page.getByLabel('Project', {exact:true})).toHaveValue('');
+ await expect(page.getByLabel('Project', {exact:true})).toHaveCount(0);
   explicitActions = true;
- checkpoint='project-input';
-  await page.getByLabel('Project', {exact:true}).fill(config.project);
  checkpoint='credential-input';
-  await page.getByLabel('Project credential', {exact:true}).fill(admin);
+  await page.getByLabel('Credential', {exact:true}).fill(admin);
   need(await page.getByRole('checkbox').count()===0);
  checkpoint='submit';
   const adminLogin=page.waitForResponse(response=>response.request().method()==='POST' && new URL(response.url()).pathname===prefix+'/browser-session');
-  await page.getByRole('button', {name:'Connect to project',exact:true}).click();
+  await page.getByRole('button', {name:'Sign in',exact:true}).click();
   checkpoint='session-response';
   const adminResponse=await adminLogin;lastHTTPStatus=adminResponse.status();
   checkpoint='session-status';

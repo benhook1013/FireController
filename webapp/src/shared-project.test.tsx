@@ -111,12 +111,12 @@ describe('one public/private project address', () => {
     expect(html).not.toContain('CACHED_PRIVATE_BRIEF');
     expect(fetch).not.toHaveBeenCalled();
   });
-  it('accepts a friendly Project value at global sign-in and requires only credentials at a project URL', () => {
+  it('signs in with only a credential, at the root and at a project URL', () => {
     const common = { busy: false, notice: '', onConnect: () => {}, cancel: () => {} };
     const global = renderToStaticMarkup(<Connect projectId="" {...common} />),
       bound = renderToStaticMarkup(<Connect inline projectId="firemud" {...common} />);
-    expect(global).toContain('>Project</label>');
-    expect(global).not.toContain('Project ID');
+    expect(global).toContain('>Credential</label>');
+    expect(global).not.toContain('id="project-id"');
     expect(bound).not.toContain('id="project-id"');
   });
   it('preserves intended routes/query/anchors when canonicalizing an opaque alias', () => {

@@ -78,7 +78,7 @@ describe('private connection first paint', () => {
     expect(html).not.toContain('aria-label="Project utilities"');
     expect(html).toContain('class="mast-identity"');
     expect(html).not.toContain('class="mast-byline"');
-    expect(html).not.toContain('Connect to a project');
+    expect(html).not.toContain('class="connect-layout"');
     expect(html).not.toContain('Project credential');
     expect(html).not.toContain('<form');
     expect(html).not.toContain('CACHED_PRIVATE_JOB');
@@ -112,7 +112,7 @@ describe('private connection first paint', () => {
         throw new Error('storage denied');
       },
     });
-    expect(firstPaint('/')).toContain('Connect to a project');
+    expect(firstPaint('/')).toContain('class="connect-layout"');
   });
   it('keeps transient resume failure separate from credential login', () => {
     const html = renderToStaticMarkup(
@@ -131,6 +131,6 @@ describe('private connection first paint', () => {
     expect(html).toContain('Cancel connection');
     expect(html).not.toContain('Project credential');
     expect(html).not.toContain('<form');
-    expect(html).not.toContain('Connect to a project');
+    expect(html).not.toContain('class="connect-layout"');
   });
 });

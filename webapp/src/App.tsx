@@ -206,6 +206,7 @@ function PrivateApp() {
     notifyBrowserUpdateSafety();
   }, [switchBusy, disconnectBusy]);
   const pending = useRef<{ api: Api; controller: AbortController; projectId: string; routeKey: string } | null>(null);
+  const choosing = useRef<AbortController | null>(null);
   const saved = useRef<BrowserSessionBinding | null>(null);
   const [resumable, setResumable] = useState<BrowserSessionBinding | null>(null);
   const [reconnect, setReconnect] = useState(0);
@@ -223,6 +224,8 @@ function PrivateApp() {
   // and 'none' leaves the cookie for other tabs and later adoption.
   const clear = useCallback(
     (message = '', end: 'tab' | 'everywhere' | 'none' = 'tab', serverConfirmed = false) => {
+      choosing.current?.abort();
+      choosing.current = null;
       switching.current?.controller.abort();
       switching.current?.api.close();
       switching.current = null;
@@ -371,6 +374,26 @@ function PrivateApp() {
   async function connect(projectId: string, token?: string, restored?: BrowserSessionBinding) {
     if (!restored) clear();
     if (token) signedOut.current = false;
+    if (!restored && !projectId) {
+      // The root sign-in has no project: open the credential's first one.
+      const controller = new AbortController();
+      const routeKey = route.current.key;
+      choosing.current = controller;
+      setConnecting(true);
+      try {
+        const first = await Api.firstProject(token ?? '', controller.signal);
+        if (choosing.current !== controller || route.current.key !== routeKey) return;
+        choosing.current = null;
+        await connect(first, token);
+      } catch (error) {
+        if (choosing.current === controller) {
+          choosing.current = null;
+          setConnecting(false);
+          setNotice(errorText(error));
+        }
+      }
+      return;
+    }
     let api: Api;
     try {
       api = restored
@@ -1107,13 +1130,12 @@ export function Connect({
   onConnect(project: string, token: string): void;
   cancel(): void;
 }) {
-  const [project, setProject] = useState(projectId);
   const [token, setToken] = useState('');
   function submit(event: FormEvent) {
     event.preventDefault();
     const supplied = token;
     setToken('');
-    onConnect(project, supplied);
+    onConnect(projectId, supplied);
   }
   return (
     <main className={inline ? 'project-signin' : 'connect-layout'}>
@@ -1125,11 +1147,11 @@ export function Connect({
           </h1>
           <p>A clear view of your AI agents, their jobs, and your review queue.</p>
           <div className="intro-rule" />
-          <p className="quiet-light">Connect to a project on this service to begin.</p>
+          <p className="quiet-light">Sign in with your credential to open your projects.</p>
         </section>
       )}
       <section className="connect-card">
-        <h2>{inline ? `Sign in to ${projectId}` : 'Connect to a project'}</h2>
+        <h2>{inline ? `Sign in to ${projectId}` : 'Sign in'}</h2>
         {notice && (
           <div className="notice" role="alert">
             {notice}
@@ -1137,28 +1159,12 @@ export function Connect({
         )}
         <form
           data-browser-draft
-          data-browser-dirty={Boolean(token || project !== projectId)}
+          data-browser-dirty={Boolean(token)}
           data-browser-busy={busy}
           onSubmit={submit}
           autoComplete="off"
         >
-          {!projectId && (
-            <>
-              <label htmlFor="project-id">Project</label>
-              <input
-                id="project-id"
-                name="project-id"
-                value={project}
-                onChange={(event) => setProject(event.target.value)}
-                required
-                maxLength={128}
-                spellCheck={false}
-                autoCapitalize="none"
-                disabled={busy}
-              />
-            </>
-          )}
-          <label htmlFor="project-credential">Project credential</label>
+          <label htmlFor="project-credential">{projectId ? 'Project credential' : 'Credential'}</label>
           <input
             id="project-credential"
             name="project-credential"
@@ -1172,7 +1178,7 @@ export function Connect({
           />
           <p className="field-note">Stay signed in while you use the site. Sign in again after 24 hours away.</p>
           <button className="primary" type="submit" disabled={busy}>
-            {busy ? 'Connecting…' : 'Connect to project'}
+            {busy ? 'Connecting…' : projectId ? 'Connect to project' : 'Sign in'}
           </button>
           {busy && (
             <button type="button" onClick={cancel}>

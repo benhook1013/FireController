@@ -1008,6 +1008,37 @@ export class Api {
     return { ...this.capabilities };
   }
 
+  // Sign-in needs only the credential: it opens the credential's first
+  // readable project by name, and the project switcher reaches the rest.
+  static async firstProject(token: string, signal?: AbortSignal): Promise<string> {
+    if (!text(token, 4096)) throw new ApiError('invalid_binding', 'Enter a valid credential.');
+    const budget = requestBudget([signal], 5000);
+    try {
+      const response = await fetch(urlFor('/api/v1/projects?limit=100'), {
+        method: 'GET',
+        headers: { Accept: 'application/json', Authorization: `Bearer ${token}` },
+        redirect: 'error',
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: budget.signal,
+      });
+      if (!response.ok) throw await readFailure(response, budget.signal);
+      const value = await readJson(response, budget.signal);
+      if (!record(value) || !Array.isArray(value.items))
+        throw new ApiError('invalid_response', 'The service returned an invalid project list.');
+      const projects = value.items.filter(
+        (item): item is { id: string; name: string } => record(item) && id(item.id) && typeof item.name === 'string',
+      );
+      if (!projects.length) throw new ApiError('forbidden', 'This credential cannot open any project.', 403);
+      projects.sort(
+        (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) || a.id.localeCompare(b.id),
+      );
+      return projects[0].id;
+    } finally {
+      budget.close();
+    }
+  }
+
   static resume(projectID: string, sessionID: string, expectedInstanceID: string): Api {
     if (!sessionIdentity(projectID) || !sessionSelector(sessionID) || !sessionIdentity(expectedInstanceID))
       throw new ApiError('invalid_binding', 'The saved project session is invalid.');

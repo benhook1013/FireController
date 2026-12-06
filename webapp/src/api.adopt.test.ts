@@ -48,3 +48,26 @@ describe('browser-wide sign-in adoption', () => {
     await expect(Api.adoptBrowserSession('firemud')).rejects.toBeInstanceOf(ApiError);
   });
 });
+
+describe('credential-only sign-in', () => {
+  it('opens the first readable project by name with the bearer credential', async () => {
+    vi.stubGlobal('location', { origin: 'https://service.example' });
+    const items = [
+      { id: 'project_a', name: 'opencode-worker' },
+      { id: 'project_b', name: 'FireMUD' },
+      { id: 'project_c', name: 'FireController' },
+    ];
+    const fetch = vi.fn(async () => json({ items, has_more: false }));
+    vi.stubGlobal('fetch', fetch);
+    expect(await Api.firstProject('token')).toBe('project_c');
+    const [url, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(String(url)).toBe('https://service.example/api/v1/projects?limit=100');
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer token');
+    expect(init.credentials).toBe('omit');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => json({ items: [], has_more: false })),
+    );
+    await expect(Api.firstProject('token')).rejects.toBeInstanceOf(ApiError);
+  });
+});

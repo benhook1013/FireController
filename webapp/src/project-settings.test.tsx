@@ -16,7 +16,7 @@ describe('browser connection and appearance input', () => {
         <RouterProvider router={router} />
       </QueryClientProvider>,
     );
-    expect(html).toContain('Connect to a project');
+    expect(html).toContain('class="connect-layout"');
     expect(html).not.toMatch(/type="checkbox"/u);
     expect(html).not.toContain('Enable message and appearance changes');
     expect(html).not.toContain('Save appearance');

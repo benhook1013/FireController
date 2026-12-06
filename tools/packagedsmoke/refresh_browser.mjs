@@ -90,11 +90,11 @@ try{
   const paint=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const screenshot=async name=>{if(config.diagnostic_directory){await fs.mkdir(config.diagnostic_directory,{recursive:true,mode:0o700});await page.screenshot({path:config.diagnostic_directory+'/'+name+'.png',fullPage:false,mask:[page.locator('input,textarea')],timeout:2000});}};
   const connect=async(project,credential,name)=>{
-    await page.getByLabel('Project',{exact:true}).fill(project);await page.getByLabel('Project credential',{exact:true}).fill(credential.trim());
+    await page.getByLabel('Credential',{exact:true}).fill(credential.trim());
     const identityPath='/api/v1/projects/'+project;
     const resolved=page.waitForResponse(response=>response.request().method()==='GET'&&new URL(response.url()).pathname===identityPath);
     const accepted=page.waitForResponse(response=>response.request().method()==='POST'&&new URL(response.url()).pathname==='/api/v1/projects/'+project+'/browser-session');
-    await page.getByRole('button',{name:'Connect to project',exact:true}).click();need((await accepted).status()===200);
+    await page.getByRole('button',{name:'Sign in',exact:true}).click();need((await accepted).status()===200);
     const status=(await resolved).status(),identity=identities.get(identityPath);
     need(status===200&&identity?.id===project&&typeof identity.handle==='string');
     await page.getByRole('heading',{name,exact:true}).waitFor();await page.getByRole('heading',{name:'Delivery',exact:true}).waitFor();

@@ -184,7 +184,7 @@ describe('public project browser', () => {
         </MemoryRouter>,
       );
       expect(html).not.toContain('credential');
-      expect(html).not.toContain('Connect to a project');
+      expect(html).not.toContain('class="connect-layout"');
       expect(html).not.toContain('PRIVATE_SESSION_READ');
     }
   });
