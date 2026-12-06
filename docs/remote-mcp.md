@@ -54,7 +54,7 @@ Remote MCP implements [MCP Events](https://developers.openai.com/plugins/build/m
 - Delivery follows the [wake rule](worker-wake.md#wake-rule): a burst is one event after 20 seconds of quiet (at most 60 seconds), events for one subscription at least two minutes apart, nothing while the worker is paused (the backlog goes out after the pause ends). Each event is one Standard Webhooks signed POST (`webhook-id` = `eventId`, `webhook-timestamp`, `webhook-signature` `v1,<base64 HMAC-SHA256 of id.timestamp.body>`, `X-MCP-Subscription-Id`). Retries keep the `eventId` after 10 s, 1 min, 5 min and 15 min; `410` deletes the subscription and `413` or exhausted retries drop that burst. The sender resolves the callback host itself and dials only public addresses, never follows redirects and times out after 10 seconds.
 - Storage is the `connector_events` schema domain (`connector_event_subscriptions`), including the callback secret, which backups therefore hold. The daemon runs one delivery loop per subscription while remote MCP is enabled; loops resume after a restart from the stored position.
 
-To wake a dot, tell it once in its chat to subscribe to `worker.attention` for each project and worker it works as, and what to do on an event (read the inbox and assigned jobs, then act on them).
+To wake a dot, tell it once in its chat to subscribe to `worker.attention` for each project and worker it works as, and what to do on an event (read the inbox and assigned jobs, then act on them). Checked live on 6 December 2026: a ChatGPT dot connected through an unlisted custom plugin (OAuth) subscribed for its workers in three projects, and a FireController event woke it in its own chat to read its inbox and assigned jobs.
 
 ## Worker-bound credentials
 
