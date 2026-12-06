@@ -226,7 +226,8 @@ func missingImportSource(ctx context.Context, tx importIdentityReader, project, 
  OR EXISTS(SELECT 1 FROM project_map_import_membership WHERE project_id=?1 AND source_key=?2)
  OR EXISTS(SELECT 1 FROM project_map_import_approvals WHERE project_id=?1 AND source_key=?2)
  OR EXISTS(SELECT 1 FROM project_map_import_approval_history WHERE project_id=?1 AND source_key=?2)
- OR EXISTS(SELECT 1 FROM project_map_import_source_proofs WHERE project_id=?1 AND source_key=?2)`
+ OR EXISTS(SELECT 1 FROM project_map_import_source_proofs WHERE project_id=?1 AND source_key=?2)
+ OR EXISTS(SELECT 1 FROM project_map_import_first_captures WHERE project_id=?1 AND source_key=?2)`
 	}
 	var retained bool
 	if err := tx.QueryRowContext(ctx, query, project, source).Scan(&retained); err != nil {
@@ -279,7 +280,16 @@ func firstApprovalForEntryRevision(ctx context.Context, q importIdentityReader, 
 	if first.EntryID != latest.EntryID || first.SourceRevision <= creationRevision || first.SourceRevision > latest.SourceRevision {
 		return ImportMapping{}, unavailable()
 	}
-	return first, nil
+	// An approval row can be lost without affecting its canonical source
+	// history. Verify that this is still the true first capture.
+	witnessed, err := readImportFirstCapture(ctx, q, project, source, latest)
+	if err != nil {
+		return ImportMapping{}, err
+	}
+	if witnessed != first {
+		return ImportMapping{}, unavailable()
+	}
+	return witnessed, nil
 }
 
 // A captured edit, manual or imported, must extend the preceding durable
@@ -739,6 +749,11 @@ func applyPreparedImport(ctx context.Context, store *core.Store, scope core.Scop
 		for n, m := range record.Mappings {
 			if err = recordImportApprovalHistory(ctx, tx, scope.ProjectID, record.SourceKey, m); err != nil {
 				return nil, err
+			}
+			if m.EntryRevision > 1 {
+				if err = rememberImportFirstCapture(ctx, tx, scope.ProjectID, record.SourceKey, m); err != nil {
+					return nil, err
+				}
 			}
 			if plan[n].Action == "create" {
 				if _, err = tx.ExecContext(ctx, insertImportMembership, scope.ProjectID, record.SourceKey, m.SourceKey, m.EntryID, record.Revision); err != nil {

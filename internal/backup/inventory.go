@@ -234,7 +234,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 9, "jobs": 6, "inbox": inbox.NativeWorkerHandlingSchemaVersion, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 10, "jobs": 6, "inbox": inbox.NativeWorkerHandlingSchemaVersion, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_front_frames":                 {"review_fronts", 1, "project_id channel repository_id configuration_revision checked_at source_observed_at complete source_reason prefix_json"},
 	"review_operation_waits":              {"review_execution", 9, "operation_id baseline_attempt_id retry_not_before paused"},
@@ -275,6 +275,7 @@ var tables = map[string]tableVersion{
 	"project_map_import_membership":       {"project_map", 6, "project_id source_key item_key entry_id source_revision"},
 	"project_map_import_approval_history": {"project_map", 7, "project_id source_key item_key source_revision entry_id entry_revision"},
 	"project_map_import_source_proofs":    {"project_map", 9, "project_id source_key revision record_sha256"},
+	"project_map_import_first_captures":   {"project_map", 10, "project_id source_key item_key entry_revision entry_id source_revision"},
 
 	"notes":                      {"jobs", 6, "project_id id worker_id job_id phase kind body status status_reason revision created_at updated_at"},
 	"note_revisions":             {"jobs", 6, "project_id note_id revision worker_id job_id phase kind body status status_reason created_at updated_at actor_id actor_worker_id recorded_at"},
@@ -392,7 +393,7 @@ func projectMapColumn(table, column, kind string, notnull, pk int, defaultValue 
 	case "project_id":
 		expectedPK = 1
 	case "id", "entry_id", "job_id":
-		if table != "project_map_import_items" && table != "project_map_import_identities" && table != "project_map_import_approvals" && table != "project_map_import_membership" && table != "project_map_import_approval_history" {
+		if table != "project_map_import_items" && table != "project_map_import_identities" && table != "project_map_import_approvals" && table != "project_map_import_membership" && table != "project_map_import_approval_history" && table != "project_map_import_first_captures" {
 			expectedPK = 2
 		}
 	case "source_key":
@@ -406,7 +407,7 @@ func projectMapColumn(table, column, kind string, notnull, pk int, defaultValue 
 		}
 	case "archived", "job_revision", "entry_revision", "source_revision":
 		expectedKind = "INTEGER"
-		if column == "source_revision" && table == "project_map_import_approval_history" {
+		if column == "source_revision" && table == "project_map_import_approval_history" || column == "entry_revision" && table == "project_map_import_first_captures" {
 			expectedPK = 4
 		}
 	case "workstream_id":
@@ -739,6 +740,14 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	if versions["project_map"] >= 9 {
 		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportSourceProofSchemaSQL()}, "project_map_import_source_proofs"); err != nil {
+			if contextErr := checkContext(ctx); contextErr != nil {
+				return nil, contextErr
+			}
+			return nil, err
+		}
+	}
+	if versions["project_map"] >= 10 {
+		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportFirstCaptureSchemaSQL()}, "project_map_import_first_captures"); err != nil {
 			if contextErr := checkContext(ctx); contextErr != nil {
 				return nil, contextErr
 			}
@@ -1512,8 +1521,12 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"project_map_import_items":            {canonicalFK("project_map_import_sources", "project_id,source_key", "project_id,source_key", "CASCADE"), canonicalFK("project_map_entry_history", "project_id,entry_id,entry_revision", "project_id,entry_id,revision", "NO ACTION"), canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "NO ACTION")},
 	"project_map_import_approval_history": {canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "CASCADE"), canonicalFK("project_map_entry_history", "project_id,entry_id,entry_revision", "project_id,entry_id,revision", "NO ACTION")},
 	"project_map_import_source_proofs":    {canonicalFK("project_map_import_history", "project_id,source_key,revision", "project_id,source_key,revision", "CASCADE")},
-	"job_workstreams":                     {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
-	"job_workstream_history":              {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
+	"project_map_import_first_captures": {
+		canonicalFK("project_map_import_history", "project_id,source_key,source_revision", "project_id,source_key,revision", "CASCADE"),
+		canonicalFK("project_map_entry_history", "project_id,entry_id,entry_revision", "project_id,entry_id,revision", "NO ACTION"),
+	},
+	"job_workstreams":        {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
+	"job_workstream_history": {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
 
 	"notes":                             {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
 	"note_revisions":                    {canonicalFK("notes", "project_id,note_id", "project_id,id", "CASCADE"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
@@ -1784,7 +1797,7 @@ func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected m
 
 func physicalSchemaDefinitionMatches(name, stored, expected string) bool {
 	switch name {
-	case "project_map_import_source_proofs", "project_map_approval_source_revision", "project_map_approval_entry_revision", "project_map_latest_approval_source_revision":
+	case "project_map_import_first_captures", "project_map_import_source_proofs", "project_map_approval_source_revision", "project_map_approval_entry_revision", "project_map_latest_approval_source_revision":
 		// These v9 objects admit equivalent formatting at startup. Keep
 		// that rule here without relaxing inventory checks for other objects.
 		return projectmap.SchemaDefinitionsMatch(stored, expected)

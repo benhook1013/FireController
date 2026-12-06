@@ -32,7 +32,7 @@ func TestMapImportIdentitySurvivesOmissionAndMigration(t *testing.T) {
 
 	// Reconstruct the exact additive predecessor layout; approved history
 	// and live mappings are not rewritten by this fixture conversion.
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='3' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='3' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.validate(); err != nil {
@@ -84,7 +84,7 @@ func TestMapImportIdentityMigrationRollsBackOnInvalidHistory(t *testing.T) {
 	if err := f.store.DB().QueryRow(`SELECT record_json FROM project_map_import_history WHERE revision=2`).Scan(&retained); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='3' WHERE key='schema:project_map'; UPDATE project_map_import_history SET record_json='{}' WHERE revision=2`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='3' WHERE key='schema:project_map'; UPDATE project_map_import_history SET record_json='{}' WHERE revision=2`); err != nil {
 		t.Fatal(err)
 	}
 	before := f.importState()
@@ -165,7 +165,7 @@ func TestMapImportOmittedApprovalBackfillRejectsStaleLiveBinding(t *testing.T) {
 	doc.Entries = doc.Entries[:1]
 	doc.Source.Snapshot = "omitted"
 	f.applyImport(f.previewImport(doc), "approval-omission")
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.validate(); err != nil {
@@ -228,7 +228,7 @@ func TestMapImportApprovalMigrationRefusesHistoryGap(t *testing.T) {
 		doc.Source.Snapshot = snapshot
 		f.applyImport(f.previewImport(doc), snapshot)
 	}
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'; DELETE FROM project_map_import_history WHERE revision=2`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'; DELETE FROM project_map_import_history WHERE revision=2`); err != nil {
 		t.Fatal(err)
 	}
 	before, schemaBefore := f.importState(), f.importSchemaState(t)
@@ -272,7 +272,7 @@ func TestMapImportApprovalMigrationChecksPointerAndCapturedContent(t *testing.T)
 					t.Fatal(err)
 				}
 			}
-			exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'`)
+			exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'`)
 			switch damage {
 			case "stale-pointer":
 				exec(`UPDATE project_map_import_sources SET revision=1,record_json=? WHERE project_id=? AND source_key=?`, firstRaw, f.project, doc.Source.Key)
@@ -371,7 +371,7 @@ func TestMapImportApprovalMigrationRefusesInvalidRetainedDocumentAndBinding(t *t
 					}
 				}
 			}
-			if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+			if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
 				t.Fatal(err)
 			}
 			corrupt := latest
@@ -415,7 +415,7 @@ func TestMapImportMembershipBackfillAndMissingCatalog(t *testing.T) {
 	doc.Entries = doc.Entries[:1]
 	doc.Source.Snapshot = "omitted-from-current"
 	f.applyImport(f.previewImport(doc), "membership-second")
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='5' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='5' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	before := f.importState()
@@ -431,6 +431,7 @@ func TestMapImportMembershipBackfillAndMissingCatalog(t *testing.T) {
 	delete(after, "project_map_import_membership")
 	delete(after, "project_map_import_approval_history")
 	delete(after, "project_map_import_source_proofs")
+	delete(after, "project_map_import_first_captures")
 	if !reflect.DeepEqual(before, after) {
 		t.Fatal("v6 rewrote predecessor rows")
 	}
@@ -484,7 +485,7 @@ func TestMapImportMembershipRefusesMissingSourceProofDuringUpgrade(t *testing.T)
 	if err := f.validate(); err == nil {
 		t.Fatal("accepted a retained but non-first witness")
 	}
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership;
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership;
 		DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='5' WHERE key='schema:project_map';
 		DELETE FROM project_map_import_items;`); err != nil {
 		t.Fatal(err)
@@ -517,7 +518,7 @@ func TestMapImportApprovalHistoryMigrationKeepsExactApprovals(t *testing.T) {
 	doc.Source.Snapshot = "omitted from latest import"
 	f.applyImport(f.previewImport(doc), "approval-history-omission")
 
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='6' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='6' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	before := f.importState()
@@ -532,6 +533,7 @@ func TestMapImportApprovalHistoryMigrationKeepsExactApprovals(t *testing.T) {
 	delete(after, "metadata")
 	delete(after, "project_map_import_approval_history")
 	delete(after, "project_map_import_source_proofs")
+	delete(after, "project_map_import_first_captures")
 	if !reflect.DeepEqual(before, after) {
 		t.Fatal("migration rewrote predecessor history or inventory")
 	}
@@ -580,7 +582,7 @@ func TestMapImportMigrationPreservesSourceLifetimeBeyondOneDocument(t *testing.T
 		}
 	}
 	first := f.importRecord(1)
-	if _, err := f.store.DB().ExecContext(t.Context(), `DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='6' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().ExecContext(t.Context(), `DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='6' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
@@ -596,7 +598,7 @@ func TestMapImportMigrationPreservesSourceLifetimeBeyondOneDocument(t *testing.T
 	// Reopen with the complete v8 approval indexes already present.
 	// Two disjoint generations exceed the per-document limit but remain
 	// part of this source's membership inventory after upgrading.
-	if _, err := f.store.DB().ExecContext(t.Context(), `DROP TABLE project_map_import_source_proofs;
+	if _, err := f.store.DB().ExecContext(t.Context(), `DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs;
 		UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
@@ -693,7 +695,7 @@ func TestMapImportV6ApprovalMigrationChecksCapturedRowMetadata(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.ExecContext(t.Context(), `DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='6' WHERE key='schema:project_map'`); err != nil {
+	if _, err := db.ExecContext(t.Context(), `DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='6' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	at, err := time.Parse(time.RFC3339Nano, stamp)
@@ -976,11 +978,12 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	delete(after, "project_map_import_membership")
 	delete(after, "project_map_import_approval_history")
 	delete(after, "project_map_import_source_proofs")
+	delete(after, "project_map_import_first_captures")
 	if !reflect.DeepEqual(before, after) {
 		t.Fatal("section migration changed retained data")
 	}
 	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "9" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "10" {
 		t.Fatal(version, err)
 	}
 	if err := f.validate(); err != nil {

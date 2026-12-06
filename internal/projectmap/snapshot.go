@@ -182,11 +182,11 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 	if version == "1" || version == "2" {
 		return nil
 	}
-	if version != "3" && version != "4" && version != "5" && version != "6" && version != "7" && version != "8" && version != "9" {
+	if version != "3" && version != "4" && version != "5" && version != "6" && version != "7" && version != "8" && version != "9" && version != "10" {
 		return unavailable()
 	}
 	index := editorialLegacyIndexDDL
-	if version == "8" || version == "9" {
+	if version == "8" || version == "9" || version == "10" {
 		index = editorialIndexDDL
 	}
 	for _, object := range []struct{ name, kind, sql string }{
@@ -201,7 +201,7 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 			return unavailable()
 		}
 	}
-	if version == "9" {
+	if version == "9" || version == "10" {
 		ok, err := mapSchemaDefinitionMatches(ctx, tx, "project_map_import_source_proofs", "table", ImportSourceProofSchemaSQL())
 		if err != nil {
 			return err
@@ -209,6 +209,9 @@ func validateSectionSchema(ctx context.Context, tx *sql.Tx) error {
 		if !ok {
 			return unavailable()
 		}
+	}
+	if version == "10" {
+		return requireImportFirstCaptureTable(ctx, tx)
 	}
 	return nil
 }

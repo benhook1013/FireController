@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/projectmap"
 )
 
@@ -93,6 +94,88 @@ func TestProjectMapBundleRejectsInconsistentRetainedState(t *testing.T) {
 			mutateBundleSQL(t, bundle.Path, change)
 			_, err := Inspect(t.Context(), bundle.Path)
 			backupCode(t, err, "backup_invalid")
+		})
+	}
+}
+
+func TestProjectMapBundleRetainsFirstCaptureAcrossVersionedRestore(t *testing.T) {
+	for _, predecessor := range []bool{false, true} {
+		t.Run(map[bool]string{false: "v10", true: "v9"}[predecessor], func(t *testing.T) {
+			f, _, _ := mapRestoreFixture(t)
+			path := "/api/v1/projects/" + f.project + "/map/import"
+			doc := projectmap.ImportDocument{Version: 1, Source: projectmap.ImportSource{
+				Key: "selected-history", RepositoryID: 991, Kind: "prepared", Snapshot: "initial",
+				CollectedAt: "2026-10-17T00:00:00Z", TransformationVersion: 1, Scope: "Selected report",
+			}, Entries: []projectmap.ImportItem{{SourceKey: "track-one",
+				Entry:      projectmap.Editable{Kind: "workstream", Title: "Original imported track", State: "Waiting"},
+				Provenance: projectmap.ImportProvenance{References: []string{"https://example.invalid/source"}, Confidence: "medium"},
+			}}}
+			apply := func() {
+				t.Helper()
+				p := f.request(t, http.MethodPost, path+"/preview", doc)
+				if p["ready"] != true {
+					t.Fatal("expected a ready import preview")
+				}
+				f.request(t, http.MethodPost, path, map[string]any{"document": p["document"], "preview_sha256": p["preview_sha256"]})
+			}
+			apply()
+			doc.Source.Snapshot = "edited"
+			doc.Entries[0].ExpectedRevision = 1
+			doc.Entries[0].Entry.Title = "Revised imported track"
+			apply()
+			doc.Source.Snapshot = "explicit recapture"
+			doc.Entries[0].ExpectedRevision = 2
+			apply()
+			if predecessor {
+				if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures;
+					UPDATE metadata SET value='9' WHERE key='schema:project_map'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bundle := restoreBundle(t, f)
+			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(t.TempDir(), "restored")
+			if _, err := Restore(t.Context(), bundle.Path, target); err != nil {
+				t.Fatal(err)
+			}
+			db, err := openSnapshot(t.Context(), filepath.Join(target, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var format string
+			if err := db.QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&format); err != nil {
+				t.Fatal(err)
+			}
+			if predecessor {
+				if format != "9" {
+					t.Fatal("inactive restore unexpectedly migrated the bundle")
+				}
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				s, err := core.Open(t.Context(), target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer s.Close()
+				if err := projectmap.EnsureSchema(t.Context(), s); err != nil {
+					t.Fatal(err)
+				}
+				db = s.DB()
+			} else {
+				defer db.Close()
+				if format != "10" {
+					t.Fatal("v10 restore lost its schema stamp")
+				}
+			}
+			var first int64
+			if err := db.QueryRow(`SELECT source_revision FROM project_map_import_first_captures
+				WHERE project_id=? AND source_key=? AND item_key=? AND entry_revision=2`,
+				f.project, doc.Source.Key, doc.Entries[0].SourceKey).Scan(&first); err != nil || first != 2 {
+				t.Fatalf("restore lost original capture: first=%d err=%v", first, err)
+			}
 		})
 	}
 }

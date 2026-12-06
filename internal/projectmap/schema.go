@@ -159,7 +159,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		mapImportItemsVersionTwoDDL,
 	}}
 	migrations = append(migrations, sectionMigration(migrations[0]))
-	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()}, []string{ImportApprovalHistorySchemaSQL()}, []string{"DROP INDEX IF EXISTS project_map_entries_editorial_order", editorialIndexDDL}, []string{ImportSourceProofSchemaSQL()})
+	migrations = append(migrations, []string{ImportIdentitySchemaSQL()}, []string{ImportApprovalSchemaSQL()}, []string{ImportMembershipSchemaSQL()}, []string{ImportApprovalHistorySchemaSQL()}, []string{"DROP INDEX IF EXISTS project_map_entries_editorial_order", editorialIndexDDL}, []string{ImportSourceProofSchemaSQL()}, []string{ImportFirstCaptureSchemaSQL()})
 	var predecessor int
 	return store.EnsureSchemaWithCompatibility(ctx, "project_map", migrations, func(ctx context.Context, c *sql.Conn, version int) error {
 		predecessor = version
@@ -175,7 +175,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 				return err
 			}
 		}
-		if version == 9 {
+		if version >= 9 {
 			ok, err := mapSchemaDefinitionMatches(ctx, c, "project_map_import_source_proofs", "table", ImportSourceProofSchemaSQL())
 			if err != nil {
 				return core.NormalizeStorageError(err)
@@ -185,6 +185,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 			}
 			// The derived indexes may be absent from authenticated older
 			// v9 backups. Startup never rewrites approval/receipt bytes.
+			if version >= 10 {
+				if err := requireImportFirstCaptureTable(ctx, c); err != nil {
+					return err
+				}
+			}
 			return ensureImportApprovalIndexes(ctx, c)
 		}
 		return nil
@@ -207,7 +212,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		if predecessor < 7 {
 			seedApprovals = c
 		}
-		return validateImportInventory(ctx, c, seedApprovals, predecessor < 6, c)
+		var seedProofs *sql.Conn
+		if predecessor < 9 {
+			seedProofs = c
+		}
+		return validateImportInventory(ctx, c, seedApprovals, predecessor < 6, seedProofs, c)
 	})
 }
 

@@ -212,7 +212,7 @@ func TestEditorialPageUsesPositionIndexWithoutSortingBodies(t *testing.T) {
 }
 
 func TestProjectMapStartupRejectsPreSectionTableWithCanonicalIndex(t *testing.T) {
-	for _, version := range []string{"8", "9"} {
+	for _, version := range []string{"8", "9", "10"} {
 		t.Run(version, func(t *testing.T) {
 			dir := t.TempDir()
 			if err := os.Chmod(dir, 0700); err != nil {
@@ -233,8 +233,15 @@ func TestProjectMapStartupRejectsPreSectionTableWithCanonicalIndex(t *testing.T)
 			if _, err := db.ExecContext(t.Context(), `DROP TABLE project_map_entries;`+mapEntriesVersionOneDDL+editorialIndexDDL); err != nil {
 				t.Fatal(err)
 			}
-			if version == "8" {
-				if _, err := db.ExecContext(t.Context(), `DROP TABLE project_map_import_source_proofs; UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
+			if version != "10" {
+				drop := "DROP TABLE project_map_import_first_captures"
+				if version == "8" {
+					drop += "; DROP TABLE project_map_import_source_proofs"
+				}
+				if _, err := db.ExecContext(t.Context(), drop); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.ExecContext(t.Context(), `UPDATE metadata SET value=? WHERE key='schema:project_map'`, version); err != nil {
 					t.Fatal(err)
 				}
 			}

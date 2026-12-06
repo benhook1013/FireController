@@ -268,7 +268,7 @@ func TestMapImportMigratesActualVersionOneWithoutChangingExistingMap(t *testing.
 		t.Fatal(err)
 	}
 	var version string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "9" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:project_map'`).Scan(&version); err != nil || version != "10" {
 		t.Fatal("migration version", version, err)
 	}
 	if !reflect.DeepEqual(before, f.read(created.ID)) {
@@ -795,7 +795,7 @@ func TestMapImportSnapshotRequiresActorOnlyForWrittenRevisions(t *testing.T) {
 	// Replay the legitimate v4 history through the migration as well as
 	// snapshot validation. The manual actor on the provenance-only capture
 	// must not prevent reconstructing its approval.
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
@@ -1171,7 +1171,7 @@ func TestMapV9MigrationSeedsProofForRetainedImport(t *testing.T) {
 	first := f.previewImport(importDocument())
 	f.applyImport(first, "retained-proof-v8")
 	db := f.store.DB()
-	if _, err := db.ExecContext(t.Context(), `DROP TABLE project_map_import_source_proofs; UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
+	if _, err := db.ExecContext(t.Context(), `DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
@@ -1187,7 +1187,7 @@ func TestMapV9MigrationSeedsProofForRetainedImport(t *testing.T) {
 func TestMapV9MigrationRefusesMissingCanonicalIndexBeforeStamp(t *testing.T) {
 	f := setup(t)
 	db := f.store.DB()
-	if _, err := db.Exec(`DROP TABLE project_map_import_source_proofs;
+	if _, err := db.Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs;
 		DROP INDEX project_map_entries_editorial_order;
 		UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
@@ -1590,7 +1590,7 @@ func testMapV9RefusesMissingCapturePredecessor(t *testing.T, manual bool) {
 		t.Fatal("missing predecessor changed durable state")
 	}
 	// The v8 predecessor did not have any of the three v9 derived approval indexes.
-	if _, err := db.Exec(`DROP TABLE project_map_import_source_proofs;
+	if _, err := db.Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs;
 		DROP INDEX project_map_approval_source_revision;
 		DROP INDEX project_map_approval_entry_revision;
 		DROP INDEX project_map_latest_approval_source_revision;
@@ -1603,7 +1603,7 @@ func testMapV9RefusesMissingCapturePredecessor(t *testing.T, manual bool) {
 	}
 	if err := db.QueryRow(`SELECT CAST(value AS INTEGER),
 		(SELECT count(*) FROM sqlite_schema WHERE name IN ('project_map_import_source_proofs',
-			'project_map_approval_source_revision','project_map_approval_entry_revision','project_map_latest_approval_source_revision'))
+			'project_map_approval_source_revision','project_map_approval_entry_revision','project_map_latest_approval_source_revision','project_map_import_first_captures'))
 		FROM metadata WHERE key='schema:project_map'`).Scan(&version, &v9Objects); err != nil || version != 8 || v9Objects != 0 {
 		t.Fatalf("failed migration changed the schema: version=%d v9 objects=%d err=%v", version, v9Objects, err)
 	}

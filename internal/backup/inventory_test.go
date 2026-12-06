@@ -1365,11 +1365,12 @@ func TestProjectMapBackupApprovalEntryRevisionIndexCompatibility(t *testing.T) {
 		name, edit, version string
 		wantIndex           bool
 	}{
-		{"current v9", "", "9", true},
-		{"pre-index v9", drop, "9", false},
-		{"v9 equivalent formatting", drop + strings.Replace(ddl, " ON ", "  \t ON   ", 1), "9", true},
+		{"current v10", "", "10", true},
+		{"pre-index v9", drop + "DROP TABLE project_map_import_first_captures; UPDATE metadata SET value='9' WHERE key='schema:project_map';", "9", false},
+		{"v9 equivalent formatting", drop + "DROP TABLE project_map_import_first_captures; UPDATE metadata SET value='9' WHERE key='schema:project_map';" + strings.Replace(ddl, " ON ", "  \t ON   ", 1), "9", true},
 		{"canonical v8", drop + `DROP INDEX project_map_latest_approval_source_revision;
 			DROP INDEX project_map_approval_source_revision;
+			DROP TABLE project_map_import_first_captures;
 			DROP TABLE project_map_import_source_proofs;
 			UPDATE metadata SET value='8' WHERE key='schema:project_map'`, "8", false},
 	} {
@@ -1434,8 +1435,8 @@ func TestProjectMapBackupRetainsCanonicalLatestApprovalIndex(t *testing.T) {
 		var ddl string
 		err := db.QueryRowContext(ctx, `SELECT (SELECT CAST(value AS INTEGER) FROM metadata WHERE key='schema:project_map'),sql
  FROM sqlite_schema WHERE name='project_map_latest_approval_source_revision' AND type='index' AND tbl_name='project_map_import_approvals'`).Scan(&version, &ddl)
-		if err != nil || version != 9 || !projectmap.SchemaDefinitionsMatch(ddl, projectmap.ImportLatestApprovalSourceRevisionIndexSchemaSQL()) {
-			t.Fatalf("canonical latest-approval index not retained at v9: %d, %v", version, err)
+		if err != nil || version != 10 || !projectmap.SchemaDefinitionsMatch(ddl, projectmap.ImportLatestApprovalSourceRevisionIndexSchemaSQL()) {
+			t.Fatalf("canonical latest-approval index not retained at v10: %d, %v", version, err)
 		}
 	}
 	noWrites(f.store.DB())
@@ -1455,7 +1456,7 @@ func TestProjectMapBackupRetainsCanonicalLatestApprovalIndex(t *testing.T) {
 	defer db.Close()
 	noWrites(db)
 	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
-		t.Fatal("inspection or restore rewrote the v9 bundle")
+		t.Fatal("inspection or restore rewrote the v10 bundle")
 	}
 }
 
