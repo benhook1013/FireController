@@ -124,6 +124,9 @@ func TestPackagedTransferSmoke(t *testing.T) {
 		t.Fatal("transfer profile unavailable")
 	}
 	initial := readUpgradeState(t, ctx, data)
+	if count, exists := initial.counts["review_size_completions"]; !exists || count != 0 {
+		t.Fatal("transfer fixture did not start with an empty review-size witness table")
+	}
 	batchFile := func(batch int, revision int64, start, count int) string {
 		t.Helper()
 		req := reviews.TransferRequest{Version: 1, ExpectedRevision: &revision, RepositoryID: 991, Publisher: fmt.Sprintf("transfer-batch-%d", batch)}
@@ -145,6 +148,12 @@ func TestPackagedTransferSmoke(t *testing.T) {
 
 				if n%2 == 0 {
 					run.Outcome = "completed"
+					// Completed but unattributable rows must never enter the historical size count.
+					run.Attributable = n%4 == 0
+					if run.Attributable {
+						run.HeadSHA = strings.Repeat("a", 40)
+						attempt.HeadSHA = run.HeadSHA
+					}
 					run.Complete = true
 					run.Finalized = true
 					run.StartedAt = "2026-10-01T01:00:00+01:00"
@@ -156,7 +165,12 @@ func TestPackagedTransferSmoke(t *testing.T) {
 				pull.Runs = append(pull.Runs, run)
 				pull.Attempts = append(pull.Attempts, attempt)
 			}
-			req.Groups = append(req.Groups, reviews.TransferGroup{Source: source, Pulls: []reviews.PullInput{pull}})
+			pulls := []reviews.PullInput{pull}
+			if batch == 1 && source == "producer-a" {
+				// Later transfers omit this PR. Its visible-zero interval must not be aged.
+				pulls = append(pulls, reviews.PullInput{Number: 74, Title: "Untouched retained pull", State: "merged", CIState: "unknown", Mergeability: "unknown", Runs: []reviews.RunInput{}, Attempts: []reviews.Attempt{}})
+			}
+			req.Groups = append(req.Groups, reviews.TransferGroup{Source: source, Pulls: pulls})
 		}
 		raw, e := json.Marshal(req)
 		if e != nil || len(raw) > 256<<10 {
@@ -168,13 +182,13 @@ func TestPackagedTransferSmoke(t *testing.T) {
 		}
 		return file
 	}
-	preview := func(file string, count int64) client.ReviewTransferPreview {
+	preview := func(file string, pulls, count int64) client.ReviewTransferPreview {
 		t.Helper()
 		before := readUpgradeState(t, ctx, data)
 		var value client.ReviewTransferPreview
 		out := call("reviews", "transfer-preview", "--file", file)
 		decode(t, out, &value)
-		if value.ProjectID != project || value.Counts != (client.ReviewTransferCounts{Pulls: 1, Runs: count, Attempts: count}) || !value.ImportedHistory || value.NativeCoverage || value.Coverage != "partial" || len(out) > 4096 || !reflect.DeepEqual(before, readUpgradeState(t, ctx, data)) {
+		if value.ProjectID != project || value.Counts != (client.ReviewTransferCounts{Pulls: pulls, Runs: count, Attempts: count}) || !value.ImportedHistory || value.NativeCoverage || value.Coverage != "partial" || len(out) > 4096 || !reflect.DeepEqual(before, readUpgradeState(t, ctx, data)) {
 			t.Fatal("preview was not compact SELECT-only partial admission")
 		}
 		return value
@@ -187,7 +201,7 @@ func TestPackagedTransferSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal("original batch unavailable")
 	}
-	firstPreview := preview(firstFile, 100)
+	firstPreview := preview(firstFile, 2, 100)
 	originalArgs := applyArgs(firstFile, firstPreview.PreviewSHA256, "packaged-transfer-first")
 	// Give the actual child an unwritable stdout descriptor. The apply commits
 	// before the CLI reports output_failed; no receipt reaches its caller.
@@ -244,7 +258,7 @@ func TestPackagedTransferSmoke(t *testing.T) {
 		start, count int
 	}{{2, 1, 50, 50}, {3, 2, 100, 1}} {
 		file := batchFile(batch.n, batch.revision, batch.start, batch.count)
-		p := preview(file, int64(2*batch.count))
+		p := preview(file, 1, int64(2*batch.count))
 		var receipt client.ReviewTransferReceipt
 		decode(t, call(applyArgs(file, p.PreviewSHA256, fmt.Sprintf("packaged-transfer-%d", batch.n))...), &receipt)
 		if receipt.Revision != batch.revision+1 || receipt.Outcome != "transferred" {
@@ -334,9 +348,10 @@ func TestPackagedTransferSmoke(t *testing.T) {
 	// events/receipts. In particular, executor/capture/coverage authority stays
 	// byte-identical, as do credentials, jobs, messages and public publication.
 	assertPackagedTransferActivity(t, ctx, data, project)
+	assertPackagedTransferSizeWitnesses(t, ctx, data, project)
 
 	changed := map[string]bool{}
-	for _, name := range []string{"review_snapshots", "review_workspace", "review_pull_versions", "review_pull_memberships", "review_run_versions", "review_run_memberships", "review_attempt_versions", "review_attempt_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_totals", "review_current_attempt_order", "review_current_run_order", "review_activity_current", "review_activity_undated", "events", "receipts", "sqlite_sequence"} {
+	for _, name := range []string{"review_snapshots", "review_workspace", "review_pull_versions", "review_pull_memberships", "review_run_versions", "review_run_memberships", "review_attempt_versions", "review_attempt_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_totals", "review_current_attempt_order", "review_current_run_order", "review_activity_current", "review_activity_undated", "review_size_completions", "events", "receipts", "sqlite_sequence"} {
 		changed[name] = true
 	}
 	if initial.version != retained.version || !reflect.DeepEqual(initial.metadata, retained.metadata) || len(initial.tables) != len(retained.tables) {
@@ -398,6 +413,50 @@ func assertPackagedTransferActivity(t *testing.T, ctx context.Context, data, pro
 	var exact int
 	if err := db.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE project_id=? AND kind IN ('run','attempt') AND pull_number IN (0,73) AND count=2) FROM review_activity_undated`, project).Scan(&total, &exact); err != nil || total != 4 || exact != 4 {
 		t.Fatalf("transfer undated counters total=%d exact=%d err=%v", total, exact, err)
+	}
+}
+
+// Transfer owns sizing read-model intervals for affected PRs, not native
+// completion authority. Check the whole table before allowing its hash to
+// differ, including archived boundaries and the untouched visible-zero PR.
+func assertPackagedTransferSizeWitnesses(t *testing.T, ctx context.Context, data, project string) {
+	t.Helper()
+	uri := transferActivitySQLiteURI(filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")))
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `SELECT project_id,pull_number,start_revision,end_revision,completed_count
+ FROM review_size_completions ORDER BY project_id,pull_number,start_revision`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type witness struct {
+		project     string
+		pull, start int64
+		end         sql.NullInt64
+		completed   int64
+	}
+	var got []witness
+	for rows.Next() {
+		var row witness
+		if err := rows.Scan(&row.project, &row.pull, &row.start, &row.end, &row.completed); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, row)
+	}
+	// Two producers contribute 13, 12, then one newly attributable completion
+	// apiece; other complete runs are intentionally unattributable.
+	want := []witness{
+		{project, 73, 1, sql.NullInt64{Int64: 2, Valid: true}, 26},
+		{project, 73, 2, sql.NullInt64{Int64: 3, Valid: true}, 50},
+		{project, 73, 3, sql.NullInt64{}, 52},
+		{project, 74, 1, sql.NullInt64{}, 0},
+	}
+	if err := rows.Err(); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("transfer sizing witnesses: got %+v, want %+v, err=%v", got, want, err)
 	}
 }
 
