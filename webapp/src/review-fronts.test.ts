@@ -125,14 +125,18 @@ describe('current review position badges', () => {
       waitingOn: 3,
     });
   });
-  it('names the earlier PR and its hold for a lane queued behind it', () => {
+  it('waits on an earlier PR only when it is ready to take the slot first', () => {
     const v = value();
     v.channels = [
       { ...front('cli', 2), queued_priority: priority(2), state: 'held', reason: 'review_evidence_pending' },
     ];
-    const position = reviewChannelPosition(pull(4), snapshot, 'cli', v);
-    expect(position).toMatchObject({ text: 'Queued', waitingOn: 2 });
-    expect(position?.description).toContain('#2 is held (results pending), and no PR after it is ready yet.');
+    // A held front means no later PR is ready either: the lane shows its own state.
+    expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)).toBeUndefined();
+    v.channels = [{ ...front('cli', 2), queued_priority: priority(2), state: 'held', reason: 'local_queue_position' }];
+    expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)).toMatchObject({ text: 'Queued', waitingOn: 2 });
+    v.channels = [
+      { ...front('cli', 2), queued_priority: priority(2), state: 'held', reason: 'review_evidence_pending' },
+    ];
     // A closed lane owes no reviews, so it waits on nobody.
     const closedCLI = { pull_number: 4, channels: [{ ...control('cli', true), fixes_pending: true }] };
     expect(reviewChannelPosition(pull(4), snapshot, 'cli', v, closedCLI)).toBeUndefined();
@@ -474,7 +478,7 @@ it.each(['hosted', 'cli'] as const)(
     expect(reviewChannelPosition(pull(4), snapshot, channel, v)).toMatchObject({
       text: 'Queued',
       waitingOn: 2,
-      description: expect.stringContaining('#2 is that PR now. This PR'),
+      description: expect.stringContaining('#2 is ready and takes the next'),
     });
     expect(reviewChannelPosition(pull(4), 'stale', channel, v)).toBeUndefined();
     v.channels[0].queued_priority = undefined;

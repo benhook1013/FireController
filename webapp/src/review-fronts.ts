@@ -148,24 +148,19 @@ export function reviewChannelPosition(
     const here = fronts.queue.indexOf(pull.number);
     // Stored order establishes only queue position, never source admission.
     if (!(ahead >= 0 && here > ahead)) return undefined;
-    // A lane owing reviews behind another PR's lane names that PR and its
-    // state, so it never reads as finished.
+    // "Waiting #N" only when the earlier PR is ready and takes the next slot
+    // first. Selection skips held PRs (front_evaluator.go evaluateFront), so a
+    // held front means this PR is not ready either: its lane shows its own
+    // status instead.
     const lead = front.pull_number ? fronts.queue.indexOf(front.pull_number) : -1;
     if (front.pull_number && lead >= 0 && lead < here) {
+      const first = front.state === 'ready' || (front.state === 'held' && front.reason === 'local_queue_position');
+      if (!first) return undefined;
       const name = channel === 'cli' ? 'CLI' : 'Hosted';
-      const hold =
-        front.state === 'held' && !['reviews_paused', 'local_queue_position'].includes(front.reason ?? '')
-          ? (frontHolds.get(front.reason ?? '')?.text ?? (front.reason ? formatReviewReason(front.reason) : 'Held'))
-          : undefined;
-      // Selection takes the first ready PR from the top; a held PR is skipped
-      // (front_evaluator.go evaluateFront), so name what this lane waits on.
-      const why = hold
-        ? `#${front.pull_number} is held (${hold.charAt(0).toLowerCase()}${hold.slice(1)}), and no PR after it is ready yet.`
-        : `#${front.pull_number} is that PR now.`;
       return {
         text: 'Queued',
         waitingOn: front.pull_number,
-        description: `${name} reviews take the first PR in queue order that is ready for one, starting from the top. ${why} This PR's ${name} review starts once no earlier PR is ready for one.`,
+        description: `${name} reviews take the first PR in queue order that is ready for one, starting from the top. #${front.pull_number} is ready and takes the next ${name} review before this PR.`,
       };
     }
     return { text: 'Queued', description: 'An earlier PR goes first. Source checks are still outstanding.' };

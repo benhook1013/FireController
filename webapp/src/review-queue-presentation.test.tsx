@@ -450,8 +450,10 @@ describe('truthful stored review presentation', () => {
     expect(requested.match(/>Review queue<\/span>/gu)).toHaveLength(1);
     expect(requested.match(/>Queued<\/span>/gu)).toHaveLength(1);
     expect(requested).toContain('aria-label="hosted current review state"');
-    // Its own results need decisions, but the lane still names the PR it waits on.
-    expect(requested).toMatch(/aria-label="cli current review state">.*>Waiting · #2<\/span>/u);
+    // #2 is held, so this PR is not waiting on it: the CLI lane shows its own
+    // results awaiting adjudication, not "Waiting #2".
+    expect(requested).not.toContain('Waiting · #2');
+    expect(requested).toContain('1 awaiting adjudication');
     for (const incoming of [0, undefined]) {
       expect(
         markup(

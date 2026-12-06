@@ -141,8 +141,8 @@ function ReviewNotice({ history = false }: { history?: boolean }) {
         <div>
           <dt>Waiting #N</dt>
           <dd>
-            This channel takes the first PR in queue order that is ready for a review. That PR is #N, so this one starts
-            once no earlier PR is ready.
+            An earlier PR, #N, is ready and takes this channel’s next review first. A PR that is not ready itself shows
+            its own status instead.
           </dd>
         </div>
         <div>
@@ -2159,7 +2159,7 @@ function ReviewLane({
       ? { text: 'Waiting for parent', description: parentBaseMovedDescription(parentPullNumber) }
       : resultStatus
         ? // Result statuses stay on their cards, but a lane still owing
-          // reviews behind another PR names it rather than looking finished.
+          // reviews behind a ready earlier PR names it.
           historical || !positionHint?.waitingOn
           ? undefined
           : positionHint
