@@ -80,9 +80,8 @@ function ReviewPullPriorityEditor({ number }: { number: number }) {
           Reload priority settings
         </button>
       )}
-      <ActionNotice error={action.error} done={action.done}>
-        Priority updated.
-      </ActionNotice>
+      {/* The card shows lasting state only: the pressed button is the confirmation. */}
+      <ActionNotice error={action.error} />
     </div>
   );
 }
