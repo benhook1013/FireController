@@ -889,9 +889,15 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The test temporarily uses the current writer to author fixture data.
-	// Install its current approval lookup; dropping the table below removes it.
-	if _, err := f.store.DB().Exec(projectmap.ImportApprovalRevisionIndexSchemaSQL()); err != nil {
-		t.Fatal(err)
+	// Install both current approval head lookups. Dropping their owning
+	// tables below removes both before validating the predecessor.
+	for _, ddl := range []string{
+		projectmap.ImportApprovalRevisionIndexSchemaSQL(),
+		projectmap.ImportLatestApprovalSourceRevisionIndexSchemaSQL(),
+	} {
+		if _, err := f.store.DB().Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
 	}
 	doc := importDocument()
 	preview := f.previewImport(doc)
