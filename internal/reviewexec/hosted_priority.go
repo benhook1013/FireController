@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -36,7 +38,46 @@ func (e *Engine) earlierQueuedReviewIntents(ctx context.Context, tx *sql.Tx, o O
 	if err != nil {
 		return nil, err
 	}
-	return e.earlierQueuedReviewIntentsInOrder(ctx, tx, o, order, limit, e.hostedPriorityBinding)
+	binding := e.hostedPriorityBinding
+	if memo, ok := ctx.Value(priorityBindingMemoKey{}).(*priorityBindingMemo); ok {
+		binding = memo.wrap(binding)
+	}
+	return e.earlierQueuedReviewIntentsInOrder(ctx, tx, o, order, limit, binding)
+}
+
+// priorityBindingMemo shares hostedPriorityBinding results across the
+// candidates of one supervisor pass. Each queued candidate rechecks the same
+// earlier intents, so without it a pass costs one full execution-context
+// validation per candidate per predecessor (6 Dec 2026 reader-pool
+// saturation). It only filters candidates; the actual claim revalidates.
+type priorityBindingMemo struct {
+	mu     sync.Mutex
+	result map[string]bool
+}
+
+type priorityBindingMemoKey struct{}
+
+func withPriorityBindingMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, priorityBindingMemoKey{}, &priorityBindingMemo{result: map[string]bool{}})
+}
+
+func (m *priorityBindingMemo) wrap(binding func(context.Context, *sql.Tx, Operation) (bool, error)) func(context.Context, *sql.Tx, Operation) (bool, error) {
+	return func(ctx context.Context, tx *sql.Tx, o Operation) (bool, error) {
+		key := fmt.Sprintf("%s:%d:%s", o.ID, o.Revision, o.UpdatedAt)
+		m.mu.Lock()
+		valid, found := m.result[key]
+		m.mu.Unlock()
+		if found {
+			return valid, nil
+		}
+		valid, err := binding(ctx, tx, o)
+		if err == nil {
+			m.mu.Lock()
+			m.result[key] = valid
+			m.mu.Unlock()
+		}
+		return valid, err
+	}
 }
 
 func (e *Engine) earlierQueuedReviewIntentsInOrder(ctx context.Context, tx *sql.Tx, o Operation, order []int64, limit int, binding func(context.Context, *sql.Tx, Operation) (bool, error)) ([]Operation, error) {

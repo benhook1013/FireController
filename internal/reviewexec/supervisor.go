@@ -484,6 +484,9 @@ func (e *Engine) processNext(ctx context.Context, drivers map[string]Driver) err
 		}
 	}
 	defer releaseProbe()
+	// Only the candidate pre-filter shares binding results; the claim and
+	// preparation below keep their own exact checks.
+	filterCtx := withPriorityBindingMemo(ctx)
 	candidates, err := e.pendingSchedulingCandidates(ctx, probeDrafts)
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
@@ -522,7 +525,7 @@ func (e *Engine) processNext(ctx context.Context, drivers map[string]Driver) err
 		if candidate.operation != probeID {
 			releaseProbe()
 		}
-		o, eligible, err := e.pendingCandidate(ctx, candidate.pendingCandidateID)
+		o, eligible, err := e.pendingCandidate(filterCtx, candidate.pendingCandidateID)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
