@@ -1394,9 +1394,16 @@ func TestProjectMapBackupApprovalEntryRevisionIndexCompatibility(t *testing.T) {
 			if scenario.version == "8" {
 				// An index on an unrelated table still reserves the name, even
 				// when its owner would not be inspected as Project Map storage.
-				mutateBundleSQL(t, bundle.Path, `CREATE INDEX PROJECT_MAP_APPROVAL_ENTRY_REVISION ON metadata(key)`)
-				_, err := Inspect(ctx, bundle.Path)
-				backupCode(t, err, "backup_invalid")
+				for _, name := range []string{
+					"PROJECT_MAP_APPROVAL_ENTRY_REVISION",
+					"PROJECT_MAP_LATEST_APPROVAL_SOURCE_REVISION",
+					"PROJECT_MAP_APPROVAL_SOURCE_REVISION",
+				} {
+					mutateBundleSQL(t, bundle.Path, `CREATE INDEX `+name+` ON metadata(key)`)
+					_, err := Inspect(ctx, bundle.Path)
+					backupCode(t, err, "backup_invalid")
+					mutateBundleSQL(t, bundle.Path, `DROP INDEX `+name)
+				}
 			}
 		})
 	}

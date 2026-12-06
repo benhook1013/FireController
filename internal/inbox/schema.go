@@ -50,6 +50,19 @@ CREATE TABLE IF NOT EXISTS inbox_recipient_state (
 
 const rootCountIndexSQL = `CREATE INDEX inbox_conversation_roots ON inbox_messages(project_id,conversation_id) WHERE reply_to_message_id IS NULL`
 
+func validateMessageTable(ctx context.Context, q queryer, version int) error {
+	var ddl sql.NullString
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
+		FROM sqlite_schema WHERE type='table' AND name='inbox_messages'`).Scan(&ddl)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return core.NormalizeStorageError(err)
+	}
+	if !ddl.Valid || inboxDefinition(ddl.String) != inboxDefinition(SchemaSQL(version)[1]) {
+		return core.Fail("schema_invalid", "Inbox message table is unavailable.", 500)
+	}
+	return nil
+}
+
 func validateRootCountIndex(ctx context.Context, q queryer) error {
 	var ddl sql.NullString
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_conversation_roots' AND tbl_name='inbox_messages'`).Scan(&ddl)
@@ -278,6 +291,11 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 			}
 		} else if _, err := readNativeWorkerHandlingCutover(ctx, conn); err != nil {
 			return err
+		}
+		if version >= 2 {
+			if err := validateMessageTable(ctx, conn, version); err != nil {
+				return err
+			}
 		}
 		if version >= 3 {
 			if err := validateSenderPageIndex(ctx, conn); err != nil {

@@ -308,17 +308,24 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 			return unavailable()
 		}
 	}
-	bindings, err := tx.QueryContext(ctx, `SELECT item_key,entry_id,entry_revision,source_revision FROM project_map_import_items WHERE project_id=? AND source_key=? ORDER BY item_key`, project, source)
+	bindings, err := tx.QueryContext(ctx, `SELECT item_key,entry_id,entry_revision,source_revision FROM project_map_import_items WHERE project_id=? AND source_key=? ORDER BY item_key COLLATE BINARY`, project, source)
 	if err != nil {
 		return err
 	}
 	defer bindings.Close()
 	seen := 0
+	var previousItem string
 	for bindings.Next() {
 		var m ImportMapping
 		if err = bindings.Scan(&m.SourceKey, &m.EntryID, &m.EntryRevision, &m.SourceRevision); err != nil {
 			return err
 		}
+		// Count distinct bindings even if a retained table does not enforce
+		// its canonical key. Require strictly ascending binary item keys.
+		if seen > 0 && m.SourceKey <= previousItem {
+			return unavailable()
+		}
+		previousItem = m.SourceKey
 		expected, exists := latest[m.SourceKey]
 		if requireApprovalHistory {
 			expected, exists, err = readImportApprovalHistory(ctx, tx, project, source, m.SourceKey, 0)

@@ -683,18 +683,19 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	// Reserve the v9 derived index names across the entire schema, not
 	// just on their canonical owner tables. Earlier images may not contain
-	// either name; old v9 images can lack indexes added after their writer.
-	var hasEntryRevisionIndex, hasLatestApprovalIndex bool
+	// any of them; old v9 images can lack indexes added after their writer.
+	var hasEntryRevisionIndex, hasLatestApprovalIndex, hasSourceRevisionIndex bool
 	if err := db.QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_approval_entry_revision' COLLATE NOCASE),
-		EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_latest_approval_source_revision' COLLATE NOCASE)`).
-		Scan(&hasEntryRevisionIndex, &hasLatestApprovalIndex); err != nil {
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_latest_approval_source_revision' COLLATE NOCASE),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_approval_source_revision' COLLATE NOCASE)`).
+		Scan(&hasEntryRevisionIndex, &hasLatestApprovalIndex, &hasSourceRevisionIndex); err != nil {
 		if contextErr := checkContext(ctx); contextErr != nil {
 			return nil, contextErr
 		}
 		return nil, invalid()
 	}
-	if (hasEntryRevisionIndex || hasLatestApprovalIndex) && versions["project_map"] < 9 {
+	if (hasEntryRevisionIndex || hasLatestApprovalIndex || hasSourceRevisionIndex) && versions["project_map"] < 9 {
 		return nil, invalid()
 	}
 	if versions["project_map"] >= 5 {
@@ -724,21 +725,10 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		if hasEntryRevisionIndex {
 			statements = append(statements, projectmap.ImportApprovalEntryRevisionIndexSchemaSQL())
 		}
-		if versions["project_map"] >= 9 {
-			// Older v9 snapshots predate this derived index. Inspection
-			// leaves them untouched, but when it exists require the same
-			// canonical definition and ownership as the current writer.
-			var hasIndex bool
-			if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
-				WHERE name='project_map_approval_source_revision' COLLATE NOCASE)`).Scan(&hasIndex); err != nil {
-				if contextErr := checkContext(ctx); contextErr != nil {
-					return nil, contextErr
-				}
-				return nil, invalid()
-			}
-			if hasIndex {
-				statements = append(statements, projectmap.ImportApprovalRevisionIndexSchemaSQL())
-			}
+		// Older v9 snapshots may omit the derived source-revision index.
+		// If present, require the canonical definition and owner.
+		if hasSourceRevisionIndex {
+			statements = append(statements, projectmap.ImportApprovalRevisionIndexSchemaSQL())
 		}
 		if err := validateDomainPhysicalSchema(ctx, db, statements, "project_map_import_approval_history"); err != nil {
 			if contextErr := checkContext(ctx); contextErr != nil {

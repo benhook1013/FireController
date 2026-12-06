@@ -348,7 +348,7 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 		item.OriginKind = wireOrigin(item.OriginKind)
 		valid := validStoredInbox(item, body, workerID)
 		if direction == outgoingMessages {
-			valid = item.SenderWorkerID == workerID && cleanID(item.RecipientWorkerID) && utf8.ValidString(item.RecipientWorkerID) && validStoredInbox(item, body, item.RecipientWorkerID)
+			valid = item.SenderWorkerID == workerID && validStoredRecipientID(item.RecipientWorkerID) && validStoredInbox(item, body, item.RecipientWorkerID)
 		}
 		valid = valid && revision.Valid && validReceiptRevision(item.OriginKind, item.Seen, item.Acknowledged, revision.Int64)
 		if projected {
@@ -590,6 +590,10 @@ func cleanID(value string) bool {
 	return value != "" && value == strings.TrimSpace(value) && len(value) <= 256
 }
 
+func validStoredRecipientID(value string) bool {
+	return cleanID(value) && utf8.ValidString(value)
+}
+
 func mutationKey(r *http.Request) (string, error) {
 	return core.IdempotencyKey(r, "validation_failed")
 }
@@ -709,7 +713,7 @@ func (h *handler) readDelivery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	value.OriginKind = wireOrigin(value.OriginKind)
-	if !seen.Valid || !acknowledged.Valid || !revision.Valid || !validReceiptRevision(value.OriginKind, seen.Bool, acknowledged.Bool, revision.Int64) || !cleanID(value.ID) || !utf8.ValidString(value.ID) || !validMessageOrigin(value.OriginKind, value.SenderWorkerID) || !cleanID(value.RecipientWorkerID) || !utf8.ValidString(value.RecipientWorkerID) {
+	if !seen.Valid || !acknowledged.Valid || !revision.Valid || !validReceiptRevision(value.OriginKind, seen.Bool, acknowledged.Bool, revision.Int64) || !cleanID(value.ID) || !utf8.ValidString(value.ID) || !validMessageOrigin(value.OriginKind, value.SenderWorkerID) || !validStoredRecipientID(value.RecipientWorkerID) {
 		core.WriteError(w, core.Fail("storage_unavailable", "Stored message delivery is unavailable.", http.StatusInternalServerError))
 		return
 	}

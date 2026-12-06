@@ -618,6 +618,43 @@ func TestImportRevisionEvidenceUsesIndependentIndexedWitnesses(t *testing.T) {
 			t.Fatalf("witness lookup scans retained rows: %s", plan)
 		}
 	}
+	// Keep the boundary behavior independent of the planner: both > and >=
+	// can choose the same index plan.
+	ctx := t.Context()
+	db := store.DB()
+	if _, err := db.ExecContext(ctx, `INSERT INTO projects(id,name,github_repository_id,repository)
+		VALUES('project','Fixture',1,'owner/repo');
+		INSERT INTO project_map_import_sources(project_id,source_key,revision,record_json)
+		VALUES('project','source',2,'{}')`); err != nil {
+		t.Fatal(err)
+	}
+	addWitness := func(revision int) {
+		t.Helper()
+		const actor, worker, stamp, body = "actor", "worker", "2026-01-01T00:00:00Z", "{}"
+		if _, err := db.ExecContext(ctx, `INSERT INTO project_map_import_history
+			(project_id,source_key,revision,actor_id,worker_id,record_json,created_at)
+			VALUES('project','source',?,?,?,?,?)`, revision, actor, worker, body, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO project_map_import_source_proofs
+			(project_id,source_key,revision,record_sha256) VALUES('project','source',?,?)`,
+			revision, importSourceProof(body, actor, worker, stamp)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkWitness := func(includeBoundary, want bool) {
+		t.Helper()
+		got, err := importRevisionWitnesses(ctx, db, "project", "source", 2, includeBoundary)
+		if wantEvidence := (importRevisionEvidence{sourceProof: want}); err != nil || got != wantEvidence {
+			t.Fatalf("witnesses at revision 2 (inclusive=%t): got %+v, want %+v: %v", includeBoundary, got, wantEvidence, err)
+		}
+	}
+	addWitness(2)
+	checkWitness(false, false)
+	checkWitness(true, true)
+	addWitness(3)
+	checkWitness(false, true)
+
 	for _, evidence := range []importRevisionEvidence{{sourceProof: true}, {historicalApproval: true}, {latestApproval: true}} {
 		if !evidence.any() {
 			t.Fatalf("one independent witness was ignored: %+v", evidence)

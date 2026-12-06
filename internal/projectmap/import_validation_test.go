@@ -1589,10 +1589,11 @@ func testMapV9RefusesMissingCapturePredecessor(t *testing.T, manual bool) {
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("missing predecessor changed durable state")
 	}
-	// The v8 predecessor did not have either v9 derived approval index.
+	// The v8 predecessor did not have any of the three v9 derived approval indexes.
 	if _, err := db.Exec(`DROP TABLE project_map_import_source_proofs;
 		DROP INDEX project_map_approval_source_revision;
 		DROP INDEX project_map_approval_entry_revision;
+		DROP INDEX project_map_latest_approval_source_revision;
 		UPDATE metadata SET value='8' WHERE key='schema:project_map'`); err != nil {
 		t.Fatal(err)
 	}
@@ -1602,7 +1603,7 @@ func testMapV9RefusesMissingCapturePredecessor(t *testing.T, manual bool) {
 	}
 	if err := db.QueryRow(`SELECT CAST(value AS INTEGER),
 		(SELECT count(*) FROM sqlite_schema WHERE name IN ('project_map_import_source_proofs',
-			'project_map_approval_source_revision','project_map_approval_entry_revision'))
+			'project_map_approval_source_revision','project_map_approval_entry_revision','project_map_latest_approval_source_revision'))
 		FROM metadata WHERE key='schema:project_map'`).Scan(&version, &v9Objects); err != nil || version != 8 || v9Objects != 0 {
 		t.Fatalf("failed migration changed the schema: version=%d v9 objects=%d err=%v", version, v9Objects, err)
 	}

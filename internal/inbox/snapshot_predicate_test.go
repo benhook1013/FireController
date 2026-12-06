@@ -30,7 +30,7 @@ func TestRetainedMessageIDsMatchInboxClientGrammar(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.ExecContext(t.Context(), `CREATE TABLE inbox_messages(id TEXT, sender_worker_id TEXT, body TEXT, created_at TEXT)`); err != nil {
+	if _, err := db.ExecContext(t.Context(), `CREATE TABLE inbox_messages(id TEXT, sender_worker_id TEXT, recipient_worker_id TEXT, body TEXT, created_at TEXT)`); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -47,7 +47,7 @@ func TestRetainedMessageIDsMatchInboxClientGrammar(t *testing.T) {
 		if _, err := db.ExecContext(t.Context(), `DELETE FROM inbox_messages`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(t.Context(), `INSERT INTO inbox_messages VALUES(?, ?, 'Original message', '2026-10-15T00:00:00Z')`, tc.id, tc.sender); err != nil {
+		if _, err := db.ExecContext(t.Context(), `INSERT INTO inbox_messages VALUES(?, ?, '_retained-recipient', 'Original message', '2026-10-15T00:00:00Z')`, tc.id, tc.sender); err != nil {
 			t.Fatal(err)
 		}
 		if err := validateRetainedMessages(t.Context(), db); (err == nil) != tc.readable {

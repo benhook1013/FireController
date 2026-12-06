@@ -1202,3 +1202,125 @@ func TestInboxNativeHandlingCutoverUsesAuthenticPredecessorWriter(t *testing.T) 
 	f.open()
 	check()
 }
+
+func TestInboxStartupChecksRetainedOriginDefault(t *testing.T) {
+	for _, defaultValue := range []string{"worker", "controller"} {
+		t.Run(defaultValue, func(t *testing.T) {
+			ctx := t.Context()
+			store, err := core.Open(ctx, filepath.Join(t.TempDir(), "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			ddl := inbox.SchemaSQL(8)
+			ddl[1] = strings.Replace(ddl[1], "DEFAULT 'worker'", "DEFAULT '"+defaultValue+"'", 1)
+			ddl = append(ddl, "INSERT INTO metadata(key,value) VALUES('"+inbox.NativeWorkerHandlingCutoverKey+"','0')")
+			if err := store.EnsureSchema(ctx, "inbox", nil, nil, nil, nil, nil, nil, nil, ddl); err != nil {
+				t.Fatal(err)
+			}
+			err = inbox.EnsureSchema(ctx, store)
+			if defaultValue == "worker" {
+				if err != nil {
+					t.Fatal("canonical Inbox v8 was refused:", err)
+				}
+				return
+			}
+			var failure *core.Error
+			if !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+				t.Fatalf("wrong message default: got %v", err)
+			}
+		})
+	}
+}
+
+func TestInboxSnapshotRequiresRecipientOnlyOnPostCutoverNativeSend(t *testing.T) {
+	f := setupWithInboxSchema(t, installInboxSevenForTest)
+	ctx := t.Context()
+	removeRecipient := func(id string) {
+		t.Helper()
+		if _, err := f.store.DB().ExecContext(ctx, `UPDATE events SET payload_json=json_remove(payload_json,'$.recipient_worker_id')
+			WHERE project_id=? AND resource_id=? AND event_type='message.sent'`, f.a, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prior := f.send(f.a, f.clientA, f.sender, f.recipient, "predecessor audit", "", "")
+	removeRecipient(prior.ID)
+	if err := inbox.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(ctx, f.store.DB(), 8); err != nil {
+		t.Fatal("predecessor recipient-less audit was refused:", err)
+	}
+	current := f.send(f.a, f.clientA, f.sender, f.recipient, "current native send", "", "")
+	if err := inbox.ValidateSnapshot(ctx, f.store.DB(), 8); err != nil {
+		t.Fatal("current native send was refused:", err)
+	}
+	removeRecipient(current.ID)
+	if err := inbox.ValidateSnapshot(ctx, f.store.DB(), 8); err == nil {
+		t.Fatal("post-cutover send without retained recipient was accepted")
+	}
+}
+
+func TestInboxSnapshotSeenRevisionCannotProveImportedAcknowledgment(t *testing.T) {
+	f := setup(t)
+	ctx := t.Context()
+	const id = "imported-msg"
+	if err := preparedMessageTx(t, f, func(tx *sql.Tx) error {
+		return inbox.InsertPreparedMessage(ctx, tx, f.a, id, "imported-conversation", "", preparedMessage(f))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.transition(f.a, f.clientA, f.recipient, id, "seen", "")
+	if err := inbox.ValidateSnapshot(ctx, f.store.DB(), 8); err != nil {
+		t.Fatal("seen import was refused:", err)
+	}
+	setAck := func(ack int) {
+		t.Helper()
+		if _, err := f.store.DB().ExecContext(ctx, `UPDATE inbox_recipient_state SET acknowledged=? WHERE project_id=? AND message_id=?`, ack, f.a, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setAck(1)
+	if err := inbox.ValidateSnapshot(ctx, f.store.DB(), 8); err == nil {
+		t.Fatal("ACK at the independently witnessed seen revision was accepted")
+	}
+	setAck(0)
+	f.transition(f.a, f.clientA, f.recipient, id, "ack", "")
+	if err := inbox.ValidateSnapshot(ctx, f.store.DB(), 8); err != nil {
+		t.Fatal("valid seen-then-ACK import was refused:", err)
+	}
+}
+
+func TestInboxSnapshotRequiresReadableRecipientWithoutEvents(t *testing.T) {
+	for _, recipient := range []string{"_legacy-recipient", " "} {
+		t.Run(recipient, func(t *testing.T) {
+			f := setup(t)
+			ctx := t.Context()
+			const id = "retained-message"
+			if err := preparedMessageTx(t, f, func(tx *sql.Tx) error {
+				if err := inbox.InsertPreparedMessage(ctx, tx, f.a, id, "retained-conversation", "", preparedMessage(f)); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO workers(project_id,id,name) VALUES(?,?,'Retained Worker')`, f.a, recipient); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE inbox_messages SET recipient_worker_id=? WHERE project_id=? AND id=?`, recipient, f.a, id); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `UPDATE inbox_recipient_state SET worker_id=? WHERE project_id=? AND message_id=?`, recipient, f.a, id)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err := inbox.ValidateSnapshot(ctx, f.store.DB(), 8)
+			if (err == nil) != (recipient == "_legacy-recipient") {
+				t.Fatalf("unexpected retained recipient decision: %v", err)
+			}
+			want := http.StatusOK
+			if recipient == " " {
+				want = http.StatusInternalServerError
+			}
+			decode(t, f.request(http.MethodGet, f.path(f.a, "messages/"+id+"/delivery"), f.readonly, "", "", nil), want, nil)
+		})
+	}
+}

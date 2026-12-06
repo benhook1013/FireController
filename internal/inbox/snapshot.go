@@ -22,7 +22,7 @@ const invalidInboxReceiptState = `typeof(r.revision)<>'integer' OR r.revision NO
 // Delivery of a replayable native send after the durable cutover proves
 // the initial unread state. Require only the events needed to reach today's
 // receipt; a direct ACK at revision two never enacted a separate seen event.
-const missingNativeWorkerHandling = `send_seq > ? AND (
+const missingNativeWorkerHandling = `send_seq > ?1 AND (
    (((r.revision=2 AND r.acknowledged=0) OR r.revision=3) AND seen_seq IS NULL)
    OR (r.acknowledged=1 AND ack_seq IS NULL)
 )`
@@ -62,8 +62,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		}
 	}
 	if version >= 2 {
-		var ddl string
-		if q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='table' AND name='inbox_messages'`).Scan(&ddl) != nil || inboxDefinition(ddl) != inboxDefinition(SchemaSQL(version)[1]) {
+		if err := validateMessageTable(ctx, q, version); err != nil {
 			return invalid()
 		}
 	}
@@ -125,7 +124,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
  OR (m.reply_to_message_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM inbox_messages p WHERE p.project_id=m.project_id AND p.id=m.reply_to_message_id AND p.conversation_id=m.conversation_id AND p.sequence<m.sequence)))
  OR EXISTS(SELECT 1 FROM events e LEFT JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
  WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged')
-  AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
+  AND (json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL OR (e.event_type='message.sent' AND e.sequence > ?1))
   AND (typeof(e.revision)<>'integer' OR e.revision < 1 OR (e.event_type='message.sent' AND e.revision<>1) OR m.id IS NULL
    OR json_type(e.payload_json,'$.recipient_worker_id') IS NOT 'text'
    OR json_type(e.payload_json,'$.conversation_id') IS NOT 'text' OR (` + origin + `='worker'
@@ -146,7 +145,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
   JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
   WHERE e.event_type IN ('message.seen','message.acknowledged') AND ` + origin + `='worker'
   AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
-  AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.seen' AND e.revision<>2)
+  AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.seen' AND (e.revision<>2 OR (r.acknowledged=1 AND r.revision<=e.revision)))
    OR (e.event_type='message.acknowledged' AND (r.acknowledged IS NOT 1 OR e.revision NOT IN (2,3) OR e.revision<>r.revision))))
  OR EXISTS(SELECT max(CASE WHEN e.event_type='message.sent' THEN e.sequence END) AS send_seq,
   max(CASE WHEN e.event_type='message.seen' THEN e.sequence END) AS seen_seq,
@@ -228,6 +227,7 @@ func validateRetainedMessages(ctx context.Context, q queryer) error {
 		CASE WHEN sender_worker_id IS NULL THEN NULL
 			WHEN typeof(sender_worker_id)='text' AND length(CAST(sender_worker_id AS BLOB)) BETWEEN 1 AND 256 THEN sender_worker_id
 			ELSE '' END,
+		CASE WHEN typeof(recipient_worker_id)='text' AND length(CAST(recipient_worker_id AS BLOB)) BETWEEN 1 AND 256 THEN recipient_worker_id END,
 		CASE WHEN typeof(body)='text' AND length(CAST(body AS BLOB))<=? THEN body END,
 		CASE WHEN typeof(created_at)='text' AND length(CAST(created_at AS BLOB))<=64 THEN created_at END
 		FROM inbox_messages`, MaxBodyBytes)
@@ -236,8 +236,8 @@ func validateRetainedMessages(ctx context.Context, q queryer) error {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, sender, body, createdAt sql.NullString
-		if err := rows.Scan(&id, &sender, &body, &createdAt); err != nil {
+		var id, sender, recipient, body, createdAt sql.NullString
+		if err := rows.Scan(&id, &sender, &recipient, &body, &createdAt); err != nil {
 			return err
 		}
 		_, validTime := preparedMessageTime(createdAt.String)
@@ -246,6 +246,7 @@ func validateRetainedMessages(ctx context.Context, q queryer) error {
 		// worker sender uses the reader's older ID contract, not import grammar.
 		if !id.Valid || !browserInboxID.MatchString(id.String) ||
 			(sender.Valid && !validMessageOrigin("", sender.String)) ||
+			!recipient.Valid || !validStoredRecipientID(recipient.String) ||
 			!body.Valid || !validStoredBody(body.String) || !createdAt.Valid || !validTime {
 			return strictjson.ErrSyntax
 		}

@@ -610,42 +610,49 @@ func TestControllerNoticeRejectsActorOutsideReplayContract(t *testing.T) {
 	}
 }
 
-func TestInboxStampedV7ChecksRecipientFilterDefinition(t *testing.T) {
-	f := setup(t)
-	const name = "inbox_recipient_pending_page"
-	if err := inbox.EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal("canonical schema must remain valid", err)
+func requireInboxStamp(t *testing.T, f *fixture, want string) {
+	t.Helper()
+	var got string
+	if err := f.store.DB().QueryRowContext(t.Context(), `SELECT value FROM metadata WHERE key='schema:inbox'`).Scan(&got); err != nil || got != want {
+		t.Fatalf("inbox stamp = %q, want %q (%v)", got, want, err)
 	}
+}
+
+func assertInboxV7UpgradeRefused(t *testing.T, f *fixture) {
+	t.Helper()
+	var failure *core.Error
+	if err := inbox.EnsureSchema(t.Context(), f.store); !errors.As(err, &failure) || failure.Code != "schema_invalid" {
+		t.Fatalf("incompatible inbox v7 upgrade returned %v", err)
+	}
+	requireInboxStamp(t, f, "7")
+}
+
+func TestInboxStampedV7ChecksRecipientFilterDefinition(t *testing.T) {
+	f := setupWithInboxSchema(t, installInboxSevenForTest)
+	requireInboxStamp(t, f, "7")
+	const name = "inbox_recipient_pending_page"
 	if _, err := f.store.DB().Exec("DROP INDEX " + name); err != nil {
 		t.Fatal(err)
 	}
-	assertReject := func() {
-		t.Helper()
-		var failure *core.Error
-		if err := inbox.EnsureSchema(t.Context(), f.store); !errors.As(err, &failure) || failure.Code != "schema_invalid" {
-			t.Fatalf("stamped inbox v7 index validation returned %v", err)
-		}
-	}
-	assertReject()
+	assertInboxV7UpgradeRefused(t, f)
 	if _, err := f.store.DB().Exec("CREATE INDEX " + name + " ON inbox_messages(project_id,recipient_worker_id,sequence) WHERE outbox_state<2"); err != nil {
 		t.Fatal(err)
 	}
-	assertReject()
+	assertInboxV7UpgradeRefused(t, f)
 }
 
 func TestInboxStampedV7ChecksWorkerPageIndex(t *testing.T) {
-	f := setup(t)
+	f := setupWithInboxSchema(t, installInboxSevenForTest)
+	requireInboxStamp(t, f, "7")
 	if _, err := f.store.DB().Exec("DROP INDEX inbox_recipient_worker_page"); err != nil {
 		t.Fatal(err)
 	}
-	var failure *core.Error
-	if err := inbox.EnsureSchema(t.Context(), f.store); !errors.As(err, &failure) || failure.Code != "schema_invalid" {
-		t.Fatalf("stamped schema without worker-only index: %v", err)
-	}
+	assertInboxV7UpgradeRefused(t, f)
 	if _, err := f.store.DB().Exec("CREATE INDEX inbox_recipient_worker_page ON inbox_messages(project_id,recipient_worker_id,sequence) WHERE origin_kind='worker'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := inbox.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal("restored canonical index was refused:", err)
 	}
+	requireInboxStamp(t, f, strconv.Itoa(inbox.NativeWorkerHandlingSchemaVersion))
 }

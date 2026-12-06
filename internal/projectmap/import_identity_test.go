@@ -888,16 +888,8 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	if _, err := f.store.DB().Exec(projectmap.ImportSourceProofSchemaSQL()); err != nil {
 		t.Fatal(err)
 	}
-	// The test temporarily uses the current writer to author fixture data.
-	// Install both current approval head lookups. Dropping their owning
-	// tables below removes both before validating the predecessor.
-	for _, ddl := range []string{
-		projectmap.ImportApprovalRevisionIndexSchemaSQL(),
-		projectmap.ImportLatestApprovalSourceRevisionIndexSchemaSQL(),
-	} {
-		if _, err := f.store.DB().Exec(ddl); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := f.store.DB().Exec(projectmap.ImportApprovalRevisionIndexSchemaSQL()); err != nil {
+		t.Fatal(err)
 	}
 	doc := importDocument()
 	preview := f.previewImport(doc)
@@ -944,7 +936,12 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	if err := json.Unmarshal([]byte(predecessorResponse), &expectedReceipt); err != nil || expectedReceipt != receipt {
 		t.Fatalf("predecessor wire response changed: %+v / %+v: %v", expectedReceipt, receipt, err)
 	}
-	record := f.importRecord(0)
+	// The historical read verifies the exact retained proof without
+	// requiring the current-head index on latest approvals.
+	record := f.importRecord(receipt.Revision)
+	if record.Revision != 1 || len(record.Mappings) != 1 {
+		t.Fatalf("unexpected predecessor mapping: %+v", record)
+	}
 	id := record.Mappings[0].EntryID
 	v := doc.Entries[0].Entry
 	v.Title = "Manual retained edit"
@@ -1045,9 +1042,15 @@ func TestMapSectionMigrationFailureRollsBackVersionTwo(t *testing.T) {
 	if _, err := f.store.DB().Exec(`PRAGMA ignore_check_constraints=ON; UPDATE project_map_entries SET kind='invalid' WHERE id=?; PRAGMA ignore_check_constraints=OFF`, original.ID); err != nil {
 		t.Fatal(err)
 	}
-	before := f.importState()
+	before, schemaBefore := f.importState(), f.importSchemaState(t)
+	if _, ok := schemaBefore["index:project_map_entries_kind_order"]; !ok {
+		t.Fatal("v2 rollback fixture must retain its kind/order index")
+	}
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
 		t.Fatal("invalid old data migrated")
+	}
+	if !reflect.DeepEqual(schemaBefore, f.importSchemaState(t)) {
+		t.Fatal("failed migration changed predecessor schema definitions")
 	}
 	if !reflect.DeepEqual(before, f.importState()) {
 		t.Fatal("failed migration changed old data")
