@@ -189,7 +189,23 @@ describe('per-card Scheduling block', () => {
     };
     const html = block(true, ['hosted'], [busy], { hosted: 33 });
     expect(html).toContain(
-      '32 of 33 rounds taken: 29 decided, 2 awaiting adjudication, 1 running. Clean-streak target 2.',
+      '32 of 33 rounds taken: 29 decided, 2 awaiting adjudication, 1 queued or running. Clean-streak target 2.',
+    );
+    // A request held behind a retry wait is queued, not running, and the new
+    // limit says it keeps its round rather than that nothing can start.
+    const waiting = {
+      ...lane('hosted'),
+      maximum: 32,
+      used: 27,
+      pending: 1,
+      pending_execution: 1,
+      pending_adjudication: 0,
+      wait: { paused: false, retry_not_before: '2026-12-06T07:30:00Z' },
+    };
+    const queued = block(true, ['hosted'], [waiting]);
+    expect(queued).toContain('28 of 32 rounds taken: 27 decided, 0 awaiting adjudication, 1 queued.');
+    expect(queued).toContain(
+      'New limit: 28 total: the 1 review already holding a round keeps it, and no further review can start.',
     );
     expect(html).toContain('<p>2 runs not counted</p>');
     // One more is below the three reviews already holding a round.

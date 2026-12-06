@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ActionNotice, useBrowserAction } from './browser-actions';
 import { signalFor, useWorkspace } from './workspace';
@@ -539,20 +547,34 @@ type RoundInput = { revision: number; change: ReviewRoundChange };
  * still holding a slot (running, or complete and awaiting adjudication).
  */
 function roundsTakenText(progress: ReviewRoundProgress, stop: unknown) {
-  const running = progress.pending_execution ?? 0;
-  const awaiting = progress.pending_adjudication ?? progress.pending - running;
-  const taken = progress.used + running + awaiting;
+  // Execution counts every request holding a round, including one still
+  // queued behind a retry or rate-limit wait, so it is not always running.
+  const requested = progress.pending_execution ?? 0;
+  const awaiting = progress.pending_adjudication ?? progress.pending - requested;
+  const taken = progress.used + requested + awaiting;
   const limit = progress.maximum_unbounded ? '' : ` of ${progress.maximum}`;
   const parts = [`${progress.used} decided`, `${awaiting} awaiting adjudication`];
-  if (running > 0) parts.push(`${running} running`);
+  if (requested > 0) parts.push(`${requested} ${progress.wait ? 'queued' : 'queued or running'}`);
   return `${taken}${limit} rounds taken: ${parts.join(', ')}${stop ? ` · ${roundProgressStopReason(progress)}` : ''}. Clean-streak target ${progress.taper}.`;
 }
 
 /** The resulting limit, in the same terms as "rounds taken". */
-function newLimitText(limit: number, open: number) {
-  const start = open === 0 ? 'no new review' : open === 1 ? '1 new review' : `${open} new reviews`;
-  return `New limit: ${limit} total, so ${start} can start.`;
+function newLimitText(limit: number, open: number, held: number) {
+  if (held === 0) {
+    const start = open === 0 ? 'no new review' : open === 1 ? '1 new review' : `${open} new reviews`;
+    return `New limit: ${limit} total, so ${start} can start.`;
+  }
+  // Queued or unadjudicated reviews already hold rounds inside the limit.
+  const holding =
+    held === 1
+      ? 'the 1 review already holding a round keeps it'
+      : `the ${held} reviews already holding a round keep them`;
+  const more = open === 0 ? 'no further review' : open === 1 ? '1 more review' : `${open} more reviews`;
+  return `New limit: ${limit} total: ${holding}, and ${more} can start.`;
 }
+
+/** Double-click selects the whole number, wherever in the box it lands. */
+const selectNumber = (event: MouseEvent<HTMLInputElement>) => event.currentTarget.select();
 
 /** Lane runs that hold no round, such as reviews from before the limit was set. */
 function uncountedRunsText(progress: ReviewRoundProgress, runs?: number) {
@@ -645,6 +667,7 @@ export function ReviewRoundsControl({
                 <input
                   type="number"
                   inputMode="numeric"
+                  onDoubleClick={selectNumber}
                   min={1}
                   max={1000}
                   value={maximum}
@@ -656,6 +679,7 @@ export function ReviewRoundsControl({
                 <input
                   type="number"
                   inputMode="numeric"
+                  onDoubleClick={selectNumber}
                   min={0}
                   max={1000}
                   value={minimum}
@@ -666,7 +690,7 @@ export function ReviewRoundsControl({
                 Set rounds
               </button>
             </form>
-            {grantValid && progress && <p>{newLimitText(progress.used + max, max - held)}</p>}
+            {grantValid && progress && <p>{newLimitText(progress.used + max, max - held, held)}</p>}
             {grantShape && !grantValid && (
               <p>{`${held} ${held === 1 ? 'review already holds a round' : 'reviews already hold a round'}, so set at least ${held} more.`}</p>
             )}
@@ -683,6 +707,7 @@ export function ReviewRoundsControl({
                 <input
                   type="number"
                   inputMode="numeric"
+                  onDoubleClick={selectNumber}
                   min={1}
                   max={1000}
                   value={taper || String(progress?.taper ?? '')}
