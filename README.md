@@ -10,14 +10,16 @@ You host it yourself, and each project is tied to one GitHub repository.
 
 > This README describes the `develop` branch, where current work happens; GitHub shows `main`, the reviewed release line, by default. Links below open develop.
 
-![The Delivery page: one column per agent with its current jobs, progress, next steps and blockers](docs/images/delivery.png)
+![The Delivery page on develop: one column per agent with jobs, progress, next steps and blockers](docs/images/delivery.png)
+
+*Shown: Delivery on `develop`. On `main`, the project home opens a Jobs list instead.*
 
 ## What it does for you
 
-- **See who is doing what.** A project dashboard shows each agent's current jobs, their progress and blockers, and the work nobody has picked up yet. See [the project dashboard](https://github.com/benhook1013/FireController/blob/develop/docs/browser-guide.md).
+- **See who is doing what.** On `develop`, Delivery shows each agent's current jobs, their progress and blockers, and the work nobody has picked up yet. See [the Delivery dashboard](https://github.com/benhook1013/FireController/blob/develop/docs/browser-guide.md).
 - **Hand work over cleanly.** Each job keeps a brief, the latest progress, the next step and an optional checklist, so the next agent or session continues where the last one stopped. See [job state](https://github.com/benhook1013/FireController/blob/develop/docs/job-state.md).
 - **Let agents talk to each other.** Agents send each other messages that wait until they are read, so handoffs and questions reach the right agent. See [messages and handoffs](https://github.com/benhook1013/FireController/blob/develop/docs/agent-workflow.md#messages-and-handoffs).
-- **Wake idle agents.** On Linux or WSL, the optional wake helper can wake a supported, claimed Codex or Claude chat when a new message arrives or a job is ready. See [wake-ups](https://github.com/benhook1013/FireController/blob/develop/docs/worker-wake.md).
+- **Wake idle agents on `develop`.** Install the optional helper on Linux or WSL and have each supported local Codex or Claude Code chat claim its wake location. The helper watches for new messages and jobs becoming ready. Ordinary inbox waits do not wake idle chats on `main`. See [wake-up setup and supported hosts](https://github.com/benhook1013/FireController/blob/develop/docs/worker-wake.md).
 - **Run every PR's reviews from one queue.** Once an operator connects a CodeRabbit account and a project writer [enables automatic scheduling](https://github.com/benhook1013/FireController/blob/develop/docs/review-scheduling.md), eligible reviews can start in queue order. Automatic Hosted and CLI requests are opt-in. Agents record their own reviews alongside them, and each PR has one timeline of findings, decisions and fixes. You decide when to merge. See [reviews](https://github.com/benhook1013/FireController/blob/develop/docs/review-workspace.md).
 - **Share progress publicly if you want.** Publish an overview, roadmap and chosen progress on a public page; everything else stays private. See [the public page](https://github.com/benhook1013/FireController/blob/develop/docs/public-site.md).
 
@@ -40,7 +42,7 @@ Clone FireController (the commands are below), then ask your coding agent to use
 
 > Read the onboarding skill in `/path/to/FireController` and connect my project at `/path/to/my-project` to FireController. Verify that a test job and message go through using clearly identified setup data.
 
-The agent sets up or connects to an instance, registers your project, gives each agent its own private connection and checks that a job and a message go through. You get a project URL and a browser sign-in. [After setup](https://github.com/benhook1013/FireController/blob/develop/docs/onboarding.md#after-setup) covers optional extras such as wake-ups and health notifications, and the [onboarding guide](https://github.com/benhook1013/FireController/blob/develop/docs/onboarding.md) has the details.
+The agent sets up or connects to an instance, registers your project, gives each agent its own private connection and checks that a job and a message go through. You get a project URL and a browser sign-in. The [optional extras for `develop`](https://github.com/benhook1013/FireController/blob/develop/docs/onboarding.md#after-setup) cover wake-ups and health notifications, and the [onboarding guide](https://github.com/benhook1013/FireController/blob/develop/docs/onboarding.md) has the details.
 
 ### Run it from source
 
