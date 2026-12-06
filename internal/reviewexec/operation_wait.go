@@ -22,6 +22,12 @@ func operationPending(state string) bool {
 // Notifications are coalesced hints emitted only after the owning transaction
 // commits. Every result is read and authorized afresh; no wait owns provider work.
 func (e *Engine) notifyOperation(id string) {
+	// An operation change can free a reservation or a queue turn; let an
+	// idle supervisor rescan now rather than on its idle interval.
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
 	e.operationMu.Lock()
 	defer e.operationMu.Unlock()
 	for waiter := range e.operationWaiters[id] {

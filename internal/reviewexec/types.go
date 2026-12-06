@@ -122,22 +122,25 @@ type Attempt struct {
 }
 
 type Engine struct {
-	actionsDiagnosticMu        sync.Mutex
-	actionsDiagnosticQueue     chan *actionsDiagnosticRequest
-	actionsDiagnosticActive    bool
-	actionsDiagnosticCurrent   *actionsDiagnosticRequest
-	actionsDiagnosticProject   string
-	queueSortingWrites         bool
-	restartEndsCLI             bool
-	cliParallelLimit           int64
-	decisionOmissions          decisionOmissionBuffer
-	decisionHistoryBudget      time.Duration
-	queuedHintBudget           time.Duration
-	selection                  selectionBudgets
-	hostedRetainedDecoder      HostedRetainedDecoder
-	sourceReadGroups           map[string]string
-	draftProbeCursor           string
-	draftProbePermit           atomic.Bool
+	actionsDiagnosticMu      sync.Mutex
+	actionsDiagnosticQueue   chan *actionsDiagnosticRequest
+	actionsDiagnosticActive  bool
+	actionsDiagnosticCurrent *actionsDiagnosticRequest
+	actionsDiagnosticProject string
+	queueSortingWrites       bool
+	restartEndsCLI           bool
+	cliParallelLimit         int64
+	decisionOmissions        decisionOmissionBuffer
+	decisionHistoryBudget    time.Duration
+	queuedHintBudget         time.Duration
+	selection                selectionBudgets
+	hostedRetainedDecoder    HostedRetainedDecoder
+	sourceReadGroups         map[string]string
+	draftProbeCursor         string
+	draftProbePermit         atomic.Bool
+	// dispatchStarts counts attempts the supervisor started; an unchanged
+	// count after a pass means the pass found nothing to run.
+	dispatchStarts             atomic.Int64
 	draftProbeMu               sync.Mutex
 	draftProbeNext             map[string]time.Time
 	cliExhaustionRecovery      CLIExhaustionRecoverySource

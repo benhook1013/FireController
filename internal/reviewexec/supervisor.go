@@ -116,6 +116,7 @@ func (e *Engine) supervise(ctx context.Context, owned map[string]Driver, skipped
 				if workCtx.Err() != nil {
 					return
 				}
+				started := e.dispatchStarts.Load()
 				if err := e.processNext(workCtx, owned); err != nil {
 					select {
 					case failures <- err:
@@ -124,7 +125,17 @@ func (e *Engine) supervise(ctx context.Context, owned map[string]Driver, skipped
 					cancelWork()
 					return
 				}
-				timer.Reset(500 * time.Millisecond)
+				// A pass that started nothing rescans on the idle interval:
+				// every state change that can free a candidate wakes this
+				// loop at once, so the timer only covers clock-based waits.
+				// Rescanning every queued intent twice a second kept a busy
+				// queue's full validation running continuously (6 Dec 2026
+				// reader-pool saturation).
+				if e.dispatchStarts.Load() == started {
+					timer.Reset(supervisorIdleRescan)
+				} else {
+					timer.Reset(500 * time.Millisecond)
+				}
 			}
 		})
 	}
@@ -136,6 +147,10 @@ func (e *Engine) supervise(ctx context.Context, owned map[string]Driver, skipped
 		return nil
 	}
 }
+
+// supervisorIdleRescan bounds how late a clock-based wait (a retry or
+// cooldown deadline) is noticed when no wake arrives.
+var supervisorIdleRescan = 5 * time.Second
 
 type pendingCandidateID struct{ project, operation string }
 
@@ -567,6 +582,7 @@ func (e *Engine) processNext(ctx context.Context, drivers map[string]Driver) err
 		if a.ID == "" {
 			continue
 		}
+		e.dispatchStarts.Add(1)
 		// The operation retained its exact configuration revision; StartAttempt
 		// has checked that any intervening queue changes are strictly after this target.
 		c, err := e.configurationRevision(ctx, o.ProjectID, o.ConfigurationRevision)
