@@ -244,6 +244,7 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 		"DROP INDEX inbox_conversation_roots",
 		"DROP INDEX inbox_recipient_worker_page", "DROP TRIGGER inbox_outbox_receipt_insert", "DROP TRIGGER inbox_outbox_receipt_update", "DROP TRIGGER inbox_outbox_receipt_delete",
 		"DROP INDEX inbox_sender_unread_page", "DROP INDEX inbox_sender_unacknowledged_page", "ALTER TABLE inbox_messages DROP COLUMN outbox_state",
+		`DELETE FROM metadata WHERE key='` + inbox.NativeWorkerHandlingCutoverKey + `'`,
 		"UPDATE metadata SET value='3' WHERE key='schema:inbox'",
 	} {
 		if _, err := f.store.DB().Exec(ddl); err != nil {
@@ -275,7 +276,7 @@ func TestOutboxProjectedMigrationAndCursor(t *testing.T) {
 	}
 	f.open()
 	var version int
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:inbox'`).Scan(&version); err != nil || version != 7 {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:inbox'`).Scan(&version); err != nil || version != inbox.NativeWorkerHandlingSchemaVersion {
 		t.Fatalf("migrated inbox stamp=%d, err=%v", version, err)
 	}
 	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), version); err != nil {
@@ -615,7 +616,7 @@ func TestWorkerOnlyInboxMigrationUsesPartialSequenceSeek(t *testing.T) {
 	f := setup(t)
 	oldest := f.send(f.a, f.clientA, f.sender, f.recipient, "ordinary worker message", "", "")
 	f.send(f.a, f.clientA, f.sender, f.recipient, "another ordinary worker message", "", "")
-	if _, err := f.store.DB().Exec("DROP INDEX inbox_recipient_unread_page; DROP INDEX inbox_recipient_pending_page; DROP INDEX inbox_recipient_worker_unread_page; DROP INDEX inbox_recipient_worker_pending_page; DROP INDEX inbox_recipient_worker_page; UPDATE metadata SET value='5' WHERE key='schema:inbox'"); err != nil {
+	if _, err := f.store.DB().Exec("DROP INDEX inbox_recipient_unread_page; DROP INDEX inbox_recipient_pending_page; DROP INDEX inbox_recipient_worker_unread_page; DROP INDEX inbox_recipient_worker_pending_page; DROP INDEX inbox_recipient_worker_page; DELETE FROM metadata WHERE key='" + inbox.NativeWorkerHandlingCutoverKey + "'; UPDATE metadata SET value='5' WHERE key='schema:inbox'"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.store.Close(); err != nil {
@@ -623,7 +624,7 @@ func TestWorkerOnlyInboxMigrationUsesPartialSequenceSeek(t *testing.T) {
 	}
 	f.open()
 	var version int
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:inbox'`).Scan(&version); err != nil || version != 7 {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:inbox'`).Scan(&version); err != nil || version != inbox.NativeWorkerHandlingSchemaVersion {
 		t.Fatalf("index-only migration stamp=%d, err=%v", version, err)
 	}
 	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), version); err != nil {

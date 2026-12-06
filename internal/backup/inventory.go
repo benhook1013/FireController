@@ -234,7 +234,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 9, "jobs": 6, "inbox": 7, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 9, "jobs": 6, "inbox": inbox.NativeWorkerHandlingSchemaVersion, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_front_frames":                 {"review_fronts", 1, "project_id channel repository_id configuration_revision checked_at source_observed_at complete source_reason prefix_json"},
 	"review_operation_waits":              {"review_execution", 9, "operation_id baseline_attempt_id retry_not_before paused"},
@@ -627,6 +627,20 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if err != nil {
 		return nil, invalid()
 	}
+	// The Inbox cutover is required at its stamped version and must not
+	// appear in a predecessor (including a store without the domain).
+	// Full snapshot inspection verifies its value against the allocator.
+	var hasInboxCutover bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key=?)`,
+		inbox.NativeWorkerHandlingCutoverKey).Scan(&hasInboxCutover); err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, invalid()
+	}
+	if hasInboxCutover != (versions["inbox"] >= inbox.NativeWorkerHandlingSchemaVersion) {
+		return nil, invalid()
+	}
 	if versions["project_handles"] > 0 {
 		if valid, err := core.ProjectHandleTableValid(ctx, db); err != nil || !valid {
 			return nil, schemaInventoryError(ctx)
@@ -667,8 +681,28 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, err
 		}
 	}
+	// Reserve the v9 derived index names across the entire schema, not
+	// just on their canonical owner tables. Earlier images may not contain
+	// either name; old v9 images can lack indexes added after their writer.
+	var hasEntryRevisionIndex, hasLatestApprovalIndex bool
+	if err := db.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_approval_entry_revision' COLLATE NOCASE),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_latest_approval_source_revision' COLLATE NOCASE)`).
+		Scan(&hasEntryRevisionIndex, &hasLatestApprovalIndex); err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, invalid()
+	}
+	if (hasEntryRevisionIndex || hasLatestApprovalIndex) && versions["project_map"] < 9 {
+		return nil, invalid()
+	}
 	if versions["project_map"] >= 5 {
-		if err := validateDomainPhysicalSchema(ctx, db, []string{projectmap.ImportApprovalSchemaSQL()}, "project_map_import_approvals"); err != nil {
+		statements := []string{projectmap.ImportApprovalSchemaSQL()}
+		if hasLatestApprovalIndex {
+			statements = append(statements, projectmap.ImportLatestApprovalSourceRevisionIndexSchemaSQL())
+		}
+		if err := validateDomainPhysicalSchema(ctx, db, statements, "project_map_import_approvals"); err != nil {
 			if contextErr := checkContext(ctx); contextErr != nil {
 				return nil, contextErr
 			}
@@ -682,20 +716,6 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			}
 			return nil, err
 		}
-	}
-	// Reserve the v9 entry-revision index name across the entire schema.
-	// Checking only indexes attached to approval history would overlook the
-	// same name on another table, especially in predecessor snapshots.
-	var hasEntryRevisionIndex bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
-		WHERE name='project_map_approval_entry_revision' COLLATE NOCASE)`).Scan(&hasEntryRevisionIndex); err != nil {
-		if contextErr := checkContext(ctx); contextErr != nil {
-			return nil, contextErr
-		}
-		return nil, invalid()
-	}
-	if hasEntryRevisionIndex && versions["project_map"] < 9 {
-		return nil, invalid()
 	}
 	if versions["project_map"] >= 7 {
 		statements := []string{projectmap.ImportApprovalHistorySchemaSQL()}
@@ -1774,7 +1794,7 @@ func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected m
 
 func physicalSchemaDefinitionMatches(name, stored, expected string) bool {
 	switch name {
-	case "project_map_import_source_proofs", "project_map_approval_source_revision", "project_map_approval_entry_revision":
+	case "project_map_import_source_proofs", "project_map_approval_source_revision", "project_map_approval_entry_revision", "project_map_latest_approval_source_revision":
 		// These v9 objects admit equivalent formatting at startup. Keep
 		// that rule here without relaxing inventory checks for other objects.
 		return projectmap.SchemaDefinitionsMatch(stored, expected)

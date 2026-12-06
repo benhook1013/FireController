@@ -43,14 +43,18 @@ func validMessageOrigin(origin, sender string) bool {
 	return origin == "controller" && sender == "" || origin == "" && cleanID(sender) && utf8.ValidString(sender)
 }
 
-// PublishControllerMessage is for trusted internal producers inside their owning
-// transaction. Keys must include a stable, producer-owned namespace; retries
+// PublishControllerMessage is for trusted internal producers using the context
+// and transaction of their owning Store write callback, so live hints follow
+// commit. Keys must include a stable, producer-owned namespace; retries
 // retain the same key across acting credentials. Empty ID with nil error means
 // a retired recipient was skipped.
 // Scope retains the actual service actor; it does not impersonate a worker.
 func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipientWorkerID, body string) (string, error) {
 	if ctx == nil || tx == nil || !cleanID(scope.ProjectID) || !validReplayActor(scope.PrincipalID) || !cleanID(recipientWorkerID) || len(key) < 1 || len(key) > 512 || !utf8.ValidString(key) || strings.TrimSpace(key) != key || strings.TrimSpace(body) == "" || len(body) > MaxBodyBytes || !utf8.ValidString(body) {
 		return "", core.Fail("validation_failed", "Controller notification input is invalid.", 400)
+	}
+	if err := core.RequireCommitAwareWrite(ctx, tx); err != nil {
+		return "", err
 	}
 	framed, _ := json.Marshal([]string{scope.ProjectID, recipientWorkerID, key})
 	digest := sha256.Sum256(framed)

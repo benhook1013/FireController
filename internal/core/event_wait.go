@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"strconv"
 	"time"
 )
@@ -9,12 +10,26 @@ import (
 type messageTopic struct{ project, worker, feed string }
 type eventChangesKey struct{}
 type eventChanges struct {
+	tx      *sql.Tx
 	topics  map[messageTopic]struct{}
 	revoked bool
 }
 type messageWaiter struct {
 	principal string
 	ready     chan struct{}
+}
+
+// RequireCommitAwareWrite checks that ctx belongs to this exact Mutate or
+// BackgroundWrite callback transaction. It grants no authority or write access.
+// Callers must not retain the callback context or transaction after returning.
+func RequireCommitAwareWrite(ctx context.Context, tx *sql.Tx) error {
+	if ctx != nil && tx != nil {
+		changes, ok := ctx.Value(eventChangesKey{}).(*eventChanges)
+		if ok && changes != nil && changes.tx == tx {
+			return nil
+		}
+	}
+	return Fail("validation_failed", "Controller notifications must use the context and transaction supplied to their owning write callback.", 400)
 }
 
 // Notifications are hints after commit; durable rows and signed cursors own

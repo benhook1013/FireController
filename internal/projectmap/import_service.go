@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -123,14 +124,11 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 			return ImportRecord{}, unavailable()
 		}
 		if requireProof {
-			var retained bool
-			if err := tx.QueryRowContext(ctx, `SELECT
-				EXISTS(SELECT 1 FROM project_map_import_source_proofs WHERE project_id=?1 AND source_key=?2 AND revision>=?3)
-				OR EXISTS(SELECT 1 FROM project_map_import_approval_history INDEXED BY project_map_approval_source_revision
-				 WHERE project_id=?1 AND source_key=?2 AND source_revision>=?3)`, project, source, revision).Scan(&retained); err != nil {
+			witnesses, err := importRevisionWitnesses(ctx, tx, project, source, revision, true)
+			if err != nil {
 				return ImportRecord{}, err
 			}
-			if retained {
+			if witnesses.any() {
 				return ImportRecord{}, unavailable()
 			}
 		}
@@ -171,19 +169,46 @@ func readRetainedImportRecord(ctx context.Context, tx importIdentityReader, proj
 	return record, nil
 }
 
+type importRevisionEvidence struct {
+	sourceProof, historicalApproval, latestApproval bool
+}
+
+func (w importRevisionEvidence) any() bool {
+	return w.sourceProof || w.historicalApproval || w.latestApproval
+}
+
+const importRevisionWitnessesSQLTemplate = `SELECT
+ EXISTS(SELECT 1 FROM project_map_import_source_proofs
+  WHERE project_id=?1 AND source_key=?2 AND revision%[1]s?3),
+ EXISTS(SELECT 1 FROM project_map_import_approval_history INDEXED BY project_map_approval_source_revision
+  WHERE project_id=?1 AND source_key=?2 AND source_revision%[1]s?3),
+ EXISTS(SELECT 1 FROM project_map_import_approvals INDEXED BY project_map_latest_approval_source_revision
+  WHERE project_id=?1 AND source_key=?2 AND source_revision%[1]s?3)`
+
+var (
+	importWitnessAfterSQL     = fmt.Sprintf(importRevisionWitnessesSQLTemplate, ">")
+	importWitnessAtOrAfterSQL = fmt.Sprintf(importRevisionWitnessesSQLTemplate, ">=")
+)
+
+func importRevisionWitnesses(ctx context.Context, q importIdentityReader, project, source string, revision int64, includeBoundary bool) (importRevisionEvidence, error) {
+	query := importWitnessAfterSQL
+	if includeBoundary {
+		query = importWitnessAtOrAfterSQL
+	}
+	var w importRevisionEvidence
+	err := q.QueryRowContext(ctx, query, project, source, revision).
+		Scan(&w.sourceProof, &w.historicalApproval, &w.latestApproval)
+	return w, err
+}
+
 // A proof or approval beyond the live head is evidence of lost history,
 // even if the current row and the remaining source history otherwise agree.
 func requireImportProofHead(ctx context.Context, q importIdentityReader, project, source string, revision int64) error {
-	var newer bool
-	err := q.QueryRowContext(ctx, `SELECT
-		EXISTS(SELECT 1 FROM project_map_import_source_proofs
-			WHERE project_id=?1 AND source_key=?2 AND revision>?3)
-		OR EXISTS(SELECT 1 FROM project_map_import_approval_history INDEXED BY project_map_approval_source_revision
-			WHERE project_id=?1 AND source_key=?2 AND source_revision>?3)`, project, source, revision).Scan(&newer)
+	witnesses, err := importRevisionWitnesses(ctx, q, project, source, revision, false)
 	if err != nil {
 		return err
 	}
-	if newer {
+	if witnesses.any() {
 		return unavailable()
 	}
 	return nil
@@ -536,6 +561,15 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 					p.Action = "update"
 					p.Reason = "approved_update"
 				} else {
+					// An approval may newly capture a revision written by
+					// an editor. Verify its transition before preview or
+					// apply can record the capture, without changing its author.
+					if current.Revision > m.EntryRevision {
+						next := ImportMapping{EntryID: current.ID, EntryRevision: current.Revision}
+						if err := verifyCapturedEntryPredecessor(ctx, tx, project, next, editable(current)); err != nil {
+							return nil, 0, err
+						}
+					}
 					p.Action = "unchanged"
 					p.Reason = "content_unchanged"
 				}

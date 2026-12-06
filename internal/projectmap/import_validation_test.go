@@ -1316,6 +1316,91 @@ func TestMapImportRefusesLiveEntryBehindRetainedHistory(t *testing.T) {
 	}
 }
 
+func TestMapImportRevisionEvidenceRemainsScopedToSelectedSource(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	appendSource := func(doc projectmap.ImportDocument, snapshots ...string) {
+		t.Helper()
+		for n, snapshot := range snapshots {
+			doc.Source.Snapshot = snapshot
+			receipt := f.applyImport(f.previewImport(doc), doc.Source.Key+"-"+snapshot)
+			if receipt.Revision != int64(n+1) {
+				t.Fatal(receipt)
+			}
+		}
+	}
+	appendSource(doc, "first", "second")
+	other := doc
+	other.Source.Key = "other-source"
+	appendSource(other, "first", "second", "third")
+
+	path := f.importPath() + "s/" + doc.Source.Key
+	for _, suffix := range []string{"", "/history/1", "/history/2"} {
+		expect(t, f.call("GET", path+suffix, f.admin, "", nil), http.StatusOK)
+	}
+	// The other source has a real third revision in all three witness
+	// catalogs. None of it makes this source's next revision retained.
+	expect(t, f.call("GET", path+"/history/3", f.admin, "", nil), http.StatusNotFound)
+	expect(t, f.call("GET", f.importPath()+"s/"+other.Source.Key+"/history/3", f.admin, "", nil), http.StatusOK)
+}
+
+func TestMapImportFirstCapturePreservesSuccessiveEditorialRevisions(t *testing.T) {
+	f := setup(t)
+	doc := importDocument()
+	f.applyImport(f.previewImport(doc), "initial-capture")
+	original := f.importRecord(1)
+	id := original.Mappings[0].EntryID
+	entry := doc.Entries[0].Entry
+	entry.Title = "First editorial update"
+	expect(t, f.replace(id, "first-edit", 1, entry), http.StatusOK)
+	entry.Title = "Second editorial update"
+	expect(t, f.replace(id, "second-edit", 2, entry), http.StatusOK)
+	retained := func() [][]string {
+		t.Helper()
+		rows, err := f.store.DB().QueryContext(t.Context(), `SELECT actor_id,state_json FROM project_map_entry_history
+ WHERE project_id=? AND entry_id=? ORDER BY revision`, f.project, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out [][]string
+		for rows.Next() {
+			var actor, raw string
+			if err := rows.Scan(&actor, &raw); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, []string{actor, raw})
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	before := retained()
+	if len(before) != 3 || before[2][0] == original.ActorID {
+		t.Fatal("fixture did not keep a distinct editorial author")
+	}
+	doc.Source.Snapshot = "new provenance for the third entry revision"
+	doc.Entries[0].ExpectedRevision, doc.Entries[0].Entry = 3, entry
+	preview := f.previewImport(doc)
+	if !preview.Ready || preview.Plan[0].Action != "unchanged" {
+		t.Fatal(preview)
+	}
+	receipt := f.applyImport(preview, "capture-editorial-revision")
+	approved := f.importRecord(2)
+	if receipt.Revision != 2 || receipt.Unchanged != 1 || approved.Mappings[0].EntryRevision != 3 ||
+		approved.ActorID == before[2][0] || !reflect.DeepEqual(before, retained()) {
+		t.Fatal("capture changed the genuine editor or retained history", receipt, approved)
+	}
+	doc.Source.Snapshot = "repeat captures remain usable"
+	if again := f.previewImport(doc); !again.Ready || again.Plan[0].Action != "unchanged" {
+		t.Fatal(again)
+	}
+	if err := f.validate(); err != nil {
+		t.Fatal("ordinary snapshot refused the same editorial capture", err)
+	}
+}
+
 func TestMapImportFirstCaptureStillBindsWriterAfterProvenanceOnlyApproval(t *testing.T) {
 	for _, manual := range []bool{false, true} {
 		t.Run(fmt.Sprintf("manual=%t", manual), func(t *testing.T) {

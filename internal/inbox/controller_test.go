@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -256,8 +257,8 @@ func TestControllerInboxMigrationPreservesRowsReceiptsAndSequence(t *testing.T) 
 				t.Fatal(err)
 			}
 			var version int
-			if err := store.DB().QueryRowContext(t.Context(), "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil || version != 7 {
-				t.Fatalf("successful migration did not reach schema v7: %d, %v", version, err)
+			if err := store.DB().QueryRowContext(t.Context(), "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil || version != inbox.NativeWorkerHandlingSchemaVersion {
+				t.Fatalf("successful migration did not reach current Inbox schema: %d, %v", version, err)
 			}
 		})
 	}
@@ -510,10 +511,10 @@ func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
 		t.Fatal("original v2 snapshot", err)
 	}
 	if err := inbox.EnsureSchema(t.Context(), store); err != nil {
-		t.Fatal("migrate v2 to v7", err)
+		t.Fatal("migrate v2 to current Inbox schema", err)
 	}
-	if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != "7" {
-		t.Fatal("missing v7 metadata", got)
+	if got := controllerRows(t, store.DB(), `SELECT value FROM metadata WHERE key='schema:inbox'`); len(got) != 1 || got[0][0] != strconv.Itoa(inbox.NativeWorkerHandlingSchemaVersion) {
+		t.Fatal("missing current Inbox metadata", got)
 	}
 	var id, parent, unused int
 	var plan string
@@ -546,6 +547,47 @@ func TestInboxSenderIndexMigrationAndSnapshot(t *testing.T) {
 		if err := inbox.EnsureSchema(t.Context(), store); !errors.As(err, &failure) || failure.Code != "schema_invalid" {
 			t.Fatalf("stamped startup after %q did not refuse the noncanonical sender index: %v", ddl, err)
 		}
+	}
+}
+
+func TestControllerNoticeRequiresItsManagedWriteBoundary(t *testing.T) {
+	f := setup(t)
+	scope := core.Scope{ProjectID: f.a, PrincipalID: "service-lifecycle-sync"}
+	assertRefused := func(ctx context.Context, tx *sql.Tx) {
+		t.Helper()
+		id, err := inbox.PublishControllerMessage(ctx, tx, scope, "requires-managed-write", f.recipient, "A Controller notice")
+		var failure *core.Error
+		if id != "" || !errors.As(err, &failure) || failure.Code != "validation_failed" {
+			t.Fatalf("unbound write was not refused: id=%q, err=%v", id, err)
+		}
+	}
+	tx, err := f.store.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	assertRefused(t.Context(), tx)
+	// Even an actual managed context is valid only for its own transaction.
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, managed *sql.Tx) error {
+		assertRefused(ctx, tx)
+		assertRefused(t.Context(), managed)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if rows := controllerRows(t, f.store.DB(), `SELECT id FROM inbox_messages WHERE origin_kind='controller'`); len(rows) != 0 {
+		t.Fatal("refused write retained a notice", rows)
+	}
+	var events int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM events WHERE project_id=? AND event_type='message.sent'`, f.a).Scan(&events); err != nil || events != 0 {
+		t.Fatalf("refused write retained an event: count=%d, err=%v", events, err)
+	}
+	id := controllerNotice(t, f, "requires-managed-write", f.recipient, "A Controller notice")
+	if id == "" {
+		t.Fatal("valid managed retry did not publish")
 	}
 }
 

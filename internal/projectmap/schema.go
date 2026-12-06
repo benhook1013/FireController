@@ -57,17 +57,31 @@ func ImportApprovalEntryRevisionIndexSchemaSQL() string {
 	return importApprovalEntryRevisionIndexDDL
 }
 
+const importLatestApprovalSourceRevisionIndexDDL = `CREATE INDEX project_map_latest_approval_source_revision ON project_map_import_approvals(project_id,source_key,source_revision)`
+
+// ImportLatestApprovalSourceRevisionIndexSchemaSQL is the derived v9
+// lookup that makes a surviving latest approval independent head evidence.
+func ImportLatestApprovalSourceRevisionIndexSchemaSQL() string {
+	return importLatestApprovalSourceRevisionIndexDDL
+}
+
 func ensureImportApprovalIndexes(ctx context.Context, c *sql.Conn) error {
-	ok, err := mapSchemaDefinitionMatches(ctx, c, "project_map_import_approval_history", "table", ImportApprovalHistorySchemaSQL())
-	if err != nil {
-		return core.NormalizeStorageError(err)
-	}
-	if !ok {
-		return core.Fail("schema_invalid", "The project-map approval history table is incompatible.", 500)
+	for _, table := range []struct{ name, ddl string }{
+		{"project_map_import_approval_history", ImportApprovalHistorySchemaSQL()},
+		{"project_map_import_approvals", ImportApprovalSchemaSQL()},
+	} {
+		ok, err := mapSchemaDefinitionMatches(ctx, c, table.name, "table", table.ddl)
+		if err != nil {
+			return core.NormalizeStorageError(err)
+		}
+		if !ok {
+			return core.Fail("schema_invalid", "A project-map approval table is incompatible.", 500)
+		}
 	}
 	for _, index := range []struct{ name, ddl string }{
 		{"project_map_approval_source_revision", importApprovalRevisionIndexDDL},
 		{"project_map_approval_entry_revision", importApprovalEntryRevisionIndexDDL},
+		{"project_map_latest_approval_source_revision", importLatestApprovalSourceRevisionIndexDDL},
 	} {
 		if _, err := c.ExecContext(ctx, strings.Replace(index.ddl, "CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)); err != nil {
 			return core.NormalizeStorageError(err)
@@ -77,7 +91,7 @@ func ensureImportApprovalIndexes(ctx context.Context, c *sql.Conn) error {
 			return core.NormalizeStorageError(err)
 		}
 		if !ok {
-			return core.Fail("schema_invalid", "A project-map approval history index is incompatible.", 500)
+			return core.Fail("schema_invalid", "A project-map approval index is incompatible.", 500)
 		}
 	}
 	return nil
@@ -169,7 +183,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 			if !ok {
 				return core.Fail("schema_invalid", "The required project-map import proof table is missing or incompatible.", 500)
 			}
-			// Both derived indexes may be absent from authenticated older
+			// The derived indexes may be absent from authenticated older
 			// v9 backups. Startup never rewrites approval/receipt bytes.
 			return ensureImportApprovalIndexes(ctx, c)
 		}
@@ -206,6 +220,9 @@ func mapSchemaDefinitionMatches(ctx context.Context, q mapSchemaReader, name, ki
 	table := "project_map_entries"
 	if kind == "index" && (name == "project_map_approval_source_revision" || name == "project_map_approval_entry_revision") {
 		table = "project_map_import_approval_history"
+	}
+	if kind == "index" && name == "project_map_latest_approval_source_revision" {
+		table = "project_map_import_approvals"
 	}
 	if kind == "table" {
 		table = name

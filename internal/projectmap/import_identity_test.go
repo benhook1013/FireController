@@ -231,12 +231,15 @@ func TestMapImportApprovalMigrationRefusesHistoryGap(t *testing.T) {
 	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP INDEX project_map_entries_editorial_order; CREATE INDEX project_map_entries_editorial_order ON project_map_entries(project_id,archived,COALESCE(json_extract(state_json,'$.position'),0),id); UPDATE metadata SET value='4' WHERE key='schema:project_map'; DELETE FROM project_map_import_history WHERE revision=2`); err != nil {
 		t.Fatal(err)
 	}
-	before := f.importState()
+	before, schemaBefore := f.importState(), f.importSchemaState(t)
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err == nil {
 		t.Fatal("gapped v4 source history unexpectedly migrated")
 	}
 	if !reflect.DeepEqual(before, f.importState()) {
-		t.Fatal("migration refusal changed predecessor schema or data")
+		t.Fatal("migration refusal changed predecessor data")
+	}
+	if !reflect.DeepEqual(schemaBefore, f.importSchemaState(t)) {
+		t.Fatal("migration refusal changed predecessor schema")
 	}
 }
 

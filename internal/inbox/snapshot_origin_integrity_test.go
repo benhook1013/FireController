@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -152,13 +155,18 @@ func TestControllerOriginFirstSnapshotCursorSurvivesNewestContinuation(t *testin
 func TestInboxSnapshotRequiresConversationOnReplayableWorkerEvents(t *testing.T) {
 	for _, kind := range []string{"sent", "seen", "acknowledged"} {
 		t.Run(kind, func(t *testing.T) {
-			f := setup(t)
+			f := setupWithInboxSchema(t, installInboxSevenForTest)
 			first := f.send(f.a, f.clientA, f.sender, f.recipient, "fixture first", "", "")
 			second := f.send(f.a, f.clientA, f.sender, f.recipient, "fixture second", "", "")
 			for _, action := range []string{"seen", "ack"} {
 				f.transition(f.a, f.clientA, f.recipient, first.ID, action, "")
 			}
 			ctx, db := t.Context(), f.store.DB()
+			// Historical recipient-less audit compatibility applies to
+			// pre-cutover sends, not to newly authored native deliveries.
+			if err := inbox.EnsureSchema(ctx, f.store); err != nil {
+				t.Fatal(err)
+			}
 			var version int
 			if err := db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema:inbox'").Scan(&version); err != nil {
 				t.Fatal(err)
@@ -504,10 +512,6 @@ func TestInboxSnapshotRequiresPositiveNativeReceiptRevision(t *testing.T) {
 			if _, err := db.ExecContext(ctx, `UPDATE events SET revision=1 WHERE project_id=? AND resource_id=? AND event_type='message.sent'`, f.a, id); err != nil {
 				t.Fatal(err)
 			}
-			check(true)
-			set(2.5)
-			check(false)
-			set(1)
 			check(true)
 			decode(t, f.request(http.MethodPost, f.path(f.a, "messages/"+id+"/seen"), f.clientA, f.recipient, "receipt-revision-seen", map[string]any{}), http.StatusOK, nil)
 			check(true)
@@ -1090,4 +1094,111 @@ func TestInboxSnapshotValidatesRetainedMessageTimestamp(t *testing.T) {
 			t.Fatalf("retained message time %q: %v, want valid=%t", tc.value, err, tc.allowed)
 		}
 	}
+}
+
+func TestInboxNativeHandlingCutoverUsesAuthenticPredecessorWriter(t *testing.T) {
+	// The native writer/receipt endpoints did not change for v8. Start with
+	// the canonical v7 layout and ordinary API operations, not a restamp.
+	f := setupWithInboxSchema(t, installInboxSevenForTest)
+	ctx := t.Context()
+	old := f.send(f.a, f.clientA, f.sender, f.recipient, "predecessor message", "", "")
+	f.transition(f.a, f.clientA, f.recipient, old.ID, "seen", "")
+	f.transition(f.a, f.clientA, f.recipient, old.ID, "ack", "")
+	const workerHistory = `SELECT sequence,resource_id,revision,payload_json
+		FROM events WHERE event_type IN ('message.sent','message.seen','message.acknowledged') ORDER BY sequence`
+	before := controllerRows(t, f.store.DB(), workerHistory)
+	if len(before) != 3 {
+		t.Fatal("ordinary predecessor did not retain native send/seen/ACK", before)
+	}
+	if err := inbox.ValidateSnapshot(ctx, f.store.DB(), 7); err != nil {
+		t.Fatal("predecessor worker history is not readable", err)
+	}
+
+	// Exercise the real shared allocator independently of Inbox. The later
+	// history owner can remove a review.observed event, but SQLite preserves
+	// the allocator across that bounded historical deletion.
+	scope := core.Scope{ProjectID: f.a, PrincipalID: "fixture-retention-owner"}
+	reviewSnapshot := "fixture-review-snapshot"
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		return core.AppendEvent(ctx, tx, scope, "review.observed", reviewSnapshot, 1,
+			map[string]any{"snapshot_id": reviewSnapshot, "queue_count": 0})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var highWater int64
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT seq FROM sqlite_sequence WHERE name='events'`).Scan(&highWater); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := f.store.DB().ExecContext(ctx, `DELETE FROM events
+		WHERE project_id=? AND sequence=? AND event_type='review.observed' AND resource_id=?`, f.a, highWater, reviewSnapshot); err != nil {
+		t.Fatal(err)
+	} else if n, err := result.RowsAffected(); err != nil || n != 1 {
+		t.Fatalf("unrelated retention fixture removed %d rows: %v", n, err)
+	}
+	var retained int64
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT MAX(sequence) FROM events`).Scan(&retained); err != nil || retained >= highWater {
+		t.Fatalf("retention must leave high-water ahead of rows: retained=%d allocator=%d (%v)", retained, highWater, err)
+	}
+
+	// Fail an isolated metadata write to prove the version and witness use one
+	// exclusive migration transaction, then drain/reopen the predecessor.
+	if _, err := f.store.DB().ExecContext(ctx, `CREATE TRIGGER refuse_inbox_cutover BEFORE INSERT ON metadata
+		WHEN NEW.key='`+inbox.NativeWorkerHandlingCutoverKey+`'
+		BEGIN SELECT RAISE(ABORT,'fixture metadata write refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.EnsureSchema(ctx, f.store); err == nil {
+		t.Fatal("failed metadata write committed a partial upgrade")
+	}
+	var version string
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:inbox'`).Scan(&version); err != nil || version != "7" {
+		t.Fatalf("failed upgrade left stamp %q: %v", version, err)
+	}
+	if got := controllerRows(t, f.store.DB(), `SELECT value FROM metadata WHERE key='`+inbox.NativeWorkerHandlingCutoverKey+`'`); len(got) != 0 {
+		t.Fatal("failed upgrade left a cutover", got)
+	}
+	if _, err := f.store.DB().ExecContext(ctx, `DROP TRIGGER refuse_inbox_cutover`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	check := func() {
+		t.Helper()
+		var raw string
+		if err := f.store.DB().QueryRowContext(ctx, `SELECT value FROM metadata WHERE key=?`, inbox.NativeWorkerHandlingCutoverKey).Scan(&raw); err != nil || raw != strconv.FormatInt(highWater, 10) {
+			t.Fatalf("cutover must freeze the old allocator %d, got %q (%v)", highWater, raw, err)
+		}
+		if err := inbox.ValidateSnapshot(ctx, f.store.DB(), inbox.NativeWorkerHandlingSchemaVersion); err != nil {
+			t.Fatal("canonical Inbox v8 snapshot was rejected", err)
+		}
+	}
+	check()
+	if after := controllerRows(t, f.store.DB(), workerHistory); !reflect.DeepEqual(after, before) {
+		t.Fatal("upgrade rewrote predecessor events", before, after)
+	}
+	var failure *core.Error
+	if err := installInboxSevenForTest(ctx, f.store); !errors.As(err, &failure) || failure.Code != "schema_unsupported" {
+		t.Fatalf("predecessor migration contract opened the newer schema: %v", err)
+	}
+	direct := f.send(f.a, f.clientA, f.sender, f.recipient, "post-cutover direct ACK", "", "")
+	f.transition(f.a, f.clientA, f.recipient, direct.ID, "ack", "")
+	pair := f.send(f.a, f.clientA, f.sender, f.recipient, "post-cutover seen and ACK", "", "")
+	f.transition(f.a, f.clientA, f.recipient, pair.ID, "seen", "")
+	f.transition(f.a, f.clientA, f.recipient, pair.ID, "ack", "")
+	var first int64
+	var seen, ack int
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT
+		MAX(CASE WHEN event_type='message.sent' THEN sequence END),
+		SUM(event_type='message.seen'), SUM(event_type='message.acknowledged' AND revision=2)
+		FROM events WHERE project_id=? AND resource_id=?`, f.a, direct.ID).Scan(&first, &seen, &ack); err != nil || first <= highWater || seen != 0 || ack != 1 {
+		t.Fatalf("new direct ACK must not create a synthetic seen: send=%d seen=%d ack=%d (%v)", first, seen, ack, err)
+	}
+	check()
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	check()
 }

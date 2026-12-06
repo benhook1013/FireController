@@ -102,6 +102,7 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 		return nil, normalize(err)
 	}
 	defer tx.Rollback()
+	changes.tx = tx
 	stage = "reauthorize_replay"
 	response, found, err := s.replay(ctx, tx, scope, m, fingerprint)
 	if deadlineErr := mutationDeadlineError(ctx, time.Now()); deadlineErr != nil {

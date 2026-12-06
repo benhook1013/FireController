@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"strings"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -180,6 +181,57 @@ func SchemaSQL(version int) []string {
 	return out
 }
 
+// NativeWorkerHandlingSchemaVersion introduces a durable event allocator
+// boundary. It does not rewrite old receipts/events or expose a wire field.
+const NativeWorkerHandlingSchemaVersion = 8
+
+const NativeWorkerHandlingCutoverKey = "inbox:native_worker_handling_through_sequence"
+
+func inboxCutoverInvalid() error {
+	return core.Fail("schema_invalid", "The Inbox native handling event boundary is unavailable.", 500)
+}
+
+// The events AUTOINCREMENT allocator can be ahead of retained rows after an
+// unrelated history prune. The two-row lookahead detects duplicate allocator
+// records; the positive INTEGER high-water must cover the retained maximum
+// without walking the events table.
+func inboxEventHighWater(ctx context.Context, q queryer) (int64, error) {
+	var allocators, highest, retained int64
+	if err := q.QueryRowContext(ctx, `SELECT count(*),
+	COALESCE(MAX(CASE WHEN typeof(seq)='integer' AND seq>0 THEN seq ELSE -1 END),0),
+	(SELECT COALESCE(MAX(sequence),0) FROM events)
+	FROM (SELECT seq FROM sqlite_sequence WHERE name='events' LIMIT 2)`).Scan(&allocators, &highest, &retained); err != nil {
+		return 0, err
+	}
+	if allocators > 1 || highest < 0 || retained < 0 || highest < retained {
+		return 0, inboxCutoverInvalid()
+	}
+	return highest, nil
+}
+
+func readNativeWorkerHandlingCutover(ctx context.Context, q queryer) (int64, error) {
+	var raw sql.NullString
+	if err := q.QueryRowContext(ctx, `SELECT CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB)) BETWEEN 1 AND 19
+		THEN value END FROM metadata WHERE key=?`, NativeWorkerHandlingCutoverKey).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, inboxCutoverInvalid()
+		}
+		return 0, err
+	}
+	boundary, err := strconv.ParseInt(raw.String, 10, 64)
+	if err != nil || !raw.Valid || boundary < 0 || strconv.FormatInt(boundary, 10) != raw.String {
+		return 0, inboxCutoverInvalid()
+	}
+	highWater, err := inboxEventHighWater(ctx, q)
+	if err != nil {
+		return 0, err
+	}
+	if boundary > highWater {
+		return 0, inboxCutoverInvalid()
+	}
+	return boundary, nil
+}
+
 func EnsureSchema(ctx context.Context, store *core.Store) error {
 	ddl := strings.Replace(SchemaSQL(2)[1], "CREATE TABLE IF NOT EXISTS inbox_messages", "CREATE TABLE inbox_messages_next", 1)
 	migration := []string{
@@ -207,13 +259,26 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		"DROP INDEX inbox_migration_next_reply_fk",
 	}
 	rebuilt := false
+	installHandlingCutover := false
 	return store.EnsureSchemaWithCompatibility(ctx, "inbox", [][]string{schemaOne, migration, {senderPageIndexSQL}, {
 		"ALTER TABLE inbox_messages ADD COLUMN " + outboxProjectionColumn,
 		"UPDATE inbox_messages AS m SET outbox_state=" + outboxExpectedFromReceipt,
 		outboxUnreadIndexSQL, outboxUnacknowledgedIndexSQL,
 		outboxInsertTriggerSQL, outboxUpdateTriggerSQL, outboxDeleteTriggerSQL,
-	}, {rootCountIndexSQL}, {recipientWorkerPageIndexSQL}, recipientFilterIndexSQL()}, func(ctx context.Context, conn *sql.Conn, version int) error {
+	}, {rootCountIndexSQL}, {recipientWorkerPageIndexSQL}, recipientFilterIndexSQL(), nil}, func(ctx context.Context, conn *sql.Conn, version int) error {
 		rebuilt = version < 2
+		installHandlingCutover = version < NativeWorkerHandlingSchemaVersion
+		if installHandlingCutover {
+			var premature bool
+			if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key=?)`, NativeWorkerHandlingCutoverKey).Scan(&premature); err != nil {
+				return err
+			}
+			if premature {
+				return inboxCutoverInvalid()
+			}
+		} else if _, err := readNativeWorkerHandlingCutover(ctx, conn); err != nil {
+			return err
+		}
 		if version >= 3 {
 			if err := validateSenderPageIndex(ctx, conn); err != nil {
 				return err
@@ -241,6 +306,18 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		}
 		return nil
 	}, func(ctx context.Context, conn *sql.Conn) error {
+		// This callback shares the exclusive transaction and the version stamp.
+		// Already-current startup validates the boundary but never advances it.
+		if installHandlingCutover {
+			highWater, err := inboxEventHighWater(ctx, conn)
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES(?,?)`,
+				NativeWorkerHandlingCutoverKey, strconv.FormatInt(highWater, 10)); err != nil {
+				return err
+			}
+		}
 		if !rebuilt {
 			return nil
 		}

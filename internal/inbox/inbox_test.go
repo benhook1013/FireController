@@ -36,8 +36,17 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
+	return setupWithInboxSchema(t, inbox.EnsureSchema)
+}
+
+func installInboxSevenForTest(ctx context.Context, store *core.Store) error {
+	return store.EnsureSchema(ctx, "inbox", nil, nil, nil, nil, nil, nil, inbox.SchemaSQL(7))
+}
+
+func setupWithInboxSchema(t *testing.T, initialize func(context.Context, *core.Store) error) *fixture {
+	t.Helper()
 	f := &fixture{t: t, directory: filepath.Join(t.TempDir(), "private-state"), clientA: "synthetic-project-alpha-client-token", clientB: "synthetic-project-beta-client-token", readonly: "synthetic-readonly-client-token"}
-	f.open()
+	f.openWithInboxSchema(initialize)
 	t.Cleanup(func() {
 		if f.store != nil {
 			_ = f.store.Close()
@@ -65,12 +74,17 @@ func setup(t *testing.T) *fixture {
 
 func (f *fixture) open() {
 	f.t.Helper()
+	f.openWithInboxSchema(inbox.EnsureSchema)
+}
+
+func (f *fixture) openWithInboxSchema(initialize func(context.Context, *core.Store) error) {
+	f.t.Helper()
 	var err error
 	f.store, err = core.Open(context.Background(), f.directory)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if err = inbox.EnsureSchema(context.Background(), f.store); err != nil {
+	if err = initialize(context.Background(), f.store); err != nil {
 		f.t.Fatal(err)
 	}
 	f.mux = server.New(f.store, server.WithRepositoryResolver(func(_ context.Context, repository string) (server.RepositoryIdentity, error) {

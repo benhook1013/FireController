@@ -194,7 +194,11 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		out := Page[ImportHistorySummary]{Items: make([]ImportHistorySummary, 0, limit)}
+		type retainedRow struct {
+			item        ImportHistorySummary
+			raw, digest string
+		}
+		retained := make([]retainedRow, 0, limit+1)
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			// A list cannot report a complete retained history when the current
 			// pointer and newest immutable revision disagree. Use one indexed
@@ -260,24 +264,14 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 				if err := rows.Scan(&item.Revision, &actor, &worker, &at, &raw, &digest); err != nil {
 					return err
 				}
-				if !actor.Valid || !worker.Valid || !at.Valid || !raw.Valid || !digest.Valid ||
-					digest.String != importSourceProof(raw.String, actor.String, worker.String, at.String) {
-					return unavailable()
-				}
-				record, err := decodeImportRecord(raw.String)
-				if err != nil || record.SourceKey != source || record.Revision != item.Revision ||
-					record.ActorID != actor.String || record.WorkerID != worker.String || record.CreatedAt != at.String {
+				if !actor.Valid || !worker.Valid || !at.Valid || !raw.Valid || !digest.Valid {
 					return unavailable()
 				}
 				item.ActorID, item.WorkerID, item.CreatedAt = actor.String, worker.String, at.String
 				if item.Revision < 1 || item.Revision != expected || !validID(item.ActorID) || !validID(item.WorkerID) || !validStamp(item.CreatedAt) {
 					return unavailable()
 				}
-				if len(out.Items) == limit {
-					out.HasMore = true
-					break
-				}
-				out.Items = append(out.Items, item)
+				retained = append(retained, retainedRow{item: item, raw: raw.String, digest: digest.String})
 				expected--
 			}
 			if err := rows.Err(); err != nil {
@@ -286,14 +280,46 @@ func importHistoryHTTP(store *core.Store) http.HandlerFunc {
 			// A terminal page must reach revision one, even if a
 			// missing suffix leaves no rows to scan. Work remains bounded
 			// by the indexed page and its single lookahead row.
-			if !out.HasMore && expected != 0 {
+			if len(retained) <= limit && expected != 0 {
 				return unavailable()
-			}
-			if out.HasMore {
-				out.Cursor = store.Cursor(scope, filter, strconv.FormatInt(out.Items[len(out.Items)-1].Revision, 10))
 			}
 			return nil
 		})
-		respond(w, out, err, 200)
+		if err != nil {
+			respond(w, Page[ImportHistorySummary]{}, err, 200)
+			return
+		}
+		// These owned strings were copied from one authorized snapshot.
+		// Verify every row, including the lookahead, without holding its
+		// SQLite read transaction through canonicalization and hashing.
+		out := Page[ImportHistorySummary]{Items: make([]ImportHistorySummary, 0, limit), HasMore: len(retained) > limit}
+		for i, row := range retained {
+			if r.Context().Err() != nil {
+				core.WriteError(w, unavailable())
+				return
+			}
+			item := row.item
+			if row.digest != importSourceProof(row.raw, item.ActorID, item.WorkerID, item.CreatedAt) {
+				core.WriteError(w, unavailable())
+				return
+			}
+			record, err := decodeImportRecord(row.raw)
+			if err != nil || record.SourceKey != source || record.Revision != item.Revision ||
+				record.ActorID != item.ActorID || record.WorkerID != item.WorkerID || record.CreatedAt != item.CreatedAt {
+				core.WriteError(w, unavailable())
+				return
+			}
+			if i < limit {
+				out.Items = append(out.Items, item)
+			}
+		}
+		if r.Context().Err() != nil {
+			core.WriteError(w, unavailable())
+			return
+		}
+		if out.HasMore {
+			out.Cursor = store.Cursor(scope, filter, strconv.FormatInt(out.Items[len(out.Items)-1].Revision, 10))
+		}
+		respond(w, out, nil, 200)
 	}
 }

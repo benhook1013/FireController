@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -939,7 +940,7 @@ func TestInventoryCurrentInboxMapAndResealedSchema(t *testing.T) {
 	}
 	bundle := restoreBundle(t, f)
 	if _, err := Inspect(ctx, bundle.Path); err != nil {
-		t.Fatal("canonical inbox7/map9 bundle rejected", err)
+		t.Fatal("canonical current Inbox/Map bundle rejected", err)
 	}
 	for _, mutation := range []struct{ name, ddl string }{
 		{"outbox-trigger", `DROP TRIGGER inbox_outbox_receipt_update`},
@@ -955,6 +956,92 @@ func TestInventoryCurrentInboxMapAndResealedSchema(t *testing.T) {
 				t.Fatal("resealed noncanonical schema accepted")
 			}
 		})
+	}
+}
+
+func TestInventoryInbox8PreservesNativeHandlingCutover(t *testing.T) {
+	f := newRestoreFixture(t)
+	ctx := t.Context()
+	prefix := "/api/v1/projects/" + f.project + "/messages"
+	direct := f.request(t, "POST", prefix, map[string]any{"recipient_worker_id": f.worker, "body": "Direct native acknowledgment"})["id"].(string)
+	seen := f.request(t, "POST", prefix, map[string]any{"recipient_worker_id": f.worker, "body": "Seen then acknowledged"})["id"].(string)
+	f.request(t, "POST", prefix+"/"+direct+"/ack", struct{}{})
+	f.request(t, "POST", prefix+"/"+seen+"/seen", struct{}{})
+	f.request(t, "POST", prefix+"/"+seen+"/ack", struct{}{})
+
+	read := func(db *sql.DB) (string, [][][]any) {
+		t.Helper()
+		var version int
+		var rawMarker string
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT value FROM metadata WHERE key='schema:inbox'), value FROM metadata WHERE key=?`,
+			inbox.NativeWorkerHandlingCutoverKey).Scan(&version, &rawMarker); err != nil || version != inbox.NativeWorkerHandlingSchemaVersion {
+			t.Fatal("missing current Inbox schema or cutover", version, err)
+		}
+		cutover, err := strconv.ParseInt(rawMarker, 10, 64)
+		if err != nil || cutover < 0 || rawMarker != strconv.FormatInt(cutover, 10) {
+			t.Fatal("ordinary writer retained a noncanonical cutover", err)
+		}
+		var events [][][]any
+		for _, tc := range []struct {
+			id   string
+			want [][]any
+		}{
+			{direct, [][]any{{"message.sent", int64(1)}, {"message.acknowledged", int64(2)}}},
+			{seen, [][]any{{"message.sent", int64(1)}, {"message.seen", int64(2)}, {"message.acknowledged", int64(3)}}},
+		} {
+			rows, err := db.QueryContext(ctx, `SELECT event_type,revision,sequence FROM events
+ WHERE project_id=? AND resource_id=? AND event_type IN ('message.sent','message.seen','message.acknowledged') ORDER BY sequence`, f.project, tc.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got [][]any
+			for rows.Next() {
+				var kind string
+				var revision, sequence int64
+				if err := rows.Scan(&kind, &revision, &sequence); err != nil {
+					rows.Close()
+					t.Fatal(err)
+				}
+				got = append(got, []any{kind, revision, sequence})
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatal("retained native transition count changed", got)
+			}
+			for i, row := range got {
+				if !reflect.DeepEqual(row[:2], tc.want[i]) || row[2].(int64) <= cutover {
+					t.Fatal("ordinary native event was not retained above cutover", got, cutover)
+				}
+			}
+			events = append(events, got)
+		}
+		return rawMarker, events
+	}
+	original, events := read(f.store.DB())
+	bundle := restoreBundle(t, f)
+	immutable := restoreTree(t, bundle.Path)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("ordinary Inbox8 bundle refused", err)
+	}
+	target := filepath.Join(t.TempDir(), "inactive")
+	result, err := Restore(ctx, bundle.Path, target)
+	if err != nil || result.State != "inactive" {
+		t.Fatal(result, err)
+	}
+	db, err := openSnapshot(ctx, filepath.Join(target, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if marker, retained := read(db); marker != original || !reflect.DeepEqual(retained, events) {
+		t.Fatal("inactive restore changed the original cutover or scoped event evidence")
+	}
+	if !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
+		t.Fatal("inspection or restore rewrote the Inbox8 bundle")
 	}
 }
 
@@ -1281,7 +1368,8 @@ func TestProjectMapBackupApprovalEntryRevisionIndexCompatibility(t *testing.T) {
 		{"current v9", "", "9", true},
 		{"pre-index v9", drop, "9", false},
 		{"v9 equivalent formatting", drop + strings.Replace(ddl, " ON ", "  \t ON   ", 1), "9", true},
-		{"canonical v8", drop + `DROP INDEX project_map_approval_source_revision;
+		{"canonical v8", drop + `DROP INDEX project_map_latest_approval_source_revision;
+			DROP INDEX project_map_approval_source_revision;
 			DROP TABLE project_map_import_source_proofs;
 			UPDATE metadata SET value='8' WHERE key='schema:project_map'`, "8", false},
 	} {
@@ -1327,6 +1415,40 @@ func TestProjectMapBackupApprovalEntryRevisionIndexCompatibility(t *testing.T) {
 			_, err := Inspect(ctx, bundle.Path)
 			backupCode(t, err, "backup_invalid")
 		})
+	}
+}
+
+func TestProjectMapBackupRetainsCanonicalLatestApprovalIndex(t *testing.T) {
+	ctx := t.Context()
+	f, _, _ := mapRestoreFixture(t)
+	noWrites := func(db *sql.DB) {
+		t.Helper()
+		var version int
+		var ddl string
+		err := db.QueryRowContext(ctx, `SELECT (SELECT CAST(value AS INTEGER) FROM metadata WHERE key='schema:project_map'),sql
+ FROM sqlite_schema WHERE name='project_map_latest_approval_source_revision' AND type='index' AND tbl_name='project_map_import_approvals'`).Scan(&version, &ddl)
+		if err != nil || version != 9 || !projectmap.SchemaDefinitionsMatch(ddl, projectmap.ImportLatestApprovalSourceRevisionIndexSchemaSQL()) {
+			t.Fatalf("canonical latest-approval index not retained at v9: %d, %v", version, err)
+		}
+	}
+	noWrites(f.store.DB())
+	bundle := restoreBundle(t, f)
+	before := restoreTree(t, bundle.Path)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "restored")
+	if _, err := Restore(ctx, bundle.Path, dest); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openSnapshot(ctx, filepath.Join(dest, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	noWrites(db)
+	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+		t.Fatal("inspection or restore rewrote the v9 bundle")
 	}
 }
 

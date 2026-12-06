@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -15,6 +16,16 @@ import (
 )
 
 const controllerAckReceiptMismatch = `e.event_type='message.acknowledged' AND (r.acknowledged IS NOT 1 OR e.revision NOT IN (2,3) OR e.revision<>r.revision)`
+
+const invalidInboxReceiptState = `typeof(r.revision)<>'integer' OR r.revision NOT BETWEEN 1 AND 3 OR (r.seen=0 AND r.revision<>1) OR (r.acknowledged=0 AND r.revision>2)`
+
+// Delivery of a replayable native send after the durable cutover proves
+// the initial unread state. Require only the events needed to reach today's
+// receipt; a direct ACK at revision two never enacted a separate seen event.
+const missingNativeWorkerHandling = `send_seq > ? AND (
+   (((r.revision=2 AND r.acknowledged=0) OR r.revision=3) AND seen_seq IS NULL)
+   OR (r.acknowledged=1 AND ack_seq IS NULL)
+)`
 
 func inboxDefinition(sql string) string {
 	sql = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
@@ -39,8 +50,16 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	invalid := func() error {
 		return core.Fail("storage_unavailable", "Stored inbox origins or conversation references are unavailable.", 500)
 	}
-	if version < 1 || version > 7 {
+	if version < 1 || version > NativeWorkerHandlingSchemaVersion {
 		return invalid()
+	}
+	legacyThrough := int64(math.MaxInt64)
+	if version >= NativeWorkerHandlingSchemaVersion {
+		var err error
+		legacyThrough, err = readNativeWorkerHandlingCutover(ctx, q)
+		if err != nil {
+			return invalid()
+		}
 	}
 	if version >= 2 {
 		var ddl string
@@ -96,7 +115,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	// A replayable native send proves an unread initial receipt. Prepared
 	// imports may retain seen revision-one receipts but do not mint sent events.
 	query := `SELECT EXISTS(SELECT 1 FROM inbox_conversations c LEFT JOIN inbox_messages r ON r.project_id=c.project_id AND r.id=c.root_message_id WHERE r.id IS NULL OR r.conversation_id<>c.id OR r.reply_to_message_id IS NOT NULL)
- OR EXISTS(SELECT 1 FROM inbox_recipient_state r WHERE typeof(r.revision)<>'integer' OR r.revision NOT BETWEEN 1 AND 3 OR (r.seen=0 AND r.revision<>1) OR (r.acknowledged=0 AND r.revision>2))
+ OR EXISTS(SELECT 1 FROM inbox_recipient_state r WHERE ` + invalidInboxReceiptState + `)
  OR EXISTS(SELECT 1 FROM inbox_messages m LEFT JOIN inbox_conversations c ON c.project_id=m.project_id AND c.id=m.conversation_id WHERE typeof(m.sequence)<>'integer' OR m.sequence<1 OR c.id IS NULL OR NOT EXISTS(SELECT 1 FROM inbox_recipient_state s WHERE s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id)
  OR EXISTS(SELECT 1 FROM inbox_recipient_state s WHERE s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id<>m.recipient_worker_id)
  OR (` + origin + `='worker' AND m.sender_worker_id IS NULL)
@@ -129,15 +148,20 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
   AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
   AND (r.revision<e.revision OR r.seen IS NOT 1 OR (e.event_type='message.seen' AND e.revision<>2)
    OR (e.event_type='message.acknowledged' AND (r.acknowledged IS NOT 1 OR e.revision NOT IN (2,3) OR e.revision<>r.revision))))
- OR EXISTS(SELECT 1 FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+ OR EXISTS(SELECT max(CASE WHEN e.event_type='message.sent' THEN e.sequence END) AS send_seq,
+  max(CASE WHEN e.event_type='message.seen' THEN e.sequence END) AS seen_seq,
+  max(CASE WHEN e.event_type='message.acknowledged' THEN e.sequence END) AS ack_seq
+  FROM events e JOIN inbox_messages m ON m.project_id=e.project_id AND m.id=e.resource_id
+  JOIN inbox_recipient_state r ON r.project_id=m.project_id AND r.message_id=m.id AND r.worker_id=m.recipient_worker_id
   WHERE e.event_type IN ('message.sent','message.seen','message.acknowledged') AND ` + origin + `='worker'
   AND json_extract(e.payload_json,'$.recipient_worker_id') IS NOT NULL
-  GROUP BY e.project_id,e.resource_id
-  HAVING max(CASE WHEN e.event_type='message.sent' THEN e.sequence END) >= min(CASE WHEN e.event_type<>'message.sent' THEN e.sequence END)
-      OR max(CASE WHEN e.event_type='message.seen' THEN e.sequence END) >= max(CASE WHEN e.event_type='message.acknowledged' THEN e.sequence END)
-      OR max(CASE WHEN e.event_type='message.seen' THEN e.revision END) >= max(CASE WHEN e.event_type='message.acknowledged' THEN e.revision END))`
+  GROUP BY e.project_id,e.resource_id,r.revision,r.acknowledged
+  HAVING send_seq >= min(CASE WHEN e.event_type<>'message.sent' THEN e.sequence END)
+      OR seen_seq >= ack_seq
+      OR max(CASE WHEN e.event_type='message.seen' THEN e.revision END) >= max(CASE WHEN e.event_type='message.acknowledged' THEN e.revision END)
+      OR (` + missingNativeWorkerHandling + `))`
 	var bad bool
-	if err := q.QueryRowContext(ctx, query).Scan(&bad); err != nil || bad {
+	if err := q.QueryRowContext(ctx, query, legacyThrough).Scan(&bad); err != nil || bad {
 		return invalid()
 	}
 	if err := validateRetainedMessages(ctx, q); err != nil {
@@ -201,6 +225,9 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 
 func validateRetainedMessages(ctx context.Context, q queryer) error {
 	rows, err := q.QueryContext(ctx, `SELECT CASE WHEN typeof(id)='text' AND length(CAST(id AS BLOB)) BETWEEN 1 AND 128 THEN id END,
+		CASE WHEN sender_worker_id IS NULL THEN NULL
+			WHEN typeof(sender_worker_id)='text' AND length(CAST(sender_worker_id AS BLOB)) BETWEEN 1 AND 256 THEN sender_worker_id
+			ELSE '' END,
 		CASE WHEN typeof(body)='text' AND length(CAST(body AS BLOB))<=? THEN body END,
 		CASE WHEN typeof(created_at)='text' AND length(CAST(created_at AS BLOB))<=64 THEN created_at END
 		FROM inbox_messages`, MaxBodyBytes)
@@ -209,14 +236,16 @@ func validateRetainedMessages(ctx context.Context, q queryer) error {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, body, createdAt sql.NullString
-		if err := rows.Scan(&id, &body, &createdAt); err != nil {
+		var id, sender, body, createdAt sql.NullString
+		if err := rows.Scan(&id, &sender, &body, &createdAt); err != nil {
 			return err
 		}
 		_, validTime := preparedMessageTime(createdAt.String)
 		// The browser needs readable IDs even for eventless imported rows,
-		// including the message referenced as a conversation root.
+		// including the message referenced as a conversation root. The stored
+		// worker sender uses the reader's older ID contract, not import grammar.
 		if !id.Valid || !browserInboxID.MatchString(id.String) ||
+			(sender.Valid && !validMessageOrigin("", sender.String)) ||
 			!body.Valid || !validStoredBody(body.String) || !createdAt.Valid || !validTime {
 			return strictjson.ErrSyntax
 		}

@@ -565,3 +565,65 @@ func TestFirstApprovalForEntryRevisionSeeksExactIndexPrefix(t *testing.T) {
 		t.Fatalf("first-capture lookup did not seek the exact entry revision: %s", plan)
 	}
 }
+
+// Exercise the boundary and independent evidence predicate without building a
+// damaged Project Map snapshot.
+func TestImportRevisionEvidenceUsesIndependentIndexedWitnesses(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := core.Open(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := jobs.EnsureSchema(t.Context(), store); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureSchema(t.Context(), store); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{importWitnessAfterSQL, importWitnessAtOrAfterSQL} {
+		rows, err := store.DB().QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+query, "project", "source", 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parts []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			parts = append(parts, detail)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := strings.Join(parts, "; ")
+		for _, want := range []string{
+			"SEARCH project_map_import_source_proofs",
+			"USING COVERING INDEX project_map_approval_source_revision (project_id=? AND source_key=? AND source_revision>?)",
+			"USING COVERING INDEX project_map_latest_approval_source_revision (project_id=? AND source_key=? AND source_revision>?)",
+		} {
+			if !strings.Contains(plan, want) {
+				t.Fatalf("missing scoped witness seek %q: %s", want, plan)
+			}
+		}
+		if strings.Contains(plan, "SCAN project_map_") {
+			t.Fatalf("witness lookup scans retained rows: %s", plan)
+		}
+	}
+	for _, evidence := range []importRevisionEvidence{{sourceProof: true}, {historicalApproval: true}, {latestApproval: true}} {
+		if !evidence.any() {
+			t.Fatalf("one independent witness was ignored: %+v", evidence)
+		}
+	}
+	if (importRevisionEvidence{}).any() {
+		t.Fatal("a source without a witness was treated as retained")
+	}
+}
