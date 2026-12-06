@@ -300,3 +300,42 @@ func TestInstanceHealthLifecycle(t *testing.T) {
 		}
 	}
 }
+
+// TestControllerFaultReachesOperatorsFromAnyProject: an agent in another
+// project reports a FireController fault without knowing who runs it. The
+// operator gets one notice that keeps the IDs; each reference is its own issue.
+func TestControllerFaultReachesOperatorsFromAnyProject(t *testing.T) {
+	f := setup(t)
+	if w := f.do(http.MethodPut, "/api/v1/projects/"+f.home+"/health/settings", f.admin, "", map[string]any{"operations_home_project_id": f.home, "operators": []string{f.operator}}); w.Code != http.StatusOK {
+		t.Fatal("settings", w.Code, w.Body.String())
+	}
+	reporter := "synthetic-other-writer-token"
+	f.grant(f.other, reporter, "read", "write")
+	worker := f.create("/api/v1/projects/"+f.other+"/workers", map[string]any{"name": "Overseer"})
+	report := "/api/v1/projects/" + f.other + "/workers/" + worker + "/health-issues/controller_fault"
+	operation, capture := "review_operation_"+strings.Repeat("ab", 16), strings.Repeat("7", 64)
+	before := len(pending(t, f.store, f.operator))
+	detail := "hosted_retained_recovery_unproven for " + operation + " capture " + capture + " token=ABCdefGHIjklMNOpqrSTUvwxYZ0123"
+	for i := 0; i < 2; i++ {
+		if w := f.do(http.MethodPut, report, reporter, worker, map[string]string{"state": "open", "detail": detail, "reference": operation}); w.Code != http.StatusOK {
+			t.Fatal("fault open", w.Code, w.Body.String())
+		}
+	}
+	notices := pending(t, f.store, f.operator)
+	if len(notices) != before+1 {
+		t.Fatal("expected one notice", len(notices)-before)
+	}
+	last := notices[len(notices)-1]
+	if !strings.Contains(last, "controller_fault:"+f.other+"/"+worker+"/"+operation) || !strings.Contains(last, capture) || strings.Contains(last, "ABCdefGHI") {
+		t.Fatal("notice lost the IDs or kept a secret", last)
+	}
+	if w := f.do(http.MethodPut, report, reporter, worker, map[string]string{"state": "open", "detail": "another", "reference": "review_attempt_" + strings.Repeat("cd", 16)}); w.Code != http.StatusOK || len(pending(t, f.store, f.operator)) != before+2 {
+		t.Fatal("a different reference must be its own issue", w.Code, w.Body.String())
+	}
+	if w := f.do(http.MethodPut, report, reporter, worker, map[string]string{"state": "open", "reference": "not an id"}); w.Code != http.StatusBadRequest {
+		t.Fatal("bad reference accepted", w.Code)
+	}
+	if w := f.do(http.MethodPut, "/api/v1/projects/"+f.other+"/workers/"+worker+"/health-issues/wake_failed", reporter, worker, map[string]string{"state": "open", "reference": operation}); w.Code != http.StatusBadRequest {
+		t.Fatal("reference accepted on a wake kind", w.Code)
+	}
+}

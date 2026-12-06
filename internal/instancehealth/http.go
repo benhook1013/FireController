@@ -65,11 +65,19 @@ func Register(mux apiroutes.Registrar, store *core.Store, monitor *Monitor) {
 }
 
 // ReportedKinds are the problems an outside reporter may open for a worker.
-var ReportedKinds = map[string]bool{"wake_failed": true, "wake_stuck": true}
+// controller_fault is how any project's agent tells the instance operators
+// that FireController itself misbehaved (a wrong result, a refused recovery
+// that should work, an internal error), without knowing who runs it.
+var ReportedKinds = map[string]bool{"wake_failed": true, "wake_stuck": true, "controller_fault": true}
+
+// referencePattern is one FireController entity ID; a controller_fault with a
+// reference is its own issue, so different faults are not merged.
+var referencePattern = regexp.MustCompile(`^[a-z]+(_[a-z]+)*_[0-9a-f]{32}$`)
 
 type reportRequest struct {
-	State  string `json:"state"`
-	Detail string `json:"detail"`
+	State     string `json:"state"`
+	Detail    string `json:"detail"`
+	Reference string `json:"reference,omitempty"`
 }
 
 // ReportResult is the reported issue, or only the outcome when nothing is open.
@@ -80,9 +88,18 @@ type ReportResult struct {
 
 var secretLike = regexp.MustCompile(`(?i)https?://\S+|[A-Za-z0-9_\-]{24,}`)
 
+// identifierLike are FireController IDs and lowercase commit or capture
+// digests, which a fault report needs and which are not credentials.
+var identifierLike = regexp.MustCompile(`^([a-z]+(_[a-z]+)*_[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})$`)
+
 // redact bounds reported text and drops URLs and token-like strings.
 func redact(value string) string {
-	return short(secretLike.ReplaceAllString(short(value, 600), "[redacted]"), 300)
+	return short(secretLike.ReplaceAllStringFunc(short(value, 600), func(match string) string {
+		if identifierLike.MatchString(match) {
+			return match
+		}
+		return "[redacted]"
+	}), 300)
 }
 
 // reportIssue lets a project write credential open or resolve one worker's
@@ -96,8 +113,8 @@ func reportIssue(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		if !ReportedKinds[kind] || !entityIDPattern.MatchString(worker) || !strings.HasPrefix(worker, "worker_") || body.State != "open" && body.State != "resolved" || len(body.Detail) > 2000 {
-			core.WriteError(w, core.Fail("validation_failed", "Report kind wake_failed or wake_stuck for a worker_ identity with state open or resolved and a short detail.", 400))
+		if !ReportedKinds[kind] || !entityIDPattern.MatchString(worker) || !strings.HasPrefix(worker, "worker_") || body.State != "open" && body.State != "resolved" || len(body.Detail) > 2000 || body.Reference != "" && (kind != "controller_fault" || !referencePattern.MatchString(body.Reference)) {
+			core.WriteError(w, core.Fail("validation_failed", "Report kind wake_failed, wake_stuck or controller_fault for a worker_ identity with state open or resolved and a short detail; only controller_fault takes a reference, one FireController ID.", 400))
 			return
 		}
 		key, err := core.IdempotencyKey(r, "idempotency_key_required")
@@ -116,9 +133,14 @@ func reportIssue(store *core.Store) http.HandlerFunc {
 			}
 			now := time.Now().UTC()
 			subject := scope.ProjectID + "/" + worker
+			if body.Reference != "" {
+				subject += "/" + body.Reference
+			}
 			if body.State == "open" {
 				detail := redact(body.Detail)
-				if detail == "" {
+				if detail == "" && kind == "controller_fault" {
+					detail = "Reported without detail."
+				} else if detail == "" {
 					detail = "Reported by the worker wake helper."
 				}
 				ops, err := readOperators(ctx, tx)

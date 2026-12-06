@@ -12,6 +12,9 @@ import (
 var healthIssueID = regexp.MustCompile(`^health_issue_[0-9a-f]{32}$`)
 var healthEntityID = regexp.MustCompile(`^(project|worker)_[0-9a-f]{32}$`)
 
+// healthReference is one FireController ID naming what a controller_fault is about.
+var healthReference = regexp.MustCompile(`^[a-z]+(_[a-z]+)*_[0-9a-f]{32}$`)
+
 // HealthIssue is one instance health issue as the service reports it.
 type HealthIssue struct {
 	ID             string `json:"id"`
@@ -170,17 +173,22 @@ type HealthReport struct {
 	Issue   *HealthIssue `json:"issue,omitempty"`
 }
 
-// ReportHealthIssue opens or resolves a worker's wake_failed or wake_stuck
-// issue. A repeated open only bumps the one open issue.
-func (c *Client) ReportHealthIssue(ctx context.Context, key, worker, kind, state, detail string) (HealthReport, error) {
+// ReportHealthIssue opens or resolves a worker's wake_failed, wake_stuck or
+// controller_fault issue. A repeated open only bumps the one open issue; a
+// controller_fault reference (one FireController ID) makes it its own issue.
+func (c *Client) ReportHealthIssue(ctx context.Context, key, worker, kind, state, detail, reference string) (HealthReport, error) {
 	if worker == "" {
 		worker = c.identity.WorkerID
 	}
-	if !validMutationKey(key) || !healthEntityID.MatchString(worker) || !strings.HasPrefix(worker, "worker_") || kind != "wake_failed" && kind != "wake_stuck" || state != "open" && state != "resolved" || len(detail) > 2000 {
+	if !validMutationKey(key) || !healthEntityID.MatchString(worker) || !strings.HasPrefix(worker, "worker_") || kind != "wake_failed" && kind != "wake_stuck" && kind != "controller_fault" || state != "open" && state != "resolved" || len(detail) > 2000 || reference != "" && (kind != "controller_fault" || !healthReference.MatchString(reference)) {
 		return HealthReport{}, mutationValidation()
 	}
+	body := map[string]string{"state": state, "detail": detail}
+	if reference != "" {
+		body["reference"] = reference
+	}
 	var result HealthReport
-	if err := c.mutate(ctx, http.MethodPut, c.projectPath("workers", worker, "health-issues", kind), key, map[string]string{"state": state, "detail": detail}, http.StatusOK, &result); err != nil {
+	if err := c.mutate(ctx, http.MethodPut, c.projectPath("workers", worker, "health-issues", kind), key, body, http.StatusOK, &result); err != nil {
 		return HealthReport{}, err
 	}
 	if result.Outcome != state && result.Outcome != "unchanged" || result.Issue != nil && result.Issue.Kind != kind {

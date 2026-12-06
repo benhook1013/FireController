@@ -19,10 +19,11 @@ import (
 //	health settings
 //	health settings-set --home PROJECT_ID [--operator WORKER_ID]... [--key KEY]
 //	health test-push [--key KEY]
-//	health report KIND --state open|resolved [--detail TEXT] [--worker WORKER_ID] [--key KEY]
+//	health report KIND --state open|resolved [--detail TEXT] [--reference ID] [--worker WORKER_ID] [--key KEY]
 type healthInvocation struct {
 	operation, id, note, key string
 	state, detail, worker    string
+	reference                string
 	all                      bool
 	limit                    int
 	settings                 client.ReplaceHealthSettingsRequest
@@ -47,7 +48,7 @@ func parseHealth(operation string, args []string) (*healthInvocation, bool) {
 		allowed["--key"] = true
 	case "report":
 		positions = 1
-		allowed["--state"], allowed["--detail"], allowed["--worker"], allowed["--key"] = true, true, true, true
+		allowed["--state"], allowed["--detail"], allowed["--worker"], allowed["--key"], allowed["--reference"] = true, true, true, true, true
 	default:
 		return nil, false
 	}
@@ -92,7 +93,7 @@ func parseHealth(operation string, args []string) (*healthInvocation, bool) {
 		in.id = positional[0]
 	}
 	in.note, in.key, in.settings.OperationsHomeProjectID = values["--note"], values["--key"], values["--home"]
-	in.state, in.detail, in.worker = values["--state"], values["--detail"], values["--worker"]
+	in.state, in.detail, in.worker, in.reference = values["--state"], values["--detail"], values["--worker"], values["--reference"]
 	if operation == "report" && in.state != "open" && in.state != "resolved" {
 		return nil, false
 	}
@@ -133,7 +134,7 @@ func executeHealth(ctx, parent context.Context, c *client.Client, in *healthInvo
 	case "test-push":
 		value, err = c.HealthTestPush(ctx, key)
 	case "report":
-		value, err = c.ReportHealthIssue(ctx, key, in.worker, in.id, in.state, in.detail)
+		value, err = c.ReportHealthIssue(ctx, key, in.worker, in.id, in.state, in.detail, in.reference)
 	}
 	if err != nil {
 		return reportClientError(stderr, err, parent)

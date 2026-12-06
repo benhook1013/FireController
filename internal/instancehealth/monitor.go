@@ -181,7 +181,7 @@ func (m *Monitor) Check(ctx context.Context) error {
 			return err
 		}
 		// Reported issues are not re-observed here; escalate them by age.
-		if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET severity='critical' WHERE state='open' AND severity='warning' AND kind IN ('wake_failed','wake_stuck') AND first_seen_at<=?`, stamp(now.Add(-reportEscalate))); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET severity='critical' WHERE state='open' AND severity='warning' AND kind IN ('wake_failed','wake_stuck','controller_fault') AND first_seen_at<=?`, stamp(now.Add(-reportEscalate))); err != nil {
 			return err
 		}
 		return pruneResolved(ctx, tx, now)

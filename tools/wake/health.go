@@ -66,7 +66,7 @@ func report(w *Worker, kind, state, detail string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	key := fmt.Sprintf("fc-wake-%s-%s-%d", kind, state, time.Now().UnixNano())
-	if _, err := c.ReportHealthIssue(ctx, key, "", kind, state, detail); err != nil {
+	if _, err := c.ReportHealthIssue(ctx, key, "", kind, state, detail, ""); err != nil {
 		log.Printf("worker %s: health report %s %s failed: %s", w.name(), kind, state, describe(err))
 	}
 }

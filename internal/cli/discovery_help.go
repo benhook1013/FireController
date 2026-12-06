@@ -236,7 +236,7 @@ func discoveryOperationHelp(operation string) (operationHelpResponse, bool) {
 		case "test-push":
 			args = "[--key KEY]"
 		case "report":
-			args = "wake_failed --state open [--detail TEXT] [--worker WORKER_ID] [--key KEY]"
+			args = "controller_fault --state open [--detail TEXT] [--reference ID] [--worker WORKER_ID] [--key KEY]"
 		}
 	case "history collect", "history collection", "history pages", "history export-page", "history resume", "history cancel":
 		out.Documentation = "docs/history-collection.md"

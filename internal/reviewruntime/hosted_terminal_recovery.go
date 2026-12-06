@@ -16,7 +16,7 @@ func HostedRetainedDecoder(captures *HostedCaptureStore) reviewexec.HostedRetain
 	return func(ctx context.Context, engine *reviewexec.Engine, project, attemptID, capabilityID, checksum string) (reviewexec.ReviewEvidenceInput, error) {
 		var input reviewexec.ReviewEvidenceInput
 		fail := func() (reviewexec.ReviewEvidenceInput, error) {
-			return input, core.Fail("hosted_retained_recovery_unproven", "The original retained source does not prove a complete attributed review.", 409)
+			return input, core.Fail("hosted_retained_recovery_unproven", "The original retained source does not prove a complete attributed review. If the provider shows a finished review, report health_issue_report kind controller_fault with this operation ID as reference.", 409)
 		}
 		bound, err := engine.ReadHostedRecovery(ctx, project, attemptID, capabilityID)
 		if err != nil {
