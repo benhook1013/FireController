@@ -77,6 +77,7 @@ type remoteMCP struct {
 	destination string
 	pool        *client.TransportPool
 	waits       chan struct{}
+	events      *eventDispatcher
 }
 
 // NewRemoteHandler exposes the same typed tool dispatch as stdio through an
@@ -94,7 +95,9 @@ func NewRemoteHandler(lifetime context.Context, store *core.Store, c RemoteConfi
 	remote := &remoteMCP{
 		store: store, destination: "http://" + address,
 		pool: client.NewTransportPool(), waits: make(chan struct{}, remoteWaits),
+		events: newEventDispatcher(lifetime, store),
 	}
+	remote.events.start()
 	// Remote catalogs always offer as_worker: hosted clients such as ChatGPT
 	// cache a connector's tool schemas, so a grant later widened to several
 	// workers must not depend on rediscovery. It is required only when the
@@ -170,7 +173,12 @@ func NewRemoteHandler(lifetime context.Context, store *core.Store, c RemoteConfi
 			core.WriteError(w, core.Fail("validation_failed", "Select a supported MCP protocol version.", http.StatusBadRequest))
 			return
 		}
-		if !readRemoteEnvelope(w, r, r.Header.Get("Mcp-Protocol-Version")) {
+		method, body, ok := readRemoteEnvelope(w, r, r.Header.Get("Mcp-Protocol-Version"))
+		if !ok {
+			return
+		}
+		if strings.HasPrefix(method, "events/") {
+			remote.events.serveEvents(w, ctx, method, body, token)
 			return
 		}
 		controller := http.NewResponseController(w)
@@ -189,6 +197,12 @@ func NewRemoteHandler(lifetime context.Context, store *core.Store, c RemoteConfi
 		}
 		r = r.Clone(context.WithValue(ctx, connectorRequestKey{}, request))
 		r.Header.Del("Authorization")
+		if method == "initialize" || method == "server/discover" {
+			capture := &capabilityWriter{header: http.Header{}}
+			streamable.ServeHTTP(privateRemoteResponse{capture}, r)
+			capture.finish(w)
+			return
+		}
 		streamable.ServeHTTP(privateRemoteResponse{w}, r)
 	})
 	return handler, remote.pool.Close, nil
@@ -212,42 +226,43 @@ func (w privateRemoteResponse) Flush() {
 	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }
 
-func readRemoteEnvelope(w http.ResponseWriter, r *http.Request, version string) bool {
+func readRemoteEnvelope(w http.ResponseWriter, r *http.Request, version string) (string, []byte, bool) {
 	limited := http.MaxBytesReader(w, r.Body, remoteBodyBytes)
 	body, err := io.ReadAll(limited)
 	_ = limited.Close()
 	var sizeError *http.MaxBytesError
 	if r.ContentLength > remoteBodyBytes || errors.As(err, &sizeError) {
 		core.WriteError(w, core.Fail("request_too_large", "The MCP request body exceeds its limit.", http.StatusRequestEntityTooLarge))
-		return false
+		return "", nil, false
 	}
 	trimmed := bytes.TrimSpace(body)
 	// Single request admission prevents a legacy batch from multiplying the
 	// work admitted by one HTTP slot.
 	if err != nil || len(trimmed) == 0 || trimmed[0] != '{' || strictjson.Validate(body) != nil {
 		core.WriteError(w, core.Fail("validation_failed", "Send one strict JSON-RPC object per POST.", http.StatusBadRequest))
-		return false
+		return "", nil, false
 	}
 	message, err := jsonrpc.DecodeMessage(body)
 	request, ok := message.(*jsonrpc.Request)
 	if err != nil || !ok {
 		core.WriteError(w, core.Fail("validation_failed", "Send one JSON-RPC request or notification per POST.", http.StatusBadRequest))
-		return false
+		return "", nil, false
 	}
 	switch request.Method {
-	case "server/discover", "initialize", "notifications/initialized", "notifications/cancelled", "ping", "tools/list", "tools/call":
+	case "server/discover", "initialize", "notifications/initialized", "notifications/cancelled", "ping", "tools/list", "tools/call",
+		"events/list", "events/subscribe", "events/unsubscribe":
 	default:
 		core.WriteError(w, core.Fail("method_not_allowed", "The requested MCP method is unavailable.", http.StatusBadRequest))
-		return false
+		return "", nil, false
 	}
 	// The SDK's header mismatch text includes the supplied values. Check its
 	// modern method and tool selectors here so the refusal stays generic.
 	if version == "2026-07-28" && !matchingMCPHeaders(r.Header, request) {
 		core.WriteError(w, core.Fail("validation_failed", "The MCP selectors must match the request.", http.StatusBadRequest))
-		return false
+		return "", nil, false
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
-	return true
+	return request.Method, body, true
 }
 
 func matchingMCPHeaders(headers http.Header, request *jsonrpc.Request) bool {

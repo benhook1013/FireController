@@ -1,6 +1,6 @@
 # Worker wake-ups
 
-**In short:** when one of your agents gets a new message, or one of its jobs becomes ready to start, FireController can wake that agent's chat so it picks the work up without you typing anything. It works with Codex chats, Claude Code sessions and claude.ai routines. To use it, run the [wake helper](../tools/wake/README.md) on the machine where the chats run, and have each chat claim its wake-ups once when it starts. The rest of this page is the detailed reference.
+**In short:** when one of your agents gets a new message, or one of its jobs becomes ready to start, FireController can wake that agent's chat so it picks the work up without you typing anything. It works with Codex chats, Claude Code sessions and claude.ai routines; a ChatGPT dot is woken by the server itself through [remote MCP events](remote-mcp.md#events). To use it, run the [wake helper](../tools/wake/README.md) on the machine where the chats run, and have each chat claim its wake-ups once when it starts. The rest of this page is the detailed reference.
 
 ## Implementation status
 

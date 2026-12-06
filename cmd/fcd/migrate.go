@@ -36,6 +36,7 @@ func ensureDaemonSchemas(ctx context.Context, store *core.Store) error {
 		reviews.MigrateQueueMembership, reviews.EnsureActiveQueueProjectionSchema,
 		reviewexec.SeedNotificationFollowers, reviewexec.BackfillInboxAttention, inbox.RetireTerminalPullNotices, backup.EnsureManagedSchema, historycollect.EnsureSchema, instancehealth.EnsureSchema,
 		func(ctx context.Context, store *core.Store) error { return store.EnsureOAuthSchema(ctx) },
+		func(ctx context.Context, store *core.Store) error { return store.EnsureConnectorEventsSchema(ctx) },
 	}
 	for _, step := range steps {
 		if err := step(ctx, store); err != nil {
