@@ -31,11 +31,17 @@ const (
 )
 
 func validateObservation(req *ObservationRequest) error {
+	return validateObservationWithRetainedTime(req, false)
+}
+
+// A trusted recovery may carry forward an already admitted observation time.
+// It still checks the timestamp's shape and every ordinary record invariant.
+func validateObservationWithRetainedTime(req *ObservationRequest, retainedTime bool) error {
 	if req.ExpectedRevision == nil || *req.ExpectedRevision < 0 || req.RepositoryID <= 0 || !validText(req.Source, 128, true) {
 		return validationError("Provide an expected revision, repository identity and bounded source label.")
 	}
 	observed, err := parseTimestamp(req.ObservedAt, true)
-	if err != nil || observed.After(time.Now().Add(5*time.Minute)) {
+	if err != nil || !retainedTime && observed.After(time.Now().Add(5*time.Minute)) {
 		return validationError("observed_at must be a valid RFC3339Nano timestamp no more than five minutes in the future.")
 	}
 	if req.Queue == nil {

@@ -163,7 +163,15 @@ func publishTransferSnapshot(ctx context.Context, tx *sql.Tx, scope core.Scope, 
 		for _, pull := range group.Pulls {
 			selected := plan.pulls[pull.Number]
 			for _, run := range pull.Runs {
-				if err := write.run(ctx, tx, group.Source, pull.Number, selected.runs[runOpaqueID(scope.ProjectID, group.Source, run.SourceRunID)], run); err != nil {
+				position := selected.runs[runOpaqueID(scope.ProjectID, group.Source, run.SourceRunID)]
+				if !importedHistory && group.Source == subagentSource && selected.body[13] == int64(1) {
+					var err error
+					position, err = orderLiveSubagentRun(ctx, write, tx, pull.Number, run, position)
+					if err != nil {
+						return Receipt{}, err
+					}
+				}
+				if err := write.run(ctx, tx, group.Source, pull.Number, position, run); err != nil {
 					return Receipt{}, err
 				}
 			}
@@ -225,7 +233,7 @@ func publishTransferSnapshot(ctx context.Context, tx *sql.Tx, scope core.Scope, 
 			if local.pending == nil {
 				local.pending = map[string]historyCurrentChange{}
 			}
-			if err := rebuildCurrentSummary(ctx, tx, &local, id, number, selected.position, selected.body, total); err != nil {
+			if err := rebuildCurrentSummary(ctx, tx, &local, id, number, selected.position, selected.body, total, !importedHistory); err != nil {
 				return Receipt{}, err
 			}
 			for key, change := range local.pending {

@@ -3,6 +3,7 @@ package backup
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -1374,5 +1375,121 @@ func TestHistoryInventoryWidePullMetadataSurvivesSignedRestore(t *testing.T) {
 	}
 	if !reflect.DeepEqual(archive, restoreTree(t, bundle.Path)) {
 		t.Fatal("restore changed the signed source bundle")
+	}
+}
+
+func TestReviewOperationalProofInventoryRoundTripAndRefusal(t *testing.T) {
+	f := historyInventoryAPIFixture(t)
+	ctx := t.Context()
+	scope := core.Scope{ProjectID: f.project, PrincipalID: f.principal, WorkerID: f.worker}
+	pull := reviews.PullInput{Number: 11, Title: "Operational proof fixture", State: "open", CIState: "unknown", Mergeability: "unknown"}
+	run := reviews.RunInput{SourceRunID: "operational-proof-run", Channel: "cli", HeadSHA: strings.Repeat("a", 40), Reviewer: "Synthetic reviewer", Scope: "Retained comparison", Outcome: "completed", Attributable: true, Complete: true, StartedAt: "2026-01-01T00:00:00Z", FinishedAt: "2026-01-01T00:01:00Z", Found: 1,
+		Findings: []reviews.Finding{{SourceFindingID: "operational-finding", Title: "Operational review", Severity: "low", Disposition: "unadjudicated"}}}
+	attempt := reviews.Attempt{SourceAttemptID: "operational-proof-attempt", Channel: "cli", HeadSHA: run.HeadSHA, State: "completed", StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, SourceRunID: run.SourceRunID}
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := reviews.PublishNative(ctx, tx, scope, reviews.NativePublication{Pull: pull, Run: &run, Attempt: &attempt})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var historicalRevision int64
+	for i, note := range []string{"Documented operational resolution", "Updated verification of operational resolution"} {
+		update := reviews.NativeFindingUpdate{SourceFindingID: "operational-finding", Disposition: "accepted", DecisionReason: "Operation verified", Actor: f.principal, DecidedAt: "2026-01-01T00:02:00Z",
+			OperationalProof: &reviews.OperationalProof{Note: note, Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(note))), ActorID: f.principal, RecordedAt: "2026-01-01T00:03:00Z"}}
+		if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			receipt, changed, err := reviews.UpdateNativeAdjudication(ctx, tx, scope, reviews.NativeAdjudication{SourceRunID: run.SourceRunID, Finalized: true,
+				FrozenCounts: &reviews.NativeCounts{Found: 1, Accepted: 1}, Findings: []reviews.NativeFindingUpdate{update}})
+			if err == nil && !changed {
+				t.Fatal("fixture did not retain a new proof version")
+			}
+			if i == 0 {
+				historicalRevision = receipt.Revision
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ValidateSource(ctx, f.dir); err != nil {
+		t.Fatal("valid non-code source proof refused", err)
+	}
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("valid non-code proof refused", err)
+	}
+	destination := filepath.Join(t.TempDir(), "valid")
+	if result, err := Restore(ctx, bundle.Path, destination); err != nil || result.State != "inactive" {
+		t.Fatal(result, err)
+	}
+	sqlite, err := openSnapshot(ctx, filepath.Join(destination, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const proofRows = `SELECT run_version_revision,operational_proof_json FROM review_finding_versions WHERE source_finding_id='operational-finding' ORDER BY run_version_revision`
+	want, got := restoreRows(t, f.store.DB(), proofRows), restoreRows(t, sqlite, proofRows)
+	sqlite.Close()
+	if len(want) != 3 || !reflect.DeepEqual(got, want) {
+		t.Fatal("restore failed to preserve native proof versions and canonical absence")
+	}
+	const alterHistory = `UPDATE review_finding_versions SET operational_proof_json=? WHERE source_finding_id='operational-finding' AND run_version_revision=?`
+	for _, bad := range []struct{ name, body string }{{"noncanonical absence", " null "}, {"wrong field type", `{"digest":false}`}} {
+		t.Run(bad.name, func(t *testing.T) {
+			candidate := restoreBundle(t, f)
+			mutateBundleSQL(t, candidate.Path, alterHistory, bad.body, historicalRevision)
+			immutable := restoreTree(t, candidate.Path)
+			_, err := Inspect(ctx, candidate.Path)
+			backupCode(t, err, "backup_invalid")
+			refused := filepath.Join(t.TempDir(), "refused")
+			_, err = Restore(ctx, candidate.Path, refused)
+			backupCode(t, err, "backup_invalid")
+			if _, err := os.Lstat(refused); !os.IsNotExist(err) {
+				t.Fatal("refused restore created a destination", err)
+			}
+			if !reflect.DeepEqual(immutable, restoreTree(t, candidate.Path)) {
+				t.Fatal("validation rewrote the bundle")
+			}
+		})
+	}
+	if _, err := f.store.DB().Exec(alterHistory, `{"digest":false}`, historicalRevision); err != nil {
+		t.Fatal(err)
+	}
+	backupCode(t, ValidateSource(ctx, f.dir), "backup_invalid")
+	_, err = Create(ctx, f.store, f.dir, filepath.Join(t.TempDir(), "invalid-source"))
+	backupCode(t, err, "backup_invalid")
+}
+
+func TestReviewOperationalProofInventoryPreservesV12(t *testing.T) {
+	f := historyInventoryRunOrderFixture(t)
+	reconstructReviewVersionElevenForFixture(t, f.store)
+	for _, statement := range []string{
+		`ALTER TABLE review_pull_versions ADD COLUMN delivery_selected INTEGER NOT NULL DEFAULT 1 CHECK (delivery_selected IN (0,1))`,
+		`DROP VIEW review_pulls`, reviews.HistoryReadViewSQLV12()["review_pulls"],
+		`DROP VIEW review_runs`, reviews.HistoryReadViewSQLV12()["review_runs"],
+		`UPDATE metadata SET value='12' WHERE key='schema:reviews'`,
+	} {
+		if _, err := f.store.DB().Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := t.Context()
+	if err := ValidateSource(ctx, f.dir); err != nil {
+		t.Fatal(err)
+	}
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(t.TempDir(), "v12")
+	if result, err := Restore(ctx, bundle.Path, destination); err != nil || result.State != "inactive" {
+		t.Fatal(result, err)
+	}
+	db, err := openSnapshot(ctx, filepath.Join(destination, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version, columns int
+	if err := db.QueryRow(`SELECT (SELECT value FROM metadata WHERE key='schema:reviews'), (SELECT count(*) FROM pragma_table_info('review_finding_versions') WHERE name='operational_proof_json')`).Scan(&version, &columns); err != nil || version != 12 || columns != 0 {
+		t.Fatal("older schema was not preserved", version, columns, err)
 	}
 }

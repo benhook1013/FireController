@@ -575,7 +575,15 @@ func TestActiveQueueProjectionV1UpgradeRetainsExactLinks(t *testing.T) {
 	f := newAPIFixture(t)
 	p := samplePull(1, "one")
 	p.State = "open"
-	f.observe(t, reviewRequest(0, []PullInput{p}), "projection-v1-authority")
+	q := samplePull(2, "two")
+	q.State = "open"
+	f.observe(t, reviewRequest(0, []PullInput{p, q}), "projection-v1-authority")
+	base := importBase(f) + "/queue/active"
+	first := f.call("GET", base+"?limit=1", f.readToken, "", nil)
+	var before ActiveQueueResponse
+	if first.Code != 200 || json.Unmarshal(first.Body.Bytes(), &before) != nil || before.Cursor == "" || len(before.Items) != 1 || before.Items[0].Number != 1 {
+		t.Fatalf("old-layout page: %d %s", first.Code, first.Body)
+	}
 	ctx := t.Context()
 	if err := f.store.EnsureSchema(ctx, ActiveQueueProjectionDomain, activeQueueProjectionDDL); err != nil {
 		t.Fatal(err)
@@ -584,7 +592,7 @@ func TestActiveQueueProjectionV1UpgradeRetainsExactLinks(t *testing.T) {
 	if err := f.store.DB().QueryRow(`SELECT snapshot_id FROM review_workspace WHERE project_id=?`, f.project).Scan(&snapshot); err != nil {
 		t.Fatal(err)
 	}
-	wire, err := json.Marshal([]activeQueuePair{{Position: 0, Number: 1}})
+	wire, err := json.Marshal([]activeQueuePair{{Position: 0, Number: 1}, {Position: 1, Number: 2}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,8 +602,8 @@ func TestActiveQueueProjectionV1UpgradeRetainsExactLinks(t *testing.T) {
 		query string
 		args  []any
 	}{
-		{`INSERT INTO review_active_queue_versions(project_id,id,member_count) VALUES(?,?,1)`, []any{f.project, version}},
-		{`INSERT INTO review_active_queue_positions VALUES(?,?,0,1)`, []any{f.project, version}},
+		{`INSERT INTO review_active_queue_versions(project_id,id,member_count) VALUES(?,?,2)`, []any{f.project, version}},
+		{`INSERT INTO review_active_queue_positions VALUES(?,?,0,1),(?,?,1,2)`, []any{f.project, version, f.project, version}},
 		{`INSERT INTO review_active_queue_snapshots VALUES(?,?,?)`, []any{f.project, snapshot, version}},
 	} {
 		if _, err := f.store.DB().Exec(row.query, row.args...); err != nil {
@@ -603,11 +611,40 @@ func TestActiveQueueProjectionV1UpgradeRetainsExactLinks(t *testing.T) {
 		}
 	}
 
-	if err := EnsureActiveQueueProjectionSchema(ctx, f.store); err != nil {
+	if _, err := f.store.DB().Exec(`CREATE INDEX unexpected_v1_projection_index ON review_active_queue_versions(member_count)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := EnsureActiveQueueProjectionSchema(ctx, f.store); err != nil {
+	if err := MigrateInstalledActiveQueueProjectionSchema(ctx, f.store); err == nil {
+		t.Fatal("accepted unexpected v1 projection schema object")
+	}
+	if _, err := f.store.DB().Exec(`DROP INDEX unexpected_v1_projection_index; UPDATE review_active_queue_versions SET member_count=3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateInstalledActiveQueueProjectionSchema(ctx, f.store); err == nil {
+		t.Fatal("accepted invalid retained v1 facts")
+	}
+	var stamp string
+	var columns int
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_active_queue_projection'`).Scan(&stamp); err != nil || stamp != "1" {
+		t.Fatal("failed upgrade altered predecessor stamp", stamp, err)
+	}
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM pragma_table_info('review_active_queue_snapshots') WHERE name='snapshot_revision'`).Scan(&columns); err != nil || columns != 0 {
+		t.Fatal("failed upgrade retained pending DDL", columns, err)
+	}
+	if _, err := f.store.DB().Exec(`UPDATE review_active_queue_versions SET member_count=2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateInstalledActiveQueueProjectionSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	if err := MigrateInstalledActiveQueueProjectionSchema(ctx, f.store); err != nil {
 		t.Fatal("v2 restart", err)
+	}
+	next := f.call("GET", base+"?limit=1&cursor="+url.QueryEscape(before.Cursor), f.readToken, "", nil)
+	var continuation ActiveQueueResponse
+	if next.Code != 200 || json.Unmarshal(next.Body.Bytes(), &continuation) != nil ||
+		continuation.SnapshotID != snapshot || len(continuation.Items) != 1 || continuation.Items[0].Number != 2 || continuation.HasMore {
+		t.Fatalf("valid old-snapshot signed continuation failed: %d %s", next.Code, next.Body)
 	}
 	var linked string
 	var revision int

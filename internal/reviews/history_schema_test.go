@@ -838,3 +838,43 @@ func TestReviewSizeWitnessV15UpgradeSpansHistoryBatchesAndRollsBack(t *testing.T
 		t.Fatal("v15 startup gate did not refuse or changed storage", err)
 	}
 }
+
+func TestReviewSizeWitnessV16UpgradeRefusesCorruptPredecessor(t *testing.T) {
+	f := newAPIFixtureWithSchema(t, func(ctx context.Context, store *core.Store) error {
+		migrations := append(reviewMigrationsThroughV15(), ReviewSizeCompletionSchemaSQL())
+		return store.EnsureSchemaWithCompatibility(ctx, "reviews", migrations, reconcileReviewSchemaLineage, ensureCurrentReviewIndexes)
+	})
+	p := nativePull(1)
+	p.State = "open"
+	f.observe(t, reviewRequest(0, []PullInput{p}), "size-v16-source")
+	if err := ValidateReviewSizeCompletion(t.Context(), f.store.DB()); err != nil {
+		t.Fatal("fixture must start with a canonical v16 witness", err)
+	}
+	if err := ReviewTopologyLayout(t.Context(), f.store.DB(), false); err != nil {
+		t.Fatal("fixture unexpectedly has topology", err)
+	}
+	historyPhysicalExec(t, f, `UPDATE review_size_completions SET completed_count=1 WHERE project_id=? AND pull_number=1`, f.project)
+	beforeFailure := historyMigrationDatabaseDigest(t, f)
+	var refused *core.Error
+	if err := EnsureSchema(t.Context(), f.store); !errors.As(err, &refused) || refused.Code != "storage_unavailable" {
+		t.Fatalf("accepted a corrupt v16 completion witness: %v", err)
+	}
+	if historyMigrationDatabaseDigest(t, f) != beforeFailure {
+		t.Fatal("refusal changed schema stamp, retained history or witness")
+	}
+	if err := ReviewTopologyLayout(t.Context(), f.store.DB(), false); err != nil {
+		t.Fatal("failed migration installed topology", err)
+	}
+	historyPhysicalExec(t, f, `UPDATE review_size_completions SET completed_count=0 WHERE project_id=? AND pull_number=1`, f.project)
+	if err := EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("valid v16 upgrade must still succeed", err)
+	}
+	var version string
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != fmt.Sprint(ReviewTopologySchemaVersion) {
+		t.Fatal("valid upgrade did not advance the stamp", version, err)
+	}
+	w, err := readReviewSizeCompletion(t.Context(), f.store.DB(), f.project, 1, 1)
+	if err != nil || w.start != 1 || w.count != 0 || w.end.Valid {
+		t.Fatal("valid upgrade rewrote the retained witness", w, err)
+	}
+}

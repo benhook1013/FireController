@@ -1160,7 +1160,11 @@ func ValidateSource(ctx context.Context, dataDir string) error {
 		return unavailable()
 	}
 	defer tx.Rollback()
-	if _, err = validateSchema(ctx, tx, false); err != nil {
+	versions, err := validateSchema(ctx, tx, false)
+	if err != nil {
+		return err
+	}
+	if err = validateReviewOperationalProofSnapshot(ctx, tx, versions["reviews"]); err != nil {
 		return err
 	}
 	var identity, key string
@@ -1169,6 +1173,22 @@ func ValidateSource(ctx context.Context, dataDir string) error {
 	}
 	return nil
 }
+
+// The operational proof column and its semantics were first installed in
+// reviews v13. Older canonical snapshots must not be queried for this column.
+func validateReviewOperationalProofSnapshot(ctx context.Context, db reviews.HistoryQuery, version int) error {
+	if version < 13 {
+		return nil
+	}
+	if err := reviews.ValidateOperationalProofHistory(ctx, db); err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return contextErr
+		}
+		return invalid()
+	}
+	return nil
+}
+
 func validateSnapshot(ctx context.Context, dataDir string, m Manifest) error {
 	return validateSnapshotContent(ctx, dataDir, m, false)
 }
@@ -1264,6 +1284,9 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			}
 			return invalid()
 		}
+	}
+	if err = validateReviewOperationalProofSnapshot(ctx, tx, versions["reviews"]); err != nil {
+		return err
 	}
 	if versions[reviews.ActiveQueueProjectionDomain] > 0 {
 		if err = reviews.ValidateActiveQueueProjectionImage(ctx, tx, false); err != nil {

@@ -136,7 +136,17 @@ func historyViewsDigest(t *testing.T, f *apiFixture) [32]byte {
 		tables = append(tables, spec.versions, spec.memberships, spec.current)
 	}
 	for _, table := range tables {
-		rows, err := f.store.DB().QueryContext(t.Context(), "SELECT * FROM "+table+" ORDER BY rowid")
+		order := "rowid"
+		// These WITHOUT ROWID tables have stable composite primary keys.
+		switch table {
+		case "review_active_queue_versions":
+			order = "project_id,id"
+		case "review_active_queue_positions":
+			order = "project_id,version_id,position"
+		case "review_active_queue_snapshots":
+			order = "project_id,snapshot_id"
+		}
+		rows, err := f.store.DB().QueryContext(t.Context(), "SELECT * FROM "+table+" ORDER BY "+order)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -473,6 +483,34 @@ func TestHistoryViewsDigestIncludesDerivedCompletion(t *testing.T) {
 	}
 	if before == historyViewsDigest(t, f) {
 		t.Fatal("digest did not detect a derived completion change")
+	}
+}
+
+func TestHistoryViewsDigestIncludesActiveQueueProjection(t *testing.T) {
+	f := historyViewsFixture(t)
+	if err := EnsureActiveQueueProjectionSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	empty := historyViewsDigest(t, f)
+	pull := samplePull(1, "Retained active pull")
+	pull.State = "open"
+	f.observe(t, reviewRequest(0, []PullInput{pull}), "history-digest-active-projection")
+	var count int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_active_queue_positions WHERE project_id=?`, f.project).Scan(&count); err != nil || count != 1 {
+		t.Fatal("active projection fixture not populated", count, err)
+	}
+	before := historyViewsDigest(t, f)
+	if before == empty {
+		t.Fatal("populated fixture has empty digest")
+	}
+	if unchanged := historyViewsDigest(t, f); unchanged != before {
+		t.Fatal("repeated read changed the digest")
+	}
+	if _, err := f.store.DB().Exec(`UPDATE review_active_queue_positions SET number=2 WHERE project_id=?`, f.project); err != nil {
+		t.Fatal(err)
+	}
+	if changed := historyViewsDigest(t, f); changed == before {
+		t.Fatal("digest did not detect an active projection row change")
 	}
 }
 

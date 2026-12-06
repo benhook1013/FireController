@@ -126,8 +126,11 @@ type AttemptSummary struct {
 }
 
 // AcceptedSeverity is a read-only breakdown of the authoritative accepted scalar.
-// Complete means the accepted severity buckets reconcile to the accepted scalar.
-// A partial review can have a complete breakdown of its recorded accepted findings.
+// Complete means the accepted severity buckets reconcile to the accepted scalar
+// and the complete finding inventory is retained. Native CLI runs with a partial
+// failed, cancelled, or rate-limited result are an exception when they have
+// recorded findings or were finalized: the breakdown covers retained accepted
+// findings only. Zero buckets with Complete false do not assert observed zeros.
 type AcceptedSeverity struct {
 	Critical int64 `json:"critical"`
 	Major    int64 `json:"major"`

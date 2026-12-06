@@ -51,7 +51,7 @@ func requireCLIInvalid(t *testing.T, capture []byte, exit int, expected CLIConte
 
 func TestCLIReviewExactCompletedEvidenceAndPlainFindings(t *testing.T) {
 	finding := cliFindingEvent()
-	finding["title"] = strings.Repeat("x", MaxFindingTitleBytes)
+	finding["title"] = strings.Repeat("x", 500)
 	capture := cliJSONLines(t,
 		map[string]any{"type": "heartbeat", "message": "PRIVATE_DIAGNOSTIC"}, cliContextEvent(),
 		map[string]any{"type": "progress", "status": "review_completed", "outcome": "completed"},
@@ -77,6 +77,34 @@ func TestCLIReviewExactCompletedEvidenceAndPlainFindings(t *testing.T) {
 	result, err = ParseCLIReview(cliJSONLines(t, cliContextEvent(), finding, complete), 0, syntheticCLIContext)
 	if err != nil || !result.Complete || len(result.ReviewedFiles) != 0 {
 		t.Fatal("reviewed file membership was inferred from findings")
+	}
+}
+
+func TestCLIReviewLiveAndArtifactTitleLimits(t *testing.T) {
+	for _, n := range []int{500, 501, 4096, 4097} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			finding := cliFindingEvent()
+			title := strings.Repeat("é", n/2) + strings.Repeat("x", n%2)
+			finding["title"] = title
+			capture := cliJSONLines(t, cliContextEvent(), finding, cliCompleteEvent(1))
+			assertParse := func(name string, result ParsedReview, err error, wantOK bool) {
+				t.Helper()
+				if !wantOK {
+					var failure *Error
+					if !errors.As(err, &failure) || failure.Code != "provider_invalid_response" || result.Complete || len(result.Findings) != 0 {
+						t.Errorf("%s accepted an over-limit %d-byte title or returned the wrong result: complete=%t count=%d err=%v", name, n, result.Complete, len(result.Findings), err)
+					}
+					return
+				}
+				if err != nil || !result.Complete || result.Outcome != "completed" || result.ReportedFindings != 1 || len(result.Findings) != 1 || result.Findings[0].Title != title {
+					t.Errorf("%s did not preserve a %d-byte title and exact completion: complete=%t count=%d err=%v", name, n, result.Complete, len(result.Findings), err)
+				}
+			}
+			live, liveErr := ParseCLIReview(capture, 0, syntheticCLIContext)
+			assertParse("live", live, liveErr, n <= 500)
+			artifact, artifactErr := ParseCLIReviewArtifact(capture, 0, syntheticCLIContext.BaseBranch)
+			assertParse("artifact", artifact, artifactErr, n <= 4096)
+		})
 	}
 }
 

@@ -41,14 +41,16 @@ const (
 	cliReviewedFilesMax = 10000
 )
 
-// ParseCLIReview parses bounded structured JSONL without running commands or
-// consulting configuration, the filesystem, credentials or provider state.
-
-// MaxFindingTitleBytes retains full provider titles under a bounded shared budget.
+// MaxFindingTitleBytes bounds provider titles retained from artifacts and
+// carried observations. The live parser uses the evidence ledger's lower limit.
 const MaxFindingTitleBytes = 4 << 10
 
+const cliLiveFindingTitleBytes = 500
+
+// ParseCLIReview parses bounded structured JSONL without running commands or
+// consulting configuration, the filesystem, credentials or provider state.
 func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedReview, error) {
-	return parseCLIReview(capture, exitCode, expected, true)
+	return parseCLIReview(capture, exitCode, expected, true, cliLiveFindingTitleBytes)
 }
 
 // ParseCLIReviewArtifact checks the retained artifact's structure and, for a
@@ -56,10 +58,10 @@ func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedRe
 // are diagnostic only. Unlike ParseCLIReview, it has no independent workspace
 // path; its reported working directory is shape-checked, not bound.
 func ParseCLIReviewArtifact(capture []byte, exitCode int, comparisonRef string) (ParsedReview, error) {
-	return parseCLIReview(capture, exitCode, CLIContext{BaseBranch: comparisonRef}, false)
+	return parseCLIReview(capture, exitCode, CLIContext{BaseBranch: comparisonRef}, false, MaxFindingTitleBytes)
 }
 
-func parseCLIReview(capture []byte, exitCode int, expected CLIContext, bindWorkspace bool) (ParsedReview, error) {
+func parseCLIReview(capture []byte, exitCode int, expected CLIContext, bindWorkspace bool, titleLimit int) (ParsedReview, error) {
 	result := ParsedReview{Outcome: "uncertain", Findings: []ParsedFinding{}, ReviewedFiles: []string{}}
 	if exitCode != 0 {
 		result.Outcome = "failed"
@@ -149,7 +151,7 @@ func parseCLIReview(capture []byte, exitCode int, expected CLIContext, bindWorks
 			if contexts == 0 {
 				findingsBeforeContext = true
 			}
-			if _, exists := fields["comment"]; !exists || !cliProse(text["title"], MaxFindingTitleBytes, true) || !cliProse(text["comment"], 16<<10, false) || !cliProse(text["severity"], cliLineMax, false) || !cliPortablePath(text["fileName"], true) || numbers["endLine"] != 0 && numbers["startLine"] > numbers["endLine"] {
+			if _, exists := fields["comment"]; !exists || !cliProse(text["title"], titleLimit, true) || !cliProse(text["comment"], 16<<10, false) || !cliProse(text["severity"], cliLineMax, false) || !cliPortablePath(text["fileName"], true) || numbers["endLine"] != 0 && numbers["startLine"] > numbers["endLine"] {
 				return invalid()
 			}
 			result.Findings = append(result.Findings, ParsedFinding{Title: text["title"], Detail: text["comment"], Severity: cliSeverity(text["severity"]), Path: text["fileName"], StartLine: numbers["startLine"], EndLine: numbers["endLine"]})

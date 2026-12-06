@@ -41,12 +41,44 @@ func activeQueueProjectionCanonical(ctx context.Context, q HistoryQuery) (bool, 
 // validates the final queue-membership representation. Install only together
 // with authenticated inventory and atomic history-floor pruning.
 func EnsureActiveQueueProjectionSchema(ctx context.Context, store *core.Store) error {
+	return ensureActiveQueueProjectionSchema(ctx, store, false)
+}
+
+var errActiveQueueProjectionAbsent = errors.New("active queue projection not installed")
+
+// MigrateInstalledActiveQueueProjectionSchema prepares already-enabled
+// projections before serving, without selecting the optional layout for a
+// workspace where it was never installed. Reject partial or invalid layouts.
+func MigrateInstalledActiveQueueProjectionSchema(ctx context.Context, store *core.Store) error {
+	err := ensureActiveQueueProjectionSchema(ctx, store, true)
+	if errors.Is(err, errActiveQueueProjectionAbsent) {
+		return nil
+	}
+	return err
+}
+
+func ensureActiveQueueProjectionSchema(ctx context.Context, store *core.Store, installedOnly bool) error {
 	var predecessor int
 	return store.EnsureSchemaWithCompatibility(ctx, ActiveQueueProjectionDomain,
 		[][]string{activeQueueProjectionDDL, activeQueueProjectionRevisionMigration()},
 		func(ctx context.Context, conn *sql.Conn, version int) error {
 			predecessor = version
-			return ValidateActiveQueueProjectionLayout(ctx, conn, version != 0)
+			if err := ValidateActiveQueueProjectionLayout(ctx, conn, version != 0); err != nil {
+				return err
+			}
+			if version == 1 {
+				// Validate projection-owned artifacts before running the update
+				// that backfills the new snapshot revision column.
+				if err := validateActiveQueueProjectionPredecessor(ctx, conn); err != nil {
+					return err
+				}
+			}
+			if installedOnly && version == 0 {
+				// Stop inside the exclusive compatibility transaction before
+				// writing any optional DDL or version metadata.
+				return errActiveQueueProjectionAbsent
+			}
+			return nil
 		}, func(ctx context.Context, conn *sql.Conn) error {
 			canonical, err := activeQueueProjectionCanonical(ctx, conn)
 			if err != nil {
@@ -59,6 +91,25 @@ func EnsureActiveQueueProjectionSchema(ctx context.Context, store *core.Store) e
 				return stageActiveQueueProjectionMode(ctx, conn, project, snapshot, canonical)
 			})
 		})
+}
+
+func validateActiveQueueProjectionPredecessor(ctx context.Context, q HistoryQuery) error {
+	var malformed bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM sqlite_schema
+ WHERE tbl_name IN ('review_active_queue_versions','review_active_queue_positions','review_active_queue_snapshots')
+   AND sql IS NOT NULL AND name NOT IN ('review_active_queue_versions','review_active_queue_positions',
+       'review_active_queue_snapshots','review_active_queue_snapshot_versions','review_active_queue_gc_versions')
+ ) OR EXISTS(SELECT 1 FROM pragma_foreign_key_check('review_active_queue_versions'))
+   OR EXISTS(SELECT 1 FROM pragma_foreign_key_check('review_active_queue_positions'))
+   OR EXISTS(SELECT 1 FROM pragma_foreign_key_check('review_active_queue_snapshots'))`).Scan(&malformed)
+	if err != nil {
+		return err
+	}
+	if malformed {
+		return historyInconsistent()
+	}
+	return nil
 }
 
 const projectionSnapshotRevisionColumn = "snapshot_revision INTEGER NOT NULL DEFAULT 0 CHECK(snapshot_revision>=0)"

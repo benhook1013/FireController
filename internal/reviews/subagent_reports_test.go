@@ -460,3 +460,75 @@ func TestSubagentRedundantFinalizePreservesReportRevision(t *testing.T) {
 		t.Fatalf("redundant finalize receipt did not replay: %d %s", replay.Code, replay.Body.String())
 	}
 }
+
+func TestSubagentRecordPreservesCompleteDeliveryWithIncompleteRun(t *testing.T) {
+	f, token, base := subagentFixture(t)
+	p := samplePull(7, "Complete Delivery PR")
+	p.HeadSHA = strings.Repeat("a", 40)
+	run := nativeRun("incomplete-delivery-run")
+	run.Complete = false
+	run.Finalized = false
+	p.Runs = []RunInput{run}
+	f.observe(t, reviewRequest(1, []PullInput{p}), "delivery-complete-with-incomplete-run")
+	var before, after PullResponse
+	nativeRead(t, f, "/pulls/7", &before)
+	if !before.Pull.Complete || len(before.Pull.RecentRuns) != 1 || before.Pull.RecentRuns[0].Complete {
+		t.Fatalf("fixture did not retain independent completeness facts: %+v", before.Pull)
+	}
+	subagentRecord(t, f, token, base, "preserve-delivery-completeness", subagentInput())
+	nativeRead(t, f, "/pulls/7", &after)
+	if !after.Pull.Complete || after.Pull.Title != p.Title || after.Pull.HeadSHA != p.HeadSHA || after.Pull.RunCount != 2 {
+		t.Fatalf("worker report changed Delivery PR facts: %+v", after.Pull)
+	}
+}
+
+func TestSubagentRecordMixedOrderUsesEventTimeAndPreservesPinnedHistory(t *testing.T) {
+	f, token, base := subagentFixture(t)
+	p := nativePull(7)
+	for i, id := range []string{"recent", "tied"} {
+		run := nativeRun(id)
+		run.FinishedAt = []string{"2026-01-01T02:05:00+01:00", "2026-01-01T01:02:00Z"}[i]
+		p.Runs = append(p.Runs, run)
+	}
+	req := reviewRequest(1, []PullInput{p})
+	f.observe(t, req, "subagent-mixed-delivery-seed")
+	old := subagentRecord(t, f, token, base, "existing-worker-tie", subagentInput())
+	var before, after, historical PullResponse
+	nativeRead(t, f, "/pulls/7", &before)
+	newReport := subagentRecord(t, f, token, base, "reported-later-not-newest", subagentInput())
+	deliveryRecent, deliveryTie := runOpaqueID(f.project, req.Source, "recent"), runOpaqueID(f.project, req.Source, "tied")
+	ids := func(rs []RunSummary) []string {
+		result := make([]string, 0, len(rs))
+		for _, run := range rs {
+			result = append(result, run.ID)
+		}
+		return result
+	}
+	nativeRead(t, f, "/pulls/7", &after)
+	var page RunsResponse
+	nativeRead(t, f, "/pulls/7/runs?limit=4", &page)
+	nativeRead(t, f, "/pulls/7?snapshot="+before.SnapshotID, &historical)
+	want := []string{deliveryRecent, deliveryTie, newReport.ID, old.ID}
+	if !reflect.DeepEqual(ids(page.Items), want) || !reflect.DeepEqual(ids(after.Pull.RecentRuns), want[:3]) {
+		t.Fatalf("mixed order ignored event times or stable ties: page=%v recent=%v want=%v", ids(page.Items), ids(after.Pull.RecentRuns), want)
+	}
+	if !reflect.DeepEqual(ids(historical.Pull.RecentRuns), []string{deliveryRecent, deliveryTie, old.ID}) {
+		t.Fatalf("pinned mixed ordering changed: %v", ids(historical.Pull.RecentRuns))
+	}
+	if err := ValidateCurrentRunOrder(t.Context(), f.store.DB()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSubagentPureHistoryRemainsAppendOrdered(t *testing.T) {
+	f, token, base := subagentFixture(t)
+	newer := subagentInput()
+	newer.StartedAt, newer.FinishedAt = "2026-02-01T01:00:00Z", "2026-02-01T01:02:00Z"
+	first := subagentRecord(t, f, token, base, "pure-newer-event-first", newer)
+	last := subagentRecord(t, f, token, base, "pure-older-event-last", subagentInput())
+	var page RunsResponse
+	nativeRead(t, f, "/pulls/7/runs?limit=2", &page)
+	if len(page.Items) != 2 || page.Items[0].ID != last.ID || page.Items[1].ID != first.ID {
+		t.Fatal("pure worker history should stay append-ordered", page.Items)
+	}
+}

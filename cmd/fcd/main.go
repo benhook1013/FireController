@@ -166,6 +166,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (exitCode
 		diagnosticError(stderr, err)
 		return 3
 	}
+	if err = reviews.MigrateInstalledActiveQueueProjectionSchema(ctx, store); err != nil {
+		diagnosticError(stderr, err)
+		return 3
+	}
 	if err = publicsite.EnsureSchema(ctx, store); err != nil {
 		diagnosticError(stderr, err)
 		return 3

@@ -109,7 +109,7 @@ func sourceMetadataContinuous(ctx context.Context, tx *sql.Tx, pin, current Sour
 		}
 		causal, err := newSourceMetadataCausal(state, head, baseRef, baseSHA, raw, selected)
 		if err != nil {
-			return false, err
+			return false, &SourceMetadataError{ProjectID: pin.project, PullNumber: pin.number, cause: err}
 		}
 		if count >= maxSourceMetadataIntervals || proven || start != expected || causal != pin.causal || (count == 0 && end.Valid && end.Int64 <= pin.revision) {
 			return false, nil

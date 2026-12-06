@@ -55,8 +55,9 @@ func publishNative(ctx context.Context, tx *sql.Tx, scope core.Scope, p NativePu
 	if revision == int64(^uint64(0)>>1) {
 		return Receipt{}, core.Fail("revision_exhausted", "The review workspace revision cannot advance further.", 409)
 	}
+	retainedTime := p.Run == nil && p.Attempt != nil && matchesRetainedHostedRecovery(ctx, scope.ProjectID, *p.Attempt)
 	observed := previousObserved
-	if observed == "" {
+	if observed == "" && !retainedTime {
 		observed = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	// The overall observation time stays conservative when only one PR is
@@ -79,7 +80,7 @@ func publishNative(ctx context.Context, tx *sql.Tx, scope core.Scope, p NativePu
 		pull.Attempts = []Attempt{a}
 	}
 	request := ObservationRequest{ExpectedRevision: &revision, RepositoryID: repositoryID, Source: nativeSource, ObservedAt: observed, Queue: []PullInput{pull}}
-	if err = validateObservation(&request); err != nil {
+	if err = validateObservationWithRetainedTime(&request, retainedTime); err != nil {
 		return Receipt{}, err
 	}
 	pull = request.Queue[0]
@@ -292,10 +293,10 @@ func rebuildNativeSummary(ctx context.Context, tx *sql.Tx, write *historySnapsho
 	if err != nil {
 		return err
 	}
-	return rebuildCurrentSummary(ctx, tx, write, snapshot, number, position, body, totals)
+	return rebuildCurrentSummary(ctx, tx, write, snapshot, number, position, body, totals, false)
 }
 
-func rebuildCurrentSummary(ctx context.Context, tx *sql.Tx, write *historySnapshotWrite, snapshot string, number int64, position int, body []any, totals summaryTotals) error {
+func rebuildCurrentSummary(ctx context.Context, tx *sql.Tx, write *historySnapshotWrite, snapshot string, number int64, position int, body []any, totals summaryTotals, preserveCompleteness bool) error {
 	if err := validateCurrentSummaryFront(ctx, write.historyRead(tx), write.project, number); err != nil {
 		return err
 	}
@@ -307,7 +308,7 @@ func rebuildCurrentSummary(ctx context.Context, tx *sql.Tx, write *historySnapsh
 	if err != nil {
 		return err
 	}
-	if totals.incomplete != 0 {
+	if totals.incomplete != 0 && !preserveCompleteness {
 		body[7] = int64(0)
 	}
 	body[8], body[9], body[10], body[11] = totals.runs, totals.attempts, mustJSON(runs), mustJSON(attempts)

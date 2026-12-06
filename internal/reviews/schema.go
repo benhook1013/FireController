@@ -16,7 +16,19 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	var priorVersion int
 	if err := store.EnsureSchemaWithCompatibility(ctx, "reviews", migrations, func(ctx context.Context, conn *sql.Conn, version int) error {
 		priorVersion = version
-		return reconcileReviewSchemaLineage(ctx, conn, version)
+		if err := reconcileReviewSchemaLineage(ctx, conn, version); err != nil {
+			return err
+		}
+		if version == ReviewSizeCompletionSchemaVersion {
+			// This predecessor already owns its retained witness. Prove it from
+			// canonical history before the topology migration changes the stamp;
+			// rebuilding malformed data here would conceal a damaged predecessor.
+			if err := ValidateHistoryReferences(ctx, conn); err != nil {
+				return err
+			}
+			return ValidateReviewSizeCompletion(ctx, conn)
+		}
+		return nil
 	}, func(ctx context.Context, conn *sql.Conn) error {
 		if err := ensureCurrentReviewIndexes(ctx, conn); err != nil {
 			return err

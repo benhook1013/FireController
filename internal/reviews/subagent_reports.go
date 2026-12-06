@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -485,4 +486,77 @@ type SubagentReport struct {
 	Revision   int64         `json:"revision"`
 	Run        RunSummary    `json:"run"`
 	Findings   []FindingView `json:"findings"`
+}
+
+// orderLiveSubagentRun follows Delivery's event-time ordering only when
+// there are current runs from both producers. Pure worker history appends.
+func orderLiveSubagentRun(ctx context.Context, write *historySnapshotWrite, tx *sql.Tx, number int64, incoming RunInput, appendAt int) (int, error) {
+	q := write.historyRead(tx)
+	var mixed bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1`+currentRecentRunFrom+` WHERE c.project_id=? AND c.pull_number=? AND v.source<>?)`, write.project, number, subagentSource).Scan(&mixed); err != nil || !mixed {
+		return appendAt, err
+	}
+	type placement struct {
+		id      string
+		version int64
+		order   int64
+		at      time.Time
+		worker  bool
+	}
+	rows, err := q.QueryContext(ctx, `SELECT m.version_revision,c.id,
+ CAST(substr(CAST(v.started_at AS BLOB),1,65) AS TEXT),CAST(substr(CAST(v.finished_at AS BLOB),1,65) AS TEXT),
+ v.source=?,CASE WHEN typeof(c.run_order)='integer' THEN c.run_order END`+currentRecentRunFrom+` WHERE c.project_id=? AND c.pull_number=? ORDER BY c.run_order DESC`, subagentSource, write.project, number)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	// New worker comes before previously retained workers with an identical
+	// instant; equal Delivery runs still precede workers.
+	placements := []placement{{at: deliveryRunTime(incoming.StartedAt, incoming.FinishedAt), worker: true}}
+	for rows.Next() {
+		var item placement
+		var started, finished string
+		if err := rows.Scan(&item.version, &item.id, &started, &finished, &item.worker, &item.order); err != nil {
+			return 0, err
+		}
+		if !subagentRunID.MatchString(item.id) || item.version < 1 || item.version >= write.revision || item.order < 0 ||
+			!validText(started, 64, false) || !validText(finished, 64, false) {
+			return 0, historyInconsistent()
+		}
+		item.at = deliveryRunTime(started, finished)
+		placements = append(placements, item)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	slices.SortStableFunc(placements, func(a, b placement) int {
+		if byTime := b.at.Compare(a.at); byTime != 0 {
+			return byTime
+		}
+		if a.worker != b.worker {
+			if a.worker {
+				return 1
+			}
+			return -1
+		}
+		return 0
+	})
+	position := appendAt
+	for i, item := range placements {
+		order := len(placements) - i - 1
+		if item.id == "" {
+			position = order
+			continue
+		}
+		if int64(order) == item.order {
+			continue
+		}
+		if err := write.membership(ctx, tx, historyRunRecord, []any{item.id}, item.version, []any{number, order}); err != nil {
+			return 0, err
+		}
+	}
+	return position, nil
 }

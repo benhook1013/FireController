@@ -50,9 +50,6 @@ func TestReviewManagementToolDescriptionsStateAuthority(t *testing.T) {
 			continue
 		}
 		authority := "Requires project management or instance administration"
-		if d.name == "review_queue_edit" {
-			authority = "Requires project write or instance administration"
-		}
 		if !strings.Contains(d.description, authority) || workerRequired && !strings.Contains(d.description, "valid project worker") {
 			t.Errorf("%s omits its required authority: %s", d.name, d.description)
 		}

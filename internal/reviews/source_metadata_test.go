@@ -3,6 +3,7 @@ package reviews
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -291,5 +292,50 @@ func TestSourceMetadataPinRefusesBelowCommittedHistoryFloor(t *testing.T) {
 	}
 	if r, err := sourcePublish(f, sourcePins(t, f, 1), stale); err != nil || r.ID == "" {
 		t.Fatal("fresh pin could not bind surviving interval", r, err)
+	}
+}
+
+func TestSourceMetadataScopesMalformedClosedDisplayInterval(t *testing.T) {
+	for _, defect := range []string{"closed display metadata", "shared floor"} {
+		t.Run(defect, func(t *testing.T) {
+			f := newAPIFixture(t)
+			p, peer := nativePull(1), nativePull(2)
+			p.State, peer.State = "open", "open"
+			f.observe(t, reviewRequest(0, []PullInput{p, peer}), "metadata-history-original")
+			pins := sourcePins(t, f, 1, 2)
+			p.Title = "Newer display title"
+			f.observe(t, reviewRequest(1, []PullInput{p, peer}), "metadata-history-new-title")
+			if defect == "closed display metadata" {
+				historyPhysicalExec(t, f, `UPDATE review_pull_versions SET metadata_json='{' WHERE project_id=? AND number=1 AND version_revision=1`, f.project)
+				if pin := sourcePins(t, f, 1)[1]; !pin.Present() || pin.start != 2 {
+					t.Fatal("only the closed interval should be malformed")
+				}
+			} else {
+				historyPhysicalExec(t, f, `INSERT INTO metadata(key,value) VALUES(?, '3')`, core.ReviewHistoryFloorPrefix+f.project)
+			}
+			before := historyTableCounts(t, f)
+			receipt, err := sourcePublish(f, pins, sourcePull(1, "Stale provider response"))
+			var scoped *SourceMetadataError
+			var public *core.Error
+			if !errors.As(err, &public) || public.Code != "storage_unavailable" || receipt.ID != "" {
+				t.Fatal("inconsistent source history must fail closed", receipt, err)
+			}
+			if defect == "shared floor" {
+				if errors.As(err, &scoped) {
+					t.Fatal("shared history must not be downgraded to one PR", err)
+				}
+			} else {
+				if !errors.As(err, &scoped) || scoped.ProjectID != f.project || scoped.PullNumber != 1 {
+					t.Fatal("closed display corruption needs exact PR isolation", err)
+				}
+				if !reflect.DeepEqual(before, historyTableCounts(t, f)) {
+					t.Fatal("refused publication changed history")
+				}
+				peerUpdate, err := sourcePublish(f, pins, sourcePull(2, "Fresh peer title"))
+				if err != nil || peerUpdate.ID == "" || metadataRead(t, f, 2, "").Pull.Title != "Fresh peer title" {
+					t.Fatal("healthy peer cannot publish independently", peerUpdate, err)
+				}
+			}
+		})
 	}
 }

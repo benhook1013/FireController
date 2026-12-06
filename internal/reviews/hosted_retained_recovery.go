@@ -36,7 +36,14 @@ func PublishRecoveredHostedAttempt(ctx context.Context, tx *sql.Tx, scope core.S
 	token := retainedHostedRecovery{scope.ProjectID, p.Attempt.SourceAttemptID, p.Attempt.SourceRunID}
 	return PublishNative(context.WithValue(ctx, retainedHostedRecoveryKey{}, token), tx, scope, p)
 }
-func allowsRetainedHostedRecovery(ctx context.Context, project, source, oldState, oldReason, oldRun string, attempt Attempt) bool {
+func matchesRetainedHostedRecovery(ctx context.Context, project string, attempt Attempt) bool {
 	token, ok := ctx.Value(retainedHostedRecoveryKey{}).(retainedHostedRecovery)
-	return ok && source == nativeSource && token.project == project && token.attempt == attempt.SourceAttemptID && token.evidence != "" && token.evidence == attempt.SourceRunID && oldState == "failed" && oldReason == "hosted_finished_incomplete" && oldRun == "" && attempt.Channel == "hosted" && attempt.State == "completed" && attempt.Reason == ""
+	return ok && token.project == project && token.attempt == attempt.SourceAttemptID &&
+		token.evidence != "" && token.evidence == attempt.SourceRunID &&
+		attempt.Channel == "hosted" && attempt.State == "completed" && attempt.Reason == ""
+}
+
+func allowsRetainedHostedRecovery(ctx context.Context, project, source, oldState, oldReason, oldRun string, attempt Attempt) bool {
+	return source == nativeSource && oldState == "failed" && oldReason == "hosted_finished_incomplete" && oldRun == "" &&
+		matchesRetainedHostedRecovery(ctx, project, attempt)
 }

@@ -588,6 +588,24 @@ func TestExternalHostedFinalizedRunAcceptedMixedProof(t *testing.T) {
 	if err != nil || got != 2 {
 		t.Fatalf("mixed settlement replay: accepted=%d, err=%v; want 2", got, err)
 	}
+	for _, finding := range run.Findings {
+		t.Run("retained route excluded "+finding.SourceFindingID, func(t *testing.T) {
+			tx := historyWriterTx(t, f)
+			defer tx.Rollback()
+			route := FindingRoute{ID: "review_route_00000000000000000000000000000001", TargetPullNumber: 2, Revision: 1, State: "active", Disposition: "unadjudicated"}
+			result, err := tx.ExecContext(t.Context(), `UPDATE review_finding_versions SET route_json=?
+ WHERE project_id=? AND run_id=? AND source_finding_id=?
+ AND run_version_revision=(SELECT max(version_revision) FROM review_run_versions WHERE project_id=? AND id=?)`, mustJSON(route), f.project, id, finding.SourceFindingID, f.project, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				t.Fatal("expected exactly one retained finding", n, err)
+			}
+			_, err = ExternalHostedFinalizedRunAccepted(t.Context(), tx, f.project, 1, id)
+			nativeErrorCode(t, err, "storage_unavailable")
+		})
+	}
 	t.Run("already finalized settlement remains immutable", func(t *testing.T) {
 		before := historyMigrationDatabaseDigest(t, f)
 		replacement := append([]NativeFindingUpdate(nil), updates...)
@@ -721,7 +739,7 @@ func TestExternalHostedSettlementRejectsRouteBeforeWrites(t *testing.T) {
 }
 
 func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
-	for _, kind := range []string{"qualified", "ordinary", "missing", "other failure", "cancelled", "cli", "changed head", "changed trigger", "existing different evidence"} {
+	for _, kind := range []string{"qualified", "retained clock rollback", "ordinary clock rollback", "malformed retained time", "empty retained time", "ordinary", "missing", "other failure", "cancelled", "cli", "changed head", "changed trigger", "existing different evidence"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newAPIFixture(t)
 			a := nativeAttempt("original-hosted-attempt", "failed")
@@ -765,18 +783,36 @@ func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
 			if kind == "changed trigger" {
 				a.TriggerID = "202"
 			}
+			var retainedObserved string
+			switch kind {
+			case "retained clock rollback", "ordinary clock rollback":
+				// Simulate a valid durable observation from before the wall clock moved back.
+				retainedObserved = time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+			case "malformed retained time":
+				retainedObserved = "not-an-observation-time"
+			}
+			if retainedObserved != "" || kind == "empty retained time" {
+				if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE review_snapshots SET observed_at=? WHERE project_id=? AND snapshot_id=(SELECT snapshot_id FROM review_workspace WHERE project_id=?)`, retainedObserved, f.project, f.project); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind == "retained clock rollback" {
+				fresh := reviewRequest(0, []PullInput{nativePull(1)})
+				fresh.ObservedAt = retainedObserved
+				nativeErrorCode(t, validateObservation(&fresh), "validation_failed")
+			}
 			beforeRecovery := historyMigrationDatabaseDigest(t, f)
 			err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 				p := NativePublication{Pull: requestedPull, Attempt: &a}
 				scope := core.Scope{ProjectID: f.project, PrincipalID: "synthetic-native-publisher"}
-				if kind == "ordinary" {
+				if kind == "ordinary" || kind == "ordinary clock rollback" {
 					_, err := PublishNative(ctx, tx, scope, p)
 					return err
 				}
 				_, err := PublishRecoveredHostedAttempt(ctx, tx, scope, p)
 				return err
 			})
-			if kind == "qualified" {
+			if kind == "qualified" || kind == "retained clock rollback" {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -786,6 +822,12 @@ func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
 					current.Items[0].State != "completed" || current.Items[0].SourceRunID != run.SourceRunID {
 					t.Fatalf("recovery did not publish the completed original attempt: %+v", current.Items)
 				}
+				if retainedObserved != "" {
+					var got string
+					if err := f.store.DB().QueryRowContext(t.Context(), `SELECT s.observed_at FROM review_workspace w JOIN review_snapshots s ON (s.project_id,s.snapshot_id)=(w.project_id,w.snapshot_id) WHERE w.project_id=?`, f.project).Scan(&got); err != nil || got != retainedObserved {
+						t.Fatalf("recovery changed the retained timestamp: %q %v", got, err)
+					}
+				}
 			} else {
 				if err == nil {
 					t.Fatal("unqualified terminal history reopened")
@@ -793,6 +835,9 @@ func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
 				if historyMigrationDatabaseDigest(t, f) != beforeRecovery {
 					t.Fatal("unqualified recovery changed retained state")
 				}
+			}
+			if kind == "malformed retained time" || kind == "empty retained time" || kind == "ordinary clock rollback" {
+				nativeErrorCode(t, err, "validation_failed")
 			}
 			if kind == "changed head" || kind == "missing" {
 				nativeErrorCode(t, err, "observation_conflict")

@@ -338,7 +338,7 @@ func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, pro
 	if err != nil {
 		return 0, err
 	}
-	rows, err := q.QueryContext(ctx, `SELECT disposition,fix_sha,proof_note,resolved_at,
+	rows, err := q.QueryContext(ctx, `SELECT disposition,fix_sha,proof_note,resolved_at,route_json IS 'null',
  CASE WHEN length(CAST(operational_proof_json AS BLOB))<=16384 THEN operational_proof_json END,
  disposition='accepted' AND length(fix_sha)=40 AND fix_sha NOT GLOB '*[^0-9a-f]*' AND trim(proof_note)!='' AND resolved_at!='',
  disposition='rejected' AND fix_sha='' AND proof_note='' AND resolved_at=''
@@ -351,11 +351,11 @@ func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, pro
 	for rows.Next() {
 		var disposition, sha, note, at string
 		var raw sql.NullString
-		var commitFixed, isRejected bool
-		if err := rows.Scan(&disposition, &sha, &note, &at, &raw, &commitFixed, &isRejected); err != nil {
+		var routeAbsent, commitFixed, isRejected bool
+		if err := rows.Scan(&disposition, &sha, &note, &at, &routeAbsent, &raw, &commitFixed, &isRejected); err != nil {
 			return 0, err
 		}
-		if !raw.Valid {
+		if !routeAbsent || !raw.Valid {
 			return 0, historyInconsistent()
 		}
 		findings++

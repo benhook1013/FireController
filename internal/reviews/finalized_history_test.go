@@ -150,9 +150,43 @@ func TestFinalizedHistoryVersionOneMigrationAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldBody := string(append(oldEncoded, '\n'))
-	firstPage := f.call("GET", "/api/v1/projects/"+f.project+"/reviews/queue?limit=1", f.readToken, "", nil)
-	var page QueueResponse
-	if firstPage.Code != 200 || json.Unmarshal(firstPage.Body.Bytes(), &page) != nil || !page.HasMore || page.Cursor == "" {
+	// Read the predecessor's physical ordering before closing its database.
+	// The production handler requires upgraded schema, so this frozen v1
+	// fixture signs only the boundary the v1 first page would have emitted.
+	read := httptest.NewRequest("GET", "/api/v1/projects/"+f.project+"/reviews/queue?limit=1", nil)
+	read.SetPathValue("project_id", f.project)
+	read.Header.Set("Authorization", "Bearer "+f.readToken)
+	readScope, err := f.store.Scope(read, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := f.store.DB().QueryContext(t.Context(), `SELECT position,number FROM review_pulls WHERE project_id=? AND snapshot_id=? ORDER BY position LIMIT 2`, readScope.ProjectID, saved.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var firstPosition, nextPosition int
+	var firstNumber, nextNumber int64
+	for _, row := range []struct {
+		position *int
+		number   *int64
+	}{{&firstPosition, &firstNumber}, {&nextPosition, &nextNumber}} {
+		if !rows.Next() {
+			rows.Close()
+			t.Fatal("old schema did not contain both page items")
+		}
+		if err := rows.Scan(row.position, row.number); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if firstNumber != pull.Number || nextNumber != 9 || firstPosition != 0 || nextPosition != 1 {
+		t.Fatal("unexpected v1 page and lookahead", firstPosition, firstNumber, nextPosition, nextNumber)
+	}
+	oldCursor := f.store.Cursor(readScope, "reviews.queue:v1", encodePosition(saved.ID, firstPosition))
+	if oldCursor == "" {
 		t.Fatal("old schema cursor unavailable")
 	}
 	var sequence int
@@ -189,7 +223,7 @@ func TestFinalizedHistoryVersionOneMigrationAndReplay(t *testing.T) {
 	if historyReadBody(t, f, saved.ID) != oldBody {
 		t.Fatal("migration changed retained facts")
 	}
-	continued := f.call("GET", "/api/v1/projects/"+f.project+"/reviews/queue?limit=1&cursor="+url.QueryEscape(page.Cursor), f.readToken, "", nil)
+	continued := f.call("GET", "/api/v1/projects/"+f.project+"/reviews/queue?limit=1&cursor="+url.QueryEscape(oldCursor), f.readToken, "", nil)
 	var tail QueueResponse
 	if continued.Code != 200 || json.Unmarshal(continued.Body.Bytes(), &tail) != nil || tail.SnapshotID != saved.ID || len(tail.Items) != 1 || tail.Items[0].Number != 9 {
 		t.Fatal("migration changed old signed continuation", continued.Code)
