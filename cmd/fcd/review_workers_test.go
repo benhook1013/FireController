@@ -353,7 +353,9 @@ func TestReviewWorkersSupervisorFailureRemainsFatalAndJoinsObservers(t *testing.
 		if !errors.As(err, &failure) || failure.Code != "review_persistence_failed" {
 			t.Fatalf("supervisor storage failure was hidden: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	// An idle supervisor rescans every 5 s (reviewexec supervisorIdleRescan)
+	// and a schema rename wakes nothing, so allow one idle interval.
+	case <-time.After(10 * time.Second):
 		t.Fatal("supervisor failure did not terminate owner")
 	}
 	for _, driver := range []*observerTestDriver{first, second} {
