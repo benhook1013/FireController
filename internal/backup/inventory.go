@@ -683,8 +683,27 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, err
 		}
 	}
+	// Reserve the v9 entry-revision index name across the entire schema.
+	// Checking only indexes attached to approval history would overlook the
+	// same name on another table, especially in predecessor snapshots.
+	var hasEntryRevisionIndex bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
+		WHERE name='project_map_approval_entry_revision' COLLATE NOCASE)`).Scan(&hasEntryRevisionIndex); err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, invalid()
+	}
+	if hasEntryRevisionIndex && versions["project_map"] < 9 {
+		return nil, invalid()
+	}
 	if versions["project_map"] >= 7 {
 		statements := []string{projectmap.ImportApprovalHistorySchemaSQL()}
+		// Earlier v9 writers did not install this derived index. If present,
+		// the versioned inventory requires its exact name, owner and DDL.
+		if hasEntryRevisionIndex {
+			statements = append(statements, projectmap.ImportApprovalEntryRevisionIndexSchemaSQL())
+		}
 		if versions["project_map"] >= 9 {
 			// Older v9 snapshots predate this derived index. Inspection
 			// leaves them untouched, but when it exists require the same
@@ -1755,7 +1774,7 @@ func validatePhysicalSchemaObjects(ctx context.Context, db sqlReader, expected m
 
 func physicalSchemaDefinitionMatches(name, stored, expected string) bool {
 	switch name {
-	case "project_map_import_source_proofs", "project_map_approval_source_revision":
+	case "project_map_import_source_proofs", "project_map_approval_source_revision", "project_map_approval_entry_revision":
 		// These v9 objects admit equivalent formatting at startup. Keep
 		// that rule here without relaxing inventory checks for other objects.
 		return projectmap.SchemaDefinitionsMatch(stored, expected)

@@ -229,9 +229,32 @@ func existingImportRecord(ctx context.Context, tx *sql.Tx, project, source strin
 }
 
 type retainedImportCapture struct {
-	mapping  ImportMapping
-	editable Editable
-	actor    string
+	mapping          ImportMapping
+	editable         Editable
+	actor            string
+	firstOfEntryEdit bool
+}
+
+const firstApprovalForEntryRevisionSQL = `SELECT entry_id,source_revision
+ FROM project_map_import_approval_history INDEXED BY project_map_approval_entry_revision
+ WHERE project_id=? AND source_key=? AND item_key=? AND entry_revision=?
+ ORDER BY source_revision LIMIT 1`
+
+func firstApprovalForEntryRevision(ctx context.Context, q importIdentityReader, project, source string, latest ImportMapping, creationRevision int64) (ImportMapping, error) {
+	first := latest
+	err := q.QueryRowContext(ctx, firstApprovalForEntryRevisionSQL, project, source, latest.SourceKey, latest.EntryRevision).Scan(&first.EntryID, &first.SourceRevision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ImportMapping{}, unavailable()
+	}
+	if err != nil {
+		return ImportMapping{}, err
+	}
+	// Do not exclude conflicting entry IDs in SQL: an inconsistent earlier
+	// row must not make a later provenance-only approval look like the first.
+	if first.EntryID != latest.EntryID || first.SourceRevision <= creationRevision || first.SourceRevision > latest.SourceRevision {
+		return ImportMapping{}, unavailable()
+	}
+	return first, nil
 }
 
 // A captured edit, manual or imported, must extend the preceding durable
@@ -336,8 +359,12 @@ func verifyRetainedImportCaptureGroup(ctx context.Context, tx *sql.Tx, project, 
 			strictjson.Decode([]byte(rawMapping.String), &approvedMapping) != nil || approvedMapping != captured.mapping {
 			return unavailable()
 		}
-		// A guarded increment wrote this entry. An unchanged capture can
-		// intentionally retain a revision authored by a different user.
+		// The first approval of an edited revision must either have
+		// written it (guarded predecessor) or captured it unchanged
+		// (guarded current revision). Only the writer owns attribution.
+		if captured.firstOfEntryEdit && guard.Int64 != captured.mapping.EntryRevision-1 && guard.Int64 != captured.mapping.EntryRevision {
+			return unavailable()
+		}
 		if guard.Int64 > 0 && captured.mapping.EntryRevision-1 == guard.Int64 &&
 			captured.actor != actor.String {
 			return unavailable()
@@ -386,13 +413,14 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 		retainedMappings[mapping.SourceKey] = mapping
 	}
 	captures := make(map[int64]map[string]retainedImportCapture)
-	rememberCapture := func(m ImportMapping, revision Revision) {
+	rememberCapture := func(m ImportMapping, revision Revision, firstOfEntryEdit bool) {
 		group := captures[m.SourceRevision]
 		if group == nil {
 			group = make(map[string]retainedImportCapture)
 			captures[m.SourceRevision] = group
 		}
-		group[m.SourceKey] = retainedImportCapture{mapping: m, editable: editable(revision.State), actor: revision.ActorID}
+		group[m.SourceKey] = retainedImportCapture{mapping: m, editable: editable(revision.State), actor: revision.ActorID,
+			firstOfEntryEdit: firstOfEntryEdit || group[m.SourceKey].firstOfEntryEdit}
 	}
 	plan := make([]ImportPlanItem, 0, len(doc.Entries))
 	conflicts := 0
@@ -469,9 +497,18 @@ func planImport(ctx context.Context, tx *sql.Tx, project string, doc ImportDocum
 				if err != nil {
 					return nil, 0, mappedEntryError(err)
 				}
-				rememberCapture(first, initial)
+				rememberCapture(first, initial, false)
 			}
-			rememberCapture(m, captured)
+			rememberCapture(m, captured, false)
+			if m.EntryRevision > 1 {
+				// A later provenance-only approval can point at the same
+				// edit. Seek and authenticate its actual first capture too.
+				firstEdit, err := firstApprovalForEntryRevision(ctx, tx, project, doc.Source.Key, m, firstRevision)
+				if err != nil {
+					return nil, 0, err
+				}
+				rememberCapture(firstEdit, captured, true)
+			}
 			p.EntryID = current.ID
 			p.CurrentRevision = current.Revision
 			// The exception is bound to the complete latest approved document

@@ -225,9 +225,10 @@ func validateImportHistory(ctx context.Context, tx importInventoryReader, projec
 				!equalEditable(editable(captured.State), item.Entry) {
 				return unavailable()
 			}
-			// A write made by this approval must extend an existing entry
-			// revision, even when an editorial write followed the last approval.
-			if item.ExpectedRevision > 0 && m.EntryRevision-1 == item.ExpectedRevision {
+			// The first capture of a noninitial revision must have an exact
+			// predecessor, whether an import or an editor authored it. A
+			// later provenance-only capture does not repeat its transition.
+			if m.EntryRevision > 1 && (!existed || previous.EntryRevision != m.EntryRevision) {
 				if err := verifyCapturedEntryPredecessor(ctx, tx, project, m, editable(captured.State)); err != nil {
 					return err
 				}

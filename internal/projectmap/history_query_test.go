@@ -530,3 +530,38 @@ func TestImportBindingDuplicateScanRequiresExactStartupWitness(t *testing.T) {
 		})
 	}
 }
+
+func TestFirstApprovalForEntryRevisionSeeksExactIndexPrefix(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	if _, err := db.ExecContext(ctx, ImportApprovalHistorySchemaSQL()+";"+ImportApprovalEntryRevisionIndexSchemaSQL()); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+firstApprovalForEntryRevisionSQL, "project", "source", "item", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plans []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plans = append(plans, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	plan := strings.Join(plans, "; ")
+	if !strings.Contains(plan, "USING INDEX project_map_approval_entry_revision") ||
+		!strings.Contains(plan, "project_id=? AND source_key=? AND item_key=? AND entry_revision=?") ||
+		strings.Contains(plan, "TEMP B-TREE") {
+		t.Fatalf("first-capture lookup did not seek the exact entry revision: %s", plan)
+	}
+}

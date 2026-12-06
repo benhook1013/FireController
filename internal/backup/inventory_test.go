@@ -1254,6 +1254,82 @@ func TestProjectMapBackupApprovalRevisionIndexCompatibility(t *testing.T) {
 	}
 }
 
+func TestProjectMapBackupApprovalEntryRevisionIndexCompatibility(t *testing.T) {
+	ctx := t.Context()
+	ddl := projectmap.ImportApprovalEntryRevisionIndexSchemaSQL()
+	const drop = `DROP INDEX project_map_approval_entry_revision; `
+	checkCopy := func(t *testing.T, path, wantVersion string, wantIndex bool) {
+		t.Helper()
+		db, err := openSnapshot(t.Context(), filepath.Join(path, "firecontroller.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var version string
+		var hasIndex bool
+		if err := db.QueryRowContext(t.Context(), `SELECT value,
+			EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_approval_entry_revision')
+			FROM metadata WHERE key='schema:project_map'`).Scan(&version, &hasIndex); err != nil || version != wantVersion || hasIndex != wantIndex {
+			t.Fatalf("copy schema=%q has entry-revision index=%v, want %q/%v: %v", version, hasIndex, wantVersion, wantIndex, err)
+		}
+	}
+
+	for _, scenario := range []struct {
+		name, edit, version string
+		wantIndex           bool
+	}{
+		{"current v9", "", "9", true},
+		{"pre-index v9", drop, "9", false},
+		{"v9 equivalent formatting", drop + strings.Replace(ddl, " ON ", "  \t ON   ", 1), "9", true},
+		{"canonical v8", drop + `DROP INDEX project_map_approval_source_revision;
+			DROP TABLE project_map_import_source_proofs;
+			UPDATE metadata SET value='8' WHERE key='schema:project_map'`, "8", false},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			f, _, _ := mapRestoreFixture(t)
+			bundle := restoreBundle(t, f)
+			if scenario.edit != "" {
+				mutateBundleSQL(t, bundle.Path, scenario.edit)
+			}
+			before := restoreTree(t, bundle.Path)
+			if _, err := Inspect(ctx, bundle.Path); err != nil {
+				t.Fatal("compatible approval layout refused", err)
+			}
+			dest := filepath.Join(t.TempDir(), "restored")
+			if _, err := Restore(ctx, bundle.Path, dest); err != nil {
+				t.Fatal("compatible approval layout did not restore", err)
+			}
+			checkCopy(t, dest, scenario.version, scenario.wantIndex)
+			if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+				t.Fatal("inspection or restore rewrote the bundle")
+			}
+			if scenario.version == "8" {
+				// An index on an unrelated table still reserves the name, even
+				// when its owner would not be inspected as Project Map storage.
+				mutateBundleSQL(t, bundle.Path, `CREATE INDEX PROJECT_MAP_APPROVAL_ENTRY_REVISION ON metadata(key)`)
+				_, err := Inspect(ctx, bundle.Path)
+				backupCode(t, err, "backup_invalid")
+			}
+		})
+	}
+
+	for _, mutation := range []struct{ name, ddl string }{
+		{"column order", strings.Replace(ddl, "entry_revision,source_revision", "source_revision,entry_revision", 1)},
+		{"wrong owner", `CREATE INDEX project_map_approval_entry_revision ON metadata(key)`},
+		{"partial predicate", ddl + ` WHERE entry_revision > 1`},
+		{"collation", strings.Replace(ddl, "item_key,", "item_key COLLATE NOCASE,", 1)},
+		{"noncanonical name", strings.Replace(ddl, "project_map_approval_entry_revision", "PROJECT_MAP_APPROVAL_ENTRY_REVISION", 1)},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			f, _, _ := mapRestoreFixture(t)
+			bundle := restoreBundle(t, f)
+			mutateBundleSQL(t, bundle.Path, drop+mutation.ddl)
+			_, err := Inspect(ctx, bundle.Path)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
+}
+
 func TestProjectMapBackupMatchesStartupDDLCompatibility(t *testing.T) {
 	ctx := t.Context()
 	f, _, _ := mapRestoreFixture(t)
