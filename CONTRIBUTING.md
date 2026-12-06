@@ -1,0 +1,117 @@
+# Contributing to FireController
+
+Thanks for helping. Design feedback, bug reports, documentation fixes and code changes are all welcome. FireController is maintained by one person with AI agents doing much of the implementation, so small, focused changes with a clear reason are the easiest to take in.
+
+## Branches
+
+- `develop` is the working branch: the current app and the base for all work. Branch from `develop` and open pull requests against `develop`.
+- `main` is the reviewed release line. `develop` reaches it in reviewed slices; do not open pull requests against `main`.
+
+GitHub shows `main` by default, so pick `develop` in the branch menu (or when choosing the base of a pull request).
+
+## Ways to help
+
+- **Design and usability feedback.** Open an issue with the page or view, the screen width, a screenshot and what you would change. Sketches, mockups and before/after images are welcome; you do not need to write code.
+- **Bug reports.** Say what you did, what you expected and what happened. Remove private data such as credentials, tokens and message text.
+- **Pull requests.** For anything bigger than a small fix, open an issue first so the direction can be agreed before you spend time on it.
+
+## Run the web app locally
+
+The web app is a React and TypeScript single-page app in [`webapp/`](https://github.com/benhook1013/FireController/blob/develop/webapp/), built with Vite. In production it is embedded in the Go service `fcd`. For design work you run `fcd` for the API and the Vite dev server for the UI, which reloads styles and components as you save.
+
+You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openssl`, `curl` and `sha256sum` (`shasum -a 256` on macOS).
+
+1. Clone the repository on `develop` and install the web app's dependencies:
+
+   ```sh
+   git clone --branch develop https://github.com/benhook1013/FireController.git
+   cd FireController
+   npm --prefix webapp ci --ignore-scripts --no-audit --no-fund
+   ```
+
+2. Build and start the service with a throwaway data directory. Keep it on `127.0.0.1:8080`, which the dev server expects:
+
+   ```sh
+   go build -o bin/fcd ./cmd/fcd
+   ./bin/fcd --data-dir "$HOME/.local/share/firecontroller-dev" --listen 127.0.0.1:8080
+   ```
+
+3. In a second terminal, create a demo project and a sign-in credential for it. The project must point at a real public GitHub repository; this one works:
+
+   ```sh
+   DATA="$HOME/.local/share/firecontroller-dev"
+   ADMIN="$(cat "$DATA/bootstrap-admin.token")"
+   API=http://127.0.0.1:8080/api/v1
+   curl -s -H "Authorization: Bearer $ADMIN" -H "Idempotency-Key: demo-project" \
+     -H "Content-Type: application/json" \
+     -d '{"name":"Demo","repository":"benhook1013/FireController","handle":"demo"}' \
+     "$API/projects"
+   openssl rand -hex 32 > "$DATA/designer.token"
+   HASH="$(tr -d '\n' < "$DATA/designer.token" | sha256sum | cut -d' ' -f1)"
+   curl -s -H "Authorization: Bearer $ADMIN" -H "Idempotency-Key: demo-credential" \
+     -H "Content-Type: application/json" \
+     -d "{\"token_sha256\":\"$HASH\",\"permissions\":[\"manage\"]}" \
+     "$API/projects/demo/credentials"
+   ```
+
+4. Optionally add a worker and a job so the pages have something to show. Use the `id` the first command returns as `WORKER`:
+
+   ```sh
+   TOKEN="$(cat "$DATA/designer.token")"
+   curl -s -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: demo-worker" \
+     -H "Content-Type: application/json" -d '{"name":"Builder"}' \
+     "$API/projects/demo/workers"
+   WORKER=worker_...
+   curl -s -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: demo-job" \
+     -H "X-FC-Worker: $WORKER" -H "Content-Type: application/json" \
+     -d "{\"title\":\"Sample job\",\"brief\":\"Some text to style.\",\"worker_id\":\"$WORKER\"}" \
+     "$API/projects/demo/jobs"
+   ```
+
+5. Start the dev server and open [http://localhost:5173](http://localhost:5173):
+
+   ```sh
+   npm --prefix webapp run dev
+   ```
+
+   Sign in with project `demo` and the contents of `designer.token` as the credential. Each idempotency key belongs to one request, so use new keys if you change a request.
+
+To see the app exactly as it ships, stop `fcd`, run `make build` (it builds the web app into the service), start `./bin/fcd` again with the same flags and open [http://127.0.0.1:8080](http://127.0.0.1:8080).
+
+## Where the UI lives
+
+- [`webapp/src/`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/) holds every page and component. [`App.tsx`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/App.tsx) sets up the routes and [`workspace.tsx`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/workspace.tsx) the signed-in shell; most views are named after their page, such as [`delivery.tsx`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/delivery.tsx), [`review-workspace.tsx`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/review-workspace.tsx) and [`public-site.tsx`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/public-site.tsx).
+- Styles are plain CSS files next to the components. They are formatted with Prettier like the TypeScript, so run `npm --prefix webapp run format` before committing. [`styles.css`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/styles.css) has the base layout and typography; files such as [`delivery.css`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/delivery.css) and [`review-queue.css`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/review-queue.css) cover one area each.
+- Colours come from `--fc-*` custom properties with the default red fire palette as fallbacks. Projects can override the palette in **Settings**; the reference values live in [`internal/presentationmodel/defaults.json`](https://github.com/benhook1013/FireController/blob/develop/internal/presentationmodel/defaults.json) and overrides must keep text contrast at 4.5:1 or better. See [project presentation](https://github.com/benhook1013/FireController/blob/develop/docs/project-presentation.md).
+- Check both a desktop width and a phone width (about 390px) for any layout change.
+
+The [browser guide](https://github.com/benhook1013/FireController/blob/develop/docs/browser-guide.md) describes each page and its behaviour, and the [browser design](https://github.com/benhook1013/FireController/blob/develop/docs/browser.md) records the intended target.
+
+## Checks
+
+Before opening a pull request that changes the web app, run its checks (Prettier, TypeScript and the unit tests):
+
+```sh
+npm --prefix webapp run format
+npm --prefix webapp run check
+```
+
+For documentation changes, install the root dependencies once and run the Markdown and link checks:
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+npm run docs:check
+```
+
+Go changes need `make test-changed` while you work; the [development guide](https://github.com/benhook1013/FireController/blob/develop/docs/development.md) covers the full checks. CI runs everything on each pull request, and a maintainer approves the first CI run for a new contributor.
+
+## Pull requests
+
+1. Fork the repository, then create a branch from `develop`.
+2. Keep each pull request to one change, with a short description of what changed and why. For visual changes, include before and after screenshots at desktop and phone widths.
+3. Open the pull request against `develop`.
+4. The maintainer reviews it, sometimes with automated review, and merges it. Changes then reach `main` with the next reviewed release slice.
+
+Write documentation as unwrapped paragraphs with repository-relative links, and keep each topic in one owning document, linked from elsewhere. AI agents working in this repository also follow [AGENTS.md](https://github.com/benhook1013/FireController/blob/develop/AGENTS.md).
+
+By contributing you agree that your contribution is licensed under the project's [Apache-2.0 license](LICENSE).
