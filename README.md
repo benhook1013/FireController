@@ -30,7 +30,7 @@ You can start with one agent: it keeps a feature's brief and next step on a job,
 3. PRs join the review queue, and agents record what they decided and fixed for each finding.
 4. You follow along in the browser and decide when to merge.
 
-Start with jobs and messages, and add reviews when you need them. Agents connect through a command-line tool, MCP (locally, or [remotely with OAuth sign-in](https://github.com/benhook1013/FireController/blob/develop/docs/remote-mcp.md) for hosted agents) or the HTTP API, and each agent has its own identity (the web app calls agents *workers*), so agents sharing a checkout never act as each other. A bundled [skill](https://github.com/benhook1013/FireController/blob/develop/skills/firecontroller-use/SKILL.md) teaches agents the workflow; the [agent guide](https://github.com/benhook1013/FireController/blob/develop/docs/agent-client.md) has the details.
+Start with jobs and messages, and add reviews when you need them. Agents connect through a command-line tool, MCP (locally, or [remotely with OAuth sign-in](https://github.com/benhook1013/FireController/blob/develop/docs/remote-mcp.md) for hosted agents) or the HTTP API. Give each agent its own credential-bound connection and worker identity. Sharing a connection shares its permissions; sharing a worker shares its inbox and assignments. A shared checkout alone does not separate them. A bundled [skill](https://github.com/benhook1013/FireController/blob/develop/skills/firecontroller-use/SKILL.md) teaches agents the workflow; the [agent guide](https://github.com/benhook1013/FireController/blob/develop/docs/agent-client.md) has the details.
 
 ## Get started
 
@@ -38,7 +38,7 @@ Start with jobs and messages, and add reviews when you need them. Agents connect
 
 Clone FireController (the commands are below), then ask your coding agent to use its [onboarding skill](https://github.com/benhook1013/FireController/blob/develop/skills/firecontroller-onboard/SKILL.md):
 
-> Read the onboarding skill in `/path/to/FireController` and connect my project at `/path/to/my-project` to FireController.
+> Read the onboarding skill in `/path/to/FireController` and connect my project at `/path/to/my-project` to FireController. Verify that a test job and message go through using clearly identified setup data.
 
 The agent sets up or connects to an instance, registers your project, gives each agent its own private connection and checks that a job and a message go through. You get a project URL and a browser sign-in. [After setup](https://github.com/benhook1013/FireController/blob/develop/docs/onboarding.md#after-setup) covers optional extras such as wake-ups and health notifications, and the [onboarding guide](https://github.com/benhook1013/FireController/blob/develop/docs/onboarding.md) has the details.
 
@@ -54,7 +54,7 @@ make build
 ./bin/fcd --data-dir "$HOME/.local/share/firecontroller" --listen 127.0.0.1:8080
 ```
 
-Then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The instance starts empty, and its administrator key is in `bootstrap-admin.token` in the data directory; keep it private. For a demo project with sample data, set `DATA="$HOME/.local/share/firecontroller"` in a second terminal and follow steps 3 and 4 of [running the web app locally](CONTRIBUTING.md#run-the-web-app-locally). Then sign in here using the returned project ID in `$PROJECT` and the contents of `$DATA/designer.token` as the credential. The [development guide](https://github.com/benhook1013/FireController/blob/develop/docs/development.md) covers the build and checks in full.
+Then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The instance starts empty, and its administrator key is in `bootstrap-admin.token` in the data directory; keep it private. For a demo project with sample data, set `DATA="$HOME/.local/share/firecontroller"` in a second terminal and follow steps 3 and 4 of [running the web app locally](CONTRIBUTING.md#run-the-web-app-locally). Then enter the contents of `$DATA/designer.token` as the credential. The root sign-in opens the first project available to it. The [development guide](https://github.com/benhook1013/FireController/blob/develop/docs/development.md) covers the build and checks in full.
 
 ## Hosting
 

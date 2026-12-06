@@ -19,7 +19,7 @@ GitHub shows `main` by default, so pick `develop` in the branch menu (or when ch
 
 The web app is a React and TypeScript single-page app in [`webapp/`](https://github.com/benhook1013/FireController/blob/develop/webapp/), built with Vite. In production it is embedded in the Go service `fcd`. For design work you run `fcd` for the API and the Vite dev server for the UI, which reloads styles and components as you save.
 
-You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openssl`, `curl` and `jq`.
+You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openssl`, `curl` and `jq`. For the race-enabled Go checks, also install a C compiler supported by cgo, such as GCC or Clang.
 
 1. Clone the repository on `develop` and install the web app's dependencies:
 
@@ -33,16 +33,18 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
 
    ```sh
    go build -o bin/fcd ./cmd/fcd
-   ./bin/fcd --data-dir "$HOME/.local/share/firecontroller-dev" --listen 127.0.0.1:8080
+   DATA="${DATA:-$HOME/.local/share/firecontroller-dev}"
+   ./bin/fcd --data-dir "$DATA" --listen 127.0.0.1:8080
    ```
 
-3. In a second terminal, create a demo project and a sign-in credential for it. The project must point at a real public GitHub repository; this one works. If you repeat the same demo request, keep the existing token and idempotency key:
+3. In a second terminal, create a demo project and a sign-in credential for it. The project must point at a real public GitHub repository; this one works. If you repeat the same demo request, keep the existing token and idempotency key. Run with shell tracing off; the commands pass credentials to `curl` on stdin instead of in its arguments:
 
    ```sh
    DATA="${DATA:-$HOME/.local/share/firecontroller-dev}"
    ADMIN="$(cat "$DATA/bootstrap-admin.token")"
    API=http://127.0.0.1:8080/api/v1
-   PROJECT="$(curl -fsS -H "Authorization: Bearer $ADMIN" -H "Idempotency-Key: demo-project" \
+   PROJECT="$(printf 'Authorization: Bearer %s\n' "$ADMIN" |
+     curl -fsS -H @- -H "Idempotency-Key: demo-project" \
      -H "Content-Type: application/json" \
      -d '{"name":"Demo","repository":"benhook1013/FireController"}' "$API/projects" |
      jq -er '.id | strings | select(length > 0)')" || exit 1
@@ -50,7 +52,8 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
      (umask 077; set -C; openssl rand -hex 32 > "$DATA/designer.token")
    fi
    HASH="$(tr -d '\n' < "$DATA/designer.token" | openssl dgst -sha256 | awk '{print $NF}')"
-   curl -fsS -H "Authorization: Bearer $ADMIN" -H "Idempotency-Key: demo-credential" \
+   printf 'Authorization: Bearer %s\n' "$ADMIN" |
+     curl -fsS -H @- -H "Idempotency-Key: demo-credential" \
      -H "Content-Type: application/json" \
      -d "{\"token_sha256\":\"$HASH\",\"permissions\":[\"manage\"]}" \
      "$API/projects/$PROJECT/credentials"
@@ -60,11 +63,13 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
 
    ```sh
    TOKEN="$(cat "$DATA/designer.token")"
-   curl -fsS -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: demo-worker" \
+   printf 'Authorization: Bearer %s\n' "$TOKEN" |
+     curl -fsS -H @- -H "Idempotency-Key: demo-worker" \
      -H "Content-Type: application/json" -d '{"name":"Builder"}' \
      "$API/projects/$PROJECT/workers"
    WORKER=worker_...
-   curl -fsS -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: demo-job" \
+   printf 'Authorization: Bearer %s\n' "$TOKEN" |
+     curl -fsS -H @- -H "Idempotency-Key: demo-job" \
      -H "X-FC-Worker: $WORKER" -H "Content-Type: application/json" \
      -d "{\"title\":\"Sample job\",\"brief\":\"Some text to style.\",\"worker_id\":\"$WORKER\"}" \
      "$API/projects/$PROJECT/jobs"
@@ -76,7 +81,7 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
    npm --prefix webapp run dev
    ```
 
-   Sign in with the returned project ID in `$PROJECT` and the contents of `$DATA/designer.token` as the credential. Each idempotency key belongs to one request, so use new keys if you change a request.
+   At the root sign-in form, enter the contents of `$DATA/designer.token` as the credential. It opens the first project available to that credential; you do not enter a project ID. Each idempotency key belongs to one request, so use new keys if you change a request.
 
 To see the app exactly as it ships, stop `fcd`, run `make build` (it builds the web app into the service), start `./bin/fcd` again with the same flags and open [http://127.0.0.1:8080](http://127.0.0.1:8080).
 
