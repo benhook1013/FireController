@@ -624,14 +624,15 @@ func TestProjectHandleAssignmentExplicitAndAutomaticCollisions(t *testing.T) {
 	if handle, err := assign("project_one", "chosen"); err != nil || handle != "chosen" {
 		t.Fatalf("explicit handle failed: %q %v", handle, err)
 	}
-	if _, err = assign("project_two", "chosen"); err == nil {
-		t.Fatal("explicit collision accepted")
-	} else {
+	assertHandleConflict := func(err error) {
+		t.Helper()
 		var failure *Error
 		if !errors.As(err, &failure) || failure.Code != "project_handle_conflict" || failure.Status != 409 {
-			t.Fatalf("incorrect collision refusal: %v", err)
+			t.Fatalf("expected project_handle_conflict (409), got %v", err)
 		}
 	}
+	_, err = assign("project_two", "chosen")
+	assertHandleConflict(err)
 	handle, err := assign("project_two", "")
 	if err != nil || handle != "shared-name" {
 		t.Fatalf("automatic base handle failed: %q %v", handle, err)
@@ -649,17 +650,15 @@ func TestProjectHandleAssignmentExplicitAndAutomaticCollisions(t *testing.T) {
 	if _, err = s.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES('reserved','Reserved ID',4,'owner/four'),('project_four','Other',5,'owner/five')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = assign("project_four", "reserved"); err == nil {
-		t.Fatal("handle colliding with another opaque project identity was accepted")
-	}
+	_, err = assign("project_four", "reserved")
+	assertHandleConflict(err)
 	if _, err = s.DB().Exec(`CREATE TABLE project_publications(project_id TEXT PRIMARY KEY REFERENCES projects(id),slug TEXT NOT NULL UNIQUE,enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
 		INSERT INTO project_publications(project_id,slug,enabled) VALUES('project_one','reserved-pub',1);
 		INSERT INTO projects(id,name,github_repository_id,repository) VALUES('project_five','Reserved Pub',6,'owner/six')`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = assign("project_five", "reserved-pub"); err == nil {
-		t.Fatal("explicit handle colliding with another project's publication slug was accepted")
-	}
+	_, err = assign("project_five", "reserved-pub")
+	assertHandleConflict(err)
 	if automatic, err := assignName("project_five", "Reserved Pub", ""); err != nil || automatic == "reserved-pub" || !strings.HasPrefix(automatic, "reserved-pub-") {
 		t.Fatalf("automatic publication collision did not receive a stable suffix: %q %v", automatic, err)
 	}
@@ -722,6 +721,73 @@ func TestProjectHandleStartupRejectsIncompleteStampedBindings(t *testing.T) {
 				owners != 2 || handles != tc.remaining || handle != "canonical-two" || stamp != "1" {
 				t.Fatalf("startup rewrote retained identity or handle custody: owners=%d, handles=%d, kept=%q, stamp=%q, err=%v",
 					owners, handles, handle, stamp, err)
+			}
+		})
+	}
+}
+
+func TestProjectHandleStartupValidatesRetainedAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		name, handle string
+		valid        bool
+	}{
+		{"own project identity", "project-one", true},
+		{"other project identity", "project-two", false},
+		{"noncanonical retained handle", "Not Canonical", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			dir := filepath.Join(t.TempDir(), "private")
+			s, err := Open(ctx, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			conn, err := s.DB().Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := conn.ExecContext(ctx, `INSERT INTO projects VALUES
+				('project-one','One',1,'owner/one'),('project-two','Two',2,'owner/two')`); err != nil {
+				t.Fatal(err)
+			}
+			// Model a retained row that cannot be created through normal assignment.
+			if _, err := conn.ExecContext(ctx, "PRAGMA ignore_check_constraints=ON"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.ExecContext(ctx, "INSERT INTO project_handles VALUES('project-one',?),('project-two','two')", tc.handle); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := Open(ctx, dir)
+			if tc.valid {
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reopened.Close()
+				if got, err := reopened.ProjectHandle(ctx, "project-one"); err != nil || got != tc.handle {
+					t.Fatalf("own-ID handle rewritten: %q, %v", got, err)
+				}
+				return
+			}
+			if reopened != nil {
+				reopened.Close()
+			}
+			browserCoreCode(t, err, "schema_invalid")
+			db, err := sql.Open("sqlite", filepath.Join(dir, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var kept string
+			if err := db.QueryRowContext(ctx, "SELECT handle FROM project_handles WHERE project_id='project-one'").Scan(&kept); err != nil || kept != tc.handle {
+				t.Fatalf("refusal changed retained handle: %q, %v", kept, err)
 			}
 		})
 	}

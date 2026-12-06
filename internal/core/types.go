@@ -105,6 +105,11 @@ func WriteError(w http.ResponseWriter, err error) {
 	requestID := w.Header().Get("X-Request-ID")
 	data, encodeErr := json.Marshal(envelope{failure, requestID})
 	status := failure.Status
+	if encodeErr == nil && len(data) >= MaxResponseBytes && failure.Details != nil {
+		summary := *failure
+		summary.Details = nil
+		data, encodeErr = json.Marshal(envelope{&summary, requestID})
+	}
 	if encodeErr != nil || len(data) >= MaxResponseBytes {
 		status = http.StatusInternalServerError
 		fallback := &Error{Code: "internal_error", Message: "The operation could not be completed.", Status: status}

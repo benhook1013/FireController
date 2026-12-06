@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 // ReceiptTimestamp encodes UTC receipt ages for bytewise SQLite comparison.
@@ -87,7 +89,12 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
 		return nil, normalize(err)
 	}
-	tx, err := s.writer.BeginTx(ctx, nil)
+	conn, err := s.writer.Conn(ctx)
+	if err != nil {
+		return nil, normalize(err)
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, normalize(err)
 	}
@@ -124,17 +131,49 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	if _, err = tx.ExecContext(ctx, "INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key, fingerprint, string(encoded), ReceiptTimestamp(time.Now())); err != nil {
 		return nil, normalize(err)
 	}
-	// Receipt storage can return before cancellation is delivered. Reject
-	// a deadline already expired at this final pre-commit time sample.
+	stage = "commit"
 	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
 		return nil, normalize(err)
 	}
-	stage = "commit"
+	guard := mutationCommitGuard{ctx: ctx}
+	if err = setMutationCommitHook(conn, guard.authorize); err != nil {
+		return nil, normalize(err)
+	}
+	defer setMutationCommitHook(conn, nil)
 	if err = tx.Commit(); err != nil {
+		if guard.veto != nil {
+			return nil, normalize(guard.veto)
+		}
 		return nil, normalize(err)
 	}
 	s.notifyEvents(changes)
 	return encoded, nil
+}
+
+type mutationCommitGuard struct {
+	ctx  context.Context
+	veto error
+}
+
+// SQLite invokes this synchronously at its commit decision. A veto rolls back
+// the transaction. Once allowed, do not re-check the deadline on success.
+func (g *mutationCommitGuard) authorize() int32 {
+	g.veto = mutationDeadlineError(g.ctx, time.Now())
+	if g.veto != nil {
+		return 1
+	}
+	return 0
+}
+
+func setMutationCommitHook(conn *sql.Conn, hook sqlite.CommitHookFn) error {
+	return conn.Raw(func(raw any) error {
+		register, ok := raw.(sqlite.HookRegisterer)
+		if !ok {
+			return Fail("storage_unavailable", "The database cannot guard the mutation commit.", 500)
+		}
+		register.RegisterCommitHook(hook)
+		return nil
+	})
 }
 
 // Present cancellation and values unchanged, but let the transaction own its

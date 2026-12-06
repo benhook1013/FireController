@@ -58,6 +58,13 @@ func validateProjectHandleLayout(ctx context.Context, conn *sql.Conn, version in
 	if !valid {
 		return Fail("schema_invalid", "The installed project handle bindings are incomplete or incompatible.", 500)
 	}
+	valid, err = projectHandleAddressesValid(ctx, conn)
+	if err != nil {
+		return storageError(err)
+	}
+	if !valid {
+		return Fail("schema_invalid", "The installed project handle addresses are invalid or conflict with another project identity.", 500)
+	}
 	return nil
 }
 
@@ -75,6 +82,30 @@ func ProjectHandleBindingsValid(ctx context.Context, q projectHandleReader) (boo
 		OR NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=h.project_id)
 	)`).Scan(&valid)
 	return valid, err
+}
+
+// Check handles as bytes in Go, not through SQLite's text length or pattern
+// matching. Keep project IDs opaque and permit a handle equal to its own ID.
+func projectHandleAddressesValid(ctx context.Context, conn *sql.Conn) (bool, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT CASE
+		WHEN typeof(h.handle)='text' AND length(CAST(h.handle AS BLOB))<=?
+		AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=h.handle AND p.id<>h.project_id)
+		THEN h.handle END
+		FROM project_handles h`, maxProjectHandleBytes)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var handle sql.NullString
+		if err = rows.Scan(&handle); err != nil {
+			return false, err
+		}
+		if !handle.Valid || !ValidProjectHandle(handle.String) {
+			return false, nil
+		}
+	}
+	return true, rows.Err()
 }
 
 const projectHandleBackfillBatchSize = 128

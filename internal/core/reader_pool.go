@@ -56,8 +56,8 @@ func (r *readerPoolReport) observe(db *sql.DB, clock func() time.Time) {
 		return
 	}
 	stats := db.Stats()
-	// The cutoff check may precede a wait for database/sql's stats lock.
-	// Advance this window with a timestamp paired with the counters read.
+	// window_ms is the interval between observations. Stats samples counters
+	// independently, so neither delta is an exact count within that window.
 	now := clock()
 	if r.started.IsZero() {
 		r.started, r.waits, r.waitTime = now, stats.WaitCount, stats.WaitDuration

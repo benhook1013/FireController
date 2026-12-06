@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -943,4 +944,131 @@ func TestWorkerRetirementBackupAllowsRetiredNameReuseButRejectsTwoActiveWorkers(
 	refused := filepath.Join(t.TempDir(), "refused-inactive")
 	_, err = Restore(t.Context(), bundle.Path, refused)
 	backupCode(t, err, "backup_invalid")
+}
+
+func TestInventoryRejectsProjectHandleAndConnectorConflicts(t *testing.T) {
+	ctx := t.Context()
+	// The disabled publication still reserves its slug. Mint it through the
+	// normal local fixture path so the stored publication itself is canonical.
+	f, _ := publicSiteRestoreFixture(t, false)
+	const credential = "inventory-fixture-connector"
+	project := func(i int) string { return fmt.Sprintf("inventory-fixture-project-%02d", i) }
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO credentials(id,principal_id,token_sha256,is_admin,revoked) VALUES(?,?,?,0,0)`,
+			credential, "inventory-fixture-principal", strings.Repeat("6", 64)); err != nil {
+			return err
+		}
+		for i := 0; i <= core.MaxConnectorProjects; i++ {
+			id := project(i)
+			handle := id // A handle matching its own project ID is legal.
+			if i == 1 {
+				// Leave this ID available for the cross-project collision case.
+				handle = "inventory-fixture-assigned-handle"
+			}
+			for _, row := range []struct {
+				sql  string
+				args []any
+			}{
+				{`INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)`, []any{id, id, 8000 + i, "synthetic/" + id}},
+				{`INSERT INTO project_handles(project_id,handle) VALUES(?,?)`, []any{id, handle}},
+				{`INSERT INTO workers(project_id,id,name) VALUES(?,'inventory-worker','Inventory worker')`, []any{id}},
+				{`INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES(?,?,1,0)`, []any{credential, id}},
+			} {
+				if _, err := tx.ExecContext(ctx, row.sql, row.args...); err != nil {
+					t.Errorf("canonical control row for project %d: %v", i, err)
+					return err
+				}
+			}
+			if i < core.MaxConnectorProjects {
+				if err := core.BindConnectorCredential(ctx, tx, credential, id, "inventory-worker"); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// For the overflow case, reconstruct only the disposable backup table and
+	// reinstall every canonical trigger. The final image's physical schema
+	// must match the control; its only difference is one extra retained row.
+	canonicalConnector := core.ConnectorCredentialSchemaSQL()
+	overflow := `ALTER TABLE connector_credentials RENAME TO fixture_connector_bindings;` + canonicalConnector[0] + `;
+ INSERT INTO connector_credentials SELECT * FROM fixture_connector_bindings;
+ INSERT INTO connector_credentials VALUES(?,?,'inventory-worker');
+ DROP TABLE fixture_connector_bindings;` + strings.Join(canonicalConnector[1:], ";")
+	mutations := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{"another project ID", `UPDATE project_handles SET handle=? WHERE project_id=?`,
+			[]any{project(1), project(0)}},
+		{"another project publication slug", `UPDATE project_handles SET handle=? WHERE project_id=?`,
+			[]any{"restore-showcase", project(0)}},
+		{"admin connector credential", `UPDATE credentials SET is_admin=1 WHERE id=?`,
+			[]any{credential}},
+		{"connector exceeds project cap", overflow, []any{credential, project(core.MaxConnectorProjects)}},
+	}
+	dbName := func(path string) string { return filepath.Join(path, "firecontroller.sqlite") }
+	const connectorObjects = `SELECT type,name,sql FROM sqlite_schema
+ WHERE tbl_name='connector_credentials' AND sql IS NOT NULL ORDER BY type,name`
+	control := restoreBundle(t, f)
+	controlDB, err := openSnapshot(ctx, dbName(control.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSchema := restoreRows(t, controlDB, connectorObjects)
+	var count int
+	if err := controlDB.QueryRowContext(ctx, `SELECT count(*) FROM connector_credentials WHERE credential_id=?`, credential).Scan(&count); err != nil || count != core.MaxConnectorProjects {
+		controlDB.Close()
+		t.Fatalf("positive control must contain exactly the supported binding cap, got %d: %v", count, err)
+	}
+	if err := controlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(ctx, control.Path); err != nil {
+		t.Fatal("accepted core/publication image rejected at the binding cap", err)
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := restoreBundle(t, f)
+			mutateBundleSQL(t, bundle.Path, tc.sql, tc.args...)
+			db, err := openSnapshot(t.Context(), dbName(bundle.Path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if got := restoreRows(t, db, connectorObjects); !reflect.DeepEqual(got, wantSchema) {
+				t.Fatal("fixture changed the connector schema or its triggers")
+			}
+			wantBindings, wantAdmin := core.MaxConnectorProjects, 0
+			switch tc.name {
+			case "admin connector credential":
+				wantAdmin = 1
+			case "connector exceeds project cap":
+				wantBindings++
+			}
+			var bindings, admin int
+			if err := db.QueryRowContext(t.Context(), `SELECT count(*),max(c.is_admin) FROM connector_credentials b
+ JOIN credentials c ON c.id=b.credential_id WHERE b.credential_id=?`, credential).Scan(&bindings, &admin); err != nil ||
+				bindings != wantBindings || admin != wantAdmin {
+				t.Fatal("fixture did not isolate the expected connector facts", bindings, admin, err)
+			}
+			foreign, err := db.QueryContext(t.Context(), `PRAGMA foreign_key_check`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasForeignError := foreign.Next()
+			foreignErr := foreign.Err()
+			if err := foreign.Close(); err != nil || foreignErr != nil || hasForeignError {
+				t.Fatal("fixture must preserve foreign keys", err, foreignErr)
+			}
+			_, err = validateSchema(t.Context(), db, false)
+			backupCode(t, err, "backup_invalid")
+			_, err = Inspect(t.Context(), bundle.Path)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
 }

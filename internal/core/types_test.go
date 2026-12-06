@@ -48,17 +48,36 @@ func TestJSONCeilingIncludesTrailingNewline(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		assert(t, http.StatusOK, 2, func(w http.ResponseWriter, data string) { WriteJSON(w, http.StatusOK, data) }, "response_too_large")
 	})
-	t.Run("error", func(t *testing.T) {
+	t.Run("error message", func(t *testing.T) {
 		status := http.StatusBadRequest
 		base, err := json.Marshal(struct {
 			Error     *Error `json:"error"`
 			RequestID string `json:"request_id"`
-		}{&Error{Code: "fixture_error", Status: status, Details: ""}, "request_boundary"})
+		}{&Error{Code: "fixture_error", Status: status}, "request_boundary"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		assert(t, status, len(base), func(w http.ResponseWriter, data string) {
-			WriteError(w, &Error{Code: "fixture_error", Status: status, Details: data})
+			WriteError(w, &Error{Code: "fixture_error", Status: status, Message: data})
 		}, "internal_error")
 	})
+}
+
+func TestWriteErrorDropsOnlyOversizedDetails(t *testing.T) {
+	w := httptest.NewRecorder()
+	w.Header().Set("X-Request-ID", "request_boundary")
+	failure := &Error{
+		Code: "idempotency_conflict", Message: "Use a different mutation key.",
+		Status: http.StatusConflict, Details: strings.Repeat("x", MaxResponseBytes),
+	}
+	WriteError(w, failure)
+	var response struct {
+		Error     Error  `json:"error"`
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || w.Code != failure.Status ||
+		response.Error.Code != failure.Code || response.Error.Message != failure.Message ||
+		response.Error.Details != nil || failure.Details == nil || response.RequestID != "request_boundary" || w.Body.Len() >= 1024 {
+		t.Fatalf("oversized details did not preserve the bounded error envelope: status=%d bytes=%d err=%v", w.Code, w.Body.Len(), err)
+	}
 }

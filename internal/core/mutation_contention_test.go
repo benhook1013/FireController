@@ -318,6 +318,82 @@ func TestMutationTransactionDeadlineRollsBackAndRetainsSameKeyRecovery(t *testin
 	})
 }
 
+func TestMutationCommitGuardAppliesAtSQLiteDecision(t *testing.T) {
+	for _, name := range []string{"deadline before decision", "deadline after decision"} {
+		t.Run(name, func(t *testing.T) {
+			s, scope, _ := streamFixture(t)
+			conn, err := s.writer.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			// Keep the cancellation signal independent so the test controls the
+			// ordering at SQLite's decision without relying on the timer goroutine.
+			ctx := &unpublishedAdmissionDeadline{t.Context(), time.Now().Add(time.Hour)}
+			guard := mutationCommitGuard{ctx: ctx}
+			calls := 0
+			if err := setMutationCommitHook(conn, func() int32 {
+				calls++
+				if name == "deadline before decision" {
+					// The application clock can expire before the timer publishes
+					// cancellation, even after database/sql started COMMIT.
+					ctx.deadline = time.Now()
+				}
+				decision := guard.authorize()
+				if name == "deadline after decision" {
+					ctx.deadline = time.Now()
+				}
+				return decision
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := conn.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err = tx.ExecContext(ctx, "INSERT INTO metadata(key,value) VALUES('guarded-commit','saved')"); err != nil {
+				t.Fatal(err)
+			}
+			err = tx.Commit()
+			if calls != 1 {
+				t.Fatalf("SQLite commit did not consult the deadline once: calls=%d, err=%v", calls, err)
+			}
+			if name == "deadline before decision" {
+				if err == nil || !errors.Is(guard.veto, context.DeadlineExceeded) || ctx.Err() != nil {
+					t.Fatalf("expired commit was not rolled back independently of cancellation: veto=%v, err=%v, ctx=%v", guard.veto, err, ctx.Err())
+				}
+			} else if err != nil || guard.veto != nil || ctx.Err() != nil || time.Now().Before(ctx.deadline) {
+				t.Fatalf("permitted commit did not finish successfully: veto=%v, err=%v, ctx=%v", guard.veto, err, ctx.Err())
+			}
+			if err := setMutationCommitHook(conn, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if name == "deadline after decision" {
+				want = 1
+			}
+			var count int
+			if err := s.DB().QueryRow("SELECT count(*) FROM metadata WHERE key='guarded-commit'").Scan(&count); err != nil || count != want {
+				t.Fatalf("incorrect durable outcome: got=%d want=%d err=%v", count, want, err)
+			}
+			mutation := Mutation{Operation: "deadline.probe", Target: "probe", Key: "after-commit-guard"}
+			if _, err := s.Mutate(t.Context(), scope, mutation, func(context.Context, *sql.Tx) (any, error) { return struct{}{}, nil }); err != nil || calls != 1 {
+				t.Fatalf("foreground mutation after guarded decision: calls=%d err=%v", calls, err)
+			}
+			if err := s.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, "INSERT INTO metadata(key,value) VALUES('guard-reuse','saved')")
+				return err
+			}); err != nil {
+				t.Fatalf("foreground commit guard leaked into background writer reuse: %v", err)
+			}
+		})
+	}
+}
+
 type unpublishedAdmissionDeadline struct {
 	context.Context
 	deadline time.Time
