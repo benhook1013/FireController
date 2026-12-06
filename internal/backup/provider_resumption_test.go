@@ -224,6 +224,66 @@ func TestProviderResumptionRejectsCorruptAndOversizedMetadata(t *testing.T) {
 	}
 }
 
+func TestProviderResumptionRetriesConnectionWhileDatabaseLocked(t *testing.T) {
+	f, in, _ := resumptionFixture(t)
+	db, err := sql.Open("sqlite", filepath.Join(f.dir, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Unlike an immediate WAL writer, an exclusive rollback-journal writer
+	// blocks the schema read performed by the new connection's PRAGMAs.
+	var mode string
+	if err = conn.QueryRowContext(t.Context(), "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil || mode != "delete" {
+		t.Fatal("select rollback-journal mode", mode, err)
+	}
+	if _, err = conn.ExecContext(t.Context(), "BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(t.Context(), "ROLLBACK")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
+	defer cancel()
+	result, err := ResumeProviders(ctx, f.dir, in)
+	var failure *core.Error
+	if !errors.As(err, &failure) || failure.Code != "restore_reconciliation_interrupted" || result != (ProviderResumptionSummary{}) {
+		t.Fatal("connection lock did not honor caller deadline", result, err)
+	}
+
+	type outcome struct {
+		result ProviderResumptionSummary
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := ResumeProviders(t.Context(), f.dir, in)
+		done <- outcome{result, err}
+	}()
+	delay := time.NewTimer(100 * time.Millisecond)
+	defer delay.Stop()
+	select {
+	case out := <-done:
+		t.Fatal("release returned before transient connection lock cleared", out)
+	case <-delay.C:
+	}
+	if _, err = conn.ExecContext(t.Context(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	out := <-done
+	if out.err != nil || out.result.ReleasedAt == "" || out.result.Counts.Attempts != 1 || out.result.ProvidersHeld {
+		t.Fatal("release did not reconcile after transient connection lock", out)
+	}
+	replay, err := ResumeProviders(t.Context(), f.dir, in)
+	if err != nil || replay != out.result {
+		t.Fatal("exact retry lost original release", replay, err)
+	}
+}
+
 func TestProviderResumptionHeldWriterHonorsCallerDeadline(t *testing.T) {
 	f, in, _ := resumptionFixture(t)
 	db, err := sql.Open("sqlite", filepath.Join(f.dir, "firecontroller.sqlite"))

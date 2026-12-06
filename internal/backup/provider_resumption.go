@@ -17,6 +17,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/strictjson"
 	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 type ProviderResumptionRequest struct {
@@ -124,7 +125,11 @@ func ResumeProviders(ctx context.Context, dataDir string, in ProviderResumptionR
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(0)
-	conn, err := db.Conn(ctx)
+	// Connection setup can also encounter a local lock while applying its
+	// PRAGMAs. Share the existing acquisition budget between open and BEGIN.
+	acquire, cancelAcquire := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelAcquire()
+	conn, err := retryProviderResumptionLock(acquire, db.Conn)
 	if err != nil {
 		return zero, providerResumptionValidationError(ctx, unavailable())
 	}
@@ -134,7 +139,13 @@ func ResumeProviders(ctx context.Context, dataDir string, in ProviderResumptionR
 		return zero, unavailable()
 	}
 	defer setProviderResumptionCommitHook(conn, nil)
-	tx, err := beginProviderResumption(ctx, conn)
+	// Do not let database/sql roll back asynchronously after cancellation:
+	// statements use ctx, and the deferred Rollback releases the lock before
+	// returning, so callers can retry immediately.
+	tx, err := retryProviderResumptionLock(acquire, func(ctx context.Context) (*sql.Tx, error) {
+		return conn.BeginTx(context.WithoutCancel(ctx), nil)
+	})
+	cancelAcquire()
 	if err != nil {
 		return zero, providerResumptionValidationError(ctx, unavailable())
 	}
@@ -257,37 +268,28 @@ func setProviderResumptionCommitHook(conn *sql.Conn, hook sqlite.CommitHookFn) e
 	})
 }
 
-// Retry lock acquisition only, before any reconciliation statement. SQLite's
-// own busy wait cannot honor an early cancellation on this driver.
-//
-// The transaction itself is not bound to ctx: database/sql rolls back a
-// cancelled transaction on a background goroutine, so the write lock could
-// outlive ResumeProviders and refuse an immediate retry or read. Statements
-// still observe ctx; the deferred Rollback then releases the lock before the
-// call returns.
-func beginProviderResumption(ctx context.Context, conn *sql.Conn) (*sql.Tx, error) {
-	limit := time.NewTimer(5 * time.Second)
-	defer limit.Stop()
-	retry := time.NewTicker(10 * time.Millisecond)
-	defer retry.Stop()
+// Retry lock acquisition only, before any reconciliation statement. The
+// driver's SQLite busy wait cannot honor early cancellation.
+func retryProviderResumptionLock[T any](ctx context.Context, attempt func(context.Context) (T, error)) (T, error) {
+	var zero T
 	for {
-		if ctx.Err() != nil {
-			return nil, unavailable()
+		if err := ctx.Err(); err != nil {
+			return zero, err
 		}
-		tx, err := conn.BeginTx(context.WithoutCancel(ctx), nil)
+		result, err := attempt(ctx)
 		if err == nil {
-			return tx, nil
+			return result, nil
 		}
-		var coded interface{ Code() int }
-		if !errors.As(err, &coded) || coded.Code()&255 != 5 && coded.Code()&255 != 6 {
-			return nil, unavailable()
+		var coded *sqlite.Error
+		if !errors.As(err, &coded) || coded.Code()&255 != sqlite3.SQLITE_BUSY && coded.Code()&255 != sqlite3.SQLITE_LOCKED {
+			return zero, err
 		}
+		delay := time.NewTimer(10 * time.Millisecond)
 		select {
 		case <-ctx.Done():
-			return nil, unavailable()
-		case <-limit.C:
-			return nil, unavailable()
-		case <-retry.C:
+			delay.Stop()
+			return zero, ctx.Err()
+		case <-delay.C:
 		}
 	}
 }
