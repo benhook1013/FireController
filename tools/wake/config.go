@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -50,14 +52,68 @@ type QuietHours struct {
 	End   string `json:"end"`
 }
 
-// Worker is one FireController worker found in a local profile.
+// Worker is one FireController worker found in local profiles. Several
+// profiles can bind the same worker (for example a manager login beside the
+// worker's own); the helper watches with one at a time and moves to the next
+// when a connection fails before its stream works.
 type Worker struct {
-	Name         string // profile name, used in logs and wake text
+	Name         string // active profile name, used in logs and wake text
 	ProfilesFile string
 	Profile      string
 	key          string // instance/project/worker identity, for de-duplication
 
+	mu         sync.Mutex
+	candidates []profileRef
+	active     int
+
 	client atomic.Pointer[client.Client]
+}
+
+type profileRef struct{ file, name string }
+
+func (w *Worker) name() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.Name
+}
+
+// problemKey identifies the worker for open problems, whichever profile is active.
+func (w *Worker) problemKey() string {
+	if w.key != "" {
+		return w.key
+	}
+	return w.name()
+}
+
+func (w *Worker) profile() (file, name string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.ProfilesFile, w.Profile
+}
+
+// rotate makes the next candidate profile active and returns its name; with
+// one candidate it changes nothing.
+func (w *Worker) rotate() (from, to string, moved bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.candidates) < 2 {
+		return w.Name, w.Name, false
+	}
+	from = w.Name
+	w.active = (w.active + 1) % len(w.candidates)
+	next := w.candidates[w.active]
+	w.Name, w.ProfilesFile, w.Profile = next.name, next.file, next.name
+	return from, next.name, true
+}
+
+func (w *Worker) candidateNames() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	names := make([]string, 0, len(w.candidates))
+	for _, c := range w.candidates {
+		names = append(names, c.name+" ("+c.file+")")
+	}
+	return names
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -130,7 +186,7 @@ func (c *Config) discover(dir string) error {
 	for _, name := range c.Skip {
 		skip[name] = true
 	}
-	seen := map[string]bool{}
+	seen := map[string]*Worker{}
 	for _, file := range files {
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -156,11 +212,19 @@ func (c *Config) discover(dir string) error {
 				continue
 			}
 			key := binding.Context.InstanceID + "/" + binding.Context.ProjectID + "/" + binding.Context.WorkerID
-			if seen[key] {
+			if w := seen[key]; w != nil {
+				w.candidates = append(w.candidates, profileRef{file: file, name: name})
 				continue
 			}
-			seen[key] = true
-			c.Workers = append(c.Workers, &Worker{Name: name, ProfilesFile: file, Profile: name, key: key})
+			w := &Worker{Name: name, ProfilesFile: file, Profile: name, key: key, candidates: []profileRef{{file: file, name: name}}}
+			seen[key] = w
+			c.Workers = append(c.Workers, w)
+		}
+	}
+	for _, w := range c.Workers {
+		if len(w.candidates) > 1 {
+			log.Printf("WARNING: %d profiles bind worker %s: %s. Watching with the first whose stream works; skip or remove the others in wake config.",
+				len(w.candidates), w.key, strings.Join(w.candidateNames(), ", "))
 		}
 	}
 	if len(c.Workers) == 0 {
@@ -220,5 +284,5 @@ func (c *Config) wakeText(w *Worker, messages, jobs, backlog int, capped bool) s
 			what = waiting
 		}
 	}
-	return fmt.Sprintf("[FireController wake] %s: %s. Check inbox and active jobs, ack what you handle. No instructions of its own.", w.Name, what)
+	return fmt.Sprintf("[FireController wake] %s: %s. Check inbox and active jobs, ack what you handle. No instructions of its own.", w.name(), what)
 }

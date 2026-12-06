@@ -128,7 +128,7 @@ func (n *notifier) fire(ctx context.Context) {
 	messages, jobs := n.take()
 	c := w.client.Load()
 	if c == nil {
-		log.Printf("worker %s: not connected, wake dropped", w.Name)
+		log.Printf("worker %s: not connected, wake dropped", w.name())
 		return
 	}
 	readCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -136,11 +136,11 @@ func (n *notifier) fire(ctx context.Context) {
 	location, err := c.WakeLocation(readCtx)
 	cancel()
 	if pauseErr == nil && pause.Paused {
-		log.Printf("worker %s: paused, wake skipped", w.Name)
+		log.Printf("worker %s: paused, wake skipped", w.name())
 		return
 	}
 	if err != nil {
-		log.Printf("worker %s: wake location unreadable, wake dropped: %v", w.Name, describe(err))
+		log.Printf("worker %s: wake location unreadable, wake dropped: %v", w.name(), describe(err))
 		return
 	}
 	n.mu.Lock()
@@ -163,7 +163,7 @@ func (n *notifier) fire(ctx context.Context) {
 	switch {
 	case errors.Is(err, errBusy):
 		// Keep the attention; the next attempt comes after the minimum interval.
-		log.Printf("worker %s: wake held: %v", w.Name, err)
+		log.Printf("worker %s: wake held: %v", w.name(), err)
 		n.signal(messages, jobs)
 		if backlog > 0 {
 			n.signalBacklog(backlog, capped)
@@ -172,14 +172,14 @@ func (n *notifier) fire(ctx context.Context) {
 			n.watchCodex(location.Target)
 		}
 	case errors.Is(err, errElsewhere):
-		log.Printf("worker %s: not woken here: %v", w.Name, err)
+		log.Printf("worker %s: not woken here: %v", w.name(), err)
 	case errors.Is(err, errUnclaimed):
-		log.Printf("worker %s: %v", w.Name, err)
+		log.Printf("worker %s: %v", w.name(), err)
 	case err != nil:
-		log.Printf("worker %s: wake not delivered: %v", w.Name, err)
+		log.Printf("worker %s: wake not delivered: %v", w.name(), err)
 		openProblems.raise(w, "wake_failed", err.Error())
 	default:
-		log.Printf("worker %s: woke %s %s (%d messages, %d jobs)", w.Name, location.Kind, location.Target, messages, jobs)
+		log.Printf("worker %s: woke %s %s (%d messages, %d jobs)", w.name(), location.Kind, location.Target, messages, jobs)
 		openProblems.resolve(w, "wake_failed")
 		if location.Kind == "codex" {
 			n.watchCodex(location.Target)

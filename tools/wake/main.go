@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -79,7 +80,7 @@ func oneShot(config *Config, check bool, name string) int {
 	code := 0
 	found := false
 	for _, w := range config.Workers {
-		if !check && w.Name != name {
+		if !check && w.name() != name {
 			continue
 		}
 		found = true
@@ -87,18 +88,18 @@ func oneShot(config *Config, check bool, name string) int {
 		location, err := readLocation(ctx, w)
 		switch {
 		case err != nil:
-			fmt.Printf("%-28s error: %s\n", w.Name, describe(err))
+			fmt.Printf("%-28s error: %s\n", w.name(), describe(err))
 			code = 1
 		case check && location.Kind == "":
-			fmt.Printf("%-28s no chat claimed\n", w.Name)
+			fmt.Printf("%-28s no chat claimed\n", w.name())
 		case check:
-			fmt.Printf("%-28s %s %s %s (claimed %s)\n", w.Name, location.Kind, location.Host, location.Target, location.ClaimedAt)
+			fmt.Printf("%-28s %s %s %s (claimed %s)\n", w.name(), location.Kind, location.Host, location.Target, location.ClaimedAt)
 		default:
 			if err := deliver(ctx, config, location, config.wakeText(w, 0, 0, 0, false)); err != nil {
-				fmt.Printf("%s: %v\n", w.Name, err)
+				fmt.Printf("%s: %v\n", w.name(), err)
 				code = 1
 			} else {
-				fmt.Printf("%s: woke %s %s\n", w.Name, location.Kind, location.Target)
+				fmt.Printf("%s: woke %s %s\n", w.name(), location.Kind, location.Target)
 			}
 		}
 		cancel()
@@ -111,7 +112,8 @@ func oneShot(config *Config, check bool, name string) int {
 }
 
 func readLocation(ctx context.Context, w *Worker) (client.WakeLocation, error) {
-	binding, perr := profile.LoadBinding(w.ProfilesFile, w.Profile)
+	file, name := w.profile()
+	binding, perr := profile.LoadBinding(file, name)
 	if perr != nil {
 		return client.WakeLocation{}, perr
 	}
@@ -129,7 +131,7 @@ func readLocation(ctx context.Context, w *Worker) (client.WakeLocation, error) {
 func listen(ctx context.Context, w *Worker, n *notifier) {
 	backoff := time.Second
 	fail := func(stage string, err error) {
-		log.Printf("worker %s: %s: %v (retry in %s)", w.Name, stage, describe(err), backoff)
+		log.Printf("worker %s: %s: %v (retry in %s)", w.name(), stage, describe(err), backoff)
 		select {
 		case <-ctx.Done():
 		case <-time.After(backoff):
@@ -141,21 +143,53 @@ func listen(ctx context.Context, w *Worker, n *notifier) {
 	// helper start or after the server asks for a resync.
 	cursor := cursors.get(w.key)
 	firstStart := cursor == "" && cursors.existed
+	// failed holds, per profile, why it could not stream; with several
+	// profiles for this worker a failure before the stream works moves on
+	// to the next one.
+	failed := map[string]string{}
+	var reported bool
+	failover := func(stage string, err error) {
+		fail(stage, err)
+		failed[w.name()] = stage + ": " + describe(err)
+		if from, to, moved := w.rotate(); moved {
+			log.Printf("WARNING: worker %s: profile %s failed (%s); trying profile %s for the same worker", w.key, from, failed[from], to)
+		}
+	}
 	for ctx.Err() == nil {
-		binding, perr := profile.LoadBinding(w.ProfilesFile, w.Profile)
+		file, name := w.profile()
+		binding, perr := profile.LoadBinding(file, name)
 		if perr != nil {
-			fail("profile", perr)
+			failover("profile", perr)
 			continue
 		}
 		connectCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		c, err := client.New(connectCtx, binding)
 		cancel()
 		if err != nil {
-			fail("connect", err)
+			failover("connect", err)
 			continue
 		}
 		w.client.Store(c)
-		err = follow(ctx, w, c, n, &cursor, firstStart, func() { backoff = time.Second })
+		streaming := false
+		err = follow(ctx, w, c, n, &cursor, firstStart, func() {
+			backoff = time.Second
+			if streaming {
+				return
+			}
+			streaming = true
+			delete(failed, name)
+			if len(failed) > 0 && !reported {
+				reported = true
+				broken := make([]string, 0, len(failed))
+				for profileName, why := range failed {
+					broken = append(broken, profileName+" ("+why+")")
+				}
+				sort.Strings(broken)
+				detail := fmt.Sprintf("duplicate profiles for this worker: %s failed, watching with %s. Skip or remove the broken profile in the wake config.", strings.Join(broken, ", "), name)
+				log.Printf("WARNING: worker %s: %s", w.key, detail)
+				openProblems.raise(w, "wake_failed", detail)
+			}
+		})
 		firstStart = false
 		w.client.Store(nil)
 		c.Close()
@@ -166,7 +200,11 @@ func listen(ctx context.Context, w *Worker, n *notifier) {
 		if errors.As(err, &ce) && ce.Code == "resync_required" {
 			cursor = ""
 		}
-		fail("stream", err)
+		if streaming {
+			fail("stream", err)
+		} else {
+			failover("stream", err)
+		}
 	}
 }
 
@@ -184,7 +222,7 @@ func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, curso
 		*cursor = snap.EventCursor
 		cursors.set(w.key, *cursor)
 		if unread := len(snap.Inbox.Items); firstStart && unread > 0 {
-			log.Printf("worker %s: %d unread at start (more: %v)", w.Name, unread, snap.Inbox.HasMore)
+			log.Printf("worker %s: %d unread at start (more: %v)", w.name(), unread, snap.Inbox.HasMore)
 			n.signalBacklog(unread, snap.Inbox.HasMore)
 		}
 	}
@@ -211,7 +249,7 @@ func follow(ctx context.Context, w *Worker, c *client.Client, n *notifier, curso
 			}
 		}
 		if messages+jobs > 0 {
-			log.Printf("worker %s: %d messages, %d jobs ready", w.Name, messages, jobs)
+			log.Printf("worker %s: %d messages, %d jobs ready", w.name(), messages, jobs)
 			n.signal(messages, jobs)
 		}
 	}

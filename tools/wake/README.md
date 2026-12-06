@@ -4,7 +4,7 @@
 
 ## How it works
 
-The helper is not a worker and has no credential of its own. It finds every worker profile already on this machine (`~/.config/firecontroller/*/profiles.json` and `~/.config/firecontroller/*/*/profiles.json`, once per worker) and holds each worker's own incoming-message stream with that profile, so it sees only what that worker can see.
+The helper is not a worker and has no credential of its own. It finds every worker profile already on this machine (`~/.config/firecontroller/*/profiles.json` and `~/.config/firecontroller/*/*/profiles.json`, once per worker) and holds each worker's own incoming-message stream with that profile, so it sees only what that worker can see. When several profiles bind the same worker (such as a manager login beside the worker's own), it logs a WARNING at start, watches with the first whose stream works, and moves to the next profile when one fails before streaming; that failover also opens a `wake_failed` health issue naming the broken profile. Skip or remove the broken one.
 
 On a `message.sent` or `job.ready` event it waits for the burst to settle (`settle_seconds`, default 20, never longer than three times that), keeps at least `min_interval_seconds` (default 120) between wakes, and holds wakes through `quiet_hours`. It then reads the worker's pause state and wake location from FireController. A paused worker is not woken. Messages already pending when the helper starts do not cause a wake.
 

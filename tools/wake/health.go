@@ -24,14 +24,14 @@ var openProblems = &problems{open: map[string]bool{}, synced: map[string]bool{}}
 
 func (p *problems) raise(w *Worker, kind, detail string) {
 	p.mu.Lock()
-	key := w.Name + "/" + kind
+	key := w.problemKey() + "/" + kind
 	already := p.open[key]
 	p.open[key] = true
 	p.mu.Unlock()
 	if already {
 		return
 	}
-	log.Printf("PROBLEM open: worker %s %s: %s", w.Name, kind, detail)
+	log.Printf("PROBLEM open: worker %s %s: %s", w.name(), kind, detail)
 	report(w, kind, "open", detail)
 }
 
@@ -40,7 +40,7 @@ func (p *problems) raise(w *Worker, kind, detail string) {
 // is closed too.
 func (p *problems) resolve(w *Worker, kind string) {
 	p.mu.Lock()
-	key := w.Name + "/" + kind
+	key := w.problemKey() + "/" + kind
 	wasOpen, synced := p.open[key], p.synced[key]
 	delete(p.open, key)
 	p.synced[key] = true
@@ -49,7 +49,7 @@ func (p *problems) resolve(w *Worker, kind string) {
 		return
 	}
 	if wasOpen {
-		log.Printf("PROBLEM resolved: worker %s %s", w.Name, kind)
+		log.Printf("PROBLEM resolved: worker %s %s", w.name(), kind)
 	}
 	report(w, kind, "resolved", "")
 }
@@ -57,7 +57,7 @@ func (p *problems) resolve(w *Worker, kind string) {
 func report(w *Worker, kind, state, detail string) {
 	c := w.client.Load()
 	if c == nil {
-		log.Printf("worker %s: health report %s %s skipped: not connected", w.Name, kind, state)
+		log.Printf("worker %s: health report %s %s skipped: not connected", w.name(), kind, state)
 		return
 	}
 	if len(detail) > 2000 {
@@ -67,6 +67,6 @@ func report(w *Worker, kind, state, detail string) {
 	defer cancel()
 	key := fmt.Sprintf("fc-wake-%s-%s-%d", kind, state, time.Now().UnixNano())
 	if _, err := c.ReportHealthIssue(ctx, key, "", kind, state, detail); err != nil {
-		log.Printf("worker %s: health report %s %s failed: %s", w.Name, kind, state, describe(err))
+		log.Printf("worker %s: health report %s %s failed: %s", w.name(), kind, state, describe(err))
 	}
 }
