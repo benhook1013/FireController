@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,12 +38,23 @@ func TestWorkerRetirementPeerAckFeedKeepsOriginalWireAndAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal("actual typed feed rejected on-behalf ACK", err)
 	}
-	if len(events.Items) != 2 || events.Items[1].Type != "message.acknowledged" || events.Items[1].Payload.RecipientWorkerID != target || events.Items[1].Payload.ConversationID == "" {
+	if len(events.Items) != 2 || events.Items[1].Type != "message.acknowledged" || events.Items[1].ResourceID != message || events.Items[1].Payload.RecipientWorkerID != target || events.Items[1].Payload.ConversationID == "" {
 		t.Fatal("feed facts changed", events)
 	}
-	raw, err := json.Marshal(events)
-	if err != nil || strings.Contains(string(raw), "actor_worker_id") {
-		t.Fatal("public feed changed", err)
+	// Replay the same cursor to inspect the original JSON, before the typed
+	// client drops fields outside its payload type.
+	query := url.Values{"cursor": {snapshot.EventCursor}, "limit": {"100"}}
+	w := request(f.handler, http.MethodGet, base+"/message-events?"+query.Encode(), f.admin, "", target, "")
+	var wire struct {
+		Items []struct {
+			Type       string `json:"type"`
+			ResourceID string `json:"resource_id"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &wire); w.Code != http.StatusOK || err != nil ||
+		len(wire.Items) != 2 || wire.Items[1].Type != "message.acknowledged" || wire.Items[1].ResourceID != message ||
+		strings.Contains(w.Body.String(), `"actor_worker_id"`) {
+		t.Fatalf("raw feed lost ACK identity or exposed private audit metadata: HTTP %d, decode error %v", w.Code, err)
 	}
 	var stored string
 	if err = f.store.DB().QueryRow(`SELECT payload_json FROM events WHERE project_id=? AND event_type='message.acknowledged' AND resource_id=?`, project, message).Scan(&stored); err != nil || !strings.Contains(stored, `"actor_worker_id":"`+actor+`"`) {

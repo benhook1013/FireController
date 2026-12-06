@@ -19,12 +19,14 @@ func WorkerSchemaV6SQL() []string {
 	return []string{workersV6Table, workersV6NameIndex}
 }
 
+type workerSchemaReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // ValidateWorkerSchemaV6 keeps startup and backup inspection on the same
 // physical contract. Only the primary key may impose an unconditional unique
 // index; the name index must not block reuse after a worker retires.
-func ValidateWorkerSchemaV6(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}) error {
+func ValidateWorkerSchemaV6(ctx context.Context, q workerSchemaReader) error {
 	var valid bool
 	err := q.QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workers'
@@ -39,6 +41,12 @@ func ValidateWorkerSchemaV6(ctx context.Context, q interface {
 	if !valid {
 		return Fail("schema_invalid", "The worker schema layout is invalid.", 500)
 	}
+	return ValidateActiveWorkerNames(ctx, q)
+}
+
+// ValidateActiveWorkerNames checks the retained data independently of its
+// versioned DDL, including before an older backup is opened by the v6 migration.
+func ValidateActiveWorkerNames(ctx context.Context, q workerSchemaReader) error {
 	var hasRetirements bool
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_retirements')`).Scan(&hasRetirements); err != nil {
 		return storageError(err)

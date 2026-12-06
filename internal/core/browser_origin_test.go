@@ -99,15 +99,14 @@ func TestQueueSortingBrowserRoutesHonorWriteScope(t *testing.T) {
 		INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('credential','other',1,1);`); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{"reviews/queue-sorting", "reviews/queue-priority"} {
-		r := httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/projects/other/"+path, nil)
-		r.SetPathValue("project_id", "other")
-		r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
-		r.Header.Set("X-FC-Instance", s.InstanceID())
-		r.Header.Set("X-FC-Worker", "worker")
-		if scope, err := s.Scope(r, "write"); err != nil || scope.ProjectID != "other" || scope.WorkerID != "worker" {
-			t.Fatalf("bearer write control refused: %+v %v", scope, err)
-		}
+	otherID := "cccccccccccccccccccccccccccccccc"
+	issue := httptest.NewRequest(http.MethodPost, "http://localhost/api/v1/projects/other/browser-session", nil)
+	issue.SetPathValue("project_id", "other")
+	issue.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
+	issue.Header.Set("X-FC-Instance", s.InstanceID())
+	otherSession, otherCookie, err := s.CreateBrowserSessionWithOptions(issue, otherID, true, false)
+	if err != nil || !otherSession.AllowWrites || otherSession.ProjectID != "other" {
+		t.Fatalf("second project did not issue a writable session: %+v %v", otherSession, err)
 	}
 	writableID, writable := browserCoreWritableSession(t, s)
 	readOnlyID, readOnly := browserCoreSession(t, s)
@@ -116,11 +115,13 @@ func TestQueueSortingBrowserRoutesHonorWriteScope(t *testing.T) {
 			for _, tc := range []struct {
 				name, project, origin, id string
 				cookie                    *http.Cookie
+				allowed                   bool
 			}{
-				{"same-origin writable", "project", "http://localhost", writableID, writable},
-				{"read-only", "project", "http://localhost", readOnlyID, readOnly},
-				{"different project", "other", "http://localhost", writableID, writable},
-				{"missing origin", "project", "", writableID, writable},
+				{"same-origin writable", "project", "http://localhost", writableID, writable, true},
+				{"second project writable", "other", "http://localhost", otherID, otherCookie, true},
+				{"read-only", "project", "http://localhost", readOnlyID, readOnly, false},
+				{"different project", "other", "http://localhost", writableID, writable, false},
+				{"missing origin", "project", "", writableID, writable, false},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					r := browserCoreWriteRequest(s, tc.id, tc.cookie)
@@ -129,10 +130,10 @@ func TestQueueSortingBrowserRoutesHonorWriteScope(t *testing.T) {
 					if tc.origin == "" {
 						r.Header.Del("Origin")
 					}
-					_, err := s.Scope(r, "write")
-					if tc.name == "same-origin writable" {
-						if err != nil {
-							t.Fatalf("authorized scope was refused: %v", err)
+					scope, err := s.Scope(r, "write")
+					if tc.allowed {
+						if err != nil || scope.ProjectID != tc.project || scope.WorkerID != "worker" || scope.readOnly || scope.sessionProject != tc.project {
+							t.Fatalf("expected writable project and worker scope: %+v %v", scope, err)
 						}
 					} else if err == nil {
 						t.Fatal("disallowed write scope was admitted")

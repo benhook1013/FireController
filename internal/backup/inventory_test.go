@@ -18,6 +18,8 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/benhook1013/FireController/internal/presentationmodel"
+	"github.com/benhook1013/FireController/internal/publicsite"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewruntime"
 	"github.com/benhook1013/FireController/internal/reviews"
@@ -1070,5 +1072,33 @@ func TestInventoryRejectsProjectHandleAndConnectorConflicts(t *testing.T) {
 			_, err = Inspect(t.Context(), bundle.Path)
 			backupCode(t, err, "backup_invalid")
 		})
+	}
+}
+
+func TestInventoryAndStartupAcceptAnOwnersHandleAsItsPublicationSlug(t *testing.T) {
+	ctx := t.Context()
+	f, _ := publicSiteRestoreFixture(t, false)
+	handle, err := f.store.ProjectHandle(ctx, f.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicSiteApply(t, f, publicsite.Manifest{
+		Slug: handle, Presentation: presentationmodel.Config{Name: "Synthetic same-owner address"},
+		Description: "Valid publication retaining its project's own handle.",
+	}, 1, false)
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("inventory refused a canonical same-owner publication address", err)
+	}
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := core.Open(ctx, f.dir)
+	if err != nil {
+		t.Fatal("startup refused the same canonical address", err)
+	}
+	defer reopened.Close()
+	if id, err := reopened.ResolveProjectID(ctx, handle); err != nil || id != f.project {
+		t.Fatal("same-owner handle no longer resolves to the retained project", err)
 	}
 }

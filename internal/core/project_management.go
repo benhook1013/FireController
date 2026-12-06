@@ -64,17 +64,30 @@ func (s *Store) ensureProjectManagement(ctx context.Context) error {
 		// SQLite preserves the predecessor formatting when it appends the
 		// column. Validate the actual stored definition before the exclusive
 		// transaction commits either the ALTER or its version stamp.
-		var definition sql.NullString
-		if err := conn.QueryRowContext(ctx, boundedProjectGrantsDefinition).Scan(&definition); err != nil {
-			return storageError(err)
-		}
-		return checkProjectGrantsDefinition(definition, true)
+		return ValidateProjectGrantsDefinition(ctx, conn, true)
 	})
+}
+
+// ValidateProjectGrantsDefinition reads only a bounded canonical definition.
+// Unstamped predecessors also need headroom for SQLite's actual ALTER TABLE.
+func ValidateProjectGrantsDefinition(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, current bool) error {
+	var definition sql.NullString
+	if err := q.QueryRowContext(ctx, boundedProjectGrantsDefinition).Scan(&definition); err != nil {
+		return storageError(err)
+	}
+	return checkProjectGrantsDefinition(definition, current)
 }
 
 func checkProjectGrantsDefinition(definition sql.NullString, current bool) error {
 	if !definition.Valid || !ProjectGrantsDefinitionMatches(definition.String, current) {
 		return Fail("schema_invalid", "The project management schema layout is invalid.", 500)
+	}
+	// SQLite retains predecessor formatting and appends the new column with
+	// a comma and space. Apply the same cap before startup and restoration.
+	if !current && len(definition.String) > maxProjectGrantsDefinitionBytes-len(", "+projectManageGrantColumnV1) {
+		return Fail("schema_invalid", "The legacy project grants definition is too large to migrate.", 500)
 	}
 	return nil
 }
@@ -112,12 +125,6 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
 	}
 	if err = checkProjectGrantsDefinition(grantsDefinition, managementStamped); err != nil {
 		return err
-	}
-	// SQLite retains the predecessor SQL and appends the new column with a
-	// comma and space. Reject a legacy definition that cannot fit before
-	// any base schema changes can be committed.
-	if !managementStamped && len(grantsDefinition.String) > maxProjectGrantsDefinitionBytes-len(", "+projectManageGrantColumnV1) {
-		return Fail("schema_invalid", "The legacy project grants definition is too large to migrate.", 500)
 	}
 	// A version stamp is insufficient when the retirement table has been
 	// omitted or replaced. Keep runtime startup aligned with backup validation.

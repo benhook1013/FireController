@@ -867,3 +867,35 @@ func TestProjectHandlesRejectIncompatibleStampedStartup(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectGrantsDefinitionRequiresHeadroomOnlyForPredecessor(t *testing.T) {
+	legacyLimit := maxProjectGrantsDefinitionBytes - len(", "+projectManageGrantColumnV1)
+	for _, tc := range []struct {
+		name, definition string
+		size             int
+		stamped, valid   bool
+	}{
+		{"legacy exact headroom", projectLegacyGrantsTable, legacyLimit, false, true},
+		{"legacy one byte short", projectLegacyGrantsTable, legacyLimit + 1, false, false},
+		{"stamped exact stored limit", projectManageGrantsTableV1, maxProjectGrantsDefinitionBytes, true, true},
+		{"stamped over stored limit", projectManageGrantsTableV1, maxProjectGrantsDefinitionBytes + 1, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Exercise the shared predicate using ordinary equivalent SQL
+			// formatting only. Do not create or mutate any retained image.
+			definition := strings.Replace(tc.definition, "credential_id TEXT",
+				"credential_id "+strings.Repeat(" ", tc.size-len(tc.definition))+"TEXT", 1)
+			if len(definition) != tc.size {
+				t.Fatal("fixture did not reach the input boundary")
+			}
+			err := checkProjectGrantsDefinition(sql.NullString{String: definition, Valid: true}, tc.stamped)
+			if tc.valid {
+				if err != nil {
+					t.Fatal("supported layout refused", err)
+				}
+				return
+			}
+			browserCoreCode(t, err, "schema_invalid")
+		})
+	}
+}

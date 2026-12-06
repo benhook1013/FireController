@@ -535,13 +535,15 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) != nil || (version < 1 || version > 6) {
 		return nil, invalid()
 	}
+	validateWorkers := core.ValidateActiveWorkerNames
 	if version == 6 {
-		if err := core.ValidateWorkerSchemaV6(ctx, db); err != nil {
-			if err := checkContext(ctx); err != nil {
-				return nil, err
-			}
-			return nil, invalid()
+		validateWorkers = core.ValidateWorkerSchemaV6
+	}
+	if err := validateWorkers(ctx, db); err != nil {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
 		}
+		return nil, invalid()
 	}
 	rows, err := db.QueryContext(ctx, `SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 129`)
 	if err != nil {
@@ -649,14 +651,11 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, err
 		}
 	}
-	if versions["project_management"] > 0 {
-		var statement string
-		if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='table' AND name='grants'`).Scan(&statement); err != nil || !core.ProjectGrantsDefinitionMatches(statement, true) {
-			if contextErr := checkContext(ctx); contextErr != nil {
-				return nil, contextErr
-			}
-			return nil, invalid()
+	if err := core.ValidateProjectGrantsDefinition(ctx, db, versions["project_management"] > 0); err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
 		}
+		return nil, invalid()
 	}
 	if versions["worker_retirements"] > 0 {
 		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{"worker_retirements": {"table", `CREATE TABLE worker_retirements(project_id TEXT NOT NULL REFERENCES projects(id),worker_id TEXT NOT NULL,retired_at TEXT NOT NULL,actor_id TEXT NOT NULL,PRIMARY KEY(project_id,worker_id),FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id))`}}, []string{"worker_retirements"}); err != nil {
@@ -1788,34 +1787,9 @@ func validateProjectHandleRows(ctx context.Context, db sqlReader, publications b
 	if err != nil || !bindingsValid {
 		return invalid()
 	}
-	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN typeof(handle)='text' AND length(CAST(handle AS BLOB))<=63 THEN handle END FROM project_handles`)
-	if err != nil {
+	addressesValid, err := core.ProjectHandleAddressesValid(ctx, db, publications)
+	if err != nil || !addressesValid {
 		return invalid()
-	}
-	for rows.Next() {
-		var handle string
-		if rows.Scan(&handle) != nil || !core.ValidProjectHandle(handle) {
-			rows.Close()
-			return invalid()
-		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return invalid()
-	}
-	var bad int
-	err = db.QueryRowContext(ctx, `SELECT 1 FROM project_handles h JOIN projects p ON p.id=h.handle WHERE p.id<>h.project_id LIMIT 1`).Scan(&bad)
-	if !errors.Is(err, sql.ErrNoRows) {
-		return invalid()
-	}
-	// The DDL's unique BINARY key prevents duplicate handles. Its relation to a
-	// separately published slug is also part of the shared address namespace.
-	if publications {
-		err = db.QueryRowContext(ctx, `SELECT 1 FROM project_handles h JOIN project_publications p ON p.slug=h.handle WHERE p.project_id<>h.project_id LIMIT 1`).Scan(&bad)
-		if !errors.Is(err, sql.ErrNoRows) {
-			return invalid()
-		}
 	}
 	return nil
 }

@@ -58,7 +58,11 @@ func validateProjectHandleLayout(ctx context.Context, conn *sql.Conn, version in
 	if !valid {
 		return Fail("schema_invalid", "The installed project handle bindings are incomplete or incompatible.", 500)
 	}
-	valid, err = projectHandleAddressesValid(ctx, conn)
+	var publications bool
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:public_site')`).Scan(&publications); err != nil {
+		return storageError(err)
+	}
+	valid, err = ProjectHandleAddressesValid(ctx, conn, publications)
 	if err != nil {
 		return storageError(err)
 	}
@@ -84,10 +88,15 @@ func ProjectHandleBindingsValid(ctx context.Context, q projectHandleReader) (boo
 	return valid, err
 }
 
-// Check handles as bytes in Go, not through SQLite's text length or pattern
-// matching. Keep project IDs opaque and permit a handle equal to its own ID.
-func projectHandleAddressesValid(ctx context.Context, conn *sql.Conn) (bool, error) {
-	rows, err := conn.QueryContext(ctx, `SELECT CASE
+// ProjectHandleAddressesValid is the startup and backup address predicate.
+// Check handles as bytes, keep project IDs opaque, and allow a handle to
+// match its own project ID or publication slug. The caller indicates whether
+// the versioned publication domain is installed.
+func ProjectHandleAddressesValid(ctx context.Context, q interface {
+	projectHandleReader
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, publications bool) (bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT CASE
 		WHEN typeof(h.handle)='text' AND length(CAST(h.handle AS BLOB))<=?
 		AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=h.handle AND p.id<>h.project_id)
 		THEN h.handle END
@@ -105,7 +114,17 @@ func projectHandleAddressesValid(ctx context.Context, conn *sql.Conn) (bool, err
 			return false, nil
 		}
 	}
-	return true, rows.Err()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if !publications {
+		return true, nil
+	}
+	var available bool
+	err = q.QueryRowContext(ctx, `SELECT NOT EXISTS(
+		SELECT 1 FROM project_handles h JOIN project_publications p ON p.slug=h.handle
+		WHERE p.project_id<>h.project_id)`).Scan(&available)
+	return available, err
 }
 
 const projectHandleBackfillBatchSize = 128
