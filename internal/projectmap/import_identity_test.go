@@ -890,6 +890,12 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	if _, err := f.store.DB().Exec(projectmap.ImportSourceProofSchemaSQL()); err != nil {
 		t.Fatal(err)
 	}
+	// The current writer checks for any retained first-capture witness,
+	// even when starting a new source. This temporary table is removed
+	// before validating the v2 layout.
+	if _, err := f.store.DB().Exec(projectmap.ImportFirstCaptureSchemaSQL()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.store.DB().Exec(projectmap.ImportApprovalRevisionIndexSchemaSQL()); err != nil {
 		t.Fatal(err)
 	}
@@ -955,16 +961,13 @@ func TestMapSectionMigrationPreservesVersionTwoRowsAndRestarts(t *testing.T) {
 	}
 	decode(t, w, &job)
 	expect(t, f.call("PUT", "/api/v1/projects/"+f.project+"/jobs/"+job.ID+"/workstream", f.token, "pre-section-link", map[string]any{"expected_revision": 0, "workstream_id": id}), 200)
-	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP TABLE project_map_import_first_captures; DROP TABLE project_map_import_source_proofs; DROP TABLE project_map_import_approval_history; DROP TABLE project_map_import_membership; DROP TABLE project_map_import_approvals; DROP TABLE project_map_import_identities`); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.validate(); err != nil {
 		t.Fatal("snapshot refused authentic v2 history without later proof tables", err)
 	}
 
-	if err := f.validate(); err != nil {
-		t.Fatal("v2 snapshot invalid", err)
-	}
 	before := f.importState()
 	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
