@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 func TestMutationContentionLeavesFullBoundedTransactionBudget(t *testing.T) {
@@ -392,6 +395,110 @@ func TestMutationCommitGuardAppliesAtSQLiteDecision(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Delay the first real SQLite commit only after database/sql has accepted
+// Commit. This leaves the application deadline hook responsible for deciding
+// whether the durable effect may commit.
+type delayedMutationConnector struct {
+	driver       driver.Driver
+	dsn          string
+	beforeCommit func()
+}
+
+func (c delayedMutationConnector) Driver() driver.Driver { return c.driver }
+
+func (c delayedMutationConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.driver.Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	return delayedMutationConn{conn, conn.(driver.ExecerContext), conn.(driver.QueryerContext), conn.(driver.ConnBeginTx), conn.(sqlite.HookRegisterer), c.beforeCommit}, nil
+}
+
+type delayedMutationConn struct {
+	driver.Conn
+	driver.ExecerContext
+	driver.QueryerContext
+	driver.ConnBeginTx
+	sqlite.HookRegisterer
+	beforeCommit func()
+}
+
+func (c delayedMutationConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.ConnBeginTx.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return delayedMutationTx{tx, c.beforeCommit}, nil
+}
+
+type delayedMutationTx struct {
+	driver.Tx
+	beforeCommit func()
+}
+
+func (tx delayedMutationTx) Commit() error {
+	tx.beforeCommit()
+	return tx.Tx.Commit()
+}
+
+func TestMutateVetoesExpiredSQLiteCommitAndReusesKey(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, scope, _ := streamFixture(t)
+		var seq int
+		var name, path string
+		if err := s.DB().QueryRow("PRAGMA database_list").Scan(&seq, &name, &path); err != nil {
+			t.Fatal(err)
+		}
+		original := s.writer
+		t.Cleanup(func() { _ = original.Close() })
+		u := databaseURL(path)
+		u.RawQuery = "_txlock=immediate&_pragma=foreign_keys(1)"
+		commits := 0
+		var deadline time.Time
+		s.writer = sql.OpenDB(delayedMutationConnector{original.Driver(), u.String(), func() {
+			commits++
+			if commits == 1 {
+				time.Sleep(time.Until(deadline))
+			}
+		}})
+		s.writer.SetMaxOpenConns(1)
+
+		m := Mutation{Operation: "deadline.probe", Target: "probe", Key: "late-commit"}
+		calls := 0
+		apply := func(ctx context.Context, tx *sql.Tx) (any, error) {
+			calls++
+			deadline, _ = ctx.Deadline()
+			_, err := tx.ExecContext(ctx, "INSERT INTO metadata(key,value) VALUES('mutation-commit','saved')")
+			return struct{}{}, err
+		}
+		_, err := s.Mutate(t.Context(), scope, m, apply)
+		var overload *mutationOverload
+		if !errors.As(err, &overload) || overload.stage != "commit" || overload.cause != "deadline" || commits != 1 {
+			t.Fatalf("expired commit escaped the SQLite decision guard: commits=%d err=%v", commits, err)
+		}
+		var effects, receipts int
+		inspect := func() {
+			t.Helper()
+			if err := s.DB().QueryRow("SELECT (SELECT count(*) FROM metadata WHERE key='mutation-commit'), (SELECT count(*) FROM receipts)").Scan(&effects, &receipts); err != nil {
+				t.Fatal(err)
+			}
+		}
+		inspect()
+		if effects != 0 || receipts != 0 {
+			t.Fatalf("veto committed effect=%d receipt=%d", effects, receipts)
+		}
+		first, err := s.Mutate(t.Context(), scope, m, apply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replayed, err := s.Mutate(t.Context(), scope, m, apply)
+		inspect()
+		if err != nil || !bytes.Equal(first, replayed) || calls != 2 || commits != 2 || effects != 1 || receipts != 1 {
+			t.Fatalf("same-key retry did not commit/replay exactly once: calls=%d commits=%d effects=%d receipts=%d err=%v", calls, commits, effects, receipts, err)
+		}
+	})
 }
 
 type unpublishedAdmissionDeadline struct {

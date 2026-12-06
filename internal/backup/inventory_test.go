@@ -1102,3 +1102,57 @@ func TestInventoryAndStartupAcceptAnOwnersHandleAsItsPublicationSlug(t *testing.
 		t.Fatal("same-owner handle no longer resolves to the retained project", err)
 	}
 }
+
+func TestInventoryStartupTableChecksAgreeForProjectAdministration(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "private")
+	store, err := core.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	// Produce each bundle from an ordinary installation before applying
+	// one isolated variation to its disposable retained database.
+	for _, tc := range []struct {
+		name, change string
+		args         []any
+		valid        bool
+	}{
+		{name: "canonical", valid: true},
+		{name: "unstamped opaque text ID", change: `DROP TABLE project_handles;
+			DELETE FROM metadata WHERE key='schema:project_handles';
+			INSERT INTO projects VALUES(?,'Legacy',1,'owner/legacy')`, args: []any{"retained/project name"}, valid: true},
+		{name: "unstamped non-text ID", change: `DROP TABLE project_handles;
+			DELETE FROM metadata WHERE key='schema:project_handles';
+			INSERT INTO projects VALUES(?,'Legacy',1,'owner/legacy')`, args: []any{[]byte("retained/project name")}},
+		{name: "handle table SQL with trailing space", change: `PRAGMA writable_schema=ON;
+			UPDATE sqlite_schema SET sql=sql || ' ' WHERE name='project_handles';
+			PRAGMA writable_schema=OFF`},
+		{name: "extra handle index", change: `CREATE INDEX unexpected_handle_index ON project_handles(handle)`},
+		{name: "extra retirement index", change: `CREATE INDEX unexpected_retirement_index ON worker_retirements(project_id)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle, err := Create(ctx, store, dir, filepath.Join(t.TempDir(), "bundles"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != "" {
+				mutateBundleSQL(t, bundle.Path, tc.change, tc.args...)
+			}
+			_, err = Inspect(ctx, bundle.Path)
+			dest := filepath.Join(t.TempDir(), "inactive")
+			if tc.valid {
+				if err != nil {
+					t.Fatal("supported backup refused", err)
+				}
+				if _, err := Restore(ctx, bundle.Path, dest); err != nil {
+					t.Fatal("supported backup did not restore", err)
+				}
+				return
+			}
+			backupCode(t, err, "backup_invalid")
+			_, err = Restore(ctx, bundle.Path, dest)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
+}

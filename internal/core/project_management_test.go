@@ -350,6 +350,7 @@ func TestAdministrationStartupRefusalLeavesLegacyBaseUnchanged(t *testing.T) {
 	}{
 		{"newer retirements", "UPDATE metadata SET value='2' WHERE key='schema:worker_retirements'", "schema_unsupported"},
 		{"missing stamped retirement table", "DROP TABLE worker_retirements", "schema_invalid"},
+		{"extra explicit retirement index", "CREATE INDEX unexpected_retirement_index ON worker_retirements(project_id)", "schema_invalid"},
 		{"unstamped retirement table", "DELETE FROM metadata WHERE key='schema:worker_retirements'", "schema_invalid"},
 		{"unstamped management column", "DELETE FROM metadata WHERE key='schema:project_management'", "schema_invalid"},
 	} {
@@ -402,8 +403,17 @@ func TestAdministrationStartupRefusalLeavesLegacyBaseUnchanged(t *testing.T) {
 }
 
 func TestAdministrationStartupRejectsOversizedLegacyGrantBeforeBaseUpgrade(t *testing.T) {
-	for _, version := range []int{2, 5} {
-		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+	for _, tc := range []struct {
+		version, bytesPerCharacter int
+		encoding                   string
+	}{
+		{2, 1, "UTF-8"},
+		{5, 1, "UTF-8"},
+		{5, 2, "UTF-16le"},
+		{5, 2, "UTF-16be"},
+	} {
+		t.Run(fmt.Sprintf("v%d-%s", tc.version, tc.encoding), func(t *testing.T) {
+			version := tc.version
 			ctx := t.Context()
 			dir := t.TempDir()
 			if err := os.Chmod(dir, 0700); err != nil {
@@ -414,7 +424,7 @@ func TestAdministrationStartupRejectsOversizedLegacyGrantBeforeBaseUpgrade(t *te
 				t.Fatal(err)
 			}
 			legacy := strings.Replace(projectLegacyGrantsTable, "credential_id TEXT",
-				"credential_id "+strings.Repeat(" ", maxProjectGrantsDefinitionBytes-len(projectLegacyGrantsTable))+"TEXT", 1)
+				"credential_id "+strings.Repeat(" ", maxProjectGrantsDefinitionBytes/tc.bytesPerCharacter-len(projectLegacyGrantsTable))+"TEXT", 1)
 			db, err := sql.Open("sqlite", path)
 			if err != nil {
 				t.Fatal(err)
@@ -426,6 +436,7 @@ func TestAdministrationStartupRejectsOversizedLegacyGrantBeforeBaseUpgrade(t *te
 					t.Fatal(err)
 				}
 			}
+			exec("PRAGMA encoding='" + tc.encoding + "'")
 			for _, statement := range schema {
 				switch statement {
 				case workersV6NameIndex:
@@ -451,9 +462,11 @@ func TestAdministrationStartupRejectsOversizedLegacyGrantBeforeBaseUpgrade(t *te
 			exec(`INSERT INTO credentials VALUES('fixture-credential','fixture-principal','fixture-token',0,0)`)
 			exec(`INSERT INTO grants VALUES('fixture-credential','fixture-project',1,1)`)
 			exec(fmt.Sprintf("PRAGMA user_version=%d", version))
-			var before string
-			if err := db.QueryRowContext(ctx, boundedProjectGrantsDefinition).Scan(&before); err != nil ||
-				len(before) != maxProjectGrantsDefinitionBytes || !ProjectGrantsDefinitionMatches(before, false) {
+			var before, encoding string
+			var actualBytes int
+			if err := db.QueryRowContext(ctx, `SELECT sql,length(CAST(sql AS BLOB)),(SELECT encoding FROM pragma_encoding)
+				FROM sqlite_schema WHERE name='grants'`).Scan(&before, &actualBytes, &encoding); err != nil ||
+				actualBytes != maxProjectGrantsDefinitionBytes || !strings.EqualFold(encoding, tc.encoding) || !ProjectGrantsDefinitionMatches(before, false) {
 				t.Fatalf("fixture isn't a recognized legacy grant definition at the byte limit: %v", err)
 			}
 
@@ -830,9 +843,11 @@ func TestProjectHandlesRejectIncompatibleStampedStartup(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		recreate string
+		index    string
 	}{
 		{name: "missing"},
 		{name: "wrong layout", recreate: "CREATE TABLE project_handles(project_id TEXT, handle TEXT)"},
+		{name: "extra explicit index", index: "CREATE INDEX unexpected_handle_index ON project_handles(handle)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "private")
@@ -844,8 +859,14 @@ func TestProjectHandlesRejectIncompatibleStampedStartup(t *testing.T) {
 			if err := s.ensureProjectHandles(t.Context()); err != nil {
 				t.Fatal("canonical schema was not accepted", err)
 			}
-			if _, err := s.DB().Exec("DROP TABLE project_handles"); err != nil {
-				t.Fatal(err)
+			if tc.index != "" {
+				if _, err := s.DB().Exec(tc.index); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := s.DB().Exec("DROP TABLE project_handles"); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.recreate != "" {
 				if _, err := s.DB().Exec(tc.recreate); err != nil {
@@ -896,6 +917,65 @@ func TestProjectGrantsDefinitionRequiresHeadroomOnlyForPredecessor(t *testing.T)
 				return
 			}
 			browserCoreCode(t, err, "schema_invalid")
+		})
+	}
+}
+
+func TestProjectHandleUTF16StartupKeepsAssignedCanonicalHandle(t *testing.T) {
+	for _, encoding := range []string{"UTF-16le", "UTF-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			ctx := t.Context()
+			dir := filepath.Join(t.TempDir(), "private")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "firecontroller.sqlite")
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// SQLite persists its encoding only after the first schema write.
+			if _, err := db.ExecContext(ctx, "PRAGMA encoding='"+encoding+"'; CREATE TABLE fixture_encoding(x); DROP TABLE fixture_encoding"); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s, err := Open(ctx, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handle := strings.Repeat("h", maxProjectHandleBytes)
+			if err := s.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO projects VALUES('opaque/legacy id','Legacy',1,'owner/legacy')`); err != nil {
+					return err
+				}
+				_, err := AssignProjectHandle(ctx, tx, "opaque/legacy id", "Legacy", handle)
+				return err
+			}); err != nil {
+				s.Close()
+				t.Fatal(err)
+			}
+			var actualBytes int
+			if err := s.DB().QueryRowContext(ctx, `SELECT length(CAST(handle AS BLOB)) FROM project_handles`).Scan(&actualBytes); err != nil || actualBytes != 2*maxProjectHandleBytes {
+				s.Close()
+				t.Fatalf("fixture does not retain the handle in UTF-16: bytes=%d, err=%v", actualBytes, err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			s, err = Open(ctx, dir)
+			if err != nil {
+				t.Fatal("startup refused the assigned handle", err)
+			}
+			defer s.Close()
+			if got, err := s.ProjectHandle(ctx, "opaque/legacy id"); err != nil || got != handle {
+				t.Fatalf("startup changed the handle: %q, %v", got, err)
+			}
 		})
 	}
 }

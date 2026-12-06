@@ -1,10 +1,16 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestWorkerRetirementCoreOnlyStartupAndHistoricalIdentity(t *testing.T) {
@@ -62,4 +68,57 @@ func TestWorkerRetirementCoreOnlyStartupAndHistoricalIdentity(t *testing.T) {
 	if err := tx.QueryRowContext(t.Context(), `SELECT count(*) FROM sqlite_schema WHERE name IN('jobs','notes','inbox_messages')`).Scan(&domains); err != nil || domains != 0 {
 		t.Fatal("active identity check required application domains", domains, err)
 	}
+}
+
+func TestRetirementReceiptReaderHasIndependentDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _, _ := streamFixture(t)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://synthetic", nil)
+		req.SetPathValue("project_id", "project")
+		req.SetPathValue("worker_id", "worker")
+		req.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
+		req.Header.Set("X-FC-Worker", "worker")
+		if _, err := s.db.ExecContext(t.Context(), "INSERT INTO connector_credentials VALUES('credential','project','worker')"); err != nil {
+			t.Fatal(err)
+		}
+		scope, err := s.Scope(req, "write")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := Mutation{Operation: "workers.retire", Target: scope.WorkerID, Key: "retire", Request: struct{}{}}
+		first, err := s.Mutate(t.Context(), scope, m, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			_, err := tx.ExecContext(ctx, "INSERT INTO worker_retirements VALUES(?,?,?,?)", scope.ProjectID, scope.WorkerID, time.Now().UTC().Format(time.RFC3339Nano), scope.PrincipalID)
+			return map[string]string{"id": scope.WorkerID, "outcome": "retired"}, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		held := make([]*sql.Conn, 0, ReaderPoolSize)
+		for range ReaderPoolSize {
+			conn, err := s.db.Conn(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			held = append(held, conn)
+			defer conn.Close()
+		}
+		// The caller watchdog avoids deadlock when the recovery deadline is absent.
+		ctx, cancel := context.WithTimeout(t.Context(), 3*retirementReceiptReadTimeout)
+		defer cancel()
+		started := time.Now()
+		_, err = s.ReplayRetiredConnectorSelfRetirement(req.WithContext(ctx), m.Key)
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "overloaded" || ctx.Err() != nil || time.Since(started) != retirementReceiptReadTimeout {
+			t.Fatalf("recovery did not time out independently of the caller: elapsed=%v err=%v caller=%v", time.Since(started), err, ctx.Err())
+		}
+		for _, conn := range held {
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		replayed, err := s.ReplayRetiredConnectorSelfRetirement(req, m.Key)
+		if err != nil || !bytes.Equal(first, replayed) {
+			t.Fatalf("recovery after reader availability did not return the exact receipt: %v", err)
+		}
+	})
 }

@@ -71,6 +71,8 @@ func ValidateWorkerRetirementsSnapshot(ctx context.Context, tx interface {
 	return rows.Err()
 }
 
+const retirementReceiptReadTimeout = 2 * time.Second
+
 // ReplayRetiredConnectorSelfRetirement recovers only the already-committed
 // receipt for a native connector's own retirement. The handler must not
 // return the receipt before validating the empty request. This never grants a Scope or
@@ -79,7 +81,14 @@ func (s *Store) ReplayRetiredConnectorSelfRetirement(r *http.Request, key string
 	if r.Method != http.MethodPost || len(r.Header.Values("X-FC-Browser-Session")) != 0 {
 		return nil, invalidBearer()
 	}
-	scope, err := s.authenticate(r)
+	// Recovery follows a failed authorization and must not wait indefinitely
+	// for a reader. Authentication and exact receipt lookup share one budget.
+	ctx, cancel := context.WithTimeout(r.Context(), retirementReceiptReadTimeout)
+	defer cancel()
+	scope, err := s.authenticate(r.WithContext(ctx))
+	if ctx.Err() != nil {
+		return nil, storageError(ctx.Err())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +104,7 @@ func (s *Store) ReplayRetiredConnectorSelfRetirement(r *http.Request, key string
 	// snapshot. The retained retirement must have been performed by this
 	// principal, not merely observed after another principal retired it.
 	var response string
-	err = s.db.QueryRowContext(r.Context(), `SELECT x.response_json
+	err = s.db.QueryRowContext(ctx, `SELECT x.response_json
 		FROM credentials c
 		JOIN connector_credentials b ON b.credential_id=c.id AND b.project_id=? AND b.worker_id=?
 		JOIN workers w ON w.project_id=b.project_id AND w.id=b.worker_id
@@ -105,6 +114,9 @@ func (s *Store) ReplayRetiredConnectorSelfRetirement(r *http.Request, key string
 			AND x.operation=? AND x.target=b.worker_id AND x.key=? AND x.fingerprint=?
 		WHERE c.token_sha256=? AND c.principal_id=? AND c.revoked=0 AND c.is_admin=0`,
 		scope.ProjectID, scope.WorkerID, s.instanceID, operation, key, fingerprint, scope.tokenHash, scope.PrincipalID).Scan(&response)
+	if ctx.Err() != nil {
+		return nil, storageError(ctx.Err())
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, invalidBearer()
 	}

@@ -597,13 +597,14 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, invalid()
 	}
 	if versions["project_handles"] > 0 {
-		const name = "project_handles"
-		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{name: {"table", historyDefinitionSQL(projectHandleDDL)}}, []string{name}); err != nil {
-			return nil, err
+		if valid, err := core.ProjectHandleTableValid(ctx, db); err != nil || !valid {
+			return nil, schemaInventoryError(ctx)
 		}
 		if err := validateProjectHandleRows(ctx, db, versions["public_site"] > 0); err != nil {
 			return nil, err
 		}
+	} else if valid, err := core.StoredProjectIDsValid(ctx, db); err != nil || !valid {
+		return nil, schemaInventoryError(ctx)
 	}
 	var connectorDefinitions []string
 	if version >= 4 {
@@ -652,17 +653,11 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 	}
 	if err := core.ValidateProjectGrantsDefinition(ctx, db, versions["project_management"] > 0); err != nil {
-		if contextErr := checkContext(ctx); contextErr != nil {
-			return nil, contextErr
-		}
-		return nil, invalid()
+		return nil, schemaInventoryError(ctx)
 	}
 	if versions["worker_retirements"] > 0 {
-		if err := validatePhysicalSchemaObjects(ctx, db, map[string]physicalSchemaObject{"worker_retirements": {"table", `CREATE TABLE worker_retirements(project_id TEXT NOT NULL REFERENCES projects(id),worker_id TEXT NOT NULL,retired_at TEXT NOT NULL,actor_id TEXT NOT NULL,PRIMARY KEY(project_id,worker_id),FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id))`}}, []string{"worker_retirements"}); err != nil {
-			if contextErr := checkContext(ctx); contextErr != nil {
-				return nil, contextErr
-			}
-			return nil, err
+		if valid, err := core.WorkerRetirementTableValid(ctx, db); err != nil || !valid {
+			return nil, schemaInventoryError(ctx)
 		}
 	}
 	if versions["review_execution_indexes"] < 4 {
@@ -1774,7 +1769,12 @@ func validateCLIExhaustionArtifact(ctx context.Context, root string, a Artifact)
 	return checkContext(ctx)
 }
 
-const projectHandleDDL = `CREATE TABLE project_handles(project_id TEXT PRIMARY KEY REFERENCES projects(id),handle TEXT NOT NULL UNIQUE CHECK(length(handle) BETWEEN 1 AND 63 AND handle=lower(handle) AND handle NOT GLOB '*[^a-z0-9-]*' AND substr(handle,1,1)<>'-' AND substr(handle,-1,1)<>'-'))`
+func schemaInventoryError(ctx context.Context) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	return invalid()
+}
 
 func validateProjectHandleRows(ctx context.Context, db sqlReader, publications bool) (resultErr error) {
 	defer func() {

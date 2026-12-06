@@ -32,19 +32,16 @@ func validateProjectHandleLayout(ctx context.Context, conn *sql.Conn, version in
 	if version == 0 {
 		// The earlier storage schema permits opaque text identities. Invalid
 		// SQLite storage classes cannot survive string scanning and rebinding.
-		var invalid bool
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM projects WHERE `+invalidStoredProjectID+`)`).Scan(&invalid); err != nil {
+		valid, err := StoredProjectIDsValid(ctx, conn)
+		if err != nil {
 			return storageError(err)
 		}
-		if invalid {
+		if !valid {
 			return Fail("schema_invalid", "The retained project identities are invalid.", 500)
 		}
 		return nil
 	}
-	var valid bool
-	err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
-		WHERE type='table' AND name='project_handles'
-		AND length(CAST(sql AS BLOB))<=16384 AND sql=?)`, projectHandleSchema[0][0]).Scan(&valid)
+	valid, err := ProjectHandleTableValid(ctx, conn)
 	if err != nil {
 		return storageError(err)
 	}
@@ -74,6 +71,19 @@ func validateProjectHandleLayout(ctx context.Context, conn *sql.Conn, version in
 
 const invalidStoredProjectID = `typeof(id)<>'text' OR length(CAST(id AS BLOB))=0`
 
+// StoredProjectIDsValid checks the storage class and nonemptiness needed
+// for rebinding retained opaque identities, including before handle backfill.
+func StoredProjectIDsValid(ctx context.Context, q projectHandleReader) (bool, error) {
+	var valid bool
+	err := q.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM projects WHERE `+invalidStoredProjectID+`)`).Scan(&valid)
+	return valid, err
+}
+
+// ProjectHandleTableValid is the shared startup and backup physical layout test.
+func ProjectHandleTableValid(ctx context.Context, q projectHandleReader) (bool, error) {
+	return exactTableWithoutExplicitIndexes(ctx, q, "project_handles", projectHandleSchema[0][0])
+}
+
 // ProjectHandleBindingsValid checks the one-to-one bindings of the canonical
 // layout using exact stored identities, not the browser transport grammar.
 func ProjectHandleBindingsValid(ctx context.Context, q projectHandleReader) (bool, error) {
@@ -89,9 +99,10 @@ func ProjectHandleBindingsValid(ctx context.Context, q projectHandleReader) (boo
 }
 
 // ProjectHandleAddressesValid is the startup and backup address predicate.
-// Check handles as bytes, keep project IDs opaque, and allow a handle to
-// match its own project ID or publication slug. The caller indicates whether
-// the versioned publication domain is installed.
+// Bound the SQL projection for both SQLite encodings, including malformed
+// text with an embedded NUL; ValidProjectHandle checks ASCII and byte length.
+// Keep project IDs opaque, and allow a handle to match its own project ID or
+// publication slug. The caller indicates whether publication is installed.
 func ProjectHandleAddressesValid(ctx context.Context, q interface {
 	projectHandleReader
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
@@ -100,7 +111,7 @@ func ProjectHandleAddressesValid(ctx context.Context, q interface {
 		WHEN typeof(h.handle)='text' AND length(CAST(h.handle AS BLOB))<=?
 		AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=h.handle AND p.id<>h.project_id)
 		THEN h.handle END
-		FROM project_handles h`, maxProjectHandleBytes)
+		FROM project_handles h`, 2*maxProjectHandleBytes)
 	if err != nil {
 		return false, err
 	}

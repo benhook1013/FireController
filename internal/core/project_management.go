@@ -74,10 +74,31 @@ func ValidateProjectGrantsDefinition(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, current bool) error {
 	var definition sql.NullString
-	if err := q.QueryRowContext(ctx, boundedProjectGrantsDefinition).Scan(&definition); err != nil {
+	var fitsAlter bool
+	suffix := ""
+	if !current {
+		suffix = ", " + projectManageGrantColumnV1
+	}
+	// CAST to BLOB uses SQLite's database encoding, unlike Go string length.
+	// Check the projected ALTER only after the current definition is bounded.
+	err := q.QueryRowContext(ctx, `SELECT
+		CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END,
+		CASE WHEN length(CAST(sql AS BLOB))<=16384
+			THEN length(CAST(sql || ? AS BLOB))<=16384 ELSE 0 END
+		FROM sqlite_schema WHERE type='table' AND name='grants'`, suffix).Scan(&definition, &fitsAlter)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Fail("schema_invalid", "The project management schema layout is invalid.", 500)
+	}
+	if err != nil {
 		return storageError(err)
 	}
-	return checkProjectGrantsDefinition(definition, current)
+	if err = checkProjectGrantsDefinition(definition, current); err != nil {
+		return err
+	}
+	if !fitsAlter {
+		return Fail("schema_invalid", "The legacy project grants definition is too large to migrate.", 500)
+	}
+	return nil
 }
 
 func checkProjectGrantsDefinition(definition sql.NullString, current bool) error {
@@ -95,6 +116,7 @@ func checkProjectGrantsDefinition(definition sql.NullString, current bool) error
 // Check retained administration layouts before the base upgrade and again
 // under each administration migration's exclusive writer transaction.
 func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) error {
+	var managementStamped, retirementStamped bool
 	for _, domain := range []string{"project_management", "worker_retirements"} {
 		var raw string
 		err := conn.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key=?", "schema:"+domain).Scan(&raw)
@@ -111,43 +133,53 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
 		if version > 1 {
 			return Fail("schema_unsupported", "A domain schema is newer than this service; use a compatible binary.", 500)
 		}
+		switch domain {
+		case "project_management":
+			managementStamped = true
+		case "worker_retirements":
+			retirementStamped = true
+		}
 	}
 	// A predecessor can use equivalent whitespace and keyword casing. Match
 	// full tokens, including every constraint, before and after adding the
 	// management column, and use the same stamped-layout check in backup.
-	var grantsDefinition sql.NullString
-	var managementStamped bool
-	err := conn.QueryRowContext(ctx, `SELECT
-		(`+boundedProjectGrantsDefinition+`),
-		EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_management')`).Scan(&grantsDefinition, &managementStamped)
-	if err != nil {
-		return storageError(err)
-	}
-	if err = checkProjectGrantsDefinition(grantsDefinition, managementStamped); err != nil {
+	if err := ValidateProjectGrantsDefinition(ctx, conn, managementStamped); err != nil {
 		return err
 	}
 	// A version stamp is insufficient when the retirement table has been
 	// omitted or replaced. Keep runtime startup aligned with backup validation.
-	var definition sql.NullString
-	err = conn.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
-        FROM sqlite_schema WHERE type='table' AND name='worker_retirements'
-        AND EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements')`).Scan(&definition)
-	if errors.Is(err, sql.ErrNoRows) {
-		var stamped, hasObject bool
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:worker_retirements'),
-            EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='worker_retirements')`).Scan(&stamped, &hasObject); err != nil {
+	if retirementStamped {
+		valid, err := WorkerRetirementTableValid(ctx, conn)
+		if err != nil {
 			return storageError(err)
 		}
-		if stamped {
-			return Fail("schema_invalid", "The worker retirement schema is missing.", 500)
+		if !valid {
+			return Fail("schema_invalid", "The worker retirement schema layout is invalid.", 500)
+		}
+	} else {
+		var hasObject bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='worker_retirements')`).Scan(&hasObject); err != nil {
+			return storageError(err)
 		}
 		if hasObject {
 			return Fail("schema_invalid", "The worker retirement schema has no version stamp.", 500)
 		}
-	} else if err != nil {
-		return storageError(err)
-	} else if !definition.Valid || definition.String != workerRetirementsV1Table {
-		return Fail("schema_invalid", "The worker retirement schema layout is invalid.", 500)
 	}
 	return nil
+}
+
+// WorkerRetirementTableValid is the shared startup and backup physical layout test.
+func WorkerRetirementTableValid(ctx context.Context, q projectHandleReader) (bool, error) {
+	return exactTableWithoutExplicitIndexes(ctx, q, "worker_retirements", workerRetirementsV1Table)
+}
+
+// The expected table DDL already identifies its implicit indexes; any explicit
+// index is outside these domains' contracts and can change accepted writes.
+func exactTableWithoutExplicitIndexes(ctx context.Context, q projectHandleReader, name, definition string) (bool, error) {
+	var valid bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema
+		WHERE type='table' AND name=? AND tbl_name=? AND length(CAST(sql AS BLOB))<=16384 AND sql=?)
+		AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name=? AND sql IS NOT NULL)`,
+		name, name, definition, name).Scan(&valid)
+	return valid, err
 }

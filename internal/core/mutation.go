@@ -94,6 +94,9 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 		return nil, normalize(err)
 	}
 	defer conn.Close()
+	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
+		return nil, normalize(err)
+	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, normalize(err)
