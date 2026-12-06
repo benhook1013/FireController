@@ -50,7 +50,7 @@ const progress: ReviewProgressItem = {
   })),
 };
 
-function render(writes: boolean, lanes: ReviewProgressItem = progress) {
+function render(writes: boolean, lanes: ReviewProgressItem = progress, channels?: ('hosted' | 'cli')[]) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(reviewSchedulingKey(key), {
     project_id: 'project',
@@ -75,7 +75,7 @@ function render(writes: boolean, lanes: ReviewProgressItem = progress) {
           <WorkspaceContext.Provider
             value={{ session, key, home: '/projects/project', ready: true, fail: vi.fn(), selectWorker: vi.fn() }}
           >
-            <ReviewQueueRow pull={pull} snapshot="snapshot" order={{ index: 0 }} progress={lanes} />
+            <ReviewQueueRow pull={pull} snapshot="snapshot" order={{ index: 0 }} progress={lanes} channels={channels} />
           </WorkspaceContext.Provider>
         </QueryClientProvider>
       </MemoryRouter>,
@@ -104,6 +104,15 @@ describe('Scheduling inside the card at 900px or less', () => {
     expect(html.match(/class="review-pull-schedule review-lane-rounds"/gu)).toHaveLength(2);
     // A lone Priority | Pause pair needs no subheading.
     expect(html).not.toMatch(/>(Queue|Rounds)<\/p>/u);
+  });
+  it('says a lane is not set up instead of showing it empty with no rounds button', () => {
+    const html = render(true, progress, ['hosted']);
+    expect(html).toContain('<summary>Hosted rounds</summary>');
+    expect(html).not.toContain('<summary>CLI rounds</summary>');
+    expect(html.indexOf('CLI reviews are not set up for this project.')).toBeGreaterThan(
+      html.indexOf('aria-label="CLI CodeRabbit"'),
+    );
+    expect(html).not.toContain('Hosted reviews are not set up');
   });
   it('shows read-only viewers no rounds buttons', () => {
     const html = render(false);

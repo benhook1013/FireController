@@ -883,8 +883,13 @@ export function ReviewQueueRow({
       runCounts={pull.run_counts}
     />
   );
-  const laneControls =
-    inCard && schedule
+  // A lane the project's review setup leaves out has no rounds to set; say so
+  // instead of showing an empty lane with no controls.
+  const unconfigured = (['hosted', 'cli'] as const).filter(
+    (channel) => pull.state === 'open' && channels && !channels.includes(channel) && !pull.run_counts?.[channel],
+  );
+  const laneControls: Partial<Record<'hosted' | 'cli', ReactNode>> = {
+    ...(inCard && schedule
       ? Object.fromEntries(
           scheduleChannels.map((channel) => [
             channel,
@@ -897,7 +902,16 @@ export function ReviewQueueRow({
             />,
           ]),
         )
-      : undefined;
+      : {}),
+    ...Object.fromEntries(
+      unconfigured.map((channel) => [
+        channel,
+        <p key={channel} className="review-lane-empty">
+          {channel === 'cli' ? 'CLI' : 'Hosted'} reviews are not set up for this project.
+        </p>,
+      ]),
+    ),
+  };
   return (
     <>
       {!inCard && (scheduling || groupTitle) && (
