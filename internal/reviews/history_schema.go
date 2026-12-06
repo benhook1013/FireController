@@ -64,7 +64,9 @@ const findingVersionTableSQL = `CREATE TABLE review_finding_versions (
 
 // findingTextMigrationSQL splits the copied text out in one exclusive startup
 // transaction. Renaming first keeps the new table's stored DDL canonical; the
-// read view is the only dependent object. Freed pages go to the freelist, which
+// read view is the only dependent object. The window computes the first exact
+// text revision once per value group, avoiding repeated scans of earlier text
+// variants for each version of a frequently revised finding. Freed pages go to the freelist, which
 // retention's incremental vacuum returns to the filesystem in bounded steps.
 func findingTextMigrationSQL() []string {
 	const assertion = "review_finding_text_migration_assert"
@@ -79,9 +81,14 @@ func findingTextMigrationSQL() []string {
  GROUP BY project_id,run_id,source_finding_id,title,detail,severity ORDER BY project_id,run_id,source_finding_id,min(run_version_revision);`,
 		`INSERT INTO review_finding_versions(project_id,run_id,run_version_revision,pull_number,position,source_finding_id,text_revision,disposition,decision_reason,actor,decided_at,fix_sha,proof_note,resolved_at,route_json,operational_proof_json)
  SELECT f.project_id,f.run_id,f.run_version_revision,f.pull_number,f.position,f.source_finding_id,
- (SELECT t.text_revision FROM review_finding_texts t WHERE t.project_id=f.project_id AND t.run_id=f.run_id AND t.source_finding_id=f.source_finding_id AND t.title=f.title AND t.detail=f.detail AND t.severity=f.severity),
+ f.first_text_revision,
  f.disposition,f.decision_reason,f.actor,f.decided_at,f.fix_sha,f.proof_note,f.resolved_at,f.route_json,f.operational_proof_json
- FROM legacy_review_finding_versions f ORDER BY f.rowid;`,
+ FROM (
+  SELECT legacy.*,legacy.rowid AS legacy_rowid,min(run_version_revision) OVER (
+   PARTITION BY project_id,run_id,source_finding_id,title,detail,severity
+  ) AS first_text_revision
+  FROM legacy_review_finding_versions legacy
+ ) f ORDER BY f.legacy_rowid;`,
 		"INSERT INTO temp." + assertion + "(ok) SELECT (SELECT count(*) FROM legacy_review_finding_versions)=(SELECT count(*) FROM review_finding_versions);",
 		"DROP TABLE legacy_review_finding_versions;",
 		HistoryReadViewSQL()["review_findings"],

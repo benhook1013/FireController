@@ -268,20 +268,86 @@ func TestExternalHostedRollbackMissingRetiredAndConcurrentNative(t *testing.T) {
 	}
 }
 func TestExternalHostedSchemaNineMigrationAndIdentityIndex(t *testing.T) {
-	f := newAPIFixture(t)
-	historyObservationPost(t, f, reviewRequest(0, []PullInput{mixedChannelPull()}), "external-old-nine")
-	before := channelCountsPull(t, f, "")
-	removeDeliverySelectionForLegacyFixture(t, f.store)
-	if _, err := f.store.DB().Exec(`DROP INDEX review_run_versions_external_source; DROP TABLE review_hosted_discovery_state; UPDATE metadata SET value='9' WHERE key='schema:reviews'`); err != nil {
+	// Seed the actual narrow copied-history predecessor and migrate only
+	// through v9. Restamping a widened pull table would not exercise v9.
+	f := newLegacyAPIFixture(t)
+	const snapshot, source = "external-old-nine", "transfer-publisher"
+	pull := mixedChannelPull()
+	tx := historyWriterTx(t, f)
+	historyMigrationSnapshot(t, tx, f.project, snapshot, 1)
+	historyMigrationPull(t, tx, f.project, snapshot, 1, int(pull.Number), 0, source, false, false)
+	recent := make([]RunSummary, 0, 3)
+	for i, run := range pull.Runs {
+		run.CoverageLimits = []string{}
+		if i%8 < 4 {
+			run.Outcome, run.Complete = "completed", true
+			run.Attributable, run.Finalized = true, true
+			run.HeadSHA, run.Reviewer = pull.HeadSHA, "Legacy reviewer"
+			run.StartedAt, run.FinishedAt = "2026-10-01T00:00:00Z", "2026-10-01T00:01:00Z"
+		}
+		summary := summarizeRun(f.project, source, pull.Number, run)
+		historyMigrationExec(t, tx, `INSERT INTO review_runs(project_id,snapshot_id,pull_number,run_order,id,source,source_run_id,channel,head_sha,reviewer,scope,outcome,attributable,complete,started_at,finished_at,found,accepted,routed,finalized,fixed,coverage_limits_json,snapshot_revision)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, f.project, snapshot, pull.Number, i, summary.ID, source, run.SourceRunID,
+			run.Channel, run.HeadSHA, run.Reviewer, run.Scope, run.Outcome, run.Attributable, run.Complete, run.StartedAt, run.FinishedAt,
+			run.Found, run.Accepted, run.Routed, run.Finalized, summary.Fixed, mustJSON(run.CoverageLimits))
+		if i >= len(pull.Runs)-3 {
+			recent = append([]RunSummary{summary}, recent...)
+		}
+	}
+	historyMigrationExec(t, tx, `UPDATE review_pulls SET run_count=?,recent_runs_json=? WHERE project_id=? AND snapshot_id=? AND number=?`, len(pull.Runs), mustJSON(recent), f.project, snapshot, pull.Number)
+	historyMigrationExec(t, tx, `INSERT INTO review_workspace VALUES(?,1,?)`, f.project, snapshot)
+	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
+	}
+	nine := reviewMigrationsThroughV15()[:9]
+	if err := f.store.EnsureSchemaWithBackfill(t.Context(), "reviews", nine, backfillCurrentReviewIndexes); err != nil {
+		t.Fatal(err)
+	}
+	var version, pullDDL, pullView string
+	var laterObjects int
+	if err := f.store.DB().QueryRow(`SELECT value,
+		(SELECT sql FROM sqlite_schema WHERE name='review_pull_versions'),
+		(SELECT sql FROM sqlite_schema WHERE name='review_pulls'),
+		(SELECT count(*) FROM sqlite_schema WHERE name IN ('review_hosted_discovery_state','review_run_versions_external_source'))
+		FROM metadata WHERE key='schema:reviews'`).Scan(&version, &pullDDL, &pullView, &laterObjects); err != nil ||
+		version != "9" || reviewSchemaDefinition(pullDDL) != reviewSchemaDefinition(HistorySchemaSQLV10()[0]) ||
+		reviewSchemaDefinition(pullView) != reviewSchemaDefinition(HistoryReadViewSQLV10()["review_pulls"]) || laterObjects != 0 {
+		t.Fatal("fixture did not produce the genuine retained v9 layout", version, laterObjects, err)
+	}
+	type retained struct {
+		revision, runs   int64
+		snapshot, recent string
+	}
+	readRetained := func() retained {
+		t.Helper()
+		var got retained
+		if err := f.store.DB().QueryRow(`SELECT w.revision,w.snapshot_id,p.run_count,p.recent_runs_json
+			FROM review_workspace w JOIN review_pulls p USING(project_id,snapshot_id)
+			WHERE w.project_id=? AND p.number=?`, f.project, pull.Number).Scan(&got.revision, &got.snapshot, &got.runs, &got.recent); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	before := readRetained()
+	if before.revision != 1 || before.snapshot != snapshot || before.runs != int64(len(pull.Runs)) || before.recent != mustJSON(recent) {
+		t.Fatal("fixture did not retain the mixed-channel observation", before)
+	}
+	beforeTotals, err := readSummaryTotals(t.Context(), f.store.DB(), f.project, pull.Number)
+	if err != nil || beforeTotals.runs != before.runs || beforeTotals.channels != (ChannelRunCounts{Hosted: 6, CLI: 6, Subagent: 6, Manual: 6}) {
+		t.Fatal("fixture did not establish v9 channel totals", beforeTotals, err)
 	}
 	if err := EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(before, channelCountsPull(t, f, "")) {
-		t.Fatal("v9 migration altered current snapshot")
+	if got := readRetained(); got != before {
+		t.Fatal("v9 migration altered current snapshot", before, got)
 	}
-	var version string
+	// The v12 migration deliberately changes the cache to completed-only
+	// counts; the authoritative retained run count still includes every run.
+	wantCompleted := ChannelRunCounts{Hosted: 3, CLI: 3, Subagent: 3, Manual: 3}
+	if got := channelCountsPull(t, f, ""); got.Pull.RunCount != before.runs || got.Pull.RunCounts != wantCompleted {
+		t.Fatal("v9 migration altered retained channel totals", got)
+	}
 	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "17" {
 		t.Fatal(version, err)
 	}
@@ -522,6 +588,34 @@ func TestExternalHostedFinalizedRunAcceptedMixedProof(t *testing.T) {
 	if err != nil || got != 2 {
 		t.Fatalf("mixed settlement replay: accepted=%d, err=%v; want 2", got, err)
 	}
+	t.Run("already finalized settlement remains immutable", func(t *testing.T) {
+		before := historyMigrationDatabaseDigest(t, f)
+		replacement := append([]NativeFindingUpdate(nil), updates...)
+		replacement[1].ProofNote = "Different valid proof note"
+		err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			return FinalizeExternalHostedRun(ctx, tx, scope, NativeAdjudication{SourceRunID: run.SourceRunID,
+				Findings: replacement, Finalized: true, FrozenCounts: &NativeCounts{Found: run.Found, Accepted: 2}})
+		})
+		nativeErrorCode(t, err, "not_found")
+		if historyMigrationDatabaseDigest(t, f) != before {
+			t.Fatal("already finalized settlement changed retained state")
+		}
+	})
+	t.Run("commit proof requires a retained resolution time", func(t *testing.T) {
+		tx := historyWriterTx(t, f)
+		defer tx.Rollback()
+		result, err := tx.ExecContext(t.Context(), `UPDATE review_finding_versions SET resolved_at=?
+ WHERE project_id=? AND run_id=? AND source_finding_id='commit-proof' AND fix_sha!=''
+ AND run_version_revision=(SELECT max(version_revision) FROM review_run_versions WHERE project_id=? AND id=?)`, "unknown", f.project, id, f.project, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			t.Fatal("expected exactly one retained commit proof", n, err)
+		}
+		_, err = ExternalHostedFinalizedRunAccepted(t.Context(), tx, f.project, 1, id)
+		nativeErrorCode(t, err, "storage_unavailable")
+	})
 	t.Run("newest version must qualify", func(t *testing.T) {
 		tx := historyWriterTx(t, f)
 		defer tx.Rollback()
@@ -627,7 +721,7 @@ func TestExternalHostedSettlementRejectsRouteBeforeWrites(t *testing.T) {
 }
 
 func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
-	for _, kind := range []string{"qualified", "ordinary", "other failure", "cancelled", "cli", "changed head", "changed trigger", "existing different evidence"} {
+	for _, kind := range []string{"qualified", "ordinary", "missing", "other failure", "cancelled", "cli", "changed head", "changed trigger", "existing different evidence"} {
 		t.Run(kind, func(t *testing.T) {
 			f := newAPIFixture(t)
 			a := nativeAttempt("original-hosted-attempt", "failed")
@@ -650,8 +744,12 @@ func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
 				mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Run: &prior})
 				a.SourceRunID = prior.SourceRunID
 			}
-			failed := mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Attempt: &a})
-			before := nativeSnapshotBytes(t, f, failed.ID)
+			var failedID, before string
+			if kind != "missing" {
+				failed := mustNativePublish(t, f, NativePublication{Pull: nativePull(1), Attempt: &a})
+				failedID = failed.ID
+				before = nativeSnapshotBytes(t, f, failedID)
+			}
 			run := nativeRun("recovered-evidence")
 			run.Channel = a.Channel
 			requestedPull := nativePull(1)
@@ -667,6 +765,7 @@ func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
 			if kind == "changed trigger" {
 				a.TriggerID = "202"
 			}
+			beforeRecovery := historyMigrationDatabaseDigest(t, f)
 			err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 				p := NativePublication{Pull: requestedPull, Attempt: &a}
 				scope := core.Scope{ProjectID: f.project, PrincipalID: "synthetic-native-publisher"}
@@ -687,13 +786,18 @@ func TestRetainedHostedRecoveryDoesNotRelaxOrdinaryPublication(t *testing.T) {
 					current.Items[0].State != "completed" || current.Items[0].SourceRunID != run.SourceRunID {
 					t.Fatalf("recovery did not publish the completed original attempt: %+v", current.Items)
 				}
-			} else if err == nil {
-				t.Fatal("unqualified terminal history reopened")
+			} else {
+				if err == nil {
+					t.Fatal("unqualified terminal history reopened")
+				}
+				if historyMigrationDatabaseDigest(t, f) != beforeRecovery {
+					t.Fatal("unqualified recovery changed retained state")
+				}
 			}
-			if kind == "changed head" {
+			if kind == "changed head" || kind == "missing" {
 				nativeErrorCode(t, err, "observation_conflict")
 			}
-			if after := nativeSnapshotBytes(t, f, failed.ID); after != before {
+			if failedID != "" && nativeSnapshotBytes(t, f, failedID) != before {
 				t.Fatal("prior failed snapshot rewritten")
 			}
 		})
@@ -757,5 +861,77 @@ func TestPreparedTransferCanCompareAlreadyRetainedExternalHostedRun(t *testing.T
 	if !reflect.DeepEqual(before.Run, after.Run) || !reflect.DeepEqual(before.Findings, after.Findings) ||
 		nativeSnapshotBytes(t, f, receipt.ID) != raw {
 		t.Fatal("observer content or original snapshots changed")
+	}
+}
+
+func TestPreparedObserverTransferComparesWithoutAuthoringOperationalProof(t *testing.T) {
+	f := newAPIFixture(t)
+	pull := nativePull(1)
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{pull}), "retained-proof-existing-pull")
+	externalInit(t, f)
+	run := externalRun(1)
+	original := externalMustPublish(t, f, run)
+	scope := core.Scope{ProjectID: f.project, PrincipalID: "fixture"}
+	proofFor := func(note string) *OperationalProof {
+		return &OperationalProof{Note: note, Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(note))), ActorID: scope.PrincipalID, RecordedAt: run.FinishedAt}
+	}
+	proof := proofFor("Verified by the authorized fixture operator")
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return FinalizeExternalHostedRun(ctx, tx, scope, NativeAdjudication{SourceRunID: run.SourceRunID,
+			Finalized: true, FrozenCounts: &NativeCounts{Found: 1, Accepted: 1}, Findings: []NativeFindingUpdate{{
+				SourceFindingID: run.Findings[0].SourceFindingID, Disposition: "accepted", DecisionReason: "Verified",
+				Actor: scope.PrincipalID, DecidedAt: run.FinishedAt, OperationalProof: proof,
+			}}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id := ExternalHostedRunID(f.project, run.SourceRunID)
+	var before RunDetailResponse
+	nativeRead(t, f, "/runs/"+id, &before)
+	if len(before.Findings) != 1 || !reflect.DeepEqual(before.Findings[0].OperationalProof, proof) {
+		t.Fatal("fixture failed to retain operational proof")
+	}
+	var revision, version int64
+	if err := f.store.DB().QueryRow(`SELECT w.revision,r.version_revision FROM review_workspace w
+JOIN review_runs r ON r.project_id=w.project_id AND r.snapshot_id=w.snapshot_id WHERE w.project_id=? AND r.id=?`, f.project, id).Scan(&revision, &version); err != nil {
+		t.Fatal(err)
+	}
+	retained := nativeSnapshotBytes(t, f, original.ID)
+	run.Findings, run.Finalized, run.Accepted = []Finding{before.Findings[0].Finding}, true, 1
+	pull.Runs = []RunInput{run}
+	baseline := historyMigrationDatabaseDigest(t, f)
+	previewURL := importBase(f) + "/transfer/preview"
+	for _, test := range []struct {
+		name, group, code string
+		status            int
+		mutate            func(*RunInput)
+	}{
+		{"altered", externalHostedSource, "observation_conflict", 409, func(r *RunInput) { r.Findings[0].OperationalProof = proofFor("Different observer proof") }},
+		{"absent", externalHostedSource, "observation_conflict", 409, func(r *RunInput) { r.Findings[0].OperationalProof = nil }},
+		{"unknown run", externalHostedSource, "observation_conflict", 409, func(r *RunInput) { r.SourceRunID += "-not-retained" }},
+		{"ordinary producer", "ordinary-transfer-fixture", "validation_failed", 400, func(*RunInput) {}},
+		{"wrong channel", externalHostedSource, "validation_failed", 400, func(r *RunInput) { r.Channel = "cli" }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			candidate := pull
+			candidate.Runs = append([]RunInput(nil), pull.Runs...)
+			candidate.Runs[0].Findings = append([]Finding(nil), run.Findings...)
+			test.mutate(&candidate.Runs[0])
+			req := transferRequest(revision, TransferGroup{Source: test.group, Pulls: []PullInput{candidate}})
+			requireImportResponse(t, importHTTP(f, previewURL, f.admin, "", "", importJSON(t, req)), test.status, test.code)
+			if historyMigrationDatabaseDigest(t, f) != baseline {
+				t.Fatal("refused comparison altered retained history")
+			}
+		})
+	}
+	req := transferRequest(revision, TransferGroup{Source: externalHostedSource, Pulls: []PullInput{pull}})
+	transferApplyFor(t, f, req, "compare-operational-proof-no-authorship")
+	var after RunDetailResponse
+	nativeRead(t, f, "/runs/"+id, &after)
+	var currentVersion int64
+	if err := f.store.DB().QueryRow(`SELECT r.version_revision FROM review_workspace w
+JOIN review_runs r ON r.project_id=w.project_id AND r.snapshot_id=w.snapshot_id WHERE w.project_id=? AND r.id=?`, f.project, id).Scan(&currentVersion); err != nil ||
+		currentVersion != version || !reflect.DeepEqual(before.Run, after.Run) || !reflect.DeepEqual(before.Findings, after.Findings) || nativeSnapshotBytes(t, f, original.ID) != retained {
+		t.Fatal("exact observer comparison created or changed retained proof", currentVersion, version, err)
 	}
 }

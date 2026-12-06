@@ -453,6 +453,7 @@ func runDetail(store *core.Store) http.HandlerFunc {
 			return
 		}
 		response := RunDetailResponse{ProjectID: scope.ProjectID, Findings: []FindingView{}}
+		var displayRun *RunSummary
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			meta, found, err := selectSnapshot(ctx, tx, scope.ProjectID, query.Get("snapshot"))
 			if err != nil {
@@ -469,14 +470,25 @@ func runDetail(store *core.Store) http.HandlerFunc {
 			if err := attachRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, runs); err != nil {
 				return err
 			}
-			response.Run = runs[0]
+			displayRun = &runs[0]
 			return nil
 		})
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
-		body, err := marshalRunDetail(response, query.Get("view") == "display")
+		display := query.Get("view") == "display"
+		var body []byte
+		if displayRun != nil {
+			enriched := response
+			enriched.Run = *displayRun
+			body, err = marshalRunDetail(enriched, display)
+		}
+		if err == nil && (displayRun == nil || len(body)+1 > maxRunDetailBytes) {
+			// Timing/current counters are optional too. Retry from the
+			// canonical run, independently allowing severity when it fits.
+			body, err = marshalRunDetail(response, display)
+		}
 		if err != nil || len(body)+1 > maxRunDetailBytes {
 			core.WriteError(w, core.Fail("response_too_large", "The review run detail exceeds its bounded response size.", 500))
 			return

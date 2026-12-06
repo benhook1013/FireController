@@ -284,3 +284,43 @@ func TestHistoryAttemptUnknownIdentityCanFillOnceThroughObservationAPI(t *testin
 		})
 	}
 }
+
+func TestDecisionOnlyVersionReusesTextFromExactLegacyPredecessor(t *testing.T) {
+	f := newHistoryWriterFixture(t)
+	tx := historyWriterTx(t, f)
+	defer tx.Rollback()
+	run := RunInput{SourceRunID: "legacy-oscillating-run", Channel: "cli", HeadSHA: "head", Scope: "full", Outcome: "completed", Complete: true, Attributable: true, Found: 1, Findings: []Finding{{SourceFindingID: "finding-1", Title: "Title", Detail: "A", Disposition: "unadjudicated"}}}
+	appendVersion := func(rev int64, detail, reason string) {
+		t.Helper()
+		snapshot := historyWriterSnapshot(t, tx, f.project, rev)
+		write := newHistorySnapshotWrite(f.project, rev)
+		if rev == 1 {
+			if err := write.pull(t.Context(), tx, 7, 0, []any{"Owning PR", "open", "head", "main", "base", "unknown", "unknown", false, 0, 0, "[]", "[]", "{}", int64(1)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		run.Findings[0].Detail, run.Findings[0].DecisionReason = detail, reason
+		if err := write.run(t.Context(), tx, "imported", 7, 0, run); err != nil {
+			t.Fatal(err)
+		}
+		if err := write.applyCurrent(t.Context(), tx, snapshot, rev-1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendVersion(1, "A", "")
+	appendVersion(2, "B", "")
+	appendVersion(3, "A", "")
+	// Model the exact v14 migrated sequence: revision three reuses the
+	// original A text even though B is the newest standalone text row.
+	historyMigrationExec(t, tx, "UPDATE review_finding_versions SET text_revision=1 WHERE run_version_revision=3")
+	historyMigrationExec(t, tx, "DELETE FROM review_finding_texts WHERE text_revision=3")
+	appendVersion(4, "A", "New decision evidence")
+	historyFindingTextRows(t, tx, "A:1", "B:2")
+	var textRevision int64
+	if err := tx.QueryRowContext(t.Context(), "SELECT text_revision FROM review_finding_versions WHERE run_version_revision=4").Scan(&textRevision); err != nil || textRevision != 1 {
+		t.Fatal("decision-only write changed the predecessor's text identity", textRevision, err)
+	}
+	if err := ValidateHistoryReferences(t.Context(), tx); err != nil {
+		t.Fatal(err)
+	}
+}

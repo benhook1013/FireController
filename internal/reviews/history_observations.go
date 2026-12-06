@@ -79,30 +79,30 @@ func (w *historySnapshotWrite) observationWithLayout(ctx context.Context, tx *sq
 			}
 		}
 		recent := make([]RunSummary, 0, 3)
-		for i := len(pull.Runs) - 1; i >= 0 && len(recent) < 3; i-- {
-			recent = append(recent, summarizeRun(w.project, req.Source, pull.Number, pull.Runs[i]))
-		}
-		body := []any{pull.Title, pull.State, pull.HeadSHA, pull.BaseRef, pull.BaseSHA, pull.CIState, pull.Mergeability, pull.Complete, len(pull.Runs), len(pull.Attempts), mustJSON(recent), mustJSON(latestAttempts(pull.Attempts)), mustJSON(pullMetadata(pull)), int64(1)}
-		for order, run := range pull.Runs {
-			if err := w.run(ctx, tx, req.Source, pull.Number, order, run); err != nil {
+		if workerReportPulls[pull.Number] {
+			var err error
+			recent, err = w.preserveWorkerReviewRuns(ctx, tx, req.Source, pull.Number, pull.Runs, selected[historyRunRecord.memberships], &total)
+			if err != nil {
 				return err
 			}
-			keep(historyRunRecord, runOpaqueID(w.project, req.Source, run.SourceRunID))
+		} else {
+			for i := len(pull.Runs) - 1; i >= 0 && len(recent) < 3; i-- {
+				recent = append(recent, summarizeRun(w.project, req.Source, pull.Number, pull.Runs[i]))
+			}
+			for order, run := range pull.Runs {
+				if err := w.run(ctx, tx, req.Source, pull.Number, order, run); err != nil {
+					return err
+				}
+				keep(historyRunRecord, runOpaqueID(w.project, req.Source, run.SourceRunID))
+			}
 		}
+		body := []any{pull.Title, pull.State, pull.HeadSHA, pull.BaseRef, pull.BaseSHA, pull.CIState, pull.Mergeability, pull.Complete, total.runs, len(pull.Attempts), mustJSON(recent), mustJSON(latestAttempts(pull.Attempts)), mustJSON(pullMetadata(pull)), int64(1)}
 		for order, attempt := range pull.Attempts {
 			if err := w.attempt(ctx, tx, req.Source, pull.Number, order, attempt); err != nil {
 				return err
 			}
 			keep(historyAttemptRecord, req.Source, attempt.SourceAttemptID)
 		}
-		if workerReportPulls[pull.Number] {
-			var err error
-			recent, err = w.preserveWorkerReviewRuns(ctx, tx, pull.Number, len(pull.Runs), selected[historyRunRecord.memberships], &total, recent)
-			if err != nil {
-				return err
-			}
-		}
-		body[8], body[10] = total.runs, mustJSON(recent)
 		if err := w.pull(ctx, tx, pull.Number, position, body); err != nil {
 			return err
 		}
@@ -258,7 +258,7 @@ func (w *historySnapshotWrite) preserveReviewOnly(ctx context.Context, tx *sql.T
 		}
 		if prior.delivery {
 			total := summaryTotals{}
-			recent, err := w.preserveWorkerReviewRuns(ctx, tx, number, 0, selected[historyRunRecord.memberships], &total, []RunSummary{})
+			recent, err := w.preserveWorkerReviewRuns(ctx, tx, req.Source, number, nil, selected[historyRunRecord.memberships], &total)
 			if err != nil {
 				return err
 			}
@@ -306,18 +306,31 @@ func (w *historySnapshotWrite) preserveReviewOnly(ctx context.Context, tx *sql.T
 }
 
 // Worker reports belong to their original producer, not the Delivery
-// snapshot. Keep their immutable versions while giving the merged membership
-// distinct positions after the incoming runs.
-func (w *historySnapshotWrite) preserveWorkerReviewRuns(ctx context.Context, tx *sql.Tx, number int64, order int, selected map[string]bool, total *summaryTotals, recent []RunSummary) ([]RunSummary, error) {
-	rows, err := w.historyRead(tx).QueryContext(ctx, `SELECT m.version_revision,`+currentRecentRunColumns+`,c.run_order`+currentRecentRunFrom+` WHERE c.project_id=? AND c.pull_number=? AND v.source=? ORDER BY c.run_order`, w.project, number, subagentSource)
+// snapshot. Keep their immutable versions and use the same merged order for
+// compact summaries and physical memberships, from which current reads,
+// updates, and rebuilds independently select the first three.
+func (w *historySnapshotWrite) preserveWorkerReviewRuns(ctx context.Context, tx *sql.Tx, source string, number int64, incoming []RunInput, selected map[string]bool, total *summaryTotals) ([]RunSummary, error) {
+	type placement struct {
+		id      string
+		version int64
+		input   int
+		instant time.Time
+	}
+	placements := make([]placement, 0, len(incoming))
+	incomingIDs := make(map[string]bool, len(incoming))
+	// At equal times keep the ordinary newest-first Delivery order and the
+	// prior newest-first worker positions. Unreported times sort last.
+	for i := len(incoming) - 1; i >= 0; i-- {
+		run := incoming[i]
+		id := runOpaqueID(w.project, source, run.SourceRunID)
+		incomingIDs[id] = true
+		placements = append(placements, placement{id: id, input: i, instant: deliveryRunTime(run.StartedAt, run.FinishedAt)})
+	}
+	workerFront := make([]RunSummary, 0, 3)
+	rows, err := w.historyRead(tx).QueryContext(ctx, `SELECT m.version_revision,`+currentRecentRunColumns+`,c.run_order`+currentRecentRunFrom+` WHERE c.project_id=? AND c.pull_number=? AND v.source=? ORDER BY c.run_order DESC`, w.project, number, subagentSource)
 	if err != nil {
 		return nil, err
 	}
-	type retainedRun struct {
-		id      string
-		version int64
-	}
-	var retained []retainedRun
 	for rows.Next() {
 		var version int64
 		row := prefixedVersionScanner{rows: rows, version: &version}
@@ -326,10 +339,10 @@ func (w *historySnapshotWrite) preserveWorkerReviewRuns(ctx context.Context, tx 
 			rows.Close()
 			return nil, err
 		}
-		if selected[mustJSON([]any{run.summary.ID})] {
+		if incomingIDs[run.summary.ID] || selected[mustJSON([]any{run.summary.ID})] {
 			continue
 		}
-		retained = append(retained, retainedRun{run.summary.ID, version})
+		placements = append(placements, placement{id: run.summary.ID, version: version, input: -1, instant: deliveryRunTime(run.summary.StartedAt, run.summary.FinishedAt)})
 		total.runs++
 		if run.summary.Outcome == "completed" {
 			if err := total.channels.add(run.summary.Channel, 1); err != nil {
@@ -340,17 +353,37 @@ func (w *historySnapshotWrite) preserveWorkerReviewRuns(ctx context.Context, tx 
 		if !run.summary.Complete {
 			total.incomplete++
 		}
-		recent = addRecentDeliveryRun(recent, run.summary)
+		workerFront = addRecentDeliveryRun(workerFront, run.summary)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return nil, err
 	}
-	for offset, item := range retained {
+	slices.SortStableFunc(placements, func(a, b placement) int { return b.instant.Compare(a.instant) })
+	recent := make([]RunSummary, 0, 3)
+	for i, item := range placements {
+		order := len(placements) - 1 - i
 		keys := []any{item.id}
-		if err := w.membership(ctx, tx, historyRunRecord, keys, item.version, []any{number, order + offset}); err != nil {
-			return nil, err
+		if item.input >= 0 {
+			run := incoming[item.input]
+			if err := w.run(ctx, tx, source, number, order, run); err != nil {
+				return nil, err
+			}
+			if i < 3 {
+				recent = append(recent, summarizeRun(w.project, source, number, run))
+			}
+		} else {
+			if err := w.membership(ctx, tx, historyRunRecord, keys, item.version, []any{number, order}); err != nil {
+				return nil, err
+			}
+			if i < 3 {
+				index := slices.IndexFunc(workerFront, func(run RunSummary) bool { return run.ID == item.id })
+				if index < 0 {
+					return nil, historyInconsistent()
+				}
+				recent = append(recent, workerFront[index])
+			}
 		}
 		selected[mustJSON(keys)] = true
 	}
@@ -370,18 +403,20 @@ func (s prefixedVersionScanner) Scan(values ...any) error {
 // worker reports must not evict a newer Delivery run from compact summaries.
 // Stable ordering preserves the original observation order for equal times.
 func addRecentDeliveryRun(recent []RunSummary, run RunSummary) []RunSummary {
-	activityTime := func(r RunSummary) time.Time {
-		value := r.FinishedAt
-		if value == "" {
-			value = r.StartedAt
-		}
-		at, _ := time.Parse(time.RFC3339Nano, value)
-		return at
-	}
 	recent = append(recent, run)
-	slices.SortStableFunc(recent, func(a, b RunSummary) int { return activityTime(b).Compare(activityTime(a)) })
+	slices.SortStableFunc(recent, func(a, b RunSummary) int {
+		return deliveryRunTime(b.StartedAt, b.FinishedAt).Compare(deliveryRunTime(a.StartedAt, a.FinishedAt))
+	})
 	if len(recent) > 3 {
 		return recent[:3]
 	}
 	return recent
+}
+
+func deliveryRunTime(started, finished string) time.Time {
+	if finished == "" {
+		finished = started
+	}
+	at, _ := time.Parse(time.RFC3339Nano, finished)
+	return at
 }

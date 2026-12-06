@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -789,15 +790,25 @@ func TestReviewSizeWitnessV15UpgradeSpansHistoryBatchesAndRollsBack(t *testing.T
 	if previous.Status != http.StatusOK {
 		t.Fatalf("authentic v15 detail did not return a readable baseline: %d %s", previous.Status, previous.Body)
 	}
+	requireBelowFloor := func() {
+		t.Helper()
+		older := historyMigrationRead(t, f, "/pulls/1?snapshot="+first.ID)
+		var body struct {
+			Error core.Error `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(older.Body), &body); err != nil || older.Status != http.StatusNotFound ||
+			body.Error.Code != "not_found" || body.Error.Message != "The review snapshot is unavailable." {
+			t.Fatalf("below-floor snapshot did not return the expected refusal: %d %s (%v)", older.Status, older.Body, err)
+		}
+	}
+	requireBelowFloor()
 	if err := EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal("v15 upgrade", err)
 	}
 	if got := historyMigrationRead(t, f, "/pulls/1?snapshot="+second.ID); !reflect.DeepEqual(got, previous) {
 		t.Fatal("v16 migration rewrote retained wire history")
 	}
-	if older := historyMigrationRead(t, f, "/pulls/1?snapshot="+first.ID); older.Status == 200 {
-		t.Fatal("fixture did not preserve historical floor")
-	}
+	requireBelowFloor()
 	for _, tc := range []struct{ pull, revision, start, count int64 }{
 		{1, 2, 2, 22}, {1, 3, 3, 23}, {6, 2, 2, 24}, {6, 3, 2, 24},
 	} {

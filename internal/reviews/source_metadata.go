@@ -19,9 +19,112 @@ import (
 // provider I/O. Attempts and findings may advance independently of this pin.
 // Its private fields prevent an in-process caller from inventing a baseline.
 type SourceMetadataPin struct {
-	project     string
-	number      int64
-	fingerprint string
+	project         string
+	number          int64
+	fingerprint     string
+	start, revision int64
+	causal          sourceMetadataCausal
+}
+
+// Present reports whether the pin represents a visible retained PR.
+func (p SourceMetadataPin) Present() bool { return p.project != "" }
+
+type sourceMetadataCausal struct {
+	state, head, baseRef, baseSHA string
+	deliverySelected              int64
+	branches                      PullBranches
+	hasBranches                   bool
+}
+
+func newSourceMetadataCausal(state, head, baseRef, baseSHA, raw string, deliverySelected int64) (sourceMetadataCausal, error) {
+	m, err := ReadPullMetadata(raw, state)
+	c := sourceMetadataCausal{state: state, head: head, baseRef: baseRef, baseSHA: baseSHA, deliverySelected: deliverySelected}
+	if m.Branches != nil {
+		c.branches, c.hasBranches = *m.Branches, true
+	}
+	return c, err
+}
+
+// CheckSourceMetadataPin checks the original pre-I/O comparison against an
+// indexed, bounded slice of this PR's retained membership history. The returned
+// pin can refresh display-only facts (such as CI) only after continuity is proved.
+// A false continuity result grants no permission to publish the old read.
+func CheckSourceMetadataPin(ctx context.Context, tx *sql.Tx, pin SourceMetadataPin) (current SourceMetadataPin, continuous, sameDisplay bool, err error) {
+	if pin.project == "" || pin.number < 1 {
+		return current, false, false, nil
+	}
+	pins, err := PinSourceMetadata(ctx, tx, pin.project, []int64{pin.number})
+	if err != nil {
+		return current, false, false, err
+	}
+	current, ok := pins[pin.number]
+	if !ok {
+		return current, false, false, nil
+	}
+	continuous, err = sourceMetadataContinuous(ctx, tx, pin, current)
+	return current, continuous, current.fingerprint == pin.fingerprint, err
+}
+
+const maxSourceMetadataIntervals = 64
+
+func sourceMetadataContinuous(ctx context.Context, tx *sql.Tx, pin, current SourceMetadataPin) (bool, error) {
+	if pin.causal != current.causal || pin.start > current.start || pin.revision < pin.start || pin.revision > current.revision {
+		return false, nil
+	}
+	var floor int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM metadata WHERE key=?), '1')`, core.ReviewHistoryFloorPrefix+pin.project).Scan(&floor); err != nil {
+		return false, err
+	}
+	if floor < 1 || floor > current.revision {
+		return false, historyInconsistent()
+	}
+	if pin.revision < floor {
+		return false, nil
+	}
+	var retired bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_retired_memberships
+ WHERE project_id=? AND number=? AND start_revision>? AND start_revision<=?)`, pin.project, pin.number, pin.revision, current.revision).Scan(&retired); err != nil || retired {
+		return false, err
+	}
+	// Same-project global revisions are deliberately not scanned: unrelated PR
+	// activity cannot invalidate this observation or increase the work here.
+	rows, err := tx.QueryContext(ctx, `SELECT m.start_revision,m.end_revision,v.state,v.head_sha,v.base_ref,v.base_sha,v.metadata_json,v.delivery_selected
+ FROM review_pull_memberships m CROSS JOIN review_pull_versions v
+ ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision
+ WHERE m.project_id=? AND m.number=? AND m.start_revision BETWEEN ? AND ?
+ ORDER BY m.start_revision LIMIT ?`, pin.project, pin.number, pin.start, current.revision, maxSourceMetadataIntervals+1)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	expected := pin.start
+	count := 0
+	proven := false
+	for rows.Next() {
+		var start, selected int64
+		var end sql.NullInt64
+		var state, head, baseRef, baseSHA, raw string
+		if err := rows.Scan(&start, &end, &state, &head, &baseRef, &baseSHA, &raw, &selected); err != nil {
+			return false, err
+		}
+		causal, err := newSourceMetadataCausal(state, head, baseRef, baseSHA, raw, selected)
+		if err != nil {
+			return false, err
+		}
+		if count >= maxSourceMetadataIntervals || proven || start != expected || causal != pin.causal || (count == 0 && end.Valid && end.Int64 <= pin.revision) {
+			return false, nil
+		}
+		count++
+		if !end.Valid {
+			proven = start == current.start
+			if !proven {
+				return false, nil
+			}
+		} else {
+			expected = end.Int64
+		}
+	}
+	return proven, rows.Err()
 }
 
 func sourceMetadataFingerprint(body []any) string {
@@ -56,7 +159,25 @@ func PinSourceMetadata(ctx context.Context, tx *sql.Tx, project string, numbers 
 		if err := validateSourceMetadataBody(project, n, body); err != nil {
 			return nil, err
 		}
-		pins[n] = SourceMetadataPin{project, n, sourceMetadataFingerprint(body)}
+		pin := SourceMetadataPin{project: project, number: n, fingerprint: sourceMetadataFingerprint(body)}
+		if err := tx.QueryRowContext(ctx, `SELECT c.start_revision,w.revision FROM review_current_pulls c
+ JOIN review_workspace w ON w.project_id=c.project_id WHERE c.project_id=? AND c.number=?`, project, n).Scan(&pin.start, &pin.revision); err != nil {
+			return nil, err
+		}
+		state, stateOK := body[1].(string)
+		head, headOK := body[2].(string)
+		baseRef, refOK := body[3].(string)
+		baseSHA, baseOK := body[4].(string)
+		raw, rawOK := body[12].(string)
+		selected, selectedOK := body[13].(int64)
+		if !stateOK || !headOK || !refOK || !baseOK || !rawOK || !selectedOK {
+			return nil, historyInconsistent()
+		}
+		pin.causal, err = newSourceMetadataCausal(state, head, baseRef, baseSHA, raw, selected)
+		if err != nil {
+			return nil, err
+		}
+		pins[n] = pin
 	}
 	return pins, nil
 }
@@ -118,25 +239,16 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 		if pin.project != scope.ProjectID || pin.number != pull.Number {
 			return SourcePublication{}, validationError("Source baseline belongs to another project or PR.")
 		}
-		var retired bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_current_retired WHERE project_id=? AND number=?)`, scope.ProjectID, pull.Number).Scan(&retired); err != nil {
-			return SourcePublication{}, err
-		}
-		if retired {
-			continue
-		}
-		old, position, err := retainedTransferPullBody(ctx, tx, scope.ProjectID, pull.Number)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
+		_, continuous, sameDisplay, err := CheckSourceMetadataPin(ctx, tx, pin)
 		if err != nil {
 			return SourcePublication{}, err
 		}
-		if err := validateSourceMetadataBody(scope.ProjectID, pull.Number, old); err != nil {
-			return SourcePublication{}, err
-		}
-		if sourceMetadataFingerprint(old) != pin.fingerprint {
+		if !continuous || !sameDisplay {
 			continue
+		}
+		old, position, err := retainedTransferPullBody(ctx, tx, scope.ProjectID, pull.Number)
+		if err != nil {
+			return SourcePublication{}, err
 		}
 		if pull.Title == "" {
 			pull.Title, _ = old[0].(string)

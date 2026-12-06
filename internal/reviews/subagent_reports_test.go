@@ -411,3 +411,52 @@ func TestDeliveryRecentRunsKeepNewerObservationBesideWorkerHistory(t *testing.T)
 		t.Fatal(recent)
 	}
 }
+
+func TestSubagentRecordDistinguishesLiveReportFromImportedHistory(t *testing.T) {
+	f, token, base := subagentFixture(t)
+	check := func(revision int64, source string, imported bool) {
+		t.Helper()
+		var event string
+		err := f.store.DB().QueryRow(`SELECT payload_json FROM events WHERE project_id=? AND event_type='review.observed' AND revision=?`, f.project, revision).Scan(&event)
+		var payload struct {
+			Source          string `json:"source"`
+			ImportedHistory *bool  `json:"imported_history"`
+			Coverage        string `json:"coverage"`
+		}
+		if err != nil || json.Unmarshal([]byte(event), &payload) != nil || payload.Source != source ||
+			payload.ImportedHistory == nil || *payload.ImportedHistory != imported || payload.Coverage != "partial" {
+			t.Fatalf("wrong review observation provenance: %s (%v)", event, err)
+		}
+	}
+	record := subagentRecord(t, f, token, base, "live-report", subagentInput())
+	check(record.Revision, subagentSource, false)
+	req := transferAdmissionBatch(1)
+	req.ExpectedRevision = &record.Revision
+	transfer, _, _ := transferApplyFor(t, f, req, "historical-report")
+	check(transfer.Revision, req.Publisher, true)
+}
+
+func TestSubagentRedundantFinalizePreservesReportRevision(t *testing.T) {
+	f, token, base := subagentFixture(t)
+	report := subagentInput()
+	report.Finalized = true
+	report.Findings = []SubagentFindingInput{}
+	first := subagentRecord(t, f, token, base, "already-final", report)
+	path := base + "/" + first.ID + "/updates"
+	req := SubagentUpdateRequest{ExpectedRevision: &first.Revision, Finalize: true}
+	before := subagentRead(t, f, token, base+"/"+first.ID)
+	post := f.call(http.MethodPost, path, token, "redundant-finalize", req)
+	var out SubagentReceipt
+	if post.Code != http.StatusOK || json.Unmarshal(post.Body.Bytes(), &out) != nil || out.ID != first.ID ||
+		out.State != "unchanged" || out.Revision != before.Revision {
+		t.Fatalf("redundant finalization changed report receipt: %d %s", post.Code, post.Body.String())
+	}
+	after := subagentRead(t, f, token, base+"/"+first.ID)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("redundant finalization changed report: before=%+v after=%+v", before, after)
+	}
+	replay := f.call(http.MethodPost, path, token, "redundant-finalize", req)
+	if replay.Code != post.Code || replay.Body.String() != post.Body.String() {
+		t.Fatalf("redundant finalize receipt did not replay: %d %s", replay.Code, replay.Body.String())
+	}
+}

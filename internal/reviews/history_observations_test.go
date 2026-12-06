@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -333,5 +334,88 @@ func TestAdjacentIdenticalDeliverySkipsReviewOnlyCatalogWrites(t *testing.T) {
 	full := historyObservationPost(t, f, reshaped, "reshape-delivery")
 	if full.Revision != changed.Revision+1 {
 		t.Fatal(full)
+	}
+}
+
+func TestDeliveryMixedRecentRunsMatchRetainedOrderAndKeepPinnedHistory(t *testing.T) {
+	f, token, path := subagentFixture(t)
+	report := subagentRecord(t, f, token, path, "mixed-order-worker", subagentInput())
+	var before PullResponse
+	nativeRead(t, f, "/pulls/7", &before)
+	if len(before.Pull.RecentRuns) != 1 || before.Pull.RecentRuns[0].ID != report.ID {
+		t.Fatal("worker report not retained before observation", before.Pull.RecentRuns)
+	}
+	pull := nativePull(7)
+	for i, id := range []string{"first-but-newest", "older-tie-first", "older-tie-last", "oldest"} {
+		run := nativeRun(id)
+		run.FinishedAt = []string{"2026-01-01T02:10:01+01:00", "2026-01-01T00:01:01Z", "2026-01-01T00:01:01Z", "2026-01-01T00:00:01Z"}[i]
+		pull.Runs = append(pull.Runs, run)
+	}
+	req := reviewRequest(before.Revision, []PullInput{pull})
+	f.observe(t, req, "mixed-order-delivery")
+	want := []string{runOpaqueID(f.project, req.Source, "first-but-newest"), report.ID, runOpaqueID(f.project, req.Source, "older-tie-last")}
+	var current PullResponse
+	nativeRead(t, f, "/pulls/7", &current)
+	runIDs := func(runs []RunSummary) []string {
+		out := make([]string, 0, len(runs))
+		for _, run := range runs {
+			out = append(out, run.ID)
+		}
+		return out
+	}
+	if current.Pull.RunCount != 5 || !slices.Equal(runIDs(current.Pull.RecentRuns), want) {
+		t.Fatalf("compact pulls must keep newest anywhere in Delivery plus worker: %+v", current.Pull)
+	}
+	var runs RunsResponse
+	nativeRead(t, f, "/pulls/7/runs?limit=3", &runs)
+	if !slices.Equal(runIDs(runs.Items), want) {
+		t.Fatal("authoritative indexed order diverged", runIDs(runs.Items), want)
+	}
+	var stored string
+	if err := f.store.DB().QueryRowContext(t.Context(), `SELECT recent_runs_json FROM review_pulls WHERE project_id=? AND snapshot_id=? AND number=7`, f.project, current.SnapshotID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCurrentRecentSummary(t.Context(), f.store.DB(), f.project, 7, stored); err != nil {
+		t.Fatal("later writers cannot validate the compact summary", err)
+	}
+	if err := ValidateCurrentRunOrder(t.Context(), f.store.DB()); err != nil {
+		t.Fatal("retained physical placement disagrees with its index", err)
+	}
+	attempt := nativeAttempt("unrelated-after-observation", "active")
+	mustNativePublish(t, f, NativePublication{Pull: nativePull(7), Attempt: &attempt})
+	var afterAttempt PullResponse
+	nativeRead(t, f, "/pulls/7", &afterAttempt)
+	if afterAttempt.Pull.AttemptCount != 1 || !slices.Equal(runIDs(afterAttempt.Pull.RecentRuns), want) {
+		t.Fatal("unrelated native attempt changed the mixed front", afterAttempt.Pull)
+	}
+	var pinned PullResponse
+	nativeRead(t, f, "/pulls/7?snapshot="+before.SnapshotID, &pinned)
+	if !slices.Equal(runIDs(pinned.Pull.RecentRuns), []string{report.ID}) {
+		t.Fatal("mixed observation changed pinned history", pinned.Pull.RecentRuns)
+	}
+}
+
+func TestDeliveryMixedCompactFrontAllowsLaterNativePublication(t *testing.T) {
+	f, token, path := subagentFixture(t)
+	report := subagentRecord(t, f, token, path, "later-native-worker", subagentInput())
+	var before PullResponse
+	nativeRead(t, f, "/pulls/7", &before)
+	pull := nativePull(7)
+	delivery := nativeRun("newer-than-worker")
+	delivery.FinishedAt = "2026-01-01T02:00:00Z"
+	pull.Runs = []RunInput{delivery}
+	req := reviewRequest(before.Revision, []PullInput{pull})
+	f.observe(t, req, "later-native-delivery")
+	var after PullResponse
+	nativeRead(t, f, "/pulls/7", &after)
+	want := runOpaqueID(f.project, req.Source, delivery.SourceRunID)
+	if len(after.Pull.RecentRuns) != 2 || after.Pull.RecentRuns[0].ID != want || after.Pull.RecentRuns[1].ID != report.ID {
+		t.Fatal("test requires a newer Delivery run and older retained worker report", after.Pull.RecentRuns)
+	}
+	attempt := nativeAttempt("otherwise-unrelated", "active")
+	mustNativePublish(t, f, NativePublication{Pull: nativePull(7), Attempt: &attempt})
+	nativeRead(t, f, "/pulls/7", &after)
+	if after.Pull.AttemptCount != 1 || len(after.Pull.RecentRuns) != 2 || after.Pull.RecentRuns[0].ID != want || after.Pull.RecentRuns[1].ID != report.ID {
+		t.Fatal("native publication changed the mixed compact front", after.Pull)
 	}
 }

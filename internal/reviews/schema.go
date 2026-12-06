@@ -322,16 +322,22 @@ func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version i
 		type schemaObject struct{ name, kind, expected string }
 		var required []schemaObject
 		switch version {
-		case 13:
-			// The text split reads the retained operational proof column.
-			// Refuse a v12 shape stamped as v13 before applying any DDL.
-			for _, table := range HistorySchemaSQLV13() {
+		case 12, 13:
+			// The next migration reads or replaces the installed finding objects.
+			// Classify the exact predecessor before changing its table or view.
+			findingTables := HistorySchemaSQLV12()
+			findingView := HistoryReadViewSQLV12()["review_findings"]
+			if version == 13 {
+				findingTables = HistorySchemaSQLV13()
+				findingView = HistoryReadViewSQLV13()["review_findings"]
+			}
+			for _, table := range findingTables {
 				if strings.HasPrefix(table, "CREATE TABLE review_finding_versions ") {
 					required = append(required, schemaObject{"review_finding_versions", "table", table})
 					break
 				}
 			}
-			required = append(required, schemaObject{"review_findings", "view", HistoryReadViewSQLV13()["review_findings"]})
+			required = append(required, schemaObject{"review_findings", "view", findingView})
 		case 14, 15, ReviewSizeCompletionSchemaVersion, ReviewTopologySchemaVersion:
 			required = append(required,
 				schemaObject{"review_finding_texts", "table", findingTextTableSQL},

@@ -2,12 +2,15 @@ package reviews
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
@@ -146,5 +149,92 @@ func TestRunDetailBudgetMatchesHTTPEncoding(t *testing.T) {
 	core.WriteJSON(w, http.StatusOK, response)
 	if size != w.Body.Len() || w.Body.Bytes()[w.Body.Len()-1] != '\n' {
 		t.Fatalf("budget must include exact HTTP escaping and final newline: measured %d, sent %d", size, w.Body.Len())
+	}
+}
+
+func TestRunDetailKeepsCanonicalBudgetWithOptionalTiming(t *testing.T) {
+	f := newAPIFixture(t)
+	initial := reviewRequest(0, []PullInput{nativePull(1)})
+	historyObservationPost(t, f, initial, "detail-display-budget")
+	externalInit(t, f)
+
+	detailHTTP := func(run RunInput, display bool) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, importBase(f)+"/runs/"+ExternalHostedRunID(f.project, run.SourceRunID), nil)
+		r.Header.Set("Authorization", "Bearer "+f.readToken)
+		r.Header.Set("X-FC-Instance", f.store.InstanceID())
+		if display {
+			r.URL.RawQuery = "view=display"
+			r.Header.Set(displayStartHeader, "v2")
+		}
+		w := httptest.NewRecorder()
+		f.mux.ServeHTTP(w, r)
+		return w
+	}
+	recordRequest := func(run RunInput) {
+		t.Helper()
+		finish, err := time.Parse(time.RFC3339Nano, run.FinishedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			_, err := RecordExternalHostedRequestTime(ctx, tx, f.project, 701, 1, run.HeadSHA, run.SourceRunID, finish.Add(-time.Second).Format(time.RFC3339Nano), run.FinishedAt)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	small := externalRun(1)
+	small.Findings[0].Severity = "unknown"
+	small.Findings[0].Detail = "_Major_"
+	externalMustPublish(t, f, small)
+	recordRequest(small)
+	smallResponse := detailHTTP(small, true)
+	if smallResponse.Code != http.StatusOK ||
+		!bytes.Contains(smallResponse.Body.Bytes(), []byte(`"display_request_at":`)) ||
+		!bytes.Contains(smallResponse.Body.Bytes(), []byte(`"current_accepted":0`)) ||
+		!bytes.Contains(smallResponse.Body.Bytes(), []byte(`"display_severity":"high"`)) {
+		t.Fatalf("ordinary display lost enrichment: %d %s", smallResponse.Code, smallResponse.Body.String())
+	}
+
+	run := externalNearDetailLimit(t)
+	// Size the trusted source against the canonical output, not its input
+	// envelope. IDs have a fixed width; RFC3339Nano UTC is at most 30
+	// bytes. A shorter recorded time only increases the small reserve.
+	r := RunDetailResponse{
+		ProjectID: f.project, Revision: 3, SnapshotID: core.NewID("review_snapshot"),
+		Source: externalHostedSource, ObservedAt: initial.ObservedAt,
+		RecordedAt: strings.Repeat("x", 30), PullNumber: 1,
+		Run: summarizeRun(f.project, externalHostedSource, 1, run),
+	}
+	for i := range run.Findings {
+		run.Findings[i].Detail = ""
+		r.Findings = append(r.Findings, FindingView{Finding: run.Findings[i]})
+	}
+	size, err := encodedRunDetailSize(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The detail field is always encoded. Escape '<' to fill the wire
+	// budget without using source strings near their individual limits.
+	padding := maxRunDetailBytes - 2 - size
+	for i := range run.Findings {
+		part := padding / len(run.Findings)
+		if i < padding%len(run.Findings) {
+			part++
+		}
+		run.Findings[i].Detail = strings.Repeat("<", part/6) + strings.Repeat("x", part%6)
+	}
+	externalMustPublish(t, f, run)
+	recordRequest(run)
+
+	canonical := detailHTTP(run, false)
+	if canonical.Code != http.StatusOK || canonical.Body.Len() > maxRunDetailBytes ||
+		canonical.Body.Len() < maxRunDetailBytes-15 {
+		t.Fatalf("fixture must retain a canonical body near the wire cap: %d (%d bytes)", canonical.Code, canonical.Body.Len())
+	}
+	display := detailHTTP(run, true)
+	if display.Code != http.StatusOK || !bytes.Equal(display.Body.Bytes(), canonical.Body.Bytes()) {
+		t.Fatalf("optional display data made canonical response unreadable or changed it: %d (%d bytes)", display.Code, display.Body.Len())
 	}
 }

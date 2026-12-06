@@ -179,7 +179,10 @@ type PullSummary struct {
 	mergeStateStatus string
 	MergeStatus      *MergeStatus           `json:"merge_status,omitempty"`
 	Observation      *PullObservationHealth `json:"observation,omitempty"`
-	// QueuePosition is the original zero-based position, only on selected views.
+	// QueuePosition is set only on queue window views. Plain recent views
+	// use the saved zero-based position; topology-aware recent views use
+	// the zero-based projected display order. Merged history uses the
+	// projected history position, counting down as rows are returned.
 	QueuePosition  *int             `json:"queue_position,omitempty"`
 	Diff           *PullDiff        `json:"diff,omitempty"`
 	IsDraft        *bool            `json:"is_draft,omitempty"`

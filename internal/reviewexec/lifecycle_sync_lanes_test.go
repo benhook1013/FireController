@@ -2,11 +2,13 @@ package reviewexec
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
 )
@@ -185,5 +187,115 @@ func TestLifecycleLanesShareCooldownAndMergeHealthFields(t *testing.T) {
 		if target, err := f.e.claimLifecycleLane(t.Context(), readers, s, lane); err != nil || target != nil {
 			t.Fatal("shared cooldown did not hold both lanes", lane, target, err)
 		}
+	}
+}
+
+func TestLifecycleMetadataRejectsBlockedTerminalReadAfterCloseAndReopen(t *testing.T) {
+	f, s, clock := lifecycleFixture(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	terminal := lifecyclePull(2)
+	terminal.State = "closed"
+	blocked := &sourceCITestReader{refreshTestReader: refreshTestReader{pull: func(ctx context.Context, _ string, _ int64) (reviewprovider.Pull, error) {
+		close(entered)
+		select {
+		case <-release:
+			return terminal, nil
+		case <-ctx.Done():
+			return reviewprovider.Pull{}, ctx.Err()
+		}
+	}}}
+	target, err := f.e.claimLifecycleLane(t.Context(), map[string]TargetReader{"test-capability": blocked}, s, lifecycleMetadata)
+	if err != nil || target == nil {
+		t.Fatal("claim failed", target, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	finished := make(chan error, 1)
+	go func() { finished <- f.e.observeLifecycle(ctx, *target, s) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider read did not start")
+	}
+	observe := func(rev int64, state string) {
+		t.Helper()
+		p := projectionPull(2)
+		p.State = state
+		merged := projectionPull(1)
+		merged.State = "merged"
+		merged.Attempts = []reviews.Attempt{{SourceAttemptID: "retained-imported-attempt", Channel: "cli", HeadSHA: merged.HeadSHA, State: "prepared"}}
+		req := reviews.ObservationRequest{ExpectedRevision: &rev, RepositoryID: 801, Source: "imported-history", ObservedAt: "2026-01-01T00:00:00Z", Queue: []reviews.PullInput{merged, p, projectionPull(4)}}
+		w := f.request("POST", "/api/v1/projects/"+attemptProject+"/reviews/observations", f.admin, "lifecycle-aba-"+state, encoded(req))
+		if w.Code != 201 {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
+	observe(1, "closed")
+	observe(2, "open")
+	close(release)
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale read did not finish")
+	}
+	var revision int64
+	if err := f.store.DB().QueryRow("SELECT revision FROM review_workspace WHERE project_id=?", attemptProject).Scan(&revision); err != nil || revision != 3 {
+		t.Fatal("stale terminal result published a snapshot", revision, err)
+	}
+	got := lifecycleRead(t, f)
+	d := s.due[lifecycleKey{attemptProject, 2}]
+	if got.State != "open" || !d.successAt.IsZero() {
+		t.Fatal("stale terminal result changed state or scheduler health", got, d)
+	}
+
+	clock.Add(time.Minute)
+	fresh := &sourceCITestReader{refreshTestReader: refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) { return terminal, nil }}}
+	target, err = f.e.claimLifecycleLane(t.Context(), map[string]TargetReader{"test-capability": fresh}, s, lifecycleMetadata)
+	if err != nil || target == nil {
+		t.Fatal("fresh lifecycle read did not claim", target, err)
+	}
+	if err := f.e.observeLifecycle(t.Context(), *target, s); err != nil {
+		t.Fatal(err)
+	}
+	got = lifecycleRead(t, f)
+	d = s.due[lifecycleKey{attemptProject, 2}]
+	if got.State != "closed" || d.successAt != clock.Now() {
+		t.Fatal("fresh terminal result did not publish", got, d)
+	}
+}
+
+func TestLifecycleMetadataRefreshPreservesConcurrentCI(t *testing.T) {
+	f, s, clock := lifecycleFixture(t)
+	r := &sourceCITestReader{refreshTestReader: refreshTestReader{pull: func(ctx context.Context, _ string, _ int64) (reviewprovider.Pull, error) {
+		observed := lifecyclePull(2)
+		display := sourceDisplayPull(SourcePlan{Pull: observed})
+		err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			pins, err := reviews.PinSourceMetadata(ctx, tx, attemptProject, []int64{2})
+			if err != nil {
+				return err
+			}
+			_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: attemptProject, PrincipalID: "service-lifecycle-sync"}, 801, pins, []reviews.SourceStatus{{Pull: display, CIState: "failure"}})
+			return err
+		})
+		if err != nil {
+			t.Fatal("concurrent CI update failed", err)
+		}
+		observed.Title = "Fresh provider title"
+		return observed, nil
+	}}}
+	target, err := f.e.claimLifecycleLane(t.Context(), map[string]TargetReader{"test-capability": r}, s, lifecycleMetadata)
+	if err != nil || target == nil {
+		t.Fatal(target, err)
+	}
+	if err := f.e.observeLifecycle(t.Context(), *target, s); err != nil {
+		t.Fatal(err)
+	}
+	d := s.due[lifecycleKey{attemptProject, 2}]
+	got := lifecycleRead(t, f)
+	if got.Title != "Fresh provider title" || got.CIState != "failure" || d.successAt != clock.Now() {
+		t.Fatal("safe refresh lost CI, display update or scheduler health", got, d)
 	}
 }

@@ -34,7 +34,7 @@ func normalizeTransfer(req *TransferRequest) ([]byte, error) {
 		if len(group.Pulls) == 0 {
 			return nil, validationError("Transfer groups require at least one selected pull.")
 		}
-		if err := validateObservationContent(group.Pulls, nil, false); err != nil {
+		if err := validateObservationRecords(group.Pulls, nil, false, group.Source == externalHostedSource); err != nil {
 			return nil, err
 		}
 		appearances += len(group.Pulls)

@@ -218,7 +218,7 @@ func recordSubagentReport(store *core.Store) http.HandlerFunc {
 			selected.runs[id] = selected.nextRun
 			plan := transferPlan{revision: meta.Revision, snapshot: meta.SnapshotID, observed: meta.ObservedAt, pulls: map[int64]*transferPullPlan{p.Number: selected}, order: []int64{p.Number}}
 
-			result, err := publishTransfer(ctx, tx, scope, req, body, plan)
+			result, err := publishTransferSnapshot(ctx, tx, scope, req, body, plan, false)
 			if err != nil {
 				return nil, err
 			}
@@ -377,7 +377,7 @@ func updateSubagentReportHTTP(store *core.Store) http.HandlerFunc {
 					}
 				}
 			}
-			_, _, err = updateSourceAdjudication(ctx, tx, scope, subagentSource, NativeAdjudication{SourceRunID: current.Run.SourceRunID, Finalized: finalized, FrozenCounts: counts, Findings: findings})
+			_, changed, err := updateSourceAdjudication(ctx, tx, scope, subagentSource, NativeAdjudication{SourceRunID: current.Run.SourceRunID, Finalized: finalized, FrozenCounts: counts, Findings: findings})
 			if err != nil {
 				return nil, err
 			}
@@ -388,7 +388,11 @@ func updateSubagentReportHTTP(store *core.Store) http.HandlerFunc {
 			if err := AutoFollow(ctx, tx, scope, updated.Run.PullNumber); err != nil {
 				return nil, err
 			}
-			return SubagentReceipt{ID: id, State: "updated", Revision: updated.Revision}, nil
+			state := "unchanged"
+			if changed {
+				state = "updated"
+			}
+			return SubagentReceipt{ID: id, State: state, Revision: updated.Revision}, nil
 		})
 		if err != nil {
 			core.WriteError(w, err)

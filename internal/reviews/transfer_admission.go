@@ -153,6 +153,19 @@ func admitTransfer(ctx context.Context, transaction *sql.Tx, project string, req
 	return plan, nil
 }
 
+func externalHostedTransferConflict() error {
+	return transferConflict("External Hosted history can only be compared against matching current observer records; transfer cannot create, revive, or modify them.")
+}
+
+func externalHostedExactRecord(ctx context.Context, tx HistoryQuery, project string, spec historyRecordSpec, keys, body []any) error {
+	err := transferNativeExactRecord(ctx, tx, project, spec, keys, body)
+	var failure *core.Error
+	if errors.As(err, &failure) && failure.Code == "observation_conflict" {
+		return externalHostedTransferConflict()
+	}
+	return err
+}
+
 // Exact comparison of the already-current observer projection is permitted,
 // but the transfer writer must never mint, revive, or modify observer rows.
 func requireRetainedExternalHostedGroup(ctx context.Context, tx HistoryQuery, project, snapshot string, nextPull int, group TransferGroup) error {
@@ -162,7 +175,7 @@ func requireRetainedExternalHostedGroup(ctx context.Context, tx HistoryQuery, pr
 			return err
 		}
 		if selected.position == nextPull || len(pull.Runs)+len(pull.Attempts) == 0 {
-			return transferNativeConflict()
+			return externalHostedTransferConflict()
 		}
 		for _, run := range pull.Runs {
 			summary := summarizeRun(project, externalHostedSource, pull.Number, run)
@@ -171,16 +184,16 @@ func requireRetainedExternalHostedGroup(ctx context.Context, tx HistoryQuery, pr
 				return err
 			}
 			if !current {
-				return transferNativeConflict()
+				return externalHostedTransferConflict()
 			}
 			version, changed, err := retainedRunState(ctx, tx, project, externalHostedSource, pull.Number, run)
 			if err != nil {
 				return err
 			}
 			if version == 0 || changed {
-				return transferNativeConflict()
+				return externalHostedTransferConflict()
 			}
-			if err := transferNativeExactRecord(ctx, tx, project, historyRunRecord, []any{summary.ID}, []any{pull.Number, externalHostedSource, run.SourceRunID, run.Channel, run.HeadSHA, run.Reviewer, run.Scope, run.Outcome, run.Attributable, run.Complete, run.StartedAt, run.FinishedAt, run.Found, run.Accepted, run.Routed, run.Finalized, summary.Fixed, mustJSON(run.CoverageLimits)}); err != nil {
+			if err := externalHostedExactRecord(ctx, tx, project, historyRunRecord, []any{summary.ID}, []any{pull.Number, externalHostedSource, run.SourceRunID, run.Channel, run.HeadSHA, run.Reviewer, run.Scope, run.Outcome, run.Attributable, run.Complete, run.StartedAt, run.FinishedAt, run.Found, run.Accepted, run.Routed, run.Finalized, summary.Fixed, mustJSON(run.CoverageLimits)}); err != nil {
 				return err
 			}
 		}
@@ -190,9 +203,9 @@ func requireRetainedExternalHostedGroup(ctx context.Context, tx HistoryQuery, pr
 				return err
 			}
 			if !current {
-				return transferNativeConflict()
+				return externalHostedTransferConflict()
 			}
-			if err := transferNativeExactRecord(ctx, tx, project, historyAttemptRecord, []any{externalHostedSource, attempt.SourceAttemptID}, []any{pull.Number, attempt.Channel, attempt.HeadSHA, attempt.State, attempt.StartedAt, attempt.FinishedAt, attempt.DurationSeconds, attempt.SourceRunID, attempt.TriggerID, attempt.ProviderReviewID, attempt.Reason}); err != nil {
+			if err := externalHostedExactRecord(ctx, tx, project, historyAttemptRecord, []any{externalHostedSource, attempt.SourceAttemptID}, []any{pull.Number, attempt.Channel, attempt.HeadSHA, attempt.State, attempt.StartedAt, attempt.FinishedAt, attempt.DurationSeconds, attempt.SourceRunID, attempt.TriggerID, attempt.ProviderReviewID, attempt.Reason}); err != nil {
 				return err
 			}
 		}
@@ -223,6 +236,11 @@ func planTransferPull(ctx context.Context, tx HistoryQuery, project, snapshot st
 		if retired != 0 {
 			return nil, transferConflict("A retired PR requires explicit queue reactivation before historical transfer.")
 		}
+		// Display metadata is validated against the retained PR state. Refuse
+		// stale submitted state before interpreting the retained display fields.
+		if !reflect.DeepEqual(body[:7], metadata) {
+			return nil, transferConflict("Selected PR metadata differs from the current workspace; prepare the batch with current metadata.")
+		}
 		submitted := pullMetadata(pull)
 		submitted.Branches = nil // Internal observation-only identity is not part of transfer JSON.
 		if expected := mustJSON(submitted); expected != "{}" {
@@ -238,9 +256,6 @@ func planTransferPull(ctx context.Context, tx HistoryQuery, project, snapshot st
 			if mustJSON(stored) != expected {
 				return nil, transferConflict("Selected display metadata differs from the current workspace.")
 			}
-		}
-		if !reflect.DeepEqual(body[:7], metadata) {
-			return nil, transferConflict("Selected PR metadata differs from the current workspace; prepare the batch with current metadata.")
 		}
 	}
 	body[7] = int64(0)

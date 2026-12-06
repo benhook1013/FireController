@@ -104,7 +104,7 @@ func TestValidRejectsInvalidAssessments(t *testing.T) {
 		{"both limits disabled", func(a *Assessment) { a.SuggestedMaxPRFiles, a.MaxReviewFiles = 0, 0 }},
 		{"negative file count", func(a *Assessment) { *a = *Assess(7, Limits{80, 100}, n(-1), n(1), 2) }},
 		{"oversized file count", func(a *Assessment) { *a = *Assess(7, Limits{80, 100}, n(2147483648), n(1), 2) }},
-		{"negative retained count", func(a *Assessment) { a.RetainedReviews = -1 }},
+
 		{"more completed than retained", func(a *Assessment) { *a = *Assess(7, Limits{80, 100}, n(96), n(3), 2) }},
 		{"negative completed count", func(a *Assessment) { *a = *Assess(7, Limits{80, 100}, n(96), n(-1), 2) }},
 		{"tampered message", func(a *Assessment) { a.Message = "Different contextual advice." }},
@@ -119,6 +119,21 @@ func TestValidRejectsInvalidAssessments(t *testing.T) {
 				t.Fatalf("Valid accepted inconsistent assessment: %+v", got)
 			}
 		})
+	}
+}
+
+func TestValidRejectsNegativeRetainedCountInIsolation(t *testing.T) {
+	files := int64(96)
+	for _, tc := range []struct {
+		retained int64
+		valid    bool
+	}{{-1, false}, {0, true}, {1, true}} {
+		// Unknown completion count leaves no completed-versus-retained
+		// relationship that could independently reject the boundary input.
+		assessment := Assess(7, Limits{80, 100}, &files, nil, tc.retained)
+		if assessment == nil || Valid(*assessment, 7) != tc.valid {
+			t.Errorf("retained %d: want valid=%t, got %+v", tc.retained, tc.valid, assessment)
+		}
 	}
 }
 

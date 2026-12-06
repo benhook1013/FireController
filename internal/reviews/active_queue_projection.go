@@ -577,8 +577,10 @@ func ValidateActiveQueueProjectionImage(ctx context.Context, q HistoryQuery, can
    SELECT 1 FROM review_active_queue_snapshots s WHERE (s.project_id,s.version_id)=(v.project_id,v.id)
   )
   OR (v.gc_pending=1 AND (
-   SELECT count(*) FROM review_active_queue_positions p WHERE (p.project_id,p.version_id)=(v.project_id,v.id)
-  )>v.member_count)
+   (SELECT count(*) FROM review_active_queue_positions p WHERE (p.project_id,p.version_id)=(v.project_id,v.id))>v.member_count
+   OR EXISTS(SELECT 1 FROM review_active_queue_positions p WHERE (p.project_id,p.version_id)=(v.project_id,v.id)
+    AND (typeof(p.position)<>'integer' OR typeof(p.number)<>'integer'))
+  ))
  )`).Scan(&invalid); err != nil {
 		return err
 	}

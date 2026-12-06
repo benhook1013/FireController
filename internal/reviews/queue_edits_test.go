@@ -749,11 +749,28 @@ func TestQueueOrderRequiresEnrolledPull(t *testing.T) {
 	first, second := samplePull(1, "First"), samplePull(2, "Second")
 	f.observe(t, reviewRequest(0, []PullInput{first, second}), "order-visible")
 	token := subagentWriter(t, f)
-	report := subagentRecord(t, f, token, importBase(f)+"/subagent-reports", "report-outside-queue", subagentInput())
+	input := subagentInput()
+	report := subagentRecord(t, f, token, importBase(f)+"/subagent-reports", "report-outside-queue", input)
 	var beforeEnrollment QueueResponse
 	nativeRead(t, f, "/queue?limit=5", &beforeEnrollment)
 	if len(beforeEnrollment.Items) != 2 || beforeEnrollment.Items[0].Number != 1 || beforeEnrollment.Items[1].Number != 2 {
 		t.Fatalf("non-enrolled report changed delivery membership: %+v", beforeEnrollment.Items)
+	}
+	if beforeEnrollment.Revision != report.Revision || beforeEnrollment.SnapshotID == "" {
+		t.Fatal("queue read did not select the report snapshot", beforeEnrollment.Revision, beforeEnrollment.SnapshotID)
+	}
+	snapshot := "?snapshot=" + beforeEnrollment.SnapshotID
+	var retained PullResponse
+	nativeRead(t, f, "/pulls/7"+snapshot, &retained)
+	if retained.SnapshotID != beforeEnrollment.SnapshotID || retained.Revision != report.Revision || retained.Pull.Number != 7 || retained.Pull.RunCount != 1 ||
+		len(retained.Pull.RecentRuns) != 1 || retained.Pull.RecentRuns[0].ID != report.ID {
+		t.Fatalf("non-enrolled pull did not retain the submitted report: %+v", retained)
+	}
+	var detail RunDetailResponse
+	nativeRead(t, f, "/runs/"+report.ID+snapshot, &detail)
+	if detail.SnapshotID != retained.SnapshotID || detail.PullNumber != 7 || detail.Run.ID != report.ID || detail.Run.Channel != "subagent" ||
+		detail.Run.HeadSHA != input.HeadSHA || len(detail.Findings) != 1 || detail.Findings[0].Title != input.Findings[0].Title || detail.Findings[0].Detail != input.Findings[0].Detail {
+		t.Fatalf("retained report did not match the submitted evidence: %+v", detail)
 	}
 
 	req := queueEditRequest(report.Revision, nil, nil)

@@ -27,9 +27,6 @@ func noticeFixture(t *testing.T, state string) *apiFixture {
 			t.Fatal(err)
 		}
 	}
-	p := nativePull(1)
-	p.State = state
-	f.observe(t, reviewRequest(0, []PullInput{p}), "initial-notice-state")
 	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 		for _, worker := range []string{"participant", "muted", "retired"} {
 			if err := AutoFollow(ctx, tx, core.Scope{ProjectID: f.project, WorkerID: worker}, 1); err != nil {
@@ -46,6 +43,15 @@ func noticeFixture(t *testing.T, state string) *apiFixture {
 	if _, err := f.store.DB().Exec(`INSERT INTO worker_retirements VALUES(?,'retired','2026-11-01T00:00:00Z','test')`, f.project); err != nil {
 		t.Fatal(err)
 	}
+	// Keep one eligible recipient in place before the first import, including
+	// the initially terminal cases, so silence is not a no-recipient shortcut.
+	var mode string
+	if err := f.store.DB().QueryRow(`SELECT mode FROM review_pr_followers WHERE project_id=? AND pull_number=1 AND worker_id='participant'`, f.project).Scan(&mode); err != nil || mode != "auto" {
+		t.Fatal("initial import needs an eligible follower", mode, err)
+	}
+	p := nativePull(1)
+	p.State = state
+	f.observe(t, reviewRequest(0, []PullInput{p}), "initial-notice-state")
 	return f
 }
 func noticeCount(t *testing.T, f *apiFixture) int {

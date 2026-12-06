@@ -127,7 +127,7 @@ func TestActiveQueueFiltersBeforePagingPinsSnapshotAndConserves(t *testing.T) {
 	}
 	full := f.call("GET", base+"/queue?limit=1", f.readToken, "", nil)
 	var legacy QueueResponse
-	if full.Code != 200 || json.Unmarshal(full.Body.Bytes(), &legacy) != nil || len(legacy.Items) == 0 || legacy.Items[0].State != "merged" {
+	if full.Code != 200 || json.Unmarshal(full.Body.Bytes(), &legacy) != nil || len(legacy.Items) != 1 || legacy.Items[0].State != "merged" || !legacy.HasMore || legacy.Cursor == "" {
 		t.Fatalf("full queue changed: %d %s", full.Code, full.Body.String())
 	}
 	for _, path := range []string{base + "/queue/active?cursor=" + url.QueryEscape(legacy.Cursor), base + "/queue?cursor=" + url.QueryEscape(first.Cursor), base + "/queue/active?cursor=forged", base + "/queue/active?limit=0", base + "/queue/active?limit=101", base + "/queue/active?limit=1&limit=2", base + "/queue/active?cursor=x&cursor=y", base + "/queue/active?view=recent"} {

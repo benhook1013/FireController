@@ -51,6 +51,13 @@ func validateObservation(req *ObservationRequest) error {
 // links. Complete observations require every linked run in their own document;
 // additive transfer resolves links against its retained destination separately.
 func validateObservationContent(queue []PullInput, retirements []RetiredPull, requireIncludedLinks bool) error {
+	return validateObservationRecords(queue, retirements, requireIncludedLinks, false)
+}
+
+// compareRetainedObserver is used only for the reserved additive Hosted group.
+// Its admission checks equality with exact retained rows and its writer skips
+// the entire group; this does not authorize another producer to write proof.
+func validateObservationRecords(queue []PullInput, retirements []RetiredPull, requireIncludedLinks, compareRetainedObserver bool) error {
 	if len(queue) > maxQueuePulls || len(retirements) > maxQueuePulls {
 		return validationError("The observation exceeds the bounded queue or retirement count.")
 	}
@@ -150,7 +157,13 @@ func validateObservationContent(queue []PullInput, retirements []RetiredPull, re
 					return validationError("A finding route must retain bounded receiving identity, disposition and proof.")
 				}
 				if finding.OperationalProof != nil {
-					return validationError("Operational proof must be recorded through native adjudication.")
+					if !compareRetainedObserver {
+						return validationError("Operational proof must be recorded through native adjudication.")
+					}
+					if run.Channel != "hosted" || finding.Disposition != "accepted" || finding.FixSHA != "" ||
+						finding.ProofNote != "" || finding.ResolvedAt != "" || !ValidOperationalProof(finding.OperationalProof) {
+						return validationError("An observer comparison requires a valid retained operational proof.")
+					}
 				}
 				if ((finding.FixSHA != "" || finding.ProofNote != "") && finding.Disposition != "accepted") || (finding.ResolvedAt != "" && finding.FixSHA == "") {
 					return validationError("Fix evidence must belong to an accepted finding and include its fix SHA.")
@@ -287,7 +300,7 @@ func runOpaqueID(projectID, source, sourceRunID string) string {
 }
 
 func appendObservation(store *core.Store, w http.ResponseWriter, r *http.Request) {
-	scope, err := store.Scope(r, "write")
+	scope, err := store.AdminScope(r)
 	if err != nil {
 		core.WriteError(w, err)
 		return

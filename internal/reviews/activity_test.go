@@ -1,6 +1,7 @@
 package reviews
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -83,7 +84,8 @@ func TestActivityOriginalFinishOffsetsDSTAndSeparateDiagnostics(t *testing.T) {
 	}
 	query := "?since=2025-11-02T04:15:00Z&until=2025-11-02T07:15:00Z&timezone=America%2FNew_York"
 	before := historyMigrationDatabaseDigest(t, f)
-	result := activityHTTP(t, f, query)
+	var result ActivityResponse
+	raw := nativeRead(t, f, "/activity"+query, &result)
 	if result.Totals != (ActivityCounts{Hosted: 2, CLI: 2}) || result.AveragesPerHour != (ActivityAverages{Hosted: 2.0 / 3, CLI: 2.0 / 3}) || result.Diagnostics != (ActivityDiagnostics{Failed: 1, Held: 2, Interrupted: 1, Unproven: 2}) || result.Coverage.ExcludedIncompleteResults != 1 || result.Coverage.UndatedResults != 1 || result.Coverage.UndatedAttempts != 1 {
 		t.Fatal(result)
 	}
@@ -101,8 +103,7 @@ func TestActivityOriginalFinishOffsetsDSTAndSeparateDiagnostics(t *testing.T) {
 	if selected.PullNumber != 3 || selected.Totals != (ActivityCounts{Hosted: 1}) {
 		t.Fatal("retired PR excluded", selected)
 	}
-	raw, _ := json.Marshal(result)
-	if strings.Contains(string(raw), "Original retained") || strings.Contains(string(raw), "failed-capture") {
+	if bytes.Contains(raw, []byte("Original retained")) || bytes.Contains(raw, []byte("failed-capture")) {
 		t.Fatal("activity exposed source text")
 	}
 	if before != historyMigrationDatabaseDigest(t, f) {
@@ -386,4 +387,63 @@ func TestActivityHistoricalLocalLabelKeepsOffsetSeconds(t *testing.T) {
 	if b.Label != "1900-01-01T00:09:21+00:09:21" || b.Since != "1900-01-01T00:00:00Z" || b.Until != "1900-01-01T01:00:00Z" {
 		t.Fatal("local label or UTC boundaries lost precision", b)
 	}
+}
+
+func TestActivityUndatedPairedCountersRejectMissingAndInvalidBuckets(t *testing.T) {
+	f := newAPIFixture(t)
+	ctx := t.Context()
+	tx := historyWriterTx(t, f)
+	defer tx.Rollback()
+	bump := func(pull int64, add bool) error {
+		return activityIndexBump(ctx, tx, f.project, "run", pull, add)
+	}
+	count := func(pull int64, want int64) {
+		t.Helper()
+		var got int64
+		err := tx.QueryRowContext(ctx, "SELECT count FROM review_activity_undated WHERE project_id=? AND kind='run' AND pull_number=?", f.project, pull).Scan(&got)
+		if want == 0 && errors.Is(err, sql.ErrNoRows) {
+			return
+		}
+		if err != nil || got != want {
+			t.Fatalf("scope %d count %d wanted %d (%v)", pull, got, want, err)
+		}
+	}
+	for _, pull := range []int64{8, 9} {
+		if err := bump(pull, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count(0, 2)
+	count(8, 1)
+	count(9, 1)
+	if err := bump(8, false); err != nil {
+		t.Fatal(err)
+	}
+	count(0, 1)
+	count(8, 0)
+	count(9, 1)
+	for _, fixture := range []struct {
+		sql string
+		add bool
+	}{
+		{"DELETE FROM review_activity_undated WHERE project_id=? AND kind='run' AND pull_number=9", false},
+		{"UPDATE review_activity_undated SET count=1.5 WHERE project_id=? AND kind='run' AND pull_number=9", true},
+		{"UPDATE review_activity_undated SET count=9223372036854775807 WHERE project_id=? AND kind='run' AND pull_number=9", true},
+	} {
+		historyMigrationExec(t, tx, "SAVEPOINT test_undated")
+		historyMigrationExec(t, tx, fixture.sql, f.project)
+		var failure *core.Error
+		if err := bump(9, fixture.add); !errors.As(err, &failure) || failure.Code != "storage_unavailable" {
+			t.Fatalf("inconsistent pair must reject: %v", err)
+		}
+		historyMigrationExec(t, tx, "ROLLBACK TO test_undated")
+		historyMigrationExec(t, tx, "RELEASE test_undated")
+		count(0, 1)
+		count(9, 1)
+	}
+	if err := bump(9, false); err != nil {
+		t.Fatal(err)
+	}
+	count(0, 0)
+	count(9, 0)
 }

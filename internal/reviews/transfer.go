@@ -107,6 +107,11 @@ func applyTransfer(store *core.Store) http.HandlerFunc {
 }
 
 func publishTransfer(ctx context.Context, tx *sql.Tx, scope core.Scope, req TransferRequest, body []byte, plan transferPlan) (Receipt, error) {
+	return publishTransferSnapshot(ctx, tx, scope, req, body, plan, true)
+}
+
+// Subagent reports reuse this writer without acquiring historical import provenance.
+func publishTransferSnapshot(ctx context.Context, tx *sql.Tx, scope core.Scope, req TransferRequest, body []byte, plan transferPlan, importedHistory bool) (Receipt, error) {
 	next := plan.revision + 1
 	id := core.NewID("review_snapshot")
 	recorded := time.Now().UTC().Format(time.RFC3339Nano)
@@ -237,7 +242,7 @@ func publishTransfer(ctx context.Context, tx *sql.Tx, scope core.Scope, req Tran
 	if err := write.applyCurrent(ctx, tx, id, plan.revision); err != nil {
 		return Receipt{}, err
 	}
-	if err := core.AppendEvent(ctx, tx, scope, "review.observed", id, next, map[string]any{"snapshot_id": id, "source": req.Publisher, "imported_history": true, "coverage": "partial"}); err != nil {
+	if err := core.AppendEvent(ctx, tx, scope, "review.observed", id, next, map[string]any{"snapshot_id": id, "source": req.Publisher, "imported_history": importedHistory, "coverage": "partial"}); err != nil {
 		return Receipt{}, err
 	}
 	if err := publicsite.Refresh(ctx, tx, scope.ProjectID, PublicSiteReviewFacts); err != nil {

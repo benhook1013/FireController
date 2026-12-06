@@ -51,9 +51,10 @@ func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedRe
 	return parseCLIReview(capture, exitCode, expected, true)
 }
 
-// ParseCLIReviewArtifact verifies the structure and expected comparison ref
-// of an already-retained artifact. Unlike ParseCLIReview, it has no independent
-// workspace path; its reported working directory is shape-checked, not bound.
+// ParseCLIReviewArtifact checks the retained artifact's structure and, for a
+// completed review, binds it to the expected comparison ref. Failed captures
+// are diagnostic only. Unlike ParseCLIReview, it has no independent workspace
+// path; its reported working directory is shape-checked, not bound.
 func ParseCLIReviewArtifact(capture []byte, exitCode int, comparisonRef string) (ParsedReview, error) {
 	return parseCLIReview(capture, exitCode, CLIContext{BaseBranch: comparisonRef}, false)
 }

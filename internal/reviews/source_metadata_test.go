@@ -273,3 +273,23 @@ func TestSourceMetadataInvalidOptionalDoesNotMaskMandatoryFailure(t *testing.T) 
 		})
 	}
 }
+
+func TestSourceMetadataPinRefusesBelowCommittedHistoryFloor(t *testing.T) {
+	f := newAPIFixture(t)
+	p := nativePull(1)
+	p.State = "open"
+	f.observe(t, reviewRequest(0, []PullInput{p, nativePull(2)}), "floor-source-start")
+	pins := sourcePins(t, f, 1)
+	peer := nativePull(2)
+	peer.Title = "Unrelated revision"
+	f.observe(t, reviewRequest(1, []PullInput{p, peer}), "floor-peer-change")
+	historyPhysicalExec(t, f, "INSERT INTO metadata(key,value) VALUES(?, '2')", core.ReviewHistoryFloorPrefix+f.project)
+	stale := sourcePull(1, p.Title)
+	stale.State = "closed"
+	if r, err := sourcePublish(f, pins, stale); err != nil || r.ID != "" {
+		t.Fatal("retained anchor below floor authorized stale source read", r, err)
+	}
+	if r, err := sourcePublish(f, sourcePins(t, f, 1), stale); err != nil || r.ID == "" {
+		t.Fatal("fresh pin could not bind surviving interval", r, err)
+	}
+}

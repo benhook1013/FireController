@@ -741,7 +741,10 @@ func TestReviewSizeWitnessTracksPinnedMembershipAndKnownZero(t *testing.T) {
 		{1, 1, 21}, {2, 2, 22}, {3, 2, 22}, {4, 0, 0}, {5, 5, 0}, {6, 5, 0},
 	} {
 		got, err := readReviewSizeCompletion(t.Context(), f.store.DB(), f.project, 2, tc.revision)
-		if tc.start == 0 && errors.Is(err, sql.ErrNoRows) {
+		if tc.start == 0 {
+			if !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("retired revision %d returned %+v, %v; want sql.ErrNoRows", tc.revision, got, err)
+			}
 			continue
 		}
 		if err != nil || got.start != tc.start || got.count != tc.count {

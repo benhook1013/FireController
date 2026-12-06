@@ -1265,6 +1265,46 @@ func TestSignedReviewBackupRequiresIndexedProjectionRevision(t *testing.T) {
 	}
 }
 
+func TestSignedReviewBackupRefusesNonIntegerPendingProjectionPositions(t *testing.T) {
+	f := historyInventoryRunOrderFixture(t)
+	ctx := t.Context()
+	if err := reviews.EnsureActiveQueueProjectionSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("9", 64)
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO review_active_queue_versions(project_id,id,member_count,gc_pending) VALUES(?,?,2,1)`, f.project, id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO review_active_queue_positions(project_id,version_id,position,number) VALUES(?,?,0,3)`, f.project, id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	control := restoreBundle(t, f)
+	if _, err := Inspect(ctx, control.Path); err != nil {
+		t.Fatal("legitimate unlinked pending survivor refused", err)
+	}
+	if _, err := Restore(ctx, control.Path, filepath.Join(t.TempDir(), "valid")); err != nil {
+		t.Fatal("legitimate unlinked pending survivor could not restore", err)
+	}
+	for _, column := range []string{"position", "number"} {
+		t.Run(column, func(t *testing.T) {
+			bundle := restoreBundle(t, f)
+			// INTEGER affinity alone doesn't reject a fractional REAL satisfying the CHECK.
+			mutateBundleSQL(t, bundle.Path, "UPDATE review_active_queue_positions SET "+column+"=1.5 WHERE project_id=? AND version_id=?", f.project, id)
+			_, err := Inspect(ctx, bundle.Path)
+			backupCode(t, err, "backup_invalid")
+			dest := filepath.Join(t.TempDir(), "must-not-create")
+			_, err = Restore(ctx, bundle.Path, dest)
+			backupCode(t, err, "backup_invalid")
+			if _, err := os.Stat(dest); !os.IsNotExist(err) {
+				t.Fatal("invalid pending position created a restore destination", err)
+			}
+		})
+	}
+}
+
 func TestHistoryInventoryWidePullMetadataSurvivesSignedRestore(t *testing.T) {
 	f := historyInventoryAPIFixture(t)
 	rev := int64(0)
@@ -1280,8 +1320,26 @@ func TestHistoryInventoryWidePullMetadataSurvivesSignedRestore(t *testing.T) {
 	if err != nil || len(canonical) <= 512 {
 		t.Fatal("fixture must exceed the historical size cap", len(canonical), err)
 	}
-	if _, err = f.store.DB().Exec(`UPDATE review_pull_versions SET metadata_json=? WHERE project_id=? AND number=1`, string(canonical), f.project); err != nil {
+	pull.Diff, pull.Branches = want.Diff, want.Branches
+	pull.CIState, pull.Mergeability = "", ""
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		pins, err := reviews.PinSourceMetadata(ctx, tx, f.project, []int64{pull.Number})
+		if err != nil {
+			return err
+		}
+		observed, err := reviews.PublishSourceMetadata(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: f.principal}, 991, pins, []reviews.PullInput{pull})
+		if err == nil && observed.Revision != 2 {
+			return fmt.Errorf("wide source observation revision %d, want 2", observed.Revision)
+		}
+		return err
+	}); err != nil {
 		t.Fatal(err)
+	}
+	var claims, claimSum int64
+	if err := f.store.DB().QueryRow(`SELECT claims,sum_open_pull_numbers FROM review_topology_claims
+ WHERE project_id=? AND kind='all_head' AND repository_id=? AND ref=? AND start_revision=2 AND end_revision IS NULL`,
+		f.project, want.Branches.HeadRepositoryID, want.Branches.HeadRef).Scan(&claims, &claimSum); err != nil || claims != 1 || claimSum != pull.Number {
+		t.Fatal("wide source observation did not publish its topology claim", claims, claimSum, err)
 	}
 	before := backupRows(t, f.store.DB())
 	bundle := restoreBundle(t, f)
@@ -1299,13 +1357,15 @@ func TestHistoryInventoryWidePullMetadataSurvivesSignedRestore(t *testing.T) {
 	}
 	defer db.Close()
 	after := backupRows(t, db)
-	for _, table := range []string{"review_pull_versions", "review_pull_memberships", "review_snapshots", "review_current_pulls"} {
+	for _, table := range []string{"review_pull_versions", "review_pull_memberships", "review_snapshots", "review_current_pulls", "review_topology_claims"} {
 		if after[table] != before[table] {
 			t.Fatal("restore changed retained history", table)
 		}
 	}
 	var raw string
-	if err := db.QueryRow(`SELECT metadata_json FROM review_pull_versions WHERE project_id=? AND number=1`, f.project).Scan(&raw); err != nil {
+	if err := db.QueryRow(`SELECT v.metadata_json FROM review_current_pulls c
+ JOIN review_pull_memberships m USING(project_id,number,start_revision)
+ JOIN review_pull_versions v USING(project_id,number,version_revision) WHERE c.project_id=? AND c.number=?`, f.project, pull.Number).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	got, err := reviews.ReadPullMetadata(raw, "open")

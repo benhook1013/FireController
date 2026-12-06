@@ -62,11 +62,10 @@ func TestReviewQueueEditMCPActualAPIWriteLostReceiptAndReplay(t *testing.T) {
 	if len(encoded) <= 16<<10 {
 		t.Fatal("fixture did not exercise full native document budget")
 	}
-	if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=0 WHERE project_id=?`, f.project); err != nil {
-		t.Fatal(err)
-	}
+	// The fixture has project read/write but not management. Raw edits
+	// need management even though this selects no execution policy.
 	diagnosticResult(t, call(t, session, "review_queue_edit", input), "forbidden", false)
-	if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=1 WHERE project_id=?`, f.project); err != nil {
+	if _, err := f.store.DB().Exec(`UPDATE grants SET can_manage=1 WHERE project_id=?`, f.project); err != nil {
 		t.Fatal(err)
 	}
 	diagnosticResult(t, call(t, session, "review_queue_edit", input), "invalid_response", true)

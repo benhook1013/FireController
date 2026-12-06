@@ -298,7 +298,7 @@ func FinalizeExternalHostedRun(ctx context.Context, tx *sql.Tx, scope core.Scope
  JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=(
    SELECT min(initial.version_revision) FROM review_run_versions initial WHERE initial.project_id=v.project_id AND initial.id=v.id)
  WHERE w.project_id=? AND v.id=? AND v.source=? AND v.source_run_id=?
- AND v.channel='hosted' AND v.complete=1 AND v.attributable=1 AND v.outcome='completed'
+ AND v.channel='hosted' AND v.complete=1 AND v.attributable=1 AND v.outcome='completed' AND v.finalized=0
  AND s.repository_id=current.repository_id AND `+externalHostedCaptureProof+` LIMIT 1`,
 		scope.ProjectID, id, externalHostedSource, input.SourceRunID).Scan(&pull)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -365,7 +365,7 @@ func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, pro
 				return 0, historyInconsistent()
 			}
 			fixed++
-		} else if commitFixed {
+		} else if commitFixed && nativeAdjudicationTime(at) {
 			fixed++
 		} else if isRejected {
 			rejected++

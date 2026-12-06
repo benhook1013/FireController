@@ -410,7 +410,12 @@ func TestNativeAdjudicationCorrectionRetiresOnlyPinnedProofAndKeepsHistory(t *te
 		{"wrong-sha", func(_ *NativeAdjudication, p *NativeFixCorrection) { p.PreviousSHA = strings.Repeat("e", 40) }},
 		{"wrong-note", func(_ *NativeAdjudication, p *NativeFixCorrection) { p.PreviousNote += " " }},
 		{"wrong-resolved-at", func(_ *NativeAdjudication, p *NativeFixCorrection) { p.PreviousResolvedAt = "2026-01-01T00:05:00.0Z" }},
-		{"unused-permit", func(in *NativeAdjudication, _ *NativeFixCorrection) { in.Findings[0] = before }},
+		{"unused-permit", func(in *NativeAdjudication, p *NativeFixCorrection) {
+			// Leave every retained finding unchanged and address no row, so
+			// validation reaches the unused-permit check after iteration.
+			in.Findings[0] = before
+			p.SourceFindingID = "missing-finding"
+		}},
 		{"unfinalize", func(in *NativeAdjudication, _ *NativeFixCorrection) { in.Finalized, in.FrozenCounts = false, nil }},
 		{"change-frozen-counts", func(in *NativeAdjudication, _ *NativeFixCorrection) {
 			in.FrozenCounts = &NativeCounts{Found: 4, Accepted: 2, Routed: 1}

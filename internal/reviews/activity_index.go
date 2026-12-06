@@ -92,33 +92,47 @@ func (r activityIndexRow) fields() (classification string, seconds, nanos sql.Nu
 }
 
 func activityIndexBump(ctx context.Context, q activityIndexWriter, project, kind string, pull int64, add bool) error {
-	for _, scope := range []int64{0, pull} {
-		if add {
-			if _, err := q.ExecContext(ctx, `INSERT INTO review_activity_undated VALUES(?,?,?,1)
-    ON CONFLICT(project_id,kind,pull_number) DO UPDATE SET count=count+1`, project, kind, scope); err != nil {
-				return err
-			}
-			continue
-		}
-		args := []any{project, kind, scope}
-		gone, err := q.ExecContext(ctx, `DELETE FROM review_activity_undated WHERE project_id=? AND kind=? AND pull_number=? AND count=1`, args...)
+	if pull < 1 {
+		return historyInconsistent()
+	}
+	// Each undated identity contributes to the project-wide and pull totals.
+	// Change both buckets together rather than submitting the same indexed
+	// operation per scope. Keep a strict two-row conservation check.
+	if add {
+		writes, err := q.ExecContext(ctx, `INSERT INTO review_activity_undated VALUES(?1,?2,0,1),(?1,?2,?3,1)
+ ON CONFLICT(project_id,kind,pull_number) DO UPDATE SET count=count+1
+ WHERE typeof(count)='integer' AND count BETWEEN 1 AND 9223372036854775806`, project, kind, pull)
 		if err != nil {
 			return err
 		}
-		if n, err := gone.RowsAffected(); err != nil {
+		if n, err := writes.RowsAffected(); err != nil {
 			return err
-		} else if n == 1 {
-			continue
-		}
-		updated, err := q.ExecContext(ctx, `UPDATE review_activity_undated SET count=count-1 WHERE project_id=? AND kind=? AND pull_number=? AND count>1`, args...)
-		if err != nil {
-			return err
-		}
-		if n, err := updated.RowsAffected(); err != nil {
-			return err
-		} else if n != 1 {
+		} else if n != 2 {
 			return historyInconsistent()
 		}
+		return nil
+	}
+	gone, err := q.ExecContext(ctx, `DELETE FROM review_activity_undated
+ WHERE project_id=? AND kind=? AND pull_number IN (0,?) AND typeof(count)='integer' AND count=1`, project, kind, pull)
+	if err != nil {
+		return err
+	}
+	deleted, err := gone.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if deleted == 2 {
+		return nil
+	}
+	updated, err := q.ExecContext(ctx, `UPDATE review_activity_undated SET count=count-1
+ WHERE project_id=? AND kind=? AND pull_number IN (0,?) AND typeof(count)='integer' AND count>1`, project, kind, pull)
+	if err != nil {
+		return err
+	}
+	if n, err := updated.RowsAffected(); err != nil {
+		return err
+	} else if deleted+n != 2 {
+		return historyInconsistent()
 	}
 	return nil
 }

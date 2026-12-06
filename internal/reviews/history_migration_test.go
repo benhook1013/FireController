@@ -611,3 +611,115 @@ func TestHistoryMigrationPostBackfillLogicalCheckRollsBack(t *testing.T) {
 	}
 	historyMigrationApply(t, f)
 }
+
+func TestFindingTextMigrationGroupsExactVariantsWithoutPerVersionScans(t *testing.T) {
+	groups := reviewMigrationsThroughV15()
+	f := newAPIFixtureWithSchema(t, func(ctx context.Context, store *core.Store) error {
+		return store.EnsureSchema(ctx, "reviews", groups[:13]...)
+	})
+
+	type textVariant struct{ title, detail, severity string }
+	variants := []textVariant{{"Title", "Body", "major"}, {"title", "Body", "major"}, {"Title", "body", "major"}, {"Title", "Body", "minor"}}
+	first := make(map[textVariant]int)
+	var wantRevisions []int
+	tx := historyWriterTx(t, f)
+	for rev := 1; rev <= 48; rev++ {
+		historyMigrationSnapshot(t, tx, f.project, fmt.Sprintf("finding-text-%d", rev), rev)
+		historyMigrationExec(t, tx, `INSERT INTO review_run_versions VALUES(?,'run-one',?,1,'producer','same-external','cli','','','','completed',1,1,'','',1,1,0,1,0,'[]')`, f.project, rev)
+		variant := variants[(rev*3)%len(variants)]
+		if first[variant] == 0 {
+			first[variant] = rev
+		}
+		wantRevisions = append(wantRevisions, first[variant])
+		historyMigrationExec(t, tx, `INSERT INTO review_finding_versions(project_id,run_id,run_version_revision,pull_number,position,source_finding_id,title,detail,severity,disposition,decision_reason,actor,decided_at,fix_sha,proof_note,resolved_at,route_json,operational_proof_json)
+VALUES(?,'run-one',?,1,0,'finding-one',?,?,?,'accepted','','','','','','','null','null')`, f.project, rev, variant.title, variant.detail, variant.severity)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	tx = historyWriterTx(t, f)
+	defer tx.Rollback()
+	for _, statement := range findingTextMigrationSQL() {
+		if strings.HasPrefix(statement, "INSERT INTO review_finding_versions(") {
+			plan, err := tx.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+statement)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for plan.Next() {
+				var id, parent, unused int
+				var detail string
+				if err := plan.Scan(&id, &parent, &unused, &detail); err != nil {
+					plan.Close()
+					t.Fatal(err)
+				}
+				if strings.Contains(detail, "CORRELATED") {
+					plan.Close()
+					t.Fatal("text migration scans variants for each retained revision:", detail)
+				}
+			}
+			if err := plan.Err(); err != nil {
+				plan.Close()
+				t.Fatal(err)
+			}
+			if err := plan.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		historyMigrationExec(t, tx, statement)
+	}
+	var variantsRetained int
+	if err := tx.QueryRowContext(t.Context(), "SELECT count(*) FROM review_finding_texts").Scan(&variantsRetained); err != nil || variantsRetained != len(variants) {
+		t.Fatal("exact text variant identity changed", variantsRetained, err)
+	}
+	rows, err := tx.QueryContext(t.Context(), `SELECT f.run_version_revision,f.text_revision,t.title,t.detail,t.severity
+FROM review_finding_versions f JOIN review_finding_texts t USING(project_id,run_id,source_finding_id,text_revision)
+ORDER BY f.run_version_revision`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var rev, firstRev int
+		var variant textVariant
+		if err := rows.Scan(&rev, &firstRev, &variant.title, &variant.detail, &variant.severity); err != nil {
+			t.Fatal(err)
+		}
+		if rev != seen+1 || rev > len(wantRevisions) || firstRev != wantRevisions[rev-1] || variant != variants[(rev*3)%len(variants)] {
+			t.Fatalf("historical revision %d has wrong text or initial revision: %d %+v", rev, firstRev, variant)
+		}
+		seen++
+	}
+	if err := rows.Err(); err != nil || seen != len(wantRevisions) {
+		t.Fatal("migration lost finding versions", seen, err)
+	}
+}
+
+func TestFindingSchemaRecognizesVersionTwelveBeforeChangingObjects(t *testing.T) {
+	for _, variant := range []string{"canonical", "changed view", "changed table"} {
+		t.Run(variant, func(t *testing.T) {
+			f := newAPIFixtureWithSchema(t, func(ctx context.Context, store *core.Store) error {
+				return store.EnsureSchema(ctx, "reviews", reviewMigrationsThroughV15()[:12]...)
+			})
+			switch variant {
+			case "changed view":
+				historyPhysicalExec(t, f, "DROP VIEW review_findings")
+				historyPhysicalExec(t, f, strings.TrimSuffix(HistoryReadViewSQLV12()["review_findings"], ";")+" WHERE 0")
+			case "changed table":
+				historyPhysicalExec(t, f, "ALTER TABLE review_finding_versions ADD COLUMN unrelated_extra TEXT NOT NULL DEFAULT ''")
+			}
+			before := historyMigrationDatabaseDigest(t, f)
+			err := EnsureSchema(t.Context(), f.store)
+			if variant == "canonical" {
+				if err != nil {
+					t.Fatal("genuine v12 did not converge:", err)
+				}
+				return
+			}
+			domain, ok := err.(*core.Error)
+			if !ok || domain.Code != "schema_incompatible" || before != historyMigrationDatabaseDigest(t, f) {
+				t.Fatal("unexpected predecessor was not refused without mutation:", err)
+			}
+		})
+	}
+}

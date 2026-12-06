@@ -117,7 +117,21 @@ func historyViewsSeed(t *testing.T, f *apiFixture, count int) string {
 func historyViewsDigest(t *testing.T, f *apiFixture) [32]byte {
 	t.Helper()
 	h := sha256.New()
-	tables := []string{"review_snapshots", "review_workspace", "review_finding_versions", "review_finding_texts", "credentials", "grants", "receipts", "events", "metadata"}
+	tables := []string{
+		"review_snapshots", "review_workspace", "review_finding_versions", "review_finding_texts",
+		"review_current_totals", "review_size_completions", "review_topology_claims",
+		"credentials", "grants", "receipts", "events", "metadata",
+	}
+	// The active queue projection is installed by the retention domain, not
+	// every reviews-only fixture. Cover all its tables when that domain exists.
+	var activeProjection bool
+	if err := f.store.DB().QueryRowContext(t.Context(),
+		`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_active_queue_snapshots')`).Scan(&activeProjection); err != nil {
+		t.Fatal(err)
+	}
+	if activeProjection {
+		tables = append(tables, "review_active_queue_versions", "review_active_queue_positions", "review_active_queue_snapshots")
+	}
 	for _, spec := range []historyRecordSpec{historyPullRecord, historyRunRecord, historyAttemptRecord, historyRetiredRecord} {
 		tables = append(tables, spec.versions, spec.memberships, spec.current)
 	}
@@ -447,6 +461,18 @@ func TestHistoryViewsDigestIncludesRetainedFindingText(t *testing.T) {
 	}
 	if before == historyViewsDigest(t, f) {
 		t.Fatal("digest did not detect a retained detail change")
+	}
+}
+
+func TestHistoryViewsDigestIncludesDerivedCompletion(t *testing.T) {
+	f := historyViewsFixture(t)
+	historyViewsSeed(t, f, 1)
+	before := historyViewsDigest(t, f)
+	if _, err := f.store.DB().Exec(`INSERT INTO review_size_completions(project_id,pull_number,start_revision,completed_count) VALUES(?,9876,1,1)`, f.project); err != nil {
+		t.Fatal(err)
+	}
+	if before == historyViewsDigest(t, f) {
+		t.Fatal("digest did not detect a derived completion change")
 	}
 }
 
