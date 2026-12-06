@@ -415,7 +415,7 @@ func validReviewAttemptReason(state, reason string) bool {
 }
 
 func validReviewFinding(value ReviewFinding) bool {
-	if value.Route != nil && (value.Disposition != "routed" || !validFindingRoute(*value.Route)) {
+	if value.Route != nil && (value.Disposition != "routed" || !validCompactFindingRoute(*value.Route)) {
 		return false
 	}
 	if !cleanReviewText(value.SourceFindingID, 256, true) || !cleanReviewText(value.Title, 500, true) || !cleanReviewText(value.Detail, 16<<10, false) ||
