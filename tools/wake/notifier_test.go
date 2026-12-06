@@ -101,7 +101,8 @@ func TestDeliverOnlyWakesChatsThisHelperOwns(t *testing.T) {
 
 // fakeAppServer serves the app-server control socket protocol: a WebSocket
 // over a Unix socket carrying JSON-RPC. It reports one loaded thread whose
-// latest turn has the given status, and records turn/steer calls.
+// latest turn has the given status, and records turn/steer and thread/resume
+// calls.
 func fakeAppServer(t *testing.T, thread, turnStatus string) (string, *[]map[string]any) {
 	t.Helper()
 	socket := filepath.Join(t.TempDir(), "s.sock")
@@ -150,6 +151,8 @@ func fakeAppServer(t *testing.T, thread, turnStatus string) (string, *[]map[stri
 			case "turn/steer":
 				steers = append(steers, call.Params)
 				result = map[string]any{"turnId": "turn-1"}
+			case "thread/resume":
+				steers = append(steers, map[string]any{"resumed": call.Params["threadId"]})
 			}
 			_ = rpc.write(map[string]any{"id": *call.ID, "result": result})
 		}
@@ -176,6 +179,17 @@ func TestSteerCodexOnlySteersARunningTurn(t *testing.T) {
 	}
 	if err := steerCodex(t.Context(), filepath.Join(t.TempDir(), "none"), "thread-1", "wake"); !errors.Is(err, errNotSteered) {
 		t.Fatalf("no shared app-server: err=%v", err)
+	}
+}
+
+func TestLoadCodexThreadOnlyLoadsAnUnloadedChat(t *testing.T) {
+	socket, calls := fakeAppServer(t, "thread-1", "completed")
+	if resumed, err := loadCodexThread(t.Context(), socket, "thread-1"); err != nil || resumed || len(*calls) != 0 {
+		t.Fatalf("loaded chat: resumed=%v err=%v calls=%v", resumed, err, *calls)
+	}
+	socket, calls = fakeAppServer(t, "thread-1", "completed")
+	if resumed, err := loadCodexThread(t.Context(), socket, "thread-2"); err != nil || !resumed || len(*calls) != 1 || (*calls)[0]["resumed"] != "thread-2" {
+		t.Fatalf("unloaded chat: resumed=%v err=%v calls=%v", resumed, err, *calls)
 	}
 }
 

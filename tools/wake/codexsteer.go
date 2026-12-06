@@ -83,6 +83,41 @@ func steerCodex(ctx context.Context, socket, thread, text string) error {
 	return nil
 }
 
+// loadCodexThread makes sure the shared app-server has the thread loaded, so
+// it runs the thread's queue by itself. The app-server unloads a chat once the
+// Codex app lets go of it, and nothing runs an unloaded chat's queue until a
+// client resumes it, so a queued wake would otherwise wait until the chat is
+// next opened. It returns true when it loaded the thread. The helper
+// unsubscribes at once: it only needs the thread loaded, not its events.
+func loadCodexThread(ctx context.Context, socket, thread string) (bool, error) {
+	if _, err := os.Stat(socket); err != nil {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rpc, err := dialAppServer(ctx, socket)
+	if err != nil {
+		return false, err
+	}
+	defer rpc.Close()
+	var loaded struct {
+		Data []string `json:"data"`
+	}
+	if err := rpc.call("thread/loaded/list", map[string]any{}, &loaded); err != nil {
+		return false, err
+	}
+	if slices.Contains(loaded.Data, thread) {
+		return false, nil
+	}
+	if err := rpc.call("thread/resume", map[string]any{"threadId": thread, "excludeTurns": true}, nil); err != nil {
+		return false, err
+	}
+	if err := rpc.call("thread/unsubscribe", map[string]any{"threadId": thread}, nil); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
 // appServerRPC speaks JSON-RPC to the app-server control socket, which serves
 // a WebSocket (text frames) over the Unix socket.
 type appServerRPC struct {

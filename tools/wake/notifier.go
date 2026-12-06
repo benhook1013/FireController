@@ -189,8 +189,8 @@ func (n *notifier) fire(ctx context.Context) {
 
 // watchCodex reports a queued Codex wake still waiting after StuckMinutes.
 // Codex leaves queued messages waiting after Stop, even across
-// reopening, until the next message typed into the chat; a closed chat runs
-// them when opened. The helper never re-queues or steers: it reports once and
+// reopening, until the next message typed into the chat, and a chat held by
+// another Codex process runs them only when that process does. The helper never re-queues or steers: it reports once and
 // clears the problem when the wake is taken.
 func (n *notifier) watchCodex(thread string) {
 	stuckAfter := time.Duration(n.config.StuckMinutes) * time.Minute

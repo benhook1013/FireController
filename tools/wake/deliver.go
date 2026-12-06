@@ -71,8 +71,8 @@ func deliver(ctx context.Context, config *Config, location client.WakeLocation, 
 // deliverCodex steers a busy chat on the shared Codex app-server: the text
 // joins the running turn at its next step. Otherwise it queues the text on the
 // thread; whichever Codex process holds the thread (CLI, desktop app or IDE
-// panel) runs it as a new turn, after any running turn, and a thread nobody
-// has open runs it when opened. codexQueueMu serializes the check-then-queue
+// panel) runs it as a new turn, after any running turn. A chat the shared
+// app-server has unloaded is loaded there again so it runs the wake at once. codexQueueMu serializes the check-then-queue
 // below, so two workers that live in the same chat cannot both queue a wake
 // at once.
 var codexQueueMu sync.Mutex
@@ -96,6 +96,14 @@ func deliverCodex(ctx context.Context, thread, text string) error {
 	out, err := exec.CommandContext(ctx, "codex", "queue", "--thread", thread, "--message", text).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("codex queue: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	// The queue is the one copy of the wake: whichever process runs it removes
+	// it, so loading the chat cannot run it twice, and Codex still runs it
+	// after any turn that started meanwhile.
+	if resumed, err := loadCodexThread(ctx, codexControlSocket(), thread); err != nil {
+		log.Printf("codex: could not load idle chat %s on the shared app-server, the wake waits for the chat to open: %v", thread, err)
+	} else if resumed {
+		log.Printf("codex: loaded idle chat %s on the shared app-server to run its wake", thread)
 	}
 	return nil
 }

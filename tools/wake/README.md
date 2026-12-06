@@ -10,7 +10,7 @@ On a `message.sent` or `job.ready` event it waits for the burst to settle (`sett
 
 | Location kind | Woken when | Delivery |
 | --- | --- | --- |
-| `codex` | its host is this machine | A busy chat open on the shared Codex app-server (`~/.codex/app-server-control/app-server-control.sock`) is steered with `turn/steer` into its running turn. Otherwise `codex queue --thread`: the process holding the chat (CLI, desktop app or IDE panel) runs it as a new turn after any running turn. |
+| `codex` | its host is this machine | A busy chat open on the shared Codex app-server (`~/.codex/app-server-control/app-server-control.sock`) is steered with `turn/steer` into its running turn. Otherwise `codex queue --thread`: the process holding the chat (CLI, desktop app or IDE panel) runs it as a new turn after any running turn. A chat the shared app-server has unloaded is resumed there after queueing, so it runs the wake at once instead of when next opened. |
 | `claude` | its host is this machine and the session is running | The session's messaging socket from `~/.claude/sessions/<pid>.json`, with its key file. Set `"crossSessionInbound": "accept"` in `~/.claude/settings.json` so sessions do not ask Deliver/Deny. |
 | `routine` | this machine holds the routine's token, or lists it in `routine_runs` | `POST /v1/claude_code/routines/{id}/fire`. Make the token at claude.ai/code/routines (routine, Edit, Trigger +, API, Generate token). When the session is replaced, re-pin the same routine; the id and token stay valid. |
 
