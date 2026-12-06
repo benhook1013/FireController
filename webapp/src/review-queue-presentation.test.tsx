@@ -780,9 +780,10 @@ describe('truthful stored review presentation', () => {
     };
     missing.queue = [2];
     const html = markup(<ReviewQueueView />, queue([pull(2)]), undefined, { fronts: missing, progress: [progress] });
-    // First in line and Up next share one label; the detail keeps the difference.
-    expect(html).toContain('>Up next</span>');
-    expect(html).toContain('First in line. Source checks are still outstanding.');
+    // An unconfirmed first place is not Up next, which means about to start.
+    expect(html).toContain('Queued · 1st');
+    expect(html).not.toContain('>Up next</span>');
+    expect(html).toContain('current branch and parent PR on GitHub');
   });
   it('retains the closed badge and striped-rail class while front data catches up', () => {
     const page = { ...queue([pull(2)]), snapshot_id: 'new-snapshot' };
@@ -1472,7 +1473,7 @@ describe('queue card strip and lane labels', () => {
   it('shows Ben’s lane wording with a place, count or time only when the server provides it', () => {
     expect(laneLabelText('Checking quota')).toBe('Checking limits');
     expect(laneLabelText('Checking rate limit')).toBe('Checking limits');
-    expect(laneLabelText('Queue position')).toBe('Up next');
+    expect(laneLabelText('Queue position')).toBe('Queued · 1st');
     expect(laneLabelText('Import incomplete')).toBe('Import failed');
     expect(laneLabelText('Allowance reply missing')).toBe('Quota check failed');
     expect(laneLabelText('Held')).toBe('Check attempt');

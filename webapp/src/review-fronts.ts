@@ -80,10 +80,23 @@ const frontHolds = new Map<string, ReviewChannelPosition>([
   ],
   ['review_fixes_pending', reviewFixesPending],
   [
+    'cli_quota_wait',
+    {
+      text: 'Quota wait',
+      description:
+        'The CodeRabbit CLI quota is used up, so no CLI review can start yet. FireController checks again automatically.',
+    },
+  ],
+  [
     'predecessor_unfinished',
     { text: 'Dependency hold', description: 'Check the parent PR’s remaining reviews and fixes.' },
   ],
 ]);
+
+// "Source checks" are GitHub reads of the PR's current branch and its parent
+// PR (resolve.go ResolveSource), never CI. They run when a review can start.
+const firstInLineUnchecked =
+  'First in queue order. FireController has not yet confirmed this PR’s current branch and parent PR on GitHub; it does that when the lane is free to start a review.';
 
 export function parentBaseMovedDescription(parentPullNumber?: number): string {
   return parentPullNumber
@@ -135,7 +148,7 @@ export function reviewChannelPosition(
       return { text: 'Paused', description: 'First in line. New reviews wait until scheduling resumes.' };
     if (front.reason === 'restore_recovery_held')
       return { text: 'Held', description: 'Restored review work still needs operator reconciliation.' };
-    return { text: 'Queue position', description: 'First in line. Source checks are still outstanding.' };
+    return { text: 'Queue position', description: firstInLineUnchecked };
   }
   if (!front) return undefined;
   const rounds =
@@ -163,7 +176,7 @@ export function reviewChannelPosition(
         description: `${name} reviews take the first PR in queue order that is ready for one, starting from the top. #${front.pull_number} is ready and takes the next ${name} review before this PR.`,
       };
     }
-    return { text: 'Queued', description: 'An earlier PR goes first. Source checks are still outstanding.' };
+    return { text: 'Queued', description: 'An earlier PR goes first in queue order.' };
   }
   if (front.head_sha !== pull.head_sha || front.base_sha !== pull.base_sha || front.base_ref !== pull.base_ref)
     return undefined;
@@ -199,7 +212,7 @@ export function reviewChannelPosition(
       description:
         front.reason === 'reviews_paused'
           ? 'First in line. New reviews wait until scheduling resumes.'
-          : 'First in line. Source checks are still outstanding.',
+          : firstInLineUnchecked,
     };
   return undefined;
 }

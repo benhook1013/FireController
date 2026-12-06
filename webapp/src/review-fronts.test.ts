@@ -143,7 +143,7 @@ describe('current review position badges', () => {
     v.channels = [{ channel: 'cli', state: 'unknown', queued_priority: priority(2) }];
     expect(reviewChannelPosition(pull(4), snapshot, 'cli', v)).toEqual({
       text: 'Queued',
-      description: 'An earlier PR goes first. Source checks are still outstanding.',
+      description: 'An earlier PR goes first in queue order.',
     });
   });
   it('shows an unlisted reason from an exact current source check', () => {
@@ -192,7 +192,7 @@ describe('current review position badges', () => {
     const local = currentReviewFronts(snapshot, [pull(2)], stopped);
     expect(reviewChannelPosition(pull(2), snapshot, 'hosted', local)).toMatchObject({
       text: 'Queue position',
-      description: expect.stringContaining('Source checks are still outstanding.'),
+      description: expect.stringContaining('current branch and parent PR on GitHub'),
     });
     for (const changed of [
       { ...pull(2), head_sha: 'c'.repeat(40) },

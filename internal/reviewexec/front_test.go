@@ -614,3 +614,29 @@ func TestFrontsCorruptSourceObligationIsHeldAndWorkerContinues(t *testing.T) {
 		t.Fatal("selection performed review work or repeated source reads", reader.calls.Load())
 	}
 }
+
+func TestFrontsCLIQuotaWaitHoldsTheFront(t *testing.T) {
+	f := frontFixture(t)
+	frontClose(t, f, 2, "cli", "front-quota-close-cli-two")
+	frontSelect(t, f, "front-quota-cli", "cli", &refreshTestReader{})
+	if got := frontChannel(t, frontRead(t, f), "cli"); got.State != "ready" || got.PullNumber != 4 {
+		t.Fatal(got)
+	}
+	// Another project's request on the same CLI account exhausts the quota.
+	f.configure(t, otherAttemptProject, "test-capability", 0, false)
+	a := f.start(t, otherAttemptProject, f.enqueue(t, otherAttemptProject, "front-quota-other", "cli", 2, 1))
+	in := CLIAllowanceObservation{Anchor: attemptAnchor(otherAttemptProject, 2), ObservedAt: stamp(), Remaining: 0, Limit: 3, FullCapacityInMS: 86400000, RollingWindowMS: 86400000, ChangedFiles: 2}
+	if err := f.e.RecordCLIExhaustion(t.Context(), otherAttemptProject, a.ID, a.Revision, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.e.ScheduleCLICooldown(t.Context(), otherAttemptProject, a.ID, a.Revision); err != nil {
+		t.Fatal(err)
+	}
+	got := frontChannel(t, frontRead(t, f), "cli")
+	if got.State != "held" || got.Reason != "cli_quota_wait" || got.PullNumber != 4 || got.Selection != "" {
+		t.Fatal("quota wait read as up next", got)
+	}
+	if hosted := frontChannel(t, frontRead(t, f), "hosted"); hosted.Reason == "cli_quota_wait" {
+		t.Fatal("CLI quota held the Hosted front", hosted)
+	}
+}

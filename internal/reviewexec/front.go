@@ -210,6 +210,19 @@ func (e *Engine) ReadFronts(ctx context.Context, scope core.Scope) (FrontSnapsho
 					value.QueuedPriority = &FrontQueuePriority{PullNumber: local.PullNumber, HeadSHA: local.HeadSHA, BaseSHA: local.BaseSHA, BaseRef: local.BaseRef}
 				}
 			}
+			// A CLI quota wait stops every CLI start before source checks, so the
+			// front would otherwise read as up next while nothing can run.
+			if channel == "cli" && value.PullNumber > 0 && (value.State == "ready" || value.State == "held" && value.Reason == "local_queue_position") {
+				if capability, ok := e.capabilities[c.CapabilityID]; ok {
+					due, err := cliAccountRetryDeadline(ctx, tx, capability, e.sampleExecutionTime())
+					if err != nil {
+						return err
+					}
+					if e.sampleExecutionTime().Before(due) {
+						value.State, value.Reason, value.Selection = "held", "cli_quota_wait", ""
+					}
+				}
+			}
 			if value.Reason == "review_evidence_pending" && value.PullNumber > 0 {
 				fixesPending, err := pendingReviewFixes(ctx, tx, scope.ProjectID, value.PullNumber, channel)
 				if err != nil {

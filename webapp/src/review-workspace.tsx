@@ -139,6 +139,14 @@ function ReviewNotice({ history = false }: { history?: boolean }) {
           <dd>The provider limit is used up. FireController checks again at the time shown.</dd>
         </div>
         <div>
+          <dt>Up next</dt>
+          <dd>Checked and ready; this channel starts its review the next time it plans.</dd>
+        </div>
+        <div>
+          <dt>Queued 1st</dt>
+          <dd>First in queue order. Its branch and parent PR are confirmed on GitHub when the lane is free.</dd>
+        </div>
+        <div>
           <dt>Waiting #N</dt>
           <dd>
             An earlier PR, #N, is ready and takes this channel’s next review first. A PR that is not ready itself shows
@@ -1859,7 +1867,7 @@ const laneWording: Record<string, string> = {
   'Checking quota': 'Checking limits',
   Starting: 'Sending',
   Confirming: 'Reviewing',
-  'Queue position': 'Up next',
+  'Queue position': 'Queued · 1st',
   'Waiting for parent': 'Parent changed',
   'Dependency hold': 'Waiting',
   'Last stop · Dependency hold': 'Waiting',
@@ -2209,7 +2217,8 @@ function ReviewLane({
             ? 'blocked'
             : label?.tone === 'active' || checking
               ? 'working'
-              : resultStatus || ['Needs adjudication', 'Fixes pending', 'Pending'].includes(badge?.text ?? '')
+              : resultStatus ||
+                  ['Needs adjudication', 'Fixes pending', 'Pending', 'Quota wait'].includes(badge?.text ?? '')
                 ? 'waiting'
                 : badge || waitingOnHosted
                   ? 'muted'
