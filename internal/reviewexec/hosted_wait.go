@@ -279,8 +279,21 @@ func (e *Engine) RetryBaseline(ctx context.Context, project, operationID string)
 	if !identifier.MatchString(project) || !hostedObservationID(operationID, "review_operation_") {
 		return nil, invalid()
 	}
+	// Callers treat a remaining overload as a preparation that needs startup
+	// recovery, which restarts the daemon. Retry the read-only snapshot under a
+	// bounded aggregate first (6 Dec 2026: one 2 s pool wait restarted fcd).
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	var result *Anchor
-	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := retryRunSelectionLocal(ctx, func() error {
+		result = nil
+		return e.retryBaselineRead(ctx, project, operationID, &result)
+	})
+	return result, err
+}
+
+func (e *Engine) retryBaselineRead(ctx context.Context, project, operationID string, result **Anchor) error {
+	return e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		o, err := readOperationBase(ctx, tx, project, operationID)
 		if err != nil {
 			return err
@@ -312,18 +325,17 @@ func (e *Engine) RetryBaseline(ctx context.Context, project, operationID string)
 			record, err := readCLIAllowanceRecord(ctx, tx, original, a)
 			if err == nil {
 				anchor := record.Observation.Anchor
-				result = &anchor
+				*result = &anchor
 			}
 			return err
 		}
 		record, err := readHostedAllowanceRecord(ctx, tx, original, a)
 		if err == nil {
 			anchor := record.Input.Anchor
-			result = &anchor
+			*result = &anchor
 		}
 		return err
 	})
-	return result, err
 }
 
 // ScheduleHostedCooldown atomically ends a proven unused attempt and releases
