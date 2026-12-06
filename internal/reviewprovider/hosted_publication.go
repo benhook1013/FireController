@@ -481,7 +481,7 @@ func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 		}
 	}
 	for _, comment := range result.Roots {
-		if !publicationActor(comment.Author, providerAuthor) || comment.OriginalHeadSHA != intent.HeadSHA || comment.CreatedAt.Before(trigger.CreatedAt) || comment.CreatedAt.After(result.FinishedAt) {
+		if !publicationActor(comment.Author, providerAuthor) || comment.OriginalHeadSHA != intent.HeadSHA || comment.CreatedAt.Before(trigger.CreatedAt) || !hostedRootPublishedBy(comment.CreatedAt, result.FinishedAt) {
 			result.State, result.Reason = "ambiguous", "root_binding_mismatch"
 			return result, nil
 		}
@@ -492,6 +492,15 @@ func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 	}
 	result.State, result.Reason = "attributed", "publication_inventory_attributed"
 	return result, nil
+}
+
+// hostedRootPublishedBy reports whether a review's inline root was published
+// with that review. GitHub stores the review and its attached roots with
+// second-granularity times and can stamp the roots in the next clock second
+// (opencode-worker #2: review 09:39:03, its five roots 09:39:04). Roots are
+// already bound to the review by ID; a root from any later second is not.
+func hostedRootPublishedBy(at, submitted time.Time) bool {
+	return !at.After(submitted.Add(time.Second))
 }
 
 func copyPublicationLine(line *int64) *int64 {

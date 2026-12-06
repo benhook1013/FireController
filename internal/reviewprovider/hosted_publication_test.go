@@ -193,8 +193,10 @@ func TestHostedPublicationConflictsCountsAndRootBindings(t *testing.T) {
 		"root before trigger": func(s *HostedPublicationSnapshot) {
 			s.ReviewComments[0].CreatedAt = s.IssueComments[0].CreatedAt.Add(-time.Second)
 		},
+		// GitHub may stamp a review's roots in the next clock second
+		// (hosted_next_second_roots_test.go); any later root is refused.
 		"root after finish": func(s *HostedPublicationSnapshot) {
-			s.ReviewComments[0].CreatedAt = s.Reviews[0].SubmittedAt.Add(time.Second)
+			s.ReviewComments[0].CreatedAt = s.Reviews[0].SubmittedAt.Add(2 * time.Second)
 			s.ReviewComments[0].UpdatedAt = s.ReviewComments[0].CreatedAt
 		},
 	}
