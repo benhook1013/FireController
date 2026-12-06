@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -52,7 +53,7 @@ func TestChannelRunCountsExactBeyondPreviewAndReusedPullVersion(t *testing.T) {
 	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_pull_versions WHERE project_id=? AND number=1`, f.project).Scan(&versions); err != nil || versions != 1 {
 		t.Fatal("fixture must reuse identical compact pull version", versions, err)
 	}
-	for _, route := range []string{"/queue"} {
+	for _, route := range []string{"/queue", "/queue?view=recent"} {
 		var queue QueueResponse
 		nativeRead(t, f, route, &queue)
 		if len(queue.Items) != 1 || queue.Items[0].RunCounts != current.Pull.RunCounts {
@@ -122,14 +123,13 @@ func TestChannelRunCountsCorruptionAndPublicationRollback(t *testing.T) {
 }
 
 func TestChannelRunCountsSchemaEightMigrationAndRestart(t *testing.T) {
-	// Preserve both rollback boundaries: the bridge forces a real cache rebuild,
-	// while this successor also checks the channel-count migration UPDATE.
+	// Exercise both rollback boundaries: damaged totals require a cache rebuild,
+	// while valid totals still receive the channel-count migration UPDATE.
 	for _, scenario := range []struct{ name, failureSQL string }{
 		{"cache rebuild", `UPDATE review_current_totals SET run_count=run_count+1; CREATE TRIGGER reject_counts_backfill BEFORE INSERT ON review_current_totals BEGIN SELECT RAISE(ABORT,'synthetic count backfill failure'); END`},
 		{"channel-count migration", `CREATE TRIGGER reject_counts_backfill BEFORE UPDATE ON review_current_totals BEGIN SELECT RAISE(ABORT,'synthetic count backfill failure'); END`},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-
 			f, snapshots, _, _ := historyMigrationLegacyFixture(t)
 			migrations := append(reviewSchemaMigrations(), historyMigrationSQL(), CurrentSummarySchemaSQLV8(), CurrentRunOrderSchemaSQL(), pullMetadataMigrationSQL(), attemptReasonMigrationSQL())
 			if err := f.store.EnsureSchemaWithBackfill(t.Context(), "reviews", migrations, backfillCurrentReviewIndexes); err != nil {
@@ -152,6 +152,9 @@ func TestChannelRunCountsSchemaEightMigrationAndRestart(t *testing.T) {
 			if err := EnsureSchema(t.Context(), f.store); err != nil {
 				t.Fatal(err)
 			}
+			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "17" {
+				t.Fatal("successful retry did not reach current schema", version, err)
+			}
 			var p PullResponse
 			nativeRead(t, f, "/pulls/7?snapshot="+snapshots[0], &p)
 			if !p.Pull.RunCounts.Valid(p.Pull.RunCount) || p.Pull.RunCounts.CLI != p.Pull.RunCount {
@@ -169,22 +172,26 @@ func TestChannelRunCountsSchemaEightMigrationAndRestart(t *testing.T) {
 }
 
 func TestChannelRunCountsTransferAndObservationOmissionReturn(t *testing.T) {
-	t.Run("native append", func(t *testing.T) {
+	t.Run("additive", func(t *testing.T) {
 		f := newAPIFixture(t)
 		pull := completedChannelPull()
 		first := historyObservationPost(t, f, reviewRequest(0, []PullInput{pull}), "counts-initial")
 		selected := nativePull(1)
-		for _, run := range []RunInput{{SourceRunID: "extra-hosted", Channel: "hosted", Scope: "retained native", Outcome: "unknown"}, {SourceRunID: "extra-cli", Channel: "cli", Scope: "retained native", Outcome: "failed"}} {
-			mustNativePublish(t, f, NativePublication{Pull: selected, Run: &run})
-		}
+		selected.Runs = []RunInput{{SourceRunID: "extra-hosted", Channel: "hosted", Scope: "retained transfer", Outcome: "unknown"}, {SourceRunID: "extra-cli", Channel: "cli", Scope: "retained transfer", Outcome: "failed"}}
+		_, apply, body := transferApplyFor(t, f, transferRequest(1, TransferGroup{Source: "extra-original-producer", Pulls: []PullInput{selected}}), "counts-additive")
 		current := channelCountsPull(t, f, "")
-		if current.Pull.RunCount != 26 || current.Pull.RunCounts != (ChannelRunCounts{Hosted: 6, CLI: 6, Subagent: 6, Manual: 6}) || channelCountsPull(t, f, first.ID).Pull.RunCounts != current.Pull.RunCounts {
+		if current.Pull.RunCount != 26 || current.Pull.RunCounts != (ChannelRunCounts{Hosted: 6, CLI: 6, Subagent: 6, Manual: 6}) || channelCountsPull(t, f, first.ID).Pull.RunCounts != (ChannelRunCounts{Hosted: 6, CLI: 6, Subagent: 6, Manual: 6}) {
 			t.Fatal(current)
 		}
-		attempt := nativeAttempt("counts-metadata-only", "prepared")
-		mustNativePublish(t, f, NativePublication{Pull: selected, Attempt: &attempt})
-		if after := channelCountsPull(t, f, ""); after.Pull.RunCounts != current.Pull.RunCounts {
-			t.Fatal("attempt-only update lost channel totals", after)
+		selected.Runs = nil
+		transferApplyFor(t, f, transferRequest(2, TransferGroup{Source: "extra-original-producer", Pulls: []PullInput{selected}}), "counts-metadata-only")
+		if after := channelCountsPull(t, f, ""); after.Pull.RunCount != current.Pull.RunCount || after.Pull.RunCounts != current.Pull.RunCounts {
+			t.Fatal("omitted additive history lost channel totals", after)
+		}
+		before := historyMigrationDatabaseDigest(t, f)
+		replayed := importHTTP(f, importBase(f)+"/transfer/apply", f.admin, "", "counts-additive", importJSON(t, apply))
+		if replayed.Code != 201 || replayed.Body.String() != body || before != historyMigrationDatabaseDigest(t, f) {
+			t.Fatal("transfer replay changed counts", replayed.Code)
 		}
 		assertCurrentSummaryReduction(t, f, 1)
 	})
@@ -224,9 +231,7 @@ func TestChannelRunCountsFailedCaptureAndCompletedZeroOutcomeUpdates(t *testing.
 		t.Helper()
 		pull := nativePull(1)
 		pull.Runs = []RunInput{run}
-		request := reviewRequest(revision, []PullInput{pull})
-		request.Source = "outcome-producer"
-		receipt := historyObservationPost(t, f, request, key)
+		receipt, _, _ := transferApplyFor(t, f, transferRequest(revision, TransferGroup{Source: "outcome-producer", Pulls: []PullInput{pull}}), key)
 		revision++
 		return receipt
 	}
@@ -299,26 +304,49 @@ func TestChannelRunCountsBoundedSubtotals(t *testing.T) {
 }
 
 func TestChannelRunCountsLegacyElevenValidationAndAtomicTwelveUpgrade(t *testing.T) {
-	f := newAPIFixture(t)
+	// Seed the copied-history predecessor, then install the real integrated
+	// v11 lineage. A current widened pull table restamped as v11 is invalid.
+	f := newLegacyAPIFixture(t)
+	const snapshot, source = "legacy-counts", "transfer-publisher"
 	pull := completedChannelPull()
-	for i := 0; i < 4; i++ {
-		pull.Runs[i].Outcome = "failed"
-		pull.Runs[i].Complete = false
+	tx := historyWriterTx(t, f)
+	historyMigrationSnapshot(t, tx, f.project, snapshot, 1)
+	historyMigrationPull(t, tx, f.project, snapshot, 1, int(pull.Number), 0, source, false, false)
+	recent := make([]RunSummary, 0, 3)
+	for i, run := range pull.Runs {
+		if i < 4 {
+			run.Outcome, run.Complete = "failed", false
+		}
+		run.HeadSHA, run.CoverageLimits = strings.Repeat("c", 40), []string{}
+		summary := summarizeRun(f.project, source, pull.Number, run)
+		historyMigrationExec(t, tx, `INSERT INTO review_runs(project_id,snapshot_id,pull_number,run_order,id,source,source_run_id,channel,head_sha,reviewer,scope,outcome,attributable,complete,started_at,finished_at,found,accepted,routed,finalized,fixed,coverage_limits_json,snapshot_revision)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, f.project, snapshot, pull.Number, i, summary.ID, source, run.SourceRunID,
+			run.Channel, run.HeadSHA, run.Reviewer, run.Scope, run.Outcome, run.Attributable, run.Complete, run.StartedAt, run.FinishedAt,
+			run.Found, run.Accepted, run.Routed, run.Finalized, summary.Fixed, mustJSON(run.CoverageLimits))
+		if i >= len(pull.Runs)-3 {
+			recent = append(recent, summary)
+		}
 	}
-	snapshot := historyObservationPost(t, f, reviewRequest(0, []PullInput{pull}), "legacy-counts")
-	retained := nativeSnapshotBytes(t, f, snapshot.ID)
-	removeExternalHostedForLegacyFixture(t, f.store)
-	// Ten has no DDL changes. Reproduce a nine image with its original
-	// all-outcome derived counters, without editing any retained source record.
-	if _, err := f.store.DB().Exec("UPDATE metadata SET value='9' WHERE key='schema:reviews'"); err != nil {
+	slices.Reverse(recent)
+	historyMigrationExec(t, tx, `UPDATE review_pulls SET run_count=?,recent_runs_json=? WHERE project_id=? AND snapshot_id=? AND number=?`, len(pull.Runs), mustJSON(recent), f.project, snapshot, pull.Number)
+	historyMigrationExec(t, tx, `INSERT INTO review_workspace VALUES(?,1,?)`, f.project, snapshot)
+	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if err := backfillChannelRunCounts(t.Context(), f.store.DB()); err != nil {
+	eleven := append(reviewSchemaMigrations(), historyMigrationSQL(), CurrentSummarySchemaSQLV8(), CurrentRunOrderSchemaSQL(),
+		pullMetadataMigrationSQL(), attemptReasonMigrationSQL(), channelRunCountsMigrationSQL(), ExternalHostedSchemaSQL(), deliverySelectionMigrationSQL())
+	if err := f.store.EnsureSchemaWithBackfill(t.Context(), "reviews", eleven, backfillCurrentReviewIndexes); err != nil {
 		t.Fatal(err)
 	}
-	var cli int64
-	if err := f.store.DB().QueryRow("SELECT cli_run_count FROM review_current_totals").Scan(&cli); err != nil || cli != 6 {
-		t.Fatal("legacy cache fixture not populated", cli, err)
+	retained := nativeSnapshotBytes(t, f, snapshot)
+	var version, pullDDL string
+	if err := f.store.DB().QueryRow(`SELECT value,(SELECT sql FROM sqlite_schema WHERE name='review_pull_versions') FROM metadata WHERE key='schema:reviews'`).Scan(&version, &pullDDL); err != nil ||
+		version != "11" || reviewSchemaDefinition(pullDDL) != reviewSchemaDefinition(HistorySchemaSQLV14()[0]) {
+		t.Fatal("fixture did not produce the retained v11 pull layout", version, err)
+	}
+	beforeTotals, err := readSummaryTotals(t.Context(), f.store.DB(), f.project, pull.Number)
+	if err != nil || beforeTotals != (summaryTotals{runs: 24, incomplete: 4, channels: ChannelRunCounts{Hosted: 6, CLI: 6, Subagent: 6, Manual: 6}}) {
+		t.Fatal("legacy cache fixture not populated", beforeTotals, err)
 	}
 	if err := ValidateCurrentSummaries(t.Context(), f.store.DB()); err != nil {
 		t.Fatal("intact eleven cache rejected", err)
@@ -336,21 +364,16 @@ func TestChannelRunCountsLegacyElevenValidationAndAtomicTwelveUpgrade(t *testing
 	if err := EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
-	var version string
-	if err := f.store.DB().QueryRow("SELECT value FROM metadata WHERE key='schema:reviews'").Scan(&version); err != nil || version != "11" {
+	if err := f.store.DB().QueryRow("SELECT value FROM metadata WHERE key='schema:reviews'").Scan(&version); err != nil || version != "17" {
 		t.Fatal("semantic version not advanced", version, err)
 	}
 	got := assertCurrentSummaryReduction(t, f, 1)
-	if got.Pull.RunCount != 24 || got.Pull.RunCounts != (ChannelRunCounts{Hosted: 5, CLI: 5, Subagent: 5, Manual: 5}) || nativeSnapshotBytes(t, f, snapshot.ID) != retained {
+	if got.Pull.RunCount != 24 || got.Pull.RunCounts != (ChannelRunCounts{Hosted: 5, CLI: 5, Subagent: 5, Manual: 5}) || nativeSnapshotBytes(t, f, snapshot) != retained {
 		t.Fatal("upgrade changed source history or failed to reduce completed reviews", got)
 	}
 	before = historyMigrationDatabaseDigest(t, f)
 	if err := EnsureSchema(t.Context(), f.store); err != nil || before != historyMigrationDatabaseDigest(t, f) {
 		t.Fatal("current startup rebuilt unchanged caches", err)
 	}
-	for _, legacy := range []int{9} {
-		if channelRunCountAggregateForVersion(legacy) != legacyChannelRunCountAggregate {
-			t.Fatal("legacy cache meaning changed", legacy)
-		}
-	}
+
 }

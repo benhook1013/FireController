@@ -32,6 +32,10 @@ type NativePublication struct {
 // or IDs and adds only this native update. It performs no external work or
 // administrator import, and never exposes raw captures through queue reads.
 func PublishNative(ctx context.Context, tx *sql.Tx, scope core.Scope, p NativePublication) (Receipt, error) {
+	return publishNative(ctx, tx, scope, p, nil)
+}
+
+func publishNative(ctx context.Context, tx *sql.Tx, scope core.Scope, p NativePublication, recovering *RunInput) (Receipt, error) {
 	if len(p.Pull.Runs) != 0 || len(p.Pull.Attempts) != 0 || p.Attempt == nil && p.Run == nil {
 		return Receipt{}, validationError("Publish one selected native attempt or run without replacing history.")
 	}
@@ -58,6 +62,14 @@ func PublishNative(ctx context.Context, tx *sql.Tx, scope core.Scope, p NativePu
 	// The overall observation time stays conservative when only one PR is
 	// refreshed. Recording a new attempt does not refresh every other PR.
 	pull := p.Pull
+	// Native capture can know the exact head repository/ref before it
+	// learns the delivery branch. This is incomplete display information,
+	// not a reason to discard the capture or retain stale topology.
+	partialBranches := pull.Branches != nil && pull.Branches.DeliveryRef == "" &&
+		pull.Branches.HeadRepositoryID > 0 && validText(pull.Branches.HeadRef, 255, true)
+	if partialBranches {
+		pull.Branches = nil
+	}
 	if p.Run != nil {
 		pull.Runs = []RunInput{*p.Run}
 	}
@@ -91,12 +103,24 @@ func PublishNative(ctx context.Context, tx *sql.Tx, scope core.Scope, p NativePu
 	if err = preserveRetiredNativeQueueEntry(ctx, tx, write, pull.Number); err != nil {
 		return Receipt{}, err
 	}
-	body, position, lifecycleChanged, err := nativePullBody(ctx, tx, scope.ProjectID, previousID, pull)
+	body, position, lifecycleChanged, err := nativePullBody(ctx, tx, scope.ProjectID, previousID, pull, partialBranches)
 	if err != nil {
 		return Receipt{}, err
 	}
 	if p.Run != nil {
-		if err = appendNativeRun(ctx, tx, write, pull.Number, pull.Runs[0]); err != nil {
+		if recovering != nil {
+			var order int
+			if err = tx.QueryRowContext(ctx, `SELECT run_order FROM review_current_runs WHERE project_id=? AND pull_number=? AND id=?`, scope.ProjectID, pull.Number, runOpaqueID(scope.ProjectID, nativeSource, p.Run.SourceRunID)).Scan(&order); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return Receipt{}, nativeCaptureRecoveryConflict()
+				}
+				return Receipt{}, err
+			}
+			err = write.run(ctx, tx, nativeSource, pull.Number, order, pull.Runs[0])
+		} else {
+			err = appendNativeRun(ctx, tx, write, pull.Number, pull.Runs[0])
+		}
+		if err != nil {
 			return Receipt{}, err
 		}
 	}
@@ -186,7 +210,7 @@ func retainedPullBody(ctx context.Context, tx *sql.Tx, project, previous string,
 	return body, position, err
 }
 
-func nativePullBody(ctx context.Context, tx *sql.Tx, project, previous string, pull PullInput) ([]any, int, bool, error) {
+func nativePullBody(ctx context.Context, tx *sql.Tx, project, previous string, pull PullInput, partialBranches bool) ([]any, int, bool, error) {
 	body, position, err := retainedPullBody(ctx, tx, project, previous, pull.Number)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, false, err
@@ -194,6 +218,14 @@ func nativePullBody(ctx context.Context, tx *sql.Tx, project, previous string, p
 	metadataJSON, metadataErr := inheritedPullMetadata(body, pull)
 	if metadataErr != nil {
 		return nil, 0, false, metadataErr
+	}
+	if partialBranches {
+		metadata, err := ReadPullMetadata(metadataJSON, pull.State)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		metadata.Branches = nil
+		metadataJSON = mustJSON(metadata)
 	}
 	lifecycleChanged := errors.Is(err, sql.ErrNoRows) || body[1] != pull.State
 	body[12] = metadataJSON
@@ -205,7 +237,7 @@ func nativePullBody(ctx context.Context, tx *sql.Tx, project, previous string, p
 		if err = tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(position),-1)+1 FROM review_current_pulls WHERE project_id=?", project).Scan(&position); err != nil {
 			return nil, 0, false, err
 		}
-		body[8], body[9], body[10], body[11] = int64(0), int64(0), "[]", "[]"
+		body[8], body[9], body[10], body[11], body[13] = int64(0), int64(0), "[]", "[]", int64(1)
 	}
 	body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7] = pull.Title, pull.State, pull.HeadSHA, pull.BaseRef, pull.BaseSHA, pull.CIState, pull.Mergeability, complete
 	return body, position, lifecycleChanged, nil

@@ -234,8 +234,20 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 10, "jobs": 6, "inbox": inbox.NativeWorkerHandlingSchemaVersion, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{reviews.ActiveQueueProjectionDomain: 2, reviews.ActivityIndexDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 10, "jobs": 6, "inbox": inbox.NativeWorkerHandlingSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
+	"review_active_queue_versions":  {reviews.ActiveQueueProjectionDomain, 1, "project_id id member_count gc_pending"},
+	"review_active_queue_positions": {reviews.ActiveQueueProjectionDomain, 1, "project_id version_id position number"},
+	"review_active_queue_snapshots": {reviews.ActiveQueueProjectionDomain, 1, "project_id snapshot_id version_id"},
+
+	"review_finding_texts":        {"reviews", 14, "project_id run_id source_finding_id text_revision title detail severity"},
+	"review_size_completions":     {"reviews", reviews.ReviewSizeCompletionSchemaVersion, "project_id pull_number start_revision end_revision completed_count"},
+	"review_topology_claims":      {"reviews", reviews.ReviewTopologySchemaVersion, "project_id kind repository_id ref start_revision end_revision claims sum_open_pull_numbers"},
+	"review_activity_current":     {reviews.ActivityIndexDomain, 1, "project_id kind source identity pull_number finish_seconds finish_nanos channel classification"},
+	"review_activity_undated":     {reviews.ActivityIndexDomain, 1, "project_id kind pull_number count"},
+	"review_hosted_request_times": {"review_hosted_request_times", 1, "project_id run_id pull_number head_sha source_run_id requested_at"},
+	"review_pr_followers":         {"review_notifications", 1, "project_id pull_number worker_id mode revision updated_at"},
+
 	"review_front_frames":                 {"review_fronts", 1, "project_id channel repository_id configuration_revision checked_at source_observed_at complete source_reason prefix_json"},
 	"review_operation_waits":              {"review_execution", 9, "operation_id baseline_attempt_id retry_not_before paused"},
 	"worker_retirements":                  {"worker_retirements", 1, "project_id worker_id retired_at actor_id"},
@@ -760,10 +772,40 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if err = validateHistoryViews(ctx, db, versions["reviews"]); err != nil {
 		return nil, err
 	}
+	hasRetentionIndexes := versions["review_retention_indexes"] > 0
+	if hasRetentionIndexes && versions["reviews"] < 4 {
+		return nil, invalid()
+	}
 	if versions["reviews"] >= 4 {
-		if err = validateHistoryPhysicalSchema(ctx, db, versions["reviews"]); err != nil {
+		if err = validateHistoryPhysicalSchema(ctx, db, versions["reviews"], hasRetentionIndexes); err != nil {
 			return nil, err
 		}
+	}
+	// The witness is part of reviews v16, not an optional independently
+	// stamped projection. Earlier images cannot contain any of its objects.
+	if versions["reviews"] >= reviews.ReviewSizeCompletionSchemaVersion {
+		err = validateDomainPhysicalSchema(ctx, db, reviews.ReviewSizeCompletionSchemaSQL(), "review_size_completions")
+	} else {
+		err = reviews.ReviewSizeCompletionLayout(ctx, db, false)
+	}
+	if err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, invalid()
+	}
+	// Topology belongs only to reviews v17. The owning layout recognizes
+	// reserved names globally, even on unrelated tables in older images.
+	requiresTopology := versions["reviews"] >= reviews.ReviewTopologySchemaVersion
+	err = reviews.ReviewTopologyLayout(ctx, db, requiresTopology)
+	if err == nil && requiresTopology {
+		err = validateDomainPhysicalSchema(ctx, db, reviews.ReviewTopologySchemaSQL(), "review_topology_claims")
+	}
+	if err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, invalid()
 	}
 	if err = validateExternalHostedEvidenceIndexes(ctx, db, versions["review_evidence"]); err != nil {
 		return nil, err
@@ -841,6 +883,36 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, invalid()
 		}
 	}
+	projectionVersion := versions[reviews.ActiveQueueProjectionDomain]
+	if projectionVersion > 0 && versions["reviews"] < 14 {
+		return nil, invalid()
+	}
+	if err := reviews.ValidateActiveQueueProjectionLayout(ctx, db, projectionVersion > 0); err != nil {
+		if contextErr := checkContext(ctx); contextErr != nil {
+			return nil, contextErr
+		}
+		return nil, invalid()
+	}
+
+	for _, domain := range []struct {
+		version     string
+		definitions []string
+		tables      []string
+	}{
+		{reviews.ActivityIndexDomain, reviews.ActivityIndexSchemaSQL(), []string{"review_activity_current", "review_activity_undated"}},
+		{"review_hosted_request_times", reviews.HostedRequestTimeSchemaSQL(), []string{"review_hosted_request_times"}},
+		{"review_notifications", reviews.NotificationSchemaSQL(), []string{"review_pr_followers"}},
+	} {
+		if versions[domain.version] > 0 {
+			if err := validateDomainPhysicalSchema(ctx, db, domain.definitions, domain.tables...); err != nil {
+				if contextErr := checkContext(ctx); contextErr != nil {
+					return nil, contextErr
+				}
+				return nil, err
+			}
+		}
+	}
+
 	for name, spec := range tables {
 		expected := spec.domain == "" || versions[spec.domain] >= spec.since
 		if spec.domain == "reviews" && versions["reviews"] >= 4 {
@@ -871,6 +943,20 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		if name == "review_attempt_versions" && versions["reviews"] >= 8 {
 			columns += " reason"
 		}
+		if name == "review_active_queue_snapshots" && projectionVersion >= 2 {
+			columns += " snapshot_revision"
+		}
+
+		if name == "review_finding_versions" && versions["reviews"] >= 13 {
+			columns += " operational_proof_json"
+		}
+		if name == "review_finding_versions" && versions["reviews"] >= 14 {
+			columns = "project_id run_id run_version_revision pull_number position source_finding_id text_revision disposition decision_reason actor decided_at fix_sha proof_note resolved_at route_json operational_proof_json"
+		}
+		if name == "review_pull_versions" && versions["reviews"] >= 12 {
+			columns += " delivery_selected"
+		}
+
 		if name == "review_pull_versions" && versions["reviews"] >= 7 {
 			columns += " metadata_json"
 		}
@@ -1156,9 +1242,18 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		{4, reviews.ValidateHistoryReferences},
 		{5, reviews.ValidateCurrentSummaries},
 		{6, reviews.ValidateCurrentRunOrder},
-		{7, reviews.ValidatePullMetadataHistory},
+		{7, func(ctx context.Context, q reviews.HistoryQuery) error {
+			if versions["reviews"] >= 15 {
+				return reviews.ValidatePullMetadataHistory(ctx, q)
+			}
+			return reviews.ValidateLegacyPullMetadataHistory(ctx, q)
+		}},
 		{8, reviews.ValidateAttemptReasonsHistory},
 		{11, reviews.ValidateExternalHostedFrontiers},
+		// The first history check above already proved the retained floors
+		// and the authoritative membership intervals used by this check.
+		{reviews.ReviewSizeCompletionSchemaVersion, reviews.ValidateReviewSizeCompletion},
+		{reviews.ReviewTopologySchemaVersion, validateReviewTopologySnapshot},
 	} {
 		if versions["reviews"] < check.since {
 			continue
@@ -1170,6 +1265,35 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	if versions[reviews.ActiveQueueProjectionDomain] > 0 {
+		if err = reviews.ValidateActiveQueueProjectionImage(ctx, tx, false); err != nil {
+			if checkContext(ctx) != nil {
+				return unavailable()
+			}
+			return invalid()
+		}
+	}
+
+	if versions[reviews.ActivityIndexDomain] > 0 {
+		if versions["reviews"] < 14 {
+			return invalid()
+		}
+		if err = reviews.ValidateActivityIndex(ctx, tx); err != nil {
+			if checkContext(ctx) != nil {
+				return unavailable()
+			}
+			return invalid()
+		}
+	}
+	if versions["review_notifications"] > 0 {
+		if err = reviews.ValidateNotificationPreferences(ctx, tx); err != nil {
+			if checkContext(ctx) != nil {
+				return unavailable()
+			}
+			return invalid()
+		}
+	}
+
 	if versions["jobs"] >= 6 {
 		if err = jobs.ValidateNotesSnapshot(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
@@ -1486,6 +1610,17 @@ func canonicalFK(table, from, to, onDelete string) foreignKey {
 }
 
 var canonicalForeignKeys = map[string][]foreignKey{
+	"review_active_queue_versions":  {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"review_active_queue_positions": {canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "CASCADE")},
+	"review_active_queue_snapshots": {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE"), canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "NO ACTION")},
+
+	"review_activity_current":     {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"review_size_completions":     {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"review_topology_claims":      {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"review_activity_undated":     {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"review_hosted_request_times": {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"review_pr_followers":         {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
+
 	"review_front_frames":                 {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_execution_config", "project_id,configuration_revision", "project_id,revision", "NO ACTION")},
 	"review_operation_waits":              {canonicalFK("review_operations", "operation_id", "id", "NO ACTION"), canonicalFK("review_execution_attempts", "baseline_attempt_id", "id", "NO ACTION")},
 	"review_selections":                   {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_operations", "operation_id", "id", "NO ACTION"), canonicalFK("review_execution_config", "project_id,configuration_revision", "project_id,revision", "NO ACTION"), canonicalFK("review_policy_config", "project_id,policy_revision", "project_id,revision", "NO ACTION")},
@@ -1591,6 +1726,85 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"review_route_policy_invalidations": {canonicalFK("projects", "project_id", "id", "NO ACTION")},
 }
 
+// validateReviewTopologySnapshot compares retained intervals with independent
+// half-open slices derived from pull and retirement boundaries. Physical rows
+// and retained metadata/floors have already been validated. This read-only
+// maintenance check visits boundaries, not every pull in every snapshot.
+func validateReviewTopologySnapshot(ctx context.Context, db reviews.HistoryQuery) error {
+	for _, query := range []string{
+		`SELECT 1 FROM review_topology_claims c LEFT JOIN review_workspace w USING(project_id)
+ WHERE w.project_id IS NULL OR c.start_revision>w.revision OR c.end_revision>w.revision LIMIT 1`,
+		`SELECT 1 FROM (
+ SELECT start_revision,claims,sum_open_pull_numbers,
+ LAG(end_revision) OVER scope AS prior_end,LAG(claims) OVER scope AS prior_count,
+ LAG(sum_open_pull_numbers) OVER scope AS prior_sum,ROW_NUMBER() OVER scope AS ordinal
+ FROM review_topology_claims WINDOW scope AS (PARTITION BY project_id,kind,repository_id,ref ORDER BY start_revision)
+ ) WHERE ordinal>1 AND (
+ prior_end IS NULL OR prior_end>start_revision
+ OR (prior_end=start_revision AND prior_count=claims AND prior_sum=sum_open_pull_numbers)
+ ) LIMIT 1`,
+		`WITH windows AS (
+ SELECT project_id,COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='` + core.ReviewHistoryFloorPrefix + `'||w.project_id),1) AS floor
+ FROM review_workspace w
+ ), relevant AS (
+ SELECT m.project_id,number,max(start_revision,w.floor) AS lo,end_revision AS hi
+ FROM review_pull_memberships m JOIN windows w USING(project_id) WHERE m.end_revision IS NULL OR m.end_revision>w.floor
+ UNION ALL
+ SELECT m.project_id,number,max(start_revision,w.floor),end_revision
+ FROM review_retired_memberships m JOIN windows w USING(project_id) WHERE m.end_revision IS NULL OR m.end_revision>w.floor
+ ), boundaries AS (
+ SELECT project_id,number,lo AS revision FROM relevant
+ UNION SELECT project_id,number,hi FROM relevant WHERE hi IS NOT NULL
+ ), slices AS (
+ SELECT project_id,number,revision AS lo,
+ LEAD(revision) OVER (PARTITION BY project_id,number ORDER BY revision) AS hi
+ FROM boundaries
+ ), visible AS (
+ SELECT s.project_id,s.lo,s.hi,
+ json_extract(v.metadata_json,'$.branches.head_repository_id') AS repo,
+ json_extract(v.metadata_json,'$.branches.head_ref') AS head,
+ json_extract(v.metadata_json,'$.branches.delivery_ref') AS delivery,
+ s.number,v.state,CASE v.state WHEN 'open' THEN s.number ELSE 0 END AS open_number
+ FROM slices s JOIN review_pull_memberships m
+ ON (m.project_id,m.number,m.start_revision)=(s.project_id,s.number,(
+ SELECT max(p.start_revision) FROM review_pull_memberships p
+ WHERE (p.project_id,p.number)=(s.project_id,s.number) AND p.start_revision<=s.lo))
+ JOIN review_pull_versions v
+ ON (v.project_id,v.number,v.version_revision)=(m.project_id,m.number,m.version_revision)
+ WHERE (m.end_revision IS NULL OR m.end_revision>s.lo)
+ AND v.delivery_selected=1
+ AND NOT EXISTS (
+ SELECT 1 FROM review_retired_memberships r WHERE (r.project_id,r.number,r.start_revision)=(s.project_id,s.number,(
+ SELECT max(prior.start_revision) FROM review_retired_memberships prior
+ WHERE (prior.project_id,prior.number)=(s.project_id,s.number) AND prior.start_revision<=s.lo))
+ AND (r.end_revision IS NULL OR r.end_revision>s.lo))
+ ), intervals AS (
+ SELECT project_id,'all_head' AS kind,repo,head AS ref,lo,hi,1 AS claims,number AS open_sum FROM visible WHERE repo IS NOT NULL
+ UNION ALL SELECT project_id,'head',repo,head,lo,hi,1,open_number FROM visible WHERE repo IS NOT NULL AND state IN ('open','unknown')
+ UNION ALL SELECT project_id,'delivery',0,delivery,lo,hi,1,0 FROM visible WHERE repo IS NOT NULL AND state IN ('open','unknown')
+ UNION ALL
+ SELECT c.project_id,c.kind,c.repository_id,c.ref,max(c.start_revision,w.floor),c.end_revision,-c.claims,-c.sum_open_pull_numbers
+ FROM review_topology_claims c JOIN windows w USING(project_id) WHERE c.end_revision IS NULL OR c.end_revision>w.floor
+ ), edges AS (
+ SELECT project_id,kind,repo,ref,lo AS revision,claims,open_sum FROM intervals
+ UNION ALL SELECT project_id,kind,repo,ref,hi,-claims,-open_sum FROM intervals WHERE hi IS NOT NULL
+ )
+ SELECT 1 FROM edges GROUP BY project_id,kind,repo,ref,revision
+ HAVING sum(claims)<>0 OR sum(open_sum)<>0 LIMIT 1`,
+	} {
+		var invalidRow int
+		err := db.QueryRowContext(ctx, query).Scan(&invalidRow)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		return invalid()
+	}
+	return nil
+}
+
 func validateForeignKeys(ctx context.Context, db sqlReader, table string) error {
 	rows, err := db.QueryContext(ctx, `PRAGMA foreign_key_list("`+table+`")`)
 	if err != nil {
@@ -1626,6 +1840,16 @@ func validateForeignKeys(ctx context.Context, db sqlReader, table string) error 
 	for _, key := range canonicalForeignKeys[table] {
 		expected[key]++
 	}
+	if table == "review_finding_versions" {
+		var split bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_finding_texts')`).Scan(&split); err != nil {
+			return invalid()
+		}
+		if split {
+			expected[canonicalFK("review_finding_texts", "project_id,run_id,source_finding_id,text_revision", "project_id,run_id,source_finding_id,text_revision", "NO ACTION")]++
+		}
+	}
+
 	for _, group := range groups {
 		first, ok := group[0]
 		if !ok {
@@ -1669,6 +1893,16 @@ func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) 
 			expected = reviews.HistoryReadViewSQLV10()
 		}
 	}
+	if reviewVersion >= 12 {
+		expected = reviews.HistoryReadViewSQLV12()
+	}
+	if reviewVersion >= 13 {
+		expected = reviews.HistoryReadViewSQLV13()
+	}
+	if reviewVersion >= 14 {
+		expected = reviews.HistoryReadViewSQL()
+	}
+
 	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='view' LIMIT 6`)
 	if err != nil {
 		return invalid()
@@ -1695,7 +1929,7 @@ func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) 
 
 type physicalSchemaObject struct{ kind, definition string }
 
-func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version int) error {
+func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version int, hasRetention ...bool) error {
 	expected := map[string]physicalSchemaObject{}
 	var names []string
 	definitions := reviews.HistorySchemaSQLV6()
@@ -1705,6 +1939,19 @@ func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version in
 	if version >= 8 {
 		definitions = reviews.HistorySchemaSQLV10()
 	}
+	if version >= 12 {
+		definitions = reviews.HistorySchemaSQLV12()
+	}
+	if version >= 13 {
+		definitions = reviews.HistorySchemaSQLV13()
+	}
+	if version == 14 {
+		definitions = reviews.HistorySchemaSQLV14()
+	}
+	if version >= 15 {
+		definitions = reviews.HistorySchemaSQL()
+	}
+
 	expectedTables, expectedObjects := 13, 22
 	if version >= 5 {
 		if version >= 9 {
@@ -1721,6 +1968,16 @@ func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version in
 	if version >= 11 {
 		definitions = append(definitions, reviews.ExternalHostedSchemaSQL()...)
 		expectedTables, expectedObjects = 17, 29
+	}
+
+	if version >= 14 {
+		expectedTables++
+		expectedObjects++
+	}
+	if len(hasRetention) > 0 && hasRetention[0] {
+		indexes := reviews.SnapshotReferenceIndexSchemaSQL()
+		definitions = append(definitions, indexes...)
+		expectedObjects += len(indexes)
 	}
 
 	for _, definition := range definitions {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,12 +16,13 @@ import (
 )
 
 type snapshotMeta struct {
-	ProjectID  string `json:"project_id"`
-	Revision   int64  `json:"revision"`
-	SnapshotID string `json:"snapshot_id"`
-	Source     string `json:"source"`
-	ObservedAt string `json:"observed_at"`
-	RecordedAt string `json:"recorded_at"`
+	ProjectID    string `json:"project_id"`
+	Revision     int64  `json:"revision"`
+	SnapshotID   string `json:"snapshot_id"`
+	Source       string `json:"source"`
+	ObservedAt   string `json:"observed_at"`
+	RecordedAt   string `json:"recorded_at"`
+	RepositoryID int64  `json:"-"`
 }
 
 func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFunc {
@@ -30,7 +32,7 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			core.WriteError(w, err)
 			return
 		}
-		query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "include_observation")
+		query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "view", "include_observation", "include_merge_status")
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -39,11 +41,14 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			core.WriteError(w, validationError("Use include_observation=true for runtime observer health."))
 			return
 		}
+		if selected, ok := query["include_merge_status"]; ok && (len(selected) != 1 || selected[0] != "true") {
+			core.WriteError(w, validationError("Use include_merge_status=true for the browser merge projection."))
+			return
+		}
 		selectedHealth := health
 		if query.Get("include_observation") != "true" {
 			selectedHealth = nil
 		}
-
 		if len(r.URL.RawQuery) > 4096 {
 			core.WriteError(w, validationError("The query exceeds its bounded size."))
 			return
@@ -51,6 +56,26 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 		limit, err := core.PageLimit(r)
 		if err != nil {
 			core.WriteError(w, err)
+			return
+		}
+		if _, selected := query["view"]; selected {
+			view := query.Get("view")
+			if view != "recent" && view != "merged" {
+				core.WriteError(w, validationError("Use recent or merged for the queue view."))
+				return
+			}
+			response, err := readQueueWindow(displayTimingContext(r.Context(), r), store, scope, view, query.Get("cursor"), limit, displayTiming(r), r.Header.Get("X-FC-Queue-Topology") == "v1", query.Get("include_merge_status") == "true")
+			if err == nil {
+				err = attachObservationHealth(r.Context(), scope.ProjectID, &response, selectedHealth)
+			}
+			if err != nil {
+				core.WriteError(w, err)
+				return
+			}
+			if query.Get("include_merge_status") == "true" {
+				includeMergeStatus(response.Items)
+			}
+			core.WriteJSON(w, http.StatusOK, response)
 			return
 		}
 		filter := "reviews.queue:v1"
@@ -65,6 +90,8 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			return
 		}
 		response := QueueResponse{ProjectID: scope.ProjectID, Items: make([]PullSummary, 0, limit)}
+		var parents map[int64]int64
+		var movedBases map[int64]bool
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			meta, found, err := selectSnapshot(ctx, tx, scope.ProjectID, snapshotID)
 			if err != nil {
@@ -78,8 +105,16 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			}
 			response.Configured = true
 			setMetaQueue(&response, meta)
+			if query.Get("include_merge_status") == "true" {
+				nodes, repository, err := readQueueNodes(ctx, tx, scope.ProjectID, meta.SnapshotID)
+				if err != nil {
+					return err
+				}
+				parents = displayParents(nodes, repository)
+				movedBases = parentBaseMovedFromParents(nodes, repository, parents)
+			}
 			rows, err := tx.QueryContext(ctx, `SELECT p.number,p.title,p.state,p.head_sha,p.base_ref,p.base_sha,p.ci_state,p.mergeability,p.complete,p.run_count,p.attempt_count,p.recent_runs_json,p.latest_attempts_json,p.metadata_json,p.position
-				FROM review_pulls p WHERE p.project_id=? AND p.snapshot_id=? AND p.position>? AND NOT EXISTS (
+				FROM review_pulls p WHERE p.project_id=? AND p.snapshot_id=? AND p.delivery_selected=1 AND p.position>? AND NOT EXISTS (
 					SELECT 1 FROM review_retired_pulls retired WHERE retired.project_id=p.project_id AND retired.snapshot_id=p.snapshot_id AND retired.number=p.number
 				) ORDER BY p.position LIMIT ?`,
 				scope.ProjectID, meta.SnapshotID, position, limit+1)
@@ -105,6 +140,10 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 					return err
 				}
 				item.Diff, item.IsDraft, item.MergedAt, item.mergeStateStatus = m.Diff, m.IsDraft, m.MergedAt, m.MergeStateStatus
+				if movedBases[item.Number] {
+					item.ParentPullNumber = parents[item.Number]
+					item.ParentBaseMoved = true
+				}
 				item.Complete = complete != 0
 				if err := fillChannelRunCounts(ctx, tx, scope.ProjectID, meta, &item); err != nil {
 					return err
@@ -124,8 +163,15 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			if err := rows.Err(); err != nil {
 				return err
 			}
+			attachReviewSizes(ctx, tx, scope.ProjectID, meta.SnapshotID, response.Items)
 			if response.HasMore && lastPosition >= 0 {
 				response.Cursor = store.Cursor(scope, filter, encodePosition(meta.SnapshotID, lastPosition))
+			}
+			if displayTiming(r) {
+				if err := rows.Close(); err != nil {
+					return err
+				}
+				return attachQueueDisplayStarts(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Items)
 			}
 			return nil
 		})
@@ -137,7 +183,9 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			core.WriteError(w, err)
 			return
 		}
-
+		if query.Get("include_merge_status") == "true" {
+			includeMergeStatus(response.Items)
+		}
 		core.WriteJSON(w, http.StatusOK, response)
 	}
 }
@@ -149,9 +197,13 @@ func pull(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		query, err := core.QueryKeys(r, "validation_failed", "snapshot")
+		query, err := core.QueryKeys(r, "validation_failed", "snapshot", "include_merge_status")
 		if err != nil {
 			core.WriteError(w, err)
+			return
+		}
+		if selected, ok := query["include_merge_status"]; ok && (len(selected) != 1 || selected[0] != "true") {
+			core.WriteError(w, validationError("Use include_merge_status=true for the browser merge projection."))
 			return
 		}
 		if len(r.URL.RawQuery) > 4096 {
@@ -174,9 +226,15 @@ func pull(store *core.Store) http.HandlerFunc {
 			}
 			setMetaPull(&response, meta)
 			var complete int
+			var selected, retired bool
 			var recentJSON, latestJSON, metadataJSON string
-			err = tx.QueryRowContext(ctx, `SELECT number,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json FROM review_pulls WHERE project_id=? AND snapshot_id=? AND number=?`, scope.ProjectID, meta.SnapshotID, number).Scan(
-				&response.Pull.Number, &response.Pull.Title, &response.Pull.State, &response.Pull.HeadSHA, &response.Pull.BaseRef, &response.Pull.BaseSHA, &response.Pull.CIState, &response.Pull.Mergeability, &complete, &response.Pull.RunCount, &response.Pull.AttemptCount, &recentJSON, &latestJSON, &metadataJSON)
+			err = tx.QueryRowContext(ctx, `SELECT number,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json,delivery_selected,
+				EXISTS(SELECT 1 FROM (
+					SELECT end_revision FROM review_retired_memberships
+					WHERE project_id=?1 AND number=?3 AND start_revision<=?4 ORDER BY start_revision DESC LIMIT 1
+				) WHERE end_revision IS NULL OR end_revision>?4)
+				FROM review_pulls WHERE project_id=?1 AND snapshot_id=?2 AND number=?3`, scope.ProjectID, meta.SnapshotID, number, meta.Revision).Scan(
+				&response.Pull.Number, &response.Pull.Title, &response.Pull.State, &response.Pull.HeadSHA, &response.Pull.BaseRef, &response.Pull.BaseSHA, &response.Pull.CIState, &response.Pull.Mergeability, &complete, &response.Pull.RunCount, &response.Pull.AttemptCount, &recentJSON, &latestJSON, &metadataJSON, &selected, &retired)
 			if errors.Is(err, sql.ErrNoRows) {
 				return notFound("The pull request is unavailable in this snapshot.")
 			}
@@ -189,6 +247,19 @@ func pull(store *core.Store) http.HandlerFunc {
 			}
 			response.Pull.Diff, response.Pull.IsDraft, response.Pull.MergedAt, response.Pull.mergeStateStatus = m.Diff, m.IsDraft, m.MergedAt, m.MergeStateStatus
 			response.Pull.Complete = complete != 0
+			if selected && !retired {
+				child := queueNode{number: number, state: response.Pull.State, base: response.Pull.BaseRef,
+					headSHA: response.Pull.HeadSHA, baseSHA: response.Pull.BaseSHA, metadata: m}
+				parent, err := readDetailParent(ctx, tx, meta, child)
+				if err != nil {
+					return err
+				}
+				response.Pull.ParentPullNumber = parent.number
+				if query.Get("include_merge_status") == "true" {
+					response.Pull.ParentBaseMoved = knownParentBaseMoved(child, parent, meta.RepositoryID)
+				}
+			}
+
 			if err := fillChannelRunCounts(ctx, tx, scope.ProjectID, meta, &response.Pull); err != nil {
 				return err
 			}
@@ -201,11 +272,17 @@ func pull(store *core.Store) http.HandlerFunc {
 			if err := strictStoredJSON(latestJSON, &response.Pull.LatestAttempts); err != nil {
 				return err
 			}
+			if displayTiming(r) {
+				return attachRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Pull.RecentRuns)
+			}
 			return nil
 		})
 		if err != nil {
 			core.WriteError(w, err)
 			return
+		}
+		if query.Get("include_merge_status") == "true" {
+			response.Pull.MergeStatus = mergeStatus(response.Pull)
 		}
 		core.WriteJSON(w, http.StatusOK, response)
 	}
@@ -218,7 +295,7 @@ func runs(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		query, err := core.QueryKeys(r, "validation_failed", "snapshot", "limit", "cursor", "channel")
+		query, err := core.QueryKeys(r, "validation_failed", "snapshot", "limit", "cursor", "channel", "view")
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -240,6 +317,14 @@ func runs(store *core.Store) http.HandlerFunc {
 		channel := query.Get("channel")
 		if _, selected := query["channel"]; selected && !oneOf(channel, "hosted", "cli", "subagent", "manual") {
 			core.WriteError(w, validationError("Select hosted, cli, subagent or manual for the runs channel."))
+			return
+		}
+		if view, selected := query["view"]; selected {
+			if len(view) != 1 || view[0] != "timeline" {
+				core.WriteError(w, validationError("Select timeline for the runs view."))
+				return
+			}
+			serveTimelineRuns(w, r, store, scope, number, channel, limit, query.Get("snapshot"), query.Get("cursor"))
 			return
 		}
 		filter := fmt.Sprintf("reviews.runs:%d:v1", number)
@@ -322,6 +407,12 @@ func runs(store *core.Store) http.HandlerFunc {
 			if response.HasMore && lastOrder >= 0 {
 				response.Cursor = store.Cursor(scope, filter, encodePosition(meta.SnapshotID, lastOrder))
 			}
+			if displayTiming(r) {
+				if err := rows.Close(); err != nil {
+					return err
+				}
+				return attachRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Items)
+			}
 			return nil
 		})
 		if err != nil {
@@ -339,13 +430,17 @@ func runDetail(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		query, err := core.QueryKeys(r, "validation_failed", "snapshot")
+		query, err := core.QueryKeys(r, "validation_failed", "snapshot", "view")
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
 		if len(r.URL.RawQuery) > 4096 {
 			core.WriteError(w, validationError("The query exceeds its bounded size."))
+			return
+		}
+		if view, selected := query["view"]; selected && (len(view) != 1 || view[0] != "display") {
+			core.WriteError(w, validationError("Select display for the run detail view."))
 			return
 		}
 		runID := r.PathValue("run_id")
@@ -367,13 +462,21 @@ func runDetail(store *core.Store) http.HandlerFunc {
 				return notFound("The review snapshot is unavailable.")
 			}
 			response, err = readRunDetail(ctx, tx, meta, runID)
-			return err
+			if err != nil || !displayTiming(r) {
+				return err
+			}
+			runs := []RunSummary{response.Run}
+			if err := attachRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, runs); err != nil {
+				return err
+			}
+			response.Run = runs[0]
+			return nil
 		})
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
-		body, err := json.Marshal(response)
+		body, err := marshalRunDetail(response, query.Get("view") == "display")
 		if err != nil || len(body)+1 > maxRunDetailBytes {
 			core.WriteError(w, core.Fail("response_too_large", "The review run detail exceeds its bounded response size.", 500))
 			return
@@ -388,17 +491,33 @@ func runDetail(store *core.Store) http.HandlerFunc {
 	}
 }
 
+// Display annotations are optional. A run admitted at the canonical limit
+// remains fully readable, even if the presentation fields would overflow it.
+func marshalRunDetail(response RunDetailResponse, display bool) ([]byte, error) {
+	if display && response.Run.Channel == "hosted" {
+		enriched := response
+		enriched.Findings = slices.Clone(response.Findings)
+		addFindingDisplaySeverity(&enriched)
+		body, err := json.Marshal(enriched)
+		if err != nil || len(body)+1 <= maxRunDetailBytes {
+			return body, err
+		}
+	}
+	return json.Marshal(response)
+}
+
 func selectSnapshot(ctx context.Context, tx *sql.Tx, projectID, requested string) (snapshotMeta, bool, error) {
 	if requested != "" {
 		var meta snapshotMeta
-		err := tx.QueryRowContext(ctx, `SELECT project_id,revision,snapshot_id,source,observed_at,recorded_at FROM review_snapshots WHERE project_id=? AND snapshot_id=?`, projectID, requested).Scan(&meta.ProjectID, &meta.Revision, &meta.SnapshotID, &meta.Source, &meta.ObservedAt, &meta.RecordedAt)
+		err := tx.QueryRowContext(ctx, `SELECT project_id,revision,snapshot_id,source,observed_at,recorded_at,repository_id FROM review_snapshots s WHERE s.project_id=? AND s.snapshot_id=?
+ AND s.revision>=COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?||s.project_id),0)`, projectID, requested, core.ReviewHistoryFloorPrefix).Scan(&meta.ProjectID, &meta.Revision, &meta.SnapshotID, &meta.Source, &meta.ObservedAt, &meta.RecordedAt, &meta.RepositoryID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return snapshotMeta{}, false, nil
 		}
 		return meta, err == nil, err
 	}
 	var meta snapshotMeta
-	err := tx.QueryRowContext(ctx, `SELECT s.project_id,s.revision,s.snapshot_id,s.source,s.observed_at,s.recorded_at FROM review_workspace w JOIN review_snapshots s ON s.project_id=w.project_id AND s.snapshot_id=w.snapshot_id WHERE w.project_id=?`, projectID).Scan(&meta.ProjectID, &meta.Revision, &meta.SnapshotID, &meta.Source, &meta.ObservedAt, &meta.RecordedAt)
+	err := tx.QueryRowContext(ctx, `SELECT s.project_id,s.revision,s.snapshot_id,s.source,s.observed_at,s.recorded_at,s.repository_id FROM review_workspace w JOIN review_snapshots s ON s.project_id=w.project_id AND s.snapshot_id=w.snapshot_id WHERE w.project_id=?`, projectID).Scan(&meta.ProjectID, &meta.Revision, &meta.SnapshotID, &meta.Source, &meta.ObservedAt, &meta.RecordedAt, &meta.RepositoryID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return snapshotMeta{}, false, nil
 	}

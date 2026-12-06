@@ -1,9 +1,20 @@
 package reviews
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"net/http"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+
+	"github.com/benhook1013/FireController/internal/core"
+	"modernc.org/sqlite"
 )
 
 func historyPhysicalFixture(t *testing.T) *apiFixture {
@@ -32,9 +43,9 @@ func historyPhysicalFixture(t *testing.T) *apiFixture {
 		t.Fatal(err)
 	}
 	for _, number := range []int{1, 2} {
-		historyPhysicalExec(t, f, `INSERT INTO review_pull_versions VALUES(?,?,1,'Retained','','','','','','',1,0,0,'[]','[]','{}')`, f.project, number)
+		historyPhysicalExec(t, f, `INSERT INTO review_pull_versions(project_id,number,version_revision,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json,delivery_selected) VALUES(?,?,1,'Retained','','','','','','',1,0,0,'[]','[]','{}',1)`, f.project, number)
 	}
-	historyPhysicalExec(t, f, `INSERT INTO review_pull_versions VALUES(?,1,3,'Changed','','','','','','',1,0,0,'[]','[]','{}')`, f.project)
+	historyPhysicalExec(t, f, `INSERT INTO review_pull_versions(project_id,number,version_revision,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json,delivery_selected) VALUES(?,1,3,'Changed','','','','','','',1,0,0,'[]','[]','{}',1)`, f.project)
 	for _, run := range []struct {
 		id, source    string
 		version, pull int
@@ -56,7 +67,8 @@ func historyPhysicalFixture(t *testing.T) *apiFixture {
 		if version == 3 {
 			pull = 2
 		}
-		historyPhysicalExec(t, f, `INSERT INTO review_finding_versions VALUES(?,'run-one',?,?,0,'finding-one','Title',?,'medium','accepted','','','','','','','null')`, f.project, version, pull, fmt.Sprintf("Detail at version %d", version))
+		historyPhysicalExec(t, f, `INSERT INTO review_finding_texts VALUES(?,'run-one','finding-one',?,'Title',?,'medium')`, f.project, version, fmt.Sprintf("Detail at version %d", version))
+		historyPhysicalExec(t, f, `INSERT INTO review_finding_versions VALUES(?,'run-one',?,?,0,'finding-one',?,'accepted','','','','','','','null','null')`, f.project, version, pull, version)
 	}
 	return f
 }
@@ -94,7 +106,7 @@ func TestHistoryPhysicalSchemaExactVersionsAndHistoricalMembership(t *testing.T)
 	f := historyPhysicalFixture(t)
 	historyPhysicalMemberships(t, f)
 	var schema string
-	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&schema); err != nil || schema != "11" {
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&schema); err != nil || schema != fmt.Sprint(ReviewTopologySchemaVersion) {
 		t.Fatal("physical declarations changed legacy schema version", schema, err)
 	}
 	var tables int
@@ -131,7 +143,7 @@ func TestHistoryPhysicalSchemaExactVersionsAndHistoricalMembership(t *testing.T)
 		detail        string
 	}{{1, 1, "Detail at version 1"}, {3, 2, "Detail at version 3"}} {
 		var detail string
-		err := f.store.DB().QueryRow(`SELECT f.detail FROM review_run_versions r JOIN review_finding_versions f ON f.project_id=r.project_id AND f.run_id=r.id AND f.run_version_revision=r.version_revision AND f.pull_number=r.pull_number WHERE r.project_id=? AND r.id='run-one' AND r.version_revision=? AND r.pull_number=?`, f.project, test.version, test.pull).Scan(&detail)
+		err := f.store.DB().QueryRow(`SELECT t.detail FROM review_run_versions r JOIN review_finding_versions f ON f.project_id=r.project_id AND f.run_id=r.id AND f.run_version_revision=r.version_revision AND f.pull_number=r.pull_number`+historyFindingTextJoin+` WHERE r.project_id=? AND r.id='run-one' AND r.version_revision=? AND r.pull_number=?`, f.project, test.version, test.pull).Scan(&detail)
 		if err != nil || detail != test.detail {
 			t.Fatal("exact historical finding version lost", detail, err)
 		}
@@ -152,7 +164,7 @@ func TestHistoryPhysicalSchemaRejectsForeignAndFutureReferences(t *testing.T) {
 		name, sql string
 		args      []any
 	}{
-		{"version-owner-project", `INSERT INTO review_pull_versions SELECT 'history-other',number,version_revision,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json FROM review_pull_versions WHERE project_id=? AND number=1 AND version_revision=1`, []any{f.project}},
+		{"version-owner-project", `INSERT INTO review_pull_versions(project_id,number,version_revision,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json,delivery_selected) SELECT 'history-other',number,version_revision,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json,delivery_selected FROM review_pull_versions WHERE project_id=? AND number=1 AND version_revision=1`, []any{f.project}},
 		{"version-owning-snapshot", `INSERT INTO review_retired_versions VALUES(?,10,9,'defunct')`, []any{f.project}},
 		{"finding-owner-pr", `UPDATE review_finding_versions SET pull_number=2 WHERE project_id=? AND run_id='run-one' AND run_version_revision=1`, []any{f.project}},
 		{"finding-exact-version", `UPDATE review_finding_versions SET run_version_revision=2 WHERE project_id=? AND run_id='run-one' AND run_version_revision=1`, []any{f.project}},
@@ -334,5 +346,484 @@ func TestHistoryPhysicalSchemaPageIndexes(t *testing.T) {
 				t.Fatalf("page lacks indexed ordered access: %s", plan)
 			}
 		})
+	}
+}
+
+func TestReviewSnapshotReferenceIndexes(t *testing.T) {
+	type probe struct {
+		table, column, index string
+	}
+	var probes []probe
+	for _, prefix := range []string{"pull", "run", "attempt", "retired"} {
+		versions := "review_" + prefix + "_versions"
+		memberships := "review_" + prefix + "_memberships"
+		probes = append(probes,
+			probe{versions, "version_revision", versions + "_snapshot"},
+			probe{memberships, "start_revision", memberships + "_snapshot_start"},
+			probe{memberships, "end_revision", memberships + "_snapshot_end"},
+		)
+	}
+
+	for _, existing := range []bool{false, true} {
+		name := "fresh"
+		if existing {
+			name = "existing-v13"
+		}
+		t.Run(name, func(t *testing.T) {
+			var f *apiFixture
+			retained := map[string]historyMigrationWire{}
+			if existing {
+				// Build the genuine pre-index v13 migration sequence with retained
+				// versions and closed/open intervals, rather than rewind a stamp.
+				f = lineageFixture(t, "integrated13")
+				if err := EnsureNotificationSchema(t.Context(), f.store); err != nil {
+					t.Fatal(err)
+				}
+				var count int
+				if err := f.store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM metadata WHERE key='schema:review_retention_indexes'`).Scan(&count); err != nil || count != 0 {
+					t.Fatal("pre-index fixture already has the additive domain", count, err)
+				}
+				for _, p := range probes {
+					if err := f.store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM sqlite_schema WHERE type='index' AND name=?`, p.index).Scan(&count); err != nil || count != 0 {
+						t.Fatal("pre-index fixture already has index", p.index, count, err)
+					}
+				}
+				for _, route := range []string{
+					"/queue?limit=1",
+					"/pulls/7?snapshot=legacy-one",
+					"/pulls/8?snapshot=legacy-four",
+					"/pulls/7?snapshot=legacy-nine",
+					"/runs/" + runOpaqueID(f.project, "producer-a", "shared-run") + "?snapshot=legacy-one",
+				} {
+					wire := historyMigrationRead(t, f, route)
+					if wire.Status != 200 {
+						t.Fatalf("retained fixture read %s: %d %s", route, wire.Status, wire.Body)
+					}
+					retained[route] = wire
+				}
+				var version string
+				if err := f.store.DB().QueryRowContext(t.Context(), `SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "13" {
+					t.Fatal("pre-index fixture is not reviews v13", version, err)
+				}
+				if err := EnsureSchema(t.Context(), f.store); err != nil {
+					t.Fatal("add indexes to existing reviews v13", err)
+				}
+			} else {
+				f = newAPIFixture(t)
+			}
+
+			for key, want := range map[string]string{"schema:reviews": fmt.Sprint(ReviewTopologySchemaVersion), "schema:review_retention_indexes": "1"} {
+				var got string
+				if err := f.store.DB().QueryRowContext(t.Context(), `SELECT value FROM metadata WHERE key=?`, key).Scan(&got); err != nil || got != want {
+					t.Fatalf("%s = %q, want %q: %v", key, got, want, err)
+				}
+			}
+			for _, p := range probes {
+				t.Run(p.index, func(t *testing.T) {
+					var columns string
+					if err := f.store.DB().QueryRowContext(t.Context(), `SELECT group_concat(name,',') FROM (SELECT name FROM pragma_index_info(?) ORDER BY seqno)`, p.index).Scan(&columns); err != nil || columns != "project_id,"+p.column {
+						t.Fatalf("index columns = %q, want project_id,%s: %v", columns, p.column, err)
+					}
+					// Do not force INDEXED BY: the ordinary child-FK probe must
+					// naturally constrain both columns, not scan a project's history.
+					rows, err := f.store.DB().QueryContext(t.Context(), `EXPLAIN QUERY PLAN SELECT rowid FROM `+p.table+` WHERE project_id=? AND `+p.column+`=?`, f.project, 1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer rows.Close()
+					var plan []string
+					for rows.Next() {
+						var id, parent, unused int
+						var detail string
+						if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+							t.Fatal(err)
+						}
+						plan = append(plan, detail)
+					}
+					if err := rows.Err(); err != nil {
+						t.Fatal(err)
+					}
+					if len(plan) != 1 || !strings.HasPrefix(plan[0], "SEARCH "+p.table+" ") || !strings.Contains(plan[0], "INDEX "+p.index+" (") || !strings.Contains(plan[0], "(project_id=? AND "+p.column+"=?)") {
+						t.Fatalf("expected full composite child-FK lookup, got %v", plan)
+					}
+				})
+			}
+			var workspaceIndexes int
+			if err := f.store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name='review_workspace' AND sql IS NOT NULL`).Scan(&workspaceIndexes); err != nil || workspaceIndexes != 0 {
+				t.Fatal("workspace needs no additional index beyond its project primary key", workspaceIndexes, err)
+			}
+			for route, want := range retained {
+				if got := historyMigrationRead(t, f, route); !reflect.DeepEqual(got, want) {
+					t.Fatalf("additive indexes changed retained read %s\nbefore=%+v\nafter=%+v", route, want, got)
+				}
+			}
+			before := historyMigrationDatabaseDigest(t, f)
+			if err := EnsureSchema(t.Context(), f.store); err != nil {
+				t.Fatal("repeat startup", err)
+			}
+			if after := historyMigrationDatabaseDigest(t, f); after != before {
+				t.Fatal("repeat startup changed schema or persisted rows")
+			}
+		})
+	}
+}
+
+// Build each real predecessor from its migration sequence, not by merely
+// changing a current database's version stamp.
+func lineageFixture(t *testing.T, lineage string, configureLegacy ...func(*apiFixture)) *apiFixture {
+	t.Helper()
+	f, _, _, _ := historyMigrationLegacyFixture(t)
+	for _, configure := range configureLegacy {
+		configure(f)
+	}
+	migrations := append(reviewSchemaMigrations(), historyMigrationSQL(), CurrentSummarySchemaSQLV8(), CurrentRunOrderSchemaSQL(), pullMetadataMigrationSQL(), attemptReasonMigrationSQL(), channelRunCountsMigrationSQL())
+	switch lineage {
+	case "main10":
+		migrations = append(migrations, completedChannelRunCountsMigrationSQL())
+	case "slice11":
+		migrations = append(migrations, completedChannelRunCountsMigrationSQL(), ExternalHostedSchemaSQL())
+	case "integrated10":
+		migrations = append(migrations, ExternalHostedSchemaSQL())
+	case "integrated11":
+		migrations = append(migrations, ExternalHostedSchemaSQL(), deliverySelectionMigrationSQL())
+	case "integrated12", "integrated13", "integrated14":
+		migrations = append(migrations, ExternalHostedSchemaSQL(), deliverySelectionMigrationSQL(), completedChannelRunCountsMigrationSQL())
+		if lineage != "integrated12" {
+			migrations = append(migrations, operationalProofMigrationSQL())
+		}
+		if lineage == "integrated14" {
+			migrations = append(migrations, findingTextMigrationSQL())
+		}
+	default:
+		t.Fatal("unknown fixture lineage")
+	}
+	if err := f.store.EnsureSchemaWithBackfill(t.Context(), "reviews", migrations, backfillCurrentReviewIndexes); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestReviewSchemaLineagesConvergeWithoutChangingRetainedData(t *testing.T) {
+	for _, lineage := range []string{"main10", "slice11", "integrated10", "integrated11", "integrated12", "integrated13", "integrated14"} {
+		t.Run(lineage, func(t *testing.T) {
+			f := lineageFixture(t, lineage)
+			const selectedQuery = `SELECT json_group_array(json_array(project_id,number,version_revision)) FROM (SELECT project_id,number,version_revision FROM review_pull_versions WHERE delivery_selected=0 ORDER BY project_id,number,version_revision)`
+			const frontierQuery = `SELECT json_group_array(json_array(project_id,repository_id,pull_number,cutoff_at,initialized_at)) FROM (SELECT * FROM review_hosted_discovery_state ORDER BY project_id,repository_id,pull_number)`
+			wantUnselected, wantFrontiers := "[]", "[]"
+			if lineage == "integrated11" || lineage == "integrated12" || lineage == "integrated13" || lineage == "integrated14" {
+				if _, err := f.store.DB().Exec(`UPDATE review_pull_versions SET delivery_selected=0 WHERE rowid=(SELECT min(rowid) FROM review_pull_versions)`); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.store.DB().QueryRow(selectedQuery).Scan(&wantUnselected); err != nil || wantUnselected == "[]" {
+					t.Fatal("Delivery fixture did not retain the unselected identity", err)
+				}
+			}
+			if lineage != "main10" {
+				if _, err := f.store.DB().Exec(`INSERT INTO review_hosted_discovery_state VALUES(?,701,7,'2026-01-01T00:00:00Z','2026-01-02T00:00:00Z')`, f.project); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.store.DB().QueryRow(frontierQuery).Scan(&wantFrontiers); err != nil || wantFrontiers == "[]" {
+					t.Fatal("Hosted fixture did not retain its frontier", err)
+				}
+			}
+			if lineage == "integrated14" {
+				if err := f.store.EnsureSchemaWithCompatibility(t.Context(), ActivityIndexDomain, [][]string{ActivityIndexSchemaSQL()}, checkActivityIndex, backfillActivityIndex); err != nil {
+					t.Fatal(err)
+				}
+				if err := EnsureNotificationSchema(t.Context(), f.store); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.store.EnsureSchema(t.Context(), "review_retention_indexes", SnapshotReferenceIndexSchemaSQL()); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.store.EnsureSchema(t.Context(), "review_hosted_request_times", HostedRequestTimeSchemaSQL()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var metadataBefore string
+			const metadataQuery = `SELECT group_concat(hex(metadata_json),'|') FROM (SELECT metadata_json FROM review_pull_versions ORDER BY project_id,number,version_revision)`
+			if err := f.store.DB().QueryRow(metadataQuery).Scan(&metadataBefore); err != nil {
+				t.Fatal(err)
+			}
+			before := metadataLegacyRows(t, f)
+			if err := EnsureSchema(t.Context(), f.store); err != nil {
+				t.Fatal(err)
+			}
+			if lineage == "integrated14" {
+				currentDigest := historyMigrationDatabaseDigest(t, f)
+				if err := EnsureSchema(t.Context(), f.store); err != nil || currentDigest != historyMigrationDatabaseDigest(t, f) {
+					t.Fatal("startup after all current migrations was not an exact no-op", err)
+				}
+			}
+			if after := metadataLegacyRows(t, f); !reflect.DeepEqual(before, after) {
+				t.Fatal("retained data changed")
+			}
+			var metadataAfter string
+			if err := f.store.DB().QueryRow(metadataQuery).Scan(&metadataAfter); err != nil || metadataAfter != metadataBefore {
+				t.Fatal("retained metadata bodies changed", err)
+			}
+			var version string
+			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != fmt.Sprint(ReviewTopologySchemaVersion) {
+				t.Fatal(version, err)
+			}
+			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_hosted_request_times'`).Scan(&version); err != nil || version != "1" {
+				t.Fatal("request-time schema was not installed", version, err)
+			}
+			var selected, frontiers string
+			if err := f.store.DB().QueryRow(selectedQuery).Scan(&selected); err != nil || selected != wantUnselected {
+				t.Fatal("Delivery prerequisite missing or existing identity selection changed", selected, wantUnselected, err)
+			}
+			if err := f.store.DB().QueryRow(frontierQuery).Scan(&frontiers); err != nil || frontiers != wantFrontiers {
+				t.Fatal("discovery frontier changed", frontiers, wantFrontiers, err)
+			}
+			for _, validate := range []func(context.Context, HistoryQuery) error{ValidateHistoryReferences, ValidateCurrentSummaries, ValidateCurrentRunOrder, ValidateExternalHostedFrontiers} {
+				if err := validate(t.Context(), f.store.DB()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			digest := historyMigrationDatabaseDigest(t, f)
+			if err := EnsureSchema(t.Context(), f.store); err != nil || historyMigrationDatabaseDigest(t, f) != digest {
+				t.Fatal("repeat startup changed current data", err)
+			}
+		})
+	}
+}
+
+var lineageFaultRegister sync.Once
+var lineageFaultReached atomic.Bool
+
+func TestReviewSchemaLineageRepairRollsBackWithPendingMigration(t *testing.T) {
+	lineageFaultRegister.Do(func() {
+		sqlite.MustRegisterScalarFunction("test_lineage_count_fault", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+			lineageFaultReached.Store(true)
+			return nil, nil
+		})
+	})
+	for _, lineage := range []string{"main10", "slice11"} {
+		t.Run(lineage, func(t *testing.T) {
+			f := lineageFixture(t, lineage)
+			if _, err := f.store.DB().Exec(`CREATE TRIGGER refuse_lineage_count_update BEFORE UPDATE ON review_current_totals BEGIN SELECT test_lineage_count_fault(); SELECT RAISE(ABORT,'fixture count migration failure'); END`); err != nil {
+				t.Fatal(err)
+			}
+			before := historyMigrationDatabaseDigest(t, f)
+			lineageFaultReached.Store(false)
+			if err := EnsureSchema(t.Context(), f.store); err == nil || !lineageFaultReached.Load() {
+				t.Fatal("pending migration did not reach injected failure", err)
+			}
+			if historyMigrationDatabaseDigest(t, f) != before {
+				t.Fatal("compatibility repair or version metadata escaped rollback")
+			}
+		})
+	}
+}
+
+func TestReviewSchemaLineageUnknownShapesRefuseWithoutWrites(t *testing.T) {
+	cases := []struct{ name, lineage, sql string }{
+		{"partial-discovery", "integrated10", `DROP INDEX review_run_versions_external_source`},
+		{"missing-discovery", "slice11", `DROP INDEX review_run_versions_external_source; DROP TABLE review_hosted_discovery_state`},
+		{"changed-discovery", "integrated11", `DROP INDEX review_run_versions_external_source; CREATE INDEX review_run_versions_external_source ON review_run_versions(project_id,head_sha)`},
+		{"changed-view", "main10", `DROP VIEW review_pulls; CREATE VIEW review_pulls AS SELECT 1 AS invalid`},
+		{"current-missing-discovery", "integrated12", `DROP INDEX review_run_versions_external_source`},
+		{"current-stamp-without-finding-text-split", "integrated13", `UPDATE metadata SET value='14' WHERE key='schema:reviews'`},
+		{"current-missing-run-view", "integrated14", `DROP VIEW review_runs`},
+		{"current-run-view-drift", "integrated14", `DROP VIEW review_runs; CREATE VIEW review_runs AS SELECT 1 AS invalid`},
+		{"v13-stamp-without-operational-proof", "integrated12", `UPDATE metadata SET value='13' WHERE key='schema:reviews'`},
+		{"v13-noncanonical-finding-view", "integrated13", `DROP VIEW review_findings; CREATE VIEW review_findings AS SELECT 1 AS invalid`},
+		{"current-finding-view-drift", "integrated14", `DROP VIEW review_findings; CREATE VIEW review_findings AS SELECT 1 AS invalid`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := lineageFixture(t, tc.lineage)
+			if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error { _, err := tx.ExecContext(ctx, tc.sql); return err }); err != nil {
+				t.Fatal(err)
+			}
+			before := historyMigrationDatabaseDigest(t, f)
+			err := EnsureSchema(t.Context(), f.store)
+			var failure *core.Error
+			if !errors.As(err, &failure) || failure.Code != "schema_incompatible" {
+				t.Fatal("unknown lineage accepted or misclassified", err)
+			}
+			if historyMigrationDatabaseDigest(t, f) != before {
+				t.Fatal("refusal changed database")
+			}
+		})
+	}
+	t.Run("widened-layout-misstamped-eleven", func(t *testing.T) {
+		f := lineageFixture(t, "integrated14")
+		if err := EnsureSchema(t.Context(), f.store); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.store.DB().Exec(`UPDATE metadata SET value='11' WHERE key='schema:reviews'`); err != nil {
+			t.Fatal(err)
+		}
+		before := historyMigrationDatabaseDigest(t, f)
+		var failure *core.Error
+		if err := EnsureSchema(t.Context(), f.store); !errors.As(err, &failure) || failure.Code != "schema_incompatible" {
+			t.Fatalf("widened layout did not fail lineage classification: %v", err)
+		}
+		if historyMigrationDatabaseDigest(t, f) != before {
+			t.Fatal("lineage refusal changed durable rows")
+		}
+	})
+	t.Run("current-missing-Delivery", func(t *testing.T) {
+		f := lineageFixture(t, "integrated12")
+		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			for _, q := range []string{`DROP VIEW review_pulls`, `ALTER TABLE review_pull_versions DROP COLUMN delivery_selected`, HistoryReadViewSQLV10()["review_pulls"]} {
+				if _, err := tx.ExecContext(ctx, q); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		before := historyMigrationDatabaseDigest(t, f)
+		if err := EnsureSchema(t.Context(), f.store); err == nil || historyMigrationDatabaseDigest(t, f) != before {
+			t.Fatal("current schema guessed/repaired as an old lineage", err)
+		}
+	})
+}
+
+func TestReviewSchemaLineageUpgradesOriginalCompletedOnlyCounters(t *testing.T) {
+	for _, lineage := range []string{"main10", "slice11"} {
+		t.Run(lineage, func(t *testing.T) {
+			f := lineageFixture(t, lineage, func(f *apiFixture) {
+				// One legitimate failed run in the current snapshot, retained
+				// alongside a completed run on the other pull.
+				if _, err := f.store.DB().Exec(`UPDATE review_runs SET outcome='failed',complete=0 WHERE project_id=? AND snapshot_id='legacy-nine' AND pull_number=8`, f.project); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.store.DB().Exec(`UPDATE review_pulls SET recent_runs_json=json_set(recent_runs_json,'$[0].outcome','failed','$[0].complete',json('false')) WHERE project_id=? AND snapshot_id='legacy-nine' AND number=8`, f.project); err != nil {
+					t.Fatal(err)
+				}
+			})
+			pullCounts := func() (runs, completed int64) {
+				t.Helper()
+				if err := f.store.DB().QueryRow(`SELECT run_count,cli_run_count FROM review_current_totals WHERE project_id=? AND pull_number=8`, f.project).Scan(&runs, &completed); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if runs, completed := pullCounts(); runs != 1 || completed != 0 {
+				t.Fatal("legacy migration did not produce original completed-only counters", runs, completed)
+			}
+			digest := historyMigrationDatabaseDigest(t, f)
+			if err := ValidateCurrentSummaries(t.Context(), f.store.DB()); err != nil || historyMigrationDatabaseDigest(t, f) != digest {
+				t.Fatal("read-only validation rejected or changed original completed-only lineage", err)
+			}
+			before := metadataLegacyRows(t, f)
+			if err := EnsureSchema(t.Context(), f.store); err != nil {
+				t.Fatal("startup rejected original completed-only lineage", err)
+			}
+			if err := ValidateCurrentSummaries(t.Context(), f.store.DB()); err != nil {
+				t.Fatal(err)
+			}
+			if runs, completed := pullCounts(); runs != 1 || completed != 0 || !reflect.DeepEqual(before, metadataLegacyRows(t, f)) {
+				t.Fatal("completed-only upgrade changed original history or counters", runs, completed)
+			}
+		})
+	}
+}
+
+func TestReviewSizeWitnessV15UpgradeSpansHistoryBatchesAndRollsBack(t *testing.T) {
+	f := newAPIFixtureWithSchema(t, func(ctx context.Context, store *core.Store) error {
+		if err := store.EnsureSchemaWithCompatibility(ctx, "reviews", reviewMigrationsThroughV15(), reconcileReviewSchemaLineage, ensureCurrentReviewIndexes); err != nil {
+			return err
+		}
+		if err := store.EnsureSchemaWithCompatibility(ctx, ActivityIndexDomain, [][]string{ActivityIndexSchemaSQL()}, checkActivityIndex, backfillActivityIndex); err != nil {
+			return err
+		}
+		if err := store.EnsureSchema(ctx, "review_retention_indexes", SnapshotReferenceIndexSchemaSQL()); err != nil {
+			return err
+		}
+		if err := store.EnsureSchema(ctx, "review_hosted_request_times", HostedRequestTimeSchemaSQL()); err != nil {
+			return err
+		}
+		return EnsureNotificationSchema(ctx, store)
+	})
+	pulls := make([]PullInput, 6)
+	for i := range pulls {
+		p := completedChannelPull()
+		p.Number, p.State = int64(i+1), "open"
+		for j := range p.Runs {
+			p.Runs[j].SourceRunID = fmt.Sprintf("pull-%d-%s", p.Number, p.Runs[j].SourceRunID)
+		}
+		pulls[i] = p
+	}
+	pulls[0].Runs[0].Attributable = false
+	first := historyObservationPost(t, f, reviewRequest(0, pulls), "true-v15-first")
+	pulls[0].Runs[1].Attributable = false
+	second := historyObservationPost(t, f, reviewRequest(1, pulls), "true-v15-second")
+	pulls[0].Runs[1].Attributable = true
+	third := historyObservationPost(t, f, reviewRequest(2, pulls), "true-v15-third")
+	for want, snap := range map[int64]string{22: second.ID, 23: third.ID} {
+		var count, members int64
+		err := f.store.DB().QueryRow(`SELECT count(*) FROM review_runs WHERE project_id=? AND snapshot_id=? AND pull_number=1
+ AND outcome='completed' AND complete=1 AND attributable=1`, f.project, snap).Scan(&count)
+		if err != nil || count != want {
+			t.Fatal("previous history oracle differs", count, want, err)
+		}
+		if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_run_memberships`).Scan(&members); err != nil || members <= reviewSizeBackfillPage {
+			t.Fatal("retained fixture must cross a keyset batch", members, err)
+		}
+	}
+	if err := ReviewSizeCompletionLayout(t.Context(), f.store.DB(), false); err != nil {
+		t.Fatal("v15 already has new objects", err)
+	}
+	historyPhysicalExec(t, f, `INSERT INTO metadata(key,value) VALUES(?, '2')`, core.ReviewHistoryFloorPrefix+f.project)
+	var paddingStart int64
+	var paddingRun string
+	if err := f.store.DB().QueryRow(`SELECT id,start_revision FROM review_current_runs WHERE project_id=? AND pull_number=6 LIMIT 1`, f.project).Scan(&paddingRun, &paddingStart); err != nil {
+		t.Fatal(err)
+	}
+	historyPhysicalExec(t, f, `UPDATE review_run_memberships SET end_revision=3 WHERE project_id=? AND id=? AND start_revision=?`, f.project, paddingRun, paddingStart)
+	damagedBefore := historyMigrationDatabaseDigest(t, f)
+	if err := EnsureSchema(t.Context(), f.store); err == nil || historyMigrationDatabaseDigest(t, f) != damagedBefore {
+		t.Fatalf("v16 DDL and stamp did not roll back with inconsistent history: %v", err)
+	}
+	if err := ReviewSizeCompletionLayout(t.Context(), f.store.DB(), false); err != nil {
+		t.Fatal("rollback left witness DDL", err)
+	}
+	historyPhysicalExec(t, f, `UPDATE review_run_memberships SET end_revision=NULL WHERE project_id=? AND id=? AND start_revision=?`, f.project, paddingRun, paddingStart)
+	previous := historyMigrationRead(t, f, "/pulls/1?snapshot="+second.ID)
+	if previous.Status != http.StatusOK {
+		t.Fatalf("authentic v15 detail did not return a readable baseline: %d %s", previous.Status, previous.Body)
+	}
+	if err := EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal("v15 upgrade", err)
+	}
+	if got := historyMigrationRead(t, f, "/pulls/1?snapshot="+second.ID); !reflect.DeepEqual(got, previous) {
+		t.Fatal("v16 migration rewrote retained wire history")
+	}
+	if older := historyMigrationRead(t, f, "/pulls/1?snapshot="+first.ID); older.Status == 200 {
+		t.Fatal("fixture did not preserve historical floor")
+	}
+	for _, tc := range []struct{ pull, revision, start, count int64 }{
+		{1, 2, 2, 22}, {1, 3, 3, 23}, {6, 2, 2, 24}, {6, 3, 2, 24},
+	} {
+		w, err := readReviewSizeCompletion(t.Context(), f.store.DB(), f.project, tc.pull, tc.revision)
+		if err != nil || w.start != tc.start || w.count != tc.count {
+			t.Fatalf("v15 witness %+v, %v, want %+v", w, err, tc)
+		}
+	}
+	if err := ValidateReviewSizeCompletion(t.Context(), f.store.DB()); err != nil {
+		t.Fatal("migrated projection differs from retained records", err)
+	}
+	beforeRestart := historyMigrationDatabaseDigest(t, f)
+	if err := EnsureSchema(t.Context(), f.store); err != nil || historyMigrationDatabaseDigest(t, f) != beforeRestart {
+		t.Fatal("v16 restart changed derived or historical contents", err)
+	}
+	historyPhysicalExec(t, f, `CREATE TRIGGER unexpected_size_witness_program AFTER UPDATE ON review_size_completions BEGIN SELECT 1; END`)
+	damagedDDL := historyMigrationDatabaseDigest(t, f)
+	var wrongSchema *core.Error
+	if err := EnsureSchema(t.Context(), f.store); !errors.As(err, &wrongSchema) || wrongSchema.Code != "schema_incompatible" || historyMigrationDatabaseDigest(t, f) != damagedDDL {
+		t.Fatal("extra witness program was accepted or changed storage", err)
+	}
+	historyPhysicalExec(t, f, `DROP TRIGGER unexpected_size_witness_program`)
+	beforeRestart = historyMigrationDatabaseDigest(t, f)
+	var failure *core.Error
+	err := f.store.EnsureSchemaWithCompatibility(t.Context(), "reviews", reviewMigrationsThroughV15(), nil, nil)
+	if !errors.As(err, &failure) || failure.Code != "schema_unsupported" || historyMigrationDatabaseDigest(t, f) != beforeRestart {
+		t.Fatal("v15 startup gate did not refuse or changed storage", err)
 	}
 }

@@ -5,6 +5,7 @@ package packagedsmoke
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,6 +132,17 @@ func TestPackagedTransferSmoke(t *testing.T) {
 			for n := start; n < start+count; n++ {
 				run := reviews.RunInput{SourceRunID: fmt.Sprintf("shared-run-%03d", n), Channel: "manual", Scope: "selected prepared history", Outcome: "unknown", CoverageLimits: []string{}, Findings: []reviews.Finding{}}
 				attempt := reviews.Attempt{SourceAttemptID: fmt.Sprintf("shared-attempt-%03d", n), Channel: "manual", State: "unknown", SourceRunID: run.SourceRunID}
+				// Historical inputs can contribute observed activity without
+				// acquiring any native capture or settlement authority.
+				if n == 0 {
+					run.Channel = "hosted"
+					attempt.Channel = "hosted"
+				}
+				if n == 1 {
+					run.Channel = "cli"
+					attempt.Channel = "cli"
+				}
+
 				if n%2 == 0 {
 					run.Outcome = "completed"
 					run.Complete = true
@@ -321,8 +333,10 @@ func TestPackagedTransferSmoke(t *testing.T) {
 	// Transfers may change only the review read model and their own atomic
 	// events/receipts. In particular, executor/capture/coverage authority stays
 	// byte-identical, as do credentials, jobs, messages and public publication.
+	assertPackagedTransferActivity(t, ctx, data, project)
+
 	changed := map[string]bool{}
-	for _, name := range []string{"review_snapshots", "review_workspace", "review_pull_versions", "review_pull_memberships", "review_run_versions", "review_run_memberships", "review_attempt_versions", "review_attempt_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_totals", "review_current_attempt_order", "review_current_run_order", "events", "receipts", "sqlite_sequence"} {
+	for _, name := range []string{"review_snapshots", "review_workspace", "review_pull_versions", "review_pull_memberships", "review_run_versions", "review_run_memberships", "review_attempt_versions", "review_attempt_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_totals", "review_current_attempt_order", "review_current_run_order", "review_activity_current", "review_activity_undated", "events", "receipts", "sqlite_sequence"} {
 		changed[name] = true
 	}
 	if initial.version != retained.version || !reflect.DeepEqual(initial.metadata, retained.metadata) || len(initial.tables) != len(retained.tables) {
@@ -363,4 +377,40 @@ func TestPackagedTransferSmoke(t *testing.T) {
 		t.Fatal("transfer retried silently, called provider or changed retained state on restart/read/replay")
 	}
 	t.Logf("packaged transfer passed total=%s fc=%x fcd=%x cli_calls=%d max_cli=%s output_bytes=%d application_http=%d previews=3 applies=5 retained_runs=202 retained_attempts=202 source_collisions=true stdout_loss_recovered=true native_authority_unchanged=true external_http=0 owned_processes=0", time.Since(started).Round(time.Millisecond), fcHash, fcdHash, calls, maxCLI.Round(time.Millisecond), outputBytes, requests.Load())
+}
+
+func assertPackagedTransferActivity(t *testing.T, ctx context.Context, data, project string) {
+	t.Helper()
+	uri := transferActivitySQLiteURI(filepath.ToSlash(filepath.Join(data, "firecontroller.sqlite")))
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var dated, undated, total, scoped int
+	if err := db.QueryRowContext(ctx, `SELECT
+      count(*) FILTER(WHERE kind='run' AND channel='hosted' AND classification='complete' AND finish_seconds=unixepoch('2026-10-01T00:00:01Z') AND finish_nanos=123456789),
+      count(*) FILTER(WHERE kind IN ('run','attempt') AND channel='cli' AND classification='undated' AND finish_seconds IS NULL AND finish_nanos IS NULL),
+      count(*),count(*) FILTER(WHERE project_id=? AND pull_number=73)
+      FROM review_activity_current`, project).Scan(&dated, &undated, &total, &scoped); err != nil || dated != 2 || undated != 4 || total != 6 || scoped != 6 {
+		t.Fatalf("transfer activity dated=%d undated=%d total=%d scoped=%d err=%v", dated, undated, total, scoped, err)
+	}
+	var exact int
+	if err := db.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER(WHERE project_id=? AND kind IN ('run','attempt') AND pull_number IN (0,73) AND count=2) FROM review_activity_undated`, project).Scan(&total, &exact); err != nil || total != 4 || exact != 4 {
+		t.Fatalf("transfer undated counters total=%d exact=%d err=%v", total, exact, err)
+	}
+}
+
+func transferActivitySQLiteURI(slashPath string) url.URL {
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+	return url.URL{Scheme: "file", Path: slashPath, RawQuery: "mode=ro"}
+}
+
+func TestTransferActivitySQLiteURIPreservesDrive(t *testing.T) {
+	uri := transferActivitySQLiteURI("C:/fixture/data/firecontroller.sqlite")
+	if uri.Host != "" || uri.String() != "file:///C:/fixture/data/firecontroller.sqlite?mode=ro" {
+		t.Fatalf("drive escaped the URI path: %s", uri.String())
+	}
 }

@@ -177,9 +177,7 @@ func TestRouteProjectionReceiverFailureRollsBackWholeMutation(t *testing.T) {
 	// A genuine projection identity conflict occurs after the receiving ledger
 	// write in the same transaction; every staged effect must roll back.
 	runID, version := projectionNativeVersion(t, f, snapshot, evidence.ID)
-	if _, err := f.store.DB().Exec(`UPDATE review_finding_versions SET source_finding_id='synthetic-wrong-identity' WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, attemptProject, runID, version); err != nil {
-		t.Fatal(err)
-	}
+	replaceProjectionFindingID(t, f, runID, version, "synthetic-wrong-identity")
 	before := routeProjectionDurableState(t, f, a)
 	_, err := f.e.DecideFindingRoute(t.Context(), f.scope(t, attemptProject, f.writer, false), "rollback-receiver", route.ID, FindingRouteDecisionRequest{ExpectedRevision: adjudicationRevision(1), Disposition: "accepted", Reason: "Would change receiver"})
 	attemptCode(t, err, "observation_conflict")

@@ -71,6 +71,15 @@ func admitTransfer(ctx context.Context, transaction *sql.Tx, project string, req
 		}
 	}
 	for _, group := range req.Groups {
+		if group.Source == externalHostedSource {
+			if err := requireRetainedExternalHostedGroup(ctx, tx, project, plan.snapshot, nextPull, group); err != nil {
+				return plan, err
+			}
+			continue // An observer replay never stages a pull, run, or attempt write.
+		}
+		if err := guardSubagentImport(ctx, tx, project, group.Source, group.Pulls); err != nil {
+			return plan, err
+		}
 		if err := validateFinalizedCounts(ctx, tx, project, group.Source, group.Pulls); err != nil {
 			return plan, err
 		}
@@ -144,6 +153,53 @@ func admitTransfer(ctx context.Context, transaction *sql.Tx, project string, req
 	return plan, nil
 }
 
+// Exact comparison of the already-current observer projection is permitted,
+// but the transfer writer must never mint, revive, or modify observer rows.
+func requireRetainedExternalHostedGroup(ctx context.Context, tx HistoryQuery, project, snapshot string, nextPull int, group TransferGroup) error {
+	for _, pull := range group.Pulls {
+		selected, err := planTransferPull(ctx, tx, project, snapshot, pull, nextPull)
+		if err != nil {
+			return err
+		}
+		if selected.position == nextPull || len(pull.Runs)+len(pull.Attempts) == 0 {
+			return transferNativeConflict()
+		}
+		for _, run := range pull.Runs {
+			summary := summarizeRun(project, externalHostedSource, pull.Number, run)
+			var current bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_current_runs WHERE project_id=? AND id=? AND pull_number=?)`, project, summary.ID, pull.Number).Scan(&current); err != nil {
+				return err
+			}
+			if !current {
+				return transferNativeConflict()
+			}
+			version, changed, err := retainedRunState(ctx, tx, project, externalHostedSource, pull.Number, run)
+			if err != nil {
+				return err
+			}
+			if version == 0 || changed {
+				return transferNativeConflict()
+			}
+			if err := transferNativeExactRecord(ctx, tx, project, historyRunRecord, []any{summary.ID}, []any{pull.Number, externalHostedSource, run.SourceRunID, run.Channel, run.HeadSHA, run.Reviewer, run.Scope, run.Outcome, run.Attributable, run.Complete, run.StartedAt, run.FinishedAt, run.Found, run.Accepted, run.Routed, run.Finalized, summary.Fixed, mustJSON(run.CoverageLimits)}); err != nil {
+				return err
+			}
+		}
+		for _, attempt := range pull.Attempts {
+			var current bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_current_attempts WHERE project_id=? AND source=? AND source_attempt_id=? AND pull_number=?)`, project, externalHostedSource, attempt.SourceAttemptID, pull.Number).Scan(&current); err != nil {
+				return err
+			}
+			if !current {
+				return transferNativeConflict()
+			}
+			if err := transferNativeExactRecord(ctx, tx, project, historyAttemptRecord, []any{externalHostedSource, attempt.SourceAttemptID}, []any{pull.Number, attempt.Channel, attempt.HeadSHA, attempt.State, attempt.StartedAt, attempt.FinishedAt, attempt.DurationSeconds, attempt.SourceRunID, attempt.TriggerID, attempt.ProviderReviewID, attempt.Reason}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func planTransferPull(ctx context.Context, tx HistoryQuery, project, snapshot string, pull PullInput, next int) (*transferPullPlan, error) {
 	body, position, err := retainedTransferPullBody(ctx, tx, project, pull.Number)
 	metadata := []any{pull.Title, pull.State, pull.HeadSHA, pull.BaseRef, pull.BaseSHA, pull.CIState, pull.Mergeability}
@@ -155,7 +211,7 @@ func planTransferPull(ctx context.Context, tx HistoryQuery, project, snapshot st
 		if retired != 0 {
 			return nil, transferConflict("A retired PR requires explicit queue reactivation before historical transfer.")
 		}
-		body = append(metadata, int64(0), int64(0), int64(0), "[]", "[]", mustJSON(pullMetadata(pull)))
+		body = append(metadata, int64(0), int64(0), int64(0), "[]", "[]", mustJSON(pullMetadata(pull)), int64(1))
 		position = next
 	} else if err != nil {
 		return nil, err
@@ -167,8 +223,21 @@ func planTransferPull(ctx context.Context, tx HistoryQuery, project, snapshot st
 		if retired != 0 {
 			return nil, transferConflict("A retired PR requires explicit queue reactivation before historical transfer.")
 		}
-		if mustJSON(pullMetadata(pull)) != "{}" && body[12] != mustJSON(pullMetadata(pull)) {
-			return nil, transferConflict("Selected display metadata differs from the current workspace.")
+		submitted := pullMetadata(pull)
+		submitted.Branches = nil // Internal observation-only identity is not part of transfer JSON.
+		if expected := mustJSON(submitted); expected != "{}" {
+			raw, ok := body[12].(string)
+			if !ok {
+				return nil, historyInconsistent()
+			}
+			stored, err := ReadPullMetadata(raw, pull.State)
+			if err != nil {
+				return nil, err
+			}
+			stored.Branches = nil
+			if mustJSON(stored) != expected {
+				return nil, transferConflict("Selected display metadata differs from the current workspace.")
+			}
 		}
 		if !reflect.DeepEqual(body[:7], metadata) {
 			return nil, transferConflict("Selected PR metadata differs from the current workspace; prepare the batch with current metadata.")

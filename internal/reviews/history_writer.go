@@ -35,6 +35,8 @@ type historySnapshotWrite struct {
 	// counts, including unchanged records and excluding omitted membership.
 	replacementTotals map[int64]summaryTotals
 	reads             *historyReads
+	// Initial transfer proves current and historical rows absent in this transaction.
+	pristineTransfer bool
 }
 
 func newHistorySnapshotWrite(project string, revision int64) *historySnapshotWrite {
@@ -148,30 +150,32 @@ func (w *historySnapshotWrite) version(ctx context.Context, tx *sql.Tx, spec his
 		return 0, err
 	}
 	args := append([]any{w.project}, keys...)
-	var previous int64
-	stored := make([]any, len(body))
-	targets := []any{&previous}
-	for i := range stored {
-		targets = append(targets, &stored[i])
-	}
-	columns := append([]string{"version_revision"}, spec.body...)
-	err = w.scan(ctx, tx, "SELECT "+strings.Join(columns, ",")+" FROM "+spec.versions+" WHERE project_id=? AND "+historyPredicate(spec.keys)+" ORDER BY version_revision DESC LIMIT 1", args, targets...)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-	if err == nil {
-		if previous < 1 || previous > w.revision {
-			return 0, historyInconsistent()
+	if !w.pristineTransfer {
+		var previous int64
+		stored := make([]any, len(body))
+		targets := []any{&previous}
+		for i := range stored {
+			targets = append(targets, &stored[i])
 		}
-		if !changedDetail && reflect.DeepEqual(stored, body) {
-			return previous, nil
+		columns := append([]string{"version_revision"}, spec.body...)
+		err = w.scan(ctx, tx, "SELECT "+strings.Join(columns, ",")+" FROM "+spec.versions+" WHERE project_id=? AND "+historyPredicate(spec.keys)+" ORDER BY version_revision DESC LIMIT 1", args, targets...)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
 		}
-		if previous == w.revision {
-			// A staged immutable version may be retried exactly, never replaced.
-			return 0, historyInconsistent()
+		if err == nil {
+			if previous < 1 || previous > w.revision {
+				return 0, historyInconsistent()
+			}
+			if !changedDetail && reflect.DeepEqual(stored, body) {
+				return previous, nil
+			}
+			if previous == w.revision {
+				// A staged immutable version may be retried exactly, never replaced.
+				return 0, historyInconsistent()
+			}
 		}
 	}
-	columns = append([]string{"project_id"}, spec.keys...)
+	columns := append([]string{"project_id"}, spec.keys...)
 	columns = append(columns, "version_revision")
 	columns = append(columns, spec.body...)
 	values := append(args, w.revision)
@@ -195,37 +199,39 @@ func (w *historySnapshotWrite) membership(ctx context.Context, tx *sql.Tx, spec 
 		return err
 	}
 	args := append([]any{w.project}, keys...)
-	var previous, previousVersion int64
-	stored := make([]any, len(placement))
-	targets := []any{&previous, &previousVersion}
-	for i := range stored {
-		targets = append(targets, &stored[i])
-	}
-	columns := append([]string{"start_revision", "version_revision"}, spec.placement...)
-	where := "project_id=? AND " + historyPredicate(spec.keys) + " AND end_revision IS NULL"
-	err = w.scan(ctx, tx, "SELECT "+strings.Join(columns, ",")+" FROM "+spec.memberships+" WHERE "+where, args, targets...)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if err == nil {
-		if previous < 1 || previous > w.revision {
-			return historyInconsistent()
+	if !w.pristineTransfer {
+		var previous, previousVersion int64
+		stored := make([]any, len(placement))
+		targets := []any{&previous, &previousVersion}
+		for i := range stored {
+			targets = append(targets, &stored[i])
 		}
-		if previousVersion == version && reflect.DeepEqual(stored, placement) {
-			return nil
-		}
-		if previous == w.revision {
-			return historyInconsistent()
-		}
-		result, err := w.exec(ctx, tx, "UPDATE "+spec.memberships+" SET end_revision=? WHERE "+where+" AND start_revision=?", append(append([]any{w.revision}, args...), previous)...)
-		if err != nil {
+		columns := append([]string{"start_revision", "version_revision"}, spec.placement...)
+		where := "project_id=? AND " + historyPredicate(spec.keys) + " AND end_revision IS NULL"
+		err = w.scan(ctx, tx, "SELECT "+strings.Join(columns, ",")+" FROM "+spec.memberships+" WHERE "+where, args, targets...)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if count, err := result.RowsAffected(); err != nil || count != 1 {
-			return historyInconsistent()
+		if err == nil {
+			if previous < 1 || previous > w.revision {
+				return historyInconsistent()
+			}
+			if previousVersion == version && reflect.DeepEqual(stored, placement) {
+				return nil
+			}
+			if previous == w.revision {
+				return historyInconsistent()
+			}
+			result, err := w.exec(ctx, tx, "UPDATE "+spec.memberships+" SET end_revision=? WHERE "+where+" AND start_revision=?", append(append([]any{w.revision}, args...), previous)...)
+			if err != nil {
+				return err
+			}
+			if count, err := result.RowsAffected(); err != nil || count != 1 {
+				return historyInconsistent()
+			}
 		}
 	}
-	columns = append([]string{"project_id"}, spec.keys...)
+	columns := append([]string{"project_id"}, spec.keys...)
 	columns = append(columns, "start_revision", "version_revision")
 	columns = append(columns, spec.placement...)
 	values := append(append([]any{}, args...), w.revision, version)
@@ -291,13 +297,32 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	// Production always installs the writer fence during exclusive startup.
+	// A version check also keeps this journal helper usable when building a
+	// genuine pre-v16 writer fixture without the new derived state.
+	var reviewsVersion int64
+	if err := w.scan(ctx, tx, `SELECT CAST(value AS INTEGER) FROM metadata WHERE key='schema:reviews'`, nil, &reviewsVersion); err != nil {
+		return err
+	}
+	if reviewsVersion >= ReviewSizeCompletionSchemaVersion {
+		if err := w.stageReviewSizeCompletion(ctx, tx, previousRevision, keys); err != nil {
+			return err
+		}
+	}
+	if reviewsVersion >= ReviewTopologySchemaVersion {
+		if err := w.stageReviewTopology(ctx, tx, previousRevision, keys); err != nil {
+			return err
+		}
+	}
 	// Delete all touched references before inserting replacements so valid
 	// swaps of queue positions do not collide with the old unique ordering.
-	for _, key := range keys {
-		change := w.pending[key]
-		args := append([]any{w.project}, change.keys...)
-		if _, err := w.exec(ctx, tx, "DELETE FROM "+change.spec.current+" WHERE project_id=? AND "+historyPredicate(change.spec.keys), args...); err != nil {
-			return err
+	if !w.pristineTransfer {
+		for _, key := range keys {
+			change := w.pending[key]
+			args := append([]any{w.project}, change.keys...)
+			if _, err := w.exec(ctx, tx, "DELETE FROM "+change.spec.current+" WHERE project_id=? AND "+historyPredicate(change.spec.keys), args...); err != nil {
+				return err
+			}
 		}
 	}
 	for _, key := range keys {
@@ -323,6 +348,11 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 			}
 		}
 	}
+	for _, key := range keys {
+		if err := updateActivityIndex(ctx, w.reads, w.project, w.pending[key]); err != nil {
+			return err
+		}
+	}
 	var result sql.Result
 	if previousRevision == 0 {
 		result, err = w.exec(ctx, tx, "INSERT INTO review_workspace(project_id,revision,snapshot_id) VALUES(?,?,?)", w.project, w.revision, snapshot)
@@ -335,5 +365,127 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return historyInconsistent()
 	}
+	enabled, err := activeQueueProjectionEnabled(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		if err := stageActiveQueueProjectionFromWriter(ctx, tx, w, snapshot, previousRevision); err != nil {
+			return err
+		}
+	}
 	return w.installCurrentSummaries(ctx, tx, totals)
+}
+
+// The old current references still point to the exact old membership even
+// after its interval was closed for this transaction's pending publication.
+// Read that version before removing the current references, not the newest
+// body, the new pull summary, or the channel's distinct accounting totals.
+const oldReviewSizeRun = `SELECT c.pull_number,v.outcome='completed' AND v.complete=1 AND v.attributable=1
+ FROM review_current_runs c
+ LEFT JOIN review_run_memberships m ON (m.project_id,m.id,m.start_revision,m.pull_number,m.run_order)=(c.project_id,c.id,c.start_revision,c.pull_number,c.run_order)
+ LEFT JOIN review_run_versions v ON (v.project_id,v.id,v.version_revision,v.pull_number)=(m.project_id,m.id,m.version_revision,m.pull_number)
+ WHERE c.project_id=? AND c.id=?`
+
+const newReviewSizeRun = `SELECT v.outcome='completed' AND v.complete=1 AND v.attributable=1
+ FROM review_run_memberships m
+ JOIN review_run_versions v ON (v.project_id,v.id,v.version_revision,v.pull_number)=(m.project_id,m.id,m.version_revision,m.pull_number)
+ WHERE m.project_id=? AND m.id=? AND m.start_revision=? AND m.pull_number=?`
+
+type reviewSizeChange struct {
+	delta        int64
+	ownerChanged bool
+	ownerNext    bool
+}
+
+// stageReviewSizeCompletion ages only pulls whose owner visibility or eligible
+// run set changed; one immutable count spans unrelated snapshot publications.
+func (w *historySnapshotWrite) stageReviewSizeCompletion(ctx context.Context, tx *sql.Tx, previousRevision int64, keys []string) error {
+	changes := map[int64]reviewSizeChange{}
+	addRun := func(pull, delta int64) {
+		c := changes[pull]
+		c.delta += delta
+		changes[pull] = c
+	}
+	for _, key := range keys {
+		change := w.pending[key]
+		switch change.spec.current {
+		case historyPullRecord.current:
+			pull := change.keys[0].(int64)
+			c := changes[pull]
+			c.ownerChanged, c.ownerNext = true, change.values != nil
+			changes[pull] = c
+		case historyRunRecord.current:
+			if !w.pristineTransfer {
+				var oldPull int64
+				var eligible sql.NullBool
+				err := w.scan(ctx, tx, oldReviewSizeRun, []any{w.project, change.keys[0]}, &oldPull, &eligible)
+				switch {
+				case errors.Is(err, sql.ErrNoRows):
+				case err != nil:
+					return err
+				case !eligible.Valid:
+					return historyInconsistent()
+				case eligible.Bool:
+					addRun(oldPull, -1)
+				}
+			}
+			if change.values != nil {
+				var eligible bool
+				pull := change.values[1].(int64)
+				if err := w.scan(ctx, tx, newReviewSizeRun, []any{w.project, change.keys[0], change.values[0], pull}, &eligible); err != nil {
+					return err
+				}
+				if eligible {
+					addRun(pull, 1)
+				}
+			}
+		}
+	}
+	for pull, change := range changes {
+		if !change.ownerChanged && change.delta == 0 {
+			continue
+		}
+		var visible bool
+		if !w.pristineTransfer {
+			if err := w.scan(ctx, tx, `SELECT EXISTS(SELECT 1 FROM review_current_pulls WHERE project_id=? AND number=?)`,
+				[]any{w.project, pull}, &visible); err != nil {
+				return err
+			}
+		}
+		before, err := readReviewSizeCompletion(ctx, w.historyRead(tx), w.project, pull, previousRevision)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if visible != (err == nil) || visible && before.end.Valid {
+			return historyInconsistent()
+		}
+		nextVisible := visible
+		if change.ownerChanged {
+			nextVisible = change.ownerNext
+		}
+		next := before.count + change.delta
+		if next < 0 || !nextVisible && next != 0 {
+			return historyInconsistent()
+		}
+		if visible == nextVisible && next == before.count {
+			continue
+		}
+		if visible {
+			result, err := w.exec(ctx, tx, `UPDATE review_size_completions SET end_revision=? WHERE project_id=? AND pull_number=? AND start_revision=? AND end_revision IS NULL`,
+				w.revision, w.project, pull, before.start)
+			if err != nil {
+				return err
+			}
+			if n, err := result.RowsAffected(); err != nil || n != 1 {
+				return historyInconsistent()
+			}
+		}
+		if nextVisible {
+			if _, err := w.exec(ctx, tx, `INSERT INTO review_size_completions VALUES(?,?,?,NULL,?)`, w.project, pull, w.revision, next); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

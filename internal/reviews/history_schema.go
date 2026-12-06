@@ -4,7 +4,118 @@ import "strings"
 
 // HistorySchemaSQL returns independent canonical physical definitions for
 // migration and read-only backup inspection.
-func HistorySchemaSQL() []string    { return HistorySchemaSQLV10() }
+func HistorySchemaSQL() []string {
+	out := HistorySchemaSQLV14()
+	const legacy = " metadata_json TEXT NOT NULL DEFAULT '{}' CHECK (length(CAST(metadata_json AS BLOB)) <= 512),"
+	const delivery = " delivery_selected INTEGER NOT NULL DEFAULT 1 CHECK (delivery_selected IN (0,1)),"
+	out[0] = strings.Replace(out[0], legacy+delivery, delivery+" metadata_json TEXT NOT NULL DEFAULT '{}' CHECK (length(CAST(metadata_json AS BLOB)) <= 4096),", 1)
+	return out
+}
+
+// Version fourteen stores each finding's source text once and versions its decision.
+func HistorySchemaSQLV14() []string {
+	var out []string
+	for _, statement := range HistorySchemaSQLV13() {
+		if strings.HasPrefix(statement, "CREATE TABLE review_finding_versions ") {
+			out = append(out, findingTextTableSQL, findingVersionTableSQL)
+			continue
+		}
+		out = append(out, statement)
+	}
+	return out
+}
+
+// Source text is immutable per run finding in practice, but a re-observed run
+// may legitimately carry new text. A text row is keyed by the run version that
+// first carried it, so changed text gets a new row instead of rewriting history.
+const findingTextTableSQL = `CREATE TABLE review_finding_texts (
+ project_id TEXT NOT NULL,
+ run_id TEXT NOT NULL,
+ source_finding_id TEXT NOT NULL,
+ text_revision INTEGER NOT NULL CHECK (text_revision >= 1),
+ title TEXT NOT NULL,
+ detail TEXT NOT NULL,
+ severity TEXT NOT NULL,
+ PRIMARY KEY (project_id,run_id,source_finding_id,text_revision)
+);`
+
+const findingVersionTableSQL = `CREATE TABLE review_finding_versions (
+ project_id TEXT NOT NULL,
+ run_id TEXT NOT NULL,
+ run_version_revision INTEGER NOT NULL CHECK (run_version_revision >= 1),
+ pull_number INTEGER NOT NULL CHECK (pull_number > 0 AND pull_number <= 2147483647),
+ position INTEGER NOT NULL CHECK (position >= 0),
+ source_finding_id TEXT NOT NULL,
+ text_revision INTEGER NOT NULL CHECK (text_revision >= 1 AND text_revision <= run_version_revision),
+ disposition TEXT NOT NULL,
+ decision_reason TEXT NOT NULL,
+ actor TEXT NOT NULL,
+ decided_at TEXT NOT NULL,
+ fix_sha TEXT NOT NULL,
+ proof_note TEXT NOT NULL,
+ resolved_at TEXT NOT NULL,
+ route_json TEXT NOT NULL DEFAULT 'null',
+ operational_proof_json TEXT NOT NULL DEFAULT 'null',
+ PRIMARY KEY (project_id,run_id,run_version_revision,source_finding_id),
+ UNIQUE (project_id,run_id,run_version_revision,position),
+ FOREIGN KEY (project_id,run_id,run_version_revision,pull_number) REFERENCES review_run_versions(project_id,id,version_revision,pull_number) ON UPDATE NO ACTION ON DELETE NO ACTION,
+ FOREIGN KEY (project_id,run_id,source_finding_id,text_revision) REFERENCES review_finding_texts(project_id,run_id,source_finding_id,text_revision) ON UPDATE NO ACTION ON DELETE NO ACTION
+);`
+
+// findingTextMigrationSQL splits the copied text out in one exclusive startup
+// transaction. Renaming first keeps the new table's stored DDL canonical; the
+// read view is the only dependent object. Freed pages go to the freelist, which
+// retention's incremental vacuum returns to the filesystem in bounded steps.
+func findingTextMigrationSQL() []string {
+	const assertion = "review_finding_text_migration_assert"
+	return []string{
+		"CREATE TEMP TABLE " + assertion + "(ok INTEGER NOT NULL CHECK(ok=1));",
+		"DROP VIEW review_findings;",
+		"ALTER TABLE review_finding_versions RENAME TO legacy_review_finding_versions;",
+		findingTextTableSQL,
+		findingVersionTableSQL,
+		`INSERT INTO review_finding_texts(project_id,run_id,source_finding_id,text_revision,title,detail,severity)
+ SELECT project_id,run_id,source_finding_id,min(run_version_revision),title,detail,severity FROM legacy_review_finding_versions
+ GROUP BY project_id,run_id,source_finding_id,title,detail,severity ORDER BY project_id,run_id,source_finding_id,min(run_version_revision);`,
+		`INSERT INTO review_finding_versions(project_id,run_id,run_version_revision,pull_number,position,source_finding_id,text_revision,disposition,decision_reason,actor,decided_at,fix_sha,proof_note,resolved_at,route_json,operational_proof_json)
+ SELECT f.project_id,f.run_id,f.run_version_revision,f.pull_number,f.position,f.source_finding_id,
+ (SELECT t.text_revision FROM review_finding_texts t WHERE t.project_id=f.project_id AND t.run_id=f.run_id AND t.source_finding_id=f.source_finding_id AND t.title=f.title AND t.detail=f.detail AND t.severity=f.severity),
+ f.disposition,f.decision_reason,f.actor,f.decided_at,f.fix_sha,f.proof_note,f.resolved_at,f.route_json,f.operational_proof_json
+ FROM legacy_review_finding_versions f ORDER BY f.rowid;`,
+		"INSERT INTO temp." + assertion + "(ok) SELECT (SELECT count(*) FROM legacy_review_finding_versions)=(SELECT count(*) FROM review_finding_versions);",
+		"DROP TABLE legacy_review_finding_versions;",
+		HistoryReadViewSQL()["review_findings"],
+		"INSERT INTO temp." + assertion + "(ok) SELECT NOT EXISTS(SELECT 1 FROM pragma_foreign_key_check('review_finding_versions'));",
+		"DROP TABLE temp." + assertion + ";",
+	}
+}
+
+// HistorySchemaSQLV13 preserves the copied-text definitions for old backups.
+func HistorySchemaSQLV13() []string {
+	out := HistorySchemaSQLV12()
+	for i, statement := range out {
+		if strings.HasPrefix(statement, "CREATE TABLE review_finding_versions ") {
+			out[i] = strings.Replace(statement, ",\n PRIMARY KEY", ", "+operationalProofColumn+",\n PRIMARY KEY", 1)
+		}
+	}
+	return out
+}
+
+const operationalProofColumn = "operational_proof_json TEXT NOT NULL DEFAULT 'null'"
+
+func operationalProofMigrationSQL() []string {
+	return []string{
+		"ALTER TABLE review_finding_versions ADD COLUMN " + operationalProofColumn,
+		"DROP VIEW review_findings",
+		HistoryReadViewSQLV13()["review_findings"],
+	}
+}
+
+func HistorySchemaSQLV12() []string {
+	out := HistorySchemaSQLV10()
+	out[0] = strings.Replace(out[0], " metadata_json TEXT NOT NULL DEFAULT '{}' CHECK (length(CAST(metadata_json AS BLOB)) <= 512),", " metadata_json TEXT NOT NULL DEFAULT '{}' CHECK (length(CAST(metadata_json AS BLOB)) <= 512), delivery_selected INTEGER NOT NULL DEFAULT 1 CHECK (delivery_selected IN (0,1)),", 1)
+	return out
+}
 func HistorySchemaSQLV10() []string { return append([]string(nil), historySchemaStatements...) }
 
 // historySchemaStatements defines only the physical retained-history tables.
@@ -234,3 +345,39 @@ var historySchemaStatements = func() []string {
 	}
 	return out
 }()
+
+// Add and replace only the metadata column: parent keys and the referencing
+// membership table stay in place with foreign keys enforced throughout.
+func widenPullMetadataMigrationSQL() []string {
+	return []string{
+		`DROP VIEW review_pulls`,
+		`ALTER TABLE review_pull_versions ADD COLUMN metadata_wide_json TEXT NOT NULL DEFAULT '{}' CHECK (length(CAST(metadata_wide_json AS BLOB)) <= 4096)`,
+		`UPDATE review_pull_versions SET metadata_wide_json=metadata_json`,
+		`ALTER TABLE review_pull_versions DROP COLUMN metadata_json`,
+		`ALTER TABLE review_pull_versions RENAME COLUMN metadata_wide_json TO metadata_json`,
+		HistoryReadViewSQL()["review_pulls"],
+	}
+}
+
+// ReviewSizeCompletionSchemaVersion fences older review writers that would
+// advance snapshots without updating the completion witness. No existing
+// history definition changes.
+const ReviewSizeCompletionSchemaVersion = 16
+
+// ReviewSizeCompletionSchemaSQL is the complete, additive v16 layout for
+// startup and backup inspection. Intervals deliberately do not pin snapshots:
+// a value can cross the retention floor after its original anchor is collected.
+func ReviewSizeCompletionSchemaSQL() []string {
+	return []string{
+		`CREATE TABLE review_size_completions (
+ project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ pull_number INTEGER NOT NULL CHECK(typeof(pull_number)='integer' AND pull_number BETWEEN 1 AND 2147483647),
+ start_revision INTEGER NOT NULL CHECK(typeof(start_revision)='integer' AND start_revision>=1),
+ end_revision INTEGER CHECK(end_revision IS NULL OR (typeof(end_revision)='integer' AND end_revision>start_revision)),
+ completed_count INTEGER NOT NULL CHECK(typeof(completed_count)='integer' AND completed_count>=0),
+ PRIMARY KEY(project_id,pull_number,start_revision)
+);`,
+		`CREATE UNIQUE INDEX review_size_completions_open ON review_size_completions(project_id,pull_number) WHERE end_revision IS NULL;`,
+		`CREATE INDEX review_size_completions_ended ON review_size_completions(project_id,end_revision,pull_number,start_revision) WHERE end_revision IS NOT NULL;`,
+	}
+}
