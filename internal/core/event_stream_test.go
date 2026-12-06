@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -354,6 +355,13 @@ func TestAssignmentEventsWakeActiveStreamAndReplayOnlySelectedSuffix(t *testing.
 	selected, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0, true)
 	if err != nil || len(selected.Items) != 2 || selected.Items[0].Type != "job.assigned" || selected.Items[1].Type != "job.unassigned" {
 		t.Fatal("durable assignment replay failed", selected, err)
+	}
+	var retained string
+	if err := s.DB().QueryRow("SELECT payload_json FROM events WHERE sequence=?", selected.Items[0].Sequence).Scan(&retained); err != nil ||
+		!strings.Contains(retained, "\"sender_worker_id\":\"dispatcher\"") ||
+		strings.Contains(string(selected.Items[0].Payload), "sender_worker_id") ||
+		strings.Contains(string(selected.Items[1].Payload), "sender_worker_id") {
+		t.Fatalf("legacy sender was inferred for replay or raw audit bytes were changed: %s, %v", selected.Items[0].Payload, err)
 	}
 	legacy, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0)
 	if err != nil || len(legacy.Items) != 0 || legacy.Cursor != selected.Cursor {

@@ -74,14 +74,36 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 			return Fail("resync_required", "The event replay window expired; obtain a new scoped snapshot.", 409)
 		}
 		kinds := "'message.sent','message.seen','message.acknowledged','" + inboxResyncEvent + "'"
+		var boundary AssignmentEventBoundary
+		var err error
 		if includeAssignments {
-			kinds += ",'job.assigned','job.unassigned'"
+			kinds += "," + assignmentEventKinds
+			boundary, err = ReadAssignmentEventBoundary(ctx, tx)
+			if err != nil {
+				return err
+			}
 		}
-		query := `SELECT sequence,project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE project_id=? AND sequence>? AND event_type IN (` + kinds + `) AND json_extract(payload_json,'$.recipient_worker_id')=?`
+		columns, join := assignmentEventColumns, ""
+		recipient := `json_extract(e.payload_json,'$.recipient_worker_id')=?`
+		args := []any{scope.ProjectID, after, scope.WorkerID}
+		if boundary.Installed {
+			columns += assignmentProofColumns
+			join = boundary.proofJoin()
+			// A changed stored recipient must not hide the event from the
+			// worker named by the authoritative transition.
+			// When the witness itself is missing, an assignment recipient
+			// cannot be established. Do not advance any assignment-aware
+			// cursor past that unknown event as if it were an ordinary gap.
+			recipient = "(" + recipient + " OR " + assignmentProofRecipient + "=? OR (e.event_type IN (" +
+				assignmentEventKinds + ") AND e.sequence>? AND aw.actor_principal_id IS NULL))"
+			args = append(args, scope.WorkerID, boundary.LegacyThrough)
+		}
+		query := `SELECT ` + columns + ` FROM events e` + join +
+			` WHERE e.project_id=? AND e.sequence>? AND e.event_type IN (` + kinds + `) AND ` + recipient
 		if !IncludesControllerInbox(ctx) {
-			query += ` AND json_extract(payload_json,'$.origin_kind') IS NULL`
+			query += ` AND (e.event_type IN (` + assignmentEventKinds + `) OR json_extract(e.payload_json,'$.origin_kind') IS NULL)`
 		}
-		rows, err := tx.QueryContext(ctx, query+` ORDER BY sequence LIMIT ?`, scope.ProjectID, after, scope.WorkerID, limit+1)
+		rows, err := tx.QueryContext(ctx, query+` ORDER BY e.sequence LIMIT ?`, append(args, limit+1)...)
 		if err != nil {
 			return err
 		}
@@ -89,7 +111,12 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 		for rows.Next() {
 			var event Event
 			var payload string
-			if err := rows.Scan(&event.Sequence, &event.ProjectID, &event.Type, &event.ResourceID, &event.Revision, &event.ActorID, &payload, &event.CreatedAt); err != nil {
+			var proof assignmentProof
+			targets := assignmentEventTargets(&event, &payload)
+			if boundary.Installed {
+				targets = append(targets, proof.targets()...)
+			}
+			if err := rows.Scan(targets...); err != nil {
 				return err
 			}
 			if event.Type == inboxResyncEvent {
@@ -101,7 +128,11 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 				page = EventPage{}
 				return Fail("resync_required", "Pending inbox history was imported; obtain a new scoped snapshot.", 409)
 			}
-			event.Payload, err = messageFeedPayload(event.Type, payload, IncludesControllerInbox(ctx))
+			if isAssignmentEvent(event.Type) && boundary.postCutover(event.Sequence) {
+				event.Payload, err = proof.project(event, payload)
+			} else {
+				event.Payload, err = messageFeedPayload(event.Type, payload, IncludesControllerInbox(ctx))
+			}
 			if err != nil {
 				return err
 			}
@@ -129,7 +160,7 @@ func messageFeedPayload(kind, payload string, controller ...bool) (json.RawMessa
 	}
 	if raw, present := retained["origin_kind"]; present {
 		var origin string
-		if len(controller) == 0 || !controller[0] || json.Unmarshal(raw, &origin) != nil || origin != "controller" {
+		if isAssignmentEvent(kind) || len(controller) == 0 || !controller[0] || json.Unmarshal(raw, &origin) != nil || origin != "controller" {
 			return nil, Fail("storage_unavailable", "Stored message origin is unavailable.", 500)
 		}
 	}
@@ -140,7 +171,8 @@ func messageFeedPayload(kind, payload string, controller ...bool) (json.RawMessa
 	if kind == "message.sent" || kind == "message.seen" || kind == "message.acknowledged" {
 		fields = append(fields, "conversation_id")
 	}
-	if kind == "message.sent" || kind == "job.assigned" || kind == "job.unassigned" {
+	// Legacy assignment sender metadata is an unverified audit value.
+	if kind == "message.sent" {
 		fields = append(fields, "sender_worker_id")
 	}
 	public := make(map[string]json.RawMessage, len(fields))

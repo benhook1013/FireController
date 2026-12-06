@@ -257,18 +257,32 @@ func validateRetainedMessages(ctx context.Context, q queryer) error {
 var browserInboxID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
+	boundary, err := core.ReadAssignmentEventBoundary(ctx, q)
+	if err != nil {
+		return err
+	}
+	if err := boundary.ValidatePostCutoverAssignmentEvents(ctx, q); err != nil {
+		return err
+	}
 	var hasAssignments bool
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE event_type IN ('job.assigned','job.unassigned'))`).Scan(&hasAssignments); err != nil || !hasAssignments {
 		return err
 	}
 	// Compare immutable job revisions, not today's owner. History keys
 	// perform the lookup even when a later worker now owns the job.
+	// Two legacy notices for one transfer must agree, including omission.
+	// Agreement is not proof of who acted. A self-suppressed singleton is
+	// valid, and native notices are checked against their shared witness.
 	var invalid bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS(
+	legacyThrough := int64(math.MaxInt64)
+	if boundary.Installed {
+		legacyThrough = boundary.LegacyThrough
+	}
+	err = q.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT 1 FROM events e
 		LEFT JOIN job_history cur ON cur.project_id=e.project_id AND cur.job_id=e.resource_id AND cur.revision=e.revision
 		LEFT JOIN job_history prev ON prev.project_id=e.project_id AND prev.job_id=e.resource_id AND prev.revision=e.revision-1
-		WHERE e.event_type IN ('job.assigned','job.unassigned') AND (
+		WHERE e.event_type IN ('job.assigned','job.unassigned') AND e.sequence<=?1 AND (
 			cur.revision IS NULL OR cur.actor_id IS NOT e.actor_id OR (e.revision>1 AND prev.revision IS NULL)
 			OR (e.event_type='job.assigned' AND (
 				json_extract(cur.state_json,'$.worker_id') IS NOT json_extract(e.payload_json,'$.recipient_worker_id')
@@ -281,13 +295,18 @@ func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
 		GROUP BY project_id,resource_id,revision,event_type HAVING count(*)>1
 	) OR EXISTS (
 		SELECT 1 FROM (
-			SELECT revision,event_type,lag(revision) OVER job_events AS prior_revision,
-				lag(event_type) OVER job_events AS prior_type
+			SELECT sequence,revision,event_type,lag(revision) OVER job_events AS prior_revision,
+				lag(event_type) OVER job_events AS prior_type,
+				json_extract(payload_json,'$.sender_worker_id') AS sender,
+				lag(json_extract(payload_json,'$.sender_worker_id')) OVER job_events AS prior_sender
 			FROM events WHERE event_type IN ('job.assigned','job.unassigned')
 			WINDOW job_events AS (PARTITION BY project_id,resource_id ORDER BY sequence)
 		) WHERE revision<prior_revision OR
-		    (revision=prior_revision AND event_type='job.unassigned' AND prior_type='job.assigned')
-	)`).Scan(&invalid)
+		    (revision=prior_revision AND (
+		      (event_type='job.unassigned' AND prior_type='job.assigned')
+		      OR (sequence<=?1 AND event_type='job.assigned' AND prior_type='job.unassigned' AND sender IS NOT prior_sender)
+		    ))
+	)`, legacyThrough).Scan(&invalid)
 	if err == nil && invalid {
 		err = strictjson.ErrSyntax
 	}

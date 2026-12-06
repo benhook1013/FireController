@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
+	"github.com/benhook1013/FireController/internal/jobtest"
 )
 
 func progressUpdate() client.Update {
@@ -60,7 +61,7 @@ func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *test
 			recorded := httptest.NewRecorder()
 			f.handler.ServeHTTP(recorded, r)
 			if recorded.Code != 201 {
-				t.Errorf("public update failed before response loss: %d %s", recorded.Code, recorded.Body.String())
+				t.Errorf("retained update replay failed before response loss: %d %s", recorded.Code, recorded.Body.String())
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(recorded.Code)
@@ -76,6 +77,7 @@ func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *test
 		t.Fatal(err)
 	}
 	request := client.AppendUpdateRequest{ExpectedJobRevision: 1, Body: "  exact narrative <text>\n"}
+	jobtest.SeedArchive(t, f.store, f.admin, f.project, f.sender, job.ID, jobtest.LegacyArchive{Key: "lost-progress", Body: request.Body, Revision: 1})
 	_, err = c.AppendJobUpdate(t.Context(), "lost-progress", job.ID, request)
 	var unknown *client.Error
 	if !errors.As(err, &unknown) || !unknown.OutcomeUnknown {
@@ -115,7 +117,7 @@ func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *test
 		t.Fatal("original append changed after job edit", replay, err)
 	}
 	_, err = c.AppendJobUpdate(t.Context(), "stale-update", job.ID, request)
-	checkError(t, err, "revision_conflict")
+	checkError(t, err, "job_append_retired")
 	set.ExpectedJobRevision = 2
 	set.Items = []client.ChecklistItem{items[1], items[0]}
 	second, err := c.ReplaceJobChecklist(t.Context(), "reorder-plan", job.ID, set)
@@ -140,7 +142,7 @@ func TestJobProgressClientPublicAPIReplayHistoryAndLostCommittedResponse(t *test
 		t.Fatal("progress changed brief history/provider/read effects", jobHistory, err)
 	}
 	var receipts int
-	// One exact-key append retains one public update and one replay receipt.
+	// Refusal and exact replay leave the one retained receipt intact.
 	if err = f.store.DB().QueryRow(`SELECT count(*) FROM receipts WHERE key='lost-progress'`).Scan(&receipts); err != nil || receipts != 1 {
 		t.Fatal(receipts, err)
 	}

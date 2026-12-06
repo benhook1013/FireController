@@ -15,7 +15,7 @@ import (
 	"github.com/benhook1013/FireController/internal/client"
 )
 
-func TestJobContextCommandSingleCombinedReadAndPreviewDisclosure(t *testing.T) {
+func TestJobReadCommandSingleExactReadAndPreviewDisclosure(t *testing.T) {
 	f := setupServiceFixture(t)
 	project := f.project(t, "context-cli")
 	caller := f.worker(t, project, "Caller")
@@ -24,19 +24,19 @@ func TestJobContextCommandSingleCombinedReadAndPreviewDisclosure(t *testing.T) {
 	var requests atomic.Int64
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		if r.Method == "GET" && r.URL.Path != "/api/v1/instance" && (!strings.HasSuffix(r.URL.Path, "/context") || r.Header.Get("X-FC-Worker") != caller) {
+		if r.Method == "GET" && r.URL.Path != "/api/v1/instance" && (r.URL.Path != "/api/v1/projects/"+project+"/jobs/"+job && !strings.HasSuffix(r.URL.Path, "/context") || r.Header.Get("X-FC-Worker") != caller) {
 			t.Error("context fanned out/binding changed", r.URL)
 		}
 		f.handler.ServeHTTP(w, r)
 	}))
 	defer service.Close()
 	path := mutationProfiles(t, f, service.URL, map[string][2]string{"caller": {project, caller}})
-	code, out, diagnostic := mutationInvoke(t, path, "caller", "jobs", "context", job)
-	var got client.JobContextResult
-	if code != cli.ExitSuccess || diagnostic != "" || json.Unmarshal([]byte(out), &got) != nil || !got.Complete || got.Checkpoint != nil || got.Job.ID != job || got.Job.WorkerID != other || got.WorkerID != caller || requests.Load() != 2 {
+	code, out, diagnostic := mutationInvoke(t, path, "caller", "jobs", "read", job)
+	var got client.Job
+	if code != cli.ExitSuccess || diagnostic != "" || json.Unmarshal([]byte(out), &got) != nil || got.Progress == nil || got.Checklist == nil || got.Notes == nil || got.ID != job || got.WorkerID != other || requests.Load() != 2 {
 		t.Fatal("combined command", code, diagnostic, got, requests.Load())
 	}
-	if code, _, diag := mutationInvoke(t, path, "caller", "notes", "add", "--body", "Short preview", "--key", "context-note"); code != cli.ExitSuccess {
+	if code, _, diag := mutationInvoke(t, path, "caller", "notes", "add", "--job", job, "--body", "Short preview", "--key", "context-note"); code != cli.ExitSuccess {
 		t.Fatal(diag)
 	}
 	var before int
@@ -44,8 +44,13 @@ func TestJobContextCommandSingleCombinedReadAndPreviewDisclosure(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := requests.Load()
-	code, out, diagnostic = mutationInvoke(t, path, "caller", "jobs", "context", job, "--limit", "2")
-	if code != cli.ExitSuccess || diagnostic != "" || json.Unmarshal([]byte(out), &got) != nil || got.Complete || len(got.Omitted) != 1 || got.Omitted[0] != "note_bodies" || got.Notes.Items[0].BodyTruncated || got.Notes.Items[0].BodyPreview != "Short preview" || requests.Load() != start+2 {
+	code, out, diagnostic = mutationInvoke(t, path, "caller", "jobs", "context", job)
+	if code != cli.ExitService || out != "" || !strings.Contains(diagnostic, "not_found") {
+		t.Fatal("native combined route still exposed", code, out, diagnostic)
+	}
+	start = requests.Load()
+	code, out, diagnostic = mutationInvoke(t, path, "caller", "jobs", "read", job)
+	if code != cli.ExitSuccess || diagnostic != "" || json.Unmarshal([]byte(out), &got) != nil || got.Notes == nil || len(got.Notes.Items) != 1 || got.Notes.Items[0].JobID != job || got.Notes.Items[0].BodyTruncated || got.Notes.Items[0].BodyPreview != "Short preview" || requests.Load() != start+2 {
 		t.Fatal("short preview implied full content/fanout", code, diagnostic, got)
 	}
 	var after int

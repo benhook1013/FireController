@@ -7,11 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/core"
 )
 
@@ -24,34 +30,58 @@ var validStatuses = map[string]bool{
 	"active": true, "parked": true, "blocked": true, "completed": true,
 }
 
+type registration struct {
+	publicProjection func(context.Context, *sql.Tx, string, string) error
+}
+
+type Option func(*registration)
+
+// WithPublicProjection supplies the optional publication owner's transactional
+// refresh. Only assignment/status changes can affect approved job cards.
+func WithPublicProjection(refresh func(context.Context, *sql.Tx, string, string) error) Option {
+	return func(r *registration) { r.publicProjection = refresh }
+}
+
 // Register mounts the basic jobs API on the shared project API mux.
-func Register(mux *http.ServeMux, store *core.Store) {
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/notes", createNote(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/notes", listNotes(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/notes/{note_id}", getNote(store))
-	mux.HandleFunc("PATCH /api/v1/projects/{project_id}/notes/{note_id}", patchNote(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/notes/{note_id}/history", noteHistory(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/notes/{note_id}/history/{revision}", getNoteRevision(store))
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/jobs", createJob(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/jobs", listJobs(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}", getJob(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/context", getJobContext(store))
-	mux.HandleFunc("PATCH /api/v1/projects/{project_id}/jobs/{job_id}", editJob(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/history", jobHistory(store))
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/jobs/{job_id}/updates", appendUpdate(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/updates", updateHistory(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/checklist", getChecklist(store))
-	mux.HandleFunc("PUT /api/v1/projects/{project_id}/jobs/{job_id}/checklist", replaceChecklist(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/checklist/history", checklistHistory(store))
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/jobs/{job_id}/checkpoints", appendCheckpoint(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/checkpoints/latest", latestCheckpoint(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/checkpoints", checkpointHistory(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/primary-job", getPrimaryJob(store))
-	mux.HandleFunc("PUT /api/v1/projects/{project_id}/workers/{worker_id}/primary-job", replacePrimaryJob(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/primary-job/history", primaryJobHistory(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/pause", getWorkerPause(store))
-	mux.HandleFunc("PUT /api/v1/projects/{project_id}/workers/{worker_id}/pause", replaceWorkerPause(store))
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/pause/history", workerPauseHistory(store))
+func Register(mux apiroutes.Registrar, store *core.Store, options ...Option) {
+	var config registration
+	for _, option := range options {
+		option(&config)
+	}
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/notes", createNote(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/notes", listNotes(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/notes/{note_id}", getNote(store))
+	apiroutes.Client(mux).HandleFunc("PATCH /api/v1/projects/{project_id}/notes/{note_id}", patchNote(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/notes/{note_id}/history", noteHistory(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/notes/{note_id}/history/{revision}", getNoteRevision(store))
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/jobs", createJob(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs", listJobs(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/delivery", delivery(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}", getJob(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/status", getJobStatus(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/summary", getSummary(store))
+	apiroutes.Client(mux).HandleFunc("PUT /api/v1/projects/{project_id}/jobs/{job_id}/summary", replaceSummary(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/summary/history", summaryHistory(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/summary/history/{revision}", getSummaryRevision(store))
+	apiroutes.Client(mux).HandleFunc("PATCH /api/v1/projects/{project_id}/jobs/{job_id}", editJob(store, config.publicProjection))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/history", jobHistory(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/history/{revision}", getJobRevision(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/progress/history", currentProgressHistory(store))
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/jobs/{job_id}/updates", replayLegacyAppend(store, false))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/updates", updateHistory(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/checklist", getChecklist(store))
+	apiroutes.Client(mux).HandleFunc("PUT /api/v1/projects/{project_id}/jobs/{job_id}/checklist", replaceChecklist(store))
+	apiroutes.Client(mux).HandleFunc("PATCH /api/v1/projects/{project_id}/jobs/{job_id}/checklist/items/{item_id}", updateChecklistItem(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/checklist/history", checklistHistory(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/checkpoints/latest", latestCheckpoint(store))
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/jobs/{job_id}/checkpoints", replayLegacyAppend(store, true))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/jobs/{job_id}/checkpoints", checkpointHistory(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/primary-job", getPrimaryJob(store))
+	apiroutes.Client(mux).HandleFunc("PUT /api/v1/projects/{project_id}/workers/{worker_id}/primary-job", replacePrimaryJob(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/primary-job/history", primaryJobHistory(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/pause", getWorkerPause(store))
+	apiroutes.Client(mux).HandleFunc("PUT /api/v1/projects/{project_id}/workers/{worker_id}/pause", replaceWorkerPause(store))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/pause/history", workerPauseHistory(store))
 }
 
 type job struct {
@@ -67,11 +97,15 @@ type job struct {
 }
 
 type compactJob struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	WorkerID string `json:"worker_id"`
-	Status   string `json:"status"`
-	Revision int64  `json:"revision"`
+	ID                string `json:"id"`
+	Title             string `json:"title"`
+	WorkerID          string `json:"worker_id"`
+	Status            string `json:"status"`
+	Revision          int64  `json:"revision"`
+	ProgressSummary   string `json:"progress_summary"`
+	Blocker           string `json:"blocker"`
+	ProgressTruncated bool   `json:"progress_truncated"`
+	BlockerTruncated  bool   `json:"blocker_truncated"`
 }
 
 type createRequest struct {
@@ -82,11 +116,13 @@ type createRequest struct {
 }
 
 type editRequest struct {
-	ExpectedRevision int64   `json:"expected_revision"`
-	Title            *string `json:"title"`
-	Brief            *string `json:"brief"`
-	WorkerID         *string `json:"worker_id"`
-	Status           *string `json:"status"`
+	ExpectedRevision int64          `json:"expected_revision"`
+	Progress         *progressPatch `json:"progress,omitempty"`
+	Title            *string        `json:"title"`
+	Brief            *string        `json:"brief"`
+	WorkerID         *string        `json:"worker_id"`
+	Status           *string        `json:"status"`
+	BlockedBy        *[]string      `json:"blocked_by,omitempty"`
 }
 
 type receipt struct {
@@ -162,6 +198,9 @@ func createJob(store *core.Store) http.HandlerFunc {
 				created.Brief, created.WorkerID, created.Status, now, now); err != nil {
 				return nil, err
 			}
+			if err := seedEmptyProgress(ctx, tx, created); err != nil {
+				return nil, err
+			}
 			if err := appendHistory(ctx, tx, scope, created); err != nil {
 				return nil, err
 			}
@@ -182,6 +221,13 @@ func createJob(store *core.Store) http.HandlerFunc {
 	}
 }
 
+func jobsListSource(workerID, status string) string {
+	if workerID != "" && status != "" {
+		return "jobs INDEXED BY " + workerStatusIndexName
+	}
+	return "jobs"
+}
+
 func listJobs(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scope, err := store.Scope(r, "read")
@@ -200,7 +246,7 @@ func listJobs(store *core.Store) http.HandlerFunc {
 		}
 		workerID := strings.TrimSpace(r.URL.Query().Get("worker_id"))
 		status := r.URL.Query().Get("status")
-		if status != "" && !validStatuses[status] {
+		if status != "" && status != "open" && !validStatuses[status] {
 			core.WriteError(w, core.Fail("invalid_status", "status is not supported", http.StatusBadRequest))
 			return
 		}
@@ -210,23 +256,69 @@ func listJobs(store *core.Store) http.HandlerFunc {
 			return
 		}
 		filterKey := string(filter)
+		if status == "open" {
+			filterKey = "jobs-open-v1:" + filterKey
+		}
 		after, err := store.ParseCursor(scope, filterKey, r.URL.Query().Get("cursor"))
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
-		query := `SELECT id,title,COALESCE(worker_id,''),status,revision FROM jobs WHERE project_id=? AND id>?`
-		args := []any{scope.ProjectID, after}
-		if workerID != "" {
-			query += ` AND worker_id=?`
-			args = append(args, workerID)
+		query := ""
+		var args []any
+		if status == "open" {
+			afterStatus, afterID := "", ""
+			if after != "" {
+				var position []string
+				if json.Unmarshal([]byte(after), &position) != nil || len(position) != 2 || !validStatuses[position[0]] || position[0] == "completed" || position[1] == "" || len(position[1]) > 128 || !utf8.ValidString(position[1]) || strings.TrimSpace(position[1]) != position[1] || strings.IndexFunc(position[1], unicode.IsControl) >= 0 {
+					core.WriteError(w, core.Fail("invalid_cursor", "Use a valid cursor from this open job list.", http.StatusBadRequest))
+					return
+				}
+				afterStatus, afterID = position[0], position[1]
+			}
+			var branches []string
+			for _, selectedStatus := range []string{"active", "blocked", "parked"} {
+				if selectedStatus < afterStatus {
+					continue
+				}
+				branch := `SELECT id,title,COALESCE(worker_id,'') AS worker_id,status,revision,project_id FROM ` + jobsListSource(workerID, selectedStatus) + ` WHERE project_id=? AND status=?`
+				args = append(args, scope.ProjectID, selectedStatus)
+				if selectedStatus == afterStatus {
+					branch += ` AND id>?`
+					args = append(args, afterID)
+				}
+				if workerID != "" {
+					branch += ` AND worker_id=?`
+					args = append(args, workerID)
+				}
+				branch += ` ORDER BY id LIMIT ?`
+				args = append(args, limit+1)
+				branches = append(branches, `SELECT * FROM (`+branch+`)`)
+			}
+			// Bound each indexed status seek before merging, including when a
+			// page crosses statuses. Completed jobs never enter the candidates.
+			query = `SELECT * FROM (` + strings.Join(branches, ` UNION ALL `) + `) ORDER BY status,id LIMIT ?`
+			args = append(args, limit+1)
+		} else {
+			query = `SELECT id,title,COALESCE(worker_id,'') AS worker_id,status,revision,project_id FROM ` + jobsListSource(workerID, status) + ` WHERE project_id=? AND id>?`
+			args = []any{scope.ProjectID, after}
+			if workerID != "" {
+				query += ` AND worker_id=?`
+				args = append(args, workerID)
+			}
+			if status != "" {
+				query += ` AND status=?`
+				args = append(args, status)
+			}
+			query += ` ORDER BY id LIMIT ?`
+			args = append(args, limit+1)
 		}
-		if status != "" {
-			query += ` AND status=?`
-			args = append(args, status)
+		query = `WITH selected AS (` + query + `) SELECT s.id,s.title,s.worker_id,s.status,s.revision,CASE WHEN typeof(p.summary)='text' AND length(CAST(p.summary AS BLOB))<=8192 THEN p.summary END,CASE WHEN typeof(p.blocker)='text' AND length(CAST(p.blocker AS BLOB))<=4096 THEN p.blocker END,p.job_revision FROM selected s LEFT JOIN job_progress p ON p.project_id=s.project_id AND p.job_id=s.id`
+		if status == "open" {
+			query += ` ORDER BY s.status,s.id`
+		} else {
+			query += ` ORDER BY s.id`
 		}
-		query += ` ORDER BY id LIMIT ?`
-		args = append(args, limit+1)
 		rows, err := store.DB().QueryContext(r.Context(), query, args...)
 		if err != nil {
 			core.WriteError(w, err)
@@ -234,10 +326,12 @@ func listJobs(store *core.Store) http.HandlerFunc {
 		}
 		defer rows.Close()
 		result := page{Items: make([]compactJob, 0, limit)}
-		lastID := ""
+		lastID, lastStatus := "", ""
 		for rows.Next() {
 			var item compactJob
-			if err := rows.Scan(&item.ID, &item.Title, &item.WorkerID, &item.Status, &item.Revision); err != nil {
+			var summary, blocker sql.NullString
+			var progressRevision sql.NullInt64
+			if err := rows.Scan(&item.ID, &item.Title, &item.WorkerID, &item.Status, &item.Revision, &summary, &blocker, &progressRevision); err != nil {
 				core.WriteError(w, err)
 				return
 			}
@@ -245,7 +339,13 @@ func listJobs(store *core.Store) http.HandlerFunc {
 				result.HasMore = true
 				break
 			}
-			lastID = item.ID
+			if !summary.Valid || !blocker.Valid || !progressRevision.Valid || progressRevision.Int64 < 1 || progressRevision.Int64 > item.Revision || !validCheckpointText(summary.String, 8<<10, false) || !validCheckpointText(blocker.String, 4<<10, false) {
+				core.WriteError(w, progressUnavailable())
+				return
+			}
+			item.ProgressSummary, item.ProgressTruncated = deliveryPreview(summary.String)
+			item.Blocker, item.BlockerTruncated = deliveryPreview(blocker.String)
+			lastID, lastStatus = item.ID, item.Status
 			result.Items = append(result.Items, item)
 		}
 		if err := rows.Err(); err != nil {
@@ -253,7 +353,12 @@ func listJobs(store *core.Store) http.HandlerFunc {
 			return
 		}
 		if result.HasMore && lastID != "" {
-			result.Cursor = store.Cursor(scope, filterKey, lastID)
+			after := lastID
+			if status == "open" {
+				position, _ := json.Marshal([]string{lastStatus, lastID})
+				after = string(position)
+			}
+			result.Cursor = store.Cursor(scope, filterKey, after)
 		}
 		core.WriteJSON(w, http.StatusOK, result)
 	}
@@ -270,16 +375,21 @@ func getJob(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		item, err := readJob(r.Context(), store.DB(), scope.ProjectID, r.PathValue("job_id"))
+		var item currentJob
+		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			item, err = readCurrentJob(ctx, tx, store, scope, r.PathValue("job_id"))
+			return err
+		})
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
-		core.WriteJSON(w, http.StatusOK, item)
+		writeProgressJSON(w, item, maxJobContext)
 	}
 }
 
-func editJob(store *core.Store) http.HandlerFunc {
+func editJob(store *core.Store, projection func(context.Context, *sql.Tx, string, string) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scope, err := store.Scope(r, "write")
 		if err != nil {
@@ -291,7 +401,7 @@ func editJob(store *core.Store) http.HandlerFunc {
 			return
 		}
 		var req editRequest
-		if err := core.ReadJSON(w, r, &req); err != nil {
+		if err := core.ReadJSONLimit(w, r, &req, 384<<10); err != nil {
 			core.WriteError(w, err)
 			return
 		}
@@ -316,6 +426,14 @@ func editJob(store *core.Store) http.HandlerFunc {
 			if current.Revision != req.ExpectedRevision {
 				return nil, revisionConflict(current.Revision)
 			}
+			previousProgress, _, err := readProgress(ctx, tx, scope.ProjectID, jobID, current.Revision)
+			if err != nil {
+				return nil, err
+			}
+			nextProgress := applyProgressPatch(previousProgress, req.Progress)
+			if !validProgress(nextProgress) {
+				return nil, core.Fail("validation_failed", "Progress exceeds its content limits.", 400)
+			}
 			next := current
 			if req.Title != nil {
 				next.Title = *req.Title
@@ -329,6 +447,33 @@ func editJob(store *core.Store) http.HandlerFunc {
 			if req.Status != nil {
 				next.Status = *req.Status
 			}
+			blockersChanged := false
+			var blockers []string
+			if req.BlockedBy != nil {
+				if blockers, err = normalizeBlockers(ctx, tx, scope.ProjectID, jobID, *req.BlockedBy); err != nil {
+					return nil, err
+				}
+				existing, err := readBlockers(ctx, tx, scope.ProjectID, jobID)
+				if err != nil {
+					return nil, err
+				}
+				blockersChanged = !slices.Equal(existing, blockers)
+				if blockersChanged {
+					if err := replaceBlockers(ctx, tx, scope.ProjectID, jobID, blockers); err != nil {
+						return nil, err
+					}
+				}
+			}
+			// An active job with an open blocker is shown as blocked.
+			if next.Status == "active" {
+				open, err := openBlockers(ctx, tx, scope.ProjectID, jobID)
+				if err != nil {
+					return nil, err
+				}
+				if open > 0 {
+					next.Status = "blocked"
+				}
+			}
 			if next.WorkerID != "" {
 				checkWorker := core.CheckWorker
 				if next.WorkerID != current.WorkerID || next.Status != "completed" {
@@ -337,6 +482,12 @@ func editJob(store *core.Store) http.HandlerFunc {
 				if err := checkWorker(ctx, tx, scope.ProjectID, next.WorkerID); err != nil {
 					return nil, err
 				}
+			}
+			if next == current && !blockersChanged && reflect.DeepEqual(previousProgress, nextProgress) {
+				return receipt{ID: current.ID, Revision: current.Revision, Outcome: "unchanged"}, nil
+			}
+			if current.Revision == math.MaxInt64 {
+				return nil, revisionConflict(current.Revision)
 			}
 			if err := clearReassignedPrimary(ctx, tx, scope, current, next); err != nil {
 				return nil, err
@@ -360,6 +511,11 @@ func editJob(store *core.Store) http.HandlerFunc {
 				}
 				return nil, revisionConflict(latest.Revision)
 			}
+			if !reflect.DeepEqual(previousProgress, nextProgress) {
+				if err := storeProgress(ctx, tx, next, nextProgress, core.NewID("job_progress"), scope.PrincipalID, scope.WorkerID, next.UpdatedAt); err != nil {
+					return nil, err
+				}
+			}
 			if err := appendHistory(ctx, tx, scope, next); err != nil {
 				return nil, err
 			}
@@ -369,6 +525,16 @@ func editJob(store *core.Store) http.HandlerFunc {
 			}
 			if err := appendAssignmentEvents(ctx, tx, scope, current.WorkerID, next); err != nil {
 				return nil, err
+			}
+			if current.Status != "completed" && next.Status == "completed" {
+				if err := releaseDependents(ctx, tx, scope, next.ID, projection); err != nil {
+					return nil, err
+				}
+			}
+			if (current.WorkerID != next.WorkerID || current.Status != next.Status) && projection != nil {
+				if err := projection(ctx, tx, scope.ProjectID, jobID); err != nil {
+					return nil, err
+				}
 			}
 			return receipt{ID: next.ID, Revision: next.Revision, Outcome: "updated"}, nil
 		})
@@ -415,8 +581,9 @@ func jobHistory(store *core.Store) http.HandlerFunc {
 				return
 			}
 		}
-		query := `SELECT revision,actor_id,state_json,created_at FROM job_history WHERE project_id=? AND job_id=? AND revision>? ORDER BY revision LIMIT ?`
-		rows, err := store.DB().QueryContext(r.Context(), query, scope.ProjectID, jobID, afterRevision, limit+1)
+		// Refuse damaged oversized stored text without materializing it in Go.
+		query := `SELECT revision,actor_id,CASE WHEN typeof(state_json)='text' AND length(CAST(state_json AS BLOB))<=? THEN state_json END,created_at FROM job_history WHERE project_id=? AND job_id=? AND revision>? ORDER BY revision LIMIT ?`
+		rows, err := store.DB().QueryContext(r.Context(), query, maxJobContext, scope.ProjectID, jobID, afterRevision, limit+1)
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -424,18 +591,45 @@ func jobHistory(store *core.Store) http.HandlerFunc {
 		defer rows.Close()
 		result := historyPage{Items: make([]historyEntry, 0, limit)}
 		var last int64
+		encodedItems := 0
 		for rows.Next() {
 			var item historyEntry
-			var state string
+			var state sql.NullString
 			if err := rows.Scan(&item.Revision, &item.ActorID, &state, &item.CreatedAt); err != nil {
 				core.WriteError(w, err)
 				return
 			}
-			item.State = json.RawMessage(state)
 			if len(result.Items) == limit {
 				result.HasMore = true
 				break
 			}
+			item.State = json.RawMessage(state.String)
+			if !state.Valid || !validStoredJobHistory(item, scope.ProjectID, jobID) {
+				core.WriteError(w, jobHistoryUnavailable())
+				return
+			}
+			encoded, err := json.Marshal(item)
+			if err != nil {
+				core.WriteError(w, jobHistoryUnavailable())
+				return
+			}
+			// Reserve the exact continuation envelope for this candidate page.
+			// The final page can only be smaller, as it omits the cursor.
+			envelope, err := json.Marshal(historyPage{Items: []historyEntry{}, HasMore: true, Cursor: store.Cursor(scope, filter, fmt.Sprint(item.Revision))})
+			if err != nil {
+				core.WriteError(w, jobHistoryUnavailable())
+				return
+			}
+			separators := len(result.Items)
+			if len(envelope)+encodedItems+len(encoded)+separators+1 > maxProgressHistory {
+				if len(result.Items) == 0 {
+					core.WriteError(w, jobHistoryUnavailable())
+					return
+				}
+				result.HasMore = true
+				break
+			}
+			encodedItems += len(encoded)
 			last = item.Revision
 			result.Items = append(result.Items, item)
 		}
@@ -446,7 +640,7 @@ func jobHistory(store *core.Store) http.HandlerFunc {
 		if result.HasMore && last > 0 {
 			result.Cursor = store.Cursor(scope, filter, fmt.Sprint(last))
 		}
-		core.WriteJSON(w, http.StatusOK, result)
+		writeProgressJSON(w, result, maxProgressHistory)
 	}
 }
 
@@ -469,7 +663,14 @@ func readJob(ctx context.Context, db queryer, projectID, id string) (job, error)
 }
 
 func appendHistory(ctx context.Context, tx *sql.Tx, scope core.Scope, item job) error {
-	state, err := json.Marshal(item)
+	p, _, err := readProgress(ctx, tx, item.ProjectID, item.ID, item.Revision)
+	if err != nil {
+		return err
+	}
+	state, err := json.Marshal(struct {
+		job
+		Progress progress `json:"progress"`
+	}{item, p})
 	if err != nil {
 		return core.Fail("internal_error", "could not record job history", http.StatusInternalServerError)
 	}
@@ -498,7 +699,7 @@ func validateEdit(req editRequest) error {
 	if req.ExpectedRevision < 1 {
 		return core.Fail("invalid_revision", "expected_revision must be at least 1", http.StatusBadRequest)
 	}
-	if req.Title == nil && req.Brief == nil && req.WorkerID == nil && req.Status == nil {
+	if req.Title == nil && req.Brief == nil && req.WorkerID == nil && req.Status == nil && req.Progress == nil && req.BlockedBy == nil {
 		return core.Fail("empty_edit", "at least one editable field is required", http.StatusBadRequest)
 	}
 	if req.Title != nil && (*req.Title == "" || len(*req.Title) > maxTitle) {
@@ -534,24 +735,3 @@ func normalizeEdit(req *editRequest) {
 }
 
 func timestamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }
-
-// Assignment attention is committed with ownership, without manufacturing an
-// inbox message or notifying the worker who just performed the change.
-func appendAssignmentEvents(ctx context.Context, tx *sql.Tx, scope core.Scope, previousWorker string, next job) error {
-	if previousWorker == next.WorkerID {
-		return nil
-	}
-	for _, change := range []struct{ kind, worker string }{{"job.unassigned", previousWorker}, {"job.assigned", next.WorkerID}} {
-		if change.worker == "" || change.worker == scope.WorkerID {
-			continue
-		}
-		payload := struct {
-			RecipientWorkerID string `json:"recipient_worker_id"`
-			SenderWorkerID    string `json:"sender_worker_id,omitempty"`
-		}{change.worker, scope.WorkerID}
-		if err := core.AppendEvent(ctx, tx, scope, change.kind, next.ID, next.Revision, payload); err != nil {
-			return err
-		}
-	}
-	return nil
-}

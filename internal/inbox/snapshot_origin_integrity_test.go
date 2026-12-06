@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"reflect"
@@ -813,6 +814,14 @@ func TestInboxSnapshotBoundsReceiptRevisionsAndAssignmentPayloads(t *testing.T) 
 	var job struct{ ID string }
 	decode(t, f.request(http.MethodPost, f.path(f.a, "jobs"), f.admin, "", "assignment-history-fixture", map[string]any{"title": "Fixture", "worker_id": f.recipient}), http.StatusCreated, &job)
 	decode(t, f.request(http.MethodPatch, f.path(f.a, "jobs/"+job.ID), f.admin, "", "assignment-history-transfer", map[string]any{"expected_revision": 1, "worker_id": f.sender}), http.StatusOK, nil)
+	// This test exercises the preserved legacy history and ordering checks.
+	// An installed writer fence would correctly prevent its legacy duplicate
+	// insert before snapshot inspection could see it.
+	if _, err := db.Exec(`DROP TRIGGER job_assignment_provenance_event;
+ DROP TABLE job_assignment_provenance; DROP TABLE job_assignment_cutover;
+ DELETE FROM metadata WHERE key='schema:job_assignment_provenance'`); err != nil {
+		t.Fatal(err)
+	}
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
 		t.Fatal("valid first assignment still applies after the transfer:", err)
 	}
@@ -1323,4 +1332,209 @@ func TestInboxSnapshotRequiresReadableRecipientWithoutEvents(t *testing.T) {
 			decode(t, f.request(http.MethodGet, f.path(f.a, "messages/"+id+"/delivery"), f.readonly, "", "", nil), want, nil)
 		})
 	}
+}
+
+func TestInboxSnapshotRequiresPostCutoverAssignmentWitness(t *testing.T) {
+	f := setup(t)
+	db := f.store.DB()
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	jobs.Register(f.mux, f.store)
+	replay := func(worker string) (core.Scope, string) {
+		t.Helper()
+		r := httptest.NewRequest("GET", f.path(f.a, "message-events"), nil)
+		r.SetPathValue("project_id", f.a)
+		r.Header.Set("Authorization", "Bearer "+f.clientA)
+		r.Header.Set("X-FC-Instance", f.store.InstanceID())
+		r.Header.Set("X-FC-Worker", worker)
+		scope, err := f.store.Scope(r, "read")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cursor string
+		if err := f.store.Read(t.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			cursor, err = f.store.MessageEventCursor(ctx, tx, scope)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return scope, cursor
+	}
+	initialRecipient, initialCursor := replay(f.recipient)
+	transferredRecipient, transferredCursor := replay(f.sender)
+	var job struct{ ID string }
+	decode(t, f.request(http.MethodPost, f.path(f.a, "jobs"), f.clientA, f.sender, "provenance-create",
+		map[string]any{"title": "Fixture", "worker_id": f.recipient}), http.StatusCreated, &job)
+	path := f.path(f.a, "jobs/"+job.ID)
+	decode(t, f.request(http.MethodPatch, path, f.admin, "", "provenance-edit",
+		map[string]any{"title": "Edited", "expected_revision": 1}), http.StatusOK, nil)
+	decode(t, f.request(http.MethodPatch, path, f.admin, "", "provenance-transfer",
+		map[string]any{"worker_id": f.sender, "expected_revision": 2}), http.StatusOK, nil)
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("canonical native post-cutover events did not validate:", err)
+	}
+	initial, err := f.store.MessageEvents(t.Context(), initialRecipient, initialCursor, 10, 0, true)
+	if err != nil || len(initial.Items) != 2 || !strings.Contains(string(initial.Items[0].Payload), `"sender_worker_id":"`+f.sender+`"`) {
+		t.Fatalf("bound sender was not projected from the witness: %+v, %v", initial, err)
+	}
+	transferred, err := f.store.MessageEvents(t.Context(), transferredRecipient, transferredCursor, 10, 0, true)
+	if err != nil || len(transferred.Items) != 1 || strings.Contains(string(transferred.Items[0].Payload), "sender_worker_id") {
+		t.Fatalf("known unbound transition invented a sender: %+v, %v", transferred, err)
+	}
+	// Test read-only inspection of already-retained synthetic storage. The
+	// event shape and IDs still parse, but an unbound actor cannot acquire
+	// a sender when the authoritative record says there was no worker.
+	var seq int64
+	var raw string
+	if err := db.QueryRow(`SELECT sequence,payload_json FROM events WHERE project_id=? AND resource_id=? AND revision=3 AND event_type='job.assigned'`,
+		f.a, job.ID).Scan(&seq, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE events SET payload_json=json_set(payload_json,'$.sender_worker_id',?) WHERE sequence=?`, f.recipient, seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("stored payload attempted to supply the absent authenticated sender")
+	}
+	if _, err := f.store.MessageEvents(t.Context(), transferredRecipient, transferredCursor, 10, 0, true); err == nil {
+		t.Fatal("replay trusted a sender contradicted by the witness")
+	}
+	// A stale recipient also cannot hide the corrupted event from the
+	// worker identified by the available witness.
+	if _, err := db.Exec(`UPDATE events SET payload_json=json_set(?,'$.recipient_worker_id',?) WHERE sequence=?`, raw, f.recipient, seq); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.MessageEvents(t.Context(), transferredRecipient, transferredCursor, 10, 0, true); err == nil {
+		t.Fatal("stored recipient hid the witnessed event from its actual recipient")
+	}
+	if _, err := db.Exec(`UPDATE events SET payload_json=? WHERE sequence=?`, raw, seq); err != nil {
+		t.Fatal(err)
+	}
+	var prior string
+	if err := db.QueryRow(`SELECT state_json FROM job_history WHERE project_id=? AND job_id=? AND revision=2`, f.a, job.ID).Scan(&prior); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE job_history SET state_json=json_set(state_json,'$.worker_id',?) WHERE project_id=? AND job_id=? AND revision=2`,
+		f.sender, f.a, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("surviving adjacent history contradicted the witnessed transition")
+	}
+	if _, err := f.store.MessageEvents(t.Context(), transferredRecipient, transferredCursor, 10, 0, true); err == nil {
+		t.Fatal("replay ignored present contradictory job history")
+	}
+	if _, err := db.Exec(`UPDATE job_history SET state_json=? WHERE project_id=? AND job_id=? AND revision=2`, prior, f.a, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM metadata WHERE key='schema:job_assignment_provenance'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("partially installed provenance was treated as legacy")
+	}
+	if _, err := db.Exec(`INSERT INTO metadata VALUES('schema:job_assignment_provenance','1')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM job_history WHERE project_id=? AND job_id=? AND revision=2`, f.a, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
+		t.Fatal("independent transition proof with its surviving exact history was refused:", err)
+	}
+	if _, err := db.Exec(`DELETE FROM job_assignment_provenance WHERE project_id=? AND job_id=? AND revision=3`, f.a, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("post-cutover assignment without witness reused old payload")
+	}
+	if _, err := f.store.MessageEvents(t.Context(), transferredRecipient, transferredCursor, 10, 0, true); err == nil {
+		t.Fatal("post-cutover replay without witness reused old payload")
+	}
+	if _, err := db.Exec(`UPDATE events SET payload_json=json_set(?,'$.recipient_worker_id',?) WHERE sequence=?`, raw, f.recipient, seq); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.MessageEvents(t.Context(), transferredRecipient, transferredCursor, 10, 0, true); err == nil {
+		t.Fatal("assignment-aware replay crossed an unexplained post-cutover gap")
+	}
+	if _, err := f.store.MessageEvents(t.Context(), transferredRecipient, transferredCursor, 10, 0, false); err != nil {
+		t.Fatal("ordinary message-only replay was affected by assignment proof:", err)
+	}
+	if _, err := db.Exec(`UPDATE events SET payload_json=? WHERE sequence=?`, raw, seq); err != nil {
+		t.Fatal(err)
+	}
+	var unchanged string
+	if err := db.QueryRow(`SELECT payload_json FROM events WHERE sequence=?`, seq).Scan(&unchanged); err != nil || unchanged != raw {
+		t.Fatalf("snapshot inspection rewrote retained audit bytes: %v", err)
+	}
+	if _, err := db.Exec(`DROP TRIGGER job_assignment_provenance_event;
+ DROP TABLE job_assignment_provenance; DROP TABLE job_assignment_cutover;
+ DELETE FROM metadata WHERE key='schema:job_assignment_provenance'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err == nil {
+		t.Fatal("legacy validation no longer required the missing adjacent history")
+	}
+}
+
+func TestInboxSnapshotLegacyTransferSenderAgreementAndSelfSuppression(t *testing.T) {
+	f := setup(t)
+	db := f.store.DB()
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	jobs.Register(f.mux, f.store)
+	dispatcher := f.create(f.path(f.a, "workers"), map[string]any{"name": "Dispatcher"}, "")
+	other := f.create(f.path(f.a, "workers"), map[string]any{"name": "Other dispatcher"}, "")
+	var job struct{ ID string }
+	decode(t, f.request(http.MethodPost, f.path(f.a, "jobs"), f.admin, "", "legacy-provenance-create",
+		map[string]any{"title": "Legacy assignment", "worker_id": f.recipient}), http.StatusCreated, &job)
+	path := f.path(f.a, "jobs/"+job.ID)
+	decode(t, f.request(http.MethodPatch, path, f.admin, "", "legacy-unbound-transfer",
+		map[string]any{"worker_id": f.sender, "expected_revision": 1}), http.StatusOK, nil)
+	decode(t, f.request(http.MethodPatch, path, f.clientA, dispatcher, "legacy-bound-transfer",
+		map[string]any{"worker_id": f.recipient, "expected_revision": 2}), http.StatusOK, nil)
+	decode(t, f.request(http.MethodPatch, path, f.clientA, f.recipient, "legacy-self-transfer",
+		map[string]any{"worker_id": f.sender, "expected_revision": 3}), http.StatusOK, nil)
+	// Make the real native notices above the prefix for a fresh cutover.
+	// Do not manufacture a witness from historic payloads or recipients.
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("DROP TRIGGER job_assignment_provenance_event; DROP TABLE job_assignment_provenance; DROP TABLE job_assignment_cutover; DELETE FROM metadata WHERE key='schema:job_assignment_provenance'")
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.QueryRow("SELECT count(*) FROM job_assignment_provenance").Scan(&count); err != nil || count != 0 {
+		t.Fatalf("cutover fabricated legacy provenance: %d, %v", count, err)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM events WHERE project_id=? AND resource_id=? AND revision=4 AND event_type IN ('job.assigned','job.unassigned')",
+		f.a, job.ID).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("native self-transfer did not suppress precisely one notice: %d, %v", count, err)
+	}
+	check := func(wantValid bool) {
+		t.Helper()
+		if err := inbox.ValidateSnapshot(t.Context(), db, 7); (err == nil) != wantValid {
+			t.Fatalf("valid=%t: %v", wantValid, err)
+		}
+	}
+	check(true) // both omitted, both bound, and the real self-suppressed singleton
+	exec("UPDATE events SET payload_json=json_set(payload_json,'$.sender_worker_id',?) WHERE project_id=? AND resource_id=? AND revision=2 AND event_type='job.assigned'",
+		other, f.a, job.ID)
+	check(false) // omission and a different admissible text ID disagree
+	exec("UPDATE events SET payload_json=json_remove(payload_json,'$.sender_worker_id') WHERE project_id=? AND resource_id=? AND revision=2 AND event_type='job.assigned'",
+		f.a, job.ID)
+	check(true)
+	exec("UPDATE events SET payload_json=json_set(payload_json,'$.sender_worker_id',?) WHERE project_id=? AND resource_id=? AND revision=3 AND event_type='job.assigned'",
+		other, f.a, job.ID)
+	check(false) // two different valid worker IDs disagree
+	exec("UPDATE events SET payload_json=json_set(payload_json,'$.sender_worker_id',?) WHERE project_id=? AND resource_id=? AND revision=3 AND event_type='job.assigned'",
+		dispatcher, f.a, job.ID)
+	check(true)
 }

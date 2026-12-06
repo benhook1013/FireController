@@ -194,7 +194,7 @@ func prepareReviewWorkspace(ctx context.Context, fetch func(context.Context, int
 	if err := fetch(ctx, current.RepositoryID, plan.Repository.FullName, plan.Pull.HeadSHA, plan.Pull.BaseSHA, credential); err != nil {
 		return reviewworkspace.Workspace{}, 0, reviewHold("source_unavailable")
 	}
-	workspace, err := manager.Prepare(ctx, current.RepositoryID, attemptID, plan.Pull.HeadSHA, plan.Pull.BaseSHA)
+	workspace, err := manager.PrepareJournalAttempt(ctx, current.RepositoryID, attemptID, plan.Pull.HeadSHA, plan.Pull.BaseSHA)
 	if err != nil {
 		return reviewworkspace.Workspace{}, 0, reviewHold("workspace_unavailable")
 	}

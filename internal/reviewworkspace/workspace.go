@@ -1,5 +1,5 @@
 // Package reviewworkspace materializes pinned local Git objects for one attempt.
-// Cache provisioning and the lifetime of referenced cache objects belong to the caller.
+// Shared cache provisioning belongs to the caller; Prune retires terminal checkouts.
 package reviewworkspace
 
 import (
@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -43,6 +44,7 @@ func (e *operationalError) Unwrap() error { return e.cause }
 
 // Manager owns its private workspace layout and a resolved operator Git executable.
 type Manager struct {
+	pruning   atomic.Bool
 	root      string
 	git       string
 	env       []string
@@ -101,8 +103,17 @@ func (m *Manager) CachePath(repositoryID int64) (string, error) {
 	return filepath.Join(m.root, "repositories", strconv.FormatInt(repositoryID, 10)+".git"), nil
 }
 
-// Prepare creates one new attempt. Failed attempts remain owned diagnostic state;
-// an existing path is never reused, overwritten or removed.
+// PrepareJournalAttempt creates a workspace eligible for journal-authorized
+// pruning. Validate the persisted attempt identity before any workspace I/O.
+func (m *Manager) PrepareJournalAttempt(ctx context.Context, repositoryID int64, attemptID, candidateSHA, baseSHA string) (Workspace, error) {
+	if !validJournalAttemptID(attemptID) {
+		return Workspace{}, errInput
+	}
+	return m.Prepare(ctx, repositoryID, attemptID, candidateSHA, baseSHA)
+}
+
+// Prepare creates one new workspace. Use PrepareJournalAttempt for durable
+// review attempts. An existing path is never reused, overwritten or removed.
 func (m *Manager) Prepare(ctx context.Context, repositoryID int64, attemptID, candidateSHA, baseSHA string) (Workspace, error) {
 	if !validID(attemptID) || !validSHA(candidateSHA) || !validSHA(baseSHA) {
 		return Workspace{}, errInput
@@ -353,6 +364,11 @@ func privateDirectory(path string, create bool) error {
 		return errConfiguration
 	}
 	return nil
+}
+
+func validJournalAttemptID(value string) bool {
+	suffix, ok := strings.CutPrefix(value, "review_attempt_")
+	return ok && lowerHex(suffix, 32)
 }
 
 func validID(value string) bool {
