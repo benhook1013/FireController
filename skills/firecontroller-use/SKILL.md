@@ -27,6 +27,8 @@ Use `jobs status JOB_ID` / `job_status_read` for a routine compact progress chec
 
 ## Keep one useful working record
 
+Every task gets a board job: create one or take an existing one before starting. When a handoff names a job id, keep that job's state current (progress as you go, completed when done) and end your report or reply with one line, `Job <id>: <state>`.
+
 Use the brief for the outcome, constraints and completion criteria. Current progress holds summary, next action, blocker and evidence. Write plain language that makes the current position understandable; keep detailed proof in its owning records. Update changed fields with `jobs update JOB_ID --expect-revision N --key KEY` / `job_update`; omitted fields stay unchanged and history is automatic. No separate checkpoint is needed.
 
 Read [job writing](references/jobs.md) when creating, substantially rewriting or cleaning up jobs. A small status/checklist change does not require rereading it. Capture material discoveries before switching work; avoid duplicate narration across brief, progress, notes and messages.
