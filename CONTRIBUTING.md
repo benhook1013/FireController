@@ -37,11 +37,11 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
    ./bin/fcd --data-dir "$DATA" --listen 127.0.0.1:8080
    ```
 
-3. In a second terminal, create a demo project and a sign-in credential for it. The project must point at a real public GitHub repository; this one works. If you repeat the same demo request, keep the existing token and idempotency key. Run with shell tracing off; the commands pass credentials to `curl` on stdin instead of in its arguments:
+3. In a second terminal, create a demo project and a sign-in credential for it. If you used a custom data directory in step 2, set `DATA` to the same absolute path in this terminal before running the block. The new terminal does not inherit the first terminal's shell variables. The project must point at a real public GitHub repository; this one works. If you repeat the same demo request, keep the existing token and idempotency key. Run with shell tracing off; the commands pass credentials to `curl` on stdin instead of in its arguments:
 
    ```sh
    DATA="${DATA:-$HOME/.local/share/firecontroller-dev}"
-   ADMIN="$(cat "$DATA/bootstrap-admin.token")"
+   ADMIN="$(cat "$DATA/bootstrap-admin.token")" || exit 1
    API=http://127.0.0.1:8080/api/v1
    PROJECT="$(printf 'Authorization: Bearer %s\n' "$ADMIN" |
      curl -fsS -H @- -H "Idempotency-Key: demo-project" \
@@ -49,9 +49,21 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
      -d '{"name":"Demo","repository":"benhook1013/FireController"}' "$API/projects" |
      jq -er '.id | strings | select(length > 0)')" || exit 1
    if [ ! -e "$DATA/designer.token" ]; then
-     (umask 077; set -C; openssl rand -hex 32 > "$DATA/designer.token")
+     (
+       umask 077
+       TMP_TOKEN="$(mktemp "$DATA/.designer.token.XXXXXX")" || exit 1
+       trap 'rm -f "$TMP_TOKEN"' 0
+       openssl rand -hex 32 > "$TMP_TOKEN" &&
+         ln "$TMP_TOKEN" "$DATA/designer.token"
+     ) || { printf '%s\n' 'Could not create designer.token; no credential was granted.' >&2; exit 1; }
    fi
-   HASH="$(tr -d '\n' < "$DATA/designer.token" | openssl dgst -sha256 | awk '{print $NF}')"
+   TOKEN="$(cat "$DATA/designer.token")" || exit 1
+   if [ "${#TOKEN}" -ne 64 ] || ! printf '%s\n' "$TOKEN" | grep -Eq '^[0-9a-f]{64}$'; then
+     printf '%s\n' 'designer.token is incomplete or invalid; no credential was granted.' >&2
+     exit 1
+   fi
+   HASH="$(printf '%s' "$TOKEN" | openssl dgst -sha256)" || exit 1
+   HASH="${HASH##* }"
    printf 'Authorization: Bearer %s\n' "$ADMIN" |
      curl -fsS -H @- -H "Idempotency-Key: demo-credential" \
      -H "Content-Type: application/json" \
@@ -59,15 +71,15 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
      "$API/projects/$PROJECT/credentials"
    ```
 
-4. Optionally add a worker and a job so the pages have something to show. Use the `id` the first command returns as `WORKER`:
+4. In the same terminal, optionally add a worker and a job so the pages have something to show. The first request saves the returned worker ID for the job request:
 
    ```sh
-   TOKEN="$(cat "$DATA/designer.token")"
-   printf 'Authorization: Bearer %s\n' "$TOKEN" |
+   TOKEN="$(cat "$DATA/designer.token")" || exit 1
+   WORKER="$(printf 'Authorization: Bearer %s\n' "$TOKEN" |
      curl -fsS -H @- -H "Idempotency-Key: demo-worker" \
      -H "Content-Type: application/json" -d '{"name":"Builder"}' \
-     "$API/projects/$PROJECT/workers"
-   WORKER=worker_...
+     "$API/projects/$PROJECT/workers" |
+     jq -er '.id | strings | select(length > 0)')" || exit 1
    printf 'Authorization: Bearer %s\n' "$TOKEN" |
      curl -fsS -H @- -H "Idempotency-Key: demo-job" \
      -H "X-FC-Worker: $WORKER" -H "Content-Type: application/json" \
