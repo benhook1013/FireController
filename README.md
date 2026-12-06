@@ -54,7 +54,7 @@ make build
 ./bin/fcd --data-dir "$HOME/.local/share/firecontroller" --listen 127.0.0.1:8080
 ```
 
-Then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The instance starts empty, and its administrator key is in `bootstrap-admin.token` in the data directory; keep it private. For a demo project with sample data, set `DATA="$HOME/.local/share/firecontroller"` in a second terminal and follow steps 3 and 4 of [running the web app locally](CONTRIBUTING.md#run-the-web-app-locally). Then enter the contents of `$DATA/designer.token` as the credential. The root sign-in opens the first project available to it. The [development guide](https://github.com/benhook1013/FireController/blob/develop/docs/development.md) covers the build and checks in full.
+Then open [http://127.0.0.1:8080](http://127.0.0.1:8080). The instance starts empty, and its administrator key is in `bootstrap-admin.token` in the data directory; keep it private. For a demo project with sample data, set `DATA="$HOME/.local/share/firecontroller"` in a second terminal and follow steps 3 and 4 of [running the web app locally](CONTRIBUTING.md#run-the-web-app-locally). On `develop`, enter the contents of `$DATA/designer.token` at the root sign-in to open the first project available to that credential. If the form shows **Project ID**, also enter the project ID saved in `$PROJECT` in step 3. The [development guide](https://github.com/benhook1013/FireController/blob/develop/docs/development.md) covers the build and checks in full.
 
 ## Hosting
 

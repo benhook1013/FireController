@@ -78,17 +78,17 @@ You need Linux, macOS or WSL with Go 1.27, Node.js 22.22 or newer, Make, `openss
 5. Start the dev server and open [http://localhost:5173](http://localhost:5173):
 
    ```sh
-   npm --prefix webapp run dev
+   (cd webapp && ./node_modules/.bin/vite)
    ```
 
-   At the root sign-in form, enter the contents of `$DATA/designer.token` as the credential. It opens the first project available to that credential; you do not enter a project ID. Each idempotency key belongs to one request, so use new keys if you change a request.
+   At the root sign-in form, enter the contents of `$DATA/designer.token` as the credential. On `develop`, it opens the first project available to that credential. If the form shows **Project ID**, enter the project ID saved in `$PROJECT` in step 3 as well. Each idempotency key belongs to one request, so use new keys if you change a request.
 
 To see the app exactly as it ships, stop `fcd`, run `make build` (it builds the web app into the service), start `./bin/fcd` again with the same flags and open [http://127.0.0.1:8080](http://127.0.0.1:8080).
 
 ## Where the UI lives
 
 - [`webapp/src/`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/) holds every page and component. [`App.tsx`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/App.tsx) sets up the routes and [`workspace.tsx`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/workspace.tsx) the signed-in shell; most views are named after their page, such as [`delivery.tsx`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/delivery.tsx), [`review-workspace.tsx`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/review-workspace.tsx) and [`public-site.tsx`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/public-site.tsx).
-- Styles are plain CSS files next to the components. They are formatted with Prettier like the TypeScript, so run `npm --prefix webapp run format` before committing. [`styles.css`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/styles.css) has the base layout and typography; files such as [`delivery.css`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/delivery.css) and [`review-queue.css`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/review-queue.css) cover one area each.
+- Styles are plain CSS files next to the components. On `develop`, format CSS and TypeScript with `npm --prefix webapp run format` before committing. Older checkouts may not have this script. [`styles.css`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/styles.css) has the base layout and typography; files such as [`delivery.css`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/delivery.css) and [`review-queue.css`](https://github.com/benhook1013/FireController/blob/develop/webapp/src/review-queue.css) cover one area each.
 - Colours come from `--fc-*` custom properties with the default red fire palette as fallbacks. Projects can override the palette in **Settings**; the reference values live in [`internal/presentationmodel/defaults.json`](https://github.com/benhook1013/FireController/blob/develop/internal/presentationmodel/defaults.json) and overrides must keep text contrast at 4.5:1 or better. See [project presentation](https://github.com/benhook1013/FireController/blob/develop/docs/project-presentation.md).
 - Check both a desktop width and a phone width (about 390px) for any layout change.
 
@@ -96,10 +96,9 @@ The [browser guide](https://github.com/benhook1013/FireController/blob/develop/d
 
 ## Checks
 
-Before opening a pull request that changes the web app, run its checks (Prettier, TypeScript and the unit tests):
+Before opening a pull request that changes the web app, run its TypeScript and unit tests. On `develop`, this command also checks formatting:
 
 ```sh
-npm --prefix webapp run format
 npm --prefix webapp run check
 ```
 
