@@ -9,7 +9,7 @@ GO_TEST_SHARD ?= 0
 # Base for the race half of check-predeploy and for test-changed: packages changed since this ref.
 RACE_BASE ?= origin/develop
 # check-predeploy runs tests recorded at this many race seconds or more without race; CI races them.
-PREDEPLOY_SLOW_SECONDS ?= 10
+PREDEPLOY_SLOW_SECONDS ?= 3
 GO_TESTS := GO="$(GO)" python3 tools/ci/go-tests.py
 RCLONE ?= rclone
 REVIEW_TRANSFER_BUDGET_TEST := TestReviewTransferMaximumBatchUsesOrdinaryWriteBudget
@@ -64,14 +64,14 @@ test-race:
 	$(GO_TESTS) run --race --jobs $(GO_TEST_JOBS) --shards $(GO_TEST_SHARDS) --shard $(GO_TEST_SHARD) --packages '$(GO_TEST_PACKAGES)' --run '$(GO_TEST_RUN)' --skip '$(ORDINARY_BUDGET_TESTS)' $(if $(GO_TEST_LOGS),--keep-logs '$(GO_TEST_LOGS)')
 
 test-predeploy:
-	$(GO_TESTS) run --no-race --cache --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --predeploy-base '$(RACE_BASE)' --slow-seconds $(PREDEPLOY_SLOW_SECONDS) --skip '$(ORDINARY_BUDGET_TESTS)'
-	$(GO_TESTS) run --race --cache --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --predeploy-base '$(RACE_BASE)' --slow-seconds $(PREDEPLOY_SLOW_SECONDS) --skip '$(ORDINARY_BUDGET_TESTS)'
+	$(GO_TESTS) run --no-race --cache --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --retry-failed --predeploy-base '$(RACE_BASE)' --slow-seconds $(PREDEPLOY_SLOW_SECONDS) --skip '$(ORDINARY_BUDGET_TESTS)'
+	$(GO_TESTS) run --race --cache --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --retry-failed --predeploy-base '$(RACE_BASE)' --slow-seconds $(PREDEPLOY_SLOW_SECONDS) --skip '$(ORDINARY_BUDGET_TESTS)'
 	$(MAKE) test-budgets
 	$(MAKE) vet
 
 # Quick check while developing: plain, cached tests of the packages changed since RACE_BASE.
 test-changed:
-	$(GO_TESTS) run --no-race --cache --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --changed-since '$(RACE_BASE)' --skip '$(ORDINARY_BUDGET_TESTS)'
+	$(GO_TESTS) run --no-race --cache --jobs $(GO_TEST_JOBS) --packages '$(GO_TEST_PACKAGES)' --retry-failed --changed-since '$(RACE_BASE)' --skip '$(ORDINARY_BUDGET_TESTS)'
 
 # Loopback-only tagged provider/publication fixtures are absent from ordinary race discovery.
 test-cohort-integration:

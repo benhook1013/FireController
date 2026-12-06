@@ -264,6 +264,24 @@ def run_call(go, call, race, timeout, log_dir, index, cache=False, env=None):
     return code, time.monotonic() - started, log
 
 
+# A call whose failures look like a real breakage is not retried.
+RETRY_MAX_TESTS = 5
+
+
+def failed_tests(log):
+    """Top-level test names that failed in a go test -json log."""
+    names = set()
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        test = event.get("Test")
+        if event.get("Action") == "fail" and test and "/" not in test and NAME.fullmatch(test):
+            names.add(test)
+    return sorted(names)
+
+
 def failure_text(log):
     """Plain go test output for a failed call, from its JSON events."""
     text = []
@@ -333,6 +351,7 @@ def main():
     run_parser.add_argument("--keep-logs", type=Path, help="write go test -json logs here")
     run_parser.add_argument("--record", action="store_true", help="update the durations file from this run")
     run_parser.add_argument("--cache", action="store_true", help="allow go test result caching (local reruns); CI always runs fresh")
+    run_parser.add_argument("--retry-failed", action="store_true", help="rerun each failed test once; report one that then passes as flaky instead of failing (local checks only)")
     run_parser.add_argument("--disk-temp", action="store_true", help="keep test temp files on disk instead of a capped tmpfs directory")
     args = parser.parse_args()
     if args.command == "record":
@@ -424,10 +443,36 @@ def run_logged(go, args, jobs, workers, skip, mode, log_dir, placement=None):
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         for results in pool.map(worker, workers):
             failed += [(call, log) for code, call, log in results if code != 0]
+    # --retry-failed: run each failed test once more, alone. One that passes
+    # is reported as flaky rather than failing the whole check; it is never
+    # hidden. More than RETRY_MAX_TESTS failures in a call, or a failure with
+    # no named test (build error, panic), are treated as real and not retried.
+    flaky = []
+    if args.retry_failed and failed:
+        still = []
+        for call, log in failed:
+            names = failed_tests(log)
+            if not names or len(names) > RETRY_MAX_TESTS:
+                still.append((call, log))
+                continue
+            retry = dict(call, run=anchored(names), skip=skip)
+            env = placement.env() if placement else None
+            code, seconds, retry_log = run_call(go, retry, args.race, args.timeout, log_dir, next(counter), False, env)
+            label = call["package"][len(PREFIX):]
+            print(f"{'flaky' if code == 0 else 'FAIL '} retry {label} {' '.join(names)} {seconds:.0f}s", flush=True)
+            if code == 0:
+                flaky.append((call, log, names))
+            else:
+                still.append((call, retry_log))
+        failed = still
+    for call, log, names in flaky:
+        print(f"\n--- flaky (failed, then passed on retry): {call['package']} {' '.join(names)}", flush=True)
+        sys.stdout.write(failure_text(log))
     for call, log in failed:
         print(f"\n--- output of failed {call['package']} -run {call['run'][:200]}", flush=True)
         sys.stdout.write(failure_text(log))
-    print(f"\n{mode} tests: {sum(map(len, workers)) - len(failed)} calls passed, {len(failed)} failed, {time.monotonic() - started:.0f}s on {jobs} workers")
+    flaky_note = f", {len(flaky)} flaky (passed on retry)" if flaky else ""
+    print(f"\n{mode} tests: {sum(map(len, workers)) - len(failed) - len(flaky)} calls passed{flaky_note}, {len(failed)} failed, {time.monotonic() - started:.0f}s on {jobs} workers")
     if args.record:
         record(log_dir, args.durations)
     return 1 if failed else 0

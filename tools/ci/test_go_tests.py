@@ -288,3 +288,36 @@ class RunEndToEndTests(unittest.TestCase):
         self.assertEqual(self.main("run", "--no-race", "--jobs", "1", "--packages", "./pass/...", "--keep-logs", str(logs), "--disk-temp")[0], 0)
         self.assertEqual(self.main("record", str(logs), "--durations", str(durations))[0], 0)
         self.assertIn("TestPass", GO.load_durations(durations)["example.com/fixture/pass"]["tests"])
+
+    def test_retry_failed_reports_a_flaky_test_and_keeps_real_failures(self):
+        flaky = self.module / "flaky"
+        flaky.mkdir()
+        marker = self.root / "flaky-marker"
+        (flaky / "fixture_test.go").write_text(f"""package flaky
+
+import (
+	"os"
+	"testing"
+)
+
+func TestFlakyOnce(t *testing.T) {{
+	if _, err := os.Stat({str(marker)!r}); err != nil {{
+		_ = os.WriteFile({str(marker)!r}, nil, 0o600)
+		t.Fatal("first run fails")
+	}}
+}}
+""".replace("'", '"'))
+        code, output = self.main("run", "--no-race", "--jobs", "1", "--packages", "./flaky/...", "--retry-failed", "--disk-temp")
+        self.assertEqual(code, 0, output)
+        self.assertIn("flaky retry flaky TestFlakyOnce", output)
+        self.assertIn("--- flaky (failed, then passed on retry): example.com/fixture/flaky TestFlakyOnce", output)
+        self.assertIn("0 calls passed, 1 flaky (passed on retry), 0 failed", output)
+        # A test that fails again stays a failure; without the flag nothing retries.
+        code, output = self.main("run", "--no-race", "--jobs", "1", "--packages", "./fail/...", "--retry-failed", "--disk-temp")
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL  retry fail TestFail", output)
+        self.assertIn("0 calls passed, 1 failed", output)
+        marker.unlink()
+        code, output = self.main("run", "--no-race", "--jobs", "1", "--packages", "./flaky/...", "--disk-temp")
+        self.assertEqual(code, 1, output)
+        self.assertNotIn("retry", output)
