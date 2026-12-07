@@ -25,6 +25,9 @@ type ObservedHostedAllowance struct {
 	Capture     CaptureReference
 	Observation reviewprovider.HostedAllowanceObservation
 	Reason      string
+	// ChatLimitUnparsed marks a chat limit held for the fallback hour because
+	// its wait could not be read.
+	ChatLimitUnparsed bool
 }
 
 func sameHostedQueryTarget(current, original reviewexec.Anchor) bool {
@@ -116,6 +119,11 @@ func ObserveHostedAllowance(ctx context.Context, provider HostedAllowanceProvide
 		return result, err
 	}
 	result.Reason = result.Observation.Reason
+	for _, comment := range retained.Snapshot.IssueComments {
+		if comment.ID == result.Observation.ResponseCommentID && result.Observation.Reason == reviewprovider.HostedChatCooldownReason {
+			result.ChatLimitUnparsed = reviewprovider.HostedChatLimitUnparsed(comment.Body)
+		}
+	}
 	if result.Observation.QueryCommentID == 0 {
 		return result, nil
 	}

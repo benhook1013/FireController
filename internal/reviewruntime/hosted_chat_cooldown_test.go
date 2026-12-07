@@ -11,12 +11,26 @@ import (
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/instancehealth"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 )
 
 func TestHostedChatCooldownDriverRetainsAndBlocksFurtherQueries(t *testing.T) {
+	// An unreadable wait still holds (for the fallback hour) and alerts operators.
+	for name, reply := range map[string]string{
+		"exact":    "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated reply by CodeRabbit -->\n### Rate Limit Exceeded\n\n`@synthetic-poster` have exceeded the limit for the number of chat messages per hour. Please wait **44 minutes and 5 seconds** before sending another message.",
+		"unparsed": "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated reply by CodeRabbit -->\n### Rate Limit Exceeded\n\nChat is paused for this account. Try again later.",
+	} {
+		t.Run(name, func(t *testing.T) { hostedChatCooldownBlocks(t, reply, name == "unparsed") })
+	}
+}
+
+func hostedChatCooldownBlocks(t *testing.T, reply string, alerted bool) {
 	f := newHostedDriverFixture(t)
-	f.provider.reply = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated reply by CodeRabbit -->\n### Rate Limit Exceeded\n\n`@synthetic-poster` have exceeded the limit for the number of chat messages per hour. Please wait **44 minutes and 5 seconds** before sending another message."
+	if err := instancehealth.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	f.provider.reply = reply
 	op, a, c := f.startHosted(t)
 	_, err := f.hosted.Prepare(t.Context(), op, c, a)
 	var hold *core.Error
@@ -53,6 +67,9 @@ func TestHostedChatCooldownDriverRetainsAndBlocksFurtherQueries(t *testing.T) {
 	}
 	if f.provider.queries != 1 || f.provider.reviews != 0 || f.provider.histories != 1 || cliCount(t, f.store, `SELECT count(*) FROM review_hosted_allowance_queries`) != 1 || cliCount(t, f.store, `SELECT count(*) FROM review_operation_waits`) != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_execution_evidence`) != 0 {
 		t.Fatal("chat limit caused another command, observation, retry, or review credit")
+	}
+	if faults := cliCount(t, f.store, `SELECT count(*) FROM instance_health_issues WHERE kind='controller_fault' AND state='open'`); faults != map[bool]int{true: 1}[alerted] {
+		t.Fatal("unparsed chat limit alert", faults)
 	}
 }
 

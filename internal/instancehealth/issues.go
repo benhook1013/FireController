@@ -321,3 +321,15 @@ func pruneResolved(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	_, err := tx.ExecContext(ctx, `DELETE FROM instance_health_issues WHERE id IN (SELECT id FROM instance_health_issues WHERE state='resolved' AND last_seen_at<? ORDER BY last_seen_at LIMIT 100)`, stamp(now.Add(-resolvedRetention)))
 	return err
 }
+
+// ObserveControllerFault opens (or re-sees) a controller_fault the service
+// itself detects, notifying the instance operators like a reported one.
+func ObserveControllerFault(ctx context.Context, store *core.Store, subject, detail string) error {
+	return store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		ops, err := readOperators(ctx, tx)
+		if err != nil {
+			return err
+		}
+		return observe(ctx, tx, ops, time.Now().UTC(), observation{kind: "controller_fault", subject: subject, severity: "warning", escalate: reportEscalate, detail: detail})
+	})
+}

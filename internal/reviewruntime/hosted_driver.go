@@ -3,6 +3,8 @@ package reviewruntime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strconv"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/instancehealth"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviewworkspace"
@@ -285,6 +288,13 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 				return preparation, reviewHold("hosted_allowance_unproven")
 			}
 			if observed.Observation.Reason == reviewprovider.HostedChatCooldownReason {
+				if observed.ChatLimitUnparsed {
+					// The hour-long fallback is already retained; a failed alert
+					// must not undo the hold, so it is only logged.
+					if err := instancehealth.ObserveControllerFault(ctx, d.store, "hosted_chat_limit_unparsed/"+operation.ProjectID, fmt.Sprintf("CodeRabbit chat rate-limit reply %d on PR #%d has a wait FireController cannot read; held for an hour as a precaution. Update the chat-limit grammar.", observed.Observation.ResponseCommentID, operation.PullNumber)); err != nil {
+						slog.Warn("chat limit fallback alert not recorded", "operation", operation.ID, "error", err)
+					}
+				}
 				return preparation, reviewHold("hosted_chat_cooldown")
 			}
 			return preparation, reviewHold("hosted_allowance_cooldown")

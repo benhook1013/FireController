@@ -45,6 +45,19 @@ var hostedAllowanceCooldown = regexp.MustCompile(`^<!-- This is an auto-generate
 // paragraphs CodeRabbit appends after it (since 7 Dec 2026) are ignored.
 var hostedChatCooldown = regexp.MustCompile("^" + regexp.QuoteMeta(hostedAllowanceGeneratedEnvelope) + "<!-- This is an auto-generated reply by CodeRabbit -->\\n### Rate Limit Exceeded\\n\\n`@([A-Za-z0-9][A-Za-z0-9-]{0,38})` have exceeded the limit for the number of chat messages per hour\\. Please wait \\*\\*([1-9][0-9]?) minutes and ([1-9][0-9]?) seconds\\*\\* before sending another message\\.(?:\\n\\n[^\\n][\\s\\S]*)?$")
 
+// hostedChatLimitHeading marks a chat rate-limit reply even when the wait
+// sentence drifts. Such a reply must never leave nothing behind: it is kept as
+// a chat cooldown of hostedChatLimitFallback, the provider's whole hourly window.
+const hostedChatLimitHeading = hostedAllowanceGeneratedEnvelope + "<!-- This is an auto-generated reply by CodeRabbit -->\n### Rate Limit Exceeded\n"
+
+const hostedChatLimitFallback = time.Hour
+
+// HostedChatLimitUnparsed reports a recognised chat rate-limit reply whose wait
+// could not be read, so its cooldown is the conservative fallback.
+func HostedChatLimitUnparsed(body string) bool {
+	return strings.HasPrefix(body, hostedChatLimitHeading) && hostedChatCooldown.FindStringSubmatch(body) == nil
+}
+
 // HostedChatCooldownReason identifies chat backoff, never review allowance.
 const HostedChatCooldownReason = "provider_chat_cooldown_observed"
 
@@ -162,6 +175,8 @@ func ResolveHostedAllowance(snapshot HostedAllowanceSnapshot, intent HostedTrigg
 			}
 			state, reason = "cooldown_observed", HostedChatCooldownReason
 			delay = time.Duration(minutes*60+seconds+1) * time.Second
+		} else if HostedChatLimitUnparsed(comment.Body) {
+			state, reason, delay = "cooldown_observed", HostedChatCooldownReason, hostedChatLimitFallback
 		} else if reply != hostedAllowanceAvailable && reply != hostedAllowanceAvailableBasePlan {
 			match := hostedAllowanceCooldown.FindStringSubmatch(reply)
 			if match == nil {

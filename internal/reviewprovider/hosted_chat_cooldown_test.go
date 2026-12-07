@@ -52,26 +52,12 @@ func TestHostedChatCooldownRejectsMalformedOrUnattributed(t *testing.T) {
 		"repeated envelope": func(s *HostedAllowanceSnapshot) {
 			s.IssueComments[1].Body = hostedAllowanceGeneratedEnvelope + s.IssueComments[1].Body
 		},
-		"trailing text": func(s *HostedAllowanceSnapshot) { s.IssueComments[1].Body += "\nReviews are available now." },
-		"newline":       func(s *HostedAllowanceSnapshot) { s.IssueComments[1].Body += "\n" },
-		"quoted":        func(s *HostedAllowanceSnapshot) { s.IssueComments[1].Body = "> " + s.IssueComments[1].Body },
-		"zero": func(s *HostedAllowanceSnapshot) {
-			s.IssueComments[1].Body = strings.Replace(s.IssueComments[1].Body, "44 minutes", "0 minutes", 1)
-		},
-		"negative": func(s *HostedAllowanceSnapshot) {
-			s.IssueComments[1].Body = strings.Replace(s.IssueComments[1].Body, "44 minutes", "-44 minutes", 1)
-		},
-		"overflow": func(s *HostedAllowanceSnapshot) {
-			s.IssueComments[1].Body = strings.Replace(s.IssueComments[1].Body, "44 minutes", strings.Repeat("9", 100)+" minutes", 1)
-		},
+		"quoted": func(s *HostedAllowanceSnapshot) { s.IssueComments[1].Body = "> " + s.IssueComments[1].Body },
 		"hour bound": func(s *HostedAllowanceSnapshot) {
 			s.IssueComments[1].Body = strings.Replace(s.IssueComments[1].Body, "44 minutes", "60 minutes", 1)
 		},
 		"second bound": func(s *HostedAllowanceSnapshot) {
 			s.IssueComments[1].Body = strings.Replace(s.IssueComments[1].Body, "5 seconds", "60 seconds", 1)
-		},
-		"leading zero": func(s *HostedAllowanceSnapshot) {
-			s.IssueComments[1].Body = strings.Replace(s.IssueComments[1].Body, "5 seconds", "05 seconds", 1)
 		},
 		"competing command": func(s *HostedAllowanceSnapshot) {
 			c := s.IssueComments[0]
@@ -95,6 +81,31 @@ func TestHostedChatCooldownRejectsMalformedOrUnattributed(t *testing.T) {
 			got := resolveAllowance(t, s, i, p, b, e)
 			if got.State == "available_observed" || got.State == "cooldown_observed" || !got.RetryNotBefore.IsZero() {
 				t.Fatalf("unsafe result: %+v", got)
+			}
+		})
+	}
+}
+
+// A recognised chat limit whose wait sentence drifted still holds for the
+// provider's whole hourly window instead of leaving no cooldown behind.
+func TestHostedChatCooldownUnparsedWaitHoldsAnHour(t *testing.T) {
+	for name, mutate := range map[string]func(string) string{
+		"trailing text": func(b string) string { return b + "\nReviews are available now." },
+		"newline":       func(b string) string { return b + "\n" },
+		"zero":          func(b string) string { return strings.Replace(b, "44 minutes", "0 minutes", 1) },
+		"negative":      func(b string) string { return strings.Replace(b, "44 minutes", "-44 minutes", 1) },
+		"overflow":      func(b string) string { return strings.Replace(b, "44 minutes", strings.Repeat("9", 100)+" minutes", 1) },
+		"leading zero":  func(b string) string { return strings.Replace(b, "5 seconds", "05 seconds", 1) },
+		"new wording": func(b string) string {
+			return b[:strings.Index(b, "`@")] + "Chat is paused for this account. Try again later."
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, i, p, b, e := allowanceFixture(t)
+			s.IssueComments[1].Body = mutate(chatLimitReply(p.Login))
+			got := resolveAllowance(t, s, i, p, b, e)
+			if !HostedChatLimitUnparsed(s.IssueComments[1].Body) || got.State != "cooldown_observed" || got.Reason != HostedChatCooldownReason || got.RetryNotBefore != s.IssueComments[1].CreatedAt.Add(time.Hour) || !ValidHostedAllowanceOutcome(got) {
+				t.Fatalf("drifted chat limit left no hour-long cooldown: %+v", got)
 			}
 		})
 	}
