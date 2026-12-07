@@ -21,6 +21,7 @@ func TestManagedBlockedAttemptLeavesCoordinationFreeAndCancellationJoins(t *test
 		<-ctx.Done()
 		return createdBundle{}, ctx.Err()
 	}
+	due := managedStamp(m.next)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -53,6 +54,10 @@ func TestManagedBlockedAttemptLeavesCoordinationFreeAndCancellationJoins(t *test
 	status, err = ReadStatus(t.Context(), f.dir)
 	if err != nil || status.State != "scheduled" || status.LastAttempt.State != "interrupted" || status.LastSuccess != nil {
 		t.Fatal("cancellation invented success", status, err)
+	}
+	// A deploy cutting the attempt short must not push it a whole interval out.
+	if status.NextAttemptAt != due {
+		t.Fatal("cancelled attempt lost its due time", status.NextAttemptAt, due)
 	}
 }
 func TestManagedStatusReadsRetainedFactsWithoutDestinationScan(t *testing.T) {

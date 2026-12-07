@@ -197,6 +197,9 @@ func TestManagedRestartReconcilesRunningAndOverdueWithoutCatchup(t *testing.T) {
 	if err != nil || status.LastAttempt.State != "interrupted" || status.LastAttempt.Reason != "backup_interrupted" || status.LastSuccess != nil {
 		t.Fatal("restart invented success", status, err)
 	}
+	if m.next.After(time.Now().UTC()) {
+		t.Fatal("interrupted attempt not rerun at once", m.next)
+	}
 	past := time.Now().UTC().Add(-10 * time.Minute)
 	if err = m.update(t.Context(), func(r *managedRecord, _ *sql.Tx) error { r.Status.NextAttemptAt = managedStamp(past); return nil }); err != nil {
 		t.Fatal(err)

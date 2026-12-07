@@ -194,8 +194,10 @@ func NewManager(store *core.Store, dataDir string, cfg ScheduleConfig) (*Manager
 			r.Status = old.Status
 		}
 		s := &r.Status
+		interrupted := false
 		if s.State == "running" {
 			if s.LastAttempt != nil && s.LastAttempt.State == "running" {
+				interrupted = true
 				origin := s.LastAttempt.SourceInstanceID
 				if origin == "" {
 					origin = old.SourceInstanceID
@@ -216,6 +218,10 @@ func NewManager(store *core.Store, dataDir string, cfg ScheduleConfig) (*Manager
 			m.next = now.Add(cfg.Interval)
 			if currentGeneration && old.Configuration == cfg && old.Status.NextAttemptAt != "" {
 				m.next, _ = time.Parse(time.RFC3339Nano, old.Status.NextAttemptAt)
+			} else if currentGeneration && interrupted {
+				// A restart (usually a deploy) cut this attempt short: run it
+				// again now rather than a whole interval later.
+				m.next = now
 			} else if currentGeneration && s.LastAttempt != nil && s.LastAttempt.FinishedAt != "" {
 				if s.LastAttempt.SourceInstanceID == store.InstanceID() || s.LastAttempt.SourceInstanceID == "" && recovery.State == "ordinary" {
 					finish, _ := time.Parse(time.RFC3339Nano, s.LastAttempt.FinishedAt)
@@ -292,8 +298,14 @@ func (m *Manager) Run(ctx context.Context, report func(error)) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		due := m.next
 		err := m.attempt(ctx)
 		m.next = m.now().Add(m.config.Interval)
+		if ctx.Err() != nil {
+			// Shutdown (usually a deploy) cut the attempt or its lease wait
+			// short: keep the due time so the next instance runs it at once.
+			m.next = due
+		}
 		settle, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		saved := m.update(settle, func(r *managedRecord, _ *sql.Tx) error {
 			r.Status.State = "scheduled"
