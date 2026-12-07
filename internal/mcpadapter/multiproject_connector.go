@@ -161,7 +161,7 @@ func reauthorizeConnector(ctx context.Context, store connectorProjectStore, toke
 
 func connectorProjectHandle(ctx context.Context, store connectorProjectStore, token string, binding core.ConnectorBinding) (string, error) {
 	if err := reauthorizeConnector(ctx, store, token, binding); err != nil {
-		return "", connectorAccessChanged(false)
+		return "", connectorRecheckFailure(err, false)
 	}
 	handle, err := store.ProjectHandle(ctx, binding.ProjectID)
 	if err != nil || handle == "" {
@@ -182,8 +182,8 @@ func selectConnectorProject(ctx context.Context, store connectorProjectStore, re
 	// Opaque IDs need no metadata lookup and never use a global resolver.
 	for _, binding := range request.access.Bindings {
 		if project == binding.ProjectID {
-			if reauthorizeConnector(ctx, store, request.token, binding) != nil {
-				return nil, connectorAccessChanged(false)
+			if err := reauthorizeConnector(ctx, store, request.token, binding); err != nil {
+				return nil, connectorRecheckFailure(err, false)
 			}
 			selected = &binding
 			break
@@ -245,8 +245,8 @@ func connectorProjectCatalog(ctx context.Context, store connectorProjectStore, r
 	// A revocation or downgrade during a handle lookup must suppress the result,
 	// just as the ordinary dispatch path suppresses sensitive wait results.
 	for _, binding := range request.access.Bindings {
-		if reauthorizeConnector(ctx, store, request.token, binding) != nil {
-			return connectorProjects{}, connectorAccessChanged(false)
+		if err := reauthorizeConnector(ctx, store, request.token, binding); err != nil {
+			return connectorProjects{}, connectorRecheckFailure(err, false)
 		}
 	}
 	return value, nil

@@ -280,6 +280,22 @@ func matchingMCPHeaders(headers http.Header, request *jsonrpc.Request) bool {
 	return len(name) == 1 && name[0] != "" && json.Unmarshal(request.Params, &params) == nil && name[0] == params.Name
 }
 
+// connectorRecheckFailure classifies a failed access recheck. A recheck that
+// could not finish (storage busy, deadline) withholds the result like a real
+// access change, but says so: the caller should retry, not rebind.
+func connectorRecheckFailure(err error, write bool) *Diagnostic {
+	var failure *core.Error
+	if errors.As(err, &failure) && (failure.Code == "overloaded" || failure.Code == "storage_unavailable") {
+		d := diagnostic("overloaded", "The connector's final access check could not finish in time, so the result was withheld. No access change was found.", "Retry the same call shortly.")
+		if write {
+			d.OutcomeUnknown = true
+			d.Action += " Recover the original operation with its exact arguments and idempotency key."
+		}
+		return d
+	}
+	return connectorAccessChanged(write)
+}
+
 func connectorAccessChanged(write bool) *Diagnostic {
 	d := diagnostic("connector_access_changed", "The connector could not verify current project access before delivering the result.", "Verify the original connector binding and its current access before retrying.")
 	if write {

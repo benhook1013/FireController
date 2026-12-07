@@ -283,8 +283,10 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 				binding.Context = connector.identity
 			}
 			if tool.name == "context" {
-				if connector != nil && reauthorizeConnector(ctx, remote.store, connector.token, connector.binding) != nil {
-					return resultFailure(connectorAccessChanged(false)), nil
+				if connector != nil {
+					if err := reauthorizeConnector(ctx, remote.store, connector.token, connector.binding); err != nil {
+						return resultFailure(connectorRecheckFailure(err, false)), nil
+					}
 				}
 				return result(struct {
 					profile.Context
@@ -578,10 +580,10 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 				// Native transactions and waits enforce current authority. Recheck
 				// before returning, including results already read by the client.
 				checkCtx, cancelCheck := context.WithTimeout(connector.lifetime, 2*time.Second)
-				allowed := remote.store.ReauthorizeConnector(checkCtx, connector.token, connector.binding) == nil
+				recheck := remote.store.ReauthorizeConnector(checkCtx, connector.token, connector.binding)
 				cancelCheck()
-				if !allowed {
-					var failure error = connectorAccessChanged(write)
+				if recheck != nil {
+					var failure error = connectorRecheckFailure(recheck, write)
 					if multiProject {
 						failure = connectorProjectReplayError(failure)
 					}
