@@ -35,6 +35,14 @@ input,
 select {
   font: inherit;
 }
+/* iOS Safari zooms the page when a text field under 16px is focused. */
+@media (pointer: coarse) {
+  input:not([type="checkbox"], [type="radio"], [type="range"]),
+  select,
+  textarea {
+    font-size: max(16px, 1em) !important;
+  }
+}
 button,
 a,
 input,
