@@ -40,8 +40,10 @@ func HostedAllowanceQueryBody(intent HostedTriggerIntent) (string, error) {
 var hostedAllowanceCooldown = regexp.MustCompile(`^<!-- This is an auto-generated reply by CodeRabbit -->\nYour \[plan\]\(https://docs\.coderabbit\.ai/management/plans(?:#fair-usage-limits-policy)?\) includes PR reviews subject to \[rate limits\]\(https://docs\.coderabbit\.ai/management/plans#rate-limits\)\. More reviews will be available in ([1-9][0-9]{0,4}) (minute|minutes|second|seconds)\.$`)
 
 // Chat throttling is independent of PR-review allowance. Only the observed
-// plural minute/second envelope is supported; other formats remain unproven.
-var hostedChatCooldown = regexp.MustCompile("^" + regexp.QuoteMeta(hostedAllowanceGeneratedEnvelope) + "<!-- This is an auto-generated reply by CodeRabbit -->\\n### Rate Limit Exceeded\\n\\n`@([A-Za-z0-9][A-Za-z0-9-]{0,38})` have exceeded the limit for the number of chat messages per hour\\. Please wait \\*\\*([1-9][0-9]?) minutes and ([1-9][0-9]?) seconds\\*\\* before sending another message\\.$")
+// plural minute/second wait sentence is supported; other formats remain
+// unproven. The deadline comes from that sentence alone, so explanatory
+// paragraphs CodeRabbit appends after it (since 7 Dec 2026) are ignored.
+var hostedChatCooldown = regexp.MustCompile("^" + regexp.QuoteMeta(hostedAllowanceGeneratedEnvelope) + "<!-- This is an auto-generated reply by CodeRabbit -->\\n### Rate Limit Exceeded\\n\\n`@([A-Za-z0-9][A-Za-z0-9-]{0,38})` have exceeded the limit for the number of chat messages per hour\\. Please wait \\*\\*([1-9][0-9]?) minutes and ([1-9][0-9]?) seconds\\*\\* before sending another message\\.(?:\\n\\n[^\\n][\\s\\S]*)?$")
 
 // HostedChatCooldownReason identifies chat backoff, never review allowance.
 const HostedChatCooldownReason = "provider_chat_cooldown_observed"

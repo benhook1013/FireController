@@ -27,6 +27,12 @@ func TestHostedChatCooldownExactAttributedNegative(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
+	// Since 7 Dec 2026 CodeRabbit appends explanation paragraphs; the deadline
+	// still comes from the wait sentence alone.
+	s.IssueComments[1].Body = chatLimitReply(p.Login) + "\n\nCodeRabbit didn't process this message and won't process it later. Send it again after **2026-12-07 11:46:33 UTC**.\n\nYou can send 25 chat messages an hour in repositories owned by `" + p.Login + "`. [Chat rate limits](https://docs.coderabbit.ai/guide/chat#chat-rate-limits)"
+	if got = resolveAllowance(t, s, i, p, b, e); got.Reason != HostedChatCooldownReason || got.RetryNotBefore != want {
+		t.Fatalf("appended explanation hid chat limit: %+v", got)
+	}
 }
 
 func TestHostedChatCooldownRejectsMalformedOrUnattributed(t *testing.T) {
