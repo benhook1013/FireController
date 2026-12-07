@@ -141,6 +141,9 @@ func startReviewWorkers(ctx context.Context, execution *reviewexec.Engine, drive
 				cancel()
 			} else if done != nil {
 				channels = append(channels, worker{done: done, name: "source refresh", restart: startRefresh})
+				// Routed findings' GitHub conversations, resolved once per start
+				// now that the source readers are known.
+				go execution.ResolveRoutedThreads(workerCtx)
 			}
 		}
 		if startupErr == nil {

@@ -355,6 +355,7 @@ func (e *Engine) StartSourceRefresh(ctx context.Context, readers map[string]Targ
 		}
 		owned[id] = r
 	}
+	e.setRouteThreadReaders(owned)
 	if !e.sourceRunning.CompareAndSwap(false, true) {
 		return nil, conflict()
 	}
