@@ -1414,7 +1414,7 @@ try {
   await expect(page.locator('.review-run-summary .review-pill-status')).toHaveText('Finished');
   // One of three captured acceptances was later rejected: the run shows the
   // current count and keeps the capture-time count in its details.
-  await expect(page.locator('.review-run-summary')).toContainText('Accepted: 2 · Routed: 0 · 2 fixed');
+  await expect(page.locator('.review-run-summary')).toContainText('Accepted: 2 (was 3) · Routed: 0 · 2 fixed');
   await expect(page.locator('.review-run-summary [title="3 accepted when this run was captured; 2 still accepted after later decisions"]').first()).toBeVisible();
   // Pinned old detail must retain its genuine pending obligation.
   // Follow real browser history to the earlier detail without renewing the
