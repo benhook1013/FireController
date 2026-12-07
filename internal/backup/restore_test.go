@@ -465,14 +465,20 @@ func TestRestoreRejectsRehashedNewerSchemaAndInsideBundleWithoutMutation(t *test
 	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
 		t.Fatal("bundle changed after forbidden destination")
 	}
-	selected := restoreModifiedBundle(t, bundle, "PRAGMA user_version=3")
-	parent := t.TempDir()
-	destination := filepath.Join(parent, "newer-refused")
-	if _, err := Restore(t.Context(), selected, destination); err == nil {
-		t.Fatal("unsupported newer schema accepted despite valid hashes")
-	}
-	if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("newer-schema failure left destination")
+	for _, tc := range []struct{ name, sql string }{
+		{"future base version", "PRAGMA user_version=7"},
+		{"supported version with incompatible layout", "DROP INDEX workers_project_name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected := restoreModifiedBundle(t, bundle, tc.sql)
+			destination := filepath.Join(t.TempDir(), "refused")
+			if _, err := Restore(t.Context(), selected, destination); err == nil {
+				t.Fatal("invalid schema accepted despite valid hashes")
+			}
+			if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("refused variant left destination")
+			}
+		})
 	}
 	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
 		t.Fatal("original bundle changed")

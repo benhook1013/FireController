@@ -72,7 +72,7 @@ func (e *Engine) Configure(ctx context.Context, scope core.Scope, key string, c 
 				return nil, err
 			}
 		}
-		operator, err := core.IsInstanceAdministrator(ctx, tx, scope.PrincipalID)
+		operator, err := core.IsInstanceAdministrator(ctx, tx, scope)
 		if err != nil {
 			return nil, err
 		}

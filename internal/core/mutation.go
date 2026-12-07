@@ -10,48 +10,137 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
-func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(context.Context, *sql.Tx) (any, error)) (json.RawMessage, error) {
+// ReceiptTimestamp encodes UTC receipt ages for bytewise SQLite comparison.
+func ReceiptTimestamp(t time.Time) string {
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
+}
+
+func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(context.Context, *sql.Tx) (any, error)) (_ json.RawMessage, failure error) {
+	started, stage := time.Now(), "validation"
+	var admission time.Duration
+	var cause error
+	defer func() {
+		failure = observeMutationOverload(failure, cause, stage, time.Since(started), admission)
+	}()
+	normalize := func(err error) error {
+		cause = err
+		return mutationError(ctx, err)
+	}
 	if err := ctx.Err(); err != nil {
-		return nil, storageError(err)
+		return nil, normalize(err)
 	}
 	fingerprint, err := mutationFingerprint(scope, m)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	parent := ctx
+	stage = "writer_admission"
+	waiting := time.Now()
+	admissionDeadline := waiting.Add(writeTimeout)
+	if deadline, ok := parent.Deadline(); ok && deadline.Before(admissionDeadline) {
+		admissionDeadline = deadline
+	}
+	if !waiting.Before(admissionDeadline) {
+		return nil, normalize(context.DeadlineExceeded)
+	}
+	// Wait independently of when the parent publishes cancellation. A parent
+	// with an earlier deadline can cause WithTimeout to inherit its timer.
+	timer := time.NewTimer(time.Until(admissionDeadline))
+	defer timer.Stop()
+	if now := time.Now(); !now.Before(admissionDeadline) {
+		admission = now.Sub(waiting)
+		if err := parent.Err(); err != nil {
+			return nil, normalize(err)
+		}
+		return nil, normalize(context.DeadlineExceeded)
+	}
+	select {
+	case s.admission <- struct{}{}:
+		admission = time.Since(waiting)
+		defer func() { <-s.admission }()
+	case <-parent.Done():
+		admission = time.Since(waiting)
+		return nil, normalize(parent.Err())
+	case <-timer.C:
+		admission = time.Since(waiting)
+		if err := parent.Err(); err != nil {
+			return nil, normalize(err)
+		}
+		return nil, normalize(context.DeadlineExceeded)
+	}
+	// Simultaneous readiness must not turn expired admission into a fresh
+	// transaction budget. The transaction has its own bound after admission.
+	timer.Stop()
+	if err := parent.Err(); err != nil {
+		return nil, normalize(err)
+	}
+	admittedAt := time.Now()
+	if !admittedAt.Before(admissionDeadline) {
+		return nil, normalize(context.DeadlineExceeded)
+	}
+	// Both decisions use the same sample: scheduling between them cannot
+	// extend the two-phase foreground write budget.
+	workDeadline := admittedAt.Add(writeTimeout)
+	if deadline, ok := parent.Deadline(); ok && deadline.Before(workDeadline) {
+		workDeadline = deadline
+	}
+	ctx, cancel := context.WithDeadline(mutationDeadlineParent{parent}, workDeadline)
 	defer cancel()
 	changes := &eventChanges{topics: make(map[messageTopic]struct{})}
 	ctx = context.WithValue(ctx, eventChangesKey{}, changes)
-	select {
-	case s.admission <- struct{}{}:
-		defer func() { <-s.admission }()
-	case <-ctx.Done():
-		return nil, storageError(ctx.Err())
+	stage = "begin"
+	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
+		return nil, normalize(err)
 	}
-	tx, err := s.writer.BeginTx(ctx, nil)
+	conn, err := s.writer.Conn(ctx)
 	if err != nil {
-		return nil, mutationError(ctx, err)
+		return nil, normalize(err)
+	}
+	defer conn.Close()
+	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
+		return nil, normalize(err)
+	}
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		if deadlineErr := mutationDeadlineError(ctx, time.Now()); deadlineErr != nil {
+			return nil, normalize(deadlineErr)
+		}
+		return nil, normalize(err)
 	}
 	defer tx.Rollback()
+	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
+		return nil, normalize(err)
+	}
+	stage = "reauthorize_replay"
 	response, found, err := s.replay(ctx, tx, scope, m, fingerprint)
-	if ctx.Err() != nil {
-		return nil, storageError(ctx.Err())
+	now := time.Now()
+	if deadlineErr := mutationDeadlineError(ctx, now); deadlineErr != nil {
+		if recoverableRetiredConnectorRefusal(parent, now, scope, m, err, deadlineErr) {
+			cause = err
+			return nil, err
+		}
+		return nil, normalize(deadlineErr)
 	}
 	if err != nil || found {
+		cause = err
 		return response, err
 	}
+	stage = "apply"
 	value, err := fn(ctx, tx)
-	if ctx.Err() != nil {
-		return nil, storageError(ctx.Err())
+	if deadlineErr := mutationDeadlineError(ctx, time.Now()); deadlineErr != nil {
+		return nil, normalize(deadlineErr)
 	}
 	if err != nil {
-		return nil, mutationError(ctx, err)
+		return nil, normalize(err)
 	}
+	stage = "encode_receipt"
 	encoded, err := json.Marshal(value)
-	if ctx.Err() != nil {
-		return nil, storageError(ctx.Err())
+	if deadlineErr := mutationDeadlineError(ctx, time.Now()); deadlineErr != nil {
+		return nil, normalize(deadlineErr)
 	}
 	if err != nil {
 		return nil, Fail("internal_error", "The mutation receipt could not be encoded.", 500)
@@ -59,17 +148,77 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	if len(encoded) > 256<<10 {
 		return nil, Fail("internal_error", "The mutation receipt exceeds its bounded size.", 500)
 	}
-	if _, err = tx.ExecContext(ctx, "INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json) VALUES(?,?,?,?,?,?,?,?)", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key, fingerprint, string(encoded)); err != nil {
-		return nil, mutationError(ctx, err)
+	stage = "store_receipt"
+	if _, err = tx.ExecContext(ctx, "INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key, fingerprint, string(encoded), ReceiptTimestamp(time.Now())); err != nil {
+		return nil, normalize(err)
 	}
-	if ctx.Err() != nil {
-		return nil, storageError(ctx.Err())
+	stage = "commit"
+	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
+		return nil, normalize(err)
 	}
+	guard := mutationCommitGuard{ctx: ctx}
+	if err = setMutationCommitHook(conn, guard.authorize); err != nil {
+		return nil, normalize(err)
+	}
+	defer setMutationCommitHook(conn, nil)
 	if err = tx.Commit(); err != nil {
-		return nil, mutationError(ctx, err)
+		failure, cause = mutationCommitError(ctx, guard.veto, err)
+		return nil, failure
 	}
 	s.notifyEvents(changes)
 	return encoded, nil
+}
+
+// A recorded veto is the durable decision, not a later cancellation from
+// the parent or a generic SQLite commit error. Keep it for diagnostics.
+func mutationCommitError(ctx context.Context, veto, err error) (failure, cause error) {
+	if veto != nil {
+		return storageError(veto), veto
+	}
+	return mutationError(ctx, err), err
+}
+
+type mutationCommitGuard struct {
+	ctx  context.Context
+	veto error
+}
+
+// SQLite invokes this synchronously at its commit decision. A veto rolls back
+// the transaction. Once allowed, do not re-check the deadline on success.
+func (g *mutationCommitGuard) authorize() int32 {
+	g.veto = mutationDeadlineError(g.ctx, time.Now())
+	if g.veto != nil {
+		return 1
+	}
+	return 0
+}
+
+func setMutationCommitHook(conn *sql.Conn, hook sqlite.CommitHookFn) error {
+	return conn.Raw(func(raw any) error {
+		register, ok := raw.(sqlite.HookRegisterer)
+		if !ok {
+			return Fail("storage_unavailable", "The database cannot guard the mutation commit.", 500)
+		}
+		register.RegisterCommitHook(hook)
+		return nil
+	})
+}
+
+// Present cancellation and values unchanged, but let the transaction own its
+// timer even when the caller advertises a deadline without signaling it yet.
+type mutationDeadlineParent struct{ context.Context }
+
+func (mutationDeadlineParent) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+// The timer callback may not have published cancellation when admission wins.
+func mutationDeadlineError(ctx context.Context, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !now.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // The transaction deadline is authoritative even when the driver reports an
@@ -101,6 +250,20 @@ func mutationFingerprint(scope Scope, m Mutation) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// recoverableRetiredConnectorRefusal preserves the denial that lets the HTTP handler
+// attempt a separate, bounded lookup of its exact retained worker receipt.
+// It does not return a receipt or admit any further work in this transaction.
+func recoverableRetiredConnectorRefusal(parent context.Context, now time.Time, scope Scope, m Mutation, replayErr, deadlineErr error) bool {
+	var denied *Error
+	recoverableTarget := m.Operation == "workers.retire" && m.Target != "" && IsRetiredConnectorBindingRefusal(replayErr) ||
+		m.Operation == "workers.pause" && m.Target != "" ||
+		m.Operation == "workers.primary-job" && m.Target != "" && IsRetiredConnectorBindingRefusal(replayErr)
+	return scope.connector && scope.WorkerID != "" && recoverableTarget &&
+		errors.Is(deadlineErr, context.DeadlineExceeded) &&
+		mutationDeadlineError(parent, now) == nil &&
+		errors.As(replayErr, &denied) && denied.Code == "unauthorized"
+}
+
 // Replay checks current access and a retained receipt in one read transaction.
 // It avoids a provider lookup on exact retries; new mutations still use Mutate.
 func (s *Store) Replay(ctx context.Context, scope Scope, m Mutation) (json.RawMessage, bool, error) {
@@ -128,6 +291,16 @@ func (s *Store) replay(ctx context.Context, tx *sql.Tx, scope Scope, m Mutation,
 	err := tx.QueryRowContext(ctx, "SELECT fingerprint,response_json FROM receipts WHERE instance_id=? AND principal_id=? AND project_id=? AND operation=? AND target=? AND key=?", s.instanceID, scope.PrincipalID, scope.ProjectID, m.Operation, m.Target, m.Key).Scan(&oldFingerprint, &response)
 	if err == nil {
 		if oldFingerprint != fingerprint {
+			if m.LegacyReplayRequest != nil {
+				m.Request = m.LegacyReplayRequest
+				legacy, err := mutationFingerprint(scope, m)
+				if err != nil {
+					return nil, false, err
+				}
+				if oldFingerprint == legacy {
+					return json.RawMessage(response), true, nil
+				}
+			}
 			return nil, false, Fail("idempotency_conflict", "The mutation key was already used for a different request.", 409)
 		}
 		return json.RawMessage(response), true, nil

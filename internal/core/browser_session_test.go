@@ -201,3 +201,60 @@ func TestBrowserSessionLocalTransportRequiresLiteralLoopback(t *testing.T) {
 		}
 	}
 }
+
+// A stable handle is a read selector; the derived session always keeps the
+// canonical retained identity, even when it is not a generated ID.
+func TestBrowserSessionReadsRetainedProjectByCanonicalIDAndHandle(t *testing.T) {
+	s, _, _ := streamFixture(t)
+	if _, err := s.DB().ExecContext(t.Context(), `
+		INSERT INTO projects VALUES ('release.2026','Release',2,'synthetic/release'), ('other.2026','Other',3,'synthetic/other');
+		INSERT INTO project_handles (project_id,handle) VALUES ('release.2026','release-tools'), ('other.2026','other-tools');
+		INSERT INTO grants (credential_id,project_id,can_read,can_write) VALUES ('credential','release.2026',1,1), ('credential','other.2026',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	const selector = "cccccccccccccccccccccccccccccccc"
+	const base = "http://localhost/api/v1/projects/"
+	create := httptest.NewRequestWithContext(t.Context(), http.MethodPost, base+"release-tools/browser-session", nil)
+	create.SetPathValue("project_id", "release-tools")
+	create.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
+	create.Header.Set("X-FC-Instance", s.InstanceID())
+	issued, cookie, err := s.CreateBrowserSession(create, selector, true)
+	if err != nil || cookie == nil || issued.ProjectID != "release.2026" || !issued.AllowWrites {
+		t.Fatalf("retained project session: %+v, %v", issued, err)
+	}
+	sessionRequest := func(method, reference, route string) *http.Request {
+		r := httptest.NewRequestWithContext(t.Context(), method, base+reference+"/"+route, nil)
+		r.SetPathValue("project_id", reference)
+		r.Header.Set("X-FC-Browser-Session", selector)
+		r.Header.Set("X-FC-Instance", s.InstanceID())
+		r.AddCookie(cookie)
+		return r
+	}
+	for _, reference := range []string{"release.2026", "release-tools"} {
+		got, err := s.CurrentBrowserSession(sessionRequest(http.MethodGet, reference, "browser-session"))
+		if err != nil || got.ProjectID != issued.ProjectID || got.SessionID != issued.SessionID || !got.AllowWrites {
+			t.Fatalf("session read through %q: %+v, %v", reference, got, err)
+		}
+	}
+	requireForbidden := func(err error) {
+		t.Helper()
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Status != http.StatusForbidden || failure.Code != "forbidden" {
+			t.Fatalf("expected a project-bound 403 forbidden, got %v", err)
+		}
+	}
+	// Both grants are present, so this denial must be the session pin.
+	_, err = s.CurrentBrowserSession(sessionRequest(http.MethodGet, "other-tools", "browser-session"))
+	requireForbidden(err)
+	// Confirm that the same cookie can authorize an ordinary same-origin
+	// message write through the canonical route, but not the read alias.
+	canonical := sessionRequest(http.MethodPost, "release.2026", "messages")
+	canonical.Header.Set("Origin", "http://localhost")
+	if scope, err := s.Scope(canonical, "write"); err != nil || scope.ProjectID != issued.ProjectID {
+		t.Fatalf("canonical write control was not authorized: %q, %v", scope.ProjectID, err)
+	}
+	alias := sessionRequest(http.MethodPost, "release-tools", "messages")
+	alias.Header.Set("Origin", "http://localhost")
+	_, err = s.Scope(alias, "write")
+	requireForbidden(err)
+}

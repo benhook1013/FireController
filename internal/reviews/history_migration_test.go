@@ -128,13 +128,13 @@ func historyMigrationLegacyFixture(t *testing.T) (*apiFixture, []string, string,
 	}
 	historyMigrationExec(t, tx, `INSERT INTO review_workspace VALUES(?,9,?)`, f.project, snapshots[2])
 	// Interleaved revisions catch an accidental LEAD without project partition.
-	historyMigrationExec(t, tx, `INSERT INTO projects VALUES('migration-other','Other',702,'owner/other')`)
+	historyMigrationExec(t, tx, `INSERT INTO projects VALUES('migration-other','Other',702,'owner/other'); INSERT INTO project_handles VALUES('migration-other','migration-other')`)
 	for _, revision := range []int{2, 6} {
 		historyMigrationSnapshot(t, tx, "migration-other", fmt.Sprintf("other-%d", revision), revision)
 	}
 	historyMigrationPull(t, tx, "migration-other", "other-2", 2, 500, 0, "producer-a", true, false)
 	historyMigrationExec(t, tx, `INSERT INTO review_workspace VALUES('migration-other',6,'other-6')`)
-	historyMigrationExec(t, tx, `INSERT INTO receipts VALUES(?,'migration-principal',?,'reviews.observe',?,'original-key','retained-fingerprint',?)`, f.store.InstanceID(), f.project, f.project, "{\"id\":\"legacy-nine\",\"revision\":9,\"outcome\":\"recorded\"}\n")
+	historyMigrationExec(t, tx, `INSERT INTO receipts(instance_id,principal_id,project_id,operation,target,key,fingerprint,response_json) VALUES(?,'migration-principal',?,'reviews.observe',?,'original-key','retained-fingerprint',?)`, f.store.InstanceID(), f.project, f.project, "{\"id\":\"legacy-nine\",\"revision\":9,\"outcome\":\"recorded\"}\n")
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}

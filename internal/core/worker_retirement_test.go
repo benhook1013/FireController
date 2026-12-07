@@ -21,7 +21,7 @@ func TestWorkerRetirementCoreOnlyStartupAndHistoricalIdentity(t *testing.T) {
 		}
 	}()
 	err = store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO projects(id,name,github_repository_id,repository) VALUES('project','Project',1,'owner/repo'); INSERT INTO workers(project_id,id,name) VALUES('project','worker','Worker')`); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO projects(id,name,github_repository_id,repository) VALUES('project','Project',1,'owner/repo'); INSERT INTO project_handles VALUES('project','project'); INSERT INTO workers(project_id,id,name) VALUES('project','worker','Worker')`); err != nil {
 			return err
 		}
 		if err := CheckActiveWorker(ctx, tx, "project", "worker"); err != nil {

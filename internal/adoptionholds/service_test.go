@@ -44,7 +44,7 @@ func fresh(t *testing.T) *fixture {
 		t.Fatal(err)
 	}
 	f.token = strings.TrimSpace(string(body))
-	f.exec(`INSERT INTO projects VALUES('project_one','One',17,'owner/one'),('project_two','Two',18,'owner/two')`)
+	f.exec(`INSERT INTO projects VALUES('project_one','One',17,'owner/one'),('project_two','Two',18,'owner/two'); INSERT INTO project_handles(project_id,handle) VALUES('project_one','project-one'),('project_two','project-two')`)
 	f.exec(`INSERT INTO workers VALUES('project_one','worker_one','One'),('project_two','worker_two','Two')`)
 	t.Cleanup(func() { f.store.Close() })
 	return f

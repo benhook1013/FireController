@@ -126,6 +126,98 @@ describe('read-only browser cookie session transport', () => {
     expect(requests[2].init.body).toBe('{}');
   });
 
+  it.each(['release.2026', 'release.β'])('connects and resumes the retained project %s without losing its exact identity', async projectId => {
+    setupLocation();
+    const selector = 'a'.repeat(32);
+    const retained = { ...project, id: projectId };
+    const path = `/api/v1/projects/${encodeURIComponent(projectId)}`;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const route = new URL(String(input)).pathname;
+      if (route === '/api/v1/instance') return json({ instance_id: 'instance_one' });
+      if (route === path) return json(retained);
+      expect(route).toBe(`${path}/browser-session`);
+      expect(new Headers(init?.headers).get('authorization')).toBeNull();
+      expect(new Headers(init?.headers).get('x-fc-browser-session')).toBe(selector);
+      return json({ session_id: selector, instance_id: 'instance_one', project_id: projectId, expires_at: new Date(Date.now() + 3600000).toISOString(), allow_writes: false, can_edit_presentation: false });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const fresh = new Api('synthetic-token', projectId);
+    try {
+      await expect(fresh.connect()).resolves.toEqual(retained);
+    } finally { fresh.close(); }
+    const resumed = Api.resume(projectId, selector, 'instance_one');
+    try {
+      await expect(resumed.connect()).resolves.toEqual(retained);
+    } finally { resumed.close(); }
+    expect(fetchMock).toHaveBeenCalledTimes(5);
+  });
+
+  it('pins the canonical identity from handle sign-in and opens the session through the original address', async () => {
+    setupLocation();
+    const handlePath = '/api/v1/projects/release-tools';
+    const canonical = { ...project, id: 'release.β' };
+    const canonicalPath = `/api/v1/projects/${encodeURIComponent(canonical.id)}`;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const route = new URL(String(input)).pathname;
+      if (route === '/api/v1/instance') return json({ instance_id: 'instance_one' });
+      expect(new Headers(init?.headers).get('x-fc-instance')).toBe('instance_one');
+      if (route === handlePath) return json(canonical);
+      if (route === `${handlePath}/browser-session`) {
+        expect(init?.method).toBe('POST');
+        expect(new Headers(init?.headers).get('authorization')).toBe('Bearer fixture-token');
+        const { session_id } = JSON.parse(String(init?.body));
+        return json({ session_id, instance_id: 'instance_one', project_id: canonical.id,
+          expires_at: new Date(Date.now() + 3600000).toISOString(), allow_writes: false, can_edit_presentation: false });
+      }
+      expect(route).toBe(`${canonicalPath}/workers`);
+      expect(new Headers(init?.headers).get('authorization')).toBeNull();
+      expect(new Headers(init?.headers).get('x-fc-browser-session')).toMatch(/^[a-f0-9]{32}$/u);
+      return json({ items: [], has_more: false });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const fresh = new Api('fixture-token', 'release-tools');
+    try {
+      await expect(fresh.connect()).resolves.toEqual(canonical);
+      expect(fresh.projectId).toBe(canonical.id);
+      await expect(fresh.startBrowserSession()).resolves.toMatchObject({ project_id: canonical.id });
+      await expect(fresh.workers()).resolves.toEqual({ items: [], has_more: false });
+    } finally { fresh.close(); }
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it('does not retry a denied address exchange on the canonical project path', async () => {
+    setupLocation();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(json({ instance_id: 'instance_one' }))
+      .mockResolvedValueOnce(json({ ...project, id: 'release.β' }))
+      .mockResolvedValueOnce(json({ error: { code: 'forbidden', message: 'Fixture denied' } }, 403));
+    vi.stubGlobal('fetch', fetchMock);
+    const fresh = new Api('fixture-token', 'public-address');
+    try {
+      await fresh.connect();
+      await expect(fresh.startBrowserSession()).rejects.toMatchObject({ code: 'forbidden' });
+    } finally { fresh.close(); }
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const [input, init] = fetchMock.mock.calls[2];
+    expect(new URL(String(input)).pathname).toBe('/api/v1/projects/public-address/browser-session');
+    expect(init.method).toBe('POST');
+  });
+
+  it('never rebinds a saved browser session from a metadata response', async () => {
+    setupLocation();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(json({ instance_id: 'instance_one' }))
+      .mockResolvedValueOnce(json({ ...project, id: 'release.β' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const resumed = Api.resume('release-tools', 'a'.repeat(32), 'instance_one');
+    try {
+      await expect(resumed.connect()).rejects.toMatchObject({ code: 'invalid_response' });
+      expect(resumed.projectId).toBe('release-tools');
+      expect(resumed.instanceId).toBeUndefined();
+    } finally { resumed.close(); }
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('resumes exact expected identity without bearer and sends cookie-mode headers for snapshot and SSE', async () => {
     setupLocation();
     const selector = 'a'.repeat(32);

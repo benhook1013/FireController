@@ -38,6 +38,20 @@ func TestSchemaBackfillFreshAndUpgradeCommitOnce(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			wantVersion, wantColumns := 0, 0
+			if old {
+				wantVersion, wantColumns = 1, 2
+			}
+			compatibility := func(ctx context.Context, conn *sql.Conn, version int) error {
+				var columns int
+				if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('backfill_probe')`).Scan(&columns); err != nil {
+					return err
+				}
+				if version != wantVersion || columns != wantColumns {
+					return fmt.Errorf("compatibility saw version %d and %d columns, want %d and %d before install", version, columns, wantVersion, wantColumns)
+				}
+				return nil
+			}
 			calls := 0
 			backfill := func(ctx context.Context, conn *sql.Conn) error {
 				calls++
@@ -60,7 +74,7 @@ func TestSchemaBackfillFreshAndUpgradeCommitOnce(t *testing.T) {
 				}
 				return nil
 			}
-			if err := s.EnsureSchemaWithBackfill(t.Context(), "backfill_probe", migrations, backfill); err != nil {
+			if err := s.EnsureSchemaWithCompatibility(t.Context(), "backfill_probe", migrations, compatibility, backfill); err != nil {
 				t.Fatal(err)
 			}
 			if err := s.EnsureSchemaWithBackfill(t.Context(), "backfill_probe", migrations, backfill); err != nil || calls != 1 {
@@ -116,8 +130,20 @@ func TestSchemaBackfillErrorRollsBackAllGroupsAndRetry(t *testing.T) {
 				}
 			}
 			calls := 0
+			var compatibilityConn *sql.Conn
+			compatibility := func(ctx context.Context, conn *sql.Conn, _ int) error {
+				compatibilityConn = conn
+				_, err := conn.ExecContext(ctx, `CREATE TABLE compatibility_probe(value TEXT)`)
+				return err
+			}
 			backfill := func(ctx context.Context, conn *sql.Conn) error {
 				calls++
+				if conn != compatibilityConn {
+					t.Fatal("callbacks did not share the migration connection")
+				}
+				if _, err := conn.ExecContext(ctx, `INSERT INTO compatibility_probe VALUES('ready')`); err != nil {
+					return err
+				}
 				if _, err := conn.ExecContext(ctx, `CREATE TABLE callback_probe(value TEXT)`); err != nil {
 					return err
 				}
@@ -129,16 +155,23 @@ func TestSchemaBackfillErrorRollsBackAllGroupsAndRetry(t *testing.T) {
 				}
 				return nil
 			}
-			err := s.EnsureSchemaWithBackfill(t.Context(), "backfill_probe", migrations, backfill)
+			err := s.EnsureSchemaWithCompatibility(t.Context(), "backfill_probe", migrations, compatibility, backfill)
 			var failure *Error
 			if !errors.As(err, &failure) || failure.Code != "storage_unavailable" || strings.Contains(err.Error(), "private") {
 				t.Fatalf("callback error was not mapped safely: %v", err)
 			}
 			assertSchemaBackfillRolledBack(t, s, old)
-			if err := s.EnsureSchemaWithBackfill(t.Context(), "backfill_probe", migrations, backfill); err != nil || calls != 2 {
+			var tables int
+			if err := s.DB().QueryRow(`SELECT count(*) FROM sqlite_schema WHERE name='compatibility_probe'`).Scan(&tables); err != nil || tables != 0 {
+				t.Fatalf("callback refusal persisted compatibility schema: tables=%d err=%v", tables, err)
+			}
+			if err := s.EnsureSchemaWithCompatibility(t.Context(), "backfill_probe", migrations, compatibility, backfill); err != nil || calls != 2 {
 				t.Fatalf("atomic retry failed: calls%d err%v", calls, err)
 			}
-			var version, stamp string
+			var version, stamp, compatibilityValue string
+			if err := s.DB().QueryRow(`SELECT value FROM compatibility_probe`).Scan(&compatibilityValue); err != nil || compatibilityValue != "ready" {
+				t.Fatalf("retry lost compatibility data: %q %v", compatibilityValue, err)
+			}
 			if err := s.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:backfill_probe'`).Scan(&version); err != nil || version != "2" {
 				t.Fatalf("retry version: %q %v", version, err)
 			}

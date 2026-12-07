@@ -63,7 +63,7 @@ func newCLIEvidenceFixture(t *testing.T) *cliEvidenceFixture {
 		t.Fatal(err)
 	}
 	f := &cliEvidenceFixture{storeDir: storeDir, store: store, admin: strings.TrimSpace(string(adminData)), writer: "runtime-evidence-writer-test-token-000000", reader: "runtime-evidence-reader-test-token-000000", project: "runtime-evidence-project"}
-	if _, err := store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)`, f.project, f.project, 901, "owner/repo"); err != nil {
+	if _, err := store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?); INSERT INTO project_handles(project_id,handle) VALUES(?,?)`, f.project, f.project, 901, "owner/repo", f.project, f.project); err != nil {
 		t.Fatal(err)
 	}
 	f.addCredential(t, "runtime-evidence-writer", "runtime-evidence-writer-principal", f.writer, true)
