@@ -88,9 +88,11 @@ type ReportResult struct {
 
 var secretLike = regexp.MustCompile(`(?i)https?://\S+|[A-Za-z0-9_\-]{24,}`)
 
-// identifierLike are FireController IDs and lowercase commit or capture
-// digests, which a fault report needs and which are not credentials.
-var identifierLike = regexp.MustCompile(`^([a-z]+(_[a-z]+)*_[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64})$`)
+// identifierLike are FireController IDs, lowercase commit or capture digests
+// and snake_case error or reason codes (letters only, such as
+// automation_authorization_changed), which a fault report needs and which
+// are not credentials.
+var identifierLike = regexp.MustCompile(`^([a-z]+(_[a-z]+)*_[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[a-z]+(_[a-z]+)+)$`)
 
 // redact bounds reported text and drops URLs and token-like strings.
 func redact(value string) string {
