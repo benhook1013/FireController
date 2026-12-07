@@ -352,8 +352,9 @@ func (e *Engine) CreateFindingRoute(ctx context.Context, scope core.Scope, key, 
 	if err == nil && queued {
 		e.wakeCheckpoints()
 	}
-	if err == nil {
-		go e.resolveRoutedThread(scope.ProjectID, evidenceID, request.Finding, request.TargetPullNumber, request.Reason)
+	var receipt findingRouteReceipt
+	if err == nil && json.Unmarshal(raw, &receipt) == nil && validFindingRouteID(receipt.ID) {
+		go e.resolveRoutedThread(scope.ProjectID, receipt.ID, evidenceID, request.Finding, request.TargetPullNumber, request.Reason)
 	}
 	return raw, err
 }

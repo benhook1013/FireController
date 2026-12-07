@@ -33,10 +33,10 @@ func TestRoutedThreadSweepSkipsFindingsWithoutConversation(t *testing.T) {
 }
 
 func TestRoutedThreadReplyNamesTarget(t *testing.T) {
-	if got := routedThreadReply(4, "Account owner fixes it"); !strings.Contains(got, "to #4") || !strings.HasSuffix(got, "Reason: Account owner fixes it") {
+	if got := routedThreadReply("review_route_1", 4, "Account owner fixes it"); !strings.Contains(got, "to #4 (route review_route_1)") || !strings.HasSuffix(got, "Reason: Account owner fixes it") {
 		t.Fatal(got)
 	}
-	if got := routedThreadReply(0, strings.Repeat("x", 1200)); !strings.Contains(got, "for follow-up outside this PR") || len(got) > 1200 {
+	if got := routedThreadReply("review_route_2", 0, strings.Repeat("x", 1200)); !strings.Contains(got, "FireController (route review_route_2)") || len(got) > 1200 {
 		t.Fatal(len(got))
 	}
 }

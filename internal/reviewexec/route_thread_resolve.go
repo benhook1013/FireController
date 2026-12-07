@@ -33,16 +33,16 @@ func (e *Engine) routeThreadReader(capability string) TargetReader {
 	return e.routeThreads.readers[capability]
 }
 
-// routedThreadReply names where a routed finding went.
-func routedThreadReply(target int64, reason string) string {
+// routedThreadReply names the route, its receiving PR if any, and its reason.
+func routedThreadReply(route string, target int64, reason string) string {
 	if len(reason) > 1000 {
 		reason = reason[:1000] + "…"
 	}
-	where := "for follow-up outside this PR"
+	where := ""
 	if target > 0 {
-		where = fmt.Sprintf("to #%d", target)
+		where = fmt.Sprintf(" to #%d", target)
 	}
-	return fmt.Sprintf("Routed by FireController %s, so this conversation is resolved here.\n\nReason: %s", where, reason)
+	return fmt.Sprintf("Routed by FireController%s (route %s), so this conversation is resolved here.\n\nReason: %s", where, route, reason)
 }
 
 // resolveRoutedThread replies on and resolves the GitHub conversation of a
@@ -50,7 +50,7 @@ func routedThreadReply(target int64, reason string) string {
 // elsewhere, so its conversation must not keep blocking this PR's merge. It is
 // best effort after the route commits: a summary or CLI finding has no
 // conversation, and a failure is logged and leaves the thread for the worker.
-func (e *Engine) resolveRoutedThread(project, evidenceID string, finding, target int64, reason string) {
+func (e *Engine) resolveRoutedThread(project, route, evidenceID string, finding, target int64, reason string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	var repository, capability string
@@ -85,7 +85,7 @@ func (e *Engine) resolveRoutedThread(project, evidenceID string, finding, target
 		slog.WarnContext(ctx, "routed finding conversation not resolved", "evidence_id", evidenceID, "finding", finding, "reason", "resolver_unavailable")
 		return
 	}
-	if _, err := resolver.ResolveCommentThread(ctx, repository, number, commentID, routedThreadReply(target, reason)); err != nil {
+	if _, err := resolver.ResolveCommentThread(ctx, repository, number, commentID, routedThreadReply(route, target, reason)); err != nil {
 		slog.WarnContext(ctx, "routed finding conversation not resolved", "evidence_id", evidenceID, "finding", finding, "reason", lifecycleErrorCode(err))
 	}
 }
@@ -99,8 +99,8 @@ func (e *Engine) ResolveRoutedThreads(ctx context.Context) int {
 		return 0
 	}
 	type routed struct {
-		project, evidence, reason string
-		finding, target           int64
+		project, id, evidence, reason string
+		finding, target               int64
 	}
 	var routes []routed
 	since := time.Now().UTC().Add(-30 * 24 * time.Hour).Format(time.RFC3339Nano)
@@ -127,7 +127,7 @@ func (e *Engine) ResolveRoutedThreads(ctx context.Context) int {
 			if err != nil {
 				continue
 			}
-			routes = append(routes, routed{pair[0], route.SourceEvidenceID, route.RoutingReason, route.Finding, route.TargetPullNumber})
+			routes = append(routes, routed{pair[0], route.ID, route.SourceEvidenceID, route.RoutingReason, route.Finding, route.TargetPullNumber})
 		}
 		return nil
 	})
@@ -139,7 +139,7 @@ func (e *Engine) ResolveRoutedThreads(ctx context.Context) int {
 		if ctx.Err() != nil {
 			break
 		}
-		e.resolveRoutedThread(r.project, r.evidence, r.finding, r.target, r.reason)
+		e.resolveRoutedThread(r.project, r.id, r.evidence, r.finding, r.target, r.reason)
 	}
 	return len(routes)
 }
