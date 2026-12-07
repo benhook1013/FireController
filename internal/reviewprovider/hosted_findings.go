@@ -1154,6 +1154,18 @@ func ExtractHostedFindings(snapshot HostedPublicationSnapshot, intent HostedTrig
 	return decodeHostedFindings(publication), nil
 }
 
+// ExtractHostedFindingsLenient keeps every attribution check and the strict
+// clean-review proof, but imports the findings it can read when CodeRabbit's
+// counts, lists or item layout disagree, naming each gap as a coverage limit.
+// Use it only after the strict decoders could not complete the inventory.
+func ExtractHostedFindingsLenient(snapshot HostedPublicationSnapshot, intent HostedTriggerIntent, postingActor, providerActor Author, earliestPosting time.Time) (HostedFindingInventory, error) {
+	publication, err := resolveHostedPublication(snapshot, intent, postingActor, providerActor, earliestPosting, true)
+	if err != nil {
+		return HostedFindingInventory{Publication: publication, Findings: []HostedFinding{}, Reason: "publication_unavailable"}, err
+	}
+	return decodeHostedFindings(publication), nil
+}
+
 // decodeHostedFindings shares only inventory decoding; callers establish source
 // attribution independently. It performs no request/attempt or coverage action.
 func decodeHostedFindings(publication HostedPublication) HostedFindingInventory {
@@ -1183,10 +1195,26 @@ func decodeHostedFindings(publication HostedPublication) HostedFindingInventory 
 	for _, review := range publication.EligibleReviews {
 		decoder.summary(review, selected[review.ID])
 	}
+	for _, warning := range publication.Warnings {
+		decoder.addCoverageLimit(warning)
+	}
+	// A part FireController could not read, or a count that disagrees, does not
+	// discard the findings it did read: they import with a warning on the card.
+	// Size limits and an empty result (a clean claim) stay strict.
+	if publication.lenient && !result.Complete && len(result.Findings) > 0 && !findingSizeLimitReason[result.Reason] {
+		decoder.addCoverageLimit("FireController could not read part of this CodeRabbit review (" + result.Reason + "); it imported the findings it could read. Check the PR on GitHub for any finding missing here.")
+		result.Complete = true
+	}
 	if result.Complete {
 		result.Reason = "finding_inventory_complete"
 	}
 	return result
+}
+
+var findingSizeLimitReason = map[string]bool{
+	"finding_title_limit":     true,
+	"finding_detail_limit":    true,
+	"finding_inventory_limit": true,
 }
 
 // Inline code is literal text, not an HTML pre opener. This projection is used

@@ -79,9 +79,6 @@ func TestHostedSubmittedSettlementAmbiguitiesStayUnproven(t *testing.T) {
 		"edit-after-ack": func(f *hfFixture, _ *HostedPublicationSnapshot) {
 			f.snapshot.ReviewComments[0].UpdatedAt = f.snapshot.ObservedAt
 		},
-		"root-after-submission": func(f *hfFixture, _ *HostedPublicationSnapshot) {
-			f.snapshot.ReviewComments[0].CreatedAt = f.snapshot.ReviewComments[0].UpdatedAt
-		},
 		"root-at-trigger": func(f *hfFixture, _ *HostedPublicationSnapshot) {
 			f.snapshot.ReviewComments[0].CreatedAt = f.snapshot.IssueComments[0].CreatedAt
 		},

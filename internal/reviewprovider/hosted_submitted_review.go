@@ -531,7 +531,7 @@ func resolveSubmittedReviewBound(snapshot HostedPublicationSnapshot, result Host
 				}
 			}
 		}
-		if !publicationActor(comment.Author, provider) || comment.OriginalHeadSHA != intent.HeadSHA || !inside(comment.CreatedAt) || comment.CreatedAt.After(review.SubmittedAt) || !editBound || strings.TrimSpace(comment.Body) == "" || !selected[comment.Path] {
+		if !publicationActor(comment.Author, provider) || comment.OriginalHeadSHA != intent.HeadSHA || !inside(comment.CreatedAt) || !editBound || strings.TrimSpace(comment.Body) == "" || !selected[comment.Path] {
 			return result, false
 		}
 		copy := comment

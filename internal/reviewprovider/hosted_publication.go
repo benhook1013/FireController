@@ -1,6 +1,7 @@
 package reviewprovider
 
 import (
+	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
@@ -37,6 +38,10 @@ type HostedPublication struct {
 	// CommandFinished is a strictly attributed terminal reply. It carries no inventory or coverage.
 	CommandFinished bool `json:"-"`
 	markedZero      bool
+	// Warnings name redundant facts (counts, lists) that disagreed with the
+	// roots bound to the review by ID. The roots still count; the card shows these.
+	Warnings []string `json:"-"`
+	lenient  bool
 }
 
 const publicationUUID = `[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}`
@@ -333,7 +338,14 @@ func publicationFinishedInventoryUnproven(snapshot HostedPublicationSnapshot, re
 // ResolveHostedPublication performs no I/O and does not initiate or retry any
 // provider action. Incomplete/ambiguous evidence never proves absence of a post.
 func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedTriggerIntent, postingAuthor, providerAuthor Author, earliestPosting time.Time) (HostedPublication, error) {
-	result := HostedPublication{State: "uncertain", Reason: "publication_not_proven", Batches: []HostedReview{}, Roots: []ReviewComment{}, EligibleReviews: []HostedReview{}}
+	return resolveHostedPublication(snapshot, intent, postingAuthor, providerAuthor, earliestPosting, false)
+}
+
+// resolveHostedPublication with lenient set keeps every attribution check but
+// turns a disagreeing or unreadable inline count into a Warning when roots are
+// bound to the review. Without roots it stays strict: that is a clean claim.
+func resolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedTriggerIntent, postingAuthor, providerAuthor Author, earliestPosting time.Time, lenient bool) (HostedPublication, error) {
+	result := HostedPublication{State: "uncertain", Reason: "publication_not_proven", Batches: []HostedReview{}, Roots: []ReviewComment{}, EligibleReviews: []HostedReview{}, lenient: lenient}
 	if !publicationValidActor(providerAuthor) || publicationActor(providerAuthor, postingAuthor) {
 		return result, invalidSelector()
 	}
@@ -470,8 +482,11 @@ func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 				result.State, result.Reason = "uncertain", "hosted_finished_inventory_unproven"
 				return result, nil
 			}
-			result.State, result.Reason = "ambiguous", "invalid_actionable_count"
-			return result, nil
+			if !lenient || len(result.Roots) == 0 {
+				result.State, result.Reason = "ambiguous", "invalid_actionable_count"
+				return result, nil
+			}
+			result.Warnings = append(result.Warnings, fmt.Sprintf("FireController could not confirm CodeRabbit's inline finding count; it imported the %d inline comments attached to the review. Check the PR on GitHub for any finding missing here.", len(result.Roots)))
 		}
 		count = len(result.Roots)
 	}
@@ -487,8 +502,11 @@ func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 		}
 	}
 	if !hostedInlineCountMatches(result.Roots, count) {
-		result.State, result.Reason = "ambiguous", "root_count_mismatch"
-		return result, nil
+		if !lenient || len(result.Roots) == 0 {
+			result.State, result.Reason = "ambiguous", "root_count_mismatch"
+			return result, nil
+		}
+		result.Warnings = append(result.Warnings, fmt.Sprintf("CodeRabbit's summary counted %d inline findings but %d inline comments are attached to the review; FireController imported the attached comments. Check the PR on GitHub for any finding missing here.", count, len(result.Roots)))
 	}
 	result.State, result.Reason = "attributed", "publication_inventory_attributed"
 	return result, nil

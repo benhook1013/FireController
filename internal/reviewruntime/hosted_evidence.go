@@ -94,6 +94,13 @@ func deriveHostedEvidence(ctx context.Context, captures *HostedCaptureStore, eng
 			}
 		}
 	}
+	// Strict decoders failed: import what can be read, with each gap named as a
+	// coverage limit on the card. Attribution and clean-review proof stay strict.
+	if !inventory.Complete && inventory.Publication.Trigger.State == "adopted" {
+		if lenient, err := reviewprovider.ExtractHostedFindingsLenient(retained.Snapshot, retained.Intent, retained.PostingActor, retained.ProviderActor, retained.EarliestPosting); err == nil && lenient.Complete && lenient.Publication.State == "attributed" && lenient.Publication.StandingZero == nil && len(lenient.Findings) > 0 {
+			inventory = lenient
+		}
+	}
 	if !inventory.Complete || inventory.Publication.State != "attributed" {
 		if inventory.Publication.State == "rate_limited" || inventory.Publication.State == "failed" {
 			result.rejectionState = inventory.Publication.State
