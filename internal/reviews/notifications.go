@@ -118,27 +118,78 @@ func publishTerminalNotices(ctx context.Context, tx *sql.Tx, scope core.Scope, s
 // The key and body depend only on the repository, PR, head and result, so a
 // repeated observation of the same head result never sends a second message.
 // Unowned PRs stay quiet, like merge and close notices.
-func publishCINotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, head, state string) error {
-	var repository string
-	if err := tx.QueryRowContext(ctx, `SELECT repository FROM projects WHERE id=?`, scope.ProjectID).Scan(&repository); err != nil {
-		return err
-	}
+// A passed result adds GitHub's merge state from the same read, so green CI
+// on a PR GitHub still blocks is not reported as ready.
+func publishCINotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, head, state, mergeState string) error {
 	result := "passed"
 	if state == "failure" {
 		result = "failed"
+	}
+	merge := ""
+	if state == "success" {
+		merge = mergeStateSentence(mergeState)
+	}
+	return publishOwnerNotice(ctx, tx, scope, number, fmt.Sprintf("pr-ci:%%s:%d:%s:%s", number, head, state), "Required CI "+result+" on PR #%d at head %s."+merge, head)
+}
+
+// publishMergeableNotice tells the PR's owner, once per head, that GitHub now
+// reports a PR with passed required CI mergeable, such as after its last
+// review conversation was resolved.
+func publishMergeableNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, head string) error {
+	return publishOwnerNotice(ctx, tx, scope, number, fmt.Sprintf("pr-mergeable:%%s:%d:%s", number, head), "PR #%d at head %s: required CI passed and GitHub now reports it mergeable.", head)
+}
+
+// publishOwnerNotice formats key (repository) and body (PR, short head), then
+// sends one Controller message to the PR's owner; unowned PRs stay quiet.
+func publishOwnerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, key, body, head string) error {
+	var repository string
+	if err := tx.QueryRowContext(ctx, `SELECT repository FROM projects WHERE id=?`, scope.ProjectID).Scan(&repository); err != nil {
+		return err
 	}
 	short := head
 	if len(short) > 12 {
 		short = short[:12]
 	}
-	body := fmt.Sprintf("Required CI %s on PR #%d at head %s.\nhttps://github.com/%s/pull/%d", result, number, short, repository, number)
-	key := fmt.Sprintf("pr-ci:%s:%d:%s:%s", repository, number, head, state)
+	body = fmt.Sprintf(body, number, short) + fmt.Sprintf("\nhttps://github.com/%s/pull/%d", repository, number)
 	worker, err := FollowerNoticeRecipient(ctx, tx, scope.ProjectID, number, true)
 	if err != nil || worker == "" {
 		return err
 	}
-	_, err = inbox.PublishControllerMessage(ctx, tx, scope, key, worker, body)
+	_, err = inbox.PublishControllerMessage(ctx, tx, scope, fmt.Sprintf(key, repository), worker, body)
 	return err
+}
+
+// mergeableState is GitHub's merge-allowed states: CLEAN, plus UNSTABLE (a
+// non-required check failing) and HAS_HOOKS.
+func mergeableState(state string) bool {
+	return state == "CLEAN" || state == "UNSTABLE" || state == "HAS_HOOKS"
+}
+
+func mergeStateSentence(state string) string {
+	switch {
+	case mergeableState(state):
+		return " GitHub reports it mergeable."
+	case state == "BLOCKED":
+		return " GitHub still blocks merging (unresolved review conversations or another branch rule), so it is not ready to merge."
+	case state == "DIRTY":
+		return " GitHub reports merge conflicts."
+	case state == "BEHIND":
+		return " GitHub reports it behind its base branch."
+	case state == "DRAFT":
+		return " It is still a draft."
+	}
+	return ""
+}
+
+// metadataMergeState reads GitHub's merge state from retained pull metadata;
+// unreadable metadata counts as unknown.
+func metadataMergeState(raw any, state string) string {
+	text, _ := raw.(string)
+	m, err := ReadPullMetadata(text, state)
+	if err != nil {
+		return ""
+	}
+	return m.MergeStateStatus
 }
 
 // PublishFollowerNotice delivers a trusted transactional PR notice to one

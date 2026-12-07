@@ -105,6 +105,7 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 		body            []any
 		notice          bool
 		ciNotice        bool
+		mergeNotice     bool
 		stateTransition string
 	}
 	changes := []change{}
@@ -194,6 +195,12 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 			if status, ok := statuses[pull.Number]; ok && pull.State == "open" && (status.CIState == "success" || status.CIState == "failure") && (old[2] != pull.HeadSHA || old[5] != status.CIState) {
 				c.ciNotice = true
 			}
+			// With required CI passed, GitHub first reporting the head mergeable
+			// (conversations resolved, rules met) wakes its owner once too.
+			oldState, _ := old[1].(string)
+			if _, ok := statuses[pull.Number]; ok && !c.ciNotice && pull.State == "open" && pull.CIState == "success" && mergeableState(metadataMergeState(metadata, pull.State)) && (old[2] != pull.HeadSHA || !mergeableState(metadataMergeState(old[12], oldState))) {
+				c.mergeNotice = true
+			}
 			changes = append(changes, c)
 		}
 	}
@@ -245,7 +252,12 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 			}
 		}
 		if c.ciNotice {
-			if err := publishCINotice(ctx, tx, scope, c.number, c.body[2].(string), c.body[5].(string)); err != nil {
+			if err := publishCINotice(ctx, tx, scope, c.number, c.body[2].(string), c.body[5].(string), metadataMergeState(c.body[12], c.body[1].(string))); err != nil {
+				return SourcePublication{}, err
+			}
+		}
+		if c.mergeNotice {
+			if err := publishMergeableNotice(ctx, tx, scope, c.number, c.body[2].(string)); err != nil {
 				return SourcePublication{}, err
 			}
 		}

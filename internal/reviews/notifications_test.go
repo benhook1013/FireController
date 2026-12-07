@@ -452,3 +452,47 @@ func TestCINoticesOncePerHeadResult(t *testing.T) {
 		t.Fatal(recipient, body)
 	}
 }
+
+// A passed CI notice carries GitHub's merge state from the same read, and a
+// blocked head that GitHub later reports mergeable (say, its last conversation
+// resolved after review closed) notifies the owner once for that head.
+func TestCINoticeMergeStateAndMergeableOncePerHead(t *testing.T) {
+	f := noticeFixture(t, "open")
+	p := sourcePull(1, "Merge title")
+	last := func() string {
+		t.Helper()
+		var body string
+		if err := f.store.DB().QueryRow(`SELECT body FROM inbox_messages ORDER BY created_at DESC LIMIT 1`).Scan(&body); err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	step := func(ci, state string, want int) {
+		t.Helper()
+		if _, err := publishStatus(t, f, sourcePins(t, f, 1), p, ci, "mergeable", state); err != nil {
+			t.Fatal(err)
+		}
+		if got := noticeCount(t, f); got != want {
+			t.Fatalf("ci %s state %s: %d notices, want %d", ci, state, got, want)
+		}
+	}
+	step("pending", "BLOCKED", 0)
+	step("success", "BLOCKED", 1)
+	if body := last(); !strings.Contains(body, "Required CI passed on PR #1") || !strings.Contains(body, "GitHub still blocks merging") {
+		t.Fatal(body)
+	}
+	step("", "BLOCKED", 1)
+	step("", "CLEAN", 2)
+	if body := last(); !strings.Contains(body, "GitHub now reports it mergeable") || !strings.Contains(body, "https://github.com/owner/reviews/pull/1") {
+		t.Fatal(body)
+	}
+	step("", "BLOCKED", 2)
+	step("", "CLEAN", 2) // same head mergeable again stays quiet
+	p.HeadSHA = strings.Repeat("c", len(p.HeadSHA))
+	step("success", "CLEAN", 3) // CI notice says mergeable; no second message
+	if body := last(); !strings.Contains(body, "GitHub reports it mergeable.") {
+		t.Fatal(body)
+	}
+	p.HeadSHA = strings.Repeat("d", len(p.HeadSHA))
+	step("pending", "CLEAN", 3) // mergeable without passed CI stays quiet
+}
