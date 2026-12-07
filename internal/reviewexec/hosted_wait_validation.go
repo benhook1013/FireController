@@ -14,8 +14,8 @@ func ValidateOperationWaitsSnapshot(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT coalesce(o.project_id,''),w.operation_id FROM review_operation_waits w LEFT JOIN review_operations o ON o.id=w.operation_id
 		UNION SELECT project_id,id FROM review_operations WHERE reason IN (?,?,?)
 		UNION SELECT a.project_id,a.operation_id FROM review_execution_attempts a JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE t.reason IN (?,?,?)
-		UNION SELECT o.project_id,o.id FROM review_operations o JOIN review_execution_attempts a ON a.operation_id=o.id JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE a.id<>o.attempt_id AND t.reason IN ('pull_scheduling_paused','automation_authorization_changed','intent_source_changed','supervisor_stopping',?,?,?)
-		ORDER BY 2`, cliDraftWait, CLICapacityBusyReason, sourceGateReason, cliDraftWait, CLICapacityBusyReason, sourceGateReason, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold)
+		UNION SELECT o.project_id,o.id FROM review_operations o JOIN review_execution_attempts a ON a.operation_id=o.id JOIN review_execution_transitions t ON t.attempt_id=a.id WHERE a.id<>o.attempt_id AND t.reason IN ('pull_scheduling_paused','automation_authorization_changed','intent_source_changed','supervisor_stopping',?,?,?,?)
+		ORDER BY 2`, cliDraftWait, CLICapacityBusyReason, sourceGateReason, cliDraftWait, CLICapacityBusyReason, sourceGateReason, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, overloadedCLISourceHold)
 	if err != nil {
 		return err
 	}

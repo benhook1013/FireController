@@ -19,7 +19,7 @@ func holdAutomaticCLISource(t *testing.T, f *attemptFixture, o Operation, reason
 }
 
 func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) {
-	for _, reason := range []string{transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold} {
+	for _, reason := range []string{transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, overloadedCLISourceHold} {
 		t.Run(reason, func(t *testing.T) {
 			f := schedulingFixture(t)
 			schedulingCLIEnable(t, f, 0, true)

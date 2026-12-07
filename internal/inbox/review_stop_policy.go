@@ -9,7 +9,7 @@ func RoutineAutomaticReviewStop(reason string) bool {
 	case "allowance_exhausted", "hosted_allowance_cooldown", "hosted_allowance_unproven", "hosted_chat_cooldown",
 		"parent_moved", "project_file_limit", "provider_activity_rate_limited", "provider_rate_limited",
 		"preparation_source_refresh_provider_rate_limited", "preparation_source_resolution_provider_rate_limited",
-		"preparation_source_resolution_provider_transient", "source_fetch_timeout", "source_provider_unavailable", "source_rate_limited":
+		"preparation_source_resolution_provider_transient", "preparation_source_resolution_overloaded", "source_fetch_timeout", "source_provider_unavailable", "source_rate_limited":
 		return true
 	default:
 		return false
