@@ -65,15 +65,6 @@ func priorityPending(t *testing.T, f *attemptFixture, want ...string) {
 	}
 }
 
-func TestHostedSelectionIsolatesRepositoryReservation(t *testing.T) {
-	f := newAttemptFixture(t)
-	f.configure(t, attemptProject, "test-capability", 0, false)
-	f.configure(t, otherAttemptProject, "test-capability", 0, false)
-	f.start(t, otherAttemptProject, f.enqueue(t, otherAttemptProject, "busy-other-repo", "hosted", 2, 1))
-	fresh := f.enqueue(t, attemptProject, "fresh-other-repo", "hosted", 2, 1)
-	priorityPending(t, f, fresh.ID)
-}
-
 func TestHostedPriorityCooldownAndAtomicClaims(t *testing.T) {
 	f := newAttemptFixture(t)
 	f.configure(t, attemptProject, "test-capability", 0, false)
@@ -149,14 +140,70 @@ func TestHostedPriorityCooldownAndAtomicClaims(t *testing.T) {
 	}
 }
 
+func TestHostedReplacementHonorsCancelledCooldownForSameHead(t *testing.T) {
+	f := schedulingFixtureWithQueue(t, []int64{2, 4})
+	schedulingEnable(t, f, 0, true)
+	schedulingGenerate(t, f, true)
+	selectionNext(t, f, &refreshTestReader{})
+	first := schedulingLatest(t, f)
+	if first.OperationID == "" {
+		t.Fatal("automatic selection did not create a request", first)
+	}
+	due := priorityCooldown(t, f, Receipt{ID: first.OperationID}, 2, 3*time.Minute)
+	now := due.Add(-time.Nanosecond)
+	f.e.schedulingNow = func() time.Time { return now }
+	timerControl(t, f, first.OperationID, "cancel", "withdraw-cooling-request")
+
+	// A deliberate change to automatic scheduling supplies a fresh basis,
+	// just as other allowed review state changes can while a request waits.
+	schedulingEnable(t, f, 1, true)
+	schedulingGenerate(t, f, true)
+	selectionNext(t, f, &refreshTestReader{})
+	replacement := schedulingLatest(t, f)
+	if replacement.OperationID == "" || replacement.OperationID == first.OperationID {
+		t.Fatal("expected a fresh queued request", replacement)
+	}
+	priorityPending(t, f)
+	if a, err := f.e.StartAttempt(t.Context(), attemptProject, replacement.OperationID); err != nil || a.ID != "" {
+		t.Fatal("replacement acquired a preparation before the retained deadline", a, err)
+	}
+	scope := f.scope(t, attemptProject, f.writer, false)
+	op := bindingOperation(t, f, scope, replacement.OperationID)
+	if op.State != "queued" || op.AttemptID != "" || op.Wait != nil ||
+		f.e.queuedDiagnostic(t.Context(), scope, op.ID, op.Revision) != "hosted_prior_cooldown" {
+		t.Fatal("replacement did not report its wait independently of the original intent", op)
+	}
+	if got := attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`); got != 0 {
+		t.Fatal("the retained cooldown reserved provider capacity", got)
+	}
+	now = due
+	priorityPending(t, f, replacement.OperationID)
+	f.start(t, attemptProject, Receipt{ID: replacement.OperationID})
+}
+
+func TestCancelledHostedCooldownAllowsChangedHead(t *testing.T) {
+	f := newAttemptFixture(t)
+	f.configure(t, attemptProject, "test-capability", 0, false)
+	first := f.enqueue(t, attemptProject, "old-head", "hosted", 2, 1)
+	due := priorityCooldown(t, f, first, 2, 3*time.Minute)
+	f.e.schedulingNow = func() time.Time { return due.Add(-time.Second) }
+	timerControl(t, f, first.ID, "cancel", "withdraw-old-head")
+	raw, err := f.e.Enqueue(t.Context(), f.scope(t, attemptProject, f.writer, false), "new-head", Request{
+		ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: strings.Repeat("c", 40),
+	})
+	var changed Receipt
+	if err != nil || json.Unmarshal(raw, &changed) != nil {
+		t.Fatal("enqueue changed head", err)
+	}
+	priorityPending(t, f, changed.ID)
+	f.start(t, attemptProject, changed)
+}
+
 func TestHostedPriorityOnlyUnpausedProjectHostedIntents(t *testing.T) {
 	f := newAttemptFixture(t)
 	f.configure(t, attemptProject, "test-capability", 0, false)
 	f.configure(t, otherAttemptProject, "other-account", 0, false)
-	lower := f.enqueue(t, attemptProject, "lower-bypass", "hosted", 4, 1)
-	// Preserve the migrated flag's semantics without requiring the later
-	// public explicit-order request option in this prerequisite slice.
-	admissionSQL(t, f, `UPDATE review_operations SET allow_out_of_order=1 WHERE id=?`, lower.ID)
+	lower := explicitOrderEnqueue(t, f, "lower-bypass", "hosted", true, 1)
 	cli := f.enqueue(t, attemptProject, "head-cli", "cli", 2, 1)
 	other := f.enqueue(t, otherAttemptProject, "other-head", "hosted", 2, 1)
 	// Front queue membership alone and a different channel/project are not
@@ -194,79 +241,11 @@ func TestHostedPriorityInvalidIntentCannotReserveTurn(t *testing.T) {
 	if a, err := f.e.StartAttempt(t.Context(), attemptProject, head.ID); err != nil || a.ID != "" {
 		t.Fatal(a, err)
 	}
-	op, err := readOperation(t.Context(), f.store.DB(), attemptProject, head.ID)
+	op, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, head.ID)
 	if err != nil || op.State != "held" || op.Reason != "capability_changed" {
 		t.Fatal("invalid intent not resolved normally", op, err)
 	}
 	f.start(t, attemptProject, lower)
-}
-
-func TestHostedCooldownQueuePriorityProjection(t *testing.T) {
-	f := newAttemptFixture(t)
-	f.configure(t, attemptProject, "test-capability", 0, false)
-	lower := f.enqueue(t, attemptProject, "display-later-first", "hosted", 4, 1)
-	due := priorityCooldown(t, f, lower, 4, 3*time.Minute)
-	head := f.enqueue(t, attemptProject, "display-head-second", "hosted", 2, 1)
-	priorityCooldown(t, f, head, 2, 4*time.Minute)
-	f.e.schedulingNow = func() time.Time { return due.Add(-time.Minute) }
-	path := roundProgressPath(attemptProject) + "?pull_numbers=4,2&view=stages"
-	read := func(version string) RoundProgress {
-		t.Helper()
-		response := versionWaitRead(t, f, path, version)
-		var result RoundProgress
-		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
-			t.Fatal(err)
-		}
-		if len(result.Items) != 2 {
-			t.Fatal("missing displayed rows", result)
-		}
-		return result
-	}
-	before := snapshotTable(t, f, "review_operations") + snapshotTable(t, f, "review_operation_waits") + snapshotTable(t, f, "review_execution_attempts") + snapshotTable(t, f, "receipts") + snapshotTable(t, f, "events")
-	result := read("5")
-	lowerWait, headWait := result.Items[0].Channels[0].Wait, result.Items[1].Channels[0].Wait
-	if lowerWait == nil || headWait == nil || lowerWait.QueueAheadPullNumber != 2 || headWait.QueueAheadPullNumber != 0 || lowerWait.RetryNotBefore != due.Format(time.RFC3339Nano) {
-		t.Fatal("timer masked actual accepted priority", result)
-	}
-	// Even while both independent timers are in the future, diagnostics explain
-	// the actual earlier accepted request before the later request's timer.
-	w := statusHTTP(t, f, lower.ID, "", "wait=0")
-	if w.Header().Get(queuedDiagnosticHeader) != "queue_order" {
-		t.Fatal("later cooldown hid queue order", w.Header())
-	}
-	for _, version := range []string{"1", "2", "3"} {
-		old := read(version)
-		if old.Items[0].Channels[0].Wait == nil || old.Items[0].Channels[0].Wait.QueueAheadPullNumber != 0 {
-			t.Fatal("legacy wait shape changed", version, old)
-		}
-		if strings.Contains(versionWaitRead(t, f, path, version).Body.String(), "queue_ahead_pull_number") {
-			t.Fatal("queue hint escaped negotiation", version)
-		}
-	}
-	for _, version := range []string{"", "4", "unsupported"} {
-		if got := read(version).Items[0].Channels[0].Wait; got != nil {
-			t.Fatal("unsupported version exposed wait data", version, got)
-		}
-	}
-	plain := versionWaitRead(t, f, roundProgressPath(attemptProject)+"?pull_numbers=4,2", "5")
-	if strings.Contains(plain.Body.String(), `"wait"`) || strings.Contains(plain.Body.String(), "queue_ahead_pull_number") {
-		t.Fatal("ordinary round progress exposed staged wait data")
-	}
-	if after := snapshotTable(t, f, "review_operations") + snapshotTable(t, f, "review_operation_waits") + snapshotTable(t, f, "review_execution_attempts") + snapshotTable(t, f, "receipts") + snapshotTable(t, f, "events"); before != after {
-		t.Fatal("presentation read changed retained work")
-	}
-	timerControl(t, f, head.ID, "pause", "display-pause-head")
-	if read("5").Items[0].Channels[0].Wait.QueueAheadPullNumber != 0 {
-		t.Fatal("paused earlier request reserved display priority")
-	}
-	timerControl(t, f, head.ID, "resume", "display-resume-head")
-	if read("5").Items[0].Channels[0].Wait.QueueAheadPullNumber != 2 {
-		t.Fatal("resuming the earlier request did not restore display priority")
-	}
-	timerControl(t, f, head.ID, "cancel", "display-cancel-head")
-	if read("5").Items[0].Channels[0].Wait.QueueAheadPullNumber != 0 {
-		t.Fatal("mere earlier queue row reserved display priority")
-	}
 }
 
 // Damaged retained history cannot authorize a queue jump or stop another project.
@@ -302,7 +281,7 @@ func TestPriorityConfigurationHistoryIsolation(t *testing.T) {
 					} else {
 						admissionSQL(t, f, `UPDATE review_execution_config SET body_json='private-corrupt-history' WHERE project_id=? AND revision=2`, attemptProject)
 					}
-					before, err := readOperation(t.Context(), f.store.DB(), attemptProject, bad.ID)
+					before, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, bad.ID)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -320,7 +299,7 @@ func TestPriorityConfigurationHistoryIsolation(t *testing.T) {
 							t.Fatal("candidate history stopped shared scheduling", err)
 						}
 					}
-					after, err := readOperation(t.Context(), f.store.DB(), attemptProject, bad.ID)
+					after, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, bad.ID)
 					if err != nil || encoded(after) != encoded(before) {
 						t.Fatal("damaged request mutated", before, after, err)
 					}

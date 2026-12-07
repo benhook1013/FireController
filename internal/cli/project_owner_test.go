@@ -2,7 +2,6 @@ package cli_test
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,7 +20,7 @@ import (
 )
 
 func TestProjectOwnerCLIExistingOperationsAndPrivateCredentialHash(t *testing.T) {
-	f, project, worker := reviewExecutionFixture(t)
+	f, project, worker := reviewExecutionFixture(t, true)
 	const rawToken = "synthetic-private-delegated-token"
 	var leaked bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -54,7 +53,7 @@ func TestProjectOwnerCLIExistingOperationsAndPrivateCredentialHash(t *testing.T)
 		}
 		return p
 	}
-	policyFile := file("policy.json", client.ConfigureReviewPolicyRequest{PausedChannels: []string{}, ExpectedRevision: 1, RequiredChannels: []string{"cli", "hosted"}, MaxReviewFiles: 88, RoundDefaults: &client.ReviewRoundDefaults{Hosted: client.ReviewRoundBounds{Minimum: 2, Maximum: 5}, CLI: client.ReviewRoundBounds{Minimum: 0, Maximum: 8}}})
+	policyFile := file("policy.json", client.ConfigureReviewPolicyRequest{ExpectedRevision: 1, RequiredChannels: []string{"cli", "hosted"}, MaxReviewFiles: 88, RoundDefaults: &client.ReviewRoundDefaults{Hosted: client.ReviewRoundBounds{Minimum: 2, Maximum: 5}, CLI: client.ReviewRoundBounds{Minimum: 0, Maximum: 8}}})
 	var policy client.ReviewRequestReceipt
 	if json.Unmarshal([]byte(invoke("reviews", "policy-configure", "--file", policyFile, "--key", "policy-change")), &policy) != nil || policy.Revision != 2 {
 		t.Fatal(policy)
@@ -84,11 +83,34 @@ func TestProjectOwnerCLIExistingOperationsAndPrivateCredentialHash(t *testing.T)
 		t.Fatal(staleCode, staleOut, staleErr)
 	}
 	invoke("credentials", "revoke", grant.ID, "--key", "revoke-reader")
+	invoke("workers", "pause", "--worker", created.ID, "--reason", "Human pause", "--expect-revision", "0", "--key", "pause-inspector")
+	var selected client.WorkerPause
+	if json.Unmarshal([]byte(invoke("workers", "pause-state", "--worker", created.ID)), &selected) != nil || !selected.Paused || selected.WorkerID != created.ID {
+		t.Fatal(selected)
+	}
+	var own client.WorkerPause
+	if json.Unmarshal([]byte(invoke("workers", "pause-state")), &own) != nil || own.Paused || own.WorkerID != worker {
+		t.Fatal(own)
+	}
+	var history client.Page[client.WorkerPauseHistoryEntry]
+	if json.Unmarshal([]byte(invoke("workers", "pause-history", "--worker", created.ID)), &history) != nil || len(history.Items) != 1 || history.Items[0].ActorWorkerID != worker {
+		t.Fatal(history)
+	}
+	job := f.call(t, "POST", "/api/v1/projects/"+project+"/jobs", f.admin, worker, map[string]any{"title": "Inspector work", "brief": "Bound target", "worker_id": created.ID})["id"].(string)
+	invoke("jobs", "primary-set", job, "--worker", created.ID, "--expect-revision", "0", "--key", "focus-inspector")
+	var focus client.PrimaryJob
+	if json.Unmarshal([]byte(invoke("jobs", "primary", "--worker", created.ID)), &focus) != nil || focus.JobID != job {
+		t.Fatal(focus)
+	}
 	message := f.call(t, "POST", "/api/v1/projects/"+project+"/messages", f.admin, worker, map[string]any{"recipient_worker_id": created.ID, "body": "Selected inbox"})["id"].(string)
 	f.call(t, "POST", "/api/v1/projects/"+project+"/messages", f.admin, created.ID, map[string]any{"recipient_worker_id": worker, "body": "Selected outbox"})
 	var inbox client.Page[client.InboxItem]
 	if json.Unmarshal([]byte(invoke("inbox", "list", "--worker", created.ID)), &inbox) != nil || len(inbox.Items) != 1 || inbox.Items[0].RecipientWorkerID != created.ID {
 		t.Fatal(inbox)
+	}
+	var outbox client.Page[client.InboxItem]
+	if json.Unmarshal([]byte(invoke("inbox", "sent", "--worker", created.ID)), &outbox) != nil || len(outbox.Items) != 1 || outbox.Items[0].SenderWorkerID != created.ID {
+		t.Fatal(outbox)
 	}
 	denied, _, deniedErr := mutationInvoke(t, profiles, "owner", "inbox", "ack", message, "--key", "no-impersonation")
 	if denied == 0 || !strings.Contains(deniedErr, "forbidden") {
@@ -98,9 +120,8 @@ func TestProjectOwnerCLIExistingOperationsAndPrivateCredentialHash(t *testing.T)
 		t.Fatal("credential reached query output")
 	}
 }
-
 func TestProjectOwnerCLIHelpAndMalformedBeforeProfiles(t *testing.T) {
-	for _, op := range [][]string{{"reviews", "policy"}, {"reviews", "policy-configure"}, {"reviews", "execution-configure"}, {"workers", "create"}, {"credentials", "grant"}, {"credentials", "revoke"}, {"credentials", "update"}} {
+	for _, op := range [][]string{{"reviews", "policy"}, {"reviews", "policy-configure"}, {"reviews", "execution-configure"}, {"reviews", "attempt-settle"}, {"workers", "create"}, {"credentials", "grant"}, {"credentials", "revoke"}, {"credentials", "update"}} {
 		code, out, stderr := run(append(op, "--help"), nil)
 		if code != 0 || stderr != "" || !strings.Contains(out, "documentation") {
 			t.Fatal(op, code, out, stderr)
@@ -128,7 +149,7 @@ func TestProjectOwnerCLIHelpAndMalformedBeforeProfiles(t *testing.T) {
 		t.Fatal(code, out, stderr)
 	}
 	for _, defaults := range []string{`null`, `{"hosted":{"minimum":0,"maximum":1}}`, `{"hosted":{"minimum":0,"maximum":1},"cli":{"minimum":2,"maximum":1}}`} {
-		body := `{"expected_revision":0,"paused_channels":[],"required_channels":["cli"],"max_review_files":0,"round_defaults":` + defaults + `}`
+		body := `{"expected_revision":0,"required_channels":["cli"],"max_review_files":0,"round_defaults":` + defaults + `}`
 		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -142,6 +163,48 @@ func TestProjectOwnerCLIHelpAndMalformedBeforeProfiles(t *testing.T) {
 		if code != cli.ExitUsage || out != "" || !strings.Contains(stderr, "invalid_arguments") {
 			t.Fatal(args, code, out, stderr)
 		}
+	}
+}
+
+func TestProjectOwnerSettlementHelpAndExplicitBoolean(t *testing.T) {
+	code, out, stderr := run([]string{"reviews", "attempt-settle", "--help"}, nil)
+	if code != 0 || stderr != "" {
+		t.Fatal(code, stderr)
+	}
+	var help struct {
+		FileExample map[string]any `json:"file_example"`
+		Semantics   []string       `json:"semantics"`
+	}
+	if json.Unmarshal([]byte(out), &help) != nil || help.FileExample["external_action_stopped"] != false {
+		t.Fatal("help does not show honest abandonment")
+	}
+	guidance := strings.Join(help.Semantics, " ")
+	if !strings.Contains(guidance, "false") || !strings.Contains(guidance, "true") || !strings.Contains(guidance, "does not stop") {
+		t.Fatal("help omits assertion distinction")
+	}
+	base := map[string]any{"expected_revision": 3, "expected_repository_id": 801, "expected_head_sha": strings.Repeat("b", 40), "expected_external_id": "123456789", "reason": "Explicitly abandon original request", "evidence_reference": "operator-decision"}
+	file := filepath.Join(t.TempDir(), "settlement.json")
+	for _, value := range []any{true, false, nil, "false"} {
+		base["external_action_stopped"] = value
+		data, _ := json.Marshal(base)
+		if os.WriteFile(file, data, 0600) != nil {
+			t.Fatal("fixture write")
+		}
+		code, out, stderr := run([]string{"--profiles-file", "/missing-settlement-profile", "reviews", "attempt-settle", "review_attempt_" + strings.Repeat("a", 32), "--file", file, "--key", "settle"}, nil)
+		valid := value == true || value == false
+		invalid := strings.Contains(stderr, "invalid_management_input")
+		if code == 0 || out != "" || invalid == valid {
+			t.Fatal("explicit boolean admission changed", value, code, stderr)
+		}
+	}
+	delete(base, "external_action_stopped")
+	data, _ := json.Marshal(base)
+	if os.WriteFile(file, data, 0600) != nil {
+		t.Fatal("fixture write")
+	}
+	_, _, stderr = run([]string{"--profiles-file", "/missing-settlement-profile", "reviews", "attempt-settle", "review_attempt_" + strings.Repeat("a", 32), "--file", file, "--key", "settle"}, nil)
+	if !strings.Contains(stderr, "invalid_management_input") {
+		t.Fatal("missing boolean accepted")
 	}
 }
 
@@ -248,39 +311,50 @@ func TestProjectOwnerCLICredentialFileRejectsInvalidTokensBeforeHTTP(t *testing.
 	}
 }
 
-func TestManagementGroupHelpIsStructuredAndLocal(t *testing.T) {
-	for _, tc := range []struct {
-		group, documentation string
-		operations           []string
-	}{
-		{"credentials", "docs/local-api.md", []string{"credentials grant --help", "credentials update --help", "credentials revoke --help"}},
-		{"workers", "docs/worker-retirement.md", []string{"workers create --help", "workers retirement --help", "workers retire --help", "workers list [--include-retired]"}},
-		{"reviews", "docs/review-execution.md", []string{"reviews policy --help", "reviews policy-configure --help", "reviews execution-configure --help", "reviews start --help", "reviews run-read --help"}},
-	} {
-		for _, argument := range []string{"help", "--help"} {
-			t.Run(tc.group+"/"+argument, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
-				cancel()
-				var out, errout bytes.Buffer
-				code := cli.RunContext(ctx, []string{"--profiles-file", "/missing/private-profile.json", tc.group, argument}, nil, &out, &errout)
-				if code != cli.ExitSuccess || errout.Len() != 0 || out.Len() > 4096 || strings.Contains(out.String(), "private-profile") {
-					t.Fatalf("local group help: code=%d stdout=%s stderr=%s", code, &out, &errout)
-				}
-				var help struct {
-					Usage         string   `json:"usage"`
-					Required      []string `json:"required"`
-					Optional      []string `json:"optional"`
-					Semantics     []string `json:"semantics"`
-					Documentation string   `json:"documentation"`
-				}
-				if err := json.Unmarshal(out.Bytes(), &help); err != nil {
-					t.Fatalf("help must be a structured object: %v; stdout=%s", err, &out)
-				}
-				if help.Usage != "<bound launcher> "+tc.group+" help" || help.Required == nil || len(help.Required) != 0 || !slices.Equal(help.Optional, tc.operations) || len(help.Semantics) == 0 || help.Documentation != tc.documentation {
-					t.Fatalf("group help lost its command contract: %+v", help)
-				}
-			})
+func TestHostedRecoverCLIUsesExactOriginalRequest(t *testing.T) {
+	f, project, worker := reviewExecutionFixture(t, true)
+	attempt := "review_attempt_" + strings.Repeat("a", 32)
+	operation := "review_operation_" + strings.Repeat("b", 32)
+	evidence := "review_evidence_" + strings.Repeat("c", 32)
+	input := client.RecoverHostedReviewRequest{
+		ExpectedRevision: 6,
+		OperationID:      operation,
+		CapabilityID:     "fixture",
+		RepositoryID:     42,
+		HeadSHA:          strings.Repeat("d", 40),
+		ExternalID:       "123456",
+		CaptureSHA256:    strings.Repeat("e", 64),
+	}
+	file := filepath.Join(t.TempDir(), "recovery.json")
+	body, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/projects/"+project+"/reviews/attempts/"+attempt+"/retained-recovery" {
+			f.handler.ServeHTTP(w, r)
+			return
 		}
+		calls.Add(1)
+		var sent client.RecoverHostedReviewRequest
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil || sent != input || r.Header.Get("Idempotency-Key") != "original-recovery" || r.Header.Get("X-FC-Worker") != worker {
+			t.Errorf("wrong recovery request: %+v, %v", sent, err)
+			http.Error(w, "wrong recovery request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(client.HostedReviewRecoveryReceipt{AttemptID: attempt, OperationID: operation, EvidenceID: evidence, Revision: 7, State: "completed"})
+	}))
+	defer server.Close()
+	profiles := mutationProfiles(t, f, server.URL, map[string][2]string{"owner": {project, worker}})
+	code, out, stderr := mutationInvoke(t, profiles, "owner", "reviews", "hosted-recover", attempt, "--file", file, "--key", "original-recovery")
+	var receipt client.HostedReviewRecoveryReceipt
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &receipt) != nil || receipt.EvidenceID != evidence || calls.Load() != 1 {
+		t.Fatal(code, out, stderr, calls.Load())
 	}
 }
 

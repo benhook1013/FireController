@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewsize"
 	"github.com/benhook1013/FireController/internal/strictjson"
@@ -102,16 +103,30 @@ func attachReviewSizes(ctx context.Context, tx *sql.Tx, project, snapshot string
 	}
 }
 
-// CurrentReviewSize is bounded local information for enqueue receipts and next
-// targets. An unavailable optional read cannot refuse a successful action.
+// CurrentReviewSize reads current size context for a read-only projection.
 func CurrentReviewSize(ctx context.Context, tx *sql.Tx, project string, number int64) *reviewsize.Assessment {
 	return reviewSizeAt(ctx, tx, project, "", number, "")
 }
 
-// ReviewSizeForHead never presents another candidate's observed file count as
-// sizing for an explicitly requested head. Historical review context remains.
-func ReviewSizeForHead(ctx context.Context, tx *sql.Tx, project string, number int64, head string) *reviewsize.Assessment {
-	return reviewSizeAt(ctx, tx, project, "", number, head)
+// ReceiptReviewSize provides optional size context without spending the write
+// transaction's remaining budget. A nonempty head pins observed file counts.
+func ReceiptReviewSize(ctx context.Context, tx *sql.Tx, project string, number int64, head string) *reviewsize.Assessment {
+	const readLimit = 50 * time.Millisecond
+	const writeSlack = 100 * time.Millisecond
+	budget := readLimit
+	if deadline, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(deadline)-writeSlack)
+	}
+	if budget <= 0 || ctx.Err() != nil {
+		return reviewsize.Unavailable(number)
+	}
+	optional, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	size := reviewSizeAt(optional, tx, project, "", number, head)
+	if optional.Err() != nil {
+		return reviewsize.Unavailable(number)
+	}
+	return size
 }
 
 func reviewSizeAt(ctx context.Context, tx *sql.Tx, project, selectedSnapshot string, number int64, head string) *reviewsize.Assessment {

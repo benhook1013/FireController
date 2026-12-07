@@ -133,6 +133,7 @@ func TestManagedHealthUsesOnlyCurrentInstanceAndConfiguredSchedule(t *testing.T)
 		{"complete", "healthy", "", func(*LocalRecord) {}},
 		{"disabled", "unconfigured", "", func(r *LocalRecord) { r.Configured = false }},
 		{"overdue", "overdue", "", func(r *LocalRecord) { r.LastSnapshotAt = now.Add(-2 * time.Hour).Format(time.RFC3339Nano) }},
+		{"waited-for-phase-lease", "healthy", "", func(r *LocalRecord) { r.LastSnapshotAt = now.Add(-95 * time.Minute).Format(time.RFC3339Nano) }},
 		{"restored-history", "unknown", "no_completed_backup", func(r *LocalRecord) { r.SuccessInstance = "instance_" + strings.Repeat("b", 32) }},
 		{"latest-failure", "failed", "last_attempt_failed", func(r *LocalRecord) { r.AttemptState = "failed" }},
 		{"retention-failure", "failed", "retention_failed", func(r *LocalRecord) { r.RetentionWarning = true }},

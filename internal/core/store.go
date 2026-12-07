@@ -20,7 +20,7 @@ import (
 )
 
 // Version five fences older binaries that assume one connector project binding.
-const schemaVersion = 6
+const schemaVersion = 7
 
 // OpenOption configures a store before it opens or creates any files.
 type OpenOption func(*storeOptions) error
@@ -53,6 +53,7 @@ type Store struct {
 	principalWaiters map[string]int
 	workerContact    workerContactState
 	readerPool       readerPoolReport
+	dataDir          string
 
 	schemaMigrationTimeout time.Duration
 }
@@ -141,6 +142,15 @@ func Open(ctx context.Context, dataDir string, options ...OpenOption) (*Store, e
 		_ = s.Close()
 		return nil, err
 	}
+	if err = s.ensureProjectArchives(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err = s.ensureCredentialLabels(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	s.dataDir = filepath.Dir(absolute)
 	return s, nil
 }
 
@@ -271,6 +281,10 @@ func (s *Store) initialize(ctx context.Context, dir string) (resultErr error) {
 		if err = migrateConnectorCredentials(ctx, conn); err != nil {
 			return err
 		}
+	} else if version == 5 || version == 6 {
+		if err = migrateConnectorWorkerList(ctx, conn); err != nil {
+			return err
+		}
 	}
 	if rebuildWorkers {
 		if err = migrateWorkerNames(ctx, conn); err != nil {
@@ -299,14 +313,50 @@ func (s *Store) initialize(ctx context.Context, dir string) (resultErr error) {
 func migrateConnectorCredentials(ctx context.Context, conn *sql.Conn) error {
 	objects := ConnectorCredentialSchemaSQL()
 	statements := []string{
-		"DROP TRIGGER connector_binding_update",
-		"DROP TRIGGER connector_binding_delete",
-		"DROP TRIGGER connector_binding_insert",
+		"DROP TRIGGER IF EXISTS connector_binding_update",
+		"DROP TRIGGER IF EXISTS connector_binding_delete",
+		"DROP TRIGGER IF EXISTS connector_binding_insert",
 		"ALTER TABLE connector_credentials RENAME TO connector_credentials_v4",
 		objects[0],
 		"INSERT INTO connector_credentials(credential_id,project_id,worker_id) SELECT credential_id,project_id,worker_id FROM connector_credentials_v4",
 		"DROP TABLE connector_credentials_v4",
 	}
+	statements = append(statements, objects[1:]...)
+	for _, statement := range statements {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return storageError(err)
+		}
+	}
+	return nil
+}
+
+// migrateConnectorWorkerList (base v7) keys connector bindings by worker as
+// well, so a login's workers in a project are one equal list. It folds in the
+// short-lived connector_worker_grants table (domain connector_workers, 4 Dec
+// 2026) and drops it. Shares initialize's exclusive transaction; the table is
+// small, so this is fast.
+func migrateConnectorWorkerList(ctx context.Context, conn *sql.Conn) error {
+	objects := ConnectorCredentialSchemaSQL()
+	statements := []string{
+		"DROP TRIGGER IF EXISTS connector_binding_update",
+		"DROP TRIGGER IF EXISTS connector_binding_delete",
+		"DROP TRIGGER IF EXISTS connector_binding_insert",
+		"ALTER TABLE connector_credentials RENAME TO connector_credentials_v6",
+		objects[0],
+		"INSERT INTO connector_credentials(credential_id,project_id,worker_id) SELECT credential_id,project_id,worker_id FROM connector_credentials_v6",
+	}
+	var extra int
+	if err := conn.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='connector_worker_grants'").Scan(&extra); err != nil {
+		return storageError(err)
+	}
+	if extra == 1 {
+		statements = append(statements,
+			"INSERT OR IGNORE INTO connector_credentials(credential_id,project_id,worker_id) SELECT credential_id,project_id,worker_id FROM connector_worker_grants",
+			"DROP TABLE connector_worker_grants",
+			"DELETE FROM metadata WHERE key='schema:connector_workers'",
+		)
+	}
+	statements = append(statements, "DROP TABLE connector_credentials_v6")
 	statements = append(statements, objects[1:]...)
 	for _, statement := range statements {
 		if _, err := conn.ExecContext(ctx, statement); err != nil {

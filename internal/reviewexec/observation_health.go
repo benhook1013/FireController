@@ -16,12 +16,33 @@ func lifecycleErrorCode(err error) string {
 	if err == nil {
 		return ""
 	}
+	if code := lifecycleLocalErrorCode(err); code != "" {
+		return code
+	}
 	var failure *reviewprovider.Error
 	if errors.As(err, &failure) && identifier.MatchString(failure.Code) {
 		return failure.Code
 	}
 	return "provider_unavailable"
 }
+func lifecycleLocalErrorCode(err error) string {
+	var local *core.Error
+	switch {
+	case reviewprovider.IsGitHubRequestDeadline(err), errors.Is(err, context.DeadlineExceeded):
+		return "controller_timeout"
+	case errors.Is(err, context.Canceled):
+		return "controller_canceled"
+	case errors.As(err, &local):
+		switch local.Code {
+		case "overloaded", "local_planning_overloaded":
+			return "controller_overloaded"
+		case "storage_unavailable":
+			return "controller_unavailable"
+		}
+	}
+	return ""
+}
+
 func observationTime(at time.Time) string {
 	if at.IsZero() {
 		return ""
@@ -80,7 +101,12 @@ func (e *Engine) ObservationHealth(ctx context.Context, project string, pulls []
 			account := s.accounts[e.capabilities[c.CapabilityID].Provider+"\x00"+e.capabilities[c.CapabilityID].Account]
 			s.mu.Unlock()
 			now := s.options.Now()
-			h = reviews.PullObservationHealth{State: "waiting", CheckedAt: observationTime(due.checkedAt), LastSuccessAt: observationTime(due.successAt), NextCheckAt: observationTime(due.next), Error: due.lastErrorCode, CICheckedAt: observationTime(due.ciCheckedAt), CIError: due.ciError, HostedCheckedAt: observationTime(due.hostedCheckedAt), HostedError: due.hostedError}
+			h = reviews.PullObservationHealth{State: "waiting", CheckedAt: observationTime(due.checkedAt), LastSuccessAt: observationTime(due.successAt), NextCheckAt: observationTime(due.next), Error: due.lastErrorCode, HostedCheckedAt: observationTime(due.hostedCheckedAt), HostedError: due.hostedError}
+			if due.ciHead == pull.HeadSHA && due.ciBaseSHA == pull.BaseSHA && due.ciBaseRef == pull.BaseRef {
+				h.CIGateRef, h.CIGateState = due.ciGateRef, due.ciGateState
+				h.CIRequiredChecks, h.CIFailedChecks = due.ciRequiredChecks, due.ciFailedChecks
+				h.CICheckedAt, h.CIError = observationTime(due.ciCheckedAt), due.ciError
+			}
 			if h.Error == "" {
 				// Repository/pull reads and local publication can fail before an
 				// enrichment collector has a channel-specific diagnostic. Keep

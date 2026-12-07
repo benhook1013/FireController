@@ -225,9 +225,12 @@ func historyRewrite(t *testing.T, dir string, change func(map[string]string)) {
 	activationExec(t, dir, `UPDATE restore_history SET body_json=? WHERE instance_id=?`, string(body), rows[0][0])
 }
 func TestRecoveryHistoryMalformedSourcesFailReadOnly(t *testing.T) {
+	// One second-generation source per test; each case damages its own copy.
+	template, active := secondGenerationFixture(t)
 	for _, kind := range []string{"noncanonical", "duplicate JSON", "unknown field", "null", "oversized", "current instance", "unlinked", "cycle", "wrong credential", "unrevoked archived admin", "unproven provider state", "future sequence", "ordinary source", "missing version", "missing table", "foreign key", "wrong PK"} {
 		t.Run(kind, func(t *testing.T) {
-			f, active := secondGenerationFixture(t)
+			f := *template
+			f.dir = copyFixtureTree(t, template.dir)
 			switch kind {
 			case "noncanonical":
 				activationExec(t, f.dir, `UPDATE restore_history SET body_json=' '||body_json`)

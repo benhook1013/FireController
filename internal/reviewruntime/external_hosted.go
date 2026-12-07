@@ -17,6 +17,14 @@ func (r *hostedArchiveSource) Repository(ctx context.Context, id int64) (reviewp
 func (r *hostedArchiveSource) Pull(ctx context.Context, repository string, number int64) (reviewprovider.Pull, error) {
 	return r.provider.Pull(ctx, repository, number)
 }
+func (r *hostedArchiveSource) PullWithRepository(ctx context.Context, repository string, number int64) (reviewprovider.Pull, reviewprovider.Repository, error) {
+	if reader, ok := r.provider.(interface {
+		PullWithRepository(context.Context, string, int64) (reviewprovider.Pull, reviewprovider.Repository, error)
+	}); ok {
+		return reader.PullWithRepository(ctx, repository, number)
+	}
+	return reviewprovider.Pull{}, reviewprovider.Repository{}, reviewprovider.ErrCombinedPullUnsupported
+}
 func (r *hostedArchiveSource) ObserveHosted(ctx context.Context, repository string, number int64) (reviewprovider.HostedPublicationSnapshot, error) {
 	if archive, ok := r.provider.(interface {
 		ObserveHostedArchive(context.Context, string, int64, reviewprovider.Author) (reviewprovider.HostedPublicationSnapshot, error)
@@ -99,4 +107,51 @@ func (r *hostedArchiveSource) ObserveCIGateWithWorkflowAttention(ctx context.Con
 		return reviewprovider.CIObservation{}, nil, &reviewprovider.Error{Code: "provider_unavailable", Message: "Advanced workflow attention is unavailable for this source adapter."}
 	}
 	return r.ObserveCIGateWithWorkflows(ctx, target, gateRef, ids)
+}
+
+// Cohorts remain an optional capability of the underlying authenticated adapter.
+func (r *hostedArchiveSource) SupportsCIGateCohort() bool {
+	_, ok := r.provider.(interface {
+		NewCIGateCohort(context.Context, []reviewprovider.CITarget, string) (*reviewprovider.CIGateCohort, error)
+	})
+	return ok
+}
+func (r *hostedArchiveSource) NewCIGateCohort(ctx context.Context, targets []reviewprovider.CITarget, gate string) (*reviewprovider.CIGateCohort, error) {
+	if reader, ok := r.provider.(interface {
+		NewCIGateCohort(context.Context, []reviewprovider.CITarget, string) (*reviewprovider.CIGateCohort, error)
+	}); ok {
+		return reader.NewCIGateCohort(ctx, targets, gate)
+	}
+	return nil, &reviewprovider.Error{Code: "provider_unavailable", Message: "CI cohort observation is unavailable for this source adapter."}
+}
+
+func (r *hostedArchiveSource) SupportsMetadataPair() bool {
+	_, ok := r.provider.(interface {
+		PullMetadataPair(context.Context, int64, string, [2]int64) [2]reviewprovider.PullMetadataPairResult
+	})
+	return ok
+}
+func (r *hostedArchiveSource) PullMetadataPair(ctx context.Context, id int64, repository string, numbers [2]int64) [2]reviewprovider.PullMetadataPairResult {
+	if reader, ok := r.provider.(interface {
+		PullMetadataPair(context.Context, int64, string, [2]int64) [2]reviewprovider.PullMetadataPairResult
+	}); ok {
+		return reader.PullMetadataPair(ctx, id, repository, numbers)
+	}
+	return [2]reviewprovider.PullMetadataPairResult{{Err: reviewprovider.ErrCombinedPullUnsupported}, {Err: reviewprovider.ErrCombinedPullUnsupported}}
+}
+
+// Qualification is optional and forwards only to the existing bound provider.
+func (r *hostedArchiveSource) SupportsMetadataQualification() bool {
+	_, ok := r.provider.(interface {
+		QualifyMetadataPair(context.Context, int64, string, [2]int64) (reviewprovider.MetadataPairQualification, error)
+	})
+	return ok
+}
+func (r *hostedArchiveSource) QualifyMetadataPair(ctx context.Context, id int64, repository string, numbers [2]int64) (reviewprovider.MetadataPairQualification, error) {
+	if reader, ok := r.provider.(interface {
+		QualifyMetadataPair(context.Context, int64, string, [2]int64) (reviewprovider.MetadataPairQualification, error)
+	}); ok {
+		return reader.QualifyMetadataPair(ctx, id, repository, numbers)
+	}
+	return reviewprovider.MetadataPairQualification{State: "refused"}, reviewprovider.ErrCombinedPullUnsupported
 }

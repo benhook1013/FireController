@@ -23,6 +23,16 @@ type snapshotMeta struct {
 	RecordedAt string `json:"recorded_at"`
 }
 
+// QueuePullReadRelation returns a repository-owned SQL relation for snapshot
+// members. Callers continue to bind project/snapshot predicates as arguments.
+func QueuePullReadRelation(ctx context.Context, q HistoryQuery) (string, error) {
+	active, err := QueueMembershipActive(ctx, q)
+	if active {
+		return "review_queue_pulls", err
+	}
+	return "(SELECT * FROM review_pulls WHERE delivery_selected=1)", err
+}
+
 func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scope, err := store.Scope(r, "read")
@@ -30,7 +40,7 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			core.WriteError(w, err)
 			return
 		}
-		query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "view", "include_observation", "include_merge_status")
+		query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "view", "include_observation", "include_merge_status", "include_ci_counts")
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -41,6 +51,10 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 		}
 		if selected, ok := query["include_merge_status"]; ok && (len(selected) != 1 || selected[0] != "true") {
 			core.WriteError(w, validationError("Use include_merge_status=true for the browser merge projection."))
+			return
+		}
+		if selected, ok := query["include_ci_counts"]; ok && (len(selected) != 1 || selected[0] != "true") {
+			core.WriteError(w, validationError("Use include_ci_counts=true for required-check counts."))
 			return
 		}
 		selectedHealth := health
@@ -72,6 +86,9 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			}
 			if query.Get("include_merge_status") == "true" {
 				includeMergeStatus(response.Items)
+			}
+			if query.Get("include_ci_counts") != "true" {
+				omitCICounts(response.Items)
 			}
 			core.WriteJSON(w, http.StatusOK, response)
 			return
@@ -111,8 +128,12 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 				parents = displayParents(nodes, repository)
 				movedBases = parentBaseMovedFromParents(nodes, repository, parents)
 			}
+			relation, err := QueuePullReadRelation(ctx, tx)
+			if err != nil {
+				return err
+			}
 			rows, err := tx.QueryContext(ctx, `SELECT p.number,p.title,p.state,p.head_sha,p.base_ref,p.base_sha,p.ci_state,p.mergeability,p.complete,p.run_count,p.attempt_count,p.recent_runs_json,p.latest_attempts_json,p.metadata_json,p.position
-				FROM review_pulls p WHERE p.project_id=? AND p.snapshot_id=? AND p.delivery_selected=1 AND p.position>? AND NOT EXISTS (
+				FROM `+relation+` p WHERE p.project_id=? AND p.snapshot_id=? AND p.position>? AND NOT EXISTS (
 					SELECT 1 FROM review_retired_pulls retired WHERE retired.project_id=p.project_id AND retired.snapshot_id=p.snapshot_id AND retired.number=p.number
 				) ORDER BY p.position LIMIT ?`,
 				scope.ProjectID, meta.SnapshotID, position, limit+1)
@@ -183,6 +204,9 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 		}
 		if query.Get("include_merge_status") == "true" {
 			includeMergeStatus(response.Items)
+		}
+		if query.Get("include_ci_counts") != "true" {
+			omitCICounts(response.Items)
 		}
 		core.WriteJSON(w, http.StatusOK, response)
 	}

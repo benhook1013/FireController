@@ -45,6 +45,20 @@ func TestHostedAdditionalMultipleItemsAndGroups(t *testing.T) {
 		}
 	}
 }
+
+func TestHostedAdditionalFileOnlyGroupUsesEachItemsRange(t *testing.T) {
+	item := hfAdditionalItem("24-26", "Preserve this file-scoped observation.")
+	group := minorTestGroup("source/file.go", 1, item)
+	f := hfNew(t, nil, hfAdditionalCategory(1, group))
+	got := hfWant(t, f, true, 1).Findings[0]
+	if got.Path != "source/file.go" || got.StartLine == nil || *got.StartLine != 24 || got.EndLine == nil || *got.EndLine != 26 {
+		t.Fatalf("lost finding location: %+v", got)
+	}
+	f.snapshot.Reviews[0].Body = strings.Replace(f.snapshot.Reviews[0].Body, "file.go: 1", "file.go: 2", 1)
+	if f.extract(t).Complete {
+		t.Fatal("file-only group waived its finding count")
+	}
+}
 func TestHostedAdditionalRejectsMalformedAndUnprovenInventory(t *testing.T) {
 	item := hfAdditionalItem("24-24", "Preserve this boundary.")
 	group := hfAdditionalGroup("source/file.go", "24-24", 1, item)
@@ -67,6 +81,10 @@ func TestHostedAdditionalRejectsMalformedAndUnprovenInventory(t *testing.T) {
 	for name, summary := range cases {
 		t.Run(name, func(t *testing.T) {
 			got := hfNew(t, nil, summary).extract(t)
+			if layoutOnly("unknown header", "fake quoted item", "crossed layout", "range mismatch", "missing title", "unbalanced layout")[name] {
+				requireLayoutTolerated(t, got)
+				return
+			}
 			if got.Complete {
 				t.Fatal("malformed inventory credited", got.Reason)
 			}
@@ -160,6 +178,10 @@ func TestHostedSummaryOnlyOmittedCountKeepsAttributionAndInventoryGuards(t *test
 			f, _ := additionalOnlyFixture(t)
 			change(&f)
 			got := f.extract(t)
+			if layoutOnly("missing category", "malformed layout", "quoted")[name] {
+				requireLayoutTolerated(t, got)
+				return
+			}
 			if got.Complete || len(got.Findings) != 0 {
 				t.Fatal("unproven omitted-count inventory became complete", got.Reason, got.Findings)
 			}
@@ -176,7 +198,9 @@ func TestHostedSummaryOnlyMixedAdditionalAndOutside(t *testing.T) {
 	}
 }
 
-func TestHostedAdditionalTitleRequiresClosedCodeAndBoldEnvelope(t *testing.T) {
+// A title the strict decoder cannot read no longer drops the item: the
+// fallback keeps it with whatever title it can read.
+func TestHostedAdditionalUnreadableTitleKeepsFinding(t *testing.T) {
 	for name, title := range map[string]string{
 		"pointer outside code":                               "Preserve *Sample literally.",
 		"unclosed pointer code":                              "Preserve `*Sample literally.",
@@ -187,8 +211,9 @@ func TestHostedAdditionalTitleRequiresClosedCodeAndBoldEnvelope(t *testing.T) {
 			f, _ := additionalOnlyFixture(t)
 			f.snapshot.Reviews[0].Body = strings.Replace(f.snapshot.Reviews[0].Body, "Preserve the `*Sample` annotation.", title, 1)
 			got := f.extract(t)
-			if got.Complete || len(got.Findings) != 0 {
-				t.Fatal("malformed title supplied a complete inventory", got.Reason, got.Findings)
+			requireLayoutTolerated(t, got)
+			if len(got.Findings) != 1 {
+				t.Fatal("unreadable title lost the finding", got.Findings)
 			}
 		})
 	}

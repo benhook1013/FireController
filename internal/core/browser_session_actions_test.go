@@ -17,7 +17,7 @@ func browserCoreWritableSession(t *testing.T, s *Store) (string, *http.Cookie) {
 	r.SetPathValue("project_id", "project")
 	r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 	r.Header.Set("X-FC-Instance", s.InstanceID())
-	v, cookie, err := s.CreateBrowserSessionWithOptions(r, id, true, false)
+	v, cookie, err := s.CreateBrowserSession(r, id)
 	if err != nil || !v.AllowWrites || v.CanEditPresentation {
 		t.Fatal("write session fixture capability mismatch", err)
 	}
@@ -163,7 +163,7 @@ func TestBrowserSessionAdminMutationRechecksAuthorityBeforeReceiptReplay(t *test
 	login.SetPathValue("project_id", "project")
 	login.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 	login.Header.Set("X-FC-Instance", s.InstanceID())
-	response, cookie, err := s.CreateBrowserSessionWithOptions(login, id, true, false)
+	response, cookie, err := s.CreateBrowserSession(login, id)
 	if err != nil || !response.CanEditPresentation {
 		t.Fatal("administrator session fixture failed", err)
 	}

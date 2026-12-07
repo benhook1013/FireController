@@ -86,6 +86,9 @@ func TestExternalHostedCanonicalBackupAndInactiveRestore(t *testing.T) {
 	}
 }
 func TestExternalHostedRehashedFrontierAndEvidenceIndexCorruptionRefused(t *testing.T) {
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := externalHostedInventoryFixture(t)
+	sealed := restoreBundle(t, f)
 	for _, tc := range []struct {
 		name, sql string
 		physical  bool
@@ -98,8 +101,7 @@ func TestExternalHostedRehashedFrontierAndEvidenceIndexCorruptionRefused(t *test
 		{"evidence-index", `DROP INDEX review_evidence_hosted_run; CREATE INDEX review_evidence_hosted_run ON review_execution_evidence(project_id,body_json)`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := externalHostedInventoryFixture(t)
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, tc.physical)
 		})

@@ -1,0 +1,26 @@
+[Unit]
+Description=FireController dead-man heartbeats (reachability and offsite backup)
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/firecontroller/operator-heartbeat/heartbeats.json
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+Nice=10
+CPUQuota=10%
+MemoryMax=64M
+TasksMax=8
+TimeoutStartSec=150s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadOnlyPaths=/var/lib/firecontroller/operator-heartbeat /var/lib/firecontroller/operator-health
+InaccessiblePaths=/var/lib/firecontroller/data /var/lib/firecontroller/managed-backups /var/lib/firecontroller/operator-offsite-v1
+ExecStart=/usr/bin/python3 -I /var/lib/firecontroller/operator-health-tools/heartbeat.py --config /var/lib/firecontroller/operator-heartbeat/heartbeats.json --health /var/lib/firecontroller/operator-health --readyz https://controller.example.net/readyz

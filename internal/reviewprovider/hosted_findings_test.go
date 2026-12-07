@@ -319,6 +319,10 @@ func TestHostedFindingUnsupportedMarkersCountsContextsAndTrailers(t *testing.T) 
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
+			if layoutOnly("outsideMissingTitle", "unquotedOutside", "unclosedDetails", "outsideTrailer")[name] {
+				requireLayoutTolerated(t, hfNew(t, c.roots, c.summary).extract(t))
+				return
+			}
 			got := hfWant(t, hfNew(t, c.roots, c.summary), false, c.pieces)
 			for _, finding := range got.Findings {
 				if finding.Path != "" && !validRepoPath(finding.Path) {
@@ -350,15 +354,8 @@ func TestHostedFindingEditedConfirmationIsOnlyBoundedSourceMetadata(t *testing.T
 	if got.Findings[0].Detail != hfInline(1) || got.Findings[0].Title != "Retain the envelope." || !strings.Contains(got.Publication.Roots[0].Body, confirmation) {
 		t.Fatal("provider confirmation changed source finding or raw retention")
 	}
-	for _, bad := range []string{
-		"✅ Confirmed as addressed by @synthetic-author",
-		strings.TrimSuffix(confirmation, "<!-- This is an auto-generated comment by CodeRabbit -->"),
-		strings.Replace(confirmation, "@synthetic-author", "@synthetic-author plus another obligation", 1),
-		strings.Replace(confirmation, "✅ Confirmed as addressed", "✅ Assessed as accepted", 1),
-		confirmation + "\nAdditional unmarked finding.",
-	} {
-		hfWant(t, hfNew(t, []string{hfInline(1) + "\n\n" + bad}, ""), false, 1)
-	}
+	// Without the provider footer, the same text is an unmarked trailer.
+	hfWant(t, hfNew(t, []string{hfInline(1) + "\n\n✅ Confirmed as addressed by @synthetic-author"}, ""), false, 1)
 }
 
 func TestHostedFindingCommittableSuggestionQuotesCannotHideOwnedMarker(t *testing.T) {
@@ -379,7 +376,7 @@ func TestHostedFindingLimitsRemainVisibleWithoutTruncation(t *testing.T) {
 		count      int
 	}{
 		{"title", strings.Replace(hfInline(1), "Retain the envelope.", strings.Repeat("界", 167), 1), 0},
-		{"detail", strings.Repeat("x", 16<<10) + "\n" + hfMarker(1), 0},
+		// No detail case: GitHub bodies end far below MaxFindingDetailBytes.
 	} {
 		t.Run(tc.name, func(t *testing.T) { hfWant(t, hfNew(t, []string{tc.body}, ""), false, tc.count) })
 	}
@@ -440,5 +437,15 @@ func TestHostedFindingMalformedInputsNeverMutateOrPanic(t *testing.T) {
 	second := f.extract(t)
 	if !reflect.DeepEqual(first, second) {
 		t.Fatal("decoder output not deterministic")
+	}
+}
+
+// A long inline finding (CodeRabbit attaches CI logs under "Tools") is kept
+// whole: FireController #142 had a 26 KB root that the old 16 KiB cap refused.
+func TestHostedLongInlineFindingKeepsFullDetail(t *testing.T) {
+	root := strings.Replace(hfInline(1), "Retain the envelope.", "Retain the envelope.\n\n"+strings.Repeat("ci log line\n", 3000), 1)
+	got := hfWant(t, hfNew(t, []string{root}, ""), true, 1)
+	if got.Findings[0].Detail != root {
+		t.Fatal("long inline finding was shortened")
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/benhook1013/FireController/internal/buildinfo"
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/profile"
 )
@@ -46,41 +47,61 @@ type options struct {
 }
 
 type invocation struct {
-	ownerManagement        *ownerManagementInvocation
-	includeRetired         bool
-	ciWatch                *ciWatchInvocation
-	reviewRun              *reviewRunInvocation
-	operationHelp          string
-	reviewOperations       client.ReviewOperationsOptions
-	reviewOperationStatus  *reviewOperationStatusInvocation
-	reviewOperationControl *reviewOperationControlInvocation
-	adoptionObligations    *adoptionObligationsInvocation
-	roundAdoption          *roundAdoptionInvocation
-	rounds                 *reviewRoundsInvocation
-	reviewCIDiagnostics    bool
+	actionsDiagnostic    *client.ActionsDiagnosticOptions
+	actionsRunDiagnostic *client.ActionsRunDiagnosticOptions
+	reviewFollowing      *reviewFollowingInvocation
+	ownerManagement      *ownerManagementInvocation
+	lifecycle            *lifecycleInvocation
 	options
-	command      string
-	subcommand   string
-	position     []string
-	limit        int
-	waitMS       int
-	cursor       string
-	worker       string
-	status       string
-	unread       bool
-	unack        bool
-	snapshot     string
-	pullNumber   int64
-	mutation     *mutationInvocation
-	setup        *profileSetupInvocation
-	notes        *noteInvocation
-	projectMap   *projectMapInvocation
-	presentation *presentationInvocation
-	publication  *publicationInvocation
+	command               string
+	subcommand            string
+	position              []string
+	jobRevision           int64
+	limit                 int
+	waitMS                int
+	cursor                string
+	worker                string
+	status                string
+	includeRetired        bool
+	unread                bool
+	unack                 bool
+	newest                bool
+	snapshot              string
+	pullNumber            int64
+	mutation              *mutationInvocation
+	setup                 *profileSetupInvocation
+	notes                 *noteInvocation
+	projectMap            *projectMapInvocation
+	tracking              *trackingInvocation
+	presentation          *presentationInvocation
+	vars                  *varsInvocation
+	roles                 *rolesInvocation
+	health                *healthInvocation
+	publication           *publicationInvocation
+	helpOperation         string
+	argumentDiagnostic    *diagnostic
+	reviewOperations      client.ReviewOperationsOptions
+	reviewWatch           *reviewWatchInvocation
+	reviewOperationStatus *reviewOperationStatusInvocation
+	reviewActiveQueue     bool
+	reviewCIDiagnostics   bool
+	ciWatch               *ciWatchInvocation
+	reviewActivity        client.ReviewActivityOptions
+	reviewScheduling      *reviewSchedulingInvocation
 
-	reviewImport    *reviewImportInvocation
-	reviewTransfer  *reviewTransferInvocation
-	reviewQueueEdit *reviewQueueEditInvocation
+	reviewQueueChange   *reviewQueueChangeInvocation
+	reviewQueuePriority *reviewQueuePriorityInvocation
+	reviewQueueEdit     *reviewQueueEditInvocation
+	reviewImport        *reviewImportInvocation
+	subagentReview      *subagentReviewInvocation
+	reviewTransfer      *reviewTransferInvocation
+	coordinationImport  *coordinationImportInvocation
+	mapImport           *mapImportInvocation
+	history             *historyInvocation
+	reviewRun           *reviewRunInvocation
+	rounds              *reviewRoundsInvocation
+	roundAdoption       *roundAdoptionInvocation
+	adoptionObligations *adoptionObligationsInvocation
 
 	waitSeconds int
 }
@@ -96,33 +117,48 @@ func Run(args []string, env map[string]string, stdout, stderr io.Writer) int {
 func RunContext(ctx context.Context, args []string, env map[string]string, stdout, stderr io.Writer) int {
 	call, ok := parseInvocation(args)
 	if !ok {
-		action := "Use fc version, fc context, fc doctor, or a documented service command."
-		if call.command == "reviews" && (call.subcommand == "ci-wait" || call.subcommand == "operations" || call.subcommand == "operation-control" || call.subcommand == "operation" || call.subcommand == "start" || call.subcommand == "run-read") {
-			action = "Use fc reviews " + call.subcommand + " --help."
+		if call.argumentDiagnostic != nil {
+			return reportDetails(stderr, ExitUsage, *call.argumentDiagnostic)
 		}
-		return report(stderr, ExitUsage, "invalid_arguments", "The command or its arguments are not supported.", action)
+		if call.notes != nil && call.notes.argumentDiagnostic != nil {
+			return reportDetails(stderr, ExitUsage, *call.notes.argumentDiagnostic)
+		}
+		if call.mutation != nil && call.mutation.argumentDiagnostic != nil {
+			return reportDetails(stderr, ExitUsage, *call.mutation.argumentDiagnostic)
+		}
+		return report(stderr, ExitUsage, "invalid_arguments", "The command or its arguments are not supported.", argumentHelpAction(call))
+	}
+	if call.history != nil && call.history.operation == "export-page" {
+		if err := prepareHistoryExport(call.history.output); err != nil {
+			return reportClientError(stderr, err, ctx)
+		}
+	}
+	if call.command == "version" {
+		return emit(stdout, stderr, buildinfo.Current(Version))
+	}
+	if call.command == "help" {
+		if help, exists := operationHelp(call.helpOperation); exists {
+			return emit(stdout, stderr, help)
+		}
+		return emit(stdout, stderr, localHelp())
 	}
 	if call.ownerManagement != nil {
 		if err := prepareOwnerManagement(ctx, call.ownerManagement); err != nil {
 			return reportClientError(stderr, err, ctx)
 		}
 	}
-	if call.operationHelp != "" {
-		return emitOperationHelp(call.operationHelp, stdout, stderr)
-	}
-	if call.command == "version" {
-		if call.hasProfile || call.hasProfilesFile {
-			return report(stderr, ExitUsage, "invalid_arguments", "The version command does not accept profile options.", "Use fc version.")
+	if call.mapImport != nil {
+		if err := prepareMapImport(ctx, call.mapImport); err != nil {
+			return reportClientError(stderr, err, ctx)
 		}
-		return emit(stdout, stderr, struct {
-			Version string `json:"version"`
-		}{Version})
-	}
-	if call.rounds != nil && call.rounds.operation == "help" {
-		return emitReviewRoundsHelp(call.rounds, stdout, stderr)
 	}
 	if call.projectMap != nil {
 		if err := prepareProjectMap(ctx, call.projectMap); err != nil {
+			return reportClientError(stderr, err, ctx)
+		}
+	}
+	if call.tracking != nil {
+		if err := prepareTracking(ctx, call.tracking); err != nil {
 			return reportClientError(stderr, err, ctx)
 		}
 	}
@@ -136,8 +172,18 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 			return reportClientError(stderr, err, ctx)
 		}
 	}
+	if call.subagentReview != nil {
+		if err := prepareSubagentReview(ctx, call.subagentReview); err != nil {
+			return reportClientError(stderr, err, ctx)
+		}
+	}
 	if call.reviewQueueEdit != nil {
 		if err := prepareReviewQueueEdit(ctx, call.reviewQueueEdit); err != nil {
+			return reportClientError(stderr, err, ctx)
+		}
+	}
+	if call.reviewImport != nil {
+		if err := prepareReviewImport(ctx, call.reviewImport); err != nil {
 			return reportClientError(stderr, err, ctx)
 		}
 	}
@@ -146,18 +192,18 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 			return reportClientError(stderr, err, ctx)
 		}
 	}
-	if call.adoptionObligations != nil {
-		if err := prepareAdoptionObligations(ctx, call.adoptionObligations); err != nil {
-			return reportClientError(stderr, err, ctx)
-		}
-	}
 	if call.roundAdoption != nil {
 		if err := prepareRoundAdoption(ctx, call.roundAdoption); err != nil {
 			return reportClientError(stderr, err, ctx)
 		}
 	}
-	if call.reviewImport != nil {
-		if err := prepareReviewImport(ctx, call.reviewImport); err != nil {
+	if call.adoptionObligations != nil {
+		if err := prepareAdoptionObligations(ctx, call.adoptionObligations); err != nil {
+			return reportClientError(stderr, err, ctx)
+		}
+	}
+	if call.coordinationImport != nil {
+		if err := prepareCoordinationImport(ctx, call.coordinationImport); err != nil {
 			return reportClientError(stderr, err, ctx)
 		}
 	}
@@ -185,7 +231,10 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 		if err != nil {
 			return report(stderr, ExitConfig, err.Code, err.Message, err.Action)
 		}
-		return emit(stdout, stderr, identity)
+		return emit(stdout, stderr, struct {
+			profile.Context
+			buildinfo.Connection
+		}{identity, buildinfo.ConnectionInfo(Version)})
 	}
 
 	binding, profileErr := profile.LoadBinding(call.profilesFile, call.profile)
@@ -196,25 +245,41 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 		return report(stderr, ExitCancelled, "cancelled", "The command was cancelled before connecting.", "No service operation was sent; retry when cancellation is no longer requested.")
 	}
 	timeout := serviceTimeout
-	if call.ciWatch != nil {
-		timeout = client.ReviewOperationBudget(call.ciWatch.seconds) + 2*serviceTimeout
+	if call.history != nil && (call.subcommand == "collect" || call.subcommand == "collection") {
+		timeout = time.Duration(call.history.waitSeconds+5) * time.Second
 	}
+	// Quiet inbox and CI waits keep their full selected budget after bounded
+	// instance verification, matching the MCP adapters for these operations.
 	if call.command == "inbox" && call.subcommand == "wait" {
-		timeout = client.MessageWaitBudget(call.waitSeconds)
+		timeout = client.MessageWaitBudget(call.waitSeconds) + 2*serviceTimeout
 	}
 	if call.mutation != nil && (call.mutation.operation == "reviews source-refresh" || call.mutation.operation == "reviews publish" || call.mutation.operation == "reviews publication-recover") {
-		timeout = client.SourceRefreshBudget(call.mutation.reviewSourceWait)
+		timeout = client.SourceRefreshBudget(call.mutation.reviewSourceWait) + 2*serviceTimeout
 	}
 	if call.mutation != nil && call.mutation.operation == "reviews request" {
-		timeout = client.ReviewOperationBudget(call.mutation.reviewSourceWait)
+		timeout = client.ReviewOperationBudget(call.mutation.reviewSourceWait) + 2*serviceTimeout
 	}
 	if call.command == "reviews" && call.subcommand == "operation" {
 		timeout = client.ReviewOperationBudget(call.waitSeconds)
 	}
+	if call.ciWatch != nil {
+		timeout = client.ReviewOperationBudget(call.ciWatch.seconds) + 2*serviceTimeout
+	}
+	if call.reviewWatch != nil {
+		timeout = client.ReviewOperationBudget(call.reviewWatch.seconds)
+	}
 	if call.reviewRun != nil {
 		timeout = client.ReviewOperationBudget(call.reviewRun.waitSeconds)
 	}
-	// Identity recovery gets up to ten seconds; operations keep their own limits.
+	// Bootstrap may recover one transient read; ordinary HTTP operations keep
+	// their five-second limit and successful connections add no waiting.
+	if call.actionsDiagnostic != nil || call.actionsRunDiagnostic != nil {
+		timeout = client.ActionsDiagnosticBudget + 2*serviceTimeout
+	}
+	if call.lifecycle != nil && call.lifecycle.operation == "projects delete" {
+		// Deletion snapshots the whole database before removing the project.
+		timeout = 11 * time.Minute
+	}
 	timeout = max(timeout, 3*serviceTimeout)
 	requestCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -226,30 +291,65 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 	if call.reviewRun != nil {
 		return executeReviewRun(requestCtx, ctx, service, call.reviewRun, stdout, stderr)
 	}
-	if call.adoptionObligations != nil {
-		return executeAdoptionObligations(requestCtx, ctx, service, call.adoptionObligations, stdout, stderr)
-	}
 	if call.roundAdoption != nil {
 		return executeRoundAdoption(requestCtx, ctx, service, call.roundAdoption, stdout, stderr)
+	}
+	if call.adoptionObligations != nil {
+		return executeAdoptionObligations(requestCtx, ctx, service, call.adoptionObligations, stdout, stderr)
 	}
 	if call.rounds != nil {
 		return executeReviewRounds(requestCtx, ctx, service, call.rounds, stdout, stderr)
 	}
-
+	if call.history != nil {
+		return executeHistory(requestCtx, ctx, service, call.history, stdout, stderr)
+	}
+	if call.mapImport != nil {
+		return executeMapImport(requestCtx, ctx, service, call.mapImport, stdout, stderr)
+	}
 	if call.publication != nil {
 		return executePublication(requestCtx, ctx, service, call.publication, stdout, stderr)
 	}
 	if call.presentation != nil {
 		return executePresentation(requestCtx, ctx, service, call.presentation, stdout, stderr)
 	}
+	if call.roles != nil {
+		return executeRoles(requestCtx, ctx, service, call.roles, stdout, stderr)
+	}
+	if call.vars != nil {
+		return executeVars(requestCtx, ctx, service, call.vars, stdout, stderr)
+	}
+	if call.health != nil {
+		return executeHealth(requestCtx, ctx, service, call.health, stdout, stderr)
+	}
+	if call.subagentReview != nil {
+		return executeSubagentReview(requestCtx, ctx, service, call.subagentReview, stdout, stderr)
+	}
+	if call.lifecycle != nil {
+		return executeLifecycle(requestCtx, ctx, service, call.lifecycle, stdout, stderr)
+	}
+	if call.ownerManagement != nil {
+		return executeOwnerManagement(requestCtx, ctx, service, call.ownerManagement, stdout, stderr)
+	}
+	if call.reviewQueuePriority != nil {
+		return executeReviewQueuePriority(requestCtx, ctx, service, call.reviewQueuePriority, stdout, stderr)
+	}
+	if call.reviewQueueChange != nil {
+		return executeReviewQueueChange(requestCtx, ctx, service, call.reviewQueueChange, stdout, stderr)
+	}
+	if call.reviewFollowing != nil {
+		return executeReviewFollowing(requestCtx, ctx, service, call.reviewFollowing, stdout, stderr)
+	}
 	if call.reviewQueueEdit != nil {
 		return executeReviewQueueEdit(requestCtx, ctx, service, call.reviewQueueEdit, stdout, stderr)
+	}
+	if call.reviewImport != nil {
+		return executeReviewImport(requestCtx, ctx, service, call.reviewImport, stdout, stderr)
 	}
 	if call.reviewTransfer != nil {
 		return executeReviewTransfer(requestCtx, ctx, service, call.reviewTransfer, stdout, stderr)
 	}
-	if call.reviewImport != nil {
-		return executeReviewImport(requestCtx, ctx, service, call.reviewImport, stdout, stderr)
+	if call.coordinationImport != nil {
+		return executeCoordinationImport(requestCtx, ctx, service, call.coordinationImport, stdout, stderr)
 	}
 	if call.projectMap != nil {
 		value, err := executeProjectMap(requestCtx, service, call.projectMap)
@@ -274,6 +374,19 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 		}
 		return emit(stdout, stderr, value)
 	}
+	if call.tracking != nil {
+		value, err := executeTracking(requestCtx, service, call.tracking)
+		if err != nil {
+			return reportClientError(stderr, err, ctx)
+		}
+		if call.tracking.write() {
+			if err = json.NewEncoder(stdout).Encode(value); err != nil {
+				return reportDetails(stderr, ExitConfig, diagnostic{Code: "output_failed", Message: "The tracking receipt could not be written.", Action: "Read the record to see its current state; tracking writes are keyed upserts, so repeating the change is safe.", OutcomeUnknown: true})
+			}
+			return ExitSuccess
+		}
+		return emit(stdout, stderr, value)
+	}
 	if call.notes != nil {
 		value, err := executeNotes(requestCtx, service, call.notes)
 		if err != nil {
@@ -286,9 +399,6 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 			return ExitSuccess
 		}
 		return emit(stdout, stderr, value)
-	}
-	if call.ownerManagement != nil {
-		return executeOwnerManagement(requestCtx, ctx, service, call.ownerManagement, stdout, stderr)
 	}
 	if call.mutation != nil {
 		value, err := executeMutation(requestCtx, service, call.mutation)
@@ -304,73 +414,71 @@ func RunContext(ctx context.Context, args []string, env map[string]string, stdou
 	switch {
 	case call.command == "doctor":
 		identity := service.Identity()
-		if _, err = service.Worker(requestCtx); err != nil {
+		pause, err := service.WorkerPause(requestCtx)
+		if err != nil {
 			return reportClientError(stderr, err, ctx)
 		}
 		value = struct {
 			profile.Context
 			Verified bool `json:"verified"`
-		}{identity, true}
+			buildinfo.Connection
+			WorkerPause       client.WorkerPause `json:"worker_pause"`
+			OperatorVariables *map[string]string `json:"operator_variables,omitempty"`
+			RoleBrief         *client.RoleBrief  `json:"role_brief,omitempty"`
+		}{identity, true, buildinfo.ConnectionInfo(Version), pause, service.DoctorOperatorVariables(requestCtx), service.DoctorRoleBrief(requestCtx)}
 	case call.command == "reviews":
 		value, err = executeReview(requestCtx, service, call)
 	case call.command == "workers" && call.subcommand == "pause-state":
-		value, err = service.WorkerPause(requestCtx)
+		value, err = service.WorkerPause(requestCtx, call.worker)
 	case call.command == "workers" && call.subcommand == "pause-history":
-		value, err = service.WorkerPauseHistory(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor})
+		value, err = service.WorkerPauseHistory(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, call.worker)
 	case call.command == "workers":
 		value, err = service.WorkersWithRetired(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, call.includeRetired)
 	case call.command == "jobs" && call.subcommand == "primary":
-		value, err = service.PrimaryJob(requestCtx)
+		value, err = service.PrimaryJob(requestCtx, call.worker)
 	case call.command == "jobs" && call.subcommand == "primary-history":
-		value, err = service.PrimaryJobHistory(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor})
+		value, err = service.PrimaryJobHistory(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, call.worker)
 	case call.command == "jobs" && call.subcommand == "list":
 		value, err = service.Jobs(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, client.JobFilter{WorkerID: call.worker, Status: call.status})
 	case call.command == "jobs" && call.subcommand == "assigned":
 		value, err = service.Jobs(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, client.JobFilter{WorkerID: binding.Context.WorkerID, Status: call.status})
+	case call.command == "jobs" && call.subcommand == "status":
+		value, err = runJobStatus(requestCtx, service, call.position[0])
 	case call.command == "jobs" && call.subcommand == "read":
 		value, err = service.Job(requestCtx, call.position[0])
+	case call.command == "jobs" && call.subcommand == "revision":
+		value, err = service.JobRevision(requestCtx, call.position[0], call.jobRevision)
 	case call.command == "jobs" && call.subcommand == "history":
 		value, err = service.JobHistory(requestCtx, call.position[0], client.PageOptions{Limit: call.limit, Cursor: call.cursor})
 	case call.command == "jobs" && call.subcommand == "progress-history":
 		value, err = service.JobProgressHistory(requestCtx, call.position[0], client.PageOptions{Limit: call.limit, Cursor: call.cursor})
-	case call.command == "jobs" && call.subcommand == "checkpoints":
-		value, err = service.CheckpointHistory(requestCtx, call.position[0], client.PageOptions{Limit: call.limit, Cursor: call.cursor})
-	case call.command == "jobs" && call.subcommand == "updates":
-		value, err = service.JobUpdates(requestCtx, call.position[0], client.PageOptions{Limit: call.limit, Cursor: call.cursor})
+	case call.command == "jobs" && call.subcommand == "summary":
+		value, err = service.JobSummary(requestCtx, call.position[0])
 	case call.command == "jobs" && call.subcommand == "checklist":
 		value, err = service.JobChecklist(requestCtx, call.position[0])
 	case call.command == "jobs" && call.subcommand == "checklist-history":
 		value, err = service.JobChecklistHistory(requestCtx, call.position[0], client.PageOptions{Limit: call.limit, Cursor: call.cursor})
+	case call.command == "inbox" && call.subcommand == "sent":
+		value, err = service.Outbox(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, client.InboxFilter{Unread: call.unread, Unacknowledged: call.unack, Newest: call.newest}, call.worker)
+	case call.command == "inbox" && call.subcommand == "delivery":
+		value, err = service.MessageDelivery(requestCtx, call.position[0])
 	case call.command == "inbox" && call.subcommand == "list":
-		value, err = service.Inbox(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, client.InboxFilter{Unread: call.unread, Unacknowledged: call.unack}, call.worker)
+		value, err = service.Inbox(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, client.InboxFilter{Unread: call.unread, Unacknowledged: call.unack, Newest: call.newest, Attention: true}, call.worker)
 	case call.command == "inbox" && call.subcommand == "snapshot":
-		value, err = service.InboxSnapshot(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, client.InboxFilter{Unread: call.unread, Unacknowledged: call.unack})
+		value, err = service.InboxSnapshot(requestCtx, client.PageOptions{Limit: call.limit, Cursor: call.cursor}, client.InboxFilter{Unread: call.unread, Unacknowledged: call.unack, Newest: call.newest})
 	case call.command == "inbox" && call.subcommand == "wait":
 		value, err = service.WaitForMessages(requestCtx, call.cursor, call.limit, call.waitSeconds)
 	case call.command == "inbox" && call.subcommand == "events":
 		value, err = service.MessageEvents(requestCtx, call.cursor, call.limit, call.waitMS)
 	case call.command == "inbox" && call.subcommand == "thread":
 		value, err = service.Conversation(requestCtx, call.position[0], client.PageOptions{Limit: call.limit, Cursor: call.cursor})
+	case call.command == "inbox" && call.subcommand == "read":
+		value, err = service.Message(requestCtx, call.position[0])
 	default:
 		return report(stderr, ExitUsage, "invalid_arguments", "The command is not supported.", "Use a documented read command.")
 	}
 	if err != nil {
 		return reportClientError(stderr, err, ctx)
-	}
-	if call.reviewOperationControl != nil {
-		encoded, err := json.Marshal(value)
-		if err == nil {
-			encoded = append(encoded, '\n')
-			var written int
-			written, err = stdout.Write(encoded)
-			if err == nil && written != len(encoded) {
-				err = io.ErrShortWrite
-			}
-		}
-		if err != nil {
-			return reportDetails(stderr, ExitConfig, diagnostic{Code: "output_failed", Message: "The review control receipt could not be written.", Action: "Retry the exact same key, request and bound instance; do not use a replacement key.", OutcomeUnknown: true})
-		}
-		return ExitSuccess
 	}
 	return emit(stdout, stderr, value)
 }
@@ -411,19 +519,37 @@ func parseInvocation(args []string) (invocation, bool) {
 		return call, false
 	}
 	call.command = remaining[0]
-	if len(remaining) == 2 && (remaining[1] == "help" || remaining[1] == "--help") && (call.command == "credentials" || call.command == "workers" || call.command == "reviews") {
-		call.operationHelp = call.command + " help"
-		return call, true
+	if call.command == "--help" || call.command == "-h" {
+		call.command = "help"
 	}
-	if len(remaining) == 3 && remaining[0] == "help" && ownerManagementOperation(remaining[1]+" "+remaining[2]) {
-		call.operationHelp = remaining[1] + " " + remaining[2]
-		return call, true
+	// Resolve only exact discovery paths. A help-looking argument value remains
+	// data, and all ordinary parsing/preparation/routing below stays unchanged.
+	if operation, exists := discoveryHelpPath(remaining); exists {
+		call.command, call.helpOperation = "help", operation
+		return call, validHelpOptions(call.options)
 	}
-	if len(remaining) == 3 && remaining[0] == "help" && remaining[1] == "reviews" && (remaining[2] == "operations" || remaining[2] == "operation-control" || remaining[2] == "operation") {
-		call.operationHelp = remaining[2]
-		return call, true
+	if len(remaining) == 2 && ((call.command == "reviews" || call.command == "jobs" || call.command == "workers" || call.command == "credentials" || call.command == "projects" || call.command == "inbox" || call.command == "notes" || call.command == "vars" || call.command == "roles" || call.command == "health") && (remaining[1] == "help" || remaining[1] == "--help") || remaining[0] == "help" && (remaining[1] == "reviews" || remaining[1] == "jobs" || remaining[1] == "workers" || remaining[1] == "credentials" || remaining[1] == "projects" || remaining[1] == "inbox" || remaining[1] == "notes" || remaining[1] == "vars" || remaining[1] == "roles" || remaining[1] == "health")) {
+		group := call.command
+		if group == "help" {
+			group = remaining[1]
+		}
+		call.command, call.helpOperation = "help", group+" help"
+		return call, validHelpOptions(call.options)
 	}
-	if call.command == "version" || call.command == "context" || call.command == "doctor" {
+	if call.command == "version" || call.command == "help" {
+		if remaining[0] == "help" && len(remaining) == 4 && remaining[1] == "reviews" {
+			call.helpOperation = strings.Join(remaining[1:], " ")
+			_, exists := operationHelp(call.helpOperation)
+			return call, exists && validHelpOptions(call.options)
+		}
+		if remaining[0] == "help" && len(remaining) == 3 {
+			call.helpOperation = remaining[1] + " " + remaining[2]
+			_, exists := operationHelp(call.helpOperation)
+			return call, exists && validHelpOptions(call.options)
+		}
+		return call, len(remaining) == 1 && (!call.hasProfile || validSetupText(call.profile)) && (!call.hasProfilesFile || validSetupText(call.profilesFile))
+	}
+	if call.command == "context" || call.command == "doctor" {
 		return call, len(remaining) == 1
 	}
 	if call.command == "profile" {
@@ -435,37 +561,62 @@ func parseInvocation(args []string) (invocation, bool) {
 		call.setup, ok = parseProfileSetup(call.subcommand, remaining[2:])
 		return call, ok && (!call.hasProfile || validSetupText(call.profile)) && (!call.hasProfilesFile || validSetupText(call.profilesFile))
 	}
-	if call.command != "workers" && call.command != "jobs" && call.command != "inbox" && call.command != "reviews" && call.command != "notes" && call.command != "map" && call.command != "presentation" && call.command != "publication" && call.command != "credentials" || len(remaining) < 2 {
+	if call.command != "workers" && call.command != "jobs" && call.command != "inbox" && call.command != "reviews" && call.command != "notes" && call.command != "map" && call.command != "presentation" && call.command != "vars" && call.command != "roles" && call.command != "health" && call.command != "publication" && call.command != "history" && call.command != "import" && call.command != "credentials" && call.command != "projects" && !trackingCommand(call.command) || len(remaining) < 2 {
 		return call, false
 	}
 	call.subcommand = remaining[1]
 	operationArgs := remaining[2:]
-	if ownerManagementOperation(call.command + " " + call.subcommand) {
-		if len(operationArgs) == 1 && operationArgs[0] == "--help" {
-			call.operationHelp = call.command + " " + call.subcommand
-			return call, true
+	// Help is an exact grammar, not a scan for help-looking values. In
+	// particular, --body --help remains ordinary submitted text.
+	if call.command == "reviews" && len(operationArgs) == 2 && operationArgs[1] == "--help" {
+		if _, exists := operationHelp("reviews " + call.subcommand + " " + operationArgs[0]); exists {
+			call.command, call.helpOperation = "help", "reviews "+call.subcommand+" "+operationArgs[0]
+			return call, validHelpOptions(call.options)
 		}
+	}
+	if len(operationArgs) == 1 && (operationArgs[0] == "--help" || call.command == "reviews" && call.subcommand == "rounds" && operationArgs[0] == "help") {
+		if _, exists := operationHelp(call.command + " " + call.subcommand); exists {
+			call.helpOperation = call.command + " " + call.subcommand
+			call.command = "help"
+			return call, validHelpOptions(call.options)
+		}
+	}
+	if call.command == "import" {
+		return parseCoordinationImport(call, operationArgs)
+	}
+	if call.command == "history" {
 		var ok bool
-		call.ownerManagement, ok = parseOwnerManagement(call.command+" "+call.subcommand, operationArgs)
+		call.history, ok = parseHistory(call.subcommand, operationArgs)
 		return call, ok
 	}
-	if call.command == "reviews" && (call.subcommand == "ci-wait" || call.subcommand == "operations" || call.subcommand == "operation-control" || call.subcommand == "operation" || call.subcommand == "start" || call.subcommand == "run-read") && len(operationArgs) == 1 && operationArgs[0] == "--help" {
-		call.operationHelp = call.subcommand
-		return call, true
+	if call.command == "map" && strings.HasPrefix(call.subcommand, "import-") {
+		var ok bool
+		call.mapImport, ok = parseMapImport(call.subcommand, operationArgs)
+		return call, ok
 	}
 	if call.command == "publication" {
 		var ok bool
 		call.publication, ok = parsePublication(call.subcommand, operationArgs)
 		return call, ok
 	}
+	if call.command == "vars" {
+		var ok bool
+		call.vars, ok = parseVars(call.subcommand, operationArgs)
+		return call, ok
+	}
+	if call.command == "roles" {
+		var ok bool
+		call.roles, ok = parseRoles(call.subcommand, operationArgs)
+		return call, ok
+	}
+	if call.command == "health" {
+		var ok bool
+		call.health, ok = parseHealth(call.subcommand, operationArgs)
+		return call, ok
+	}
 	if call.command == "presentation" {
 		var ok bool
 		call.presentation, ok = parsePresentation(call.subcommand, operationArgs)
-		return call, ok
-	}
-	if call.command == "reviews" && call.subcommand == "obligations" {
-		var ok bool
-		call.adoptionObligations, ok = parseAdoptionObligations(operationArgs)
 		return call, ok
 	}
 	if call.command == "reviews" && call.subcommand == "rounds" {
@@ -476,14 +627,41 @@ func parseInvocation(args []string) (invocation, bool) {
 		call.rounds, ok = parseReviewRounds(operationArgs)
 		return call, ok
 	}
+	if call.command == "reviews" && call.subcommand == "obligations" {
+		var ok bool
+		call.adoptionObligations, ok = parseAdoptionObligations(operationArgs)
+		return call, ok
+	}
+	if call.command == "reviews" && (call.subcommand == "subagent-record" || call.subcommand == "subagent-read" || call.subcommand == "subagent-update") {
+		return parseSubagentReview(call, operationArgs)
+	}
+	if lifecycleOperation(call.command + " " + call.subcommand) {
+		var ok bool
+		call.lifecycle, ok = parseLifecycle(call.command+" "+call.subcommand, operationArgs)
+		return call, ok
+	}
+	if ownerManagementOperation(call.command + " " + call.subcommand) {
+		var ok bool
+		call.ownerManagement, ok = parseOwnerManagement(call.command+" "+call.subcommand, operationArgs)
+		return call, ok
+	}
+	if call.command == "reviews" && call.subcommand == "queue-priority" {
+		return parseReviewQueuePriority(call, operationArgs)
+	}
+	if call.command == "reviews" && (call.subcommand == "queue-add" || call.subcommand == "queue-move" || call.subcommand == "queue-remove" || call.subcommand == "queue-restore" || call.subcommand == "queue-reorder") {
+		return parseReviewQueueChange(call, operationArgs)
+	}
+	if call.command == "reviews" && (call.subcommand == "following" || call.subcommand == "follow" || call.subcommand == "unfollow") {
+		return parseReviewFollowing(call, operationArgs)
+	}
 	if call.command == "reviews" && call.subcommand == "queue-edit" {
 		return parseReviewQueueEdit(call, operationArgs)
 	}
-	if call.command == "reviews" && (call.subcommand == "transfer-preview" || call.subcommand == "transfer-apply") {
-		return parseReviewTransfer(call, operationArgs)
-	}
 	if call.command == "reviews" && (call.subcommand == "import-preview" || call.subcommand == "import-apply") {
 		return parseReviewImport(call, operationArgs)
+	}
+	if call.command == "reviews" && (call.subcommand == "transfer-preview" || call.subcommand == "transfer-apply") {
+		return parseReviewTransfer(call, operationArgs)
 	}
 	if call.command == "inbox" && call.subcommand == "wait" {
 		return parseMessageWait(call, operationArgs)
@@ -497,6 +675,23 @@ func parseInvocation(args []string) (invocation, bool) {
 		var ok bool
 		call.notes, ok = parseNotes(call.subcommand, operationArgs)
 		return call, ok
+	}
+	if trackingCommand(call.command) {
+		var ok bool
+		call.tracking, ok = parseTracking(call.command, call.subcommand, operationArgs)
+		return call, ok
+	}
+	if call.command == "jobs" && call.subcommand == "revision" {
+		if len(operationArgs) != 2 || !validResourceID(operationArgs[0]) {
+			return call, false
+		}
+		revision, err := strconv.ParseInt(operationArgs[1], 10, 64)
+		if err != nil || revision < 1 || strconv.FormatInt(revision, 10) != operationArgs[1] {
+			return call, false
+		}
+		call.position = []string{operationArgs[0]}
+		call.jobRevision = revision
+		return call, true
 	}
 	if isMutation(call.command, call.subcommand) {
 		mutation, valid := parseMutation(call.command, call.subcommand, operationArgs)
@@ -513,17 +708,23 @@ func parseInvocation(args []string) (invocation, bool) {
 	case "jobs list":
 		allowed["--limit"], allowed["--cursor"], allowed["--worker"], allowed["--status"] = true, true, true, true
 	case "jobs assigned":
-		allowed["--limit"], allowed["--cursor"], allowed["--status"] = true, true, true
-	case "inbox list":
+		allowed["--limit"], allowed["--cursor"], allowed["--status"], allowed["--all"] = true, true, true, true
+		call.status = "open"
+	case "inbox list", "inbox sent":
 		allowed["--worker"] = true
-		allowed["--limit"], allowed["--cursor"], allowed["--unread"], allowed["--unacknowledged"] = true, true, true, true
+		allowed["--limit"], allowed["--cursor"], allowed["--unread"], allowed["--unacknowledged"], allowed["--all"], allowed["--newest"] = true, true, true, true, true, true
+		call.unack = true
 	case "inbox snapshot":
-		allowed["--limit"], allowed["--cursor"], allowed["--unread"], allowed["--unacknowledged"] = true, true, true, true
+		allowed["--limit"], allowed["--cursor"], allowed["--unread"], allowed["--unacknowledged"], allowed["--all"], allowed["--newest"] = true, true, true, true, true, true
+		call.unack = true
 	case "inbox events":
 		allowed["--cursor"], allowed["--limit"], allowed["--wait-ms"] = true, true, true
-	case "workers pause-state", "jobs primary", "jobs read", "jobs checklist":
+	case "workers pause-state", "jobs primary", "jobs status", "jobs read", "jobs checklist", "jobs summary", "inbox read", "inbox delivery":
 	default:
 		return call, false
+	}
+	if call.command == "workers" && (call.subcommand == "pause-state" || call.subcommand == "pause-history") || call.command == "jobs" && (call.subcommand == "primary" || call.subcommand == "primary-history") {
+		allowed["--worker"] = true
 	}
 	if call.command == "workers" && call.subcommand == "list" {
 		allowed["--include-retired"] = true
@@ -546,6 +747,20 @@ func parseInvocation(args []string) (invocation, bool) {
 				return call, false
 			}
 			call.includeRetired = true
+		case "--all":
+			if assigned {
+				return call, false
+			}
+			if call.command == "jobs" {
+				call.status = ""
+			} else {
+				call.unack = false
+			}
+		case "--newest":
+			if assigned {
+				return call, false
+			}
+			call.newest = true
 		case "--unread":
 			if assigned {
 				return call, false
@@ -592,17 +807,23 @@ func parseInvocation(args []string) (invocation, bool) {
 				}
 				call.cursor = value
 			case "--worker":
+				if !validResourceID(value) {
+					return call, false
+				}
 				call.worker = value
 			case "--status":
-				if !validStatus(value) {
+				if !client.ValidJobStatusFilter(value) {
 					return call, false
 				}
 				call.status = value
 			}
 		}
 	}
+	if seen["--all"] && (seen["--unread"] || seen["--unacknowledged"] || seen["--status"]) {
+		return call, false
+	}
 	expected := 0
-	if call.command == "jobs" && (call.subcommand == "read" || call.subcommand == "history" || call.subcommand == "progress-history" || call.subcommand == "checklist" || call.subcommand == "checklist-history") || call.command == "inbox" && call.subcommand == "thread" {
+	if call.command == "jobs" && (call.subcommand == "status" || call.subcommand == "read" || call.subcommand == "history" || call.subcommand == "progress-history" || call.subcommand == "checklist" || call.subcommand == "checklist-history" || call.subcommand == "summary") || call.command == "inbox" && (call.subcommand == "thread" || call.subcommand == "read" || call.subcommand == "delivery") {
 		expected = 1
 	}
 	if len(call.position) != expected {

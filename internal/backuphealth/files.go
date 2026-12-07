@@ -36,27 +36,37 @@ func privateRegular(info os.FileInfo) bool {
 	return info.Mode().IsRegular() && (runtime.GOOS == "windows" || info.Mode().Perm()&0077 == 0)
 }
 
-// ReadMirror reads exactly one bounded projection, never a directory inventory.
-func ReadMirror(path string) (Mirror, error) {
-	var result Mirror
+// readPrivate reads exactly one bounded private regular file, never a
+// directory inventory.
+func readPrivate(path string) ([]byte, error) {
 	if !safePath(path) {
-		return result, ErrInvalid
+		return nil, ErrInvalid
 	}
 	info, err := os.Lstat(path)
 	if err != nil || !privateRegular(info) || info.Size() > MaxMirrorBytes {
-		return result, ErrInvalid
+		return nil, ErrInvalid
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return result, ErrInvalid
+		return nil, ErrInvalid
 	}
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil || !os.SameFile(info, opened) {
-		return result, ErrInvalid
+		return nil, ErrInvalid
 	}
 	body, err := io.ReadAll(io.LimitReader(file, MaxMirrorBytes+1))
-	if err != nil || len(body) > MaxMirrorBytes || strictjson.Decode(body, &result) != nil || !result.Valid() {
+	if err != nil || len(body) > MaxMirrorBytes {
+		return nil, ErrInvalid
+	}
+	return body, nil
+}
+
+// ReadMirror reads exactly one bounded projection, never a directory inventory.
+func ReadMirror(path string) (Mirror, error) {
+	var result Mirror
+	body, err := readPrivate(path)
+	if err != nil || strictjson.Decode(body, &result) != nil || !result.Valid() {
 		return Mirror{}, ErrInvalid
 	}
 	return result, nil
@@ -124,4 +134,48 @@ func WriteMirror(path string, value Mirror) error {
 		return ErrInvalid
 	}
 	return nil
+}
+
+// RestoreProof is the host restore-proof unit's redacted result mirror.
+type RestoreProof struct {
+	Version       int    `json:"version"`
+	InstanceID    string `json:"instance_id"`
+	ObservedAt    string `json:"observed_at"`
+	State         string `json:"state"`
+	LastSuccessAt string `json:"last_success_at,omitempty"`
+	LastAttemptAt string `json:"last_attempt_at,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	BundleBytes   int64  `json:"bundle_bytes,omitempty"`
+}
+
+func (p RestoreProof) Valid() bool {
+	observed, ok := timestamp(p.ObservedAt)
+	if p.Version != 1 || !instancePattern.MatchString(p.InstanceID) || !ok || p.BundleBytes < 0 || p.Reason != "" && !reasonPattern.MatchString(p.Reason) {
+		return false
+	}
+	for _, value := range []string{p.LastSuccessAt, p.LastAttemptAt} {
+		if value != "" {
+			t, valid := timestamp(value)
+			if !valid || t.After(observed) {
+				return false
+			}
+		}
+	}
+	switch p.State {
+	case "running", "failed":
+		return p.LastAttemptAt != ""
+	case "succeeded":
+		return p.LastSuccessAt != "" && p.LastAttemptAt != ""
+	}
+	return false
+}
+
+// ReadRestoreProof reads one bounded private restore-proof mirror.
+func ReadRestoreProof(path string) (RestoreProof, error) {
+	var result RestoreProof
+	body, err := readPrivate(path)
+	if err != nil || strictjson.Decode(body, &result) != nil || !result.Valid() {
+		return RestoreProof{}, ErrInvalid
+	}
+	return result, nil
 }

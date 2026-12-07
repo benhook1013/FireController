@@ -103,30 +103,47 @@ func TestRouteProjectionReceiverStatePreservesSourceAndCoverage(t *testing.T) {
 	var mergedBefore reviews.PullResponse
 	projectionRead(t, f, "/pulls/1", &mergedBefore)
 	route := createProjectionRoute(t, f, evidence.ID, "route-source-finding", 0, 0)
-	adjudicationDecide(t, f, evidence.ID, "reject-local-finding", 1, 1, "rejected")
-	sourceBefore := adjudicationRead(t, f, evidence.ID)
-	// Receiving rejection before source finalization must not alter source state.
+	assertAutoFinalizationAbsent(t, f, evidence.ID, 1)
+	pendingSource := adjudicationRead(t, f, evidence.ID)
+	if pendingSource.Finalized || pendingSource.Findings[1].Disposition != "unadjudicated" {
+		t.Fatal("source with an undecided finding finalized", pendingSource)
+	}
+	// Receiving rejection while a source finding remains undecided cannot settle the source.
 	body, err := f.e.DecideFindingRoute(t.Context(), f.scope(t, attemptProject, f.writer, false), "receiver-reject", route.ID, FindingRouteDecisionRequest{ExpectedRevision: adjudicationRevision(1), Disposition: "rejected", Reason: "Receiving issue does not apply"})
 	adjudicationReceipt(t, body, err, route.ID, "adjudicated", 2)
-	if !reflect.DeepEqual(sourceBefore, adjudicationRead(t, f, evidence.ID)) {
+	if !reflect.DeepEqual(pendingSource, adjudicationRead(t, f, evidence.ID)) {
 		t.Fatal("receiver rewrote source attribution/revision")
 	}
 	coverageRead(t, f, a, plan, false)
-	body, err = f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "route-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
-	adjudicationReceipt(t, body, err, evidence.ID, "finalized", 3)
+	adjudicationDecide(t, f, evidence.ID, "reject-local-finding", 1, 1, "rejected")
+	assertAutoFinalizedAndPublished(t, f, evidence.ID, 2, FindingCounts{Found: 2, Routed: 1})
 	frozenSource := adjudicationRead(t, f, evidence.ID)
 	if frozenSource.FrozenCounts == nil || *frozenSource.FrozenCounts != (FindingCounts{Found: 2, Routed: 1}) {
 		t.Fatal("routed source count not frozen", frozenSource)
 	}
+	receiptsBeforeFinalize := attemptCount(t, f.store, `SELECT count(*) FROM receipts`)
+	body, err = f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "route-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
+	finalizeReceipt := adjudicationReceipt(t, body, err, evidence.ID, "finalized", 2)
+	if !reflect.DeepEqual(frozenSource, adjudicationRead(t, f, evidence.ID)) || attemptCount(t, f.store, `SELECT count(*) FROM review_adjudication_changes WHERE evidence_id=?`, evidence.ID) != 2 || attemptCount(t, f.store, `SELECT count(*) FROM review_checkpoint_publications WHERE evidence_id=?`, evidence.ID) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM receipts`) != receiptsBeforeFinalize+1 || attemptCount(t, f.store, `SELECT count(*) FROM receipts WHERE operation='reviews.evidence.finalize' AND target=? AND key=?`, evidence.ID, "route-finalize") != 1 {
+		t.Fatal("explicit confirmation added a source revision or changed projection/publication")
+	}
+	beforeFinalize := routeProjectionDurableState(t, f, a)
+	replay, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "route-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
+	if err != nil || !reflect.DeepEqual(finalizeReceipt, json.RawMessage(replay)) || routeProjectionDurableState(t, f, a) != beforeFinalize || attemptCount(t, f.store, `SELECT count(*) FROM receipts WHERE operation='reviews.evidence.finalize' AND target=? AND key=?`, evidence.ID, "route-finalize") != 1 {
+		t.Fatal("explicit finalization replay changed source projection or receipt", err)
+	}
 	coverageRead(t, f, a, plan, true)
 	rejected := routeProjectionRead(t, f, evidence.ID)
-	if rejected.Findings[0].Route == nil || rejected.Findings[0].Route.Disposition != "rejected" || rejected.Run.Fixed != 0 || rejected.Run.Routed != 1 {
+	if rejected.Findings[0].Route == nil || rejected.Findings[0].Route.Disposition != "rejected" || rejected.Run.Fixed != 0 || rejected.Run.Routed != 1 || !rejected.Run.Finalized {
 		t.Fatal("receiver rejection confused with fixed source", rejected)
 	}
 	rejectedDigest := projectionDigest(t, f, rejected.SnapshotID)
 	body, err = f.e.DecideFindingRoute(t.Context(), f.scope(t, attemptProject, f.writer, false), "receiver-correct-accept", route.ID, FindingRouteDecisionRequest{ExpectedRevision: adjudicationRevision(2), Disposition: "accepted", Reason: "New receiving evidence requires a fix"})
 	adjudicationReceipt(t, body, err, route.ID, "adjudicated", 3)
-	coverageRead(t, f, a, plan, false)
+	coverageRead(t, f, a, plan, true)
+	if pending, err := routePending(t, f, 4); err != nil || pending != 1 {
+		t.Fatal("receiver acceptance removed its open fix obligation", pending, err)
+	}
 	fix := FindingRouteFixRequest{ExpectedRevision: adjudicationRevision(3), ExpectedSHA: adjudicationSHA(""), FixSHA: strings.Repeat("d", 40), ProofNote: "Receiving proof <script>literal</script>"}
 	body, err = f.e.RecordFindingRouteFix(t.Context(), f.scope(t, attemptProject, f.writer, false), "receiver-fix", route.ID, fix)
 	adjudicationReceipt(t, body, err, route.ID, "fix_recorded", 4)
@@ -142,7 +159,7 @@ func TestRouteProjectionReceiverStatePreservesSourceAndCoverage(t *testing.T) {
 		t.Fatal("receiver proof correction rewrote frozen counts/source actor")
 	}
 	beforeReplay := routeProjectionDurableState(t, f, a)
-	replay, err := f.e.CreateFindingRoute(t.Context(), f.scope(t, attemptProject, f.writer, false), "route-source-finding", evidence.ID, FindingRouteRequest{ExpectedRevision: adjudicationRevision(0), Finding: 0, TargetPullNumber: 4, Reason: "Original routing reason <literal>"})
+	replay, err = f.e.CreateFindingRoute(t.Context(), f.scope(t, attemptProject, f.writer, false), "route-source-finding", evidence.ID, FindingRouteRequest{ExpectedRevision: adjudicationRevision(0), Finding: 0, TargetPullNumber: 4, Reason: "Original routing reason <literal>"})
 	var originalReceipt findingRouteReceipt
 	if err != nil || json.Unmarshal(replay, &originalReceipt) != nil || originalReceipt != route || beforeReplay != routeProjectionDurableState(t, f, a) {
 		t.Fatal("original route replay changed after receiver advancement", string(replay), err)
@@ -177,20 +194,7 @@ func TestRouteProjectionReceiverFailureRollsBackWholeMutation(t *testing.T) {
 	// A genuine projection identity conflict occurs after the receiving ledger
 	// write in the same transaction; every staged effect must roll back.
 	runID, version := projectionNativeVersion(t, f, snapshot, evidence.ID)
-	const wrongIdentity = "synthetic-wrong-identity"
-	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		// Install the canonical text parent first so the synthetic identity
-		// disagreement is between projection and evidence, not between tables.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO review_finding_texts(project_id,run_id,source_finding_id,text_revision,title,detail,severity)
-SELECT t.project_id,t.run_id,?,t.text_revision,t.title,t.detail,t.severity
-FROM review_finding_versions v JOIN review_finding_texts t
-ON (t.project_id,t.run_id,t.source_finding_id,t.text_revision)=(v.project_id,v.run_id,v.source_finding_id,v.text_revision)
-WHERE v.project_id=? AND v.run_id=? AND v.run_version_revision=? AND v.position=0`, wrongIdentity, attemptProject, runID, version); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE review_finding_versions SET source_finding_id=? WHERE project_id=? AND run_id=? AND run_version_revision=? AND position=0`, wrongIdentity, attemptProject, runID, version)
-		return err
-	}); err != nil {
+	if err := replaceFindingIdentity(f.store.DB(), runID, version, "synthetic-wrong-identity"); err != nil {
 		t.Fatal(err)
 	}
 	before := routeProjectionDurableState(t, f, a)
@@ -204,10 +208,22 @@ WHERE v.project_id=? AND v.run_id=? AND v.run_version_revision=? AND v.position=
 func TestRouteProjectionLedgerOnlyInitialPublicationUsesLatestReceiverProof(t *testing.T) {
 	f, a, evidence, plan := routeProjectionFixture(t, false)
 	route := createProjectionRoute(t, f, evidence.ID, "ledger-only-route", 0, 0)
-	adjudicationDecide(t, f, evidence.ID, "ledger-only-local", 1, 1, "rejected")
-	body, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "ledger-only-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
-	adjudicationReceipt(t, body, err, evidence.ID, "finalized", 3)
+	assertAutoFinalizationAbsent(t, f, evidence.ID, 1)
 	coverageRead(t, f, a, plan, false)
+	adjudicationDecide(t, f, evidence.ID, "ledger-only-local", 1, 1, "rejected")
+	assertAutoFinalizedAndPublished(t, f, evidence.ID, 2, FindingCounts{Found: 2, Routed: 1})
+	receiptsBeforeFinalize := attemptCount(t, f.store, `SELECT count(*) FROM receipts`)
+	body, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "ledger-only-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
+	finalizeReceipt := adjudicationReceipt(t, body, err, evidence.ID, "finalized", 2)
+	if adjudicationRead(t, f, evidence.ID).Revision != 2 || attemptCount(t, f.store, `SELECT count(*) FROM review_adjudication_changes WHERE evidence_id=?`, evidence.ID) != 2 || attemptCount(t, f.store, `SELECT count(*) FROM review_checkpoint_publications WHERE evidence_id=?`, evidence.ID) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM receipts`) != receiptsBeforeFinalize+1 || attemptCount(t, f.store, `SELECT count(*) FROM receipts WHERE operation='reviews.evidence.finalize' AND target=? AND key=?`, evidence.ID, "ledger-only-finalize") != 1 {
+		t.Fatal("explicit confirmation added a source revision or duplicate publication/receipt")
+	}
+	beforeFinalize := routeProjectionDurableState(t, f, a)
+	replay, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "ledger-only-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
+	if err != nil || !reflect.DeepEqual(finalizeReceipt, json.RawMessage(replay)) || routeProjectionDurableState(t, f, a) != beforeFinalize || attemptCount(t, f.store, `SELECT count(*) FROM receipts WHERE operation='reviews.evidence.finalize' AND target=? AND key=?`, evidence.ID, "ledger-only-finalize") != 1 {
+		t.Fatal("ledger-only explicit finalization replay changed source state or receipt", err)
+	}
+	coverageRead(t, f, a, plan, true)
 	body, err = f.e.DecideFindingRoute(t.Context(), f.scope(t, attemptProject, f.writer, false), "ledger-only-reject", route.ID, FindingRouteDecisionRequest{ExpectedRevision: adjudicationRevision(1), Disposition: "rejected", Reason: "Resolved at receiving PR"})
 	adjudicationReceipt(t, body, err, route.ID, "adjudicated", 2)
 	coverageRead(t, f, a, plan, true)

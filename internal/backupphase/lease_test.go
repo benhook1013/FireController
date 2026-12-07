@@ -158,3 +158,38 @@ func TestValidatePathMatchesLeaseConfigurationSyntax(t *testing.T) {
 		}
 	}
 }
+
+// The serving container (uid 65532) owns the shared lease directory and file;
+// the root offsite helper must still acquire it. Simulate that foreign owner
+// for exactly the lease directory and file: one private co-owner is accepted,
+// a directory others can write is not.
+func TestLeaseSharedWithOneCooperatingOwner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix directory custody")
+	}
+	dir := filepath.Join(leaseRoot(t), "shared")
+	if e := os.Mkdir(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	p := filepath.Join(dir, "phase.lock")
+	if e := os.WriteFile(p, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	previous := ownerTrusted
+	t.Cleanup(func() { ownerTrusted = previous })
+	ownerTrusted = func(info os.FileInfo) bool {
+		return info.Name() != "shared" && info.Name() != "phase.lock" && previous(info)
+	}
+	r, e := Acquire(t.Context(), p)
+	if e != nil {
+		t.Fatal("cooperating owner refused", e)
+	}
+	r()
+	if e := os.Chmod(dir, 0770); e != nil {
+		t.Fatal(e)
+	}
+	if r, e := Acquire(t.Context(), p); e == nil {
+		r()
+		t.Fatal("group-writable co-owned directory admitted")
+	}
+}

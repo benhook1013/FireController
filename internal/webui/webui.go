@@ -2,6 +2,8 @@
 package webui
 
 import (
+	"bytes"
+	"compress/gzip"
 	"embed"
 	"io/fs"
 	"net/http"
@@ -13,7 +15,8 @@ import (
 	"github.com/benhook1013/FireController/internal/publicsitemodel"
 )
 
-// Keep the placeholder embeddable when the browser has not been built.
+// all: keeps the tracked .gitkeep embeddable so a checkout without a browser
+// build still compiles; the UI then answers 503 browser_unavailable.
 //
 //go:embed all:assets
 var assets embed.FS
@@ -35,6 +38,7 @@ func Handler() http.Handler {
 }
 
 func handlerFS(files fs.FS) http.Handler {
+	compressed := gzipAssets(files)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		securityHeaders(w)
 		path := r.URL.Path
@@ -48,10 +52,16 @@ func handlerFS(files fs.FS) http.Handler {
 			return
 		}
 		name, contentType, cache := "", "", "no-store"
+		if path == "/browser-build.json" {
+			serveBrowserBuild(w, r, files)
+			return
+		}
 		if uiRoute(path) {
 			name, contentType = "index.html", "text/html; charset=utf-8"
 		} else if path == "/third-party-licenses.txt" {
 			name, contentType = "third-party-licenses.txt", "text/plain; charset=utf-8"
+		} else if path == "/assets/site.webmanifest" {
+			name, contentType = "assets/site.webmanifest", "application/manifest+json"
 		} else if strings.HasPrefix(path, "/assets/") {
 			name = strings.TrimPrefix(path, "/")
 			contentType = assetType(name)
@@ -63,14 +73,23 @@ func handlerFS(files fs.FS) http.Handler {
 			writeError(w, r, "not_found", "This browser resource is unavailable.", http.StatusNotFound)
 			return
 		}
-		data, err := fs.ReadFile(files, name)
-		if err != nil {
-			if name == "index.html" {
-				writeError(w, r, "browser_unavailable", "The browser build is unavailable.", http.StatusServiceUnavailable)
-			} else {
-				writeError(w, r, "not_found", "This browser resource is unavailable.", http.StatusNotFound)
+		data, hasVariant := compressed[name]
+		if hasVariant {
+			w.Header().Add("Vary", "Accept-Encoding")
+		}
+		if hasVariant && core.AcceptsGzip(r.Header.Values("Accept-Encoding")) {
+			w.Header().Set("Content-Encoding", "gzip")
+		} else {
+			var err error
+			data, err = fs.ReadFile(files, name)
+			if err != nil {
+				if name == "index.html" {
+					writeError(w, r, "browser_unavailable", "The browser build is unavailable.", http.StatusServiceUnavailable)
+				} else {
+					writeError(w, r, "not_found", "This browser resource is unavailable.", http.StatusNotFound)
+				}
+				return
 			}
-			return
 		}
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", cache)
@@ -80,6 +99,34 @@ func handlerFS(files fs.FS) http.Handler {
 			_, _ = w.Write(data)
 		}
 	})
+}
+
+// The public build emits its bundles directly in assets. Only retain useful
+// variants of existing immutable JS/CSS; never compress request-derived data.
+func gzipAssets(files fs.FS) map[string][]byte {
+	variants := make(map[string][]byte)
+	entries, err := fs.ReadDir(files, "assets")
+	if err != nil {
+		return variants
+	}
+	for _, entry := range entries {
+		name := "assets/" + entry.Name()
+		if entry.IsDir() || !bundledHash.MatchString(name) || (!strings.HasSuffix(name, ".js") && !strings.HasSuffix(name, ".css")) {
+			continue
+		}
+		data, err := fs.ReadFile(files, name)
+		if err != nil {
+			continue
+		}
+		var buf bytes.Buffer
+		writer := gzip.NewWriter(&buf)
+		_, writeErr := writer.Write(data)
+		closeErr := writer.Close()
+		if writeErr == nil && closeErr == nil && buf.Len() < len(data) {
+			variants[name] = buf.Bytes()
+		}
+	}
+	return variants
 }
 
 func securityHeaders(w http.ResponseWriter) {
@@ -125,6 +172,9 @@ func uiRoute(path string) bool {
 	if path == "/" {
 		return true
 	}
+	if path == "/oauth/authorize" || path == "/oauth/apps" {
+		return true
+	}
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	if len(parts) >= 2 && parts[0] == "public" && publicsitemodel.ValidSlug(parts[1]) {
 		if len(parts) == 2 {
@@ -143,7 +193,14 @@ func uiRoute(path string) bool {
 		return true
 	}
 	if len(parts) == 3 {
-		return parts[2] == "inbox" || parts[2] == "workers" || parts[2] == "reviews" || parts[2] == "map" || parts[2] == "notes" || parts[2] == "settings"
+		return parts[2] == "project" || parts[2] == "jobs" || parts[2] == "inbox" || parts[2] == "workers" || parts[2] == "reviews" || parts[2] == "map" || parts[2] == "notes" || parts[2] == "settings"
+	}
+	if len(parts) == 5 && parts[2] == "published" && parts[3] == "history" {
+		revision, err := strconv.ParseInt(parts[4], 10, 64)
+		return err == nil && revision > 0 && strconv.FormatInt(revision, 10) == parts[4]
+	}
+	if len(parts) == 4 && parts[2] == "reviews" && parts[3] == "history" {
+		return true
 	}
 	if len(parts) == 6 && parts[2] == "notes" && validID(parts[3]) && parts[4] == "history" {
 		revision, err := strconv.ParseInt(parts[5], 10, 64)

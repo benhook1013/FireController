@@ -77,7 +77,8 @@ func (m *Manager) CoversChangedFiles(ctx context.Context, w Workspace, claims []
 }
 
 // QualifyChangedFileCoverage distinguishes complete raw/logical comparison
-// coverage from a positive proper subset of the verified raw path set. It
+// coverage from a positive proper subset of the verified raw path set.
+// Unclaimed binary paths do not count against coverage. It
 // never accepts duplicate or foreign claims. Source/workspace failures are
 // returned as unavailable with an error; invalid claims return invalid without
 // an error so callers can retain them as an ordinary failed capture.
@@ -120,12 +121,62 @@ func (m *Manager) QualifyChangedFileCoverage(ctx context.Context, w Workspace, c
 	if err != nil {
 		return ChangedFileCoverageUnavailable, err
 	}
+	var missing []string
 	for _, path := range logical {
 		if _, ok := seen[path]; !ok {
+			missing = append(missing, path)
+		}
+	}
+	if len(missing) == 0 {
+		return ChangedFileCoverageComplete, nil
+	}
+	// Review providers skip binary content such as images, so an unclaimed
+	// binary path does not make coverage partial. Every text path must still
+	// be claimed.
+	binary, err := m.binaryPaths(ctx, w, raw)
+	if err != nil {
+		return ChangedFileCoverageUnavailable, err
+	}
+	for _, path := range missing {
+		if !binary[path] {
 			return ChangedFileCoveragePartial, nil
 		}
 	}
 	return ChangedFileCoverageComplete, nil
+}
+
+// binaryPaths returns the changed paths Git reports as binary ("-\t-" in
+// --numstat), honouring the comparison's own attributes but no textconv.
+func (m *Manager) binaryPaths(ctx context.Context, w Workspace, raw []string) (map[string]bool, error) {
+	var output bytes.Buffer
+	if err := m.run(ctx, w.Directory, &output, changedFilesOutputLimit, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", "-z", w.MergeBaseSHA, w.CandidateSHA, "--"); err != nil {
+		return nil, err
+	}
+	data := output.Bytes()
+	if len(data) != 0 && data[len(data)-1] != 0 || bytes.Count(data, []byte{0}) > changedFilesCountLimit {
+		return nil, errVerification
+	}
+	allowed := make(map[string]bool, len(raw))
+	for _, path := range raw {
+		allowed[path] = true
+	}
+	binary := make(map[string]bool)
+	if len(data) == 0 {
+		return binary, nil
+	}
+	for _, entry := range bytes.Split(data[:len(data)-1], []byte{0}) {
+		fields := bytes.SplitN(entry, []byte{'\t'}, 3)
+		if len(fields) != 3 || !allowed[string(fields[2])] {
+			return nil, errVerification
+		}
+		if string(fields[0]) == "-" && string(fields[1]) == "-" {
+			binary[string(fields[2])] = true
+		}
+	}
+	if err := m.verify(ctx, w); err != nil {
+		return nil, err
+	}
+	return binary, nil
 }
 
 // The caller first validates every raw path under this same total deadline.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/benhook1013/FireController/internal/reviewsize"
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
@@ -80,24 +82,26 @@ type ReviewRunDetail struct {
 }
 
 type ReviewPullSummary struct {
-	Observation    *ReviewPullObservationHealth `json:"observation,omitempty"`
-	Diff           *ReviewPullDiff              `json:"diff,omitempty"`
-	IsDraft        *bool                        `json:"is_draft,omitempty"`
-	MergedAt       string                       `json:"merged_at,omitempty"`
-	Number         int64                        `json:"number"`
-	Title          string                       `json:"title"`
-	State          string                       `json:"state"`
-	HeadSHA        string                       `json:"head_sha"`
-	BaseRef        string                       `json:"base_ref"`
-	BaseSHA        string                       `json:"base_sha"`
-	CIState        string                       `json:"ci_state"`
-	Mergeability   string                       `json:"mergeability"`
-	Complete       bool                         `json:"complete"`
-	RunCount       int64                        `json:"run_count"`
-	RunCounts      ReviewChannelRunCounts       `json:"run_counts"`
-	AttemptCount   int64                        `json:"attempt_count"`
-	RecentRuns     []ReviewRunSummary           `json:"recent_runs"`
-	LatestAttempts []ReviewAttempt              `json:"latest_attempts"`
+	ParentPullNumber int64                        `json:"parent_pull_number,omitempty"`
+	ReviewSize       *reviewsize.Assessment       `json:"review_size,omitempty"`
+	Observation      *ReviewPullObservationHealth `json:"observation,omitempty"`
+	Diff             *ReviewPullDiff              `json:"diff,omitempty"`
+	IsDraft          *bool                        `json:"is_draft,omitempty"`
+	MergedAt         string                       `json:"merged_at,omitempty"`
+	Number           int64                        `json:"number"`
+	Title            string                       `json:"title"`
+	State            string                       `json:"state"`
+	HeadSHA          string                       `json:"head_sha"`
+	BaseRef          string                       `json:"base_ref"`
+	BaseSHA          string                       `json:"base_sha"`
+	CIState          string                       `json:"ci_state"`
+	Mergeability     string                       `json:"mergeability"`
+	Complete         bool                         `json:"complete"`
+	RunCount         int64                        `json:"run_count"`
+	RunCounts        ReviewChannelRunCounts       `json:"run_counts"`
+	AttemptCount     int64                        `json:"attempt_count"`
+	RecentRuns       []ReviewRunSummary           `json:"recent_runs"`
+	LatestAttempts   []ReviewAttempt              `json:"latest_attempts"`
 }
 
 // Completed review outcomes only; RunCount retains the full history inventory.
@@ -158,19 +162,20 @@ type ReviewAttempt struct {
 }
 
 type ReviewFinding struct {
-	DisplaySeverity string              `json:"display_severity,omitempty"`
-	Route           *ReviewFindingRoute `json:"route,omitempty"`
-	SourceFindingID string              `json:"source_finding_id"`
-	Title           string              `json:"title"`
-	Detail          string              `json:"detail"`
-	Severity        string              `json:"severity"`
-	Disposition     string              `json:"disposition"`
-	DecisionReason  string              `json:"decision_reason"`
-	Actor           string              `json:"actor"`
-	DecidedAt       string              `json:"decided_at"`
-	FixSHA          string              `json:"fix_sha"`
-	ProofNote       string              `json:"proof_note"`
-	ResolvedAt      string              `json:"resolved_at"`
+	OperationalProof *ReviewOperationalProof `json:"operational_proof,omitempty"`
+	DisplaySeverity  string                  `json:"display_severity,omitempty"`
+	Route            *ReviewFindingRoute     `json:"route,omitempty"`
+	SourceFindingID  string                  `json:"source_finding_id"`
+	Title            string                  `json:"title"`
+	Detail           string                  `json:"detail"`
+	Severity         string                  `json:"severity"`
+	Disposition      string                  `json:"disposition"`
+	DecisionReason   string                  `json:"decision_reason"`
+	Actor            string                  `json:"actor"`
+	DecidedAt        string                  `json:"decided_at"`
+	FixSHA           string                  `json:"fix_sha"`
+	ProofNote        string                  `json:"proof_note"`
+	ResolvedAt       string                  `json:"resolved_at"`
 }
 
 // ReviewQueue returns the compact, ordered review queue from one stored snapshot.
@@ -291,7 +296,7 @@ func (c *Client) ReviewRun(ctx context.Context, id, snapshot string) (ReviewRunD
 			return ReviewRunDetail{}, invalidResponse()
 		}
 		seen[finding.SourceFindingID] = struct{}{}
-		if finding.FixSHA != "" {
+		if finding.FixSHA != "" || finding.OperationalProof != nil {
 			fixed++
 		}
 	}
@@ -306,6 +311,12 @@ func (c *Client) validReviewMeta(project string, revision int64, snapshot, sourc
 }
 
 func (c *Client) validReviewPull(value ReviewPullSummary) bool {
+	if value.ParentPullNumber != 0 && (!validPullNumber(value.ParentPullNumber) || value.ParentPullNumber == value.Number) {
+		return false
+	}
+	if value.ReviewSize != nil && !reviewsize.Valid(*value.ReviewSize, value.Number) {
+		return false
+	}
 	if !validPullObservationHealth(value.Observation) {
 		return false
 	}
@@ -415,10 +426,13 @@ func validReviewAttemptReason(state, reason string) bool {
 }
 
 func validReviewFinding(value ReviewFinding) bool {
+	if value.OperationalProof != nil && (value.Disposition != "accepted" || value.FixSHA != "" || value.ProofNote != "" || value.ResolvedAt != "" || !validReviewOperationalProof(value.OperationalProof)) {
+		return false
+	}
 	if value.Route != nil && (value.Disposition != "routed" || !validFindingRoute(*value.Route)) {
 		return false
 	}
-	if !cleanReviewText(value.SourceFindingID, 256, true) || !cleanReviewText(value.Title, 500, true) || !cleanReviewText(value.Detail, 16<<10, false) ||
+	if !cleanReviewText(value.SourceFindingID, 256, true) || !cleanReviewText(value.Title, reviewprovider.MaxFindingTitleBytes, true) || !cleanReviewText(value.Detail, reviewprovider.MaxFindingDetailBytes, false) ||
 		!oneReviewOf(value.Severity, "info", "low", "medium", "high", "critical", "unknown") || !oneReviewOf(value.Disposition, "unadjudicated", "accepted", "routed", "rejected") ||
 		!cleanReviewText(value.DecisionReason, 2<<10, false) || !cleanReviewText(value.Actor, 128, false) || !validReviewSHA(value.FixSHA) || !cleanReviewText(value.ProofNote, 2<<10, false) {
 		return false
@@ -520,6 +534,29 @@ func reviewShape(data []byte, typ reflect.Type) bool {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(trimmed, &fields) != nil || fields == nil {
 			return false
+		}
+		if typ == reflect.TypeOf(ReviewAllowanceObservation{}) {
+			var kind string
+			if json.Unmarshal(fields["kind"], &kind) != nil {
+				return false
+			}
+			var required []string
+			switch kind {
+			case "cli_exhausted":
+				required = []string{"kind", "observed_at", "remaining", "limit", "full_capacity_in_ms", "rolling_window_ms"}
+			case "hosted_cooldown", "hosted_chat_cooldown":
+				required = []string{"kind", "observed_at", "retry_not_before"}
+			default:
+				return false
+			}
+			if len(fields) != len(required) {
+				return false
+			}
+			for _, name := range required {
+				if _, ok := fields[name]; !ok {
+					return false
+				}
+			}
 		}
 		for i := 0; i < typ.NumField(); i++ {
 			field := typ.Field(i)

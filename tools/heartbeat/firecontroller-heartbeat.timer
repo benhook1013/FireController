@@ -1,0 +1,10 @@
+[Unit]
+Description=FireController dead-man heartbeats every 5 minutes
+
+[Timer]
+OnCalendar=*:0/5
+AccuracySec=30s
+Unit=firecontroller-heartbeat.service
+
+[Install]
+WantedBy=timers.target

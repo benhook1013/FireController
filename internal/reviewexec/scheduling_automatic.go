@@ -90,6 +90,22 @@ func (e *Engine) requireAutomaticRun(ctx context.Context, tx *sql.Tx, r Run) err
 	}
 	return e.validateHostedContinuation(ctx, tx, c)
 }
+func automaticOperationSelection(ctx context.Context, tx *sql.Tx, o Operation) (string, error) {
+	lineage, lineageErr := readIntentLineage(ctx, tx, o.ProjectID, o.ID)
+	if lineageErr != nil {
+		return "", lineageErr
+	}
+	if lineage != nil {
+		o.ID = lineage.RootOperationID
+	}
+	var selection string
+	err := tx.QueryRowContext(ctx, `SELECT s.id FROM review_selections s JOIN review_automatic_selections a ON a.selection_id=s.id AND a.project_id=s.project_id WHERE s.project_id=? AND s.operation_id=?`, o.ProjectID, o.ID).Scan(&selection)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return selection, err
+}
+
 func (e *Engine) requireAutomaticOperation(ctx context.Context, tx *sql.Tx, o Operation) error {
 	selection, err := automaticOperationSelection(ctx, tx, o)
 	if err != nil || selection == "" {
@@ -250,6 +266,7 @@ func appendAutomaticBasisFact(ctx context.Context, tx *sql.Tx, h stdhash.Hash, f
 	for rows.Next() {
 		count++
 		if count > 10000 {
+			slog.WarnContext(ctx, "Automatic review planning exceeded a per-PR fact budget", "fact", fact.label, "limit", 10000)
 			return automaticProjectStateFailure("overloaded", "Automatic scheduling needs a narrower retained review scope.", 503)
 		}
 		values := make([]any, len(cols))
@@ -303,7 +320,7 @@ func automaticDependenciesChannel(ctx context.Context, tx *sql.Tx, project strin
 	}
 	seen := map[int64]bool{pull: true}
 	for parent := current.ParentPullNumber; parent != 0; {
-		if seen[parent] || len(seen) > 100 {
+		if seen[parent] {
 			return nil, errors.Join(errAutomaticParentCycle, schedulingUnavailable())
 		}
 		seen[parent] = true
@@ -359,9 +376,40 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 			heads[p.Pull.Number] = p.Pull.HeadSHA
 		}
 	}
+	var merged map[int64]SourcePlan
+	var mergedBasis string
+	if readErr == nil && len(c.Queue) != 0 {
+		merged, mergedBasis, err = automaticMergedPlanningBasis(ctx, tx, project, c.Queue)
+		if err != nil {
+			return "", false, err
+		}
+	}
 	values := make([]any, 0, len(c.Queue))
 	remaining := []int64{}
 	for position, pull := range c.Queue {
+		if plan, knownMerged := merged[pull]; knownMerged {
+			control, err := readPullScheduling(ctx, tx, project, pull)
+			if err != nil {
+				return "", false, err
+			}
+			var pending bool
+			if position < limit && !control.Paused {
+				pending, err = automaticHostedPendingPullChannel(ctx, tx, project, pull, channel)
+				if err != nil {
+					return "", false, err
+				}
+			}
+			values = append(values, []any{pull, "verified_merged", control.Revision, control.Paused, control.Reason, pending})
+			switch {
+			case position >= limit:
+				traceDecision(ctx, pull, plan.Pull.HeadSHA, "held", "queued_prefix", 0)
+			case control.Paused:
+				traceDecision(ctx, pull, plan.Pull.HeadSHA, "held", "pull_scheduling_paused", 0)
+			case pending:
+				traceDecision(ctx, pull, plan.Pull.HeadSHA, "held", "operation_pending", 0)
+			}
+			continue
+		}
 		basis, err := automaticPullBasisAtRevision(ctx, tx, project, pull, channel, revision)
 		if err != nil {
 			return "", false, err
@@ -398,7 +446,11 @@ func automaticPlanningBasisChannel(ctx context.Context, tx *sql.Tx, project stri
 			traceDecision(ctx, pull, heads[pull], "held", "automatic_intent_retained", 0)
 		}
 	}
-	sum := sha256.Sum256([]byte(encoded([]any{values, remaining})))
+	facts := []any{values, remaining}
+	if mergedBasis != "" {
+		facts = append(facts, mergedBasis)
+	}
+	sum := sha256.Sum256([]byte(encoded(facts)))
 	return hex.EncodeToString(sum[:]), len(remaining) > 0, nil
 }
 
@@ -427,6 +479,10 @@ func automaticHostedPendingPullChannel(ctx context.Context, tx *sql.Tx, project 
 }
 
 func (e *Engine) automaticPullSuppressed(ctx context.Context, tx *sql.Tx, r Run, plan *SourcePlan) (bool, error) {
+	if r.ID == "" {
+		// Lane diagnostics deliberately have no selection identity.
+		return false, nil
+	}
 	pull := plan.Pull.Number
 	var automatic bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE selection_id=? AND project_id=?)`, r.ID, r.ProjectID).Scan(&automatic); err != nil {
@@ -838,7 +894,7 @@ func (e *Engine) generateAutomaticProject(ctx context.Context, project, channel 
 			slog.WarnContext(ctx, "automatic review planning failed", "project_id", project, "channel", channel, "stage", stage, "reason", reason, "candidate_phase", "preflight", "candidate_count", len(trace.candidates), "elapsed_ms", time.Since(started).Milliseconds())
 		}
 		// A busy writer must not turn an idle scheduler pass into a work-stopping wait.
-		telemetryCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		telemetryCtx, cancel := e.decisionHistoryContext(ctx)
 		defer cancel()
 		// Observation failure never authorizes or cancels scheduler work.
 		err := e.store.BackgroundWrite(telemetryCtx, func(ctx context.Context, tx *sql.Tx) error {
@@ -949,13 +1005,4 @@ func (e *Engine) acceptAutomaticProjectWithEnqueue(ctx context.Context, project,
 		return worked && err == nil, ctx.Err()
 	}
 	return worked && err == nil, err
-}
-
-// Read a channel's basis only for an actual Controller-created automatic selection.
-func retainedAutomaticBasisRevision(ctx context.Context, tx *sql.Tx, r Run) (int64, error) {
-	var automatic bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_automatic_selections WHERE project_id=? AND selection_id=?)`, r.ProjectID, r.ID).Scan(&automatic); err != nil || !automatic {
-		return 0, err
-	}
-	return automaticChannelBasisRevision(ctx, tx, r.ProjectID, r.Channel)
 }

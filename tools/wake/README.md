@@ -1,0 +1,41 @@
+# fc-wake
+
+`fc-wake` wakes agent chats on this machine when one of their FireController workers receives a message or a job becomes ready to start. [Worker wake-ups](../../docs/worker-wake.md) owns the contract.
+
+## How it works
+
+The helper is not a worker and has no credential of its own. It finds every worker profile already on this machine (`~/.config/firecontroller/*/profiles.json` and `~/.config/firecontroller/*/*/profiles.json`, once per worker) and holds each worker's own incoming-message stream with that profile, so it sees only what that worker can see. When several profiles bind the same worker (such as a manager login beside the worker's own), it logs a WARNING at start, watches with the first whose stream works, and moves to the next profile when one fails before streaming; that failover also opens a `wake_failed` health issue naming the broken profile. Skip or remove the broken one.
+
+On a `message.sent` or `job.ready` event it waits for the burst to settle (`settle_seconds`, default 20, never longer than three times that), keeps at least `min_interval_seconds` (default 120) between wakes, and holds wakes through `quiet_hours`. It then reads the worker's pause state and wake location from FireController. A paused worker is not woken. Messages already pending when the helper starts do not cause a wake.
+
+| Location kind | Woken when | Delivery |
+| --- | --- | --- |
+| `codex` | its host is this machine | A busy chat open on the shared Codex app-server (`~/.codex/app-server-control/app-server-control.sock`) is steered with `turn/steer` into its running turn. Otherwise `codex queue --thread`: the process holding the chat (CLI, desktop app or IDE panel) runs it as a new turn after any running turn. A chat the shared app-server has unloaded is resumed there after queueing, so it runs the wake at once instead of when next opened. |
+| `claude` | its host is this machine and the session is running | The session's messaging socket from `~/.claude/sessions/<pid>.json`, with its key file. Set `"crossSessionInbound": "accept"` in `~/.claude/settings.json` so sessions do not ask Deliver/Deny. |
+| `routine` | this machine holds the routine's token, or lists it in `routine_runs` | `POST /v1/claude_code/routines/{id}/fire`. Make the token at claude.ai/code/routines (routine, Edit, Trigger +, API, Generate token). When the session is replaced, re-pin the same routine; the id and token stay valid. |
+
+## Configuration
+
+`~/.config/firecontroller/wake/config.json` is optional and holds only local settings:
+
+```json
+{
+  "quiet_hours": {"start": "23:30", "end": "07:00"},
+  "routine_tokens": {"trig_...": "/home/me/.config/firecontroller/wake/coordinator.token"},
+  "routine_runs": ["trig_..."],
+  "skip": ["firemud-dot"]
+}
+```
+
+`host` overrides the machine name (default `hostname`), and `skip` lists profile names not to watch. Quiet hours use the machine's local time zone.
+
+## Run
+
+```sh
+GO=/path/to/go tools/wake/install.sh                      # build, install and (re)start the user service
+journalctl --user -u fc-wake -f                           # watch wakes
+~/.local/lib/firecontroller/wake/fc-wake -check           # each worker and the chat it lives in
+~/.local/lib/firecontroller/wake/fc-wake -test-wake NAME  # wake the worker's chat now
+```
+
+A routine bound to a claude.ai project chat is not listed at claude.ai/code/routines, so no token can be made for it. List it in `routine_runs` instead (`"*"` covers every routine a worker claims, for a machine that is the only one holding the login): the helper runs it with this machine's Claude Code login (`POST /v1/code/triggers/{id}/run`, read from `~/.claude/.credentials.json`, never refreshed by the helper). Such a routine accepts no caller text, so the chat gets the routine's stored prompt. An expired login raises `wake_failed`; starting Claude Code refreshes it.

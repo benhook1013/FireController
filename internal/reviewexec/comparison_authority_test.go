@@ -14,8 +14,8 @@ func TestExecutionUpgradeRefusesComparisonAuthorityBeforeMutation(t *testing.T) 
 			f, _, _, _ := coverageFixture(t, 0, false)
 			restorePreCooldownAttemptSchema(t, f)
 			admissionSQL(t, f, `UPDATE metadata SET value='8' WHERE key='schema:review_execution'`)
-			for _, statement := range comparisonAttemptTriggerRepairSQL() {
-				admissionSQL(t, f, statement)
+			if err := ensureComparisonAttemptTriggers(t.Context(), f.store); err != nil {
+				t.Fatal(err)
 			}
 			if version == "absent" {
 				admissionSQL(t, f, `DELETE FROM metadata WHERE key='schema:review_comparison'`)

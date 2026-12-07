@@ -167,7 +167,7 @@ func TestLifecycleSyncPausedNoopHeadCloseMergeAndReopen(t *testing.T) {
 	if lifecycleTick(t, f, s, r) {
 		t.Fatal("closed poll too frequent")
 	}
-	clock.Add(4 * time.Minute)
+	clock.Add(59 * time.Minute) // closed pull requests poll hourly
 	pull.State = "open"
 	r.ci = nil
 	if !lifecycleTick(t, f, s, r) || lifecycleRead(t, f).State != "open" {
@@ -217,7 +217,11 @@ func TestLifecycleSyncCIUnknownNotRequiredAndComparisonChanges(t *testing.T) {
 			if got := lifecycleRead(t, f); got.CIState != want {
 				t.Fatal("CI projection", state, got.CIState)
 			}
-			if r.ciCalls.Load() != 1 || r.calls.Load() != 4 {
+			wantCalls := int64(5) // repository and PR in each lane, plus gate recheck
+			if state == "unproven" {
+				wantCalls = 4
+			} // invalid evidence stops before recheck
+			if r.ciCalls.Load() != 1 || r.calls.Load() != wantCalls {
 				t.Fatal("unexpected collection fanout", r.ciCalls.Load(), r.calls.Load())
 			}
 		})
@@ -227,7 +231,7 @@ func TestLifecycleSyncCIUnknownNotRequiredAndComparisonChanges(t *testing.T) {
 func TestLifecycleSyncAccountCooldownAndConfigurationRetirementHolds(t *testing.T) {
 	f, s, clock := lifecycleFixture(t)
 	r := &refreshTestReader{repository: func(context.Context, int64) (reviewprovider.Repository, error) {
-		return reviewprovider.Repository{}, &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 120}
+		return reviewprovider.Repository{}, &reviewprovider.Error{Code: "provider_rate_limited", Status: 429, RetryAfterSeconds: 120}
 	}, pull: func(context.Context, string, int64) (reviewprovider.Pull, error) { return lifecyclePull(2), nil }}
 	lifecycleTick(t, f, s, r)
 	clock.Add(time.Minute)
@@ -253,7 +257,7 @@ func TestLifecycleSyncAccountCooldownAndConfigurationRetirementHolds(t *testing.
 	if r.calls.Load() != before {
 		t.Fatal("retired target fetched")
 	}
-	if delay := lifecycleProviderDelay(&reviewprovider.Error{RetryAfterSeconds: 1 << 62}, time.Minute); delay != 24*time.Hour {
+	if delay := lifecycleProviderDelay(&reviewprovider.Error{Status: 429, RetryAfterSeconds: 1 << 62}, time.Minute); delay != 24*time.Hour {
 		t.Fatal("unbounded retry", delay)
 	}
 }

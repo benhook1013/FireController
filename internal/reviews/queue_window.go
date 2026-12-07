@@ -50,9 +50,11 @@ func queueWindowAfter(view, after string, now time.Time) (queueWindowCursor, err
 	return value, nil
 }
 
-const compactQueueWindowSQL = `SELECT p.position,p.state,CASE WHEN length(CAST(p.metadata_json AS BLOB))<=512 THEN p.metadata_json ELSE NULL END
-	FROM review_pulls p WHERE p.project_id=? AND p.snapshot_id=? AND p.delivery_selected=1 AND NOT EXISTS (
+func compactQueueWindowSQL(relation string) string {
+	return `SELECT p.position,p.state,CASE WHEN length(CAST(p.metadata_json AS BLOB))<=512 THEN p.metadata_json ELSE NULL END
+	FROM ` + relation + ` p WHERE p.project_id=? AND p.snapshot_id=? AND NOT EXISTS (
 	SELECT 1 FROM review_retired_pulls retired WHERE retired.project_id=p.project_id AND retired.snapshot_id=p.snapshot_id AND retired.number=p.number)`
+}
 
 type queueMergedTime struct {
 	position int
@@ -65,7 +67,11 @@ type queueMergedTime struct {
 // pass; newest retains only two candidates, not the lifetime queue.
 func inspectQueueWindow(ctx context.Context, tx *sql.Tx, project, snapshot string) ([2]queueMergedTime, *int, error) {
 	newest := [2]queueMergedTime{{position: -1}, {position: -1}}
-	rows, err := tx.QueryContext(ctx, compactQueueWindowSQL+` ORDER BY p.position`, project, snapshot)
+	relation, err := QueuePullReadRelation(ctx, tx)
+	if err != nil {
+		return newest, nil, err
+	}
+	rows, err := tx.QueryContext(ctx, compactQueueWindowSQL(relation)+` ORDER BY p.position`, project, snapshot)
 	if err != nil {
 		return newest, nil, err
 	}
@@ -117,7 +123,11 @@ func scanQueueWindow(rows *sql.Rows) (int, string, PullDisplayMetadata, error) {
 }
 
 func queueWindowPositions(ctx context.Context, tx *sql.Tx, project string, cursor queueWindowCursor, newest [2]queueMergedTime, limit int) ([]int, error) {
-	rows, err := tx.QueryContext(ctx, compactQueueWindowSQL+" AND p.position>? ORDER BY p.position", project, cursor.Snapshot, cursor.Position)
+	relation, err := QueuePullReadRelation(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.QueryContext(ctx, compactQueueWindowSQL(relation)+" AND p.position>? ORDER BY p.position", project, cursor.Snapshot, cursor.Position)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +189,10 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 		response.Configured = true
 		setMetaQueue(&response, meta)
 		cursor.Snapshot = meta.SnapshotID
+		relation, err := QueuePullReadRelation(ctx, tx)
+		if err != nil {
+			return err
+		}
 		sortMode, sortRevision := "auto", int64(0)
 		var priority QueuePriority
 		var configured []int64
@@ -186,6 +200,9 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 			sortMode, sortRevision, configured, err = queueSortingConfiguration(ctx, tx, scope.ProjectID)
 			if err != nil {
 				return err
+			}
+			if relation == "review_queue_pulls" {
+				configured = nil // the snapshot already owns the exact saved order
 			}
 			priority, err = ReadQueuePriority(ctx, tx, scope.ProjectID)
 			if err != nil {
@@ -271,7 +288,7 @@ func readQueueWindow(ctx context.Context, store *core.Store, scope core.Scope, v
 			placeholders[index] = "?"
 			args = append(args, position)
 		}
-		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT p.number,p.title,p.state,p.head_sha,p.base_ref,p.base_sha,p.ci_state,p.mergeability,p.complete,p.run_count,p.attempt_count,p.recent_runs_json,p.latest_attempts_json,p.metadata_json,p.position FROM review_pulls p WHERE p.project_id=? AND p.snapshot_id=? AND p.delivery_selected=1 AND p.position IN (%s) ORDER BY p.position`, strings.Join(placeholders, ",")), args...)
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT p.number,p.title,p.state,p.head_sha,p.base_ref,p.base_sha,p.ci_state,p.mergeability,p.complete,p.run_count,p.attempt_count,p.recent_runs_json,p.latest_attempts_json,p.metadata_json,p.position FROM %s p WHERE p.project_id=? AND p.snapshot_id=? AND p.position IN (%s) ORDER BY p.position`, relation, strings.Join(placeholders, ",")), args...)
 		if err != nil {
 			return err
 		}

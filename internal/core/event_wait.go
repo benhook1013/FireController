@@ -43,6 +43,15 @@ func (s *Store) notifyEvents(changes *eventChanges) {
 
 // Use distinct wake hints for assignment-aware readers without changing the
 // signed replay cursor shared by both message feed modes.
+// feedSelection reads the optional kinds of a worker's message feed:
+// flags[0] adds job.assigned/job.unassigned and flags[1] also adds job.ready.
+// Ready events ride on the assignment-aware topic, so ready implies assignments.
+func feedSelection(flags []bool) (assignments, ready bool) {
+	assignments = len(flags) > 0 && flags[0]
+	ready = assignments && len(flags) > 1 && flags[1]
+	return
+}
+
 func messageNotificationTopic(scope Scope, assignments bool) messageTopic {
 	feed := messageFeed
 	if assignments {
@@ -100,15 +109,16 @@ func (s *Store) MessageEvents(ctx context.Context, scope Scope, cursor string, l
 	if err != nil {
 		return EventPage{}, err
 	}
+	assignments, ready := feedSelection(includeAssignments)
 	if wait > 0 {
-		waiter, release, err := s.addEventWaiter(scope, messageNotificationTopic(scope, len(includeAssignments) > 0 && includeAssignments[0]))
+		waiter, release, err := s.addEventWaiter(scope, messageNotificationTopic(scope, assignments))
 		if err != nil {
 			return EventPage{}, err
 		}
 		defer release()
-		return s.waitMessageEvents(ctx, scope, after, limit, wait, waiter, len(includeAssignments) > 0 && includeAssignments[0])
+		return s.waitMessageEvents(ctx, scope, after, limit, wait, waiter, assignments, ready)
 	}
-	return s.readMessageEvents(ctx, scope, after, limit, len(includeAssignments) > 0 && includeAssignments[0])
+	return s.readMessageEvents(ctx, scope, after, limit, assignments, ready)
 }
 
 func (s *Store) messageEventPosition(scope Scope, cursor string) (int64, error) {
@@ -127,11 +137,11 @@ func (s *Store) eventPosition(scope Scope, feed, cursor string) (int64, error) {
 	return after, nil
 }
 
-func (s *Store) waitMessageEvents(ctx context.Context, scope Scope, after int64, limit int, wait time.Duration, waiter *messageWaiter, includeAssignments bool) (EventPage, error) {
+func (s *Store) waitMessageEvents(ctx context.Context, scope Scope, after int64, limit int, wait time.Duration, waiter *messageWaiter, includeAssignments, includeReady bool) (EventPage, error) {
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	for {
-		page, err := s.readMessageEvents(ctx, scope, after, limit, includeAssignments)
+		page, err := s.readMessageEvents(ctx, scope, after, limit, includeAssignments, includeReady)
 		if err != nil || len(page.Items) > 0 {
 			return page, err
 		}
@@ -146,7 +156,7 @@ func (s *Store) waitMessageEvents(ctx context.Context, scope Scope, after int64,
 			return EventPage{}, storageError(ctx.Err())
 		case <-waiter.ready:
 		case <-deadline.C:
-			page, err = s.readMessageEvents(ctx, scope, after, limit, includeAssignments)
+			page, err = s.readMessageEvents(ctx, scope, after, limit, includeAssignments, includeReady)
 			page.TimedOut = err == nil && len(page.Items) == 0
 			return page, err
 		}

@@ -121,6 +121,15 @@ func TestCurrentFindingsDisplayPostFinalizationCorrectionAndSnapshotScope(t *tes
 			got = value.Run
 		}
 		assertCurrentFindingCounts(t, got, 2, 0)
+		if got.CurrentRouted == nil || *got.CurrentRouted != 0 {
+			t.Fatalf("%s wrong current routed: %+v", route, got)
+		}
+		if strings.Contains(route, "view=timeline") {
+			c := got.CurrentAcceptedSeverity
+			if c == nil || !c.Complete || c.Critical+c.Major+c.Minor+c.Trivial+c.Unknown != 2 || got.AcceptedSeverity == nil || !got.AcceptedSeverity.Complete {
+				t.Fatalf("timeline must split current and captured accepted: %+v", got)
+			}
+		}
 		if got.Found != 3 || got.Accepted != 3 || got.Routed != 0 || got.Fixed != 2 || got.StartedAt != run.StartedAt || got.FinishedAt != run.FinishedAt {
 			t.Fatalf("%s changed historical counts/time or current proof: %+v", route, got)
 		}

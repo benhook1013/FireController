@@ -82,7 +82,7 @@ func projectionDigest(t *testing.T, f *attemptFixture, snapshot string) string {
 	h := sha256.New()
 	tables := []string{"review_snapshots", "review_pulls", "review_runs", "review_findings", "review_attempts", "review_retired_pulls"}
 	if snapshot == "" {
-		tables = append(tables, "review_workspace")
+		tables = append(tables, "review_workspace", "review_pull_versions", "review_run_versions", "review_finding_versions", "review_finding_texts", "review_attempt_versions", "review_retired_versions", "review_pull_memberships", "review_run_memberships", "review_attempt_memberships", "review_retired_memberships", "review_current_pulls", "review_current_runs", "review_current_attempts", "review_current_retired")
 	}
 	for _, table := range tables {
 		query, args := "SELECT * FROM "+table+" WHERE project_id=?", []any{attemptProject}
@@ -127,6 +127,18 @@ func projectionDigest(t *testing.T, f *attemptFixture, snapshot string) string {
 		}
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// Tampering targets the exact retained native body selected by this snapshot,
+// never every version of a producer or a writable compatibility view.
+func projectionNativeVersion(t *testing.T, f *attemptFixture, snapshot, evidenceID string) (string, int64) {
+	t.Helper()
+	var id string
+	var version int64
+	if err := f.store.DB().QueryRow(`SELECT id,version_revision FROM review_runs WHERE project_id=? AND snapshot_id=? AND source='native-executor' AND source_run_id=?`, attemptProject, snapshot, evidenceID).Scan(&id, &version); err != nil {
+		t.Fatal(err)
+	}
+	return id, version
 }
 
 func TestCLIProjectionAdjudicationPreservesFrozenSourceAndHistory(t *testing.T) {
@@ -183,32 +195,33 @@ func TestCLIProjectionAdjudicationPreservesFrozenSourceAndHistory(t *testing.T) 
 	adjudicationDecide(t, f, evidence.ID, "projection-reject", 1, 1, "rejected")
 	var decided reviews.RunDetailResponse
 	projectionRead(t, f, "/runs/"+runID, &decided)
-	if decided.Run.Accepted != 1 || decided.Run.Finalized || decided.Findings[1].Disposition != "rejected" {
-		t.Fatal("authoritative decisions not projected", decided)
+	ledger := adjudicationRead(t, f, evidence.ID)
+	if decided.Run.Found != 2 || decided.Run.Accepted != 1 || !decided.Run.Finalized || decided.Run.Fixed != 0 || decided.Findings[1].Disposition != "rejected" || ledger.FrozenCounts == nil || *ledger.FrozenCounts != (FindingCounts{Found: 2, Accepted: 1}) {
+		t.Fatal("last decision and frozen source counts were not projected together", ledger, decided)
 	}
 	journal := attemptState(t, f, a)
 	scope := f.scope(t, attemptProject, f.writer, false)
 	body, err := f.e.FinalizeReviewEvidence(ctx, scope, "projection-finalize", evidence.ID, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
-	adjudicationReceipt(t, body, err, evidence.ID, "finalized", 3)
+	adjudicationReceipt(t, body, err, evidence.ID, "finalized", 2)
 	var finalized reviews.RunDetailResponse
 	projectionRead(t, f, "/runs/"+runID, &finalized)
 	if !finalized.Run.Finalized || finalized.Run.Found != 2 || finalized.Run.Accepted != 1 || finalized.Run.Fixed != 0 {
 		t.Fatal("finalization did not project original counts before subsequent proof", finalized)
 	}
 	finalDigest := projectionDigest(t, f, finalized.SnapshotID)
-	fix := FindingFixRequest{ExpectedRevision: adjudicationRevision(3), Finding: 0, ExpectedSHA: adjudicationSHA(""), FixSHA: strings.Repeat("f", 40), ProofNote: "Focused synthetic proof <b>literal</b>"}
+	fix := FindingFixRequest{ExpectedRevision: adjudicationRevision(2), Finding: 0, ExpectedSHA: adjudicationSHA(""), FixSHA: strings.Repeat("f", 40), ProofNote: "Focused synthetic proof <b>literal</b>"}
 	body, err = f.e.RecordFindingFix(ctx, scope, "projection-fix", evidence.ID, fix)
-	adjudicationReceipt(t, body, err, evidence.ID, "fix_recorded", 4)
-	correction := FindingDecisionRequest{ExpectedRevision: adjudicationRevision(4), Finding: 1, Disposition: "accepted", Reason: "Correct only the still-unfixed finding"}
+	adjudicationReceipt(t, body, err, evidence.ID, "fix_recorded", 3)
+	correction := FindingDecisionRequest{ExpectedRevision: adjudicationRevision(3), Finding: 1, Disposition: "accepted", Reason: "Correct only the still-unfixed finding"}
 	body, err = f.e.DecideReviewFinding(ctx, scope, "projection-correct", evidence.ID, correction)
-	first := adjudicationReceipt(t, body, err, evidence.ID, "adjudicated", 5)
-	ledger := adjudicationRead(t, f, evidence.ID)
+	first := adjudicationReceipt(t, body, err, evidence.ID, "adjudicated", 4)
+	ledger = adjudicationRead(t, f, evidence.ID)
 	var detail reviews.RunDetailResponse
 	projectionRead(t, f, "/runs/"+runID, &detail)
 	if !detail.Run.Finalized || detail.Run.Found != 2 || detail.Run.Accepted != 1 || detail.Run.Routed != 0 || detail.Run.Fixed != 1 || ledger.FrozenCounts == nil || *ledger.FrozenCounts != (FindingCounts{Found: 2, Accepted: 1}) {
 		t.Fatal("correction rewrote frozen counts or lost proof", ledger, detail)
 	}
-	if detail.Revision != initial.Revision+5 || ledger.Revision != 5 || attemptCount(t, f.store, `SELECT count(*) FROM review_adjudication_changes WHERE evidence_id=?`, evidence.ID) != 5 {
+	if detail.Revision != initial.Revision+4 || ledger.Revision != 4 || attemptCount(t, f.store, `SELECT count(*) FROM review_adjudication_changes WHERE evidence_id=?`, evidence.ID) != 4 {
 		t.Fatal("successful mutations did not each advance ledger and projection once")
 	}
 	for i, finding := range detail.Findings {
@@ -226,7 +239,7 @@ func TestCLIProjectionAdjudicationPreservesFrozenSourceAndHistory(t *testing.T) 
 	projectionRead(t, f, "/pulls/2", &pull)
 	projectionRead(t, f, "/pulls/1", &mergedNow)
 	// Source freshness and current PR metadata are not review decisions.
-	if pull.Pull.Title != current.Title || pull.Pull.HeadSHA != current.HeadSHA || pull.Pull.BaseSHA != current.BaseSHA || pull.Pull.CIState != current.CIState || pull.Pull.Mergeability != current.Mergeability || !reflect.DeepEqual(projectionAttempts(t, f, pull), projectionAttempts(t, f, oldPull)) || pull.ObservedAt != oldPull.ObservedAt || !reflect.DeepEqual(mergedNow.Pull, oldMerged.Pull) || mergedNow.Pull.State != "merged" {
+	if pull.Pull.Title != current.Title || pull.Pull.HeadSHA != current.HeadSHA || pull.Pull.BaseSHA != current.BaseSHA || pull.Pull.CIState != current.CIState || pull.Pull.Mergeability != current.Mergeability || !reflect.DeepEqual(projectionAttempts(t, f, 2, pull.SnapshotID), projectionAttempts(t, f, 2, oldPull.SnapshotID)) || pull.ObservedAt != oldPull.ObservedAt || !reflect.DeepEqual(mergedNow.Pull, oldMerged.Pull) || mergedNow.Pull.State != "merged" {
 		t.Fatal("current facts, merged history, or conservative freshness changed")
 	}
 	var queue reviews.QueueResponse

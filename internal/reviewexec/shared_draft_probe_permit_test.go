@@ -2,10 +2,11 @@ package reviewexec
 
 import (
 	"context"
-	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
 func TestIdleWorkerProbesDraftWhilePeerOwnsHostedWork(t *testing.T) {
@@ -62,11 +63,17 @@ func TestIdleWorkerProbesDraftWhilePeerOwnsHostedWork(t *testing.T) {
 				t.Fatal("long Hosted work retained probe permit")
 			}
 			draft := f.enqueue(t, attemptProject, "ready-draft", "cli", 2, 1)
-			markCLIDraftWait(t, f, draft.ID)
+			o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, draft.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.e.recordCLIDraftDecision(t.Context(), o, cliDraftWait); err != nil {
+				t.Fatal(err)
+			}
 			if err := f.e.processNext(ctx, drivers); err != nil {
 				t.Fatal(err)
 			}
-			o := cliWaitRead(t, f, draft.ID)
+			o = cliWaitRead(t, f, draft.ID)
 			if o.State != "completed" {
 				t.Fatal("idle worker failed ready Draft while Hosted peer blocked", o.State)
 			}

@@ -35,7 +35,7 @@ func browserSwitchLogin(t *testing.T, s *Store, project, id string, enabled bool
 	r.SetPathValue("project_id", project)
 	r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 	r.Header.Set("X-FC-Instance", s.InstanceID())
-	out, cookie, err := s.CreateBrowserSessionWithOptions(r, id, true, enabled)
+	out, cookie, err := s.CreateBrowserSessionWithProjectSwitching(r, id, enabled)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,8 @@ func TestBrowserProjectSwitchOptInFrozenCredentialDiscoveryAndLegacyWire(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	browserSwitchProjects(t, current, "project", "manage", "read")
+	// A project the credential gained after signing in is listed straight away.
+	browserSwitchProjects(t, current, "project", "manage", "read", "late")
 	if (*current.Projects)[2].Name != "Current name" || (*current.Projects)[2].Handle != "current-read" {
 		t.Fatal("project metadata was frozen instead of current-authorized")
 	}
@@ -139,12 +140,55 @@ func TestBrowserProjectSwitchOptInFrozenCredentialDiscoveryAndLegacyWire(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	browserSwitchProjects(t, renewed, "project", "manage", "read")
+	browserSwitchProjects(t, renewed, "project", "manage", "read", "late")
 	if renewalClaims(t, s, next).ProjectGrants != initial.ProjectGrants {
-		t.Fatal("renewal widened frozen grants")
+		t.Fatal("renewal rewrote the saved grants")
 	}
-	_, _, err = s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "late", strings.Repeat("c", 32))
+	late, lateCookie, err := s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "late", strings.Repeat("c", 32))
+	if err != nil || !late.AllowWrites || !late.CanEditPresentation || lateCookie == nil {
+		t.Fatal("switch to a later project did not use its current ceiling", err)
+	}
+	// Losing that grant removes it again, from the list and from switching.
+	multiConnectorExec(t, s, `DELETE FROM grants WHERE credential_id='credential' AND project_id='late'`)
+	current, err = s.CurrentBrowserSession(browserCoreRequest(s, id, cookie))
+	if err != nil {
+		t.Fatal(err)
+	}
+	browserSwitchProjects(t, current, "project", "manage", "read")
+	_, _, err = s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "late", strings.Repeat("d", 32))
 	browserCoreCode(t, err, "forbidden")
+	if _, err := s.CurrentBrowserSession(browserCoreRequest(s, strings.Repeat("c", 32), lateCookie)); err == nil {
+		t.Fatal("tab on a revoked later project stayed signed in")
+	}
+}
+
+// A switching sign-in with one readable project keeps switching on, so a
+// project the credential gains later appears without signing in again.
+func TestBrowserProjectSwitchOneProjectSignInPicksUpLaterProjects(t *testing.T) {
+	s := browserSwitchFixture(t)
+	multiConnectorExec(t, s, `DELETE FROM grants WHERE credential_id='credential' AND project_id IN ('read','manage')`)
+	id := strings.Repeat("e", 32)
+	out, cookie := browserSwitchLogin(t, s, "project", id, true)
+	browserSwitchProjects(t, out, "project")
+	multiConnectorExec(t, s, `INSERT INTO grants VALUES('credential','read',1,0,0)`)
+	current, err := s.CurrentBrowserSession(browserCoreRequest(s, id, cookie))
+	if err != nil {
+		t.Fatal(err)
+	}
+	browserSwitchProjects(t, current, "project", "read")
+	read, readCookie, err := s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "read", strings.Repeat("f", 32))
+	if err != nil || read.AllowWrites || read.CanEditPresentation {
+		t.Fatal("switch to a later read-only project widened its ceiling", err)
+	}
+	// The new tab's cookie must be usable, and the list stays switchable.
+	opened, err := s.CurrentBrowserSession(browserSwitchRequestAsRead(s, "read", read.SessionID, readCookie))
+	if err != nil {
+		t.Fatal("tab switched to a later project was refused", err)
+	}
+	browserSwitchProjects(t, opened, "project", "read")
+	if _, _, err := s.SwitchBrowserSession(browserSwitchRequest(s, "read", read.SessionID, readCookie), "project", strings.Repeat("9", 32)); err != nil {
+		t.Fatal("switch back from a later project failed", err)
+	}
 }
 
 func TestBrowserProjectSwitchIndependentTargetCeilingsAndProjectIsolation(t *testing.T) {
@@ -465,27 +509,6 @@ func TestBrowserProjectSwitchRetainsFinalFractionalSecond(t *testing.T) {
 	}
 }
 
-func TestBrowserProjectSwitchRetainsReadOnlyApproval(t *testing.T) {
-	s := browserSwitchFixture(t)
-	id, nextID := strings.Repeat("a", 32), strings.Repeat("b", 32)
-	r := httptest.NewRequest("POST", "http://localhost/api/v1/projects/project/browser-session", nil)
-	r.SetPathValue("project_id", "project")
-	r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
-	r.Header.Set("X-FC-Instance", s.InstanceID())
-	initial, cookie, err := s.CreateBrowserSessionWithProjectSwitching(r, id, true)
-	if err != nil || initial.AllowWrites || initial.CanEditPresentation {
-		t.Fatalf("read-only login: %+v %v", initial, err)
-	}
-	selected, targetCookie, err := s.SwitchBrowserSession(browserSwitchRequest(s, "project", id, cookie), "manage", nextID)
-	if err != nil || selected.AllowWrites || selected.CanEditPresentation {
-		t.Fatalf("switch widened read-only session: %+v %v", selected, err)
-	}
-	target := renewalClaims(t, s, targetCookie)
-	if target.AllowWrites || target.CanEditPresentation {
-		t.Fatal("switched cookie widened read-only session")
-	}
-}
-
 func TestBrowserProjectSwitchLoginWithSelectedWorkerPinsProjectCeiling(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -505,7 +528,7 @@ func TestBrowserProjectSwitchLoginWithSelectedWorkerPinsProjectCeiling(t *testin
 			r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 			r.Header.Set("X-FC-Instance", s.InstanceID())
 			r.Header.Set("X-FC-Worker", "worker")
-			out, cookie, err := s.CreateBrowserSessionWithOptions(r, id, true, true)
+			out, cookie, err := s.CreateBrowserSessionWithProjectSwitching(r, id, true)
 			if err != nil || cookie == nil || !out.AllowWrites || out.CanEditPresentation != tc.manage {
 				t.Fatal("selected worker changed its project's original capability ceiling", err)
 			}

@@ -15,7 +15,6 @@ import (
 )
 
 const externalSettlementMaxRuns = 10
-const externalSettlementMaxBytes = 2 << 20
 const externalSettlementMaxFindings = 100
 
 var externalSettlementRunID = regexp.MustCompile("^review_run_[0-9a-f]{32}$")
@@ -53,7 +52,7 @@ func (r ExternalHostedSettlement) valid() bool {
 		findings := map[string]bool{}
 		for _, f := range run.Findings {
 			if findings[f.FindingID] || !safeText(f.FindingID, 256) || strings.TrimSpace(f.FindingID) == "" ||
-				(f.Disposition != "accepted" && f.Disposition != "rejected") || !safeText(f.Reason, 2048) || strings.TrimSpace(f.Reason) == "" {
+				!validFindingDecisionAction(FindingDecisionRequest{Disposition: f.Disposition, Reason: f.Reason}) {
 				return false
 			}
 			findings[f.FindingID] = true
@@ -107,7 +106,7 @@ func (e *Engine) SettleExternalHosted(ctx context.Context, scope core.Scope, key
 			ids = append(ids, selected.RunID)
 			accepted += input.FrozenCounts.Accepted
 		}
-		if err := holdQueuedExternalHosted(ctx, tx, scope.ProjectID, pull); err != nil {
+		if err := holdQueuedExternalHosted(ctx, tx, scope.ProjectID, pull, false); err != nil {
 			return nil, err
 		}
 		if *request.CountRound {
@@ -189,7 +188,7 @@ func (e *Engine) settleExternalHostedHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var request ExternalHostedSettlement
-	if err = core.ReadJSONLimit(w, r, &request, externalSettlementMaxBytes); err != nil {
+	if err = core.ReadJSONLimit(w, r, &request, reviewBatchMaxBytes); err != nil {
 		core.WriteError(w, err)
 		return
 	}
@@ -224,7 +223,7 @@ func requireExternalHostedSettled(ctx context.Context, tx *sql.Tx, project strin
 
 // Retire unposted intent before it can hold priority or consume a round that
 // the worker now has a completed result for. An active attempt settles normally.
-func holdQueuedExternalHosted(ctx context.Context, tx *sql.Tx, project string, pull int64) error {
+func holdQueuedExternalHosted(ctx context.Context, tx *sql.Tx, project string, pull int64, notify bool) error {
 	rows, err := tx.QueryContext(ctx, `SELECT id FROM review_operations WHERE project_id=? AND pull_number=? AND channel='hosted' AND state='queued'`, project, pull)
 	if err != nil {
 		return err
@@ -251,7 +250,11 @@ func holdQueuedExternalHosted(ctx context.Context, tx *sql.Tx, project string, p
 		if err := holdOperation(ctx, tx, o, "external_hosted_pending", stamp()); err != nil {
 			return err
 		}
-
+		if notify {
+			if err := publishStoppedOperationNotice(ctx, tx, o, "held", "external_hosted_pending", false); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

@@ -11,14 +11,10 @@ import (
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
-type workersInput struct {
+type pageInput struct {
+	IncludeRetired bool   `json:"include_retired,omitempty"`
 	Limit          *int   `json:"limit,omitempty"`
 	Cursor         string `json:"cursor,omitempty"`
-	IncludeRetired bool   `json:"include_retired,omitempty"`
-}
-type pageInput struct {
-	Limit  *int   `json:"limit,omitempty"`
-	Cursor string `json:"cursor,omitempty"`
 }
 type jobsInput struct {
 	Limit    *int   `json:"limit,omitempty"`
@@ -40,11 +36,11 @@ type historyInput struct {
 	Cursor string `json:"cursor,omitempty"`
 }
 type inboxInput struct {
-	WorkerID       string `json:"worker_id,omitempty"`
 	Limit          *int   `json:"limit,omitempty"`
 	Cursor         string `json:"cursor,omitempty"`
 	Unread         bool   `json:"unread,omitempty"`
-	Unacknowledged bool   `json:"unacknowledged,omitempty"`
+	Newest         bool   `json:"newest,omitempty"`
+	Unacknowledged *bool  `json:"unacknowledged,omitempty"`
 }
 type inboxEventsInput struct {
 	Cursor string `json:"cursor"`
@@ -56,29 +52,75 @@ type threadInput struct {
 	Limit          *int   `json:"limit,omitempty"`
 	Cursor         string `json:"cursor,omitempty"`
 }
+type messageInput struct {
+	MessageID string `json:"message_id"`
+}
 
 func invalidArguments() *Diagnostic {
-	return diagnostic("invalid_arguments", "Use only the declared tool fields with valid bounded values and required keys or revisions.", "Check this tool's input schema; the startup binding cannot be overridden.")
+	return diagnostic("invalid_arguments", "Use only the declared tool fields with valid bounded values and required keys or revisions.", "Check this tool's input schema and correct the request. No request was sent.")
 }
 
 func parseArguments(name string, data json.RawMessage) (arguments, error) {
+	if name == "actions_run_read" {
+		return actionsRunDiagnosticArguments(data)
+	}
+	if name == "actions_liveness_read" {
+		return actionsDiagnosticArguments(data)
+	}
+	if name == externalHostedSettlementTool {
+		return externalHostedSettlementArguments(data)
+	}
+	if name == "wait_for_reviews" {
+		return reviewWatchArguments(data)
+	}
+	if reviewSchedulingTool(name) {
+		return reviewSchedulingArguments(name, data)
+	}
+	if name == "review_activity_read" {
+		return reviewActivityArguments(data)
+	}
 	if name == "wait_for_ci" {
 		return ciWatchArguments(data)
+	}
+	if existingManagementTool(name) {
+		var a arguments
+		var err error
+		a.existingManagement, err = parseExistingManagementArguments(name, data)
+		return a, err
+	}
+	if ownerManagementTool(name) {
+		return ownerManagementArguments(name, data)
 	}
 	var args arguments
 	if len(data) == 0 {
 		data = []byte("{}")
+	}
+	if name == "inbox_list" || name == "outbox_list" {
+		cleaned, worker, ok := selectedWorkerArguments(data)
+		if !ok {
+			return args, invalidArguments()
+		}
+		data, args.worker = cleaned, worker
+	}
+	if reviewBatchTool(name) {
+		return reviewBatchArguments(name, data)
+	}
+	if subagentTool(name) {
+		return subagentArguments(name, data)
 	}
 	bound := 16 << 10
 	if mutationTool(name) {
 		bound = 256 << 10
 	}
 	if name == "job_update" {
-		// Tool selectors and key sit outside the public PATCH body.
+		// Tool selectors and the key sit outside the public PATCH body.
 		bound = client.JobPatchMaxEncodedBytes + 1024
 	}
-	if name == "review_queue_edit" {
-		bound = (256 << 10) + 1024
+	if name == "job_update" {
+		if len(data) > bound {
+			return args, jobUpdateDiagnostic("job_update", "The encoded patch exceeds its 384 KiB body allowance plus selectors. Brief and progress limits count UTF-8 bytes.")
+		}
+		return jobProgressArguments(name, data)
 	}
 	if len(data) > bound || strictjson.Validate(data) != nil {
 		return args, invalidArguments()
@@ -92,17 +134,25 @@ func parseArguments(name string, data json.RawMessage) (arguments, error) {
 			return args, invalidArguments()
 		}
 	}
-	if name == "review_queue_edit" {
-		return queueEditArguments(data)
+	if name == "review_queue_add" || name == "review_queue_move" || name == "review_queue_remove" || name == "review_queue_restore" || name == "review_queue_reorder" {
+		return queueChangeArguments(name, data)
 	}
-	if name == "review_start" || name == "review_selection_read" {
-		return reviewRunArguments(name, data)
+	if name == "review_following_read" || name == "review_following_update" {
+		return followingArguments(name, data)
 	}
-	if name == "review_operations_list" {
-		return operationListArguments(data)
+	if name == "review_queue" {
+		options, active, err := reviewActiveQueueArguments(data)
+		args.limit, args.cursor, args.reviewActiveQueue = options.Limit, options.Cursor, active
+		return args, err
 	}
-	if name == "review_operation_control" {
-		return operationControlArguments(data)
+	if name == "job_revision_read" {
+		return jobRevisionArguments(data)
+	}
+	if name == "job_status_read" {
+		return jobStatusArguments(data)
+	}
+	if name == "var_read" {
+		return varReadArguments(data)
 	}
 	if name == "review_operation_read" {
 		input, err := operationStatusArguments(data)
@@ -118,8 +168,20 @@ func parseArguments(name string, data json.RawMessage) (arguments, error) {
 	if primaryJobTool(name) {
 		return primaryJobArguments(name, data)
 	}
+	if name == "job_summary_read" || name == "job_summary_set" {
+		return jobSummaryArguments(name, data)
+	}
 	if jobProgressTool(name) {
 		return jobProgressArguments(name, data)
+	}
+	if name == "review_start" || name == "review_selection_read" {
+		return reviewRunArguments(name, data)
+	}
+	if name == "review_rounds_read" || name == "review_rounds_configure" {
+		return roundControlArguments(name, data)
+	}
+	if name == "review_operations_list" {
+		return operationListArguments(data)
 	}
 	if reviewControlTool(name) {
 		return reviewControlArguments(name, data)
@@ -137,7 +199,7 @@ func parseArguments(name string, data json.RawMessage) (arguments, error) {
 	case "context", "doctor", "presentation_read":
 		dst = &struct{}{}
 	case "workers_list":
-		dst = new(workersInput)
+		dst = new(pageInput)
 	case "jobs_list":
 		dst = new(jobsInput)
 	case "jobs_assigned":
@@ -146,7 +208,7 @@ func parseArguments(name string, data json.RawMessage) (arguments, error) {
 		dst = new(jobInput)
 	case "job_history":
 		dst = new(historyInput)
-	case "inbox_list":
+	case "inbox_list", "outbox_list":
 		dst = new(inboxInput)
 	case "inbox_snapshot":
 		dst = new(inboxInput)
@@ -154,6 +216,8 @@ func parseArguments(name string, data json.RawMessage) (arguments, error) {
 		dst = new(inboxEventsInput)
 	case "inbox_thread":
 		dst = new(threadInput)
+	case "inbox_message_read", "inbox_delivery_read":
+		dst = new(messageInput)
 	default:
 		return args, invalidArguments()
 	}
@@ -161,28 +225,36 @@ func parseArguments(name string, data json.RawMessage) (arguments, error) {
 		return args, invalidArguments()
 	}
 	switch v := dst.(type) {
-	case *workersInput:
-		limit, args.cursor, args.includeRetired = v.Limit, v.Cursor, v.IncludeRetired
 	case *pageInput:
+		args.includeRetired = v.IncludeRetired
 		limit, args.cursor = v.Limit, v.Cursor
 	case *jobsInput:
 		limit, args.cursor, args.worker, args.status = v.Limit, v.Cursor, v.WorkerID, v.Status
 	case *assignedInput:
 		limit, args.cursor, args.status = v.Limit, v.Cursor, v.Status
+		if _, supplied := fields["status"]; !supplied {
+			args.status = "open"
+		} else if v.Status == "all" {
+			args.status = ""
+		} else if v.Status == "" {
+			return args, invalidArguments()
+		}
 	case *jobInput:
 		args.id = v.JobID
 	case *historyInput:
 		limit, args.cursor, args.id = v.Limit, v.Cursor, v.JobID
 	case *inboxInput:
-		if name != "inbox_list" && v.WorkerID != "" {
-			return args, invalidArguments()
+		args.newest = v.Newest
+		limit, args.cursor, args.unread, args.unack = v.Limit, v.Cursor, v.Unread, true
+		if v.Unacknowledged != nil {
+			args.unack = *v.Unacknowledged
 		}
-		args.worker = v.WorkerID
-		limit, args.cursor, args.unread, args.unack = v.Limit, v.Cursor, v.Unread, v.Unacknowledged
 	case *inboxEventsInput:
 		limit, args.cursor, waitMS = v.Limit, v.Cursor, v.WaitMS
 	case *threadInput:
 		limit, args.cursor, args.id = v.Limit, v.Cursor, v.ConversationID
+	case *messageInput:
+		args.id = v.MessageID
 	}
 	if limit != nil {
 		if *limit < 1 || *limit > 100 {
@@ -209,10 +281,10 @@ func parseArguments(name string, data json.RawMessage) (arguments, error) {
 	if _, ok := fields["worker_id"]; ok && !validID(args.worker) {
 		return args, invalidArguments()
 	}
-	if _, ok := fields["status"]; ok && !validStatus(args.status) {
+	if _, ok := fields["status"]; ok && !client.ValidJobStatusFilter(args.status) && !(name == "jobs_assigned" && args.status == "") {
 		return args, invalidArguments()
 	}
-	if name == "job_read" || name == "job_history" || name == "inbox_thread" {
+	if name == "job_read" || name == "job_history" || name == "inbox_thread" || name == "inbox_message_read" || name == "inbox_delivery_read" {
 		if !validID(args.id) {
 			return args, invalidArguments()
 		}
@@ -221,14 +293,32 @@ func parseArguments(name string, data json.RawMessage) (arguments, error) {
 }
 
 func mutationTool(name string) bool {
-	if name == "review_start" {
+	if name == "review_finding_correct_fix" {
 		return true
 	}
-	if name == "job_primary_replace" || name == "job_update" || name == "job_checklist_replace" {
+	if name == "review_following_update" || name == externalHostedSettlementTool {
+		return true
+	}
+	if existingManagementWrite(name) {
+		return true
+	}
+	if ownerManagementWrite(name) {
+		return true
+	}
+	if subagentWrite(name) {
+		return true
+	}
+	if reviewBatchTool(name) {
+		return true
+	}
+	if name == "review_queue_add" || name == "review_queue_move" || name == "review_queue_remove" || name == "review_queue_restore" || name == "review_queue_reorder" || name == "review_start" || name == "review_rounds_configure" {
+		return true
+	}
+	if name == "job_summary_set" || name == "job_primary_replace" || name == "job_update" || name == "job_checklist_replace" || name == "job_checklist_item_update" {
 		return true
 	}
 	switch name {
-	case "review_checkpoint_publish", "review_checkpoint_recover", "review_finding_route", "review_route_decide", "review_route_fix", "jobs_create", "inbox_send", "inbox_seen", "inbox_ack", "review_finding_decide", "review_finding_fix", "review_source_finalize":
+	case "review_checkpoint_publish", "review_checkpoint_recover", "review_finding_route", "review_route_decide", "review_route_fix", "jobs_create", "inbox_send", "inbox_seen", "inbox_ack", "inbox_seen_batch", "inbox_ack_batch", "review_finding_decide", "review_finding_fix", "review_finding_operational_fix", "review_source_finalize":
 		return true
 	}
 	return false
@@ -283,26 +373,36 @@ func mutationArguments(name string, data json.RawMessage) (arguments, error) {
 		args.key = input.Key
 		args.send = client.SendMessageRequest{RecipientWorkerID: input.Recipient, Body: input.Body, ReplyToMessageID: input.Reply}
 	case "inbox_ack":
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(data, &fields) != nil {
+		var input struct {
+			Key    string  `json:"idempotency_key"`
+			ID     string  `json:"message_id"`
+			Worker *string `json:"worker_id,omitempty"`
+		}
+		if strictjson.Decode(data, &input) != nil || !validID(input.ID) || input.Worker != nil && !validID(*input.Worker) {
 			return args, invalidArguments()
 		}
-		if v, ok := fields["worker_id"]; ok {
-			var id string
-			if json.Unmarshal(v, &id) != nil || !validID(id) {
+		args.key, args.id = input.Key, input.ID
+		if input.Worker != nil {
+			args.worker = *input.Worker
+		}
+	case "inbox_seen_batch", "inbox_ack_batch":
+		var input struct {
+			Key     string   `json:"idempotency_key"`
+			IDs     []string `json:"message_ids,omitempty"`
+			Through string   `json:"through_message_id,omitempty"`
+		}
+		if strictjson.Decode(data, &input) != nil || !validKey(input.Key) || (len(input.IDs) == 0) == (input.Through == "") || len(input.IDs) > client.MaxMessageBatch {
+			return args, invalidArguments()
+		}
+		for _, id := range input.IDs {
+			if !validID(id) {
 				return args, invalidArguments()
 			}
 		}
-		var input struct {
-			Key    string `json:"idempotency_key"`
-			ID     string `json:"message_id"`
-			Worker string `json:"worker_id,omitempty"`
-		}
-		if strictjson.Decode(data, &input) != nil || !validKey(input.Key) || !validID(input.ID) || input.Worker != "" && !validID(input.Worker) {
+		if input.Through != "" && !validID(input.Through) {
 			return args, invalidArguments()
 		}
-		args.key, args.id, args.worker = input.Key, input.ID, input.Worker
-		return args, nil
+		args.key, args.messageIDs, args.id = input.Key, input.IDs, input.Through
 	case "inbox_seen":
 		var input struct {
 			Key string `json:"idempotency_key"`
@@ -340,6 +440,7 @@ func toolDefinitions() []definition {
 	cursor := map[string]any{"type": "string", "minLength": 1, "maxLength": 4096, "description": "Continuation cursor from this scoped read."}
 	id := map[string]any{"type": "string", "minLength": 1, "maxLength": 128}
 	status := map[string]any{"type": "string", "enum": []string{"active", "parked", "blocked", "completed"}}
+	statusFilter := map[string]any{"type": "string", "enum": []string{"active", "parked", "blocked", "completed", "open"}, "description": "Stored status or the list-only open filter, which selects active, blocked and parked jobs in that priority order."}
 	key := map[string]any{"type": "string", "minLength": 1, "maxLength": 128, "description": "Explicit printable ASCII idempotency key; retain the same key and request after an unknown outcome. Never generated or automatically retried."}
 	title := map[string]any{"type": "string", "minLength": 1, "maxLength": 240, "description": "Nonblank UTF-8 title, at most 240 bytes after trimming surrounding whitespace."}
 	brief := map[string]any{"type": "string", "maxLength": 32 << 10, "description": "Explicit UTF-8 brief, at most 32 KiB; empty clears it on edit."}
@@ -353,20 +454,25 @@ func toolDefinitions() []definition {
 	}
 	return append([]definition{
 		{"presentation_read", "Read the bound project appearance and metadata watermark explicitly. No ordinary job or inbox call includes settings; no provider work or mutation.", schema(map[string]any{})},
-		{"context", "Inspect the immutable local profile configuration; no service verification or credential read.", schema(map[string]any{})},
-		{"doctor", "Verify the configured service instance, project and worker without provider work.", schema(map[string]any{})},
-		{"workers_list", "Read one compact active-worker page; include_retired explicitly includes retained historical identities.", schema(map[string]any{"limit": limit, "cursor": cursor, "include_retired": map[string]any{"type": "boolean"}})},
-		{"jobs_list", "Read one compact job page with explicit optional worker/status filters.", schema(map[string]any{"limit": limit, "cursor": cursor, "worker_id": id, "status": status})},
-		{"jobs_assigned", "Read one compact job page assigned to the bound worker; no primary/resume-context claim.", schema(map[string]any{"limit": limit, "cursor": cursor, "status": status})},
-		{"job_read", "Read explicit full detail and brief for one job.", schema(map[string]any{"job_id": id}, "job_id")},
+		{"context", "Inspect the fixed local binding and running client source revision/state. No service verification or credential read.", schema(map[string]any{})},
+		{"doctor", "Verify the bound identity and check its pause state. Returns instance/project/worker, worker_pause (revision, paused and private reason), effective operator_variables (key to value), the worker's role_brief (who it is and how it works), and running client source revision/state. No provider work or pause changes.", schema(map[string]any{})},
+		{"workers_list", "Read one compact active-worker page in the bound project. include_retired=true explicitly includes active and retired workers; reuse cursors only within that view.", schema(map[string]any{"limit": limit, "cursor": cursor, "include_retired": map[string]any{"type": "boolean", "default": false}})},
+		{"jobs_list", "Read one compact job page with explicit optional worker/status filters.", schema(map[string]any{"limit": limit, "cursor": cursor, "worker_id": id, "status": statusFilter})},
+		{"jobs_assigned", "List jobs assigned to the acting worker. Returns one compact page, defaulting to open (active, blocked, parked). Explicit status:all includes completed history; no primary/resume-context claim.", schema(map[string]any{"limit": limit, "cursor": cursor, "status": map[string]any{"type": "string", "enum": []string{"open", "active", "blocked", "parked", "completed", "all"}, "default": "open", "description": "Defaults to open; all explicitly includes completed jobs."}})},
+		{"job_read", "Read the working context for one job. Returns the full private brief and progress, remaining checklist, and exact-job pending-note previews. No worker inbox. Continue pending job notes with note_list(job_id,all_workers:true,cursor); discover worker reminders separately with note_list().", schema(map[string]any{"job_id": id}, "job_id")},
 		{"job_history", "Read one explicit bounded full-state history page for a job.", schema(map[string]any{"job_id": id, "limit": limit, "cursor": cursor}, "job_id")},
-		{"inbox_list", "Read one compact preview page for the bound worker, or a recipient selected by worker_id, with project read permission and the acting identity unchanged; never mark seen or acknowledged.", schema(map[string]any{"worker_id": id, "limit": limit, "cursor": cursor, "unread": map[string]any{"type": "boolean"}, "unacknowledged": map[string]any{"type": "boolean"}})},
-		{"inbox_snapshot", "Read one bounded compact inbox page and its explicit scoped event cursor; no cursor is saved, no messages are marked seen or acknowledged, and no provider work occurs.", schema(map[string]any{"limit": limit, "cursor": cursor, "unread": map[string]any{"type": "boolean"}, "unacknowledged": map[string]any{"type": "boolean"}})},
+		{"outbox_list", "Read sent handoffs for the bound sender with recipients and current seen/acknowledged state. Defaults to unacknowledged; explicit unacknowledged:false includes handled history. Read-only, bounded; no recipient impersonation or receipt writes.", schema(map[string]any{"worker_id": id, "limit": limit, "cursor": cursor, "unread": map[string]any{"type": "boolean"}, "newest": map[string]any{"type": "boolean", "description": "Optional newest-first insertion order; retain on continuation. Does not mark older pending messages handled."}, "unacknowledged": map[string]any{"type": "boolean", "default": true, "description": "Defaults to true: pending messages, including seen-but-unhandled. Explicit false includes acknowledged history."}})},
+		{"inbox_list", "List pending inbox messages for a worker. Defaults to the bound worker and includes seen-but-unhandled messages. Controller notices carry attention (kind, pull_number, lane, operation_id, evidence_id): use those IDs, not the preview, which may be cut. Set unacknowledged:false for history. Never marks seen or acknowledged.", schema(map[string]any{"worker_id": id, "limit": limit, "cursor": cursor, "unread": map[string]any{"type": "boolean"}, "newest": map[string]any{"type": "boolean", "description": "Optional newest-first insertion order; retain on continuation. Does not mark older pending messages handled."}, "unacknowledged": map[string]any{"type": "boolean", "default": true, "description": "Defaults to true: pending messages, including seen-but-unhandled. Explicit false includes acknowledged history."}})},
+		{"inbox_snapshot", "Read one bounded pending inbox page (unacknowledged by default; explicit false includes history) and its explicit scoped event cursor; no cursor is saved, no messages are marked seen or acknowledged, and no provider work occurs.", schema(map[string]any{"limit": limit, "cursor": cursor, "unread": map[string]any{"type": "boolean"}, "newest": map[string]any{"type": "boolean", "description": "Optional newest-first insertion order; retain on continuation. Does not mark older pending messages handled."}, "unacknowledged": map[string]any{"type": "boolean", "default": true, "description": "Defaults to true: pending messages, including seen-but-unhandled. Explicit false includes acknowledged history."}})},
 		{"inbox_events", "Read one bounded incoming-message event page after an explicit cursor, optionally waiting up to 4000 ms. No cursor is saved, no automatic polling or subscription occurs, messages are never marked seen or acknowledged, and no provider work occurs.", schema(map[string]any{"cursor": map[string]any{"type": "string", "minLength": 1, "maxLength": 4096, "description": "Required explicit cursor from a scoped snapshot or replay page."}, "limit": limit, "wait_ms": map[string]any{"type": "integer", "minimum": 0, "maximum": 4000, "description": "One bounded wait; omission returns immediately."}}, "cursor")},
 		{"inbox_thread", "Read one explicit conversation page with full immutable bodies; no receipt-state change.", schema(map[string]any{"conversation_id": id, "limit": limit, "cursor": cursor}, "conversation_id")},
+		{"inbox_delivery_read", "Read current recipient seen/acknowledged state for one selected message in the bound project, without its body or another worker inbox. Never changes receipt state.", schema(map[string]any{"message_id": id}, "message_id")},
+		{"inbox_message_read", "Read one selected full immutable message by ID without paging older conversation bodies. Does not mark seen or acknowledged; expand conversation context explicitly when needed.", schema(map[string]any{"message_id": id}, "message_id")},
 		{"jobs_create", "Create a job in the bound project using an explicit key; return a compact receipt, without rereading brief/history.", schema(map[string]any{"idempotency_key": key, "title": title, "brief": brief, "worker_id": workerCreate, "status": status}, "idempotency_key", "title")},
-		{"inbox_send", "Send an immutable message as the bound worker with an explicit key, optionally replying to a message; return a compact receipt.", schema(map[string]any{"idempotency_key": key, "recipient_worker_id": id, "body": map[string]any{"type": "string", "minLength": 1, "maxLength": 16 << 10}, "reply_to_message_id": id}, "idempotency_key", "recipient_worker_id", "body")},
+		{"inbox_send", "Send an immutable message as the bound worker with an explicit key, optionally replying to a message; return a compact receipt. Use a message, not a job note, for a handoff that needs a reply: messages wake the recipient, notes do not. recipient_worker_id takes a worker ID, role:NAME (the role's current holder, see project_roles_list), project (the contact role, when you do not know who handles something) or job:JOB_ID (the job's current assignee); the receipt names the resolved worker.", schema(map[string]any{"idempotency_key": key, "recipient_worker_id": id, "body": map[string]any{"type": "string", "minLength": 1, "maxLength": 16 << 10}, "reply_to_message_id": id}, "idempotency_key", "recipient_worker_id", "body")},
 		{"inbox_seen", "Explicitly mark a message seen as its bound recipient worker using the supplied key.", schema(map[string]any{"idempotency_key": key, "message_id": id}, "idempotency_key", "message_id")},
-		{"inbox_ack", "Explicitly acknowledge a message, also establishing seen, using the supplied key. Defaults to the bound recipient; an explicit worker_id for another recipient requires project management and keeps the acting identity unchanged.", schema(map[string]any{"worker_id": id, "idempotency_key": key, "message_id": id}, "idempotency_key", "message_id")},
+		{"inbox_ack_batch", "Acknowledge many of your own messages at once (also marks them seen): message_ids (1 to 500), or through_message_id to acknowledge every pending message up to and including that one in delivery order. Use it to clear a backlog you have handled. Returns changed/unchanged counts and the changed IDs; more=true means repeat with a new key.", schema(map[string]any{"idempotency_key": key, "message_ids": map[string]any{"type": "array", "maxItems": 500, "items": id}, "through_message_id": id}, "idempotency_key")},
+		{"inbox_seen_batch", "Mark many of your own messages seen at once without acknowledging them: message_ids (1 to 500), or through_message_id for every unseen message up to and including that one. more=true means repeat with a new key.", schema(map[string]any{"idempotency_key": key, "message_ids": map[string]any{"type": "array", "maxItems": 500, "items": id}, "through_message_id": id}, "idempotency_key")},
+		{"inbox_ack", "Explicitly acknowledge a message, also establishing seen, using the supplied key. Default recipient is the bound worker; optional worker_id selects another recipient only with project manager/admin permission. Actual acting identity is preserved; never switches credentials.", schema(map[string]any{"idempotency_key": key, "message_id": id, "worker_id": id}, "idempotency_key", "message_id")},
 	}, reviewDefinitions()...)
 }

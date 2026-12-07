@@ -1,6 +1,7 @@
 package reviews
 
 import (
+	"context"
 	"encoding/json"
 	"net/url"
 	"reflect"
@@ -59,7 +60,7 @@ func TestActiveQueueProjectionCandidateBackfillAndPinnedSeek(t *testing.T) {
 	if err := ValidateActiveQueueProjectionLayout(ctx, tx, false); err == nil {
 		t.Fatal("predecessor layout accepted hidden projection")
 	}
-	if err := ValidateActiveQueueProjectionImage(ctx, tx, false); err == nil {
+	if err := validateProjectionBoth(t, ctx, tx, false); err == nil {
 		t.Fatal("snapshot without projection link accepted")
 	}
 	stage := func(snapshot string) {
@@ -159,7 +160,7 @@ func TestActiveQueueProjectionCandidateBackfillAndPinnedSeek(t *testing.T) {
 		}
 	}
 	measure(2, 4, 4)
-	if err := ValidateActiveQueueProjectionImage(ctx, tx, false); err != nil {
+	if err := validateProjectionBoth(t, ctx, tx, false); err != nil {
 		t.Fatal(err)
 	}
 	for _, snapshot := range []string{old, newest, factOnly, checkpoint} {
@@ -226,7 +227,7 @@ func TestActiveQueueProjectionCandidateBackfillAndPinnedSeek(t *testing.T) {
 		t.Fatal(err)
 	}
 	measure(2, 4, 3)
-	if err := ValidateActiveQueueProjectionImage(ctx, tx, false); err != nil {
+	if err := validateProjectionBoth(t, ctx, tx, false); err != nil {
 		t.Fatal(err)
 	}
 	assert(page(newest, -1, 3), []int64{2, 3})
@@ -276,7 +277,7 @@ func TestActiveQueueProjectionCandidateBackfillAndPinnedSeek(t *testing.T) {
 	// them again so the visible inventory is complete at the new floor.
 	stage(newest)
 	stage(factOnly)
-	if err := ValidateActiveQueueProjectionImage(ctx, tx, false); err != nil {
+	if err := validateProjectionBoth(t, ctx, tx, false); err != nil {
 		t.Fatal("valid archived source anchor was rejected", err)
 	}
 	if _, err := tx.Exec("ROLLBACK TO history_floor"); err != nil {
@@ -346,7 +347,7 @@ func exerciseActiveQueueProjectionMigration(t *testing.T, f *apiFixture, beforeM
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateActiveQueueProjectionImage(ctx, db, canonical); err != nil {
+	if err := validateProjectionBoth(t, ctx, db, canonical); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec("INSERT INTO metadata VALUES (?,?)", core.ReviewHistoryFloorPrefix+f.project, "2"); err != nil {
@@ -356,7 +357,7 @@ func exerciseActiveQueueProjectionMigration(t *testing.T, f *apiFixture, beforeM
 		t.Fatal(w.Code, w.Body.String())
 	}
 	// Below-floor projections remain inert until bounded cleanup gets to them.
-	if err := ValidateActiveQueueProjectionImage(ctx, db, canonical); err != nil {
+	if err := validateProjectionBoth(t, ctx, db, canonical); err != nil {
 		t.Fatal(err)
 	}
 	tx, err := db.BeginTx(ctx, nil)
@@ -386,14 +387,14 @@ func exerciseActiveQueueProjectionMigration(t *testing.T, f *apiFixture, beforeM
 	if n, err := reviewqueueprojection.PruneActiveQueueProjectionBelowFloor(ctx, tx, f.project, 2, 2); n != 2 || err != nil {
 		t.Fatal(n, err)
 	}
-	if err := ValidateActiveQueueProjectionImage(ctx, tx, canonical); err != nil {
+	if err := validateProjectionBoth(t, ctx, tx, canonical); err != nil {
 		t.Fatal(err)
 	}
 	for _, step := range []int{1, 1, 1, 0} {
 		if writes, err := reviewqueueprojection.PruneActiveQueueProjectionBelowFloor(ctx, tx, f.project, 2, 1); writes != step || err != nil {
 			t.Fatal(writes, step, err)
 		}
-		if err := ValidateActiveQueueProjectionImage(ctx, tx, canonical); err != nil {
+		if err := validateProjectionBoth(t, ctx, tx, canonical); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -452,7 +453,7 @@ func TestActiveQueueProjectionReactivatesPartiallyCollectedVersion(t *testing.T)
 	if err := tx.QueryRow(`SELECT gc_pending,(SELECT count(*) FROM review_active_queue_positions WHERE project_id=?1 AND version_id=?2) FROM review_active_queue_versions WHERE project_id=?1 AND id=?2`, f.project, before).Scan(&gc, &remain); err != nil || gc != 1 || remain != 1 {
 		t.Fatal(gc, remain, err)
 	}
-	if err := ValidateActiveQueueProjectionImage(ctx, tx, false); err != nil {
+	if err := validateProjectionBoth(t, ctx, tx, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -462,7 +463,32 @@ func TestActiveQueueProjectionReactivatesPartiallyCollectedVersion(t *testing.T)
 	if version() != before {
 		t.Fatal("identical sparse order did not reactivate its exact identity")
 	}
-	if err := ValidateActiveQueueProjectionImage(ctx, db, false); err != nil {
+	if err := validateProjectionBoth(t, ctx, db, false); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestActiveQueueProjectionCanonicalMembership(t *testing.T) {
+	f := newAPIFixture(t)
+	if _, err := f.store.DB().Exec(`CREATE TABLE review_execution_config(project_id TEXT NOT NULL,
+ revision INTEGER NOT NULL,body_json TEXT NOT NULL, PRIMARY KEY(project_id,revision))`); err != nil {
+		t.Fatal(err)
+	}
+	exerciseActiveQueueProjectionMigration(t, f, func() {
+		if err := MigrateQueueMembership(t.Context(), f.store); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// validateProjectionBoth checks that the bounded backup validation agrees with
+// the full image validation on these small fixtures (all inside its window).
+func validateProjectionBoth(t *testing.T, ctx context.Context, q HistoryQuery, canonical bool) error {
+	t.Helper()
+	full := ValidateActiveQueueProjectionImage(ctx, q, canonical)
+	bounded := ValidateActiveQueueProjectionBackup(ctx, q, canonical)
+	if (full == nil) != (bounded == nil) {
+		t.Fatalf("bounded backup validation disagrees with full validation: full=%v bounded=%v", full, bounded)
+	}
+	return full
 }

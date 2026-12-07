@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly FireController restore proof (Sunday 04:30 New Zealand time)
+
+[Timer]
+OnCalendar=Sun *-*-* 04:30:00 Pacific/Auckland
+RandomizedDelaySec=10m
+Persistent=true
+Unit=firecontroller-restore-proof.service
+
+[Install]
+WantedBy=timers.target

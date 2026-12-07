@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 type lifecycleHostedOnlyReader struct{ ExternalHostedReader }
@@ -71,9 +72,10 @@ func TestLifecycleMergeStateNormalization(t *testing.T) {
 }
 
 func TestLifecycleCIObservationDiagnostics(t *testing.T) {
-	for _, mode := range []string{"wrong-target", "invalid-state", "zero-start", "stale-start", "reversed-time", "future-time", "missing-reader", "provider-error", "satisfied", "unproven"} {
+	for _, mode := range []string{"wrong-target", "invalid-state", "zero-start", "stale-start", "reversed-time", "future-time", "missing-reader", "provider-error", "provider-unauthorized", "provider-timeout", "satisfied", "unproven", "missing-required-check", "missing-required-check-running", "mixed-required-reasons"} {
 		t.Run(mode, func(t *testing.T) {
 			f, s, clock := lifecycleFixture(t)
+			attachLifecycleHints(t, f, s)
 			base := refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) { return lifecyclePull(2), nil }}
 			r := &sourceCITestReader{refreshTestReader: refreshTestReader{pull: base.pull}, ci: func(_ context.Context, target reviewprovider.CITarget) (reviewprovider.CIObservation, error) {
 				o := sourceCITestObservation(target, "satisfied")
@@ -91,9 +93,30 @@ func TestLifecycleCIObservationDiagnostics(t *testing.T) {
 				case "future-time":
 					o.ObservedAt = o.ObservedAt.Add(time.Minute)
 				case "provider-error":
-					return reviewprovider.CIObservation{}, &reviewprovider.Error{Code: "provider_unavailable"}
+					return reviewprovider.CIObservation{}, &reviewprovider.Error{Code: "provider_unavailable", Status: 502}
+				case "provider-unauthorized":
+					return reviewprovider.CIObservation{}, &reviewprovider.Error{Code: "provider_unauthorized", Status: 403}
+				case "provider-timeout":
+					return reviewprovider.CIObservation{}, &reviewprovider.Error{Code: "provider_unavailable", Status: 408}
 				case "unproven":
 					o = reviewprovider.CIObservation{Target: target, StartedAt: o.StartedAt, ObservedAt: o.ObservedAt, State: "unproven", Reason: "ci_required_checks_unproven"}
+				case "missing-required-check", "missing-required-check-running", "mixed-required-reasons":
+					o.Authority.Checks = append(o.Authority.Checks, reviewprovider.RequiredCheck{Context: "validate", AppID: 1})
+					if mode == "missing-required-check-running" {
+						// A required check created by a workflow's last job is absent while it runs.
+						o.Actions.Runs = append(o.Actions.Runs, reviewprovider.ActionsHeadRun{ID: 994, CheckSuiteID: 995, WorkflowID: 996, RunNumber: 1, RunAttempt: 1, RepositoryID: target.RepositoryID, Repository: target.Repository, HeadSHA: target.HeadSHA, Event: "pull_request", Status: "in_progress", CreatedAt: o.StartedAt, UpdatedAt: o.StartedAt})
+					}
+					if mode == "mixed-required-reasons" {
+						// The build check lacks workflow-origin proof, while validate
+						// is absent. Neither reason alone describes the required gate.
+						o.Results.Checks = append(o.Results.Checks, reviewprovider.CICheckRun{ID: 992, SuiteID: 993, AppID: 1, Name: "build", HeadSHA: target.HeadSHA, Status: "completed", Conclusion: "success", StartedAt: o.StartedAt, CompletedAt: o.ObservedAt})
+					}
+					var err error
+					o.Assessment, err = reviewprovider.AssessRequiredCI(o.Authority, *o.Results, *o.Actions, o.Attempts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					o.State, o.Reason = o.Assessment.State, o.Assessment.Reason
 				}
 				return o, nil
 			}}
@@ -108,26 +131,48 @@ func TestLifecycleCIObservationDiagnostics(t *testing.T) {
 			if err = f.e.observeLifecycle(t.Context(), *target, s); err != nil {
 				t.Fatal(err)
 			}
-			wantReason, wantState := "ci_observation_invalid", "unknown"
+			wantReason, wantState := "ci_observation_unproven", "unknown"
 			switch mode {
 			case "missing-reader":
-				wantReason = "ci_reader_unavailable"
+				wantReason = "ci_gate_reader_unavailable"
+			// A failed periodic read keeps the seeded same-comparison success.
 			case "provider-error":
-				wantReason = "ci_provider_unavailable"
+				wantReason, wantState = "ci_provider_server_error", "success"
+			case "provider-unauthorized":
+				wantReason, wantState = "ci_provider_unauthorized", "success"
+			case "provider-timeout":
+				wantReason, wantState = "ci_provider_timeout", "success"
+			case "missing-required-check-running":
+				wantReason, wantState = "ci_required_check_awaiting_workflow", "pending"
 			case "satisfied":
 				wantReason, wantState = "", "success"
-			case "unproven":
+			case "unproven", "mixed-required-reasons":
 				wantReason = "ci_required_checks_unproven"
+			case "missing-required-check":
+				wantReason = "ci_required_check_missing"
 			}
 			due := s.due[lifecycleKey{attemptProject, 2}]
 			if due.ciError != wantReason || due.ciCheckedAt != clock.Now() {
 				t.Fatalf("CI health: reason=%q checked=%v, want %q/%v", due.ciError, due.ciCheckedAt, wantReason, clock.Now())
 			}
-			if got := lifecycleRead(t, f); got.CIState != wantState {
+			got := lifecycleRead(t, f)
+			if got.CIState != wantState {
 				t.Fatalf("CI state=%s want=%s", got.CIState, wantState)
 			}
+			_, health, err := f.e.ObservationHealth(t.Context(), attemptProject, []reviews.PullSummary{got})
+			if err != nil || health[2].CIError != wantReason || health[2].CICheckedAt != observationTime(clock.Now()) {
+				t.Fatal("published CI health lost diagnostic or timestamp", health, err)
+			}
+			if mode == "missing-required-check" || mode == "mixed-required-reasons" {
+				if health[2].CIGateRef != "main" || health[2].CIGateState != "unknown" || due.ciCommit != got.HeadSHA || due.ciHead != got.HeadSHA || due.ciBaseSHA != got.BaseSHA || due.ciBaseRef != got.BaseRef {
+					t.Fatal("diagnostic changed gate state or comparison pin", health, due)
+				}
+			}
+			if mode == "missing-required-check-running" && health[2].CIGateState != "pending" {
+				t.Fatal("running workflow did not mark the missing required check pending", health)
+			}
 			for _, account := range s.accounts {
-				if mode == "provider-error" {
+				if mode == "provider-error" || mode == "provider-unauthorized" {
 					if account.backoff <= 0 {
 						t.Fatal("lost genuine provider backoff")
 					}

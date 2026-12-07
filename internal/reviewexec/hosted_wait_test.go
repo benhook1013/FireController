@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"net/http"
 	"net/http/httptest"
@@ -271,6 +270,10 @@ func TestCooldownDueRechecksCurrentAuthority(t *testing.T) {
 			}
 			f.e.schedulingNow = func() time.Time { return in.Observation.RetryNotBefore }
 			next, err := f.e.StartAttempt(t.Context(), attemptProject, a.OperationID)
+			if scenario == "closed allocation" {
+				attemptCode(t, err, "review_conflict")
+				err = nil
+			}
 			if err != nil || next.ID != "" {
 				t.Fatal("changed authority started", next, err)
 			}
@@ -278,11 +281,12 @@ func TestCooldownDueRechecksCurrentAuthority(t *testing.T) {
 			if err := f.store.DB().QueryRow(`SELECT state,reason FROM review_operations WHERE id=?`, a.OperationID).Scan(&state, &reason); err != nil {
 				t.Fatal(err)
 			}
-			if state != "held" || reason == "" {
+			if scenario == "closed allocation" {
+				if state != "cancelled" || reason != "review_round_closed" {
+					t.Fatal("closed allocation did not cancel the undispatched request", state, reason)
+				}
+			} else if state != "held" || reason == "" {
 				t.Fatal("missing explicit hold", state, reason)
-			}
-			if scenario == "closed allocation" && reason != "review_round_closed" {
-				t.Fatal("closed bound allocation held for another reason", reason)
 			}
 			if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_attempts WHERE operation_id=?`, a.OperationID) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 0 {
 				t.Fatal("authority refusal allocated retry")
@@ -313,52 +317,8 @@ func TestCooldownWaitProgressAndWireOptIn(t *testing.T) {
 	}
 }
 
-func TestOperationHTTPPreservesReservedFlagsWithoutExposingThem(t *testing.T) {
-	f := supervisorFixture(t)
-	receipt := f.enqueue(t, attemptProject, "reserved-operation-flags", "cli", 2, 1)
-	admissionSQL(t, f, `UPDATE review_operations SET state='held',reason='synthetic_hold',allow_out_of_order=1,override_file_limit=1 WHERE id=?`, receipt.ID)
-	before := snapshotTable(t, f, "review_operations")
-	for _, version := range []string{"", "1", "2", "3", "4", "5", "unsupported"} {
-		for _, method := range []string{http.MethodGet, http.MethodPost} {
-			t.Run(method+"/"+version, func(t *testing.T) {
-				path := "/api/v1/projects/" + attemptProject + "/reviews/operations/" + receipt.ID
-				body, token := "", f.reader
-				if method == http.MethodPost {
-					path = "/api/v1/projects/" + attemptProject + "/reviews/requests"
-					body = encoded(Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "cli", HeadSHA: attemptAnchor(attemptProject, 2).CandidateSHA})
-					token = f.writer
-				}
-				r := httptest.NewRequest(method, path, strings.NewReader(body))
-				r.Header.Set("Authorization", "Bearer "+token)
-				r.Header.Set("Content-Type", "application/json")
-				r.Header.Set("Idempotency-Key", "reserved-operation-flags")
-				r.Header.Set("Prefer", "wait=1")
-				r.Header.Set(operationWaitHeader, version)
-				w := httptest.NewRecorder()
-				f.handler.ServeHTTP(w, r)
-				if w.Code != http.StatusOK {
-					t.Fatal(w.Code, w.Body.String())
-				}
-				if strings.Contains(w.Body.String(), `"allow_out_of_order"`) || strings.Contains(w.Body.String(), `"override_file_limit"`) {
-					t.Fatal("reserved flags escaped without a negotiated contract", w.Body.String())
-				}
-				var legacy client.ReviewOperation
-				decoder := json.NewDecoder(w.Body)
-				decoder.DisallowUnknownFields()
-				if err := decoder.Decode(&legacy); err != nil || legacy.ID != receipt.ID || legacy.State != "held" {
-					t.Fatal("strict client rejected unnegotiated operation shape", legacy, err)
-				}
-			})
-		}
-	}
-	o := cliWaitRead(t, f, receipt.ID)
-	if !o.AllowOutOfOrder || !o.OverrideFileLimit || before != snapshotTable(t, f, "review_operations") {
-		t.Fatal("HTTP projection mutated retained flags", o)
-	}
-}
-
 func TestCooldownSnapshotRejectsCorruptWaitOwnership(t *testing.T) {
-	for _, scenario := range []string{"valid queued", "valid current retry", "deadline", "baseline", "queued pointer", "reservation", "evidence", "terminal held time", "missing transition"} {
+	for _, scenario := range []string{"valid queued", "valid current retry", "deadline", "baseline", "queued pointer", "reservation", "evidence", "terminal held time"} {
 		t.Run(scenario, func(t *testing.T) {
 			f, a, in, now := queuedCooldown(t)
 			switch scenario {
@@ -377,8 +337,6 @@ func TestCooldownSnapshotRejectsCorruptWaitOwnership(t *testing.T) {
 				admissionSQL(t, f, `INSERT INTO review_execution_evidence(id,project_id,attempt_id,operation_id,body_json,fingerprint) VALUES('corrupt',?,?,?,'{}','corrupt')`, attemptProject, a.ID, a.OperationID)
 			case "terminal held time":
 				admissionSQL(t, f, `UPDATE review_execution_transitions SET created_at=? WHERE attempt_id=? AND revision=2`, in.Observation.RetryNotBefore.Format(time.RFC3339Nano), a.ID)
-			case "missing transition":
-				admissionSQL(t, f, `DELETE FROM review_execution_transitions WHERE attempt_id=? AND revision=2`, a.ID)
 			}
 			tx, err := f.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
 			if err != nil {
@@ -392,148 +350,6 @@ func TestCooldownSnapshotRejectsCorruptWaitOwnership(t *testing.T) {
 				}
 			} else if err == nil {
 				t.Fatal("corrupt wait accepted")
-			} else if scenario == "missing transition" {
-				attemptCode(t, err, "storage_unavailable")
-			}
-		})
-	}
-}
-
-func TestHistoricalCooldownLookupPreservesCancellation(t *testing.T) {
-	f, staleAttempt, _, _ := queuedCooldown(t)
-	currentAttempt, err := readAttempt(context.Background(), f.store.DB(), attemptProject, staleAttempt.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	operation, err := readOperationBase(context.Background(), f.store.DB(), attemptProject, staleAttempt.OperationID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := historicalCooldownOperation(ctx, f.store.DB(), operation, currentAttempt); !errors.Is(err, context.Canceled) {
-		t.Fatal("historical cooldown lookup hid cancellation", err)
-	}
-}
-
-func TestCooldownSnapshotFindsDetachedHistoryWithoutWaitOrPreflight(t *testing.T) {
-	for _, channel := range []string{"cli", "hosted"} {
-		for _, current := range []bool{false, true} {
-			t.Run(channel+map[bool]string{false: "/detached", true: "/legacy_current"}[current], func(t *testing.T) {
-				var f *attemptFixture
-				var a Attempt
-				var err error
-				if channel == "cli" {
-					f, a, _, _ = cliWaitFixture(t)
-				} else {
-					var in HostedAllowanceInput
-					f, a, in = cooldownObservationFixture(t)
-					if err := f.e.RecordHostedCooldown(t.Context(), attemptProject, a.ID, a.Revision, in); err != nil {
-						t.Fatal(err)
-					}
-				}
-				reason, preflight := "allowance_exhausted", "review_cli_preflight"
-				if channel == "hosted" {
-					reason, preflight = "hosted_allowance_cooldown", "review_hosted_preflight"
-				}
-				if current {
-					_, err = f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", reason, "")
-				} else if channel == "cli" {
-					_, err = f.e.ScheduleCLICooldown(t.Context(), attemptProject, a.ID, a.Revision)
-				} else {
-					_, err = f.e.ScheduleHostedCooldown(t.Context(), attemptProject, a.ID, a.Revision)
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				tx, err := f.store.DB().BeginTx(t.Context(), nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer tx.Rollback()
-				for _, table := range []string{"review_operation_waits", preflight} {
-					if _, err := tx.Exec("DELETE FROM " + table); err != nil {
-						t.Fatal(err)
-					}
-				}
-				err = ValidateOperationWaitsSnapshot(t.Context(), tx)
-				if current && err != nil {
-					t.Fatal("legacy current hold requires no detached wait", err)
-				}
-				if !current && !isWaitUnavailable(err) {
-					t.Fatal("detached cooldown lost required evidence without snapshot refusal", err)
-				}
-			})
-		}
-	}
-}
-
-func TestScheduleHostedCooldownPreservesAllowanceReadErrors(t *testing.T) {
-	for _, scenario := range []string{"absent", "malformed", "database", "available"} {
-		t.Run(scenario, func(t *testing.T) {
-			var f *attemptFixture
-			var a Attempt
-			var in HostedAllowanceInput
-			if scenario == "available" {
-				f, a, _, in = hostedAllowanceFixture(t)
-				if err := f.e.RecordHostedAllowance(t.Context(), attemptProject, a.ID, a.Revision, in); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				f, a, in = cooldownObservationFixture(t)
-				if scenario != "absent" {
-					if err := f.e.RecordHostedCooldown(t.Context(), attemptProject, a.ID, a.Revision, in); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			tables := []string{"review_operations", "review_execution_attempts", "review_execution_reservations", "review_execution_transitions", "review_operation_waits", "review_hosted_preflight", "events"}
-			before := make(map[string]string)
-			for _, table := range tables {
-				before[table] = snapshotTable(t, f, table)
-			}
-			tx, err := f.store.DB().BeginTx(t.Context(), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer tx.Rollback()
-			if scenario == "malformed" {
-				_, err = tx.ExecContext(t.Context(), `UPDATE review_hosted_preflight SET body_json='{}' WHERE attempt_id=?`, a.ID)
-			} else if scenario == "database" {
-				_, err = tx.ExecContext(t.Context(), `DROP TABLE review_hosted_preflight`)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := f.e.scheduleHostedCooldown(t.Context(), tx, attemptProject, a.ID, a.Revision)
-			if got.ID != "" || err == nil {
-				t.Fatal("invalid allowance scheduled a cooldown", got, err)
-			}
-			switch scenario {
-			case "absent":
-				if !errors.Is(err, errAllowanceObservationAbsent) {
-					t.Error("missing observation classification changed", err)
-				}
-			case "malformed":
-				if !isStoredUnavailable(err, storedHostedObservation) {
-					t.Error("malformed observation classification changed", err)
-				}
-			case "database":
-				if isWaitUnavailable(err) || !strings.Contains(err.Error(), "no such table: review_hosted_preflight") {
-					t.Error("database failure became damaged waiting intent", err)
-				}
-			case "available":
-				if !isWaitUnavailable(err) {
-					t.Error("non-cooldown observation was not refused", err)
-				}
-			}
-			if err := tx.Rollback(); err != nil {
-				t.Fatal(err)
-			}
-			for _, table := range tables {
-				if snapshotTable(t, f, table) != before[table] {
-					t.Errorf("failed cooldown changed %s", table)
-				}
 			}
 		})
 	}
@@ -716,19 +532,11 @@ func TestCooldownRecoveryPreservesOnlyProvenFuturePreparingWait(t *testing.T) {
 					t.Fatal("preparation crash lost known timer", o)
 				}
 			} else if scenario == "unknown" {
-				// With no original replay driver, query+observation evidence remains
-				// preparing and reserved until it can be reconciled, never cancelled.
 				if o.Wait != nil || o.State != "preparing" || o.AttemptID != a.ID {
 					t.Fatal("missing driver discarded replayable preparation", o)
 				}
 			} else if o.Wait != nil || o.State != "cancelled" && scenario != "old held" || scenario == "old held" && o.State != "held" {
-				t.Fatal("unproven/elapsed/terminal work reopened", o)
-			}
-			if scenario == "elapsed" {
-				recovered, err := readAttempt(t.Context(), f.store.DB(), attemptProject, a.ID)
-				if err != nil || recovered.State != "cancelled" || recovered.Revision != a.Revision+1 || o.Reason != "supervisor_interrupted" {
-					t.Fatal("interrupted unused preparation lost its cancellation history", recovered, o, err)
-				}
+				t.Fatal("elapsed/terminal work reopened", o)
 			}
 			reservations := 0
 			if scenario == "unknown" {
@@ -923,23 +731,6 @@ func TestCooldownDetachedAttemptPublicationRepairsLedgerOnlyHistory(t *testing.T
 	}
 }
 
-// restorePreSelectionExecutionSchema reconstructs the physical predecessor in
-// an owned migration fixture, including pre-cooldown attempt cardinality and
-// pre-repository hosted reservation cardinality.
-func restorePreSelectionExecutionSchema(t *testing.T, f *attemptFixture) {
-	t.Helper()
-	restorePreCooldownAttemptSchema(t, f)
-	admissionSQL(t, f, `CREATE TABLE old_reservations(provider TEXT NOT NULL,repository_id INTEGER NOT NULL,pull_number INTEGER NOT NULL,action_class TEXT NOT NULL,account TEXT NOT NULL,attempt_id TEXT NOT NULL UNIQUE REFERENCES review_execution_attempts(id),PRIMARY KEY(provider,repository_id,pull_number,action_class),UNIQUE(provider,account,action_class))`)
-	admissionSQL(t, f, `INSERT INTO old_reservations SELECT provider,repository_id,pull_number,action_class,account,attempt_id FROM review_execution_reservations`)
-	admissionSQL(t, f, `DROP TABLE review_execution_reservations`)
-	admissionSQL(t, f, `ALTER TABLE old_reservations RENAME TO review_execution_reservations`)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN allow_out_of_order`)
-	admissionSQL(t, f, `ALTER TABLE review_operations DROP COLUMN override_file_limit`)
-	// Rebuilding the attempt table removed its derived-proof triggers, as on
-	// deployed predecessors; the independent comparison repair restores them.
-	admissionSQL(t, f, `UPDATE metadata SET value='1' WHERE key='schema:review_comparison'`)
-}
-
 func TestOperationWaitPreservesDependencyLookupErrors(t *testing.T) {
 	for _, channel := range []string{"cli", "hosted"} {
 		t.Run(channel, func(t *testing.T) {
@@ -953,7 +744,7 @@ func TestOperationWaitPreservesDependencyLookupErrors(t *testing.T) {
 			} else {
 				f, a, _, _ = queuedCooldown(t)
 			}
-			o, err := readOperation(t.Context(), f.store.DB(), attemptProject, a.OperationID)
+			o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, a.OperationID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -988,7 +779,7 @@ func TestOperationWaitRejectsMissingAndCorruptBaseline(t *testing.T) {
 	for _, damage := range []string{"missing attempt", "invalid anchor", "missing allowance", "corrupt allowance"} {
 		t.Run(damage, func(t *testing.T) {
 			f, a, _, _ := queuedCooldown(t)
-			o, err := readOperation(t.Context(), f.store.DB(), attemptProject, a.OperationID)
+			o, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, a.OperationID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1035,69 +826,5 @@ func TestCooldownRecoveryPreservesEvidenceWhenOriginalDriverIsAbsent(t *testing.
 	operation := bindingOperation(t, f, f.scope(t, attemptProject, f.writer, false), attempt.OperationID)
 	if operation.State != "preparing" || operation.AttemptID != attempt.ID {
 		t.Fatal("reconciliation changed the original preparation", operation)
-	}
-}
-
-func TestHostedCooldownOffsetDeadlineRejected(t *testing.T) {
-	f, a, in := cooldownObservationFixture(t)
-	before := attemptState(t, f, a)
-	in.Observation.RetryNotBefore = in.Observation.RetryNotBefore.In(time.FixedZone("offset", 3600))
-	err := f.e.RecordHostedCooldown(t.Context(), attemptProject, a.ID, 1, in)
-	attemptCode(t, err, "validation_failed")
-	if before != attemptState(t, f, a) || attemptCount(t, f.store, `SELECT count(*) FROM review_operation_waits`) != 0 {
-		t.Fatal("invalid offset altered retained state")
-	}
-}
-
-func TestHostedContinuationManualSelectionSupersessionScope(t *testing.T) {
-	for _, target := range []struct {
-		name     string
-		expected *int64
-	}{{"untargeted", nil}, {"explicit", new(int64)}} {
-		t.Run(target.name, func(t *testing.T) {
-			f := selectionFixture(t)
-			const front, other int64 = 2, 4
-			if target.expected != nil {
-				*target.expected = front
-			}
-			receipt, _ := selectionEnqueue(t, f, "later-manual-selection", "hosted", target.expected)
-			check := func(pull int64, want bool) {
-				t.Helper()
-				tx, err := f.store.DB().BeginTx(t.Context(), nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer tx.Rollback()
-				c := &hostedContinuation{Project: attemptProject}
-				got, err := hostedContinuationSuperseded(t.Context(), tx, c, pull)
-				if err != nil || got != want {
-					t.Fatalf("pull %d: superseded=%t, want %t, err=%v", pull, got, want, err)
-				}
-			}
-			check(other, false)
-			check(front, target.expected != nil)
-
-			selectionNext(t, f, &refreshTestReader{})
-			run := selectionRead(t, f, receipt.ID)
-			if run.State != "selected" || run.OperationID == "" {
-				t.Fatal("expected a real selected Hosted operation", run)
-			}
-			timerControl(t, f, run.OperationID, "cancel", "cancel-selected")
-			// After cancellation, the same-pull request remains in the audit
-			// log; no queued operation is needed to prove supersession.
-			check(front, true)
-			check(other, false)
-		})
-	}
-}
-
-func TestRetainedHostedSelectionKeepsExternalSettlementWait(t *testing.T) {
-	run := Run{Channel: "hosted", State: "held", Reason: "external_hosted_pending"}
-	if !continuationSelectionWait(run) {
-		t.Fatal("a blocked external result must not strand the retained selection")
-	}
-	run.OperationID = "already-owned-native-operation"
-	if continuationSelectionWait(run) {
-		t.Fatal("an already-owned operation cannot be resumed as a read-only selection")
 	}
 }

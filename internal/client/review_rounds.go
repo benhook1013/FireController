@@ -51,6 +51,11 @@ type ReviewRoundControlReceipt struct {
 	Revision   int64  `json:"revision"`
 	Epoch      int64  `json:"epoch"`
 	Outcome    string `json:"outcome"`
+	// Grants echo the lifetime limits: completed plus the requested bounds.
+	Completed    int64  `json:"completed,omitempty"`
+	MinimumTotal int64  `json:"minimum_total,omitempty"`
+	MaximumTotal int64  `json:"maximum_total,omitempty"`
+	Summary      string `json:"summary,omitempty"`
 }
 
 func ValidateReviewRoundControlRequest(r ConfigureReviewRoundControlRequest) error {
@@ -138,8 +143,18 @@ func (c *Client) ConfigureReviewRoundControl(ctx context.Context, pull int64, ch
 		outcome = "taper_updated"
 	}
 	validRevision := result.Revision == *input.ExpectedRevision+1 || input.Action == "taper" && result.Revision == *input.ExpectedRevision
-	if result.PullNumber != pull || result.Channel != channel || !validRevision || result.Epoch < 1 || result.Epoch > result.Revision || result.Outcome != outcome {
+	if result.PullNumber != pull || result.Channel != channel || !validRevision || result.Epoch < 1 || result.Epoch > result.Revision || result.Outcome != outcome || !validGrantTotals(result, input) {
 		return ReviewRoundControlReceipt{}, unknownMutation("invalid_response", "The round-control receipt was invalid; its outcome is unknown.", http.StatusOK)
 	}
 	return result, nil
+}
+
+// validGrantTotals accepts receipts without totals (older servers and
+// retained replays) but rejects totals that do not add up.
+func validGrantTotals(r ReviewRoundControlReceipt, input ConfigureReviewRoundControlRequest) bool {
+	// A grant's maximum is at least one, so a zero total means none was sent.
+	if r.MaximumTotal == 0 {
+		return r.Completed == 0 && r.MinimumTotal == 0 && r.Summary == ""
+	}
+	return input.Action == "grant" && r.Completed >= 0 && r.MinimumTotal == r.Completed+*input.Minimum && r.MaximumTotal == r.Completed+*input.Maximum && len(r.Summary) <= 512
 }

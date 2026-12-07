@@ -36,11 +36,7 @@ func browserLogin(t *testing.T, f *fixture, project, token, id, host string) *ht
 
 func browserLoginCapabilities(t *testing.T, f *fixture, project, token, id, host string, writes, settings bool) *http.Cookie {
 	t.Helper()
-	body := `{"session_id":"` + id + `"}`
-	if writes {
-		body = `{"session_id":"` + id + `","allow_writes":true}`
-	}
-	w := browserRequest(f, "POST", "/api/v1/projects/"+project+"/browser-session", token, "", body, host)
+	w := browserRequest(f, "POST", "/api/v1/projects/"+project+"/browser-session", token, "", `{"session_id":"`+id+`"}`, host)
 	v := require(t, w, 200)
 	if len(v) != 6 || v["allow_writes"] != writes || v["can_edit_presentation"] != settings || v["session_id"] != id || v["project_id"] != project || v["instance_id"] != f.store.InstanceID() {
 		t.Fatal("session response shape mismatch")

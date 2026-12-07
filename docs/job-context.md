@@ -1,7 +1,5 @@
 # Current Job Reads
 
-Resume an existing job with the latest `GET /api/v1/projects/{project_id}/jobs/{job_id}`, `fc jobs read JOB_ID`, or the MCP `job_read` tool. A successful read returns the complete current job, its brief and progress, remaining checklist and counts, and one bounded pending-note page for that exact job. Pending notes are previews; read a selected note for the full body. Continue a page with more results through the [notes list](notes.md) using the same job and its signed cursor.
+The [job-state contract](job-state.md#default-reads) owns the default `jobs read` / `job_read` result: complete current task definition and progress, remaining checklist/counts and compact pending notes attached to that job. This is the ordinary resume read. Worker messages, pause and focus retain separate tools; a job read does not expand their context or any archive.
 
-The previous combined `/context` read is no longer available. Current progress replaces the old latest-checkpoint slot for ordinary resume. The [checkpoint archive](job-checkpoints.md) continues to provide explicit historical reads. Check the bound worker's [inbox](message-events.md), primary job and pause separately when relevant. The job read does not include an inbox snapshot, an event cursor, or worker-wide coordination, and separate read results do not share one atomic snapshot. Use the inbox snapshot and event tools for that boundary.
-
-These reads do not acknowledge messages, consume notes, change the selected job or contact a provider.
+The former combined job-context packet mixed job state with a worker's inbox and exposed a separate checkpoint choice. It is replaced by the default job read. Earlier source checkpoints and their immutable test evidence describe that historical interface, not additional calls an agent should make now.

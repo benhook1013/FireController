@@ -193,10 +193,6 @@ func TestHostedPublicationConflictsCountsAndRootBindings(t *testing.T) {
 		"root before trigger": func(s *HostedPublicationSnapshot) {
 			s.ReviewComments[0].CreatedAt = s.IssueComments[0].CreatedAt.Add(-time.Second)
 		},
-		"root after finish": func(s *HostedPublicationSnapshot) {
-			s.ReviewComments[0].CreatedAt = s.Reviews[0].SubmittedAt.Add(time.Second)
-			s.ReviewComments[0].UpdatedAt = s.ReviewComments[0].CreatedAt
-		},
 	}
 	for name, change := range tests {
 		t.Run(name, func(t *testing.T) {

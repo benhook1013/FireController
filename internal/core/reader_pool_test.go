@@ -122,6 +122,7 @@ func TestReaderPoolDeadlineDoesNotWaitForLogSink(t *testing.T) {
 		defer conn.Close()
 	}
 	// Seed a real rollover window without waiting a minute.
+	// Age the open-time baseline without changing live clock semantics.
 	s.readerPool.started = s.readerPool.started.Add(-2 * readerPoolReportWindow)
 	result := make(chan error, 1)
 	go func() {

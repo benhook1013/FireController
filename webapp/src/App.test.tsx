@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiError } from './api';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { CapturedComparisonRefusal, CapturedComparisonResult, restoredWorker } from './App';
+import { ApiError } from './api';
+import { restoredWorker } from './App';
+import { CapturedComparisonRefusal, CapturedComparisonResult } from './review-workspace';
 
 describe('captured comparison refusal presentation', () => {
   it('explains the repository binding refusal without suggesting a refresh', () => {
@@ -20,24 +21,45 @@ describe('captured comparison refusal presentation', () => {
   });
 });
 
-
 const assessmentContext = vi.hoisted(() => ({ data: {} as Record<string, unknown> }));
-vi.mock('@tanstack/react-query', async importOriginal => ({ ...await importOriginal<object>(), useQuery: () => ({ data: assessmentContext.data, isPending: false }) }));
-vi.mock('./workspace', async importOriginal => ({ ...await importOriginal<object>(), useWorkspace: () => ({ session: {}, key: ['test'] }), ReadState: ({ children }: { children: React.ReactNode }) => <>{children}</> }));
+vi.mock('@tanstack/react-query', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useQuery: () => ({ data: assessmentContext.data, isPending: false }),
+}));
+vi.mock('./workspace', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useWorkspace: () => ({ session: {}, key: ['test'] }),
+  ReadState: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}));
 describe('carried captured assessment presentation', () => {
-  it.each([false, true])('shows carried holds and configured round completion %s', complete => {
-    assessmentContext.data = { state: 'held', source_obligations_pending: 2, incoming_routes_pending: 1, policy_revision: 1, anchor: { pull_number: 7 }, channels: [{ channel: 'hosted', covered: true, pending: false, rounds_configured: true, rounds_complete: complete }] };
+  it.each([false, true])('shows carried holds and configured round completion %s', (complete) => {
+    assessmentContext.data = {
+      state: 'held',
+      source_obligations_pending: 2,
+      incoming_routes_pending: 1,
+      policy_revision: 1,
+      anchor: { pull_number: 7 },
+      channels: [
+        { channel: 'hosted', covered: true, pending: false, rounds_configured: true, rounds_complete: complete },
+      ],
+    };
     const html = renderToStaticMarkup(<CapturedComparisonResult evidenceId="test" />);
     expect(html).toContain('2 carried source obligation(s) remain pending.');
     expect(html).toContain('1 incoming routed finding obligation(s) remain pending.');
-    expect(html).toContain(`<dt>Required rounds complete</dt><dd>${complete ? 'Yes' : 'No'}</dd>`);
+    expect(html).toContain(`<dt>Review rounds</dt><dd>${complete ? 'Finished' : 'More required'}</dd>`);
   });
   it('preserves unconfigured status alongside carried obligations', () => {
-    assessmentContext.data = { state: 'unconfigured', source_obligations_pending: 1, policy_revision: 0, anchor: { pull_number: 7 }, channels: [] };
+    assessmentContext.data = {
+      state: 'unconfigured',
+      source_obligations_pending: 1,
+      policy_revision: 0,
+      anchor: { pull_number: 7 },
+      channels: [],
+    };
     const html = renderToStaticMarkup(<CapturedComparisonResult evidenceId="test" />);
     expect(html).toContain('Project review requirements are unconfigured.');
     expect(html).toContain('1 carried source obligation(s) remain pending.');
-    expect(html).not.toContain('Required rounds complete');
+    expect(html).not.toContain('<dt>Review rounds</dt>');
   });
 });
 
@@ -51,7 +73,9 @@ describe('saved inbox worker restoration', () => {
   });
 
   it('clears only a missing worker and preserves other failures', async () => {
-    const worker = vi.fn().mockRejectedValueOnce(new ApiError('not_found', 'Missing', 404))
+    const worker = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError('not_found', 'Missing', 404))
       .mockRejectedValueOnce(new ApiError('forbidden', 'Forbidden', 403))
       .mockRejectedValueOnce(new ApiError('invalid_response', 'Invalid'));
     const signal = new AbortController().signal;

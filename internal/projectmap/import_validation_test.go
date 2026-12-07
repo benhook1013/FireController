@@ -167,7 +167,7 @@ func TestMapImportHashBindsActualWorkerAndPrincipal(t *testing.T) {
 	// A browser cookie cannot reach this administrator-only import boundary.
 	const selector = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	login := "/api/v1/projects/" + f.project + "/browser-session"
-	w = f.call("POST", login, f.admin, "", map[string]any{"session_id": selector, "allow_writes": true})
+	w = f.call("POST", login, f.admin, "", map[string]any{"session_id": selector})
 	expect(t, w, 200)
 	var connected struct {
 		AllowWrites bool `json:"allow_writes"`

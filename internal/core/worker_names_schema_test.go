@@ -126,7 +126,7 @@ func TestWorkerNameMigrationPreservesReferences(t *testing.T) {
 				t.Fatalf("existing v5 connector binding no longer resolves: %q %q %v", id, name, err)
 			}
 			var version, foreignKeys int
-			if err := store.writer.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 6 {
+			if err := store.writer.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != 7 {
 				t.Fatalf("wrong upgraded schema version: %d %v", version, err)
 			}
 			if err := store.writer.QueryRow(`PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil || foreignKeys != 1 {

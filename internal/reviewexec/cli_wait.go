@@ -64,6 +64,13 @@ func cliExhaustionDeadline(ctx context.Context, q EvidenceQuery, a Attempt) (tim
 	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM review_execution_transitions t JOIN review_execution_attempts a ON a.id=t.attempt_id WHERE a.operation_id=? AND t.state='held' AND t.reason='allowance_exhausted' AND rtrim(t.created_at,'Z')<rtrim(?,'Z') LIMIT 3)`, a.OperationID, at).Scan(&previous); err != nil {
 		return time.Time{}, err
 	}
+	lineage, err := readIntentLineage(ctx, q, a.ProjectID, a.OperationID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if lineage != nil {
+		previous += int64(lineage.CLIExhaustions)
+	}
 	return ended.Add(cliRetryDelay(previous)), nil
 }
 
@@ -99,17 +106,7 @@ func (e *Engine) scheduleCLICooldown(ctx context.Context, tx *sql.Tx, project, a
 	if record.Observation.Remaining != 0 {
 		return Attempt{}, waitUnavailable()
 	}
-	now := e.sampleExecutionTime()
-	if o.Wait != nil && o.Wait.BaselineAttemptID != "" {
-		previousDue, ok := hostedObservationTime(o.Wait.RetryNotBefore)
-		if !ok {
-			return Attempt{}, waitUnavailable()
-		}
-		if now.Before(previousDue) {
-			now = previousDue
-		}
-	}
-	at, err := attemptRecordingStamp(ctx, tx, o, &a, now)
+	at, err := attemptRecordingStamp(ctx, tx, o, &a, e.sampleExecutionTime())
 	if err != nil {
 		return Attempt{}, err
 	}
@@ -158,7 +155,7 @@ func cliAccountRetryDeadline(ctx context.Context, q EvidenceQuery, capability Ca
 		if previous < 0 {
 			err = q.QueryRowContext(ctx, `SELECT o.project_id,o.id FROM review_operation_waits w INDEXED BY review_waits_live_retry
 			CROSS JOIN review_operations o ON o.id=w.operation_id
-			CROSS JOIN review_execution_attempts a ON a.id=w.baseline_attempt_id AND a.operation_id=o.id AND a.project_id=o.project_id
+			CROSS JOIN review_execution_attempts a ON a.id=w.baseline_attempt_id
 			WHERE o.channel='cli' AND a.provider=? AND a.account=? AND w.retry_not_before<>''
 			AND rtrim(w.retry_not_before,'Z')>rtrim(?,'Z')
 			ORDER BY rtrim(w.retry_not_before,'Z') DESC LIMIT 1`, capability.Provider, capability.Account, now.UTC().Format(time.RFC3339Nano)).Scan(&project, &id)
@@ -166,6 +163,7 @@ func cliAccountRetryDeadline(ctx context.Context, q EvidenceQuery, capability Ca
 			err = q.QueryRowContext(ctx, `SELECT o.project_id,o.id FROM review_execution_transitions t INDEXED BY review_transitions_exhaustion_time
         CROSS JOIN review_execution_attempts a ON a.id=t.attempt_id AND a.revision=t.revision
         CROSS JOIN review_operations o ON o.id=a.operation_id
+        CROSS JOIN review_operation_waits w ON w.operation_id=o.id
 		WHERE o.channel='cli' AND a.provider=? AND a.account=? AND a.id<>o.attempt_id
 		AND t.state='held' AND t.reason='allowance_exhausted'
 		AND rtrim(t.created_at,'Z')>rtrim(?,'Z')

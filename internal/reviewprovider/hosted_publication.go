@@ -34,13 +34,24 @@ type HostedPublication struct {
 	FinishedAt        time.Time
 	StandingZero      *HostedStandingZero
 	SubmittedReview   *HostedSubmittedReview
-	markedZero        bool
+	// CommandFinished is a strictly attributed terminal reply. It carries no inventory or coverage.
+	CommandFinished bool `json:"-"`
+	markedZero      bool
 }
 
 const publicationUUID = `[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}`
 
 var publicationMarker = regexp.MustCompile(`^<!-- coderabbit-review-publication v1 publication=(` + publicationUUID + `) attempt=(` + publicationUUID + `) batch=([1-9][0-9]{0,2})/([1-9][0-9]{0,2}) -->$`)
-var publicationActionable = regexp.MustCompile(`^\*\*Actionable comments posted: (0|[1-9][0-9]{0,2})\*\*$`)
+
+// CodeRabbit writes the count as "posted: N" or, since December 2026, "posted (N)".
+var publicationActionable = regexp.MustCompile(`^\*\*Actionable comments posted(?:: (0|[1-9][0-9]{0,2})| \((0|[1-9][0-9]{0,2})\))\*\*$`)
+
+// publicationActionableCount reads either count form from a matched heading.
+func publicationActionableCount(match []string) int {
+	count, _ := strconv.Atoi(match[1] + match[2])
+	return count
+}
+
 var publicationHTMLBlockTag = regexp.MustCompile(`(?i)</?(pre|blockquote)(?:[ \t/>]|$)`)
 var publicationCommand = regexp.MustCompile(`(?i)@coderabbitai[ \t]+(?:full[ \t]+review|review|resume)(?:[ \t]|$)`)
 
@@ -189,14 +200,14 @@ func publicationBatchMarker(body string) (publicationBatch, bool, bool) {
 func publicationRootCount(body string) (int, bool) {
 	count, matches := 0, 0
 	for _, line := range publicationVisibleLines(body) {
-		if !strings.Contains(line, "Actionable comments posted:") {
+		if !strings.Contains(line, "Actionable comments posted") {
 			continue
 		}
 		match := publicationActionable.FindStringSubmatch(line)
 		if match == nil {
 			return 0, false
 		}
-		count, _ = strconv.Atoi(match[1])
+		count = publicationActionableCount(match)
 		matches++
 	}
 	return count, matches == 1 && count <= 200
@@ -358,10 +369,15 @@ func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 		result.State, result.Reason = "rate_limited", "hosted_review_rate_limited"
 		return result, nil
 	}
+	if refusedAt := publicationCommandRejected(snapshot, result, providerAuthor, closing, "Head commit changed."); !refusedAt.IsZero() {
+		result.State, result.Reason, result.FinishedAt = "failed", "hosted_review_skipped", refusedAt
+		return result, nil
+	}
 	if publicationSkipped(snapshot, result, providerAuthor, closing) {
 		result.State, result.Reason = "failed", "hosted_review_skipped"
 		return result, nil
 	}
+	result.CommandFinished = publicationFinishedInventoryUnproven(snapshot, result, providerAuthor, closing)
 	batches := map[int]HostedReview{}
 	total := 0
 	for _, review := range result.EligibleReviews {
@@ -392,7 +408,7 @@ func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 		if result.State == "attributed" || result.State == "ambiguous" {
 			return result, nil
 		}
-		if publicationFinishedInventoryUnproven(snapshot, result, providerAuthor, closing) {
+		if result.CommandFinished {
 			result.State, result.Reason = "uncertain", "hosted_finished_inventory_unproven"
 			return result, nil
 		}
@@ -428,6 +444,9 @@ func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 	}
 	count, ok := publicationRootCount(batches[1].Body)
 	if !ok {
+		count, ok = publicationSplitActionableCount(snapshot, result, batches[1].Body, providerAuthor, intent.HeadSHA)
+	}
+	if !ok {
 		// Omitted counts require one complete batch. Unknown collections and
 		// fresh orphan roots cannot prove positive or empty inventory.
 		completeInventory := total == 1 && snapshot.ReviewComments != nil
@@ -445,6 +464,12 @@ func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 			completeInventory = result.markedZero
 		}
 		if !completeInventory {
+			if total == 1 && len(result.EligibleReviews) == 1 && publicationCountAbsent(result) &&
+				snapshot.ReviewComments != nil && hostedReportedProcessingFailure(batches[1].Body) &&
+				result.CommandFinished {
+				result.State, result.Reason = "uncertain", "hosted_finished_inventory_unproven"
+				return result, nil
+			}
 			result.State, result.Reason = "ambiguous", "invalid_actionable_count"
 			return result, nil
 		}
@@ -456,7 +481,7 @@ func ResolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 		}
 	}
 	for _, comment := range result.Roots {
-		if !publicationActor(comment.Author, providerAuthor) || comment.OriginalHeadSHA != intent.HeadSHA || comment.CreatedAt.Before(trigger.CreatedAt) || comment.CreatedAt.After(result.FinishedAt) {
+		if !publicationActor(comment.Author, providerAuthor) || comment.OriginalHeadSHA != intent.HeadSHA || comment.CreatedAt.Before(trigger.CreatedAt) {
 			result.State, result.Reason = "ambiguous", "root_binding_mismatch"
 			return result, nil
 		}
@@ -518,4 +543,48 @@ func publicationClosingTime(snapshot HostedPublicationSnapshot, trigger HostedTr
 		}
 	}
 	return closing
+}
+
+// publicationSplitActionableCount proves the root count of a publication in
+// CodeRabbit's actionable-findings layout, which has no count heading, also
+// when it is split over several batches. The first batch lists every
+// actionable inline comment of the whole publication; that list must match the
+// roots of all batches exactly, with no provider root on this head outside
+// the batches.
+func publicationSplitActionableCount(snapshot HostedPublicationSnapshot, result HostedPublication, summary string, provider Author, head string) (int, bool) {
+	if snapshot.ReviewComments == nil || len(result.Roots) == 0 {
+		return 0, false
+	}
+	lines, sound := findingLines(summary)
+	if !sound {
+		return 0, false
+	}
+	layout, listed := false, 0
+	for _, line := range lines {
+		if line.code || line.quote != 0 {
+			continue
+		}
+		if line.text == hostedActionableLayoutMarker {
+			layout = true
+		}
+		if fallbackActionableInline.MatchString(line.text) {
+			listed++
+		}
+	}
+	// One inline root may carry several listed findings (FireController #134,
+	// 6 Dec 2026: two schema.go findings in one root), so compare the list
+	// with the findings the roots decode to, not the number of roots.
+	if !layout || !hostedInlineCountMatches(result.Roots, listed) {
+		return 0, false
+	}
+	batchIDs := map[int64]bool{}
+	for _, review := range result.Batches {
+		batchIDs[review.ID] = true
+	}
+	for _, root := range snapshot.ReviewComments {
+		if root.InReplyToID == 0 && publicationActor(root.Author, provider) && root.OriginalHeadSHA == head && !batchIDs[root.ReviewID] {
+			return 0, false
+		}
+	}
+	return listed, true
 }

@@ -73,23 +73,32 @@ func TestLifecycleMetadataProgressesWhileEnrichmentBlocksAndRejectsMovedHead(t *
 	case <-time.After(2 * time.Second):
 		t.Fatal("enrichment did not start")
 	}
-	// Complete the first metadata sweep before moving the fake clock. Otherwise
-	// an initial in-flight success can schedule its next check after the advance.
-	initialDeadline := time.After(2 * time.Second)
-	for {
-		_, health, err := f.e.ObservationHealth(t.Context(), attemptProject, []reviews.PullSummary{{Number: 2}, {Number: 4}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if health[2].LastSuccessAt != "" && health[4].LastSuccessAt != "" {
-			break
-		}
-		select {
-		case <-initialDeadline:
-			t.Fatal("initial metadata sweep did not finish")
-		case <-time.After(5 * time.Millisecond):
+	metadataTargets := []reviews.PullSummary{{Number: 2}, {Number: 4}}
+	waitForMetadata := func(failure string) {
+		t.Helper()
+		want := observationTime(clock.Now())
+		deadline := time.After(5 * time.Second)
+		tick := time.NewTicker(5 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			_, health, err := f.e.ObservationHealth(t.Context(), attemptProject, metadataTargets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if health[2].LastSuccessAt == want && health[4].LastSuccessAt == want {
+				return
+			}
+			select {
+			case <-deadline:
+				t.Fatal(failure, health)
+			case <-tick.C:
+			}
 		}
 	}
+	// Drain the initial metadata polls before advancing the fake clock. An
+	// old poll that finishes after the jump schedules its next turn in the
+	// future, while the test holds that clock still.
+	waitForMetadata("initial metadata did not settle beside blocked enrichment")
 	r.mu.Lock()
 	p := r.pulls[2]
 	p.HeadSHA, p.Title = strings.Repeat("c", 40), "Moved during blocked enrichment"
@@ -99,18 +108,11 @@ func TestLifecycleMetadataProgressesWhileEnrichmentBlocksAndRejectsMovedHead(t *
 	r.pulls[4] = p
 	r.mu.Unlock()
 	clock.Add(time.Minute)
-	deadline := time.After(2 * time.Second)
-	for {
-		var fourth reviews.PullResponse
-		projectionRead(t, f, "/pulls/4", &fourth)
-		if lifecycleRead(t, f).HeadSHA == strings.Repeat("c", 40) && fourth.Pull.State == "merged" {
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatal("blocked enrichment prevented head/merge observations")
-		case <-time.After(5 * time.Millisecond):
-		}
+	waitForMetadata("blocked enrichment prevented head/merge observations")
+	var fourth reviews.PullResponse
+	projectionRead(t, f, "/pulls/4", &fourth)
+	if lifecycleRead(t, f).HeadSHA != strings.Repeat("c", 40) || fourth.Pull.State != "merged" {
+		t.Fatal("metadata health advanced without publishing the changed head or merge")
 	}
 	_, health, err := f.e.ObservationHealth(t.Context(), attemptProject, []reviews.PullSummary{lifecycleRead(t, f)})
 	if err != nil || health[2].LastSuccessAt != observationTime(clock.Now()) || health[2].CICheckedAt != "" {
@@ -174,7 +176,7 @@ func TestLifecycleLanesShareCooldownAndMergeHealthFields(t *testing.T) {
 	if err != nil || enrichment == nil {
 		t.Fatal(enrichment, err)
 	}
-	s.finish(*metadata, "open", "", false, false, &reviewprovider.Error{Code: "provider_rate_limited", RetryAfterSeconds: 120})
+	s.finish(*metadata, "open", "", false, false, &reviewprovider.Error{Code: "provider_rate_limited", Status: 429, RetryAfterSeconds: 120})
 	s.finish(*enrichment, "open", strings.Repeat("a", 40), false, true, nil)
 	for _, account := range s.accounts {
 		if account.until != clock.Now().Add(2*time.Minute) || account.lastErrorCode != "provider_rate_limited" {

@@ -20,7 +20,7 @@ import (
 // Complete actual locally captured native work; imported dashboard records in
 // the existing fixture cannot create an operation proof or supply its credit.
 // The pending branch retains a genuine undecided finding because a complete
-// zero-finding capture is explicitly finalized after the attempt settles.
+// zero-finding capture finalizes when its attempt settles.
 func comparisonInventoryFixture(t *testing.T, ready bool) *restoreFixture {
 	t.Helper()
 	f := newRestoreFixture(t)
@@ -39,7 +39,10 @@ func comparisonInventoryFixture(t *testing.T, ready bool) *restoreFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	finalizeBackupFixtureReview(t, e, scope, "comparison-inventory-finalize", evidenceID, 0, reviewexec.FindingCounts{})
+	state, err := e.ReadReviewAdjudication(t.Context(), scope, evidenceID)
+	if err != nil || !state.Finalized || state.Revision != 1 || state.FrozenCounts == nil || *state.FrozenCounts != (reviewexec.FindingCounts{}) {
+		t.Fatal("complete zero-finding capture did not finalize on settlement", state, err)
+	}
 	if !ready {
 		raw, err := e.Enqueue(t.Context(), scope, "comparison-inventory-pending-review", reviewexec.Request{ExpectedConfigurationRevision: 2, PullNumber: 4, Channel: "cli", HeadSHA: strings.Repeat("d", 40)})
 		if err != nil {
@@ -222,10 +225,12 @@ func TestComparisonInventoryCanonicalSchemaAndInvalidationTriggersRequired(t *te
 		}
 		tests = append(tests, struct{ name, sql string }{change.name, `DROP TABLE review_comparison_proofs; ` + changed + stateIndex + anchorIndex + retain})
 	}
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := newRestoreFixture(t)
+	sealed := restoreBundle(t, f)
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newRestoreFixture(t)
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, false)
 		})

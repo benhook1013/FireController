@@ -21,7 +21,7 @@ func (e *lifecycleConfigurationError) Unwrap() error { return e.cause }
 func decodeLifecycleConfiguration(project string, body any) (Configuration, error) {
 	var c Configuration
 	raw, ok := body.(string)
-	if !ok || len(raw) > 8192 || strictjson.Decode([]byte(raw), &c) != nil || validateConfigurationShape(c) != nil {
+	if !ok || strictjson.Decode([]byte(raw), &c) != nil || validateConfigurationShape(c) != nil {
 		return c, &lifecycleConfigurationError{project, refreshStorageError()}
 	}
 	return c, nil
@@ -35,6 +35,17 @@ func readLifecycleConfiguration(ctx context.Context, tx *sql.Tx, project string)
 	}
 	if err != nil {
 		return Configuration{}, err
+	}
+	return readLifecycleConfigurationBody(ctx, tx, project, body)
+}
+
+func readLifecycleConfigurationBody(ctx context.Context, q reviews.HistoryQuery, project string, body any) (Configuration, error) {
+	if raw, ok := body.(string); ok {
+		var err error
+		body, err = reviews.ResolveQueueConfiguration(ctx, q, project, raw)
+		if err != nil {
+			return Configuration{}, err
+		}
 	}
 	return decodeLifecycleConfiguration(project, body)
 }

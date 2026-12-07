@@ -13,12 +13,13 @@ import (
 type HostedSubmittedReview struct {
 	ProviderRunID   string
 	Acknowledgement IssueComment
+	repeatedOutside map[string]bool
 }
 
 var submittedIgnored = regexp.MustCompile(`^<summary>(?:⛔|` + standingPicture + `) Files ignored due to path filters: (0|[1-9][0-9]{0,4})</summary>$`)
 var submittedSelected = regexp.MustCompile(`^<summary>(?:📒|` + standingPicture + `) Files selected for processing: (0|[1-9][0-9]{0,4})</summary>$`)
 var submittedNoReviewable = regexp.MustCompile(`^<summary>(?:💤|` + standingPicture + `) Files with no reviewable changes: (0|[1-9][0-9]{0,4})</summary>$`)
-var submittedAutofix = regexp.MustCompile(`^- \[ \] <!-- \{"checkboxId":"` + publicationUUID + `"\} --> (?:🪄 )?Fix comments: Fix CodeRabbit comments on this PR$`)
+var submittedAutofix = regexp.MustCompile(`^- \[ \] <!-- \{"checkboxId":"` + publicationUUID + `"\} --> (.+)$`)
 var submittedDecorated = map[string]*regexp.Regexp{
 	"ℹ️ Review info":       findingReviewInfoIcon,
 	"⚙️ Run configuration": regexp.MustCompile(`^<summary>` + standingPicture + ` Run configuration</summary>$`),
@@ -134,11 +135,50 @@ func (p *submittedReviewParser) filePaths(count int, entry *regexp.Regexp) (map[
 	return paths, len(paths) == count && p.close(wrapped)
 }
 
+func legacySubmittedPrompt(lines []findingLine, start int) (int, bool) {
+	end, complete := findingBlock(lines, start, 0)
+	label := submittedReviewParser{lines: lines, at: start + 1}
+	header, visible := label.text()
+	return end, complete && visible && (header == "<summary>🤖 Prompt to fix review comments</summary>" || findingPromptIcon.MatchString(header))
+}
+
+func (p *submittedReviewParser) submittedMinor(body string) ([]HostedFinding, bool) {
+	start := p.at
+	if !p.take("<details>", false) {
+		return nil, false
+	}
+	header, ok := p.text()
+	if !ok || !findingMinorHeader.MatchString(header) {
+		return nil, false
+	}
+	end, closed := findingBlock(p.lines, start, 0)
+	if !closed {
+		return nil, false
+	}
+	lines, valid := findingAdditionalLayout(p.lines, start, end)
+	if !valid {
+		return nil, false
+	}
+	inv := HostedFindingInventory{Complete: true}
+	d := findingDecoder{inventory: &inv, seen: map[string]bool{}}
+	d.groupedSummary(body, lines, start, end, 1, "minor", findingMinorHeader)
+	p.at = end + 1
+	return inv.Findings, inv.Complete && len(inv.Findings) > 0
+}
+
 func parseSubmittedReview(body, head string) (run string, count int, selected map[string]bool, ok bool) {
 	return parseSubmittedReviewEnvelope(body, head, false, false)
 }
 
 func parseSubmittedReviewEnvelope(body, head string, current, marked bool) (run string, count int, selected map[string]bool, ok bool) {
+	return parseSubmittedReviewKind(body, head, current, marked, false)
+}
+
+func parseSubmittedReviewKind(body, head string, current, marked, additionalOnly bool) (run string, count int, selected map[string]bool, ok bool) {
+	return parseSubmittedReviewScope(body, head, current, marked, additionalOnly, nil)
+}
+
+func parseSubmittedReviewScope(body, head string, current, marked, additionalOnly bool, scope *string) (run string, count int, selected map[string]bool, ok bool) {
 	if !validBody(body) {
 		return
 	}
@@ -147,52 +187,77 @@ func parseSubmittedReviewEnvelope(body, head string, current, marked bool) (run 
 		return
 	}
 	p := submittedReviewParser{lines: lines}
+	var minor []HostedFinding
 	if !p.take("<!-- coderabbit-ai-generated:v1 -->", true) {
 		return
 	}
-	if line, _ := p.next(); !current || line.text != "---" {
-		claim, valid := p.text()
-		match := publicationActionable.FindStringSubmatch(claim)
-		if !valid || match == nil {
+	if additionalOnly {
+		if !current || marked || !p.additionalOnly() || !p.take("<h6>", false) {
 			return
 		}
-		count, _ = strconv.Atoi(match[1])
-		if count < 1 || count > 200 || !p.caution(body) {
-			return
-		}
-	}
-	if !p.take("---", false) {
-		return
-	}
-	if line, _ := p.next(); line.text == "<!-- autofix_checkbox_start -->" {
-		if count == 0 || !p.take(line.text, true) {
-			return
-		}
-		checkbox, found := p.next()
-		if !found || checkbox.quote != 0 || !checkbox.hidden || !submittedAutofix.MatchString(checkbox.text) {
-			return
-		}
-		p.at++
-		if !p.take("<!-- autofix_checkbox_end -->", true) {
-			return
-		}
-	}
-	// The optional prompt is opaque. findingBlock retains visibility across
-	// fences/quotes, so examples cannot close the prompt and become metadata.
-	if current {
-		if !p.currentPrompt(body) || !p.take("<h6>", false) {
-			return
-		}
-	} else if line, found := p.next(); found && !line.hidden && line.quote == 0 && line.text == "<details>" {
-		end, complete := findingBlock(lines, p.at, 0)
-		label := submittedReviewParser{lines: lines, at: p.at + 1}
-		header, visible := label.next()
-		if complete && visible && !header.hidden && header.quote == 0 && (header.text == "<summary>🤖 Prompt to fix review comments</summary>" || findingPromptIcon.MatchString(header.text)) {
-			p.at = end + 1
-			if !p.take("---", false) {
+	} else {
+		if line, _ := p.next(); !current || line.text != "---" {
+			claim, valid := p.text()
+			match := publicationActionable.FindStringSubmatch(claim)
+			if !valid || match == nil {
+				return
+			}
+			count = publicationActionableCount(match)
+			if count < 1 || count > 200 || !p.caution(body) {
 				return
 			}
 		}
+		if line, _ := p.next(); current && count > 0 && line.text == "<details>" {
+			var valid bool
+			minor, valid = p.submittedMinor(body)
+			if !valid {
+				return
+			}
+		}
+		if !p.take("---", false) {
+			return
+		}
+		if line, _ := p.next(); line.text == "<!-- autofix_checkbox_start -->" {
+			if count == 0 || !p.take(line.text, true) {
+				return
+			}
+			checkbox, found := p.next()
+			match := submittedAutofix.FindStringSubmatch(checkbox.text)
+			if !found || checkbox.quote != 0 || !checkbox.hidden || match == nil || !hostedPresentationCaption(match[1]) {
+				return
+			}
+			p.at++
+			if !p.take("<!-- autofix_checkbox_end -->", true) {
+				return
+			}
+		}
+		// The optional prompt is opaque. findingBlock retains visibility across
+		// fences/quotes, so examples cannot close the prompt and become metadata.
+		if current {
+			if !p.fencedPrompt(body, false) || !p.take("<h6>", false) {
+				return
+			}
+		} else if line, found := p.next(); found && !line.hidden && line.quote == 0 && line.text == "<details>" {
+			prompt := p
+			if prompt.fencedPrompt(body, false) {
+				p = prompt
+				if !p.take("---", false) {
+					return
+				}
+			} else if end, legacy := legacySubmittedPrompt(lines, p.at); legacy {
+				p.at = end + 1
+				if !p.take("---", false) {
+					return
+				}
+			}
+		}
+	}
+	if scope != nil {
+		line, found := p.next()
+		if !found {
+			return
+		}
+		*scope = body[line.start:]
 	}
 	if !p.block("ℹ️ Review info") {
 		return
@@ -270,6 +335,11 @@ func parseSubmittedReviewEnvelope(body, head string, current, marked bool) (run 
 	}
 	for path := range selected {
 		if ignored[path] {
+			return
+		}
+	}
+	for _, finding := range minor {
+		if !selected[finding.Path] {
 			return
 		}
 	}
@@ -354,17 +424,47 @@ func submittedRunReused(body, run string) bool {
 }
 
 func resolveSubmittedReview(snapshot HostedPublicationSnapshot, result HostedPublication, intent HostedTriggerIntent, provider Author, closing time.Time) (HostedPublication, bool) {
-	if len(result.EligibleReviews) != 1 {
+	return resolveSubmittedReviewBound(snapshot, result, intent, provider, closing, nil)
+}
+
+// A non-nil baseline permits only independently proven terminal publication
+// settlement; ordinary extraction retains its submission-time edit boundary.
+func resolveSubmittedReviewBound(snapshot HostedPublicationSnapshot, result HostedPublication, intent HostedTriggerIntent, provider Author, closing time.Time, baseline *HostedPublicationSnapshot) (HostedPublication, bool) {
+	reviews := result.EligibleReviews
+	if len(reviews) != 1 && len(reviews) != 2 {
 		return result, false
 	}
-	review := result.EligibleReviews[0]
-	run, count, selected, valid := parseSubmittedReview(review.Body, intent.HeadSHA)
-	if !valid {
-		run, count, selected, valid = parseSubmittedReviewEnvelope(review.Body, intent.HeadSHA, true, false)
+	var run string
+	var count int
+	var selected map[string]bool
+	var repeatedOutside map[string]bool
+	additionalOnly := false
+	if len(reviews) == 2 {
+		var valid bool
+		reviews, run, count, selected, repeatedOutside, valid = splitSubmittedReviews(reviews, intent.HeadSHA)
+		if !valid {
+			return result, false
+		}
+	} else {
+		var valid bool
+		run, count, selected, valid = parseSubmittedReview(reviews[0].Body, intent.HeadSHA)
+		if !valid {
+			run, count, selected, valid = parseSubmittedReviewEnvelope(reviews[0].Body, intent.HeadSHA, true, false)
+		}
+		if !valid {
+			run, count, selected, valid = parseSubmittedReviewKind(reviews[0].Body, intent.HeadSHA, true, false, true)
+			additionalOnly = valid
+		}
+		if !valid {
+			// Unknown layout: read the same facts structurally. A missing
+			// count (-1) leaves the attached roots as the inventory.
+			run, count, selected, valid = parseSubmittedReviewLoose(reviews[0].Body, intent.HeadSHA)
+		}
+		if !valid || count == 0 && !additionalOnly {
+			return result, false
+		}
 	}
-	if !valid || count == 0 {
-		return result, false
-	}
+	review, latest := reviews[0], reviews[len(reviews)-1]
 	inside := func(at time.Time) bool {
 		return !at.Before(result.Trigger.CreatedAt) && (closing.IsZero() || at.Before(closing))
 	}
@@ -372,7 +472,7 @@ func resolveSubmittedReview(snapshot HostedPublicationSnapshot, result HostedPub
 		if !publicationActor(other.Author, provider) {
 			continue
 		}
-		if other.State == "pending" || other.ID != review.ID && (inside(other.SubmittedAt) || submittedRunReused(other.Body, run)) {
+		if other.State == "pending" || other.ID != review.ID && other.ID != latest.ID && (inside(other.SubmittedAt) || submittedRunReused(other.Body, run)) {
 			return result, false
 		}
 	}
@@ -393,7 +493,7 @@ func resolveSubmittedReview(snapshot HostedPublicationSnapshot, result HostedPub
 			continue
 		}
 		if standingFinishedAck(comment.Body) {
-			if ack != nil || !comment.CreatedAt.After(result.Trigger.CreatedAt) || !inside(comment.CreatedAt) || !inside(comment.UpdatedAt) || !comment.UpdatedAt.After(review.SubmittedAt) {
+			if ack != nil || !comment.CreatedAt.After(result.Trigger.CreatedAt) || !inside(comment.CreatedAt) || !inside(comment.UpdatedAt) || !comment.UpdatedAt.After(latest.SubmittedAt) {
 				return result, false
 			}
 			copy := comment
@@ -405,18 +505,33 @@ func resolveSubmittedReview(snapshot HostedPublicationSnapshot, result HostedPub
 	if ack == nil {
 		return result, false
 	}
+	if baseline != nil && !submittedSettlementBaseline(*baseline, result, reviews, *ack, provider, run) {
+		return result, false
+	}
 	roots := []ReviewComment{}
 	for _, comment := range snapshot.ReviewComments {
 		if comment.InReplyToID != 0 {
 			continue
 		}
 		if comment.ReviewID != review.ID {
+			if latest.ID != review.ID && comment.ReviewID == latest.ID {
+				return result, false
+			}
 			if publicationActor(comment.Author, provider) && (inside(comment.CreatedAt) || inside(comment.UpdatedAt)) {
 				return result, false
 			}
 			continue
 		}
-		if !publicationActor(comment.Author, provider) || comment.OriginalHeadSHA != intent.HeadSHA || !inside(comment.CreatedAt) || comment.CreatedAt.After(review.SubmittedAt) || comment.UpdatedAt.After(review.SubmittedAt) || strings.TrimSpace(comment.Body) == "" || !selected[comment.Path] {
+		editBound := !comment.UpdatedAt.After(review.SubmittedAt)
+		if baseline != nil {
+			editBound = comment.UpdatedAt.Before(ack.UpdatedAt) && comment.CreatedAt.After(result.Trigger.CreatedAt)
+			for _, old := range baseline.ReviewComments {
+				if old.ID == comment.ID {
+					editBound = false
+				}
+			}
+		}
+		if !publicationActor(comment.Author, provider) || comment.OriginalHeadSHA != intent.HeadSHA || !inside(comment.CreatedAt) || comment.CreatedAt.After(review.SubmittedAt) || !editBound || strings.TrimSpace(comment.Body) == "" || !selected[comment.Path] {
 			return result, false
 		}
 		copy := comment
@@ -426,12 +541,21 @@ func resolveSubmittedReview(snapshot HostedPublicationSnapshot, result HostedPub
 		copy.OriginalStartLine = copyPublicationLine(comment.OriginalStartLine)
 		roots = append(roots, copy)
 	}
-	if !hostedInlineCountMatches(roots, count) {
+	if additionalOnly {
+		if snapshot.ReviewComments == nil || len(roots) != 0 || !publicationCountAbsent(result) || !submittedAdditionalInventory(review, selected) {
+			return result, false
+		}
+	} else if len(reviews) == 2 {
+		if !splitSubmittedInlineCount(roots, count) {
+			return result, false
+		}
+	} else if count >= 0 && !hostedInlineCountMatches(roots, count) {
 		return result, false
 	}
 	sort.Slice(roots, func(i, j int) bool { return roots[i].ID < roots[j].ID })
 	result.State, result.Reason = "attributed", "submitted_review_inventory_attributed"
-	result.SubmittedReview = &HostedSubmittedReview{ProviderRunID: run, Acknowledgement: *ack}
-	result.Batches, result.Roots, result.FinishedAt = []HostedReview{review}, roots, ack.UpdatedAt
+	result.SubmittedReview = &HostedSubmittedReview{ProviderRunID: run, Acknowledgement: *ack, repeatedOutside: repeatedOutside}
+	result.EligibleReviews = reviews
+	result.Batches, result.Roots, result.FinishedAt = reviews, roots, ack.UpdatedAt
 	return result, true
 }

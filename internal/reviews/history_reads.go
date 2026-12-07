@@ -8,8 +8,25 @@ import (
 // historyReads reuses repository-owned SQL shapes only within one SQL
 // transaction. Values remain parameters; no result or statement outlives it.
 type historyReads struct {
-	tx         *sql.Tx
-	statements map[string]*sql.Stmt
+	tx               *sql.Tx
+	statements       map[string]*sql.Stmt
+	queueSchemaKnown bool
+	queueActive      bool
+}
+
+func workspaceUsesCanonicalQueue(ctx context.Context, q HistoryQuery) (bool, error) {
+	reads, cached := q.(*historyReads)
+	if !cached {
+		return QueueMembershipActive(ctx, q)
+	}
+	if !reads.queueSchemaKnown {
+		active, err := QueueMembershipActive(ctx, reads)
+		if err != nil {
+			return false, err
+		}
+		reads.queueSchemaKnown, reads.queueActive = true, active
+	}
+	return reads.queueActive, nil
 }
 
 func newHistoryReads(tx *sql.Tx) *historyReads {

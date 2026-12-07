@@ -46,7 +46,7 @@ func TestCLIDraftProbeDamagedWaitDoesNotStarveOtherProject(t *testing.T) {
 			first := f.enqueue(t, attemptProject, "draft-cursor-first", "cli", 2, 1)
 			second := f.enqueue(t, otherAttemptProject, "draft-cursor-second", "cli", 2, 1)
 			for _, owner := range [][2]string{{attemptProject, first.ID}, {otherAttemptProject, second.ID}} {
-				o, err := readOperation(t.Context(), f.store.DB(), owner[0], owner[1])
+				o, err := readOperationSnapshot(t.Context(), f.store.DB(), owner[0], owner[1])
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -103,5 +103,109 @@ func TestCLIDraftProbeDamagedWaitDoesNotStarveOtherProject(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func draftProbeClaimed(e *Engine, operationID string) bool {
+	e.draftProbeMu.Lock()
+	defer e.draftProbeMu.Unlock()
+	_, claimed := e.draftProbeNext[operationID]
+	return claimed
+}
+
+func TestCLIDraftProbePassIsBoundedAndRotatesAfterTimeout(t *testing.T) {
+	f := supervisorFixture(t)
+	seed := f.enqueue(t, attemptProject, "rotating-draft-probes", "cli", 2, 1)
+	for i := range 2 {
+		schedulerQueuedCopy(t, f, seed.ID, fmt.Sprintf("review_operation_rotate%03d", i))
+	}
+	admissionSQL(t, f, `UPDATE review_operations SET reason=?`, cliDraftWait)
+	now := time.Now()
+	f.e.schedulingNow = func() time.Time { return now }
+	reader := &refreshTestReader{repository: func(ctx context.Context, _ int64) (reviewprovider.Repository, error) {
+		short, cancel := context.WithTimeout(ctx, time.Millisecond)
+		defer cancel()
+		<-short.Done()
+		return reviewprovider.Repository{}, short.Err()
+	}}
+	d := &draftWaitDriver{reader: reader}
+	seen := map[string]bool{}
+	for pass := range 3 {
+		before := reader.calls.Load()
+		if err := f.e.processNext(t.Context(), map[string]Driver{"test-capability": d}); err != nil {
+			t.Fatal(err)
+		}
+		if reader.calls.Load()-before != 1 {
+			t.Fatal("one scheduling pass performed multiple Draft probes", pass, reader.calls.Load()-before)
+		}
+		f.e.draftProbeMu.Lock()
+		for id, next := range f.e.draftProbeNext {
+			if next.After(now) {
+				if seen[id] {
+					t.Error("expired early probe starved a later wait", id)
+				}
+				seen[id] = true
+			}
+		}
+		f.e.draftProbeMu.Unlock()
+		now = now.Add(cliDraftProbeInterval)
+	}
+	if len(seen) != 3 || d.prepares.Load() != 0 || d.calls.Load() != 0 || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_attempts`) != 0 {
+		t.Fatal("probe rotation skipped a wait or acquired review capacity", seen)
+	}
+}
+
+func TestCLIDraftProbeThrottleOnlyBlocksWaitingRequests(t *testing.T) {
+	for _, cause := range []string{"recent", "capacity"} {
+		for _, waiting := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/waiting=%t", cause, waiting), func(t *testing.T) {
+				f := supervisorFixture(t)
+				now := time.Now()
+				f.e.schedulingNow = func() time.Time { return now }
+				request := f.enqueue(t, attemptProject, "probe-throttled", "cli", 2, 1)
+				if waiting {
+					o, err := f.e.ReadOperation(t.Context(), f.scope(t, attemptProject, f.writer, false), request.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := f.e.recordCLIDraftDecision(t.Context(), o, cliDraftWait); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.e.draftProbeNext = map[string]time.Time{}
+				if cause == "recent" {
+					f.e.draftProbeNext[request.ID] = now.Add(cliDraftProbeInterval)
+				} else {
+					for i := range cliDraftProbeCapacity {
+						f.e.draftProbeNext[fmt.Sprintf("other-%d", i)] = now.Add(cliDraftProbeInterval)
+					}
+				}
+				d := &draftWaitDriver{reader: &refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) {
+					t.Error("throttled probe still read the provider")
+					return reviewprovider.Pull{}, nil
+				}}}
+				if err := f.e.processNext(t.Context(), map[string]Driver{"test-capability": d}); err != nil {
+					t.Fatal(err)
+				}
+				o, err := f.e.ReadOperation(t.Context(), f.scope(t, attemptProject, f.writer, false), request.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if waiting {
+					if o.State != "queued" || o.Reason != cliDraftWait || o.AttemptID != "" || d.prepares.Load() != 0 {
+						t.Fatal("waiting request bypassed probe throttle", o)
+					}
+				} else if o.State != "completed" || d.prepares.Load() != 1 || d.calls.Load() != 1 {
+					t.Fatal("ordinary request was delayed by draft probe throttle", o, d.prepares.Load(), d.calls.Load())
+				}
+			})
+		}
+	}
+}
+
+func schedulerQueuedCopy(t *testing.T, f *attemptFixture, seed, id string) {
+	t.Helper()
+	if _, err := f.store.DB().Exec(`INSERT INTO review_operations (id,project_id,actor_id,worker_id,configuration_revision,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,capability_fingerprint,policy_revision) SELECT ?,project_id,actor_id,worker_id,configuration_revision,pull_number,channel,head_sha,'queued',1,'','',created_at,updated_at,capability_fingerprint,policy_revision FROM review_operations WHERE id=?`, id, seed); err != nil {
+		t.Fatal(err)
 	}
 }

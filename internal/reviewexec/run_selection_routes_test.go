@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/reviewprovider"
@@ -18,6 +19,25 @@ func runRouteSetup(t *testing.T) (*attemptFixture, string) {
 		t.Fatal(err)
 	}
 	return f, sourceID
+}
+
+func setIncomingRouteReviewHold(t *testing.T, f *attemptFixture, block bool) {
+	t.Helper()
+	scope := f.scope(t, attemptProject, f.admin, true)
+	current, err := f.e.ReadPolicy(t.Context(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := PolicyConfiguration{
+		ExpectedRevision:               &current.Revision,
+		RequiredChannels:               current.Policy.RequiredChannels,
+		MaxReviewFiles:                 current.Policy.MaxReviewFiles,
+		RoundDefaults:                  current.Policy.RoundDefaults,
+		BlockReviewsOnIncomingFindings: block,
+	}
+	if _, err := f.e.ConfigurePolicy(t.Context(), scope, fmt.Sprintf("incoming-hold-%d", current.Revision), input); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func runRouteQueue(t *testing.T, f *attemptFixture, queue []int64) {
@@ -35,6 +55,7 @@ func TestRunSelectionReceivingRoutesHoldCoveredOrClosedFront(t *testing.T) {
 	for _, closed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "covered", true: "closed"}[closed], func(t *testing.T) {
 			f, sourceID := runRouteSetup(t)
+			setIncomingRouteReviewHold(t, f, true)
 			route := routeCreate(t, f, sourceID, "incoming-selection-route", routeRequest(0, 0, 4))
 			// The routed source is outside the selected queue. Its receiving
 			// obligation still belongs to the covered/finished front.
@@ -68,21 +89,38 @@ func TestRunSelectionReceivingRoutesHoldCoveredOrClosedFront(t *testing.T) {
 				t.Fatal("fixed receiving obligation still blocked", got)
 			}
 			op, err := f.e.ReadOperation(t.Context(), selectionScope(t, f, attemptProject, f.writer, "read"), got.OperationID)
-			if err != nil || op.PullNumber != 6 || reader.calls.Load() != 4 {
+			if err != nil || op.PullNumber != 6 || reader.calls.Load() != 3 {
 				t.Fatal("did not advance exactly to suffix", op, err, reader.calls.Load())
 			}
 		})
 	}
 }
 
-func TestRunSelectionReceivingRouteArrivingDuringSourcePreventsChild(t *testing.T) {
+func TestRunSelectionReceivingRouteArrivingDuringSourceUsesProjectPolicy(t *testing.T) {
+	t.Run("default allows selection", func(t *testing.T) {
+		runSelectionWithLateReceivingRoute(t, false)
+	})
+	t.Run("opt-in holds selection", func(t *testing.T) {
+		runSelectionWithLateReceivingRoute(t, true)
+	})
+}
+
+func runSelectionWithLateReceivingRoute(t *testing.T, block bool) {
+	t.Helper()
 	f, sourceID := runRouteSetup(t)
+	if block {
+		setIncomingRouteReviewHold(t, f, true)
+	}
 	runRouteQueue(t, f, []int64{2, 4, 6})
 	r, _ := selectionEnqueue(t, f, "late-receiving-route", "cli", nil)
+	var routeOnce sync.Once
 	reader := &refreshTestReader{pull: func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
 		p := reviewprovider.Pull{Number: n, RepositoryID: 801, State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", ChangedFiles: 1}
 		if n == 2 {
 			p.State, p.Merged = "closed", true
+		}
+		if n == 6 {
+			routeOnce.Do(func() { routeCreate(t, f, sourceID, "late-route-write", routeRequest(0, 0, 6)) })
 		}
 		return p, nil
 	}}
@@ -90,17 +128,20 @@ func TestRunSelectionReceivingRouteArrivingDuringSourcePreventsChild(t *testing.
 	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_operations`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
-	if worked, err := runNextWithSourceMutation(t, f, reader, 6, func() {
-		routeCreate(t, f, sourceID, "late-route-write", routeRequest(0, 0, 6))
-	}); err != nil || !worked {
-		t.Fatal(worked, err)
-	}
+	selectionNext(t, f, reader)
 	got := selectionRead(t, f, r.ID)
 	var after int
 	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_operations`).Scan(&after); err != nil {
 		t.Fatal(err)
 	}
-	if got.State != "held" || got.Reason != "routed_findings_pending" || got.OperationID != "" || after != before || reader.calls.Load() != 5 {
-		t.Fatal("final selection transaction missed incoming route", got, before, after, reader.calls.Load())
+	if block {
+		if got.State != "held" || got.Reason != "routed_findings_pending" || got.OperationID != "" || after != before {
+			t.Fatal("final selection transaction missed incoming route", got, before, after)
+		}
+	} else if got.State != "selected" || got.OperationID == "" || after != before+1 {
+		t.Fatal("incoming route stopped selection by default", got, before, after)
+	}
+	if reader.calls.Load() != 4 {
+		t.Fatal("unexpected source read count", reader.calls.Load())
 	}
 }

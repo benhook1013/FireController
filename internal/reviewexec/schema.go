@@ -12,6 +12,9 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if _, err := retainedComparisonSchema(ctx, store.DB()); err != nil {
 		return err
 	}
+	if err := adoptionholds.EnsureSchema(ctx, store); err != nil {
+		return err
+	}
 	if err := EnsurePolicySchema(ctx, store); err != nil {
 		return err
 	}
@@ -73,7 +76,7 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 		`CREATE INDEX review_waits_live_retry ON review_operation_waits(rtrim(retry_not_before,'Z') DESC,operation_id,baseline_attempt_id) WHERE retry_not_before<>''`,
 		`CREATE INDEX review_transitions_exhaustion_time ON review_execution_transitions(rtrim(created_at,'Z') DESC,attempt_id,revision) WHERE state='held' AND reason='allowance_exhausted'`,
 		`CREATE INDEX review_transitions_exhaustion_attempt ON review_execution_transitions(attempt_id,rtrim(created_at,'Z')) WHERE state='held' AND reason='allowance_exhausted'`,
-	}, []string{`CREATE INDEX review_operations_draft_probe ON review_operations(id) WHERE state='queued' AND channel='cli' AND reason='cli_draft_wait'`}); err != nil {
+	}); err != nil {
 		return err
 	}
 	if err := EnsureEvidenceSchema(ctx, store); err != nil {
@@ -91,16 +94,16 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err := ensureComparisonSchema(ctx, store); err != nil {
 		return err
 	}
+	if err := ensureRoutePolicySchema(ctx, store); err != nil {
+		return err
+	}
 	if err := EnsureRoundSchema(ctx, store); err != nil {
 		return err
 	}
 	if err := ensureRoundAdoptionSchema(ctx, store); err != nil {
 		return err
 	}
-	if err := adoptionholds.EnsureSchema(ctx, store); err != nil {
-		return err
-	}
-	if err := ensureRoutePolicySchema(ctx, store); err != nil {
+	if err := ensureDecisionHistorySchema(ctx, store); err != nil {
 		return err
 	}
 	if err := EnsureSelectionSchema(ctx, store); err != nil {
@@ -112,19 +115,31 @@ func EnsureSchema(ctx context.Context, store *core.Store) error {
 	if err := sourceRetrySchema(ctx, store); err != nil {
 		return err
 	}
-	if err := ensureIntentRebindingSchema(ctx, store); err != nil {
-		return err
-	}
-	if err := store.EnsureSchema(ctx, "review_queue_priority", []string{reviews.QueuePrioritySchema}); err != nil {
+	if err := hostedReplyWaitSchema(ctx, store); err != nil {
 		return err
 	}
 	if err := EnsureSchedulingSchema(ctx, store); err != nil {
 		return err
 	}
-	if err := ensureDecisionHistorySchema(ctx, store); err != nil {
+	if err := store.EnsureSchema(ctx, "review_queue_priority", []string{reviews.QueuePrioritySchema}); err != nil {
 		return err
 	}
-	return hostedContinuationSchema(ctx, store)
+	if err := ensureIntentRebindingSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := hostedContinuationSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := hostedCaptureReleaseSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := cliCaptureReleaseSchema(ctx, store); err != nil {
+		return err
+	}
+	if err := hostedUnreadReleaseSchema(ctx, store); err != nil {
+		return err
+	}
+	return hostedObservationPruneSchema(ctx, store)
 }
 
 // Execution migration nine rebuilds attempts independently of the comparison
@@ -144,6 +159,8 @@ func backfillExecutionSchema(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 
+// Reconstruction keeps every dependent row and verifies all constraints before
+// the exclusive migration transaction commits. No foreign key uses cascade.
 func validateExecutionForeignKeys(ctx context.Context, conn *sql.Conn) error {
 	rows, err := conn.QueryContext(ctx, `PRAGMA foreign_key_check`)
 	if err != nil {

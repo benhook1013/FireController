@@ -80,20 +80,15 @@ func browserSessionCookie(r *http.Request, id string) *http.Cookie {
 }
 
 // CreateBrowserSession derives an attenuated encrypted transport session from a
-// current bearer credential with read-only capabilities. It
+// current bearer credential, pinning its effective initial capabilities. It
 // allocates no durable mutation or user receipt.
 func (s *Store) CreateBrowserSession(r *http.Request, id string) (BrowserSession, *http.Cookie, error) {
 	return s.CreateBrowserSessionWithProjectSwitching(r, id, false)
 }
 
 // CreateBrowserSessionWithProjectSwitching optionally freezes a bounded set of
-// currently readable projects without approving browser writes.
+// currently readable projects and their independent initial browser ceilings.
 func (s *Store) CreateBrowserSessionWithProjectSwitching(r *http.Request, id string, switching bool) (BrowserSession, *http.Cookie, error) {
-	return s.CreateBrowserSessionWithOptions(r, id, false, switching)
-}
-
-// CreateBrowserSessionWithOptions pins explicitly requested browser capabilities.
-func (s *Store) CreateBrowserSessionWithOptions(r *http.Request, id string, allowWrites, switching bool) (BrowserSession, *http.Cookie, error) {
 	if !browserSessionID.MatchString(id) {
 		return BrowserSession{}, nil, Fail("validation_failed", "Provide a 32-character lowercase hexadecimal session identity.", 400)
 	}
@@ -119,9 +114,9 @@ func (s *Store) CreateBrowserSessionWithOptions(r *http.Request, id string, allo
 	var projects *[]BrowserSessionProject
 	err = s.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		claims.AllowWrites, claims.CanEditPresentation, err = s.browserCapabilities(ctx, tx, scope, allowWrites, true)
+		claims.AllowWrites, claims.CanEditPresentation, err = s.browserCapabilities(ctx, tx, scope, true, true)
 		if err == nil && switching {
-			claims.ProjectGrants, err = s.captureBrowserProjectGrants(ctx, tx, scope, allowWrites)
+			claims.ProjectGrants, err = s.captureBrowserProjectGrants(ctx, tx, scope)
 			if err == nil {
 				projects, err = s.browserSelectableProjects(ctx, tx, scope, claims)
 			}
@@ -209,7 +204,7 @@ func (s *Store) RenewBrowserSession(r *http.Request) (BrowserSession, *http.Cook
 	return BrowserSession{SessionID: claims.SessionID, InstanceID: claims.InstanceID, ProjectID: claims.ProjectID, ExpiresAt: expires.Format(time.RFC3339), AllowWrites: writes, CanEditPresentation: presentation, Projects: projects}, cookie, nil
 }
 
-func (s *Store) browserCapabilities(ctx context.Context, q querier, scope Scope, requested, allowPresentation bool) (bool, bool, error) {
+func (s *Store) browserCapabilities(ctx context.Context, q rowsQuerier, scope Scope, requested, allowPresentation bool) (bool, bool, error) {
 	if !requested {
 		return false, false, nil
 	}
@@ -319,7 +314,19 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 	// Every read remains attenuated, including /instance and administrator
 	// credentials. Only these explicit mutation routes can widen to write.
 	permission := "read"
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+	if browserManagerRoute(r, projectReference) {
+		// Manager-only lifecycle routes: the handler checks management (and
+		// may act on an archived project), so authorize only a read here.
+		if !claims.AllowWrites || !claims.CanEditPresentation {
+			return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session does not permit this operation.", 403)
+		}
+		if r.Method != http.MethodGet {
+			if err = BrowserSessionOrigin(r, true); err != nil {
+				return Scope{}, browserSessionClaims{}, err
+			}
+		}
+		scope.readOnly = false
+	} else if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		if !claims.AllowWrites || !browserMutationAllowed(r, projectReference) || r.Method == http.MethodPut && !claims.CanEditPresentation {
 			return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session does not permit this operation.", 403)
 		}

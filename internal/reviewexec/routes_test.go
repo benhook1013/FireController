@@ -26,7 +26,7 @@ func routeFixture(t *testing.T, n int) (*attemptFixture, Attempt, string) {
 	return f, a, id
 }
 func routeRequest(revision, finding, target int64) FindingRouteRequest {
-	return FindingRouteRequest{ExpectedRevision: adjudicationRevision(revision), Finding: finding, TargetPullNumber: target, Reason: "Route exact source <script>literal</script>"}
+	return FindingRouteRequest{Unassigned: target == 0, ExpectedRevision: adjudicationRevision(revision), Finding: finding, TargetPullNumber: target, Reason: "Route exact source <script>literal</script>"}
 }
 func routeCreate(t *testing.T, f *attemptFixture, evidence, key string, request FindingRouteRequest) findingRouteReceipt {
 	t.Helper()
@@ -58,14 +58,20 @@ func routeFix(t *testing.T, f *attemptFixture, id, key string, revision int64, p
 }
 func routeState(t *testing.T, f *attemptFixture, a Attempt) string {
 	t.Helper()
-	var rows, history string
+	var rows, history, facts, invalidations string
 	if err := f.store.DB().QueryRow(`SELECT coalesce(group_concat(id||revision||body_json,''),'') FROM review_finding_routes`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.store.DB().QueryRow(`SELECT coalesce(group_concat(route_id||revision||actor_id||kind||created_at||body_json,''),'') FROM review_finding_route_revisions`).Scan(&history); err != nil {
 		t.Fatal(err)
 	}
-	return adjudicationState(t, f, a) + policyState(t, f) + rows + history
+	if err := f.store.DB().QueryRow(`SELECT coalesce(group_concat(record,''),'') FROM (SELECT route_id||project_id||target_pull_number||revision||active||pending AS record FROM review_route_policy_facts ORDER BY route_id)`).Scan(&facts); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.DB().QueryRow(`SELECT coalesce(group_concat(record,''),'') FROM (SELECT project_id||target_pull_number||route_id AS record FROM review_route_policy_invalidations ORDER BY project_id,target_pull_number,route_id)`).Scan(&invalidations); err != nil {
+		t.Fatal(err)
+	}
+	return adjudicationState(t, f, a) + policyState(t, f) + rows + history + facts + invalidations
 }
 func routePending(t *testing.T, f *attemptFixture, target int64) (int64, error) {
 	t.Helper()
@@ -102,10 +108,24 @@ func TestFindingRouteCreationReplayReceiverProofAndFrozenCounts(t *testing.T) {
 	if count, err := routePending(t, f, 4); err != nil || count != 1 {
 		t.Fatal(count, err)
 	}
+	assertAutoFinalizationAbsent(t, f, id, 1)
 	adjudicationDecide(t, f, id, "reject-other", 1, 1, "rejected")
+	assertAutoFinalizationAbsent(t, f, id, 2)
 	adjudicationComplete(t, f, a)
-	raw, err = f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "source-finalize", id, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
-	adjudicationReceipt(t, raw, err, id, "finalized", 3)
+	assertAutoFinalizedAndPublished(t, f, id, 3, FindingCounts{Found: 2, Routed: 1})
+	finalizeRequest := FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(3)}
+	changesBeforeFinalize := attemptCount(t, f.store, `SELECT count(*) FROM review_adjudication_changes WHERE evidence_id=?`, id)
+	receiptsBeforeFinalize := attemptCount(t, f.store, `SELECT count(*) FROM receipts`)
+	raw, err = f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "source-finalize", id, finalizeRequest)
+	finalizeReceipt := adjudicationReceipt(t, raw, err, id, "finalized", 3)
+	if adjudicationRead(t, f, id).Revision != 3 || attemptCount(t, f.store, `SELECT count(*) FROM review_adjudication_changes WHERE evidence_id=?`, id) != changesBeforeFinalize || attemptCount(t, f.store, `SELECT count(*) FROM review_checkpoint_publications WHERE evidence_id=?`, id) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM receipts`) != receiptsBeforeFinalize+1 || attemptCount(t, f.store, `SELECT count(*) FROM receipts WHERE operation='reviews.evidence.finalize' AND target=? AND key=?`, id, "source-finalize") != 1 {
+		t.Fatal("explicit confirmation added a source revision or duplicate publication/receipt")
+	}
+	beforeFinalize := routeState(t, f, a)
+	replay, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "source-finalize", id, finalizeRequest)
+	if err != nil || !bytes.Equal(finalizeReceipt, replay) || routeState(t, f, a) != beforeFinalize || attemptCount(t, f.store, `SELECT count(*) FROM receipts WHERE operation='reviews.evidence.finalize' AND target=? AND key=?`, id, "source-finalize") != 1 {
+		t.Fatal("exact explicit finalization replay changed source state or receipt", err)
+	}
 	sourceBefore := adjudicationRead(t, f, id)
 	if sourceBefore.FrozenCounts == nil || *sourceBefore.FrozenCounts != (FindingCounts{Found: 2, Routed: 1}) {
 		t.Fatal(sourceBefore)
@@ -220,11 +240,15 @@ func TestFindingRouteCreationAfterSourceFinalizationRetainsOriginalCounts(t *tes
 	f, a, id := routeFixture(t, 1)
 	adjudicationDecide(t, f, id, "source-accept", 0, 0, "accepted")
 	adjudicationComplete(t, f, a)
-	raw, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "finalize", id, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(1)})
+	assertAutoFinalizedAndPublished(t, f, id, 2, FindingCounts{Found: 1, Accepted: 1})
+	raw, err := f.e.FinalizeReviewEvidence(t.Context(), f.scope(t, attemptProject, f.writer, false), "finalize", id, FinalizeReviewRequest{ExpectedRevision: adjudicationRevision(2)})
 	adjudicationReceipt(t, raw, err, id, "finalized", 2)
+	if adjudicationRead(t, f, id).Revision != 2 || attemptCount(t, f.store, `SELECT count(*) FROM review_adjudication_changes WHERE evidence_id=?`, id) != 2 || attemptCount(t, f.store, `SELECT count(*) FROM review_checkpoint_publications WHERE evidence_id=?`, id) != 1 || attemptCount(t, f.store, `SELECT count(*) FROM receipts WHERE operation='reviews.evidence.finalize' AND target=? AND key=?`, id, "finalize") != 1 {
+		t.Fatal("explicit finalization changed automatically frozen source history")
+	}
 	r := routeCreate(t, f, id, "route-after-final", routeRequest(2, 0, 4))
 	state := adjudicationRead(t, f, id)
-	if !state.Finalized || *state.FrozenCounts != (FindingCounts{Found: 1, Accepted: 1}) || state.Findings[0].RouteID != r.ID {
+	if state.Revision != 3 || !state.Finalized || *state.FrozenCounts != (FindingCounts{Found: 1, Accepted: 1}) || state.Findings[0].RouteID != r.ID {
 		t.Fatal("route rewrote immutable counts", state)
 	}
 	routeDecision(t, f, r.ID, "reject-route", 1, "rejected")
@@ -786,4 +810,29 @@ func TestFindingRouteClockRollbackRerouteAndSourceUnroute(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFindingRouteRealProducerMetadataEnvelope(t *testing.T) {
+	f, _, id := routeFixture(t, 2)
+	reader := evidenceReadScope(t, f, attemptProject, f.reader)
+	before := producerProjectCursor(t, f, reader)
+	fixed := routeCreate(t, f, id, "producer-route-fixed", routeRequest(0, 0, 4))
+	routeDecision(t, f, fixed.ID, "producer-route-decision", 1, "accepted")
+	routeFix(t, f, fixed.ID, "producer-route-fix", 2, "", strings.Repeat("a", 40))
+	old := routeCreate(t, f, id, "producer-route-old", routeRequest(1, 1, 4))
+	reroute := routeRequest(2, 1, 6)
+	reroute.ExpectedRouteRevision = 1
+	replacement := routeCreate(t, f, id, "producer-route-replacement", reroute)
+	// All kinds are actual producers; source and receiving revisions are distinct.
+	assertProducerProjectPage(t, f, reader, before, []core.ProjectEventItem{
+		{EventType: "review.route.routed", ResourceID: fixed.ID, Revision: 1},
+		{EventType: "review.evidence.routed", ResourceID: id, Revision: 1},
+		{EventType: "review.route.adjudicated", ResourceID: fixed.ID, Revision: 2},
+		{EventType: "review.route.fix_recorded", ResourceID: fixed.ID, Revision: 3},
+		{EventType: "review.route.routed", ResourceID: old.ID, Revision: 1},
+		{EventType: "review.evidence.routed", ResourceID: id, Revision: 2},
+		{EventType: "review.route.superseded", ResourceID: old.ID, Revision: 2},
+		{EventType: "review.route.routed", ResourceID: replacement.ID, Revision: 1},
+		{EventType: "review.evidence.routed", ResourceID: id, Revision: 3},
+	})
 }

@@ -174,7 +174,7 @@ func checkRetainedWriter(ctx context.Context, tx *sql.Tx, scope core.Scope) erro
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM credentials c
 		LEFT JOIN connector_credentials b ON b.credential_id=c.id
 		WHERE c.principal_id=? AND c.revoked=0
-		AND (b.credential_id IS NULL OR (c.is_admin=0 AND b.project_id=? AND b.worker_id=?))
+		AND (b.credential_id IS NULL OR (c.is_admin=0 AND b.project_id=? AND b.worker_id IN (?,'*')))
 		AND (c.is_admin=1 OR EXISTS(SELECT 1 FROM grants g WHERE g.credential_id=c.id AND g.project_id=? AND g.can_read=1 AND g.can_write=1)))`,
 		scope.PrincipalID, scope.ProjectID, scope.WorkerID, scope.ProjectID).Scan(&allowed)
 	if err != nil {

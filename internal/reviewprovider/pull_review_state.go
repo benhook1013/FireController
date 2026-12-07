@@ -150,9 +150,7 @@ func (g *GitHub) pullReviewScan(ctx context.Context, target CITarget, budget *pu
 			Number int64   `json:"number"`
 			After  *string `json:"after"`
 		}{parts[0], parts[1], target.PullNumber, cursor}})
-		requestCtx, cancel := context.WithTimeout(ctx, githubRequestLimit)
-		data, headers, status, err := g.pullReviewPage(requestCtx, body)
-		cancel()
+		data, headers, status, err := g.pullReviewPage(ctx, body)
 		budget.pages++
 		if err != nil {
 			return out, false, err
@@ -253,6 +251,9 @@ func samePullReviewFacts(a, b PullReviewObservation) bool {
 // GraphQL is a read-only POST but needs a JSON content type. Keep the ordinary
 // shared client, authorization, redirect policy and body bound unchanged.
 func (g *GitHub) pullReviewPage(ctx context.Context, body []byte) ([]byte, http.Header, int, error) {
+	if err := g.checkSourceReadGate(ctx, "/graphql"); err != nil {
+		return nil, nil, 0, err
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(g.baseURL, "/")+"/graphql", bytes.NewReader(body))
 	if err != nil {
 		return nil, nil, 0, providerError("provider_unavailable", "The provider request could not be prepared.", 0, 0, false)
@@ -264,16 +265,25 @@ func (g *GitHub) pullReviewPage(ctx context.Context, body []byte) ([]byte, http.
 	if g.token != "" {
 		request.Header.Set("Authorization", "Bearer "+g.token)
 	}
-	response, err := g.httpClient.Do(request)
+	requestCtx, finish, err := beginGitHubRead(ctx, "/graphql", time.Now(), g.httpClient.Timeout)
 	if err != nil {
-		return nil, nil, 0, providerError("provider_unavailable", "The provider request failed.", 0, 0, false)
+		return nil, nil, 0, err
+	}
+	defer finish(nil)
+	response, err := doGitHubRead(g.httpClient, request, requestCtx)
+	g.quota.observe(ctx, time.Now(), "/graphql", response, false, false)
+	if err != nil {
+		return nil, nil, 0, providerTransportError(requestCtx, err, false)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		return nil, response.Header.Clone(), response.StatusCode, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, githubMaxBody+1))
-	if err != nil || len(data) > githubMaxBody {
+	if err != nil {
+		return nil, nil, 0, providerTransportError(requestCtx, err, false)
+	}
+	if len(data) > githubMaxBody {
 		return nil, nil, 0, invalidResponse(false, response.StatusCode)
 	}
 	return data, response.Header.Clone(), response.StatusCode, nil

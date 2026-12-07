@@ -47,6 +47,9 @@ type MessageReceipt struct {
 	ID             string `json:"id"`
 	ConversationID string `json:"conversation_id"`
 	Outcome        string `json:"outcome"`
+	// RecipientWorkerID names the default contact a message sent to
+	// "project" reached.
+	RecipientWorkerID string `json:"recipient_worker_id,omitempty"`
 }
 
 type PageOptions struct {
@@ -54,7 +57,10 @@ type PageOptions struct {
 	Cursor string
 }
 type JobFilter struct{ WorkerID, Status string }
-type InboxFilter struct{ Unread, Unacknowledged bool }
+
+// InboxFilter selects an inbox page. Attention asks the service to include each
+// Controller notice's structured subject (PR, lane, operation and evidence IDs).
+type InboxFilter struct{ Unread, Unacknowledged, Newest, Attention bool }
 type Page[T any] struct {
 	Items   []T    `json:"items"`
 	Cursor  string `json:"cursor"`
@@ -115,24 +121,38 @@ type JobHistoryEntry struct {
 	CreatedAt string   `json:"created_at"`
 }
 type InboxItem struct {
-	ID                string `json:"id"`
-	ConversationID    string `json:"conversation_id"`
-	SenderWorkerID    string `json:"sender_worker_id"`
-	RecipientWorkerID string `json:"recipient_worker_id"`
-	Preview           string `json:"preview"`
-	PreviewTruncated  bool   `json:"preview_truncated"`
-	Seen              bool   `json:"seen"`
-	Acknowledged      bool   `json:"acknowledged"`
-	CreatedAt         string `json:"created_at"`
+	OriginKind        MessageOrigin   `json:"origin_kind,omitempty"`
+	ID                string          `json:"id"`
+	ConversationID    string          `json:"conversation_id"`
+	SenderWorkerID    string          `json:"sender_worker_id"`
+	RecipientWorkerID string          `json:"recipient_worker_id"`
+	Preview           string          `json:"preview"`
+	PreviewTruncated  bool            `json:"preview_truncated"`
+	Seen              bool            `json:"seen"`
+	Acknowledged      bool            `json:"acknowledged"`
+	CreatedAt         string          `json:"created_at"`
+	Attention         *InboxAttention `json:"attention,omitempty"`
+}
+
+// InboxAttention is a Controller notice's structured subject, so callers never
+// copy identifiers out of a cut preview.
+type InboxAttention struct {
+	Kind        string `json:"kind"`
+	PullNumber  int64  `json:"pull_number,omitempty"`
+	Lane        string `json:"lane,omitempty"`
+	OperationID string `json:"operation_id,omitempty"`
+	EvidenceID  string `json:"evidence_id,omitempty"`
+	Inactive    bool   `json:"inactive,omitempty"`
 }
 type Message struct {
-	ID                string `json:"id"`
-	ConversationID    string `json:"conversation_id"`
-	SenderWorkerID    string `json:"sender_worker_id"`
-	RecipientWorkerID string `json:"recipient_worker_id"`
-	ReplyToMessageID  string `json:"reply_to_message_id,omitempty"`
-	Body              string `json:"body"`
-	CreatedAt         string `json:"created_at"`
+	OriginKind        MessageOrigin `json:"origin_kind,omitempty"`
+	ID                string        `json:"id"`
+	ConversationID    string        `json:"conversation_id"`
+	SenderWorkerID    string        `json:"sender_worker_id"`
+	RecipientWorkerID string        `json:"recipient_worker_id"`
+	ReplyToMessageID  string        `json:"reply_to_message_id,omitempty"`
+	Body              string        `json:"body"`
+	CreatedAt         string        `json:"created_at"`
 }
 type ConversationPage struct {
 	ConversationID string    `json:"conversation_id"`

@@ -14,17 +14,18 @@ import (
 const (
 	transientCLISourceHold = "preparation_source_resolution_provider_transient"
 	legacyCLISourceHold    = "preparation_source_resolution_provider_unavailable"
+	cliAllowanceLookupHold = "allowance_provider_lookup_failed"
 	transientSourceDelay   = 30 * time.Second
 )
 
-func transientCLISourceReason(reason string) bool {
-	return reason == transientCLISourceHold || reason == legacyCLISourceHold
+func retryableUnusedCLIPreparationReason(reason string) bool {
+	return reason == transientCLISourceHold || reason == legacyCLISourceHold || reason == cliAllowanceLookupHold
 }
 
-// A proven unused transient CLI preparation or supervisor-stopped preparation
-// can be reconsidered once, under the original
-// selection. The retained front nominates work. The driver must still read
-// fresh source and pass normal admission and dispatch guards.
+// A proven unused CLI source or allowance lookup failure, or a supervisor
+// stop before dispatch, can be reconsidered once under the original selection.
+// The retained front nominates work. The driver must still read fresh source
+// and allowance and pass normal admission and dispatch guards.
 func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx, project string, c Configuration, channel string) (*Operation, error) {
 	queue, err := json.Marshal(c.Queue)
 	if err != nil {
@@ -37,7 +38,7 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 		JOIN review_execution_attempts current ON current.id=o.attempt_id AND current.operation_id=o.id
 		JOIN review_automatic_selections a ON a.project_id=o.project_id AND a.pull_number=o.pull_number
 		JOIN review_selections s ON s.id=a.selection_id AND s.project_id=o.project_id AND s.operation_id=o.id
-		WHERE ((o.channel='cli' AND o.state='held' AND o.reason IN (?,?)) OR (o.state='cancelled' AND o.reason='supervisor_stopping'))
+			WHERE ((o.channel='cli' AND o.state='held' AND o.reason IN (?,?,?)) OR (o.state='cancelled' AND o.reason='supervisor_stopping'))
 		AND current.state=o.state AND current.revision=2 AND current.anchor_json='null'
 		AND current.intent='' AND current.external_id=''
 		AND NOT EXISTS(SELECT 1 FROM review_cli_preflight p WHERE p.attempt_id=current.id)
@@ -50,9 +51,9 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 			AND julianday(newer.created_at)>=julianday(o.created_at))
 		AND NOT EXISTS(SELECT 1 FROM review_execution_attempts old
 			JOIN review_execution_transitions t ON t.attempt_id=old.id AND t.revision=2
-			WHERE old.operation_id=o.id AND old.id<>o.attempt_id AND t.reason IN (?,?,'supervisor_stopping'))
-		ORDER BY q.key`, string(queue), project, channel, transientCLISourceHold, legacyCLISourceHold,
-		now.Add(-transientSourceDelay).UTC().Format(time.RFC3339Nano), transientCLISourceHold, legacyCLISourceHold)
+				WHERE old.operation_id=o.id AND old.id<>o.attempt_id AND t.reason IN (?,?,?,'supervisor_stopping'))
+			ORDER BY q.key`, string(queue), project, channel, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold,
+		now.Add(-transientSourceDelay).UTC().Format(time.RFC3339Nano), transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold)
 	if err != nil {
 		return nil, err
 	}
@@ -159,7 +160,7 @@ func legacyCLISourceRecovered(ctx context.Context, tx *sql.Tx, o Operation, f fr
 	var id string
 	err := tx.QueryRowContext(ctx, `SELECT id FROM review_source_refreshes WHERE project_id=? AND repository_id=?
 		AND pull_number=? AND head_sha=? AND configuration_revision=? AND capability_fingerprint=?
-		AND state='completed' AND julianday(updated_at)>=julianday(?) ORDER BY julianday(updated_at) DESC LIMIT 1`,
+		AND state='completed' AND julianday(updated_at)>=julianday(?) ORDER BY julianday(updated_at) DESC,`+subMillisecondOrderSQL("updated_at")+` DESC,id LIMIT 1`,
 		o.ProjectID, f.repository, o.PullNumber, o.HeadSHA, f.configuration, o.CapabilityFingerprint, o.UpdatedAt).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
@@ -186,7 +187,10 @@ func (e *Engine) requeueUnusedPreparation(ctx context.Context, tx *sql.Tx, o Ope
 		return err
 	}
 	action := "retry_transient_source"
-	if o.Reason == "supervisor_stopping" {
+	switch o.Reason {
+	case cliAllowanceLookupHold:
+		action = "retry_allowance_lookup"
+	case "supervisor_stopping":
 		action = "retry_stopped_preparation"
 	}
 	scope := core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}

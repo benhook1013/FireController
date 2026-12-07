@@ -1,0 +1,282 @@
+.project-signin.oauth-page {
+  margin-top: clamp(16px, 4vh, 40px);
+  margin-bottom: clamp(24px, 6vh, 64px);
+}
+.oauth-page .connect-card {
+  max-width: 640px;
+  padding: 26px 32px 22px;
+  border-left: 1px solid var(--fc-surface_border, #d3c8bf);
+}
+.oauth-page .connect-card form {
+  margin-top: 0;
+}
+.oauth-page .connect-card .eyebrow {
+  margin-bottom: 8px;
+}
+.oauth-page .connect-card h2 {
+  margin-bottom: 10px;
+}
+.oauth-page .field-note {
+  margin: 14px 0 0;
+}
+.oauth-page .connect-card h2 {
+  overflow-wrap: anywhere;
+}
+.oauth-projects {
+  border: 0;
+  padding: 0;
+  margin: 18px 0 4px;
+  min-width: 0;
+}
+.oauth-projects legend {
+  padding: 0;
+  font-size: 0.79rem;
+  font-weight: 700;
+  color: var(--fc-surface_muted, #5e535d);
+  margin-bottom: 8px;
+}
+.oauth-project {
+  padding: 14px 0;
+  border-top: 1px solid var(--fc-surface_border, #ded8d0);
+}
+.oauth-page .oauth-project-name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.95rem;
+  margin: 0;
+  color: var(--fc-surface_text, #312c34);
+}
+.oauth-page .oauth-project-name input {
+  width: auto;
+  margin: 0;
+}
+.oauth-project-name small {
+  font-size: 0.72rem;
+}
+.oauth-project-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  margin: 12px 0 0 26px;
+}
+.oauth-page .oauth-project-options label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  font-size: 0.74rem;
+  font-weight: 650;
+  color: var(--fc-surface_muted, #5e535d);
+}
+.oauth-page .oauth-project-options select {
+  width: 100%;
+  max-width: 240px;
+  min-width: 0;
+}
+.oauth-actions {
+  display: flex;
+  gap: 8px;
+  margin: 16px 0 0;
+}
+.oauth-actions button {
+  margin: 0;
+}
+.oauth-button-link {
+  display: inline-block;
+  padding: 9px 13px;
+  margin-right: 6px;
+  border: 1px solid var(--fc-canvas_border, #c8c7c4);
+  border-radius: 6px;
+  font-size: 0.86rem;
+  font-weight: 650;
+}
+.oauth-app-list {
+  border-bottom: 1px solid var(--fc-surface_border, #ded8d0);
+}
+.oauth-app-list > li {
+  padding: 14px 0;
+  border-top: 1px solid var(--fc-surface_border, #ded8d0);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.oauth-app-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.oauth-page .oauth-app-head button {
+  flex-shrink: 0;
+  margin: 0;
+}
+.oauth-page .oauth-apps {
+  padding-bottom: 20px;
+}
+.oauth-page .oauth-apps > p.muted:last-child {
+  margin-bottom: 0;
+}
+.oauth-grant-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0 6px;
+  font-size: 0.85rem;
+}
+.oauth-grant-table th,
+.oauth-grant-table td {
+  text-align: left;
+  padding: 5px 12px 5px 0;
+  vertical-align: top;
+  border-top: 1px solid var(--fc-surface_border, #ded8d0);
+}
+.oauth-grant-table thead th {
+  border-top: 0;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--fc-surface_muted, #5e535d);
+}
+.oauth-grant-table tbody th {
+  font-weight: 600;
+}
+.oauth-grant-table td:last-child {
+  text-align: right;
+  padding-right: 0;
+  white-space: nowrap;
+}
+.oauth-grant-table td[data-label="Access"] {
+  white-space: nowrap;
+}
+.oauth-grant-table tr.oauth-grant-edit td {
+  border-top: 0;
+  text-align: left;
+  white-space: normal;
+}
+.oauth-app-times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 4px 0 0;
+  line-height: 1.4;
+}
+.header-utility-link {
+  white-space: nowrap;
+  font-size: 0.86rem;
+  font-weight: 650;
+  color: var(--fc-header_text, #fff);
+}
+@media (max-width: 650px) {
+  .project-signin.oauth-page {
+    margin-top: 12px;
+  }
+  .oauth-page .connect-card {
+    padding: 22px 20px 18px;
+  }
+  .oauth-project-options {
+    margin-left: 0;
+  }
+  .oauth-grant-table thead {
+    display: none;
+  }
+  .oauth-grant-table tr {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 2px 12px;
+    padding: 8px 0;
+    border-top: 1px solid var(--fc-surface_border, #ded8d0);
+  }
+  .oauth-grant-table tr.oauth-grant-edit {
+    border-top: 0;
+    padding-top: 0;
+  }
+  .oauth-grant-table th,
+  .oauth-grant-table td {
+    border: 0;
+    padding: 0;
+    text-align: left;
+  }
+  .oauth-grant-table tbody th,
+  .oauth-grant-table td:last-child {
+    grid-column: 1/-1;
+    text-align: left;
+  }
+  .oauth-grant-table td[data-label]::before {
+    content: attr(data-label);
+    color: var(--fc-surface_muted, #5e535d);
+  }
+  .oauth-grant-table td[data-label] {
+    display: contents;
+  }
+}
+.oauth-page .oauth-workers {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.oauth-page .oauth-workers legend {
+  padding: 0;
+  margin-bottom: 8px;
+  font-size: 0.74rem;
+  font-weight: 650;
+  color: var(--fc-surface_muted, #5e535d);
+}
+.oauth-page .oauth-workers .oauth-check {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 0.85rem;
+  font-weight: 500;
+  color: var(--fc-surface_text, #312c34);
+  line-height: 1.3;
+  min-width: 0;
+}
+.oauth-page .oauth-workers .oauth-check input {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  margin: 0;
+  accent-color: var(--fc-accent_background, #a51e28);
+}
+.oauth-page .oauth-workers .oauth-check span {
+  overflow-wrap: anywhere;
+}
+.oauth-page .oauth-workers .oauth-all {
+  font-weight: 650;
+  margin-bottom: 10px;
+}
+.oauth-page .oauth-worker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px 16px;
+  padding-left: 24px;
+}
+.oauth-page .oauth-worker-grid[aria-disabled="true"] {
+  opacity: 0.5;
+}
+.oauth-page .oauth-workers-note {
+  display: block;
+  margin-top: 8px;
+  font-size: 0.74rem;
+}
+.oauth-page .oauth-app-edit {
+  margin: 8px 0 12px;
+}
+.oauth-page .link-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+.oauth-page .oauth-app-edit .oauth-workers {
+  margin-bottom: 12px;
+}
+.oauth-page .oauth-app-edit button {
+  margin: 0 6px 0 0;
+}

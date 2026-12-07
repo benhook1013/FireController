@@ -25,9 +25,6 @@ func selectionFixture(t *testing.T) *attemptFixture {
 func selectionFixtureWithQueue(t *testing.T, queue []int64) *attemptFixture {
 	t.Helper()
 	f := newAttemptFixture(t)
-	if err := reviews.EnsureSchema(t.Context(), f.store); err != nil {
-		t.Fatal(err)
-	}
 	zero := int64(0)
 	seedLegacyExecutionConfiguration(t, f, attemptProject, "config-exec-project-one-0", Configuration{ExpectedRevision: &zero, CapabilityID: "test-capability", Mode: "independent", Queue: queue, Channels: []string{"cli", "hosted"}})
 	for _, p := range []string{attemptProject, otherAttemptProject} {
@@ -98,7 +95,7 @@ func TestRunSelectionOneChildReplayRestartAndOriginalBinding(t *testing.T) {
 	before := selectionCounts(t, f)
 	selectionNext(t, f, reader)
 	got := selectionRead(t, f, r.ID)
-	if got.State != "selected" || got.OperationID == "" || got.Revision != 3 || got.WorkerID != "selection-worker" || reader.calls.Load() != 3 {
+	if got.State != "selected" || got.OperationID == "" || got.Revision != 3 || got.WorkerID != "selection-worker" || reader.calls.Load() != 2 {
 		t.Fatal("selection did not create exactly one bounded child", got, reader.calls.Load())
 	}
 	op, err := f.e.ReadOperation(t.Context(), selectionScope(t, f, attemptProject, f.writer, "read"), got.OperationID)
@@ -110,7 +107,7 @@ func TestRunSelectionOneChildReplayRestartAndOriginalBinding(t *testing.T) {
 		t.Fatal("no durable child")
 	}
 	worked, err := f.e.runNext(t.Context(), map[string]TargetReader{"test-capability": reader})
-	if err != nil || worked || selectionCounts(t, f) != counts || reader.calls.Load() != 3 {
+	if err != nil || worked || selectionCounts(t, f) != counts || reader.calls.Load() != 2 {
 		t.Fatal("completion autonomously repeated selection", err)
 	}
 	f.configure(t, attemptProject, "test-capability", 1, false)
@@ -229,7 +226,7 @@ func TestRunSelectionFrontPrefixAndExpectedAssertion(t *testing.T) {
 			selectionNext(t, f, reader)
 			got := selectionRead(t, f, r.ID)
 			want := int64(2)
-			wantCalls := map[int64]int{2: 1, 4: 1}
+			wantCalls := map[int64]int{2: 1}
 			if mode == "merged-prefix" || mode == "stopped-prefix" || mode == "closed-prefix" {
 				want = 4
 				wantCalls = map[int64]int{2: 1, 4: 1}
@@ -249,9 +246,6 @@ func TestRunSelectionFrontPrefixAndExpectedAssertion(t *testing.T) {
 				if err != nil || got.State != "selected" || op.PullNumber != want {
 					t.Fatal(got, op, err)
 				}
-			}
-			if mode == "closed-prefix" || mode == "stopped-prefix" {
-				wantCalls[4] = 2
 			}
 			gotCalls := map[int64]int{}
 			for _, number := range calls {
@@ -280,7 +274,9 @@ func TestRunSelectionPendingNativeEvidenceAndLiveActionHold(t *testing.T) {
 			if mode == "queued-native" {
 				f.enqueue(t, attemptProject, "native", "cli", 2, 1)
 			} else {
-				a, _ := roundCapture(t, f, 1, false)
+				// Keep one undecided finding so the settled capture remains pending;
+				// a complete zero-finding capture now finalizes on settlement.
+				a, _ := roundCapture(t, f, 1, true)
 				zero := int64(0)
 				_, err := f.e.ConfigureRoundControl(t.Context(), f.scope(t, attemptProject, f.admin, true), "stop", 2, "cli", RoundControlRequest{ExpectedRevision: &zero, Action: "close"})
 				if err != nil {
@@ -317,33 +313,52 @@ func TestRunSelectionRechecksAfterSourceAndRollsBackLinkedChild(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := selectionFixture(t)
 			r, _ := selectionEnqueue(t, f, "one", "cli", nil)
-			reader := &refreshTestReader{pull: func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
-				p := reviewprovider.Pull{Number: n, RepositoryID: 801, State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", ChangedFiles: 1}
-				return p, nil
-			}}
-			worked, err := runNextWithSourceMutation(t, f, reader, 2, func() {
-				switch mode {
-				case "configuration":
-					f.configure(t, attemptProject, "test-capability", 1, false)
-				case "revoked":
-					if _, err := f.store.DB().Exec(`UPDATE credentials SET revoked=1 WHERE id='exec-writer-cred'`); err != nil {
-						t.Fatal(err)
-					}
-				case "deleted-worker":
-					if _, err := f.store.DB().Exec(`DELETE FROM workers WHERE project_id=? AND id='selection-worker'`, attemptProject); err != nil {
-						t.Fatal(err)
-					}
-				case "round-close":
-					zero := int64(0)
-					if _, err := f.e.ConfigureRoundControl(t.Context(), f.scope(t, attemptProject, f.admin, true), "closed-during-read", 2, "cli", RoundControlRequest{ExpectedRevision: &zero, Action: "close"}); err != nil {
-						t.Fatal(err)
-					}
-				case "event-failure":
-					if _, err := f.store.DB().Exec(`CREATE TRIGGER selection_fault BEFORE INSERT ON events WHEN NEW.event_type='review.selection_updated' AND json_extract(NEW.payload_json,'$.state')='selected' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END`); err != nil {
-						t.Fatal(err)
-					}
+			var mutationOnce sync.Once
+			reader := &refreshTestReader{}
+			reader.pull = func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
+				if n == 2 {
+					mutationOnce.Do(func() {
+						switch mode {
+						case "configuration":
+							f.configure(t, attemptProject, "test-capability", 1, false)
+						case "revoked":
+							if _, err := f.store.DB().Exec(`UPDATE credentials SET revoked=1 WHERE id='exec-writer-cred'`); err != nil {
+								t.Fatal(err)
+							}
+						case "deleted-worker":
+							if _, err := f.store.DB().Exec(`DELETE FROM workers WHERE project_id=? AND id='selection-worker'`, attemptProject); err != nil {
+								t.Fatal(err)
+							}
+						case "round-close":
+							zero := int64(0)
+							if _, err := f.e.ConfigureRoundControl(t.Context(), f.scope(t, attemptProject, f.admin, true), "closed-during-read", 2, "cli", RoundControlRequest{ExpectedRevision: &zero, Action: "close"}); err != nil {
+								t.Fatal(err)
+							}
+						case "event-failure":
+							if _, err := f.store.DB().Exec(`CREATE TRIGGER selection_fault BEFORE INSERT ON events WHEN NEW.event_type='review.selection_updated' AND json_extract(NEW.payload_json,'$.state')='selected' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END`); err != nil {
+								t.Fatal(err)
+							}
+						}
+					})
 				}
-			})
+				return reviewprovider.Pull{Number: n, RepositoryID: 801, State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", ChangedFiles: 1}, nil
+			}
+			// The source phase can still finish local classification; a changed grant
+			// may finish the whole queue only if the remaining prefix is also complete.
+			if mode == "round-close" {
+				reader.pull = func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
+					zero := int64(0)
+					if n == 2 {
+						mutationOnce.Do(func() {
+							if _, err := f.e.ConfigureRoundControl(t.Context(), f.scope(t, attemptProject, f.admin, true), "closed-during-read", 2, "cli", RoundControlRequest{ExpectedRevision: &zero, Action: "close"}); err != nil {
+								t.Fatal(err)
+							}
+						})
+					}
+					return reviewprovider.Pull{Number: n, RepositoryID: 801, State: "open", HeadSHA: strings.Repeat("a", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", ChangedFiles: 1}, nil
+				}
+			}
+			worked, err := f.e.runNext(t.Context(), map[string]TargetReader{"test-capability": reader})
 			if !worked {
 				t.Fatal("no selection work")
 			}
@@ -552,42 +567,174 @@ func TestRunSelectionNativeCoverageAndAdditionalGrantRemainChannelLocal(t *testi
 	}
 }
 
-// Keep fixture helpers (and their Fatal calls) on the test goroutine while the
-// selection worker is paused at a deterministic source-read checkpoint.
-func runNextWithSourceMutation(t *testing.T, f *attemptFixture, reader *refreshTestReader, number int64, mutate func()) (bool, error) {
-	t.Helper()
-	request, resume, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	pull := reader.pull
-	reader.pull = func(ctx context.Context, repo string, n int64) (reviewprovider.Pull, error) {
-		if n == number {
-			once.Do(func() { close(request); <-resume })
+func TestRunSelectionEvidenceProofBetweenChoiceAndSettlement(t *testing.T) {
+	testSelectionEvidenceProof(t, false)
+}
+
+// testSelectionEvidenceProof covers explicit selections and, with automatic,
+// the incident where evidence movement must rearm automatic selection alone.
+func testSelectionEvidenceProof(t *testing.T, automatic bool) {
+	for _, channel := range []string{"cli", "hosted"} {
+		for _, scenario := range []struct {
+			name                  string
+			proofBeforeSettlement bool
+			precedingDraft        bool
+		}{
+			{name: "unchanged-hold"},
+			{name: "proof-before-settlement", proofBeforeSettlement: true},
+			{name: "draft-masks-unchanged-hold", precedingDraft: true},
+			{name: "draft-masks-proof-before-settlement", proofBeforeSettlement: true, precedingDraft: true},
+		} {
+			t.Run(channel+"/"+scenario.name, func(t *testing.T) {
+				proofBeforeSettlement := scenario.proofBeforeSettlement
+				queue, heldReason := []int64{2}, "review_evidence_pending"
+				if scenario.precedingDraft {
+					queue, heldReason = []int64{1, 2}, "pull_draft"
+				}
+				var f *attemptFixture
+				var a Attempt
+				var evidence string
+				var finalRevision int64
+				if channel == "cli" {
+					f, a, evidence, _ = coverageFixture(t, 1, false)
+					adjudicationDecide(t, f, evidence, "accept", 0, 0, "accepted")
+					coverageFinalize(t, f, a, evidence, 1)
+					finalRevision = 2
+				} else {
+					f, a, evidence, _ = hostedComparisonFixture(t, false)
+					adjudicationDecide(t, f, evidence, "accept", 0, 0, "accepted")
+					adjudicationDecide(t, f, evidence, "reject-one", 1, 1, "rejected")
+					adjudicationDecide(t, f, evidence, "reject-two", 2, 2, "rejected")
+					coverageFinalize(t, f, a, evidence, 3)
+					finalRevision = 4
+				}
+				admissionSQL(t, f, `INSERT INTO workers(project_id,id,name) VALUES(?,'selection-worker','Selector')`, attemptProject)
+				one := int64(1)
+				_, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "only-pending-pull", Configuration{ExpectedRevision: &one, CapabilityID: "test-capability", Mode: "independent", Queue: queue, Channels: []string{"cli", "hosted"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				roundGrant(t, f, 2, channel, 0, 2, 3, "more-review-after-fix")
+				start := func(key string) Run {
+					receipt, _ := selectionEnqueue(t, f, key, channel, nil)
+					return selectionRead(t, f, receipt.ID)
+				}
+				if automatic {
+					admissionSQL(t, f, `UPDATE grants SET can_manage=1 WHERE credential_id='exec-writer-cred'`)
+					zero := int64(0)
+					enabled := true
+					if _, err = f.e.ConfigureScheduling(t.Context(), selectionScope(t, f, attemptProject, f.writer, "write"), "automatic-rearm", SchedulingRequest{ExpectedRevision: &zero, AutomaticCLI: &enabled, AutomaticHosted: &enabled}); err != nil {
+						t.Fatal(err)
+					}
+					start = func(key string) Run {
+						var worked bool
+						var err error
+						readers := map[string]TargetReader{"test-capability": &refreshTestReader{}}
+						if channel == "cli" {
+							worked, err = f.e.generateAutomaticCLI(t.Context(), readers)
+						} else {
+							worked, err = f.e.generateAutomaticHosted(t.Context(), readers)
+						}
+						if err != nil || !worked {
+							t.Fatal("automatic selection did not start without an unrelated event", key, worked, err)
+						}
+						return schedulingLatest(t, f)
+					}
+				}
+				r := start("proof-selection")
+				var configuration Configuration
+				var repo int64
+				var pins map[int64]reviews.SourceMetadataPin
+				// Claim just as runNext does, then stop at the real choose/write
+				// boundary to admit the concurrent finding proof deterministically.
+				err = f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+					var reason string
+					configuration, repo, reason, err = f.e.runBinding(ctx, tx, r)
+					if err != nil {
+						return err
+					}
+					if reason != "" {
+						return fmt.Errorf("unexpected fixture binding: %s", reason)
+					}
+					if f.e.publishAttempt != nil {
+						pins, err = reviews.PinSourceMetadata(ctx, tx, r.ProjectID, configuration.Queue)
+						if err != nil {
+							return err
+						}
+					}
+					return updateRun(ctx, tx, r, "selecting", "", "")
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				r = selectionRead(t, f, r.ID)
+				reader := &refreshTestReader{pull: func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
+					p := reviewprovider.Pull{RepositoryID: 801, Number: n, State: "open", HeadSHA: strings.Repeat("f", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", ChangedFiles: 1}
+					if scenario.precedingDraft && n == 1 {
+						draft := true
+						p.IsDraft = &draft
+					}
+					return p, nil
+				}}
+				choice, err := f.e.chooseRun(t.Context(), r, repo, configuration, reader)
+				if err != nil || choice.state != "held" || choice.reason != heldReason {
+					t.Fatalf("expected genuine pending-evidence choice, got %+v: %v", choice, err)
+				}
+				choiceReads := reader.calls.Load()
+				if proofBeforeSettlement {
+					coverageFix(t, f, evidence, "concurrent-fix-proof", finalRevision, 0, "")
+				}
+				if worked, err := f.e.finishRunChoice(t.Context(), r, repo, pins, choice); err != nil || !worked {
+					t.Fatal(worked, err)
+				}
+				if reader.calls.Load() != choiceReads {
+					t.Fatal("local settlement performed provider reads")
+				}
+				settled := selectionRead(t, f, r.ID)
+				wantReason := heldReason
+				if proofBeforeSettlement {
+					wantReason = "selection_changed"
+				}
+				if settled.State != "held" || settled.Reason != wantReason || settled.OperationID != "" {
+					t.Fatalf("stale local choice settled incorrectly: %+v, want reason %s", settled, wantReason)
+				}
+				if n := attemptCount(t, f.store, `SELECT count(*) FROM review_operations`); n != 1 {
+					t.Fatal("settlement admitted an unverified child", n)
+				}
+				// An explicit terminal selection never resumes itself, even after
+				// restart. A new start must reacquire ordinary provider facts.
+				f.e, err = New(f.store, attemptCapabilities)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = f.e.RecoverReviewRuns(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if worked, err := f.e.runNext(t.Context(), map[string]TargetReader{"test-capability": reader}); err != nil || worked {
+					t.Fatal("terminal selection resumed", worked, err)
+				}
+				if !proofBeforeSettlement {
+					coverageFix(t, f, evidence, "later-fix-proof", finalRevision, 0, "")
+				}
+				freshRun := start("fresh-proof-selection")
+				if freshRun.ID == r.ID {
+					t.Fatal("reused terminal selection")
+				}
+				selectionNext(t, f, reader)
+				fresh := selectionRead(t, f, freshRun.ID)
+				if fresh.State != "selected" || fresh.OperationID == "" || reader.calls.Load() != 2*choiceReads {
+					t.Fatal("did not dispatch through one fresh source pass", fresh, reader.calls.Load())
+				}
+				op, err := f.e.ReadOperation(t.Context(), selectionScope(t, f, attemptProject, f.writer, "read"), fresh.OperationID)
+				if err != nil || op.PullNumber != 2 || op.HeadSHA != strings.Repeat("f", 40) || op.Channel != channel {
+					t.Fatal(op, err)
+				}
+				if n := attemptCount(t, f.store, `SELECT count(*) FROM review_operations`); n != 2 {
+					t.Fatal("duplicate child operation", n)
+				}
+			})
 		}
-		return pull(ctx, repo, n)
 	}
-	var worked bool
-	var err error
-	go func() {
-		defer close(finished)
-		worked, err = f.e.runNext(t.Context(), map[string]TargetReader{"test-capability": reader})
-	}()
-	released := false
-	defer func() {
-		if !released {
-			close(resume)
-		}
-		<-finished
-	}()
-	select {
-	case <-request:
-		mutate()
-	case <-finished:
-		t.Fatal("selection ended before source mutation", worked, err)
-	}
-	close(resume)
-	released = true
-	<-finished
-	return worked, err
 }
 
 func TestRunSelectionReaderlessRecoveryCannotResetLiveWorker(t *testing.T) {
@@ -702,144 +849,6 @@ func TestRunSelectionReaderlessRecoveryOwnsLifetimeAndReleasesAfterFailure(t *te
 	}
 }
 
-// The proof can commit after chooseRun's read transaction but before its final
-// write. Exercise that exact interleaving without timers or provider traffic.
-func TestRunSelectionEvidenceProofBetweenChoiceAndSettlement(t *testing.T) {
-	for _, channel := range []string{"cli", "hosted"} {
-		for _, scenario := range []struct {
-			name                  string
-			proofBeforeSettlement bool
-			precedingDraft        bool
-		}{
-			{name: "unchanged-hold"},
-			{name: "proof-before-settlement", proofBeforeSettlement: true},
-			{name: "draft-masks-unchanged-hold", precedingDraft: true},
-			{name: "draft-masks-proof-before-settlement", proofBeforeSettlement: true, precedingDraft: true},
-		} {
-			t.Run(channel+"/"+scenario.name, func(t *testing.T) {
-				proofBeforeSettlement := scenario.proofBeforeSettlement
-				queue, heldReason := []int64{2}, "review_evidence_pending"
-				if scenario.precedingDraft {
-					queue, heldReason = []int64{1, 2}, "pull_draft"
-				}
-				var f *attemptFixture
-				var a Attempt
-				var evidence string
-				var finalRevision int64
-				if channel == "cli" {
-					f, a, evidence, _ = coverageFixture(t, 1, false)
-					adjudicationDecide(t, f, evidence, "accept", 0, 0, "accepted")
-					coverageFinalize(t, f, a, evidence, 1)
-					finalRevision = 2
-				} else {
-					f, a, evidence, _ = hostedComparisonFixture(t, false)
-					adjudicationDecide(t, f, evidence, "accept", 0, 0, "accepted")
-					adjudicationDecide(t, f, evidence, "reject-one", 1, 1, "rejected")
-					adjudicationDecide(t, f, evidence, "reject-two", 2, 2, "rejected")
-					coverageFinalize(t, f, a, evidence, 3)
-					finalRevision = 4
-				}
-				admissionSQL(t, f, `INSERT INTO workers(project_id,id,name) VALUES(?,'selection-worker','Selector')`, attemptProject)
-				one := int64(1)
-				_, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "only-pending-pull", Configuration{ExpectedRevision: &one, CapabilityID: "test-capability", Mode: "independent", Queue: queue, Channels: []string{"cli", "hosted"}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				roundGrant(t, f, 2, channel, 0, 2, 3, "more-review-after-fix")
-				receipt, _ := selectionEnqueue(t, f, "proof-selection", channel, nil)
-				r := selectionRead(t, f, receipt.ID)
-				var configuration Configuration
-				var repo int64
-				var pins map[int64]reviews.SourceMetadataPin
-				// Claim just as runNext does, then stop at the real choose/write
-				// boundary to admit the concurrent finding proof deterministically.
-				err = f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-					var reason string
-					configuration, repo, reason, err = f.e.runBinding(ctx, tx, r)
-					if err != nil {
-						return err
-					}
-					if reason != "" {
-						return fmt.Errorf("unexpected fixture binding: %s", reason)
-					}
-					if f.e.publishAttempt != nil {
-						pins, err = reviews.PinSourceMetadata(ctx, tx, r.ProjectID, configuration.Queue)
-						if err != nil {
-							return err
-						}
-					}
-					return updateRun(ctx, tx, r, "selecting", "", "")
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				r = selectionRead(t, f, r.ID)
-				reader := &refreshTestReader{pull: func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
-					p := reviewprovider.Pull{RepositoryID: 801, Number: n, State: "open", HeadSHA: strings.Repeat("f", 40), BaseSHA: strings.Repeat("b", 40), BaseRef: "main", ChangedFiles: 1}
-					if scenario.precedingDraft && n == 1 {
-						draft := true
-						p.IsDraft = &draft
-					}
-					return p, nil
-				}}
-				choice, err := f.e.chooseRun(t.Context(), r, repo, configuration, reader)
-				if err != nil || choice.state != "held" || choice.reason != heldReason {
-					t.Fatalf("expected genuine pending-evidence choice, got %+v: %v", choice, err)
-				}
-				choiceReads := reader.calls.Load()
-				if proofBeforeSettlement {
-					coverageFix(t, f, evidence, "concurrent-fix-proof", finalRevision, 0, "")
-				}
-				if worked, err := f.e.finishRunChoice(t.Context(), r, repo, pins, choice); err != nil || !worked {
-					t.Fatal(worked, err)
-				}
-				if reader.calls.Load() != choiceReads {
-					t.Fatal("local settlement performed provider reads")
-				}
-				settled := selectionRead(t, f, r.ID)
-				wantReason := heldReason
-				if proofBeforeSettlement {
-					wantReason = "selection_changed"
-				}
-				if settled.State != "held" || settled.Reason != wantReason || settled.OperationID != "" {
-					t.Fatalf("stale local choice settled incorrectly: %+v, want reason %s", settled, wantReason)
-				}
-				if n := attemptCount(t, f.store, `SELECT count(*) FROM review_operations`); n != 1 {
-					t.Fatal("settlement admitted an unverified child", n)
-				}
-				// An explicit terminal selection never resumes itself, even after
-				// restart. A new start must reacquire ordinary provider facts.
-				f.e, err = New(f.store, attemptCapabilities)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err = f.e.RecoverReviewRuns(t.Context()); err != nil {
-					t.Fatal(err)
-				}
-				if worked, err := f.e.runNext(t.Context(), map[string]TargetReader{"test-capability": reader}); err != nil || worked {
-					t.Fatal("terminal selection resumed", worked, err)
-				}
-				if !proofBeforeSettlement {
-					coverageFix(t, f, evidence, "later-fix-proof", finalRevision, 0, "")
-				}
-				freshReceipt, _ := selectionEnqueue(t, f, "fresh-proof-selection", channel, nil)
-				selectionNext(t, f, reader)
-				fresh := selectionRead(t, f, freshReceipt.ID)
-				if fresh.State != "selected" || fresh.OperationID == "" || reader.calls.Load() != 2*choiceReads {
-					t.Fatal("did not dispatch through one fresh source pass", fresh, reader.calls.Load())
-				}
-				op, err := f.e.ReadOperation(t.Context(), selectionScope(t, f, attemptProject, f.writer, "read"), fresh.OperationID)
-				if err != nil || op.PullNumber != 2 || op.HeadSHA != strings.Repeat("f", 40) || op.Channel != channel {
-					t.Fatal(op, err)
-				}
-				if n := attemptCount(t, f.store, `SELECT count(*) FROM review_operations`); n != 2 {
-					t.Fatal("duplicate child operation", n)
-				}
-			})
-		}
-	}
-}
-
 func TestSelectionVerifiedTerminalMetadataNotifiesOnce(t *testing.T) {
 	f := attemptProjectionFixture(t, true)
 	if err := inbox.EnsureSchema(t.Context(), f.store); err != nil {
@@ -873,5 +882,47 @@ func TestSelectionVerifiedTerminalMetadataNotifiesOnce(t *testing.T) {
 	}
 	if n := attemptCount(t, f.store, `SELECT count(*) FROM inbox_messages WHERE recipient_worker_id='notice-follower' AND origin_kind='controller'`); n != 1 {
 		t.Fatal("terminal selection observation must notify its follower once", n)
+	}
+}
+
+func TestHostedContinuationManualSelectionSupersessionScope(t *testing.T) {
+	for _, target := range []struct {
+		name     string
+		expected *int64
+	}{{"untargeted", nil}, {"explicit", new(int64)}} {
+		t.Run(target.name, func(t *testing.T) {
+			f := selectionFixture(t)
+			const front, other int64 = 2, 4
+			if target.expected != nil {
+				*target.expected = front
+			}
+			receipt, _ := selectionEnqueue(t, f, "later-manual-selection", "hosted", target.expected)
+			check := func(pull int64, want bool) {
+				t.Helper()
+				tx, err := f.store.DB().BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				c := &hostedContinuation{Project: attemptProject}
+				got, err := hostedContinuationSuperseded(t.Context(), tx, c, pull)
+				if err != nil || got != want {
+					t.Fatalf("pull %d: superseded=%t, want %t, err=%v", pull, got, want, err)
+				}
+			}
+			check(other, false)
+			check(front, target.expected != nil)
+
+			selectionNext(t, f, &refreshTestReader{})
+			run := selectionRead(t, f, receipt.ID)
+			if run.State != "selected" || run.OperationID == "" {
+				t.Fatal("expected a real selected Hosted operation", run)
+			}
+			timerControl(t, f, run.OperationID, "cancel", "cancel-selected")
+			// After cancellation, the same-pull request remains in the audit
+			// log; no queued operation is needed to prove supersession.
+			check(front, true)
+			check(other, false)
+		})
 	}
 }

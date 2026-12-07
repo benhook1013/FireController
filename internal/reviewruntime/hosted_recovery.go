@@ -18,6 +18,41 @@ type HostedRecoveryReader interface {
 	ObserveHosted(context.Context, string, int64) (reviewprovider.HostedPublicationSnapshot, error)
 }
 
+// hostedCheckReader is the optional read of CodeRabbit's own check run (or
+// commit status) on the head. The driver binds the capability's progress
+// surface; readers without it simply skip this display signal.
+type hostedCheckReader interface {
+	ObserveHostedCheck(context.Context, string, string) (reviewprovider.HostedActivity, error)
+}
+
+// recordHostedCheck shows "Reviewing" from GitHub's structured check run, so a
+// CodeRabbit comment layout change cannot hide an active review. Only a check
+// that started at or after this attempt's confirmed trigger on the same head
+// counts. It is display evidence only: no completion, credit or settlement, and
+// a failed read changes nothing.
+func recordHostedCheck(ctx context.Context, reader HostedRecoveryReader, engine *reviewexec.Engine, project string, attempt reviewexec.Attempt, repository string, trigger reviewprovider.HostedTriggerRecovery) {
+	checks, ok := reader.(hostedCheckReader)
+	if !ok || attempt.State != "active" || attempt.Anchor == nil || trigger.CreatedAt.IsZero() {
+		return
+	}
+	activity, err := checks.ObserveHostedCheck(ctx, repository, attempt.Anchor.CandidateSHA)
+	if err != nil || activity.State != "active" || activity.SourceID <= 0 {
+		return
+	}
+	started := activity.StartedAt
+	if started.IsZero() {
+		started = activity.CreatedAt
+	}
+	if started.IsZero() || started.Before(trigger.CreatedAt) || started.After(activity.ObservedAt) {
+		return
+	}
+	_ = engine.RecordActivityEvidence(ctx, project, attempt.ID, reviewexec.ActivityEvidence{
+		AttemptID: attempt.ID, HeadSHA: attempt.Anchor.CandidateSHA, Kind: "hosted_check_observed",
+		ObservedAt: activity.ObservedAt.Format(time.RFC3339Nano), TriggerID: strconv.FormatInt(trigger.CommentID, 10),
+		CheckRunID: activity.SourceID, CheckStartedAt: started.UTC().Format(time.RFC3339Nano),
+	})
+}
+
 // RecoveredHosted reports one bounded recovery pass, not policy sufficiency or
 // finalization. Pending findings remain pending after execution completes.
 type RecoveredHosted struct {
@@ -42,7 +77,7 @@ func observeHostedAttempt(ctx context.Context, reader HostedRecoveryReader, capt
 	if ctx == nil || reader == nil || captures == nil || engine == nil {
 		return RecoveredHosted{}, core.Fail("validation_failed", "Use the configured hosted recovery capability.", 400)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(reviewprovider.WithGitHubCaller(ctx, "hosted_recovery"), 20*time.Second)
 	defer cancel()
 	bound, err := engine.ReadHostedRecovery(ctx, project, attemptID, capabilityID)
 	if err != nil {
@@ -54,7 +89,7 @@ func observeHostedAttempt(ctx context.Context, reader HostedRecoveryReader, capt
 		result.Reason = "already_completed"
 		return result, nil
 	}
-	if attempt.State == "rate_limited" || attempt.State == "failed" && bound.Operation.Reason == "hosted_review_skipped" {
+	if attempt.State == "rate_limited" || attempt.State == "failed" && (bound.Operation.Reason == "hosted_review_skipped" || bound.Operation.Reason == reviewexec.HostedFinishedIncompleteReason) {
 		result.Reason = bound.Operation.Reason
 		return result, nil
 	}
@@ -63,6 +98,9 @@ func observeHostedAttempt(ctx context.Context, reader HostedRecoveryReader, capt
 	defer func() {
 		reason := hostedRecoveryObserverReason(result.Reason, failure)
 		engine.FinishHostedObserver(check, time.Now().UTC(), sourceAt, reason, hostedObserverFailure(reason, failure))
+		if failure == nil && (result.State == "completed" || result.State == "rate_limited" || result.State == "failed") {
+			engine.ForgetHostedObserver(check)
+		}
 	}()
 	if !settle && attempt.State != "active" {
 		result.Reason = "trigger_recording_pending"
@@ -135,7 +173,7 @@ func observeHostedAttempt(ctx context.Context, reader HostedRecoveryReader, capt
 				return result, err
 			}
 			if captured.Complete {
-				result.TriggerCommentID = trigger.CommentID
+				result.TriggerCommentID, sourceAt = trigger.CommentID, record.Snapshot.ObservedAt
 				return finish(captured.Receipt.ID)
 			}
 		}
@@ -206,6 +244,18 @@ func observeHostedAttempt(ctx context.Context, reader HostedRecoveryReader, capt
 	}
 	captured, err := RetainHosted(ctx, captures, engine, attempt, retained)
 	if err != nil || !captured.Complete {
+		if err == nil && captured.rejectionState == "" && !captured.commandFinished && !captured.publicationFinished {
+			recordHostedCheck(ctx, reader, engine, project, attempt, repository.FullName, trigger)
+		}
+		// On a pending result, backfill even when this pass reused identical
+		// source. Successful repeats need no diagnostic write transaction.
+		if bound.SubmissionAt != trigger.CreatedAt.Format(time.RFC3339Nano) {
+			defer func() {
+				if result.State == "active" || result.State == "uncertain" {
+					_ = engine.RecordHostedSubmissionEvidence(ctx, project, attempt.ID, anchor, trigger, retained.Snapshot.ObservedAt)
+				}
+			}()
+		}
 		result.Reason = captured.Reason
 		if err == nil && captured.rejectionState != "" {
 			result.State = captured.rejectionState
@@ -214,10 +264,23 @@ func observeHostedAttempt(ctx context.Context, reader HostedRecoveryReader, capt
 			}
 			return result, err
 		}
-		if err == nil && (captured.Reason == "hosted_finished_inventory_unproven" || captured.publicationFinished) {
+		if err == nil && (captured.commandFinished || captured.publicationFinished) {
 			result.State, result.Reason = "uncertain", "hosted_finished_inventory_unproven"
 			if settle && !finishedUnproven {
 				_, err = engine.Advance(ctx, project, attempt.ID, attempt.Revision, "uncertain", result.Reason, externalID)
+			} else if settle && finishedUnproven && captured.commandFinished {
+				// A fresh, complete collection has again proved the original
+				// provider command finished. Missing inventory remains incomplete,
+				// but cannot occupy the repository lane indefinitely.
+				_, err = engine.ReleaseFinishedHosted(ctx, project, attempt.ID, attempt.Revision, reviewexec.HostedIncompleteCapture{
+					CaptureID: captured.Capture.ID, SHA256: captured.Capture.SHA256, Bytes: captured.Capture.Bytes,
+				})
+				var refusal *core.Error
+				if errors.As(err, &refusal) && refusal.Code == "hosted_incomplete_grace" {
+					err = nil
+				} else if err == nil {
+					result.State, result.Reason = "failed", reviewexec.HostedFinishedIncompleteReason
+				}
 			}
 		}
 		return result, err

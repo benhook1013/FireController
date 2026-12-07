@@ -51,8 +51,9 @@ func ReadFollowing(ctx context.Context, q HistoryQuery, project, worker string, 
 	return v, err
 }
 
-// AutoFollow records actual explicit participation. An existing explicit mute
-// wins permanently until that worker deliberately follows again.
+// AutoFollow records actual explicit participation and refreshes its time, so
+// the latest participant owns the PR's notices. An existing explicit mute wins
+// permanently until that worker deliberately follows again.
 func AutoFollow(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64) error {
 	if scope.WorkerID == "" {
 		return nil
@@ -63,7 +64,7 @@ func AutoFollow(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64)
 	_, err := tx.ExecContext(ctx, `INSERT INTO review_pr_followers(project_id,pull_number,worker_id,mode,revision,updated_at)
  SELECT ?,?,w.id,'auto',1,? FROM workers w WHERE w.project_id=? AND w.id=?
  AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)
- ON CONFLICT(project_id,pull_number,worker_id) DO NOTHING`, scope.ProjectID, number, time.Now().UTC().Format(time.RFC3339Nano), scope.ProjectID, scope.WorkerID)
+ ON CONFLICT(project_id,pull_number,worker_id) DO UPDATE SET updated_at=excluded.updated_at WHERE mode<>'muted'`, scope.ProjectID, number, time.Now().UTC().Format(time.RFC3339Nano), scope.ProjectID, scope.WorkerID)
 	return err
 }
 
@@ -110,48 +111,104 @@ func publishTerminalNotices(ctx context.Context, tx *sql.Tx, scope core.Scope, s
 	}
 	body := fmt.Sprintf("PR #%d was %s: %s\nhttps://github.com/%s/pull/%d", number, state, title, repository, number)
 	key := fmt.Sprintf("pr-terminal:%s:%d:%s", snapshot, number, state)
-	return PublishFollowerNotice(ctx, tx, scope, number, key, body)
+	return PublishFollowerNotice(ctx, tx, scope, number, key, body, inbox.Attention{PullNumber: number, Kind: inbox.AttentionTerminal})
 }
 
-// PublishFollowerNotice delivers trusted transactional PR notices to actual
-// participants. Explicit mutes and retirement apply to every notice producer;
-// the scope's acting worker never becomes an inferred recipient.
-func PublishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, key, body string) error {
-	if number < 1 || number > 2147483647 {
+// publishCINotice tells the PR's owner that required CI finished on a head.
+// The key and body depend only on the repository, PR, head and result, so a
+// repeated observation of the same head result never sends a second message.
+// Unowned PRs stay quiet, like merge and close notices.
+func publishCINotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, head, state string) error {
+	var repository string
+	if err := tx.QueryRowContext(ctx, `SELECT repository FROM projects WHERE id=?`, scope.ProjectID).Scan(&repository); err != nil {
+		return err
+	}
+	result := "passed"
+	if state == "failure" {
+		result = "failed"
+	}
+	short := head
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	body := fmt.Sprintf("Required CI %s on PR #%d at head %s.\nhttps://github.com/%s/pull/%d", result, number, short, repository, number)
+	key := fmt.Sprintf("pr-ci:%s:%d:%s:%s", repository, number, head, state)
+	worker, err := FollowerNoticeRecipient(ctx, tx, scope.ProjectID, number, true)
+	if err != nil || worker == "" {
+		return err
+	}
+	_, err = inbox.PublishControllerMessage(ctx, tx, scope, key, worker, body)
+	return err
+}
+
+// PublishFollowerNotice delivers a trusted transactional PR notice to one
+// worker: the project's review-queue-owner role holder, else the PR's latest
+// live follower (explicit review work or deliberate follow). Explicit mutes and retirement apply to
+// every notice producer; the scope's acting worker never becomes an inferred
+// recipient. A review notice with neither goes to the contact role holder
+// unless that worker muted the PR; merge and close notices
+// for unowned PRs stay quiet. See docs/review-notifications.md.
+func PublishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, key, body string, attention ...inbox.Attention) error {
+	if number < 1 || number > 2147483647 || len(attention) > 1 || len(attention) == 1 && attention[0].PullNumber != number {
 		return validationError("Select a positive 32-bit PR number.")
 	}
-	project := scope.ProjectID
-	// Keyset pages keep recipient buffers bounded without truncating delivery.
-	after := ""
-	for {
-		rows, err := tx.QueryContext(ctx, `SELECT f.worker_id FROM review_pr_followers f WHERE f.project_id=? AND f.pull_number=? AND f.mode IN ('auto','follow') AND f.worker_id>?
- AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=f.project_id AND r.worker_id=f.worker_id) ORDER BY f.worker_id LIMIT 64`, project, number, after)
-		if err != nil {
-			return err
+	worker, err := FollowerNoticeRecipient(ctx, tx, scope.ProjectID, number, len(attention) == 1 && attention[0].Kind == inbox.AttentionTerminal)
+	if err != nil || worker == "" {
+		return err
+	}
+	if len(attention) == 1 {
+		_, err = inbox.PublishControllerAttention(ctx, tx, scope, key, worker, body, attention[0])
+	} else {
+		_, err = inbox.PublishControllerMessage(ctx, tx, scope, key, worker, body)
+	}
+	return err
+}
+
+// FollowerNoticeRecipient selects the one worker a PR review notice goes to:
+// the review-queue-owner role holder, else the PR's latest live follower, else
+// (except for a merged/closed notice) the contact role unless it muted the PR.
+func FollowerNoticeRecipient(ctx context.Context, tx *sql.Tx, project string, number int64, terminal bool) (string, error) {
+	worker, err := inbox.RoleHolder(ctx, tx, project, inbox.RoleReviewQueueOwner)
+	if err != nil || worker != "" {
+		return worker, err
+	}
+	if worker, err = ReviewOwner(ctx, tx, project, number); err != nil || worker != "" || terminal {
+		return worker, err
+	}
+	if worker, err = inbox.RoleHolder(ctx, tx, project, inbox.RoleContact); err != nil || worker == "" {
+		return worker, err
+	}
+	preference, err := ReadFollowing(ctx, tx, project, worker, number)
+	if err != nil || preference.Mode == "muted" {
+		return "", err
+	}
+	return worker, nil
+}
+
+// ReviewOwner returns the PR's current review owner, or "" when no live
+// worker follows it.
+func ReviewOwner(ctx context.Context, tx *sql.Tx, project string, number int64) (string, error) {
+	// SQLite's julianday keeps only milliseconds, so two follows in the same
+	// millisecond tied and the smaller worker ID won. Compare the stored
+	// RFC3339Nano times in full; equal times still prefer the smaller ID.
+	rows, err := tx.QueryContext(ctx, `SELECT f.worker_id,f.updated_at FROM review_pr_followers f WHERE f.project_id=? AND f.pull_number=? AND f.mode IN ('auto','follow')
+ AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=f.project_id AND r.worker_id=f.worker_id)`, project, number)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var worker string
+	var latest time.Time
+	for rows.Next() {
+		var id, stamp string
+		if err := rows.Scan(&id, &stamp); err != nil {
+			return "", err
 		}
-		workers := []string{}
-		for rows.Next() {
-			var worker string
-			if err = rows.Scan(&worker); err != nil {
-				break
-			}
-			workers = append(workers, worker)
-		}
-		if err == nil {
-			err = rows.Err()
-		}
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		for _, worker := range workers {
-			if _, err := inbox.PublishControllerMessage(ctx, tx, scope, key, worker, body); err != nil {
-				return err
-			}
-			after = worker
-		}
-		if len(workers) < 64 {
-			return nil
+		// An unparsable legacy time ranks oldest rather than blocking notices.
+		at, _ := time.Parse(time.RFC3339Nano, stamp)
+		if worker == "" || at.After(latest) || at.Equal(latest) && id < worker {
+			worker, latest = id, at
 		}
 	}
+	return worker, rows.Err()
 }

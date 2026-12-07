@@ -7,7 +7,6 @@ import (
 	"errors"
 	"math"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -18,52 +17,58 @@ const operationWaitHeader = "X-FC-Operation-Wait"
 // Version 1 advertised Hosted cooldown baselines only. Keep its existing CLI
 // queued/pause shape; version 2 additionally understands CLI quota baselines.
 // Version 3 adds the retained provider allowance estimate, never a retry clock.
-// Version 5 extends version 3 with current same-project Hosted queue priority.
+// Version 4 extends version 2 with source-retry evidence; it omits quota estimates.
+// Version 5 extends version 3 with accepted Hosted queue priority, not source retry.
+// Version 6 combines version 3 allowance estimates and version 4 source retry;
+// it does not include version 5 queue priority. Version 7 additionally exposes
+// Hosted source retry evidence without inventing an allowance baseline.
+// Earlier versions stay unchanged.
 func operationWaitForResponse(wait *OperationWait, channel, version string) *OperationWait {
-	if wait == nil || version != "1" && version != "2" && version != "3" && version != "5" {
+	if wait == nil || version != "1" && version != "2" && version != "3" && version != "4" && version != "5" && version != "6" && version != "7" {
 		return nil
 	}
+	copy := *wait
+	if version != "5" {
+		copy.QueueAheadPullNumber = 0
+	}
+	if channel == "hosted" && copy.SourceRetry != nil && version != "7" {
+		// Existing Hosted clients understand a queued recheck deadline. Keep the
+		// original CodeRabbit clock and GitHub evidence separate in storage.
+		if copy.BaselineAttemptID != "" {
+			copy.RetryNotBefore = copy.hostedRetryNotBefore()
+		}
+		copy.SourceRetry = nil
+	} else if version != "4" && version != "6" && version != "7" {
+		copy.SourceRetry = nil
+	}
+	wait = &copy
 	if version == "1" && channel == "cli" && wait.BaselineAttemptID != "" {
 		return &OperationWait{Paused: wait.Paused}
 	}
-	visible := *wait
-	if version == "1" {
-		visible.SourceRetry = nil
-	} else if wait.SourceRetry != nil {
-		retry := *wait.SourceRetry
-		retry.TimingState = ""
-		visible.SourceRetry = &retry
+	if version != "3" && version != "5" && version != "6" && version != "7" {
+		copy := *wait
+		copy.CLIAllowance = nil
+		return &copy
 	}
-	if version != "5" {
-		visible.QueueAheadPullNumber = 0
-	}
-	if version != "3" && version != "5" {
-		visible.CLIAllowance = nil
-	}
-	return &visible
-}
-
-// Keep engine-level held facts intact while preserving older strict HTTP shapes.
-func operationForResponse(operation Operation, version string) Operation {
-	// These columns preserve later-schema storage, but none of this slice's
-	// response capabilities negotiates their public request/response contract.
-	operation.AllowOutOfOrder, operation.OverrideFileLimit = false, false
-	operation.Wait = operationWaitForResponse(operation.Wait, operation.Channel, version)
-	if version != "3" && version != "5" {
-		operation.Allowance = nil
-	}
-	return operation
+	return wait
 }
 
 // OperationWait retains dispatch scheduling, not provider availability or review
 // completion. A paused ordinary queued operation need not have a cooldown.
 type OperationWait struct {
-	SourceRetry          *SourceRetry          `json:"source_retry,omitempty"`
 	QueueAheadPullNumber int64                 `json:"queue_ahead_pull_number,omitempty"`
+	SourceRetry          *SourceRetry          `json:"source_retry,omitempty"`
 	CLIAllowance         *AllowanceObservation `json:"cli_allowance,omitempty"`
 	BaselineAttemptID    string                `json:"baseline_attempt_id,omitempty"`
 	RetryNotBefore       string                `json:"retry_not_before,omitempty"`
 	Paused               bool                  `json:"paused"`
+}
+
+func (w *OperationWait) hostedRetryNotBefore() string {
+	if w.SourceRetry != nil && mustWaitTime(w.SourceRetry.RetryNotBefore).After(mustWaitTime(w.RetryNotBefore)) {
+		return w.SourceRetry.RetryNotBefore
+	}
+	return w.RetryNotBefore
 }
 
 func waitUnavailable() error {
@@ -92,19 +97,19 @@ func readOperationWait(ctx context.Context, q EvidenceQuery, o Operation) (*Oper
 	if err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_execution'`).Scan(&version); err != nil {
 		return nil, err
 	}
-	schemaVersion, err := strconv.Atoi(version)
-	if err != nil || schemaVersion < 1 || strconv.Itoa(schemaVersion) != version {
-		return nil, waitUnavailable()
-	}
-	if schemaVersion < 9 {
+	if version != "9" && version != "10" && version != "11" && version != "12" {
 		return nil, nil
 	}
 	var result OperationWait
 	var baseline sql.NullString
 	var paused int64
-	err = q.QueryRowContext(ctx, `SELECT baseline_attempt_id,retry_not_before,paused FROM review_operation_waits WHERE operation_id=?`, o.ID).Scan(&baseline, &result.RetryNotBefore, &paused)
+	err := q.QueryRowContext(ctx, `SELECT baseline_attempt_id,retry_not_before,paused FROM review_operation_waits WHERE operation_id=?`, o.ID).Scan(&baseline, &result.RetryNotBefore, &paused)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		source, sourceErr := readSourceRetry(ctx, q, o)
+		if sourceErr != nil || source == nil {
+			return nil, sourceErr
+		}
+		return &OperationWait{SourceRetry: source}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -116,9 +121,6 @@ func readOperationWait(ctx context.Context, q EvidenceQuery, o Operation) (*Oper
 	if baseline.Valid {
 		if _, ok := hostedObservationTime(result.RetryNotBefore); !ok {
 			return nil, waitUnavailable()
-		}
-		if err := validateFirstCooldown(ctx, q, o, baseline.String); err != nil {
-			return nil, err
 		}
 		a, err := readAttempt(ctx, q, o.ProjectID, baseline.String)
 		if err != nil {
@@ -164,6 +166,10 @@ func readOperationWait(ctx context.Context, q EvidenceQuery, o Operation) (*Oper
 		if due.UTC().Format(time.RFC3339Nano) != result.RetryNotBefore {
 			return nil, waitUnavailable()
 		}
+	}
+	result.SourceRetry, err = readSourceRetry(ctx, q, o)
+	if err != nil {
+		return nil, err
 	}
 	return &result, nil
 }
@@ -225,6 +231,47 @@ func historicalCooldownOperation(ctx context.Context, q EvidenceQuery, o Operati
 	return o, nil
 }
 
+// A replacement request for the same head must honor the original provider
+// cooldown before it can reserve capacity or start another allowance query.
+func (e *Engine) cancelledHostedCooldownPending(ctx context.Context, q EvidenceQuery, o Operation, c Configuration, now time.Time) (bool, error) {
+	capability, ok := e.capabilities[c.CapabilityID]
+	if o.Channel != "hosted" || !ok || capability.Fingerprint != o.CapabilityFingerprint {
+		return false, nil
+	}
+	var id string
+	var repository int64
+	err := q.QueryRowContext(ctx, `SELECT prior.id,p.github_repository_id
+	FROM review_operations prior
+	JOIN projects p ON p.id=prior.project_id
+	JOIN review_operation_waits w ON w.operation_id=prior.id
+	JOIN review_execution_attempts a ON a.id=w.baseline_attempt_id AND a.operation_id=prior.id AND a.project_id=prior.project_id
+	WHERE prior.project_id=? AND prior.pull_number=? AND prior.channel='hosted'
+	AND prior.state='cancelled' AND prior.attempt_id='' AND prior.head_sha=?
+	AND prior.capability_fingerprint=? AND a.provider=? AND a.account=?
+	AND w.retry_not_before<>'' AND rtrim(w.retry_not_before,'Z')>rtrim(?,'Z')
+	ORDER BY rtrim(w.retry_not_before,'Z') DESC,prior.id LIMIT 1`,
+		o.ProjectID, o.PullNumber, o.HeadSHA, capability.Fingerprint, capability.Provider, capability.Account, now.UTC().Format(time.RFC3339Nano)).Scan(&id, &repository)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	prior, err := readOperationBase(ctx, q, o.ProjectID, id)
+	if err != nil {
+		return false, err
+	}
+	latest, err := latestCooldownAttempt(ctx, q, prior)
+	if err != nil {
+		return false, err
+	}
+	record, err := readHostedAllowanceRecord(ctx, q, prior, latest)
+	if err != nil {
+		return false, waitDependencyError(err)
+	}
+	return record.Input.Anchor.RepositoryID == repository, nil
+}
+
 // RetryBaseline returns the first proven cooldown's source, never permission
 // to reuse its allowance query. Every fresh attempt must compare before posting
 // its own query and must independently pass the normal final action guards.
@@ -232,8 +279,21 @@ func (e *Engine) RetryBaseline(ctx context.Context, project, operationID string)
 	if !identifier.MatchString(project) || !hostedObservationID(operationID, "review_operation_") {
 		return nil, invalid()
 	}
+	// Callers treat a remaining overload as a preparation that needs startup
+	// recovery, which restarts the daemon. Retry the read-only snapshot under a
+	// bounded aggregate first (6 Dec 2026: one 2 s pool wait restarted fcd).
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	var result *Anchor
-	err := e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := retryRunSelectionLocal(ctx, func() error {
+		result = nil
+		return e.retryBaselineRead(ctx, project, operationID, &result)
+	})
+	return result, err
+}
+
+func (e *Engine) retryBaselineRead(ctx context.Context, project, operationID string, result **Anchor) error {
+	return e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		o, err := readOperationBase(ctx, tx, project, operationID)
 		if err != nil {
 			return err
@@ -241,7 +301,17 @@ func (e *Engine) RetryBaseline(ctx context.Context, project, operationID string)
 		if o.Wait == nil || o.Wait.BaselineAttemptID == "" {
 			// A missing projection is not proof that this is a fresh request.
 			// Detached cooldown history still binds the original comparison.
-			return rejectMissingRetryWait(ctx, tx, o)
+			var detached bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_attempts a
+ JOIN review_execution_transitions t ON t.attempt_id=a.id AND t.revision=a.revision
+ WHERE a.operation_id=? AND a.id<>? AND a.state='held' AND t.state='held'
+ AND ((?='cli' AND t.reason='allowance_exhausted') OR (?='hosted' AND t.reason='hosted_allowance_cooldown')))`, o.ID, o.AttemptID, o.Channel, o.Channel).Scan(&detached); err != nil {
+				return err
+			}
+			if detached {
+				return waitUnavailable()
+			}
+			return nil
 		}
 		a, err := readAttempt(ctx, tx, project, o.Wait.BaselineAttemptID)
 		if err != nil {
@@ -255,18 +325,17 @@ func (e *Engine) RetryBaseline(ctx context.Context, project, operationID string)
 			record, err := readCLIAllowanceRecord(ctx, tx, original, a)
 			if err == nil {
 				anchor := record.Observation.Anchor
-				result = &anchor
+				*result = &anchor
 			}
 			return err
 		}
 		record, err := readHostedAllowanceRecord(ctx, tx, original, a)
 		if err == nil {
 			anchor := record.Input.Anchor
-			result = &anchor
+			*result = &anchor
 		}
 		return err
 	})
-	return result, err
 }
 
 // ScheduleHostedCooldown atomically ends a proven unused attempt and releases
@@ -365,7 +434,7 @@ type OperationControlReceipt struct {
 }
 
 func (e *Engine) ControlOperation(ctx context.Context, scope core.Scope, key, id string, input OperationControl) (json.RawMessage, error) {
-	if !hostedObservationID(id, "review_operation_") || input.ExpectedRevision < 1 || input.Action != "pause" && input.Action != "resume" && input.Action != "cancel" {
+	if !hostedObservationID(id, "review_operation_") || input.ExpectedRevision < 1 || input.Action != "pause" && input.Action != "resume" && input.Action != "cancel" && input.Action != "abandon_reply_wait" {
 		return nil, invalid()
 	}
 	result, err := e.store.Mutate(ctx, scope, core.Mutation{Operation: "reviews.operation.control", Target: id, Key: key, Request: input}, func(ctx context.Context, tx *sql.Tx) (any, error) {
@@ -373,42 +442,13 @@ func (e *Engine) ControlOperation(ctx context.Context, scope core.Scope, key, id
 		if err != nil {
 			return nil, err
 		}
-		if o.Revision != input.ExpectedRevision || o.Revision == math.MaxInt64 {
+		if o.Revision != input.ExpectedRevision {
 			return nil, conflict()
 		}
-		if o.State != "queued" || o.AttemptID != "" {
-			return nil, core.Fail("review_operation_started", "Only an undispatched queued review can be paused, resumed or cancelled; provider work is unchanged.", 409)
+		if input.Action == "abandon_reply_wait" {
+			return e.abandonHostedReplyWait(ctx, tx, scope, o)
 		}
-		if err := rejectMissingRetryWait(ctx, tx, o); err != nil {
-			return nil, err
-		}
-		paused := input.Action == "pause"
-		state := "queued"
-		if input.Action == "cancel" {
-			state = "cancelled"
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO review_operation_waits(operation_id,paused) VALUES(?,?) ON CONFLICT(operation_id) DO UPDATE SET paused=excluded.paused`, id, paused); err != nil {
-			return nil, err
-		}
-		at, err := attemptRecordingStamp(ctx, tx, o, nil, e.sampleAttemptTime())
-		if err != nil {
-			return nil, err
-		}
-		reason := ""
-		if state == "queued" && o.Reason == cliDraftWait {
-			reason = o.Reason
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE review_operations SET state=?,revision=revision+1,reason=?,updated_at=? WHERE id=?`, state, reason, at, id); err != nil {
-			return nil, err
-		}
-		if err := core.AppendEvent(ctx, tx, scope, "review.operation_updated", id, o.Revision+1, map[string]string{"action": input.Action}); err != nil {
-			return nil, err
-		}
-		receipt := OperationControlReceipt{ID: id, State: state, Revision: o.Revision + 1, Paused: paused}
-		if o.Wait != nil {
-			receipt.RetryNotBefore = o.Wait.RetryNotBefore
-		}
-		return receipt, nil
+		return e.applyQueuedOperationControl(ctx, tx, scope, o, input.Action, "")
 	})
 	if err == nil {
 		e.notifyOperation(id)
@@ -418,6 +458,51 @@ func (e *Engine) ControlOperation(ctx context.Context, scope core.Scope, key, id
 		}
 	}
 	return result, err
+}
+
+func (e *Engine) applyQueuedOperationControl(ctx context.Context, tx *sql.Tx, scope core.Scope, o Operation, action, reason string) (OperationControlReceipt, error) {
+	if o.ProjectID != scope.ProjectID || o.Revision == math.MaxInt64 {
+		return OperationControlReceipt{}, conflict()
+	}
+	if o.State != "queued" || o.AttemptID != "" {
+		return OperationControlReceipt{}, core.Fail("review_operation_started", "Only an undispatched queued review can be paused, resumed or cancelled; provider work is unchanged.", 409)
+	}
+	paused := action == "pause"
+	state := "queued"
+	if action == "cancel" {
+		state = "cancelled"
+	} else if o.Reason == cliDraftWait || o.Reason == sourceRetryReason {
+		reason = o.Reason
+	}
+	// Reset the pending pause without erasing historical cooldown and retry proof.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO review_operation_waits(operation_id,paused) VALUES(?,?) ON CONFLICT(operation_id) DO UPDATE SET paused=excluded.paused`, o.ID, paused); err != nil {
+		return OperationControlReceipt{}, err
+	}
+	at, err := attemptRecordingStamp(ctx, tx, o, nil, e.sampleAttemptTime())
+	if err != nil {
+		return OperationControlReceipt{}, err
+	}
+	updated, err := tx.ExecContext(ctx, `UPDATE review_operations SET state=?,revision=revision+1,reason=?,updated_at=? WHERE project_id=? AND id=? AND revision=? AND state='queued' AND attempt_id=''`, state, reason, at, scope.ProjectID, o.ID, o.Revision)
+	if err != nil {
+		return OperationControlReceipt{}, err
+	}
+	if changed, err := updated.RowsAffected(); err != nil || changed != 1 {
+		if err == nil {
+			err = conflict()
+		}
+		return OperationControlReceipt{}, err
+	}
+	if err := core.AppendEvent(ctx, tx, scope, "review.operation_updated", o.ID, o.Revision+1, map[string]string{"action": action}); err != nil {
+		return OperationControlReceipt{}, err
+	}
+	receipt := OperationControlReceipt{ID: o.ID, State: state, Revision: o.Revision + 1, Paused: paused}
+	if o.Wait != nil {
+		receipt.RetryNotBefore = o.Wait.RetryNotBefore
+		if o.Channel == "hosted" {
+			receipt.RetryNotBefore = o.Wait.hostedRetryNotBefore()
+		}
+	}
+	return receipt, nil
 }
 
 func (e *Engine) controlOperationHTTP(w http.ResponseWriter, r *http.Request) {
@@ -446,30 +531,4 @@ func (e *Engine) controlOperationHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	core.WriteJSON(w, http.StatusOK, value)
-}
-
-// Missing cooldown attribution must hold its candidate before reserving a fresh
-// preparation; it must never escalate into a shared provider-worker failure.
-func rejectMissingRetryWait(ctx context.Context, tx *sql.Tx, o Operation) error {
-	if o.Wait != nil && o.Wait.BaselineAttemptID != "" {
-		return nil
-	}
-	var detached bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_execution_attempts a
- JOIN review_execution_transitions t ON t.attempt_id=a.id AND t.revision=a.revision
- WHERE a.operation_id=? AND a.id<>? AND a.state='held' AND t.state='held'
- AND ((?='cli' AND t.reason='allowance_exhausted') OR (?='hosted' AND t.reason='hosted_allowance_cooldown')))`, o.ID, o.AttemptID, o.Channel, o.Channel).Scan(&detached); err != nil {
-		return err
-	}
-	if detached {
-		return waitUnavailable()
-	}
-	return nil
-}
-
-func (w *OperationWait) hostedRetryNotBefore() string {
-	if w.SourceRetry != nil && mustWaitTime(w.SourceRetry.RetryNotBefore).After(mustWaitTime(w.RetryNotBefore)) {
-		return w.SourceRetry.RetryNotBefore
-	}
-	return w.RetryNotBefore
 }

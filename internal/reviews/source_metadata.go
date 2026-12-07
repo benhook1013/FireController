@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/publicsite"
 )
 
@@ -32,31 +34,39 @@ func sourceMetadataFingerprint(body []any) string {
 // PinSourceMetadata uses indexed current references only. Missing/retired PRs
 // are deliberately omitted; a provider read cannot reactivate queue entries.
 func PinSourceMetadata(ctx context.Context, tx *sql.Tx, project string, numbers []int64) (map[int64]SourceMetadataPin, error) {
-	if len(numbers) > maxQueuePulls {
-		return nil, validationError("Select a bounded source prefix.")
-	}
 	pins := make(map[int64]SourceMetadataPin, len(numbers))
-	for _, n := range numbers {
-		var retired bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_current_retired WHERE project_id=? AND number=?)`, project, n).Scan(&retired); err != nil {
-			return nil, err
-		}
-		if retired {
-			continue
-		}
-		body, _, err := retainedTransferPullBody(ctx, tx, project, n)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if err := validateSourceMetadataBody(project, n, body); err != nil {
-			return nil, err
-		}
-		pins[n] = SourceMetadataPin{project, n, sourceMetadataFingerprint(body)}
+	if len(numbers) == 0 {
+		return pins, nil
 	}
-	return pins, nil
+	columns := make([]string, len(historyPullFactsRecord.body))
+	body := make([]any, len(columns))
+	targets := make([]any, 1, len(columns)+1)
+	var number int64
+	targets[0] = &number
+	for i, column := range historyPullFactsRecord.body {
+		columns[i] = "v." + column
+		targets = append(targets, &body[i])
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT c.number,"+strings.Join(columns, ",")+`
+ FROM json_each(?) q
+ CROSS JOIN review_current_pulls c ON c.project_id=? AND c.number=q.value
+ CROSS JOIN review_pull_memberships m ON m.project_id=c.project_id AND m.number=c.number AND m.start_revision=c.start_revision AND m.position=c.position
+ CROSS JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number AND v.version_revision=m.version_revision
+ WHERE NOT EXISTS(SELECT 1 FROM review_current_retired r WHERE r.project_id=c.project_id AND r.number=c.number)`, mustJSON(numbers), project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := rows.Scan(targets...); err != nil {
+			return nil, err
+		}
+		if err := validateSourceMetadataBody(project, number, body); err != nil {
+			return nil, err
+		}
+		pins[number] = SourceMetadataPin{project, number, sourceMetadataFingerprint(body)}
+	}
+	return pins, rows.Err()
 }
 
 // SourcePublication reports invalid provider display records separately from
@@ -82,9 +92,6 @@ func PublishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 }
 
 func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, repositoryID int64, pins map[int64]SourceMetadataPin, pulls []PullInput, statuses map[int64]SourceStatus) (SourcePublication, error) {
-	if len(pulls) > maxQueuePulls {
-		return SourcePublication{}, validationError("Select a bounded source prefix.")
-	}
 	var actualRepo int64
 	if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, scope.ProjectID).Scan(&actualRepo); err != nil {
 		return SourcePublication{}, err
@@ -93,10 +100,12 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 		return SourcePublication{}, validationError("Source repository identity changed.")
 	}
 	type change struct {
-		number   int64
-		position int
-		body     []any
-		notice   bool
+		number          int64
+		position        int
+		body            []any
+		notice          bool
+		ciNotice        bool
+		stateTransition string
 	}
 	changes := []change{}
 	invalid := []int64{}
@@ -176,7 +185,16 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 			body[7] = int64(0)
 		}
 		if !reflect.DeepEqual(old, body) {
-			changes = append(changes, change{pull.Number, position, body, statuses != nil && old[1] == "open" && (pull.State == "merged" || pull.State == "closed")})
+			c := change{number: pull.Number, position: position, body: body}
+			if statuses != nil && old[1] != pull.State {
+				c.stateTransition = pull.State
+				c.notice = old[1] == "open" && (pull.State == "merged" || pull.State == "closed") || old[1] == "closed" && pull.State == "merged"
+			}
+			// Required CI finishing on a head (pass or fail) wakes its owner once.
+			if status, ok := statuses[pull.Number]; ok && pull.State == "open" && (status.CIState == "success" || status.CIState == "failure") && (old[2] != pull.HeadSHA || old[5] != status.CIState) {
+				c.ciNotice = true
+			}
+			changes = append(changes, c)
 		}
 	}
 	if len(changes) == 0 {
@@ -206,15 +224,36 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 	if err := write.applyCurrent(ctx, tx, id, revision); err != nil {
 		return SourcePublication{}, err
 	}
+	if err := core.AppendEvent(ctx, tx, scope, "review.observed", id, next, map[string]any{"snapshot_id": id, "source": nativeSource, "source_status_verified": true}); err != nil {
+		return SourcePublication{}, err
+	}
 	for _, c := range changes {
+		switch c.stateTransition {
+		case "closed", "merged":
+			if err := inbox.ClosePullAttention(ctx, tx, scope.ProjectID, c.number); err != nil {
+				return SourcePublication{}, err
+			}
+			if err := inbox.RefreshPullEvidenceAttention(ctx, tx, scope.ProjectID, c.number); err != nil {
+				return SourcePublication{}, err
+			}
+		case "open":
+			if err := inbox.ReopenPullAttention(ctx, tx, scope.ProjectID, c.number); err != nil {
+				return SourcePublication{}, err
+			}
+			if err := inbox.RefreshPullEvidenceAttention(ctx, tx, scope.ProjectID, c.number); err != nil {
+				return SourcePublication{}, err
+			}
+		}
+		if c.ciNotice {
+			if err := publishCINotice(ctx, tx, scope, c.number, c.body[2].(string), c.body[5].(string)); err != nil {
+				return SourcePublication{}, err
+			}
+		}
 		if c.notice {
 			if err := publishTerminalNotices(ctx, tx, scope, id, c.number, c.body[1].(string), c.body[0].(string)); err != nil {
 				return SourcePublication{}, err
 			}
 		}
-	}
-	if err := core.AppendEvent(ctx, tx, scope, "review.observed", id, next, map[string]any{"snapshot_id": id, "source": nativeSource}); err != nil {
-		return SourcePublication{}, err
 	}
 	if err := publicsite.Refresh(ctx, tx, scope.ProjectID, PublicSiteReviewFacts); err != nil {
 		return SourcePublication{}, err

@@ -53,7 +53,7 @@ type EventPage struct {
 
 // readMessageEvents rechecks current authorization in the same read transaction
 // as both the retained events and the returned watermark.
-func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64, limit int, includeAssignments bool) (EventPage, error) {
+func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64, limit int, includeAssignments, includeReady bool) (EventPage, error) {
 	page := EventPage{Items: make([]Event, 0, limit)}
 	err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
 		var head int64
@@ -76,6 +76,9 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 		kinds := "'message.sent','message.seen','message.acknowledged','" + inboxResyncEvent + "'"
 		if includeAssignments {
 			kinds += ",'job.assigned','job.unassigned'"
+		}
+		if includeReady {
+			kinds += ",'job.ready'"
 		}
 		query := `SELECT sequence,project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE project_id=? AND sequence>? AND event_type IN (` + kinds + `) AND json_extract(payload_json,'$.recipient_worker_id')=?`
 		if !IncludesControllerInbox(ctx) {
@@ -140,7 +143,7 @@ func messageFeedPayload(kind, payload string, controller ...bool) (json.RawMessa
 	if kind == "message.sent" || kind == "message.seen" || kind == "message.acknowledged" {
 		fields = append(fields, "conversation_id")
 	}
-	if kind == "message.sent" || kind == "job.assigned" || kind == "job.unassigned" {
+	if kind == "message.sent" || kind == "job.assigned" || kind == "job.unassigned" || kind == "job.ready" {
 		fields = append(fields, "sender_worker_id")
 	}
 	public := make(map[string]json.RawMessage, len(fields))

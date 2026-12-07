@@ -84,6 +84,48 @@ func TestReviewImportClientPublicPreviewApplyAndSharedReceipt(t *testing.T) {
 	}
 }
 
+func TestReviewImportClientPreviewsLargeObservation(t *testing.T) {
+	f := newReviewClientFixture(t)
+	if _, err := f.store.DB().Exec(`UPDATE credentials SET is_admin=1 WHERE id='review-client-credential'`); err != nil {
+		t.Fatal(err)
+	}
+	var zero int64
+	observation := domain.ObservationRequest{
+		ExpectedRevision: &zero, RepositoryID: 701, Source: "prepared export", ObservedAt: "2026-10-15T00:00:00Z",
+		Queue: make([]domain.PullInput, 250),
+	}
+	for i := range observation.Queue {
+		observation.Queue[i] = domain.PullInput{
+			Number: int64(i + 1), Title: "Synthetic observation", State: "open",
+			CIState: "unknown", Mergeability: "unknown",
+		}
+	}
+	preview := func(expected client.ReviewImportCounts) (json.RawMessage, client.ReviewImportPreview) {
+		t.Helper()
+		body, err := json.Marshal(observation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := f.client.PreviewReviewImport(t.Context(), body)
+		if err != nil || value.Counts != expected {
+			t.Fatalf("preview counts %+v, expected %+v: %v", value.Counts, expected, err)
+		}
+		return body, value
+	}
+	body, value := preview(client.ReviewImportCounts{Pulls: 250})
+	receipt, err := f.client.ApplyReviewImport(t.Context(), "seed-large-observation", value.PreviewSHA256, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pull := range observation.Queue[100:] {
+		observation.Retired = append(observation.Retired, domain.RetiredPull{Number: pull.Number, Reason: "defunct"})
+	}
+	observation.ExpectedRevision = &receipt.Revision
+	observation.ObservedAt = "2026-10-15T00:00:01Z"
+	observation.Queue = observation.Queue[:100]
+	preview(client.ReviewImportCounts{Pulls: 100, Retirements: 150})
+}
+
 func TestReviewImportClientStrictPreviewAndUnknownApply(t *testing.T) {
 	var response atomic.Value
 	response.Store(`{}`)

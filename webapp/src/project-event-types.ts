@@ -23,14 +23,14 @@ export const projectEventTypes = [
   'review.queue_priority_changed',
   'review.scheduling_updated',
   'review.pull_scheduling_updated',
-  'review.requested',
-  'review.operation_updated',
-  'review.activity_observed',
   'reviews.policy_configured',
   'reviews.rounds_configured',
   'reviews.adoption_obligations_imported',
   'reviews.adoption_obligation_resolved',
   'reviews.adoption_obligation_retargeted',
+  'review.requested',
+  'review.operation_updated',
+  'review.activity_observed',
   'review.route.routed',
   'review.route.superseded',
   'review.route.adjudicated',
@@ -40,4 +40,4 @@ export const projectEventTypes = [
   'review.evidence.fix_recorded',
   'review.evidence.routed',
 ] as const;
-export type ProjectEventType = typeof projectEventTypes[number];
+export type ProjectEventType = (typeof projectEventTypes)[number];

@@ -81,7 +81,7 @@ func TestReviewOrderInventoryRoundTripRetainsExplicitChoice(t *testing.T) {
 
 func TestReviewOrderInventoryAuthenticV6RemainsSupported(t *testing.T) {
 	f := reviewOrderFixture(t, false)
-	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS review_reservations_cli_live; ALTER TABLE review_execution_reservations DROP COLUMN execution_ended_at; CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli'; DROP TABLE review_hosted_continuations; DELETE FROM metadata WHERE key='schema:review_hosted_continuations'; DROP TABLE review_source_retries; DELETE FROM metadata WHERE key='schema:review_source_retries'; DROP TABLE review_operation_waits; DROP INDEX review_transitions_exhaustion_time; DROP INDEX review_transitions_exhaustion_attempt; DROP INDEX review_operations_draft_probe; UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'; ALTER TABLE review_operations DROP COLUMN override_file_limit; ALTER TABLE review_operations DROP COLUMN allow_out_of_order; UPDATE metadata SET value='6' WHERE key='schema:review_execution'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS review_reservations_cli_live; ALTER TABLE review_execution_reservations DROP COLUMN execution_ended_at; CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli'; DROP TABLE review_hosted_continuations; DELETE FROM metadata WHERE key='schema:review_hosted_continuations'; DROP TABLE review_source_retries; DELETE FROM metadata WHERE key='schema:review_source_retries'; DROP TABLE review_operation_waits; DROP INDEX review_transitions_exhaustion_time; DROP INDEX review_transitions_exhaustion_attempt; UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'; ALTER TABLE review_operations DROP COLUMN override_file_limit; ALTER TABLE review_operations DROP COLUMN allow_out_of_order; UPDATE metadata SET value='6' WHERE key='schema:review_execution'`); err != nil {
 		t.Fatal(err)
 	}
 	restoreOrderPredecessorAttempts(t, f)
@@ -141,6 +141,9 @@ func TestReviewOrderInventoryRejectsForgedAutomaticSelectionChild(t *testing.T) 
 }
 
 func TestReviewOrderInventoryRejectsResealedInvalidStorage(t *testing.T) {
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := reviewOrderFixture(t, true)
+	sealed := restoreBundle(t, f)
 	for _, tc := range []struct{ name, value string }{
 		{"text", `'bad'`},
 		{"blob", `x'01'`},
@@ -148,8 +151,7 @@ func TestReviewOrderInventoryRejectsResealedInvalidStorage(t *testing.T) {
 		{"out-of-range", `2`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := reviewOrderFixture(t, true)
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, `PRAGMA ignore_check_constraints=ON; UPDATE review_operations SET allow_out_of_order=`+tc.value+` WHERE allow_out_of_order=1`)
 			assertCurrentSummaryInventoryRefused(t, bundle, true)
 		})
@@ -157,6 +159,9 @@ func TestReviewOrderInventoryRejectsResealedInvalidStorage(t *testing.T) {
 }
 
 func TestReviewOrderInventoryRejectsResealedInvalidColumnContract(t *testing.T) {
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := reviewOrderFixture(t, false)
+	sealed := restoreBundle(t, f)
 	for _, tc := range []struct{ name, old, replacement string }{
 		{"type", "allow_out_of_order INTEGER", "allow_out_of_order TEXT"},
 		{"nullable", "allow_out_of_order INTEGER NOT NULL", "allow_out_of_order INTEGER"},
@@ -164,8 +169,7 @@ func TestReviewOrderInventoryRejectsResealedInvalidColumnContract(t *testing.T) 
 		{"check", " CHECK(allow_out_of_order IN (0,1))", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := reviewOrderFixture(t, false)
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, `PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=replace(sql,?,?) WHERE type='table' AND name='review_operations'; PRAGMA writable_schema=OFF`, tc.old, tc.replacement)
 			assertCurrentSummaryInventoryRefused(t, bundle, false)
 		})
@@ -216,7 +220,7 @@ func TestReviewFileLimitOverrideBackupRoundTripAndInvalidFlags(t *testing.T) {
 }
 func TestReviewFileLimitOverrideAuthenticV7Backup(t *testing.T) {
 	f := reviewOrderFixture(t, true)
-	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS review_reservations_cli_live; ALTER TABLE review_execution_reservations DROP COLUMN execution_ended_at; CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli'; DROP TABLE review_hosted_continuations; DELETE FROM metadata WHERE key='schema:review_hosted_continuations'; DROP TABLE review_source_retries; DELETE FROM metadata WHERE key='schema:review_source_retries'; DROP TABLE review_operation_waits; DROP INDEX review_transitions_exhaustion_time; DROP INDEX review_transitions_exhaustion_attempt; DROP INDEX review_operations_draft_probe; UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'; ALTER TABLE review_operations DROP COLUMN override_file_limit; UPDATE metadata SET value='7' WHERE key='schema:review_execution'`); err != nil {
+	if _, err := f.store.DB().Exec(`DROP INDEX IF EXISTS review_reservations_cli_live; ALTER TABLE review_execution_reservations DROP COLUMN execution_ended_at; CREATE UNIQUE INDEX review_reservations_cli_account ON review_execution_reservations(provider,account,action_class) WHERE action_class='cli'; DROP TABLE review_hosted_continuations; DELETE FROM metadata WHERE key='schema:review_hosted_continuations'; DROP TABLE review_source_retries; DELETE FROM metadata WHERE key='schema:review_source_retries'; DROP TABLE review_operation_waits; DROP INDEX review_transitions_exhaustion_time; DROP INDEX review_transitions_exhaustion_attempt; UPDATE metadata SET value='2' WHERE key='schema:review_execution_indexes'; ALTER TABLE review_operations DROP COLUMN override_file_limit; UPDATE metadata SET value='7' WHERE key='schema:review_execution'`); err != nil {
 		t.Fatal(err)
 	}
 	restoreOrderPredecessorAttempts(t, f)

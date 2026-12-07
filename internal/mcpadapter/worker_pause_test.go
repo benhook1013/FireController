@@ -1,7 +1,6 @@
 package mcpadapter_test
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -9,11 +8,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/profile"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestWorkerPauseToolsSDKStdioReplayHistoryAndAnnotations(t *testing.T) {
@@ -44,7 +41,7 @@ func TestWorkerPauseToolsSDKStdioReplayHistoryAndAnnotations(t *testing.T) {
 	if err != nil || len(tools.Tools) == 0 || tools.NextCursor != "" {
 		t.Fatal("discovery", err)
 	}
-	want := map[string]int{"worker_pause_read": 0, "worker_pause_replace": 4, "worker_pause_history": 2}
+	want := map[string]int{"worker_pause_read": 1, "worker_pause_replace": 5, "worker_pause_history": 3}
 	for _, tool := range tools.Tools {
 		fields, ok := want[tool.Name]
 		if !ok {
@@ -122,7 +119,7 @@ func TestWorkerPauseToolsStrictBeforeCredentialAndHTTP(t *testing.T) {
 	identity.ServerURL = service.URL
 	session := connect(t, adapter(t, profiles(t, map[string]profile.Context{"alpha": identity}, "missing-private-credential"), "alpha"), "")
 	for _, v := range []struct{ name, raw string }{
-		{"worker_pause_read", `{"worker_id":"other"}`}, {"worker_pause_read", `null`}, {"worker_pause_history", `{"limit":0}`}, {"worker_pause_history", `{"cursor":null}`}, {"worker_pause_history", `{"cursor":""}`},
+		{"worker_pause_read", `{"worker_id":"bad/worker"}`}, {"worker_pause_read", `null`}, {"worker_pause_history", `{"limit":0}`}, {"worker_pause_history", `{"cursor":null}`}, {"worker_pause_history", `{"cursor":""}`},
 		{"worker_pause_replace", `{"idempotency_key":"k","expected_revision":0,"reason":""}`}, {"worker_pause_replace", `{"idempotency_key":"k","expected_revision":0,"paused":null,"reason":""}`}, {"worker_pause_replace", `{"idempotency_key":"k","expected_revision":0,"paused":false}`}, {"worker_pause_replace", `{"idempotency_key":"k","expected_revision":0,"paused":false,"reason":null}`}, {"worker_pause_replace", `{"idempotency_key":"k","expected_revision":0,"paused":false,"reason":"x"}`}, {"worker_pause_replace", `{"idempotency_key":"k","expected_revision":0,"paused":true,"reason":"\r"}`}, {"worker_pause_replace", `{"idempotency_key":"k","expected_revision":0,"paused":true,"reason":"\ud800"}`}, {"worker_pause_replace", `{"idempotency_key":"k","expected_revision":0.0,"paused":false,"reason":""}`}, {"worker_pause_replace", `{"idempotency_key":"k","expected_revision":9223372036854775807,"paused":false,"reason":""}`}, {"worker_pause_replace", `{"idempotency_key":"k","expected_revision":0,"paused":false,"reason":"","Paused":true}`}, {"worker_pause_replace", `{"idempotency_key":"k","expected_revision":0,"paused":false,"reason":"","reason":""}`},
 	} {
 		diagnosticResult(t, call(t, session, v.name, json.RawMessage(v.raw)), "invalid_arguments", false)
@@ -133,50 +130,5 @@ func TestWorkerPauseToolsStrictBeforeCredentialAndHTTP(t *testing.T) {
 }
 
 func TestWorkerPauseToolsSharedDeadlineAndCancellation(t *testing.T) {
-	for _, short := range []bool{false, true} {
-		t.Run(map[bool]string{false: "five-second-budget", true: "owned-cancellation"}[short], func(t *testing.T) {
-			f := mutationFixture(t)
-			var reads atomic.Int64
-			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/v1/instance" {
-					if !short {
-						select {
-						case <-time.After(150 * time.Millisecond):
-						case <-r.Context().Done():
-							return
-						}
-					}
-					f.handler.ServeHTTP(w, r)
-					return
-				}
-				if strings.HasSuffix(r.URL.Path, "/pause") {
-					reads.Add(1)
-					<-r.Context().Done()
-					return
-				}
-				t.Error("unexpected fanout")
-			}))
-			defer service.Close()
-			a := f.adapter(t, service.URL, f.sender)
-			if short {
-				a.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-					return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
-						if method == "tools/call" {
-							ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
-							defer cancel()
-							return next(ctx, method, request)
-						}
-						return next(ctx, method, request)
-					}
-				})
-			}
-			session := connect(t, a, "")
-			started := time.Now()
-			diagnosticResult(t, call(t, session, "worker_pause_read", map[string]any{}), "deadline_exceeded", false)
-			elapsed := time.Since(started)
-			if reads.Load() != 1 || !short && (elapsed < 4500*time.Millisecond || elapsed > 6*time.Second) || short && elapsed > time.Second {
-				t.Fatal("deadline/cancellation", elapsed, reads.Load())
-			}
-		})
-	}
+	testReadToolSharedDeadlineAndCancellation(t, "worker_pause_read", "/pause")
 }

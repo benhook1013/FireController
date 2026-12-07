@@ -19,7 +19,7 @@ func TestCIWatchMCPArgumentsAndQuietBudget(t *testing.T) {
 		}
 	}
 	args, err := parseArguments("wait_for_ci", json.RawMessage(`{"targets":[`+target+`]}`))
-	if err != nil || args.reviewSourceWait != 300 {
+	if err != nil || args.reviewSourceWait != 180 {
 		t.Fatal("CI default changed", args, err)
 	}
 	for _, raw := range []string{`{}`, `{"targets":null}`, `{"targets":[]}`, `{"targets":[` + target + `,` + target + `]}`, `{"targets":[` + target + `],"wait_seconds":null}`, `{"targets":[` + target + `],"wait_seconds":901}`, `{"targets":[` + target + `],"idempotency_key":"forbidden"}`, `{"targets":[` + strings.TrimSuffix(target, "}") + `,"base_sha":null}]}`, `{"targets":[` + strings.TrimSuffix(target, "}") + `,"base_sha":""}]}`, `{"targets":[` + strings.Replace(target, "head_sha", "HeadSHA", 1) + `]}`} {
@@ -35,7 +35,7 @@ func TestCIWatchMCPArgumentsAndQuietBudget(t *testing.T) {
 	}
 	d := ciWatchDefinition()
 	wait := d.schema["properties"].(map[string]any)["wait_seconds"].(map[string]any)
-	if wait["maximum"] != 900 || wait["default"] != 300 {
+	if wait["maximum"] != 900 || wait["default"] != 180 {
 		t.Fatal("CI discovery drifted from validation", wait)
 	}
 }

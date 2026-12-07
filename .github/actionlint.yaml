@@ -1,0 +1,5 @@
+self-hosted-runner:
+  labels:
+    # GitHub-hosted image that actionlint v1.7.12 does not know yet
+    # (Renovate #131). Remove when a newer pinned actionlint lists it.
+    - ubuntu-26.04

@@ -109,8 +109,10 @@ func TestLifecycleWebhookAdmissionPrecedesWatchDemand(t *testing.T) {
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			} else {
-				for n := range 64 * 100 {
-					s.due[lifecycleKey{"other", int64(n + 1)}] = lifecycleDue{}
+				for n := range maxPendingWebhookTargets {
+					d := lifecycleDue{}
+					d.hints[lifecycleMetadata].wanted = 1
+					s.due[lifecycleKey{"other", int64(n + 1)}] = d
 				}
 			}
 			if err = f.e.HintGitHub(ctx, hint); !lifecycleHintOverloaded(err) {

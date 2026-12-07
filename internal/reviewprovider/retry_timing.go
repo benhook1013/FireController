@@ -26,8 +26,7 @@ func sourceRetryTiming(header http.Header, now time.Time) RetryTimingEvidence {
 		return timing
 	}
 	const margin = 5 * time.Second
-	seconds, _ := strconv.ParseInt(strings.TrimSpace(header.Get("X-RateLimit-Reset")), 10, 64)
-	reset := time.Unix(seconds, 0)
+	reset := time.Unix(quotaNumber(header, "X-RateLimit-Reset"), 0)
 	afterReset := reset.Add(margin)
 	if afterReset.After(timing.NotBefore) && afterReset.After(now) && afterReset.Sub(now) <= 24*time.Hour {
 		timing.NotBefore = afterReset.UTC()

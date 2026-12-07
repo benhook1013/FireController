@@ -119,7 +119,8 @@ func checkpointStop(t *testing.T, cancel context.CancelFunc, done <-chan error) 
 }
 func checkpointTerminal(t *testing.T, f *attemptFixture, id string) CheckpointPublication {
 	t.Helper()
-	v, terminal, err := f.e.WaitCheckpointPublication(t.Context(), evidenceReadScope(t, f, attemptProject, f.reader), id, 3)
+	// The wait returns at the terminal state; the bound only absorbs race-detector load.
+	v, terminal, err := f.e.WaitCheckpointPublication(t.Context(), evidenceReadScope(t, f, attemptProject, f.reader), id, 30)
 	if err != nil || !terminal {
 		t.Fatal("no terminal", v, err)
 	}
@@ -169,6 +170,27 @@ func TestCheckpointWorkerHappyHistoricalPublicationAndNoRepost(t *testing.T) {
 	posts, _ = p.counts()
 	if posts != 1 {
 		t.Fatal("published recovery reposted")
+	}
+	// Retention keeps revision one and the current revision of a closed PR's
+	// publication; the publication still reads and replays.
+	revisions := attemptCount(t, f.store, `SELECT count(*) FROM review_checkpoint_revisions WHERE publication_id=?`, r.ID)
+	if revisions < 3 {
+		t.Fatal("fixture has no intermediate revisions", revisions)
+	}
+	var pull int64
+	if err := f.store.DB().QueryRow(`SELECT o.pull_number FROM review_operations o WHERE o.attempt_id=?`, a.ID).Scan(&pull); err != nil {
+		t.Fatal(err)
+	}
+	closePullForRetention(t, f.store, attemptProject, pull)
+	report := InternalsPruneReport{}
+	if err := PruneCheckpointRevisions(t.Context(), f.store, time.Now().Add(time.Hour), false, report); err != nil || report["review_checkpoint_revisions"] != int64(revisions-2) || report["events"] != int64(revisions-2) {
+		t.Fatal("intermediate revisions not pruned", report, err)
+	}
+	if replay, err := f.e.RequestCheckpointPublication(t.Context(), f.scope(t, attemptProject, f.writer, false), "happy", CheckpointPublicationRequest{EvidenceID: id, ExpectedRevision: adjudicationRevision(2)}); err != nil || string(replay) != string(raw) {
+		t.Fatal("pruned publication does not replay", err)
+	}
+	if after := checkpointTerminal(t, f, r.ID); encoded(after) != encoded(v) {
+		t.Fatal("pruned publication reads differently", after)
 	}
 }
 func TestCheckpointWorkerLostPostRecoveryAndRestart(t *testing.T) {
@@ -263,7 +285,7 @@ func TestCheckpointWorkerZeroMatchesAndConflictingCommentsNoPost(t *testing.T) {
 			checkpointStop(t, cancel, done)
 			p.mu.Lock()
 			if conflicting {
-				p.comments[0].Body = strings.Replace(p.comments[0].Body, "Found 0", "Found 1", 1)
+				p.comments[0].Body = strings.Replace(p.comments[0].Body, "0 Found", "1 Found", 1)
 			} else {
 				p.comments = nil
 			}
@@ -318,7 +340,7 @@ func TestCheckpointWorkerRecoveryInventoryClassifiesFailureWithoutReposting(t *t
 					p.comments[i].Body = body
 				}
 			case "conflict":
-				p.comments[0].Body = strings.Replace(original.Body, "Found 0", "Found 1", 1)
+				p.comments[0].Body = strings.Replace(original.Body, "0 Found", "1 Found", 1)
 			case "ambiguous":
 				other := original
 				other.ID++

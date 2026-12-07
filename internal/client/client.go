@@ -2,8 +2,10 @@ package client
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -35,11 +37,13 @@ func SourceRefreshBudget(waitSeconds int) time.Duration {
 
 type Client struct {
 	identity              profile.Context
+	sessionID             string
 	base                  *url.URL
 	token, credentialFile string
 	http                  *http.Client
 	transport             *http.Transport
 	borrowedTransport     bool
+	waitTransports        *waitTransportCache
 }
 
 func New(ctx context.Context, binding profile.Binding) (*Client, error) {
@@ -50,25 +54,66 @@ func newClient(ctx context.Context, binding profile.Binding, pool *TransportPool
 	if err := ctx.Err(); err != nil {
 		return nil, contextError(err)
 	}
-	base, err := url.Parse(binding.Context.ServerURL)
-	identity := binding.Context
-	if err != nil || !safeURL(base, binding.Context.ServerURL) || !cleanText(identity.Profile, 256) || !validID(identity.InstanceID) || !validID(identity.ProjectID) || !validID(identity.WorkerID) || binding.CredentialFile == "" {
-		return nil, fail("binding_invalid", "The service profile must contain a safe URL and explicit bounded identities.", "Correct the selected private profile.", 0)
+	if binding.CredentialFile == "" {
+		return nil, invalidBinding()
+	}
+	base, err := validateBinding(binding.Context, binding.Context.ServerURL)
+	if err != nil {
+		return nil, err
 	}
 	token, err := readCredential(binding.CredentialFile)
 	if err != nil {
 		return nil, err
 	}
+	return connect(ctx, binding.Context, base, token, binding.CredentialFile, pool)
+}
+
+// NewConnector uses a request-owned credential and the daemon's literal
+// loopback address. The reported service identity remains the public origin.
+func NewConnector(ctx context.Context, identity profile.Context, destination, token string, pool *TransportPool) (*Client, error) {
+	base, err := validateBinding(identity, destination)
+	if err != nil {
+		return nil, err
+	}
+	if base.Scheme != "http" || !net.ParseIP(base.Hostname()).IsLoopback() || base.Port() == "" || base.Path != "" || token == "" {
+		return nil, invalidBinding()
+	}
+	return connect(ctx, identity, base, token, "", pool)
+}
+
+func validateBinding(identity profile.Context, destination string) (*url.URL, error) {
+	base, err := url.Parse(destination)
+	if err != nil || !safeURL(base, destination) || !cleanText(identity.Profile, 256) || !validID(identity.InstanceID) || !validID(identity.ProjectID) || !validID(identity.WorkerID) {
+		return nil, invalidBinding()
+	}
+	return base, nil
+}
+
+func invalidBinding() error {
+	return fail("binding_invalid", "The service profile must contain a safe URL and explicit bounded identities.", "Correct the selected private profile.", 0)
+}
+
+func connect(ctx context.Context, identity profile.Context, base *url.URL, token, credentialFile string, pool *TransportPool) (*Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, contextError(err)
+	}
+	var err error
 	var transport *http.Transport
+	var sessionID string
+	waitTransports := &waitTransportCache{}
 	if pool == nil {
+		sessionID, err = newConnectionID()
+		if err != nil {
+			return nil, err
+		}
 		transport = newTransport()
 	} else {
-		transport, err = pool.borrow()
+		transport, sessionID, waitTransports, err = pool.borrow()
 		if err != nil {
 			return nil, err
 		}
 	}
-	c := &Client{identity: identity, base: base, token: token, credentialFile: binding.CredentialFile, transport: transport, borrowedTransport: pool != nil, http: &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	c := &Client{sessionID: sessionID, identity: identity, base: base, token: token, credentialFile: credentialFile, transport: transport, borrowedTransport: pool != nil, waitTransports: waitTransports, http: &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	var instance struct {
 		InstanceID string `json:"instance_id"`
 	}
@@ -168,9 +213,18 @@ func waitIdentityRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+func newConnectionID() (string, error) {
+	var session [16]byte
+	if _, err := rand.Read(session[:]); err != nil {
+		return "", fail("client_unavailable", "A client connection identity could not be created.", "Retry client setup.", 0)
+	}
+	return hex.EncodeToString(session[:]), nil
+}
+
 func (c *Client) Close() {
 	if !c.borrowedTransport {
 		c.transport.CloseIdleConnections()
+		c.waitTransports.close()
 	}
 }
 func (c *Client) Identity() profile.Context { return c.identity }
@@ -179,7 +233,7 @@ func fail(code, message, action string, status int) *Error {
 	return &Error{Code: code, Message: message, Action: action, Status: status}
 }
 func invalidResponse() *Error {
-	return fail("invalid_response", "The service returned an invalid or oversized JSON response.", "Check service compatibility and retry the read after correcting the response.", 0)
+	return fail("invalid_response", "The service returned an invalid or oversized JSON response.", "Compare MCP context.client_source_revision with the installed bound CLI context.client_source_revision. Updating a launcher does not replace a running MCP process; reconnect an older session through its host. If revisions match, report the resource ID and this error to the controller owner. Do not request another provider review to repair a read.", 0)
 }
 func validation() *Error {
 	return fail("validation_failed", "The read requires valid bounded identities, filters and pagination options.", "Use explicit resource IDs and a limit from 1 to 100.", 400)
@@ -235,6 +289,9 @@ func requestOperation(method string, segments []string) string {
 		return "service mutation"
 	}
 	resource := segments[4:]
+	if method == http.MethodPost && len(resource) == 4 && resource[0] == "reviews" && resource[1] == "external-hosted" && resource[3] == "settlement" {
+		return "Hosted settlement"
+	}
 	if len(resource) == 1 && resource[0] == "jobs" {
 		return "job creation"
 	}
@@ -346,12 +403,25 @@ func (c *Client) requestBounded(ctx context.Context, method string, segments []s
 // validates its own limit before transport; ordinary request budgets and shared
 // transport state remain unchanged.
 type sourceWaitOptions struct {
-	operationWait                    bool
-	queuedCause                      *string
-	ciWatchChange, ciWorkflowDetails bool
-	hostedObserver                   bool
-	seconds                          int
-	status                           *int
+	reviewWatch        bool // Recognize only the old router's exact plain 404 for this read.
+	deploymentDraining *bool
+	queuedCause        *string
+	queuedReservation  **queuedReservation
+	reviewBlockers     bool
+	operationEvidence  bool
+	operationWait      bool
+	hostedQuery        bool
+	hostedObserver     bool
+	sourceRefusalV4    bool
+	ciWatchChange      bool
+	ciFailedTests      bool
+	ciFailedJobs       bool
+	ciWorkflowDetails  bool
+	incomingRoutes     bool // Opt into open incoming-route counts on CI and review waits.
+	ownPendingFixes    bool // Opt into the PR's own accepted-unfixed and undecided findings on CI and review waits.
+	seconds            int
+	status             *int
+	budget             time.Duration // Optional domain-owned budget; zero preserves existing waits.
 }
 
 func (c *Client) requestBoundedOptions(ctx context.Context, method string, segments []string, query url.Values, scoped bool, key string, body []byte, expectedStatus int, mutation bool, dst any, maxBytes int, decode func([]byte, any) error, wait *sourceWaitOptions) error {
@@ -390,12 +460,18 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 			}
 		}
 		timeout = providerWaitBudget(wait.seconds)
+		if wait.budget > 0 {
+			timeout = wait.budget
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	r, err := http.NewRequestWithContext(ctx, method, u.String(), strings.NewReader(string(body)))
 	if err != nil {
 		return validation()
+	}
+	if method == http.MethodGet && inboxOriginPath(segments) {
+		r.Header.Set("X-FC-Inbox-Origin", "controller-v1")
 	}
 	if mutation {
 		// Go's transport can replay requests carrying Idempotency-Key when
@@ -411,19 +487,46 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		r.Header.Set("X-FC-CI-Watch", "change-v3")
 	}
 	if wait != nil {
+		r.Header.Set("Prefer", "wait="+strconv.Itoa(wait.seconds))
 		if wait.ciWatchChange {
 			r.Header.Set("X-FC-CI-Watch", "change-v3")
+		}
+		if wait.ciFailedTests {
+			r.Header.Set("X-FC-CI-Failed-Tests", "1")
+		}
+		if wait.ciFailedJobs {
+			r.Header.Set("X-FC-CI-Failed-Jobs", "1")
 		}
 		if wait.ciWorkflowDetails {
 			r.Header.Set("X-FC-CI-Workflow-Details", "3")
 		}
+		if wait.incomingRoutes {
+			r.Header.Set("X-FC-Incoming-Routes", "1")
+		}
+		if wait.ownPendingFixes {
+			r.Header.Set("X-FC-Own-Pending-Fixes", "1")
+			r.Header.Set("X-FC-Own-Undecided-Findings", "1")
+		}
+
+		if wait.reviewBlockers {
+			r.Header.Set("X-FC-Review-Blockers", "true")
+		}
+		if wait.sourceRefusalV4 {
+			r.Header.Set("X-FC-Source-Refusal", "v4")
+		}
 		if wait.operationWait {
-			r.Header.Set("X-FC-Operation-Wait", "3")
+			r.Header.Set("X-FC-Operation-Wait", "7")
+		}
+		if wait.hostedQuery {
+			r.Header.Set("X-FC-Hosted-Query", "2")
 		}
 		if wait.hostedObserver && method == http.MethodGet {
 			r.Header.Set("X-FC-Hosted-Observer", "1")
 		}
-		r.Header.Set("Prefer", "wait="+strconv.Itoa(wait.seconds))
+		if wait.operationEvidence {
+			r.Header.Set("X-FC-Operation-Evidence", "true")
+			r.Header.Set("X-FC-Source-Refusal", "v4")
+		}
 	}
 	if len(body) != 0 {
 		r.Header.Set("Content-Type", "application/json")
@@ -432,7 +535,11 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		r.Header.Set("Idempotency-Key", key)
 	}
 	if scoped {
-		r.Header.Set("X-FC-Worker", c.identity.WorkerID)
+		// A manager's ForProject client has no acting worker there.
+		if c.identity.WorkerID != "" {
+			r.Header.Set("X-FC-Worker", c.identity.WorkerID)
+		}
+		r.Header.Set("X-FC-Session", c.sessionID)
 	}
 	if err := ctx.Err(); err != nil {
 		if mutation {
@@ -445,10 +552,13 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		ownedClient := *c.http
 		ownedClient.Timeout = timeout
 		if wait != nil && timeout > requestTimeout {
-			ownedTransport := c.transport.Clone()
-			ownedTransport.ResponseHeaderTimeout = timeout
-			defer ownedTransport.CloseIdleConnections()
-			ownedClient.Transport = ownedTransport
+			var cache *waitTransportCache
+			if !mutation {
+				cache = c.waitTransports
+			}
+			waitTransport, release := cache.lease(c.transport, timeout)
+			defer release()
+			ownedClient.Transport = waitTransport
 		}
 		httpClient = &ownedClient
 	}
@@ -470,10 +580,13 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 	}
 	defer response.Body.Close()
 	if wait != nil && wait.queuedCause != nil {
-		*wait.queuedCause = ""
-		if response.Header.Get("X-FC-Review-Queued") == "cli_quota_wait" {
-			*wait.queuedCause = "cli_quota_wait"
+		*wait.queuedCause = recognizedQueuedCause(response.Header.Get("X-FC-Review-Queued"))
+		if wait.queuedReservation != nil {
+			*wait.queuedReservation = readQueuedReservation(response.Header, *wait.queuedCause)
 		}
+	}
+	if wait != nil && wait.deploymentDraining != nil {
+		*wait.deploymentDraining = response.Header.Get("X-FC-Deployment-Draining") == "true"
 	}
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
 		if mutation {
@@ -482,6 +595,13 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		return fail("redirect_rejected", "The service attempted an unsupported redirect.", "Configure the final service address; credentials are not forwarded through redirects.", response.StatusCode)
 	}
 	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if wait != nil && wait.reviewWatch && response.StatusCode == http.StatusNotFound && err == nil && media == "text/plain" && response.Header.Get("Content-Encoding") == "" {
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, 64))
+		if readErr == nil && string(body) == "404 page not found\n" {
+			return fail("unsupported_operation", "Review watch is unavailable at this service route.", "Use matching deployed server and client releases; reconnect an older MCP session after installation. No review watch is active. Existing reviews operations and reviews operation reads remain available.", http.StatusNotFound)
+		}
+		return invalidResponse()
+	}
 	if err != nil || media != "application/json" || response.Header.Get("Content-Encoding") != "" {
 		if response.StatusCode >= 500 && response.StatusCode < 600 {
 			if mutation {
@@ -580,10 +700,24 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 	}
 	result := fail(value.Error.Code, "The service refused this scoped request.", "Check the selected instance, project, worker and current access.", status)
 	result.RequestID = value.RequestID
+	if result.Code == "controller_message_one_way" && status == http.StatusConflict {
+		result.Message = "Controller notifications are one-way."
+		result.Action = "Read or acknowledge the notification normally; use a new worker-to-worker message for any follow-up. Do not reply to the Controller conversation or change sender identity."
+	}
+
 	result.Details = c.safeDetails(value.Error.Details, result.Code)
-	if result.Code == "worker_retirement_blocked" {
-		if blockers, ok := result.Details.(WorkerRetirementBlockers); ok && blockers.Messages.Count > 0 {
-			result.Action = "Clear the listed blockers. For messages, select Controller notices using X-FC-Inbox-Origin: controller-v1 on HTTP reads and check origin_kind, then acknowledge as the recipient or a project manager."
+	if result.Code == "review_busy" && status != http.StatusConflict {
+		result.Details = nil
+	}
+	if status == http.StatusConflict && result.Code == "review_conflict" {
+		reviewConflictDiagnostic(result)
+	}
+	if status == http.StatusServiceUnavailable && result.Code == "overloaded" {
+		result.Message = "The controller temporarily could not complete this request."
+		result.Action = "Retry this same read after a short delay, retaining its resource ID. Report persistent failures with request_id."
+		if details, ok := result.Details.(map[string]any); ok && details["reason"] == "result_wait_lifetime" {
+			result.Message = "The controller ended this temporary wait during shutdown."
+			result.Action = "When the controller is available, reattach the same wait with the original operation ID or CI PR/head/base pins. Interrupted waiting does not mean CI failed. Preserve the original request and any key."
 		}
 	}
 	if result.Code == "overloaded" || result.Code == "storage_unavailable" {
@@ -610,19 +744,6 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 			}
 		}
 	}
-	if result.Code == "review_busy" {
-		if status != http.StatusConflict {
-			result.Details = nil
-		} else {
-			result.Message = "Existing review work is pending; this request was not accepted."
-			result.Action = "Inspect existing work with review_operations_list (CLI: reviews operations), or read its original accepted receipt. Do not replace or cancel pending work."
-			if details, ok := result.Details.(map[string]any); ok {
-				id := details["selection_id"].(string)
-				result.Message = "A review selection in this channel is already pending; this start was not accepted."
-				result.Action = "Read the existing selection with review_selection_read selection_id=" + id + " (CLI: reviews run-read --selection-id " + id + "). Optional bounded waiting follows its original operation when available. This refusal accepted no new start; do not replace or cancel pending work."
-			}
-		}
-	}
 	if result.Code == "review_inflight" && status == http.StatusConflict {
 		result.Message = "This PR and channel already have a pending review request; no new request was accepted."
 		result.Action = "Inspect existing work with review_operations_list (CLI: reviews operations) and retain the original request. Do not submit another key to bypass it."
@@ -630,11 +751,107 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 			result.Action = "Read and retain the operation in details.operation_id with review_operation_read (CLI: reviews operation). Cancel only with queued-only review_operation_control when cancellation is intended; issued work must follow its original recovery path. Do not submit another key to bypass it."
 		}
 	}
-	if result.Status == http.StatusServiceUnavailable && result.Code == "overloaded" {
-		if details, ok := result.Details.(map[string]any); ok && details["reason"] == "result_wait_lifetime" {
-			result.Message = "The controller ended this temporary wait during shutdown."
-			result.Action = "When the controller is available, reattach the same wait with the original operation ID. Preserve the original request and any key; interrupted waiting does not cancel the operation."
+	if status == http.StatusConflict {
+		switch result.Code {
+		case "review_busy":
+			result.Message = "Existing review work is pending; this request was not accepted."
+			result.Action = "Inspect existing work with review_operations_list (CLI: reviews operations), or read its original accepted receipt. Do not replace or cancel pending work."
+			if details, ok := result.Details.(map[string]any); ok {
+				id := details["selection_id"].(string)
+				result.Message = "A review selection in this channel is already pending; this start was not accepted."
+				result.Action = "Read the existing selection with review_selection_read selection_id=" + id + " (CLI: reviews run-read --selection-id " + id + "). Optional bounded waiting follows its original operation when available. This refusal accepted no new start; do not replace or cancel pending work."
+			}
+		case "external_hosted_pending":
+			hint := externalHostedPendingDiagnostic()
+			result.Message, result.Action = hint.Explanation, hint.NextAction
+		case "review_round_capacity":
+			result.Message = "No unreserved review capacity is available for this PR/channel; existing work may already occupy the remaining allocation."
+			result.Action = "Use review_operations_list filtered by pull_number and channel (CLI: reviews operations --pr NUMBER --channel CHANNEL) to find existing queued, active or completed-unfinalized work, then read its original operation. Read review_rounds_read (CLI: reviews rounds read --pr NUMBER --channel CHANNEL) separately for configured limits and completed counts. Do not submit duplicate reviews, cancel existing work or change grants automatically."
+		case "review_round_closed":
+			result.Message = "This PR review channel is explicitly closed."
+			result.Action = "Read review_rounds_read (CLI: reviews rounds read --pr NUMBER --channel CHANNEL) and finish any existing evidence/finding obligations. Reopening requires an authorized deliberate grant; do not retry the review request or reset taper automatically."
+		case "review_round_complete":
+			result.Message = "This PR review channel has reached its configured discovery stop."
+			result.Action = "Read review_rounds_read (CLI: reviews rounds read --pr NUMBER --channel CHANNEL) to distinguish maximum usage from taper completion, and collect unfinished results with review_operations_list. More reviews require an authorized deliberate additional grant; changed commits do not reset earned progress."
+		case "review_round_changed":
+			result.Message = "This review request is bound to a different round allocation."
+			result.Action = "Read the original review operation and current review_rounds_read controls (CLI: reviews rounds read --pr NUMBER --channel CHANNEL). Preserve the original identity and resolve its actual stop before requesting replacement work; do not duplicate active reviews or reset taper."
+		case "worker_retirement_blocked":
+			result.Message = "The worker still owns unfinished work or unacknowledged messages."
+			result.Action = "Read workers retirement WORKER_ID (MCP worker_retirement_read) for blockers. Reassign or finish jobs, reassign or resolve pending direct/assigned-job notes, and explicitly acknowledge messages before retrying retirement with a new key. Nothing is reassigned or acknowledged automatically."
+			if blockers, ok := result.Details.(WorkerRetirementBlockers); ok && blockers.Messages.Count > 0 {
+				result.Action += " Select Controller notices using X-FC-Inbox-Origin: controller-v1 on HTTP reads and check origin_kind."
+			}
+		case "project_archived":
+			result.Message = "This project is archived and read-only."
+			result.Action = "A project manager can restore it with projects restore (MCP project_restore); reads still work."
+		case "credential_already_granted":
+			result.Message = "This credential already has access to the project."
+			result.Action = "Change its permissions with credentials update (MCP project_credential_update), or its connector workers with the worker-list replacement."
+		case "project_is_operations_home":
+			result.Message = "This project receives instance health alerts."
+			result.Action = "Ask the instance administrator to choose another operations home before deleting it."
+		case "repository_already_configured":
+			result.Message = "This repository already belongs to a project."
+			result.Action = "Ask that project's manager to add your credential (credentials add), or have them delete the project first to reuse the repository. An archived project keeps its repository."
+		case "no_role_holder":
+			result.Message = "That role has no active holder in this project, so nothing was sent."
+			result.Action = "List roles with roles list (MCP project_roles_list). Address a worker directly, or set the role with roles set (MCP project_role_set) first."
+		case "job_unassigned":
+			result.Message = "That job has no assignee, so nothing was sent."
+			result.Action = "Read the job (jobs read) and address a worker or role:NAME instead, or assign the job first."
+		case "role_revision_conflict":
+			result.Message = "The role changed since the selected revision."
+			result.Action = "Read it with roles list (MCP project_roles_list) and retry with its current revision and a new idempotency key if the move is still intended."
+		case "role_limit":
+			result.Message = "This project already has the maximum of 64 roles."
+			result.Action = "Reuse or vacate an existing role (roles list, roles set NAME --vacate)."
+		case "worker_retired":
+			result.Message = "This worker is retired."
+			result.Action = "Select an active worker for new assignments or messages; retained historical records remain readable."
+		case "reviews_ci_unavailable":
+			result.Message = "No completed retained source observation with CI is available for this PR."
+			result.Action = "For current CI checking, use wait_for_ci (CLI: reviews ci-wait) with the current PR/head/base pins; it returns required-check details using the final merge branch's gate without a separate source refresh. ci-assess only reads retained selected-base CI. If that assessment is intended, collect an already-pending CI-enabled refresh with review_source_refresh_read (CLI: reviews source-operation), or request review_source_refresh with include_ci:true (CLI: reviews source-refresh --ci) and current configuration/head, then assess after it completes. This read did not contact GitHub or start a review; credentials need no change."
+		case "reviews_source_unavailable":
+			result.Message = "No completed stored source observation is available for this PR."
+			result.Action = "Collect any already-pending original refresh with review_source_refresh_read (CLI: reviews source-operation). Otherwise request review_source_refresh (CLI: reviews source-refresh) using the current configuration/head, then collect its result. Reassess after the refresh completes. Assessment only reads stored data; it does not refresh GitHub or start a review. Do not change credentials or submit duplicate refreshes."
+		case "revision_conflict", "checklist_revision_conflict", "job_workstream_revision_conflict", "note_revision_conflict", "primary_job_revision_conflict", "project_presentation_revision_conflict", "publication_revision_conflict", "review_attempt_revision_conflict", "review_round_revision_conflict", "summary_revision_conflict", "worker_pause_revision_conflict", "review_configuration_revision_conflict", "role_brief_revision_conflict":
+			result.Message = "The record changed since the selected revision."
+			result.Action = "Read the current record, preserve concurrent edits, and reapply only the intended change with its current revision and a new idempotency key."
 		}
+	}
+	switch {
+	case status == http.StatusNotFound && (result.Code == "not_found" || result.Code == "job_not_found" || result.Code == "note_not_found"):
+		result.Message = "The selected resource does not exist in this project."
+		result.Action = "Check the ID and the selected project; list the resources to find the current ID."
+	case status == http.StatusConflict && result.Code == "primary_job_assignment_conflict":
+		result.Message = "That job is not assigned to the selected worker."
+		result.Action = "Pick a job assigned to the worker (jobs assigned), or reassign the job first."
+	case status == http.StatusBadRequest && result.Code == "empty_edit":
+		result.Message = "The edit changed no fields."
+		result.Action = "Supply at least one field to change."
+	case status == http.StatusBadRequest && result.Code == "invalid_blocked_by":
+		result.Message = "The blocked-by list is invalid."
+		result.Action = "List at most 20 other existing job IDs in this project, without the job itself or a cycle."
+	case status == http.StatusGone && result.Code == "job_append_retired":
+		result.Message = "The old job append operation is retired."
+		result.Action = "Record new progress with jobs update (MCP job_update)."
+	}
+	if result.Code == "confirmation_mismatch" {
+		result.Message = "The confirmation did not match the project's handle."
+		result.Action = "Read the handle with projects list (MCP project_list) and pass exactly that handle to confirm deletion."
+	}
+	if result.Code == "review_configuration_revision_conflict" {
+		result.Message = "The review execution configuration changed since the supplied revision."
+		result.Action = "Read review_execution_read (CLI: reviews execution), verify the current configuration, then submit the intended request using its current revision and a new idempotency key. No work was queued by this refusal; do not change credentials."
+	}
+	if result.Code == "reviews_readiness_unavailable" {
+		result.Message = "No completed source refresh with readiness is available for this PR."
+		result.Action = "Read the last source-refresh operation. If held, resolve its reason first; then refresh the current comparison with include_readiness and assess the completed result. Do not change credentials after a successful identity check."
+	}
+	if result.Code == "review_result_unsettled" {
+		result.Message = "The complete captured result awaits settlement of its original review attempt."
+		result.Action = "Read the original review operation and retained evidence. Resolve its local settlement hold before retrying finalization; contact the controller owner if it persists. Do not rerun the provider review or change credentials."
 	}
 	if result.Code == "instance_mismatch" {
 		result.Message = "The service instance does not match the selected profile."
@@ -656,7 +873,7 @@ func safeCode(value string) bool {
 	return true
 }
 func (c *Client) sensitive(value string) bool {
-	return strings.Contains(value, c.token) || strings.Contains(value, c.credentialFile)
+	return strings.Contains(value, c.token) || c.credentialFile != "" && strings.Contains(value, c.credentialFile)
 }
 func (c *Client) safeDetails(value any, code string) any {
 	if code == "review_busy" {
@@ -672,7 +889,12 @@ func (c *Client) safeDetails(value any, code string) any {
 		}
 		return map[string]any{"selection_id": id, "channel": channel, "state": state}
 	}
-
+	if code == "external_hosted_pending" {
+		return safeExternalHostedPendingDetails(value)
+	}
+	if code == "worker_retirement_blocked" {
+		return safeWorkerRetirementBlockers(value)
+	}
 	object, ok := value.(map[string]any)
 	if !ok {
 		return nil
@@ -683,9 +905,9 @@ func (c *Client) safeDetails(value any, code string) any {
 			result[key] = item
 		}
 	}
-	if code == "worker_retirement_blocked" {
-		if blocks := safeWorkerRetirementBlockers(object); blocks != nil {
-			return blocks
+	if code == "review_conflict" {
+		for key, item := range safeReviewConflictDetails(object) {
+			result[key] = item
 		}
 	}
 	for key, item := range object {
@@ -694,13 +916,13 @@ func (c *Client) safeDetails(value any, code string) any {
 			if reason, ok := item.(string); ok && (code == "overloaded" && reason == "result_wait_lifetime" || (code == "overloaded" || code == "storage_unavailable") && ciWatchRefusalReason(reason)) {
 				result[key] = reason
 			}
+		case "operation_id":
+			if id, ok := item.(string); ok && (code == "review_queue_operation_pending" || code == "review_inflight") && ValidateReviewOperationID(id) == nil && !c.sensitive(id) {
+				result[key] = id
+			}
 		case "current_revision":
 			if n, ok := item.(float64); ok && (n >= 1 || n == 0 && (code == "primary_job_revision_conflict" || code == "checklist_revision_conflict" || code == "worker_pause_revision_conflict" || code == "job_workstream_revision_conflict" || code == "project_presentation_revision_conflict")) && n == float64(int64(n)) && n < 1<<53 {
 				result[key] = int64(n)
-			}
-		case "operation_id":
-			if id, ok := item.(string); ok && code == "review_inflight" && ValidateReviewOperationID(id) == nil && !c.sensitive(id) {
-				result[key] = id
 			}
 		case "project_id":
 			if id, ok := item.(string); ok && validID(id) && !c.sensitive(id) {
@@ -716,3 +938,12 @@ func (c *Client) safeDetails(value any, code string) any {
 
 // Required DTO fields cannot silently become zero values. Optional cursor and
 // reply fields carry omitempty tags; all JSON validation stays bounded upstream.
+
+// Only static CI-watch refusal stages cross this diagnostic boundary.
+func ciWatchRefusalReason(value any) bool {
+	switch value {
+	case "ci_watch_scope_read", "ci_watch_binding_read", "ci_watch_capacity", "ci_watch_observer_unavailable", "ci_watch_canceled":
+		return true
+	}
+	return false
+}

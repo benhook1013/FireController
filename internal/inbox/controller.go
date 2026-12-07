@@ -52,10 +52,7 @@ func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope,
 	if ctx == nil || tx == nil || !cleanID(scope.ProjectID) || !cleanID(scope.PrincipalID) || !cleanID(recipientWorkerID) || len(key) < 1 || len(key) > 512 || !utf8.ValidString(key) || strings.TrimSpace(key) != key || strings.TrimSpace(body) == "" || len(body) > MaxBodyBytes || !utf8.ValidString(body) {
 		return "", core.Fail("validation_failed", "Controller notification input is invalid.", 400)
 	}
-	framed, _ := json.Marshal([]string{scope.ProjectID, recipientWorkerID, key})
-	digest := sha256.Sum256(framed)
-	suffix := hex.EncodeToString(digest[:16])
-	id, conversation := "msg_"+suffix, "conv_"+suffix
+	id, conversation := controllerMessageIdentifiers(scope.ProjectID, recipientWorkerID, key)
 	var storedBody, storedConversation, storedRecipient, origin string
 	var sender, reply sql.NullString
 	err := tx.QueryRowContext(ctx, `SELECT body,conversation_id,recipient_worker_id,origin_kind,sender_worker_id,reply_to_message_id FROM inbox_messages WHERE project_id=? AND id=?`, scope.ProjectID, id).Scan(&storedBody, &storedConversation, &storedRecipient, &origin, &sender, &reply)
@@ -88,4 +85,11 @@ func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope,
 		return "", err
 	}
 	return id, nil
+}
+
+func controllerMessageIdentifiers(project, recipient, key string) (string, string) {
+	framed, _ := json.Marshal([]string{project, recipient, key})
+	digest := sha256.Sum256(framed)
+	suffix := hex.EncodeToString(digest[:16])
+	return "msg_" + suffix, "conv_" + suffix
 }

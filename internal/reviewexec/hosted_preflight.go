@@ -143,9 +143,6 @@ func (e *Engine) recordHostedAllowance(ctx context.Context, project, attemptID s
 			if !hostedAllowanceBinding(retained, attempt, operation, query) {
 				return hostedAllowanceUnavailable()
 			}
-			if retained.Input.Observation.State == "cooldown_observed" {
-				return validateCooldownReference(ctx, tx, attempt, operation, query, retained.Input)
-			}
 			return nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -282,6 +279,13 @@ func (e *Engine) VerifyHostedAction(ctx context.Context, project, attemptID stri
 		}
 		record, attempt, operation, err := readHostedAllowance(ctx, tx, project, attemptID)
 		if err != nil {
+			return err
+		}
+		query, err := readHostedQuery(ctx, tx, attempt, operation)
+		if err != nil {
+			return err
+		}
+		if err := checkHostedChatCooldown(ctx, tx, attempt.Provider, attempt.Account, query.PostingActor, query.ProviderActor, time.Now().UTC()); err != nil {
 			return err
 		}
 		if !validHostedAllowanceInput(record.Input) || operation.Channel != "hosted" || attempt.State != "posting" || attempt.Anchor == nil || !hostedAllowanceSameSource(record.Input.Anchor, *attempt.Anchor) {

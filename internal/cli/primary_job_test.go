@@ -98,9 +98,9 @@ func TestPrimaryJobCommandsUseBoundFocusAndRecoverOriginalKey(t *testing.T) {
 
 func TestPrimaryJobCommandsValidateBeforeProfileIO(t *testing.T) {
 	for _, args := range [][]string{
-		{"jobs", "primary", "job-one"}, {"jobs", "primary", "--worker", "other"}, {"jobs", "primary-history", "--limit", "0"}, {"jobs", "primary-history", "--limit", "101"}, {"jobs", "primary-history", "--cursor", " bad"}, {"jobs", "primary-history", "--cursor", ""}, {"jobs", "primary-history", "--limit", "1", "--limit", "2"},
+		{"jobs", "primary", "job-one"}, {"jobs", "primary", "--worker", "bad/worker"}, {"jobs", "primary-history", "--limit", "0"}, {"jobs", "primary-history", "--limit", "101"}, {"jobs", "primary-history", "--cursor", " bad"}, {"jobs", "primary-history", "--cursor", ""}, {"jobs", "primary-history", "--limit", "1", "--limit", "2"},
 		{"jobs", "primary-set", "job-one", "--key", "explicit"}, {"jobs", "primary-set", "job-one", "--expect-revision", "0"}, {"jobs", "primary-set", "bad/job", "--expect-revision", "0", "--key", "explicit"}, {"jobs", "primary-set", "", "--expect-revision", "0", "--key", "explicit"},
-		{"jobs", "primary-clear", "job-one", "--expect-revision", "0", "--key", "explicit"}, {"jobs", "primary-clear", "--expect-revision", "-1", "--key", "explicit"}, {"jobs", "primary-clear", "--expect-revision", "9223372036854775807", "--key", "explicit"}, {"jobs", "primary-clear", "--expect-revision", "0", "--key", "a", "--key", "b"}, {"jobs", "primary-clear", "--expect-revision", "0", "--key", "explicit", "--worker", "other"},
+		{"jobs", "primary-clear", "job-one", "--expect-revision", "0", "--key", "explicit"}, {"jobs", "primary-clear", "--expect-revision", "-1", "--key", "explicit"}, {"jobs", "primary-clear", "--expect-revision", "9223372036854775807", "--key", "explicit"}, {"jobs", "primary-clear", "--expect-revision", "0", "--key", "a", "--key", "b"}, {"jobs", "primary-clear", "--expect-revision", "0", "--key", "explicit", "--worker", "bad/worker"},
 	} {
 		code, out, err := run(append([]string{"--profiles-file", "/unavailable/private.json", "--profile", "absent"}, args...), nil)
 		if code != cli.ExitUsage || out != "" || !strings.Contains(err, "invalid_arguments") {
@@ -110,8 +110,14 @@ func TestPrimaryJobCommandsValidateBeforeProfileIO(t *testing.T) {
 }
 
 func TestPrimaryJobCommandSharesFiveSecondBudgetAndCancellation(t *testing.T) {
+	testReadCommandSharedBudgetAndCancellation(t, "primary-deadline", "/primary-job", "jobs", "primary")
+}
+
+// testReadCommandSharedBudgetAndCancellation proves a single-read command
+// spends one five-second budget, never fans out and never connects once canceled.
+func testReadCommandSharedBudgetAndCancellation(t *testing.T, project, pathSuffix string, command ...string) {
 	f := setupServiceFixture(t)
-	p := f.project(t, "primary-deadline")
+	p := f.project(t, project)
 	worker := f.worker(t, p, "Builder")
 	var reads atomic.Int64
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -124,7 +130,7 @@ func TestPrimaryJobCommandSharesFiveSecondBudgetAndCancellation(t *testing.T) {
 			f.handler.ServeHTTP(w, r)
 			return
 		}
-		if strings.HasSuffix(r.URL.Path, "/primary-job") {
+		if strings.HasSuffix(r.URL.Path, pathSuffix) {
 			reads.Add(1)
 			<-r.Context().Done()
 			return
@@ -134,7 +140,7 @@ func TestPrimaryJobCommandSharesFiveSecondBudgetAndCancellation(t *testing.T) {
 	defer service.Close()
 	path := mutationProfiles(t, f, service.URL, map[string][2]string{"builder": {p, worker}})
 	start := time.Now()
-	code, out, err := mutationInvoke(t, path, "builder", "jobs", "primary")
+	code, out, err := mutationInvoke(t, path, "builder", command...)
 	elapsed := time.Since(start)
 	if code == cli.ExitSuccess || out != "" || !strings.Contains(err, "deadline_exceeded") || elapsed < 4500*time.Millisecond || elapsed > 6*time.Second || reads.Load() != 1 {
 		t.Fatal("aggregate budget or no-fanout failed", code, out, err, elapsed)
@@ -142,7 +148,7 @@ func TestPrimaryJobCommandSharesFiveSecondBudgetAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	var stdout, stderr bytes.Buffer
-	code = cli.RunContext(ctx, []string{"--profiles-file", path, "--profile", "builder", "jobs", "primary"}, nil, &stdout, &stderr)
+	code = cli.RunContext(ctx, append([]string{"--profiles-file", path, "--profile", "builder"}, command...), nil, &stdout, &stderr)
 	if code != cli.ExitCancelled || stdout.Len() != 0 || !strings.Contains(stderr.String(), "cancelled") || reads.Load() != 1 {
 		t.Fatal("canceled command connected", code, stderr.String())
 	}

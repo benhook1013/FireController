@@ -44,7 +44,7 @@ func TestPrimaryJobToolsSDKStdioBoundReplayAndPages(t *testing.T) {
 	if err != nil || len(tools.Tools) == 0 || tools.NextCursor != "" {
 		t.Fatal("discovery", err)
 	}
-	want := map[string]int{"job_primary_read": 0, "job_primary_replace": 3, "job_primary_history": 2}
+	want := map[string]int{"job_primary_read": 1, "job_primary_replace": 4, "job_primary_history": 3}
 	for _, tool := range tools.Tools {
 		fields, ok := want[tool.Name]
 		if !ok {
@@ -128,8 +128,8 @@ func TestPrimaryJobToolsStrictArgumentsBeforeCredentialAndHTTP(t *testing.T) {
 	identity.ServerURL = service.URL
 	session := connect(t, adapter(t, profiles(t, map[string]profile.Context{"alpha": identity}, "missing-private-credential"), "alpha"), "")
 	for _, v := range []struct{ name, raw string }{
-		{"job_primary_read", `{"worker_id":"other"}`}, {"job_primary_read", `null`}, {"job_primary_history", `{"limit":0}`}, {"job_primary_history", `{"limit":101}`}, {"job_primary_history", `{"cursor":null}`}, {"job_primary_history", `{"cursor":""}`}, {"job_primary_history", `{"job_id":"job-one"}`},
-		{"job_primary_replace", `{"idempotency_key":"k","expected_revision":0}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0,"job_id":null}`}, {"job_primary_replace", `{"idempotency_key":"k","job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":null,"job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":-1,"job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":9223372036854775807,"job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0,"job_id":"bad/job"}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0,"Job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0,"job_id":"","job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0,"job_id":"","worker_id":"other"}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0.0,"job_id":""}`},
+		{"job_primary_read", `{"worker_id":"bad/worker"}`}, {"job_primary_read", `null`}, {"job_primary_history", `{"limit":0}`}, {"job_primary_history", `{"limit":101}`}, {"job_primary_history", `{"cursor":null}`}, {"job_primary_history", `{"cursor":""}`}, {"job_primary_history", `{"job_id":"job-one"}`},
+		{"job_primary_replace", `{"idempotency_key":"k","expected_revision":0}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0,"job_id":null}`}, {"job_primary_replace", `{"idempotency_key":"k","job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":null,"job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":-1,"job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":9223372036854775807,"job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0,"job_id":"bad/job"}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0,"Job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0,"job_id":"","job_id":""}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0,"job_id":"","worker_id":"bad/worker"}`}, {"job_primary_replace", `{"idempotency_key":"k","expected_revision":0.0,"job_id":""}`},
 	} {
 		diagnosticResult(t, call(t, session, v.name, json.RawMessage(v.raw)), "invalid_arguments", false)
 	}
@@ -139,6 +139,12 @@ func TestPrimaryJobToolsStrictArgumentsBeforeCredentialAndHTTP(t *testing.T) {
 }
 
 func TestPrimaryJobToolsSharedDeadlineAndOwnedCancellation(t *testing.T) {
+	testReadToolSharedDeadlineAndCancellation(t, "job_primary_read", "/primary-job")
+}
+
+// testReadToolSharedDeadlineAndCancellation proves a single-read MCP tool
+// spends one five-second budget, honors owned cancellation and never fans out.
+func testReadToolSharedDeadlineAndCancellation(t *testing.T, tool, pathSuffix string) {
 	for _, mode := range []string{"five-second-budget", "canceled-context"} {
 		t.Run(mode, func(t *testing.T) {
 			f := mutationFixture(t)
@@ -155,12 +161,12 @@ func TestPrimaryJobToolsSharedDeadlineAndOwnedCancellation(t *testing.T) {
 					f.handler.ServeHTTP(w, r)
 					return
 				}
-				if strings.HasSuffix(r.URL.Path, "/primary-job") {
+				if strings.HasSuffix(r.URL.Path, pathSuffix) {
 					reads.Add(1)
 					<-r.Context().Done()
 					return
 				}
-				t.Error("unexpectedfanout")
+				t.Error("unexpected fanout")
 			}))
 			defer service.Close()
 			a := f.adapter(t, service.URL, f.sender)
@@ -178,7 +184,7 @@ func TestPrimaryJobToolsSharedDeadlineAndOwnedCancellation(t *testing.T) {
 			}
 			session := connect(t, a, "")
 			start := time.Now()
-			diagnosticResult(t, call(t, session, "job_primary_read", map[string]any{}), "deadline_exceeded", false)
+			diagnosticResult(t, call(t, session, tool, map[string]any{}), "deadline_exceeded", false)
 			elapsed := time.Since(start)
 			if reads.Load() != 1 || mode == "five-second-budget" && (elapsed < 4500*time.Millisecond || elapsed > 6*time.Second) || mode == "canceled-context" && elapsed > time.Second {
 				t.Fatal("shared deadline/cancellation failed", elapsed, reads.Load())

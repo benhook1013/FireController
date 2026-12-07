@@ -78,7 +78,7 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
 			if json.Unmarshal(item.State, &retained) != nil || retained.job != current {
 				return jobHistoryUnavailable()
 			}
-			if retained.Progress != nil {
+			if retained.Progress != nil && hasProgress {
 				// Current progress can be inherited from an older job edit.
 				// This row is authoritative for the current snapshot, unlike
 				// a nearest surviving archived row after independent pruning.

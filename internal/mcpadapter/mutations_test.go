@@ -21,6 +21,7 @@ import (
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/mcpadapter"
+	"github.com/benhook1013/FireController/internal/opvars"
 	"github.com/benhook1013/FireController/internal/profile"
 	"github.com/benhook1013/FireController/internal/server"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -45,6 +46,9 @@ func mutationFixture(t *testing.T) *mutationAPI {
 	if err = jobs.EnsureSchema(context.Background(), store); err != nil {
 		t.Fatal(err)
 	}
+	if err = opvars.EnsureSchema(context.Background(), store); err != nil {
+		t.Fatal(err)
+	}
 	if err = inbox.EnsureSchema(context.Background(), store); err != nil {
 		t.Fatal(err)
 	}
@@ -54,6 +58,7 @@ func mutationFixture(t *testing.T) *mutationAPI {
 	}))
 	jobs.Register(mux, store)
 	inbox.Register(mux, store)
+	opvars.Register(mux, store)
 	f.handler = mux
 	data, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
 	if err != nil {
@@ -328,12 +333,7 @@ func TestWriteIdentityFailureDistinguishesUnsentFromUnknownAcrossClients(t *test
 			session := connect(t, adapter(t, file, "chosen"), "")
 			invoke := func() ([]byte, bool) {
 				if transport == "mcp" {
-					ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-					defer cancel()
-					r, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "inbox_send", Arguments: map[string]any{"recipient_worker_id": f.recipient, "body": "PRIVATE_MESSAGE_BODY", "idempotency_key": "original-send-key"}})
-					if err != nil {
-						t.Fatal(err)
-					}
+					r := call(t, session, "inbox_send", map[string]any{"recipient_worker_id": f.recipient, "body": "PRIVATE_MESSAGE_BODY", "idempotency_key": "original-send-key"})
 					b, _ := json.Marshal(r.StructuredContent)
 					return b, r.IsError
 				}

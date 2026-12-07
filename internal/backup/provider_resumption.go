@@ -200,6 +200,12 @@ func ResumeProviders(ctx context.Context, dataDir string, in ProviderResumptionR
 
 // Retry lock acquisition only, before any reconciliation statement. SQLite's
 // own busy wait cannot honor an early cancellation on this driver.
+//
+// The transaction itself is not bound to ctx: database/sql rolls back a
+// cancelled transaction on a background goroutine, so the write lock could
+// outlive ResumeProviders and refuse an immediate retry or read. Statements
+// still observe ctx; the deferred Rollback then releases the lock before the
+// call returns.
 func beginProviderResumption(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
 	limit := time.NewTimer(5 * time.Second)
 	defer limit.Stop()
@@ -209,7 +215,7 @@ func beginProviderResumption(ctx context.Context, db *sql.DB) (*sql.Tx, error) {
 		if ctx.Err() != nil {
 			return nil, unavailable()
 		}
-		tx, err := db.BeginTx(ctx, nil)
+		tx, err := db.BeginTx(context.WithoutCancel(ctx), nil)
 		if err == nil {
 			return tx, nil
 		}

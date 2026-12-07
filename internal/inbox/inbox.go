@@ -25,6 +25,9 @@ const (
 func Register(mux apiroutes.Registrar, store *core.Store) {
 	h := &handler{store: store}
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages", h.send)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/roles", h.listRolesHTTP)
+	apiroutes.Client(mux).HandleFunc("PUT /api/v1/projects/{project_id}/roles/{role}", h.setRoleHTTP)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/roles/{role}/history", h.roleHistoryHTTP)
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/messages/{message_id}", originRead(h.readMessage))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/messages/{message_id}/delivery", originRead(h.readDelivery))
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/inbox/{worker_id}", originRead(h.list))
@@ -33,6 +36,8 @@ func Register(mux apiroutes.Registrar, store *core.Store) {
 	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/conversations/{conversation_id}", originRead(h.conversation))
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages/{message_id}/seen", h.seen)
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages/{message_id}/ack", h.ack)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages/seen", h.seenBatch)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages/ack", h.ackBatch)
 }
 
 type handler struct{ store *core.Store }
@@ -47,6 +52,9 @@ type receipt struct {
 	ID             string `json:"id"`
 	ConversationID string `json:"conversation_id"`
 	Outcome        string `json:"outcome"`
+	// RecipientWorkerID names the worker a role or job address resolved to;
+	// omitted for messages sent to a named worker.
+	RecipientWorkerID string `json:"recipient_worker_id,omitempty"`
 }
 
 func (h *handler) send(w http.ResponseWriter, r *http.Request) {
@@ -81,6 +89,11 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 		if err := core.CheckActiveWorker(ctx, tx, scope.ProjectID, scope.WorkerID); err != nil {
 			return nil, err
 		}
+		worker, alias, err := resolveRecipient(ctx, tx, scope.ProjectID, request.RecipientWorkerID)
+		if err != nil {
+			return nil, err
+		}
+		request.RecipientWorkerID = worker
 		if err := core.CheckActiveWorker(ctx, tx, scope.ProjectID, request.RecipientWorkerID); err != nil {
 			return nil, err
 		}
@@ -112,7 +125,11 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 		if err := core.AppendEvent(ctx, tx, scope, "message.sent", id, 1, map[string]string{"conversation_id": conversationID, "sender_worker_id": scope.WorkerID, "recipient_worker_id": request.RecipientWorkerID}); err != nil {
 			return nil, err
 		}
-		return receipt{ID: id, ConversationID: conversationID, Outcome: "sent"}, nil
+		sent := receipt{ID: id, ConversationID: conversationID, Outcome: "sent"}
+		if alias {
+			sent.RecipientWorkerID = request.RecipientWorkerID
+		}
+		return sent, nil
 	})
 	if err != nil {
 		core.WriteError(w, err)
@@ -132,7 +149,10 @@ type inboxItem struct {
 	Seen              bool   `json:"seen"`
 	Acknowledged      bool   `json:"acknowledged"`
 	CreatedAt         string `json:"created_at"`
-	sequence          int64
+	// Attention carries a Controller notice's structured subject, so a worker
+	// never has to copy IDs out of a cut preview. Present only on request.
+	Attention *ItemAttention `json:"attention,omitempty"`
+	sequence  int64
 }
 
 type inboxPage struct {
@@ -151,7 +171,19 @@ func (h *handler) listMessages(w http.ResponseWriter, r *http.Request, direction
 		core.WriteError(w, err)
 		return
 	}
-	if _, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "unread", "unacknowledged", "newest"); err != nil {
+	if _, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "unread", "unacknowledged", "newest", "attention", "attention_rounds"); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	// attention is opt-in so strict older clients never see the extra field.
+	withAttention, err := boolFilter(r, "attention")
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	// attention_rounds also opts in to review-rounds notices (a newer kind).
+	withRounds, err := boolFilter(r, "attention_rounds")
+	if err != nil {
 		core.WriteError(w, err)
 		return
 	}
@@ -186,6 +218,9 @@ func (h *handler) listMessages(w http.ResponseWriter, r *http.Request, direction
 		return
 	}
 	page, err := h.messagePage(r.Context(), h.store.DB(), scope, workerID, unread, unacknowledged, newest, filter, limit, after, direction)
+	if err == nil && withAttention && direction == incomingMessages {
+		err = attachAttention(r.Context(), h.store.DB(), scope.ProjectID, page.Items, withRounds)
+	}
 	if err != nil {
 		core.WriteError(w, err)
 		return
@@ -310,6 +345,10 @@ func messagePageSQL(ctx context.Context, projectID, workerID string, unread, una
 	}
 	if !projected && unacknowledged {
 		query += " AND COALESCE(s.acknowledged,0)=0"
+	}
+	if direction == incomingMessages && (unread || unacknowledged) && core.IncludesControllerInbox(ctx) {
+		query += ` AND (m.origin_kind='worker' OR NOT EXISTS (
+ SELECT 1 FROM inbox_attention a WHERE a.project_id=m.project_id AND a.message_id=m.id AND a.inactive=1))`
 	}
 	if newest {
 		query += " ORDER BY m.sequence DESC LIMIT ?"

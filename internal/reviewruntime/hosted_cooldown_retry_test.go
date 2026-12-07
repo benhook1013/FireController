@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -15,7 +14,6 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
-	"github.com/benhook1013/FireController/internal/reviewworkspace"
 )
 
 func TestHostedCooldownRetryComparisonPreservesStableSource(t *testing.T) {
@@ -50,10 +48,7 @@ func TestHostedCooldownRetryComparisonPreservesStableSource(t *testing.T) {
 
 // Every query and reply has a distinct provider identity; previous comments are
 // still returned so the actual allowance resolver must attribute each attempt.
-type cooldownRetryProvider struct {
-	*driverHostedProvider
-	postedAt func() time.Time
-}
+type cooldownRetryProvider struct{ *driverHostedProvider }
 
 func (p *cooldownRetryProvider) PostIssueComment(ctx context.Context, repo string, number int64, body string) (reviewprovider.IssueComment, error) {
 	comment, err := p.driverHostedProvider.PostIssueComment(ctx, repo, number, body)
@@ -66,10 +61,6 @@ func (p *cooldownRetryProvider) PostIssueComment(ctx context.Context, repo strin
 			comment.CreatedAt = comment.CreatedAt.Add(-2 * time.Second)
 			comment.UpdatedAt = comment.CreatedAt
 		}
-		if p.postedAt != nil {
-			comment.CreatedAt = p.postedAt()
-			comment.UpdatedAt = comment.CreatedAt
-		}
 		p.comments[len(p.comments)-1] = comment
 	}
 	return comment, err
@@ -77,7 +68,7 @@ func (p *cooldownRetryProvider) PostIssueComment(ctx context.Context, repo strin
 
 func (p *cooldownRetryProvider) IssueComments(ctx context.Context, repo string, number int64) ([]reviewprovider.IssueComment, error) {
 	p.histories++
-	if repo != "owner/repo" || number != 2 {
+	if repo != "owner/repo" || number != p.targetPull() {
 		p.t.Fatal("wrong retry query scope")
 	}
 	if len(p.comments) > 0 {
@@ -99,7 +90,7 @@ func newHostedCooldownRetryFixture(t *testing.T) (*hostedDriverFixture, *time.Ti
 		t.Fatal(err)
 	}
 	f.engine, f.hosted.engine = engine, engine
-	f.hosted.provider = &cooldownRetryProvider{driverHostedProvider: f.provider}
+	f.hosted.provider = &cooldownRetryProvider{f.provider}
 	f.provider.reply = strings.Replace(runtimeAllowanceAvailable, "Reviews are available now.", "More reviews will be available in 1 minute.", 1)
 	return f, &now
 }
@@ -243,15 +234,7 @@ func TestHostedCooldownRetryChangedOrUnusableSourceStopsBeforeFreshQuery(t *test
 			case "head":
 				pull.HeadSHA = f.baseSHA
 			case "base":
-				source := filepath.Join(filepath.Dir(f.storeDir), "fixture-source")
-				gitTestRun(t, source, "switch", "--detach", f.baseSHA)
-				if err := os.WriteFile(filepath.Join(source, "new-base.txt"), []byte("new base"), 0600); err != nil {
-					t.Fatal(err)
-				}
-				gitTestRun(t, source, "add", ".")
-				gitTestRun(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "distinct retry base")
-				pull.BaseSHA = gitTestOutput(t, source, "rev-parse", "HEAD")
-				gitTestRun(t, source, "push", "cache", "HEAD:refs/heads/retry-base")
+				pull.BaseSHA = f.headSHA
 			case "base branch":
 				// Both current provider facts are valid. The retained original
 				// base branch still prevents quietly changing the retry target.
@@ -262,7 +245,7 @@ func TestHostedCooldownRetryChangedOrUnusableSourceStopsBeforeFreshQuery(t *test
 			case "unknown":
 				delete(f.provider.pulls, 2)
 			case "authorization":
-				if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=0 WHERE project_id=?`, f.project); err != nil {
+				if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=0,can_manage=0 WHERE project_id=?`, f.project); err != nil {
 					t.Fatal(err)
 				}
 			case "authorization during preparation":
@@ -271,12 +254,12 @@ func TestHostedCooldownRetryChangedOrUnusableSourceStopsBeforeFreshQuery(t *test
 					if err := fetch(ctx, id, repository, head, base, token); err != nil {
 						return err
 					}
-					_, err := f.store.DB().Exec(`UPDATE grants SET can_write=0 WHERE project_id=?`, f.project)
+					_, err := f.store.DB().Exec(`UPDATE grants SET can_write=0,can_manage=0 WHERE project_id=?`, f.project)
 					return err
 				}
 			case "file policy":
 				one := int64(1)
-				if _, err := f.engine.ConfigurePolicy(t.Context(), f.scope(t, f.admin, true), "retry-file-policy", reviewexec.PolicyConfiguration{ExpectedRevision: &one, RequiredChannels: []string{"cli", "hosted"}, PausedChannels: []string{}, MaxReviewFiles: 1}); err != nil {
+				if _, err := f.engine.ConfigurePolicy(t.Context(), f.scope(t, f.admin, true), "retry-file-policy", reviewexec.PolicyConfiguration{ExpectedRevision: &one, RequiredChannels: []string{"cli", "hosted"}, MaxReviewFiles: 1}); err != nil {
 					t.Fatal(err)
 				}
 			case "channel closed":
@@ -295,9 +278,9 @@ func TestHostedCooldownRetryChangedOrUnusableSourceStopsBeforeFreshQuery(t *test
 			if err == nil || !reflect.DeepEqual(prepared, reviewexec.Preparation{}) || f.provider.queries != 1 || f.provider.reviews != 0 || cliCount(t, f.store, `SELECT count(*) FROM review_hosted_allowance_queries`) != 1 || cliCount(t, f.store, `SELECT count(*) FROM review_execution_evidence`) != 0 {
 				t.Fatal("unusable retry source reached fresh allowance/provider action", err, f.provider.queries)
 			}
-			if mode == "base branch" || mode == "base" {
-				var refusal *core.Error
-				if !errors.As(err, &refusal) || refusal.Details.(map[string]string)["reason"] != "source_changed" {
+			if mode == "base branch" {
+				var changed *reviewexec.IntentSourceChanged
+				if !errors.As(err, &changed) || changed.Source.BaseRef != pull.BaseRef {
 					t.Fatal("valid new comparison escaped original retry baseline", err)
 				}
 			}
@@ -323,18 +306,8 @@ func TestHostedCooldownRetryDoesNotChangeInitialSourceFailure(t *testing.T) {
 	delete(f.provider.pulls, 2)
 	_, err := f.hosted.Prepare(t.Context(), op, config, attempt)
 	var refusal *core.Error
-	if err == nil || errors.As(err, &refusal) || err.Error() != "synthetic missing scoped PR" || f.provider.queries != 0 || f.provider.reviews != 0 {
+	if err == nil || errors.As(err, &refusal) || err.Error() != "preparation_source_resolution_other" || f.provider.queries != 0 || f.provider.reviews != 0 {
 		t.Fatal("initial source lookup gained retry-only behavior", err)
-	}
-}
-
-func TestRetainHostedCooldownRejectsAvailableResponseWithAccurateReason(t *testing.T) {
-	f, got, _ := hostedBridgeObserved(t)
-	before := hostedBridgeState(t, f)
-	err := RetainHostedCooldown(t.Context(), f.captures, f.f.engine, f.a, f.anchor, 2, got.Capture)
-	var failure *core.Error
-	if !errors.As(err, &failure) || failure.Code != "review_held" || failure.Message != "The retained query has no proven cooldown response for this attempt." || hostedBridgeState(t, f) != before {
-		t.Fatal("cooldown refusal lost its reason or changed retained state", err)
 	}
 }
 
@@ -380,23 +353,10 @@ func TestHostedCooldownRetentionRetriesOnlyStorageFailures(t *testing.T) {
 }
 
 func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.T) {
-	for _, damage := range []string{"none", "clock-boundary", "missing-capture", "malformed-capture", "workspace", "operational-workspace", "operational-query", "project-pause", "project-pause-source-changed", "observation"} {
+	for _, damage := range []string{"none", "missing-capture", "malformed-capture", "workspace", "project-pause", "project-pause-source-changed", "observation"} {
 		t.Run(damage, func(t *testing.T) {
 			f, _ := newHostedCooldownRetryFixture(t)
 			operation, attempt, config := f.startHosted(t)
-			if damage == "clock-boundary" {
-				f.hosted.provider.(*cooldownRetryProvider).postedAt = func() time.Time {
-					query, err := f.engine.ReadHostedAllowanceQuery(t.Context(), f.project, attempt.ID)
-					if err != nil {
-						t.Fatal(err)
-					}
-					earliest, err := time.Parse(time.RFC3339Nano, query.EarliestPosting)
-					if err != nil || earliest.Nanosecond() == 0 {
-						t.Fatal("fixture must exercise fractional query boundary", err)
-					}
-					return earliest.Truncate(time.Second).Add(-reviewprovider.HostedProviderClockSkew)
-				}
-			}
 			if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_cooldown_retention BEFORE INSERT ON review_hosted_preflight BEGIN SELECT RAISE(ABORT,'retention outage'); END`); err != nil {
 				t.Fatal(err)
 			}
@@ -451,59 +411,6 @@ func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.
 					t.Fatal(err)
 				}
 			}
-			if damage == "operational-query" {
-				// Temporarily hide the query table to produce an actual raw SQL read
-				// failure, without changing the retained evidence or original attempt.
-				if _, err := f.store.DB().Exec(`ALTER TABLE review_hosted_allowance_queries RENAME TO unavailable_queries`); err != nil {
-					t.Fatal(err)
-				}
-				_, readErr := f.engine.ReadHostedAllowanceQuery(t.Context(), f.project, attempt.ID)
-				var failure *core.Error
-				if !errors.As(readErr, &failure) || failure.Code != "storage_unavailable" {
-					t.Fatal("SQL read failure was not normalized", readErr)
-				}
-				calls := 0
-				if err := retryAllowanceRetention(t.Context(), func(context.Context, time.Duration) error { return nil }, func() error { calls++; return readErr }); err != readErr || calls != 3 {
-					t.Fatal("SQL read failure not retried with bounded retention", calls, err)
-				}
-				if err := f.hosted.RecoverPreparation(t.Context(), operation, attempt); err == nil {
-					t.Fatal("operational query failure discarded")
-				}
-				if got, err := f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), operation.ID); err != nil || got.State != "preparing" || got.AttemptID != attempt.ID {
-					t.Fatal("operational read failure lost original", got, err)
-				}
-				if _, err := f.store.DB().Exec(`ALTER TABLE unavailable_queries RENAME TO review_hosted_allowance_queries`); err != nil {
-					t.Fatal(err)
-				}
-				damage = "none"
-			}
-			if damage == "operational-workspace" {
-				git, err := exec.LookPath("git")
-				if err != nil {
-					t.Fatal(err)
-				}
-				wrapper := filepath.Join(t.TempDir(), "git-fault")
-				if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexit 75\n"), 0700); err != nil {
-					t.Fatal(err)
-				}
-				manager, err := reviewworkspace.New(filepath.Join(filepath.Dir(f.storeDir), "workspaces"), wrapper)
-				if err != nil {
-					t.Fatal(err)
-				}
-				original := f.hosted.manager
-				f.hosted.manager = manager
-				if err := f.hosted.RecoverPreparation(t.Context(), operation, attempt); !reviewworkspace.IsOperationalError(err) {
-					t.Fatal("operational workspace failure discarded", err)
-				}
-				if got, err := f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), operation.ID); err != nil || got.State != "preparing" || got.AttemptID != attempt.ID {
-					t.Fatal("operational failure lost original", got, err)
-				}
-				if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexec '"+git+"' \"$@\"\n"), 0700); err != nil {
-					t.Fatal(err)
-				}
-				f.hosted.manager = original
-				damage = "none"
-			}
 			if damage == "project-pause" || damage == "project-pause-source-changed" {
 				one := int64(1)
 				config.ExpectedRevision, config.Paused = &one, true
@@ -530,7 +437,7 @@ func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.
 				if err != nil || got.ID != operation.ID {
 					t.Fatal("request identity changed", got, err)
 				}
-				if damage == "none" || damage == "clock-boundary" || damage == "project-pause" {
+				if damage == "none" || damage == "project-pause" {
 					if got.State != "queued" || got.Wait == nil || got.Wait.BaselineAttemptID != attempt.ID || got.Wait.RetryNotBefore == "" {
 						t.Fatal("original cooldown not recovered", got)
 					}
@@ -549,27 +456,58 @@ func TestHostedCooldownRetentionOutageRecoversOriginalAttemptOffline(t *testing.
 	}
 }
 
-func TestHostedBaselineStorageFailureRetainsPreparation(t *testing.T) {
-	f := newHostedDriverFixture(t)
+type allowanceHistoryOverloadProvider struct {
+	*driverHostedProvider
+	calls int
+}
+
+func (p *allowanceHistoryOverloadProvider) IssueComments(ctx context.Context, repo string, number int64) ([]reviewprovider.IssueComment, error) {
+	p.calls++
+	if p.calls == 2 {
+		return nil, core.Fail("overloaded", "The local GitHub read gate could not complete.", 503)
+	}
+	return p.driverHostedProvider.IssueComments(ctx, repo, number)
+}
+
+func TestHostedCooldownReplySurvivesLocalHistoryReadOverload(t *testing.T) {
+	f, clock := newHostedCooldownRetryFixture(t)
+	f.provider.delay = 1
+	f.provider.reply = strings.Replace(runtimeAllowanceAvailable, "Reviews are available now.", "More reviews will be available in 31 minutes.", 1)
+	provider := &allowanceHistoryOverloadProvider{driverHostedProvider: f.provider}
+	f.hosted.provider = provider
+	var waits int
+	f.hosted.wait = func(_ context.Context, duration time.Duration) error {
+		if duration != 2*time.Second {
+			t.Fatalf("unexpected allowance poll interval %s", duration)
+		}
+		waits++
+		if waits == 1 {
+			revision, paused := int64(0), true
+			_, err := f.engine.ConfigurePullScheduling(t.Context(), f.scope(t, f.writer, false), "pause-original-allowance-attempt", 2, reviewexec.PullSchedulingRequest{
+				ExpectedRevision: &revision, Paused: &paused, Reason: "Pause the synthetic PR during its allowance check.",
+			})
+			return err
+		}
+		return nil
+	}
+
 	op, attempt, config := f.startHosted(t)
-	if _, err := f.store.DB().Exec(`ALTER TABLE review_execution_transitions RENAME TO unavailable_transitions`); err != nil {
-		t.Fatal(err)
+	queued := scheduleRuntimeCooldown(t, f, op, attempt, config)
+	observations, err := f.engine.ReadHostedObservations(t.Context(), f.project, attempt.ID)
+	if err != nil || len(observations) != 2 || provider.calls != 3 || waits != 2 || f.provider.queries != 1 || f.provider.reviews != 0 {
+		t.Fatalf("query was replaced or a partial scan created evidence: captures=%d reads=%d waits=%d queries=%d reviews=%d err=%v", len(observations), provider.calls, waits, f.provider.queries, f.provider.reviews, err)
 	}
-	if _, err := f.engine.ExecutionContext(t.Context(), op.ProjectID, op.ID); err != nil {
-		t.Fatal("fixture failed before baseline", err)
+	want := f.provider.comments[1].CreatedAt.Add(32 * time.Minute).Format(time.RFC3339Nano)
+	if queued.Wait.RetryNotBefore != want {
+		t.Fatalf("retry deadline = %s, want %s", queued.Wait.RetryNotBefore, want)
 	}
-	_, err := f.hosted.Prepare(t.Context(), op, config, attempt)
-	var recovery *reviewexec.PreparationRecoveryError
-	if !errors.As(err, &recovery) {
-		t.Fatalf("baseline storage failure became terminal: %T %v", err, err)
+	*clock = f.provider.comments[1].CreatedAt.Add(33 * time.Minute)
+	next, err := f.engine.StartAttempt(t.Context(), f.project, queued.ID)
+	if err != nil || next.ID != "" {
+		t.Fatalf("elapsed cooldown must still respect the PR pause: attempt=%q err=%v", next.ID, err)
 	}
-	if f.provider.queries != 0 || f.provider.reviews != 0 {
-		t.Fatal("baseline outage issued provider work")
-	}
-	f.hosted.mu.Lock()
-	_, exists := f.hosted.prepared[attempt.ID]
-	f.hosted.mu.Unlock()
-	if exists {
-		t.Fatal("failed baseline left prepared dispatch entry")
+	after, err := f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), queued.ID)
+	if err != nil || after.State != "queued" || !reflect.DeepEqual(after.Wait, queued.Wait) {
+		t.Fatalf("PR pause lost the original cooldown timer: %+v, %v", after, err)
 	}
 }

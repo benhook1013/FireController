@@ -191,3 +191,19 @@ func TestCIWatchWorkflowObservationsUsesSharedProviderDiagnostic(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentCIWatchNamesOpenIncomingRoutesWithoutChangingTheVerdict(t *testing.T) {
+	out := client.AgentCIWatch(client.CIWatchResult{Targets: []client.CIWatchTargetResult{{PullNumber: 7, State: "passed", IncomingRoutesPending: 1}, {PullNumber: 8, State: "passed"}}})
+	if !out.AllTargetsPassed || !strings.Contains(out.Targets[0].IncomingRoutesAction, "1 incoming routed finding is open on PR #7") || out.Targets[1].IncomingRoutesAction != "" {
+		t.Fatalf("%+v", out)
+	}
+}
+
+func TestAgentCIWatchNamesOwnPendingFixesWithoutChangingTheVerdict(t *testing.T) {
+	ev := "review_evidence_" + strings.Repeat("a", 32)
+	out := client.AgentCIWatch(client.CIWatchResult{Targets: []client.CIWatchTargetResult{{PullNumber: 7, State: "passed", OwnPendingFixes: 6, OwnPendingFixItems: []client.OwnFindingRef{{EvidenceID: ev, Finding: 21}}}, {PullNumber: 8, State: "passed"}}})
+	out.Targets[0].OwnUndecidedFindingsAction = client.OwnUndecidedFindingsAction(7, 1, []client.OwnFindingRef{{EvidenceID: ev, Finding: 3}})
+	if !out.AllTargetsPassed || !strings.Contains(out.Targets[0].OwnPendingFixesAction, "6 accepted findings have no fix recorded on PR #7: "+ev+" finding 21 (first 1 listed)") || out.Targets[1].OwnPendingFixesAction != "" || out.Targets[1].OwnUndecidedFindingsAction != "" || !strings.Contains(out.Targets[0].OwnUndecidedFindingsAction, "1 of PR #7's own review finding has no decision yet: "+ev+" finding 3.") {
+		t.Fatalf("%+v", out)
+	}
+}

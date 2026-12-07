@@ -1,7 +1,6 @@
 package cli_test
 
 import (
-	"context"
 	"encoding/json"
 	"github.com/benhook1013/FireController/internal/cli"
 	"github.com/benhook1013/FireController/internal/client"
@@ -13,7 +12,7 @@ import (
 )
 
 func TestReviewOperationControlCLIActualRevisionReplayAndBinding(t *testing.T) {
-	f, project, worker := reviewExecutionFixture(t)
+	f, project, worker := reviewExecutionFixture(t, true)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/control") && (r.Header.Get("X-FC-Worker") != worker || !strings.HasPrefix(r.URL.Path, "/api/v1/projects/"+project+"/")) {
 			t.Error("control lost identity/project")
@@ -71,7 +70,7 @@ func TestReviewOperationControlCLIHelpAndMalformedOffline(t *testing.T) {
 	id := "review_operation_" + strings.Repeat("a", 32)
 	for _, args := range [][]string{{"reviews", "operation-control", "--help"}, {"help", "reviews", "operation-control"}} {
 		code, out, stderr := mutationInvoke(t, "/missing/private-profiles", "absent", args...)
-		if code != 0 || stderr != "" || !strings.Contains(out, "undispatched") || !strings.Contains(out, "--expect-revision") || !strings.Contains(out, "docs/retained-review-quota-controls.md") {
+		if code != 0 || stderr != "" || !strings.Contains(out, "undispatched") || !strings.Contains(out, "--expect-revision") {
 			t.Fatal(code, out, stderr)
 		}
 	}
@@ -81,30 +80,5 @@ func TestReviewOperationControlCLIHelpAndMalformedOffline(t *testing.T) {
 		if code != cli.ExitUsage || out != "" || !strings.Contains(stderr, "invalid_arguments") {
 			t.Fatal(code, out, stderr)
 		}
-	}
-}
-
-func TestReviewControlOutputFailureRetainsSameKeyRecovery(t *testing.T) {
-	f, project, worker := reviewExecutionFixture(t)
-	server := httptest.NewServer(f.handler)
-	defer server.Close()
-	profiles := mutationProfiles(t, f, server.URL, map[string][2]string{"builder": {project, worker}})
-	code, out, stderr := mutationInvoke(t, profiles, "builder", reviewRequestArgs()...)
-	var queued struct {
-		ID string `json:"id"`
-	}
-	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &queued) != nil {
-		t.Fatal(code, out, stderr)
-	}
-	args := []string{"--profiles-file", profiles, "--profile", "builder", "reviews", "operation-control", queued.ID, "--action", "pause", "--expect-revision", "1", "--key", "original-control-key"}
-	var diagnostic strings.Builder
-	code = cli.RunContext(context.Background(), args, map[string]string{}, roundFailWriter{}, &diagnostic)
-	if code != cli.ExitConfig || !strings.Contains(diagnostic.String(), `"outcome_unknown":true`) || !strings.Contains(diagnostic.String(), "exact same key") {
-		t.Fatal(code, diagnostic.String())
-	}
-	code, out, stderr = mutationInvoke(t, profiles, "builder", args[4:]...)
-	var receipt client.ReviewOperationControlReceipt
-	if code != 0 || stderr != "" || json.Unmarshal([]byte(out), &receipt) != nil || !receipt.Paused || receipt.Revision != 2 {
-		t.Fatal("same-key recovery changed effect", code, out, stderr)
 	}
 }

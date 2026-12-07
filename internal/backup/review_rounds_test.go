@@ -13,32 +13,14 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviewruntime"
 
-	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 )
-
-// Native capture settlement and finding decisions do not freeze counts. Drive
-// the same scoped finalization mutation as an operator and verify its result.
-func finalizeBackupFixtureReview(t *testing.T, e *reviewexec.Engine, scope core.Scope, key, evidenceID string, revision int64, want reviewexec.FindingCounts) {
-	t.Helper()
-	before, err := e.ReadReviewAdjudication(t.Context(), scope, evidenceID)
-	if err != nil || before.Finalized || before.Revision != revision || before.FrozenCounts != nil {
-		t.Fatal("expected unsettled adjudication before manual finalization", before, err)
-	}
-	if _, err = e.FinalizeReviewEvidence(t.Context(), scope, key, evidenceID, reviewexec.FinalizeReviewRequest{ExpectedRevision: &revision}); err != nil {
-		t.Fatal("manual backup fixture finalization failed", err)
-	}
-	state, err := e.ReadReviewAdjudication(t.Context(), scope, evidenceID)
-	if err != nil || !state.Finalized || state.Revision != revision+1 || state.FrozenCounts == nil || *state.FrozenCounts != want {
-		t.Fatal("manual finalization did not retain exact frozen counts", state, err)
-	}
-}
 
 // Settle the retained zero-result capture before granting; then grant before
 // accepting the finding-bearing operation whose completion supplies round credit.
 // Imported review rows cannot supply this completion.
 // The undecided finding in the late branch preserves real pending evidence
-// until an explicit finalization can earn credit under the current grant.
+// until its last decision can earn credit under the current grant.
 func roundInventoryFixture(t *testing.T, late bool) *restoreFixture {
 	t.Helper()
 	f := newRestoreFixture(t)
@@ -56,7 +38,10 @@ func roundInventoryFixture(t *testing.T, late bool) *restoreFixture {
 	if _, err = e.Advance(t.Context(), f.project, originalAttempt, originalRevision, "completed", "zero-capture-settled-before-grant", ""); err != nil {
 		t.Fatal(err)
 	}
-	finalizeBackupFixtureReview(t, e, scope, "round-inventory-original-finalize", originalEvidenceID, 0, reviewexec.FindingCounts{})
+	originalState, err := e.ReadReviewAdjudication(t.Context(), scope, originalEvidenceID)
+	if err != nil || !originalState.Finalized || originalState.Revision != 1 || originalState.FrozenCounts == nil || *originalState.FrozenCounts != (reviewexec.FindingCounts{}) {
+		t.Fatal("complete zero-finding capture did not finalize on settlement", originalState, err)
+	}
 	zero, min, max := int64(0), int64(0), int64(4)
 	if _, err = e.ConfigureRoundControl(t.Context(), scope, "round-inventory-grant", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: &zero, Action: "grant", Minimum: &min, Maximum: &max}); err != nil {
 		t.Fatal(err)
@@ -105,8 +90,6 @@ func roundInventoryFixture(t *testing.T, late bool) *restoreFixture {
 		if err != nil || pending.Finalized || pending.Revision != 0 || pending.FrozenCounts != nil || len(pending.Findings) != 1 || pending.Findings[0].Disposition != "unadjudicated" {
 			t.Fatal("late completion fixture lost its genuinely undecided finding", pending, err)
 		}
-	} else {
-		finalizeBackupFixtureReview(t, e, scope, "round-inventory-finalize", evidence.ID, 1, reviewexec.FindingCounts{Found: 1})
 	}
 	one := int64(1)
 	if _, err = e.ConfigureRoundControl(t.Context(), scope, "round-inventory-close", 4, "cli", reviewexec.RoundControlRequest{ExpectedRevision: &one, Action: "close"}); err != nil {
@@ -120,7 +103,14 @@ func roundInventoryFixture(t *testing.T, late bool) *restoreFixture {
 		if _, err = e.DecideReviewFinding(t.Context(), scope, "round-inventory-late-reject", evidence.ID, reviewexec.FindingDecisionRequest{ExpectedRevision: &zero, Finding: 0, Disposition: "rejected", Reason: "Synthetic finding is not actionable"}); err != nil {
 			t.Fatal(err)
 		}
-		finalizeBackupFixtureReview(t, e, scope, "round-inventory-late-finalize", evidence.ID, 1, reviewexec.FindingCounts{Found: 1})
+	}
+	state, err := e.ReadReviewAdjudication(t.Context(), scope, evidence.ID)
+	wantRevision := int64(2)
+	if late {
+		wantRevision = 1
+	}
+	if err != nil || !state.Finalized || state.Revision != wantRevision || state.FrozenCounts == nil || *state.FrozenCounts != (reviewexec.FindingCounts{Found: 1}) {
+		t.Fatal("native round capture did not preserve settlement/decision finalization", state, err)
 	}
 	c, err := e.ReadRoundControl(t.Context(), scope, 4, "cli")
 	if err != nil {
@@ -175,6 +165,10 @@ func TestRoundInventoryNativeCompletionAndLateEpochRoundTrip(t *testing.T) {
 }
 
 func TestRoundInventoryResealedProgressAndAuthorityRefused(t *testing.T) {
+	// One source and bundle per test; each case damages its own bundle copy.
+	f := roundInventoryFixture(t, false)
+	before := backupRows(t, f.store.DB())
+	sealed := restoreBundle(t, f)
 	for _, tc := range []struct{ name, sql string }{
 		{"missing-ledger", `DELETE FROM review_round_completions`},
 		{"missing-binding", `DELETE FROM review_round_completions; DELETE FROM review_round_operation_bindings`},
@@ -191,9 +185,7 @@ func TestRoundInventoryResealedProgressAndAuthorityRefused(t *testing.T) {
 		{"blob-actor", `UPDATE review_round_controls SET actor_id=CAST(actor_id AS BLOB)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := roundInventoryFixture(t, false)
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := bundleCopy(t, sealed)
 			mutateBundleSQL(t, bundle.Path, tc.sql)
 			assertCurrentSummaryInventoryRefused(t, bundle, true)
 			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
@@ -341,7 +333,10 @@ func TestRoundInventoryAcceptedPendingCaptureCountsWithoutReadyCredit(t *testing
 	if _, err = e.DecideReviewFinding(t.Context(), scope, "pending-round-accept", ev.ID, reviewexec.FindingDecisionRequest{ExpectedRevision: &zero, Finding: 0, Disposition: "accepted", Reason: "Verified correction still pending"}); err != nil {
 		t.Fatal(err)
 	}
-	finalizeBackupFixtureReview(t, e, scope, "pending-round-finalize", ev.ID, 1, reviewexec.FindingCounts{Found: 1, Accepted: 1})
+	state, err := e.ReadReviewAdjudication(t.Context(), scope, ev.ID)
+	if err != nil || !state.Finalized || state.Revision != 1 || state.FrozenCounts == nil || *state.FrozenCounts != (reviewexec.FindingCounts{Found: 1, Accepted: 1}) {
+		t.Fatal("last accepted decision did not finalize the settled native capture", state, err)
+	}
 	c, err := e.ReadRoundControl(t.Context(), scope, 4, "cli")
 	if err != nil || c.Epoch != 1 || c.Used != 2 || c.Dry != 0 {
 		t.Fatal("accepted source round not counted", c, err)

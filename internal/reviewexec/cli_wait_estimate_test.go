@@ -17,13 +17,10 @@ func TestCLIWaitEstimateProjectionPreservesBaselineAndVersionContract(t *testing
 	}
 	base := "/api/v1/projects/" + attemptProject + "/reviews/operations/" + a.OperationID
 	for _, path := range []string{base, base + "/status", "/api/v1/projects/" + attemptProject + "/reviews/rounds/progress?pull_numbers=2&view=stages"} {
-		for _, version := range []string{"1", "2", "3"} {
+		for _, version := range []string{"1", "2", "3", "4", "5", "6"} {
 			response := versionWaitRead(t, f, path, version)
-			if (path == base || path == base+"/status") && version != "1" && response.Header().Get("X-FC-Review-Queued") != "cli_quota_wait" {
-				t.Fatal("quota wait lost client diagnostic header", path, version)
-			}
 			contains := strings.Contains(response.Body.String(), `"cli_allowance"`)
-			if contains != (version == "3") {
+			if contains != (version == "3" || version == "5" || version == "6") {
 				t.Fatal("incorrect negotiated estimate projection", version, response.Body.String())
 			}
 		}
@@ -51,7 +48,7 @@ func TestCLIWaitEstimateProjectionPreservesBaselineAndVersionContract(t *testing
 	}
 	// The original attempt comparison is still required for its estimate.
 	admissionSQL(t, f, `UPDATE review_operations SET head_sha=? WHERE id=?`, strings.Repeat("c", 40), a.OperationID)
-	if _, err := readOperation(t.Context(), f.store.DB(), attemptProject, a.OperationID); err == nil {
+	if _, err := readOperationSnapshot(t.Context(), f.store.DB(), attemptProject, a.OperationID); err == nil {
 		t.Fatal("mismatched baseline comparison supplied an estimate")
 	}
 }

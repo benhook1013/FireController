@@ -1,0 +1,4 @@
+# Formatting-only commits, skipped by git blame (git config blame.ignoreRevsFile .git-blame-ignore-revs).
+# Update the hash if the commit is rebased or cherry-picked.
+9d3f195bc0d61f0ff7f4925fbd0748fc12c74afd
+47cd96235c8bee65f4300661325fd8cfde7d6f92

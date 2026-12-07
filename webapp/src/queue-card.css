@@ -1,0 +1,760 @@
+/* Queue card redesign (Dec 2026). Uses only the existing --fc-* tokens. */
+
+/* 1 Header: app name as a small line above the project switcher. */
+.workspace-mast .mast-inner {
+  min-height: 0;
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.workspace-mast .mast-identity {
+  gap: 1px;
+}
+.mast-app {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--fc-header_text, #fff);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  opacity: 0.8;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-mast .mast-title {
+  align-items: flex-end;
+  gap: 7px;
+}
+.workspace-mast .mast-title > .brand {
+  gap: 7px;
+  font-size: 18px;
+  line-height: 1.1;
+}
+.workspace-mast .mast-title > .brand .flame {
+  width: 20px;
+  height: 20px;
+  transform: none;
+}
+.workspace-mast .mast-name {
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.1;
+}
+.workspace-mast .project-switcher {
+  position: relative;
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: flex-end;
+  gap: 7px;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+  color: var(--fc-header_text, #fff);
+}
+.project-switcher-name {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-switcher-chevron {
+  flex: none;
+  font-size: 14px;
+  line-height: 1.1;
+}
+.workspace-mast .project-switcher select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+  font-size: 16px;
+}
+.workspace-mast .project-switcher:focus-within {
+  border-radius: 3px;
+  outline: 2px solid var(--fc-header_text, #fff);
+  outline-offset: 3px;
+}
+.workspace-mast .project-switcher:has(select:disabled) {
+  opacity: 0.6;
+}
+.workspace-mast .header-utilities {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+}
+.header-utilities .header-icon-button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid var(--fc-header_muted, #f3cbc8);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fc-header_text, #fff);
+  font-size: 18px;
+  line-height: 1;
+  list-style: none;
+  cursor: pointer;
+}
+.header-menu > summary::-webkit-details-marker {
+  display: none;
+}
+.header-utilities .header-icon-button:hover:not(:disabled),
+.header-menu[open] > .header-icon-button {
+  background: var(--fc-header_muted, #f3cbc8);
+  color: var(--fc-header_background, #a21f29);
+}
+.header-utilities .header-icon-button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.header-menu {
+  position: relative;
+}
+.header-menu-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  box-sizing: border-box;
+  border-radius: 50%;
+}
+.header-menu-dot:not(.connection-dot-live) {
+  border: 1.5px solid currentColor;
+}
+.header-menu-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  display: grid;
+  gap: 2px;
+  min-width: 210px;
+  padding: 6px;
+  border: 1px solid var(--fc-surface_border, #cfccc7);
+  border-radius: 8px;
+  background: var(--fc-surface_background, #fff);
+  box-shadow: 0 8px 24px #0003;
+  color: var(--fc-surface_text, #252833);
+}
+.header-utilities .header-menu-panel .connection-note {
+  margin: 0;
+  padding: 6px 10px;
+  color: var(--fc-surface_muted, #666874);
+  font-size: 0.72rem;
+}
+.mast-meta .header-menu-panel .connection-live:before {
+  background: currentColor;
+}
+.header-utilities .header-menu-panel > a,
+.header-utilities .header-menu-panel > button {
+  display: block;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fc-surface_text, #252833);
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 600;
+  text-align: left;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.header-utilities .header-menu-panel > a:hover,
+.header-utilities .header-menu-panel > button:hover:not(:disabled) {
+  background: var(--fc-canvas_background, #e8e7e4);
+  color: var(--fc-surface_text, #252833);
+}
+@media (max-width: 650px) {
+  .workspace-mast .mast-inner {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 10px;
+    min-height: 0;
+    padding: 7px 14px;
+  }
+  .workspace-mast .mast-identity {
+    flex: 1 1 auto;
+    min-width: 0;
+    grid-column: auto;
+    grid-row: auto;
+  }
+  .workspace-mast .mast-meta {
+    display: flex;
+    flex: none;
+    flex-basis: auto;
+  }
+  .workspace-mast .header-utilities {
+    display: flex;
+    grid-column: auto;
+    grid-row: auto;
+    width: auto;
+  }
+  .workspace-mast .project-switcher {
+    grid-column: auto;
+    grid-row: auto;
+    width: auto;
+  }
+  .workspace-mast .project-switcher select {
+    min-height: 0;
+  }
+}
+
+/* 2 Lane status: one box in the state colour. */
+.review-lane-heading {
+  flex-wrap: nowrap;
+}
+.review-lane-heading > span {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.review-lane-state {
+  --lane-tone: var(--fc-canvas_muted, #666874);
+  display: grid;
+  gap: 1px;
+  margin: 0.35rem 0 0.5rem;
+  padding: 0.42rem 0.6rem;
+  border: 1px solid color-mix(in srgb, var(--lane-tone) 45%, var(--fc-surface_border, #c8c7c4));
+  border-radius: 0.5rem;
+  background: color-mix(in srgb, var(--lane-tone) 16%, var(--fc-surface_background, #f7f6f3));
+  color: var(--fc-surface_text, #242832);
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  line-height: 1.35;
+}
+.review-lane-state-ok {
+  --lane-tone: var(--fc-completed_text, #597048);
+}
+.review-lane-state-working {
+  --lane-tone: var(--fc-active_text, #a3382c);
+}
+.review-lane-state-waiting {
+  --lane-tone: var(--fc-parked_text, #82704c);
+}
+.review-lane-state-blocked {
+  --lane-tone: var(--fc-link, #9c2028);
+}
+.review-lane-state-muted {
+  --lane-tone: var(--fc-canvas_muted, #666874);
+}
+.review-lane-state-label {
+  color: color-mix(in srgb, var(--lane-tone) 70%, var(--fc-surface_text, #242832));
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+.review-lane-state-summary {
+  color: var(--fc-surface_muted, #666874);
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+.review-lane-state .review-lane-current-state {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px 0.9em;
+}
+.review-lane-state .badge,
+.review-lane-state .review-activity-label {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: normal;
+  cursor: pointer;
+}
+.review-lane-state [role="button"]:focus-visible {
+  border-radius: 3px;
+  outline: 2px solid var(--lane-tone);
+  outline-offset: 2px;
+}
+
+/* 3/4 PR summary: one joined strip; CI and merge tinted by real state. */
+.review-pull-facts {
+  gap: 0;
+  row-gap: 4px;
+}
+.review-pull-facts > :is(.badge, .review-merged-age) {
+  box-sizing: border-box;
+  min-width: 0;
+  margin: 0;
+  padding: 3px 8px;
+  overflow: hidden;
+  border: 1px solid var(--fc-surface_border, #c8c7c4);
+  border-left-width: 0;
+  border-radius: 0;
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: normal;
+  text-overflow: ellipsis;
+  text-transform: none;
+  white-space: nowrap;
+}
+.review-pull-facts > :is(.badge, .review-merged-age):first-child {
+  border-left-width: 1px;
+  border-radius: 6px 0 0 6px;
+}
+@media (min-width: 651px) {
+  .review-pull-facts > :is(.badge, .review-merged-age) {
+    text-align: center;
+    align-content: center;
+  }
+}
+.review-pull-facts > :nth-last-child(1 of .badge, .review-merged-age) {
+  border-radius: 0 6px 6px 0;
+}
+.review-pull-facts > :is(.badge, .review-merged-age):first-child:nth-last-child(1 of .badge, .review-merged-age) {
+  border-radius: 6px;
+}
+.review-pull-facts > .review-merged-age,
+.review-pull-facts > .review-priority-badge,
+.review-pull-facts > .review-observation-badge {
+  background: var(--fc-surface_background, #f7f6f3);
+}
+.review-pull-facts > .badge:is([class*="review-position-"], [class*="review-state-"]):first-child {
+  border-color: transparent;
+  background: var(--fc-accent_background, #a51f27);
+  color: #fff;
+  font-weight: 750;
+}
+.review-pull-facts > .badge.review-position-front:first-child {
+  background: var(--fc-hero_background, #d62828);
+}
+.review-pull-facts > .badge.review-position-queued:first-child {
+  background: var(--fc-accent_background, #a51f27);
+}
+.review-pull-facts > .badge.review-position-incoming:first-child {
+  background: var(--fc-parked_text, #977033);
+}
+.review-pull-facts > .badge.review-position-closed:first-child {
+  background: var(--fc-canvas_text, #252833);
+}
+.review-pull-facts > .badge.review-state-merged:first-child {
+  background: var(--fc-merged_rail, #7042a0);
+}
+.review-pull-facts > [data-tone] {
+  border-color: var(--fc-surface_border, #c8c7c4);
+}
+/* A dot only while CI is running; it pulses (still with reduced motion). Finished states rely on the pill tone. */
+.review-pull-facts > [data-tone="working"]::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 0.02em;
+  animation: review-tone-pulse 1.4s ease-in-out infinite;
+}
+@keyframes review-tone-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.7);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .review-pull-facts > [data-tone="working"]::before {
+    animation: none;
+  }
+}
+.review-pull-facts > [data-tone="ok"] {
+  background: var(--fc-completed_background, #e1e7db);
+  color: var(--fc-completed_text, #597048);
+}
+.review-pull-facts > [data-tone="working"] {
+  background: var(--fc-active_background, #f3dcd4);
+  color: var(--fc-active_text, #a3382c);
+}
+.review-pull-facts > [data-tone="bad"] {
+  background: var(--fc-blocked_background, #ecd9dc);
+  color: var(--fc-blocked_text, #a32234);
+}
+.review-pull-facts > [data-tone="waiting"] {
+  background: var(--fc-parked_background, #e5e0d4);
+  color: var(--fc-parked_text, #82704c);
+}
+.review-pull-facts > [data-tone="none"] {
+  background: var(--fc-canvas_background, #e8e7e4);
+  color: var(--fc-canvas_muted, #666874);
+}
+.review-pull-facts > .review-missing-facts {
+  flex: 1 0 100%;
+}
+@media (min-width: 651px) {
+  .review-pull-facts {
+    flex-wrap: nowrap;
+    width: 100%;
+  }
+  .review-pull-facts:has(> .review-missing-facts) {
+    flex-wrap: wrap;
+  }
+  .review-pull-facts > .badge:is([class*="review-position-"], [class*="review-state-"]):first-child {
+    flex: 0 0 15%;
+  }
+  .review-pull-facts > .review-merged-age {
+    flex: 0 0 9%;
+  }
+  .review-pull-facts > .review-diff {
+    flex: 1 1 33%;
+  }
+  .review-pull-facts > .review-ci {
+    flex: 1 1 28%;
+  }
+  .review-pull-facts > .review-mergeability {
+    flex: 1 1 18%;
+  }
+  .review-pull-facts > .review-priority-badge,
+  .review-pull-facts > .review-observation-badge {
+    flex: 0 1 auto;
+  }
+}
+@media (max-width: 650px) {
+  .review-pull-facts {
+    flex-wrap: wrap;
+  }
+  .review-pull-facts > :is(.badge, .review-merged-age) {
+    flex: 0 1 auto;
+    max-width: 100%;
+    margin-left: -1px;
+    border-left-width: 1px;
+    white-space: normal;
+  }
+  .review-pull-facts > :is(.badge, .review-merged-age):first-child {
+    margin-left: 0;
+  }
+}
+
+/* 5 Detail lines: a spaced gap instead of " · ", last part softer. */
+.review-detail-gap {
+  display: inline-block;
+  width: 0.9em;
+  overflow: hidden;
+  color: transparent;
+  vertical-align: bottom;
+  white-space: pre;
+}
+.review-detail-soft {
+  font-weight: 500;
+  opacity: 0.7;
+}
+
+/* 6 Run tiles: waiting colour unless finished; six equal slots on desktop. */
+.review-round-pill.review-pill-waiting {
+  border-color: color-mix(in srgb, var(--fc-parked_text, #82704c) 45%, transparent);
+  background: var(--fc-parked_background, #e5e0d4);
+  color: var(--fc-parked_text, #82704c);
+}
+.review-round-pill.review-pill-waiting:hover {
+  background: color-mix(in srgb, var(--fc-parked_background, #e5e0d4) 82%, var(--fc-parked_text, #82704c));
+}
+.review-pill-waiting :is(strong, time, .review-pill-age, .review-pill-status) {
+  color: var(--fc-parked_text, #82704c);
+}
+.review-pill-finished .review-pill-status {
+  opacity: 0.45;
+}
+@media (min-width: 651px) {
+  .review-round-pills.review-round-slots {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .review-round-slots > .review-round-pill {
+    flex: none;
+    width: auto;
+    min-width: 0;
+    max-width: none;
+  }
+}
+
+/* 7 Scheduling: per-card block left of the card above 900px; inside the card at 900px or less (useInCardSchedule). */
+.review-queue > .review-queue-schedule {
+  display: block;
+  margin: 0 0 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  list-style: none;
+}
+.review-queue > .review-queue-schedule[aria-hidden="true"] {
+  display: none;
+}
+@media (min-width: 901px) {
+  .review-queue-group {
+    grid-template-columns: minmax(220px, 0.36fr) minmax(0, 1.64fr);
+  }
+  .review-queue-group > .review-queue {
+    display: grid;
+    grid-column: 1/-1;
+    grid-template-columns: subgrid;
+    align-items: start;
+  }
+  /* The side column joins its card: card colour, full card height, reaching across the 14px gap to the rail. The card keeps its width. */
+  .review-queue-group > .review-queue > .review-queue-schedule {
+    display: block;
+    grid-column: 1;
+    align-self: stretch;
+    min-width: 0;
+    margin: 0 -14px 0 0;
+    padding: 12px 18px 12px 8px;
+    background: var(--fc-accent_soft_background, #f0dfd8);
+  }
+  .review-queue-group > .review-queue > .review-queue-schedule:not(:first-child) {
+    box-shadow: inset 0 1px 0 var(--fc-surface_border, #cfccc7);
+  }
+  .review-queue-group > .review-queue > .review-queue-schedule .review-pull-schedule-box {
+    padding: 0;
+    border: 0;
+    background: none;
+  }
+  .review-queue-group > .review-queue > .review-queue-row {
+    grid-column: 2;
+  }
+  .review-queue-group > .review-queue-group-title {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .review-schedule-group-title {
+    margin: 0 0 9px;
+  }
+}
+.review-pull-schedule {
+  display: grid;
+  gap: 5px;
+  max-width: 300px;
+}
+/* At 900px or less the block sits inside the card: Priority | Pause under the pills, rounds at the foot of each lane. */
+.review-queue-content > .review-pull-schedule,
+.review-lane > .review-lane-rounds {
+  max-width: none;
+  margin-top: 8px;
+}
+/* The rounds button sits as far below the run tiles as the tiles sit from each other. */
+.review-lane-body > .review-round-pills + .review-lane-rounds {
+  margin-top: 6px;
+}
+.review-pull-schedule-group {
+  margin: 2px 0 0;
+  color: var(--fc-surface_muted, #666874);
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
+.review-pull-schedule-group:first-child {
+  margin-top: 0;
+}
+.review-pull-schedule-title {
+  margin: 0;
+  color: var(--fc-surface_muted, #666874);
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  line-height: 1.2;
+  text-transform: uppercase;
+}
+.review-pull-schedule-box {
+  display: grid;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--fc-surface_border, #c8c7c4);
+  border-radius: 0;
+  background: var(--fc-surface_background, #f7f6f3);
+}
+.review-split {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 4px;
+  font-size: 0.74rem;
+}
+.review-split > .review-pull-priority,
+.review-split > .review-pull-scheduling {
+  display: contents;
+}
+.review-split > *,
+.review-split > .review-pull-priority > *,
+.review-split > .review-pull-scheduling > * {
+  grid-column: 1/-1;
+  order: 1;
+  margin: 0;
+}
+.review-split .review-priority-toggle {
+  grid-column: 1;
+  grid-row: 1;
+  order: 0;
+}
+.review-split .review-pull-scheduling > .review-scheduling-menu {
+  grid-column: 2;
+  grid-row: 1;
+  order: 0;
+}
+.review-split > .review-scheduling-menu {
+  grid-column: auto;
+  order: 0;
+}
+.review-split > .review-scheduling-menu:only-child {
+  grid-column: 1/-1;
+}
+.review-pull-schedule .review-split :is(.review-priority-toggle, .review-scheduling-menu > summary) {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 1.6rem;
+  margin: 0;
+  padding: 0 4px;
+  overflow: hidden;
+  border: 1px solid var(--fc-surface_border, #c8c7c4);
+  border-radius: 5px;
+  background: var(--fc-surface_background, #fff);
+  color: var(--fc-surface_text, #252833);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  line-height: calc(1.6rem - 2px);
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.review-pull-schedule
+  .review-split
+  :is(.review-priority-toggle:hover:not(:disabled), .review-scheduling-menu > summary:hover) {
+  color: var(--fc-link, #9c2028);
+}
+.review-pull-schedule
+  .review-split
+  :is(.review-priority-toggle[aria-pressed="true"], .review-scheduling-menu[open] > summary) {
+  background: color-mix(in srgb, var(--fc-link, #9c2028) 9%, var(--fc-surface_background, #fff));
+  color: var(--fc-link, #9c2028);
+}
+.review-pull-schedule .review-split .review-priority-toggle:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+.review-pull-schedule .review-scheduling-warning {
+  font-size: 0.7rem;
+}
+.review-pull-schedule .review-scheduling-editor {
+  right: auto;
+  left: 0;
+}
+.review-rounds-editor {
+  display: grid;
+  gap: 10px;
+}
+.review-rounds-editor > p {
+  margin: 0;
+  font-size: 0.78rem;
+}
+.review-rounds-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 6px;
+  margin: 0;
+}
+.review-rounds-form-title {
+  grid-column: 1/-1;
+  font-size: 0.76rem;
+  font-weight: 700;
+}
+.review-rounds-form label {
+  display: grid;
+  gap: 3px;
+  font-size: 0.72rem;
+}
+.review-rounds-form label:only-of-type {
+  grid-column: 1/3;
+}
+.review-rounds-close {
+  justify-self: start;
+}
+.review-pull-schedule-readonly:not(:has(.review-scheduling-warning)) {
+  display: none;
+}
+.delivery-hero .review-pull-schedule-title {
+  color: var(--fc-hero_text, #fff);
+  opacity: 0.85;
+}
+
+/* Lanes side by side share their heading, status and body rows, so run tiles line up across the row. */
+@media (min-width: 761px) {
+  /* Subgrid needs no layout containment, so these lanes drop the unused inline-size container. */
+  .review-lanes > .review-lane:has(> .review-lane-body) {
+    container-type: normal;
+    display: grid;
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    row-gap: 0;
+    align-content: start;
+  }
+  .review-lanes > .review-lane > .review-lane-heading {
+    grid-row: 1;
+  }
+  .review-lanes > .review-lane > .review-lane-state {
+    grid-row: 2;
+    margin-bottom: 10px;
+  }
+  .review-lanes > .review-lane > .review-lane-body {
+    grid-row: 3;
+    min-width: 0;
+  }
+  /* Grid items don't collapse margins; keep the block-flow spacing between the status and the tiles. */
+  .review-lanes > .review-lane > .review-lane-body > :first-child {
+    margin-top: 0;
+  }
+}
+
+/* A tile's status word never breaks mid-word ("Adjudicating"). Narrow slot and phone tiles tighten it like the count above it. */
+.review-round-pill .review-pill-status {
+  overflow-wrap: normal;
+  word-break: normal;
+  letter-spacing: -0.025em;
+}
+.review-round-slots > .review-round-pill {
+  padding-inline: 3px;
+}
+.review-round-slots > .review-round-pill .review-pill-status {
+  font-size: 0.55rem;
+}
+@media (max-width: 760px) {
+  .review-round-pills > .review-round-pill {
+    padding-inline: 3px;
+  }
+  .review-round-pills > .review-round-pill .review-pill-status {
+    font-size: 0.55rem;
+  }
+}

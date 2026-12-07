@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -20,7 +21,6 @@ import (
 )
 
 const (
-	maxQueuePulls       = 100
 	maxPullRuns         = 100
 	maxSnapshotRuns     = 200
 	maxPullAttempts     = 100
@@ -51,9 +51,6 @@ func validateObservation(req *ObservationRequest) error {
 // links. Complete observations require every linked run in their own document;
 // additive transfer resolves links against its retained destination separately.
 func validateObservationContent(queue []PullInput, retirements []RetiredPull, requireIncludedLinks bool) error {
-	if len(queue) > maxQueuePulls || len(retirements) > maxQueuePulls {
-		return validationError("The observation exceeds the bounded queue or retirement count.")
-	}
 	var runCount, attemptCount, findingCount int
 	pullNumbers := make(map[int64]struct{}, len(queue))
 	runIDs := make(map[string]struct{})
@@ -136,7 +133,7 @@ func validateObservationContent(queue []PullInput, retirements []RetiredPull, re
 			seenFindings := make(map[string]struct{}, len(run.Findings))
 			for _, finding := range run.Findings {
 				if !validText(finding.SourceFindingID, 256, true) || !validText(finding.Title, titleLimit, true) ||
-					!validText(finding.Detail, 16<<10, false) || !oneOf(finding.Severity, "info", "low", "medium", "high", "critical", "unknown") ||
+					!validText(finding.Detail, reviewprovider.MaxFindingDetailBytes, false) || !oneOf(finding.Severity, "info", "low", "medium", "high", "critical", "unknown") ||
 					!oneOf(finding.Disposition, "unadjudicated", "accepted", "routed", "rejected") ||
 					!validText(finding.DecisionReason, 2<<10, false) || !validText(finding.Actor, 128, false) ||
 					!validSHA(finding.FixSHA) || !validText(finding.ProofNote, 2<<10, false) {
@@ -408,6 +405,19 @@ func admitObservation(ctx context.Context, tx *sql.Tx, projectID string, req Obs
 	if err != nil {
 		return 0, err
 	}
+	active, err := QueueMembershipActive(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	if active {
+		version, err := currentExecutionQueueVersion(ctx, tx, projectID)
+		if err != nil {
+			return 0, err
+		}
+		if version != "" && !slices.Equal(previousPulls, observationQueue(req.Queue)) {
+			return 0, executionOwnsQueue()
+		}
+	}
 	if err := validateRetirements(previousPulls, previouslyRetired, req.Queue, req.Retired); err != nil {
 		return 0, err
 	}
@@ -437,6 +447,18 @@ func admitObservation(ctx context.Context, tx *sql.Tx, projectID string, req Obs
 	return currentRevision, nil
 }
 
+func observationQueue(pulls []PullInput) []int64 {
+	numbers := make([]int64, 0, len(pulls))
+	for _, pull := range pulls {
+		numbers = append(numbers, pull.Number)
+	}
+	return numbers
+}
+
+func executionOwnsQueue() error {
+	return core.Fail("execution_queue_membership_required", "Use execution queue operations to change this project's enrolled PRs or their order.", http.StatusConflict)
+}
+
 // Queue edits retain retired parents for detail/history. Full replacement only
 // requires reasons for newly hidden visible entries, while current retirement
 // markers remain valid explicit targets even after their parent was omitted.
@@ -445,7 +467,11 @@ func queueNumbersForSnapshot(ctx context.Context, tx *sql.Tx, projectID, snapsho
 	if snapshotID == "" {
 		return []int64{}, retired, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT number,0 FROM review_pulls WHERE project_id=? AND snapshot_id=? AND delivery_selected=1
+	relation, err := QueuePullReadRelation(ctx, tx)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT number,0 FROM (SELECT number FROM `+relation+` WHERE project_id=? AND snapshot_id=? ORDER BY position)
  UNION ALL SELECT number,1 FROM review_retired_pulls WHERE project_id=? AND snapshot_id=?`, projectID, snapshotID, projectID, snapshotID)
 	if err != nil {
 		return nil, nil, err

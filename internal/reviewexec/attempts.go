@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"log/slog"
+	"fmt"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 func (e *Engine) sampleAttemptTime() time.Time {
@@ -70,36 +72,68 @@ func attemptRecordingStamp(ctx context.Context, tx *sql.Tx, o Operation, a *Atte
 	return now.UTC().Format(time.RFC3339Nano), nil
 }
 
-// StartAttempt reserves both the external target and the provider account.
+// StartAttempt reserves the external target and the channel's account scope:
+// CLI is account-wide; Hosted is per repository on that account.
 // It does no provider work; preparing has not authorized an external action.
 func (e *Engine) StartAttempt(ctx context.Context, project, id string) (Attempt, error) {
-	return e.startAttempt(ctx, project, id, 0, 0)
+	return e.startAttempt(ctx, project, id, 0)
 }
 
-func (e *Engine) startAttempt(ctx context.Context, project, id string, draftReadyRevision int64, expectedRevision int64) (Attempt, error) {
+func (e *Engine) startAttempt(ctx context.Context, project, id string, draftReadyRevision int64) (Attempt, error) {
 	var result Attempt
 	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		o, err := readOperation(ctx, tx, project, id)
 		if err != nil {
 			return err
 		}
-		if o.State != "queued" || expectedRevision > 0 && o.Revision != expectedRevision {
+		if o.State != "queued" {
 			return conflict()
 		}
-		if err := rejectMissingRetryWait(ctx, tx, o); err != nil {
+		scheduling, err := readPullScheduling(ctx, tx, project, o.PullNumber)
+		if err != nil {
+			return err
+		}
+		if scheduling.Paused {
+			return nil
+		}
+		if err := e.requireAutomaticOperation(ctx, tx, o); err != nil {
+			// A consumed continuation is never returned to the pool. Permanent
+			// invalidation after selection must settle its queued child instead
+			// of turning every supervisor pass into the same refusal.
+			if reason := continuationRefusalReason(err); reason != "" {
+				var linked bool
+				if lookupErr := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_continuations WHERE project_id=? AND child_operation=?)`, project, o.ID).Scan(&linked); lookupErr != nil {
+					return lookupErr
+				}
+				if linked {
+					return e.holdOperation(ctx, tx, o, reason, stamp())
+				}
+			}
+			var failure *core.Error
+			if errors.As(err, &failure) && failure.Status == 403 {
+				return nil
+			}
+			return err
+		}
+		if err := requireExternalHostedSettled(ctx, tx, project, o.PullNumber, o.Channel); err != nil {
+			var refusal *core.Error
+			if errors.As(err, &refusal) && refusal.Code == "external_hosted_pending" {
+				return e.holdOperation(ctx, tx, o, refusal.Code, stamp())
+			}
 			return err
 		}
 		now := e.sampleExecutionTime()
-		intentDue, dueErr := intentWaitElapsed(ctx, tx, o, now)
-		if dueErr != nil || !intentDue {
-			return dueErr
+		ready, err := intentWaitElapsed(ctx, tx, o, now)
+		if err != nil {
+			return err
 		}
-		if o.Wait != nil && o.Wait.SourceRetry != nil && now.Before(mustWaitTime(o.Wait.SourceRetry.RetryNotBefore)) {
+		if !ready {
 			return nil
 		}
-		// A retained quota timer is scheduling state, not permission to create
-		// another provider attempt before its recorded retry floor.
 		if o.Wait != nil && (o.Wait.Paused || o.Wait.RetryNotBefore != "" && now.Before(mustWaitTime(o.Wait.RetryNotBefore))) {
+			return nil
+		}
+		if o.Wait != nil && o.Wait.SourceRetry != nil && e.sampleExecutionTime().Before(mustWaitTime(o.Wait.SourceRetry.RetryNotBefore)) {
 			return nil
 		}
 		at, err := attemptRecordingStamp(ctx, tx, o, nil, e.sampleAttemptTime())
@@ -118,18 +152,24 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 			return err
 		}
 		if !compatible {
-			return holdOperation(ctx, tx, o, "configuration_changed", at)
-		}
-		sourceDue, sourceErr := e.sourceCandidateDue(ctx, tx, o, c)
-		if sourceErr != nil || !sourceDue {
-			return sourceErr
+			return e.holdOperation(ctx, tx, o, "configuration_changed", at)
 		}
 		capability, ok := e.capabilities[c.CapabilityID]
 		if !ok || e.validateConfiguration(c) != nil {
-			return holdOperation(ctx, tx, o, "capability_unavailable", at)
+			return e.holdOperation(ctx, tx, o, "capability_unavailable", at)
 		}
 		if o.CapabilityFingerprint != capability.Fingerprint {
-			return holdOperation(ctx, tx, o, "capability_changed", at)
+			return e.holdOperation(ctx, tx, o, "capability_changed", at)
+		}
+		if ready, err := e.sourceCandidateDue(ctx, tx, o, c); err != nil {
+			return err
+		} else if !ready {
+			return nil
+		}
+		if waiting, err := e.cancelledHostedCooldownPending(ctx, tx, o, c, now); err != nil {
+			return err
+		} else if waiting {
+			return nil
 		}
 		if o.Channel == "cli" {
 			due, err := cliAccountRetryDeadline(ctx, tx, capability, now)
@@ -145,46 +185,29 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 			return err
 		}
 		if !allowed {
-			return holdOperation(ctx, tx, o, "authorization_changed", at)
-		}
-		if err := requirePullScheduling(ctx, tx, project, o.PullNumber); err != nil {
-			return err
-		}
-		if err := e.requireAutomaticOperation(ctx, tx, o); err != nil {
-			var refusal *core.Error
-			if errors.As(err, &refusal) && refusal.Code == "automation_authorization_changed" {
-				return holdOperation(ctx, tx, o, refusal.Code, at)
-			}
-			return err
-		}
-		if err := requireExternalHostedSettled(ctx, tx, project, o.PullNumber, o.Channel); err != nil {
-			var refusal *core.Error
-			if errors.As(err, &refusal) && refusal.Code == "external_hosted_pending" {
-				return holdOperation(ctx, tx, o, refusal.Code, at)
-			}
-			return err
+			return e.holdOperation(ctx, tx, o, "authorization_changed", at)
 		}
 		_, reason, err := boundPolicy(ctx, tx, o)
 		if err != nil {
 			return err
 		}
 		if reason != "" {
-			return holdOperation(ctx, tx, o, reason, at)
+			return e.holdOperation(ctx, tx, o, reason, at)
 		}
 		if _, err := admitRoundControl(ctx, tx, o); err != nil {
 			var refusal *core.Error
-			if errors.As(err, &refusal) && roundControlRefusal(refusal.Code) {
-				return holdOperation(ctx, tx, o, refusal.Code, at)
+			if errors.As(err, &refusal) && (refusal.Code == "review_held" || roundControlRefusal(refusal.Code)) {
+				return e.holdOperation(ctx, tx, o, preparationReason(err), at)
 			}
 			return err
+		}
+		if o.Reason == cliDraftWait && o.Revision != draftReadyRevision {
+			return nil
 		}
 		var repositoryID int64
 		if earlier, err := e.earlierQueuedReviewIntent(ctx, tx, o, c, revision); err != nil {
 			return err
 		} else if earlier != nil {
-			return nil
-		}
-		if o.Reason == cliDraftWait && o.Revision != draftReadyRevision {
 			return nil
 		}
 		if err = tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repositoryID); err != nil {
@@ -196,7 +219,7 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 			}
 		}
 		var busy int
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_reservations WHERE provider=? AND action_class=? AND ((account=? AND action_class='hosted' AND repository_id=?) OR (repository_id=? AND pull_number=?))`, capability.Provider, o.Channel, capability.Account, repositoryID, repositoryID, o.PullNumber).Scan(&busy); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_reservations WHERE provider=? AND action_class=? AND ((account=? AND execution_ended_at='' AND action_class='hosted' AND repository_id=?) OR (repository_id=? AND pull_number=?))`, capability.Provider, o.Channel, capability.Account, repositoryID, repositoryID, o.PullNumber).Scan(&busy); err != nil {
 			return err
 		}
 		if busy == 0 && o.Channel == "cli" {
@@ -277,16 +300,9 @@ func (e *Engine) Admit(ctx context.Context, project, id string, expectedRevision
 		if anchor.PullNumber != o.PullNumber || anchor.CandidateSHA != o.HeadSHA {
 			return conflict()
 		}
-		if err := requireSourceObligationsClear(ctx, tx, project, o.PullNumber); err != nil {
-			return err
-		}
-		var repositoryID int64
-		if err = tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repositoryID); err != nil {
-			return err
-		}
-		if err := requireExternalHostedSettled(ctx, tx, project, o.PullNumber, o.Channel); err != nil {
-			return err
-		}
+		// Preparation may have overlapped a PR pause or a withdrawal of the
+		// automatic intent's authority. Recheck in this admission transaction,
+		// before recording a possibly issued action.
 		if err := requirePullScheduling(ctx, tx, project, o.PullNumber); err != nil {
 			return err
 		}
@@ -296,10 +312,15 @@ func (e *Engine) Admit(ctx context.Context, project, id string, expectedRevision
 		if err := e.requireHostedContinuationAnchor(ctx, tx, o, anchor); err != nil {
 			return err
 		}
-		if o.Channel == "cli" {
-			if err := e.requireCLIAdmissionCapacity(ctx, tx, o, a); err != nil {
-				return err
-			}
+		if err := requireSourceObligationsClear(ctx, tx, project, o.PullNumber); err != nil {
+			return err
+		}
+		var repositoryID int64
+		if err = tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repositoryID); err != nil {
+			return err
+		}
+		if err := requireExternalHostedSettled(ctx, tx, project, o.PullNumber, o.Channel); err != nil {
+			return err
 		}
 		if repositoryID != anchor.RepositoryID {
 			return conflict()
@@ -323,15 +344,23 @@ func (e *Engine) Admit(ctx context.Context, project, id string, expectedRevision
 		if !ok || e.validateConfiguration(c) != nil || capability.Provider != a.Provider || capability.Account != a.Account || capability.Fingerprint != o.CapabilityFingerprint {
 			return conflict()
 		}
-		_, reason, err := boundPolicy(ctx, tx, o)
+		policy, reason, err := boundPolicy(ctx, tx, o)
 		if err != nil {
 			return err
 		}
 		if reason != "" {
 			return policyAdmissionConflict()
 		}
+		if err := checkIncomingRoutesForReview(ctx, tx, project, o.PullNumber, policy.Policy); err != nil {
+			return err
+		}
 		if _, err := admitRoundControl(ctx, tx, o); err != nil {
 			return err
+		}
+		if o.Channel == "cli" {
+			if err := e.requireCLIAdmissionCapacity(ctx, tx, o, a); err != nil {
+				return err
+			}
 		}
 		state := "active"
 		if o.Channel == "hosted" {
@@ -385,7 +414,7 @@ func safeText(s string, max int) bool {
 
 func (e *Engine) transitionRow(ctx context.Context, tx *sql.Tx, a Attempt, reason, at string, refusal ...*SourceRefusal) error {
 	var facts *SourceRefusal
-	if len(refusal) != 0 {
+	if len(refusal) > 0 {
 		facts = refusal[0]
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO review_execution_transitions(attempt_id,revision,state,reason,external_id,created_at,source_refusal_json) VALUES(?,?,?,?,?,?,?)`, a.ID, a.Revision, a.State, reason, a.ExternalID, at, sourceRefusalJSON(facts))
@@ -401,14 +430,21 @@ func (e *Engine) Advance(ctx context.Context, project, id string, expectedRevisi
 	return e.advanceWithSourceRefusal(ctx, project, id, expectedRevision, state, reason, externalID, nil)
 }
 
-func (e *Engine) advanceWithSourceRefusal(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string, facts *SourceRefusal) (Attempt, error) {
-	return e.advanceGuarded(ctx, project, id, expectedRevision, state, reason, externalID, facts, nil)
+func (e *Engine) advanceWithSourceRefusal(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string, refusal *SourceRefusal) (Attempt, error) {
+	return e.advanceGuarded(ctx, project, id, expectedRevision, state, reason, externalID, refusal, nil)
 }
-func (e *Engine) advanceGuarded(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string, facts *SourceRefusal, guard func(context.Context, *sql.Tx, Attempt, Operation) error) (Attempt, error) {
+
+type attemptAdvanceGuard func(context.Context, *sql.Tx, Attempt, Operation) error
+
+func (e *Engine) advanceGuarded(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string, refusal *SourceRefusal, guard attemptAdvanceGuard) (Attempt, error) {
+	if reason == HostedFinishedIncompleteReason && (state != "failed" || guard == nil) || reason == CLIUsablePartialReason && state != "failed" {
+		return Attempt{}, invalid()
+	}
 	if !identifier.MatchString(reason) || externalID != "" && !identifier.MatchString(externalID) || reason == sourceGateReason && (guard == nil || state != "held" || externalID != "") {
 		return Attempt{}, invalid()
 	}
 	var result Attempt
+	checkpointQueued := false
 	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		a, err := readAttempt(ctx, tx, project, id)
 		if err != nil {
@@ -424,7 +460,7 @@ func (e *Engine) advanceGuarded(ctx context.Context, project, id string, expecte
 		if err != nil {
 			return err
 		}
-		if !validSourceRefusal(facts, state, reason, o.PullNumber) {
+		if !validSourceRefusal(refusal, state, reason, o.PullNumber) || reason == CLIUsablePartialReason && o.Channel != "cli" {
 			return invalid()
 		}
 		if guard != nil {
@@ -460,11 +496,30 @@ func (e *Engine) advanceGuarded(ctx context.Context, project, id string, expecte
 				return err
 			}
 		}
-		if err = e.transitionRow(ctx, tx, a, reason, at, facts); err != nil {
+		if err = e.transitionRow(ctx, tx, a, reason, at, refusal); err != nil {
 			return err
 		}
-		if err = core.AppendEvent(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, "review.operation_updated", o.ID, o.Revision+1, struct{}{}); err != nil {
+		settled := o
+		settled.State, settled.Reason = operationState, reason
+		partialNotice, err := e.publishPartialFindingsNotice(ctx, tx, settled, a.Provider, state)
+		if err != nil {
 			return err
+		}
+		if e.publishQueue != nil && operationState == state && !partialNotice {
+			if err = publishStoppedOperationNotice(ctx, tx, o, state, reason, false); err != nil {
+				return err
+			}
+		}
+		if o.Channel == "hosted" && state == "uncertain" && reason == "hosted_finished_inventory_unproven" {
+			if err = e.publishCaptureAttentionNotice(ctx, tx, o, a); err != nil {
+				return err
+			}
+		}
+		if state == "completed" || state == "failed" && reason == CLIUsablePartialReason {
+			checkpointQueued, err = e.finalizeSettledAdjudication(ctx, tx, settled, a, at)
+			if err != nil {
+				return err
+			}
 		}
 		if state == "completed" {
 			if err = refreshComparisonProof(ctx, tx, project, a.OperationID); err != nil {
@@ -473,14 +528,43 @@ func (e *Engine) advanceGuarded(ctx context.Context, project, id string, expecte
 			if err = completeRoundControl(ctx, tx, project, a.OperationID); err != nil {
 				return err
 			}
+			if err = e.publishCompletionNotice(ctx, tx, o, a.Provider); err != nil {
+				return err
+			}
+		}
+		if err = core.AppendEvent(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, "review.operation_updated", o.ID, o.Revision+1, struct{}{}); err != nil {
+			return err
 		}
 		result = a
 		return nil
 	})
 	if err == nil {
 		e.notifyOperation(result.OperationID)
+		if checkpointQueued {
+			e.wakeCheckpoints()
+		}
 	}
 	return result, err
+}
+
+// Only an actionable, finished-but-unverified Hosted result enters this path.
+// Original operation/reason identity makes recovery and observer reentry quiet.
+func (e *Engine) publishCaptureAttentionNotice(ctx context.Context, tx *sql.Tx, operation Operation, attempt Attempt) error {
+	if e.publishQueue == nil {
+		return nil
+	}
+	if attempt.Anchor == nil || attempt.ProjectID != operation.ProjectID || attempt.Anchor.PullNumber != operation.PullNumber {
+		return adjudicationStorageError()
+	}
+	label, link, ok := completedReviewContext(attempt.Provider, attempt.Anchor.Repository, operation.PullNumber)
+	if !ok {
+		return adjudicationStorageError()
+	}
+	const reason = "hosted_finished_inventory_unproven"
+	body := fmt.Sprintf("%s Hosted capture needs attention for PR #%d.\nThe provider has finished, but the complete findings inventory could not be verified. The review remains unresolved.\nGitHub: %s\nOperation: %s\nReason: %s", label, operation.PullNumber, link, operation.ID, reason)
+	scope := core.Scope{ProjectID: operation.ProjectID, PrincipalID: operation.ActorID, WorkerID: operation.WorkerID}
+	attention := inbox.Attention{PullNumber: operation.PullNumber, Lane: operation.Channel, Kind: inbox.AttentionCapture, OperationID: operation.ID}
+	return reviews.PublishFollowerNotice(ctx, tx, scope, operation.PullNumber, "review-capture-attention:"+operation.ID+":"+reason, body, attention)
 }
 
 func allowedTransition(from, to string) bool {
@@ -497,9 +581,6 @@ func allowedTransition(from, to string) bool {
 	return false
 }
 
-// Optional allowance evidence can preserve a proven unused wait, but corrupt
-// evidence must not prevent safe cancellation of undispatched preparation.
-// Actual database and context failures still abort the recovery transaction.
 func interruptedAllowanceUnavailable(err error) bool {
 	if errors.Is(err, sql.ErrNoRows) || storedAllowanceUnavailable(err) {
 		return true
@@ -509,10 +590,9 @@ func interruptedAllowanceUnavailable(err error) bool {
 
 // RecoverInterrupted runs once before a new supervisor accepts work. It never
 // restarts a possibly dispatched action. Hosted recovery uses its retained
-// marker; interrupted CLI work remains uncertain until evidence settles it.
+// marker; confirmed Hosted work hands off to its observer without changing
+// provider state. Interrupted CLI work remains uncertain until evidence settles it.
 func (e *Engine) RecoverInterrupted(ctx context.Context) error {
-	// The daemon also reaches this entry point when no drivers are configured.
-	// Preserve replayable Hosted preparation just as the supervisor startup does.
 	skipped, err := e.reconcilePreparingDrivers(ctx, nil)
 	if err != nil {
 		return core.NormalizeStorageError(err)
@@ -520,12 +600,11 @@ func (e *Engine) RecoverInterrupted(ctx context.Context) error {
 	return e.recoverInterrupted(ctx, skipped)
 }
 
-// Startup exclusions preserve only preparations whose original replay driver is
-// absent. They do not release reservations or authorize replacement work.
 func (e *Engine) recoverInterrupted(ctx context.Context, skipped map[string]bool) error {
 	return e.recoverInterruptedSelected(ctx, skipped, nil)
 }
 
+// Startup exclusions preserve preparations whose original replay driver is absent.
 func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, selected map[string]bool) error {
 	var changed []string
 	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -550,10 +629,7 @@ func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, select
 		}
 		now := e.sampleAttemptTime()
 		if len(ids) == 0 {
-			if selected == nil {
-				return e.endRestartedCLIExecutions(ctx, tx, now)
-			}
-			return nil
+			return e.endRestartedCLIExecutions(ctx, tx, now)
 		}
 		for _, x := range ids {
 			if skipped[x.id] || selected != nil && !selected[x.id] {
@@ -561,10 +637,6 @@ func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, select
 			}
 			a, err := readAttempt(ctx, tx, x.project, x.id)
 			if err != nil {
-				if isStoredUnavailable(err, storedReviewAdmission) {
-					slog.WarnContext(ctx, "Interrupted attempt authority unavailable", "attempt_id", x.id, "project_id", x.project)
-					continue
-				}
 				return err
 			}
 			if selected != nil && a.State != "preparing" {
@@ -572,12 +644,6 @@ func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, select
 			}
 			o, err := readOperation(ctx, tx, x.project, a.OperationID)
 			if err != nil {
-				// Corrupt authority stays reserved; it cannot prevent unrelated
-				// projects from recovering or authorize a replacement attempt.
-				if isStoredUnavailable(err, storedOperationIdentity) || isRetainedOperationDecodeError(err) || isWaitUnavailable(err) {
-					slog.WarnContext(ctx, "Interrupted operation authority unavailable", "operation_id", a.OperationID, "attempt_id", a.ID)
-					continue
-				}
 				return err
 			}
 			if a.State == "preparing" && o.Channel == "hosted" {
@@ -622,7 +688,22 @@ func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, select
 			if err != nil {
 				return err
 			}
-			state := "uncertain"
+			interruptedPreparation := a.State == "preparing" && a.Anchor == nil && a.Intent == "" && a.ExternalID == ""
+			state, reason := "uncertain", "supervisor_interrupted"
+			if a.State == "active" && o.Channel == "hosted" {
+				confirmed, err := confirmedHostedRestart(ctx, tx, a, o)
+				if err != nil {
+					return err
+				}
+				if confirmed {
+					// This is local observer ownership, not another provider action.
+					// A retained handoff already selects the same observer on restart.
+					if o.Reason == "supervisor_resumed" || o.Reason == "trigger_recovered" {
+						continue
+					}
+					state, reason = "active", "supervisor_resumed"
+				}
+			}
 			if a.State == "preparing" {
 				state = "cancelled"
 			}
@@ -631,7 +712,7 @@ func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, select
 			if _, err = tx.ExecContext(ctx, `UPDATE review_execution_attempts SET state=?,revision=? WHERE id=?`, state, a.Revision, a.ID); err != nil {
 				return err
 			}
-			if _, err = tx.ExecContext(ctx, `UPDATE review_operations SET state=?,reason='supervisor_interrupted',revision=revision+1,updated_at=? WHERE id=?`, state, at, a.OperationID); err != nil {
+			if _, err = tx.ExecContext(ctx, `UPDATE review_operations SET state=?,reason=?,revision=revision+1,updated_at=? WHERE id=?`, state, reason, at, a.OperationID); err != nil {
 				return err
 			}
 			if state == "cancelled" {
@@ -639,19 +720,20 @@ func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, select
 					return err
 				}
 			}
-			if err = e.transitionRow(ctx, tx, a, "supervisor_interrupted", at); err != nil {
+			if err = e.transitionRow(ctx, tx, a, reason, at); err != nil {
 				return err
+			}
+			if e.publishQueue != nil && interruptedPreparation {
+				if err = publishStoppedOperationNotice(ctx, tx, o, state, reason, true); err != nil {
+					return err
+				}
 			}
 			if err = core.AppendEvent(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, "review.operation_updated", o.ID, o.Revision+1, struct{}{}); err != nil {
 				return err
 			}
 			changed = append(changed, a.OperationID)
 		}
-		if selected == nil {
-			return e.endRestartedCLIExecutions(ctx, tx, now)
-		}
-
-		return nil
+		return e.endRestartedCLIExecutions(ctx, tx, now)
 	})
 	if err == nil {
 		for _, id := range changed {
@@ -659,10 +741,6 @@ func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, select
 		}
 	}
 	return err
-}
-
-func (e *Engine) holdOperation(ctx context.Context, tx *sql.Tx, o Operation, reason, at string) error {
-	return holdOperation(ctx, tx, o, reason, at)
 }
 
 // endRestartedCLIExecutions records the restart as proof that every uncertain
@@ -674,4 +752,48 @@ func (e *Engine) endRestartedCLIExecutions(ctx context.Context, tx *sql.Tx, now 
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE review_execution_reservations SET execution_ended_at=? WHERE action_class='cli' AND execution_ended_at='' AND attempt_id IN (SELECT a.id FROM review_execution_attempts a JOIN review_operations o ON o.attempt_id=a.id AND o.id=a.operation_id WHERE a.state='uncertain' AND o.channel='cli')`, now.UTC().Format(time.RFC3339Nano))
 	return err
+}
+
+// confirmedHostedRestart proves only that the original external trigger was
+// recorded and still owns its reservation. No current policy, capability or
+// provider liveness is inferred: already-issued work must remain observable.
+func confirmedHostedRestart(ctx context.Context, tx *sql.Tx, a Attempt, o Operation) (bool, error) {
+	unproven := func(err error) (bool, error) {
+		var failure *core.Error
+		if errors.As(err, &failure) && (failure.Code == "review_conflict" || failure.Code == "storage_unavailable" || failure.Code == "review_settlement_unavailable") {
+			return false, nil
+		}
+		return false, err
+	}
+	if _, _, err := readHostedPostingAttempt(ctx, tx, a.ProjectID, a.ID); err != nil {
+		return unproven(err)
+	}
+	if _, err := readHostedAdmissionTime(ctx, tx, a, o); err != nil {
+		return unproven(err)
+	}
+	if err := validateConfirmedHostedSettlement(ctx, tx, a, o); err != nil {
+		return unproven(err)
+	}
+	var state, reason, external string
+	if err := tx.QueryRowContext(ctx, `SELECT state,reason,external_id FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, a.Revision).Scan(&state, &reason, &external); errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	if state != "active" || reason != o.Reason || external != a.ExternalID {
+		return false, nil
+	}
+	switch reason {
+	case "trigger_recorded", "trigger_posted", "trigger_recovered", "supervisor_resumed":
+	default:
+		return false, nil
+	}
+	var provider, account, channel string
+	var repository, pull int64
+	if err := tx.QueryRowContext(ctx, `SELECT provider,account,action_class,repository_id,pull_number FROM review_execution_reservations WHERE attempt_id=?`, a.ID).Scan(&provider, &account, &channel, &repository, &pull); errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	return provider == a.Provider && account == a.Account && channel == o.Channel && repository == a.Anchor.RepositoryID && pull == a.Anchor.PullNumber, nil
 }

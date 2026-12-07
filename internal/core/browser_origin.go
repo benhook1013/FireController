@@ -55,8 +55,41 @@ func browserMutationAllowed(r *http.Request, project string) bool {
 		pull, err := strconv.ParseInt(parts[2], 10, 32)
 		return err == nil && pull > 0 && strconv.FormatInt(pull, 10) == parts[2]
 	}
+	// Per-PR Hosted/CLI round controls (grant, close, taper) from the queue card.
+	if strings.HasPrefix(r.URL.Path, base) && len(parts) == 4 && parts[0] == "reviews" && parts[1] == "rounds" && (parts[3] == "hosted" || parts[3] == "cli") {
+		pull, err := strconv.ParseInt(parts[2], 10, 32)
+		return err == nil && pull > 0 && strconv.FormatInt(pull, 10) == parts[2]
+	}
 	if strings.HasPrefix(r.URL.Path, base) && len(parts) == 3 && parts[0] == "workers" && browserSessionIdentity.MatchString(parts[1]) && (parts[2] == "retire" || parts[2] == "rename") {
 		return true
 	}
 	return strings.HasPrefix(r.URL.Path, base) && len(parts) == 3 && parts[0] == "messages" && browserSessionIdentity.MatchString(parts[1]) && (parts[2] == "seen" || parts[2] == "ack")
+}
+
+// browserManagerRoute lists the project lifecycle routes that a manager's
+// browser session (CanEditPresentation) may use; see
+// docs/project-lifecycle.md. Each handler still checks project management.
+func browserManagerRoute(r *http.Request, project string) bool {
+	root := "/api/v1/projects/" + project
+	base := root + "/"
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, base), "/")
+	inProject := strings.HasPrefix(r.URL.Path, base)
+	switch r.Method {
+	case http.MethodGet:
+		return r.URL.Path == base+"credentials"
+	case http.MethodPut:
+		return inProject && len(parts) == 3 && parts[0] == "credentials" && browserSessionIdentity.MatchString(parts[1]) && parts[2] == "label"
+	case http.MethodDelete:
+		return r.URL.Path == root || inProject && len(parts) == 2 && parts[0] == "credentials" && browserSessionIdentity.MatchString(parts[1])
+	case http.MethodPost:
+		switch {
+		case r.URL.Path == base+"archive", r.URL.Path == base+"restore", r.URL.Path == base+"workers":
+			return true
+		case inProject && len(parts) == 2 && parts[0] == "credentials" && browserSessionIdentity.MatchString(parts[1]):
+			return true
+		case inProject && len(parts) == 3 && parts[0] == "workers" && browserSessionIdentity.MatchString(parts[1]) && parts[2] == "restore":
+			return true
+		}
+	}
+	return false
 }

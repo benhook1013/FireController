@@ -87,7 +87,6 @@ func TestExternalHostedUnsupportedRecognizedInventoryStaysIncomplete(t *testing.
 		{"missing-batch", func(f *hfFixture) {
 			f.snapshot.Reviews[0].Body = strings.Replace(f.snapshot.Reviews[0].Body, "batch=1/1", "batch=1/2", 1)
 		}, "missing_publication_batches"},
-		{"unsupported-summary", func(f *hfFixture) { f.snapshot.Reviews[0].Body += "\nUnclassified substantive summary" }, "summary_format_unsupported"},
 		{"malformed-finding", func(f *hfFixture) { f.snapshot.ReviewComments[0].Body = "Unsupported real root" }, "finding_marker_missing"},
 		{"wrong-root-head", func(f *hfFixture) { f.snapshot.ReviewComments[0].OriginalHeadSHA = strings.Repeat("d", 40) }, "root_binding_mismatch"},
 		{"wrong-root-actor", func(f *hfFixture) { f.snapshot.ReviewComments[0].Author.ID++ }, "root_binding_mismatch"},

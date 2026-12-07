@@ -33,6 +33,21 @@ type ParsedReview struct {
 	CoverageLimits   []string `json:"coverage_limits,omitempty"`
 }
 
+// CLIUnreviewedFilesLimit is the retained marker for a CodeRabbit warning terminal.
+const (
+	CLIUnreviewedFilesLimit = "CodeRabbit reported unreviewed files."
+	CLIIdentityTimeoutLimit = "CodeRabbit provider identity verification timed out."
+)
+
+// MaxFindingTitleBytes retains full provider titles under a bounded shared budget.
+const MaxFindingTitleBytes = 4 << 10
+
+// MaxFindingDetailBytes bounds one finding's retained text. It is generous so
+// no provider finding is cut or refused for length alone (a CodeRabbit comment
+// with attached CI logs reached 26 KB); the 2 MiB evidence budget per review
+// remains the aggregate guard and fails visibly instead of dropping text.
+const MaxFindingDetailBytes = 1 << 20
+
 const (
 	cliCaptureMax       = 16 << 20
 	cliLineMax          = 256 << 10
@@ -43,10 +58,6 @@ const (
 
 // ParseCLIReview parses bounded structured JSONL without running commands or
 // consulting configuration, the filesystem, credentials or provider state.
-
-// MaxFindingTitleBytes retains full provider titles under a bounded shared budget.
-const MaxFindingTitleBytes = 4 << 10
-
 func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedReview, error) {
 	return parseCLIReview(capture, exitCode, expected, true)
 }
@@ -148,7 +159,7 @@ func parseCLIReview(capture []byte, exitCode int, expected CLIContext, bindWorks
 			if contexts == 0 {
 				findingsBeforeContext = true
 			}
-			if _, exists := fields["comment"]; !exists || !cliProse(text["title"], MaxFindingTitleBytes, true) || !cliProse(text["comment"], 16<<10, false) || !cliProse(text["severity"], cliLineMax, false) || !cliPortablePath(text["fileName"], true) || numbers["endLine"] != 0 && numbers["startLine"] > numbers["endLine"] {
+			if _, exists := fields["comment"]; !exists || !cliProse(text["title"], MaxFindingTitleBytes, true) || !cliProse(text["comment"], MaxFindingDetailBytes, false) || !cliProse(text["severity"], cliLineMax, false) || !cliPortablePath(text["fileName"], true) || numbers["endLine"] != 0 && numbers["startLine"] > numbers["endLine"] {
 				return invalid()
 			}
 			result.Findings = append(result.Findings, ParsedFinding{Title: text["title"], Detail: text["comment"], Severity: cliSeverity(text["severity"]), Path: text["fileName"], StartLine: numbers["startLine"], EndLine: numbers["endLine"]})
@@ -161,6 +172,23 @@ func parseCLIReview(capture []byte, exitCode int, expected CLIContext, bindWorks
 			terminal, valid = cliTerminal(text)
 			if !valid {
 				return invalid()
+			}
+			if terminal == "failed" && exitCode != 0 && contexts == 1 && contextValid && !findingsBeforeContext &&
+				text["type"] == "error" && text["errorType"] == "connection" &&
+				text["message"] == "Connection failed: Provider identity verification timed out. Please try again." {
+				result.CoverageLimits = []string{CLIIdentityTimeoutLimit}
+			}
+			if text["outcome"] == "completed_with_warnings" {
+				_, countPresent := fields["findings"]
+				var unreviewed int64
+				raw, unreviewedPresent := fields["unreviewedFileCount"]
+				if contexts != 1 || !contextValid || findingsBeforeContext ||
+					!countPresent || numbers["findings"] != int64(len(result.Findings)) ||
+					!unreviewedPresent || json.Unmarshal(raw, &unreviewed) != nil || unreviewed < 1 {
+					return invalid()
+				}
+				result.ReportedFindings, result.ReviewedFiles = numbers["findings"], files
+				result.CoverageLimits = []string{CLIUnreviewedFilesLimit}
 			}
 			if terminal == "completed" {
 				_, countPresent := fields["findings"]
@@ -184,6 +212,13 @@ func parseCLIReview(capture []byte, exitCode int, expected CLIContext, bindWorks
 }
 
 func cliTerminal(fields map[string]string) (string, bool) {
+	if fields["outcome"] == "completed_with_warnings" {
+		if fields["type"] != "complete" || fields["status"] != "review_completed" ||
+			fields["state"] != "" || fields["errorType"] != "" {
+			return "", false
+		}
+		return "failed", true
+	}
 	var outcome string
 	switch fields["type"] {
 	case "rate_limit", "rate_limited":

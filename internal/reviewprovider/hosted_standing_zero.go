@@ -30,12 +30,18 @@ var standingIgnored = regexp.MustCompile(`^<summary><strong>(?:⛔|` + standingP
 var standingNoReviewable = regexp.MustCompile(`^<summary><strong>(?:💤|` + standingPicture + `) Files with no reviewable changes: (0|[1-9][0-9]{0,4})</strong></summary>$`)
 var standingFile = regexp.MustCompile("^\\* `([^`]+)`$")
 var standingIgnoredFile = regexp.MustCompile("^\\* `([^`]+)` is excluded by `[^`\\r\\n]+`(?:, `[^`\\r\\n]+`)*$")
-var standingCoverage = regexp.MustCompile(`^<!-- final_review_risk_coverage:\{"sourceCommitId":"([a-f0-9]{40})","coveredCommitId":"([a-f0-9]{40})","kind":"reviewed"\} -->$`)
+
+// Since late November 2026 CodeRabbit marks a review whose path filters
+// excluded changed files: the coverage gains "pathFiltersExcludedFiles":true
+// and the Merge Risk label ends " · assessed changes only". The excluded files
+// are the ones Recent review info lists as ignored, so the pair is accepted
+// only together and only with a non-empty ignored list.
+var standingCoverage = regexp.MustCompile(`^<!-- final_review_risk_coverage:\{"sourceCommitId":"([a-f0-9]{40})","coveredCommitId":"([a-f0-9]{40})","kind":"reviewed"(,"pathFiltersExcludedFiles":true)?\} -->$`)
 var standingAckInvocation = regexp.MustCompile(`^<!-- CodeRabbit review command invocation: v2:[a-f0-9]{64} -->$`)
 var standingAvailability = regexp.MustCompile(`^\*\*Included review availability:\*\* This review used your included allowance\. Your plan provides up to [1-9][0-9]{0,4} included reviews? per hour; (0|[1-9][0-9]{0,4}) remain after this review\.$`)
 var standingConfigurationLink = regexp.MustCompile(`^\[([^\[\]\r\n]+)\]\((?:<([^<>\r\n]+)>|([^()<>\r\n]+))\)$`)
 var standingFindingClaim = regexp.MustCompile(`(?i)\b(?:comments?|findings?)\s*[:(]\s*[0-9]`)
-var standingRiskLabel = regexp.MustCompile(`^<summary><strong>Merge Risk:</strong> <strong>(?:🔵 Low|⚪ Minimal|🟡 Moderate|` + standingPicture + ` (?:Low|Minimal|Moderate))</strong> · (?:up to|previous review) <code>([a-f0-9]{5})</code></summary>$`)
+var standingRiskLabel = regexp.MustCompile(`^<summary><strong>Merge Risk:</strong> <strong>(?:🔵 Low|⚪ Minimal|🟡 Moderate|` + standingPicture + ` (?:Low|Minimal|Moderate))</strong> · (?:up to|previous review) <code>([a-f0-9]{5})</code>( · assessed changes only)?</summary>$`)
 
 const standingRecentStart = "<!-- recent_review_start -->"
 const standingRecentEnd = "<!-- recent_review_end -->"
@@ -51,6 +57,7 @@ type standingRiskParser struct {
 	prefix, coverage string
 	complete         bool
 	bodyBreak        bool
+	assessedOnly     bool
 }
 
 // line recognizes only the observed root Merge Risk details/dl/dd envelope.
@@ -63,7 +70,7 @@ func (p *standingRiskParser) line(line string, stack []string) (handled, ok bool
 	ancestry := strings.Join(stack, "/")
 	if strings.HasPrefix(line, "<!-- final_review_risk_coverage:") {
 		proof := standingCoverage.FindStringSubmatch(line)
-		if p.phase != 5 || ancestry != "details/dl/dd" || proof == nil || !strings.HasPrefix(proof[1], p.prefix) || proof[1] != proof[2] {
+		if p.phase != 5 || ancestry != "details/dl/dd" || proof == nil || !strings.HasPrefix(proof[1], p.prefix) || proof[1] != proof[2] || (proof[3] != "") != p.assessedOnly {
 			return false, false
 		}
 		p.coverage, p.phase = line, 6
@@ -90,7 +97,7 @@ func (p *standingRiskParser) line(line string, stack []string) (handled, ok bool
 	case 1:
 		label := standingRiskLabel.FindStringSubmatch(line)
 		if ancestry == "details" && label != nil {
-			p.prefix, p.phase = label[1], 2
+			p.prefix, p.phase, p.assessedOnly = label[1], 2, label[2] != ""
 		} else {
 			p.phase = 0
 		}
@@ -133,15 +140,158 @@ func (p *standingRiskParser) line(line string, stack []string) (handled, ok bool
 		p.phase, p.complete = 0, true
 	}
 	if ancestry == "" && line == "<details>" {
-		p.phase, p.prefix, p.bodyBreak = 1, "", false
+		p.phase, p.prefix, p.bodyBreak, p.assessedOnly = 1, "", false, false
 	}
 	return false, true
+}
+
+// Only this explicitly historical report is recognized as narrative. Counts
+// are bounded and must reconcile; the report supplies no current inventory or
+// comparison proof. Unknown wording, nonzero routes and current claims retain
+// the global finding guard.
+var standingHistoricalCheckpoint = regexp.MustCompile(`^The latest reported Hosted review checkpoint lists (0|[1-9][0-9]{0,2}) accepted findings: (0|[1-9][0-9]{0,2}) minor and (0|[1-9][0-9]{0,2}) trivial, with (0|[1-9][0-9]{0,2}) major and 0 routed\. Finding details and current review findings are not available\.$`)
+
+func standingHistoricalCheckpointLine(line string) bool {
+	counts := standingHistoricalCheckpoint.FindStringSubmatch(line)
+	if counts == nil {
+		return false
+	}
+	var values [4]int
+	for i := range values {
+		values[i], _ = strconv.Atoi(counts[i+1]) // The bounded decimal grammar cannot overflow.
+	}
+	return values[0] <= 100 && values[0] == values[1]+values[2]+values[3]
+}
+
+// This parser observes the existing visibility/HTML scanner; it never removes
+// or hides text. It recognizes one closed, root walkthrough Summary envelope
+// with one generated release-notes region. Only a complete envelope can exempt
+// its one standalone historical checkpoint line from the numeric-claim guard.
+// All other lines, including other claims in that same region, remain guarded.
+type standingHistoricalParser struct {
+	phase, claimLine         int
+	seen, invalid, bodyBreak bool
+}
+
+func (p *standingHistoricalParser) line(line string, stack []string, index int, inRecent bool) {
+	if line == "" {
+		return
+	}
+	ancestry := strings.Join(stack, "/")
+	const releaseStart = "<!-- This is an auto-generated comment: release notes by coderabbit.ai -->"
+	const releaseEnd = "<!-- end of auto-generated comment: release notes by coderabbit.ai -->"
+	switch line {
+	case "<!-- walkthrough_start -->":
+		if p.seen || inRecent || ancestry != "" {
+			p.invalid = true
+		}
+		p.seen, p.phase = true, 1
+		return
+	case "<!-- walkthrough_end -->":
+		if p.phase != 10 || inRecent || ancestry != "" {
+			p.invalid = true
+		}
+		p.phase = 11
+		return
+	case releaseStart:
+		if p.phase != 5 || inRecent || ancestry != "details/dl/dd" {
+			p.invalid = true
+		}
+		p.phase = 6
+		return
+	case releaseEnd:
+		if p.phase != 6 || inRecent || ancestry != "details/dl/dd" {
+			p.invalid = true
+		}
+		p.phase = 7
+		return
+	}
+	if strings.Contains(line, "<!-- walkthrough_") || strings.Contains(line, "release notes by coderabbit.ai") {
+		p.invalid = true
+	}
+	if p.phase == 0 || p.phase == 11 {
+		return
+	}
+	if inRecent {
+		p.invalid = true
+		return
+	}
+	switch p.phase {
+	case 1:
+		if ancestry != "" || line != "<details>" {
+			p.invalid = true
+		}
+		p.phase = 2
+	case 2:
+		if ancestry != "details" || line != "<summary><strong>Summary</strong></summary>" {
+			p.invalid = true
+		}
+		p.phase = 3
+	case 3:
+		if ancestry != "details" || line != "<dl>" {
+			p.invalid = true
+		}
+		p.phase = 4
+	case 4:
+		if ancestry != "details/dl" || line != "<dd>" {
+			p.invalid = true
+		}
+		p.phase = 5
+	case 5:
+		if ancestry != "details/dl/dd" || line != "<br>" || p.bodyBreak {
+			p.invalid = true
+		}
+		p.bodyBreak = true
+	case 6:
+		if ancestry != "details/dl/dd" {
+			p.invalid = true
+		}
+		if standingHistoricalCheckpointLine(line) {
+			if p.claimLine != 0 {
+				p.invalid = true
+			}
+			p.claimLine = index + 1
+		}
+	case 7:
+		if ancestry == "details/dl/dd" && line == "</dd>" {
+			p.phase = 8
+		}
+	case 8:
+		if ancestry != "details/dl" || line != "</dl>" {
+			p.invalid = true
+		}
+		p.phase = 9
+	case 9:
+		if ancestry != "details" || line != "</details>" {
+			p.invalid = true
+		}
+		p.phase = 10
+	case 10:
+		p.invalid = true
+	}
+}
+
+// The exact opening lines establish the root details/dl/dd as the owner.
+// Observe every actual closing token, not just ancestry at line boundaries:
+// </dd><dd> must not replace that owner while preserving the same tag path.
+// Only the three standalone final closing lines may pop its original frames.
+func (p *standingHistoricalParser) close(depth int) {
+	if p.phase < 5 || p.phase > 10 || depth > 3 {
+		return
+	}
+	if !(p.phase == 8 && depth == 3 || p.phase == 9 && depth == 2 || p.phase == 10 && depth == 1) {
+		p.invalid = true
+	}
+}
+
+func (p *standingHistoricalParser) allows(index int) bool {
+	return !p.invalid && p.phase == 11 && p.claimLine == index+1
 }
 
 // standingSections requires visible root recent metadata and the specifically
 // labelled Merge Risk coverage envelope. Other HTML containers and examples
 // cannot supply protocol proof. Recent metadata has its own closed grammar.
-func standingSections(body string) (recent []string, coverage string, statusZero, ok bool) {
+func standingSections(body string, historical *standingHistoricalParser) (recent []string, coverage string, statusZero, ok bool) {
 	var stack []string
 	var fence byte
 	fenceLength := 0
@@ -149,7 +299,7 @@ func standingSections(body string) (recent []string, coverage string, statusZero
 	inStatus, statusSeen, statusClaim := false, false, false
 	starts, ends := 0, 0
 	risk := standingRiskParser{}
-	for _, raw := range strings.Split(body, "\n") {
+	for index, raw := range strings.Split(body, "\n") {
 		line := strings.TrimSuffix(raw, "\r")
 		trimmed := strings.TrimLeft(line, " ")
 		indent := len(line) - len(trimmed)
@@ -195,6 +345,9 @@ func standingSections(body string) (recent []string, coverage string, statusZero
 					continue
 				}
 			}
+		}
+		if historical != nil && !comment && !pre {
+			historical.line(line, stack, index, inRecent)
 		}
 		if !comment && len(stack) == 0 {
 			switch {
@@ -267,6 +420,9 @@ func standingSections(body string) (recent []string, coverage string, statusZero
 				if len(stack) == 0 || stack[len(stack)-1] != tag {
 					return nil, "", false, false
 				}
+				if historical != nil {
+					historical.close(len(stack))
+				}
 				stack = stack[:len(stack)-1]
 			} else if !strings.HasSuffix(token, "/>") {
 				stack = append(stack, tag)
@@ -277,8 +433,9 @@ func standingSections(body string) (recent []string, coverage string, statusZero
 }
 
 type standingRecentParser struct {
-	lines []string
-	at    int
+	lines         []string
+	at            int
+	bareSummaries bool
 }
 
 func (p *standingRecentParser) take(want ...string) bool {
@@ -297,11 +454,27 @@ var standingDecoratedBlocks = map[string]*regexp.Regexp{
 	"📥 Commits":             regexp.MustCompile(`^<summary><strong>` + standingPicture + ` Commits</strong></summary>$`),
 }
 
+// A generated summary may present its picture and label directly or wrap
+// them in strong. Compare the same closed label and picture patterns in both
+// cases. Do not strip arbitrary tags or modify the retained provider body.
+func (p *standingRecentParser) summary(at int) string {
+	line := p.lines[at]
+	if !p.bareSummaries || strings.HasPrefix(line, "<summary><strong>") {
+		return line
+	}
+	if content, open := strings.CutPrefix(line, "<summary>"); open {
+		if content, closed := strings.CutSuffix(content, "</summary>"); closed {
+			return "<summary><strong>" + content + "</strong></summary>"
+		}
+	}
+	return line
+}
+
 func (p *standingRecentParser) block(label string) bool {
 	if !p.take("<details>") || p.at >= len(p.lines) {
 		return false
 	}
-	line := p.lines[p.at]
+	line := p.summary(p.at)
 	decorated := standingDecoratedBlocks[label]
 	if line != "<summary><strong>"+label+"</strong></summary>" && (decorated == nil || !decorated.MatchString(line)) {
 		return false
@@ -325,7 +498,7 @@ func (p *standingRecentParser) files(pattern *regexp.Regexp, ignored bool, seen 
 	if !p.take("<details>") || p.at >= len(p.lines) {
 		return 0, false
 	}
-	match := pattern.FindStringSubmatch(p.lines[p.at])
+	match := pattern.FindStringSubmatch(p.summary(p.at))
 	if match == nil {
 		return 0, false
 	}
@@ -357,7 +530,7 @@ func (p *standingRecentParser) noReviewableFiles(selected map[string]bool) bool 
 	if !p.take("<details>") || p.at >= len(p.lines) {
 		return false
 	}
-	match := standingNoReviewable.FindStringSubmatch(p.lines[p.at])
+	match := standingNoReviewable.FindStringSubmatch(p.summary(p.at))
 	if match == nil {
 		return false
 	}
@@ -421,16 +594,25 @@ func parseStandingMetadata(body string, requireZero bool) (zero HostedStandingZe
 	if !sound {
 		return zero, false
 	}
-	for _, line := range lines {
-		if requireZero && !line.hidden && (strings.Contains(line.text, "cr-comment") || strings.Contains(line.text, "Actionable comments posted:") || standingFindingClaim.MatchString(line.text)) {
-			return zero, false
-		}
+	var historical *standingHistoricalParser
+	if requireZero {
+		historical = &standingHistoricalParser{}
 	}
-	recent, coverage, statusZero, valid := standingSections(body)
+	recent, coverage, statusZero, valid := standingSections(body, historical)
 	if !valid {
 		return zero, false
 	}
-	p := standingRecentParser{}
+	if requireZero {
+		for index, line := range lines {
+			findingClaim := !line.hidden && (strings.Contains(line.text, "cr-comment") ||
+				strings.Contains(line.text, "Actionable comments posted") ||
+				standingFindingClaim.MatchString(line.text) && !historical.allows(index))
+			if findingClaim || standingActionableLayout(line) {
+				return zero, false
+			}
+		}
+	}
+	p := standingRecentParser{bareSummaries: requireZero}
 	for _, line := range recent {
 		if line == "" {
 			continue
@@ -525,7 +707,7 @@ func parseStandingMetadata(body string, requireZero bool) (zero HostedStandingZe
 	// CodeRabbit omits the ignored-files block when there are no excluded
 	// paths. Only the exact next selected header permits that omission; any
 	// present or malformed ignored block still goes through strict validation.
-	if p.at+1 >= len(p.lines) || p.lines[p.at] != "<details>" || !standingSelected.MatchString(p.lines[p.at+1]) {
+	if p.at+1 >= len(p.lines) || p.lines[p.at] != "<details>" || !standingSelected.MatchString(p.summary(p.at+1)) {
 		if zero.IgnoredFiles, valid = p.files(standingIgnored, true, ignored); !valid {
 			return zero, false
 		}
@@ -540,7 +722,7 @@ func parseStandingMetadata(body string, requireZero bool) (zero HostedStandingZe
 			return zero, false
 		}
 	}
-	if p.at+1 < len(p.lines) && p.lines[p.at] == "<details>" && standingNoReviewable.MatchString(p.lines[p.at+1]) {
+	if p.at+1 < len(p.lines) && p.lines[p.at] == "<details>" && standingNoReviewable.MatchString(p.summary(p.at+1)) {
 		if !p.noReviewableFiles(selected) {
 			return zero, false
 		}
@@ -552,7 +734,15 @@ func parseStandingMetadata(body string, requireZero bool) (zero HostedStandingZe
 		return zero, false
 	}
 	proof := standingCoverage.FindStringSubmatch(coverage)
-	return zero, proof != nil && proof[1] == zero.HeadSHA && proof[2] == zero.HeadSHA
+	return zero, proof != nil && proof[1] == zero.HeadSHA && proof[2] == zero.HeadSHA && (proof[3] == "" || zero.IgnoredFiles > 0)
+}
+
+func standingActionableLayout(line findingLine) bool {
+	if line.code || line.quote != 0 {
+		return false
+	}
+	return line.text == "<!-- actionable-findings-layout:v1 -->" ||
+		!line.hidden && line.text == "## Actionable comments"
 }
 
 func standingFinishedAck(body string) bool {

@@ -426,3 +426,29 @@ func TestCoversChangedFilesStrictClaimsAndCompleteRawFastPath(t *testing.T) {
 		t.Fatal("empty comparison became completed coverage", covered, err)
 	}
 }
+
+func TestQualifyChangedFileCoverageIgnoresUnclaimedBinaryPaths(t *testing.T) {
+	f := newFixture(t)
+	git(t, f.git, f.source, "switch", "candidate")
+	write(t, filepath.Join(f.source, "image.png"), "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00binary", 0o600)
+	write(t, filepath.Join(f.source, "notes.md"), "text change\n", 0o600)
+	commitChangedFiles(t, &f)
+	w := prepare(t, f, "binary_coverage")
+	raw, err := f.manager.ChangedFiles(t.Context(), w)
+	if err != nil || !slices.Equal(raw, []string{"base-only.txt", "image.png", "notes.md", "source.txt"}) {
+		t.Fatal(raw, err)
+	}
+	for _, tc := range []struct {
+		claims []string
+		want   reviewworkspace.ChangedFileCoverage
+	}{
+		{claims: []string{"base-only.txt", "notes.md", "source.txt"}, want: reviewworkspace.ChangedFileCoverageComplete},
+		{claims: raw, want: reviewworkspace.ChangedFileCoverageComplete},
+		{claims: []string{"base-only.txt", "source.txt"}, want: reviewworkspace.ChangedFileCoveragePartial},
+		{claims: []string{"base-only.txt", "image.png", "notes.md"}, want: reviewworkspace.ChangedFileCoveragePartial},
+	} {
+		if got, err := f.manager.QualifyChangedFileCoverage(t.Context(), w, tc.claims); err != nil || got != tc.want {
+			t.Fatalf("binary-aware coverage for %q: got=%d want=%d err=%v", tc.claims, got, tc.want, err)
+		}
+	}
+}

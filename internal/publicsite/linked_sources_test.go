@@ -245,12 +245,3 @@ func TestLinkedSummaryPublicationNormalizesLineEndingsWithoutChangingSource(t *t
 		})
 	}
 }
-func validatePublicationSnapshot(t *testing.T, f *publicationFixture) error {
-	t.Helper()
-	tx, err := f.store.DB().BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	return ValidateSnapshot(t.Context(), tx)
-}

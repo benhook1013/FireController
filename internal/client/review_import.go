@@ -141,7 +141,7 @@ func (c *Client) PreviewReviewImport(ctx context.Context, document json.RawMessa
 		return ReviewImportPreview{}, err
 	}
 	n := v.Counts
-	if v.Version != 1 || v.ProjectID != c.identity.ProjectID || v.RepositoryID != expected.repository || v.Source != expected.source || v.ObservedAt != expected.observed || v.ExpectedRevision != expected.revision || !controlHex(v.PayloadSHA256, 64) || !controlHex(v.PreviewSHA256, 64) || !v.ImportedHistory || v.NativeCoverage || n.Pulls < 0 || n.Pulls > 100 || n.Pulls != int64(expected.pulls) || n.Retirements < 0 || n.Retirements > 100 || n.Retirements != int64(expected.retirements) || n.Runs < 0 || n.Runs > 200 || n.Attempts < 0 || n.Attempts > 200 || n.Findings < 0 || n.Findings > 1000 || n.Runs > n.Pulls*100 || n.Attempts > n.Pulls*100 || n.Findings > n.Runs*100 {
+	if v.Version != 1 || v.ProjectID != c.identity.ProjectID || v.RepositoryID != expected.repository || v.Source != expected.source || v.ObservedAt != expected.observed || v.ExpectedRevision != expected.revision || !controlHex(v.PayloadSHA256, 64) || !controlHex(v.PreviewSHA256, 64) || !v.ImportedHistory || v.NativeCoverage || n.Pulls != int64(expected.pulls) || n.Retirements != int64(expected.retirements) || n.Runs < 0 || n.Runs > 200 || n.Attempts < 0 || n.Attempts > 200 || n.Findings < 0 || n.Findings > 1000 || n.Runs > n.Pulls*100 || n.Attempts > n.Pulls*100 || n.Findings > n.Runs*100 {
 		return ReviewImportPreview{}, invalidResponse()
 	}
 	return v, nil

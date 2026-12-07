@@ -43,7 +43,7 @@ func TestSharedArgumentValidatorBoundaries(t *testing.T) {
 			t.Errorf("valid status refused: %q", status)
 		}
 	}
-	for _, status := range []string{"", "Active", " active", "active ", "unknown", "completed\x00"} {
+	for _, status := range []string{"", "open", "Active", " active", "active ", "unknown", "completed\x00"} {
 		if client.ValidStatus(status) {
 			t.Errorf("invalid status accepted: %q", status)
 		}
@@ -298,6 +298,54 @@ func TestStrictAndBoundedResponsesCannotRepairOrBroadenResults(t *testing.T) {
 }
 
 const maxBodyForTest = 4 << 20
+
+func TestNonJSONServerErrorsRetainStatusAndSafeReadRecovery(t *testing.T) {
+	for _, status := range []int{200, 403, 502, 503, 504} {
+		for _, read := range []string{"worker", "inbox_snapshot"} {
+			t.Run(http.StatusText(status)+"/"+read, func(t *testing.T) {
+				var calls atomic.Int64
+				service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path == "/api/v1/instance" {
+						handshake(w)
+						return
+					}
+					calls.Add(1)
+					if r.Method != http.MethodGet {
+						t.Error("read changed method")
+					}
+					if read == "inbox_snapshot" && (r.URL.Path != "/api/v1/projects/project-one/inbox/worker-one/snapshot" || r.URL.RawQuery != "limit=5&unread=true") {
+						t.Error("snapshot selection changed")
+					}
+					w.Header().Set("Content-Type", "text/html")
+					w.Header().Set("X-Request-ID", "PRIVATE_PROXY_REQUEST")
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte("<html>PRIVATE_PROXY_BODY " + testToken + "</html>"))
+				}))
+				defer service.Close()
+				c := newClient(t, service)
+				var err error
+				if read == "inbox_snapshot" {
+					_, err = c.InboxSnapshot(context.Background(), client.PageOptions{Limit: 5}, client.InboxFilter{Unread: true})
+				} else {
+					_, err = c.Worker(context.Background())
+				}
+				wantCode := "invalid_response"
+				wantStatus := 0
+				if status >= 500 {
+					wantCode, wantStatus = "service_unavailable", status
+				}
+				checkError(t, err, wantCode, "PRIVATE_PROXY_BODY", "PRIVATE_PROXY_REQUEST")
+				var failure *client.Error
+				if !errors.As(err, &failure) || failure.Status != wantStatus || failure.OutcomeUnknown || failure.RequestID != "" || failure.Details != nil || calls.Load() != 1 {
+					t.Fatalf("read error classification or no-retry changed: %#v calls=%d", failure, calls.Load())
+				}
+				if status >= 500 && (!strings.Contains(failure.Action, "retry the read") || strings.Contains(failure.Action, "compatibility")) {
+					t.Fatal("server outage lost read recovery guidance")
+				}
+			})
+		}
+	}
+}
 
 func TestServiceErrorsStayBoundedSafeAndStructured(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -592,50 +640,61 @@ func TestServerReplacementAfterHandshakeIsRejectedByRealGuard(t *testing.T) {
 	}
 }
 
-func TestNonJSONServerErrorsRetainStatusAndSafeReadRecovery(t *testing.T) {
-	for _, status := range []int{200, 403, 502, 503, 504} {
-		for _, read := range []string{"worker", "inbox_snapshot"} {
-			t.Run(http.StatusText(status)+"/"+read, func(t *testing.T) {
-				var calls atomic.Int64
-				service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.URL.Path == "/api/v1/instance" {
-						handshake(w)
-						return
-					}
-					calls.Add(1)
-					if r.Method != http.MethodGet {
-						t.Error("read changed method")
-					}
-					if read == "inbox_snapshot" && (r.URL.Path != "/api/v1/projects/project-one/inbox/worker-one/snapshot" || r.URL.RawQuery != "limit=5&unread=true") {
-						t.Error("snapshot selection changed")
-					}
-					w.Header().Set("Content-Type", "text/html")
-					w.Header().Set("X-Request-ID", "PRIVATE_PROXY_REQUEST")
-					w.WriteHeader(status)
-					_, _ = w.Write([]byte("<html>PRIVATE_PROXY_BODY " + testToken + "</html>"))
-				}))
-				defer service.Close()
-				c := newClient(t, service)
-				var err error
-				if read == "inbox_snapshot" {
-					_, err = c.InboxSnapshot(context.Background(), client.PageOptions{Limit: 5}, client.InboxFilter{Unread: true})
-				} else {
-					_, err = c.Worker(context.Background())
-				}
-				wantCode := "invalid_response"
-				wantStatus := 0
-				if status >= 500 {
-					wantCode, wantStatus = "service_unavailable", status
-				}
-				checkError(t, err, wantCode, "PRIVATE_PROXY_BODY", "PRIVATE_PROXY_REQUEST")
-				var failure *client.Error
-				if !errors.As(err, &failure) || failure.Status != wantStatus || failure.OutcomeUnknown || failure.RequestID != "" || failure.Details != nil || calls.Load() != 1 {
-					t.Fatalf("read error classification or no-retry changed: %#v calls=%d", failure, calls.Load())
-				}
-				if status >= 500 && (!strings.Contains(failure.Action, "retry the read") || strings.Contains(failure.Action, "compatibility")) {
-					t.Fatal("server outage lost read recovery guidance")
-				}
-			})
+func TestOpenJobListClientFilterAndContinuation(t *testing.T) {
+	var reads atomic.Int64
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/instance" {
+			handshake(w)
+			return
 		}
+		reads.Add(1)
+		if r.Method != "GET" || r.URL.Query().Get("status") != "open" || r.URL.Query().Get("worker_id") != "worker-one" || r.URL.Query().Get("limit") != "1" {
+			t.Error("open filter or read semantics lost")
+		}
+		if r.URL.Query().Get("cursor") == "" {
+			write(w, 200, client.Page[client.JobSummary]{Items: []client.JobSummary{{ID: "job-a", Title: "A", Status: "active", WorkerID: "worker-one", Revision: 1}}, HasMore: true, Cursor: "signed-next"})
+		} else {
+			if r.URL.Query().Get("cursor") != "signed-next" {
+				t.Error("continuation changed")
+			}
+			write(w, 200, client.Page[client.JobSummary]{Items: []client.JobSummary{{ID: "job-b", Title: "B", Status: "parked", WorkerID: "worker-one", Revision: 1}}})
+		}
+	}))
+	defer service.Close()
+	c := newClient(t, service)
+	page, err := c.Jobs(t.Context(), client.PageOptions{Limit: 1}, client.JobFilter{Status: "open", WorkerID: "worker-one"})
+	if err != nil || !page.HasMore || len(page.Items) != 1 || page.Items[0].Status != "active" {
+		t.Fatal("first open page", err)
+	}
+	page, err = c.Jobs(t.Context(), client.PageOptions{Limit: 1, Cursor: page.Cursor}, client.JobFilter{Status: "open", WorkerID: "worker-one"})
+	if err != nil || page.HasMore || page.Items[0].Status != "parked" || reads.Load() != 2 {
+		t.Fatal("second open page", err)
+	}
+	if !client.ValidJobStatusFilter("open") || client.ValidStatus("open") {
+		t.Fatal("list-only validation changed actual states")
+	}
+	before := reads.Load()
+	_, err = c.CreateJob(t.Context(), "invalid-open", client.CreateJobRequest{Title: "Cannot store filter", Status: "open"})
+	checkError(t, err, "validation_failed")
+	if reads.Load() != before {
+		t.Fatal("open mutation dispatched")
+	}
+}
+
+func TestOpenJobListClientRejectsMismatchedResponses(t *testing.T) {
+	for _, tc := range []struct{ status, worker string }{{"completed", "worker-one"}, {"open", "worker-one"}, {"active", "worker-other"}} {
+		t.Run(tc.status+tc.worker, func(t *testing.T) {
+			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/instance" {
+					handshake(w)
+					return
+				}
+				write(w, 200, client.Page[client.JobSummary]{Items: []client.JobSummary{{ID: "job-one", Title: "Task", WorkerID: tc.worker, Status: tc.status, Revision: 1}}})
+			}))
+			defer service.Close()
+			c := newClient(t, service)
+			_, err := c.Jobs(t.Context(), client.PageOptions{}, client.JobFilter{Status: "open", WorkerID: "worker-one"})
+			checkError(t, err, "invalid_response")
+		})
 	}
 }

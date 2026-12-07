@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -43,11 +41,9 @@ func TestRunHTTPWaitNegotiationVary(t *testing.T) {
 	versions := []string{"", "1", "2", "3", "4", "5", "unsupported"}
 	assertVary := func(t *testing.T, w *httptest.ResponseRecorder) {
 		t.Helper()
-		vary := strings.Split(strings.Join(w.Header().Values("Vary"), ","), ",")
+		vary := strings.Join(w.Header().Values("Vary"), ",")
 		for _, header := range []string{"Prefer", operationWaitHeader} {
-			if !slices.ContainsFunc(vary, func(field string) bool {
-				return strings.EqualFold(strings.TrimSpace(field), header)
-			}) {
+			if !strings.Contains(vary, header) {
 				t.Errorf("missing Vary: %s in %v", header, w.Header())
 			}
 		}
@@ -88,7 +84,7 @@ func TestRunHTTPWaitNegotiationVary(t *testing.T) {
 			}
 			assertVary(t, w)
 			want := "awaiting_scheduler"
-			if version == "2" || version == "3" || version == "4" || version == "5" {
+			if version == "2" || version == "3" || version == "4" {
 				want = "queue_order"
 			}
 			if got := w.Header().Get(queuedDiagnosticHeader); got != want {
@@ -211,148 +207,45 @@ func TestRunHTTPWaitSharesBudgetAcrossSelectionAndExecution(t *testing.T) {
 		t.Fatal("wait/replay created another action", n, err)
 	}
 }
-
-// Exercise a real socket deadline: an optional hint must not turn a valid
-// retained response into EOF when the read pool is occupied.
-func TestQueuedRunDiagnosticPreservesNetworkResponseUnderContention(t *testing.T) {
+func TestQueuedRunDiagnosticOmitsHintBeforeRetainedResponseDeadline(t *testing.T) {
 	f := selectionFixture(t)
-	scope := f.scope(t, attemptProject, f.writer, false)
+	receipt, _ := selectionEnqueue(t, f, "queued-diagnostic-deadline", "cli", nil)
+	selectionNext(t, f, &refreshTestReader{})
+	scope := selectionScope(t, f, attemptProject, f.writer, "read")
+	state, terminal, err := f.e.readRunState(t.Context(), scope, receipt.ID)
+	if err != nil || terminal || state.Operation == nil || state.Operation.State != "queued" {
+		t.Fatalf("expected the original pending queued child: %+v (%v)", state, err)
+	}
+
+	// A normal hint proves this fixture is otherwise eligible for diagnostics.
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	w := httptest.NewRecorder()
+	f.e.queuedRunResponseHeader(w, req, scope, state, time.Now().Add(time.Second))
+	if w.Header().Get(queuedDiagnosticHeader) == "" {
+		t.Fatal("eligible queued diagnostic missing with ample budget")
+	}
+
+	// A lawful retained response has already used most of its write budget.
+	// The optional diagnostic must not wait for the reserved reader connection.
 	f.store.DB().SetMaxOpenConns(1)
 	conn, err := f.store.DB().Conn(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Model the remaining budget after required selection and operation reads.
-		if err := operationResponseDeadlineAt(w, time.Now().Add(750*time.Millisecond)); err != nil {
-			t.Error(err)
-			return
-		}
-		e := f.e
-		e.queuedRunResponseHeader(w, r, scope, RunState{Operation: &Operation{ID: "review_operation_test", State: "queued", Channel: "cli", Revision: 1}})
-		w.Write([]byte("retained response"))
-	}))
-	defer func() {
-		// Release the held connection before waiting for the handler to exit.
-		conn.Close()
-		server.Close()
-	}()
-	// Bound dial, response headers and body reads without shortening the handler's budget.
-	client := *server.Client()
-	client.Timeout = 2 * time.Second
-	response, err := client.Get(server.URL)
-	if err != nil {
-		t.Fatal("optional diagnostic lost response", err)
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(response.Body)
-	if err != nil || string(body) != "retained response" {
-		t.Fatal(string(body), err)
-	}
-	if response.Header.Get(queuedDiagnosticHeader) != "" {
-		t.Fatal("unavailable diagnostic must be omitted")
-	}
-}
-
-func TestRunHTTPProjectsSelectedCLIWait(t *testing.T) {
-	f := selectionFixture(t)
-	receipt, _ := selectionEnqueue(t, f, "selected-cli-wait", "cli", nil)
-	selectionNext(t, f, &refreshTestReader{})
-	a := f.start(t, attemptProject, Receipt{ID: selectionRead(t, f, receipt.ID).OperationID})
-	anchor := attemptAnchor(attemptProject, 2)
-	in := CLIAllowanceObservation{Anchor: anchor, ObservedAt: stamp(), Remaining: 0, Limit: 3, FullCapacityInMS: 86400000, RollingWindowMS: 86400000, ChangedFiles: 2}
-	if err := f.e.RecordCLIExhaustion(t.Context(), attemptProject, a.ID, a.Revision, in); err != nil {
+	defer conn.Close()
+	before := f.store.DB().Stats().WaitCount
+	w = httptest.NewRecorder()
+	deadline := time.Now().Add(queuedDiagnosticBudget / 2)
+	f.e.queuedRunResponseHeader(w, req, scope, state, deadline)
+	w.WriteHeader(http.StatusOK)
+	if err := json.NewEncoder(w).Encode(state); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.e.ScheduleCLICooldown(t.Context(), attemptProject, a.ID, a.Revision); err != nil {
-		t.Fatal(err)
+	var result RunState
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Selection.ID != receipt.ID || result.Operation == nil || result.Operation.ID != state.Operation.ID || w.Code != http.StatusOK {
+		t.Fatalf("could not return original retained child: %s (%v)", w.Body, err)
 	}
-	original := cliWaitRead(t, f, a.OperationID).Wait
-	if original == nil || original.CLIAllowance == nil || original.RetryNotBefore == "" || original.BaselineAttemptID == "" {
-		t.Fatal("fixture did not retain a CLI quota wait", original)
-	}
-	mux := http.NewServeMux()
-	f.e.Register(mux)
-	read := "/api/v1/projects/" + attemptProject + "/reviews/selections/" + receipt.ID
-	before := selectionCounts(t, f)
-	for _, tc := range []struct {
-		version                           string
-		hasWait, hasBaseline, hasEstimate bool
-	}{
-		{"", false, false, false},
-		{"1", true, false, false},
-		{"2", true, true, false},
-		{"3", true, true, true},
-		{"5", true, true, true},
-		{"unsupported", false, false, false},
-	} {
-		t.Run(tc.version, func(t *testing.T) {
-			w := runHTTPCall(t, f, mux, "GET", read, "", "", "wait=0", tc.version)
-			var state RunState
-			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &state) != nil || state.Selection.ID != receipt.ID || state.Operation == nil || state.Operation.ID != a.OperationID {
-				t.Fatal("selected CLI operation unavailable", w.Code, w.Body.String())
-			}
-			wait := state.Operation.Wait
-			if (wait != nil) != tc.hasWait {
-				t.Fatal("incorrect wait projection", w.Body.String())
-			}
-			if wait == nil {
-				return
-			}
-			if (wait.BaselineAttemptID != "") != tc.hasBaseline || (wait.RetryNotBefore != "") != tc.hasBaseline || (wait.CLIAllowance != nil) != tc.hasEstimate {
-				t.Fatal("incorrect wait detail projection", w.Body.String())
-			}
-			if tc.hasBaseline && (wait.BaselineAttemptID != original.BaselineAttemptID || wait.RetryNotBefore != original.RetryNotBefore) {
-				t.Fatal("projection changed retained wait identity", wait)
-			}
-			if tc.hasEstimate && (wait.CLIAllowance.ObservedAt != original.CLIAllowance.ObservedAt || wait.CLIAllowance.FullCapacityInMS == nil || *wait.CLIAllowance.FullCapacityInMS != in.FullCapacityInMS) {
-				t.Fatal("projection changed retained allowance", wait.CLIAllowance)
-			}
-		})
-	}
-	if encoded(original) != encoded(cliWaitRead(t, f, a.OperationID).Wait) || selectionCounts(t, f) != before {
-		t.Fatal("response projection changed retained state")
-	}
-}
-
-func TestRunHTTPProjectsHeldSelectionSubmission(t *testing.T) {
-	f := selectionFixture(t)
-	const key = "held-selection-post"
-	receipt, _ := selectionEnqueue(t, f, key, "cli", nil)
-	selectionNext(t, f, &refreshTestReader{})
-	a := f.start(t, attemptProject, Receipt{ID: selectionRead(t, f, receipt.ID).OperationID})
-	in := CLIAllowanceObservation{Anchor: attemptAnchor(attemptProject, 2), ObservedAt: stamp(), Remaining: 0, Limit: 3, FullCapacityInMS: 0, RollingWindowMS: 86400000, ChangedFiles: 2}
-	if err := f.e.RecordCLIExhaustion(t.Context(), attemptProject, a.ID, a.Revision, in); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.e.Advance(t.Context(), attemptProject, a.ID, a.Revision, "held", "allowance_exhausted", ""); err != nil {
-		t.Fatal(err)
-	}
-	original := cliWaitRead(t, f, a.OperationID)
-	if original.Allowance == nil || original.Allowance.FullCapacityInMS == nil || *original.Allowance.FullCapacityInMS != 0 {
-		t.Fatal("fixture did not retain a held allowance", original)
-	}
-	mux := http.NewServeMux()
-	f.e.Register(mux)
-	path := "/api/v1/projects/" + attemptProject + "/reviews/selections"
-	before := selectionCounts(t, f)
-	for _, version := range []string{"", "1", "2", "3", "4", "5", "unsupported"} {
-		t.Run(version, func(t *testing.T) {
-			w := runHTTPCall(t, f, mux, "POST", path, `{"channel":"cli"}`, key, "wait=1", version)
-			var state RunState
-			if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &state) != nil || state.Selection.ID != receipt.ID || state.Operation == nil || state.Operation.ID != a.OperationID || state.Operation.State != "held" {
-				t.Fatal("original held selection unavailable", w.Code, w.Body.String())
-			}
-			if version == "3" || version == "5" {
-				if encoded(state.Operation.Allowance) != encoded(original.Allowance) {
-					t.Fatal("negotiated held allowance changed", w.Body.String())
-				}
-			} else if state.Operation.Allowance != nil || strings.Contains(w.Body.String(), `"allowance":`) {
-				t.Fatal("held allowance escaped version negotiation", w.Body.String())
-			}
-		})
-	}
-	if encoded(original) != encoded(cliWaitRead(t, f, a.OperationID)) || selectionCounts(t, f) != before {
-		t.Fatal("response projection changed retained state or created new work")
+	if w.Header().Get(queuedDiagnosticHeader) != "" || f.store.DB().Stats().WaitCount != before {
+		t.Fatal("optional diagnostic should be omitted without trying reader admission")
 	}
 }

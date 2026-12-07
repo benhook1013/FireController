@@ -4,15 +4,20 @@ package reviews
 // worker. Counts and finding identities are derived; no provider execution or
 // provider-channel completion credit is created.
 type SubagentRecordRequest struct {
-	PullNumber     int64                  `json:"pull_number"`
-	HeadSHA        string                 `json:"head_sha"`
-	Reviewer       string                 `json:"reviewer"`
-	Scope          string                 `json:"scope"`
-	StartedAt      string                 `json:"started_at"`
-	FinishedAt     string                 `json:"finished_at"`
-	CoverageLimits []string               `json:"coverage_limits,omitempty"`
-	Findings       []SubagentFindingInput `json:"findings"`
-	Finalized      bool                   `json:"finalized,omitempty"`
+	PullNumber int64  `json:"pull_number"`
+	HeadSHA    string `json:"head_sha"`
+	Reviewer   string `json:"reviewer"`
+	Scope      string `json:"scope"`
+	// DurationSeconds is how long the review ran. The service stamps the finish
+	// as the record time; agents never send clock times (a local time labelled
+	// UTC once recorded a review 13 hours in the future).
+	DurationSeconds int64 `json:"duration_seconds"`
+	// FinishedAgoSeconds files a round late: it finished this long before the
+	// record call. Relative only; zero or omitted means it just finished.
+	FinishedAgoSeconds int64                  `json:"finished_ago_seconds,omitempty"`
+	CoverageLimits     []string               `json:"coverage_limits,omitempty"`
+	Findings           []SubagentFindingInput `json:"findings"`
+	Finalized          bool                   `json:"finalized,omitempty"`
 }
 
 type SubagentFindingInput struct {
@@ -41,6 +46,16 @@ type SubagentUpdateRequest struct {
 	Decisions        []SubagentDecisionInput `json:"decisions,omitempty"`
 	Fixes            []SubagentFixInput      `json:"fixes,omitempty"`
 	Finalize         bool                    `json:"finalize,omitempty"`
+	Retime           *SubagentRetimeInput    `json:"retime,omitempty"`
+}
+
+// SubagentRetimeInput corrects a recorded round's times, relative to the
+// update call: it finished FinishedAgoSeconds ago and ran DurationSeconds.
+// The reason and acting principal are kept in the review.subagent_retimed event.
+type SubagentRetimeInput struct {
+	FinishedAgoSeconds int64  `json:"finished_ago_seconds"`
+	DurationSeconds    int64  `json:"duration_seconds"`
+	Reason             string `json:"reason"`
 }
 
 type SubagentReceipt struct {
