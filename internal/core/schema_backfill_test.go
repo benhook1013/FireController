@@ -200,6 +200,7 @@ func TestSchemaBackfillCancellationRollsBackBeforeCommit(t *testing.T) {
 				}
 				defer cancel()
 				calls := 0
+				var callbackErr error
 				err := s.EnsureSchemaWithBackfill(ctx, "backfill_probe", migrations, func(ctx context.Context, conn *sql.Conn) error {
 					calls++
 					if _, err := conn.ExecContext(ctx, `CREATE TABLE callback_probe(value TEXT)`); err != nil {
@@ -212,15 +213,18 @@ func TestSchemaBackfillCancellationRollsBackBeforeCommit(t *testing.T) {
 						cancel()
 					}
 					<-ctx.Done()
+					callbackErr = ctx.Err()
 					// Even a callback that forgets to return cancellation cannot commit.
 					return nil
 				})
 				wantCode, wantStatus := "overloaded", 503
+				wantContext := context.Canceled
 				if deadline {
 					wantCode, wantStatus = "schema_migration_timeout", 500
+					wantContext = context.DeadlineExceeded
 				}
 				var failure *Error
-				if !errors.As(err, &failure) || failure.Code != wantCode || failure.Status != wantStatus || calls != 1 || ctx.Err() == nil {
+				if !errors.As(err, &failure) || failure.Code != wantCode || failure.Status != wantStatus || calls != 1 || !errors.Is(callbackErr, wantContext) || (!deadline && !errors.Is(ctx.Err(), context.Canceled)) {
 					t.Fatalf("parent cancellation did not abort callback transaction safely: calls%d err%v", calls, err)
 				}
 				if deadline && (!strings.Contains(failure.Message, "operator investigation") || !strings.Contains(failure.Message, "rolled back") || strings.Contains(failure.Message, "retry")) {

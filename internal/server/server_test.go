@@ -769,6 +769,36 @@ func TestProjectCreationAssignsCanonicalHandleInSameMutation(t *testing.T) {
 	}
 }
 
+func TestProjectHandleStaysStableAcrossExactReplay(t *testing.T) {
+	f := setup(t)
+	const path = "/api/v1/projects"
+	handles := make(map[string]struct{})
+	for _, repo := range []string{"owner/one", "owner/two"} {
+		body := `{"name":"Release Tools","repository":"` + repo + `"}`
+		key := core.NewID("key")
+		first := request(f.handler, "POST", path, f.admin, key, "", body)
+		id := require(t, first, 200)["id"].(string)
+		read := func() string {
+			t.Helper()
+			var stored string
+			err := f.store.DB().QueryRowContext(t.Context(), "SELECT handle FROM project_handles WHERE project_id=?", id).Scan(&stored)
+			if err != nil || stored == "" {
+				t.Fatalf("project creation did not store its handle: %q, %v", stored, err)
+			}
+			return stored
+		}
+		handle := read()
+		replay := request(f.handler, "POST", path, f.admin, key, "", body)
+		if replay.Code != 200 || replay.Body.String() != first.Body.String() || read() != handle {
+			t.Fatal("ordinary project creation replay changed the receipt or stored handle")
+		}
+		handles[handle] = struct{}{}
+	}
+	if _, basic := handles["release-tools"]; !basic || len(handles) != 2 {
+		t.Fatalf("distinct projects did not expose canonical disambiguated handles: %v", handles)
+	}
+}
+
 func TestWorkerCreationReusesOnlyRetiredNames(t *testing.T) {
 	f, project, actor, target := retirementFixture(t)
 	path := "/api/v1/projects/" + project + "/workers"

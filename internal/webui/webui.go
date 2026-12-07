@@ -97,9 +97,15 @@ func safePath(r *http.Request) bool {
 	if path == "/" {
 		return true
 	}
-	for _, segment := range strings.Split(path[1:], "/") {
+	segments := strings.Split(path[1:], "/")
+	for i, segment := range segments {
 		if segment == "" || segment[0] == '.' {
 			return false
+		}
+		if i == 1 && segments[0] == "projects" && uiRoute(path) {
+			// Known browser routes accept the same bounded project identity
+			// as the browser session. Other segments and assets stay ASCII.
+			continue
 		}
 		for _, ch := range segment {
 			if !asciiID(ch) && ch != '.' {
@@ -134,7 +140,7 @@ func uiRoute(path string) bool {
 		}
 		return false
 	}
-	if len(parts) < 2 || parts[0] != "projects" || !validID(parts[1]) {
+	if len(parts) < 2 || parts[0] != "projects" || !core.ValidRetainedProjectID(parts[1]) {
 		return false
 	}
 	if len(parts) == 2 {
