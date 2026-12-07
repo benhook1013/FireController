@@ -173,6 +173,28 @@ func TestProjectAutomationScopeRequiresExactCurrentWriteAndActiveWorker(t *testi
 	}
 }
 
+func TestProjectAutomationScopeAcceptsCurrentConnectorBinding(t *testing.T) {
+	s, _, _ := streamFixture(t)
+	ctx := t.Context()
+	const project, principal, worker, credential = "project", "principal", "worker", "credential"
+	tx := automationTx(t, s)
+	defer tx.Rollback()
+	if err := BindConnectorCredential(ctx, tx, credential, project, worker); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := s.ProjectAutomationScope(ctx, tx, project, principal, worker, credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scope.ProjectID != project || scope.PrincipalID != principal || scope.WorkerID != worker || scope.Administrative() {
+		t.Fatal("connector automation scope lost its bound attribution")
+	}
+	id, err := s.AuthenticatedCredentialID(ctx, tx, scope)
+	if err != nil || id != credential {
+		t.Fatalf("connector automation scope did not retain the selected credential: %v", err)
+	}
+}
+
 func TestProjectAutomationScopeReauthorizesAtNormalStoreBoundaries(t *testing.T) {
 	s, _ := automationFixture(t)
 	tx := automationTx(t, s)

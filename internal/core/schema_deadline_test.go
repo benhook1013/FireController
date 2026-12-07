@@ -664,7 +664,8 @@ func TestSchemaMigrationDiscardsConnectionWhenRollbackUnconfirmed(t *testing.T) 
 
 func TestPostCommitWALProbeReportsInterruptedStartupWithoutLosingSchema(t *testing.T) {
 	ctx := t.Context()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "startup.sqlite"))
+	uri := databaseURL(filepath.Join(t.TempDir(), "startup.sqlite"))
+	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		t.Fatal(err)
 	}

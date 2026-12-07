@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-var errReadBudgetExceeded = errors.New("store read budget elapsed")
-
 type readAdmissionOverload struct{ error }
 
 func (e *readAdmissionOverload) Unwrap() error { return e.error }
@@ -40,7 +38,7 @@ func (s *Store) ReadForWrite(ctx context.Context, scope Scope, fn func(context.C
 func (s *Store) read(ctx context.Context, scope Scope, permission string, fn func(context.Context, *sql.Tx) error) error {
 	preview := permission == "write"
 	deadline := time.Now().Add(2 * time.Second)
-	var cause error = errReadBudgetExceeded
+	cause := errors.New("store read budget elapsed")
 	if callerDeadline, ok := ctx.Deadline(); ok && !deadline.Before(callerDeadline) {
 		deadline = callerDeadline
 		cause = nil // an earlier or equal deadline belongs to the caller
@@ -60,7 +58,7 @@ func (s *Store) read(ctx context.Context, scope Scope, permission string, fn fun
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		s.readerPool.observe(s.db, time.Now)
-		return readAdmissionError(ctx, err)
+		return readAdmissionError(ctx, err, cause)
 	}
 	defer conn.Close()
 	if preview || scope.automation != nil {
@@ -87,7 +85,7 @@ func (s *Store) read(ctx context.Context, scope Scope, permission string, fn fun
 		if preview {
 			return storageError(err)
 		}
-		return readAdmissionError(ctx, err)
+		return readAdmissionError(ctx, err, cause)
 	}
 	defer tx.Rollback()
 	if preview {
@@ -124,10 +122,10 @@ func (s *Store) read(ctx context.Context, scope Scope, permission string, fn fun
 	return nil
 }
 
-func readAdmissionError(ctx context.Context, err error) error {
+func readAdmissionError(ctx context.Context, err, ownCause error) error {
 	// The first cancellation cause is stable even if the caller expires
 	// before this goroutine runs again. Keep the public deadline error.
-	if errors.Is(err, context.DeadlineExceeded) && context.Cause(ctx) == errReadBudgetExceeded {
+	if ownCause != nil && errors.Is(err, context.DeadlineExceeded) && context.Cause(ctx) == ownCause {
 		return &readAdmissionOverload{storageError(err)}
 	}
 	return storageError(err)
