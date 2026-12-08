@@ -15,6 +15,9 @@ const (
 	transientCLISourceHold = "preparation_source_resolution_provider_transient"
 	legacyCLISourceHold    = "preparation_source_resolution_provider_unavailable"
 	cliAllowanceLookupHold = "allowance_provider_lookup_failed"
+	// A quota command that ran past its deadline is as transient as a failed
+	// lookup (about 3% of CLI preparations in early Dec 2026).
+	cliAllowanceTimeoutHold = "allowance_timeout"
 	// The local store shedding reads under load is as transient as a provider
 	// blip and happens before any provider work, so it retries the same way.
 	overloadedCLISourceHold = "preparation_source_resolution_overloaded"
@@ -22,7 +25,7 @@ const (
 )
 
 func retryableUnusedCLIPreparationReason(reason string) bool {
-	return reason == transientCLISourceHold || reason == legacyCLISourceHold || reason == cliAllowanceLookupHold || reason == overloadedCLISourceHold
+	return reason == transientCLISourceHold || reason == legacyCLISourceHold || reason == cliAllowanceLookupHold || reason == cliAllowanceTimeoutHold || reason == overloadedCLISourceHold
 }
 
 // A proven unused CLI source or allowance lookup failure, or a supervisor
@@ -41,7 +44,7 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 		JOIN review_execution_attempts current ON current.id=o.attempt_id AND current.operation_id=o.id
 		JOIN review_automatic_selections a ON a.project_id=o.project_id AND a.pull_number=o.pull_number
 		JOIN review_selections s ON s.id=a.selection_id AND s.project_id=o.project_id AND s.operation_id=o.id
-			WHERE ((o.channel='cli' AND o.state='held' AND o.reason IN (?,?,?,?)) OR (o.state='cancelled' AND o.reason='supervisor_stopping'))
+			WHERE ((o.channel='cli' AND o.state='held' AND o.reason IN (?,?,?,?,?)) OR (o.state='cancelled' AND o.reason='supervisor_stopping'))
 		AND current.state=o.state AND current.revision=2 AND current.anchor_json='null'
 		AND current.intent='' AND current.external_id=''
 		AND NOT EXISTS(SELECT 1 FROM review_cli_preflight p WHERE p.attempt_id=current.id)
@@ -54,9 +57,9 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 			AND julianday(newer.created_at)>=julianday(o.created_at))
 		AND NOT EXISTS(SELECT 1 FROM review_execution_attempts old
 			JOIN review_execution_transitions t ON t.attempt_id=old.id AND t.revision=2
-				WHERE old.operation_id=o.id AND old.id<>o.attempt_id AND t.reason IN (?,?,?,?,'supervisor_stopping'))
-			ORDER BY q.key`, string(queue), project, channel, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, overloadedCLISourceHold,
-		now.Add(-transientSourceDelay).UTC().Format(time.RFC3339Nano), transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, overloadedCLISourceHold)
+				WHERE old.operation_id=o.id AND old.id<>o.attempt_id AND t.reason IN (?,?,?,?,?,'supervisor_stopping'))
+			ORDER BY q.key`, string(queue), project, channel, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, cliAllowanceTimeoutHold, overloadedCLISourceHold,
+		now.Add(-transientSourceDelay).UTC().Format(time.RFC3339Nano), transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, cliAllowanceTimeoutHold, overloadedCLISourceHold)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +194,7 @@ func (e *Engine) requeueUnusedPreparation(ctx context.Context, tx *sql.Tx, o Ope
 	}
 	action := "retry_transient_source"
 	switch o.Reason {
-	case cliAllowanceLookupHold:
+	case cliAllowanceLookupHold, cliAllowanceTimeoutHold:
 		action = "retry_allowance_lookup"
 	case "supervisor_stopping":
 		action = "retry_stopped_preparation"

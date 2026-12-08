@@ -19,7 +19,7 @@ func holdAutomaticCLISource(t *testing.T, f *attemptFixture, o Operation, reason
 }
 
 func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) {
-	for _, reason := range []string{transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, overloadedCLISourceHold} {
+	for _, reason := range []string{transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, cliAllowanceTimeoutHold, overloadedCLISourceHold} {
 		t.Run(reason, func(t *testing.T) {
 			f := schedulingFixture(t)
 			schedulingCLIEnable(t, f, 0, true)
@@ -76,7 +76,7 @@ func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) 
 			}); err != nil {
 				t.Fatal("historical attempt failed backup validation", err)
 			}
-			if reason == cliAllowanceLookupHold {
+			if reason == cliAllowanceLookupHold || reason == cliAllowanceTimeoutHold {
 				var action, attempt string
 				err := f.store.DB().QueryRow(`SELECT json_extract(payload_json,'$.action'),json_extract(payload_json,'$.attempt_id')
 				 FROM events WHERE project_id=? AND event_type='review.operation_updated' AND resource_id=? AND revision=?`, attemptProject, retried.ID, retried.Revision).Scan(&action, &attempt)
