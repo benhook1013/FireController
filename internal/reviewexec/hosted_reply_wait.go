@@ -20,7 +20,14 @@ const (
 	HostedReplyWaitReason      = "hosted_allowance_reply_pending"
 	hostedReplyWaitWindow      = 2 * time.Hour
 	hostedReplyWaitGenerations = 3
-	hostedReplyWaitBatch       = 16
+	// CodeRabbit does not answer a query it dropped, so a silent query is
+	// re-asked once after hostedReplyFirstWait; the re-ask waits longer, then
+	// the lane alerts as a stuck review (Ben, 8 Dec 2026).
+	hostedReplyFirstWait = 10 * time.Minute
+	hostedReplyReaskWait = 30 * time.Minute
+	// hostedReplyReasked marks an unanswered wait that filed its one re-ask.
+	hostedReplyReasked   = "no_reply_reasked"
+	hostedReplyWaitBatch = 16
 )
 
 // Backoff between rechecks of one waiting query. The last step repeats until
@@ -113,9 +120,14 @@ func (e *Engine) adoptHostedReplyWaits(ctx context.Context, tx *sql.Tx, now time
 		}
 		generation := int64(0)
 		var parent int64
-		err := tx.QueryRowContext(ctx, `SELECT generation FROM review_hosted_reply_waits WHERE replacement_operation_id=?`, c.id).Scan(&parent)
+		var parentOutcome string
+		window := hostedReplyFirstWait
+		err := tx.QueryRowContext(ctx, `SELECT generation,outcome FROM review_hosted_reply_waits WHERE replacement_operation_id=?`, c.id).Scan(&parent, &parentOutcome)
 		if err == nil {
 			generation = parent + 1
+			if parentOutcome == hostedReplyReasked {
+				window = hostedReplyReaskWait
+			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -129,7 +141,7 @@ func (e *Engine) adoptHostedReplyWaits(ctx context.Context, tx *sql.Tx, now time
 		} else if generation >= hostedReplyWaitGenerations {
 			state, outcome = "expired", "generation_limit"
 		}
-		deadline := held.Add(hostedReplyWaitWindow)
+		deadline := held.Add(window)
 		next := nextReplyCheck(0, held, deadline)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO review_hosted_reply_waits(operation_id,project_id,attempt_id,pull_number,head_sha,capability_fingerprint,generation,state,checks,next_check_at,deadline_at,outcome,updated_at) VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?)`,
 			c.id, c.project, c.attempt, c.pull, c.head, c.fingerprint, generation, state, next.UTC().Format(time.RFC3339Nano), deadline.UTC().Format(time.RFC3339Nano), outcome, now.UTC().Format(time.RFC3339Nano)); err != nil {
@@ -256,7 +268,27 @@ func (e *Engine) RecordHostedReplyCheck(ctx context.Context, check HostedReplyCh
 			end := replyWaitTime(deadline)
 			if !now.Before(end) {
 				result.State, result.Outcome = "expired", "no_reply"
-				return endHostedReplyWait(ctx, tx, check.OperationID, result.State, result.Outcome, "", now)
+				if err := endHostedReplyWait(ctx, tx, check.OperationID, result.State, result.Outcome, "", now); err != nil {
+					return err
+				}
+				// Re-ask once: a silent CodeRabbit gets one fresh query. If
+				// that one also expires unanswered, no replacement is filed
+				// and the lane alerts as a stuck review (FaultStopSQL).
+				var reasked bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_reply_waits WHERE replacement_operation_id=? AND outcome=?)`, check.OperationID, hostedReplyReasked).Scan(&reasked); err != nil || reasked {
+					return err
+				}
+				replacement, outcome, err := e.fileHostedReplyReplacement(ctx, tx, check)
+				if err != nil {
+					return err
+				}
+				if replacement != "" {
+					outcome = hostedReplyReasked
+				}
+				result.ReplacementOperationID, result.Outcome = replacement, outcome
+				filed = replacement != ""
+				_, err = tx.ExecContext(ctx, `UPDATE review_hosted_reply_waits SET replacement_operation_id=?,outcome=? WHERE operation_id=?`, replacement, outcome, check.OperationID)
+				return err
 			}
 			next := nextReplyCheck(checks+1, now, end)
 			result.Checks, result.NextCheckAt = checks+1, next.Format(time.RFC3339Nano)

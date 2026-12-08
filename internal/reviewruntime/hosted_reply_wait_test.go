@@ -112,8 +112,38 @@ func TestHostedReplyWaitEndsOnHeadChangeDeadlineAndAbandon(t *testing.T) {
 		}
 		makeReplyCheckDue(t, f, op.ID)
 		f.hosted.checkReplyWaits(t.Context())
-		if state, _, _, outcome := replyWaitRow(t, f, op.ID); state != "expired" || outcome != "no_reply" {
-			t.Fatal("deadline did not expire the wait", state, outcome)
+		// The first unanswered wait re-asks once with a fresh request.
+		if state, _, replacement, outcome := replyWaitRow(t, f, op.ID); state != "expired" || outcome != "no_reply_reasked" || replacement == "" {
+			t.Fatal("deadline did not expire the wait with one re-ask", state, outcome, replacement)
+		}
+	})
+	t.Run("deadline_after_reask", func(t *testing.T) {
+		f := newHostedDriverFixture(t)
+		op := holdReplyPending(t, f)
+		f.hosted.checkReplyWaits(t.Context())
+		// This wait is itself the re-ask of an earlier unanswered one.
+		conn, err := f.store.DB().Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=OFF`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(t.Context(), `INSERT INTO review_hosted_reply_waits(operation_id,project_id,attempt_id,pull_number,head_sha,capability_fingerprint,generation,state,checks,next_check_at,deadline_at,outcome,replacement_operation_id,updated_at) SELECT 'review_operation_earlier',project_id,attempt_id,pull_number,head_sha,capability_fingerprint,0,'expired',0,next_check_at,deadline_at,'no_reply_reasked',operation_id,updated_at FROM review_hosted_reply_waits WHERE operation_id=?`, op.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=ON`); err != nil {
+			t.Fatal(err)
+		}
+		conn.Close()
+		if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE review_hosted_reply_waits SET deadline_at=? WHERE operation_id=?`, time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano), op.ID); err != nil {
+			t.Fatal(err)
+		}
+		makeReplyCheckDue(t, f, op.ID)
+		f.hosted.checkReplyWaits(t.Context())
+		if state, _, replacement, outcome := replyWaitRow(t, f, op.ID); state != "expired" || outcome != "no_reply" || replacement != "" {
+			t.Fatal("second unanswered wait re-asked again instead of alerting", state, outcome, replacement)
 		}
 	})
 	t.Run("abandon", func(t *testing.T) {
