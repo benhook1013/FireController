@@ -373,7 +373,7 @@ func TestHostedDriverIncompleteObservationAndCancellationStayUncertain(t *testin
 }
 
 func TestHostedDriverDelayedAndUnavailableAllowanceNeverRepostsQuery(t *testing.T) {
-	for _, mode := range []string{"delayed", "cooldown", "unknown", "unsupported", "cancelled"} {
+	for _, mode := range []string{"delayed", "cooldown", "unknown", "slow", "unsupported", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newHostedDriverFixture(t)
 			f.provider.delay = 1
@@ -381,7 +381,7 @@ func TestHostedDriverDelayedAndUnavailableAllowanceNeverRepostsQuery(t *testing.
 				f.provider.delay = 0
 				f.provider.reply = strings.Replace(runtimeAllowanceAvailable, "Reviews are available now.", "More reviews will be available in 3 minutes.", 1)
 			}
-			if mode == "unknown" {
+			if mode == "unknown" || mode == "slow" {
 				f.provider.delay = 1000 // No attributed reply arrives in the bounded preparation window.
 			}
 			if mode == "unsupported" {
@@ -390,6 +390,10 @@ func TestHostedDriverDelayedAndUnavailableAllowanceNeverRepostsQuery(t *testing.
 			}
 			op, a, c := f.startHosted(t)
 			waits := 0
+			if mode == "slow" { // Slow GitHub reads: each pass costs 6 s, not 2 s.
+				start := time.Now()
+				f.hosted.now = func() time.Time { return start.Add(time.Duration(waits) * 6 * time.Second) }
+			}
 			f.hosted.wait = func(ctx context.Context, d time.Duration) error {
 				waits++
 				if d != 2*time.Second {
@@ -410,7 +414,10 @@ func TestHostedDriverDelayedAndUnavailableAllowanceNeverRepostsQuery(t *testing.
 			if mode == "unknown" && (f.provider.histories != 16 || waits != 15) {
 				t.Fatal("unknown allowance exceeded observation budget")
 			}
-			if mode == "unknown" {
+			if mode == "slow" && (f.provider.histories >= 16 || f.provider.histories < 8) {
+				t.Fatal("slow passes did not stop inside the source freshness window", f.provider.histories)
+			}
+			if mode == "unknown" || mode == "slow" {
 				var refusal *core.Error
 				if !errors.As(err, &refusal) || refusal.Details.(map[string]string)["reason"] != "hosted_allowance_reply_pending" {
 					t.Fatal("missing specific pending-reply diagnosis", err)

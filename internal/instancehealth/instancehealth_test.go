@@ -339,3 +339,50 @@ func TestControllerFaultReachesOperatorsFromAnyProject(t *testing.T) {
 		t.Fatal("reference accepted on a wake kind", w.Code)
 	}
 }
+
+// TestFaultStopAlertsOnlyForRealFaults: a review lane left on a fault stop is
+// reported after 15 minutes; normal waits, superseded stops and closed PRs are
+// not, and the issue clears once a newer review runs.
+func TestFaultStopAlertsOnlyForRealFaults(t *testing.T) {
+	f := setup(t)
+	worker := f.create("/api/v1/projects/"+f.home+"/workers", map[string]any{"name": "Reviewer"})
+	now := time.Now().UTC()
+	at := func(d time.Duration) string { return now.Add(-d).Format(time.RFC3339Nano) }
+	if _, err := f.store.DB().Exec(`INSERT INTO review_execution_config(project_id,revision,body_json) VALUES (?,1,'{}')`, f.home); err != nil {
+		t.Fatal(err)
+	}
+	insert := func(id string, pull int64, state, reason, updated string) {
+		t.Helper()
+		if _, err := f.store.DB().Exec(`INSERT INTO review_operations (id,project_id,actor_id,worker_id,configuration_revision,pull_number,channel,head_sha,state,revision,reason,attempt_id,created_at,updated_at,capability_fingerprint,policy_revision) VALUES (?,?,'',?,1,?,'hosted',?,?,1,?,'',?,?,'',1)`,
+			id, f.home, worker, pull, strings.Repeat("a", 40), state, reason, updated, updated); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("op-fault", 1, "held", "hosted_allowance_unproven", at(20*time.Minute))
+	insert("op-normal", 2, "held", "hosted_allowance_cooldown", at(20*time.Minute))
+	insert("op-fresh", 3, "held", "workspace_unavailable", at(5*time.Minute))
+	insert("op-old", 4, "held", "workspace_unavailable", at(30*time.Minute))
+	insert("op-newer", 4, "queued", "", at(25*time.Minute))
+	insert("op-history", 5, "held", "workspace_unavailable", at(5*24*time.Hour))
+	m := instancehealth.New(f.store, instancehealth.Config{DataDir: f.dir, LocalBackup: func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error) {
+		return backuphealth.LocalRecord{}, nil
+	}})
+	check := func() map[string]bool {
+		t.Helper()
+		_ = m.Check(t.Context())
+		open := map[string]bool{}
+		for name, issue := range issues(t, f.store) {
+			if issue.Kind == "stuck_review_operation" && strings.HasSuffix(name, "/open") {
+				open[issue.Subject] = true
+			}
+		}
+		return open
+	}
+	if open := check(); len(open) != 1 || !open["op-fault"] {
+		t.Fatal("only the fault stop should alert", open)
+	}
+	insert("op-retry", 1, "active", "", now.Format(time.RFC3339Nano))
+	if open := check(); len(open) != 0 {
+		t.Fatal("a newer review did not clear the fault", open)
+	}
+}

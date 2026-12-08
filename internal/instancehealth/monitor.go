@@ -30,8 +30,13 @@ const (
 	// An unread Hosted review is a controller fault the PR's owner cannot
 	// fix, so it is reported to the operators on the next check and pushed once its issue has been open
 	// unreadEscalate.
-	unreadAfter         = 0
-	unreadEscalate      = 3 * time.Hour
+	unreadAfter    = 0
+	unreadEscalate = 3 * time.Hour
+	// A review lane left on a fault stop (not a normal wait) is reported once
+	// it has stayed the PR lane's newest operation this long; stops older
+	// than faultStopMaxAge are history, not news.
+	faultStopAfter      = 15 * time.Minute
+	faultStopMaxAge     = 3 * 24 * time.Hour
 	diskWarnPercent     = 15
 	diskCriticalPercent = 5
 	memoryWarnPercent   = 85
@@ -440,7 +445,27 @@ func stuckOperations(ctx context.Context, tx *sql.Tx, now time.Time) (finding, e
 		}
 		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", escalate: unreadEscalate, detail: fmt.Sprintf("%s PR #%d: a Hosted review that finished %s could not be read. This is a FireController import fault: fix the decoder and recover the capture (review_hosted_recover); the Hosted lane is held until then or until the hold is released with a reason.", project, pull, ago(now, updated))})
 	}
-	return f, unread.Err()
+	if err = unread.Err(); err != nil {
+		return f, err
+	}
+	unread.Close()
+	faults, err := tx.QueryContext(ctx, `SELECT o.id,p.name,o.pull_number,o.channel,o.state,o.reason,o.updated_at FROM review_operations o JOIN projects p ON p.id=o.project_id
+ WHERE `+reviewexec.FaultStopSQL("o")+` AND o.updated_at<? AND o.updated_at>=? AND NOT `+reviewexec.HostedPullClosedSQL("o")+` AND NOT (o.state='failed' AND `+reviewexec.HostedUnreadUndecidedSQL("o")+`)
+ AND NOT EXISTS(SELECT 1 FROM review_operations n WHERE n.project_id=o.project_id AND n.pull_number=o.pull_number AND n.channel=o.channel AND n.id<>o.id AND (n.created_at>o.created_at OR n.created_at=o.created_at AND n.id>o.id))
+ ORDER BY o.updated_at LIMIT ?`, stamp(now.Add(-faultStopAfter)), stamp(now.Add(-faultStopMaxAge)), stuckLimit)
+	if err != nil {
+		return f, err
+	}
+	defer faults.Close()
+	for faults.Next() {
+		var id, project, channel, state, reason, updated string
+		var pull int64
+		if err = faults.Scan(&id, &project, &pull, &channel, &state, &reason, &updated); err != nil {
+			return f, err
+		}
+		f.problems = append(f.problems, observation{kind: "stuck_review_operation", subject: id, severity: "warning", detail: fmt.Sprintf("%s PR #%d: the %s review stopped %s (%s %s) and nothing newer has run. This is not a normal wait; check the operation, fix the cause and request the review again.", project, pull, channelName(channel), ago(now, updated), state, reason)})
+	}
+	return f, faults.Err()
 }
 
 // push sends due critical pushes and clear notices. A failed push leaves

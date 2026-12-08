@@ -41,6 +41,7 @@ type HostedDriver struct {
 	fetch      func(context.Context, int64, string, string, string, string) error
 	verify     func(context.Context, reviewworkspace.Workspace) error
 	wait       func(context.Context, time.Duration) error
+	now        func() time.Time
 	mu         sync.Mutex
 	prepared   map[string]*hostedPrepared
 	recovering atomic.Bool
@@ -57,6 +58,18 @@ type hostedPrepared struct {
 }
 
 var _ reviewexec.Driver = (*HostedDriver)(nil)
+
+// hostedAllowancePollWindow keeps the next pass (after its 2 s wait) inside
+// ObserveHostedAllowance's one-minute source freshness check.
+const hostedAllowancePollWindow = 50 * time.Second
+
+func (d *HostedDriver) clock() time.Time {
+	if d.now == nil {
+		return time.Now()
+	}
+	return d.now()
+}
+
 var _ HostedProvider = (*reviewprovider.GitHub)(nil)
 
 func (*HostedDriver) String() string     { return "HostedDriver{private}" }
@@ -261,6 +274,11 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 	if err != nil {
 		return preparation, reviewHold("provider_actor_unproven")
 	}
+	// Each pass revalidates the source observed just before the query, which
+	// must be under a minute old. Slow GitHub reads used to push a pass past
+	// that and hold the review as unproven although the query was posted
+	// (FireMUD #3445). Stop polling in time and let the reply wait take over.
+	sourceObserved, _ := time.Parse(time.RFC3339Nano, anchor.ObservedAt)
 	var observed ObservedHostedAllowance
 	for pass := 0; pass < 16; pass++ {
 		observed, err = ObserveHostedAllowance(ctx, d.provider, d.captures, d.engine, attempt, anchor, plan.Repository, actor, d.providerActor())
@@ -299,10 +317,11 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 			}
 			return preparation, reviewHold("hosted_allowance_cooldown")
 		}
-		if pass == 15 && observed.Reason == "allowance_not_proven" && observed.Observation.QueryCommentID != 0 {
+		last := pass == 15 || d.clock().Sub(sourceObserved) > hostedAllowancePollWindow
+		if last && observed.Reason == "allowance_not_proven" && observed.Observation.QueryCommentID != 0 {
 			return preparation, reviewHold("hosted_allowance_reply_pending")
 		}
-		if observed.Reason != "allowance_not_proven" || pass == 15 {
+		if observed.Reason != "allowance_not_proven" || last {
 			if observed.Reason == "allowance_reply_unsupported" {
 				// CodeRabbit answered in wording FireController cannot read:
 				// tell operators now rather than when a lane looks stuck.
