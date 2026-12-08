@@ -257,11 +257,14 @@ func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configurati
 	}
 	// A queued Hosted request on a paused PR cannot dispatch, so it does not
 	// hold the Hosted lane against another PR's selection.
+	// A stale active Hosted run holds only its own PR (hostedStaleRunSQL).
+	staleBefore := e.sampleExecutionTime().UTC().Add(-hostedLaneStaleAfter).Format(time.RFC3339Nano)
 	var busy bool
 	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations o
  WHERE o.project_id=? AND o.channel=? AND o.state IN ('queued','preparing','posting','active','uncertain')
  AND NOT (o.channel='hosted' AND o.state='queued' AND EXISTS(SELECT 1 FROM review_pull_scheduling p
-   WHERE p.project_id=o.project_id AND p.pull_number=o.pull_number AND p.paused=1)))`, r.ProjectID, r.Channel).Scan(&busy); err != nil {
+   WHERE p.project_id=o.project_id AND p.pull_number=o.pull_number AND p.paused=1))
+ AND NOT `+hostedStaleRunSQL("o")+`)`, r.ProjectID, r.Channel, staleBefore).Scan(&busy); err != nil {
 		return c, 0, "", err
 	}
 	if busy {
@@ -272,7 +275,7 @@ func (e *Engine) runBinding(ctx context.Context, tx *sql.Tx, r Run) (Configurati
 		if automatic {
 			// Existing queued requests retain their turn; automatic front
 			// evaluation considers only the prefix before the earliest one.
-			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel=? AND state IN ('preparing','posting','active','uncertain'))`, r.ProjectID, r.Channel).Scan(&busy); err != nil {
+			if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations o WHERE o.project_id=? AND o.channel=? AND o.state IN ('preparing','posting','active','uncertain') AND NOT `+hostedStaleRunSQL("o")+`)`, r.ProjectID, r.Channel, staleBefore).Scan(&busy); err != nil {
 				return c, 0, "", err
 			}
 		}

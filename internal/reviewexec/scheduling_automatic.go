@@ -620,6 +620,16 @@ func (e *Engine) generateAutomaticHosted(ctx context.Context, readers map[string
 // that cost low while new automatic work still starts promptly.
 const automaticPlanningInterval = 15 * time.Second
 
+// hostedLaneStaleAfter is how long an unchanged active Hosted run keeps the
+// whole Hosted lane busy before it holds only its own PR.
+const hostedLaneStaleAfter = 45 * time.Minute
+
+// hostedStaleRunSQL matches a Hosted run, aliased o, that has been active or
+// uncertain with no state change since the bound cutoff (one ? parameter).
+func hostedStaleRunSQL(o string) string {
+	return `(` + o + `.channel='hosted' AND ` + o + `.state IN ('active','uncertain') AND substr(` + o + `.updated_at,1,19)<substr(?,1,19))`
+}
+
 func (e *Engine) coordinateAutomaticHosted(ctx context.Context, readers map[string]TargetReader) (bool, error) {
 	e.automaticMu.Lock()
 	defer e.automaticMu.Unlock()
@@ -771,8 +781,12 @@ func (e *Engine) planAutomaticProject(ctx context.Context, tx *sql.Tx, project, 
 	}
 	var busy bool
 	// CLI runs on other PRs proceed in parallel: planning already skips PRs
-	// with live work, and account capacity was checked above.
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections WHERE project_id=? AND channel=? AND state IN('queued','selecting')) OR ?<>'cli' AND EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel=? AND state IN('preparing','posting','active','uncertain'))`, project, channel, channel, project, channel).Scan(&busy); err != nil {
+	// with live work, and account capacity was checked above. A Hosted run
+	// with no state change for hostedLaneStaleAfter (CodeRabbit dropped the
+	// trigger, FireController #135 on 8 Dec 2026) holds only its own PR: the
+	// lane moves on and the stuck-review alert covers that PR (Ben's rule).
+	staleBefore := e.sampleExecutionTime().UTC().Add(-hostedLaneStaleAfter).Format(time.RFC3339Nano)
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections WHERE project_id=? AND channel=? AND state IN('queued','selecting')) OR ?<>'cli' AND EXISTS(SELECT 1 FROM review_operations WHERE project_id=? AND channel=? AND state IN('preparing','posting','active','uncertain') AND NOT `+hostedStaleRunSQL("review_operations")+`)`, project, channel, channel, project, channel, staleBefore).Scan(&busy); err != nil {
 		return nil, err
 	}
 	if busy {
