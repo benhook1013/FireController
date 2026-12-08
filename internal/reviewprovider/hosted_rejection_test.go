@@ -93,7 +93,7 @@ func TestHostedRateLimitedReplyDoesNotRequireBotReportBaseline(t *testing.T) {
 // CodeRabbit can refuse the trigger itself at the chat limit (#135, 8 Dec
 // 2026); the attempt must end instead of waiting for a review forever.
 func TestHostedChatLimitedTriggerIsTerminal(t *testing.T) {
-	for mode, want := range map[string]bool{"current": true, "other login": false, "before trigger": false, "pending review": false, "wrong actor": false} {
+	for mode, want := range map[string]bool{"current": true, "other login": false, "before trigger": false, "review before reply": false, "later review": true, "wrong actor": false} {
 		t.Run(mode, func(t *testing.T) {
 			s, intent, poster, bot, earliest := standingTestFixture(t)
 			s.Reviews, s.ReviewComments = []HostedReview{}, []ReviewComment{}
@@ -107,8 +107,12 @@ func TestHostedChatLimitedTriggerIsTerminal(t *testing.T) {
 			case "before trigger":
 				s.IssueComments[1].CreatedAt = s.IssueComments[0].CreatedAt.Add(-time.Minute)
 				s.IssueComments[1].UpdatedAt = s.IssueComments[1].CreatedAt
-			case "pending review":
-				s.Reviews = []HostedReview{{ID: 9001, Author: bot, HeadSHA: intent.HeadSHA, State: "pending"}}
+			case "review before reply", "later review":
+				at := s.IssueComments[1].CreatedAt.Add(-time.Nanosecond)
+				if mode == "later review" {
+					at = s.IssueComments[1].CreatedAt.Add(time.Nanosecond)
+				}
+				s.Reviews = []HostedReview{{ID: 9001, Author: bot, HeadSHA: intent.HeadSHA, State: "commented", SubmittedAt: at, Body: "Reply in a routed thread"}}
 			case "wrong actor":
 				s.IssueComments[1].Author = poster
 			}
