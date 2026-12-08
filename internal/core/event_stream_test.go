@@ -755,14 +755,17 @@ func TestSplitAssignmentReplayPagesCoveredInboxOnce(t *testing.T) {
 	}
 	commitStreamEvent(t, s, scope, "later-message")
 	commitAssignmentEvent(t, s, scope, scope.WorkerID, "later-assignment", false)
+	position, err := s.messageReplayPosition(scope, cursor, true)
+	if err != nil || position.assignment >= position.inbox {
+		t.Fatalf("expected a split replay cursor: %+v (%v)", position, err)
+	}
+	query, args := assignmentGapReplayQuery(ctx, scope, position, 3+1)
 	var planID, planParent, planUnused int
 	var planSummary string
-	err := s.DB().QueryRowContext(ctx, `EXPLAIN QUERY PLAN SELECT sequence FROM events
-		WHERE project_id=? AND sequence>? AND sequence<=?
-		AND event_type IN (`+assignmentEventKinds+`)
-		AND json_extract(payload_json,'$.recipient_worker_id')=? ORDER BY sequence LIMIT 2`,
-		scope.ProjectID, 0, 4, scope.WorkerID).Scan(&planID, &planParent, &planUnused, &planSummary)
-	if err != nil || !strings.Contains(planSummary, "USING INDEX "+EventAssignmentIndexName) {
+	err = s.DB().QueryRowContext(ctx, "EXPLAIN QUERY PLAN "+query, args...).
+		Scan(&planID, &planParent, &planUnused, &planSummary)
+	if err != nil || !strings.Contains(planSummary, "USING INDEX "+EventAssignmentIndexName+" (project_id=? AND <expr>=?") ||
+		!strings.HasPrefix(planSummary, "SEARCH events ") {
 		t.Fatalf("assignment gap did not seek its recipient index: %q (%v)", planSummary, err)
 	}
 

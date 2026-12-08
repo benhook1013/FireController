@@ -594,7 +594,7 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 				actions = append(actions, "Before consuming notes, clear any jobs first and refresh; consume only notes still listed. Coordinate to keep ownership stable while clearing job-linked notes; if ownership cannot be kept stable, leave those notes pending.")
 			}
 			if blockers.Messages.Count > 0 {
-				actions = append(actions, "Acknowledge each message with inbox_ack (message_id, idempotency_key) or inbox ack <message-id> --key <key>. Use the bound recipient; only a project manager acting as their own worker may select another recipient (worker_id or --worker). If you cannot acknowledge, ask the recipient or a project manager, then refresh the preview.")
+				actions = append(actions, "Inspect listed messages before acknowledging them. For Controller notices omitted from default reads, see docs/worker-retirement.md for the opt-in read procedure. Acknowledge each message with inbox_ack (message_id, idempotency_key) or inbox ack <message-id> --key <key>. Use the bound recipient; only a project manager acting as their own worker may select another recipient (worker_id or --worker). If you cannot acknowledge, ask the recipient or a project manager, then refresh the preview.")
 			}
 			if len(actions) > 0 {
 				actions = append(actions, "Refresh each batch. Stop if retired is true. Otherwise, if can_retire is true, retry retirement.", "If access is lost, confirm retirement via another authorized binding or a project manager.")

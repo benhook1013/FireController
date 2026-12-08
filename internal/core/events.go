@@ -136,6 +136,26 @@ type EventPage struct {
 	TimedOut bool    `json:"timed_out"`
 }
 
+const (
+	messageEventReplaySelect    = `SELECT sequence,project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE project_id=? AND sequence>?`
+	messageEventReplayAddressed = ` AND json_extract(payload_json,'$.recipient_worker_id')=?`
+	messageEventReplayPageOrder = " ORDER BY sequence LIMIT ?"
+	messageEventLegacyOrigin    = "json_extract(payload_json,'$.origin_kind') IS NULL"
+)
+
+func messageEventReplayOrigin(ctx context.Context) string {
+	if !IncludesControllerInbox(ctx) {
+		return " AND " + messageEventLegacyOrigin
+	}
+	return ""
+}
+
+func assignmentGapReplayQuery(ctx context.Context, scope Scope, position messageReplayPosition, rows int) (string, []any) {
+	return messageEventReplaySelect + " AND sequence<=? AND event_type IN (" + assignmentEventKinds + ")" +
+			messageEventReplayAddressed + messageEventReplayOrigin(ctx) + messageEventReplayPageOrder,
+		[]any{scope.ProjectID, position.assignment, position.inbox, scope.WorkerID, rows}
+}
+
 // readMessageEvents rechecks current authorization in the same read transaction
 // as both the retained events and the returned watermark.
 func (s *Store) readMessageEvents(ctx context.Context, scope Scope, position messageReplayPosition, limit int, includeAssignments bool) (EventPage, error) {
@@ -159,12 +179,11 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 		// the unseen suffix. Seeking that suffix avoids scanning the complete
 		// retained project history on every ordinary current-cursor wait.
 		var expired bool
-		const legacyOrigin = "json_extract(payload_json,'$.origin_kind') IS NULL"
 		expiryQuery := "SELECT EXISTS(SELECT 1 FROM events WHERE project_id=? AND sequence>? AND julianday(created_at)<julianday(?)"
 		expiryArgs := []any{scope.ProjectID, position.inbox, cutoff}
 		if !IncludesControllerInbox(ctx) {
 			// A controller-only message cannot consume legacy replay lifetime.
-			expiryQuery += " AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR " + legacyOrigin + ")"
+			expiryQuery += " AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR " + messageEventLegacyOrigin + ")"
 		}
 		if err := tx.QueryRowContext(ctx, expiryQuery+")", expiryArgs...).Scan(&expired); err != nil {
 			return err
@@ -195,13 +214,7 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 		if includeAssignments {
 			kinds += "," + assignmentEventKinds
 		}
-		const selectEvents = `SELECT sequence,project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE project_id=? AND sequence>?`
-		const addressed = ` AND json_extract(payload_json,'$.recipient_worker_id')=?`
-		origin := ""
-		if !IncludesControllerInbox(ctx) {
-			origin = " AND " + legacyOrigin
-		}
-		const pageOrder = " ORDER BY sequence LIMIT ?"
+		origin := messageEventReplayOrigin(ctx)
 		hasAssignment := false
 		read := func(query string, args ...any) error {
 			rows, err := tx.QueryContext(ctx, query, args...)
@@ -243,13 +256,13 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			// gap rows first, and skip suffix delivery if they already
 			// supply the full page and probe. Both reads share this
 			// snapshot and the expiry checks above still cover both ranges.
-			gap := selectEvents + " AND sequence<=? AND event_type IN (" + assignmentEventKinds + ")" + addressed + origin + pageOrder
-			if err := read(gap, scope.ProjectID, position.assignment, position.inbox, scope.WorkerID, limit+1); err != nil {
+			gap, args := assignmentGapReplayQuery(ctx, scope, position, limit+1)
+			if err := read(gap, args...); err != nil {
 				return err
 			}
 		}
 		if remaining := limit + 1 - len(page.Items); remaining > 0 {
-			suffix := selectEvents + " AND event_type IN (" + kinds + ")" + addressed + origin + pageOrder
+			suffix := messageEventReplaySelect + " AND event_type IN (" + kinds + ")" + messageEventReplayAddressed + origin + messageEventReplayPageOrder
 			if err := read(suffix, scope.ProjectID, position.inbox, scope.WorkerID, remaining); err != nil {
 				return err
 			}

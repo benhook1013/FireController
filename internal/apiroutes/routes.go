@@ -138,12 +138,13 @@ func (r *Recorder) register(pattern string, handler http.Handler, kind classific
 	// distinct from an API namespace route.
 	coversV1 := apiNamespace && (wildcard(second) || path == "/api/" || firstSeparator && rest == "") ||
 		wildcard(first) && (strings.HasSuffix(first, "...}") || firstSeparator && (rest == "" || v1Segment || wildcard(second)))
-	// A host-qualified root has priority over host-independent API routes.
-	// Only the hostless root is an ordinary fallback.
-	if host != "" && path == "/" {
-		panic("apiroutes: host-specific root cannot be an API catalogue fallback: " + pattern)
+	// The catalogue is host-independent. Neither a private host-qualified
+	// API route nor a host-qualified root may change how its paths resolve.
+	matchesV1 := v1 || decodedV1 || coversV1
+	if host != "" && (path == "/" || matchesV1) {
+		panic("apiroutes: host-specific registration overlaps the API catalogue: " + pattern)
 	}
-	if (v1 || decodedV1 || coversV1) && kind == "" {
+	if matchesV1 && kind == "" {
 		panic("apiroutes: unclassified v1 registration: " + pattern)
 	}
 	advertise := kind == client || kind == public

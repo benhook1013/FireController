@@ -1167,7 +1167,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	}
 	if versions["inbox"] > 0 {
 		if err := inbox.ValidateSnapshot(ctx, tx, versions["inbox"]); err != nil {
-			if checkContext(ctx) != nil {
+			if checkContext(ctx) != nil || errors.Is(err, inbox.ErrSnapshotReadUnavailable) {
 				return unavailable()
 			}
 			return invalid()

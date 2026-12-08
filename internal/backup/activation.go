@@ -249,7 +249,7 @@ func Activate(ctx context.Context, dataDir string, in ActivationRequest) (Activa
 	if err == nil && status.State == "inactive" && versions["inbox"] == inbox.WorkerCreationSchemaVersion {
 		if snapshotErr := inbox.ValidateSnapshot(ctx, tx, versions["inbox"]); snapshotErr != nil {
 			err = invalid()
-			if checkContext(ctx) != nil {
+			if checkContext(ctx) != nil || errors.Is(snapshotErr, inbox.ErrSnapshotReadUnavailable) {
 				err = unavailable()
 			}
 		}

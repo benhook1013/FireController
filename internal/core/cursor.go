@@ -50,7 +50,8 @@ func (s *Store) ParseExtendedFilterCursor(scope Scope, cursor, baseFilter string
 	}
 	return s.parseCursorMatching(scope, cursor, wireLimit(extendedFilterBytes), func(filter string) bool {
 		// Callers supply exact ASCII filter syntax before using this allowance.
-		return matches(filter) && len(cursor) <= wireLimit(len(filter)-len(baseFilter))
+		growth := len(filter) - len(baseFilter)
+		return growth <= extendedFilterBytes && matches(filter) && len(cursor) <= wireLimit(growth)
 	})
 }
 

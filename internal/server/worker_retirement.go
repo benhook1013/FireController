@@ -167,16 +167,21 @@ func (a *api) retireWorker(w http.ResponseWriter, r *http.Request) {
 		if !status.Retired {
 			if !status.CanRetire {
 				var actions []string
+				hasNotes := status.Blockers.Notes.Count > 0
 				if status.Blockers.Jobs.Count > 0 {
-					actions = append(actions, "Complete or reassign the listed jobs, then refresh the retirement preview.")
+					if hasNotes {
+						actions = append(actions, "Complete or reassign listed jobs.")
+					} else {
+						actions = append(actions, "Complete or reassign the listed jobs, then refresh the retirement preview.")
+					}
 				}
-				if status.Blockers.Notes.Count > 0 {
-					actions = append(actions, "Clear only notes in the refreshed preview. Leave job notes pending if ownership may change.")
+				if hasNotes {
+					actions = append(actions, "Refresh the preview first. Clear only listed notes. Leave job notes pending if ownership may change.")
 				}
 				if status.Blockers.Messages.Count > 0 {
 					actions = append(actions, "Acknowledge listed messages using Idempotency-Key. Read Controller notices with X-FC-Inbox-Origin: controller-v1 and check origin_kind. Recipients acknowledge with {} when selected with X-FC-Worker. If direct selection is unavailable, a project manager sets X-FC-Worker to the acting worker and puts the recipient ID in body field worker_id.")
 				}
-				if status.Blockers.Jobs.Count == 0 {
+				if hasNotes || status.Blockers.Jobs.Count == 0 {
 					actions = append(actions, "Refresh the retirement preview.")
 				}
 				return nil, &core.Error{Code: "worker_retirement_blocked", Message: strings.Join(actions, " "), Status: 409, Details: status.Blockers}

@@ -1,6 +1,6 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Api } from './api';
+import { Api, ApiError } from './api';
 import { startMetadataAttempt } from './metadata-recovery';
 import { refreshMetadataView, refreshProjectMetadata, workerOrderKey } from './project-metadata';
 import type { EventWatchCallbacks } from './events';
@@ -109,6 +109,59 @@ describe('project metadata recovery owner', () => {
       expect(client.getQueryData(currentPage)).toEqual(page);
       expect(appearance).toHaveBeenCalledWith(next.presentation);
       expect(completedSnapshot).toHaveBeenCalledWith(next.event_cursor);
+      expect(status).toHaveBeenLastCalledWith('live');
+      expect(failure).not.toHaveBeenCalled();
+    } finally { attempt.cancel(); unsubscribe(); client.clear(); }
+  });
+
+  it.each([true, false])('keeps a worker metadata frame live when its order changes: %s', async reordered => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const key = ['fc', 'worker_scope', 'instance_one', project.id, 'worker_one'];
+    const old = { ...initial, presentation: { ...initial.presentation, worker_order: ['worker_one', 'worker_two'] } };
+    const next = { ...fresh, presentation: { ...fresh.presentation, worker_order: ['worker_two', 'worker_one'] } };
+    const originalFirst: Page<Worker> = { items: [], has_more: true, cursor: 'next_worker_page' };
+    const oldPage = [...key, 'workers', workerOrderKey(old.presentation), originalFirst.cursor];
+    const nextPage = [...key, 'workers', workerOrderKey(next.presentation), ''];
+    const replacement: Page<Worker> = { items: [{ id: 'worker_two', project_id: project.id, name: 'Worker Two' }], has_more: false };
+    const timeline: string[] = [];
+    client.setQueryData(oldPage, { items: [], has_more: false });
+    const unsubscribe = new QueryObserver(client, {
+      queryKey: oldPage,
+      queryFn: async () => {
+        timeline.push('old continuation');
+        if (reordered) throw new ApiError('validation_failed', 'The service request failed (validation_failed).', 400);
+        return replacement;
+      },
+    }).subscribe(() => {});
+    const presentation = vi.fn(async () => { timeline.push('current presentation'); return next; });
+    const firstPage = vi.fn(async () => { timeline.push('new first page'); return replacement; });
+    const failure = vi.fn(), status = vi.fn(), watermark = vi.fn();
+    const source = {
+      presentation,
+      watchProjectMetadata: async (snapshot: PresentationSnapshot, callbacks: EventWatchCallbacks<PresentationSnapshot, ProjectMetadataPage>) => {
+        await callbacks.snapshot(snapshot);
+        callbacks.status('live');
+        await callbacks.events({
+          items: [{ event_type: 'workers.created', resource_id: 'worker_three', revision: 1, event_cursor: 'worker_frame' }],
+          event_cursor: 'worker_frame', has_more: false,
+        });
+        timeline.push('worker frame advanced');
+        watermark('worker_frame');
+      },
+    };
+    const attempt = startMetadataAttempt(source, old, {
+      lifetime: new AbortController().signal, current: () => true, retry: false, status, failure,
+      appearance: value => timeline.push(value === old.presentation ? 'old appearance' : 'new appearance'),
+      refresh: (events, signal, appearance) =>
+        refreshProjectMetadata(client, key, events, signal, { orderKey: workerOrderKey(appearance), firstPage }),
+    });
+    try {
+      await attempt.done;
+      expect(client.getQueryData(reordered ? nextPage : oldPage)).toEqual(replacement);
+      expect(timeline).toEqual(reordered
+        ? ['old appearance', 'old continuation', 'current presentation', 'new first page', 'new appearance', 'worker frame advanced']
+        : ['old appearance', 'old continuation', 'worker frame advanced']);
+      expect(watermark).toHaveBeenCalledWith('worker_frame');
       expect(status).toHaveBeenLastCalledWith('live');
       expect(failure).not.toHaveBeenCalled();
     } finally { attempt.cancel(); unsubscribe(); client.clear(); }

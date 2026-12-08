@@ -12,6 +12,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/strictjson"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const controllerAckReceiptMismatch = `e.event_type='message.acknowledged' AND (r.acknowledged IS NOT 1 OR e.revision NOT IN (2,3) OR e.revision<>r.revision)`
@@ -45,21 +46,31 @@ func inboxDefinition(sql string) string {
 	return sql
 }
 
+// ErrSnapshotReadUnavailable identifies a current snapshot whose content read
+// could not complete because SQLite reported an I/O error. It carries no driver
+// diagnostics or snapshot data.
+var ErrSnapshotReadUnavailable = errors.New("Inbox snapshot read could not complete.")
+
 // ValidateSnapshot checks retained origin/receipt/conversation authority without
 // migrating old bundles or manufacturing delivery events for imported workers.
 func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
-	invalid := func() error {
+	invalid := func(cause error) error {
+		var coded interface{ Code() int }
+		if version == WorkerCreationSchemaVersion &&
+			errors.As(cause, &coded) && coded.Code()&0xff == sqlite3.SQLITE_IOERR {
+			return ErrSnapshotReadUnavailable
+		}
 		return core.Fail("storage_unavailable", "Stored inbox origins or conversation references are unavailable.", 500)
 	}
 	if version < 1 || version > WorkerCreationSchemaVersion {
-		return invalid()
+		return invalid(nil)
 	}
 	if err := validateRecipientStateTable(ctx, q); err != nil {
-		return invalid()
+		return invalid(err)
 	}
 	if version >= WorkerCreationSchemaVersion {
 		if err := validateConversationTable(ctx, q); err != nil {
-			return invalid()
+			return invalid(err)
 		}
 	}
 	legacyThrough := int64(math.MaxInt64)
@@ -67,46 +78,46 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 		var err error
 		legacyThrough, err = readNativeWorkerHandlingCutover(ctx, q)
 		if err != nil {
-			return invalid()
+			return invalid(err)
 		}
 	}
 	if err := validateMessageTable(ctx, q, version); err != nil {
-		return invalid()
+		return invalid(err)
 	}
 	if version >= 3 {
 		if err := validateSenderPageIndex(ctx, q); err != nil {
-			return invalid()
+			return invalid(err)
 		}
 	}
 	if version >= 4 {
 		if err := validateOutboxProjection(ctx, q); err != nil {
-			return invalid()
+			return invalid(err)
 		}
 	}
 	if version >= 5 {
 		if err := validateRootCountIndex(ctx, q); err != nil {
-			return invalid()
+			return invalid(err)
 		}
 	}
 	if version >= 6 {
 		if err := validateRecipientWorkerPageIndex(ctx, q); err != nil {
-			return invalid()
+			return invalid(err)
 		}
 	}
 
 	if version >= 7 {
 		if err := validateRecipientFilterIndexes(ctx, q); err != nil {
-			return invalid()
+			return invalid(err)
 		}
 	}
 
 	if version >= WorkerCreationSchemaVersion {
 		if err := validateWorkerCreationTable(ctx, q); err != nil {
-			return invalid()
+			return invalid(err)
 		}
 		creationThrough, err := readWorkerCreationCutover(ctx, q)
 		if err != nil {
-			return invalid()
+			return invalid(err)
 		}
 		// The two joins are exact INTEGER PRIMARY KEY probes. Above the
 		// message allocator fence, every worker writer must distinguish
@@ -125,10 +136,10 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
    OR (c.sent_sequence>0 AND (c.sent_sequence<=?2 OR e.project_id IS NOT m.project_id
         OR e.resource_id IS NOT m.id OR e.event_type IS NOT 'message.sent' OR e.revision IS NOT 1)))`,
 			creationThrough, legacyThrough).Scan(&bad); err != nil || bad {
-			return invalid()
+			return invalid(err)
 		}
 		if err := validatePreparedParticipantAncestry(ctx, q); err != nil {
-			return invalid()
+			return invalid(err)
 		}
 	}
 
@@ -136,13 +147,13 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	// producer emits bounded, unique-key objects; replay decodes them in Go.
 	// An ambiguous document cannot supply integrity evidence in either view.
 	if err := validateRetainedInboxEventJSON(ctx, q); err != nil {
-		return invalid()
+		return invalid(err)
 	}
 	if err := validateRetainedConversationIDs(ctx, q); err != nil {
-		return invalid()
+		return invalid(err)
 	}
 	if err := validateRetainedAssignmentHistory(ctx, q); err != nil {
-		return invalid()
+		return invalid(err)
 	}
 	origin := "'worker'"
 	if version >= 2 {
@@ -210,7 +221,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
       OR (` + missingNativeWorkerHandling + `)` + importedSend + `)`
 	var bad bool
 	if err := q.QueryRowContext(ctx, query, legacyThrough).Scan(&bad); err != nil || bad {
-		return invalid()
+		return invalid(err)
 	}
 	if version >= WorkerCreationSchemaVersion {
 		// Prepared imports may carry handled flags at revision one. Later
@@ -234,11 +245,11 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
    (((r.revision=2 AND r.acknowledged=0) OR r.revision=3) AND h.seen_seq IS NULL
     OR (r.acknowledged=1 AND h.ack_seq IS NULL)))`, legacyThrough).Scan(&bad)
 		if err != nil || bad {
-			return invalid()
+			return invalid(err)
 		}
 	}
 	if err := validateRetainedMessages(ctx, q); err != nil {
-		return invalid()
+		return invalid(err)
 	}
 	if version >= 2 {
 		// Controller-origin messages and explicit origin markers first
@@ -290,7 +301,7 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
   GROUP BY e.project_id,e.resource_id,e.revision HAVING count(*)>1)
  OR EXISTS(SELECT 1 FROM inbox_messages x JOIN inbox_messages p ON p.project_id=x.project_id AND p.id=x.reply_to_message_id WHERE p.origin_kind='controller')`).Scan(&bad)
 		if err != nil || bad {
-			return invalid()
+			return invalid(err)
 		}
 	}
 	return nil

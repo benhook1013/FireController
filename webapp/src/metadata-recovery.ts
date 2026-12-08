@@ -1,4 +1,5 @@
 import type { Api } from './api';
+import { WorkerOrderRefreshMismatch, workerOrderKey } from './project-metadata';
 import type { Presentation, PresentationSnapshot, ProjectMetadataPage, LiveStatus } from './types';
 
 type MetadataSource = Pick<Api, 'presentation' | 'watchProjectMetadata'>;
@@ -26,21 +27,37 @@ export function startMetadataAttempt(source: MetadataSource, initial: Presentati
     if (!current()) return;
     let firstSnapshot = true;
     let presentation = snapshot.presentation;
+    const refresh = async (page: ProjectMetadataPage | undefined, visible: Presentation): Promise<Presentation> => {
+      try {
+        await owner.refresh(page, signal, visible);
+        return visible;
+      } catch (error) {
+        if (!(error instanceof WorkerOrderRefreshMismatch) || !current()) throw error;
+        const { presentation: replacement } = await source.presentation(signal);
+        if (!current()) return visible;
+        if (workerOrderKey(replacement) === workerOrderKey(visible)) throw error.failure;
+        // Do not consume the fresh snapshot's watermark. Only advance the
+        // original batch once its queries succeed under the replacement order.
+        await owner.refresh(page, signal, replacement);
+        return replacement;
+      }
+    };
+
     await source.watchProjectMetadata(snapshot, {
       snapshot: async value => {
         if (!current()) return;
         // The connect snapshot preceded content reads. A retry or retention
         // resnapshot must refresh those reads before its watermark is consumed.
-        if (owner.retry || !firstSnapshot) await owner.refresh(undefined, signal, value.presentation);
+        const visible = owner.retry || !firstSnapshot ? await refresh(undefined, value.presentation) : value.presentation;
         firstSnapshot = false;
-        if (current()) { presentation = value.presentation; owner.appearance(presentation); }
+        if (current()) { presentation = visible; owner.appearance(presentation); }
       },
       events: async page => {
         if (!current() || page.items.length === 0) return;
         const updated = page.items.some(item => item.event_type === 'project.presentation_changed') ? await source.presentation(signal) : undefined;
         if (!current()) return;
-        await owner.refresh(page, signal, updated?.presentation ?? presentation);
-        if (current() && updated) { presentation = updated.presentation; owner.appearance(presentation); }
+        const visible = await refresh(page, updated?.presentation ?? presentation);
+        if (current() && visible !== presentation) { presentation = visible; owner.appearance(presentation); }
       },
       status: value => { if (current()) owner.status(value); },
     }, signal);

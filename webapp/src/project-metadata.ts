@@ -2,6 +2,7 @@ import { isCancelledError } from '@tanstack/react-query';
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import type { Page, Presentation, ProjectMetadataPage, Worker } from './types';
 import { refreshEventQueries } from './queries';
+import { ApiError } from './api';
 
 export function isCurrentProjectView(project: string, pathname: string, lifetime: AbortController, current: AbortController | undefined): boolean {
   const path = `/projects/${encodeURIComponent(project)}`;
@@ -17,6 +18,20 @@ export function workerOrderKey(presentation: Presentation | undefined): string {
 type WorkerPageRefresh = { orderKey: string; firstPage(signal: AbortSignal): Promise<Page<Worker>> };
 
 type MetadataView = { key: QueryKey; signal: AbortSignal; workers: WorkerPageRefresh };
+
+// The server shares validation_failed across cursor and other input errors.
+// Only the worker continuation path may suggest an order recovery; the
+// metadata owner must still confirm that the order actually changed.
+export class WorkerOrderRefreshMismatch extends Error {
+  constructor(readonly failure: ApiError) {
+    super('The active worker continuation may use an earlier order.', { cause: failure });
+  }
+}
+
+function isWorkerContinuationError(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 400 && error.code === 'validation_failed';
+}
+
 
 // An inbox selection can cancel the old query scope without cancelling project
 // metadata. Require the same batch to reach the new scope before advancing.
@@ -100,7 +115,26 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
   // Prefixes within a page can overlap (for example a map rename and job
   // reference change); visit each active query only once for the batch.
   const selected = [...prefixes.values()].filter(prefix => ![...prefixes.values()].some(other => other.length < prefix.length && other.every((part, index) => part === prefix[index])));
-  for (const prefix of selected) { if (signal.aborted) return; await refreshEventQueries(client, prefix, signal); }
+  for (const prefix of selected) {
+    if (signal.aborted) return;
+    try {
+      await refreshEventQueries(client, prefix, signal);
+    } catch (error) {
+      if (!workers || prefix[key.length] !== 'workers' || !isWorkerContinuationError(error)) throw error;
+      const failed = client.getQueryCache().findAll({ queryKey: prefix, type: 'active' })
+        .filter(query => query.state.error !== null);
+      const continuation = (query: (typeof failed)[number]) =>
+        query.queryKey.length === prefix.length + 1 && typeof query.queryKey.at(-1) === 'string' && query.queryKey.at(-1) !== '';
+      if (!failed.some(query => continuation(query) && query.state.error === error)) throw error;
+      const unrelated = failed.find(query => {
+        const failure = query.state.error;
+        return !(continuation(query) && isWorkerContinuationError(failure))
+          && !(failure instanceof ApiError && failure.status === 404 && failure.code === 'not_found');
+      });
+      if (unrelated) throw unrelated.state.error;
+      throw new WorkerOrderRefreshMismatch(error);
+    }
+  }
   if (replaceWorkers && workers && !signal.aborted) {
     await client.fetchQuery({
       queryKey: [...workerPrefix, workers.orderKey, ''],

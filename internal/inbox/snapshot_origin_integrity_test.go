@@ -921,10 +921,13 @@ func TestInboxSnapshotPreservesNativeTransferAttention(t *testing.T) {
 	decode(t, f.request(http.MethodPatch, path, f.clientA, operator, "native-transfer-both", map[string]any{"expected_revision": 1, "worker_id": f.sender}), http.StatusOK, nil)
 	decode(t, f.request(http.MethodPatch, path, f.clientA, f.sender, "native-transfer-self", map[string]any{"expected_revision": 2, "worker_id": f.recipient}), http.StatusOK, nil)
 	db := f.store.DB()
-	var pair, singleton int
-	if err := db.QueryRow(`SELECT count(*) FILTER (WHERE revision=2),count(*) FILTER (WHERE revision=3 AND event_type='job.assigned')
-		FROM events WHERE project_id=? AND resource_id=? AND event_type IN ('job.assigned','job.unassigned')`, f.a, job.ID).Scan(&pair, &singleton); err != nil || pair != 2 || singleton != 1 {
-		t.Fatalf("expected two third-party and one self-transfer notice: %d/%d, %v", pair, singleton, err)
+	var pair, selfTotal, selfAssigned int
+	if err := db.QueryRowContext(t.Context(), `SELECT count(*) FILTER (WHERE revision=2),
+  count(*) FILTER (WHERE revision=3),count(*) FILTER (WHERE revision=3 AND event_type='job.assigned')
+  FROM events WHERE project_id=? AND resource_id=? AND event_type IN ('job.assigned','job.unassigned')`,
+		f.a, job.ID).Scan(&pair, &selfTotal, &selfAssigned); err != nil || pair != 2 || selfTotal != 1 || selfAssigned != 1 {
+		t.Fatalf("expected two third-party notices and only job.assigned for self-transfer: pair=%d self=%d selfAssigned=%d (%v)",
+			pair, selfTotal, selfAssigned, err)
 	}
 	if err := inbox.ValidateSnapshot(t.Context(), db, inbox.WorkerCreationSchemaVersion); err != nil {
 		t.Fatal("snapshot lost a supported native assignment history:", err)
