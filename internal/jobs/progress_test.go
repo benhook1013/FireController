@@ -560,6 +560,20 @@ func TestAssignmentEventsOnlyNotifyOtherAffectedWorkers(t *testing.T) {
 		t.Fatalf("creation event did not notify the assigned worker for the new job: %+v %v", events[4], err)
 	}
 
+	edit(second, "claim-open-job", 6, map[string]any{"worker_id": second})
+	beforeTakeover := len(assignmentEvents(t, a))
+	edit(first, "take-over", 7, map[string]any{"worker_id": first})
+	takeover := assignmentEvents(t, a)[beforeTakeover:]
+	if len(takeover) != 1 || takeover[0].Type != "job.unassigned" || takeover[0].Revision != 8 ||
+		takeover[0].ResourceID != strings.TrimPrefix(path, "/api/v1/projects/"+project+"/jobs/") {
+		t.Fatalf("takeover must notify only the former owner: %+v", takeover)
+	}
+	var takeoverPayload map[string]string
+	if err := json.Unmarshal(takeover[0].Payload, &takeoverPayload); err != nil ||
+		len(takeoverPayload) != 2 || takeoverPayload["recipient_worker_id"] != second || takeoverPayload["sender_worker_id"] != first {
+		t.Fatalf("takeover event has incorrect ownership: %+v %v", takeover[0], err)
+	}
+
 }
 
 func TestAssignmentEventFailureRollsBackJobHistoryAndReceipt(t *testing.T) {

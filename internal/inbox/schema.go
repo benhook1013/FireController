@@ -56,13 +56,13 @@ func validateMessageTable(ctx context.Context, q queryer, version int) error {
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
 		FROM sqlite_schema WHERE type='table' AND name='inbox_messages'`).Scan(&ddl)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	expected := SchemaSQL(version)[1]
 	if version >= WorkerCreationSchemaVersion {
 		var asciiBytes int
 		if err := q.QueryRowContext(ctx, "SELECT octet_length('a')").Scan(&asciiBytes); err != nil {
-			return core.NormalizeStorageError(err)
+			return normalizeInboxSchemaReadError(err)
 		}
 		if asciiBytes == 2 {
 			expected = utf16MessageTableSQL(expected)
@@ -77,7 +77,7 @@ func validateMessageTable(ctx context.Context, q queryer, version int) error {
 			SELECT 1 FROM pragma_index_list('inbox_messages') WHERE origin='c' AND "unique"=1
 		)`).Scan(&restricted)
 		if err != nil {
-			return core.NormalizeStorageError(err)
+			return normalizeInboxSchemaReadError(err)
 		}
 		if restricted {
 			return core.Fail("schema_invalid", "Inbox message table is unavailable.", 500)
@@ -93,7 +93,7 @@ func validateConversationTable(ctx context.Context, q queryer) error {
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
 		FROM sqlite_schema WHERE type='table' AND name='inbox_conversations'`).Scan(&ddl)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if !ddl.Valid || inboxDefinition(ddl.String) != inboxDefinition(schemaOne[0]) {
 		return core.Fail("schema_invalid", "Inbox conversation table is unavailable.", 500)
@@ -107,7 +107,7 @@ func validateRecipientStateTable(ctx context.Context, q queryer) error {
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
     FROM sqlite_schema WHERE type='table' AND name='inbox_recipient_state'`).Scan(&ddl)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if !ddl.Valid || inboxDefinition(ddl.String) != inboxDefinition(schemaOne[2]) {
 		return core.Fail("schema_invalid", "Inbox recipient state table is unavailable.", 500)
@@ -119,7 +119,7 @@ func validateRootCountIndex(ctx context.Context, q queryer) error {
 	var ddl sql.NullString
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_conversation_roots' AND tbl_name='inbox_messages'`).Scan(&ddl)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if errors.Is(err, sql.ErrNoRows) || !ddl.Valid || inboxDefinition(ddl.String) != inboxDefinition(rootCountIndexSQL) {
 		return core.Fail("schema_invalid", "Inbox conversation root index is unavailable.", 500)
@@ -134,7 +134,7 @@ func validateRecipientWorkerPageIndex(ctx context.Context, q queryer) error {
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
 		FROM sqlite_schema WHERE type='index' AND name='inbox_recipient_worker_page' AND tbl_name='inbox_messages'`).Scan(&ddl)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if errors.Is(err, sql.ErrNoRows) || !ddl.Valid || inboxDefinition(ddl.String) != inboxDefinition(recipientWorkerPageIndexSQL) {
 		return core.Fail("schema_invalid", "The required worker inbox page index is missing or incompatible.", 500)
@@ -185,7 +185,7 @@ func validateSenderPageIndex(ctx context.Context, q queryer) error {
 	var ddl sql.NullString
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema WHERE type='index' AND name='inbox_sender_page' AND tbl_name='inbox_messages'`).Scan(&ddl)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if errors.Is(err, sql.ErrNoRows) || !ddl.Valid || inboxDefinition(ddl.String) != inboxDefinition(senderPageIndexSQL) {
 		return core.Fail("schema_invalid", "Inbox sender page index is missing or incompatible.", 500)
@@ -290,7 +290,7 @@ func validateCurrentInboxBase(ctx context.Context, q queryer) error {
 		WHERE type='trigger' AND tbl_name COLLATE NOCASE IN ('inbox_messages','inbox_conversations','inbox_recipient_state')
 		AND NOT (tbl_name='inbox_recipient_state' AND name IN
 			('inbox_outbox_receipt_insert','inbox_outbox_receipt_update','inbox_outbox_receipt_delete')))`).Scan(&unexpectedTrigger); err != nil {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if unexpectedTrigger {
 		return core.Fail("schema_invalid", "An Inbox base table has an unsupported trigger.", 500)
@@ -303,7 +303,7 @@ func validateCurrentInboxBase(ctx context.Context, q queryer) error {
 		EXISTS(SELECT 1 FROM pragma_index_list('inbox_recipient_state') WHERE origin='c' AND "unique"=1),
 		EXISTS(SELECT 1 FROM pragma_index_list('inbox_conversations') WHERE origin='c' AND "unique"=1)
 	`).Scan(&restrictedReceipt, &restrictedConversation); err != nil {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if restrictedReceipt {
 		return core.Fail("schema_invalid", "Inbox recipient state table has unsupported uniqueness.", 500)
@@ -342,7 +342,7 @@ func validateCurrentInboxIndexKinds(ctx context.Context, q queryer) error {
 		)
 	)`, partialNames...).Scan(&restricted)
 	if err != nil {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if restricted {
 		return core.Fail("schema_invalid", "An Inbox base table has an unsupported computed or partial index.", 500)
@@ -361,7 +361,7 @@ func validateInboxSchemaObject(ctx context.Context, q queryer, ddl string) error
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END
 FROM sqlite_schema WHERE name=? AND type=?`, name, kind).Scan(&raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if !raw.Valid || inboxDefinition(raw.String) != definition {
 		return core.Fail("schema_invalid", "A required Inbox schema object is unavailable.", 500)
@@ -391,7 +391,7 @@ func validateWorkerCreationTable(ctx context.Context, q queryer) error {
 	err := q.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql END FROM sqlite_schema
 	 WHERE type='table' AND name='inbox_worker_creation'`).Scan(&ddl)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if !ddl.Valid || inboxDefinition(ddl.String) != workerCreationTableSQL {
 		return workerCreationInvalid()
@@ -410,7 +410,7 @@ func validateWorkerCreationTable(ctx context.Context, q queryer) error {
 		WHERE type='trigger' AND tbl_name='inbox_worker_creation' COLLATE NOCASE
 	)`).Scan(&restricted)
 	if err != nil {
-		return core.NormalizeStorageError(err)
+		return normalizeInboxSchemaReadError(err)
 	}
 	if restricted {
 		return workerCreationInvalid()

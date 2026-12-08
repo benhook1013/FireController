@@ -296,10 +296,17 @@ func (h *handler) inboxPage(ctx context.Context, db queryer, scope core.Scope, w
 
 // A missing receipt may denote a predecessor worker send, but after the
 // cutover the row distinguishes a native send from an explicit historical import.
-const workerCreationEvidenceSQL = `CASE WHEN m.origin_kind='worker' AND wc.sent_sequence IS NULL
-	AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='` + WorkerCreationCutoverKey + `'
-		AND CAST(CAST(value AS INTEGER) AS TEXT)=value AND m.sequence<=CAST(value AS INTEGER))
-	THEN NULL ELSE coalesce(wc.sent_sequence,0)>0 END`
+const workerCreationEvidenceSQL = `CASE
+ WHEN m.origin_kind='worker' AND wc.sent_sequence IS NULL
+ AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='` + WorkerCreationCutoverKey + `'
+  AND CAST(CAST(value AS INTEGER) AS TEXT)=value AND m.sequence<=CAST(value AS INTEGER))
+ THEN NULL
+ WHEN wc.sent_sequence>0 THEN CASE WHEN EXISTS(
+  SELECT 1 FROM events e WHERE e.sequence=wc.sent_sequence
+   AND e.project_id=m.project_id AND e.resource_id=m.id AND e.event_type='message.sent'
+   AND typeof(e.revision)='integer' AND e.revision=1
+ ) THEN 1 END
+ ELSE 0 END`
 
 // A Controller notice is the only message and the root of its conversation.
 const controllerRootValidSQL = `CASE WHEN m.origin_kind='controller' THEN m.reply_to_message_id IS NULL AND EXISTS (
@@ -450,48 +457,44 @@ func (h *handler) conversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page := conversationPage{ConversationID: id, Items: make([]message, 0, limit)}
-	var invalidRoot bool
-	var rootOrigin string
-	// A missing or misplaced root is inconsistent storage, not a missing
-	// conversation. Apply origin visibility only after checking the root.
-	if err := h.store.DB().QueryRowContext(r.Context(), `SELECT c.root_message_id, COALESCE(m.origin_kind,''),
+	if err := h.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		var invalidRoot bool
+		var rootOrigin string
+		// A missing or misplaced root is inconsistent storage, not a missing
+		// conversation. Apply origin visibility only after checking the root.
+		if err := tx.QueryRowContext(ctx, `SELECT c.root_message_id, COALESCE(m.origin_kind,''),
 		m.id IS NULL OR m.origin_kind IS NULL OR m.origin_kind NOT IN ('worker','controller')
 		OR (m.origin_kind='worker' AND m.sender_worker_id IS NULL)
 		OR (m.origin_kind='controller' AND (m.sender_worker_id IS NOT NULL OR EXISTS (
 		    SELECT 1 FROM inbox_messages x WHERE x.project_id=c.project_id AND x.conversation_id=c.id AND x.id<>m.id)))
 		FROM inbox_conversations c LEFT JOIN inbox_messages m ON m.project_id=c.project_id AND m.id=c.root_message_id AND m.conversation_id=c.id AND m.reply_to_message_id IS NULL
 		WHERE c.project_id=? AND c.id=?`, scope.ProjectID, id).Scan(&page.RootMessageID, &rootOrigin, &invalidRoot); err != nil {
-		core.WriteError(w, missing(err))
-		return
-	}
-	if invalidRoot {
-		core.WriteError(w, core.Fail("storage_unavailable", "Stored conversation origin is unavailable.", 500))
-		return
-	}
-	if rootOrigin == "controller" && !core.IncludesControllerInbox(r.Context()) {
-		core.WriteError(w, missing(sql.ErrNoRows))
-		return
-	}
-	rows, err := h.store.DB().QueryContext(r.Context(), "SELECT sequence,id,conversation_id,COALESCE(sender_worker_id,''),recipient_worker_id,COALESCE(reply_to_message_id,''),body,created_at,origin_kind FROM inbox_messages WHERE project_id=? AND conversation_id=?"+originSQL(r.Context(), "")+" AND sequence>? ORDER BY sequence ASC LIMIT ?", scope.ProjectID, id, after, limit+1)
-	if err != nil {
-		core.WriteError(w, err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var item message
-		if err := rows.Scan(&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &item.ReplyToMessageID, &item.Body, &item.CreatedAt, &item.OriginKind); err != nil {
-			core.WriteError(w, err)
-			return
+			return missing(err)
 		}
-		item.OriginKind = wireOrigin(item.OriginKind)
-		if !validMessageOrigin(item.OriginKind, item.SenderWorkerID) || item.OriginKind == "controller" && (item.ID != page.RootMessageID || item.ReplyToMessageID != "") {
-			core.WriteError(w, core.Fail("storage_unavailable", "Stored conversation origin is unavailable.", 500))
-			return
+		if invalidRoot {
+			return core.Fail("storage_unavailable", "Stored conversation origin is unavailable.", 500)
 		}
-		page.Items = append(page.Items, item)
-	}
-	if err := rows.Err(); err != nil {
+		if rootOrigin == "controller" && !core.IncludesControllerInbox(ctx) {
+			return missing(sql.ErrNoRows)
+		}
+		rows, err := tx.QueryContext(ctx, "SELECT sequence,id,conversation_id,COALESCE(sender_worker_id,''),recipient_worker_id,COALESCE(reply_to_message_id,''),body,created_at,origin_kind FROM inbox_messages WHERE project_id=? AND conversation_id=?"+originSQL(ctx, "")+" AND sequence>? ORDER BY sequence ASC LIMIT ?", scope.ProjectID, id, after, limit+1)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item message
+			if err := rows.Scan(&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &item.ReplyToMessageID, &item.Body, &item.CreatedAt, &item.OriginKind); err != nil {
+				return err
+			}
+			item.OriginKind = wireOrigin(item.OriginKind)
+			if !validMessageOrigin(item.OriginKind, item.SenderWorkerID) || item.OriginKind == "controller" && (item.ID != page.RootMessageID || item.ReplyToMessageID != "") {
+				return core.Fail("storage_unavailable", "Stored conversation origin is unavailable.", 500)
+			}
+			page.Items = append(page.Items, item)
+		}
+		return rows.Err()
+	}); err != nil {
 		core.WriteError(w, err)
 		return
 	}

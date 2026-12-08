@@ -649,6 +649,9 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	// before inspection, restoration or activation can accept them.
 	if versions["inbox"] == inbox.WorkerCreationSchemaVersion {
 		if err := inbox.ValidateCurrentPhysicalSchema(ctx, db); err != nil {
+			if errors.Is(err, inbox.ErrSnapshotReadUnavailable) {
+				return nil, unavailable()
+			}
 			return nil, schemaInventoryError(ctx)
 		}
 	}

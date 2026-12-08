@@ -66,7 +66,7 @@ func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 func validateHistory(ctx context.Context, tx *sql.Tx, current State) error {
-	rows, err := tx.QueryContext(ctx, `SELECT revision,actor_id,created_at,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_presentation_history WHERE project_id=? ORDER BY revision`, maxStoredStateBytes, current.ProjectID)
+	rows, err := tx.QueryContext(ctx, `SELECT revision,actor_id,created_at,CASE WHEN octet_length(state_json)<=? THEN state_json ELSE NULL END FROM project_presentation_history WHERE project_id=? ORDER BY revision`, maxStoredStateBytes, current.ProjectID)
 	if err != nil {
 		return err
 	}

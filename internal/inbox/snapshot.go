@@ -46,18 +46,38 @@ func inboxDefinition(sql string) string {
 	return sql
 }
 
-// ErrSnapshotReadUnavailable identifies a current snapshot whose content read
-// could not complete because SQLite reported an I/O error. It carries no driver
-// diagnostics or snapshot data.
+// ErrSnapshotReadUnavailable identifies a current snapshot whose schema or
+// content read could not complete because SQLite reported an I/O error. It
+// carries no driver diagnostics or snapshot data.
 var ErrSnapshotReadUnavailable = errors.New("Inbox snapshot read could not complete.")
+
+func isInboxSnapshotReadUnavailable(err error) bool {
+	var coded interface{ Code() int }
+	return errors.Is(err, ErrSnapshotReadUnavailable) ||
+		(errors.As(err, &coded) && coded.Code()&0xff == sqlite3.SQLITE_IOERR)
+}
+
+type inboxSchemaReadUnavailable struct{ error }
+
+func (e inboxSchemaReadUnavailable) Unwrap() []error {
+	return []error{e.error, ErrSnapshotReadUnavailable}
+}
+
+// Retain the physical I/O classification without exposing the driver error or
+// replacing the normalized storage error to which startup callers already map.
+func normalizeInboxSchemaReadError(err error) error {
+	normalized := core.NormalizeStorageError(err)
+	if isInboxSnapshotReadUnavailable(err) {
+		return inboxSchemaReadUnavailable{normalized}
+	}
+	return normalized
+}
 
 // ValidateSnapshot checks retained origin/receipt/conversation authority without
 // migrating old bundles or manufacturing delivery events for imported workers.
 func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	invalid := func(cause error) error {
-		var coded interface{ Code() int }
-		if version == WorkerCreationSchemaVersion &&
-			errors.As(cause, &coded) && coded.Code()&0xff == sqlite3.SQLITE_IOERR {
+		if version == WorkerCreationSchemaVersion && isInboxSnapshotReadUnavailable(cause) {
 			return ErrSnapshotReadUnavailable
 		}
 		return core.Fail("storage_unavailable", "Stored inbox origins or conversation references are unavailable.", 500)

@@ -1055,6 +1055,15 @@ func TestControllerOriginProjectionAcrossMessageEventTransports(t *testing.T) {
 	}
 	assertAcknowledged(page)
 
+	defaultReplay := request(false, false)
+	defer defaultReplay.Body.Close()
+	var defaultPage core.EventPage
+	if err := json.NewDecoder(defaultReplay.Body).Decode(&defaultPage); err != nil {
+		t.Fatal(err)
+	}
+	if len(defaultPage.Items) != 0 {
+		t.Fatalf("default replay included Controller acknowledgement: %+v", defaultPage)
+	}
 }
 
 func TestAssignmentSelectionAcrossMessageEventTransports(t *testing.T) {

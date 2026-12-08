@@ -89,6 +89,25 @@ func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope,
 		if !validRoot || !seen.Valid || !acknowledged.Valid || !revision.Valid || !validReceiptRevision(origin, false, seen.Bool, acknowledged.Bool, revision.Int64) {
 			return "", core.Fail("storage_unavailable", "Stored Controller notification delivery is unavailable.", http.StatusInternalServerError)
 		}
+		// The exact retry keeps the original actor and does not recreate history.
+		// Before reporting success, verify the one committed send for this notice.
+		var total int
+		var valid bool
+		if err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(min(CASE WHEN json_valid(payload_json)
+ AND typeof(revision)='integer' AND revision=1 AND actor_id<>''
+ THEN json_extract(payload_json,'$.origin_kind') IS 'controller'
+  AND json_extract(payload_json,'$.sender_worker_id') IS ''
+  AND json_extract(payload_json,'$.recipient_worker_id') IS ?
+  AND json_extract(payload_json,'$.conversation_id') IS ?
+ ELSE 0 END),0)
+ FROM (SELECT actor_id,revision,payload_json FROM events
+       WHERE project_id=? AND resource_id=? AND event_type='message.sent' LIMIT 2)`,
+			storedRecipient, conversation, scope.ProjectID, id).Scan(&total, &valid); err != nil {
+			return "", err
+		}
+		if total != 1 || !valid {
+			return "", core.Fail("storage_unavailable", "Stored Controller notification delivery is unavailable.", http.StatusInternalServerError)
+		}
 		return id, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {

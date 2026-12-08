@@ -15,7 +15,7 @@ import (
 	"github.com/benhook1013/FireController/internal/presentationmodel"
 )
 
-// CAST(TEXT AS BLOB) measures bytes in SQLite's database encoding. Use a
+// octet_length measures stored bytes in SQLite's database encoding. Use a
 // coarse pre-scan bound for either supported UTF-16 byte order; decodeState
 // still enforces the exact canonical UTF-8 limit after the driver transcodes.
 const maxStoredStateBytes = 2 * maxStateBytes
@@ -52,7 +52,7 @@ func readCurrent(ctx context.Context, tx *sql.Tx, project string) (State, error)
 	}
 	var rev int64
 	var raw sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_presentations WHERE project_id=?`, maxStoredStateBytes, project).Scan(&rev, &raw)
+	err := tx.QueryRowContext(ctx, `SELECT revision,CASE WHEN octet_length(state_json)<=? THEN state_json ELSE NULL END FROM project_presentations WHERE project_id=?`, maxStoredStateBytes, project).Scan(&rev, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Preserve a retained name verbatim, even if it predates the current
 		// name contract. Reads do not repair it; an administrator can replace
@@ -188,7 +188,7 @@ func selectedRevision(v string) (int64, error) {
 func readRevision(ctx context.Context, tx *sql.Tx, project string, n int64) (Revision, error) {
 	var out Revision
 	var raw sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT revision,actor_id,created_at,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_presentation_history WHERE project_id=? AND revision=?`, maxStoredStateBytes, project, n).Scan(&out.Revision, &out.ActorID, &out.CreatedAt, &raw)
+	err := tx.QueryRowContext(ctx, `SELECT revision,actor_id,created_at,CASE WHEN octet_length(state_json)<=? THEN state_json ELSE NULL END FROM project_presentation_history WHERE project_id=? AND revision=?`, maxStoredStateBytes, project, n).Scan(&out.Revision, &out.ActorID, &out.CreatedAt, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Revision{}, notFound()
 	}
