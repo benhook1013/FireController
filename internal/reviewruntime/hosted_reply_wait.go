@@ -74,6 +74,13 @@ func (d *HostedDriver) observeReply(ctx context.Context, check reviewexec.Hosted
 		return reviewexec.HostedReplyObservation{}, err
 	}
 	seen.Replied = providerRepliedAfter(comments, check.Query.ProviderActor, check.Query.Comment.CreatedAt)
+	for _, comment := range comments {
+		if comment.Author.ID == check.Query.ProviderActor.ID && comment.Author.Kind == check.Query.ProviderActor.Kind && comment.CreatedAt.After(check.Query.Comment.CreatedAt) {
+			if retry := reviewprovider.HostedReplyRetryNotBefore(comment.Body, comment.CreatedAt); retry.After(seen.RetryNotBefore) {
+				seen.RetryNotBefore = retry
+			}
+		}
+	}
 	return seen, nil
 }
 

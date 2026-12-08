@@ -236,6 +236,9 @@ type HostedReplyObservation struct {
 	Open bool
 	// Replied reports that CodeRabbit posted after the waiting query.
 	Replied bool
+	// RetryNotBefore is the latest wait a reply stated (cooldown or chat
+	// limit). The replacement request is not filed before it.
+	RetryNotBefore time.Time
 }
 
 // RecordHostedReplyCheck applies one recheck result. The guarded state change
@@ -293,6 +296,18 @@ func (e *Engine) RecordHostedReplyCheck(ctx context.Context, check HostedReplyCh
 			next := nextReplyCheck(checks+1, now, end)
 			result.Checks, result.NextCheckAt = checks+1, next.Format(time.RFC3339Nano)
 			_, err := tx.ExecContext(ctx, `UPDATE review_hosted_reply_waits SET checks=?,next_check_at=?,updated_at=? WHERE operation_id=? AND state='waiting' AND checks=?`, checks+1, result.NextCheckAt, now.Format(time.RFC3339Nano), check.OperationID, checks)
+			return err
+		}
+		// A reply that states a wait ("more reviews in 11 minutes") defers the
+		// replacement until then; filing at once only posted another query.
+		if seen.RetryNotBefore.After(now) {
+			next := seen.RetryNotBefore.UTC().Format(time.RFC3339Nano)
+			end := deadline
+			if seen.RetryNotBefore.After(replyWaitTime(deadline)) {
+				end = seen.RetryNotBefore.Add(time.Minute).UTC().Format(time.RFC3339Nano)
+			}
+			result.Checks, result.NextCheckAt, result.DeadlineAt = checks+1, next, end
+			_, err := tx.ExecContext(ctx, `UPDATE review_hosted_reply_waits SET checks=?,next_check_at=?,deadline_at=?,updated_at=? WHERE operation_id=? AND state='waiting' AND checks=?`, checks+1, next, end, now.Format(time.RFC3339Nano), check.OperationID, checks)
 			return err
 		}
 		// End the wait first so the request guard below does not refuse its

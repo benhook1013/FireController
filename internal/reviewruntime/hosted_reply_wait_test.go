@@ -3,6 +3,7 @@ package reviewruntime
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -178,5 +179,38 @@ func TestHostedReplyWaitHoldsRequestBeforePeriodicAdoption(t *testing.T) {
 	var refusal *core.Error
 	if !errors.As(err, &refusal) || refusal.Code != "hosted_allowance_reply_waiting" || refusal.Details.(map[string]string)["operation_id"] != op.ID {
 		t.Fatal("request before adoption was not held behind the reply wait", err)
+	}
+}
+
+// A late reply that states a cooldown defers the replacement until it ends
+// instead of posting another query at once (FireController #154, 8 Dec 2026).
+func TestHostedReplyWaitHonoursStatedCooldown(t *testing.T) {
+	f := newHostedDriverFixture(t)
+	op := holdReplyPending(t, f)
+	queries := f.provider.queries
+	f.hosted.checkReplyWaits(t.Context())
+	f.provider.reply = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated reply by CodeRabbit -->\n@someone I'll check your CodeRabbit review quota.\n\nYour [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). More reviews will be available in 11 minutes."
+	f.provider.delay = 0
+	makeReplyCheckDue(t, f, op.ID)
+	f.hosted.checkReplyWaits(t.Context())
+	state, checks, replacement, _ := replyWaitRow(t, f, op.ID)
+	if state != "waiting" || replacement != "" || checks != 1 || f.provider.queries != queries {
+		t.Fatal("stated cooldown did not defer the replacement", state, checks, replacement)
+	}
+	var next string
+	if err := f.store.DB().QueryRowContext(t.Context(), `SELECT next_check_at FROM review_hosted_reply_waits WHERE operation_id=?`, op.ID).Scan(&next); err != nil {
+		t.Fatal(err)
+	}
+	if at, _ := time.Parse(time.RFC3339Nano, next); at.Before(time.Now().Add(11 * time.Minute)) {
+		t.Fatal("next check before the stated cooldown", next)
+	}
+	// Once the stated wait has passed, exactly one replacement is filed
+	// (simulated by a reply whose wait is already over).
+	makeReplyCheckDue(t, f, op.ID)
+	reply := &f.provider.comments[len(f.provider.comments)-1]
+	reply.Body = strings.Replace(reply.Body, "More reviews will be available in 11 minutes.", "Reviews are available now.", 1)
+	f.hosted.checkReplyWaits(t.Context())
+	if state, _, replacement, _ := replyWaitRow(t, f, op.ID); state != "replied" || replacement == "" {
+		t.Fatal("replacement not filed after the cooldown", state, replacement)
 	}
 }

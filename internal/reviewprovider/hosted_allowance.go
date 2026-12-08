@@ -310,3 +310,32 @@ func ResolveHostedAllowance(snapshot HostedAllowanceSnapshot, intent HostedTrigg
 	result.ResponseCommentID, result.ResponseCreatedAt, result.RetryNotBefore = response.ID, response.CreatedAt, retry
 	return result, nil
 }
+
+// HostedReplyRetryNotBefore reads the wait a CodeRabbit reply states, either
+// a chat limit or a review-allowance cooldown, and returns when it ends. A
+// reply without a readable wait returns the zero time. It is used only to
+// delay a re-ask after a late reply, never as allowance (FireController #154,
+// 8 Dec 2026: three late "available in N minutes" replies each triggered an
+// immediate new query).
+func HostedReplyRetryNotBefore(body string, createdAt time.Time) time.Time {
+	if chat, _, delay := hostedChatLimit(body, createdAt); chat {
+		if delay == 0 {
+			delay = hostedChatLimitFallback
+		}
+		return createdAt.Add(delay)
+	}
+	reply := hostedAllowanceStatement(strings.TrimPrefix(body, hostedAllowanceGeneratedEnvelope))
+	match := hostedAllowanceCooldown.FindStringSubmatch(reply)
+	if match == nil {
+		return time.Time{}
+	}
+	count, err := strconv.ParseInt(match[1], 10, 64)
+	if err != nil || count < 1 || count > 1439 {
+		return time.Time{}
+	}
+	unit := time.Second
+	if strings.HasPrefix(match[2], "minute") {
+		unit = time.Minute
+	}
+	return createdAt.Add(time.Duration(count+1) * unit)
+}
