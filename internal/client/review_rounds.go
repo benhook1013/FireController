@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -13,6 +14,11 @@ import (
 
 // ReviewRoundControl is the scoped retained allowance and progress for one channel.
 type ReviewRoundControl struct {
+	// State is the one lane verdict agents should read instead of combining
+	// closed, tapered and the counters; StateDetail says it in the web UI's
+	// words. Derived by the client from the fields below, never sent.
+	State            string `json:"state,omitempty"`
+	StateDetail      string `json:"state_detail,omitempty"`
 	ProjectID        string `json:"project_id"`
 	PullNumber       int64  `json:"pull_number"`
 	Channel          string `json:"channel"`
@@ -35,6 +41,34 @@ type ReviewRoundControl struct {
 	OriginSource     string `json:"origin_source,omitempty"`
 	OriginKey        string `json:"origin_key,omitempty"`
 	OriginSHA256     string `json:"origin_sha256,omitempty"`
+}
+
+// Lane states, in the web UI's precedence (webapp/src/review-progress.ts
+// roundProgressStop): a met clean streak or used-up rounds is reported even
+// when a manual close is also recorded.
+const (
+	RoundStateNotConfigured  = "not_configured"
+	RoundStateOpen           = "open"
+	RoundStateCleanStreakMet = "clean_streak_met"
+	RoundStateRoundsUsedUp   = "rounds_used_up"
+	RoundStateClosed         = "closed"
+)
+
+func (r *ReviewRoundControl) derive() {
+	switch {
+	case !r.Configured:
+		r.State, r.StateDetail = RoundStateNotConfigured, "No round limit set for this lane."
+	case r.Tapered:
+		r.State, r.StateDetail = RoundStateCleanStreakMet, fmt.Sprintf("Clean streak met (target %d reviews in a row with no accepted findings). No more reviews; set more rounds or raise the target to continue.", r.Taper)
+	case !r.MaximumUnbounded && r.Used >= r.Maximum:
+		r.State, r.StateDetail = RoundStateRoundsUsedUp, fmt.Sprintf("Rounds used up (your limit): %d of %d used. No more reviews; set more rounds to continue.", r.Used, r.Maximum)
+	case r.Closed:
+		r.State, r.StateDetail = RoundStateClosed, "Closed manually. No more reviews; set rounds to reopen this lane."
+	case r.MaximumUnbounded:
+		r.State, r.StateDetail = RoundStateOpen, fmt.Sprintf("Open: %d used, no maximum.", r.Used)
+	default:
+		r.State, r.StateDetail = RoundStateOpen, fmt.Sprintf("Open: %d of %d used, %d more allowed.", r.Used, r.Maximum, r.Maximum-r.Used)
+	}
 }
 
 type ConfigureReviewRoundControlRequest struct {
@@ -89,9 +123,11 @@ func (c *Client) ReviewRoundControl(ctx context.Context, pull int64, channel str
 	if err := c.requestBounded(ctx, http.MethodGet, c.projectPath("reviews", "rounds", strconv.FormatInt(pull, 10), channel), nil, true, "", nil, http.StatusOK, false, &result, 64<<10, decodeReviewResponse); err != nil {
 		return ReviewRoundControl{}, err
 	}
+	result.State, result.StateDetail = "", ""
 	if !c.validRoundControl(result, pull, channel) {
 		return ReviewRoundControl{}, invalidResponse()
 	}
+	result.derive()
 	return result, nil
 }
 
