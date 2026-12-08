@@ -268,6 +268,9 @@ func (e *Engine) lifecycleLoop(ctx context.Context, readers map[string]TargetRea
 			return nil
 		}
 		if err != nil {
+			// The refusal below is deliberately generic; keep the cause in the
+			// operator log, or a stuck CI observer cannot be diagnosed.
+			slog.Warn("lifecycle sync stopped", "claimed", target != nil, "error", err)
 			return core.Fail("lifecycle_sync_persistence_failed", "Automatic source observation stopped because local state is unavailable.", 503)
 		}
 		if target == nil {
