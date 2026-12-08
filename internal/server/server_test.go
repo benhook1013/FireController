@@ -1460,7 +1460,15 @@ func TestAssignmentRecoveryKeepsFirstSnapshotCursorAndReconcilesNativeJobs(t *te
 	}
 
 	prior := snapshotRequest(t, f, project, recipient)
+	older := core.NewID("msg")
+	imported := inbox.PreparedMessage{
+		SourceKey: "first-page-older", SenderWorkerID: sender, RecipientWorkerID: recipient,
+		Body: "Older imported message", CreatedAt: "2024-02-02T15:05:06Z",
+	}
 	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		if err := inbox.InsertPreparedMessage(ctx, tx, project, older, core.NewID("conv"), "", imported); err != nil {
+			return err
+		}
 		return core.AppendInboxResync(ctx, tx, core.Scope{ProjectID: project, PrincipalID: "service-test"}, recipient, 1)
 	}); err != nil {
 		t.Fatal(err)
@@ -1477,7 +1485,6 @@ func TestAssignmentRecoveryKeepsFirstSnapshotCursorAndReconcilesNativeJobs(t *te
 		t.Fatal("message-only import barrier changed recovery guidance")
 	}
 	existingJob := createJob("assignment-before-recovery", recipient)
-	older := sendMessage(t, f, project, sender, recipient, "Older message", "first-page-older")
 	newer := sendMessage(t, f, project, sender, recipient, "Newest at snapshot", "first-page-newer")
 	first := readPage("assignment_after=" + url.QueryEscape(prior))
 	if len(first.Inbox.Items) != 1 || first.Inbox.Items[0].ID != newer.ID || !first.Inbox.HasMore || first.Inbox.Cursor == "" {
@@ -1486,7 +1493,7 @@ func TestAssignmentRecoveryKeepsFirstSnapshotCursorAndReconcilesNativeJobs(t *te
 
 	between := sendMessage(t, f, project, sender, recipient, "Arrived between pages", "between-pages")
 	continuation := readPage("cursor=" + url.QueryEscape(first.Inbox.Cursor))
-	if len(continuation.Inbox.Items) != 1 || continuation.Inbox.Items[0].ID != older.ID || continuation.EventCursor == first.EventCursor {
+	if len(continuation.Inbox.Items) != 1 || continuation.Inbox.Items[0].ID != older || continuation.EventCursor == first.EventCursor {
 		t.Fatalf("continuation must page older items with a separate replay position: %+v", continuation)
 	}
 	if got := replay(first.EventCursor); len(got) != 2 || got[0].Type != "job.assigned" || got[0].ResourceID != existingJob ||

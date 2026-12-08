@@ -5,9 +5,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -15,9 +19,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/benhook1013/FireController/internal/profile"
 )
 
 type retirementPreview struct {
@@ -88,7 +94,6 @@ func TestWorkerRetirementExplainsControllerNoticeCleanup(t *testing.T) {
 	if got := jobRefusal["error"].(map[string]any)["message"]; got != "Complete or reassign the listed jobs, then refresh the retirement preview." {
 		t.Fatalf("job-only retirement guidance = %q", got)
 	}
-	retirementJSON(t, f, "PATCH", base+"/jobs/"+job, writer, actor, map[string]any{"expected_revision": 1, "status": "completed"}, 200)
 
 	var notice string
 	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
@@ -99,6 +104,37 @@ func TestWorkerRetirementExplainsControllerNoticeCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	note := retirementJSON(t, f, "POST", base+"/notes", writer, actor, map[string]any{"worker_id": target, "job_id": "", "phase": "", "kind": "reminder", "body": "Pending handoff"}, 201)["id"].(string)
+	live := httptest.NewServer(f.handler)
+	defer live.Close()
+	fixtureCredential := filepath.Join(t.TempDir(), "fixture-credential")
+	if err := os.WriteFile(fixtureCredential, []byte(writer), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bound, err := client.New(t.Context(), profile.Binding{Context: profile.Context{Profile: "fixture", ServerURL: live.URL, InstanceID: f.store.InstanceID(), ProjectID: project, WorkerID: actor}, CredentialFile: fixtureCredential})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bound.Close()
+	eventsBefore := count(t, f.store, "events")
+	want := client.WorkerRetirementBlockers{
+		Jobs:     client.WorkerRetirementBlocker{Count: 1, IDs: []string{job}},
+		Notes:    client.WorkerRetirementBlocker{Count: 1, IDs: []string{note}},
+		Messages: client.WorkerRetirementBlocker{Count: 1, IDs: []string{notice}},
+	}
+	_, err = bound.RetireWorker(t.Context(), "typed-retirement-blocked", target)
+	var clientFailure *client.Error
+	if !errors.As(err, &clientFailure) || clientFailure.Code != "worker_retirement_blocked" ||
+		clientFailure.Status != http.StatusConflict || clientFailure.OutcomeUnknown || !reflect.DeepEqual(clientFailure.Details, want) {
+		t.Fatalf("typed retirement did not retain a definite refusal with all blockers: %v", err)
+	}
+	if unchanged, err := bound.WorkerRetirement(t.Context(), target); err != nil || unchanged.Retired || unchanged.CanRetire ||
+		!reflect.DeepEqual(unchanged.Blockers, want) || count(t, f.store, "events") != eventsBefore || count(t, f.store, "worker_retirements") != 0 {
+		t.Fatalf("blocked typed retirement changed state: %+v, %v", unchanged, err)
+	}
+	retirementJSON(t, f, "PATCH", base+"/jobs/"+job, writer, actor, map[string]any{"expected_revision": 1, "status": "completed"}, 200)
+	retirementJSON(t, f, "PATCH", base+"/notes/"+note, writer, actor, map[string]any{"expected_revision": 1, "status": "consumed"}, 200)
+
 	refused := require(t, request(f.handler, "POST", retire, writer, "retire-notice", actor, `{}`), 409)
 	failure := refused["error"].(map[string]any)
 	message := failure["message"].(string)

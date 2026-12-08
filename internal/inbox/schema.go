@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 
@@ -445,7 +446,7 @@ func inboxMessageHighWater(ctx context.Context, q queryer) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if allocators > 1 || allocators != valid || retained < 0 || highest < retained {
+	if allocators > 1 || allocators != valid || retained < 0 || highest < retained || highest == math.MaxInt64 {
 		return 0, workerCreationInvalid()
 	}
 	return highest, nil
@@ -506,7 +507,7 @@ func inboxEventHighWater(ctx context.Context, q queryer) (int64, error) {
 	FROM (SELECT seq FROM sqlite_sequence WHERE name='events' LIMIT 2)`).Scan(&allocators, &highest, &retained); err != nil {
 		return 0, err
 	}
-	if allocators > 1 || highest < 0 || retained < 0 || highest < retained {
+	if allocators > 1 || highest < 0 || retained < 0 || highest < retained || highest == math.MaxInt64 {
 		return 0, inboxCutoverInvalid()
 	}
 	return highest, nil

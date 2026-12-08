@@ -90,7 +90,12 @@ func setupInboxEncoding(t *testing.T, initialize func(context.Context, *core.Sto
 		if err := file.Close(); err != nil {
 			t.Fatal(err)
 		}
-		db, err := sql.Open("sqlite", path)
+		uriPath := filepath.ToSlash(path)
+		if !strings.HasPrefix(uriPath, "/") {
+			uriPath = "/" + uriPath
+		}
+		databaseURI := url.URL{Scheme: "file", Path: uriPath}
+		db, err := sql.Open("sqlite", databaseURI.String())
 		if err != nil {
 			t.Fatal(err)
 		}

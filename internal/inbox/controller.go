@@ -68,7 +68,7 @@ func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope,
 	var revision sql.NullInt64
 	var validRoot bool
 	err := tx.QueryRowContext(ctx, `SELECT CASE WHEN typeof(m.body)='text' AND octet_length(m.body)<=?*octet_length('a') THEN m.body END,
-	 CASE WHEN typeof(m.created_at)='text' THEN m.created_at END,
+	 CASE WHEN typeof(m.created_at)='text' AND octet_length(m.created_at)<=128 THEN m.created_at END,
 	 m.conversation_id,m.recipient_worker_id,m.origin_kind,m.sender_worker_id,m.reply_to_message_id,`+controllerRootValidSQL+`,
 	 CASE WHEN typeof(s.seen)='integer' AND s.seen IN (0,1) THEN s.seen END,
 	 CASE WHEN typeof(s.acknowledged)='integer' AND s.acknowledged IN (0,1) THEN s.acknowledged END,

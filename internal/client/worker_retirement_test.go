@@ -211,9 +211,13 @@ func TestWorkerRetirementMessageBlockerOffersAckHandoff(t *testing.T) {
 	_, err := c.RetireWorker(t.Context(), "blocked-retirement", preview.WorkerID)
 	checkError(t, err, "worker_retirement_blocked")
 	failure := err.(*client.Error)
-	if !reflect.DeepEqual(failure.Details, preview.Blockers) ||
-		!strings.Contains(failure.Action, "ask the recipient or a project manager to ACK, then refresh preview") {
-		t.Fatal("retirement blocker lost its ACK handoff", failure)
+	if !reflect.DeepEqual(failure.Details, preview.Blockers) {
+		t.Fatal("retirement blocker lost its typed details", failure)
+	}
+	for _, guidance := range []string{"inbox_ack (message_id, idempotency_key)", "inbox ack <message-id> --key <key>", "bound recipient", "only a project manager acting as their own worker", "worker_id or --worker", "ask the recipient or a project manager", "Refresh each batch"} {
+		if !strings.Contains(failure.Action, guidance) {
+			t.Fatalf("retirement blocker lost ACK handoff %q: %s", guidance, failure.Action)
+		}
 	}
 }
 

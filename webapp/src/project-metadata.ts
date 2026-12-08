@@ -1,3 +1,4 @@
+import { isCancelledError } from '@tanstack/react-query';
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import type { Page, Presentation, ProjectMetadataPage, Worker } from './types';
 import { refreshEventQueries } from './queries';
@@ -15,14 +16,31 @@ export function workerOrderKey(presentation: Presentation | undefined): string {
 
 type WorkerPageRefresh = { orderKey: string; firstPage(signal: AbortSignal): Promise<Page<Worker>> };
 
+type MetadataView = { key: QueryKey; signal: AbortSignal; workers: WorkerPageRefresh };
+
+// An inbox selection can cancel the old query scope without cancelling project
+// metadata. Require the same batch to reach the new scope before advancing.
+export async function refreshMetadataView(client: QueryClient, current: () => MetadataView, page: ProjectMetadataPage | undefined, signal: AbortSignal): Promise<void> {
+  while (!signal.aborted) {
+    const view = current();
+    try {
+      await refreshProjectMetadata(client, view.key, page, signal, view.workers);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (!isCancelledError(error) || !view.signal.aborted || current().signal === view.signal) throw error;
+    }
+    if (!view.signal.aborted || current().signal === view.signal) return;
+  }
+}
+
 export async function refreshProjectMetadata(client: QueryClient, key: QueryKey, page: ProjectMetadataPage | undefined, signal: AbortSignal, workers?: WorkerPageRefresh): Promise<void> {
   if (signal.aborted) return;
   const workerPrefix = [...key, 'workers'];
-  const oldWorkerPages = workers && {
+  const otherWorkerPages = workers && {
     queryKey: workerPrefix,
     predicate: (query: { queryKey: QueryKey }) => query.queryKey[workerPrefix.length] !== workers.orderKey,
-    type: 'active' as const,
   };
+  const oldWorkerPages = otherWorkerPages && { ...otherWorkerPages, type: 'active' as const };
   const replaceWorkers = oldWorkerPages && client.getQueryCache().findAll(oldWorkerPages).length > 0;
   // Old-order cursors cannot be read with the new server order. Prepare the
   // first page for the keyed pager remount before consuming the watermark.
@@ -30,6 +48,13 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
 
   const all = page === undefined;
   const items = page?.items ?? [];
+  if (otherWorkerPages && (all || items.some(({ event_type: type }) => type === 'workers.created' || type === 'workers.retired'))) {
+    // An inactive order can become active again without a remount on Next.
+    // Stale its cached pages, but never request superseded order cursors.
+    await client.cancelQueries(otherWorkerPages);
+    if (signal.aborted) return;
+    await client.invalidateQueries({ ...otherWorkerPages, refetchType: 'none' });
+  }
   const prefixes = new Map<string, QueryKey>();
   const add = (...parts: string[]) => {
     if (parts[0] === 'workers' && workers) parts = ['workers', workers.orderKey];

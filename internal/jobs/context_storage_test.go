@@ -213,11 +213,27 @@ func TestAssignmentAttentionFitsRetainedOwnerEnvelope(t *testing.T) {
 	if replay := request("PATCH", path+"/jobs/"+original.ID, dispatcher, "bound-worker-handoff", edit, 200); replay != first || first.Revision != original.Revision+1 {
 		t.Fatalf("handoff retry changed the durable receipt: %v, %v", first, replay)
 	}
+	authenticatedPrincipal := func(worker string) string {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, path+"/jobs/"+first.ID, nil)
+		r.SetPathValue("project_id", project)
+		r.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+		if worker != "" {
+			r.Header.Set("X-FC-Worker", worker)
+		}
+		scope, err := store.Scope(r, "write")
+		if err != nil || scope.PrincipalID == "" || scope.WorkerID != worker {
+			t.Fatalf("fixture did not resolve the expected authenticated scope: %v", err)
+		}
+		return scope.PrincipalID
+	}
+	creationPrincipal := authenticatedPrincipal("")
+	handoffPrincipal := authenticatedPrincipal(dispatcher)
 	var prior, next, priorActor, nextActor string
 	if err := db.QueryRowContext(ctx, `SELECT json_extract(p.state_json,'$.worker_id'),json_extract(n.state_json,'$.worker_id'),p.actor_id,n.actor_id
 		FROM job_history p JOIN job_history n USING(project_id,job_id)
 		WHERE p.project_id=? AND p.job_id=? AND p.revision=? AND n.revision=?`, project, first.ID, original.Revision, first.Revision).
-		Scan(&prior, &next, &priorActor, &nextActor); err != nil || prior != owner || next != receiver || priorActor == "" || nextActor == "" {
+		Scan(&prior, &next, &priorActor, &nextActor); err != nil || prior != owner || next != receiver || priorActor != creationPrincipal || nextActor != handoffPrincipal {
 		t.Fatalf("handoff lost exact retained owner or actors: %v", err)
 	}
 	for kind, id := range map[string]string{"job.unassigned": owner, "job.assigned": receiver} {

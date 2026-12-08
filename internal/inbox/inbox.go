@@ -692,12 +692,12 @@ func (h *handler) readMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var value message
-	var body sql.NullString
+	var body, createdAt sql.NullString
 	var controllerRootValid bool
 	err = h.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, `SELECT m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,COALESCE(m.reply_to_message_id,''),CASE WHEN typeof(m.body)='text' AND octet_length(m.body)<=?*octet_length('a') THEN m.body END,m.created_at,m.origin_kind,
+		err := tx.QueryRowContext(ctx, `SELECT m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,COALESCE(m.reply_to_message_id,''),CASE WHEN typeof(m.body)='text' AND octet_length(m.body)<=?*octet_length('a') THEN m.body END,CASE WHEN typeof(m.created_at)='text' AND length(CAST(m.created_at AS BLOB))<=128 THEN m.created_at END,m.origin_kind,
 			`+controllerRootValidSQL+`
-			FROM inbox_messages m WHERE m.project_id=? AND m.id=?`+originSQL(ctx, "m."), MaxBodyBytes, scope.ProjectID, r.PathValue("message_id")).Scan(&value.ID, &value.ConversationID, &value.SenderWorkerID, &value.RecipientWorkerID, &value.ReplyToMessageID, &body, &value.CreatedAt, &value.OriginKind, &controllerRootValid)
+			FROM inbox_messages m WHERE m.project_id=? AND m.id=?`+originSQL(ctx, "m."), MaxBodyBytes, scope.ProjectID, r.PathValue("message_id")).Scan(&value.ID, &value.ConversationID, &value.SenderWorkerID, &value.RecipientWorkerID, &value.ReplyToMessageID, &body, &createdAt, &value.OriginKind, &controllerRootValid)
 		if err != nil {
 			return selectedMessageReadError(err)
 		}
@@ -724,11 +724,11 @@ func (h *handler) readMessage(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, core.Fail("storage_unavailable", "Stored message body is unavailable.", http.StatusInternalServerError))
 		return
 	}
-	if _, valid := preparedMessageTime(value.CreatedAt); !valid {
+	if _, valid := preparedMessageTime(createdAt.String); !createdAt.Valid || !valid {
 		core.WriteError(w, core.Fail("storage_unavailable", "Stored message timestamp is unavailable.", http.StatusInternalServerError))
 		return
 	}
-	value.Body = body.String
+	value.Body, value.CreatedAt = body.String, createdAt.String
 	core.WriteJSON(w, http.StatusOK, value)
 }
 

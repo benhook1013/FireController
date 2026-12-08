@@ -14,7 +14,7 @@ import { refreshEventQueries } from './queries';
 import { clearBrowserSession, loadBrowserSession, saveBrowserSession, terminalBrowserSession, type BrowserSessionBinding } from './browser-session';
 import { applyPresentationRoot } from './presentation';
 import { PresentationContext, usePresentation, useProjectHeading } from './presentation-context';
-import { isCurrentProjectView, refreshProjectMetadata, workerOrderKey } from './project-metadata';
+import { isCurrentProjectView, refreshMetadataView, workerOrderKey } from './project-metadata';
 import { startMetadataAttempt } from './metadata-recovery';
 import type { Presentation } from './types';
 import flameEmber from './flame-ember.svg?no-inline';
@@ -173,16 +173,20 @@ function PrivateApp() {
     if (!session || !projectLifetime || routeProject !== session.project.id) return;
     const api = session.api;
     const valid = () => isCurrentProjectView(session.project.id, route.current.pathname, projectLifetime, current.current?.projectController);
-    const queryKey = () => { const live = current.current!; return ['fc', live.nonce, live.instanceId, live.project.id, live.worker?.id ?? '']; };
     const attempt = startMetadataAttempt(api, session.presentationSnapshot, {
       lifetime: projectLifetime.signal, current: valid, retry: metadataAttempt > 0,
-      refresh: (page, signal, presentation) => {
-        const live = current.current!;
-        return refreshProjectMetadata(queryClient, queryKey(), page, signal, {
-          orderKey: workerOrderKey(presentation),
-          firstPage: querySignal => live.api.workers({ limit: pageSize }, signalFor(live, querySignal)),
-        });
-      },
+      refresh: (page, signal, presentation) =>
+        refreshMetadataView(queryClient, () => {
+          const live = current.current!;
+          return {
+            key: ['fc', live.nonce, live.instanceId, live.project.id, live.worker?.id ?? ''],
+            signal: live.controller.signal,
+            workers: {
+              orderKey: workerOrderKey(presentation),
+              firstPage: querySignal => live.api.workers({ limit: pageSize }, signalFor(live, querySignal)),
+            },
+          };
+        }, page, signal),
       appearance: setAppearance, status: setMetadataStatus,
       failure: error => { if (terminal(error)) clear(errorText(error)); },
     });

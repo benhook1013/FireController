@@ -2,7 +2,7 @@ import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Api } from './api';
 import { startMetadataAttempt } from './metadata-recovery';
-import { refreshProjectMetadata, workerOrderKey } from './project-metadata';
+import { refreshMetadataView, refreshProjectMetadata, workerOrderKey } from './project-metadata';
 import type { EventWatchCallbacks } from './events';
 import type { LiveStatus, Page, PresentationSnapshot, ProjectMetadataPage, Worker } from './types';
 
@@ -112,6 +112,75 @@ describe('project metadata recovery owner', () => {
       expect(status).toHaveBeenLastCalledWith('live');
       expect(failure).not.toHaveBeenCalled();
     } finally { attempt.cancel(); unsubscribe(); client.clear(); }
+  });
+
+  it('refreshes an inactive order only when its worker page is visited again', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const key = ['fc', 'worker_scope', 'instance_one', project.id, 'worker_one'];
+    const orderA = '["worker_one","worker_two"]', orderB = '["worker_two","worker_one"]';
+    const pageA = [...key, 'workers', orderA, 'page_two'];
+    const oldPage: Page<Worker> = { items: [{ id: 'worker_one', project_id: project.id, name: 'Worker One' }], has_more: false };
+    const freshPage: Page<Worker> = { items: [], has_more: false };
+    const readA = vi.fn(async () => freshPage);
+    client.setQueryData(pageA, oldPage);
+    await refreshProjectMetadata(client, key, {
+      items: [{ event_type: 'workers.retired', resource_id: 'worker_one', revision: 2, event_cursor: 'next' }],
+      event_cursor: 'next', has_more: false,
+    }, new AbortController().signal, { orderKey: orderB, firstPage: vi.fn() });
+    expect(client.getQueryState(pageA)?.isInvalidated).toBe(true);
+    expect(readA).not.toHaveBeenCalled();
+    expect(await client.fetchQuery({ queryKey: pageA, queryFn: readA, staleTime: Infinity })).toEqual(freshPage);
+    expect(readA).toHaveBeenCalledOnce();
+    client.clear();
+  });
+
+  it('keeps metadata live when worker selection cancels the replacement order read', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const key = ['fc', 'worker_scope', 'instance_one', project.id, 'worker_one'];
+    const nextKey = ['fc', 'next_worker_scope', 'instance_one', project.id, 'worker_two'];
+    const old = { ...initial, presentation: { ...initial.presentation, worker_order: ['worker_one', 'worker_two'] } };
+    const next = { ...fresh, presentation: { ...fresh.presentation, worker_order: ['worker_two', 'worker_one'] } };
+    const oldOrder = workerOrderKey(old.presentation), newOrder = workerOrderKey(next.presentation);
+    const oldPage = [...key, 'workers', oldOrder, ''];
+    const newScopeOldPage = [...nextKey, 'workers', oldOrder, ''];
+    const page: Page<Worker> = { items: [{ id: 'worker_two', project_id: project.id, name: 'Worker Two' }], has_more: false };
+    const oldRead = vi.fn(() => new Promise<Page<Worker>>(() => {}));
+    const newRead = vi.fn(async () => page);
+    const scope = new AbortController();
+    let view = { key, signal: scope.signal, workers: { orderKey: newOrder, firstPage: oldRead } };
+    client.setQueryData(oldPage, page);
+    const unsubscribe = new QueryObserver(client, { queryKey: oldPage, queryFn: newRead }).subscribe(() => {});
+    const appearance = vi.fn(), status = vi.fn(), failure = vi.fn(), watermark = vi.fn();
+    const source = {
+      presentation: async () => next,
+      watchProjectMetadata: async (snapshot: PresentationSnapshot, callbacks: EventWatchCallbacks<PresentationSnapshot, ProjectMetadataPage>) => {
+        await callbacks.snapshot(snapshot);
+        watermark(snapshot.event_cursor);
+        callbacks.status('live');
+      },
+    };
+    const attempt = startMetadataAttempt(source, old, {
+      lifetime: new AbortController().signal, current: () => true, retry: true, appearance, status, failure,
+      refresh: (events, signal) => refreshMetadataView(client, () => view, events, signal),
+    });
+    let unsubscribeNew = () => {};
+    try {
+      await vi.waitFor(() => expect(oldRead).toHaveBeenCalledOnce());
+      expect(watermark).not.toHaveBeenCalled();
+      scope.abort();
+      void client.cancelQueries({ queryKey: key });
+      client.removeQueries({ queryKey: key });
+      client.setQueryData(newScopeOldPage, page);
+      unsubscribeNew = new QueryObserver(client, { queryKey: newScopeOldPage, queryFn: newRead }).subscribe(() => {});
+      view = { key: nextKey, signal: new AbortController().signal, workers: { orderKey: newOrder, firstPage: newRead } };
+      await attempt.done;
+      expect(newRead).toHaveBeenCalledOnce();
+      expect(client.getQueryData([...nextKey, 'workers', newOrder, ''])).toEqual(page);
+      expect(appearance).toHaveBeenCalledWith(next.presentation);
+      expect(watermark).toHaveBeenCalledWith(next.event_cursor);
+      expect(status).toHaveBeenLastCalledWith('live');
+      expect(failure).not.toHaveBeenCalled();
+    } finally { attempt.cancel(); unsubscribe(); unsubscribeNew(); client.clear(); }
   });
 
   it('keeps a failed fresh read closed and retryable without opening a stale watermark', async () => {
