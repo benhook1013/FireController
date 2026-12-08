@@ -23,6 +23,7 @@ func (e *Engine) Register(mux apiroutes.Registrar) {
 	e.registerCIWatchHTTP(mux)
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/reviews/actions-liveness/observe", e.actionsDiagnosticHTTP)
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/reviews/actions-run/observe", e.actionsRunDiagnosticHTTP)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/reviews/actions-job-log/observe", e.actionsJobLogHTTP)
 	e.registerSchedulingHTTP(mux)
 	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/reviews/external-hosted/{pull_number}/settlement", e.settleExternalHostedHTTP)
 	apiroutes.Private(mux).HandleFunc("DELETE /api/v1/operator/deployment-drain", e.deploymentDrainHTTP("cancel"))

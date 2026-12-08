@@ -61,6 +61,9 @@ func invalidArguments() *Diagnostic {
 }
 
 func parseArguments(name string, data json.RawMessage) (arguments, error) {
+	if name == "actions_job_log_read" {
+		return actionsJobLogArguments(data)
+	}
 	if name == "actions_run_read" {
 		return actionsRunDiagnosticArguments(data)
 	}

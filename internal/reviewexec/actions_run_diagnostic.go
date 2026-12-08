@@ -59,7 +59,7 @@ func (e *Engine) ObserveActionsRunDiagnostic(ctx context.Context, scope core.Sco
 	if ctx == nil || e == nil || e.store == nil || runID <= 0 || attempt <= 0 || limit < 1 || limit > 20 {
 		return ActionsRunDiagnostic{}, invalid()
 	}
-	answer, err := e.observeActionsRead(ctx, scope, 0, limit, runID, attempt)
+	answer, err := e.observeActionsRead(ctx, scope, &actionsDiagnosticRequest{limit: limit, runID: runID, attempt: attempt})
 	return answer.run, err
 }
 func actionsRunTime(value time.Time) string {

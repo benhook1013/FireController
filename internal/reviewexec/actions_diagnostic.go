@@ -55,11 +55,13 @@ type actionsDiagnosticRequest struct {
 	binding        actionsDiagnosticBinding
 	age, limit     int
 	runID, attempt int64
+	jobID, offset  int64
 	result         chan actionsDiagnosticAnswer
 }
 type actionsDiagnosticAnswer struct {
 	facts ActionsDiagnostic
 	run   ActionsRunDiagnostic
+	log   ActionsJobLog
 	err   error
 }
 type actionsDiagnosticReader interface {
@@ -109,13 +111,13 @@ func (e *Engine) ObserveActionsDiagnostic(ctx context.Context, scope core.Scope,
 	if ctx == nil || e == nil || e.store == nil || age < 1 || age > 720 || limit < 1 || limit > 20 {
 		return ActionsDiagnostic{}, invalid()
 	}
-	answer, err := e.observeActionsRead(ctx, scope, age, limit, 0, 0)
+	answer, err := e.observeActionsRead(ctx, scope, &actionsDiagnosticRequest{age: age, limit: limit})
 	return answer.facts, err
 }
 
 // Both explicit diagnostic modes share the same permit, workers, cancellation
 // lifetime, project exclusion and final authorization/configuration recheck.
-func (e *Engine) observeActionsRead(ctx context.Context, scope core.Scope, age, limit int, runID, attempt int64) (actionsDiagnosticAnswer, error) {
+func (e *Engine) observeActionsRead(ctx context.Context, scope core.Scope, request *actionsDiagnosticRequest) (actionsDiagnosticAnswer, error) {
 	started := time.Now().UTC()
 	ctx, cancel := context.WithTimeout(ctx, actionsDiagnosticBudget)
 	defer cancel()
@@ -123,7 +125,7 @@ func (e *Engine) observeActionsRead(ctx context.Context, scope core.Scope, age, 
 	if err != nil {
 		return actionsDiagnosticAnswer{}, err
 	}
-	request := &actionsDiagnosticRequest{started: started, ctx: ctx, scope: scope, binding: binding, age: age, limit: limit, runID: runID, attempt: attempt, result: make(chan actionsDiagnosticAnswer, 1)}
+	request.started, request.ctx, request.scope, request.binding, request.result = started, ctx, scope, binding, make(chan actionsDiagnosticAnswer, 1)
 	e.actionsDiagnosticMu.Lock()
 	if !e.actionsDiagnosticActive {
 		e.actionsDiagnosticMu.Unlock()
@@ -217,6 +219,22 @@ func (e *Engine) collectActionsDiagnostic(worker context.Context, readers map[st
 		return
 	}
 	if binding != request.binding || ctx.Err() != nil {
+		return
+	}
+	if request.jobID != 0 {
+		reader, ok := readers[binding.capability].(actionsJobLogReader)
+		if !ok {
+			return
+		}
+		facts, readErr := reader.ReadActionsJobLog(reviewprovider.WithGitHubCaller(ctx, "source_refresh"), binding.repository, binding.repositoryID, request.jobID, request.offset)
+		if readErr != nil {
+			answer.err = actionsDiagnosticProviderFailure(readErr)
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		answer.log, answer.err = projectActionsJobLog(request, facts)
 		return
 	}
 	if request.runID != 0 {

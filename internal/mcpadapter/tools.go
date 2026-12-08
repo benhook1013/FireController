@@ -67,6 +67,7 @@ func noteWaitCap(response *mcp.CallToolResult, requested int) *mcp.CallToolResul
 type arguments struct {
 	actionsDiagnostic          client.ActionsDiagnosticOptions
 	actionsRunDiagnostic       client.ActionsRunDiagnosticOptions
+	actionsJobLog              client.ActionsJobLogOptions
 	following                  client.ConfigureReviewFollowingRequest
 	includeRetired             bool
 	ownerManagement            *ownerManagementInvocation
@@ -174,7 +175,7 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 	definitions = append(definitions, messageWaitDefinition())
 	definitions = append(definitions, ciWatchDefinition())
 	definitions = append(definitions, reviewActivityDefinition())
-	definitions = append(definitions, actionsDiagnosticDefinition(), actionsRunDiagnosticDefinition())
+	definitions = append(definitions, actionsDiagnosticDefinition(), actionsRunDiagnosticDefinition(), actionsJobLogDefinition())
 	definitions = append(definitions, reviewSchedulingDefinitions()...)
 	definitions = append(definitions, operationListDefinition(), reviewWatchDefinition())
 	definitions = append(definitions, jobStatusDefinitions()...)
@@ -207,7 +208,7 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 	for _, tool := range definitions {
 		known[tool.name] = true
 		write := healthWrite(tool.name) || reviewSchedulingWrite(tool.name) || projectMapWrite(tool.name) || trackingWrite(tool.name) || noteWrite(tool.name) || tool.name == "worker_pause_replace" || tool.name == "worker_wake_location_claim" || tool.name == "worker_role_replace" || tool.name == "project_role_set" || checkpointWrite(tool.name) || mutationTool(tool.name) || tool.name == "review_request" || tool.name == "review_source_refresh"
-		openWorld := tool.name == "health_test_push" || tool.name == "review_pull_scheduling_update" || tool.name == "review_scheduling_configure" || existingManagementExternal(tool.name) || checkpointWrite(tool.name) || tool.name == "review_start" || tool.name == "review_request" || tool.name == "review_source_refresh" || tool.name == "actions_liveness_read" || tool.name == "actions_run_read" || tool.name == "wait_for_ci"
+		openWorld := tool.name == "health_test_push" || tool.name == "review_pull_scheduling_update" || tool.name == "review_scheduling_configure" || existingManagementExternal(tool.name) || checkpointWrite(tool.name) || tool.name == "review_start" || tool.name == "review_request" || tool.name == "review_source_refresh" || tool.name == "actions_liveness_read" || tool.name == "actions_run_read" || tool.name == "actions_job_log_read" || tool.name == "wait_for_ci"
 		destructive := tool.name == "health_settings_replace" || trackingWrite(tool.name) || reviewSchedulingWrite(tool.name) || existingManagementDestructive(tool.name) || ownerManagementDestructive(tool.name) || tool.name == "review_queue_move" || tool.name == "review_queue_remove" || tool.name == "review_subagent_update" || tool.name == "review_rounds_configure" || tool.name == "worker_pause_replace" || tool.name == "job_primary_replace" || tool.name == "map_entry_replace" || tool.name == "map_entry_update" || tool.name == "job_workstream_replace" || tool.name == "note_update" || tool.name == "job_update" || tool.name == "job_summary_set" || tool.name == "job_checklist_replace" || tool.name == "job_checklist_item_update" || reviewBatchTool(tool.name) || tool.name == externalHostedSettlementTool || tool.name == "review_finding_decide" || tool.name == "review_finding_fix" || tool.name == "review_finding_operational_fix" || tool.name == "review_finding_route" || tool.name == "review_route_decide" || tool.name == "review_route_fix"
 		destructive = destructive || tool.name == "review_queue_reorder" || tool.name == "review_finding_correct_fix"
 		handler := func(ctx context.Context, request *mcp.CallToolRequest) (response *mcp.CallToolResult, protocolErr error) {
@@ -419,6 +420,8 @@ func connectorToolServer(stdioBinding profile.Binding, remote *remoteMCP, multiP
 					value = client.AgentReviewCI(assessment)
 				case "actions_run_read":
 					value, err = service.ActionsRun(ctx, args.actionsRunDiagnostic)
+				case "actions_job_log_read":
+					value, err = service.ActionsJobLog(ctx, args.actionsJobLog)
 				case "actions_liveness_read":
 					value, err = service.ActionsLiveness(ctx, args.actionsDiagnostic)
 				case "review_activity_read":
@@ -642,7 +645,7 @@ func resultFailure(err error) *mcp.CallToolResult {
 func toolCallBudget(name string, args arguments) time.Duration {
 	timeout := 5 * time.Second
 	switch name {
-	case "actions_liveness_read", "actions_run_read":
+	case "actions_liveness_read", "actions_run_read", "actions_job_log_read":
 		timeout = client.ActionsDiagnosticBudget
 	case "wait_for_messages":
 		timeout = client.MessageWaitBudget(args.messageWaitSeconds)
