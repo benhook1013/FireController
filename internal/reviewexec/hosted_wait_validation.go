@@ -81,6 +81,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 	foundSource := false
 	foundGate := false
 	foundUnusedRetry := false
+	allowanceRetries := 0
 	foundIntent := false
 	for _, id := range ids {
 		a, err := readAttempt(ctx, tx, o.ProjectID, id)
@@ -137,7 +138,13 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 				foundGate = true
 				continue
 			}
-			if retryableUnusedCLIPreparationReason(original.Reason) || original.Reason == "supervisor_stopping" {
+			if cliAllowanceCheckHold(original.Reason) {
+				// A failed quota check retries on cliAllowanceRetrySchedule.
+				allowanceRetries++
+				if allowanceRetries > len(cliAllowanceRetrySchedule) {
+					return waitUnavailable()
+				}
+			} else if retryableUnusedCLIPreparationReason(original.Reason) || original.Reason == "supervisor_stopping" {
 				if foundUnusedRetry {
 					return waitUnavailable()
 				}
@@ -216,7 +223,7 @@ func validateOperationWaitHistory(ctx context.Context, tx *sql.Tx, o Operation) 
 			return waitUnavailable()
 		}
 	}
-	if !foundCurrent || o.Reason == sourceGateReason && !foundGate || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundBusy && !foundDraft && !foundGate && !foundSource && !foundUnusedRetry && !foundIntent {
+	if !foundCurrent || o.Reason == sourceGateReason && !foundGate || o.Reason == CLICapacityBusyReason && !foundBusy || o.Wait == nil && !foundBusy && !foundDraft && !foundGate && !foundSource && !foundUnusedRetry && allowanceRetries == 0 && !foundIntent {
 		return waitUnavailable()
 	}
 	if hasBaseline && (baselineDeadline.IsZero() || !baselineDeadline.Equal(firstDeadline) || lastDeadline.UTC().Format(time.RFC3339Nano) != o.Wait.RetryNotBefore) {

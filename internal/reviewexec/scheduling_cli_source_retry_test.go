@@ -107,6 +107,11 @@ func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) 
 				if second := cliWaitRead(t, f, front.ID); second.State != "queued" {
 					t.Fatal("failed quota check did not retry a second time", second)
 				}
+				if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+					return ValidateOperationWaitsSnapshot(ctx, tx)
+				}); err != nil {
+					t.Fatal("repeated quota retries failed backup validation", err)
+				}
 				return
 			}
 			heldAgain := holdAutomaticCLISource(t, f, retried, transientCLISourceHold)
