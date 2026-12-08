@@ -506,10 +506,10 @@ func TestCatalogCLIAllowanceTimeoutDefaultAndBounds(t *testing.T) {
 		}
 		c := got.Capabilities[0]
 		want := seconds
-		if seconds == 15 {
+		if seconds == 60 {
 			want = 0
 		}
-		if c.CLIAllowanceTimeoutSeconds != want || (c.Fingerprint == old.Fingerprint) != (seconds == 15) {
+		if c.CLIAllowanceTimeoutSeconds != want || (c.Fingerprint == old.Fingerprint) != (seconds == 60) {
 			t.Fatal("timeout did not bind to effective capability", seconds, c.CLIAllowanceTimeoutSeconds)
 		}
 	}

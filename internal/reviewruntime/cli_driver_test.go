@@ -133,7 +133,8 @@ printf '%s\n' '{"type":"complete","status":"review_completed","outcome":"complet
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.runner, err = reviewprocess.New(f.manager, executable, f.capability.AuthenticationEnvironment)
+	// The real 60 s default would slow every allowance-timeout case.
+	f.runner, err = reviewprocess.New(f.manager, executable, f.capability.AuthenticationEnvironment, reviewprocess.WithUsageTimeout(15*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

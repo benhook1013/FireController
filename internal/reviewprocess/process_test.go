@@ -815,13 +815,16 @@ func TestUsageFailureStagesPreserveSafeErrorsAndRevokePermit(t *testing.T) {
 				ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
 			}
 			defer cancel()
+			if tc.name == "timeout" {
+				r.usageTimeout = 2 * time.Second // The default is 60 s; keep the test fast.
+			}
 			started := time.Now()
 			usage, err := r.Usage(ctx, f.workspace, "owner/repo", "owner")
 			var failure *Error
 			if !errors.As(err, &failure) || failure.Code != "usage_unavailable" || failure.FailureStage != tc.stage || failure.OutcomeUnknown || usage != (Usage{}) || err.Error() != "Included review allowance could not be verified." {
 				t.Fatalf("unsafe or missing usage stage: code=%v stage=%v", errorCode(err, "usage_unavailable"), failure)
 			}
-			if tc.name == "timeout" && (time.Since(started) < usageTimeout || time.Since(started) > usageTimeout+5*time.Second) {
+			if tc.name == "timeout" && (time.Since(started) < r.usageTimeout || time.Since(started) > r.usageTimeout+5*time.Second) {
 				t.Fatal("internal usage deadline changed")
 			}
 			if _, err := r.Review(t.Context(), f.workspace); !errorCode(err, "permit_required") {
@@ -923,14 +926,14 @@ func TestUsageTimeoutOverrideIsBoundedAndHonorsCancellation(t *testing.T) {
 
 func TestUsageTimeoutOverrideAllowsSlowSuccessfulCheck(t *testing.T) {
 	f := newProcessFixture(t)
-	exe := f.executable(t, fmt.Sprintf("sleep 16\nprintf '%%s' %q", usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)))
-	r, err := New(f.manager, exe, nil, WithUsageTimeout(30*time.Second))
+	exe := f.executable(t, fmt.Sprintf("sleep 3\nprintf '%%s' %q", usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)))
+	r, err := New(f.manager, exe, nil, WithUsageTimeout(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
 	started := time.Now()
 	u, err := r.Usage(t.Context(), f.workspace, "owner/repo", "owner")
-	if err != nil || u.Remaining != 1 || time.Since(started) <= usageTimeout {
+	if err != nil || u.Remaining != 1 || time.Since(started) < 3*time.Second {
 		t.Fatal("valid check beyond default was lost", u, err)
 	}
 }

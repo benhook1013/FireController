@@ -306,7 +306,7 @@ func loadCapability(input capabilityFile, catalogDirectory string) (OperatorCapa
 		if !seen["cli"] || *input.CLIAllowanceTimeoutSeconds < 1 || *input.CLIAllowanceTimeoutSeconds > 60 {
 			return empty, configurationError()
 		}
-		if *input.CLIAllowanceTimeoutSeconds != 15 {
+		if *input.CLIAllowanceTimeoutSeconds != 60 {
 			timeoutSeconds = *input.CLIAllowanceTimeoutSeconds
 		}
 	}

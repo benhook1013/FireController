@@ -20,7 +20,10 @@ import (
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
-const usageTimeout = 15 * time.Second
+// CodeRabbit's usage endpoint took 16-45 s on 8 Dec 2026 (the local CLI
+// starts in 0.3 s), so a 15 s deadline held CLI lanes as allowance_timeout.
+// 60 s is the largest deadline an operator may configure.
+const usageTimeout = 60 * time.Second
 const reviewTimeout = 20 * time.Minute
 const permitLifetime = 60 * time.Second
 const maxUsageOutput = 64 << 10
