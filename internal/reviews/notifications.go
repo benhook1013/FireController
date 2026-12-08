@@ -155,7 +155,7 @@ func publishOwnerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, numbe
 	if err != nil || worker == "" {
 		return err
 	}
-	_, err = inbox.PublishControllerMessage(ctx, tx, scope, fmt.Sprintf(key, repository), worker, body)
+	_, err = inbox.PublishControllerMessageOnce(ctx, tx, scope, fmt.Sprintf(key, repository), worker, body)
 	return err
 }
 

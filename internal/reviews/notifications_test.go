@@ -493,6 +493,10 @@ func TestCINoticeMergeStateAndMergeableOncePerHead(t *testing.T) {
 	if body := last(); !strings.Contains(body, "GitHub reports it mergeable.") {
 		t.Fatal(body)
 	}
+	// A CI rerun on the same head passes again while GitHub now blocks it: the
+	// notice was already sent, and the changed merge sentence is no conflict.
+	step("pending", "BLOCKED", 3)
+	step("success", "BLOCKED", 3)
 	p.HeadSHA = strings.Repeat("d", len(p.HeadSHA))
 	step("pending", "CLEAN", 3) // mergeable without passed CI stays quiet
 }
