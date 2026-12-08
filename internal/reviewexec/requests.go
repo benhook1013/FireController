@@ -315,6 +315,16 @@ func (e *Engine) enqueueRequestTx(ctx context.Context, tx *sql.Tx, scope core.Sc
 		return Receipt{}, err
 	}
 	if r.Channel == "hosted" {
+		// Adopt reply-pending holds now: the periodic adoption can lag a new
+		// request by a minute, which let FireMUD #3445 post a second allowance
+		// query per head (8 Dec 2026) and burn chat allowance.
+		if present, err := hostedReplyWaitsPresent(ctx, tx); err != nil {
+			return Receipt{}, err
+		} else if present {
+			if err := e.adoptHostedReplyWaits(ctx, tx, e.sampleExecutionTime().UTC()); err != nil {
+				return Receipt{}, err
+			}
+		}
 		if err := requireNoHostedReplyWait(ctx, tx, scope.ProjectID, r.PullNumber, r.HeadSHA); err != nil {
 			return Receipt{}, err
 		}

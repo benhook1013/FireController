@@ -137,3 +137,16 @@ func TestHostedReplyWaitEndsOnHeadChangeDeadlineAndAbandon(t *testing.T) {
 		}
 	})
 }
+
+// A request that arrives before the periodic adoption must still be held
+// behind the reply wait: FireMUD #3445 posted a second allowance query per
+// head about a minute after each hold (8 Dec 2026).
+func TestHostedReplyWaitHoldsRequestBeforePeriodicAdoption(t *testing.T) {
+	f := newHostedDriverFixture(t)
+	op := holdReplyPending(t, f)
+	_, err := f.engine.Enqueue(t.Context(), f.scope(t, f.writer, false), "early-request", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: f.headSHA})
+	var refusal *core.Error
+	if !errors.As(err, &refusal) || refusal.Code != "hosted_allowance_reply_waiting" || refusal.Details.(map[string]string)["operation_id"] != op.ID {
+		t.Fatal("request before adoption was not held behind the reply wait", err)
+	}
+}
