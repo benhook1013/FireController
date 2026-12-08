@@ -39,23 +39,85 @@ func HostedAllowanceQueryBody(intent HostedTriggerIntent) (string, error) {
 
 var hostedAllowanceCooldown = regexp.MustCompile(`^<!-- This is an auto-generated reply by CodeRabbit -->\nYour \[plan\]\(https://docs\.coderabbit\.ai/management/plans(?:#fair-usage-limits-policy)?\) includes PR reviews subject to \[rate limits\]\(https://docs\.coderabbit\.ai/management/plans#rate-limits\)\. More reviews will be available in ([1-9][0-9]{0,4}) (minute|minutes|second|seconds)\.$`)
 
-// Chat throttling is independent of PR-review allowance. Only the observed
-// plural minute/second wait sentence is supported; other formats remain
-// unproven. The deadline comes from that sentence alone, so explanatory
-// paragraphs CodeRabbit appends after it (since 7 Dec 2026) are ignored.
-var hostedChatCooldown = regexp.MustCompile("^" + regexp.QuoteMeta(hostedAllowanceGeneratedEnvelope) + "<!-- This is an auto-generated reply by CodeRabbit -->\\n### Rate Limit Exceeded\\n\\n`@([A-Za-z0-9][A-Za-z0-9-]{0,38})` have exceeded the limit for the number of chat messages per hour\\. Please wait \\*\\*([1-9][0-9]?) minutes and ([1-9][0-9]?) seconds\\*\\* before sending another message\\.(?:\\n\\n[^\\n][\\s\\S]*)?$")
-
-// hostedChatLimitHeading marks a chat rate-limit reply even when the wait
-// sentence drifts. Such a reply must never leave nothing behind: it is kept as
-// a chat cooldown of hostedChatLimitFallback, the provider's whole hourly window.
+// Chat throttling is independent of PR-review allowance. A reply is a chat
+// limit when it carries the generated "Rate Limit Exceeded" heading; its wait is
+// then read tolerantly, because CodeRabbit keeps rewording it (paragraphs added 7
+// Dec 2026, "3 minutes and 0 seconds" on 8 Dec). Either the relative "Please wait
+// **...**" sentence (any mix of hours/minutes/seconds, zero parts and singular
+// units allowed) or the absolute "after **YYYY-MM-DD HH:MM:SS UTC**" time is
+// enough; when both are present the later deadline wins. Only a recognised reply
+// with no readable wait falls back to the provider's whole hourly window.
 const hostedChatLimitHeading = hostedAllowanceGeneratedEnvelope + "<!-- This is an auto-generated reply by CodeRabbit -->\n### Rate Limit Exceeded\n"
 
 const hostedChatLimitFallback = time.Hour
 
+// hostedChatLimitMinimum keeps a parsed wait at least as long as the burst pause
+// CodeRabbit applies on its own; waiting longer is always safe.
+const hostedChatLimitMinimum = 62 * time.Second
+
+var (
+	hostedChatLimitLogin    = regexp.MustCompile("`@([A-Za-z0-9][A-Za-z0-9-]{0,38})` ha(?:ve|s) exceeded the limit")
+	hostedChatLimitWait     = regexp.MustCompile(`(?i)please wait \*\*([^*\n]{1,80})\*\*`)
+	hostedChatLimitWaitPart = regexp.MustCompile(`(?i)\b([0-9]{1,4}) *(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b`)
+	hostedChatLimitWaitSep  = regexp.MustCompile(`(?i),|\band\b`)
+	hostedChatLimitUntil    = regexp.MustCompile(`(?i)after \*\*([0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}) ?UTC\*\*`)
+)
+
+// hostedChatLimit reads one chat rate-limit reply. ok reports the heading;
+// login is the throttled account when named; delay is zero when no wait could
+// be read. The delay is measured from createdAt and rounded up by a second.
+func hostedChatLimit(body string, createdAt time.Time) (ok bool, login string, delay time.Duration) {
+	if !strings.HasPrefix(body, hostedChatLimitHeading) {
+		return false, "", 0
+	}
+	if m := hostedChatLimitLogin.FindStringSubmatch(body); m != nil {
+		login = m[1]
+	}
+	if m := hostedChatLimitWait.FindStringSubmatch(body); m != nil {
+		if wait, parsed := hostedChatLimitWaitDuration(m[1]); parsed {
+			delay = wait + time.Second
+		}
+	}
+	if m := hostedChatLimitUntil.FindStringSubmatch(body); m != nil && !createdAt.IsZero() {
+		if until, err := time.Parse("2006-01-02 15:04:05", strings.Replace(m[1], "T", " ", 1)); err == nil {
+			// A deadline outside the hourly window is a clock or wording fault:
+			// ignore it rather than let it erase a readable relative wait.
+			if wait := until.UTC().Sub(createdAt.Truncate(time.Second)) + time.Second; wait > delay && wait <= hostedChatLimitFallback {
+				delay = wait
+			}
+		}
+	}
+	if delay <= 0 || delay > hostedChatLimitFallback {
+		return true, login, 0
+	}
+	return true, login, max(delay, hostedChatLimitMinimum)
+}
+
+func hostedChatLimitWaitDuration(text string) (time.Duration, bool) {
+	matches := hostedChatLimitWaitPart.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 || strings.TrimSpace(hostedChatLimitWaitSep.ReplaceAllString(hostedChatLimitWaitPart.ReplaceAllString(text, ""), "")) != "" {
+		return 0, false
+	}
+	var total time.Duration
+	for _, m := range matches {
+		n, _ := strconv.Atoi(m[1])
+		switch strings.ToLower(m[2])[0] {
+		case 'h':
+			total += time.Duration(n) * time.Hour
+		case 'm':
+			total += time.Duration(n) * time.Minute
+		default:
+			total += time.Duration(n) * time.Second
+		}
+	}
+	return total, true
+}
+
 // HostedChatLimitUnparsed reports a recognised chat rate-limit reply whose wait
 // could not be read, so its cooldown is the conservative fallback.
-func HostedChatLimitUnparsed(body string) bool {
-	return strings.HasPrefix(body, hostedChatLimitHeading) && hostedChatCooldown.FindStringSubmatch(body) == nil
+func HostedChatLimitUnparsed(body string, createdAt time.Time) bool {
+	ok, _, delay := hostedChatLimit(body, createdAt)
+	return ok && delay == 0
 }
 
 const hostedGeneratedReplyMarker = "<!-- This is an auto-generated reply by CodeRabbit -->\n"
@@ -191,17 +253,15 @@ func ResolveHostedAllowance(snapshot HostedAllowanceSnapshot, intent HostedTrigg
 		// One observed envelope may precede the exact existing grammar. Do not
 		// normalize whitespace or strip arbitrary, repeated or embedded comments.
 		reply := hostedAllowanceStatement(strings.TrimPrefix(comment.Body, hostedAllowanceGeneratedEnvelope))
-		if chat := hostedChatCooldown.FindStringSubmatch(comment.Body); chat != nil {
-			minutes, _ := strconv.Atoi(chat[2])
-			seconds, _ := strconv.Atoi(chat[3])
-			if chat[1] != postingAuthor.Login || minutes > 59 || seconds > 59 {
+		if chat, login, wait := hostedChatLimit(comment.Body, comment.CreatedAt); chat {
+			if login != "" && login != postingAuthor.Login {
 				unsupported = true
 				continue
 			}
-			state, reason = "cooldown_observed", HostedChatCooldownReason
-			delay = time.Duration(minutes*60+seconds+1) * time.Second
-		} else if HostedChatLimitUnparsed(comment.Body) {
-			state, reason, delay = "cooldown_observed", HostedChatCooldownReason, hostedChatLimitFallback
+			state, reason, delay = "cooldown_observed", HostedChatCooldownReason, wait
+			if wait == 0 {
+				delay = hostedChatLimitFallback
+			}
 		} else if reply != hostedAllowanceAvailable && reply != hostedAllowanceAvailableBasePlan {
 			match := hostedAllowanceCooldown.FindStringSubmatch(reply)
 			if match == nil {

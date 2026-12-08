@@ -53,12 +53,6 @@ func TestHostedChatCooldownRejectsMalformedOrUnattributed(t *testing.T) {
 			s.IssueComments[1].Body = hostedAllowanceGeneratedEnvelope + s.IssueComments[1].Body
 		},
 		"quoted": func(s *HostedAllowanceSnapshot) { s.IssueComments[1].Body = "> " + s.IssueComments[1].Body },
-		"hour bound": func(s *HostedAllowanceSnapshot) {
-			s.IssueComments[1].Body = strings.Replace(s.IssueComments[1].Body, "44 minutes", "60 minutes", 1)
-		},
-		"second bound": func(s *HostedAllowanceSnapshot) {
-			s.IssueComments[1].Body = strings.Replace(s.IssueComments[1].Body, "5 seconds", "60 seconds", 1)
-		},
 		"competing command": func(s *HostedAllowanceSnapshot) {
 			c := s.IssueComments[0]
 			c.ID = 93
@@ -90,12 +84,10 @@ func TestHostedChatCooldownRejectsMalformedOrUnattributed(t *testing.T) {
 // provider's whole hourly window instead of leaving no cooldown behind.
 func TestHostedChatCooldownUnparsedWaitHoldsAnHour(t *testing.T) {
 	for name, mutate := range map[string]func(string) string{
-		"trailing text": func(b string) string { return b + "\nReviews are available now." },
-		"newline":       func(b string) string { return b + "\n" },
-		"zero":          func(b string) string { return strings.Replace(b, "44 minutes", "0 minutes", 1) },
-		"negative":      func(b string) string { return strings.Replace(b, "44 minutes", "-44 minutes", 1) },
-		"overflow":      func(b string) string { return strings.Replace(b, "44 minutes", strings.Repeat("9", 100)+" minutes", 1) },
-		"leading zero":  func(b string) string { return strings.Replace(b, "5 seconds", "05 seconds", 1) },
+		"negative":     func(b string) string { return strings.Replace(b, "44 minutes", "-44 minutes", 1) },
+		"overflow":     func(b string) string { return strings.Replace(b, "44 minutes", strings.Repeat("9", 100)+" minutes", 1) },
+		"over hour":    func(b string) string { return strings.Replace(b, "44 minutes", "60 minutes", 1) },
+		"unknown unit": func(b string) string { return strings.Replace(b, "5 seconds", "5 fortnights", 1) },
 		"new wording": func(b string) string {
 			return b[:strings.Index(b, "`@")] + "Chat is paused for this account. Try again later."
 		},
@@ -104,8 +96,44 @@ func TestHostedChatCooldownUnparsedWaitHoldsAnHour(t *testing.T) {
 			s, i, p, b, e := allowanceFixture(t)
 			s.IssueComments[1].Body = mutate(chatLimitReply(p.Login))
 			got := resolveAllowance(t, s, i, p, b, e)
-			if !HostedChatLimitUnparsed(s.IssueComments[1].Body) || got.State != "cooldown_observed" || got.Reason != HostedChatCooldownReason || got.RetryNotBefore != s.IssueComments[1].CreatedAt.Add(time.Hour) || !ValidHostedAllowanceOutcome(got) {
+			if !HostedChatLimitUnparsed(s.IssueComments[1].Body, s.IssueComments[1].CreatedAt) || got.State != "cooldown_observed" || got.Reason != HostedChatCooldownReason || got.RetryNotBefore != s.IssueComments[1].CreatedAt.Add(time.Hour) || !ValidHostedAllowanceOutcome(got) {
 				t.Fatalf("drifted chat limit left no hour-long cooldown: %+v", got)
+			}
+		})
+	}
+}
+
+// CodeRabbit rewords the wait (8 Dec 2026: "3 minutes and 0 seconds" broke the
+// old exact grammar), so any readable wait is used, clamped to [62 s, 1 h].
+func TestHostedChatCooldownTolerantWait(t *testing.T) {
+	const wait = "44 minutes and 5 seconds"
+	for name, tc := range map[string]struct {
+		mutate func(body string, created time.Time) string
+		delay  time.Duration
+	}{
+		"8 Dec reply": {func(b string, c time.Time) string {
+			return strings.Replace(b, wait, "3 minutes and 0 seconds", 1) + "\n\nCodeRabbit didn't process this message and won't process it later. Send it again after **" + c.Add(3*time.Minute).UTC().Format("2006-01-02 15:04:05") + " UTC**.\n\nYou can send 25 chat messages an hour."
+		}, 3*time.Minute + time.Second},
+		"singular":      {func(b string, _ time.Time) string { return strings.Replace(b, wait, "1 minute and 1 second", 1) }, 62 * time.Second},
+		"zero minutes":  {func(b string, _ time.Time) string { return strings.Replace(b, wait, "0 minutes and 5 seconds", 1) }, 62 * time.Second},
+		"minutes only":  {func(b string, _ time.Time) string { return strings.Replace(b, wait, "7 minutes", 1) }, 7*time.Minute + time.Second},
+		"leading zero":  {func(b string, _ time.Time) string { return strings.Replace(b, "5 seconds", "05 seconds", 1) }, 44*time.Minute + 6*time.Second},
+		"comma":         {func(b string, _ time.Time) string { return strings.Replace(b, wait, "44 minutes, 5 seconds", 1) }, 44*time.Minute + 6*time.Second},
+		"trailing text": {func(b string, _ time.Time) string { return b + "\nReviews are available now." }, 44*time.Minute + 6*time.Second},
+		"later absolute wins": {func(b string, c time.Time) string {
+			return b + " Send it again after **" + c.Add(50*time.Minute).UTC().Format("2006-01-02 15:04:05") + " UTC**."
+		}, 50*time.Minute + time.Second},
+		"absolute only": {func(b string, c time.Time) string {
+			return b[:strings.Index(b, "Please wait")] + "Send it again after **" + c.Add(10*time.Minute).UTC().Format("2006-01-02 15:04:05") + " UTC**."
+		}, 10*time.Minute + time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, i, p, b, e := allowanceFixture(t)
+			c := s.IssueComments[1].CreatedAt
+			s.IssueComments[1].Body = tc.mutate(chatLimitReply(p.Login), c)
+			got := resolveAllowance(t, s, i, p, b, e)
+			if HostedChatLimitUnparsed(s.IssueComments[1].Body, c) || got.Reason != HostedChatCooldownReason || got.RetryNotBefore != c.Add(tc.delay) || !ValidHostedAllowanceOutcome(got) {
+				t.Fatalf("want delay %s, got %+v (retry in %s)", tc.delay, got, got.RetryNotBefore.Sub(c))
 			}
 		})
 	}

@@ -121,7 +121,7 @@ func ObserveHostedAllowance(ctx context.Context, provider HostedAllowanceProvide
 	result.Reason = result.Observation.Reason
 	for _, comment := range retained.Snapshot.IssueComments {
 		if comment.ID == result.Observation.ResponseCommentID && result.Observation.Reason == reviewprovider.HostedChatCooldownReason {
-			result.ChatLimitUnparsed = reviewprovider.HostedChatLimitUnparsed(comment.Body)
+			result.ChatLimitUnparsed = reviewprovider.HostedChatLimitUnparsed(comment.Body, comment.CreatedAt)
 		}
 	}
 	if result.Observation.QueryCommentID == 0 {
