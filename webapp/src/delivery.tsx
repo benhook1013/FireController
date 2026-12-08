@@ -281,6 +281,7 @@ export function MergeHeadContent({
             pull={head.pull}
             snapshot={queue.snapshot_id}
             progress={progress}
+            awaitProgress
             fronts={currentFronts}
             channels={channels ?? (fronts?.configured ? fronts.channels.map((channel) => channel.channel) : undefined)}
             footer={jump}

@@ -66,8 +66,11 @@ function markup(
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   if (queue) client.setQueryData(reviewQueueQuery(session, key, options.history ? 'merged' : 'recent').queryKey, queue);
   if (options.fronts) client.setQueryData([...key, 'reviews', 'current', 'fronts'], options.fronts);
-  if (options.progress && queue)
-    client.setQueryData(reviewProgressQuery(session, key, queue.items).queryKey, { items: options.progress });
+  // Live rows wait for round progress; by default every row has loaded progress with no lane controls.
+  if (queue)
+    client.setQueryData(reviewProgressQuery(session, key, queue.items).queryKey, {
+      items: options.progress ?? queue.items.map((item) => ({ pull_number: item.number, channels: [] })),
+    });
   try {
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -920,6 +923,9 @@ describe('truthful stored review presentation', () => {
     expect(rows[2]).toMatch(/review-lane-state-waiting[^>]*>(?:(?!review-lane-state ).)*Waiting · #2/su);
     const atFront = markup(<ReviewQueueRow pull={pull(2)} snapshot="snapshot" fronts={fronts()} />);
     expect(atFront).toContain('review-pull-facts"><span class="badge review-position-front"');
+    // A live row waits for its own round progress: closure may still override the order.
+    const loading = markup(<ReviewQueueRow pull={pull(2)} snapshot="snapshot" fronts={fronts()} awaitProgress />);
+    expect(loading).not.toContain('review-position-front');
     for (const row of rows) expect(row.slice(0, row.indexOf('review-pull-facts'))).not.toContain('review-position-');
     expect(html).not.toContain('>Open</span>');
     const closed = markup(

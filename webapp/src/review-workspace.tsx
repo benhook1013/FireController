@@ -848,6 +848,7 @@ export function ReviewQueueRow({
   deferPreview = false,
   groupTitle,
   scheduling = true,
+  awaitProgress = false,
 }: {
   pull: ReviewPullSummary;
   snapshot: string;
@@ -861,6 +862,9 @@ export function ReviewQueueRow({
   deferPreview?: boolean;
   groupTitle?: string;
   scheduling?: boolean;
+  /** Live views: the status badge waits for this PR's round progress, so a
+   * closed PR never shows an order-only "Review queue" while closure loads. */
+  awaitProgress?: boolean;
 }) {
   const { session, home } = useWorkspace();
   const highlight = useSemanticHighlight(pullDisplayFingerprint(pull));
@@ -869,7 +873,7 @@ export function ReviewQueueRow({
     order &&
     (order.distance === undefined ? String(order.index + 1).padStart(2, '0') : formatQueueDistance(order.distance));
   const front = order?.distance === 1;
-  const [badge] = reviewQueueBadges(pull, snapshot, fronts, progress, channels);
+  const [badge] = awaitProgress && !progress ? [] : reviewQueueBadges(pull, snapshot, fronts, progress, channels);
   const channelPosition = (channel: 'hosted' | 'cli') => {
     const position = reviewChannelPosition(pull, snapshot, channel, fronts, progress);
     // A recorded request can still say Queued through the lane's own progress.
@@ -1201,6 +1205,7 @@ function ReviewQueueWindow({
                               }
                               fronts={currentFronts}
                               channels={channels}
+                              awaitProgress={!history}
                             />
                           ))}
                         </ul>
@@ -1559,6 +1564,7 @@ export function ReviewPullView() {
                 progress={currentProgress}
                 fronts={currentFronts}
                 channels={channels}
+                awaitProgress
                 footer={queueLink}
                 anchor={false}
                 rail

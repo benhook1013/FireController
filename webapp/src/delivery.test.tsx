@@ -605,14 +605,21 @@ describe('stored merge head and review summaries', () => {
         },
       ],
     };
-    const html = markup(<MergeHeadContent queue={value} home={home} fronts={fronts} />);
+    const loaded = { pull_number: 2, channels: [] };
+    // The hero waits for this PR's round progress before claiming a queue status.
+    expect(markup(<MergeHeadContent queue={value} home={home} fronts={fronts} />)).not.toContain(
+      'review-position-front',
+    );
+    const html = markup(<MergeHeadContent queue={value} home={home} fronts={fronts} progress={loaded} />);
     expect(html).toContain('review-pull-facts"><span class="badge review-position-front"');
     // The hero is a summary; scheduling controls live on the queue cards.
     expect(html).not.toContain('review-pull-schedule');
     expect(html.match(/>Review front<\/span>/gu)).toHaveLength(1);
     expect(html).not.toContain('>Open</span>');
     expect(
-      markup(<MergeHeadContent queue={value} home={home} fronts={{ ...fronts, snapshot_id: 'old' }} />),
+      markup(
+        <MergeHeadContent queue={value} home={home} fronts={{ ...fronts, snapshot_id: 'old' }} progress={loaded} />,
+      ),
     ).not.toContain('review-position-front');
     expect(markup(<MergeHeadContent queue={value} home={home} />)).not.toMatch(
       /class="badge review-(position|state)-/u,

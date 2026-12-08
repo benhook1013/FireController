@@ -1,4 +1,4 @@
-import { useEffect, useMemo, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { signalFor, useWorkspace, type Session } from './workspace';
 import {
@@ -6,11 +6,12 @@ import {
   roundProgressStop,
   roundProgressStopDetail,
   roundProgressStopReason,
+  type ReviewProgress,
+  type ReviewProgressItem,
   type ReviewRoundProgress,
 } from './review-progress';
 import { ReviewLaneDetailsBadge } from './review-attempt-badge';
 import { DetailParts } from './detail-separator';
-import { useRetainedRead } from './retained-read';
 import type { ReviewPullSummary } from './types';
 
 type ReviewProgressPull = Pick<ReviewPullSummary, 'number' | 'head_sha' | 'base_sha' | 'base_ref'>;
@@ -30,6 +31,38 @@ export function reviewProgressQuery(session: Session, key: readonly string[], pu
   };
 }
 
+type RetainedProgress = {
+  scope: string;
+  project_id: string;
+  evaluated_at: string;
+  items: Map<number, { comparison: string; item: ReviewProgressItem }>;
+};
+
+const comparisonOf = ({ head_sha, base_sha, base_ref }: ReviewProgressPull) =>
+  JSON.stringify([head_sha, base_sha, base_ref]);
+
+// While a changed page or one changed head loads, keep each PR's last progress
+// whose own source comparison is unchanged. A PR whose comparison changed shows
+// nothing until its fresh read lands; it never shows another head's closure.
+export function retainedReviewProgress(
+  scope: string,
+  pulls: readonly ReviewProgressPull[],
+  current: ReviewProgress | undefined,
+  previous: RetainedProgress | undefined,
+): ReviewProgress | undefined {
+  const hold = (value: ReviewProgress) =>
+    value.hosted_lane_hold
+      ? { ...value, items: value.items.map((item) => ({ ...item, hostedLaneHold: value.hosted_lane_hold })) }
+      : value;
+  if (current) return hold(current);
+  if (previous?.scope !== scope) return undefined;
+  const items = pulls.flatMap((pull) => {
+    const kept = previous.items.get(pull.number);
+    return kept && kept.comparison === comparisonOf(pull) ? [kept.item] : [];
+  });
+  return items.length ? { project_id: previous.project_id, evaluated_at: previous.evaluated_at, items } : undefined;
+}
+
 export function useReviewProgress(pulls: readonly ReviewProgressPull[]) {
   const { session, key, fail } = useWorkspace();
   const options = reviewProgressQuery(session, key, pulls);
@@ -37,12 +70,23 @@ export function useReviewProgress(pulls: readonly ReviewProgressPull[]) {
   useEffect(() => {
     if (query.error) fail(query.error);
   }, [query.error, fail]);
-  const retained = useRetainedRead(JSON.stringify(options.queryKey), query.data, options.enabled);
-  const data = useMemo(() => {
-    if (!retained?.hosted_lane_hold) return retained;
-    const hold = retained.hosted_lane_hold;
-    return { ...retained, items: retained.items.map((item) => ({ ...item, hostedLaneHold: hold })) };
-  }, [retained]);
+  const scope = JSON.stringify(key);
+  const retained = useRef<RetainedProgress | undefined>(undefined);
+  const data = useMemo(
+    () => (options.enabled ? retainedReviewProgress(scope, pulls, query.data, retained.current) : undefined),
+    // pulls is read through the query key, which lists every comparison.
+    [scope, JSON.stringify(options.queryKey), query.data, options.enabled],
+  );
+  useLayoutEffect(() => {
+    if (!query.data || !data) return;
+    const comparisons = new Map(pulls.map((pull) => [pull.number, comparisonOf(pull)]));
+    const items = retained.current?.scope === scope ? new Map(retained.current.items) : new Map();
+    for (const item of data.items) {
+      const comparison = comparisons.get(item.pull_number);
+      if (comparison) items.set(item.pull_number, { comparison, item });
+    }
+    retained.current = { scope, project_id: data.project_id, evaluated_at: data.evaluated_at, items };
+  }, [scope, query.data, data]);
   return { ...query, data };
 }
 export type ReviewLaneTone = 'ok' | 'working' | 'waiting' | 'blocked' | 'muted';
