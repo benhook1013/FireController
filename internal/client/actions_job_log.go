@@ -7,8 +7,9 @@ import (
 )
 
 type ActionsJobLogOptions struct {
-	JobID  int64  `json:"job_id"`
-	Offset *int64 `json:"offset,omitempty"`
+	JobID    int64  `json:"job_id"`
+	Offset   *int64 `json:"offset,omitempty"`
+	ScanFrom *int64 `json:"scan_from,omitempty"`
 }
 type ActionsJobLogText struct {
 	Offset int64  `json:"offset"`
@@ -23,6 +24,8 @@ type ActionsJobLog struct {
 	TotalBytes   int64               `json:"total_bytes"`
 	TotalLines   int64               `json:"total_lines"`
 	Truncated    bool                `json:"truncated"`
+	ScannedBytes int64               `json:"scanned_bytes"`
+	ResumeOffset *int64              `json:"resume_offset,omitempty"`
 	FailureLines int64               `json:"failure_lines"`
 	Excerpts     []ActionsJobLogText `json:"excerpts,omitempty"`
 	MoreFailures []int64             `json:"more_failure_offsets,omitempty"`
@@ -35,7 +38,7 @@ type ActionsJobLog struct {
 const actionsJobLogBytes = 96 << 10
 
 func ValidateActionsJobLogOptions(o ActionsJobLogOptions) error {
-	if o.JobID <= 0 || o.Offset != nil && *o.Offset < 0 {
+	if o.JobID <= 0 || o.Offset != nil && *o.Offset < 0 || o.ScanFrom != nil && (*o.ScanFrom < 0 || o.Offset != nil) {
 		return validation()
 	}
 	return nil

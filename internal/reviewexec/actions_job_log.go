@@ -26,6 +26,8 @@ type ActionsJobLog struct {
 	TotalBytes   int64               `json:"total_bytes"`
 	TotalLines   int64               `json:"total_lines"`
 	Truncated    bool                `json:"truncated"`
+	ScannedBytes int64               `json:"scanned_bytes"`
+	ResumeOffset *int64              `json:"resume_offset,omitempty"`
 	FailureLines int64               `json:"failure_lines"`
 	Excerpts     []ActionsJobLogText `json:"excerpts,omitempty"`
 	MoreFailures []int64             `json:"more_failure_offsets,omitempty"`
@@ -35,16 +37,17 @@ type ActionsJobLog struct {
 	NextOffset   *int64              `json:"next_offset,omitempty"`
 }
 type actionsJobLogReader interface {
-	ReadActionsJobLog(context.Context, string, int64, int64, int64) (reviewprovider.ActionsJobLog, error)
+	ReadActionsJobLog(context.Context, string, int64, int64, int64, int64) (reviewprovider.ActionsJobLog, error)
 }
 
 // ObserveActionsJobLog reads one job log of the bound repository through the
-// shared one-shot diagnostic permit. offset -1 selects failure excerpts.
-func (e *Engine) ObserveActionsJobLog(ctx context.Context, scope core.Scope, jobID, offset int64) (ActionsJobLog, error) {
-	if ctx == nil || e == nil || e.store == nil || jobID <= 0 || offset < -1 {
+// shared one-shot diagnostic permit. offset -1 selects failure excerpts, from
+// scanFrom when resuming a cut scan (-1 reads the end first).
+func (e *Engine) ObserveActionsJobLog(ctx context.Context, scope core.Scope, jobID, offset, scanFrom int64) (ActionsJobLog, error) {
+	if ctx == nil || e == nil || e.store == nil || jobID <= 0 || offset < -1 || scanFrom < -1 || offset >= 0 && scanFrom >= 0 {
 		return ActionsJobLog{}, invalid()
 	}
-	answer, err := e.observeActionsRead(ctx, scope, &actionsDiagnosticRequest{jobID: jobID, offset: offset})
+	answer, err := e.observeActionsRead(ctx, scope, &actionsDiagnosticRequest{jobID: jobID, offset: offset, scanFrom: scanFrom})
 	return answer.log, err
 }
 
@@ -64,7 +67,11 @@ func projectActionsJobLog(request *actionsDiagnosticRequest, facts reviewprovide
 	if facts.JobID != request.jobID || facts.TotalBytes < 0 {
 		return ActionsJobLog{}, actionsDiagnosticUnavailable()
 	}
-	out := ActionsJobLog{ProjectID: b.project, Repository: b.repository, RepositoryID: b.repositoryID, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), JobID: facts.JobID, TotalBytes: facts.TotalBytes, TotalLines: facts.TotalLines, Truncated: facts.Truncated, FailureLines: facts.Failures, MoreFailures: facts.MoreMarks}
+	out := ActionsJobLog{ProjectID: b.project, Repository: b.repository, RepositoryID: b.repositoryID, ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), JobID: facts.JobID, TotalBytes: facts.TotalBytes, TotalLines: facts.TotalLines, Truncated: facts.Truncated, FailureLines: facts.Failures, MoreFailures: facts.MoreMarks, ScannedBytes: facts.ScannedBytes}
+	if facts.ResumeOffset >= 0 && request.offset < 0 {
+		resume := facts.ResumeOffset
+		out.ResumeOffset = &resume
+	}
 	if request.offset >= 0 {
 		out.Page = joinJobLog(facts.Page)
 		if out.Page == nil {

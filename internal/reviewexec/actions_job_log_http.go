@@ -29,8 +29,9 @@ func (e *Engine) actionsJobLogHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		JobID  *int64 `json:"job_id"`
-		Offset *int64 `json:"offset"`
+		JobID    *int64 `json:"job_id"`
+		Offset   *int64 `json:"offset"`
+		ScanFrom *int64 `json:"scan_from"`
 	}
 	finished := make(chan struct{})
 	stop := context.AfterFunc(r.Context(), func() { defer close(finished); _ = http.NewResponseController(w).SetReadDeadline(time.Now()) })
@@ -46,11 +47,15 @@ func (e *Engine) actionsJobLogHTTP(w http.ResponseWriter, r *http.Request) {
 	if input.Offset != nil {
 		offset = *input.Offset
 	}
-	if input.JobID == nil || offset < -1 || input.Offset != nil && offset < 0 {
+	scanFrom := int64(-1)
+	if input.ScanFrom != nil {
+		scanFrom = *input.ScanFrom
+	}
+	if input.JobID == nil || input.Offset != nil && offset < 0 || input.ScanFrom != nil && (scanFrom < 0 || input.Offset != nil) {
 		core.WriteError(w, invalid())
 		return
 	}
-	result, err := e.ObserveActionsJobLog(r.Context(), scope, *input.JobID, offset)
+	result, err := e.ObserveActionsJobLog(r.Context(), scope, *input.JobID, offset, scanFrom)
 	if err != nil {
 		core.WriteError(w, err)
 		return

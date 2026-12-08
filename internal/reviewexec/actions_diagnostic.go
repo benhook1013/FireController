@@ -56,6 +56,7 @@ type actionsDiagnosticRequest struct {
 	age, limit     int
 	runID, attempt int64
 	jobID, offset  int64
+	scanFrom       int64
 	result         chan actionsDiagnosticAnswer
 }
 type actionsDiagnosticAnswer struct {
@@ -226,7 +227,7 @@ func (e *Engine) collectActionsDiagnostic(worker context.Context, readers map[st
 		if !ok {
 			return
 		}
-		facts, readErr := reader.ReadActionsJobLog(reviewprovider.WithGitHubCaller(ctx, "source_refresh"), binding.repository, binding.repositoryID, request.jobID, request.offset)
+		facts, readErr := reader.ReadActionsJobLog(reviewprovider.WithGitHubCaller(ctx, "source_refresh"), binding.repository, binding.repositoryID, request.jobID, request.offset, request.scanFrom)
 		if readErr != nil {
 			answer.err = actionsDiagnosticProviderFailure(readErr)
 			return
