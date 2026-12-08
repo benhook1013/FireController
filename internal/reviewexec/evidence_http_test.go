@@ -3,11 +3,14 @@ package reviewexec
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func evidenceHTTPFixture(t *testing.T, findings int) (*attemptFixture, Attempt, string, string) {
@@ -43,6 +46,15 @@ func evidenceHTTPRequire(t *testing.T, w *httptest.ResponseRecorder, status int,
 		t.Fatal("JSON response lacks private response headers")
 	}
 	return value
+}
+
+func evidenceHTTPRequireBrowserOperationDenied(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	value := evidenceHTTPRequire(t, w, http.StatusForbidden, "forbidden")
+	failure := value["error"].(map[string]any)
+	if failure["message"] != "The browser session does not permit this operation." {
+		t.Fatalf("expected browser operation boundary refusal: %s", w.Body.String())
+	}
 }
 
 func evidenceHTTPKeys(t *testing.T, value map[string]any, expected ...string) {
@@ -196,34 +208,97 @@ func TestEvidenceHTTPAuthorizationInstanceAndReadOnlyCookie(t *testing.T) {
 		f.handler.ServeHTTP(w, r)
 		evidenceHTTPRequire(t, w, 409, "instance_mismatch")
 	}
-	login := httptest.NewRequest("POST", "http://localhost/api/v1/projects/"+attemptProject+"/browser-session", nil)
-	login.SetPathValue("project_id", attemptProject)
-	login.Header.Set("Authorization", "Bearer "+f.writer)
-	login.Header.Set("X-FC-Instance", f.store.InstanceID())
-	id := strings.Repeat("a", 32)
-	_, cookie, err := f.store.CreateBrowserSession(login, id, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, x := range []struct {
-		method, suffix, body string
-		status               int
-	}{{"GET", "", "", 200}, {"GET", "/adjudication", "", 200}, {"POST", "/decisions", decision, 403}, {"POST", "/fixes", `{}`, 403}, {"POST", "/finalization", `{}`, 403}} {
-		r := httptest.NewRequest(x.method, "http://localhost"+path+x.suffix, strings.NewReader(x.body))
-		r.AddCookie(cookie)
-		r.Header.Set("X-FC-Browser-Session", id)
-		r.Header.Set("X-FC-Instance", f.store.InstanceID())
-		r.Header.Set("Idempotency-Key", "cookie-denied")
-		w := httptest.NewRecorder()
-		f.handler.ServeHTTP(w, r)
-		code := ""
-		if x.status != 200 {
-			code = "forbidden"
-		}
-		evidenceHTTPRequire(t, w, x.status, code)
-	}
-	if adjudicationState(t, f, a) != before {
-		t.Fatal("denied requests or cookie reads changed state")
+	for _, tc := range []struct {
+		name, credential string
+		approval         bool
+	}{
+		{"reader requesting writes", f.reader, true},
+		{"writer withholding write approval", f.writer, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			login := httptest.NewRequest("POST", "http://localhost/api/v1/projects/"+attemptProject+"/browser-session", nil)
+			login.SetPathValue("project_id", attemptProject)
+			login.Header.Set("Authorization", "Bearer "+tc.credential)
+			login.Header.Set("X-FC-Instance", f.store.InstanceID())
+			id := strings.Repeat("a", 32)
+			if tc.approval {
+				_, refusedCookie, err := f.store.CreateBrowserSessionWithOptions(login, id, true, false)
+				var failure *core.Error
+				if !errors.As(err, &failure) || failure.Code != "forbidden" || refusedCookie != nil {
+					t.Fatalf("explicit write approval from a reader: cookie issued=%t, err=%v", refusedCookie != nil, err)
+				}
+			}
+			session, cookie, err := f.store.CreateBrowserSessionWithOptions(login, id, false, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if session.AllowWrites || session.CanEditPresentation {
+				t.Fatal("read-only session granted mutation capabilities")
+			}
+			for _, x := range []struct {
+				method, suffix, body string
+				status               int
+			}{{"GET", "", "", 200}, {"GET", "/adjudication", "", 200}, {"POST", "/decisions", decision, 403}, {"POST", "/fixes", `{}`, 403}, {"POST", "/finalization", `{}`, 403}} {
+				r := httptest.NewRequest(x.method, "http://localhost"+path+x.suffix, strings.NewReader(x.body))
+				r.AddCookie(cookie)
+				r.Header.Set("X-FC-Browser-Session", id)
+				r.Header.Set("X-FC-Instance", f.store.InstanceID())
+				r.Header.Set("Idempotency-Key", "cookie-denied")
+				r.Header.Set("Origin", "http://localhost")
+				w := httptest.NewRecorder()
+				f.handler.ServeHTTP(w, r)
+				code := ""
+				if x.status != 200 {
+					code = "forbidden"
+				}
+				evidenceHTTPRequire(t, w, x.status, code)
+			}
+			if !tc.approval {
+				probe := func(c *http.Cookie) error {
+					r := httptest.NewRequest("POST", "http://localhost/api/v1/projects/"+attemptProject+"/messages", nil)
+					r.SetPathValue("project_id", attemptProject)
+					r.Header.Set("X-FC-Browser-Session", id)
+					r.Header.Set("X-FC-Instance", f.store.InstanceID())
+					r.Header.Set("Origin", "http://localhost")
+					r.AddCookie(c)
+					_, err := f.store.Scope(r, "write")
+					return err
+				}
+				var denied *core.Error
+				if err := probe(cookie); !errors.As(err, &denied) || denied.Code != "forbidden" {
+					t.Fatalf("read ceiling not enforced on the ordinary write route: %v", err)
+				}
+				_, writable, err := f.store.CreateBrowserSessionWithOptions(login, id, true, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := probe(writable); err != nil {
+					t.Fatalf("approved cookie could not authorize the ordinary write route: %v", err)
+				}
+				mutations := []struct{ suffix, body string }{
+					{"/decisions", decision},
+					{"/fixes", `{"expected_revision":0,"finding":0,"expected_sha":"","fix_sha":"` + strings.Repeat("a", 40) + `","proof_note":"Proof"}`},
+					{"/finalization", `{"expected_revision":0}`},
+				}
+				for _, mutation := range mutations {
+					t.Run(mutation.suffix[1:], func(t *testing.T) {
+						r := httptest.NewRequest("POST", "http://localhost"+path+mutation.suffix, strings.NewReader(mutation.body))
+						r.AddCookie(writable)
+						r.Header.Set("X-FC-Browser-Session", id)
+						r.Header.Set("X-FC-Instance", f.store.InstanceID())
+						r.Header.Set("Origin", "http://localhost")
+						r.Header.Set("Content-Type", "application/json")
+						r.Header.Set("Idempotency-Key", "approved-cookie-evidence-denied")
+						w := httptest.NewRecorder()
+						f.handler.ServeHTTP(w, r)
+						evidenceHTTPRequireBrowserOperationDenied(t, w)
+					})
+				}
+			}
+			if adjudicationState(t, f, a) != before {
+				t.Fatal("denied requests or cookie reads changed state")
+			}
+		})
 	}
 	if _, err := f.store.DB().Exec(`UPDATE credentials SET revoked=1 WHERE id='exec-writer-cred'`); err != nil {
 		t.Fatal(err)

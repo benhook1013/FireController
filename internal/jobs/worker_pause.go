@@ -3,7 +3,6 @@ package jobs
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
@@ -31,6 +30,9 @@ type workerPauseReplacement struct {
 	Paused           bool   `json:"paused"`
 	Reason           string `json:"reason"`
 }
+
+func (r workerPauseReplacement) expectedWorkerRevision() int64 { return r.ExpectedRevision }
+
 type workerPauseEntry struct {
 	WorkerID      string `json:"worker_id"`
 	Revision      int64  `json:"revision"`
@@ -97,78 +99,59 @@ func getWorkerPause(store *core.Store) http.HandlerFunc {
 	}
 }
 func replaceWorkerPause(store *core.Store) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		scope, err := store.Scope(r, "write")
-		if err != nil {
-			core.WriteError(w, err)
-			return
-		}
-		if _, err = core.QueryKeys(r, "invalid_query"); err != nil {
-			core.WriteError(w, err)
-			return
+	parse := func(w http.ResponseWriter, r *http.Request) (string, workerPauseReplacement, error) {
+		if _, err := core.QueryKeys(r, "invalid_query"); err != nil {
+			return "", workerPauseReplacement{}, err
 		}
 		worker := r.PathValue("worker_id")
 		if !validPrimaryID(worker) {
-			core.WriteError(w, core.Fail("validation_failed", "Select a valid worker identity.", 400))
-			return
+			return "", workerPauseReplacement{}, core.Fail("validation_failed", "Select a valid worker identity.", 400)
 		}
 		var raw workerPauseRequest
-		if err = core.ReadJSON(w, r, &raw); err != nil {
-			core.WriteError(w, err)
-			return
+		if err := core.ReadJSON(w, r, &raw); err != nil {
+			return "", workerPauseReplacement{}, err
 		}
 		if raw.ExpectedRevision == nil || *raw.ExpectedRevision < 0 || *raw.ExpectedRevision == math.MaxInt64 {
-			core.WriteError(w, core.Fail("invalid_revision", "expected_revision is required and must allow a next revision.", 400))
-			return
+			return "", workerPauseReplacement{}, core.Fail("invalid_revision", "expected_revision is required and must allow a next revision.", 400)
 		}
 		if raw.Paused == nil || raw.Reason == nil || !validPauseReason(*raw.Paused, *raw.Reason) {
-			core.WriteError(w, core.Fail("validation_failed", "Supply an explicit paused flag and valid reason up to 1024 bytes; resume requires an empty reason.", 400))
-			return
+			return "", workerPauseReplacement{}, core.Fail("validation_failed", "Supply an explicit paused flag and valid reason up to 1024 bytes; resume requires an empty reason.", 400)
 		}
-		req := workerPauseReplacement{ExpectedRevision: *raw.ExpectedRevision, Paused: *raw.Paused, Reason: *raw.Reason}
-		key, err := core.IdempotencyKey(r, "idempotency_key_required")
-		if err != nil {
-			core.WriteError(w, err)
-			return
-		}
-		result, err := store.Mutate(r.Context(), scope, core.Mutation{Operation: "workers.pause", Target: worker, Key: key, Request: req}, func(ctx context.Context, tx *sql.Tx) (any, error) {
-			if err := activePrimaryWorker(ctx, tx, scope.ProjectID, worker); err != nil {
-				return nil, err
-			}
-			current, err := readWorkerPause(ctx, tx, scope.ProjectID, worker)
-			if err != nil {
-				return nil, err
-			}
-			if current.Revision != req.ExpectedRevision {
-				return nil, &core.Error{Code: "worker_pause_revision_conflict", Message: "Reload the worker pause state before replacing it.", Status: 409, Details: map[string]int64{"current_revision": current.Revision}}
-			}
-			value := receipt{ID: worker, Revision: current.Revision, Outcome: "unchanged"}
-			if current.Paused == req.Paused && current.Reason == req.Reason {
-				return value, nil
-			}
-			revision := current.Revision + 1
-			at := timestamp()
-			_, err = tx.ExecContext(ctx, `INSERT INTO worker_pause_state(project_id,worker_id,revision,paused,reason) VALUES(?,?,?,?,?) ON CONFLICT(project_id,worker_id) DO UPDATE SET revision=excluded.revision,paused=excluded.paused,reason=excluded.reason`, scope.ProjectID, worker, revision, req.Paused, req.Reason)
-			if err != nil {
-				return nil, err
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO worker_pause_history(project_id,worker_id,revision,paused,reason,actor_id,actor_worker_id,created_at) VALUES(?,?,?,?,?,?,?,?)`, scope.ProjectID, worker, revision, req.Paused, req.Reason, scope.PrincipalID, scope.WorkerID, at)
-			if err != nil {
-				return nil, err
-			}
-			if err = core.AppendEvent(ctx, tx, scope, "worker.pause_changed", worker, revision, map[string]any{"worker_id": worker, "paused": req.Paused}); err != nil {
-				return nil, err
-			}
-			value.Revision = revision
-			value.Outcome = "updated"
-			return value, nil
-		})
-		if err != nil {
-			core.WriteError(w, err)
-			return
-		}
-		core.WriteJSON(w, 200, json.RawMessage(result))
+		return worker, workerPauseReplacement{ExpectedRevision: *raw.ExpectedRevision, Paused: *raw.Paused, Reason: *raw.Reason}, nil
 	}
+	apply := func(ctx context.Context, tx *sql.Tx, scope core.Scope, worker string, req workerPauseReplacement) (any, error) {
+		if err := activePrimaryWorker(ctx, tx, scope.ProjectID, worker); err != nil {
+			return nil, err
+		}
+		current, err := readWorkerPause(ctx, tx, scope.ProjectID, worker)
+		if err != nil {
+			return nil, err
+		}
+		if current.Revision != req.ExpectedRevision {
+			return nil, &core.Error{Code: "worker_pause_revision_conflict", Message: "Reload the worker pause state before replacing it.", Status: 409, Details: map[string]int64{"current_revision": current.Revision}}
+		}
+		value := receipt{ID: worker, Revision: current.Revision, Outcome: "unchanged"}
+		if current.Paused == req.Paused && current.Reason == req.Reason {
+			return value, nil
+		}
+		revision := current.Revision + 1
+		at := timestamp()
+		_, err = tx.ExecContext(ctx, `INSERT INTO worker_pause_state(project_id,worker_id,revision,paused,reason) VALUES(?,?,?,?,?) ON CONFLICT(project_id,worker_id) DO UPDATE SET revision=excluded.revision,paused=excluded.paused,reason=excluded.reason`, scope.ProjectID, worker, revision, req.Paused, req.Reason)
+		if err != nil {
+			return nil, err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO worker_pause_history(project_id,worker_id,revision,paused,reason,actor_id,actor_worker_id,created_at) VALUES(?,?,?,?,?,?,?,?)`, scope.ProjectID, worker, revision, req.Paused, req.Reason, scope.PrincipalID, scope.WorkerID, at)
+		if err != nil {
+			return nil, err
+		}
+		if err = core.AppendEvent(ctx, tx, scope, "worker.pause_changed", worker, revision, map[string]any{"worker_id": worker, "paused": req.Paused}); err != nil {
+			return nil, err
+		}
+		value.Revision = revision
+		value.Outcome = "updated"
+		return value, nil
+	}
+	return replaceWorkerControl(store, "workers.pause", store.ReplayRetiredConnectorWorkerPause, parse, apply)
 }
 func workerPauseHistory(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

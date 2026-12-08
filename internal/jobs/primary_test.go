@@ -1,6 +1,7 @@
 package jobs_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -13,8 +14,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/server"
 )
@@ -482,5 +485,110 @@ func TestPrimaryFocusDoesNotDependOnJobStatus(t *testing.T) {
 				t.Fatal("focus restricted concurrent active work", otherJob)
 			}
 		})
+	}
+}
+
+type primaryReplayBody struct {
+	reader           *bytes.Reader
+	started, release chan struct{}
+	first            sync.Once
+}
+
+func (b *primaryReplayBody) Read(p []byte) (int, error) {
+	b.first.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return b.reader.Read(p)
+}
+
+func TestPrimaryRetiredConnectorReplaysExactReceiptOnly(t *testing.T) {
+	a, project, token, target, actor, selected, otherJob := primaryFixture(t)
+	if err := inbox.EnsureSchema(t.Context(), a.store); err != nil {
+		t.Fatal(err)
+	}
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
+	_, err := a.store.DB().ExecContext(t.Context(), `INSERT INTO connector_credentials(credential_id,project_id,worker_id)
+		SELECT id,?,? FROM credentials WHERE token_sha256=?`, project, actor, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const key = "select-before-retirement"
+	path := primaryPath(project, target)
+	payload := primaryRequest(0, selected)
+	first := a.callWorker("PUT", path, token, actor, key, payload)
+	progressOK(t, first, 200)
+
+	// Retire after the retry passes its initial authorization, while the
+	// mounted handler is still reading the request.
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := &primaryReplayBody{reader: bytes.NewReader(body), started: make(chan struct{}), release: make(chan struct{})}
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(gate.release) }) }
+	retryContext, cancelRetry := context.WithCancel(t.Context())
+	retry := httptest.NewRequestWithContext(retryContext, "PUT", path, gate)
+	retry.Header.Set("Authorization", "Bearer "+token)
+	retry.Header.Set("X-FC-Worker", actor)
+	retry.Header.Set("X-FC-Instance", a.store.InstanceID())
+	retry.Header.Set("Idempotency-Key", key)
+	retry.Header.Set("Content-Type", "application/json")
+	reply := make(chan *httptest.ResponseRecorder, 1)
+	done := make(chan struct{})
+	defer func() {
+		cancelRetry()
+		unblock()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("primary retry handler did not exit after cancellation and body release")
+		}
+	}()
+	go func() {
+		defer close(done)
+		out := httptest.NewRecorder()
+		a.mux.ServeHTTP(out, retry)
+		reply <- out
+	}()
+	select {
+	case <-gate.started:
+	case out := <-reply:
+		t.Fatalf("retry returned before reading its body: %d %s", out.Code, out.Body)
+	case <-time.After(5 * time.Second):
+		t.Fatal("retry did not reach body admission")
+	}
+	// The fixture has not retired the binding yet, so the body gate follows
+	// normal scope admission. Optional contact tracking is not required.
+	retire := "/api/v1/projects/" + project + "/workers/" + actor + "/retire"
+	progressOK(t, a.callWorker("POST", retire, token, actor, "retire-focus-actor", map[string]any{}), 200)
+
+	before := primaryCounts(t, a)
+	unblock()
+	exact := func(out *httptest.ResponseRecorder) {
+		t.Helper()
+		progressOK(t, out, 200)
+		if out.Body.String() != first.Body.String() {
+			t.Fatal("retired retry did not recover the original receipt bytes")
+		}
+	}
+	select {
+	case out := <-reply:
+		exact(out)
+	case <-time.After(5 * time.Second):
+		t.Fatal("retry did not complete after body admission")
+	}
+	exact(a.callWorker("PUT", path, token, actor, key, payload))
+	primaryError(t, a.callWorker("PUT", path, token, actor, "fresh-focus-key", payload), 401, "unauthorized")
+	primaryError(t, a.callWorker("PUT", path, token, actor, key, primaryRequest(0, otherJob)), 401, "unauthorized")
+
+	if _, err = a.store.DB().ExecContext(t.Context(), "UPDATE credentials SET revoked=1 WHERE token_sha256=?", hash); err != nil {
+		t.Fatal(err)
+	}
+	primaryError(t, a.callWorker("PUT", path, token, actor, key, payload), 401, "unauthorized")
+	if after := primaryCounts(t, a); !reflect.DeepEqual(before, after) {
+		t.Fatalf("retired or revoked retry changed durable counts: before=%v after=%v", before, after)
 	}
 }

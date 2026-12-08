@@ -108,9 +108,12 @@ func TestPolicyHTTPAuthorizationCookieInstanceAndRevocation(t *testing.T) {
 	login.Header.Set("Authorization", "Bearer "+f.admin)
 	login.Header.Set("X-FC-Instance", f.store.InstanceID())
 	id := strings.Repeat("a", 32)
-	_, cookie, err := f.store.CreateBrowserSession(login, id, false)
+	session, cookie, err := f.store.CreateBrowserSessionWithOptions(login, id, false, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if session.AllowWrites || session.CanEditPresentation {
+		t.Fatal("administrator cookie did not honor explicit read-only ceiling")
 	}
 	before = policyState(t, f)
 	for _, x := range []struct {
@@ -122,11 +125,30 @@ func TestPolicyHTTPAuthorizationCookieInstanceAndRevocation(t *testing.T) {
 		r.Header.Set("X-FC-Browser-Session", id)
 		r.Header.Set("X-FC-Instance", f.store.InstanceID())
 		r.Header.Set("Idempotency-Key", "cookie-denied")
+		r.Header.Set("Origin", "http://localhost")
 		r.AddCookie(cookie)
 		w := httptest.NewRecorder()
 		f.handler.ServeHTTP(w, r)
 		evidenceHTTPRequire(t, w, x.status, x.code)
 	}
+	// A write-approved administrator session still cannot use policy writes.
+	writeID := strings.Repeat("b", 32)
+	writable, writeCookie, err := f.store.CreateBrowserSessionWithOptions(login, writeID, true, false)
+	if err != nil || writeCookie == nil || !writable.AllowWrites || !writable.CanEditPresentation {
+		t.Fatalf("administrator fixture did not create a write-approved cookie: %v", err)
+	}
+	// Use a valid update at the current revision, not a stale create request.
+	update := `{"expected_revision":1,"required_channels":["cli"],"paused_channels":["hosted"],"max_review_files":8}`
+	r := httptest.NewRequest("POST", "http://localhost"+path, strings.NewReader(update))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-FC-Browser-Session", writeID)
+	r.Header.Set("X-FC-Instance", f.store.InstanceID())
+	r.Header.Set("Idempotency-Key", "cookie-policy-write")
+	r.Header.Set("Origin", "http://localhost")
+	r.AddCookie(writeCookie)
+	w := httptest.NewRecorder()
+	f.handler.ServeHTTP(w, r)
+	evidenceHTTPRequireBrowserOperationDenied(t, w)
 	if policyState(t, f) != before {
 		t.Fatal("cookie reads/denied write changed policy")
 	}

@@ -3,11 +3,14 @@ package adoptionholds_test
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	m "github.com/benhook1013/FireController/internal/adoptionholdsmodel"
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 func TestOrdinaryWriterResolvesButCannotImportAndRevokedReplayRefuses(t *testing.T) {
@@ -57,21 +60,63 @@ func TestOrdinaryWriterResolvesButCannotImportAndRevokedReplayRefuses(t *testing
 	login.Header.Set("Authorization", "Bearer "+token)
 	login.Header.Set("X-FC-Instance", f.store.InstanceID())
 	browserID := strings.Repeat("c", 32)
-	_, cookie, err := f.store.CreateBrowserSession(login, browserID, false)
+	session, cookie, err := f.store.CreateBrowserSession(login, browserID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if session.AllowWrites {
+		t.Fatal("read-only credential created a writable session")
+	}
+	switchID := strings.Repeat("e", 32)
+	switchSession, switchCookie, err := f.store.CreateBrowserSessionWithOptions(login, switchID, true, true)
+	if err != nil || switchSession.AllowWrites {
+		t.Fatal("switching login did not preserve the read-only project grant", err)
+	}
 	f.exec(`UPDATE grants SET can_write=1 WHERE credential_id='ordinary_writer'`)
+	probe := func(id string, c *http.Cookie) error {
+		req := httptest.NewRequest("POST", "http://localhost/api/v1/projects/project_one/messages", nil)
+		req.SetPathValue("project_id", "project_one")
+		req.Header.Set("X-FC-Browser-Session", id)
+		req.Header.Set("X-FC-Instance", f.store.InstanceID())
+		req.Header.Set("X-FC-Worker", "worker_one")
+		req.Header.Set("Origin", "http://localhost")
+		req.AddCookie(c)
+		_, err := f.store.Scope(req, "write")
+		return err
+	}
+	for _, session := range []struct {
+		name   string
+		id     string
+		cookie *http.Cookie
+	}{{"default", browserID, cookie}, {"switch-enabled", switchID, switchCookie}} {
+		var denied *core.Error
+		if err := probe(session.id, session.cookie); !errors.As(err, &denied) || denied.Code != "forbidden" {
+			t.Fatalf("grant expansion did not preserve the read-only %s session ceiling: %v", session.name, err)
+		}
+	}
+	writeID := strings.Repeat("d", 32)
+	writeSession, writable, err := f.store.CreateBrowserSessionWithOptions(login, writeID, true, false)
+	if err != nil || !writeSession.AllowWrites {
+		t.Fatal("positive control could not create an approved writable session", err)
+	}
+	if err := probe(writeID, writable); err != nil {
+		t.Fatal("positive control could not use the allowlisted route", err)
+	}
+	// Even the approved cookie cannot use the bearer-only adoption route.
 	r := httptest.NewRequest("POST", "http://localhost"+path, strings.NewReader(`{"expected_revision":1,"reason":"Verified correction","evidence":["commit:proof"]}`))
-	r.Header.Set("X-FC-Browser-Session", browserID)
+	r.Header.Set("X-FC-Browser-Session", writeID)
 	r.Header.Set("X-FC-Instance", f.store.InstanceID())
 	r.Header.Set("X-FC-Worker", "worker_one")
 	r.Header.Set("Idempotency-Key", "cookie-denied")
-	r.AddCookie(cookie)
+	r.Header.Set("Origin", "http://localhost")
+	r.AddCookie(writable)
+	before := f.count("receipts")
 	response := httptest.NewRecorder()
 	f.mux.ServeHTTP(response, r)
 	decode[map[string]any](t, response, 403)
-	before := f.count("receipts")
+	if f.count("receipts") != before || f.count("review_adoption_resolutions") != 1 {
+		t.Fatal("adoption route refusal wrote state")
+	}
 	f.exec(`UPDATE grants SET can_write=0 WHERE credential_id='ordinary_writer'`)
 	decode[map[string]any](t, f.call("POST", path, token, "worker_one", "resolve", resolution), 403)
 	if _, err = f.service.Resolve(t.Context(), scope, id, "resolve", resolution); err == nil {

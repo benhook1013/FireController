@@ -894,7 +894,7 @@ export class Api {
         event: 'project-events', snapshot: selected => { if (first) { const value = first; first = undefined; return Promise.resolve(value); } return this.presentation(selected); },
         snapshotCursor: value => value.event_cursor, openStream: (after, selected) => this.openEventStream('project-events', after, 25, selected),
         readFailure: async (response, selected) => { const request = requestBudget([selected], 5000); try { return await readFailure(response, request.signal); } finally { request.close(); } },
-        decodePage: data => { const value = assessmentJSON(data); if (!validMetadataPage(value, 25)) throw new ApiError('invalid_response', 'The project event page is invalid.'); return value; },
+        decodePage: data => { const value = assessmentJSON(data); if (!validMetadataPage(value, 25, this.projectId)) throw new ApiError('invalid_response', 'The project event page is invalid.'); return value; },
         pageCursor: page => page.event_cursor, substantive: page => page.items.length > 0,
         parseStreamError: data => { try { return serverError(assessmentJSON(data), 0); } catch { return new ApiError('invalid_response', 'The project stream error is invalid.'); } },
       }, callbacks, controller.signal);

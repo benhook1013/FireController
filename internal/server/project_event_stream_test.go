@@ -264,16 +264,51 @@ func TestProjectStreamSlowFlushUsesSharedDeadline(t *testing.T) {
 }
 
 func TestProjectStreamHTTPBrowserSessionReadAuthority(t *testing.T) {
+	t.Run("read-only", func(t *testing.T) { assertProjectStreamHTTPBrowserSessionReadAuthority(t, false) })
+	t.Run("writes-enabled", func(t *testing.T) { assertProjectStreamHTTPBrowserSessionReadAuthority(t, true) })
+}
+
+func assertProjectStreamHTTPBrowserSessionReadAuthority(t *testing.T, writes bool) {
+	t.Helper()
 	f, project, _, _, _ := messageSetup(t)
-	cursor := projectStreamCursor(t, f, project, "", eventClientToken)
 	s := projectStreamServer(t, f, context.Background())
 	base, err := url.Parse(s.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sessionID := strings.Repeat("a", 32)
-	cookie := browserLogin(t, f, project, eventClientToken, sessionID, base.Host)
+	token := eventClientToken
+	if !writes {
+		// Exercise a genuinely read-only underlying credential even on
+		// automatic-session variants of the service.
+		token = "synthetic-project-stream-read-token-1234567"
+		f.grant(t, project, token, false)
+	}
+	cursor := projectStreamCursor(t, f, project, "", token)
+	cookie := browserLoginCapabilities(t, f, project, token, sessionID, base.Host, writes, false)
 	receipts, events := count(t, f.store, "receipts"), count(t, f.store, "events")
+	sessionCtx, cancelSession := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelSession()
+	sessionRequest, err := http.NewRequestWithContext(sessionCtx, http.MethodGet, s.URL+"/api/v1/projects/"+project+"/browser-session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionRequest.Header.Set("X-FC-Browser-Session", sessionID)
+	sessionRequest.Header.Set("X-FC-Instance", f.store.InstanceID())
+	sessionRequest.AddCookie(cookie)
+	sessionResponse, err := s.Client().Do(sessionRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session struct {
+		AllowWrites *bool `json:"allow_writes"`
+	}
+	err = json.NewDecoder(sessionResponse.Body).Decode(&session)
+	sessionResponse.Body.Close()
+	cancelSession()
+	if sessionResponse.StatusCode != http.StatusOK || err != nil || session.AllowWrites == nil || *session.AllowWrites != writes {
+		t.Fatalf("issued browser session did not advertise allow_writes=%t: status %d, decode error %v", writes, sessionResponse.StatusCode, err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	r, _ := http.NewRequestWithContext(ctx, "GET", s.URL+"/api/v1/projects/"+project+"/project-events/stream?cursor="+url.QueryEscape(cursor), nil)

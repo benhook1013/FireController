@@ -97,12 +97,45 @@ describe('live private project views', () => {
     } finally { f.close(); }
   });
 
+  it('binds project-owned resources exactly and keeps ordinary job and worker identifiers strict', () => {
+    const projectId = 'release.β';
+    for (const event_type of ['project.presentation_changed', 'reviews.configured', 'reviews.policy_configured', 'reviews.adoption_obligations_imported', 'coordination.imported'] as const) {
+      expect(validMetadataPage(page([{ event_type, resource_id: projectId }]), 1, projectId)).toBe(true);
+      expect(validMetadataPage(page([{ event_type, resource_id: 'another.project' }]), 1, projectId)).toBe(false);
+      expect(validMetadataPage(page([{ event_type, resource_id: 'another_project' }]), 1, projectId)).toBe(false);
+    }
+    expect(validMetadataPage(page([{ event_type: 'job.summary_replaced', resource_id: 'job_one' }]), 1, projectId)).toBe(true);
+    for (const event_type of ['job.summary_replaced', 'workers.created'] as const) {
+      expect(validMetadataPage(page([{ event_type, resource_id: projectId }]), 1, projectId)).toBe(false);
+    }
+  });
+
+  it('accepts exact retained worker IDs on retirement with other event validators unchanged', () => {
+    const projectId = 'project_one';
+    const retirement = (resource_id: string) => ({ event_type: 'workers.retired', resource_id } as const);
+    const retained = ['team?1', 'team/worker', 'ops\\west', 'w'.repeat(129), 'ops\twest', 'β'.repeat(2048)];
+    expect(validMetadataPage(page(retained.map(retirement)), retained.length, projectId)).toBe(true);
+    expect(validMetadataPage(page([retirement('β'.repeat(2049))]), 1, projectId)).toBe(false);
+    for (const resource_id of ['', 'ops\nwest', 'ops\u007fwest', '\uD800']) {
+      expect(validMetadataPage(page([retirement(resource_id)]), 1, projectId)).toBe(false);
+    }
+    expect(validMetadataPage(page([{ event_type: 'workers.created', resource_id: 'team/worker' }]), 1, projectId)).toBe(false);
+    expect(validMetadataPage(page([{ event_type: 'workers.renamed', resource_id: 'team?1' }]), 1, projectId)).toBe(false);
+  });
+
   it('accepts only the bounded explicit change vocabulary without messages or payloads', () => {
     const complete = page(projectEventTypes.map(event_type => ({ event_type, resource_id: 'record_one' })));
-    expect(validMetadataPage(complete, projectEventTypes.length)).toBe(true);
+    expect(validMetadataPage(complete, projectEventTypes.length, 'record_one')).toBe(true);
+    const roundThenJob = page([
+      { event_type: 'reviews.rounds_configured', resource_id: '42/cli' },
+      { event_type: 'job.updated', resource_id: 'job_one' },
+    ]);
+    expect(validMetadataPage(roundThenJob, 2, 'record_one')).toBe(true);
+    expect(validMetadataPage(page([{ event_type: 'reviews.rounds_configured', resource_id: '42/other' }]), 1, 'record_one')).toBe(false);
+    expect(validMetadataPage(page([{ event_type: 'job.updated', resource_id: '42/cli' }]), 1, 'record_one')).toBe(false);
     for (const kind of ['message.sent', 'credentials.revoked', 'review.cli_preflight', 'review.future_kind']) {
-      expect(validMetadataPage({ ...complete, items: [{ ...complete.items[0], event_type: kind }] }, 25)).toBe(false);
+      expect(validMetadataPage({ ...complete, items: [{ ...complete.items[0], event_type: kind }] }, 25, 'record_one')).toBe(false);
     }
-    expect(validMetadataPage({ ...complete, items: [{ ...complete.items[0], payload: { body: 'private' } }] }, 25)).toBe(false);
+    expect(validMetadataPage({ ...complete, items: [{ ...complete.items[0], payload: { body: 'private' } }] }, 25, 'record_one')).toBe(false);
   });
 });

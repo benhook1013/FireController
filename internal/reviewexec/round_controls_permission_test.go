@@ -40,7 +40,7 @@ func TestRoundControlsHTTPOrdinaryWriterGrantCloseReopenAndReplay(t *testing.T) 
 	login.Header.Set("Authorization", "Bearer "+f.reader)
 	login.Header.Set("X-FC-Instance", f.store.InstanceID())
 	id := strings.Repeat("b", 32)
-	_, cookie, err := f.store.CreateBrowserSession(login, id, false)
+	_, cookie, err := f.store.CreateBrowserSession(login, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,8 +52,37 @@ func TestRoundControlsHTTPOrdinaryWriterGrantCloseReopenAndReplay(t *testing.T) 
 	response := httptest.NewRecorder()
 	f.handler.ServeHTTP(response, request)
 	evidenceHTTPRequire(t, response, 403, "forbidden")
+	// A separately issued writer cookie can authenticate an ordinary write,
+	// but cannot replay the otherwise valid bearer operation through the browser.
+	login.Header.Set("Authorization", "Bearer "+f.writer)
+	approvedID := strings.Repeat("c", 32)
+	_, approved, err := f.store.CreateBrowserSessionWithOptions(login, approvedID, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approvedRequest := func(path, key, body string) *http.Request {
+		r := httptest.NewRequest("POST", "http://localhost"+path, strings.NewReader(body))
+		r.Header.Set("X-FC-Browser-Session", approvedID)
+		r.Header.Set("X-FC-Instance", f.store.InstanceID())
+		r.Header.Set("Origin", "http://localhost")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", key)
+		r.AddCookie(approved)
+		return r
+	}
+	probe := approvedRequest("/api/v1/projects/"+attemptProject+"/messages", "writer-grant", grant)
+	probe.SetPathValue("project_id", attemptProject)
+	if scope, err := f.store.Scope(probe, "write"); err != nil || scope.ProjectID != attemptProject {
+		t.Fatal("approved cookie could not authorize the ordinary write route", err)
+	}
+	approvedResponse := httptest.NewRecorder()
+	f.handler.ServeHTTP(approvedResponse, approvedRequest(path, "writer-grant", grant))
+	evidenceHTTPRequireBrowserOperationDenied(t, approvedResponse)
+	freshClose := httptest.NewRecorder()
+	f.handler.ServeHTTP(freshClose, approvedRequest(path, "browser-fresh-close", `{"expected_revision":3,"action":"close"}`))
+	evidenceHTTPRequireBrowserOperationDenied(t, freshClose)
 	if roundTables(t, f) != before {
-		t.Fatal("reader, foreign writer or read-only cookie changed controls")
+		t.Fatal("reader, foreign writer or browser cookie changed controls")
 	}
 	if _, err := f.store.DB().Exec(`UPDATE grants SET can_write=0 WHERE credential_id='exec-writer-cred'`); err != nil {
 		t.Fatal(err)

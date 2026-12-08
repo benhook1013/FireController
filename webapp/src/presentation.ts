@@ -66,11 +66,25 @@ export function validPresentationSnapshot(v: unknown, project: string): v is Pre
   return object(v) && exact(v, ['presentation', 'event_cursor']) && validPresentation(v.presentation, project) && cursor(v.event_cursor);
 }
 // The stable round-control resource key is a pull number and channel.
-export function validMetadataPage(v: unknown, limit: number): v is ProjectMetadataPage {
+const projectOwnedEvents: ReadonlySet<string> = new Set([
+  'coordination.imported',
+  'project.presentation_changed',
+  'reviews.configured',
+  'reviews.policy_configured',
+  'reviews.adoption_obligations_imported',
+]);
+function metadataResource(eventType: string, value: unknown, project: string): boolean {
+  if (projectOwnedEvents.has(eventType)) return sessionProjectIdentity(value) && value === project;
+  // Retirement carries the exact opaque worker ID, using the server's retained-worker bounds.
+  if (eventType === 'workers.retired') return typeof value === 'string' && value !== '' && encoder.encode(value).length <= 4096
+    && !/[\x00-\x08\x0a-\x1f\x7f\uD800-\uDFFF]/u.test(value);
+  return identity(value) || (eventType === 'reviews.rounds_configured' && typeof value === 'string' && /^[1-9][0-9]{0,18}\/(?:cli|hosted)$/u.test(value));
+}
+export function validMetadataPage(v: unknown, limit: number, project: string): v is ProjectMetadataPage {
   if (!object(v) || !exact(v, ['items', 'event_cursor', 'has_more']) || !Array.isArray(v.items) || v.items.length > limit || !cursor(v.event_cursor) || typeof v.has_more !== 'boolean' || v.has_more && v.items.length === 0) return false;
   const seen = new Set<string>();
   for (const item of v.items) {
-    if (!object(item) || !exact(item, ['event_type', 'resource_id', 'revision', 'event_cursor']) || typeof item.event_type !== 'string' || !projectEventTypeSet.has(item.event_type) || !identity(item.resource_id) || !positive(item.revision) || !cursor(item.event_cursor) || seen.has(item.event_cursor)) return false;
+    if (!object(item) || !exact(item, ['event_type', 'resource_id', 'revision', 'event_cursor']) || typeof item.event_type !== 'string' || !projectEventTypeSet.has(item.event_type) || !metadataResource(item.event_type, item.resource_id, project) || !positive(item.revision) || !cursor(item.event_cursor) || seen.has(item.event_cursor)) return false;
     seen.add(item.event_cursor);
   }
   return !v.has_more || v.items.at(-1)?.event_cursor === v.event_cursor;

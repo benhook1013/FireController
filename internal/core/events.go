@@ -9,6 +9,16 @@ import (
 )
 
 const messageFeed = "events:incoming-messages:"
+const inboxResyncEvent = "inbox.resync"
+
+// AppendInboxResync invalidates pre-import cursors without representing
+// retained historical inbox items as live sends. The marker is never sent as
+// an event; it reuses the selected worker's existing snapshot recovery.
+func AppendInboxResync(ctx context.Context, tx *sql.Tx, scope Scope, recipient string, importRevision int64) error {
+	return AppendEvent(ctx, tx, scope, inboxResyncEvent, recipient, importRevision, struct {
+		Recipient string `json:"recipient_worker_id"`
+	}{recipient})
+}
 
 // MessageEventCursor is taken in the caller's already-authorized snapshot.
 // It covers all project changes, including gaps filtered from this worker feed.
@@ -43,7 +53,7 @@ type EventPage struct {
 
 // readMessageEvents rechecks current authorization in the same read transaction
 // as both the retained events and the returned watermark.
-func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64, limit int) (EventPage, error) {
+func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64, limit int, includeAssignments bool) (EventPage, error) {
 	page := EventPage{Items: make([]Event, 0, limit)}
 	err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
 		var head int64
@@ -57,35 +67,65 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 		// the unseen suffix. Seeking that suffix avoids scanning the complete
 		// retained project history on every ordinary current-cursor wait.
 		var expired bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM events WHERE project_id=? AND sequence>? AND julianday(created_at)<julianday(?))", scope.ProjectID, after, time.Now().UTC().Add(-7*24*time.Hour).Format(time.RFC3339Nano)).Scan(&expired); err != nil {
+		const legacyOrigin = "json_extract(payload_json,'$.origin_kind') IS NULL"
+		expiryQuery := "SELECT EXISTS(SELECT 1 FROM events WHERE project_id=? AND sequence>? AND julianday(created_at)<julianday(?)"
+		if !IncludesControllerInbox(ctx) {
+			// Controller-only events do not wake the legacy feed and cannot
+			// consume its replay lifetime while it is waiting.
+			expiryQuery += " AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR " + legacyOrigin + ")"
+		}
+		if err := tx.QueryRowContext(ctx, expiryQuery+")", scope.ProjectID, after, time.Now().UTC().Add(-7*24*time.Hour).Format(time.RFC3339Nano)).Scan(&expired); err != nil {
 			return err
 		}
 		if expired {
 			return Fail("resync_required", "The event replay window expired; obtain a new scoped snapshot.", 409)
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT sequence,project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE project_id=? AND sequence>? AND event_type IN ('message.sent','message.seen','message.acknowledged') AND json_extract(payload_json,'$.recipient_worker_id')=? ORDER BY sequence LIMIT ?`, scope.ProjectID, after, scope.WorkerID, limit+1)
+		kinds := "'message.sent','message.seen','message.acknowledged','" + inboxResyncEvent + "'"
+		if includeAssignments {
+			kinds += ",'job.assigned','job.unassigned'"
+		}
+		query := `SELECT sequence,project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE project_id=? AND sequence>? AND event_type IN (` + kinds + `) AND json_extract(payload_json,'$.recipient_worker_id')=?`
+		if !IncludesControllerInbox(ctx) {
+			query += " AND " + legacyOrigin
+		}
+		rows, err := tx.QueryContext(ctx, query+` ORDER BY sequence LIMIT ?`, scope.ProjectID, after, scope.WorkerID, limit+1)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
+		hasAssignment := false
 		for rows.Next() {
 			var event Event
 			var payload string
 			if err := rows.Scan(&event.Sequence, &event.ProjectID, &event.Type, &event.ResourceID, &event.Revision, &event.ActorID, &payload, &event.CreatedAt); err != nil {
 				return err
 			}
-			event.Payload, err = messageFeedPayload(event.Type, payload)
+			if event.Type == inboxResyncEvent {
+				if len(page.Items) == limit || hasAssignment {
+					// A probe or an assignment-bearing prefix must be delivered
+					// before the import barrier. The replacement inbox snapshot
+					// can recover inbox items, but it contains no assignments.
+					page.HasMore = true
+					break
+				}
+				page = EventPage{}
+				return Fail("resync_required", "Pending inbox history was imported; obtain a new scoped snapshot.", 409)
+			}
+			event.Payload, err = messageFeedPayload(event.Type, payload, IncludesControllerInbox(ctx))
 			if err != nil {
 				return err
 			}
+			hasAssignment = hasAssignment || event.Type == "job.assigned" || event.Type == "job.unassigned"
 			page.Items = append(page.Items, event)
 		}
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		page.HasMore = len(page.Items) > limit
-		if page.HasMore {
+		page.HasMore = page.HasMore || len(page.Items) > limit
+		if len(page.Items) > limit {
 			page.Items = page.Items[:limit]
+		}
+		if page.HasMore {
 			head = page.Items[len(page.Items)-1].Sequence
 		}
 		page.Cursor = s.Cursor(scope, messageFeed+scope.WorkerID, strconv.FormatInt(head, 10))
@@ -94,16 +134,38 @@ func (s *Store) readMessageEvents(ctx context.Context, scope Scope, after int64,
 	return page, err
 }
 
-// Preserve the existing feed bytes and bounds unless the new peer-ACK audit
-// field needs attenuation. The true actor remains in durable event storage.
-func messageFeedPayload(kind, payload string) (json.RawMessage, error) {
+// The incoming feed exposes delivery metadata, never extra durable audit facts.
+func messageFeedPayload(kind, payload string, controller ...bool) (json.RawMessage, error) {
 	var retained map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(payload), &retained); err != nil {
 		return nil, err
 	}
-	if _, ok := retained["actor_worker_id"]; !ok {
-		return json.RawMessage(payload), nil
+	if raw, present := retained["origin_kind"]; present && string(raw) == "null" {
+		// The replay predicate and commit notification already treat null as
+		// ordinary unmarked history. Do not expose it as an origin label.
+		delete(retained, "origin_kind")
 	}
-	delete(retained, "actor_worker_id")
-	return json.Marshal(retained)
+	if raw, present := retained["origin_kind"]; present {
+		var origin string
+		if len(controller) == 0 || !controller[0] || json.Unmarshal(raw, &origin) != nil || origin != "controller" {
+			return nil, Fail("storage_unavailable", "Stored message origin is unavailable.", 500)
+		}
+	}
+	fields := []string{"recipient_worker_id"}
+	if len(controller) > 0 && controller[0] {
+		fields = append(fields, "origin_kind")
+	}
+	if kind == "message.sent" || kind == "message.seen" || kind == "message.acknowledged" {
+		fields = append(fields, "conversation_id")
+	}
+	if kind == "message.sent" || kind == "job.assigned" || kind == "job.unassigned" {
+		fields = append(fields, "sender_worker_id")
+	}
+	public := make(map[string]json.RawMessage, len(fields))
+	for _, field := range fields {
+		if value, ok := retained[field]; ok {
+			public[field] = value
+		}
+	}
+	return json.Marshal(public)
 }

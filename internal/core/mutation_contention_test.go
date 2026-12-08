@@ -7,6 +7,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -901,4 +903,155 @@ func (r *delayedRetirementRefusalRows) Close() error {
 		<-r.deadline
 	}
 	return r.Rows.Close()
+}
+
+func TestMutateDeadlinePermitsExactRetirementReceiptRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _, _ := streamFixture(t)
+		parent, cancel := context.WithTimeout(t.Context(), 3*writeTimeout)
+		defer cancel()
+		req := httptest.NewRequestWithContext(parent, http.MethodPost, "http://synthetic", nil)
+		req.SetPathValue("project_id", "project")
+		req.SetPathValue("worker_id", "worker")
+		req.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
+		req.Header.Set("X-FC-Worker", "worker")
+		if _, err := s.db.ExecContext(parent, "INSERT INTO connector_credentials VALUES('credential','project','worker')"); err != nil {
+			t.Fatal(err)
+		}
+		firstScope, err := s.Scope(req, "write")
+		if err != nil {
+			t.Fatal(err)
+		}
+		retryScope, err := s.Scope(req, "write")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := Mutation{Operation: "workers.retire", Target: firstScope.WorkerID, Key: "concurrent-retirement", Request: struct{}{}}
+		first, err := s.Mutate(parent, firstScope, m, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO worker_retirements VALUES(?,?,?,?)", firstScope.ProjectID, firstScope.WorkerID, time.Now().UTC().Format(time.RFC3339Nano), firstScope.PrincipalID); err != nil {
+				return nil, err
+			}
+			if err := AppendEvent(ctx, tx, firstScope, "workers.retired", firstScope.WorkerID, 1, struct{}{}); err != nil {
+				return nil, err
+			}
+			return map[string]any{"id": firstScope.WorkerID, "revision": 2, "outcome": "retired"}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		readCounts := func() (receipts, events int) {
+			t.Helper()
+			if err := s.db.QueryRowContext(parent, `SELECT
+				(SELECT count(*) FROM receipts WHERE operation='workers.retire' AND key='concurrent-retirement'),
+				(SELECT count(*) FROM events WHERE project_id=? AND event_type='workers.retired' AND resource_id=?)`, firstScope.ProjectID, m.Target).Scan(&receipts, &events); err != nil {
+				t.Fatal(err)
+			}
+			return receipts, events
+		}
+		if receipts, events := readCounts(); receipts != 1 || events != 1 {
+			t.Fatalf("initial retirement did not commit precisely once: receipts=%d events=%d", receipts, events)
+		}
+		var seq int
+		var name, path string
+		if err := s.db.QueryRowContext(parent, "PRAGMA database_list").Scan(&seq, &name, &path); err != nil {
+			t.Fatal(err)
+		}
+		original := s.writer
+		defer original.Close()
+		u := databaseURL(path)
+		u.RawQuery = "_txlock=immediate&_pragma=foreign_keys(1)"
+		s.writer = sql.OpenDB(delayedRetirementRefusalConnector{driver: original.Driver(), dsn: u.String()})
+		start := time.Now()
+		reply, err := s.Mutate(parent, retryScope, m, func(context.Context, *sql.Tx) (any, error) {
+			t.Fatal("retired worker unexpectedly entered the mutation")
+			return nil, nil
+		})
+		var failure *Error
+		if len(reply) != 0 || !IsRetiredConnectorBindingRefusal(err) || !errors.As(err, &failure) || failure.Code != "unauthorized" || parent.Err() != nil || time.Since(start) != writeTimeout {
+			t.Fatalf("retirement denial did not survive the local budget: %v, caller=%v elapsed=%v", err, parent.Err(), time.Since(start))
+		}
+		recovered, err := s.ReplayRetiredConnectorRetirement(req, m.Key)
+		if err != nil || !bytes.Equal(first, recovered) {
+			t.Fatalf("exact first receipt was not recoverable: %v", err)
+		}
+		if receipts, events := readCounts(); receipts != 1 || events != 1 {
+			t.Fatalf("retirement recovery changed durable counts: receipts=%d events=%d", receipts, events)
+		}
+	})
+}
+
+func TestMutateDeadlinePermitsExactRetiredWorkerPauseReceiptRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _, _ := streamFixture(t)
+		parent, cancel := context.WithTimeout(t.Context(), 3*writeTimeout)
+		defer cancel()
+		req := httptest.NewRequestWithContext(parent, http.MethodPut, "http://synthetic", nil)
+		req.SetPathValue("project_id", "project")
+		req.SetPathValue("worker_id", "other-worker")
+		req.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
+		req.Header.Set("X-FC-Worker", "worker")
+		if _, err := s.db.ExecContext(parent, `INSERT INTO connector_credentials VALUES('credential','project','worker');
+			INSERT INTO workers VALUES('project','other-worker','Other worker')`); err != nil {
+			t.Fatal(err)
+		}
+		firstScope, err := s.Scope(req, "write")
+		if err != nil {
+			t.Fatal(err)
+		}
+		retryScope, err := s.Scope(req, "write")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Match the normalized pause request fingerprint used by the HTTP handler.
+		request := struct {
+			ExpectedRevision int64  `json:"expected_revision"`
+			Paused           bool   `json:"paused"`
+			Reason           string `json:"reason"`
+		}{ExpectedRevision: 0, Paused: true, Reason: "routine maintenance"}
+		m := Mutation{Operation: "workers.pause", Target: "other-worker", Key: "concurrent-pause", Request: request}
+		first, err := s.Mutate(parent, firstScope, m, func(ctx context.Context, tx *sql.Tx) (any, error) {
+			if err := AppendEvent(ctx, tx, firstScope, "worker.pause_changed", m.Target, 1, struct{}{}); err != nil {
+				return nil, err
+			}
+			return map[string]any{"id": m.Target, "revision": 1, "outcome": "updated"}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.db.ExecContext(parent, "INSERT INTO worker_retirements VALUES(?,?,?,?)", firstScope.ProjectID, firstScope.WorkerID, time.Now().UTC().Format(time.RFC3339Nano), firstScope.PrincipalID); err != nil {
+			t.Fatal(err)
+		}
+		var seq int
+		var name, path string
+		if err := s.db.QueryRowContext(parent, "PRAGMA database_list").Scan(&seq, &name, &path); err != nil {
+			t.Fatal(err)
+		}
+		original := s.writer
+		defer original.Close()
+		u := databaseURL(path)
+		u.RawQuery = "_txlock=immediate&_pragma=foreign_keys(1)"
+		s.writer = sql.OpenDB(delayedRetirementRefusalConnector{driver: original.Driver(), dsn: u.String()})
+		start := time.Now()
+		reply, err := s.Mutate(parent, retryScope, m, func(context.Context, *sql.Tx) (any, error) {
+			t.Fatal("retired worker unexpectedly entered the mutation")
+			return nil, nil
+		})
+		var failure *Error
+		if len(reply) != 0 || !IsRetiredConnectorBindingRefusal(err) || !errors.As(err, &failure) || failure.Code != "unauthorized" || parent.Err() != nil || time.Since(start) != writeTimeout {
+			t.Fatalf("pause denial did not survive the local budget: %v, caller=%v elapsed=%v", err, parent.Err(), time.Since(start))
+		}
+		recovered, err := s.ReplayRetiredConnectorWorkerPause(req, m.Key, request, &request.ExpectedRevision)
+		if err != nil || !bytes.Equal(first, recovered) {
+			t.Fatalf("exact pause receipt was not recoverable: %v", err)
+		}
+		var receipts, events int
+		if err := s.db.QueryRowContext(parent, `SELECT
+			(SELECT count(*) FROM receipts WHERE operation='workers.pause' AND key='concurrent-pause'),
+			(SELECT count(*) FROM events WHERE event_type='worker.pause_changed')`).Scan(&receipts, &events); err != nil {
+			t.Fatal(err)
+		}
+		if receipts != 1 || events != 1 {
+			t.Fatalf("pause recovery changed durable counts: receipts=%d events=%d", receipts, events)
+		}
+	})
 }

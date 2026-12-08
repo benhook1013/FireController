@@ -9,18 +9,20 @@ import (
 // StreamMessageEvents uses commit notifications as coalesced hints and durable
 // reads as delivery authority. Callbacks run after read transactions finish.
 // Returning from a callback does not acknowledge processing on the client's behalf.
-func (s *Store) StreamMessageEvents(ctx context.Context, scope Scope, cursor string, limit int, deliver func(EventPage) error, heartbeat func() error) error {
-	return s.streamMessageEvents(ctx, scope, cursor, limit, deliver, heartbeat, 15*time.Second)
+// Assignment attention is opt-in and shares the same selected-worker cursor.
+func (s *Store) StreamMessageEvents(ctx context.Context, scope Scope, cursor string, limit int, deliver func(EventPage) error, heartbeat func() error, includeAssignments ...bool) error {
+	return s.streamMessageEvents(ctx, scope, cursor, limit, deliver, heartbeat, 15*time.Second, includeAssignments...)
 }
 
-func (s *Store) streamMessageEvents(ctx context.Context, scope Scope, cursor string, limit int, deliver func(EventPage) error, heartbeat func() error, heartbeatInterval time.Duration) error {
+func (s *Store) streamMessageEvents(ctx context.Context, scope Scope, cursor string, limit int, deliver func(EventPage) error, heartbeat func() error, heartbeatInterval time.Duration, includeAssignments ...bool) error {
 	if scope.WorkerID == "" || cursor == "" || limit < 1 || limit > 100 || deliver == nil || heartbeat == nil {
 		return Fail("validation_failed", "Use a selected worker, snapshot cursor, limit 1-100 and stream callbacks.", 400)
 	}
+	assignments := len(includeAssignments) > 0 && includeAssignments[0]
 	return s.streamEvents(ctx, scope, cursor, messageFeed+scope.WorkerID,
-		messageTopic{project: scope.ProjectID, worker: scope.WorkerID, feed: messageFeed},
+		messageNotificationTopic(scope, assignments, IncludesControllerInbox(ctx)),
 		func(after int64) (streamEventPage, error) {
-			page, err := s.readMessageEvents(ctx, scope, after, limit)
+			page, err := s.readMessageEvents(ctx, scope, after, limit, assignments)
 			return streamEventPage{page.Cursor, page.HasMore, len(page.Items), func() error { return deliver(page) }}, err
 		}, heartbeat, heartbeatInterval)
 }
@@ -34,6 +36,9 @@ type streamEventPage struct {
 	deliver func() error
 }
 
+// Optional tracking must not hold transport progress until disconnection.
+const streamContactTrackerTimeout = 10 * time.Millisecond
+
 func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed string, topic messageTopic, read func(int64) (streamEventPage, error), heartbeat func() error, heartbeatInterval time.Duration) error {
 	after, err := s.eventPosition(scope, feed, cursor)
 	if err != nil {
@@ -44,6 +49,29 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 		return err
 	}
 	defer release()
+	contactCtx := ctx
+	if scope.workerContact == nil {
+		// Own only registrations recovered by this stream. A registration
+		// already in scope remains owned by its caller's lifetime.
+		var cancelContact context.CancelFunc
+		contactCtx, cancelContact = context.WithCancel(ctx)
+		defer cancelContact()
+	}
+	observeContact := func() {
+		if scope.workerContact == nil {
+			trackerWait, cancel := workerContactBudget(contactCtx, streamContactTrackerTimeout, ctx.Done(), nil)
+			defer cancel()
+			// A successful authorized transport contact can recover admission
+			// after temporary pressure without erasing the coverage gap.
+			scope.workerContact = s.observeWorkerContactWithAdmission(trackerWait, contactCtx, scope)
+			return
+		}
+		// Skipping a contended refresh must not detach the caller's
+		// registration or hold replay/heartbeats until disconnect.
+		trackerWait, cancel := workerContactBudget(contactCtx, streamContactTrackerTimeout, ctx.Done(), scope.workerContact.lifetime.Done())
+		defer cancel()
+		s.touchWorkerContactWithAdmission(trackerWait, contactCtx, scope, time.Now)
+	}
 	heartbeats := time.NewTicker(heartbeatInterval)
 	defer heartbeats.Stop()
 	initial := true
@@ -52,6 +80,11 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 			return err
 		}
 		page, err := read(after)
+		// The read layer can classify an interrupted snapshot as a storage
+		// error. At the stream boundary, a canceled caller owns termination.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			return err
 		}
@@ -66,12 +99,20 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 			if err != nil {
 				return err
 			}
+			// A busy stream may deliver pages without waiting for a heartbeat.
+			// Count successful non-empty deliveries, never attempted ones.
+			if page.count > 0 {
+				observeContact()
+			}
 		}
 		initial = false
 		if page.hasMore {
 			continue
 		}
 		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -80,12 +121,17 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 			case <-heartbeats.C:
 				// Check current authorization, without replay/domain scans, and
 				// close the read transaction before touching a slow transport.
-				if err = s.Read(ctx, scope, func(context.Context, *sql.Tx) error { return nil }); err != nil {
+				err = s.Read(ctx, scope, func(context.Context, *sql.Tx) error { return nil })
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				if err != nil {
 					return err
 				}
 				if err = heartbeat(); err != nil {
 					return err
 				}
+				observeContact()
 			}
 		}
 	read:

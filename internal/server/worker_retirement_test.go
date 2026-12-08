@@ -34,7 +34,11 @@ type retirementPreview struct {
 
 func retirementFixture(t *testing.T) (*fixture, string, string, string) {
 	t.Helper()
-	f := setup(t)
+	return retirementFixtureFrom(t, setup(t))
+}
+
+func retirementFixtureFrom(t *testing.T, f *fixture) (*fixture, string, string, string) {
+	t.Helper()
 	for _, ensure := range []func(context.Context, *core.Store) error{jobs.EnsureSchema, inbox.EnsureSchema} {
 		if err := ensure(t.Context(), f.store); err != nil {
 			t.Fatal(err)

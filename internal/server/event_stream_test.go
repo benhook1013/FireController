@@ -114,6 +114,77 @@ func TestMessageStreamActualHTTPReadyCommitReplayAndIdleTimeouts(t *testing.T) {
 	}
 }
 
+func TestMessageStreamPresenceFollowsHTTPConnection(t *testing.T) {
+	f, project, sender, recipient, _ := messageSetup(t)
+	cursor := snapshotRequest(t, f, project, recipient)
+	readerRequest := httptest.NewRequest(http.MethodGet, "/", nil)
+	readerRequest.SetPathValue("project_id", project)
+	readerRequest.Header.Set("Authorization", "Bearer "+eventClientToken)
+	readerRequest.Header.Set("X-FC-Worker", sender)
+	reader, err := f.store.Scope(readerRequest, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := streamServer(t, f, t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	url := server.URL + "/api/v1/projects/" + project + "/message-events/stream?cursor=" + url.QueryEscape(cursor)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+eventClientToken)
+	req.Header.Set("X-FC-Worker", recipient)
+	req.Header.Set("X-FC-Session", strings.Repeat("a", 32))
+	response, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	streamReader := bufio.NewReader(response.Body)
+	readPage(t, streamReader)
+	readAttached := func() bool {
+		t.Helper()
+		state, err := f.store.ReadWorkerPresence(t.Context(), reader, []string{recipient})
+		if err != nil || len(state.Items) != 1 {
+			t.Fatalf("read stream presence: %+v, %v", state, err)
+		}
+		return state.Items[0].Attached
+	}
+	// An empty ready frame does not renew contact if initial admission was skipped.
+	// Deliver ordinary visible messages before measuring attachment lifetime.
+	for attempt := 0; attempt < 3 && !readAttached(); attempt++ {
+		message := sendMessage(t, f, project, sender, recipient, "presence setup", fmt.Sprintf("stream-presence-setup-%d", attempt))
+		page := readPage(t, streamReader)
+		if len(page.Items) != 1 || page.Items[0].ResourceID != message.ID {
+			t.Fatalf("unexpected frame during stream presence setup: %+v", page)
+		}
+	}
+	for deadline := time.Now().Add(time.Second); !readAttached(); {
+		if time.Now().After(deadline) {
+			t.Fatal("opening the HTTP stream did not attach worker presence")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The request is still open after the entire bounded authentication window.
+	// It must stay attached even if authentication cleanup were deferred.
+	time.Sleep(2*time.Second + 50*time.Millisecond)
+	if !readAttached() {
+		t.Fatal("presence used the authentication deadline instead of the connection lifetime")
+	}
+
+	cancel()
+	if err := response.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Second); readAttached(); {
+		if time.Now().After(deadline) {
+			t.Fatal("closing the HTTP stream did not release worker presence")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestMessageStreamStopsOnServiceShutdownWithoutAcknowledgingAndReplaysAfterReconnect(t *testing.T) {
 	f, project, sender, recipient, _ := messageSetup(t)
 	cursor := snapshotRequest(t, f, project, recipient)
@@ -239,8 +310,11 @@ func TestMessageStreamRevocationSendsOneSafeErrorThenCloses(t *testing.T) {
 func TestMessageStreamBoundsFrameBeforeInitialHeaders(t *testing.T) {
 	f, project, _, recipient, _ := messageSetup(t)
 	cursor := snapshotRequest(t, f, project, recipient)
-	payload := `{"recipient_worker_id":"` + recipient + `","synthetic":"` + strings.Repeat("x", 1<<20) + `"}`
-	_, err := f.store.DB().Exec("INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at) VALUES(?,?,?,?,?,?,?)", project, "message.sent", "synthetic-large", 1, "synthetic", payload, time.Now().UTC().Format(time.RFC3339Nano))
+	// Ordinary API delivery metadata is compact. Inject an oversized retained
+	// metadata field to exercise the defensive frame bound after public projection;
+	// unknown audit fields are intentionally omitted from the incoming feed.
+	payload := `{"recipient_worker_id":"` + recipient + `","conversation_id":"` + strings.Repeat("x", 1<<20) + `"}`
+	_, err := f.store.DB().Exec("INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at) VALUES(?,?,?,?,?,?,?)", project, "message.sent", core.NewID("message"), 1, "synthetic", payload, time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,8 +329,10 @@ func TestMessageStreamBoundsFrameBeforeInitialHeaders(t *testing.T) {
 func TestMessageStreamSlowNativeSocketWriteHasDeadline(t *testing.T) {
 	f, project, _, recipient, _ := messageSetup(t)
 	cursor := snapshotRequest(t, f, project, recipient)
-	payload := `{"recipient_worker_id":"` + recipient + `","synthetic":"` + strings.Repeat("x", 8<<10) + `"}`
-	_, err := f.store.DB().Exec(`WITH RECURSIVE numbers(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM numbers WHERE x<3000) INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at) SELECT ?,'message.sent','slow_'||x,1,'synthetic',?,? FROM numbers`, project, payload, time.Now().UTC().Format(time.RFC3339Nano))
+	// Use a projected field so the synthetic retained-data load reaches the native
+	// socket; unknown audit fields would be stripped before serialization.
+	payload := `{"recipient_worker_id":"` + recipient + `","conversation_id":"` + strings.Repeat("x", 8<<10) + `"}`
+	_, err := f.store.DB().Exec(`WITH RECURSIVE numbers(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM numbers WHERE x<3000) INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at) SELECT ?,'message.sent',printf('message_%032x',x),1,'synthetic',?,? FROM numbers`, project, payload, time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,8 +364,9 @@ func TestMessageStreamSlowNativeSocketWriteHasDeadline(t *testing.T) {
 	start := time.Now()
 	select {
 	case <-done:
-		if time.Since(start) < 1500*time.Millisecond || time.Since(start) > 4*time.Second || status.Load() != 200 || attempted.Load() < 1<<19 {
-			t.Fatal("write deadline exceeded")
+		elapsed := time.Since(start)
+		if elapsed < 1500*time.Millisecond || elapsed > 4*time.Second || status.Load() != 200 || attempted.Load() < 1<<19 {
+			t.Fatalf("native write deadline: elapsed=%s status=%d attempted_bytes=%d", elapsed, status.Load(), attempted.Load())
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("non-reading socket retained stream beyond write bound")

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -220,6 +221,59 @@ func restoreTree(t *testing.T, dir string) map[string]string {
 	}
 	return out
 }
+
+type restoreTreeEntry struct {
+	Kind os.FileMode
+	Body string
+}
+
+// restoreTreeEntries records both entry types and regular-file contents.
+func restoreTreeEntries(t *testing.T, dir string) map[string]restoreTreeEntry {
+	t.Helper()
+	out := map[string]restoreTreeEntry{}
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		entry := restoreTreeEntry{Kind: d.Type()}
+		if entry.Kind.IsRegular() {
+			b, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			entry.Body = string(b)
+		}
+		out[rel] = entry
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestRestoreTreeEntriesRecordsEmptyDirectoriesAndFiles(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "empty"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "content"), []byte("ordinary fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]restoreTreeEntry{
+		".":       {Kind: os.ModeDir},
+		"empty":   {Kind: os.ModeDir},
+		"content": {Body: "ordinary fixture"},
+	}
+	if got := restoreTreeEntries(t, dir); !reflect.DeepEqual(got, want) {
+		t.Fatalf("snapshot did not preserve tree shape and contents: got %#v, want %#v", got, want)
+	}
+}
+
 func restoreCode(t *testing.T, err error, code string) {
 	t.Helper()
 	var failure *core.Error
@@ -455,6 +509,17 @@ func TestRestoreStartupGuardsAndOrdinaryRestart(t *testing.T) {
 	}
 }
 
+// Each restore fixture starts as a fresh core database at the current
+// supported base version. Exercise the immediate boundary as it advances.
+func firstUnsupportedFixtureBaseVersion(t *testing.T, f *restoreFixture) string {
+	t.Helper()
+	var version int
+	if err := f.store.DB().QueryRowContext(t.Context(), "PRAGMA user_version").Scan(&version); err != nil || version < 1 {
+		t.Fatalf("fixture lacks a current base schema version: %d, %v", version, err)
+	}
+	return "PRAGMA user_version=" + strconv.Itoa(version+1)
+}
+
 func TestRestoreRejectsRehashedNewerSchemaAndInsideBundleWithoutMutation(t *testing.T) {
 	f := newRestoreFixture(t)
 	bundle := restoreBundle(t, f)
@@ -466,17 +531,21 @@ func TestRestoreRejectsRehashedNewerSchemaAndInsideBundleWithoutMutation(t *test
 		t.Fatal("bundle changed after forbidden destination")
 	}
 	for _, tc := range []struct{ name, sql string }{
-		{"future base version", "PRAGMA user_version=7"},
+		{"future base version", firstUnsupportedFixtureBaseVersion(t, f)},
 		{"supported version with incompatible layout", "DROP INDEX workers_project_name"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			selected := restoreModifiedBundle(t, bundle, tc.sql)
+			selectedBefore := restoreTreeEntries(t, selected)
 			destination := filepath.Join(t.TempDir(), "refused")
 			if _, err := Restore(t.Context(), selected, destination); err == nil {
 				t.Fatal("invalid schema accepted despite valid hashes")
 			}
 			if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("refused variant left destination")
+			}
+			if !reflect.DeepEqual(selectedBefore, restoreTreeEntries(t, selected)) {
+				t.Fatal("schema refusal changed the selected bundle")
 			}
 		})
 	}

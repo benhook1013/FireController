@@ -13,13 +13,17 @@ import (
 
 func browserCoreSession(t *testing.T, s *Store) (string, *http.Cookie) {
 	t.Helper()
+	var writable bool
+	if err := s.DB().QueryRow(`SELECT can_write FROM grants WHERE credential_id='credential' AND project_id='project'`).Scan(&writable); err != nil || !writable {
+		t.Fatal("read-only browser fixture requires a writable underlying grant", err)
+	}
 	id := strings.Repeat("a", 32)
 	r := httptest.NewRequest("POST", "http://localhost/api/v1/projects/project/browser-session", nil)
 	r.SetPathValue("project_id", "project")
 	r.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 	r.Header.Set("X-FC-Instance", s.InstanceID())
-	response, cookie, err := s.CreateBrowserSession(r, id, false)
-	if err != nil || response.ProjectID != "project" || response.SessionID != id {
+	response, cookie, err := s.CreateBrowserSession(r, id)
+	if err != nil || response.ProjectID != "project" || response.SessionID != id || response.AllowWrites || response.CanEditPresentation {
 		t.Fatal("create session failed", err)
 	}
 	return id, cookie
@@ -202,8 +206,8 @@ func TestBrowserSessionLocalTransportRequiresLiteralLoopback(t *testing.T) {
 	}
 }
 
-// A stable handle is a read selector; the derived session always keeps the
-// canonical retained identity, even when it is not a generated ID.
+// A stable handle keeps reads and allowed writes on the canonical retained
+// project, even when that project is not identified by a generated ID.
 func TestBrowserSessionReadsRetainedProjectByCanonicalIDAndHandle(t *testing.T) {
 	s, _, _ := streamFixture(t)
 	if _, err := s.DB().ExecContext(t.Context(), `
@@ -218,7 +222,7 @@ func TestBrowserSessionReadsRetainedProjectByCanonicalIDAndHandle(t *testing.T) 
 	create.SetPathValue("project_id", "release-tools")
 	create.Header.Set("Authorization", "Bearer synthetic-core-stream-token-1234567")
 	create.Header.Set("X-FC-Instance", s.InstanceID())
-	issued, cookie, err := s.CreateBrowserSession(create, selector, true)
+	issued, cookie, err := s.CreateBrowserSessionWithOptions(create, selector, true, false)
 	if err != nil || cookie == nil || issued.ProjectID != "release.2026" || !issued.AllowWrites {
 		t.Fatalf("retained project session: %+v, %v", issued, err)
 	}
@@ -246,15 +250,20 @@ func TestBrowserSessionReadsRetainedProjectByCanonicalIDAndHandle(t *testing.T) 
 	// Both grants are present, so this denial must be the session pin.
 	_, err = s.CurrentBrowserSession(sessionRequest(http.MethodGet, "other-tools", "browser-session"))
 	requireForbidden(err)
-	// Confirm that the same cookie can authorize an ordinary same-origin
-	// message write through the canonical route, but not the read alias.
-	canonical := sessionRequest(http.MethodPost, "release.2026", "messages")
-	canonical.Header.Set("Origin", "http://localhost")
-	if scope, err := s.Scope(canonical, "write"); err != nil || scope.ProjectID != issued.ProjectID {
-		t.Fatalf("canonical write control was not authorized: %q, %v", scope.ProjectID, err)
+	writeScope := func(reference, route string) (Scope, error) {
+		r := sessionRequest(http.MethodPost, reference, route)
+		r.Header.Set("Origin", "http://localhost")
+		return s.Scope(r, "write")
 	}
-	alias := sessionRequest(http.MethodPost, "release-tools", "messages")
-	alias.Header.Set("Origin", "http://localhost")
-	_, err = s.Scope(alias, "write")
+	// A handle can address an explicitly allowed write to the cookie's
+	// project. It cannot expand the cookie's project or route authority.
+	for _, reference := range []string{"release.2026", "release-tools"} {
+		if scope, err := writeScope(reference, "messages"); err != nil || scope.ProjectID != issued.ProjectID {
+			t.Fatalf("allowed write scope through %q did not keep its project: %q, %v", reference, scope.ProjectID, err)
+		}
+	}
+	_, err = writeScope("other-tools", "messages")
+	requireForbidden(err)
+	_, err = writeScope("release-tools", "jobs")
 	requireForbidden(err)
 }

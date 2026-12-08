@@ -14,6 +14,8 @@ import (
 	"modernc.org/sqlite"
 )
 
+const maxMutationReceiptResponseBytes = 256 << 10
+
 // ReceiptTimestamp encodes UTC receipt ages for bytewise SQLite comparison.
 func ReceiptTimestamp(t time.Time) string {
 	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
@@ -145,7 +147,7 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	if err != nil {
 		return nil, Fail("internal_error", "The mutation receipt could not be encoded.", 500)
 	}
-	if len(encoded) > 256<<10 {
+	if len(encoded) > maxMutationReceiptResponseBytes {
 		return nil, Fail("internal_error", "The mutation receipt exceeds its bounded size.", 500)
 	}
 	stage = "store_receipt"
@@ -327,12 +329,24 @@ func AppendEvent(ctx context.Context, tx *sql.Tx, scope Scope, eventType, resour
 		if projectEventType(eventType) {
 			changes.topics[messageTopic{project: scope.ProjectID, feed: projectFeed}] = struct{}{}
 		}
-		if eventType == "message.sent" || eventType == "message.seen" || eventType == "message.acknowledged" {
-			var recipient struct {
-				Worker string `json:"recipient_worker_id"`
-			}
-			if json.Unmarshal(data, &recipient) == nil && recipient.Worker != "" {
-				changes.topics[messageTopic{project: scope.ProjectID, worker: recipient.Worker, feed: messageFeed}] = struct{}{}
+		assignment := eventType == "job.assigned" || eventType == "job.unassigned"
+		if assignment || eventType == inboxResyncEvent || eventType == "message.sent" || eventType == "message.seen" || eventType == "message.acknowledged" {
+			var keys map[string]json.RawMessage
+			var worker string
+			if json.Unmarshal(data, &keys) == nil && json.Unmarshal(keys["recipient_worker_id"], &worker) == nil && worker != "" {
+				target := Scope{ProjectID: scope.ProjectID, WorkerID: worker}
+				changes.topics[messageNotificationTopic(target, true, true)] = struct{}{}
+				if !assignment {
+					changes.topics[messageNotificationTopic(target, false, true)] = struct{}{}
+				}
+				// This mirrors the default replay filter: an origin-marked
+				// event cannot have a visible effect on a legacy subscriber.
+				if origin, exists := keys["origin_kind"]; !exists || string(origin) == "null" {
+					changes.topics[messageNotificationTopic(target, true, false)] = struct{}{}
+					if !assignment {
+						changes.topics[messageNotificationTopic(target, false, false)] = struct{}{}
+					}
+				}
 			}
 		}
 	}
