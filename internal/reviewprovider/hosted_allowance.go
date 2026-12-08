@@ -58,6 +58,31 @@ func HostedChatLimitUnparsed(body string) bool {
 	return strings.HasPrefix(body, hostedChatLimitHeading) && hostedChatCooldown.FindStringSubmatch(body) == nil
 }
 
+const hostedGeneratedReplyMarker = "<!-- This is an auto-generated reply by CodeRabbit -->\n"
+
+// hostedAllowanceStatement reduces a generated reply to its marker and final
+// paragraph. Since 8 Dec 2026 CodeRabbit may open with an acknowledgement
+// ("@user I'll check ...") and a collapsed learnings block; the allowance
+// sentence it answers with stays the last paragraph. Only that paragraph is
+// read, so text before it can neither add nor hide an allowance fact; the
+// exact grammar below still decides what the sentence means.
+func hostedAllowanceStatement(reply string) string {
+	body, ok := strings.CutPrefix(reply, hostedGeneratedReplyMarker)
+	if !ok {
+		return reply
+	}
+	cut := strings.LastIndex(body, "\n\n")
+	if cut < 0 {
+		return reply
+	}
+	// A second generated marker inside the reply is unknown wrapping: keep the
+	// whole reply so the exact grammar refuses it.
+	if strings.Contains(body[:cut], "<!-- coderabbit-ai-generated") || strings.Contains(body[:cut], hostedGeneratedReplyMarker) {
+		return reply
+	}
+	return hostedGeneratedReplyMarker + body[cut+2:]
+}
+
 // HostedChatCooldownReason identifies chat backoff, never review allowance.
 const HostedChatCooldownReason = "provider_chat_cooldown_observed"
 
@@ -165,7 +190,7 @@ func ResolveHostedAllowance(snapshot HostedAllowanceSnapshot, intent HostedTrigg
 		reason := "provider_available_observed"
 		// One observed envelope may precede the exact existing grammar. Do not
 		// normalize whitespace or strip arbitrary, repeated or embedded comments.
-		reply := strings.TrimPrefix(comment.Body, hostedAllowanceGeneratedEnvelope)
+		reply := hostedAllowanceStatement(strings.TrimPrefix(comment.Body, hostedAllowanceGeneratedEnvelope))
 		if chat := hostedChatCooldown.FindStringSubmatch(comment.Body); chat != nil {
 			minutes, _ := strconv.Atoi(chat[2])
 			seconds, _ := strconv.Atoi(chat[3])

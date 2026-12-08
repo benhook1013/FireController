@@ -303,6 +303,13 @@ func (d *HostedDriver) Prepare(ctx context.Context, operation reviewexec.Operati
 			return preparation, reviewHold("hosted_allowance_reply_pending")
 		}
 		if observed.Reason != "allowance_not_proven" || pass == 15 {
+			if observed.Reason == "allowance_reply_unsupported" {
+				// CodeRabbit answered in wording FireController cannot read:
+				// tell operators now rather than when a lane looks stuck.
+				if err := instancehealth.ObserveControllerFault(ctx, d.store, "hosted_allowance_reply_unsupported/"+operation.ProjectID, fmt.Sprintf("CodeRabbit allowance reply on PR #%d (operation %s) has wording FireController cannot read; the review is held hosted_allowance_unproven. Update the allowance grammar.", operation.PullNumber, operation.ID)); err != nil {
+					slog.Warn("unsupported allowance reply alert not recorded", "operation", operation.ID, "error", err)
+				}
+			}
 			return preparation, reviewHold("hosted_allowance_unproven")
 		}
 		if err := d.wait(ctx, 2*time.Second); err != nil {

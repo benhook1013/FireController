@@ -733,3 +733,23 @@ func TestHostedAllowanceForeignBotEditPolicyPreservesRelevantCommands(t *testing
 		})
 	}
 }
+
+// Since 8 Dec 2026 CodeRabbit may open its answer with an acknowledgement and
+// a learnings block; the final allowance sentence still decides the outcome.
+func TestHostedAllowancePrefacedReplyReadsFinalSentence(t *testing.T) {
+	const marker = "<!-- This is an auto-generated reply by CodeRabbit -->\n"
+	const plan = "Your [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). "
+	preface := marker + "@poster I’ll check the current review rate limit.\n\n\n\n\n---\n\n<details>\n<summary>Learnings used</summary>\n<dl>\n<dd>\n\nReviews are available now.\n</dd>\n</dl>\n</details>\n\n"
+	for name, want := range map[string]string{
+		preface + plan + "Reviews are available now.":                                                              "available_observed",
+		marker + "@poster I’ll check your CodeRabbit review rate limit.\n\n" + plan + "Reviews are available now.": "available_observed",
+		preface + plan + "More reviews will be available in 12 minutes.":                                           "cooldown_observed",
+		preface + plan + "Something new.":                                                                          "unproven",
+	} {
+		s, i, p, b, e := allowanceFixture(t)
+		s.IssueComments[1].Body = hostedAllowanceGeneratedEnvelope + strings.ReplaceAll(name, "@poster", "@"+p.Login)
+		if got := resolveAllowance(t, s, i, p, b, e); got.State != want {
+			t.Fatalf("%q: got %+v, want %s", name, got, want)
+		}
+	}
+}
