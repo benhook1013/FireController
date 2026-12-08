@@ -209,3 +209,19 @@ func TestHostedComparisonOnlyRecognizedMetadataAncestorsCanProveScope(t *testing
 		t.Fatal("same-line close/open scope order changed declaration authority")
 	}
 }
+
+// The current <h6> Review info heading is transparent even when the rest of the
+// review is a layout the strict summary decoder cannot read (FireController
+// #135), but a heading nested in another scope still cannot declare the base.
+func TestHostedComparisonHeadingWithUnreadableSummary(t *testing.T) {
+	head, parent, merge := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	heading := "<h6>\n<details>\n<summary>ℹ️ Review info</summary>\n<details>\n<summary>📥 Commits</summary>\n" + hostedScopeDeclaration(parent, head) + "\n</details>\n</details>\n</h6>"
+	unreadable := "**⚠️ Outside diff range comments (1)**\n\n> a layout the strict summary decoder rejects\n\n"
+	if base, ok := ResolveHostedComparison(hostedScopePublication(unreadable+heading), head, parent, merge); !ok || base != parent {
+		t.Fatal("heading after an unreadable summary not transparent", base, ok)
+	}
+	nested := "<details>\n<summary>Prompt for AI agents</summary>\n" + heading + "\n</details>"
+	if base, ok := ResolveHostedComparison(hostedScopePublication(unreadable+nested), head, parent, merge); ok || base != "" {
+		t.Fatal("nested heading declared the base")
+	}
+}

@@ -96,17 +96,11 @@ func currentReviewHeadingOffsets(body string) (int, int) {
 			open, close = line.start, lines[end].start
 		}
 	}
-	if open >= 0 {
-		// Heading transparency must not make an unknown surrounding prompt or
-		// finding section authoritative. This scratch inventory validates only
-		// grammar; its local identity is never returned, retained or credited.
-		inventory := HostedFindingInventory{Complete: true, Findings: []HostedFinding{}}
-		decoder := findingDecoder{inventory: &inventory, seen: map[string]bool{}}
-		decoder.summary(HostedReview{ID: 1, Body: body}, true)
-		if !inventory.Complete {
-			return -1, -1
-		}
-	}
+	// The heading needs no finding decode: the comparison scanner still blocks
+	// a declaration inside any surrounding finding or prompt scope, so a
+	// transparent heading nested there stays non-authoritative. Requiring the
+	// strict summary decoder here made every review FireController imports
+	// only leniently fail comparison_unproven (FireController #135).
 	return open, close
 }
 
