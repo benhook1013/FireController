@@ -27,12 +27,26 @@ func hasPendingLifecycleHint(d lifecycleDue) bool {
 
 // HintGitHub queues acquisition, never provider facts. Only already enrolled,
 // visible PRs in the asserted stable repository can receive these local hints.
+// webhookHintSlots bounds concurrent webhook hint reads.
+var webhookHintSlots = make(chan struct{}, 2)
+
 func (e *Engine) HintGitHub(ctx context.Context, hint githubhook.Hint) error {
 	if ctx == nil || e == nil || e.store == nil {
 		return invalid()
 	}
 	if hint.RepositoryID <= 0 || !hint.Metadata && !hint.CI || len(hint.PullNumbers) > 100 || hint.HeadSHA != "" && !sha.MatchString(hint.HeadSHA) {
 		return nil
+	}
+	// A CI run fans out into dozens of check deliveries at once; each hint
+	// reads the whole queue. Unbounded, they took every SQLite reader and shed
+	// review preparation. Waiting here holds no reader; a hint that cannot get
+	// a slot before its request ends is dropped like any failed hint, and CI
+	// polling still covers it.
+	select {
+	case webhookHintSlots <- struct{}{}:
+		defer func() { <-webhookHintSlots }()
+	case <-ctx.Done():
+		return lifecycleHintUnavailable()
 	}
 	e.lifecycleMu.RLock()
 	watchSchedule := e.lifecycleSchedule
