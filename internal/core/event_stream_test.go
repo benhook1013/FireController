@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
@@ -49,6 +50,30 @@ func commitStreamEvent(t *testing.T, s *Store, scope Scope, id string) {
 }
 func streamSlots(s *Store) int { s.eventMu.Lock(); defer s.eventMu.Unlock(); return s.eventCount }
 
+func TestStreamPreservesCallerCancellationDuringRead(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err := s.streamEvents(ctx, scope, cursor, messageFeed+scope.WorkerID, messageNotificationTopic(scope, false, false),
+		func(int64) (streamEventPage, error) {
+			cancel()
+			readErr := s.Read(ctx, scope, func(context.Context, *sql.Tx) error {
+				t.Fatal("canceled read unexpectedly obtained a snapshot")
+				return nil
+			})
+			if classifyStorageOverload(readErr) != "canceled" {
+				t.Fatalf("fixture did not reach the storage cancellation wrapper: %v", readErr)
+			}
+			return streamEventPage{}, readErr
+		}, func() error {
+			t.Fatal("canceled stream sent a heartbeat")
+			return nil
+		}, time.Second)
+	if !errors.Is(err, context.Canceled) || streamSlots(s) != 0 {
+		t.Fatalf("expected quiet cancellation and released subscription, got %v with %d subscriptions", err, streamSlots(s))
+	}
+}
+
 func TestStreamRegistersBeforeDeliveryAndCallbacksHoldNoTransaction(t *testing.T) {
 	s, scope, cursor := streamFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -89,8 +114,8 @@ func TestStreamDrainsBoundedPagesAndFailedDeliveryCanReplay(t *testing.T) {
 	defer cancel()
 	seen := []int64{}
 	err = s.StreamMessageEvents(ctx, scope, cursor, 1, func(page EventPage) error {
-		if len(page.Items) != 1 {
-			t.Error("unbounded/empty backlog page")
+		if len(page.Items) != 1 || (len(seen) > 0 && page.Items[0].Sequence <= seen[len(seen)-1]) {
+			t.Error("unbounded, empty, or non-advancing backlog page")
 			cancel()
 			return nil
 		}
@@ -214,5 +239,399 @@ func TestStreamHeartbeatRejectsRevokedAccessWithoutReplayScan(t *testing.T) {
 	var failure *Error
 	if !errors.As(err, &failure) || failure.Code != "forbidden" || deliveries != 1 || heartbeats != 0 || streamSlots(s) != 0 {
 		t.Fatalf("heartbeat authorization/release: %v deliveries=%d beats=%d", err, deliveries, heartbeats)
+	}
+}
+
+func TestInboxResyncMarkerWakesBothMessageModesAndStopsPageBeforeMarker(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	type projection struct{ assignments, controller bool }
+	hints := map[projection]*messageWaiter{}
+	for _, controller := range []bool{false, true} {
+		for _, assignments := range []bool{false, true} {
+			mode := projection{assignments: assignments, controller: controller}
+			waiter, release, err := s.addEventWaiter(scope, messageNotificationTopic(scope, mode.assignments, mode.controller))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			hints[mode] = waiter
+		}
+	}
+	commitStreamEvent(t, s, scope, "ordinary")
+	for _, hint := range hints {
+		select {
+		case <-hint.ready:
+		default:
+			t.Fatal("ordinary send failed to notify selected recipient")
+		}
+	}
+	_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "test.import", Target: "batch", Key: "batch", Request: "batch"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		return map[string]string{"id": "batch"}, AppendInboxResync(ctx, tx, scope, scope.WorkerID, 1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for mode, hint := range hints {
+		select {
+		case <-hint.ready:
+		default:
+			t.Fatal("import marker did not notify selected recipient mode", mode)
+		}
+		ctx := WithControllerInbox(t.Context(), mode.controller)
+		page, err := s.MessageEvents(ctx, scope, cursor, 1, 0, mode.assignments)
+		if err != nil || !page.HasMore || len(page.Items) != 1 || page.Items[0].ResourceID != "ordinary" {
+			t.Fatalf("valid page before opaque recovery marker: %+v, %v", page, err)
+		}
+		position, err := s.messageEventPosition(scope, page.Cursor)
+		if err != nil || page.Cursor == cursor || position != page.Items[0].Sequence {
+			t.Fatalf("cursor did not advance to the delivered event: position=%d sequence=%d err=%v", position, page.Items[0].Sequence, err)
+		}
+		for _, read := range []struct {
+			cursor string
+			limit  int
+		}{{page.Cursor, 1}, {cursor, 2}} {
+			// The one-item continuation must land on the marker, not
+			// silently repeat the ordinary event from the first page.
+			refused, err := s.MessageEvents(ctx, scope, read.cursor, read.limit, 0, mode.assignments)
+			var failure *Error
+			if !errors.As(err, &failure) || failure.Code != "resync_required" || refused.Cursor != "" || len(refused.Items) != 0 {
+				t.Fatalf("marker was passed through or advanced: %+v, %v", refused, err)
+			}
+		}
+	}
+}
+
+func commitAssignmentEvent(t *testing.T, s *Store, scope Scope, recipient, key string, rollback bool) {
+	t.Helper()
+	commitAssignmentChange(t, s, scope, "job.assigned", recipient, key, rollback)
+}
+
+func commitAssignmentChange(t *testing.T, s *Store, scope Scope, eventType, recipient, key string, rollback bool) {
+	t.Helper()
+	rolledBack := errors.New("synthetic rollback")
+	_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "test.assignment", Target: key, Key: key, Request: key}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		if err := AppendEvent(ctx, tx, scope, eventType, key, 2, map[string]string{"recipient_worker_id": recipient, "sender_worker_id": "dispatcher"}); err != nil {
+			return nil, err
+		}
+		if rollback {
+			return nil, rolledBack
+		}
+		return map[string]string{"id": key}, nil
+	})
+	if (rollback && !errors.Is(err, rolledBack)) || (!rollback && err != nil) {
+		t.Fatal("unexpected assignment commit result", err)
+	}
+}
+
+func TestAssignmentEventsWakeActiveStreamAndReplayOnlySelectedSuffix(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ready, delivery, done := make(chan struct{}), make(chan EventPage, 4), make(chan error, 1)
+	go func() {
+		first := true
+		done <- s.StreamMessageEvents(ctx, scope, cursor, 10, func(page EventPage) error {
+			if first {
+				first = false
+				close(ready)
+				return nil
+			}
+			select {
+			case delivery <- page:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}, func() error { return nil }, true)
+	}()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("assignment stream never became ready")
+	}
+	commitAssignmentEvent(t, s, scope, "other-worker", "irrelevant-assignment", false)
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "rolled-back-assignment", true)
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "relevant-assignment", false)
+	select {
+	case page := <-delivery:
+		if len(page.Items) != 1 || page.Items[0].ResourceID != "relevant-assignment" {
+			t.Fatal("active assignment delivery lost recipient scope", page)
+		}
+	case <-ctx.Done():
+		t.Fatal("committed assignment did not wake the active stream")
+	}
+	commitAssignmentChange(t, s, scope, "job.unassigned", scope.WorkerID, "relevant-unassignment", false)
+	select {
+	case page := <-delivery:
+		if len(page.Items) != 1 || page.Items[0].ResourceID != "relevant-unassignment" || page.Items[0].Type != "job.unassigned" {
+			t.Fatal("unassignment did not deliver the addressed event", page)
+		}
+	case <-ctx.Done():
+		t.Fatal("committed unassignment did not wake the active stream")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || streamSlots(s) != 0 {
+			t.Fatal("assignment stream cancellation retained a subscription", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("assignment stream did not return after cancel")
+	}
+	selected, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0, true)
+	if err != nil || len(selected.Items) != 2 || selected.Items[0].Type != "job.assigned" || selected.Items[1].Type != "job.unassigned" {
+		t.Fatal("durable assignment replay failed", selected, err)
+	}
+	legacy, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0)
+	if err != nil || len(legacy.Items) != 0 || legacy.Cursor != selected.Cursor {
+		t.Fatal("default message-only selection changed", legacy, err)
+	}
+	advanced, err := s.MessageEvents(t.Context(), scope, legacy.Cursor, 10, 0, true)
+	if err != nil || len(advanced.Items) != 0 {
+		t.Fatal("enabling assignments credited an already-consumed suffix", advanced, err)
+	}
+}
+
+func TestAssignmentNotificationDoesNotWakeMessageOnlyWaiter(t *testing.T) {
+	s, scope, _ := streamFixture(t)
+	plain, releasePlain, err := s.addEventWaiter(scope, messageNotificationTopic(scope, false, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releasePlain()
+	opted, releaseOpted, err := s.addEventWaiter(scope, messageNotificationTopic(scope, true, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseOpted()
+	assertQuiet := func(after string) {
+		t.Helper()
+		for _, w := range []*messageWaiter{plain, opted} {
+			select {
+			case <-w.ready:
+				t.Fatalf("selected recipient woke after %s", after)
+			default:
+			}
+		}
+	}
+	// Mutation notification runs synchronously after commit. Inspect the
+	// registered hints before any relevant mutation can queue another hint.
+	commitAssignmentEvent(t, s, scope, "other-worker", "irrelevant", false)
+	assertQuiet("irrelevant assignment")
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "rolled-back", true)
+	assertQuiet("rolled-back assignment")
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "only-opted", false)
+	select {
+	case <-opted.ready:
+	default:
+		t.Fatal("assignment-aware subscription did not receive commit")
+	}
+	select {
+	case <-plain.ready:
+		t.Fatal("assignment woke the message-only stream")
+	default:
+	}
+	_, err = s.Mutate(t.Context(), scope, Mutation{Operation: "test.message", Target: "ordinary", Key: "ordinary", Request: "ordinary"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		return map[string]string{"id": "ordinary"}, AppendEvent(ctx, tx, scope, "message.sent", "ordinary", 1, map[string]string{"recipient_worker_id": scope.WorkerID})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []*messageWaiter{plain, opted} {
+		select {
+		case <-w.ready:
+		default:
+			t.Fatal("ordinary message failed to wake a recipient mode")
+		}
+	}
+}
+
+func TestMessageReplayExpiryRespectsLegacyOriginSelection(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "test.controller-event", Target: "controller-message", Key: "controller-message", Request: "controller-message"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		return struct{}{}, AppendEvent(ctx, tx, scope, "message.sent", "controller-message", 1, map[string]string{
+			"recipient_worker_id": scope.WorkerID, "origin_kind": "controller",
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	age := func(id string) {
+		t.Helper()
+		_, err := s.DB().Exec("UPDATE events SET created_at=? WHERE project_id=? AND resource_id=?", time.Now().UTC().Add(-8*24*time.Hour).Format(time.RFC3339Nano), scope.ProjectID, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	age("controller-message")
+	commitStreamEvent(t, s, scope, "ordinary-message")
+	legacy, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0)
+	if err != nil || len(legacy.Items) != 1 || legacy.Items[0].ResourceID != "ordinary-message" {
+		t.Fatalf("legacy replay was interrupted by an invisible origin: %+v %v", legacy, err)
+	}
+	requireExpiry := func(ctx context.Context) {
+		t.Helper()
+		var failure *Error
+		page, err := s.MessageEvents(ctx, scope, cursor, 10, 0)
+		if !errors.As(err, &failure) || failure.Code != "resync_required" || page.Cursor != "" {
+			t.Fatalf("visible expired history did not require resync: %+v %v", page, err)
+		}
+	}
+	requireExpiry(WithControllerInbox(t.Context(), true))
+	age("ordinary-message")
+	commitStreamEvent(t, s, scope, "later-message")
+	requireExpiry(t.Context())
+}
+
+func TestMessageNotificationMatchesInboxProjection(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	type projection struct{ assignments, controller bool }
+	waiters := map[projection]*messageWaiter{}
+	for _, controller := range []bool{false, true} {
+		for _, assignments := range []bool{false, true} {
+			mode := projection{assignments, controller}
+			waiter, release, err := s.addEventWaiter(scope, messageNotificationTopic(scope, assignments, controller))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			waiters[mode] = waiter
+		}
+	}
+	check := func(kind string, expected func(projection) bool) {
+		t.Helper()
+		for mode, waiter := range waiters {
+			notified := false
+			select {
+			case <-waiter.ready:
+				notified = true
+			default:
+			}
+			if notified != expected(mode) {
+				t.Fatalf("%s notified=%v for %+v", kind, notified, mode)
+			}
+		}
+	}
+	_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "test.controller-event", Target: "controller-message", Key: "controller-message", Request: "controller-message"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		return struct{}{}, AppendEvent(ctx, tx, scope, "message.sent", "controller-message", 1, map[string]string{
+			"recipient_worker_id": scope.WorkerID, "origin_kind": "controller",
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("controller message", func(m projection) bool { return m.controller })
+	for mode := range waiters {
+		page, err := s.MessageEvents(WithControllerInbox(t.Context(), mode.controller), scope, cursor, 10, 0, mode.assignments)
+		want := 0
+		if mode.controller {
+			want = 1
+		}
+		if err != nil || len(page.Items) != want || (want == 1 && page.Items[0].ResourceID != "controller-message") {
+			t.Fatalf("controller replay for %+v: %+v %v", mode, page, err)
+		}
+	}
+	commitStreamEvent(t, s, scope, "ordinary")
+	check("ordinary message", func(projection) bool { return true })
+	payload := fmt.Sprintf(`{"recipient_worker_id":%q,"origin_kind":null}`, scope.WorkerID)
+	for mode := range waiters {
+		got, err := messageFeedPayload("message.sent", payload, mode.controller)
+		want := fmt.Sprintf(`{"recipient_worker_id":%q}`, scope.WorkerID)
+		if err != nil || string(got) != want {
+			t.Fatalf("ordinary retained payload for %+v: %s %v", mode, got, err)
+		}
+	}
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "assigned", false)
+	check("assignment", func(m projection) bool { return m.assignments })
+	_, err = s.Mutate(t.Context(), scope, Mutation{Operation: "test.import", Target: "batch", Key: "batch", Request: "batch"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		return struct{}{}, AppendInboxResync(ctx, tx, scope, scope.WorkerID, 1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("inbox resync", func(projection) bool { return true })
+}
+
+func TestAssignmentReplayPreservesAttentionBeforeInboxResync(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	commitStreamEvent(t, s, scope, "ordinary")
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "assigned-before", false)
+	_, err := s.Mutate(t.Context(), scope, Mutation{Operation: "test.import", Target: "batch", Key: "batch", Request: "batch"}, func(ctx context.Context, tx *sql.Tx) (any, error) {
+		return struct{}{}, AppendInboxResync(ctx, tx, scope, scope.WorkerID, 1)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitAssignmentChange(t, s, scope, "job.unassigned", scope.WorkerID, "after-barrier", false)
+
+	checkBarrier := func(cursor string, assignments bool) {
+		t.Helper()
+		page, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0, assignments)
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "resync_required" || page.Cursor != "" || len(page.Items) != 0 {
+			t.Fatalf("replay crossed or skipped the import barrier: %+v %v", page, err)
+		}
+	}
+	checkBarrier(cursor, false)
+	page, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0, true)
+	if err != nil || !page.HasMore || len(page.Items) != 2 || page.Items[0].ResourceID != "ordinary" || page.Items[1].ResourceID != "assigned-before" {
+		t.Fatalf("assignment attention must precede inbox recovery: %+v %v", page, err)
+	}
+	position, err := s.messageEventPosition(scope, page.Cursor)
+	if err != nil || position != page.Items[1].Sequence {
+		t.Fatalf("cursor must stop at the last delivered event: %d %v", position, err)
+	}
+	checkBarrier(page.Cursor, true)
+}
+
+func TestScopeWithLifetimeBoundsContactAdmissionWithoutEndingStream(t *testing.T) {
+	s, reader := workerPresenceFixture(t)
+	streamCtx, cancelStream := context.WithCancel(t.Context())
+	defer cancelStream()
+	authCtx, cancelAuth := context.WithCancel(streamCtx)
+	defer cancelAuth()
+	probe := &contactAdmissionContext{Context: streamCtx, firstCheck: make(chan struct{})}
+	type result struct {
+		scope Scope
+		err   error
+	}
+	returned := make(chan result, 1)
+	s.workerContact.mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			s.workerContact.mu.Unlock()
+		}
+	}()
+	go func() {
+		req := presenceRequest(authCtx, presenceID(1), "0123456789abcdef0123456789abcdef")
+		scope, err := s.ScopeWithLifetime(req, "read", probe)
+		returned <- result{scope, err}
+	}()
+	select {
+	case <-probe.firstCheck:
+		cancelAuth()
+	case <-time.After(3 * time.Second):
+		t.Fatal("authorization never reached contact admission")
+	}
+	select {
+	case got := <-returned:
+		if got.err != nil || got.scope.WorkerID != presenceID(1) || got.scope.workerContact != nil || streamCtx.Err() != nil {
+			t.Fatalf("optional contact changed authorization or stream lifetime: %+v %v", got.scope, got.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("scope waited for the contact lock beyond the authorization lifetime")
+	}
+	s.workerContact.mu.Unlock()
+	locked = false
+	if view := presenceRead(t, s, reader, presenceID(1)); view.Complete || view.Items[0].Attached {
+		t.Fatalf("the timed-out live admission must report a gap, not a contact: %+v", view)
+	}
+	resumed, err := s.ScopeWithLifetime(presenceRequest(streamCtx, presenceID(1), "0123456789abcdef0123456789abcdef"), "read", streamCtx)
+	if err != nil || resumed.workerContact == nil {
+		t.Fatalf("the later contact could not register: %v", err)
+	}
+	if view := presenceRead(t, s, reader, presenceID(1)); view.Complete || !view.Items[0].Attached {
+		t.Fatalf("a successful retry should retain the earlier coverage gap: %+v", view)
 	}
 }

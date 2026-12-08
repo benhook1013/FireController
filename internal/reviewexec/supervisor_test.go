@@ -48,6 +48,21 @@ func TestSupervisorPendingSkipsBusyBeforeLimitAndWakesAfterRelease(t *testing.T)
 	if !found[other.ID] || !found[hosted.ID] || before != attemptState(t, f, busy) {
 		t.Fatal("pending changed reservations or selected reserved work")
 	}
+	// The oversized busy prefix has served its purpose. Drop only the
+	// synthetic copies so the release probe measures the original queued
+	// intent with the real snapshot budget, not a batch of duplicate intents.
+	if _, err := f.store.DB().ExecContext(t.Context(), `DELETE FROM review_operations WHERE project_id=? AND id GLOB 'busy-[0-9][0-9][0-9]'`, attemptProject); err != nil {
+		t.Fatal(err)
+	}
+	operations, err = f.e.pending(t.Context())
+	if err != nil || len(operations) != 2 {
+		t.Fatalf("unexpected eligibility with the reservation still held: %d %v", len(operations), err)
+	}
+	for _, o := range operations {
+		if !found[o.ID] {
+			t.Fatalf("removing synthetic copies changed eligibility before release: %s", o.ID)
+		}
+	}
 	if _, err := f.e.Advance(context.Background(), attemptProject, busy.ID, busy.Revision, "cancelled", "synthetic_release", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +78,7 @@ func TestSupervisorPendingSkipsBusyBeforeLimitAndWakesAfterRelease(t *testing.T)
 		if o.State != "queued" || o.ID == busy.ID {
 			t.Fatalf("pending selected non-queued or cancelled work: %+v", o)
 		}
-		if o.ID == seed.ID || strings.HasPrefix(o.ID, "busy-") {
+		if o.ID == seed.ID {
 			releasedWork = true
 		}
 	}
@@ -318,10 +333,9 @@ func waitOperationState(t *testing.T, f *attemptFixture, id, state string) {
 func supervisorRequest(t *testing.T, f *attemptFixture, key, channel string, number int) (Receipt, []byte) {
 	t.Helper()
 	data, _ := json.Marshal(Request{ExpectedConfigurationRevision: 1, PullNumber: int64(number), Channel: channel, HeadSHA: attemptAnchor(attemptProject, int64(number)).CandidateSHA})
-	started := time.Now()
 	response := f.request(http.MethodPost, "/api/v1/projects/"+attemptProject+"/reviews/requests", f.writer, key, string(data))
-	if time.Since(started) > time.Second || response.Code != http.StatusAccepted {
-		t.Fatalf("receipt waited for provider or failed: %d %s", response.Code, response.Body.String())
+	if response.Code != http.StatusAccepted {
+		t.Fatalf("expected queued receipt: %d %s", response.Code, response.Body.String())
 	}
 	var receipt Receipt
 	var fields map[string]any

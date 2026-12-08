@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"net/http"
 	"time"
 
@@ -96,24 +97,63 @@ func (a *api) workerRetirement(w http.ResponseWriter, r *http.Request) {
 	complete(w, status, err)
 }
 
+func retirementAuthorizationFailed(err error) bool {
+	var failure *core.Error
+	return errors.As(err, &failure) && failure.Code == "unauthorized"
+}
+
 func (a *api) retireWorker(w http.ResponseWriter, r *http.Request) {
-	scope, err := a.store.Scope(r, "write")
-	if err != nil {
-		core.WriteError(w, err)
+	scope, scopeErr := a.store.ScopeForWorkerControl(r)
+	if scopeErr != nil && !core.IsRetiredConnectorBindingRefusal(scopeErr) {
+		core.WriteError(w, scopeErr)
 		return
 	}
-	if _, err := core.QueryKeys(r, "validation_failed"); err != nil {
+	if scopeErr != nil {
+		// Keep authentication ahead of consuming the body. This preflight
+		// discards the receipt; recoverReceipt rechecks current access after
+		// the handler has validated the exact request.
+		k, err := key(r)
+		if err != nil {
+			core.WriteError(w, scopeErr)
+			return
+		}
+		if _, err = a.store.ReplayRetiredConnectorRetirement(r, k); err != nil {
+			if retirementAuthorizationFailed(err) {
+				err = scopeErr
+			}
+			core.WriteError(w, err)
+			return
+		}
+	}
+	invalid := func(err error) {
+		if scopeErr != nil {
+			err = scopeErr
+		}
 		core.WriteError(w, err)
+	}
+	if _, err := core.QueryKeys(r, "validation_failed"); err != nil {
+		invalid(err)
 		return
 	}
 	var request struct{}
 	if err := core.ReadJSON(w, r, &request); err != nil {
-		core.WriteError(w, err)
+		invalid(err)
 		return
 	}
 	k, err := key(r)
 	if err != nil {
-		core.WriteError(w, err)
+		invalid(err)
+		return
+	}
+	recoverReceipt := func(req *http.Request, original error) {
+		result, err := a.store.ReplayRetiredConnectorRetirement(req, k)
+		if retirementAuthorizationFailed(err) {
+			err = original
+		}
+		complete(w, result, err)
+	}
+	if scopeErr != nil {
+		recoverReceipt(r, scopeErr)
 		return
 	}
 	id := r.PathValue("worker_id")
@@ -130,12 +170,20 @@ func (a *api) retireWorker(w http.ResponseWriter, r *http.Request) {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO worker_retirements(project_id,worker_id,retired_at,actor_id) VALUES(?,?,?,?)`, scope.ProjectID, id, time.Now().UTC().Format(time.RFC3339Nano), scope.PrincipalID); err != nil {
 				return nil, err
 			}
-			if err := core.AppendEvent(ctx, tx, scope, "workers.retired", id, 2, map[string]string{"worker_id": id}); err != nil {
+			// The project feed identifies the worker by resource ID; do not
+			// duplicate an admitted retained identity in the bounded payload.
+			if err := core.AppendEvent(ctx, tx, scope, "workers.retired", id, 2, struct{}{}); err != nil {
 				return nil, err
 			}
 			outcome = "retired"
 		}
 		return map[string]any{"id": id, "revision": 2, "outcome": outcome}, nil
 	})
+	// A concurrent exact request may have retired the caller after request
+	// authorization but before the mutation transaction started.
+	if core.IsRetiredConnectorBindingRefusal(err) {
+		recoverReceipt(r, err)
+		return
+	}
 	complete(w, result, err)
 }

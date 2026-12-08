@@ -56,8 +56,8 @@ describe('project appearance and metadata boundary', () => {
       { ...presentation, updated_at: changed.updated_at }, { ...presentation, headings: { jobs: 'override at zero' } },
     ]) expect(validPresentationSnapshot({ presentation: value, event_cursor: 'cursor' }, project.id), JSON.stringify(value)).toBe(false);
     const page: ProjectMetadataPage = { items: [{ event_type: 'map.entry_updated', resource_id: 'entry_one', revision: 2, event_cursor: 'event_cursor' }], event_cursor: 'event_cursor', has_more: true };
-    expect(validMetadataPage(page, 25)).toBe(true);
-    for (const value of [{ ...page, cursor: 'message_cursor' }, { ...page, event_cursor: null }, { ...page, items: null }, { ...page, has_more: true, items: [] }, { ...page, event_cursor: 'wrong_last' }, { ...page, items: [...page.items, ...page.items] }, { ...page, items: [{ ...page.items[0], event_type: 'message.sent' }] }, { ...page, items: [{ ...page.items[0], revision: Number.MAX_SAFE_INTEGER + 1 }] }, { ...page, items: [{ ...page.items[0], body: 'not metadata' }] }]) expect(validMetadataPage(value, 25)).toBe(false);
+    expect(validMetadataPage(page, 25, project.id)).toBe(true);
+    for (const value of [{ ...page, cursor: 'message_cursor' }, { ...page, event_cursor: null }, { ...page, items: null }, { ...page, has_more: true, items: [] }, { ...page, event_cursor: 'wrong_last' }, { ...page, items: [...page.items, ...page.items] }, { ...page, items: [{ ...page.items[0], event_type: 'message.sent' }] }, { ...page, items: [{ ...page.items[0], revision: Number.MAX_SAFE_INTEGER + 1 }] }, { ...page, items: [{ ...page.items[0], body: 'not metadata' }] }]) expect(validMetadataPage(value, 25, project.id)).toBe(false);
   });
 
   it('preserves bounded well-formed retained names only at implicit revision zero', () => {
@@ -108,6 +108,43 @@ describe('project appearance and metadata boundary', () => {
       expect(doc.title).toBe(name + ' · FireController');
       const html = renderToStaticMarkup(<h1>{result.presentation.name}</h1>);
       expect(html).toContain('&lt;img src=x&gt;'); expect(html).not.toContain('<img');
+    } finally { api.close(); }
+  });
+
+  it('reads and watches appearance for the exact retained project identity', async () => {
+    vi.stubGlobal('location', { origin: 'https://service.example' });
+    const projectId = 'release.β';
+    const projectPath = `/api/v1/projects/${encodeURIComponent(projectId)}`;
+    const retained = { ...snapshot, presentation: { ...presentation, project_id: projectId } };
+    const createdAt = '2026-10-16T01:00:00Z';
+    const revision = { revision: 1, actor_id: 'writer_one', created_at: createdAt,
+      state: { ...retained.presentation, revision: 1, updated_at: createdAt } };
+    const event: ProjectMetadataPage = { items: [{ event_type: 'project.presentation_changed', resource_id: projectId, revision: 1, event_cursor: 'new_cursor' }], event_cursor: 'new_cursor', has_more: false };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v1/instance') return json({ instance_id: 'instance_one' });
+      if (url.pathname === projectPath) return json({ ...project, id: projectId });
+      if (url.pathname === `${projectPath}/presentation`) return json(retained);
+      if (url.pathname === `${projectPath}/presentation/history/1`) return json(revision);
+      expect(url.pathname).toBe(`${projectPath}/project-events/stream`);
+      expect(url.searchParams.get('cursor')).toBe(retained.event_cursor);
+      return new Response(`event: project-events\nid: ${event.event_cursor}\ndata: ${JSON.stringify(event)}\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+    }));
+    const api = new Api('synthetic-token', projectId);
+    const stop = new AbortController();
+    const received: ProjectMetadataPage[] = [];
+    try {
+      await api.connect();
+      const current = await api.presentation();
+      expect(current).toEqual(retained);
+      await expect(api.presentationRevision(1)).resolves.toEqual(revision);
+      const watching = api.watchProjectMetadata(current, {
+        snapshot() {}, events: value => { received.push(value); }, status() {},
+      }, stop.signal);
+      await flush();
+      stop.abort();
+      await watching;
+      expect(received).toEqual([event]);
     } finally { api.close(); }
   });
 

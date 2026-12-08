@@ -68,6 +68,41 @@ func IsInstanceAdministrator(ctx context.Context, tx *sql.Tx, scope Scope) (bool
 func (s *Store) Authenticate(r *http.Request) (Scope, error) { return s.authenticate(r) }
 
 func (s *Store) Scope(r *http.Request, permission string) (Scope, error) {
+	scope, err := s.authorizedProjectScope(r, permission)
+	if err != nil {
+		return Scope{}, err
+	}
+	scope.workerContact = s.observeBoundedWorkerContact(r.Context(), scope)
+	return scope, nil
+}
+
+func (s *Store) observeBoundedWorkerContact(lifetime context.Context, scope Scope) *workerContactRegistration {
+	if _, ok := contactKey(scope); !ok {
+		return nil
+	}
+	// Contact is optional: bound admission without shortening the request lifetime.
+	admission, cancel := WorkerContactAdmissionContext(lifetime, workerControlContactTimeout)
+	defer cancel()
+	return s.observeWorkerContactWithAdmission(admission, lifetime, scope)
+}
+
+// ScopeWithLifetime separates bounded authentication from a trusted handler's
+// request lifetime, notably for quiet streams. It grants no additional authority.
+func (s *Store) ScopeWithLifetime(r *http.Request, permission string, lifetime context.Context) (Scope, error) {
+	if lifetime == nil {
+		return Scope{}, Fail("validation_failed", "A request lifetime is required.", 400)
+	}
+	scope, err := s.authorizedProjectScope(r, permission)
+	if err != nil {
+		return Scope{}, err
+	}
+	scope.workerContact = s.observeBoundedWorkerContact(lifetime, scope)
+	return scope, nil
+}
+
+// authorizedProjectScope performs only the project-scope authorization. Its
+// caller decides whether a separately bounded presence observation is useful.
+func (s *Store) authorizedProjectScope(r *http.Request, permission string) (Scope, error) {
 	if permission != "read" && permission != "write" {
 		return Scope{}, Fail("forbidden", "The requested permission is unavailable.", 403)
 	}
@@ -93,6 +128,7 @@ func (s *Store) AdminScope(r *http.Request) (Scope, error) {
 		return Scope{}, err
 	}
 	scope.admin = true
+	s.observeBoundedWorkerContact(r.Context(), scope)
 	return scope, nil
 }
 
@@ -112,6 +148,13 @@ func (s *Store) authenticate(r *http.Request) (Scope, error) {
 	credential, err := currentCredential(r.Context(), s.db, scope.tokenHash)
 	if err != nil {
 		return Scope{}, err
+	}
+	clientSessions := r.Header.Values("X-FC-Session")
+	if len(clientSessions) > 1 || len(clientSessions) == 1 && !validClientSession(clientSessions[0]) {
+		return Scope{}, Fail("validation_failed", "Select at most one valid client connection identity.", 400)
+	}
+	if len(clientSessions) == 1 {
+		scope.clientSession = clientSessions[0]
 	}
 	scope.PrincipalID = credential.principal
 	scope.connector = credential.connector

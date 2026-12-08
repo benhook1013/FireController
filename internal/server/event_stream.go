@@ -53,8 +53,8 @@ func (a *api) eventStream(w http.ResponseWriter, r *http.Request, project bool) 
 		core.WriteError(w, core.Fail("method_not_allowed", message, http.StatusMethodNotAllowed))
 		return
 	}
-	authCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-	scope, err := a.store.Scope(r.WithContext(authCtx), "read")
+	authCtx, cancel := core.WorkerContactAdmissionContext(r.Context(), 2*time.Second)
+	scope, err := a.store.ScopeWithLifetime(r.WithContext(authCtx), "read", r.Context())
 	cancel()
 	if err != nil {
 		core.WriteError(w, err)

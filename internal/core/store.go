@@ -51,6 +51,7 @@ type Store struct {
 	eventGroups      map[messageTopic]map[*messageWaiter]struct{}
 	eventCount       int
 	principalWaiters map[string]int
+	workerContact    workerContactState
 	readerPool       readerPoolReport
 
 	schemaMigrationTimeout time.Duration
@@ -59,6 +60,7 @@ type Store struct {
 func (s *Store) InstanceID() string { return s.instanceID }
 func (s *Store) DB() *sql.DB        { return s.db }
 func (s *Store) Close() error {
+	s.closeWorkerContact()
 	return errors.Join(s.db.Close(), s.writer.Close())
 }
 
@@ -107,7 +109,7 @@ func Open(ctx context.Context, dataDir string, options ...OpenOption) (*Store, e
 		return nil, Fail("storage_unavailable", "The database could not be opened.", 500)
 	}
 	writer.SetMaxOpenConns(1)
-	s := &Store{writer: writer, admission: make(chan struct{}, 1), schemaMigrationTimeout: configuration.schemaMigrationTimeout}
+	s := &Store{writer: writer, admission: make(chan struct{}, 1), workerContact: newWorkerContactState(time.Now()), schemaMigrationTimeout: configuration.schemaMigrationTimeout}
 	if err = s.initialize(ctx, dataDir); err != nil {
 		_ = writer.Close()
 		return nil, err

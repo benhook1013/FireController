@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -224,6 +226,345 @@ func TestProviderResumptionRejectsCorruptAndOversizedMetadata(t *testing.T) {
 	}
 }
 
+func TestProviderResumptionRetriesConnectionWhileDatabaseLocked(t *testing.T) {
+	f, in, _ := resumptionFixture(t)
+	before := activationRows(t, f.dir)
+	db, err := sql.Open("sqlite", filepath.Join(f.dir, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// Unlike an immediate WAL writer, an exclusive rollback-journal writer
+	// blocks the schema read performed by the new connection's PRAGMAs.
+	var mode string
+	if err = conn.QueryRowContext(t.Context(), "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil || mode != "delete" {
+		t.Fatal("select rollback-journal mode", mode, err)
+	}
+	if _, err = conn.ExecContext(t.Context(), "BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(t.Context(), "ROLLBACK")
+
+	type outcome struct {
+		result ProviderResumptionSummary
+		err    error
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	interrupted := make(chan outcome, 1)
+	firstObserved := make(chan struct{}, 1)
+	go func() {
+		result, err := resumeProviders(ctx, f.dir, in, func() {
+			cancel()
+			select {
+			case firstObserved <- struct{}{}:
+			default:
+			}
+		}, nil)
+		interrupted <- outcome{result, err}
+	}()
+	watchdog := time.NewTimer(3 * time.Second)
+	defer watchdog.Stop()
+	select {
+	case <-firstObserved:
+	case out := <-interrupted:
+		select {
+		case <-firstObserved:
+			interrupted <- out
+		default:
+			t.Fatal("first acquisition finished without observing connection contention", out)
+		}
+	case <-watchdog.C:
+		t.Fatal("first acquisition did not observe connection contention")
+	}
+	watchdog.Reset(3 * time.Second)
+	select {
+	case out := <-interrupted:
+		var failure *core.Error
+		if !errors.As(out.err, &failure) || failure.Code != "restore_reconciliation_interrupted" || out.result != (ProviderResumptionSummary{}) {
+			t.Fatal("connection lock did not honor caller cancellation", out)
+		}
+	case <-watchdog.C:
+		if _, err := conn.ExecContext(t.Context(), "ROLLBACK"); err != nil {
+			t.Fatal("release connection lock after watchdog", err)
+		}
+		select {
+		case <-interrupted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("interrupted call remained blocked after connection lock was released")
+		}
+		t.Fatal("interrupted call did not complete while the connection lock was held")
+	}
+
+	// Observe persisted state after unlocking without allowing a retry to
+	// replay and mask an unexpected release by the interrupted call.
+	if _, err = conn.ExecContext(t.Context(), "ROLLBACK"); err != nil {
+		t.Fatal("release lock after interrupted call", err)
+	}
+	if after := activationRows(t, f.dir); !reflect.DeepEqual(before, after) {
+		t.Fatal("interrupted acquisition changed retained state before retry")
+	}
+	if _, err = conn.ExecContext(t.Context(), "BEGIN EXCLUSIVE"); err != nil {
+		t.Fatal("reacquire lock for independent retry", err)
+	}
+	retryCtx, cancelRetry := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancelRetry()
+	done := make(chan outcome, 1)
+	observed := make(chan struct{}, 1)
+	go func() {
+		result, err := resumeProviders(retryCtx, f.dir, in, func() {
+			select {
+			case observed <- struct{}{}:
+			default:
+			}
+		}, nil)
+		done <- outcome{result, err}
+	}()
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+	select {
+	case out := <-done:
+		t.Fatal("release returned before transient connection lock cleared", out)
+	case <-observed:
+	case <-timeout.C:
+		t.Fatal("connection setup did not observe the held lock")
+	}
+	if _, err = conn.ExecContext(t.Context(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	var out outcome
+	postUnlock := time.NewTimer(3 * time.Second)
+	defer postUnlock.Stop()
+	select {
+	case out = <-done:
+	case <-postUnlock.C:
+		cancelRetry()
+		t.Fatal("provider reconciliation did not finish after releasing the connection lock")
+	}
+	if out.err != nil || out.result.ReleasedAt == "" || out.result.Counts.Attempts != 1 || out.result.ProvidersHeld {
+		t.Fatal("release did not reconcile after transient connection lock", out)
+	}
+	replay, err := ResumeProviders(t.Context(), f.dir, in)
+	if err != nil || replay != out.result {
+		t.Fatal("exact retry lost original release", replay, err)
+	}
+}
+
+func TestProviderResumptionRollsBackDetachedBeginAfterBudget(t *testing.T) {
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "private.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var started bool
+	tx, err := acquireProviderResumptionTx(ctx, ctx, func(detached context.Context, options *sql.TxOptions) (*sql.Tx, error) {
+		cancel()
+		late, err := db.BeginTx(detached, options)
+		started = err == nil
+		return late, err
+	}, nil)
+	var failure *core.Error
+	if !started || tx != nil || !errors.As(err, &failure) || failure.Code != "restore_reconciliation_interrupted" {
+		t.Fatal("late detached transaction was not rejected", started, tx, err)
+	}
+	check, cancelCheck := context.WithTimeout(t.Context(), time.Second)
+	defer cancelCheck()
+	if err := db.PingContext(check); err != nil {
+		t.Fatal("connection was not reusable after late transaction rollback", err)
+	}
+}
+
+// The controlled driver proves order directly: availability of a real
+// connection after return is not evidence that the rollback preceded return.
+type providerRollbackDriver struct{ tx *providerBlockedRollback }
+type providerRollbackConn struct{ tx *providerBlockedRollback }
+type providerBlockedRollback struct {
+	started chan struct{}
+	finish  chan struct{}
+}
+
+func (d providerRollbackDriver) Open(string) (driver.Conn, error) {
+	return providerRollbackConn{tx: d.tx}, nil
+}
+func (c providerRollbackConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unexpected Prepare")
+}
+func (c providerRollbackConn) Close() error              { return nil }
+func (c providerRollbackConn) Begin() (driver.Tx, error) { return c.tx, nil }
+func (r *providerBlockedRollback) Commit() error         { return errors.New("unexpected Commit") }
+func (r *providerBlockedRollback) Rollback() error {
+	close(r.started)
+	<-r.finish
+	return nil
+}
+
+type providerRollbackConnector struct{ d providerRollbackDriver }
+
+func (c providerRollbackConnector) Driver() driver.Driver { return c.d }
+func (c providerRollbackConnector) Connect(context.Context) (driver.Conn, error) {
+	return c.d.Open("")
+}
+
+func TestProviderResumptionDoesNotReturnBeforeLateRollbackFinishes(t *testing.T) {
+	for _, tc := range []struct {
+		name, code  string
+		callerFirst bool
+	}{
+		{"caller_cancelled", "restore_reconciliation_interrupted", true},
+		{"caller_cancelled_during_rollback", "backup_unavailable", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				tx := &providerBlockedRollback{started: make(chan struct{}), finish: make(chan struct{})}
+				db := sql.OpenDB(providerRollbackConnector{d: providerRollbackDriver{tx: tx}})
+				defer db.Close()
+				release := sync.OnceFunc(func() { close(tx.finish) })
+				defer release()
+				caller, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				acquire := &resumptionObservedDeadline{Context: caller}
+				done := make(chan error, 1)
+				go func() {
+					result, err := acquireProviderResumptionTx(acquire, caller, func(detached context.Context, options *sql.TxOptions) (*sql.Tx, error) {
+						if tc.callerFirst {
+							cancel()
+						} else {
+							acquire.expired.Store(true)
+						}
+						return db.BeginTx(detached, options)
+					}, nil)
+					if result != nil {
+						err = errors.New("late acquisition returned a transaction")
+						release()
+						_ = result.Rollback()
+					}
+					done <- err
+				}()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					t.Fatal("acquisition returned while rollback was still blocked", err)
+				default:
+				}
+				select {
+				case <-tx.started:
+				default:
+					t.Fatal("late rollback never started")
+				}
+				if !tc.callerFirst {
+					cancel()
+				}
+				release()
+				synctest.Wait()
+				select {
+				case err := <-done:
+					var failure *core.Error
+					if !errors.As(err, &failure) || failure.Code != tc.code {
+						t.Fatal("late acquisition lost the failure reason", err)
+					}
+				default:
+					t.Fatal("acquisition did not return after rollback finished")
+				}
+			})
+		})
+	}
+}
+
+type resumptionObservedDeadline struct {
+	context.Context
+	expired atomic.Bool
+}
+
+func (c *resumptionObservedDeadline) Deadline() (time.Time, bool) {
+	if c.expired.Load() {
+		return time.Time{}, true
+	}
+	return c.Context.Deadline()
+}
+
+func TestProviderResumptionInternalAcquisitionDeadlineLeavesRetainedState(t *testing.T) {
+	for _, tc := range []struct {
+		name, journalMode, begin string
+	}{
+		{"connection", "delete", "BEGIN EXCLUSIVE"},
+		{"transaction", "wal", "BEGIN IMMEDIATE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, in, _ := resumptionFixture(t)
+			rowsBefore := activationRows(t, f.dir)
+			caller := t.Context()
+			db, err := sql.Open("sqlite", filepath.Join(f.dir, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			conn, err := db.Conn(caller)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			var journalMode string
+			if err = conn.QueryRowContext(caller, "PRAGMA journal_mode="+tc.journalMode).Scan(&journalMode); err != nil || journalMode != tc.journalMode {
+				t.Fatal("select journal mode", journalMode, err)
+			}
+			if _, err = conn.ExecContext(caller, tc.begin); err != nil {
+				t.Fatal("acquire fixture lock", err)
+			}
+			defer conn.ExecContext(caller, "ROLLBACK")
+
+			// Start without a ticking wall clock; force the internal budget
+			// to expire only after SQLite actually refuses the expected attempt.
+			var observed []string
+			acquire := &resumptionObservedDeadline{Context: caller}
+			expireAfter := func(phase string) func() {
+				return func() {
+					observed = append(observed, phase)
+					acquire.expired.Store(true)
+				}
+			}
+			budgetStarts := 0
+			result, err := resumeProvidersWithAcquisitionContext(caller, f.dir, in,
+				func(context.Context) (context.Context, context.CancelFunc) {
+					budgetStarts++
+					return acquire, func() {}
+				},
+				expireAfter("connection"), expireAfter("transaction"), nil)
+			if budgetStarts != 1 {
+				t.Fatalf("connection setup and BEGIN started %d acquisition budgets, want one", budgetStarts)
+			}
+			if !reflect.DeepEqual(observed, []string{tc.name}) || caller.Err() != nil {
+				t.Fatal("expected only the selected internal acquisition to time out", observed, caller.Err())
+			}
+			var failure *core.Error
+			if !errors.As(err, &failure) || failure.Code != "backup_unavailable" || failure.Status != 503 || result != (ProviderResumptionSummary{}) {
+				t.Fatal("internal acquisition timeout misclassified", result, err)
+			}
+			if _, err = conn.ExecContext(caller, "ROLLBACK"); err != nil {
+				t.Fatal("release fixture lock", err)
+			}
+			if !reflect.DeepEqual(rowsBefore, activationRows(t, f.dir)) {
+				t.Fatal("failed acquisition changed retained state")
+			}
+			status, err := ReadRecoveryStatus(caller, activationOpen(t, f.dir))
+			if err != nil || !status.ProvidersHeld {
+				t.Fatal("failed acquisition released the provider hold", status, err)
+			}
+			result, err = ResumeProviders(caller, f.dir, in)
+			if err != nil || result.ReleasedAt == "" || result.ProvidersHeld || result.Counts.Attempts != 1 {
+				t.Fatal("same request did not reconcile after unlocking", result, err)
+			}
+		})
+	}
+}
+
 func TestProviderResumptionHeldWriterHonorsCallerDeadline(t *testing.T) {
 	f, in, _ := resumptionFixture(t)
 	db, err := sql.Open("sqlite", filepath.Join(f.dir, "firecontroller.sqlite"))
@@ -402,5 +743,55 @@ func TestProviderResumptionInvalidSchemaRemainsInvalidAndUnchanged(t *testing.T)
 	}
 	if !reflect.DeepEqual(rowsBefore, activationRows(t, f.dir)) || !reflect.DeepEqual(filesBefore, restoreTree(t, f.dir)) {
 		t.Fatal("refused incompatible schema changed durable state")
+	}
+}
+
+type resumptionPendingDeadline struct {
+	context.Context
+	at time.Time
+}
+
+func (c resumptionPendingDeadline) Deadline() (time.Time, bool) { return c.at, true }
+
+func TestProviderResumptionCommitGuardHonorsDeadlineBeforeTimer(t *testing.T) {
+	ctx := resumptionPendingDeadline{t.Context(), time.Now().Add(-time.Second)}
+	if ctx.Err() != nil {
+		t.Fatal("fixture must not report timer cancellation", ctx.Err())
+	}
+	guard := providerResumptionCommitGuard{ctx: ctx}
+	if guard.authorize() == 0 || !errors.Is(guard.veto, context.DeadlineExceeded) {
+		t.Fatal("commit decision did not reject expired budget", guard.veto)
+	}
+	guard = providerResumptionCommitGuard{ctx: resumptionPendingDeadline{t.Context(), time.Now().Add(time.Hour)}}
+	if guard.authorize() != 0 || guard.veto != nil {
+		t.Fatal("commit decision refused a live budget", guard.veto)
+	}
+}
+
+// Simulate that Deadline has elapsed while the parent has not published Err.
+type providerResumptionDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c providerResumptionDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func TestProviderResumptionElapsedDeadlineClassificationAndRetry(t *testing.T) {
+	ctx := providerResumptionDeadlineContext{t.Context(), time.Now().Add(-time.Second)}
+	var failure *core.Error
+	if err := providerResumptionAcquisitionError(ctx, ctx, context.DeadlineExceeded); !errors.As(err, &failure) || failure.Code != "restore_reconciliation_interrupted" {
+		t.Fatal("elapsed caller deadline lost interruption classification", err)
+	}
+	if err := providerResumptionAcquisitionError(ctx, t.Context(), context.DeadlineExceeded); !errors.As(err, &failure) || failure.Code != "backup_unavailable" {
+		t.Fatal("internal acquisition deadline was misreported as caller interruption", err)
+	}
+	_, err := retryProviderResumptionLock(ctx, func(context.Context) (int, error) {
+		t.Error("attempt invoked after the acquisition deadline")
+		return 0, nil
+	}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("retry ignored acquisition deadline", err)
 	}
 }

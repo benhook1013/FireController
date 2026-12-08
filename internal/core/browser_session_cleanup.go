@@ -30,7 +30,6 @@ func (s *Store) PruneBrowserSessions(r *http.Request, current *http.Cookie) []*h
 		if cookie.Name == current.Name || seen[cookie.Name] {
 			continue
 		}
-		seen[cookie.Name] = true
 		prefix := ""
 		switch {
 		case strings.HasPrefix(cookie.Name, "__Host-fc-browser-") && !BrowserSessionLocalHTTP(r):
@@ -48,6 +47,7 @@ func (s *Store) PruneBrowserSessions(r *http.Request, current *http.Cookie) []*h
 		if codec.Decode(cookie.Name, cookie.Value, &claims) != nil || claims.SessionID != id || claims.InstanceID != s.instanceID || !ValidRetainedProjectID(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || claims.ExpiresAt <= now.Unix() || claims.ExpiresAt > now.Add(browserSessionLifetime+5*time.Second).Unix() {
 			continue
 		}
+		seen[cookie.Name] = true
 		candidates = append(candidates, retained{cookie: cookie, expires: claims.ExpiresAt})
 	}
 	slices.SortFunc(candidates, func(a, b retained) int {

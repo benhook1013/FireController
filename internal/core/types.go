@@ -23,6 +23,8 @@ type Scope struct {
 	expiresAt      time.Time
 	sessionProject string
 	sessionManage  bool
+	clientSession  string
+	workerContact  *workerContactRegistration
 }
 
 type Mutation struct {

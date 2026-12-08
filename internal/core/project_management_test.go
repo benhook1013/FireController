@@ -1208,24 +1208,6 @@ func TestStoredProjectIDsRefuseMalformedUTF16(t *testing.T) {
 }
 
 func TestConnectorCredentialUpgradeChecksV4Layout(t *testing.T) {
-	// Frozen v4 writer definitions: don't build the predecessor using the
-	// current validator's expected objects.
-	predecessor := `DROP TABLE connector_credentials;
-		CREATE TABLE connector_credentials (
-		credential_id TEXT NOT NULL PRIMARY KEY REFERENCES credentials(id),
-		project_id TEXT NOT NULL CHECK(project_id<>''),
-		worker_id TEXT NOT NULL CHECK(worker_id<>''),
-		FOREIGN KEY (credential_id,project_id) REFERENCES grants(credential_id,project_id),
-		FOREIGN KEY (project_id,worker_id) REFERENCES workers(project_id,id)
-	);
-		CREATE TRIGGER connector_binding_update BEFORE UPDATE ON connector_credentials
-	BEGIN SELECT RAISE(ABORT, 'immutable connector binding'); END;
-		CREATE TRIGGER connector_binding_delete BEFORE DELETE ON connector_credentials
-	BEGIN SELECT RAISE(ABORT, 'immutable connector binding'); END;
-		CREATE TRIGGER connector_binding_insert BEFORE INSERT ON connector_credentials
-	WHEN EXISTS (SELECT 1 FROM connector_credentials WHERE credential_id=NEW.credential_id)
-	OR NOT EXISTS (SELECT 1 FROM credentials WHERE id=NEW.credential_id AND is_admin=0 AND revoked=0)
-	BEGIN SELECT RAISE(ABORT, 'invalid connector binding'); END;`
 	for _, change := range []string{
 		"",
 		"ALTER TABLE connector_credentials ADD COLUMN retained_value TEXT NOT NULL DEFAULT 'retained'",
@@ -1239,7 +1221,7 @@ func TestConnectorCredentialUpgradeChecksV4Layout(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.Close()
-			if _, err = s.DB().ExecContext(ctx, predecessor); err != nil {
+			if _, err = s.DB().ExecContext(ctx, "DROP TABLE connector_credentials;"+frozenConnectorCredentialV4DDL); err != nil {
 				t.Fatal(err)
 			}
 			const revokedToken = "synthetic-v4-revoked-connector"

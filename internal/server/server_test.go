@@ -33,7 +33,12 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
-	f := &fixture{dir: filepath.Join(t.TempDir(), "private")}
+	return setupInDir(t, filepath.Join(t.TempDir(), "private"))
+}
+
+func setupInDir(t *testing.T, dir string) *fixture {
+	t.Helper()
+	f := &fixture{dir: dir}
 	var err error
 	f.store, err = core.Open(context.Background(), f.dir)
 	if err != nil {

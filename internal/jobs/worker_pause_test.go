@@ -1,6 +1,7 @@
 package jobs_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
@@ -377,5 +379,153 @@ func TestWorkerPauseJobsFourMigrationAndRestart(t *testing.T) {
 	progressOK(t, replay, 200)
 	if replay.Body.String() != original.Body.String() || !reflect.DeepEqual(before, pauseCounts(t, a)) {
 		t.Fatal("restart replay changed effects")
+	}
+}
+
+func TestWorkerPauseInitialAuthorizationBoundsReaderAdmission(t *testing.T) {
+	a, p, token, w, other, _, _ := primaryFixture(t)
+	a.store.DB().SetMaxOpenConns(1)
+	conn, err := a.store.DB().Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	path, key := pausePath(p, w), "pause-reader-budget"
+	body := pauseRequest(0, true, "Synthetic reader capacity test")
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, "PUT", path, bytes.NewReader(encoded))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-FC-Instance", a.store.InstanceID())
+	req.Header.Set("X-FC-Worker", other)
+	req.Header.Set("Idempotency-Key", key)
+	req.Header.Set("Content-Type", "application/json")
+	reply := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		out := httptest.NewRecorder()
+		a.mux.ServeHTTP(out, req)
+		reply <- out
+	}()
+	select {
+	case got := <-reply:
+		primaryError(t, got, 503, "overloaded")
+	case <-time.After(5 * time.Second):
+		cancel()
+		conn.Close()
+		t.Fatal("pause authorization did not stop waiting for reader admission")
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	progressOK(t, a.callWorker("PUT", path, token, other, key, body), 200)
+}
+
+type pauseBodyGate struct {
+	body             *bytes.Reader
+	started, release chan struct{}
+	first            sync.Once
+}
+
+func (g *pauseBodyGate) Read(p []byte) (int, error) {
+	g.first.Do(func() {
+		close(g.started)
+		<-g.release
+	})
+	return g.body.Read(p)
+}
+
+func TestWorkerPauseRechecksCredentialAfterBodyAdmission(t *testing.T) {
+	for _, mode := range []string{"retired", "revoked"} {
+		t.Run(mode, func(t *testing.T) {
+			a := setupAPI(t)
+			if err := inbox.EnsureSchema(t.Context(), a.store); err != nil {
+				t.Fatal(err)
+			}
+			project := a.createProject("pause-credential", "synthetic/pause-credential")
+			actor := a.createWorker(project, "Actor")
+			target := a.createWorker(project, "Target")
+			token := a.grant(project, "synthetic-pause-writer", "read", "write")
+			hash := fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
+			if _, err := a.store.DB().ExecContext(t.Context(), `INSERT INTO connector_credentials(credential_id,project_id,worker_id)
+				SELECT id,?,? FROM credentials WHERE token_sha256=?`, project, actor, hash); err != nil {
+				t.Fatal(err)
+			}
+
+			const key = "pause-before-credential-change"
+			path := pausePath(project, target)
+			payload := pauseRequest(0, true, "Synthetic pause")
+			first := a.callWorker("PUT", path, token, actor, key, payload)
+			progressOK(t, first, 200)
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gate := &pauseBodyGate{body: bytes.NewReader(body), started: make(chan struct{}), release: make(chan struct{})}
+			var release sync.Once
+			unblock := func() { release.Do(func() { close(gate.release) }) }
+			retryCtx, cancelRetry := context.WithCancel(t.Context())
+			retry := httptest.NewRequestWithContext(retryCtx, "PUT", path, gate)
+			retry.Header.Set("Authorization", "Bearer "+token)
+			retry.Header.Set("X-FC-Worker", actor)
+			retry.Header.Set("X-FC-Instance", a.store.InstanceID())
+			retry.Header.Set("Idempotency-Key", key)
+			retry.Header.Set("Content-Type", "application/json")
+			reply := make(chan *httptest.ResponseRecorder, 1)
+			done := make(chan struct{})
+			defer func() {
+				cancelRetry()
+				unblock()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("pause retry handler did not exit after cancellation and body release")
+				}
+			}()
+			go func() {
+				defer close(done)
+				out := httptest.NewRecorder()
+				a.mux.ServeHTTP(out, retry)
+				reply <- out
+			}()
+			select {
+			case <-gate.started:
+			case out := <-reply:
+				t.Fatalf("retry returned before body: %d %s", out.Code, out.Body)
+			case <-time.After(5 * time.Second):
+				t.Fatal("retry never reached body after authorization")
+			}
+
+			if mode == "retired" {
+				retire := "/api/v1/projects/" + project + "/workers/" + actor + "/retire"
+				progressOK(t, a.callWorker("POST", retire, token, actor, "retire-pause-actor", map[string]any{}), 200)
+			} else if _, err := a.store.DB().ExecContext(t.Context(), "UPDATE credentials SET revoked=1 WHERE token_sha256=?", hash); err != nil {
+				t.Fatal(err)
+			}
+			before := pauseCounts(t, a)
+			unblock()
+			select {
+			case out := <-reply:
+				if mode == "retired" {
+					progressOK(t, out, 200)
+					if out.Body.String() != first.Body.String() {
+						t.Fatal("receipt differs after retirement during request")
+					}
+				} else {
+					primaryError(t, out, 401, "unauthorized")
+					primaryError(t, a.callWorker("PUT", path, token, actor, key, payload), 401, "unauthorized")
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("pause retry did not finish")
+			}
+			if got := pauseCounts(t, a); !reflect.DeepEqual(got, before) {
+				t.Fatalf("retry changed durable rows: before=%v after=%v", before, got)
+			}
+		})
 	}
 }
