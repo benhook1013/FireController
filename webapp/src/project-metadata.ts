@@ -1,5 +1,5 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
-import type { ProjectMetadataPage } from './types';
+import type { Page, Presentation, ProjectMetadataPage, Worker } from './types';
 import { refreshEventQueries } from './queries';
 
 export function isCurrentProjectView(project: string, pathname: string, lifetime: AbortController, current: AbortController | undefined): boolean {
@@ -9,11 +9,32 @@ export function isCurrentProjectView(project: string, pathname: string, lifetime
 
 // Only affected stored-data views are invalidated. The shared helper cancels
 // pre-event reads, refetches active queries and leaves unopened bodies alone.
-export async function refreshProjectMetadata(client: QueryClient, key: QueryKey, page: ProjectMetadataPage | undefined, signal: AbortSignal): Promise<void> {
+export function workerOrderKey(presentation: Presentation | undefined): string {
+  return JSON.stringify(presentation?.worker_order ?? []);
+}
+
+type WorkerPageRefresh = { orderKey: string; firstPage(signal: AbortSignal): Promise<Page<Worker>> };
+
+export async function refreshProjectMetadata(client: QueryClient, key: QueryKey, page: ProjectMetadataPage | undefined, signal: AbortSignal, workers?: WorkerPageRefresh): Promise<void> {
+  if (signal.aborted) return;
+  const workerPrefix = [...key, 'workers'];
+  const oldWorkerPages = workers && {
+    queryKey: workerPrefix,
+    predicate: (query: { queryKey: QueryKey }) => query.queryKey[workerPrefix.length] !== workers.orderKey,
+    type: 'active' as const,
+  };
+  const replaceWorkers = oldWorkerPages && client.getQueryCache().findAll(oldWorkerPages).length > 0;
+  // Old-order cursors cannot be read with the new server order. Prepare the
+  // first page for the keyed pager remount before consuming the watermark.
+  if (replaceWorkers) await client.cancelQueries(oldWorkerPages);
+
   const all = page === undefined;
   const items = page?.items ?? [];
   const prefixes = new Map<string, QueryKey>();
-  const add = (...parts: string[]) => { const prefix = [...key, ...parts]; prefixes.set(JSON.stringify(prefix), prefix); };
+  const add = (...parts: string[]) => {
+    if (parts[0] === 'workers' && workers) parts = ['workers', workers.orderKey];
+    const prefix = [...key, ...parts]; prefixes.set(JSON.stringify(prefix), prefix);
+  };
   if (all) {
     for (const domain of ['map', 'map-entry', 'map-history', 'job-workstream', 'job-workstream-history', 'jobs', 'job', 'workers', 'worker', 'worker-pause', 'worker-pause-history', 'worker-primary', 'worker-primary-history', 'notes', 'note', 'note-history', 'checklist-current', 'checklist-history', 'checkpoint-latest', 'checkpoints', 'job-updates']) add(domain);
     add('reviews', 'current'); add('reviews', 'policy-assessment');
@@ -55,4 +76,12 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
   // reference change); visit each active query only once for the batch.
   const selected = [...prefixes.values()].filter(prefix => ![...prefixes.values()].some(other => other.length < prefix.length && other.every((part, index) => part === prefix[index])));
   for (const prefix of selected) { if (signal.aborted) return; await refreshEventQueries(client, prefix, signal); }
+  if (replaceWorkers && workers && !signal.aborted) {
+    await client.fetchQuery({
+      queryKey: [...workerPrefix, workers.orderKey, ''],
+      queryFn: ({ signal: querySignal }) => workers.firstPage(AbortSignal.any([signal, querySignal])),
+      staleTime: 0,
+      retry: false,
+    });
+  }
 }

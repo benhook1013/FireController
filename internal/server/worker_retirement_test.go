@@ -77,6 +77,76 @@ func retirementStatus(t *testing.T, f *fixture, path, token string) retirementPr
 	return result
 }
 
+func TestWorkerRetirementExplainsControllerNoticeCleanup(t *testing.T) {
+	f, project, actor, target := retirementFixture(t)
+	base := "/api/v1/projects/" + project
+	retire := base + "/workers/" + target + "/retire"
+	writer := "retirement-notice-writer"
+	f.grant(t, project, writer, true)
+	job := retirementJSON(t, f, "POST", base+"/jobs", writer, actor, map[string]any{"title": "Unfinished", "worker_id": target}, 201)["id"].(string)
+	jobRefusal := require(t, request(f.handler, "POST", retire, writer, "retire-job", actor, `{}`), 409)
+	if got := jobRefusal["error"].(map[string]any)["message"]; got != "Complete or reassign the listed jobs, then refresh the retirement preview." {
+		t.Fatalf("job-only retirement guidance = %q", got)
+	}
+	retirementJSON(t, f, "PATCH", base+"/jobs/"+job, writer, actor, map[string]any{"expected_revision": 1, "status": "completed"}, 200)
+
+	var notice string
+	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		notice, err = inbox.PublishControllerMessage(ctx, tx, core.Scope{ProjectID: project, PrincipalID: "service-lifecycle-sync"}, "retirement-cleanup", target, "A Controller notice")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := require(t, request(f.handler, "POST", retire, writer, "retire-notice", actor, `{}`), 409)
+	failure := refused["error"].(map[string]any)
+	message := failure["message"].(string)
+	if failure["code"] != "worker_retirement_blocked" || len(message) > 512 ||
+		strings.Contains(message, "listed jobs") || strings.Contains(message, "listed notes") ||
+		!strings.Contains(message, "Idempotency-Key") ||
+		!strings.Contains(message, "Read Controller notices with X-FC-Inbox-Origin: controller-v1") ||
+		!strings.Contains(message, "Recipients acknowledge with {} when selected with X-FC-Worker") ||
+		!strings.Contains(message, "a project manager sets X-FC-Worker to the acting worker") ||
+		!strings.Contains(message, "puts the recipient ID in body field worker_id") ||
+		!strings.Contains(message, "Refresh the retirement preview.") {
+		t.Fatalf("missing Controller cleanup guidance: %#v", failure)
+	}
+	details, _ := failure["details"].(map[string]any)
+	messages, _ := details["messages"].(map[string]any)
+	ids, _ := messages["ids"].([]any)
+	if messages["count"] != float64(1) || len(ids) != 1 || ids[0] != notice {
+		t.Fatalf("retirement response did not identify the Controller notice blocker: %#v", details)
+	}
+	preview := retirementStatus(t, f, base+"/workers/"+target+"/retirement", writer)
+	if preview.CanRetire || preview.Blockers.Messages.Count != 1 || !slices.Equal(preview.Blockers.Messages.IDs, []string{notice}) {
+		t.Fatalf("Controller blocker missing from preview: %+v", preview)
+	}
+	messagePath := base + "/messages/" + notice
+	require(t, request(f.handler, "GET", messagePath, writer, "", target, ""), 404)
+	optIn := httptest.NewRequest("GET", messagePath, nil)
+	optIn.Header.Set("Authorization", "Bearer "+writer)
+	optIn.Header.Set("X-FC-Worker", target)
+	optIn.Header.Set(core.InboxOriginHeader, "controller-v1")
+	got := httptest.NewRecorder()
+	f.handler.ServeHTTP(got, optIn)
+	if require(t, got, 200)["origin_kind"] != "controller" {
+		t.Fatalf("selected read did not identify Controller origin: %s", got.Body.String())
+	}
+	// A manager's dedicated connector acts as its own worker; the
+	// explicitly selected recipient is separate from that binding.
+	const manager = "retirement-notice-manager"
+	credential := projectManagerGrant(t, f, project, manager)
+	if _, err := f.store.DB().ExecContext(t.Context(), "INSERT INTO connector_credentials(credential_id,project_id,worker_id) VALUES(?,?,?)", credential, project, actor); err != nil {
+		t.Fatal(err)
+	}
+	require(t, request(f.handler, "POST", messagePath+"/ack", manager, "ack-retirement-notice", actor, `{"worker_id":"`+target+`"}`), 200)
+	if ready := retirementStatus(t, f, base+"/workers/"+target+"/retirement", writer); !ready.CanRetire || ready.Blockers.Messages.Count != 0 {
+		t.Fatalf("manager acknowledgement did not clear the Controller blocker: %+v", ready)
+	}
+	require(t, request(f.handler, "POST", retire, writer, "retire-notice", actor, `{}`), 200)
+}
+
 func TestWorkerRetirementBlockersCleanupHistoryAndActiveTargets(t *testing.T) {
 	f, project, actor, target := retirementFixture(t)
 	base := "/api/v1/projects/" + project
@@ -387,6 +457,10 @@ func TestWorkerRetirementNoteBlockersDeduplicateAndKeepScope(t *testing.T) {
 
 	want := []string{both, direct, jobOnly, directOtherJob}
 	slices.Sort(want)
+	refused := require(t, request(f.handler, "POST", base+"/workers/"+target+"/retire", f.admin, "retire-note-blockers", actor, `{}`), 409)
+	if got := refused["error"].(map[string]any)["message"]; got != "Clear only notes in the refreshed preview. Leave job notes pending if ownership may change. Refresh the retirement preview." {
+		t.Fatalf("note retirement guidance = %q", got)
+	}
 	got := retirementStatus(t, f, base+"/workers/"+target+"/retirement", f.admin).Blockers.Notes
 	if got.Count != len(want) || !slices.Equal(got.IDs, want) {
 		t.Fatalf("pending note blockers: got %v, want sorted unique IDs %v", got, want)

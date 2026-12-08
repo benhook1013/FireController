@@ -14,7 +14,7 @@ import { refreshEventQueries } from './queries';
 import { clearBrowserSession, loadBrowserSession, saveBrowserSession, terminalBrowserSession, type BrowserSessionBinding } from './browser-session';
 import { applyPresentationRoot } from './presentation';
 import { PresentationContext, usePresentation, useProjectHeading } from './presentation-context';
-import { isCurrentProjectView, refreshProjectMetadata } from './project-metadata';
+import { isCurrentProjectView, refreshProjectMetadata, workerOrderKey } from './project-metadata';
 import { startMetadataAttempt } from './metadata-recovery';
 import type { Presentation } from './types';
 import flameEmber from './flame-ember.svg?no-inline';
@@ -176,7 +176,13 @@ function PrivateApp() {
     const queryKey = () => { const live = current.current!; return ['fc', live.nonce, live.instanceId, live.project.id, live.worker?.id ?? '']; };
     const attempt = startMetadataAttempt(api, session.presentationSnapshot, {
       lifetime: projectLifetime.signal, current: valid, retry: metadataAttempt > 0,
-      refresh: (page, signal) => refreshProjectMetadata(queryClient, queryKey(), page, signal),
+      refresh: (page, signal, presentation) => {
+        const live = current.current!;
+        return refreshProjectMetadata(queryClient, queryKey(), page, signal, {
+          orderKey: workerOrderKey(presentation),
+          firstPage: querySignal => live.api.workers({ limit: pageSize }, signalFor(live, querySignal)),
+        });
+      },
       appearance: setAppearance, status: setMetadataStatus,
       failure: error => { if (terminal(error)) clear(errorText(error)); },
     });
@@ -296,10 +302,18 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
 
 function WorkerList({ compact = false }: { compact?: boolean }) {
   const presentation = usePresentation();
+  const orderKey = workerOrderKey(presentation);
+  // The server issues cursors for a specific configured order. Remount only
+  // this pager when that order changes, not on unrelated appearance edits.
+  return <WorkerListPage key={orderKey} compact={compact} orderKey={orderKey} />;
+}
+
+function WorkerListPage({ compact, orderKey }: { compact: boolean; orderKey: string }) {
+  const presentation = usePresentation();
   const label = useProjectHeading('workers');
   const { session, key, home, selectWorker } = useWorkspace();
   const paging = usePaging();
-  const query = useQuery({ queryKey: [...key, 'workers', paging.cursor], queryFn: ({ signal }) => session.api.workers({ limit: pageSize, ...(paging.cursor ? { cursor: paging.cursor } : {}) }, signalFor(session, signal)), staleTime: Infinity });
+  const query = useQuery({ queryKey: [...key, 'workers', orderKey, paging.cursor], queryFn: ({ signal }) => session.api.workers({ limit: pageSize, ...(paging.cursor ? { cursor: paging.cursor } : {}) }, signalFor(session, signal)), staleTime: Infinity, refetchOnMount: 'always' });
   return <section className={compact ? 'worker-panel' : 'panel'}><div className="section-heading"><div><p className="eyebrow">People & agents</p><h2>{compact ? label : presentation?.headings.workers ?? 'Project workers'}</h2></div>{compact && <span className="small-label">Select inbox</span>}</div><ReadState error={query.error} loading={query.isPending} empty={!query.data?.items.length}><ul className="worker-list">{query.data?.items.map(worker => <li key={worker.id}><button type="button" aria-label={`Open ${worker.name} inbox`} aria-pressed={session.worker?.id === worker.id} onClick={() => selectWorker(worker)}><span className="worker-avatar" aria-hidden="true">{worker.name.slice(0, 2).toUpperCase()}</span><span><strong>{worker.name}</strong><small>{worker.id}</small></span><span className="worker-arrow" aria-hidden="true">↗</span></button><Link className="worker-detail-link" to={`${home}/workers/${encodeURIComponent(worker.id)}`} aria-label={`Read ${worker.name} details`}>Worker details</Link></li>)}</ul></ReadState><Pager paging={paging} page={query.data} label="workers" busy={query.isFetching} /></section>;
 }
 function Workers() { const label = useProjectHeading('workers'); return <><div className="page-heading"><p className="eyebrow">Connected project</p><h2>{label}</h2><p>Select a worker to read their inbox and follow new messages.</p></div><WorkerList /></>; }

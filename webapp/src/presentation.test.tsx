@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { Api } from './api';
-import { applyPresentationRoot, heading, presentationDefaults, validMetadataPage, validPresentationSnapshot, validPresentationConfig } from './presentation';
+import { decodePresentationDraft, presentationDraft } from './project-settings';
+import { validPresentation, applyPresentationRoot, heading, presentationDefaults, validMetadataPage, validPresentationSnapshot, validPresentationConfig } from './presentation';
 import { PresentationContext, useProjectHeading } from './presentation-context';
 import { isCurrentProjectView, refreshProjectMetadata } from './project-metadata';
 import type { Presentation, PresentationSnapshot, ProjectMetadataPage } from './types';
@@ -23,6 +24,26 @@ describe('project appearance and metadata boundary', () => {
     expect(validPresentationConfig({ ...config, theme: { surface_text: '#f7f6f3' } })).toBe(false);
     expect(validPresentationConfig({ ...config, headings: { jobs: 'Untrusted\nheading' } })).toBe(false);
   });
+  it('counts optional zero values as omitted in the canonical Go config budget', () => {
+    const config = {
+      name: 'Project title', brand_name: 'Project brand', tagline: 'Project tagline',
+      headings: { jobs: '&'.repeat(240), workers: '<'.repeat(240), notes: '>'.repeat(240) },
+      theme: {}, worker_order: Array.from({length: 100}, (_, i) => `worker_${i}_`),
+    };
+    const canonicalSize = () => JSON.stringify(config).replace(/[<>&]/gu, '123456').length;
+    for (let i = 0; i < config.worker_order.length; i++) {
+      const id = config.worker_order[i];
+      config.worker_order[i] += 'a'.repeat(Math.min(128 - id.length, (16 << 10) - canonicalSize()));
+    }
+    expect(canonicalSize()).toBe(16 << 10);
+    expect(validPresentationConfig(config)).toBe(true);
+    expect(validPresentationConfig({ ...config, review_groups: [], suggested_max_pr_files: 0 })).toBe(true);
+    const last = config.worker_order.length - 1;
+    expect(config.worker_order[last].length).toBeLessThan(128);
+    config.worker_order[last] += 'a';
+    expect(canonicalSize()).toBe((16 << 10) + 1);
+    expect(validPresentationConfig(config)).toBe(false);
+  });
   it('keeps every original fallback color/layout byte and covers the shared token vocabulary', async () => {
     const fs = await vi.importActual<{ readFileSync(path: URL, encoding: 'utf8'): string }>('node:fs');
     const styles = fs.readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
@@ -31,7 +52,10 @@ describe('project appearance and metadata boundary', () => {
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(original));
     expect(Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')).toBe('723a8ad8312d157a0b357cde763b1d16e9b59f477b4ea51c97a3327700e4f54f');
     const tokens = new Set(Array.from(styles.matchAll(/--fc-([a-z_]+)/gu), match => match[1]));
-    expect([...tokens].sort()).toEqual(Object.keys(presentationDefaults.theme).sort());
+    // Merged roles have no CSS consumers until the stacked queue view is introduced.
+    const reserved = new Set(['merged_background', 'merged_text', 'merged_rail', 'merged_rail_text']);
+    expect(Object.keys(presentationDefaults.theme).filter(key => !tokens.has(key)).sort()).toEqual([...reserved].sort());
+    expect([...tokens].sort()).toEqual(Object.keys(presentationDefaults.theme).filter(key => !reserved.has(key)).sort());
     // Decorative shadows may stay literal. All informative declarations use
     // bounded roles, including colors added by stored-review views.
     for (const declaration of base.matchAll(/([a-z-]+):([^;{}]+)/gu)) {
@@ -43,6 +67,15 @@ describe('project appearance and metadata boundary', () => {
 
   it('validates implicit defaults and rejects malformed configuration and metadata shapes', () => {
     expect(validPresentationSnapshot(snapshot, project.id)).toBe(true);
+    const implicit = { ...presentation, worker_order: [], review_groups: [], suggested_max_pr_files: 0 };
+    expect(validPresentationSnapshot({ ...snapshot, presentation: implicit }, project.id)).toBe(true);
+    for (const override of [
+      { worker_order: ['worker_one'] },
+      { review_groups: [{ title: 'Open work', pull_numbers: [42] }] },
+      { suggested_max_pr_files: 80 },
+    ]) {
+      expect(validPresentationSnapshot({ ...snapshot, presentation: { ...implicit, ...override } }, project.id)).toBe(false);
+    }
     const changed = { ...presentation, revision: 1, updated_at: '2026-10-16T01:00:00.000000000Z', theme: { surface_text: '#000000' }, headings: { jobs: '<literal>' } };
     expect(validPresentationSnapshot({ presentation: changed, event_cursor: 'new_cursor' }, project.id)).toBe(true);
     for (const value of [
@@ -251,4 +284,18 @@ describe('project appearance and metadata boundary', () => {
       late('old'); await flush(); expect(client.getQueryData([...key, 'map-entry', 'entry_one'])).toBe('new');
     } finally { unsubscribe(); client.clear(); }
   });
+});
+
+it('accepts and preserves server-owned presentation fields and merged text contrast', () => {
+  const setting = { name: 'Project', brand_name: 'Brand', tagline: 'Workspace', headings: {}, theme: { merged_background: '#e68151', merged_text: '#000000' } };
+  const base = { project_id: 'project_one', revision: 1, updated_at: '2026-10-17T12:00:00Z' };
+  const extended = { ...setting, review_groups: [{ title: 'Queue', pull_numbers: [1, 2] }], worker_order: ['_legacy_worker'], suggested_max_pr_files: 50 };
+  expect(validPresentation({ ...base, ...setting }, base.project_id)).toBe(true);
+  expect(validPresentation({ ...base, ...extended }, base.project_id)).toBe(true);
+  expect(decodePresentationDraft({ ...presentationDraft(extended), name: 'Renamed' })).toEqual({ ...extended, name: 'Renamed' });
+  expect(validPresentationConfig({ ...extended, review_groups: [{ title: 'Duplicate', pull_numbers: [1, 1] }] })).toBe(false);
+  expect(validPresentationConfig({ ...extended, worker_order: ['worker', 'worker'] })).toBe(false);
+  expect(validPresentationConfig({ ...extended, suggested_max_pr_files: -1 })).toBe(false);
+  expect(validPresentationConfig({ ...setting, theme: { merged_background: '#e68151', merged_text: '#e68151' } })).toBe(false);
+  expect(validPresentationConfig({ ...setting, theme: { merged_rail: '#000000', merged_rail_text: '#000000' } })).toBe(false);
 });

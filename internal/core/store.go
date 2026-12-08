@@ -141,6 +141,14 @@ func Open(ctx context.Context, dataDir string, options ...OpenOption) (*Store, e
 		_ = s.Close()
 		return nil, err
 	}
+	if err = s.ensureWorkerDisplayOrder(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err = s.ensureEventAssignmentIndex(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
 	return s, nil
 }
 

@@ -14,6 +14,52 @@ const workersV6Columns = `(project_id TEXT NOT NULL REFERENCES projects(id),id T
 // Use the same spelling when creating a new database.
 const workersV6Table = `CREATE TABLE "workers"` + workersV6Columns
 const workersV6NameIndex = `CREATE INDEX workers_project_name ON workers(project_id,name)`
+const presentationWorkerDisplayNameIndex = "workers_project_display_name"
+const presentationWorkerDisplayNameIndexDefinition = presentationWorkerDisplayNameIndex + ` ON workers(project_id,lower(name),id)`
+const workerDisplayOrderDomain = "worker_display_order"
+
+// PresentationWorkerDisplayNameIndexSQL is the optional Presentation v2
+// ordering index. Startup, backup inspection and the owner share its exact DDL.
+const PresentationWorkerDisplayNameIndexSQL = `CREATE INDEX ` + presentationWorkerDisplayNameIndexDefinition
+
+// PresentationWorkerDisplayNameIndexInstallSQL also adopts the exact index
+// from an older Presentation v2/v3 store. Validate the name/layout first.
+const PresentationWorkerDisplayNameIndexInstallSQL = `CREATE INDEX IF NOT EXISTS ` + presentationWorkerDisplayNameIndexDefinition
+
+func (s *Store) ensureWorkerDisplayOrder(ctx context.Context) error {
+	return s.EnsureSchemaWithCompatibility(ctx, workerDisplayOrderDomain, [][]string{{PresentationWorkerDisplayNameIndexInstallSQL}},
+		func(ctx context.Context, conn *sql.Conn, version int) error {
+			var presentationAlreadyIndexed bool
+			if version == 0 {
+				if err := conn.QueryRowContext(ctx, `SELECT EXISTS(
+					SELECT 1 FROM metadata WHERE key='schema:project_presentation' AND value IN ('2','3'))`).Scan(&presentationAlreadyIndexed); err != nil {
+					return storageError(err)
+				}
+			}
+			return ValidateWorkerDisplayOrderIndex(ctx, conn, version == 1 || presentationAlreadyIndexed)
+		},
+		func(ctx context.Context, conn *sql.Conn) error {
+			return ValidateWorkerDisplayOrderIndex(ctx, conn, true)
+		})
+}
+
+// ValidateWorkerDisplayOrderIndex rejects a reserved name with other DDL, or
+// a stamped index that is absent. IF NOT EXISTS may only adopt this layout.
+func ValidateWorkerDisplayOrderIndex(ctx context.Context, q workerSchemaReader, required bool) error {
+	var matching, exact int
+	err := q.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(
+		CASE WHEN type='index' AND name=? AND tbl_name='workers'
+			AND length(CAST(sql AS BLOB))<=16384 AND sql=? THEN 1 ELSE 0 END),0)
+		FROM sqlite_schema WHERE name=? COLLATE NOCASE`,
+		presentationWorkerDisplayNameIndex, PresentationWorkerDisplayNameIndexSQL, presentationWorkerDisplayNameIndex).Scan(&matching, &exact)
+	if err != nil {
+		return storageError(err)
+	}
+	if (matching != 1 || exact != 1) && (required || matching != 0) {
+		return Fail("schema_invalid", "Worker display name index is unavailable.", 500)
+	}
+	return nil
+}
 
 // WorkerSchemaV6SQL supplies the canonical physical definitions to backup
 // inspection. Active-name uniqueness uses the worker retirement domain.
@@ -42,11 +88,25 @@ func ValidateWorkerSchemaV6(ctx context.Context, q workerDataReader) error {
 			AND length(CAST(sql AS BLOB))<=16384 AND sql=?)
 		AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='workers_project_name'
 			AND tbl_name='workers' AND length(CAST(sql AS BLOB))<=16384 AND sql=?)
-		AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='workers' COLLATE NOCASE)
 		AND NOT EXISTS(SELECT 1 FROM pragma_index_list('workers') i
-			WHERE (i."unique"=1 AND i.origin<>'pk') OR i.partial=1
-				OR EXISTS(SELECT 1 FROM pragma_index_xinfo(i.name) WHERE key=1 AND (cid=-2 OR coalesce(upper(coll),'') NOT IN ('BINARY','NOCASE','RTRIM'))))`,
-		workersV6Table, workersV6NameIndex).Scan(&valid)
+			WHERE (i."unique"=1 AND i.origin<>'pk')
+                OR EXISTS(SELECT 1 FROM pragma_index_xinfo(i.name) WHERE key=1 AND coalesce(upper(coll),'') NOT IN ('BINARY','NOCASE','RTRIM'))
+				OR ((i.name=? COLLATE NOCASE OR i.partial=1
+					OR EXISTS(SELECT 1 FROM pragma_index_xinfo(i.name) WHERE key=1 AND cid=-2))
+					AND NOT (i."unique"=0 AND i.partial=0 AND EXISTS(
+						SELECT 1 FROM sqlite_schema WHERE type='index' AND name=i.name
+							AND name=? AND tbl_name='workers' AND length(CAST(sql AS BLOB))<=16384 AND sql=?))))`,
+		workersV6Table, workersV6NameIndex, presentationWorkerDisplayNameIndex,
+		presentationWorkerDisplayNameIndex, PresentationWorkerDisplayNameIndexSQL).Scan(&valid)
+	if err != nil {
+		return storageError(err)
+	}
+	if !valid {
+		return Fail("schema_invalid", "The worker schema layout is invalid.", 500)
+	}
+	valid, err = presentationV3WorkerTriggersValid(ctx, q, "workers",
+		presentationV3CreateTriggerName, ProjectPresentationV3CreateTriggerSQL,
+		presentationV3RenameTriggerName, ProjectPresentationV3RenameTriggerSQL)
 	if err != nil {
 		return storageError(err)
 	}

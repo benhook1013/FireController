@@ -4,11 +4,28 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+
+	"github.com/benhook1013/FireController/internal/core"
 )
 
 // ValidateSnapshot checks all retained presentation bindings in the caller's
 // read transaction. It performs no migrations and makes no wall-clock claims.
 func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
+	var schema string
+	if err := tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:project_presentation'`).Scan(&schema); err != nil {
+		return err
+	}
+	if schema != "1" && schema != "2" && schema != "3" {
+		return unavailable()
+	}
+	if schema != "1" {
+		if err := core.ValidateWorkerDisplayOrderIndex(ctx, tx, true); err != nil {
+			if contextErr := ctx.Err(); contextErr != nil {
+				return contextErr
+			}
+			return unavailable()
+		}
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT project_id FROM project_presentations ORDER BY project_id`)
 	if err != nil {
 		return err
@@ -49,7 +66,7 @@ func ValidateSnapshot(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 func validateHistory(ctx context.Context, tx *sql.Tx, current State) error {
-	rows, err := tx.QueryContext(ctx, `SELECT revision,actor_id,created_at,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_presentation_history WHERE project_id=? ORDER BY revision`, maxStateBytes, current.ProjectID)
+	rows, err := tx.QueryContext(ctx, `SELECT revision,actor_id,created_at,CASE WHEN length(CAST(state_json AS BLOB))<=? THEN state_json ELSE NULL END FROM project_presentation_history WHERE project_id=? ORDER BY revision`, maxStoredStateBytes, current.ProjectID)
 	if err != nil {
 		return err
 	}
@@ -61,15 +78,29 @@ func validateHistory(ctx context.Context, tx *sql.Tx, current State) error {
 			return err
 		}
 		var rev int64
-		var actor, at, raw string
+		var actor, at string
+		var raw sql.NullString
 		if err = rows.Scan(&rev, &actor, &at, &raw); err != nil {
 			return err
 		}
-		s, err := decodeState(raw)
+		if !raw.Valid {
+			return unavailable()
+		}
+		s, err := decodeState(raw.String)
 		if err != nil {
 			return err
 		}
 		if count == current.Revision || rev != count+1 || s.Revision != rev || s.ProjectID != current.ProjectID || !validID(actor) || at != s.UpdatedAt || rev > 1 && equalConfig(previous.Config(), s.Config()) {
+			return unavailable()
+		}
+		// The final revision is compared exactly with current below. Validate
+		// every retained order against project membership, including retired
+		// worker identities; retirement does not delete those members.
+		exists, err := workerOrderMembersExist(ctx, tx, current.ProjectID, s.WorkerOrder)
+		if err != nil {
+			return err
+		}
+		if !exists {
 			return unavailable()
 		}
 		previous = s

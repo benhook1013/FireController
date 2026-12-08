@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/benhook1013/FireController/internal/coordimportmodel"
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
@@ -118,7 +119,8 @@ func (c *Client) validJobContext(in JobContextResult, jobID string, limit int) b
 	}
 	seen = map[string]bool{}
 	for _, message := range in.Inbox.Items {
-		if !c.validInboxItem(message, InboxFilter{Unacknowledged: true}) || !validJobProgressTime(message.CreatedAt) || !utf8.ValidString(message.Preview) || message.Preview == "" || message.PreviewTruncated && utf8.RuneCountInString(message.Preview) != 160 || seen[message.ID] {
+		_, validTime := coordimportmodel.ParseRetainedMessageTime(message.CreatedAt)
+		if !c.validInboxItem(message, InboxFilter{Unacknowledged: true}) || !validTime || !utf8.ValidString(message.Preview) || message.Preview == "" || message.PreviewTruncated && utf8.RuneCountInString(message.Preview) != 160 || seen[message.ID] {
 			return false
 		}
 		seen[message.ID] = true

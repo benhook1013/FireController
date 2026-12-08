@@ -25,6 +25,7 @@ func (s *Store) BackgroundWrite(ctx context.Context, fn func(context.Context, *s
 		return mutationError(ctx, err)
 	}
 	defer tx.Rollback()
+	changes.tx = tx
 	if err = fn(ctx, tx); err != nil {
 		return mutationError(ctx, err)
 	}

@@ -71,7 +71,8 @@ func getJobContext(store *core.Store) http.HandlerFunc {
 			return
 		}
 		var result jobContext
-		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		readCtx := core.WithControllerInbox(r.Context(), core.RequestsControllerInbox(r))
+		err = store.Read(readCtx, scope, func(ctx context.Context, tx *sql.Tx) error {
 			result, err = readJobContext(ctx, tx, store, scope, id, limit)
 			return err
 		})

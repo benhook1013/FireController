@@ -21,6 +21,13 @@ describe('explicit browser connection and appearance input', () => {
     expect(decodePresentationDraft(draft)).toEqual(config);
     expect(decodePresentationDraft({ ...draft, headings: '{}', theme: '{}' })).toMatchObject({ headings: {}, theme: {} });
   });
+  it('normalizes supported uppercase merged colors in appearance drafts', () => {
+    const draft = presentationDraft({ name: 'Project', brand_name: 'Brand', tagline: 'Workspace', headings: {}, theme: {} });
+    const theme = '{"merged_background":"#F2EBF8","merged_text":"#392451","merged_rail":"#7042A0","merged_rail_text":"#FFFFFF"}';
+    expect(decodePresentationDraft({ ...draft, theme }).theme).toEqual({
+      merged_background: '#f2ebf8', merged_text: '#392451', merged_rail: '#7042a0', merged_rail_text: '#ffffff',
+    });
+  });
   it('rejects unknown fields, scalar/null objects, executable CSS, invalid contrast and oversized input locally', () => {
     const valid = presentationDraft({ name: 'Project', brand_name: 'Brand', tagline: 'Workspace', headings: {}, theme: {} });
     for (const change of [{ headings: 'null' }, { headings: '[]' }, { headings: '{"unknown":"heading"}' }, { theme: '{"canvas_text":"url(javascript:alert(1))"}' }, { theme: '{"canvas_text":"#e8e7e4"}' }, { theme: ' '.repeat((16 << 10) + 1) }, { name: '' }]) expect(() => decodePresentationDraft({ ...valid, ...change })).toThrow();

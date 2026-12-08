@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"strconv"
 	"time"
 )
@@ -12,12 +13,26 @@ type messageTopic struct {
 }
 type eventChangesKey struct{}
 type eventChanges struct {
+	tx      *sql.Tx
 	topics  map[messageTopic]struct{}
 	revoked bool
 }
 type messageWaiter struct {
 	principal string
 	ready     chan struct{}
+}
+
+// RequireCommitAwareWrite checks that ctx belongs to this exact Mutate or
+// BackgroundWrite callback transaction. It grants no authority or write access.
+// Callers must not retain the callback context or transaction after returning.
+func RequireCommitAwareWrite(ctx context.Context, tx *sql.Tx) error {
+	if ctx != nil && tx != nil {
+		changes, ok := ctx.Value(eventChangesKey{}).(*eventChanges)
+		if ok && changes != nil && changes.tx == tx {
+			return nil
+		}
+	}
+	return Fail("validation_failed", "Controller notifications must use the context and transaction supplied to their owning write callback.", 400)
 }
 
 // Notifications are hints after commit; durable rows and signed cursors own
@@ -100,7 +115,7 @@ func (s *Store) MessageEvents(ctx context.Context, scope Scope, cursor string, l
 		return EventPage{}, Fail("validation_failed", "Use a selected worker, snapshot cursor, limit 1-100 and wait 0-4000 milliseconds.", 400)
 	}
 	assignments := len(includeAssignments) > 0 && includeAssignments[0]
-	after, err := s.messageEventPosition(scope, cursor)
+	after, err := s.messageReplayPosition(scope, cursor, assignments)
 	if err != nil {
 		return EventPage{}, err
 	}
@@ -131,7 +146,7 @@ func (s *Store) eventPosition(scope Scope, feed, cursor string) (int64, error) {
 	return after, nil
 }
 
-func (s *Store) waitMessageEvents(ctx context.Context, scope Scope, after int64, limit int, wait time.Duration, waiter *messageWaiter, includeAssignments bool) (EventPage, error) {
+func (s *Store) waitMessageEvents(ctx context.Context, scope Scope, after messageReplayPosition, limit int, wait time.Duration, waiter *messageWaiter, includeAssignments bool) (EventPage, error) {
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	for {
@@ -141,7 +156,7 @@ func (s *Store) waitMessageEvents(ctx context.Context, scope Scope, after int64,
 		}
 		// Advancing over filtered changes is safe internally; no received or
 		// processed cursor is acknowledged on the caller's behalf.
-		after, err = s.messageEventPosition(scope, page.Cursor)
+		after, err = s.messageReplayPosition(scope, page.Cursor, includeAssignments)
 		if err != nil {
 			return EventPage{}, err
 		}

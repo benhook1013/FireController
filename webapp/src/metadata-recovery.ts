@@ -7,7 +7,7 @@ type MetadataOwner = {
   current(): boolean;
   retry: boolean;
   appearance(value: Presentation): void;
-  refresh(page: ProjectMetadataPage | undefined, signal: AbortSignal): Promise<void>;
+  refresh(page: ProjectMetadataPage | undefined, signal: AbortSignal, presentation: Presentation): Promise<void>;
   status(value: LiveStatus): void;
   failure(error: unknown): void;
 };
@@ -25,21 +25,22 @@ export function startMetadataAttempt(source: MetadataSource, initial: Presentati
     const snapshot = owner.retry ? await source.presentation(signal) : initial;
     if (!current()) return;
     let firstSnapshot = true;
+    let presentation = snapshot.presentation;
     await source.watchProjectMetadata(snapshot, {
       snapshot: async value => {
         if (!current()) return;
         // The connect snapshot preceded content reads. A retry or retention
         // resnapshot must refresh those reads before its watermark is consumed.
-        if (owner.retry || !firstSnapshot) await owner.refresh(undefined, signal);
+        if (owner.retry || !firstSnapshot) await owner.refresh(undefined, signal, value.presentation);
         firstSnapshot = false;
-        if (current()) owner.appearance(value.presentation);
+        if (current()) { presentation = value.presentation; owner.appearance(presentation); }
       },
       events: async page => {
         if (!current() || page.items.length === 0) return;
         const updated = page.items.some(item => item.event_type === 'project.presentation_changed') ? await source.presentation(signal) : undefined;
         if (!current()) return;
-        await owner.refresh(page, signal);
-        if (current() && updated) owner.appearance(updated.presentation);
+        await owner.refresh(page, signal, updated?.presentation ?? presentation);
+        if (current() && updated) { presentation = updated.presentation; owner.appearance(presentation); }
       },
       status: value => { if (current()) owner.status(value); },
     }, signal);

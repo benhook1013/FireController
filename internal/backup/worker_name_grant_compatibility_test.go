@@ -16,7 +16,7 @@ func TestInventoryWorkerNamesFollowDestinationCollation(t *testing.T) {
 		CREATE TABLE predecessor_workers(project_id TEXT NOT NULL REFERENCES projects(id),id TEXT NOT NULL,name TEXT /* retained worker label */ COLLATE NOCASE NOT NULL,PRIMARY KEY(project_id,id),UNIQUE(project_id,name COLLATE BINARY));
 		INSERT INTO predecessor_workers SELECT project_id,id,'Gameplay' FROM workers;
 		INSERT INTO predecessor_workers VALUES(?,'worker-case-variant','gameplay');
-		DROP TABLE workers; ALTER TABLE predecessor_workers RENAME TO "WORKERS"; PRAGMA user_version=5;`, f.project)
+		DROP TABLE workers; ALTER TABLE predecessor_workers RENAME TO "WORKERS"; DELETE FROM metadata WHERE key='schema:worker_display_order'; PRAGMA user_version=5;`, f.project)
 	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
 		t.Fatal(err)
 	}

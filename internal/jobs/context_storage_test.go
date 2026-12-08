@@ -146,3 +146,90 @@ func TestJobContextHelperSQLiteLocksRemainRetryable(t *testing.T) {
 		})
 	}
 }
+
+func TestAssignmentAttentionFitsRetainedOwnerEnvelope(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "private")
+	store, err := core.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err = EnsureSchema(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	if err = inbox.EnsureSchema(ctx, store); err != nil {
+		t.Fatal(err)
+	}
+	token, err := os.ReadFile(filepath.Join(dir, "bootstrap-admin.token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := server.New(store, server.WithRepositoryResolver(func(context.Context, string) (server.RepositoryIdentity, error) {
+		return server.RepositoryIdentity{ID: 991, FullName: "synthetic/context"}, nil
+	}))
+	Register(mux, store)
+	inbox.Register(mux, store)
+	request := func(method, path, worker, key string, body any, want int) receipt {
+		t.Helper()
+		data, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequest(method, path, bytes.NewReader(data))
+		r.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+		r.Header.Set("Idempotency-Key", key)
+		if worker != "" {
+			r.Header.Set("X-FC-Worker", worker)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("request %s %s: status=%d, want %d: %s", method, path, w.Code, want, w.Body.String())
+		}
+		var result receipt
+		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.ID == "" {
+			t.Fatalf("fixture receipt missing: %v", err)
+		}
+		return result
+	}
+	project := request("POST", "/api/v1/projects", "", "new-project", map[string]any{"name": "Handoff", "repository": "synthetic/context"}, 200).ID
+	path := "/api/v1/projects/" + project
+	dispatcher := request("POST", path+"/workers", "", "new-dispatcher", map[string]any{"name": "Dispatcher"}, 200).ID
+	receiver := request("POST", path+"/workers", "", "new-owner", map[string]any{"name": "Receiver"}, 200).ID
+	owner := strings.Repeat("a", 4045)
+	db := store.DB()
+	// Retained worker records intentionally keep opaque exact IDs. Use the
+	// native job create/edit routes once that valid retained worker exists.
+	if _, err := db.ExecContext(ctx, `INSERT INTO workers(project_id,id,name) VALUES(?,?,'Retained owner')`, project, owner); err != nil {
+		t.Fatal(err)
+	}
+	original := request("POST", path+"/jobs", "", "create-with-retained-owner", map[string]any{"title": "Handoff", "worker_id": owner}, 201)
+	if ordinary := assignmentAttentionSender(dispatcher, "", receiver); ordinary != dispatcher {
+		t.Fatalf("ordinary assignment changed representable sender: %q", ordinary)
+	}
+	edit := map[string]any{"expected_revision": original.Revision, "worker_id": receiver}
+	first := request("PATCH", path+"/jobs/"+original.ID, dispatcher, "bound-worker-handoff", edit, 200)
+	if replay := request("PATCH", path+"/jobs/"+original.ID, dispatcher, "bound-worker-handoff", edit, 200); replay != first || first.Revision != original.Revision+1 {
+		t.Fatalf("handoff retry changed the durable receipt: %v, %v", first, replay)
+	}
+	var prior, next, priorActor, nextActor string
+	if err := db.QueryRowContext(ctx, `SELECT json_extract(p.state_json,'$.worker_id'),json_extract(n.state_json,'$.worker_id'),p.actor_id,n.actor_id
+		FROM job_history p JOIN job_history n USING(project_id,job_id)
+		WHERE p.project_id=? AND p.job_id=? AND p.revision=? AND n.revision=?`, project, first.ID, original.Revision, first.Revision).
+		Scan(&prior, &next, &priorActor, &nextActor); err != nil || prior != owner || next != receiver || priorActor == "" || nextActor == "" {
+		t.Fatalf("handoff lost exact retained owner or actors: %v", err)
+	}
+	for kind, id := range map[string]string{"job.unassigned": owner, "job.assigned": receiver} {
+		var count int
+		if err := db.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE project_id=? AND resource_id=? AND revision=?
+			AND event_type=? AND length(CAST(payload_json AS BLOB))<=? AND json_extract(payload_json,'$.recipient_worker_id')=?
+			AND json_type(payload_json,'$.sender_worker_id') IS NULL AND actor_id=?`,
+			project, first.ID, first.Revision, kind, core.MaxEventPayloadBytes, id, nextActor).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("handoff failed exact bounded %s attribution: count=%d err=%v", kind, count, err)
+		}
+	}
+	if err := inbox.ValidateSnapshot(ctx, db, inbox.WorkerCreationSchemaVersion); err != nil {
+		t.Fatal("native handoff did not produce restorable replay history:", err)
+	}
+}

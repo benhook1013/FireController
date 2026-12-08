@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -480,5 +481,47 @@ func TestBrowserSessionSendsMessageByHandleForRetainedProject(t *testing.T) {
 	var storedProject string
 	if err := f.store.DB().QueryRowContext(t.Context(), `SELECT project_id FROM inbox_messages WHERE id=?`, send["id"]).Scan(&storedProject); err != nil || storedProject != project {
 		t.Fatalf("handle did not bind the message to the retained project: %q, %v", storedProject, err)
+	}
+}
+
+func TestBrowserAppearanceEditPreservesExtendedFields(t *testing.T) {
+	f := browserActionsFixture(t)
+	project := f.project(t, "owner/one")
+	worker := f.worker(t, project, "Editor")
+	session := strings.Repeat("f", 32)
+	cookie := browserActionsLogin(t, f, project, f.admin, session, true)
+	path := "/api/v1/projects/" + project + "/presentation"
+	config := map[string]any{
+		"name": "Original", "brand_name": "FireController", "tagline": "Project workspace",
+		"headings": map[string]any{}, "theme": map[string]any{},
+		"worker_order": []any{worker}, "review_groups": []any{map[string]any{"title": "Queue", "pull_numbers": []any{float64(42)}}},
+		"suggested_max_pr_files": float64(83),
+	}
+	write := func(revision int, key string) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"expected_revision": revision, "presentation": config})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := require(t, serveBrowserAction(f, browserActionRequest(f, "PUT", path, session, cookie, worker, key, string(raw))), http.StatusOK)
+		if got["outcome"] != "updated" || got["revision"] != float64(revision+1) {
+			t.Fatalf("unexpected persistence receipt: %v", got)
+		}
+	}
+	write(0, "extended-seed")
+	config["name"] = "Renamed"
+	write(1, "extended-rename")
+	for _, suffix := range []string{"", "/history/2"} {
+		read := require(t, browserRequest(f, "GET", path+suffix, "", session, "", "localhost", cookie), http.StatusOK)
+		field := "presentation"
+		if suffix != "" {
+			field = "state"
+		}
+		got := read[field].(map[string]any)
+		for key, want := range config {
+			if !reflect.DeepEqual(got[key], want) {
+				t.Errorf("%s persisted %s=%v, want %v", path+suffix, key, got[key], want)
+			}
+		}
 	}
 }

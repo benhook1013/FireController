@@ -196,15 +196,40 @@ func normalizeLinks(in []Link) ([]Link, error) {
 	return out, nil
 }
 
+// Public presentation consists of the appearance fields only. Keep the
+// shared normalizer without sharing private settings across this boundary.
+func publicAppearance(config presentationmodel.Config) presentationmodel.Config {
+	return presentationmodel.Config{Name: config.Name, BrandName: config.BrandName, Tagline: config.Tagline,
+		Headings: config.Headings, Theme: config.Theme}
+}
+
+func decodePublicAppearance(raw []byte) (presentationmodel.Config, error) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return presentationmodel.Config{}, invalidModel()
+	}
+	for field := range fields {
+		switch field {
+		case "name", "brand_name", "tagline", "headings", "theme":
+		default:
+			return presentationmodel.Config{}, invalidModel()
+		}
+	}
+	return presentationmodel.Decode(raw)
+}
+
 func NormalizeManifest(in Manifest) (Manifest, error) {
+	if in.Presentation.ReviewGroups != nil || in.Presentation.WorkerOrder != nil || in.Presentation.SuggestedMaxPRFiles != 0 {
+		return Manifest{}, invalidModel()
+	}
 	if !slugPattern.MatchString(in.Slug) || !publicText(in.Description, 8<<10, true, false) || len(in.ProjectMap) > MaxCards || len(in.Progress) > MaxCards || len(in.WorkerLanes) > MaxWorkerLanes || len(in.Reviews) > MaxReviews {
 		return Manifest{}, invalidModel()
 	}
-	presentation, err := presentationmodel.Normalize(in.Presentation)
+	presentation, err := presentationmodel.Normalize(publicAppearance(in.Presentation))
 	if err != nil {
 		return Manifest{}, invalidModel()
 	}
-	out := Manifest{Slug: in.Slug, Presentation: presentation, Description: in.Description, ProjectMap: make([]Card, len(in.ProjectMap)), Progress: make([]Card, len(in.Progress)), WorkerLanes: make([]WorkerLane, len(in.WorkerLanes)), Reviews: make([]EnrolledReview, len(in.Reviews))}
+	out := Manifest{Slug: in.Slug, Presentation: publicAppearance(presentation), Description: in.Description, ProjectMap: make([]Card, len(in.ProjectMap)), Progress: make([]Card, len(in.Progress)), WorkerLanes: make([]WorkerLane, len(in.WorkerLanes)), Reviews: make([]EnrolledReview, len(in.Reviews))}
 	if out.Links, err = normalizeLinks(in.Links); err != nil {
 		return Manifest{}, err
 	}
@@ -266,7 +291,7 @@ func DecodeManifest(raw []byte) (Manifest, error) {
 	if json.Unmarshal(raw, &fields) != nil {
 		return Manifest{}, invalidModel()
 	}
-	presentation, err := presentationmodel.Decode(fields["presentation"])
+	presentation, err := decodePublicAppearance(fields["presentation"])
 	if err != nil {
 		return Manifest{}, invalidModel()
 	}

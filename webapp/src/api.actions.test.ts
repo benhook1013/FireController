@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Api, ApiError, type BrowserPresentationConfig } from './api';
+import { decodePresentationDraft, presentationDraft } from './project-settings';
 
 const project = { id: 'project_one', name: 'Project one', github_repository_id: 1, repository: 'owner/project' };
 const selector = 'a'.repeat(32);
@@ -55,18 +56,20 @@ describe('verified browser action capabilities', () => {
 describe('finite explicit cookie actions', () => {
   it('binds worker, project, session, instance and original key without bearer or spoofed Origin', async () => {
     const api = await connected(); let writes = 0;
+    const retained = { review_groups: [{ title: 'Queue', pull_numbers: [42] }], worker_order: ['worker_one'], suggested_max_pr_files: 83 };
+    const appearance = decodePresentationDraft({ ...presentationDraft({ ...config, ...retained }), name: 'Renamed' });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init: RequestInit) => {
       writes++; const url = new URL(String(input)), headers = new Headers(init.headers);
       expect(url.origin).toBe('https://service.example'); expect(url.pathname.startsWith(`/api/v1/projects/${project.id}/`)).toBe(true); expect(init.credentials).toBe('same-origin'); expect(init.redirect).toBe('error'); expect(init.cache).toBe('no-store');
       expect(headers.get('x-fc-worker')).toBe('worker_one'); expect(headers.get('x-fc-instance')).toBe('instance_one'); expect(headers.get('x-fc-browser-session')).toMatch(/^[a-f0-9]{32}$/u); expect(headers.has('authorization')).toBe(false); expect(headers.has('origin')).toBe(false); expect(headers.get('idempotency-key')).toBe(`key-${writes}`);
       const body = JSON.parse(String(init.body));
-      if (url.pathname.endsWith('/presentation')) { expect(init.method).toBe('PUT'); expect(body).toEqual({ expected_revision: 3, presentation: config }); return json({ project_id: project.id, revision: 4, outcome: 'updated' }); }
+      if (url.pathname.endsWith('/presentation')) { expect(init.method).toBe('PUT'); expect(body).toEqual({ expected_revision: 3, presentation: { ...config, ...retained, name: 'Renamed' } }); return json({ project_id: project.id, revision: 4, outcome: 'updated' }); }
       expect(init.method).toBe('POST');
       if (url.pathname.endsWith('/messages')) { expect(body).toEqual({ recipient_worker_id: 'worker_two', body: 'Exact\nmessage', reply_to_message_id: 'msg_parent' }); return json({ id: 'msg_new', conversation_id: 'conv_one', outcome: 'sent' }, 201); }
       expect(body).toEqual({}); return json({ id: 'msg_one', conversation_id: 'conv_one', outcome: url.pathname.endsWith('/ack') ? 'acknowledged' : 'seen' });
     }));
     expect((await api.sendMessage('worker_one', 'worker_two', 'Exact\nmessage', 'msg_parent', 'key-1')).outcome).toBe('sent');
-    await api.markMessageSeen('worker_one', 'msg_one', 'key-2'); await api.acknowledgeMessage('worker_one', 'msg_one', 'key-3'); await api.replacePresentation('worker_one', config, 3, 'key-4'); expect(writes).toBe(4);
+    await api.markMessageSeen('worker_one', 'msg_one', 'key-2'); await api.acknowledgeMessage('worker_one', 'msg_one', 'key-3'); await api.replacePresentation('worker_one', appearance, 3, 'key-4'); expect(writes).toBe(4);
   });
   it('rejects invalid action arguments before connecting or fetching', async () => {
     const api = new Api('private-test-token', project.id); clients.push(api); const fetchMock = vi.fn(); vi.stubGlobal('fetch', fetchMock);

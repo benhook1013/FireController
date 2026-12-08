@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -96,6 +97,29 @@ func TestStreamRegistersBeforeDeliveryAndCallbacksHoldNoTransaction(t *testing.T
 	}, func() error { t.Error("early heartbeat"); return nil })
 	if !errors.Is(err, context.Canceled) || len(pages) != 2 || streamSlots(s) != 0 {
 		t.Fatalf("stream cancellation/release: %v pages=%d slots=%d", err, len(pages), streamSlots(s))
+	}
+}
+
+func TestMessageReplaySamplesCutoffInsideTheReadSnapshot(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	commitStreamEvent(t, s, scope, "before-snapshot")
+	position, err := s.messageReplayPosition(scope, cursor, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	samples := 0
+	page, err := s.readMessageEventsAtCutoff(t.Context(), scope, position, 10, false, func() string {
+		samples++
+		commitStreamEvent(t, s, scope, "after-snapshot")
+		return messageReplayCutoff()
+	})
+	if err != nil || samples != 1 || len(page.Items) != 1 || page.Items[0].ResourceID != "before-snapshot" || page.HasMore {
+		t.Fatalf("cutoff sampling did not preserve the first replay snapshot: samples=%d page=%+v err=%v", samples, page, err)
+	}
+	next, err := s.MessageEvents(t.Context(), scope, page.Cursor, 10, 0)
+	if err != nil || len(next.Items) != 1 || next.Items[0].ResourceID != "after-snapshot" || next.HasMore {
+		t.Fatalf("next replay did not deliver the newer message: page=%+v err=%v", next, err)
 	}
 }
 
@@ -633,5 +657,140 @@ func TestScopeWithLifetimeBoundsContactAdmissionWithoutEndingStream(t *testing.T
 	}
 	if view := presenceRead(t, s, reader, presenceID(1)); view.Complete || !view.Items[0].Attached {
 		t.Fatalf("a successful retry should retain the earlier coverage gap: %+v", view)
+	}
+}
+
+func TestSplitRecoveryCursorExplainsMissingAssignmentSelection(t *testing.T) {
+	s, scope, _ := streamFixture(t)
+	commitStreamEvent(t, s, scope, "first")
+	commitStreamEvent(t, s, scope, "second")
+	valid := s.messageReplayCursor(scope, messageReplayPosition{inbox: 2, assignment: 1})
+	malformed := s.Cursor(scope, messageFeed+scope.WorkerID, "v2:2:2")
+	badPosition := "The event cursor position is invalid for this feed."
+	recoveryHint := "Retry with the same event cursor and include_assignments=true to continue assignment recovery."
+	for _, tt := range []struct{ cursor, message string }{
+		{valid, recoveryHint},
+		{malformed, badPosition},
+	} {
+		assertError := func(err error) {
+			t.Helper()
+			var e *Error
+			if !errors.As(err, &e) || e.Status != 400 || e.Code != "validation_failed" || e.Message != tt.message {
+				t.Fatalf("unexpected selection error: %v", err)
+			}
+		}
+		_, err := s.MessageEvents(t.Context(), scope, tt.cursor, 1, 0)
+		assertError(err)
+		assertError(s.StreamMessageEvents(t.Context(), scope, tt.cursor, 1, func(EventPage) error {
+			t.Fatal("invalid selection must not deliver a stream page")
+			return nil
+		}, func() error { return nil }, false))
+	}
+	if _, err := s.MessageEvents(t.Context(), scope, valid, 1, 0, true); err != nil {
+		t.Fatalf("same validated cursor did not resume after opt-in: %v", err)
+	}
+}
+
+func TestAssignmentReplayExpiryGuidesScopedRecovery(t *testing.T) {
+	s, scope, initial := streamFixture(t)
+	ctx := t.Context()
+	snapshot := func(after ...string) string {
+		t.Helper()
+		var cursor string
+		err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			cursor, err = s.MessageEventCursor(ctx, tx, scope, after...)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cursor
+	}
+	requireExpiry := func(cursor string, assignments bool, want string) {
+		t.Helper()
+		position, err := s.messageReplayPosition(scope, cursor, assignments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Move the read clock past the replay lifetime without rewriting any
+		// event or changing the authorization of the fixture.
+		cutoff := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+		page, err := s.readMessageEventsAtCutoff(ctx, scope, position, 10, assignments, func() string { return cutoff })
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "resync_required" || failure.Message != want || page.Cursor != "" {
+			t.Fatalf("unexpected scoped recovery reply: %#v, %v", page, err)
+		}
+	}
+
+	commitStreamEvent(t, s, scope, "already-snapshotted")
+	split := snapshot(initial)
+	messageOnly := snapshot()
+	commitStreamEvent(t, s, scope, "unseen-inbox")
+	requireExpiry(messageOnly, false, "The event replay window expired; obtain a new scoped snapshot.")
+	requireExpiry(split, true, "The inbox replay window expired. On the first scoped inbox snapshot page, set assignment_after to the last processed assignment-aware event cursor. Resume from that page’s event_cursor with include_assignments=true.")
+
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "unseen-assignment", false)
+	recovered := snapshot(split)
+	page, err := s.MessageEvents(ctx, scope, recovered, 10, 0, true)
+	if err != nil || len(page.Items) != 1 || page.Items[0].ResourceID != "unseen-assignment" {
+		t.Fatalf("inbox recovery lost assignment attention: %#v, %v", page, err)
+	}
+	requireExpiry(recovered, true, "Assignment replay expired; obtain a new scoped snapshot without assignment_after, then reconcile current worker jobs.")
+}
+
+func TestSplitAssignmentReplayPagesCoveredInboxOnce(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	ctx := t.Context()
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "gap-first", false)
+	commitStreamEvent(t, s, scope, "covered-message")
+	commitAssignmentEvent(t, s, scope, "another-worker", "other-assignment", false)
+	commitAssignmentChange(t, s, scope, "job.unassigned", scope.WorkerID, "gap-last", false)
+	if err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		cursor, err = s.MessageEventCursor(ctx, tx, scope, cursor)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	commitStreamEvent(t, s, scope, "later-message")
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "later-assignment", false)
+	var planID, planParent, planUnused int
+	var planSummary string
+	err := s.DB().QueryRowContext(ctx, `EXPLAIN QUERY PLAN SELECT sequence FROM events
+		WHERE project_id=? AND sequence>? AND sequence<=?
+		AND event_type IN (`+assignmentEventKinds+`)
+		AND json_extract(payload_json,'$.recipient_worker_id')=? ORDER BY sequence LIMIT 2`,
+		scope.ProjectID, 0, 4, scope.WorkerID).Scan(&planID, &planParent, &planUnused, &planSummary)
+	if err != nil || !strings.Contains(planSummary, "USING INDEX "+EventAssignmentIndexName) {
+		t.Fatalf("assignment gap did not seek its recipient index: %q (%v)", planSummary, err)
+	}
+
+	// Both ranges contribute to this page; the remaining suffix
+	// assignment is the single lookahead row.
+	combined, err := s.MessageEvents(ctx, scope, cursor, 3, 0, true)
+	if err != nil || len(combined.Items) != 3 || !combined.HasMore {
+		t.Fatalf("combined gap and suffix page: %+v (%v)", combined, err)
+	}
+	for i, id := range []string{"gap-first", "gap-last", "later-message"} {
+		if combined.Items[i].ResourceID != id {
+			t.Fatalf("combined row %d: want %q, got %q", i, id, combined.Items[i].ResourceID)
+		}
+	}
+	last, err := s.MessageEvents(ctx, scope, combined.Cursor, 3, 0, true)
+	if err != nil || len(last.Items) != 1 || last.HasMore || last.Items[0].ResourceID != "later-assignment" {
+		t.Fatalf("continuation after combined page: %+v (%v)", last, err)
+	}
+
+	want := []string{"gap-first", "gap-last", "later-message", "later-assignment"}
+	for i, id := range want {
+		page, err := s.MessageEvents(ctx, scope, cursor, 1, 0, true)
+		if err != nil || len(page.Items) != 1 || page.Items[0].ResourceID != id || page.HasMore != (i+1 < len(want)) {
+			t.Fatalf("page %d: want %q, got %+v (%v)", i, id, page, err)
+		}
+		if page.Cursor == cursor {
+			t.Fatalf("page %d did not advance", i)
+		}
+		cursor = page.Cursor
 	}
 }

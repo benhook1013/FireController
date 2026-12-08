@@ -117,6 +117,7 @@ func (s *Store) Mutate(ctx context.Context, scope Scope, m Mutation, fn func(con
 	if err := mutationDeadlineError(ctx, time.Now()); err != nil {
 		return nil, normalize(err)
 	}
+	changes.tx = tx
 	stage = "reauthorize_replay"
 	response, found, err := s.replay(ctx, tx, scope, m, fingerprint)
 	now := time.Now()
@@ -300,6 +301,11 @@ func (s *Store) replay(ctx context.Context, tx *sql.Tx, scope Scope, m Mutation,
 					return nil, false, err
 				}
 				if oldFingerprint == legacy {
+					if m.LegacyReplayCheck != nil {
+						if err := m.LegacyReplayCheck(json.RawMessage(response)); err != nil {
+							return nil, false, err
+						}
+					}
 					return json.RawMessage(response), true, nil
 				}
 			}
@@ -314,13 +320,35 @@ func (s *Store) replay(ctx context.Context, tx *sql.Tx, scope Scope, m Mutation,
 }
 
 func AppendEvent(ctx context.Context, tx *sql.Tx, scope Scope, eventType, resourceID string, revision int64, payload any) error {
-	data, err := json.Marshal(payload)
-	if err != nil || len(data) > 4096 {
-		return Fail("validation_failed", "Event metadata must be compact JSON.", 400)
-	}
-	_, err = tx.ExecContext(ctx, "INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at) VALUES(?,?,?,?,?,?,?)", scope.ProjectID, eventType, resourceID, revision, scope.PrincipalID, string(data), time.Now().UTC().Format(time.RFC3339Nano))
+	_, err := appendEvent(ctx, tx, scope, eventType, resourceID, revision, payload)
+	return err
+}
+
+// AppendEventSequence appends the event and returns the SQLite-assigned sequence
+// for a same-transaction durable reference.
+func AppendEventSequence(ctx context.Context, tx *sql.Tx, scope Scope, eventType, resourceID string, revision int64, payload any) (int64, error) {
+	result, err := appendEvent(ctx, tx, scope, eventType, resourceID, revision, payload)
 	if err != nil {
-		return storageError(err)
+		return 0, err
+	}
+	sequence, err := result.LastInsertId()
+	if err != nil {
+		return 0, storageError(err)
+	}
+	return sequence, nil
+}
+
+// MaxEventPayloadBytes bounds the UTF-8 JSON stored by event producers.
+const MaxEventPayloadBytes = 4096
+
+func appendEvent(ctx context.Context, tx *sql.Tx, scope Scope, eventType, resourceID string, revision int64, payload any) (sql.Result, error) {
+	data, err := json.Marshal(payload)
+	if err != nil || len(data) > MaxEventPayloadBytes {
+		return nil, Fail("validation_failed", "Event metadata must be compact JSON.", 400)
+	}
+	result, err := tx.ExecContext(ctx, "INSERT INTO events(project_id,event_type,resource_id,revision,actor_id,payload_json,created_at) VALUES(?,?,?,?,?,?,?)", scope.ProjectID, eventType, resourceID, revision, scope.PrincipalID, string(data), time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
+		return nil, storageError(err)
 	}
 	if changes, ok := ctx.Value(eventChangesKey{}).(*eventChanges); ok {
 		if eventType == "credentials.revoked" {
@@ -350,7 +378,7 @@ func AppendEvent(ctx context.Context, tx *sql.Tx, scope Scope, eventType, resour
 			}
 		}
 	}
-	return nil
+	return result, nil
 }
 
 func PageLimit(r *http.Request) (int, error) {

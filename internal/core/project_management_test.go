@@ -1232,6 +1232,8 @@ func TestConnectorCredentialUpgradeChecksV4Layout(t *testing.T) {
 				INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES('connector','one',1,1);
 				INSERT INTO connector_credentials VALUES('connector','one','worker');
 				UPDATE credentials SET revoked=1 WHERE id='connector';
+				DROP INDEX workers_project_display_name;
+				DELETE FROM metadata WHERE key='schema:worker_display_order';
 				PRAGMA user_version=4;`+change, tokenHash(revokedToken)); err != nil {
 				t.Fatal(err)
 			}
