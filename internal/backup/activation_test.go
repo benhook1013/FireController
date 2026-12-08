@@ -177,7 +177,7 @@ func TestActivationPreservesHistoryRotatesAccessAndReplaysReadOnly(t *testing.T)
 }
 
 func TestActivationRefusalsDoNotMutateRestore(t *testing.T) {
-	for _, kind := range []string{"wrong instance", "wrong fence", "used token", "short token", "oversized token", "nonascii token", "whitespace token", "public token", "symlink token", "marker", "unknown metadata", "unrevoked predecessor", "newer schema", "canceled", "writer busy"} {
+	for _, kind := range []string{"wrong instance", "wrong fence", "used token", "short token", "oversized token", "nonascii token", "whitespace token", "public token", "symlink token", "marker", "unknown metadata", "unrevoked predecessor", "newer schema", "supported schema wrong layout", "canceled", "writer busy"} {
 		t.Run(kind, func(t *testing.T) {
 			f := activationTestFixture(t)
 			in := f.request
@@ -216,7 +216,9 @@ func TestActivationRefusalsDoNotMutateRestore(t *testing.T) {
 			case "unrevoked predecessor":
 				activationExec(t, f.dir, `UPDATE credentials SET revoked=0 WHERE is_admin=1`)
 			case "newer schema":
-				activationExec(t, f.dir, `PRAGMA user_version=3`)
+				activationExec(t, f.dir, `PRAGMA user_version=7`)
+			case "supported schema wrong layout":
+				activationExec(t, f.dir, `DROP INDEX workers_project_name`)
 			case "canceled":
 				c, cancel := context.WithCancel(ctx)
 				cancel()
@@ -329,18 +331,34 @@ func TestActivationMigratesV1ReceiptOriginsWithoutRewritingHistory(t *testing.T)
 	}
 	before := activationRows(t, dir)
 	token := filepath.Join(t.TempDir(), "fresh.token")
-	os.WriteFile(token, []byte("synthetic-fresh-activation-token-1234567890"), 0600)
+	if err := os.WriteFile(token, []byte("synthetic-fresh-activation-token-1234567890"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
 	_, err = Activate(t.Context(), dir, ActivationRequest{ExpectedInstanceID: restored.InstanceID, FencedPredecessorID: restored.SourceInstanceID, AdminTokenFile: token})
 	if err != nil {
 		t.Fatal(err)
 	}
+	finished := time.Now()
 	after := activationRows(t, dir)
-	if len(before["receipts"]) != len(after["receipts"]) {
+	if len(before["receipts"]) < 2 || len(before["receipts"]) != len(after["receipts"]) {
 		t.Fatal("v1 receipts lost")
 	}
+	var migrationStamp string
 	for i, row := range after["receipts"] {
-		if row[0] != source.store.InstanceID() || !reflect.DeepEqual(row[1:], before["receipts"][i]) {
+		if len(row) != len(before["receipts"][i])+2 || row[0] != source.store.InstanceID() ||
+			!reflect.DeepEqual(row[1:len(row)-1], before["receipts"][i]) {
 			t.Fatal("v1 predecessor receipts relabeled or rewritten")
+		}
+		stamp, ok := row[len(row)-1].(string)
+		parsed, err := time.Parse(time.RFC3339Nano, stamp)
+		if !ok || err != nil || stamp != core.ReceiptTimestamp(parsed) || parsed.Before(started) || parsed.After(finished) {
+			t.Fatal("v1 receipt timestamp was not canonical and taken during this migration", stamp, err)
+		}
+		if i == 0 {
+			migrationStamp = stamp
+		} else if stamp != migrationStamp {
+			t.Fatal("v1 receipts did not share the migration timestamp", stamp, migrationStamp)
 		}
 	}
 }

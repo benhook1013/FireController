@@ -16,7 +16,7 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
-// Intercept only the selected semantic query, leaving schema reads untouched.
+// Cancel at the selected administration query, leaving other reads untouched.
 type administrationCancellationReader struct {
 	sqlReader
 	cancel context.CancelFunc
@@ -25,26 +25,27 @@ type administrationCancellationReader struct {
 	fired  bool
 }
 
-func (r *administrationCancellationReader) interrupt(query string) {
+func (r *administrationCancellationReader) interrupt(query string, args ...any) {
 	match := r.phase == "project_management" && strings.HasPrefix(query, "SELECT COUNT(*) FROM grants WHERE typeof(can_manage)") || r.phase == "worker_retirements" && strings.Contains(query, "FROM worker_retirements r LEFT JOIN workers")
 	match = match || r.phase == "grants_schema" && strings.Contains(query, "FROM sqlite_schema WHERE type='table' AND name='grants'")
+	if r.phase == "retirement_schema" && strings.Contains(query, "FROM sqlite_schema") {
+		for _, arg := range args {
+			if arg == "worker_retirements" {
+				match = true
+				break
+			}
+		}
+	}
 	if match {
 		r.once.Do(func() { r.fired = true; r.cancel() })
 	}
 }
 func (r *administrationCancellationReader) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	r.interrupt(query)
+	r.interrupt(query, args...)
 	return r.sqlReader.QueryRowContext(ctx, query, args...)
 }
 func (r *administrationCancellationReader) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if r.phase == "retirement_schema" && strings.Contains(query, "FROM sqlite_schema") {
-		for _, arg := range args {
-			if arg == "worker_retirements" {
-				r.once.Do(func() { r.fired = true; r.cancel() })
-			}
-		}
-	}
-	r.interrupt(query)
+	r.interrupt(query, args...)
 	return r.sqlReader.QueryContext(ctx, query, args...)
 }
 

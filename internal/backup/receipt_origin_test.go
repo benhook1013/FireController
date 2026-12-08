@@ -19,6 +19,11 @@ const receiptsV2Fixture = `CREATE TABLE receipts(instance_id TEXT NOT NULL,princ
 // This never calls core.Open on a historical snapshot or migrates it to inspect.
 func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 	t.Helper()
+	return receiptOriginSourceWithV2Definition(t, version, receiptsV2Fixture)
+}
+
+func receiptOriginSourceWithV2Definition(t *testing.T, version int, v2Definition string) (*restoreFixture, *sql.DB) {
+	t.Helper()
 	f := newRestoreFixture(t)
 	if err := f.store.Close(); err != nil {
 		t.Fatal(err)
@@ -43,7 +48,7 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 		}
 		statement := receiptsV1Fixture
 		if version == 2 {
-			statement = receiptsV2Fixture
+			statement = v2Definition
 		}
 		if _, err = tx.Exec(statement); err != nil {
 			t.Fatal(err)
@@ -57,7 +62,13 @@ func receiptOriginSource(t *testing.T, version int) (*restoreFixture, *sql.DB) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = tx.Exec(`DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
+		// Base v1/v2 did not have connector bindings. Validate the synthetic
+		// fixture has no such retained rows before removing the later table.
+		var bindings int
+		if err = tx.QueryRow(`SELECT count(*) FROM connector_credentials`).Scan(&bindings); err != nil || bindings != 0 {
+			t.Fatal("legacy receipt fixture unexpectedly contains connector bindings", err)
+		}
+		if _, err = tx.Exec(`DROP TABLE connector_credentials; DROP TABLE previous_receipts; PRAGMA user_version=` + fmt.Sprint(version)); err != nil {
 			t.Fatal(err)
 		}
 		if err = tx.Commit(); err != nil {
@@ -150,6 +161,67 @@ func TestReceiptOriginBackupVersionsInspectRestoreWithoutRelabeling(t *testing.T
 	}
 }
 
+func TestReceiptOriginInventoryAllowsEquivalentIdentifierCase(t *testing.T) {
+	ctx := t.Context()
+	definition := strings.Replace(strings.Replace(receiptsV2Fixture, "CREATE TABLE receipts", "CREATE TABLE RECEIPTS", 1), ",key TEXT NOT NULL,", ",key TEXT /* retained lookup */ NOT NULL COLLATE BINARY,", 1)
+	f, db := receiptOriginSourceWithV2Definition(t, 2, definition)
+	if _, err := db.Exec(`ALTER TABLE receipts RENAME COLUMN key TO "KEY"`); err != nil {
+		t.Fatal(err)
+	}
+	before := restoreRows(t, db, `SELECT instance_id, principal_id, project_id, operation, target, key, fingerprint, response_json FROM receipts ORDER BY rowid`)
+	if len(before) < 2 {
+		t.Fatal("fixture lacks genuine mutation receipts")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	backupDir := filepath.Join(t.TempDir(), "bundles")
+	checkBundle := func(source string) {
+		t.Helper()
+		bundle, err := CreateFromDirectory(ctx, source, backupDir)
+		if err != nil {
+			t.Fatal("inventory refused the startup-compatible receipt identifiers", err)
+		}
+		if _, err := Inspect(ctx, bundle.Path); err != nil {
+			t.Fatal(err)
+		}
+		dest := filepath.Join(t.TempDir(), "inactive")
+		if _, err := Restore(ctx, bundle.Path, dest); err != nil {
+			t.Fatal(err)
+		}
+		retained, err := openSnapshot(ctx, filepath.Join(dest, "firecontroller.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer retained.Close()
+		var receiptDefinition string
+		if err := retained.QueryRow(`SELECT sql FROM sqlite_schema WHERE name='receipts' COLLATE NOCASE`).Scan(&receiptDefinition); err != nil || !strings.Contains(receiptDefinition, "/* retained lookup */ NOT NULL COLLATE BINARY") {
+			t.Fatalf("backup lost the explicit default receipt collation: %v", err)
+		}
+		var name string
+		if err := retained.QueryRow(`SELECT name FROM pragma_table_xinfo('receipts') WHERE lower(name)='key'`).Scan(&name); err != nil || name != "KEY" {
+			t.Fatalf("backup rewrote retained identifier: %q %v", name, err)
+		}
+		after := restoreRows(t, retained, `SELECT instance_id, principal_id, project_id, operation, target, key, fingerprint, response_json FROM receipts ORDER BY rowid`)
+		if !reflect.DeepEqual(before, after) {
+			t.Fatal("restore changed retained receipt identity or bytes")
+		}
+	}
+
+	// Startup accepts this predecessor and its timestamp migration retains the
+	// actual identifier spelling. Both the predecessor and migrated layouts
+	// must therefore pass read-only backup validation.
+	checkBundle(f.dir)
+	started, err := core.Open(ctx, f.dir)
+	if err != nil {
+		t.Fatal("startup refused the equivalent predecessor identifier", err)
+	}
+	if err := started.Close(); err != nil {
+		t.Fatal(err)
+	}
+	checkBundle(f.dir)
+}
+
 func TestReceiptOriginInventoryRejectsWrongVersionedSchema(t *testing.T) {
 	for _, kind := range []string{"v2_missing_origin", "v1_unexpected_origin", "origin_not_in_pk", "origin_wrong_pk_order", "origin_nullable", "origin_wrong_type", "empty_origin"} {
 		t.Run(kind, func(t *testing.T) {
@@ -195,6 +267,36 @@ func TestReceiptOriginInventoryRejectsWrongVersionedSchema(t *testing.T) {
 			}
 			if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
 				t.Fatal("rejection modified original bundle")
+			}
+		})
+	}
+}
+
+func TestReceiptOriginInventoryReservesV1MigrationNameOnly(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			f, db := receiptOriginSource(t, version)
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			bundle, err := CreateFromDirectory(t.Context(), f.dir, filepath.Join(t.TempDir(), "bundles"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			mutateBundleSQL(t, bundle.Path, "CREATE INDEX Receipts_V2 ON projects(name)")
+			_, inspectErr := Inspect(t.Context(), bundle.Path)
+			destination := filepath.Join(t.TempDir(), "inactive")
+			_, restoreErr := Restore(t.Context(), bundle.Path, destination)
+			if version == 2 {
+				if inspectErr != nil || restoreErr != nil {
+					t.Fatal("v2 does not reserve the old temporary name", inspectErr, restoreErr)
+				}
+				return
+			}
+			backupCode(t, inspectErr, "backup_invalid")
+			backupCode(t, restoreErr, "backup_invalid")
+			if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+				t.Fatal("invalid predecessor left a restore destination", err)
 			}
 		})
 	}

@@ -9,7 +9,7 @@ import type {
 import { runMessageWatch, runEventWatch, type MessageWatchSource, type EventWatchCallbacks } from './events';
 import { validPresentationSnapshot, validPresentation, validMetadataPage, validPresentationConfig, type PresentationConfig } from './presentation';
 import type { PresentationSnapshot, PresentationRevision, ProjectMetadataPage } from './types';
-import { newSessionID, sessionExpiry, sessionIdentity, sessionSelector } from './browser-session';
+import { newSessionID, sessionExpiry, sessionIdentity, sessionProjectIdentity, sessionSelector } from './browser-session';
 
 const maxBytes = 1 << 20;
 const maxItems = 100;
@@ -156,8 +156,8 @@ async function readFailure(response: Response, signal: AbortSignal): Promise<Api
   }
 }
 
-function validProject(value: unknown, expected: string): value is Project {
-  return record(value) && keys(value, ['id', 'name', 'github_repository_id', 'repository']) && value.id === expected && contentText(value.name, 200) && Number.isSafeInteger(value.github_repository_id) && Number(value.github_repository_id) > 0 && text(value.repository, 300);
+function validProject(value: unknown): value is Project {
+  return record(value) && keys(value, ['id', 'name', 'github_repository_id', 'repository']) && sessionProjectIdentity(value.id) && contentText(value.name, 200) && Number.isSafeInteger(value.github_repository_id) && Number(value.github_repository_id) > 0 && text(value.repository, 300);
 }
 function validWorker(value: unknown, projectId: string, historical = false): value is Worker {
   return record(value) && keys(value, ['id', 'project_id', 'name'], historical ? ['retired'] : []) && id(value.id) && value.project_id === projectId && displayName(value.name) && (!Object.hasOwn(value, 'retired') || typeof value.retired === 'boolean');
@@ -433,7 +433,8 @@ export function validateMessageEventPage(value: unknown, project: string, worker
 }
 
 export class Api {
-  readonly projectId: string;
+  private readonly projectAddress: string;
+  private canonicalProjectId?: string;
   private token: string;
   private readonly session = new AbortController();
   private closed = false;
@@ -446,15 +447,16 @@ export class Api {
   private capabilities: BrowserCapabilities = { allow_writes: false, can_edit_presentation: false };
 
   constructor(token: string, projectId: string) {
-    if (!text(token, 4096) || !id(projectId)) throw new ApiError('invalid_binding', 'Select a valid project and credential.');
+    if (!text(token, 4096) || !sessionProjectIdentity(projectId)) throw new ApiError('invalid_binding', 'Select a valid project and credential.');
     this.token = token;
-    this.projectId = projectId;
+    this.projectAddress = projectId;
   }
+  get projectId(): string { return this.canonicalProjectId ?? this.projectAddress; }
   get instanceId(): string | undefined { return this.verifiedInstanceId; }
   get browserCapabilities(): BrowserCapabilities { return { ...this.capabilities }; }
 
   static resume(projectID: string, sessionID: string, expectedInstanceID: string): Api {
-    if (!sessionIdentity(projectID) || !sessionSelector(sessionID) || !sessionIdentity(expectedInstanceID)) throw new ApiError('invalid_binding', 'The saved project session is invalid.');
+    if (!sessionProjectIdentity(projectID) || !sessionSelector(sessionID) || !sessionIdentity(expectedInstanceID)) throw new ApiError('invalid_binding', 'The saved project session is invalid.');
     // The public nonce satisfies constructor admission but is never sent as a
     // bearer credential: the factory switches mode synchronously before return.
     const api = new Api(sessionID, projectID);
@@ -485,7 +487,11 @@ export class Api {
       if (!record(value) || !keys(value, ['instance_id']) || !id(value.instance_id)) throw new ApiError('invalid_response', 'The service returned an invalid instance identity.');
       if (this.expectedInstanceID && value.instance_id !== this.expectedInstanceID) throw new ApiError('instance_mismatch', 'The service identity differs from this saved project session.', 409);
       const project = await this.getJson(this.projectRoute(''), value.instance_id, budget.signal);
-      if (!validProject(project, this.projectId)) throw new ApiError('invalid_response', 'The service returned a project outside this binding.');
+      // Only the first bearer connection can resolve a handle. Once a
+      // canonical ID is known, every later read and resumed session is exact.
+      const mayResolveHandle = !this.browserSessionID && !this.canonicalProjectId
+        && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(this.projectAddress);
+      if (!validProject(project) || project.id !== this.projectId && !mayResolveHandle) throw new ApiError('invalid_response', 'The service returned a project outside this binding.');
       let capabilities: BrowserCapabilities = { allow_writes: false, can_edit_presentation: false };
       if (this.browserSessionID) {
         const current = await this.getJson(this.projectRoute('browser-session'), value.instance_id, budget.signal, undefined, 4096, assessmentJSON);
@@ -493,6 +499,7 @@ export class Api {
         capabilities = { allow_writes: current.allow_writes, can_edit_presentation: current.can_edit_presentation };
       }
       if (budget.signal.aborted) throw new ApiError('cancelled', 'The browser connection was cancelled.');
+      this.canonicalProjectId = project.id;
       this.verifiedInstanceId = value.instance_id;
       this.capabilities = capabilities;
       return project;
@@ -512,7 +519,10 @@ export class Api {
     this.expectedInstanceID = instance;
     try {
       const headers = new Headers({ Authorization: `Bearer ${this.token}`, Accept: 'application/json', 'Content-Type': 'application/json', 'X-FC-Instance': instance });
-      const response = await fetch(urlFor(this.projectRoute('browser-session')), { method: 'POST', headers, body: JSON.stringify({ session_id: selector, allow_writes: allowWrites }), redirect: 'error', credentials: 'same-origin', cache: 'no-store', signal: budget.signal });
+      // Keep exchange authorization on the entered address: the server
+      // permits stable handles, but mutable publication aliases are read-only.
+      // The returned session must still match the already verified canonical ID.
+      const response = await fetch(urlFor(this.projectRoute('browser-session', this.projectAddress)), { method: 'POST', headers, body: JSON.stringify({ session_id: selector, allow_writes: allowWrites }), redirect: 'error', credentials: 'same-origin', cache: 'no-store', signal: budget.signal });
       if (!response.ok) throw await readFailure(response, budget.signal);
       const value = await readJson(response, budget.signal, 4096, assessmentJSON);
       if (!browserSessionView(value, selector, instance, this.projectId) || !allowWrites && value.allow_writes) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
@@ -928,7 +938,7 @@ export class Api {
     }
   }
 
-  private projectRoute(suffix: string): string { return `/api/v1/projects/${encodeURIComponent(this.projectId)}${suffix ? `/${suffix}` : ''}`; }
+  private projectRoute(suffix: string, projectID = this.projectId): string { return `/api/v1/projects/${encodeURIComponent(projectID)}${suffix ? `/${suffix}` : ''}`; }
   private async finiteGet(path: string, signal?: AbortSignal, worker?: string, responseMaxBytes = maxBytes, decode: (text: string) => unknown = JSON.parse): Promise<unknown> {
     this.ensureOpen();
     const request = requestBudget([signal, this.session.signal], 5000);

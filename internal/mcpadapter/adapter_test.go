@@ -170,10 +170,10 @@ func TestAdministrationDiscoveryDescribesAuthority(t *testing.T) {
 			contracts := map[string][]string{
 				"inbox_list":                     {"bound worker", "worker_id", "project read permission", "acting identity unchanged", "never mark seen or acknowledged"},
 				"inbox_ack":                      {"bound recipient", "worker_id", "another recipient requires project management", "acting identity unchanged", "also establishing seen", "supplied key"},
-				"publication_configuration_read": {"Requires instance administration"},
-				"publication_preview":            {"Requires instance administration"},
-				"publication_apply":              {"Requires instance administration"},
-				"publication_unpublish":          {"Requires instance administration"},
+				"publication_configuration_read": {"Requires project management or instance administration."},
+				"publication_preview":            {"Requires project management or instance administration."},
+				"publication_apply":              {"Requires project management or instance administration."},
+				"publication_unpublish":          {"Requires project management or instance administration."},
 			}
 			for _, tool := range tools.Tools {
 				for _, fragment := range contracts[tool.Name] {

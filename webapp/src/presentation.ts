@@ -1,5 +1,6 @@
 import defaults from '../../internal/presentationmodel/defaults.json';
 import { projectEventTypes } from './project-event-types';
+import { sessionProjectIdentity } from './browser-session';
 const projectEventTypeSet: ReadonlySet<string> = new Set(projectEventTypes);
 import type { Presentation, PresentationSnapshot, ProjectMetadataPage } from './types';
 
@@ -58,12 +59,13 @@ function validConfig(v: unknown, implicit = false): v is PresentationConfig {
   return encoder.encode(JSON.stringify(v).replace(/[<>&\u2028\u2029]/gu, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)).length <= 16 << 10;
 }
 export function validPresentation(v: unknown, project: string): v is Presentation {
-  if (!object(v) || !exact(v, ['project_id', 'revision', 'name', 'brand_name', 'tagline', 'headings', 'theme', 'updated_at']) || v.project_id !== project || !identity(v.project_id) || !Number.isSafeInteger(v.revision) || Number(v.revision) < 0 || !validConfig({ name: v.name, brand_name: v.brand_name, tagline: v.tagline, headings: v.headings, theme: v.theme }, v.revision === 0)) return false;
+  if (!object(v) || !exact(v, ['project_id', 'revision', 'name', 'brand_name', 'tagline', 'headings', 'theme', 'updated_at']) || v.project_id !== project || !sessionProjectIdentity(v.project_id) || !Number.isSafeInteger(v.revision) || Number(v.revision) < 0 || !validConfig({ name: v.name, brand_name: v.brand_name, tagline: v.tagline, headings: v.headings, theme: v.theme }, v.revision === 0)) return false;
   return v.revision === 0 ? v.updated_at === '' && v.brand_name === 'FireController' && v.tagline === 'Project workspace' && Object.keys(v.headings as object).length === 0 && Object.keys(v.theme as object).length === 0 : stamp(v.updated_at);
 }
 export function validPresentationSnapshot(v: unknown, project: string): v is PresentationSnapshot {
   return object(v) && exact(v, ['presentation', 'event_cursor']) && validPresentation(v.presentation, project) && cursor(v.event_cursor);
 }
+// The stable round-control resource key is a pull number and channel.
 export function validMetadataPage(v: unknown, limit: number): v is ProjectMetadataPage {
   if (!object(v) || !exact(v, ['items', 'event_cursor', 'has_more']) || !Array.isArray(v.items) || v.items.length > limit || !cursor(v.event_cursor) || typeof v.has_more !== 'boolean' || v.has_more && v.items.length === 0) return false;
   const seen = new Set<string>();

@@ -726,3 +726,162 @@ func TestCanceledCallbacksAndRealStorageFailureStayDistinct(t *testing.T) {
 	_, err = f.store.Mutate(context.Background(), scope, mutation, func(context.Context, *sql.Tx) (any, error) { return nil, sql.ErrTxDone })
 	assert(err, "storage_unavailable", 500)
 }
+
+func TestProjectCreationAssignsCanonicalHandleInSameMutation(t *testing.T) {
+	f := setup(t)
+	const body = `{"name":"Release Tools","repository":"owner/one"}`
+	path := "/api/v1/projects"
+	const key = "canonical-project-handle"
+	beforeEvents, beforeReceipts := count(t, f.store, "events"), count(t, f.store, "receipts")
+	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_project_handle BEFORE INSERT ON project_handles BEGIN SELECT RAISE(ABORT,'synthetic project handle failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	fault := require(t, request(f.handler, "POST", path, f.admin, key, "", body), http.StatusInternalServerError)
+	if fault["error"].(map[string]any)["code"] != "storage_unavailable" {
+		t.Fatal("handle insert fault was mistaken for a handle collision", fault)
+	}
+	if count(t, f.store, "projects") != 0 || count(t, f.store, "project_handles") != 0 || count(t, f.store, "events") != beforeEvents || count(t, f.store, "receipts") != beforeReceipts {
+		t.Fatal("failed handle insertion did not roll back the project, event, and receipt")
+	}
+	if _, err := f.store.DB().Exec(`DROP TRIGGER fail_project_handle`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_project_event BEFORE INSERT ON events WHEN NEW.event_type='projects.created' BEGIN SELECT RAISE(ABORT,'synthetic project event failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	require(t, request(f.handler, "POST", path, f.admin, key, "", body), 500)
+	if count(t, f.store, "projects") != 0 || count(t, f.store, "project_handles") != 0 {
+		t.Fatal("failed project mutation did not roll back its rows")
+	}
+	if _, err := f.store.DB().Exec(`DROP TRIGGER fail_project_event`); err != nil {
+		t.Fatal(err)
+	}
+	first := request(f.handler, "POST", path, f.admin, key, "", body)
+	id := require(t, first, 200)["id"].(string)
+	var handle string
+	if err := f.store.DB().QueryRow(`SELECT handle FROM project_handles WHERE project_id=?`, id).Scan(&handle); err != nil || handle != "release-tools" {
+		t.Fatal("new project did not receive its canonical handle", handle, err)
+	}
+	f.offline.Store(true)
+	replay := request(f.handler, "POST", path, f.admin, key, "", body)
+	if replay.Code != 200 || replay.Body.String() != first.Body.String() || count(t, f.store, "project_handles") != 1 {
+		t.Fatal("exact project creation replay changed handle or receipt", replay.Code, replay.Body.String())
+	}
+}
+
+func TestProjectHandleStaysStableAcrossExactReplay(t *testing.T) {
+	f := setup(t)
+	const path = "/api/v1/projects"
+	handles := make(map[string]struct{})
+	for _, repo := range []string{"owner/one", "owner/two"} {
+		body := `{"name":"Release Tools","repository":"` + repo + `"}`
+		key := core.NewID("key")
+		first := request(f.handler, "POST", path, f.admin, key, "", body)
+		id := require(t, first, 200)["id"].(string)
+		read := func() string {
+			t.Helper()
+			var stored string
+			err := f.store.DB().QueryRowContext(t.Context(), "SELECT handle FROM project_handles WHERE project_id=?", id).Scan(&stored)
+			if err != nil || stored == "" {
+				t.Fatalf("project creation did not store its handle: %q, %v", stored, err)
+			}
+			return stored
+		}
+		handle := read()
+		replay := request(f.handler, "POST", path, f.admin, key, "", body)
+		if replay.Code != 200 || replay.Body.String() != first.Body.String() || read() != handle {
+			t.Fatal("ordinary project creation replay changed the receipt or stored handle")
+		}
+		handles[handle] = struct{}{}
+	}
+	if _, basic := handles["release-tools"]; !basic || len(handles) != 2 {
+		t.Fatalf("distinct projects did not expose canonical disambiguated handles: %v", handles)
+	}
+}
+
+func TestWorkerCreationReusesOnlyRetiredNames(t *testing.T) {
+	f, project, actor, target := retirementFixture(t)
+	path := "/api/v1/projects/" + project + "/workers"
+	writer := "worker-name-reuse-writer"
+	f.grant(t, project, writer, true)
+	const body = `{"name":"Retiring"}`
+	create := func(key string) *httptest.ResponseRecorder {
+		return request(f.handler, "POST", path, writer, key, actor, body)
+	}
+	checkConflict := func(key string) {
+		t.Helper()
+		got := require(t, create(key), 409)
+		if got["error"].(map[string]any)["code"] != "worker_already_configured" {
+			t.Fatal("wrong active-name conflict", got)
+		}
+	}
+	checkConflict("original-active")
+	require(t, request(f.handler, "POST", path+"/"+target+"/retire", writer, "retire-original", actor, `{}`), 200)
+	first := create("create-replacement")
+	id := require(t, first, 200)["id"].(string)
+	if id == target || id == "" {
+		t.Fatal("replacement must receive a different retained worker identity", id)
+	}
+	replay := create("create-replacement")
+	if replay.Code != 200 || replay.Body.String() != first.Body.String() {
+		t.Fatal("exact replacement replay changed receipt", replay.Code, replay.Body.String())
+	}
+	checkConflict("replacement-active")
+	for _, tc := range []struct {
+		query string
+		want  []string
+	}{{"", []string{id}}, {"?include_retired=true", []string{id, target}}} {
+		page := require(t, request(f.handler, "GET", path+tc.query, writer, "", "", ""), 200)
+		var got []string
+		for _, raw := range page["items"].([]any) {
+			worker := raw.(map[string]any)
+			if worker["name"] == "Retiring" {
+				got = append(got, worker["id"].(string))
+			}
+		}
+		slices.Sort(got)
+		slices.Sort(tc.want)
+		if !slices.Equal(got, tc.want) {
+			t.Fatalf("worker identities for query %q = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+
+	var total, retired int
+	if err := f.store.DB().QueryRow(`SELECT count(*),count(r.worker_id) FROM workers w LEFT JOIN worker_retirements r ON r.project_id=w.project_id AND r.worker_id=w.id WHERE w.project_id=? AND w.name=?`, project, "Retiring").Scan(&total, &retired); err != nil || total != 2 || retired != 1 {
+		t.Fatal("worker identities were not retained independently", total, retired, err)
+	}
+}
+
+func TestProjectLocalConnectorRevocationPreservesAnotherProject(t *testing.T) {
+	f := setup(t)
+	a, b := f.project(t, "owner/one"), f.project(t, "owner/two")
+	workerA, workerB := f.worker(t, a, "Worker A"), f.worker(t, b, "Worker B")
+	const token = "synthetic-scoped-revocation-connector"
+	credential := f.grant(t, a, token, true)
+	if _, err := f.store.DB().ExecContext(t.Context(), `INSERT INTO grants
+		(credential_id,project_id,can_read,can_write,can_manage) VALUES(?,?,1,1,0)`, credential, b); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `INSERT INTO connector_credentials
+		(credential_id,project_id,worker_id) VALUES(?,?,?),(?,?,?)`, credential, a, workerA, credential, b, workerB); err != nil {
+		t.Fatal(err)
+	}
+	projectRequest := func(method, project, worker, key, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/api/v1/projects/"+project+"/workers", strings.NewReader(body)).WithContext(t.Context())
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-FC-Instance", f.store.InstanceID())
+		r.Header.Set("X-FC-Worker", worker)
+		if key != "" {
+			r.Header.Set("Idempotency-Key", key)
+		}
+		w := httptest.NewRecorder()
+		f.handler.ServeHTTP(w, r)
+		return w
+	}
+	require(t, projectRequest("GET", a, workerA, "", ""), 200)
+	require(t, projectRequest("GET", b, workerB, "", ""), 200)
+	require(t, request(f.handler, "DELETE", "/api/v1/projects/"+a+"/credentials/"+credential, f.admin, "revoke-one-project", "", ""), 200)
+	require(t, projectRequest("GET", a, workerA, "", ""), 401)
+	require(t, projectRequest("GET", b, workerB, "", ""), 200)
+	require(t, projectRequest("POST", b, workerB, "retained-project-write", `{"name":"Still authorized"}`), 200)
+}

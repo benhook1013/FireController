@@ -25,7 +25,7 @@ func TestBrowserSessionCleanupPreservesNewestAndBoundsEncodedBytes(t *testing.T)
 			for i := 0; i < 24; i++ {
 				id := fmt.Sprintf("%032x", i+1)
 				cookie := browserSessionCookie(r, id)
-				claims := browserSessionClaims{SessionID: id, InstanceID: s.InstanceID(), ProjectID: strings.Repeat("p", 128), CredentialHash: strings.Repeat("a", 64), ExpiresAt: time.Now().Add(browserSessionLifetime - time.Duration(i+1)*time.Minute).Unix()}
+				claims := browserSessionClaims{SessionID: id, InstanceID: s.InstanceID(), ProjectID: strings.Repeat("p", 125) + ".v1", CredentialHash: strings.Repeat("a", 64), ExpiresAt: time.Now().Add(browserSessionLifetime - time.Duration(i+1)*time.Minute).Unix()}
 				cookie.Value, err = s.browserSessionCodec().Encode(cookie.Name, claims)
 				if err != nil {
 					t.Fatal(err)

@@ -224,8 +224,9 @@ func (s *CLIExhaustionStore) Save(ctx context.Context, r reviewexec.CLIExhaustio
 }
 
 // prepareCLIExhaustionDirectories durably reconciles the recovery directory chain.
+// The constructor supplies clean absolute paths, as required for the parent walk.
 func prepareCLIExhaustionDirectories(root, boundary string, syncParent func(string) error) error {
-	if root == "" || !filepath.IsAbs(root) || boundary == "" || !filepath.IsAbs(boundary) {
+	if !filepath.IsAbs(root) || !filepath.IsAbs(boundary) || root != filepath.Clean(root) || boundary != filepath.Clean(boundary) {
 		return errors.New("directory")
 	}
 	relative, err := filepath.Rel(boundary, root)

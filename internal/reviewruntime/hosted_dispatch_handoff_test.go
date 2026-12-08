@@ -241,7 +241,7 @@ func handoffProject(t *testing.T, original *cliEvidenceFixture, engine *reviewex
 	t.Helper()
 	f := *original
 	f.project, f.engine = project, engine
-	if _, err := f.store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)`, project, project, 899+number, fmt.Sprintf("owner/repo%d", number)); err != nil {
+	if _, err := f.store.DB().Exec(`INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?); INSERT INTO project_handles(project_id,handle) VALUES(?,?)`, project, project, 899+number, fmt.Sprintf("owner/repo%d", number), project, project); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.store.DB().Exec(`INSERT INTO grants(credential_id,project_id,can_read,can_write) SELECT credential_id,?,can_read,can_write FROM grants WHERE project_id=?`, project, original.project); err != nil {

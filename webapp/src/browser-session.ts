@@ -11,6 +11,13 @@ export type BrowserSessionBinding = {
 };
 type StorageAccess = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 export function sessionIdentity(value: unknown): value is string { return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/u.test(value); }
+// Match core.ValidRetainedProjectID for project bindings only. A Unicode
+// surrogate that is not paired cannot represent a valid UTF-8 identity.
+export function sessionProjectIdentity(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128
+    && value !== '.' && value !== '..' && !/[\/\\%?#\p{White_Space}\p{Control}\p{Surrogate}]/u.test(value)
+    && new TextEncoder().encode(value).length <= 128;
+}
 export function sessionSelector(value: unknown): value is string { return typeof value === 'string' && /^[a-f0-9]{32}$/u.test(value); }
 export function sessionExpiry(value: unknown): value is string {
   return typeof value === 'string' && value.length <= 64 && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/u.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 19) === value.slice(0, 19);
@@ -23,7 +30,7 @@ function validBinding(value: unknown): value is BrowserSessionBinding {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const v = value as Record<string, unknown>;
   const fields = ['version', 'projectID', 'instanceID', 'sessionID', 'expiresAt', 'selectedworkerID'];
-  return Object.keys(v).length === fields.length && fields.every(key => Object.hasOwn(v, key)) && v.version === 1 && sessionIdentity(v.projectID) && sessionIdentity(v.instanceID) && sessionSelector(v.sessionID) && sessionExpiry(v.expiresAt) && (v.selectedworkerID === '' || sessionIdentity(v.selectedworkerID));
+  return Object.keys(v).length === fields.length && fields.every(key => Object.hasOwn(v, key)) && v.version === 1 && sessionProjectIdentity(v.projectID) && sessionIdentity(v.instanceID) && sessionSelector(v.sessionID) && sessionExpiry(v.expiresAt) && (v.selectedworkerID === '' || sessionIdentity(v.selectedworkerID));
 }
 export function clearBrowserSession(target = storage()): void { try { target?.removeItem(browserSessionKey); } catch { /* storage may be disabled */ } }
 export function saveBrowserSession(binding: BrowserSessionBinding, target = storage(), now = Date.now()): boolean {

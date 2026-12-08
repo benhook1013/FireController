@@ -91,6 +91,12 @@ func (s *Store) CreateBrowserSession(r *http.Request, id string, allowWrites boo
 	if err != nil {
 		return BrowserSession{}, nil, err
 	}
+	if scope.connector {
+		return BrowserSession{}, nil, Fail("forbidden", "A connector credential cannot create a browser session.", 403)
+	}
+	if !ValidRetainedProjectID(scope.ProjectID) {
+		return BrowserSession{}, nil, Fail("validation_failed", "The project identity cannot be used for a browser session.", 400)
+	}
 	var writes, presentation bool
 	err = s.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
@@ -183,6 +189,9 @@ func (s *Store) authenticateBrowserSession(r *http.Request) (Scope, error) {
 }
 
 func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, error) {
+	if len(r.Header.Values("X-FC-Session")) != 0 {
+		return Scope{}, browserSessionClaims{}, Fail("validation_failed", "Client connection attribution requires bearer authentication.", 400)
+	}
 	bad := Fail("unauthorized", "A valid browser session is required; connect again.", 401)
 	values := r.Header.Values("X-FC-Browser-Session")
 	if len(values) != 1 || !browserSessionID.MatchString(values[0]) {
@@ -201,7 +210,7 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 		return Scope{}, browserSessionClaims{}, bad
 	}
 	var claims browserSessionClaims
-	if s.browserSessionCodec().Decode(cookie.Name, value, &claims) != nil || claims.SessionID != values[0] || claims.InstanceID != s.instanceID || !browserSessionIdentity.MatchString(claims.InstanceID) || !browserSessionIdentity.MatchString(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || claims.ExpiresAt <= time.Now().Unix() || claims.ExpiresAt > time.Now().Add(browserSessionLifetime+5*time.Second).Unix() {
+	if s.browserSessionCodec().Decode(cookie.Name, value, &claims) != nil || claims.SessionID != values[0] || claims.InstanceID != s.instanceID || !browserSessionIdentity.MatchString(claims.InstanceID) || !ValidRetainedProjectID(claims.ProjectID) || !browserCredentialHash.MatchString(claims.CredentialHash) || claims.ExpiresAt <= time.Now().Unix() || claims.ExpiresAt > time.Now().Add(browserSessionLifetime+5*time.Second).Unix() {
 		return Scope{}, browserSessionClaims{}, bad
 	}
 	project := r.PathValue("project_id")
@@ -211,10 +220,7 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 		}
 		project = claims.ProjectID
 	}
-	if project != claims.ProjectID {
-		return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session permits only its project reads.", 403)
-	}
-	scope := Scope{ProjectID: project, WorkerID: r.Header.Get("X-FC-Worker"), tokenHash: claims.CredentialHash, instanceID: s.instanceID, readOnly: true, expiresAt: time.Unix(claims.ExpiresAt, 0), sessionProject: claims.ProjectID, sessionManage: claims.CanEditPresentation}
+	scope := Scope{ProjectID: claims.ProjectID, WorkerID: r.Header.Get("X-FC-Worker"), tokenHash: claims.CredentialHash, instanceID: s.instanceID, readOnly: true, expiresAt: time.Unix(claims.ExpiresAt, 0), sessionProject: claims.ProjectID, sessionManage: claims.CanEditPresentation}
 	if len(r.Header.Values("X-FC-Worker")) > 1 || len(scope.WorkerID) > 128 {
 		return Scope{}, browserSessionClaims{}, Fail("validation_failed", "Select at most one valid worker identity.", 400)
 	}
@@ -230,6 +236,19 @@ func (s *Store) browserScope(r *http.Request) (Scope, browserSessionClaims, erro
 	}
 	if err != nil {
 		return Scope{}, browserSessionClaims{}, storageError(err)
+	}
+	if project != claims.ProjectID {
+		// Resolve navigation selectors to the bound project, without adding
+		// any cookie-authenticated mutation paths or alias targets.
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			project, err = s.resolveRequestProjectID(r, project)
+			if err != nil {
+				return Scope{}, browserSessionClaims{}, err
+			}
+		}
+		if project != claims.ProjectID {
+			return Scope{}, browserSessionClaims{}, Fail("forbidden", "The browser session permits only its project reads.", 403)
+		}
 	}
 	// Every read remains attenuated, including /instance and administrator
 	// credentials. Only these explicit mutation routes can widen to write.

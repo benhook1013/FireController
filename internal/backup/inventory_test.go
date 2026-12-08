@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -17,6 +18,8 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/benhook1013/FireController/internal/presentationmodel"
+	"github.com/benhook1013/FireController/internal/publicsite"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewruntime"
 	"github.com/benhook1013/FireController/internal/reviews"
@@ -101,7 +104,7 @@ func TestInventorySnapshotSchemaCompatibilityWithoutMigration(t *testing.T) {
 	if !reflect.DeepEqual(before, restoreTree(t, created.Path)) {
 		t.Fatal("old schema migrated during inspection")
 	}
-	for _, change := range []string{`PRAGMA user_version=3`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
+	for _, change := range []string{`PRAGMA user_version=99`, `UPDATE metadata SET value='99' WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('schema:unknown_domain','1')`, `UPDATE metadata SET value='2' WHERE key='schema:jobs'`, `DELETE FROM metadata WHERE key='schema:jobs'`, `INSERT INTO metadata(key,value) VALUES('restore:state','inactive')`} {
 		t.Run(change, func(t *testing.T) {
 			fresh, err := Create(t.Context(), store, dir, filepath.Join(t.TempDir(), "bundles"))
 			if err != nil {
@@ -914,4 +917,529 @@ func TestInventoryCLIExhaustionRestoredPreparingAttemptReplaysWithoutDriver(t *t
 	if err != nil || string(original) != string(copied) {
 		t.Fatal("replay changed retained artifact", err)
 	}
+}
+
+func TestWorkerRetirementBackupRefusesObsoleteUniqueV6NameIndex(t *testing.T) {
+	_, _, bundle := retirementBackup(t)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	mutateBundleSQL(t, bundle.Path, "CREATE UNIQUE INDEX obsolete_worker_names ON workers(project_id,name)")
+	_, err := Inspect(t.Context(), bundle.Path)
+	backupCode(t, err, "backup_invalid")
+}
+
+func TestWorkerRetirementBackupAllowsRetiredNameReuseButRejectsTwoActiveWorkers(t *testing.T) {
+	_, retired, bundle := retirementBackup(t)
+	mutateBundleSQL(t, bundle.Path, `INSERT INTO workers(project_id,id,name)
+		SELECT project_id,'worker-name-reused',name FROM workers WHERE id='`+retired+`'`)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal("same name with one retired identity refused", err)
+	}
+	accepted := filepath.Join(t.TempDir(), "accepted-inactive")
+	if _, err := Restore(t.Context(), bundle.Path, accepted); err != nil {
+		t.Fatal("retired name reuse did not restore", err)
+	}
+	mutateBundleSQL(t, bundle.Path, `DELETE FROM worker_retirements WHERE worker_id='`+retired+`'`)
+	_, err := Inspect(t.Context(), bundle.Path)
+	backupCode(t, err, "backup_invalid")
+	refused := filepath.Join(t.TempDir(), "refused-inactive")
+	_, err = Restore(t.Context(), bundle.Path, refused)
+	backupCode(t, err, "backup_invalid")
+}
+
+func TestInventoryRejectsProjectHandleAndConnectorConflicts(t *testing.T) {
+	ctx := t.Context()
+	// The disabled publication still reserves its slug. Mint it through the
+	// normal local fixture path so the stored publication itself is canonical.
+	f, _ := publicSiteRestoreFixture(t, false)
+	const credential = "inventory-fixture-connector"
+	project := func(i int) string { return fmt.Sprintf("inventory-fixture-project-%02d", i) }
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO credentials(id,principal_id,token_sha256,is_admin,revoked) VALUES(?,?,?,0,0)`,
+			credential, "inventory-fixture-principal", strings.Repeat("6", 64)); err != nil {
+			return err
+		}
+		for i := 0; i <= core.MaxConnectorProjects; i++ {
+			id := project(i)
+			handle := id // A handle matching its own project ID is legal.
+			if i == 1 {
+				// Leave this ID available for the cross-project collision case.
+				handle = "inventory-fixture-assigned-handle"
+			}
+			for _, row := range []struct {
+				sql  string
+				args []any
+			}{
+				{`INSERT INTO projects(id,name,github_repository_id,repository) VALUES(?,?,?,?)`, []any{id, id, 8000 + i, "synthetic/" + id}},
+				{`INSERT INTO project_handles(project_id,handle) VALUES(?,?)`, []any{id, handle}},
+				{`INSERT INTO workers(project_id,id,name) VALUES(?,'inventory-worker','Inventory worker')`, []any{id}},
+				{`INSERT INTO grants(credential_id,project_id,can_read,can_write) VALUES(?,?,1,0)`, []any{credential, id}},
+			} {
+				if _, err := tx.ExecContext(ctx, row.sql, row.args...); err != nil {
+					t.Errorf("canonical control row for project %d: %v", i, err)
+					return err
+				}
+			}
+			if i < core.MaxConnectorProjects {
+				if err := core.BindConnectorCredential(ctx, tx, credential, id, "inventory-worker"); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// For the overflow case, reconstruct only the disposable backup table and
+	// reinstall every canonical trigger. The final image's physical schema
+	// must match the control; its only difference is one extra retained row.
+	canonicalConnector := core.ConnectorCredentialSchemaSQL()
+	overflow := `ALTER TABLE connector_credentials RENAME TO fixture_connector_bindings;` + canonicalConnector[0] + `;
+ INSERT INTO connector_credentials SELECT * FROM fixture_connector_bindings;
+ INSERT INTO connector_credentials VALUES(?,?,'inventory-worker');
+ DROP TABLE fixture_connector_bindings;` + strings.Join(canonicalConnector[1:], ";")
+	mutations := []struct {
+		name string
+		sql  string
+		args []any
+	}{
+		{"another project ID", `UPDATE project_handles SET handle=? WHERE project_id=?`,
+			[]any{project(1), project(0)}},
+		{"another project publication slug", `UPDATE project_handles SET handle=? WHERE project_id=?`,
+			[]any{"restore-showcase", project(0)}},
+		{"admin connector credential", `UPDATE credentials SET is_admin=1 WHERE id=?`,
+			[]any{credential}},
+		{"connector exceeds project cap", overflow, []any{credential, project(core.MaxConnectorProjects)}},
+	}
+	dbName := func(path string) string { return filepath.Join(path, "firecontroller.sqlite") }
+	const connectorObjects = `SELECT type,name,sql FROM sqlite_schema
+ WHERE tbl_name='connector_credentials' AND sql IS NOT NULL ORDER BY type,name`
+	control := restoreBundle(t, f)
+	controlDB, err := openSnapshot(ctx, dbName(control.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSchema := restoreRows(t, controlDB, connectorObjects)
+	var count int
+	if err := controlDB.QueryRowContext(ctx, `SELECT count(*) FROM connector_credentials WHERE credential_id=?`, credential).Scan(&count); err != nil || count != core.MaxConnectorProjects {
+		controlDB.Close()
+		t.Fatalf("positive control must contain exactly the supported binding cap, got %d: %v", count, err)
+	}
+	if err := controlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(ctx, control.Path); err != nil {
+		t.Fatal("accepted core/publication image rejected at the binding cap", err)
+	}
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := restoreBundle(t, f)
+			mutateBundleSQL(t, bundle.Path, tc.sql, tc.args...)
+			db, err := openSnapshot(t.Context(), dbName(bundle.Path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if got := restoreRows(t, db, connectorObjects); !reflect.DeepEqual(got, wantSchema) {
+				t.Fatal("fixture changed the connector schema or its triggers")
+			}
+			wantBindings, wantAdmin := core.MaxConnectorProjects, 0
+			switch tc.name {
+			case "admin connector credential":
+				wantAdmin = 1
+			case "connector exceeds project cap":
+				wantBindings++
+			}
+			var bindings, admin int
+			if err := db.QueryRowContext(t.Context(), `SELECT count(*),max(c.is_admin) FROM connector_credentials b
+ JOIN credentials c ON c.id=b.credential_id WHERE b.credential_id=?`, credential).Scan(&bindings, &admin); err != nil ||
+				bindings != wantBindings || admin != wantAdmin {
+				t.Fatal("fixture did not isolate the expected connector facts", bindings, admin, err)
+			}
+			foreign, err := db.QueryContext(t.Context(), `PRAGMA foreign_key_check`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hasForeignError := foreign.Next()
+			foreignErr := foreign.Err()
+			if err := foreign.Close(); err != nil || foreignErr != nil || hasForeignError {
+				t.Fatal("fixture must preserve foreign keys", err, foreignErr)
+			}
+			_, err = validateSchema(t.Context(), db, false)
+			backupCode(t, err, "backup_invalid")
+			_, err = Inspect(t.Context(), bundle.Path)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
+}
+
+func TestInventoryAndStartupAcceptAnOwnersHandleAsItsPublicationSlug(t *testing.T) {
+	ctx := t.Context()
+	f, _ := publicSiteRestoreFixture(t, false)
+	handle, err := f.store.ProjectHandle(ctx, f.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicSiteApply(t, f, publicsite.Manifest{
+		Slug: handle, Presentation: presentationmodel.Config{Name: "Synthetic same-owner address"},
+		Description: "Valid publication retaining its project's own handle.",
+	}, 1, false)
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("inventory refused a canonical same-owner publication address", err)
+	}
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := core.Open(ctx, f.dir)
+	if err != nil {
+		t.Fatal("startup refused the same canonical address", err)
+	}
+	defer reopened.Close()
+	if id, err := reopened.ResolveProjectID(ctx, handle); err != nil || id != f.project {
+		t.Fatal("same-owner handle no longer resolves to the retained project", err)
+	}
+}
+
+func TestInventoryCurrentPublicationAddressKeepsProjectIDReserved(t *testing.T) {
+	ctx := t.Context()
+	f, _ := publicSiteRestoreFixture(t, false)
+	// Stage an ordinary cross-owner address in an isolated transaction, and
+	// check both the shared predicate and the current inventory entry point.
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO projects(id,name,github_repository_id,repository) VALUES('restore-showcase','Other project',992,'synthetic/other')`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO project_handles(project_id,handle) VALUES('restore-showcase','other-handle')`); err != nil {
+			return err
+		}
+		valid, err := core.ProjectHandleAddressesValid(ctx, tx, true)
+		if err != nil || valid {
+			t.Fatal("cross-owner address was not refused", valid, err)
+		}
+		backupCode(t, validateProjectHandleRows(ctx, tx, true), "backup_invalid")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInventoryStoredProjectIDPreservesOrdinaryUnicodeAcrossEncodings(t *testing.T) {
+	for _, encoding := range []string{"UTF-8", "UTF-16le", "UTF-16be"} {
+		t.Run(encoding, func(t *testing.T) {
+			db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "private.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.ExecContext(t.Context(), "PRAGMA encoding='"+encoding+"'"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(t.Context(), `CREATE TABLE projects(id TEXT PRIMARY KEY NOT NULL)`); err != nil {
+				t.Fatal(err)
+			}
+			const projectID = "opaque/雪 🔥"
+			if _, err := db.ExecContext(t.Context(), `INSERT INTO projects(id) VALUES(?)`, projectID); err != nil {
+				t.Fatal(err)
+			}
+			valid, err := core.StoredProjectIDsValid(t.Context(), db)
+			if err != nil || !valid {
+				t.Fatal("ordinary opaque Unicode identity refused", valid, err)
+			}
+			var actual string
+			if err := db.QueryRowContext(t.Context(), `SELECT id FROM projects`).Scan(&actual); err != nil || actual != projectID {
+				t.Fatal("ordinary UTF identity did not round trip", actual, err)
+			}
+		})
+	}
+}
+
+func TestUnstampedHandlePredecessorRequiresProjectNameButAcceptsEmpty(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "private.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE projects(id TEXT PRIMARY KEY NOT NULL, name TEXT);
+		INSERT INTO projects VALUES('retained',NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := core.StoredProjectHandlePredecessorValid(ctx, db); err != nil || ok {
+		t.Fatalf("NULL predecessor name: valid=%v err=%v", ok, err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE projects SET name=''"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := core.StoredProjectHandlePredecessorValid(ctx, db); err != nil || !ok {
+		t.Fatalf("empty predecessor name: valid=%v err=%v", ok, err)
+	}
+}
+
+func TestInventoryStartupTableChecksAgreeForProjectAdministration(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "private")
+	store, err := core.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	// Produce each bundle from an ordinary installation before applying
+	// one isolated variation to its disposable retained database.
+	for _, tc := range []struct {
+		name, change string
+		args         []any
+		valid        bool
+	}{
+		{name: "canonical", valid: true},
+		{name: "unstamped opaque text ID", change: `DROP TABLE project_handles;
+			DELETE FROM metadata WHERE key='schema:project_handles';
+			INSERT INTO projects VALUES(?,'Legacy',1,'owner/legacy')`, args: []any{"retained/project name"}, valid: true},
+		{name: "unstamped Unicode text ID", change: `DROP TABLE project_handles;
+			DELETE FROM metadata WHERE key='schema:project_handles';
+			INSERT INTO projects VALUES(?,'Legacy',1,'owner/legacy')`,
+			args: []any{"retained/雪 name"}, valid: true},
+		{name: "unstamped non-text ID", change: `DROP TABLE project_handles;
+			DELETE FROM metadata WHERE key='schema:project_handles';
+			INSERT INTO projects VALUES(?,'Legacy',1,'owner/legacy')`, args: []any{[]byte("retained/project name")}},
+		{name: "handle table SQL with trailing space", change: `PRAGMA writable_schema=ON;
+			UPDATE sqlite_schema SET sql=sql || ' ' WHERE name='project_handles';
+			PRAGMA writable_schema=OFF`},
+		{name: "extra handle index", change: `CREATE INDEX unexpected_handle_index ON project_handles(handle)`},
+		{name: "extra retirement index", change: `CREATE INDEX unexpected_retirement_index ON worker_retirements(project_id)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle, err := Create(ctx, store, dir, filepath.Join(t.TempDir(), "bundles"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != "" {
+				mutateBundleSQL(t, bundle.Path, tc.change, tc.args...)
+			}
+			// Startup can migrate the retained file, so never use the signed copy.
+			startupDir := filepath.Join(t.TempDir(), "private")
+			if err := os.Mkdir(startupDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			database, err := os.ReadFile(filepath.Join(bundle.Path, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(startupDir, "firecontroller.sqlite"), database, 0600); err != nil {
+				t.Fatal(err)
+			}
+			started, err := core.Open(ctx, startupDir)
+			if tc.valid {
+				if err != nil {
+					t.Fatal("startup refused supported layout", err)
+				}
+				defer started.Close()
+				if strings.HasPrefix(tc.name, "unstamped") {
+					if _, err := started.ProjectHandle(ctx, tc.args[0].(string)); err != nil {
+						t.Fatal("startup did not backfill the original opaque identity", err)
+					}
+				}
+			} else {
+				if started != nil {
+					started.Close()
+				}
+				backupCode(t, err, "schema_invalid")
+			}
+			_, err = Inspect(ctx, bundle.Path)
+			dest := filepath.Join(t.TempDir(), "inactive")
+			if tc.valid {
+				if err != nil {
+					t.Fatal("supported backup refused", err)
+				}
+				if _, err := Restore(ctx, bundle.Path, dest); err != nil {
+					t.Fatal("supported backup did not restore", err)
+				}
+				return
+			}
+			backupCode(t, err, "backup_invalid")
+			_, err = Restore(ctx, bundle.Path, dest)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
+}
+
+// triggerInventoryReader cancels the validation at its trigger inventory query.
+type triggerInventoryReader struct {
+	sqlReader
+	cancel context.CancelFunc
+	called bool
+}
+
+func (db *triggerInventoryReader) QueryContext(ctx context.Context, sql string, args ...any) (*sql.Rows, error) {
+	if strings.Contains(sql, "FROM sqlite_schema WHERE type='trigger' LIMIT ") {
+		db.called = true
+		db.cancel()
+		return nil, ctx.Err()
+	}
+	return db.sqlReader.QueryContext(ctx, sql, args...)
+}
+
+func TestInventoryPreservesCancellationDuringTriggerValidation(t *testing.T) {
+	f := newRestoreFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db := &triggerInventoryReader{sqlReader: f.store.DB(), cancel: cancel}
+	_, err := validateSchema(ctx, db, false)
+	if !db.called {
+		t.Fatal("fixture never reached trigger inventory")
+	}
+	backupCode(t, err, "backup_unavailable")
+}
+
+func TestReceiptBackupRejectsUnexpectedUniqueness(t *testing.T) {
+	f := newRestoreFixture(t)
+	bundle := restoreBundle(t, f)
+	// An ordinary index may speed reads without constraining writes.
+	mutateBundleSQL(t, bundle.Path, "CREATE INDEX receipt_by_operation ON receipts(operation)")
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal("ordinary receipt index was refused", err)
+	}
+	mutateBundleSQL(t, bundle.Path, "CREATE UNIQUE INDEX receipt_legacy_scope ON receipts(principal_id,project_id,operation,target,key)")
+	_, err := Inspect(t.Context(), bundle.Path)
+	backupCode(t, err, "backup_invalid")
+	destination := filepath.Join(t.TempDir(), "inactive")
+	_, err = Restore(t.Context(), bundle.Path, destination)
+	backupCode(t, err, "backup_invalid")
+	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+		t.Fatal("unsupported receipt layout left a destination", err)
+	}
+}
+
+// A retained base-version snapshot must not be pronounced restorable if one of
+// its unrelated schema objects occupies a name required by a later migration.
+func TestInventoryBaseMigrationNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+		schema  string
+	}{
+		{"v5 temporary workers name", 5, "CREATE VIEW WORKERS_V6 AS SELECT id FROM workers"},
+		{"v5 surviving worker index name", 5, "CREATE INDEX WORKERS_PROJECT_NAME ON projects(name)"},
+		{"v4 temporary connector name as index", 4, "CREATE INDEX CONNECTOR_CREDENTIALS_V4 ON projects(name)"},
+		{"v3 connector table name as index", 3, "CREATE INDEX CONNECTOR_CREDENTIALS ON projects(name)"},
+		{"v3 connector table name as view", 3, "CREATE VIEW connector_credentials AS SELECT id FROM projects"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRestoreFixture(t)
+			bundle := restoreBundle(t, f)
+			// Reconstruct the actual old worker layout without rebuilding
+			// unrelated retained components. Version 3 predates connectors.
+			old := `PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;
+				CREATE TABLE predecessor_workers(project_id TEXT NOT NULL REFERENCES projects(id),id TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(project_id,id),UNIQUE(project_id,name));
+				INSERT INTO predecessor_workers SELECT project_id,id,name FROM workers;
+				DROP TABLE workers; ALTER TABLE predecessor_workers RENAME TO workers;`
+			if tc.version <= 4 {
+				old += "DROP TABLE connector_credentials;"
+			}
+			if tc.version == 4 {
+				// Use the versioned connector definitions from the original
+				// writer, including its trigger bodies as stored by SQLite.
+				old += strings.Join(core.ConnectorCredentialV4SchemaSQL(), ";") + ";"
+			}
+			mutateBundleSQL(t, bundle.Path, old+fmt.Sprintf("PRAGMA user_version=%d", tc.version))
+			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+				t.Fatal("canonical predecessor refused", err)
+			}
+			if tc.version == 5 {
+				mutateBundleSQL(t, bundle.Path, core.WorkerSchemaV6SQL()[1])
+				if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+					t.Fatal("canonical workers-owned index will be removed before recreation", err)
+				}
+				mutateBundleSQL(t, bundle.Path, "DROP INDEX workers_project_name")
+			}
+			mutateBundleSQL(t, bundle.Path, tc.schema)
+			_, err := Inspect(t.Context(), bundle.Path)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
+}
+
+func TestInventoryValidatesWorkerCopyPrerequisitesBeforeV6(t *testing.T) {
+	for _, tc := range []struct {
+		name, record, workerIDCollation, extra string
+		valid                                  bool
+	}{
+		{"valid nullable predecessor", "name", "", "", true},
+		{"explicit binary key", "name", " COLLATE BINARY", "", true},
+		{"incompatible worker key collation", "name", " COLLATE NOCASE", "", false},
+		{"null name", "NULL", "", "", false},
+		{"non-text name", "x'6162'", "", "", false},
+		{"unrecognized uniqueness", "name", "", "CREATE UNIQUE INDEX retained_worker_id ON workers(id);", false},
+		{"unrecognized non-unique index", "name", "", "CREATE INDEX retained_worker_lookup ON workers(id);", false},
+		{"worker-owned trigger", "name", "", "CREATE TRIGGER retained_worker_trigger AFTER INSERT ON WORKERS BEGIN SELECT 1; END;", false},
+		{"canonical lookup index", "name", "", "CREATE INDEX workers_project_name ON workers(project_id,name);", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRestoreFixture(t)
+			bundle := restoreBundle(t, f)
+			mutateBundleSQL(t, bundle.Path, `PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;
+ CREATE TABLE predecessor_workers(project_id TEXT NOT NULL REFERENCES projects(id),id TEXT NOT NULL`+tc.workerIDCollation+`,name TEXT,PRIMARY KEY(project_id,id),UNIQUE(project_id,name));
+ INSERT INTO predecessor_workers SELECT project_id,id,`+tc.record+` FROM workers;
+ DROP TABLE workers; ALTER TABLE predecessor_workers RENAME TO workers; PRAGMA user_version=5;`+tc.extra)
+			_, inspectErr := Inspect(t.Context(), bundle.Path)
+			target := filepath.Join(t.TempDir(), "inactive")
+			restored, restoreErr := Restore(t.Context(), bundle.Path, target)
+			if tc.valid {
+				if inspectErr != nil || restoreErr != nil {
+					t.Fatal("valid predecessor rows did not restore", inspectErr, restoreErr)
+				}
+				token := filepath.Join(t.TempDir(), "activation.token")
+				if err := os.WriteFile(token, []byte("synthetic-backup-worker-migration-token-1234567890"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := Activate(t.Context(), target, ActivationRequest{ExpectedInstanceID: restored.InstanceID, FencedPredecessorID: restored.SourceInstanceID, AdminTokenFile: token}); err != nil {
+					t.Fatal("accepted predecessor did not activate", err)
+				}
+				return
+			}
+			backupCode(t, inspectErr, "backup_invalid")
+			backupCode(t, restoreErr, "backup_invalid")
+			if _, err := os.Stat(target); !os.IsNotExist(err) {
+				t.Fatal("refused predecessor created restore destination", err)
+			}
+		})
+	}
+}
+
+func TestInventoryWorkerRetirementUnstampedNamespace(t *testing.T) {
+	f := newRestoreFixture(t)
+	bundle := restoreBundle(t, f)
+	mutateBundleSQL(t, bundle.Path, `DROP TABLE worker_retirements;
+ DELETE FROM metadata WHERE key='schema:worker_retirements';`)
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal("clean unstamped retirement predecessor refused", err)
+	}
+	if _, err := Restore(t.Context(), bundle.Path, filepath.Join(t.TempDir(), "accepted")); err != nil {
+		t.Fatal(err)
+	}
+	mutateBundleSQL(t, bundle.Path, `CREATE INDEX WoRkEr_ReTiReMeNtS ON projects(name)`)
+	_, err := Inspect(t.Context(), bundle.Path)
+	backupCode(t, err, "backup_invalid")
+	target := filepath.Join(t.TempDir(), "refused")
+	_, err = Restore(t.Context(), bundle.Path, target)
+	backupCode(t, err, "backup_invalid")
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatal("refused namespace created restore destination", err)
+	}
+}
+
+func TestInventoryVersionReadDistinguishesCancellation(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = validateSchema(ctx, db, false)
+	backupCode(t, err, "backup_unavailable")
+	_, err = validateSchema(t.Context(), db, false)
+	backupCode(t, err, "backup_invalid") // user_version=0 is unsupported
 }

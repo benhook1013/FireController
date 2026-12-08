@@ -192,8 +192,36 @@ func TestCLIDriverRealUsageHoldSettlesSupervisorWithoutReview(t *testing.T) {
 	}
 }
 
+func cliExhaustionTempDir(t *testing.T) string {
+	t.Helper()
+	// GOTMPDIR may be absolute but not clean. Model the paths returned by
+	// NewCLIExhaustionStore in tests that exercise its directory helper directly.
+	return filepath.Clean(t.TempDir())
+}
+
+func TestCLIExhaustionDirectoriesRejectsUncleanBoundary(t *testing.T) {
+	base := cliExhaustionTempDir(t)
+	intermediate := filepath.Join(base, "staging")
+	if err := os.Mkdir(intermediate, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sep := string(filepath.Separator)
+	boundary := intermediate + sep + ".."
+	root := filepath.Join(base, "recovery", "exhaustions")
+	err := prepareCLIExhaustionDirectories(root, boundary, func(string) error {
+		t.Fatal("synced a directory before rejecting the unclean boundary")
+		return nil
+	})
+	if err == nil {
+		t.Fatal("unclean boundary accepted")
+	}
+	if _, err := os.Lstat(filepath.Dir(root)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("recovery directory should not be created: %v", err)
+	}
+}
+
 func TestCLIExhaustionDirectoriesSyncsExistingAndCreatedParents(t *testing.T) {
-	base := t.TempDir()
+	base := cliExhaustionTempDir(t)
 	root := filepath.Join(base, "recovery", "exhaustions")
 	var synced []string
 	syncParent := func(path string) error { synced = append(synced, path); return syncCaptureDirectory(path) }
@@ -217,7 +245,7 @@ func TestCLIExhaustionDirectoriesSyncsExistingAndCreatedParents(t *testing.T) {
 }
 
 func TestCLIExhaustionDirectoriesDoesNotHideParentSyncFailure(t *testing.T) {
-	base := t.TempDir()
+	base := cliExhaustionTempDir(t)
 	root := filepath.Join(base, "recovery", "exhaustions")
 	failure := errors.New("parent sync unavailable")
 	calls := 0
@@ -228,7 +256,7 @@ func TestCLIExhaustionDirectoriesDoesNotHideParentSyncFailure(t *testing.T) {
 }
 
 func TestCLIExhaustionDirectoriesRetriesUncertainDirectoryName(t *testing.T) {
-	base := t.TempDir()
+	base := cliExhaustionTempDir(t)
 	root := filepath.Join(base, "recovery", "exhaustions")
 	failure := errors.New("parent sync unavailable")
 	err := prepareCLIExhaustionDirectories(root, base, func(path string) error {
@@ -264,7 +292,7 @@ func TestCLIExhaustionDirectoriesRetriesUncertainDirectoryName(t *testing.T) {
 }
 
 func TestCLIExhaustionStoreResolvesAncestorBeforeLazyDirectories(t *testing.T) {
-	base := t.TempDir()
+	base := cliExhaustionTempDir(t)
 	real := filepath.Join(base, "real")
 	if err := os.Mkdir(real, 0700); err != nil {
 		t.Fatal(err)
@@ -293,7 +321,7 @@ func TestCLIExhaustionStoreResolvesAncestorBeforeLazyDirectories(t *testing.T) {
 }
 
 func TestCLIExhaustionManagedBoundarySurvivesReconstruction(t *testing.T) {
-	base := t.TempDir()
+	base := cliExhaustionTempDir(t)
 	root := filepath.Join(base, "recovery", "exhaustions")
 	injected := errors.New("uncertain parent sync")
 	if err := prepareCLIExhaustionDirectories(root, base, func(path string) error { return injected }); !errors.Is(err, injected) {
@@ -321,7 +349,7 @@ func TestCLIExhaustionManagedBoundarySurvivesReconstruction(t *testing.T) {
 }
 
 func TestCLIExhaustionExecuteOnlyOutsideManagedBoundary(t *testing.T) {
-	parent := t.TempDir()
+	parent := cliExhaustionTempDir(t)
 	base := filepath.Join(parent, "data")
 	if err := os.Mkdir(base, 0700); err != nil {
 		t.Fatal(err)

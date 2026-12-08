@@ -24,6 +24,22 @@ describe('per-tab browser session binding', () => {
     expect(storage.values.size).toBe(0);
   });
 
+  it('retains only exact browser-safe project identities without relaxing other identity fields', () => {
+    const storage = memoryStorage();
+    for (const projectID of ['release.2026', 'release.β', 'β'.repeat(64), '.mixed']) {
+      const retained = { ...binding, projectID };
+      expect(saveBrowserSession(retained, storage, now)).toBe(true);
+      expect(loadBrowserSession(projectID, undefined, storage, now)).toEqual(retained);
+    }
+    for (const projectID of ['.', '..', 'release/2026', 'release%2E2026', 'release?2026', 'release#2026', 'release\\2026', 'release\u00852026', 'release\u20282026', 'release\ud800', 'β'.repeat(65)]) {
+      expect(saveBrowserSession({ ...binding, projectID }, storage, now)).toBe(false);
+    }
+    expect(saveBrowserSession({ ...binding, instanceID: 'instance.other' }, storage, now)).toBe(false);
+    expect(saveBrowserSession({ ...binding, selectedworkerID: 'worker.other' }, storage, now)).toBe(false);
+    expect(saveBrowserSession({ ...binding, projectID: 'release.2026' }, storage, now)).toBe(true);
+    expect(loadBrowserSession('release.2027', undefined, storage, now)).toBeNull();
+  });
+
   it('clears corrupt, expired, mismatched, unknown-field and secret-bearing records', () => {
     const invalid: unknown[] = [null, [], { ...binding, version: 2 }, { ...binding, sessionID: 'A'.repeat(32) }, { ...binding, instanceID: '../other' }, { ...binding, selectedworkerID: null }, { ...binding, expiresAt: '2026-02-30T12:00:00Z' }, { ...binding, expiresAt: '2026-10-16T12:00:00+00:00' }, { ...binding, credential: 'raw-private-token' }];
     for (const value of invalid) {
