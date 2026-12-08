@@ -143,10 +143,11 @@ describe('project appearance and metadata boundary', () => {
     // use the selected square-corner hierarchy; nested cards retain rounding.
     // PR headings now use one uniformly styled number-and-title link.
     // Review lane boxes are square outer surfaces too; their tiles stay rounded.
+    // Phone text fields stay at 16px so iOS Safari does not zoom on focus.
     const original = base.replace(/var\(--fc-[a-z_]+,([^()]+)\)/gu, '$1');
     const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(original));
     expect(Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, '0')).join('')).toBe(
-      '668046bbb0eb4f2c5698a4870f290266ba485da092e4d9814903f4ba180a041b',
+      '4a93fc4ac0d0be6209cb065aecea615a8ab005b684b464f3a541e4c587274957',
     );
     const modularStyles = styles + compactCss(fs.readFileSync(new URL('./review-queue.css', import.meta.url), 'utf8'));
     const tokens = new Set(Array.from(modularStyles.matchAll(/--fc-([a-z_]+)/gu), (match) => match[1]));
