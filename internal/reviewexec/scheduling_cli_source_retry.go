@@ -24,12 +24,23 @@ const (
 	transientSourceDelay    = 30 * time.Second
 )
 
+// A quota check that failed or timed out is not a limit: CodeRabbit's usage
+// endpoint was slow or erroring. It retries on this growing schedule (about
+// 70 minutes in all) instead of once; after the last step the lane stays held
+// and instance health reports it.
+var cliAllowanceRetrySchedule = []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 30 * time.Minute}
+
+func cliAllowanceCheckHold(reason string) bool {
+	return reason == cliAllowanceLookupHold || reason == cliAllowanceTimeoutHold
+}
+
 func retryableUnusedCLIPreparationReason(reason string) bool {
 	return reason == transientCLISourceHold || reason == legacyCLISourceHold || reason == cliAllowanceLookupHold || reason == cliAllowanceTimeoutHold || reason == overloadedCLISourceHold
 }
 
-// A proven unused CLI source or allowance lookup failure, or a supervisor
-// stop before dispatch, can be reconsidered once under the original selection.
+// A proven unused CLI source failure or supervisor stop before dispatch can be
+// reconsidered once under the original selection; a failed or timed-out quota
+// check follows cliAllowanceRetrySchedule.
 // The retained front nominates work. The driver must still read fresh source
 // and allowance and pass normal admission and dispatch guards.
 func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx, project string, c Configuration, channel string) (*Operation, error) {
@@ -39,7 +50,9 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 	}
 	now := e.sampleExecutionTime()
 	rows, err := tx.QueryContext(ctx, `
-		SELECT o.id,s.id,a.pull_basis_sha256 FROM json_each(?) q
+		SELECT o.id,s.id,a.pull_basis_sha256,(SELECT count(*) FROM review_execution_attempts old
+			JOIN review_execution_transitions t ON t.attempt_id=old.id AND t.revision=2
+				WHERE old.operation_id=o.id AND old.id<>o.attempt_id AND t.reason IN (?,?)) FROM json_each(?) q
 		CROSS JOIN review_operations o ON o.project_id=? AND o.pull_number=q.value AND o.channel=?
 		JOIN review_execution_attempts current ON current.id=o.attempt_id AND current.operation_id=o.id
 		JOIN review_automatic_selections a ON a.project_id=o.project_id AND a.pull_number=o.pull_number
@@ -55,20 +68,23 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 		AND NOT EXISTS(SELECT 1 FROM review_operations newer WHERE newer.project_id=o.project_id
 			AND newer.pull_number=o.pull_number AND newer.channel=o.channel AND newer.id<>o.id
 			AND julianday(newer.created_at)>=julianday(o.created_at))
-		AND NOT EXISTS(SELECT 1 FROM review_execution_attempts old
+		AND (o.reason IN (?,?) OR NOT EXISTS(SELECT 1 FROM review_execution_attempts old
 			JOIN review_execution_transitions t ON t.attempt_id=old.id AND t.revision=2
-				WHERE old.operation_id=o.id AND old.id<>o.attempt_id AND t.reason IN (?,?,?,?,?,'supervisor_stopping'))
-			ORDER BY q.key`, string(queue), project, channel, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, cliAllowanceTimeoutHold, overloadedCLISourceHold,
-		now.Add(-transientSourceDelay).UTC().Format(time.RFC3339Nano), transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, cliAllowanceTimeoutHold, overloadedCLISourceHold)
+				WHERE old.operation_id=o.id AND old.id<>o.attempt_id AND t.reason IN (?,?,?,?,?,'supervisor_stopping')))
+			ORDER BY q.key`, cliAllowanceLookupHold, cliAllowanceTimeoutHold, string(queue), project, channel, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, cliAllowanceTimeoutHold, overloadedCLISourceHold,
+		now.Add(-transientSourceDelay).UTC().Format(time.RFC3339Nano), cliAllowanceLookupHold, cliAllowanceTimeoutHold, transientCLISourceHold, legacyCLISourceHold, cliAllowanceLookupHold, cliAllowanceTimeoutHold, overloadedCLISourceHold)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	type candidate struct{ operation, selection, basis string }
+	type candidate struct {
+		operation, selection, basis string
+		allowanceRetries            int
+	}
 	var candidates []candidate
 	for rows.Next() {
 		var item candidate
-		if err := rows.Scan(&item.operation, &item.selection, &item.basis); err != nil {
+		if err := rows.Scan(&item.operation, &item.selection, &item.basis, &item.allowanceRetries); err != nil {
 			return nil, err
 		}
 		candidates = append(candidates, item)
@@ -91,7 +107,14 @@ func (e *Engine) automaticUnusedPreparationRetry(ctx context.Context, tx *sql.Tx
 			return nil, err
 		}
 		heldAt, valid := attemptRecordedTime(o.UpdatedAt)
-		if !valid || now.Before(heldAt.Add(transientSourceDelay)) || o.Wait != nil || o.Revision == math.MaxInt64 {
+		delay := transientSourceDelay
+		if cliAllowanceCheckHold(o.Reason) {
+			if candidate.allowanceRetries >= len(cliAllowanceRetrySchedule) {
+				continue
+			}
+			delay = cliAllowanceRetrySchedule[candidate.allowanceRetries]
+		}
+		if !valid || now.Before(heldAt.Add(delay)) || o.Wait != nil || o.Revision == math.MaxInt64 {
 			continue
 		}
 		var selected *SourcePlan

@@ -33,7 +33,11 @@ func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) 
 			held := holdAutomaticCLISource(t, f, front, reason)
 			stopped := cliWaitRead(t, f, front.ID)
 			heldAt, _ := attemptRecordedTime(stopped.UpdatedAt)
-			now := heldAt.Add(transientSourceDelay - time.Nanosecond)
+			delay := transientSourceDelay
+			if cliAllowanceCheckHold(reason) {
+				delay = cliAllowanceRetrySchedule[0]
+			}
+			now := heldAt.Add(delay - time.Nanosecond)
 			f.e.schedulingNow = func() time.Time { return now }
 
 			// A later PR can acquire its own request while the front is held.
@@ -44,7 +48,7 @@ func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) 
 				t.Fatal(successor)
 			}
 			schedulingCLIGenerate(t, f, false)
-			now = heldAt.Add(transientSourceDelay)
+			now = heldAt.Add(delay)
 			if reason == legacyCLISourceHold {
 				schedulingCLIGenerate(t, f, false)
 				refresh := refreshEnqueue(t, f, "exact-source-recovered", refreshRequest())
@@ -89,6 +93,22 @@ func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) 
 				t.Fatal("successor bypassed earlier eligible request", a, err)
 			}
 
+			if cliAllowanceCheckHold(reason) {
+				// A failed quota check keeps retrying on the growing schedule.
+				again := holdAutomaticCLISource(t, f, retried, reason)
+				againAt, _ := attemptRecordedTime(cliWaitRead(t, f, front.ID).UpdatedAt)
+				now = againAt.Add(cliAllowanceRetrySchedule[1] - time.Nanosecond)
+				schedulingCLIGenerate(t, f, false)
+				if early := cliWaitRead(t, f, front.ID); early.AttemptID != again.ID || early.State != "held" {
+					t.Fatal("second quota retry ran before its backoff", early)
+				}
+				now = againAt.Add(cliAllowanceRetrySchedule[1])
+				schedulingCLIGenerate(t, f, true)
+				if second := cliWaitRead(t, f, front.ID); second.State != "queued" {
+					t.Fatal("failed quota check did not retry a second time", second)
+				}
+				return
+			}
 			heldAgain := holdAutomaticCLISource(t, f, retried, transientCLISourceHold)
 			now = now.Add(2 * transientSourceDelay)
 			schedulingCLIGenerate(t, f, false)

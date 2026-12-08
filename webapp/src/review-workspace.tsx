@@ -1975,6 +1975,12 @@ export function notScheduledReason(
       text: 'Too many files',
       description: `This PR changes more files than the Maximum review size, so automatic ${name} stopped before a review started. Automatic reviews never go over that limit. Split the PR, raise the limit, or request a review with the file-limit override.`,
     };
+  if (channel === 'cli' && (stop === 'allowance_timeout' || stop === 'allowance_provider_lookup_failed'))
+    return {
+      text: 'Quota check failed',
+      description:
+        'CodeRabbit’s quota check timed out or failed, so no review started. This is not a limit: FireController retries the check automatically after 1, 2, 5, 10, 20 and 30 minutes. After that, request a review.',
+    };
   return {
     text: 'Tried this commit',
     description: `Automatic ${name} already tried this commit and the attempt stopped${stop ? ` (${formatReviewReason(stop)})` : ''} before a review started. It runs again after a new push or a review state change, or request a review.`,
