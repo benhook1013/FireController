@@ -89,3 +89,36 @@ func TestHostedRateLimitedReplyDoesNotRequireBotReportBaseline(t *testing.T) {
 		}
 	}
 }
+
+// CodeRabbit can refuse the trigger itself at the chat limit (#135, 8 Dec
+// 2026); the attempt must end instead of waiting for a review forever.
+func TestHostedChatLimitedTriggerIsTerminal(t *testing.T) {
+	for mode, want := range map[string]bool{"current": true, "other login": false, "before trigger": false, "pending review": false, "wrong actor": false} {
+		t.Run(mode, func(t *testing.T) {
+			s, intent, poster, bot, earliest := standingTestFixture(t)
+			s.Reviews, s.ReviewComments = []HostedReview{}, []ReviewComment{}
+			s.IssueComments = []IssueComment{s.IssueComments[0], s.IssueComments[2]}
+			login := poster.Login
+			if mode == "other login" {
+				login = "someone-else"
+			}
+			s.IssueComments[1].Body = chatLimitReply(login) + "\n\nCodeRabbit didn't process this message and won't process it later."
+			switch mode {
+			case "before trigger":
+				s.IssueComments[1].CreatedAt = s.IssueComments[0].CreatedAt.Add(-time.Minute)
+				s.IssueComments[1].UpdatedAt = s.IssueComments[1].CreatedAt
+			case "pending review":
+				s.Reviews = []HostedReview{{ID: 9001, Author: bot, HeadSHA: intent.HeadSHA, State: "pending"}}
+			case "wrong actor":
+				s.IssueComments[1].Author = poster
+			}
+			got, err := ExtractHostedFindings(s, intent, poster, bot, earliest)
+			if err != nil || (got.Publication.State == "rate_limited") != want || got.Complete || len(got.Findings) != 0 {
+				t.Fatalf("chat-limited trigger: %+v %v", got.Publication, err)
+			}
+			if want && got.Reason != "hosted_review_rate_limited" {
+				t.Fatal(got.Reason)
+			}
+		})
+	}
+}
