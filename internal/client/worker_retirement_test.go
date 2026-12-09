@@ -268,12 +268,87 @@ func TestWorkerRetirementLongBlockersRemainDefinitive(t *testing.T) {
 				}
 				checkError(t, err, "worker_retirement_blocked")
 				failure := err.(*client.Error)
+				if !strings.Contains(failure.Action, "X-FC-Inbox-Origin: controller-v1") ||
+					!strings.Contains(failure.Action, "stop if retired, retry if can_retire.") {
+					t.Fatal("typed client lost bounded cleanup guidance", failure)
+				}
 				if failure.Status != http.StatusConflict || failure.OutcomeUnknown || failure.RequestID != "request-long-blockers" || !reflect.DeepEqual(failure.Details, blocks) {
 					t.Fatal("definitive refusal lost bounded blocker handles", failure)
 				}
 			}
 			if calls.Load() != 2 {
 				t.Fatal("blocked retirement was retried or fanned out", calls.Load())
+			}
+		})
+	}
+}
+
+func TestWorkerRetirementGuidanceMatchesBlockers(t *testing.T) {
+	empty := client.WorkerRetirementBlocker{IDs: []string{}}
+	jobs := client.WorkerRetirementBlocker{Count: 1, IDs: []string{"job-one"}}
+	pagedJobs := client.WorkerRetirementBlocker{Count: 21, IDs: make([]string, 20)}
+	for i := range pagedJobs.IDs {
+		pagedJobs.IDs[i] = fmt.Sprintf("job-%02d", i)
+	}
+	notes := client.WorkerRetirementBlocker{Count: 1, IDs: []string{"note-one"}}
+	messages := client.WorkerRetirementBlocker{Count: 1, IDs: []string{"msg-one"}}
+	ack := []string{"ACK as recipient", "inbox_ack(message_id, idempotency_key)", "inbox ack ID --key KEY", "Project managers keep their worker", "select recipient via worker_id or --worker", "Notice reads: X-FC-Inbox-Origin: controller-v1."}
+	for _, tc := range []struct {
+		name       string
+		blocks     client.WorkerRetirementBlockers
+		want, omit []string
+	}{
+		{"job", client.WorkerRetirementBlockers{Jobs: jobs, Notes: empty, Messages: empty}, []string{"Complete or reassign listed jobs."}, []string{"clear same-owner listed notes", "ACK as recipient"}},
+		{"note", client.WorkerRetirementBlockers{Jobs: empty, Notes: notes, Messages: empty}, []string{"Finish jobs; refresh.", "Reassign only this worker's completed jobs; don't reopen.", "Refresh; clear same-owner listed notes."}, []string{"Complete or reassign listed jobs.", "Finish/reassign listed jobs; refresh.", "ACK as recipient"}},
+		{"message", client.WorkerRetirementBlockers{Jobs: empty, Notes: empty, Messages: messages}, ack, []string{"Complete or reassign listed jobs.", "Finish/reassign listed jobs; refresh.", "clear same-owner listed notes"}},
+		{"fully listed jobs with mixed blockers", client.WorkerRetirementBlockers{Jobs: jobs, Notes: notes, Messages: messages}, append([]string{"Complete or reassign listed jobs.", "Finish jobs; refresh.", "Reassign only this worker's completed jobs; don't reopen.", "Refresh; clear same-owner listed notes."}, ack...), []string{"Finish/reassign listed jobs; refresh."}},
+		{"paged jobs with mixed blockers", client.WorkerRetirementBlockers{Jobs: pagedJobs, Notes: notes, Messages: messages}, append([]string{"Finish/reassign listed jobs; refresh.", "Finish jobs; refresh.", "Reassign only this worker's completed jobs; don't reopen.", "Refresh; clear same-owner listed notes."}, ack...), []string{"Complete or reassign listed jobs."}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/instance" {
+					handshake(w)
+					return
+				}
+				write(w, http.StatusConflict, map[string]any{"error": map[string]any{"code": "worker_retirement_blocked", "message": "Clear blockers first.", "details": tc.blocks}, "request_id": "request-blockers"})
+			}))
+			defer service.Close()
+			c := newClient(t, service)
+			_, err := c.RetireWorker(t.Context(), "blocked-guidance", "worker-target")
+			checkError(t, err, "worker_retirement_blocked")
+			failure := err.(*client.Error)
+			action := failure.Action
+			// Local guidance has at most five fixed clauses, separate from the
+			// 512-byte bound on incoming service error messages.
+			const maxLocalGuidanceBytes = 512
+			if len(action) > maxLocalGuidanceBytes {
+				t.Fatalf("local guidance exceeded its bound: %d bytes", len(action))
+			}
+			if !reflect.DeepEqual(failure.Details, tc.blocks) {
+				t.Fatalf("lost typed blocker details: %#v", failure.Details)
+			}
+			for _, group := range []client.WorkerRetirementBlocker{tc.blocks.Jobs, tc.blocks.Notes, tc.blocks.Messages} {
+				for _, id := range group.IDs {
+					if strings.Contains(action, id) {
+						t.Fatal("local guidance interpolated a blocker ID")
+					}
+				}
+			}
+			// Require all job batches before note cleanup, even when the error
+			// contains a pending note and fewer job IDs than the exact count.
+			remaining := action
+			for _, want := range append(tc.want, "Refresh each batch;", "stop if retired, retry if can_retire.", "Lost access? Confirm via authorized binding or manager.") {
+				_, after, ok := strings.Cut(remaining, want)
+				if !ok {
+					t.Errorf("guidance missing or out of order for %q: %q", want, action)
+					break
+				}
+				remaining = after
+			}
+			for _, unwanted := range tc.omit {
+				if strings.Contains(action, unwanted) {
+					t.Errorf("guidance unexpectedly contains %q: %q", unwanted, action)
+				}
 			}
 		})
 	}

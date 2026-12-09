@@ -587,8 +587,10 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 	if result.Code == "worker_retirement_blocked" {
 		if blockers, ok := result.Details.(WorkerRetirementBlockers); ok {
 			var actions []string
-			if blockers.Jobs.Count > 0 {
-				actions = append(actions, "Complete or reassign listed unfinished jobs.")
+			if blockers.Jobs.Count > int64(len(blockers.Jobs.IDs)) {
+				actions = append(actions, "Finish/reassign listed jobs; refresh.")
+			} else if blockers.Jobs.Count > 0 {
+				actions = append(actions, "Complete or reassign listed jobs.")
 			}
 			if blockers.Notes.Count > 0 {
 				actions = append(actions, "Finish jobs; refresh. Reassign only this worker's completed jobs; don't reopen. Refresh; clear same-owner listed notes.")
