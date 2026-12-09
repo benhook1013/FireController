@@ -603,7 +603,33 @@ WHERE project_id=? AND number=7 ORDER BY version_revision DESC LIMIT 1`, f.other
 	}
 	before := count(owner, "PR #7 at aaaaaaaaaaaa still needs attention")
 	publish("success", false, false)
+	// A pending route-policy refresh is an incomplete view of a different
+	// reason. It must keep an old mixed issue, but not a stale CI-only one.
+	if _, err := f.store.DB().Exec(`INSERT INTO review_route_policy_invalidations
+VALUES(?,7,'fixture-route')`, f.other); err != nil {
+		t.Fatal(err)
+	}
+	const issueFilter = " WHERE kind='review_blocked' AND subject LIKE 'owner-idle PR #7 %' AND state='open'"
+	var ciDetail string
+	if err := f.store.DB().QueryRow("SELECT detail FROM instance_health_issues" + issueFilter).Scan(&ciDetail); err != nil {
+		t.Fatal(err)
+	}
+	const ciReason = "address failing required CI."
+	setDetail := func(detail string) {
+		t.Helper()
+		if _, err := f.store.DB().Exec("UPDATE instance_health_issues SET detail=?"+issueFilter, detail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setDetail(strings.TrimSuffix(ciDetail, ciReason) + "handle incoming findings; " + ciReason)
 	step(26 * time.Hour)
+	var mixed string
+	if err := f.store.DB().QueryRow("SELECT detail FROM instance_health_issues" + issueFilter).Scan(&mixed); err != nil ||
+		!strings.Contains(mixed, "handle incoming findings") || count(owner, "PR #7 at aaaaaaaaaaaa still needs attention") != before {
+		t.Fatalf("partial review facts must retain mixed issue silently: %q, %v", mixed, err)
+	}
+	setDetail(ciDetail)
+	step(26*time.Hour + time.Minute)
 	if count(owner, "PR #7 at aaaaaaaaaaaa still needs attention") != before {
 		t.Fatal("resolved issue must clear without a new reminder")
 	}

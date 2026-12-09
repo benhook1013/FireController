@@ -12,8 +12,8 @@ import (
 	"github.com/benhook1013/FireController/internal/reviews"
 )
 
-// reviewIdleStackLimit bounds the local ancestry read to the configured
-// execution queue, never the repository's retained PR history.
+// reviewIdleStackLimit bounds the current ancestry candidates, not the
+// configured execution queue's retained history.
 const reviewIdleStackLimit = 100
 
 type reviewIdleStackPull struct {
@@ -39,7 +39,7 @@ func prCIFailureStackHeld(ctx context.Context, tx *sql.Tx, project string, numbe
 	if err != nil {
 		return false, err
 	}
-	if len(c.Queue) > reviewIdleStackLimit || !slices.Contains(c.Queue, number) {
+	if !slices.Contains(c.Queue, number) {
 		return false, nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT v.number,v.state,v.ci_state,v.head_sha,v.base_sha,v.base_ref,v.metadata_json
@@ -50,13 +50,20 @@ JOIN review_pull_versions v ON v.project_id=m.project_id AND v.number=m.number A
 JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=v.version_revision AND s.repository_id=?
 WHERE v.state IN ('open','unknown') AND NOT EXISTS (
  SELECT 1 FROM review_current_retired r WHERE r.project_id=p.project_id AND r.number=p.number
-)`, encoded(c.Queue), project, repository)
+)
+AND CASE WHEN json_valid(v.metadata_json)
+ THEN json_extract(v.metadata_json,'$.branches.head_repository_id')=? ELSE 1 END
+LIMIT ?`, encoded(c.Queue), project, repository, repository, reviewIdleStackLimit+1)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	byBranch := make(map[string]reviewIdleStackPull)
-	for rows.Next() {
+	for count := 0; rows.Next(); count++ {
+		if count == reviewIdleStackLimit {
+			// A truncated graph cannot rule out an ambiguous predecessor.
+			return false, nil
+		}
 		var p reviewIdleStackPull
 		var metadata string
 		if err := rows.Scan(&p.number, &p.state, &p.ci, &p.HeadSHA, &p.BaseSHA, &p.BaseRef, &metadata); err != nil {

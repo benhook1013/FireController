@@ -102,7 +102,7 @@ ORDER BY p.project_id,p.number LIMIT ?`, cursor.project, cursor.pull, reviewIdle
 			continue
 		}
 		seen[ref] = true
-		problem, evaluated, head, owner, err := readReviewIdlePR(ctx, tx, now, ref)
+		problem, evaluated, head, owner, ciSettled, err := readReviewIdlePR(ctx, tx, now, ref)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -116,7 +116,10 @@ ORDER BY p.project_id,p.number LIMIT ?`, cursor.project, cursor.pull, reviewIdle
 			fields := strings.Fields(issue.Subject)
 			changedHead := len(head) == 40 && len(fields) == 5 && fields[3] != head
 			changedOwner := owner != "" && issue.Recipient != owner
-			if evaluated || changedHead || changedOwner {
+			// An old CI-only condition can clear when that exact reason
+			// is settled even if an unrelated review scan is incomplete.
+			ciOnlySettled := ciSettled && strings.HasSuffix(issue.Detail, " still needs attention: "+reviewIdleCIReason+".")
+			if evaluated || changedHead || changedOwner || ciOnlySettled {
 				delete(f.keep, issue.Subject)
 			}
 		}
@@ -130,16 +133,16 @@ ORDER BY p.project_id,p.number LIMIT ?`, cursor.project, cursor.pull, reviewIdle
 	return nil
 }
 
-func readReviewIdlePR(ctx context.Context, tx *sql.Tx, now time.Time, ref reviewIdleCursor) (*observation, bool, string, string, error) {
+func readReviewIdlePR(ctx context.Context, tx *sql.Tx, now time.Time, ref reviewIdleCursor) (*observation, bool, string, string, bool, error) {
 	d, err := reviewexec.ReadPRActionableDebt(ctx, tx, ref.project, ref.pull)
 	if err != nil {
-		return nil, false, "", "", err
+		return nil, false, "", "", false, err
 	}
 	if !d.Open || d.Paused {
-		return nil, true, d.HeadSHA, "", nil
+		return nil, true, d.HeadSHA, "", false, nil
 	}
 	if !d.DraftKnown {
-		return nil, false, d.HeadSHA, "", nil
+		return nil, false, d.HeadSHA, "", false, nil
 	}
 	var since time.Time
 	for _, at := range []time.Time{d.UndecidedSince, d.UnfixedSince, d.IncomingRouteSince, d.CIFailureSince} {
@@ -150,26 +153,26 @@ func readReviewIdlePR(ctx context.Context, tx *sql.Tx, now time.Time, ref review
 	complete := d.CIComplete && d.FindingsComplete && d.RoutesComplete
 	owner, err := reviews.FollowerNoticeRecipient(ctx, tx, ref.project, ref.pull, false)
 	if err != nil {
-		return nil, false, "", "", err
+		return nil, false, "", "", false, err
 	}
 	if owner == "" {
-		return nil, true, d.HeadSHA, "", nil
+		return nil, true, d.HeadSHA, "", false, nil
 	}
 	if since.IsZero() {
-		return nil, complete, d.HeadSHA, owner, nil
+		return nil, complete, d.HeadSHA, owner, d.CIComplete, nil
 	}
 	activity, known, err := readReviewIdleOwnerActivity(ctx, tx, ref.project, ref.pull, owner)
 	if err != nil || !known {
-		return nil, false, d.HeadSHA, owner, err
+		return nil, false, d.HeadSHA, owner, false, err
 	}
 	var name string
 	var repository int64
 	err = tx.QueryRowContext(ctx, `SELECT name,github_repository_id FROM projects WHERE id=?`, ref.project).Scan(&name, &repository)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, d.HeadSHA, "", nil
+		return nil, false, d.HeadSHA, "", false, nil
 	}
 	if err != nil {
-		return nil, false, "", "", err
+		return nil, false, "", "", false, err
 	}
 	problem, evaluated := reviewIdleObservation(now, reviewIdleFacts{
 		known: true, project: ref.project, projectName: name, repository: repository, pull: ref.pull, head: d.HeadSHA, owner: owner, draft: d.Draft,
@@ -185,5 +188,5 @@ func readReviewIdlePR(ctx context.Context, tx *sql.Tx, now time.Time, ref review
 		lastWork = activity.assignedAt
 	}
 	recentWork := !lastWork.IsZero() && !lastWork.After(now) && now.Sub(lastWork) < reviewIdleAfter
-	return problem, evaluated && (complete || recentWork), d.HeadSHA, owner, nil
+	return problem, evaluated && (complete || recentWork), d.HeadSHA, owner, false, nil
 }

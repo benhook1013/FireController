@@ -164,7 +164,11 @@ func TestPRActionableDebtKeepsFindingsAndRoutesAcrossComparisonChanges(t *testin
 func TestPRActionableDebtSuppressesOnlyParkedStackCI(t *testing.T) {
 	f := attemptProjectionFixture(t, true)
 	admin := f.scope(t, attemptProject, f.admin, true)
-	queue := []int64{2, 4, 6, 8}
+	active := []int64{2, 4, 6, 8}
+	queue := append([]int64(nil), active...)
+	for n := int64(100); n < 210; n++ {
+		queue = append(queue, n)
+	}
 	if _, err := f.e.Configure(t.Context(), admin, "stack-idle-queue", Configuration{
 		ExpectedRevision: adjudicationRevision(1), CapabilityID: "test-capability",
 		Mode: "stacked", Queue: queue, Channels: []string{"cli"},
@@ -173,7 +177,7 @@ func TestPRActionableDebtSuppressesOnlyParkedStackCI(t *testing.T) {
 	}
 	// Explicitly finish ancestor review rounds; these checks isolate required
 	// CI and ancestry rather than relying on the fixture's review defaults.
-	for _, n := range queue {
+	for _, n := range active {
 		var revision int64
 		if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 			r, err := readRoundControl(ctx, tx, attemptProject, n, "cli")
@@ -204,6 +208,11 @@ func TestPRActionableDebtSuppressesOnlyParkedStackCI(t *testing.T) {
 	publish(4, b, a, "child", "root", "success")
 	publish(6, c, b, "grandchild", "child", "failure")
 	publish(8, d, e, "unrelated", "main", "failure")
+	// Retained merged PRs must not consume the active ancestry budget.
+	for _, n := range queue[len(active):] {
+		publishPRDebtPull(t, f, reviews.PullInput{Number: n, Title: "Merged", State: "merged", HeadSHA: a, BaseSHA: e, BaseRef: "main",
+			Branches: &reviews.PullBranches{HeadRepositoryID: 801, HeadRef: "merged-" + strconv.FormatInt(n, 10), DeliveryRef: "main"}}, "success")
+	}
 	assertCI(2, true)  // The head's red CI is genuine.
 	assertCI(6, false) // The direct parent looks ready, but its parent is not.
 	assertCI(8, true)  // Queue order alone never hides independent work.
@@ -226,4 +235,10 @@ func TestPRActionableDebtSuppressesOnlyParkedStackCI(t *testing.T) {
 	assertCI(2, true)
 	assertCI(6, false)
 	assertCI(8, true)
+
+	// Too many live candidates cannot prove an unambiguous ancestor.
+	for _, n := range queue[len(active):] {
+		publish(n, a, e, "active-"+strconv.FormatInt(n, 10), "main", "success")
+	}
+	assertCI(6, true)
 }

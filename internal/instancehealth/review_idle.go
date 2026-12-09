@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	reviewIdleKind  = "review_blocked"
-	reviewIdleAfter = time.Hour
+	reviewIdleKind     = "review_blocked"
+	reviewIdleAfter    = time.Hour
+	reviewIdleCIReason = "address failing required CI"
 )
 
 // reviewIdleFacts must come from a complete, bounded read of authoritative
@@ -63,7 +64,7 @@ func reviewIdleObservation(now time.Time, f reviewIdleFacts) (problem *observati
 		reasons = append(reasons, "handle incoming findings")
 	}
 	if f.currentRequiredCIFailed && !f.draft && !f.closed {
-		reasons = append(reasons, "address failing required CI")
+		reasons = append(reasons, reviewIdleCIReason)
 	}
 	// Bind the full head and owner without exceeding the health subject limit.
 	digest := sha256.Sum256(fmt.Appendf(nil, "%q:%d:%d:%q:%q", f.project, f.repository, f.pull, f.head, f.owner))
