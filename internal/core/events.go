@@ -65,11 +65,21 @@ func (s *Store) MessageEventCursor(ctx context.Context, tx *sql.Tx, scope Scope,
 
 const assignmentExpiryProbeLimit = 64
 
-const assignmentExpiryProbeSQL = `SELECT coalesce(max(sequence>? AND sequence<=?),0),count(*) FROM (
-	SELECT sequence FROM events INDEXED BY ` + eventAssignmentExpiryIndexName + `
+const assignmentExpiryAgeSQL = `SELECT sequence>? AND sequence<=? AS in_gap
+	FROM events INDEXED BY ` + eventAssignmentExpiryIndexName + `
 	WHERE project_id=? AND json_extract(payload_json,'$.recipient_worker_id')=?
 		AND julianday(created_at)<julianday(?) AND event_type IN (` + assignmentEventKinds + `)
-	ORDER BY julianday(created_at),sequence LIMIT ?)`
+	ORDER BY julianday(created_at),sequence`
+
+const assignmentExpiryProbeSQL = `SELECT coalesce(max(in_gap),0),count(*) FROM (` +
+	assignmentExpiryAgeSQL + ` LIMIT ?)`
+
+const assignmentExpirySequenceSQL = `SELECT (julianday(created_at)<julianday(?)) IS TRUE
+	FROM events INDEXED BY ` + EventAssignmentIndexName + `
+	WHERE project_id=? AND sequence>? AND sequence<=?
+		AND event_type IN (` + assignmentEventKinds + `)
+		AND json_extract(payload_json,'$.recipient_worker_id')=?
+	ORDER BY sequence`
 
 func messageReplayAssignmentExpired(ctx context.Context, tx *sql.Tx, scope Scope, after, through int64, cutoff string) (bool, error) {
 	if after >= through {
@@ -88,15 +98,51 @@ func messageReplayAssignmentExpired(ctx context.Context, tx *sql.Tx, scope Scope
 	if expired || candidates < assignmentExpiryProbeLimit {
 		return expired, nil
 	}
-	// A full probe cannot rule out an expired row deeper in the index. Fall
-	// back to the original exact sequence-range query in the same snapshot.
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events INDEXED BY `+EventAssignmentIndexName+`
-		WHERE project_id=? AND sequence>? AND sequence<=?
-			AND julianday(created_at)<julianday(?)
-			AND event_type IN (`+assignmentEventKinds+`)
-			AND json_extract(payload_json,'$.recipient_worker_id')=?)`,
-		scope.ProjectID, after, through, cutoff, scope.WorkerID).Scan(&expired)
-	return expired, err
+	// A saturated age probe is inconclusive. Race the complete index
+	// traversals locally and in fixed steps, under the same read snapshot.
+	return assignmentExpiryFallback(ctx, tx, scope, after, through, cutoff)
+}
+
+// Each index enumerates one complete side of the range intersection. A hit
+// on either is conclusive, as is either side's exhaustion. Alternating fixed
+// steps avoids walking a long fresh suffix or a long already-processed aged
+// prefix when the other side is small. Readers are stepped synchronously.
+func assignmentExpiryFallback(ctx context.Context, tx *sql.Tx, scope Scope, after, through int64, cutoff string) (expired bool, resultErr error) {
+	closeRows := func(rows *sql.Rows) {
+		if err := rows.Close(); err != nil && resultErr == nil {
+			expired, resultErr = false, err
+		}
+	}
+	age, err := tx.QueryContext(ctx, assignmentExpiryAgeSQL, after, through, scope.ProjectID, scope.WorkerID, cutoff)
+	if err != nil {
+		return false, err
+	}
+	defer closeRows(age)
+	sequence, err := tx.QueryContext(ctx, assignmentExpirySequenceSQL, cutoff, scope.ProjectID, after, through, scope.WorkerID)
+	if err != nil {
+		return false, err
+	}
+	defer closeRows(sequence)
+
+	for {
+		for _, rows := range [2]*sql.Rows{age, sequence} {
+			for i := 0; i < assignmentExpiryProbeLimit; i++ {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				if !rows.Next() {
+					return false, rows.Err()
+				}
+				var hit bool
+				if err := rows.Scan(&hit); err != nil {
+					return false, err
+				}
+				if hit {
+					return true, nil
+				}
+			}
+		}
+	}
 }
 
 func assignmentReplayExpired() error {

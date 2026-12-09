@@ -307,7 +307,8 @@ var workerCreationEvidenceSQL = `CASE
    AND typeof(e.revision)='integer' AND e.revision=1
    AND CASE WHEN typeof(e.payload_json)='text' AND octet_length(e.payload_json)<=` + strconv.Itoa(core.MaxEventPayloadBytes) + `*octet_length('a') THEN
     CASE WHEN json_valid(e.payload_json) THEN
-     json_type(e.payload_json,'$.recipient_worker_id')='text' AND json_extract(e.payload_json,'$.recipient_worker_id')=m.recipient_worker_id
+     json_type(e.payload_json,'$.origin_kind') IS NULL
+     AND json_type(e.payload_json,'$.recipient_worker_id')='text' AND json_extract(e.payload_json,'$.recipient_worker_id')=m.recipient_worker_id
      AND json_type(e.payload_json,'$.sender_worker_id')='text' AND json_extract(e.payload_json,'$.sender_worker_id')=m.sender_worker_id
      AND json_type(e.payload_json,'$.conversation_id')='text' AND json_extract(e.payload_json,'$.conversation_id')=m.conversation_id
     END
