@@ -591,7 +591,7 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 				actions = append(actions, "Complete or reassign listed unfinished jobs.")
 			}
 			if blockers.Notes.Count > 0 {
-				actions = append(actions, "Reassign this worker's completed jobs; don't reopen. Refresh; clear listed notes only with stable ownership; else leave pending.")
+				actions = append(actions, "Inspect notes; reassign linked completed jobs if needed. Refresh; clear only listed, stable-owner notes. Else leave pending.")
 			}
 			if blockers.Messages.Count > 0 {
 				actions = append(actions, "Inspect; ACK as recipient via inbox_ack(message_id, idempotency_key) or inbox ack ID --key KEY. Project managers keep their worker; select recipient via worker_id or --worker. Notice reads: X-FC-Inbox-Origin: controller-v1.")
