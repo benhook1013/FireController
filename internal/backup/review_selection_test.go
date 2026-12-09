@@ -127,7 +127,15 @@ func TestSelectionInventoryRealRunRoundTrip(t *testing.T) {
 			f, _ := selectionInventoryFixture(t, state)
 			before := backupRows(t, f.store.DB())
 			bundle := restoreBundle(t, f)
-			immutable := restoreTree(t, bundle.Path)
+			immutable := restoreTreeEntries(t, bundle.Path)
+			template := bundle
+			if state == "selected" {
+				canonicalBytes := restoreTree(t, template.Path)
+				bundle = cloneSealedBackupFixture(t, template)
+				if !reflect.DeepEqual(canonicalBytes, restoreTree(t, bundle.Path)) {
+					t.Fatal("cloned selection fixture changed canonical bytes")
+				}
+			}
 			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
 				t.Fatal(err)
 			}
@@ -157,13 +165,18 @@ func TestSelectionInventoryRealRunRoundTrip(t *testing.T) {
 					t.Fatalf("restore changed retained table %s", table)
 				}
 			}
-			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
+			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) || !reflect.DeepEqual(immutable, restoreTreeEntries(t, bundle.Path)) ||
+				!reflect.DeepEqual(immutable, restoreTreeEntries(t, template.Path)) {
 				t.Fatal("backup/inspect/restore mutated source or bundle")
 			}
 		})
 	}
 }
 func TestSelectionInventoryResealedCorruptionRefused(t *testing.T) {
+	f, _ := selectionInventoryFixture(t, "selected")
+	before := backupRows(t, f.store.DB())
+	template := restoreBundle(t, f)
+	immutable := restoreTreeEntries(t, template.Path)
 	for _, tc := range []struct{ name, query string }{
 		{"missing-configuration", `UPDATE review_selections SET configuration_revision=999`},
 		{"missing-policy", `UPDATE review_selections SET policy_revision=999`},
@@ -184,13 +197,12 @@ func TestSelectionInventoryResealedCorruptionRefused(t *testing.T) {
 		{"blob-child-binding", `UPDATE review_operations SET capability_fingerprint=CAST(capability_fingerprint AS BLOB) WHERE id=(SELECT operation_id FROM review_selections)`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f, _ := selectionInventoryFixture(t, "selected")
-			before := backupRows(t, f.store.DB())
-			bundle := restoreBundle(t, f)
+			bundle := cloneSealedBackupFixture(t, template)
 			mutateBundleSQL(t, bundle.Path, tc.query)
 			assertCurrentSummaryInventoryRefused(t, bundle, tc.name != "missing-configuration" && tc.name != "missing-policy")
-			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
-				t.Fatal("corrupt bundle changed source")
+			if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) ||
+				!reflect.DeepEqual(immutable, restoreTreeEntries(t, template.Path)) {
+				t.Fatal("corrupt bundle changed source or pristine bundle")
 			}
 		})
 	}

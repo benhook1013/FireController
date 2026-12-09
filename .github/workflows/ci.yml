@@ -323,6 +323,12 @@ jobs:
         env:
           FC_SMOKE_BIN_DIR: ${{ runner.temp }}/firecontroller-native-bin
         run: go test -v -tags=packaged_smoke -run '^TestPackagedSmoke$' -count=1 -timeout=60s ./tools/packagedsmoke
+      - name: Verify native sealed Git fetch
+        timeout-minutes: 2
+        run: |
+          git --version
+          go test -v -run '^TestVerifiedFetchScratchPublishesOnlyExactSealedClosure$/^closed$' -count=1 -timeout=60s ./internal/reviewworkspace
+          go test -v -run '^TestFetchScratchLeaseExcludesOtherManagersAndRetainsIdentity$' -count=1 -timeout=30s ./internal/reviewworkspace
       - name: Smoke native upgrade binaries
         timeout-minutes: 2
         env:

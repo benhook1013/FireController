@@ -1,0 +1,191 @@
+package reviewworkspace
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
+	executable, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("Git unavailable for local synthetic graph fixture")
+	}
+	for _, mode := range []string{"closed", "missing-reachable", "loose-only"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			// The platform may spell its test temp directory through an
+			// alias (macOS /var -> /private/var). Resolve only the private
+			// test-owned directory, not the manager's ownership boundary.
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, err := New(filepath.Join(root, "manager"), executable)
+			if err != nil {
+				t.Fatal(err)
+			}
+			local := func(input string, args ...string) string {
+				t.Helper()
+				cmd := exec.CommandContext(ctx, executable, args...)
+				cmd.Dir = root
+				cmd.Env = append(append([]string{}, m.env...), "GIT_AUTHOR_NAME=Synthetic", "GIT_AUTHOR_EMAIL=synthetic@example.invalid",
+					"GIT_COMMITTER_NAME=Synthetic", "GIT_COMMITTER_EMAIL=synthetic@example.invalid")
+				cmd.Stdin = strings.NewReader(input)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("synthetic object construction: %v (%s)", err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			source, stable := filepath.Join(root, "source.git"), filepath.Join(root, "stable.git")
+			for _, dir := range []string{source, stable} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				local("", "init", "--bare", "--quiet", "--object-format=sha1", "--template=", "--", dir)
+			}
+			makeCommit := func(content, parent string) string {
+				t.Helper()
+				blob := local(content, "--git-dir="+source, "hash-object", "-w", "--stdin")
+				tree := local("100644 blob "+blob+"\tfixture.txt\n", "--git-dir="+source, "mktree")
+				cmd := []string{"--git-dir=" + source, "commit-tree", tree}
+				if parent != "" {
+					cmd = append(cmd, "-p", parent)
+				}
+				return local("synthetic fixture\n", cmd...)
+			}
+			base := makeCommit("frozen base contents\n", "")
+			candidate := makeCommit("new candidate contents\n", base)
+			frozenObjects := filepath.Join(stable, "objects")
+			stablePack := filepath.Join(frozenObjects, "pack")
+			oldDigest := local(base+"\n", "--git-dir="+source, "-c", "pack.writeReverseIndex=false", "pack-objects", "--revs", filepath.Join(stablePack, "pack"))
+			stableNames := func() []string {
+				t.Helper()
+				entries, err := os.ReadDir(stablePack)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var names []string
+				for _, entry := range entries {
+					names = append(names, entry.Name())
+				}
+				return names
+			}
+			stableBefore := stableNames()
+			if len(stableBefore) != 2 {
+				t.Fatal("fixture did not seed the immutable stable pair", stableBefore, oldDigest)
+			}
+			incoming := filepath.Join(root, "incoming")
+			scratchRoot := filepath.Join(root, "scratch")
+			for _, dir := range []string{incoming, scratchRoot} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch mode {
+			case "closed":
+				local("", "--git-dir="+source, "update-ref", "refs/heads/fixture", candidate)
+			case "missing-reachable":
+				// A valid self-consistent pair holding just the commit;
+				// the tree/blob exist only in the mutable source's loose view.
+				local(candidate+"\n", "--git-dir="+source, "-c", "pack.writeReverseIndex=false", "pack-objects", filepath.Join(incoming, "pack"))
+			}
+			copyFile := func(src, dst string) error {
+				b, err := os.ReadFile(src)
+				if err != nil {
+					return err
+				}
+				return os.WriteFile(dst, b, 0o600)
+			}
+			var attemptedSealed, sawStableCheck, updated bool
+			run := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
+				if len(args) > 1 && args[1] == "fetch" {
+					if mode == "closed" {
+						// Exercise stock Git's entire packed local fetch, then its
+						// verified no-replacement publication on this filesystem.
+						localArgs := append([]string{"-c", "protocol.file.allow=always"}, args...)
+						localArgs[len(localArgs)-3] = source
+						return m.scratchFetchOutput(ctx, directory, "", localArgs...)
+					}
+					// No remote command is ever launched. Populate the scratch
+					// from the generated local fixtures instead.
+					entries, err := os.ReadDir(incoming)
+					if err != nil {
+						return "", scratchFetchUnknown, err
+					}
+					for _, entry := range entries {
+						if err := copyFile(filepath.Join(incoming, entry.Name()), filepath.Join(directory, "objects", "pack", entry.Name())); err != nil {
+							return "", scratchFetchUnknown, err
+						}
+					}
+					if mode != "closed" {
+						// The initial scratch verification sees valid loose
+						// objects, but the independent sealed view must not.
+						glob, err := filepath.Glob(filepath.Join(source, "objects", "??", "*"))
+						if err != nil {
+							return "", scratchFetchUnknown, err
+						}
+						for _, path := range glob {
+							dst := filepath.Join(directory, "objects", filepath.Base(filepath.Dir(path)), filepath.Base(path))
+							if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+								return "", scratchFetchUnknown, err
+							}
+							if err := copyFile(path, dst); err != nil {
+								return "", scratchFetchUnknown, err
+							}
+						}
+					}
+					return "", scratchFetchCompleted, nil
+				}
+				if token != "" {
+					t.Fatal("local verification received a token")
+				}
+				if filepath.Base(directory) == "sealed.git" {
+					if !reflect.DeepEqual(stableNames(), stableBefore) {
+						t.Fatal("stable objects changed before sealed preflight completed")
+					}
+					if args[1] == "rev-list" {
+						attemptedSealed = true
+					}
+				}
+				if directory == stable && args[1] == "rev-list" {
+					sawStableCheck = true
+				}
+				return m.scratchFetchOutput(ctx, directory, "", args...)
+			}
+			pins := func(_ context.Context, head, parent string) error {
+				if head != candidate || parent != base || !attemptedSealed || !sawStableCheck {
+					t.Fatal("stable pins lacked both preflight and stable exact closure")
+				}
+				updated = true
+				return nil
+			}
+			plan := scratchFetchPlan{scratchRoot: scratchRoot, frozenObjects: frozenObjects, packDir: stablePack,
+				repository: "synthetic/repository", candidateSHA: candidate, baseSHA: base, priorCandidate: base, priorBase: base, maxPackBytes: 1 << 20}
+			err = provisionVerifiedFetchScratch(ctx, plan, "", run, pins)
+			if mode == "closed" {
+				if err != nil || !updated || len(stableNames()) != 4 {
+					t.Fatalf("verified pair was not promoted: updated=%t stable=%v err=%v", updated, stableNames(), err)
+				}
+			} else {
+				if err == nil || updated || sawStableCheck || !reflect.DeepEqual(stableNames(), stableBefore) {
+					t.Fatalf("incomplete sealed proof changed stable state: updated=%t stable=%v err=%v", updated, stableNames(), err)
+				}
+				if mode == "missing-reachable" && !attemptedSealed {
+					t.Fatal("incomplete pack never reached the sealed reachable-object proof")
+				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal("fixture failed due to deadline instead of missing closure")
+				}
+			}
+		})
+	}
+}
