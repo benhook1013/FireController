@@ -471,3 +471,76 @@ func TestProjectMapClientPublicAPICommittedReplayHistoryAndIndependentJobReferen
 		t.Fatal("map changed job/provider state", work, err)
 	}
 }
+
+func TestProjectMapClientReadsAndFiltersMixedSectionMap(t *testing.T) {
+	f := newMutationFixture(t)
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", f.handler)
+	projectmap.Register(mux, f.store)
+	s := httptest.NewServer(mux)
+	defer s.Close()
+	c := f.newClient(t, f.admin, f.sender, s.URL)
+	section := client.ProjectMapEditable{Kind: "section", Title: "A header", Description: "Map section", Position: 7}
+	bad := section
+	bad.Trigger = "Only return points have triggers"
+	if client.ValidateProjectMapEditable(bad) == nil {
+		t.Fatal("section accepted a return-point-only field")
+	}
+	item, err := c.CreateProjectMapEntry(t.Context(), "map-section", section)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workstream, err := c.CreateProjectMapEntry(t.Context(), "map-workstream", mapEditable())
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := c.ProjectMapEntries(t.Context(), client.PageOptions{}, client.ProjectMapFilter{})
+	if err != nil || len(page.Items) != 2 {
+		t.Fatalf("mixed map page not readable: %+v %v", page, err)
+	}
+	kindsByID := make(map[string]string, len(page.Items))
+	for _, entry := range page.Items {
+		kindsByID[entry.ID] = entry.Kind
+	}
+	if want := map[string]string{item.ID: "section", workstream.ID: "workstream"}; !reflect.DeepEqual(kindsByID, want) {
+		t.Fatalf("mixed map lost a created entry: got %v, want %v", kindsByID, want)
+	}
+	selected, err := c.ProjectMapEntries(t.Context(), client.PageOptions{}, client.ProjectMapFilter{Kind: "section"})
+	if err != nil || len(selected.Items) != 1 || selected.Items[0].ID != item.ID || selected.Items[0].Kind != "section" {
+		t.Fatalf("section filter did not bind: %+v %v", selected, err)
+	}
+	detail, err := c.ProjectMapEntry(t.Context(), item.ID)
+	if err != nil || detail.Kind != "section" || detail.Position != 7 {
+		t.Fatalf("section detail lost its editable position: %+v %v", detail, err)
+	}
+	revision, err := c.ProjectMapRevision(t.Context(), item.ID, 1)
+	if err != nil || revision.State.Kind != "section" || revision.State.Position != 7 {
+		t.Fatalf("section history lost its editable position: %+v %v", revision, err)
+	}
+}
+
+func TestProjectMapClientSectionPositionAtMaximum(t *testing.T) {
+	f := newMutationFixture(t)
+	if err := projectmap.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/", f.handler)
+	projectmap.Register(mux, f.store)
+	s := httptest.NewServer(mux)
+	defer s.Close()
+	c := f.newClient(t, f.admin, f.sender, s.URL)
+
+	section := client.ProjectMapEditable{Kind: "section", Title: "Last section", Position: 1_000_000}
+	created, err := c.CreateProjectMapEntry(t.Context(), "map-section-at-maximum", section)
+	if err != nil {
+		t.Fatal("section at the inclusive maximum was refused", err)
+	}
+	entry, err := c.ProjectMapEntry(t.Context(), created.ID)
+	if err != nil || entry.ID != created.ID || entry.Kind != section.Kind || entry.Position != section.Position {
+		t.Fatalf("maximum section position did not round-trip: %+v, %v", entry, err)
+	}
+}

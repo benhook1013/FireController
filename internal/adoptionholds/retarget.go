@@ -25,11 +25,11 @@ func readRetargetRecord(row rowScanner, original m.Obligation) (m.Retarget, stri
 		return result, targets, err
 	}
 	if !retainedInteger(revisionValue, &result.Revision) || !retainedInteger(targetValue, &result.TargetPullNumber) || !retainedText(targetsValue, &targets) || !retainedText(reasonValue, &result.Reason) || !retainedText(actorValue, &result.ActorID) || !retainedText(workerValue, &result.WorkerID) || !retainedText(changedValue, &result.ChangedAt) || original.Kind != "route" || result.Revision < 2 || !identifier.MatchString(result.ActorID) || !identifier.MatchString(result.WorkerID) || !validTime(result.ChangedAt) {
-		return result, targets, unavailable()
+		return result, targets, projectStateUnavailable()
 	}
 	previous := result.Revision - 1
 	if _, err := m.NormalizeRetarget(m.RetargetRequest{ExpectedRevision: &previous, TargetPullNumber: &result.TargetPullNumber, Reason: result.Reason}); err != nil || string(encode(m.RouteAffectedPullNumbers(original, result.TargetPullNumber))) != targets {
-		return result, targets, unavailable()
+		return result, targets, projectStateUnavailable()
 	}
 	return result, targets, nil
 }
@@ -37,38 +37,42 @@ func readRetargetRecord(row rowScanner, original m.Obligation) (m.Retarget, stri
 func readRetargetState(ctx context.Context, q Query, detail *m.Detail, version string) (int64, error) {
 	if version == "1" {
 		if !slices.Equal(detail.AffectedPullNumbers, detail.Original.AffectedPullNumbers) {
-			return 0, unavailable()
+			return 0, projectStateUnavailable()
 		}
 		return 1, nil
 	}
 	if version != "2" {
 		return 0, unavailable()
 	}
-	var count, first, last int64
-	var countValue, firstValue, lastValue any
-	if err := q.QueryRowContext(ctx, `SELECT count(*),COALESCE(min(revision),1),COALESCE(max(revision),1) FROM review_adoption_retargets WHERE obligation_id=?`, detail.ID).Scan(&countValue, &firstValue, &lastValue); err != nil {
+	var count, first, last, noninteger int64
+	var countValue, firstValue, lastValue, nonintegerValue any
+	// The bounds and count prove a contiguous history only when every distinct revision is an integer.
+	if err := q.QueryRowContext(ctx, `SELECT count(*),COALESCE(min(revision),1),COALESCE(max(revision),1),
+		COALESCE(max(CASE WHEN typeof(revision) <> 'integer' THEN 1 ELSE 0 END),0)
+		FROM review_adoption_retargets WHERE obligation_id=?`, detail.ID).Scan(&countValue, &firstValue, &lastValue, &nonintegerValue); err != nil {
 		return 0, err
 	}
-	if !retainedInteger(countValue, &count) || !retainedInteger(firstValue, &first) || !retainedInteger(lastValue, &last) {
-		return 0, unavailable()
+	if !retainedInteger(countValue, &count) || !retainedInteger(firstValue, &first) || !retainedInteger(lastValue, &last) ||
+		!retainedInteger(nonintegerValue, &noninteger) || noninteger != 0 {
+		return 0, projectStateUnavailable()
 	}
 	if count == 0 {
 		if !slices.Equal(detail.AffectedPullNumbers, detail.Original.AffectedPullNumbers) {
-			return 0, unavailable()
+			return 0, projectStateUnavailable()
 		}
 		return 1, nil
 	}
 	if first != 2 || count != last-1 {
-		return 0, unavailable()
+		return 0, projectStateUnavailable()
 	}
 	latest, targets, err := readRetargetRecord(q.QueryRowContext(ctx, `SELECT `+retargetColumns+` FROM review_adoption_retargets WHERE obligation_id=? ORDER BY revision DESC LIMIT 1`, detail.ID), detail.Original)
 	if err != nil {
-		return 0, err
+		return 0, retainedSourceReadError(err)
 	}
 	created, _ := time.Parse(time.RFC3339Nano, detail.CreatedAt)
 	changed, _ := time.Parse(time.RFC3339Nano, latest.ChangedAt)
 	if latest.Revision != last || targets != string(encode(detail.AffectedPullNumbers)) || changed.Before(created) {
-		return 0, unavailable()
+		return 0, projectStateUnavailable()
 	}
 	detail.Retarget = &latest
 	return latest.Revision, nil
@@ -175,7 +179,8 @@ func (s *Service) retargetHTTP(w http.ResponseWriter, r *http.Request) {
 	core.WriteJSON(w, 200, out)
 }
 
-// validateRetargetHistory walks bounded pages only during snapshot inspection.
+// validateRetargetHistory walks bounded pages during snapshot inspection and
+// before a multi-step retarget releases a hold as explicitly unassigned.
 func validateRetargetHistory(ctx context.Context, q Query, detail m.Detail) error {
 	var version string
 	if err := q.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:review_adoption_obligations'`).Scan(&version); err != nil || version == "1" {
@@ -198,7 +203,7 @@ func validateRetargetHistory(ctx context.Context, q Query, detail m.Detail) erro
 			changed, _ := time.Parse(time.RFC3339Nano, change.ChangedAt)
 			if change.Revision != after+1 || changed.Before(previous) || detail.Resolution != nil && change.Revision >= detail.Resolution.Revision {
 				rows.Close()
-				return unavailable()
+				return projectStateUnavailable()
 			}
 			after, previous = change.Revision, changed
 			count++

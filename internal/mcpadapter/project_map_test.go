@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -97,6 +98,36 @@ func TestProjectMapToolsSDKActualAPIReplayPaginationAndReferences(t *testing.T) 
 			t.Fatal("map tool effects", tool.Name)
 		}
 		raw, _ := json.Marshal(tool.InputSchema)
+		var schema struct {
+			Properties map[string]json.RawMessage
+		}
+		if err := json.Unmarshal(raw, &schema); err != nil {
+			t.Fatal(err)
+		}
+		if tool.Name == "map_entry_create" || tool.Name == "map_entry_replace" {
+			if err := json.Unmarshal(schema.Properties["entry"], &schema); err != nil {
+				t.Fatal(err)
+			}
+			var entryKind struct{ Description string }
+			if err := json.Unmarshal(schema.Properties["kind"], &entryKind); err != nil ||
+				!strings.Contains(entryKind.Description, "A section has empty where, next, trigger and phases") ||
+				!strings.Contains(entryKind.Description, "A return point may use a nonempty trigger") {
+				t.Fatalf("%s entry kind restrictions missing from discovery: %s", tool.Name, raw)
+			}
+			var pos struct {
+				Type             string
+				Minimum, Maximum *int
+			}
+			if err := json.Unmarshal(schema.Properties["position"], &pos); err != nil || pos.Type != "integer" || pos.Minimum == nil || *pos.Minimum != 0 || pos.Maximum == nil || *pos.Maximum != 1000000 {
+				t.Fatalf("%s position schema = %s", tool.Name, raw)
+			}
+		}
+		if tool.Name == "map_entry_create" || tool.Name == "map_entry_replace" || tool.Name == "map_entry_list" {
+			var kind struct{ Enum []string }
+			if err := json.Unmarshal(schema.Properties["kind"], &kind); err != nil || !slices.Contains(kind.Enum, "section") {
+				t.Fatalf("%s section schema = %s", tool.Name, raw)
+			}
+		}
 		if strings.Contains(string(raw), "profile") || strings.Contains(string(raw), "project_id") {
 			t.Fatal("map tool exposed binding selector")
 		}
@@ -178,6 +209,33 @@ func TestProjectMapToolsSDKActualAPIReplayPaginationAndReferences(t *testing.T) 
 	decodeResult(t, call(t, session, "map_entry_list", map[string]any{"kind": "return_point", "archived": false}), &page)
 	if len(page.Items) != 1 || page.Items[0].ID != another.ID {
 		t.Fatal(page)
+	}
+	var section client.ProjectMapReceipt
+	sectionEntry := map[string]any{"kind": "section", "title": "Milestones", "position": json.Number("7.0")}
+	decodeResult(t, call(t, session, "map_entry_create", map[string]any{"idempotency_key": "sdk-section", "entry": sectionEntry}), &section)
+	sectionEntry["position"] = 7
+	var sectionReplay client.ProjectMapReceipt
+	decodeResult(t, call(t, session, "map_entry_create", map[string]any{"idempotency_key": "sdk-section", "entry": sectionEntry}), &sectionReplay)
+	if sectionReplay != section {
+		t.Fatal("equivalent integral position changed the receipt", section, sectionReplay)
+	}
+	var createdSection client.ProjectMapEntry
+	decodeResult(t, call(t, session, "map_entry_read", map[string]any{"entry_id": section.ID}), &createdSection)
+	if createdSection.Revision != 1 || createdSection.Position != 7 {
+		t.Fatal("section lost position on create", createdSection)
+	}
+	decodeResult(t, call(t, session, "map_entry_list", map[string]any{"kind": "section"}), &page)
+	if len(page.Items) != 1 || page.Items[0].ID != section.ID || page.Items[0].Kind != "section" {
+		t.Fatal(page)
+	}
+	sectionEntry["title"] = "Upcoming milestones"
+	sectionEntry["position"] = json.Number("80e-1")
+	var sectionUpdated client.ProjectMapReceipt
+	decodeResult(t, call(t, session, "map_entry_replace", map[string]any{"idempotency_key": "sdk-section-rename", "entry_id": section.ID, "expected_revision": 1, "entry": sectionEntry}), &sectionUpdated)
+	var positioned client.ProjectMapEntry
+	decodeResult(t, call(t, session, "map_entry_read", map[string]any{"entry_id": section.ID}), &positioned)
+	if sectionUpdated.ID != section.ID || positioned.Revision != 2 || positioned.Position != 8 || positioned.Title != "Upcoming milestones" {
+		t.Fatal(sectionUpdated, positioned)
 	}
 	var history client.Page[client.ProjectMapHistorySummary]
 	decodeResult(t, call(t, session, "map_entry_history", map[string]any{"entry_id": original.ID, "limit": 1}), &history)

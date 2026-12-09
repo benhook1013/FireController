@@ -24,6 +24,8 @@ func requireSourceObligationsClear(ctx context.Context, tx *sql.Tx, project stri
 
 func sourceObligationCount(ctx context.Context, tx *sql.Tx, project string, pull int64) (int64, error) {
 	facts, err := adoptionholds.ReadFacts(ctx, tx, project, pull)
+	// Unassigned routes do not block dispatch, but open obligations still
+	// hold assessment for PRs that remain in the route's affected scope.
 	return facts.Open, sourceObligationReadError(err)
 }
 
