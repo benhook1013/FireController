@@ -91,7 +91,7 @@ type Job struct {
 	Checklist JobChecklistSummary `json:"checklist"`
 	Notes     Page[NoteSummary]   `json:"notes"`
 	// BlockedBy lists job ids this job waits on; absent from older servers.
-	BlockedBy []string `json:"blocked_by,omitempty"`
+	BlockedBy []string `json:"blocked_by,omitzero"`
 }
 
 // JobState is immutable job history. Older source states may lack progress;

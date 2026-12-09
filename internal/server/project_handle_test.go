@@ -103,18 +103,18 @@ func TestAuthenticatedEnabledPublicationSlugResolution(t *testing.T) {
 		t.Fatalf("enabled publication slug did not resolve to canonical project: %#v", got)
 	}
 	sessionID := strings.Repeat("b", 32)
-	login := browserRequest(f, "POST", "/api/v1/projects/first-public/browser-session", firstReader, "", `{"session_id":"`+sessionID+`"}`, "localhost")
+	login := browserRequest(f, "POST", "/api/v1/projects/first/browser-session", firstReader, "", `{"session_id":"`+sessionID+`"}`, "localhost")
 	if value := require(t, login, 200); value["project_id"] != firstID {
-		t.Fatalf("publication alias login retained a noncanonical project: %#v", value)
+		t.Fatalf("stable handle login retained a noncanonical project: %#v", value)
 	}
 	cookies := login.Result().Cookies()
 	if len(cookies) != 1 {
-		t.Fatal("publication alias login did not return one private cookie")
+		t.Fatal("stable handle login did not return one private cookie")
 	}
 	if got := require(t, browserRequest(f, "GET", "/api/v1/projects/first-public", "", sessionID, "", "localhost", cookies[0]), 200); got["id"] != firstID {
 		t.Fatalf("publication alias browser read escaped canonical project: %#v", got)
 	}
-	// Public slugs support reads and browser entry, not durable writes. The
+	// Public slugs support authenticated reads, not session creation or durable writes. The
 	// immutable handle and opaque identity still share the same write receipt.
 	require(t, request(f.handler, "POST", "/api/v1/projects/first-public/workers", f.admin, "stable-worker", "", `{"name":"Stable worker"}`), 404)
 	worker := require(t, request(f.handler, "POST", "/api/v1/projects/first/workers", f.admin, "stable-worker", "", `{"name":"Stable worker"}`), 200)
