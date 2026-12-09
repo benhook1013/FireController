@@ -553,7 +553,7 @@ export class Api {
   }
 
   async sendMessage(worker: string, recipient: string, body: string, replyTo: string, key: string, signal?: AbortSignal): Promise<BrowserMessageReceipt & { outcome: 'sent' }> {
-    if (!id(worker) || !id(recipient) || !contentText(body, 16 << 10) || body.trim() === '' || replyTo !== '' && !id(replyTo) || !mutationKey(key)) throw new ApiError('invalid_request', 'Use a selected worker, recipient, bounded message and original action key.');
+    if (!workerIdentity(worker) || !workerIdentity(recipient) || !contentText(body, 16 << 10) || body.trim() === '' || replyTo !== '' && !id(replyTo) || !mutationKey(key)) throw new ApiError('invalid_request', 'Use a selected worker, recipient, bounded message and original action key.');
     return this.browserMutation(this.projectRoute('messages'), 'POST', worker, key, { recipient_worker_id: recipient, body, reply_to_message_id: replyTo }, 201,
       (value): value is BrowserMessageReceipt & { outcome: 'sent' } => record(value) && keys(value, ['id', 'conversation_id', 'outcome']) && id(value.id) && id(value.conversation_id) && value.outcome === 'sent', signal);
   }
@@ -564,12 +564,12 @@ export class Api {
     return this.messageTransition(worker, messageId, key, true, signal);
   }
   private async messageTransition(worker: string, messageId: string, key: string, acknowledge: boolean, signal?: AbortSignal): Promise<BrowserMessageReceipt> {
-    if (!id(worker) || !id(messageId) || !mutationKey(key)) throw new ApiError('invalid_request', 'Use the selected recipient, message and original action key.');
+    if (!workerIdentity(worker) || !id(messageId) || !mutationKey(key)) throw new ApiError('invalid_request', 'Use the selected recipient, message and original action key.');
     return this.browserMutation(this.projectRoute(`messages/${encodeURIComponent(messageId)}/${acknowledge ? 'ack' : 'seen'}`), 'POST', worker, key, {}, 200,
       (value): value is BrowserMessageReceipt => record(value) && keys(value, ['id', 'conversation_id', 'outcome']) && value.id === messageId && id(value.conversation_id) && (value.outcome === 'unchanged' || value.outcome === (acknowledge ? 'acknowledged' : 'seen')), signal);
   }
   async replacePresentation(worker: string, config: BrowserPresentationConfig, expectedRevision: number, key: string, signal?: AbortSignal): Promise<BrowserPresentationReceipt> {
-    if (!id(worker) || !validPresentationConfig(config) || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision >= Number.MAX_SAFE_INTEGER || !mutationKey(key)) throw new ApiError('invalid_request', 'Use a validated presentation, observed revision, selected worker and original action key.');
+    if (!workerIdentity(worker) || !validPresentationConfig(config) || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision >= Number.MAX_SAFE_INTEGER || !mutationKey(key)) throw new ApiError('invalid_request', 'Use a validated presentation, observed revision, selected worker and original action key.');
     return this.browserMutation(this.projectRoute('presentation'), 'PUT', worker, key, { expected_revision: expectedRevision, presentation: config }, 200,
       (value): value is BrowserPresentationReceipt => record(value) && keys(value, ['project_id', 'revision', 'outcome']) && value.project_id === this.projectId && (value.outcome === 'updated' && value.revision === expectedRevision + 1 || value.outcome === 'unchanged' && value.revision === expectedRevision), signal, true);
   }
@@ -695,7 +695,7 @@ export class Api {
   }
   async jobs(options: JobOptions = {}, signal?: AbortSignal): Promise<Page<JobSummary>> {
     const query = pageOptions(options);
-    if (options.worker_id !== undefined) { if (!id(options.worker_id)) throw new ApiError('invalid_request', 'The worker filter is invalid.'); query.set('worker_id', options.worker_id); }
+    if (options.worker_id !== undefined) { if (!workerIdentity(options.worker_id)) throw new ApiError('invalid_request', 'The worker filter is invalid.'); query.set('worker_id', options.worker_id); }
     if (options.status !== undefined) { if (!jobStatuses.has(options.status)) throw new ApiError('invalid_request', 'The job status filter is invalid.'); query.set('status', options.status); }
     const value = await this.finiteGet(withQuery(this.projectRoute('jobs'), query), signal);
     if (!validPage(value, defaultLimit(options)) || !value.items.every(validSummary)) throw new ApiError('invalid_response', 'The service returned an invalid job page.');

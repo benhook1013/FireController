@@ -1,6 +1,7 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Api, ApiError } from './api';
+import { refreshVisibleProjectData } from './App';
 import { startMetadataAttempt } from './metadata-recovery';
 import { refreshMetadataView, refreshProjectMetadata, verifiedWorkerFirstPage, WorkerOrderRefreshMismatch, workerOrderKey } from './project-metadata';
 import type { EventWatchCallbacks } from './events';
@@ -33,6 +34,65 @@ describe('project metadata recovery owner', () => {
     expect(workers).toHaveBeenCalledTimes(1);
   });
 
+
+  it('recovers a reordered visible worker page after a manual refresh while keeping healthy reads', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const key = ['fc', 'worker_scope', 'instance_one', project.id, ''];
+    const old = { ...initial, presentation: { ...initial.presentation, worker_order: ['worker_one', 'worker_two'] } };
+    const next = { ...fresh, presentation: { ...fresh.presentation, worker_order: ['worker_two', 'worker_one'] } };
+    const oldKey = [...key, 'workers', workerOrderKey(old.presentation), ''];
+    const nextKey = [...key, 'workers', workerOrderKey(next.presentation), ''];
+    const oldPage: Page<Worker> = { items: [{ id: 'worker_one', project_id: project.id, name: 'One' }], has_more: false };
+    const nextPage: Page<Worker> = { items: [{ id: 'worker_two', project_id: project.id, name: 'Two' }], has_more: false };
+    const conflict = new ApiError('project_presentation_revision_conflict', 'Worker order changed', 409);
+    const controller = new AbortController();
+    const appearance = vi.fn(), status = vi.fn(), failure = vi.fn();
+    const source = {
+      presentation: vi.fn<Api['presentation']>().mockResolvedValue(next),
+      workers: vi.fn<Api['workers']>().mockImplementation(async options => {
+        if (options?.presentationRevision === old.presentation.revision) throw conflict;
+        expect(options?.presentationRevision).toBe(next.presentation.revision);
+        return nextPage;
+      }),
+      watchProjectMetadata: async (snapshot: PresentationSnapshot, callbacks: EventWatchCallbacks<PresentationSnapshot, ProjectMetadataPage>) => {
+        expect(snapshot.event_cursor).toBe(next.event_cursor);
+        await callbacks.snapshot(snapshot);
+        callbacks.status('live');
+      },
+    };
+    client.setQueryData(oldKey, oldPage);
+    client.setQueryData([...key, 'jobs', ''], 'old jobs');
+    const unsubscribeWorkers = new QueryObserver(client, {
+      queryKey: oldKey,
+      queryFn: ({ signal }) => verifiedWorkerFirstPage(source, 1, old.presentation, signal),
+    }).subscribe(() => {});
+    const unsubscribeJobs = new QueryObserver(client, {
+      queryKey: [...key, 'jobs', ''], queryFn: async () => 'fresh jobs',
+    }).subscribe(() => {});
+    let retry: ReturnType<typeof startMetadataAttempt> | undefined;
+    const reconnect = vi.fn(() => {
+      expect(client.getQueryData([...key, 'jobs', ''])).toBe('fresh jobs');
+      retry = startMetadataAttempt(source, old, {
+        lifetime: controller.signal, current: () => true, retry: true, appearance, status, failure,
+        refresh: (events, signal, current) => refreshProjectMetadata(client, key, events, signal, {
+          orderKey: workerOrderKey(current),
+          firstPage: querySignal => verifiedWorkerFirstPage(source, 1, current, querySignal),
+        }),
+      });
+    });
+    try {
+      await expect(refreshVisibleProjectData(client, key, workerOrderKey(old.presentation), controller.signal, reconnect)).rejects.toBe(conflict);
+      expect(reconnect).toHaveBeenCalledTimes(1);
+      await retry!.done;
+      expect(failure).not.toHaveBeenCalled();
+      expect(appearance).toHaveBeenCalledWith(next.presentation);
+      expect(status).toHaveBeenLastCalledWith('live');
+      expect(client.getQueryData(oldKey)).toEqual(oldPage);
+      expect(client.getQueryData(nextKey)).toEqual(nextPage);
+    } finally {
+      controller.abort(); retry?.cancel(); unsubscribeWorkers(); unsubscribeJobs(); client.clear();
+    }
+  });
 
   it('recovers a closed transport only on explicit retry, from a fresh snapshot after refreshing stored queries', async () => {
     vi.stubGlobal('location', { origin: 'https://service.example' });

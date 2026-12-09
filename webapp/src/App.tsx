@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import type { FormEvent } from 'react';
 import { Link, NavLink, Route, Routes, matchPath, useBlocker, useLocation, useMatch, useNavigate, useParams, useSearchParams } from 'react-router';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { Api, ApiError } from './api';
 import { WorkspaceContext, useWorkspace, signalFor, usePaging, Pager, ReadState, errorText } from './workspace';
 import type { Session } from './workspace';
@@ -238,6 +238,23 @@ export function ProjectUpdateNotice({ status, reconnect }: { status: LiveStatus;
   return <p className="notice" role="status">Project updates {status === 'connecting' ? 'connecting' : 'disconnected'}. Displayed project data may be stale. {status === 'closed' && <button type="button" onClick={reconnect}>Reconnect project updates</button>}</p>;
 }
 
+export async function refreshVisibleProjectData(client: QueryClient, key: QueryKey, orderKey: string, signal: AbortSignal, reconnect: () => void): Promise<void> {
+  let orderConflict = false;
+  try {
+    await refreshEventQueries(client, key, signal, false, failures => {
+      orderConflict = failures.some(({ queryKey, error }) =>
+        queryKey.length === key.length + 3 && queryKey[key.length] === 'workers'
+        && queryKey[key.length + 1] === orderKey && queryKey.at(-1) === ''
+        && error instanceof ApiError && error.status === 409 && error.code === 'project_presentation_revision_conflict');
+    });
+  } catch (error) {
+    // Keep successful independent refreshes. The project owner will take a
+    // fresh snapshot only if its stream is closed and its route is still current.
+    if (orderConflict && !signal.aborted && !terminal(error)) reconnect();
+    throw error;
+  }
+}
+
 function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWorker, disconnect, fail }: { session: Session; metadataStatus: LiveStatus; reconnectProjectUpdates(): void; selectWorker(worker: Worker): void; disconnect(): void; fail(error: unknown): void }) {
   const presentation = usePresentation();
   const jobsHeading = useProjectHeading('jobs'), workersHeading = useProjectHeading('workers'), inboxHeading = useProjectHeading('inbox'), reviewsHeading = useProjectHeading('reviews'), mapHeading = useProjectHeading('map');
@@ -254,7 +271,9 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
   const [unresolved, setUnresolved] = useState(session.actions.unresolved);
   useEffect(() => session.actions.subscribe(() => setUnresolved(session.actions.unresolved)), [session.actions]);
   const failRef = useRef(fail);
+  const reconnectRef = useRef(reconnectProjectUpdates);
   useEffect(() => { failRef.current = fail; }, [fail]);
+  useLayoutEffect(() => { reconnectRef.current = reconnectProjectUpdates; }, [reconnectProjectUpdates]);
   const onFailure = useCallback((error: unknown) => failRef.current(error), []);
   useEffect(() => {
     if (!session.worker) return;
@@ -287,7 +306,7 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
   }, [session, key, queryClient, onFailure, attempt]);
   async function refresh() {
     setRefreshing(true);
-    try { await refreshEventQueries(queryClient, key, session.controller.signal); }
+    try { await refreshVisibleProjectData(queryClient, key, workerOrderKey(presentation), session.controller.signal, () => reconnectRef.current()); }
     catch (error) { onFailure(error); }
     finally { if (!session.controller.signal.aborted) setRefreshing(false); }
   }

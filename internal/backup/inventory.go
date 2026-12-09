@@ -765,7 +765,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, invalid()
 		}
 		if err := presentation.ValidateActiveWorkerDisplaySchema(ctx, db); err != nil {
-			return nil, schemaInventoryError(ctx)
+			return nil, activeWorkerDisplayInventoryError(ctx, err)
 		}
 	} else if err := presentation.ValidateActiveWorkerDisplayPredecessor(ctx, db); err != nil {
 		return nil, schemaInventoryError(ctx)
@@ -1033,7 +1033,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	if versions["project_presentation"] >= 3 {
 		if err = presentation.ValidateActiveWorkerDisplayRows(ctx, db); err != nil {
-			return nil, schemaInventoryError(ctx)
+			return nil, activeWorkerDisplayInventoryError(ctx, err)
 		}
 	}
 	if err := inbox.ValidateNativeWorkerHandlingBoundary(ctx, db, versions["inbox"]); err != nil {
@@ -2004,6 +2004,18 @@ func validateBaseMigrationNamespace(ctx context.Context, db sqlReader, version i
 		}
 	}
 	return nil
+}
+
+// Only a confirmed mismatch proves that the current projection is invalid.
+func activeWorkerDisplayInventoryError(ctx context.Context, err error) error {
+	if contextErr := checkContext(ctx); contextErr != nil {
+		return contextErr
+	}
+	var failure *core.Error
+	if errors.As(err, &failure) && failure.Code == "schema_invalid" {
+		return invalid()
+	}
+	return unavailable()
 }
 
 func inboxSchemaInventoryError(ctx context.Context, err error, version int) error {
