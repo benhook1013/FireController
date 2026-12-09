@@ -5,12 +5,16 @@ import (
 	"database/sql"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/reviewprovider"
 )
 
 // SourceStatus is a trusted, comparison-bound provider observation, not a
 // readiness verdict or permission to request a review. Unknown is explicit.
 type SourceStatus struct {
 	Pull PullInput
+	// VerifiedRepository is the same-read provider identity for terminal notice links.
+	// Without a matching verified name, this status still updates display.
+	VerifiedRepository reviewprovider.Repository
 	// Empty CIState means this poll did not collect CI. The publisher retains
 	// it only for an unchanged comparison; explicit unknown clears old credit.
 	CIState string

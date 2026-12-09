@@ -168,11 +168,31 @@ func TestPullMetadataSchema6UpgradePreservesIdentityAndOldFacts(t *testing.T) {
 	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='instance_id'`).Scan(&nextInstance)
 	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='signing_key'`).Scan(&nextSigning)
 	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version)
-	if version != "11" || instance != nextInstance || signing != nextSigning {
+	if version != fmt.Sprint(ReviewSizeCompletionSchemaVersion) || instance != nextInstance || signing != nextSigning {
 		t.Fatal("migration changed identity/version")
 	}
-	if after := metadataLegacyRows(t, f); !reflect.DeepEqual(before, after) {
+	for _, table := range []string{"review_nonworker_front_pulls", "review_nonworker_run_front"} {
+		var count int
+		if err := f.store.DB().QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("migration fabricated facts in %s: %d, %v", table, count, err)
+		}
+	}
+	for _, domain := range []string{CurrentNonworkerFrontDomain} {
+		var installed string
+		if err := f.store.DB().QueryRow("SELECT value FROM metadata WHERE key=?", "schema:"+domain).Scan(&installed); err != nil || installed != "1" {
+			t.Fatalf("expected schema version 1 for %s: %q, %v", domain, installed, err)
+		}
+	}
+	if after := metadataLegacyRows(t, f); !metadataLegacyRowsEqual(before, after) {
 		t.Fatal("schema7 migration changed old logical facts or identity/grants/receipts/events")
+	}
+	var preferences int
+	var preferenceVersion string
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_pr_followers`).Scan(&preferences); err != nil || preferences != 0 {
+		t.Fatal("new preference domain inferred historical followers", preferences, err)
+	}
+	if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:review_notifications'`).Scan(&preferenceVersion); err != nil || preferenceVersion != "1" {
+		t.Fatal("independent preference schema not installed", preferenceVersion, err)
 	}
 	var metadata string
 	f.store.DB().QueryRow(`SELECT metadata_json FROM review_pull_versions`).Scan(&metadata)
@@ -223,10 +243,11 @@ func TestPullMetadataQueueEditAndAdditivePreserve(t *testing.T) {
 }
 
 // Compare every pre-existing logical table, omitting only the authorized schema
-// version and new metadata column; no historical body or operational row may change.
+// markers, new metadata column and independently validated derived projections;
+// no historical body or operational row may change.
 func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 	t.Helper()
-	names, err := f.store.DB().Query(`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name!='review_hosted_discovery_state' ORDER BY name`)
+	names, err := f.store.DB().Query(`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('review_hosted_discovery_state','review_pr_followers','review_activity_current','review_activity_undated','review_size_completions','review_run_order_bases','review_run_order_transitions','review_worker_run_front','review_worker_run_totals','review_delivery_child_candidates') ORDER BY name`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,9 +263,56 @@ func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 		t.Fatal(err)
 	}
 	names.Close()
+	// The activity index is new derived state, not retained history. Verify
+	// the exact projection separately whenever the schema has been installed.
+	var activitySchema int
+	if err := f.store.DB().QueryRow(`SELECT EXISTS(SELECT 1 FROM metadata WHERE key=?)`, "schema:"+ActivityIndexDomain).Scan(&activitySchema); err != nil {
+		t.Fatal(err)
+	}
+	if activitySchema == 1 {
+		if err := checkActivityIndexTestSnapshot(t, f.store.DB(), nil); err != nil {
+			t.Fatal("migration produced an invalid review activity index", err)
+		}
+	}
+	basisInstalled, err := runOrderBasisInstalled(t.Context(), f.store.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if basisInstalled {
+		if err := ValidateRunOrderBasis(t.Context(), f.store.DB()); err != nil {
+			t.Fatal("migration produced an invalid review run order basis", err)
+		}
+		var fences int
+		if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_run_order_bases`).Scan(&fences); err != nil || fences != 0 {
+			t.Fatal("migration reinterpreted historical run ordinals", fences, err)
+		}
+	}
+	var reviewVersion int
+	if err := f.store.DB().QueryRow(`SELECT CAST(value AS INTEGER) FROM metadata WHERE key='schema:reviews'`).Scan(&reviewVersion); err != nil {
+		t.Fatal(err)
+	}
+	if reviewVersion >= ReviewSizeCompletionSchemaVersion {
+		if err := ValidateReviewSizeCompletion(t.Context(), f.store.DB()); err != nil {
+			t.Fatal("migration produced an invalid review size projection", err)
+		}
+	}
 	result := map[string]string{}
+	split := false
 	for _, table := range tables {
-		rows, err := f.store.DB().Query(`SELECT * FROM "` + table + `" ORDER BY rowid`)
+		split = split || table == "review_finding_texts"
+	}
+	for _, table := range tables {
+		if table == "review_finding_texts" {
+			continue // Compared through the logical finding rows below.
+		}
+		query := `SELECT * FROM "` + table + `" ORDER BY rowid`
+		if table == "review_finding_versions" && split {
+			// The text split is physical only: compare each version's full logical value.
+			query = `SELECT f.project_id,f.run_id,f.run_version_revision,f.pull_number,f.position,f.source_finding_id,t.title,t.detail,t.severity,f.disposition,f.decision_reason,f.actor,f.decided_at,f.fix_sha,f.proof_note,f.resolved_at,f.route_json,f.operational_proof_json FROM review_finding_versions f` + historyFindingTextJoin + ` ORDER BY f.project_id,f.run_id,f.run_version_revision,f.position`
+		} else if table == "review_finding_versions" {
+			query = `SELECT * FROM review_finding_versions ORDER BY project_id,run_id,run_version_revision,position`
+		}
+		rows, err := f.store.DB().Query(query)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -262,12 +330,16 @@ func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 			if err = rows.Scan(targets...); err != nil {
 				t.Fatal(err)
 			}
-			if table == "metadata" && values[0] == "schema:reviews" {
+			if table == "metadata" && (values[0] == "schema:"+CurrentNonworkerFrontDomain) {
+				result[values[0].(string)] = mustJSON(values[1])
+				continue
+			}
+			if table == "metadata" && (values[0] == "schema:reviews" || values[0] == "schema:review_notifications" || values[0] == "schema:review_retention_indexes" || values[0] == "schema:review_hosted_request_times" || values[0] == "schema:"+ActivityIndexDomain || values[0] == "schema:"+RunOrderBasisDomain) {
 				continue
 			}
 			var old []any
 			for i, column := range columns {
-				if column != "metadata_json" && column != "delivery_selected" && !(table == "review_current_totals" && oneOf(column, "hosted_run_count", "cli_run_count", "subagent_run_count", "manual_run_count")) {
+				if !(table == "review_finding_versions" && column == "operational_proof_json" && values[i] == "null") && column != "metadata_json" && column != "delivery_selected" && !(table == "review_current_totals" && oneOf(column, "hosted_run_count", "cli_run_count", "subagent_run_count", "manual_run_count")) {
 					old = append(old, values[i])
 				}
 			}
@@ -277,9 +349,41 @@ func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 			t.Fatal(err)
 		}
 		rows.Close()
+		// An empty request-time table adds no historical evidence. Include it
+		// if migration unexpectedly writes timestamps into it.
+		if table == "review_hosted_request_times" && len(retained) == 0 {
+			continue
+		}
 		result[table] = mustJSON(retained)
 	}
 	return result
+}
+
+// These independent domains install empty storage on this migration path.
+// Ignore only a new v1 stamp accompanied by newly empty tables. Existing
+// stamps, tables and all nonempty data remain part of the retained witness.
+func metadataLegacyRowsEqual(before, after map[string]string) bool {
+	for domain, tables := range map[string][]string{
+		CurrentNonworkerFrontDomain: {"review_nonworker_front_pulls", "review_nonworker_run_front"},
+	} {
+		key := "schema:" + domain
+		if _, existed := before[key]; existed || after[key] != mustJSON("1") {
+			continue
+		}
+		newEmpty := true
+		for _, table := range tables {
+			if _, existed := before[table]; existed || after[table] != "null" {
+				newEmpty = false
+			}
+		}
+		if newEmpty {
+			delete(after, key)
+			for _, table := range tables {
+				delete(after, table)
+			}
+		}
+	}
+	return reflect.DeepEqual(before, after)
 }
 
 // Native publication is an independent metadata writer from administrator transfer and queue edits.
@@ -309,5 +413,59 @@ func TestPullMetadataNativePublicationPreservesOptionalFactsAndClearsOnHeadChang
 	moved := metadataRead(t, f, 1, "")
 	if moved.Pull.Diff != nil || moved.Pull.IsDraft != nil || moved.Pull.MergedAt != "" {
 		t.Fatal("metadata followed old head")
+	}
+}
+
+// The ordinary source writer owns retained branch metadata independently
+// of the later derived queue topology and its fixture helpers.
+func publishPullMetadataFixtureBranches(t *testing.T, f *apiFixture, p PullInput, branches PullBranches) SourcePublication {
+	t.Helper()
+	p.Branches = &branches
+	p.Complete, p.CIState, p.Mergeability, p.MergeStateStatus = false, "", "", ""
+	receipt, err := sourcePublish(f, sourcePins(t, f, p.Number), p)
+	if err != nil || receipt.ID == "" || len(receipt.InvalidPulls) != 0 {
+		t.Fatalf("publish retained branch metadata: %+v, %v", receipt, err)
+	}
+	return receipt
+}
+
+func TestPullMetadataNativeDiffPreservesLongBranchIdentity(t *testing.T) {
+	f := newAPIFixture(t)
+	pull := nativePull(1)
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{pull}), "long-branch-initial")
+	branches := PullBranches{HeadRepositoryID: 701, HeadRef: strings.Repeat("h", 218), DeliveryRef: strings.Repeat("d", 218)}
+	pinned := publishPullMetadataFixtureBranches(t, f, pull, branches)
+	pull.Diff = &PullDiff{Files: 2147483647, Additions: 2147483647, Deletions: 2147483647}
+	attempt := nativeAttempt("long-branch-diff", "prepared")
+	mustNativePublish(t, f, NativePublication{Pull: pull, Attempt: &attempt})
+	var state, raw string
+	if err := f.store.DB().QueryRow(`SELECT state,metadata_json FROM review_pull_versions WHERE project_id=? AND number=1 ORDER BY version_revision DESC LIMIT 1`, f.project).Scan(&state, &raw); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := ReadPullMetadata(raw, state)
+	if err != nil || len(raw) <= 512 || !reflect.DeepEqual(meta.Branches, &branches) || !reflect.DeepEqual(meta.Diff, pull.Diff) {
+		t.Fatalf("same-comparison update did not retain exact diff and identity (%d bytes): %#v, %v", len(raw), meta, err)
+	}
+	if got := metadataRead(t, f, 1, pinned.ID); got.Pull.Diff != nil {
+		t.Fatal("pinned branch-bearing snapshot gained the later diff")
+	}
+	// Retained branch identity is internal metadata, not exposed by the
+	// compact pull response. Verify the same pinned version in storage.
+	if err := f.store.DB().QueryRow(`SELECT state,metadata_json FROM review_pull_versions
+ WHERE project_id=? AND number=1 AND version_revision=?`, f.project, pinned.Revision).Scan(&state, &raw); err != nil {
+		t.Fatal(err)
+	}
+	meta, err = ReadPullMetadata(raw, state)
+	if err != nil || meta.Diff != nil || !reflect.DeepEqual(meta.Branches, &branches) {
+		t.Fatalf("pinned snapshot lost branch identity or gained the later diff: %#v, %v", meta, err)
+	}
+	if got := metadataRead(t, f, 1, ""); !reflect.DeepEqual(got.Pull.Diff, pull.Diff) {
+		t.Fatal("current read lost the diff")
+	}
+	if err := ValidatePullMetadataHistory(t.Context(), f.store.DB()); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateLegacyPullMetadataHistory(t.Context(), f.store.DB()); err == nil {
+		t.Fatal("wide row was accepted by the predecessor backup validator")
 	}
 }

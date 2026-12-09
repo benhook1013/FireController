@@ -8,19 +8,22 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 )
 
 type snapshotMeta struct {
-	ProjectID  string `json:"project_id"`
-	Revision   int64  `json:"revision"`
-	SnapshotID string `json:"snapshot_id"`
-	Source     string `json:"source"`
-	ObservedAt string `json:"observed_at"`
-	RecordedAt string `json:"recorded_at"`
+	ProjectID    string `json:"project_id"`
+	Revision     int64  `json:"revision"`
+	SnapshotID   string `json:"snapshot_id"`
+	Source       string `json:"source"`
+	ObservedAt   string `json:"observed_at"`
+	RecordedAt   string `json:"recorded_at"`
+	RepositoryID int64  `json:"-"`
 }
 
 func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFunc {
@@ -43,7 +46,6 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 		if query.Get("include_observation") != "true" {
 			selectedHealth = nil
 		}
-
 		if len(r.URL.RawQuery) > 4096 {
 			core.WriteError(w, validationError("The query exceeds its bounded size."))
 			return
@@ -79,7 +81,7 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			response.Configured = true
 			setMetaQueue(&response, meta)
 			rows, err := tx.QueryContext(ctx, `SELECT p.number,p.title,p.state,p.head_sha,p.base_ref,p.base_sha,p.ci_state,p.mergeability,p.complete,p.run_count,p.attempt_count,p.recent_runs_json,p.latest_attempts_json,p.metadata_json,p.position
-				FROM review_pulls p WHERE p.project_id=? AND p.snapshot_id=? AND p.position>? AND NOT EXISTS (
+				FROM review_pulls p WHERE p.project_id=? AND p.snapshot_id=? AND p.delivery_selected=1 AND p.position>? AND NOT EXISTS (
 					SELECT 1 FROM review_retired_pulls retired WHERE retired.project_id=p.project_id AND retired.snapshot_id=p.snapshot_id AND retired.number=p.number
 				) ORDER BY p.position LIMIT ?`,
 				scope.ProjectID, meta.SnapshotID, position, limit+1)
@@ -127,6 +129,12 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			if response.HasMore && lastPosition >= 0 {
 				response.Cursor = store.Cursor(scope, filter, encodePosition(meta.SnapshotID, lastPosition))
 			}
+			if displayTiming(r) {
+				if err := rows.Close(); err != nil {
+					return err
+				}
+				return attachQueueDisplayStarts(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Items)
+			}
 			return nil
 		})
 		if err != nil {
@@ -137,7 +145,6 @@ func queue(store *core.Store, health ...ObservationHealthReader) http.HandlerFun
 			core.WriteError(w, err)
 			return
 		}
-
 		core.WriteJSON(w, http.StatusOK, response)
 	}
 }
@@ -201,6 +208,9 @@ func pull(store *core.Store) http.HandlerFunc {
 			if err := strictStoredJSON(latestJSON, &response.Pull.LatestAttempts); err != nil {
 				return err
 			}
+			if displayTiming(r) {
+				return attachOptionalRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Pull.RecentRuns)
+			}
 			return nil
 		})
 		if err != nil {
@@ -218,7 +228,7 @@ func runs(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		query, err := core.QueryKeys(r, "validation_failed", "snapshot", "limit", "cursor", "channel")
+		query, err := core.QueryKeys(r, "validation_failed", "snapshot", "limit", "cursor", "channel", "view")
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -240,6 +250,14 @@ func runs(store *core.Store) http.HandlerFunc {
 		channel := query.Get("channel")
 		if _, selected := query["channel"]; selected && !oneOf(channel, "hosted", "cli", "subagent", "manual") {
 			core.WriteError(w, validationError("Select hosted, cli, subagent or manual for the runs channel."))
+			return
+		}
+		if view, selected := query["view"]; selected {
+			if len(view) != 1 || view[0] != "timeline" {
+				core.WriteError(w, validationError("Select timeline for the runs view."))
+				return
+			}
+			serveTimelineRuns(w, r, store, scope, number, channel, limit, query.Get("snapshot"), query.Get("cursor"))
 			return
 		}
 		filter := fmt.Sprintf("reviews.runs:%d:v1", number)
@@ -277,18 +295,14 @@ func runs(store *core.Store) http.HandlerFunc {
 			if _, err := pullExists(ctx, tx, scope.ProjectID, meta.SnapshotID, number); err != nil {
 				return err
 			}
-			querySQL := `SELECT id,pull_number,source,source_run_id,channel,head_sha,reviewer,scope,outcome,attributable,complete,started_at,finished_at,found,accepted,routed,finalized,fixed,coverage_limits_json,run_order FROM review_runs WHERE project_id=? AND snapshot_id=? AND pull_number=?`
-			args := []any{scope.ProjectID, meta.SnapshotID, number}
-			if channel != "" {
-				querySQL += ` AND channel=?`
-				args = append(args, channel)
+			basis, err := effectiveRunOrderBasis(ctx, tx, scope.ProjectID, number, meta.Revision)
+			if err != nil {
+				return err
 			}
-			if cursorSnapshot != "" {
-				querySQL += ` AND run_order<?`
-				args = append(args, cursorOrder)
+			querySQL, args, err := selectSnapshotRunsPage(ctx, tx, basis, scope.ProjectID, meta.SnapshotID, number, channel, cursorSnapshot != "", cursorOrder, limit+1)
+			if err != nil {
+				return err
 			}
-			querySQL += ` ORDER BY run_order DESC LIMIT ?`
-			args = append(args, limit+1)
 			rows, err := tx.QueryContext(ctx, querySQL, args...)
 			if err != nil {
 				return err
@@ -322,6 +336,12 @@ func runs(store *core.Store) http.HandlerFunc {
 			if response.HasMore && lastOrder >= 0 {
 				response.Cursor = store.Cursor(scope, filter, encodePosition(meta.SnapshotID, lastOrder))
 			}
+			if displayTiming(r) {
+				if err := rows.Close(); err != nil {
+					return err
+				}
+				return attachOptionalRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Items)
+			}
 			return nil
 		})
 		if err != nil {
@@ -332,6 +352,42 @@ func runs(store *core.Store) http.HandlerFunc {
 	}
 }
 
+// Keep canonical review rows intact when optional display timing alone runs
+// out of budget. Do not hide a parent deadline or unrelated storage failure.
+func attachOptionalRunDisplay(ctx context.Context, tx *sql.Tx, project, snapshot string, groups ...[]RunSummary) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	budget := 100 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return context.DeadlineExceeded
+		}
+		budget = min(budget, remaining/2)
+	}
+	displayCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	staged := make([][]RunSummary, len(groups))
+	for i := range groups {
+		staged[i] = slices.Clone(groups[i])
+	}
+	err := attachRunDisplay(displayCtx, tx, project, snapshot, staged...)
+	if parentErr := ctx.Err(); parentErr != nil {
+		return parentErr
+	}
+	if errors.Is(displayCtx.Err(), context.DeadlineExceeded) && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for i := range groups {
+		copy(groups[i], staged[i])
+	}
+	return nil
+}
+
 func runDetail(store *core.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scope, err := store.Scope(r, "read")
@@ -339,13 +395,17 @@ func runDetail(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		query, err := core.QueryKeys(r, "validation_failed", "snapshot")
+		query, err := core.QueryKeys(r, "validation_failed", "snapshot", "view")
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
 		if len(r.URL.RawQuery) > 4096 {
 			core.WriteError(w, validationError("The query exceeds its bounded size."))
+			return
+		}
+		if view, selected := query["view"]; selected && (len(view) != 1 || view[0] != "display") {
+			core.WriteError(w, validationError("Select display for the run detail view."))
 			return
 		}
 		runID := r.PathValue("run_id")
@@ -358,6 +418,7 @@ func runDetail(store *core.Store) http.HandlerFunc {
 			return
 		}
 		response := RunDetailResponse{ProjectID: scope.ProjectID, Findings: []FindingView{}}
+		var displayRun *RunSummary
 		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
 			meta, found, err := selectSnapshot(ctx, tx, scope.ProjectID, query.Get("snapshot"))
 			if err != nil {
@@ -367,13 +428,44 @@ func runDetail(store *core.Store) http.HandlerFunc {
 				return notFound("The review snapshot is unavailable.")
 			}
 			response, err = readRunDetail(ctx, tx, meta, runID)
-			return err
+			if err != nil || !displayTiming(r) {
+				return err
+			}
+			deadline, _ := ctx.Deadline() // Store.Read supplies the canonical transaction deadline.
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return nil
+			}
+			displayCtx, cancel := context.WithTimeout(ctx, min(remaining/2, 100*time.Millisecond))
+			defer cancel()
+			runs := []RunSummary{response.Run}
+			err = attachRunDisplay(displayTimingContext(displayCtx, r), tx, scope.ProjectID, meta.SnapshotID, runs)
+			if errors.Is(displayCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil &&
+				(err == nil || errors.Is(err, context.DeadlineExceeded)) {
+				return nil // The optional display lookup must not consume the canonical read budget.
+			}
+			if err != nil {
+				return err
+			}
+			displayRun = &runs[0]
+			return nil
 		})
 		if err != nil {
 			core.WriteError(w, err)
 			return
 		}
-		body, err := json.Marshal(response)
+		display := query.Get("view") == "display"
+		var body []byte
+		if displayRun != nil {
+			enriched := response
+			enriched.Run = *displayRun
+			body, err = marshalRunDetail(enriched, display)
+		}
+		if err == nil && (displayRun == nil || len(body)+1 > maxRunDetailBytes) {
+			// Timing/current counters are optional too. Retry from the
+			// canonical run, independently allowing severity when it fits.
+			body, err = marshalRunDetail(response, display)
+		}
 		if err != nil || len(body)+1 > maxRunDetailBytes {
 			core.WriteError(w, core.Fail("response_too_large", "The review run detail exceeds its bounded response size.", 500))
 			return
@@ -388,17 +480,33 @@ func runDetail(store *core.Store) http.HandlerFunc {
 	}
 }
 
+// Display annotations are optional. A run admitted at the canonical limit
+// remains fully readable, even if the presentation fields would overflow it.
+func marshalRunDetail(response RunDetailResponse, display bool) ([]byte, error) {
+	if display && response.Run.Channel == "hosted" {
+		enriched := response
+		enriched.Findings = slices.Clone(response.Findings)
+		addFindingDisplaySeverity(&enriched)
+		body, err := json.Marshal(enriched)
+		if err != nil || len(body)+1 <= maxRunDetailBytes {
+			return body, err
+		}
+	}
+	return json.Marshal(response)
+}
+
 func selectSnapshot(ctx context.Context, tx *sql.Tx, projectID, requested string) (snapshotMeta, bool, error) {
 	if requested != "" {
 		var meta snapshotMeta
-		err := tx.QueryRowContext(ctx, `SELECT project_id,revision,snapshot_id,source,observed_at,recorded_at FROM review_snapshots WHERE project_id=? AND snapshot_id=?`, projectID, requested).Scan(&meta.ProjectID, &meta.Revision, &meta.SnapshotID, &meta.Source, &meta.ObservedAt, &meta.RecordedAt)
+		err := tx.QueryRowContext(ctx, `SELECT project_id,revision,snapshot_id,source,observed_at,recorded_at,repository_id FROM review_snapshots s WHERE s.project_id=? AND s.snapshot_id=?
+ AND s.revision>=COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key=?||s.project_id),0)`, projectID, requested, core.ReviewHistoryFloorPrefix).Scan(&meta.ProjectID, &meta.Revision, &meta.SnapshotID, &meta.Source, &meta.ObservedAt, &meta.RecordedAt, &meta.RepositoryID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return snapshotMeta{}, false, nil
 		}
 		return meta, err == nil, err
 	}
 	var meta snapshotMeta
-	err := tx.QueryRowContext(ctx, `SELECT s.project_id,s.revision,s.snapshot_id,s.source,s.observed_at,s.recorded_at FROM review_workspace w JOIN review_snapshots s ON s.project_id=w.project_id AND s.snapshot_id=w.snapshot_id WHERE w.project_id=?`, projectID).Scan(&meta.ProjectID, &meta.Revision, &meta.SnapshotID, &meta.Source, &meta.ObservedAt, &meta.RecordedAt)
+	err := tx.QueryRowContext(ctx, `SELECT s.project_id,s.revision,s.snapshot_id,s.source,s.observed_at,s.recorded_at,s.repository_id FROM review_workspace w JOIN review_snapshots s ON s.project_id=w.project_id AND s.snapshot_id=w.snapshot_id WHERE w.project_id=?`, projectID).Scan(&meta.ProjectID, &meta.Revision, &meta.SnapshotID, &meta.Source, &meta.ObservedAt, &meta.RecordedAt, &meta.RepositoryID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return snapshotMeta{}, false, nil
 	}

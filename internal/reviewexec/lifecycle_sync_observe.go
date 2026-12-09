@@ -17,6 +17,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 		return e.observeCIWatch(ctx, target, s)
 	}
 	state, head := "", ""
+	retainedState := target.comparison.state
 	var providerErr error
 	ciCollected := false
 	published := false
@@ -26,6 +27,9 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 			// errors explicitly attributed to this project's configuration or
 			// this PR's display metadata, never arbitrary history corruption.
 			published = false
+		}
+		if !published {
+			state = retainedState
 		}
 		s.finish(target, state, head, ciCollected, published, providerErr)
 		if ctx.Err() == nil && lifecycleStoredStateCode(result, target.project, target.number) != "" {
@@ -56,7 +60,18 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 		providerErr = &reviewprovider.Error{Code: "provider_invalid_response"}
 		return nil
 	}
-	pull, err := target.reader.Pull(readCtx, repo.FullName, target.number)
+	var pull reviewprovider.Pull
+	var terminalAt string
+	if reader, ok := target.reader.(interface {
+		PullWithTerminalTime(context.Context, string, int64) (reviewprovider.Pull, string, error)
+	}); ok {
+		pull, terminalAt, err = reader.PullWithTerminalTime(readCtx, repo.FullName, target.number)
+	} else {
+		pull, err = target.reader.Pull(readCtx, repo.FullName, target.number)
+		if pull.Merged {
+			terminalAt = pull.MergedAt
+		}
+	}
 	cancel()
 	if err != nil {
 		providerErr = err
@@ -96,16 +111,20 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 					return err
 				}
 				current, err := readLifecycleComparison(ctx, tx, target.project, target.number)
-				if err != nil || current != target.comparison {
-					return err
-				}
-				// Enrichment may update CI while this cheap provider read runs.
-				// Re-pin that unchanged comparison instead of losing this poll.
-				pins, err := reviews.PinSourceMetadata(ctx, tx, target.project, []int64{target.number})
 				if err != nil {
 					return err
 				}
-				_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: target.project, PrincipalID: "service-lifecycle-sync"}, target.repository, pins, []reviews.SourceStatus{{Pull: display, Mergeability: mergeability, MergeStateStatus: mergeState}})
+				retainedState = current.state
+				if current != target.comparison {
+					return nil
+				}
+				// Enrichment may update CI while this cheap provider read runs.
+				// Refresh display facts only after proving the original comparison's continuity.
+				pin, continuous, _, err := reviews.CheckSourceMetadataPin(ctx, tx, target.pins[target.number])
+				if err != nil || !continuous {
+					return err
+				}
+				_, err = reviews.PublishVerifiedSourceStatus(ctx, tx, core.Scope{ProjectID: target.project, PrincipalID: "service-lifecycle-sync"}, target.repository, map[int64]reviews.SourceMetadataPin{target.number: pin}, reviews.SourceStatus{Pull: display, VerifiedRepository: repo, Mergeability: mergeability, MergeStateStatus: mergeState}, terminalAt)
 				published = err == nil
 				return err
 			})
@@ -191,7 +210,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 			if err != nil || !bound {
 				return err
 			}
-			_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: target.project, PrincipalID: "service-lifecycle-sync"}, target.repository, target.pins, []reviews.SourceStatus{{Pull: display, CIState: ciState, Mergeability: mergeability, MergeStateStatus: mergeState}})
+			_, err = reviews.PublishVerifiedSourceStatus(ctx, tx, core.Scope{ProjectID: target.project, PrincipalID: "service-lifecycle-sync"}, target.repository, target.pins, reviews.SourceStatus{Pull: display, VerifiedRepository: repo, CIState: ciState, Mergeability: mergeability, MergeStateStatus: mergeState}, terminalAt)
 			if err != nil {
 				return err
 			}
@@ -249,12 +268,12 @@ func (e *Engine) lifecycleEnrichmentCurrent(ctx context.Context, tx *sql.Tx, tar
 	if err != nil || current != comparison {
 		return false, err
 	}
-	pins, err := reviews.PinSourceMetadata(ctx, tx, target.project, []int64{target.number})
-	currentPin := err == nil && len(pins) == 1 && pins[target.number] == target.pins[target.number]
+	pin, continuous, sameDisplay, err := reviews.CheckEnrichmentSourceMetadataPin(ctx, tx, target.pins[target.number])
+	currentPin := err == nil && continuous && sameDisplay
 	// A metadata-only publication invalidates the pin, not this CI request.
 	// Preserve its generation with the existing attempt time so retry remains
 	// throttled and still collects CI before the ordinary CI interval expires.
-	target.retainCIHint = err == nil && len(pins) == 1 && !currentPin && target.forceCI && comparison == target.comparison
+	target.retainCIHint = err == nil && pin.Present() && !currentPin && target.forceCI && comparison == target.comparison
 	return currentPin, err
 }
 

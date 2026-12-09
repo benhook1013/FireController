@@ -79,6 +79,17 @@ func TestCLIReviewExactCompletedEvidenceAndPlainFindings(t *testing.T) {
 	}
 }
 
+func TestCLIReviewMatchesOwnedWorkspacePath(t *testing.T) {
+	expected := CLIContext{BaseBranch: syntheticCLIContext.BaseBranch, WorkingDirectory: "/owned/Review café"}
+	event := cliContextEvent()
+	event["workingDirectory"] = expected.WorkingDirectory
+	capture := cliJSONLines(t, event, cliCompleteEvent(0))
+	result, err := ParseCLIReview(capture, 0, expected)
+	if err != nil || !result.Complete {
+		t.Fatalf("owned workspace did not match: complete=%t err=%v", result.Complete, err)
+	}
+}
+
 func TestCLIReviewSeverityAndOptionalLocations(t *testing.T) {
 	for source, expected := range map[string]string{"trivial": "info", "minor": "low", "major": "high", "critical": "critical", "info": "info", "low": "low", "medium": "medium", "high": "high", "new-provider-level": "unknown"} {
 		t.Run(source, func(t *testing.T) {

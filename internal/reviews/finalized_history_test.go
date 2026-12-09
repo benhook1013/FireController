@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -150,9 +151,45 @@ func TestFinalizedHistoryVersionOneMigrationAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldBody := string(append(oldEncoded, '\n'))
-	firstPage := f.call("GET", "/api/v1/projects/"+f.project+"/reviews/queue?limit=1", f.readToken, "", nil)
-	var page QueueResponse
-	if firstPage.Code != 200 || json.Unmarshal(firstPage.Body.Bytes(), &page) != nil || !page.HasMore || page.Cursor == "" {
+	// Read the predecessor's physical ordering before closing its database.
+	// The production handler requires upgraded schema, so this frozen v1
+	// fixture signs only the boundary the v1 first page would have emitted.
+	read := httptest.NewRequest("GET", "/api/v1/projects/"+f.project+"/reviews/queue?limit=1", nil)
+	read.SetPathValue("project_id", f.project)
+	read.Header.Set("Authorization", "Bearer "+f.readToken)
+	readScope, err := f.store.Scope(read, "read")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := f.store.DB().QueryContext(t.Context(), `SELECT position,number FROM review_pulls WHERE project_id=? AND snapshot_id=? ORDER BY position LIMIT 2`, readScope.ProjectID, saved.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var firstPosition, nextPosition int
+	var firstNumber, nextNumber int64
+	for _, row := range []struct {
+		position *int
+		number   *int64
+	}{{&firstPosition, &firstNumber}, {&nextPosition, &nextNumber}} {
+		if !rows.Next() {
+			rows.Close()
+			t.Fatal("old schema did not contain both page items")
+		}
+		if err := rows.Scan(row.position, row.number); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if firstNumber != pull.Number || nextNumber != 9 || firstPosition != 0 || nextPosition != 1 {
+		t.Fatal("unexpected v1 page and lookahead", firstPosition, firstNumber, nextPosition, nextNumber)
+	}
+	// The predecessor position is the snapshot ID followed by literal "|0".
+	// Do not use the current encoder: this is a migration compatibility witness.
+	oldCursor := f.store.Cursor(readScope, "reviews.queue:v1", saved.ID+"|0")
+	if oldCursor == "" {
 		t.Fatal("old schema cursor unavailable")
 	}
 	var sequence int
@@ -180,7 +217,7 @@ func TestFinalizedHistoryVersionOneMigrationAndReplay(t *testing.T) {
 	f.mux = mux
 	var version string
 	var revision int64
-	if err := store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "11" {
+	if err := store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != strconv.Itoa(ReviewSizeCompletionSchemaVersion) {
 		t.Fatal("migration version", version, err)
 	}
 	if err := store.DB().QueryRow(`SELECT snapshot_revision FROM review_runs WHERE project_id=? AND snapshot_id=?`, f.project, saved.ID).Scan(&revision); err != nil || revision != 1 {
@@ -189,7 +226,7 @@ func TestFinalizedHistoryVersionOneMigrationAndReplay(t *testing.T) {
 	if historyReadBody(t, f, saved.ID) != oldBody {
 		t.Fatal("migration changed retained facts")
 	}
-	continued := f.call("GET", "/api/v1/projects/"+f.project+"/reviews/queue?limit=1&cursor="+url.QueryEscape(page.Cursor), f.readToken, "", nil)
+	continued := f.call("GET", "/api/v1/projects/"+f.project+"/reviews/queue?limit=1&cursor="+url.QueryEscape(oldCursor), f.readToken, "", nil)
 	var tail QueueResponse
 	if continued.Code != 200 || json.Unmarshal(continued.Body.Bytes(), &tail) != nil || tail.SnapshotID != saved.ID || len(tail.Items) != 1 || tail.Items[0].Number != 9 {
 		t.Fatal("migration changed old signed continuation", continued.Code)
@@ -247,20 +284,4 @@ func TestFinalizedHistoryLookupUsesOrderedSourceIndex(t *testing.T) {
 	if err := validateFinalizedCounts(context.Background(), tx, f.project, "test-import", []PullInput{pull}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func findingViewsForTest(findings []Finding) []FindingView {
-	result := make([]FindingView, len(findings))
-	for i, f := range findings {
-		result[i] = FindingView{Finding: f}
-	}
-	return result
-}
-
-func plainFindingsForTest(findings []FindingView) []Finding {
-	result := make([]Finding, len(findings))
-	for i, f := range findings {
-		result[i] = f.Finding
-	}
-	return result
 }

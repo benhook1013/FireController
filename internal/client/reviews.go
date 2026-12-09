@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -157,20 +158,29 @@ type ReviewAttempt struct {
 	Reason           string `json:"reason,omitempty"`
 }
 
+// ReviewOperationalProof attests remediation that does not require a code commit.
+type ReviewOperationalProof struct {
+	Digest     string `json:"digest"`
+	Note       string `json:"note"`
+	ActorID    string `json:"actor_id"`
+	RecordedAt string `json:"recorded_at"`
+}
+
 type ReviewFinding struct {
-	DisplaySeverity string              `json:"display_severity,omitempty"`
-	Route           *ReviewFindingRoute `json:"route,omitempty"`
-	SourceFindingID string              `json:"source_finding_id"`
-	Title           string              `json:"title"`
-	Detail          string              `json:"detail"`
-	Severity        string              `json:"severity"`
-	Disposition     string              `json:"disposition"`
-	DecisionReason  string              `json:"decision_reason"`
-	Actor           string              `json:"actor"`
-	DecidedAt       string              `json:"decided_at"`
-	FixSHA          string              `json:"fix_sha"`
-	ProofNote       string              `json:"proof_note"`
-	ResolvedAt      string              `json:"resolved_at"`
+	OperationalProof *ReviewOperationalProof `json:"operational_proof,omitempty"`
+	DisplaySeverity  string                  `json:"display_severity,omitempty"`
+	Route            *ReviewFindingRoute     `json:"route,omitempty"`
+	SourceFindingID  string                  `json:"source_finding_id"`
+	Title            string                  `json:"title"`
+	Detail           string                  `json:"detail"`
+	Severity         string                  `json:"severity"`
+	Disposition      string                  `json:"disposition"`
+	DecisionReason   string                  `json:"decision_reason"`
+	Actor            string                  `json:"actor"`
+	DecidedAt        string                  `json:"decided_at"`
+	FixSHA           string                  `json:"fix_sha"`
+	ProofNote        string                  `json:"proof_note"`
+	ResolvedAt       string                  `json:"resolved_at"`
 }
 
 // ReviewQueue returns the compact, ordered review queue from one stored snapshot.
@@ -291,7 +301,7 @@ func (c *Client) ReviewRun(ctx context.Context, id, snapshot string) (ReviewRunD
 			return ReviewRunDetail{}, invalidResponse()
 		}
 		seen[finding.SourceFindingID] = struct{}{}
-		if finding.FixSHA != "" {
+		if finding.FixSHA != "" || finding.OperationalProof != nil {
 			fixed++
 		}
 	}
@@ -426,7 +436,24 @@ func validReviewFinding(value ReviewFinding) bool {
 	if value.DecidedAt != "" && !validTimestamp(value.DecidedAt) || value.ResolvedAt != "" && !validTimestamp(value.ResolvedAt) {
 		return false
 	}
+	if proof := value.OperationalProof; proof != nil {
+		return value.Disposition == "accepted" && value.FixSHA == "" && value.ProofNote == "" && value.ResolvedAt == "" && validReviewOperationalProof(*proof)
+	}
 	return (value.FixSHA == "" && value.ProofNote == "" || value.Disposition == "accepted") && (value.ResolvedAt == "" || value.FixSHA != "")
+}
+
+func validReviewOperationalProof(proof ReviewOperationalProof) bool {
+	validText := func(value string, max int) bool {
+		return cleanReviewText(value, max, true) && strings.IndexFunc(value, func(r rune) bool {
+			return unicode.IsControl(r) && r != '\t' && r != '\r' && r != '\n'
+		}) < 0
+	}
+	if !validText(proof.Note, 2<<10) || !validText(proof.ActorID, 128) || !validTimestamp(proof.RecordedAt) {
+		return false
+	}
+	recorded, _ := time.Parse(time.RFC3339Nano, proof.RecordedAt)
+	digest := sha256.Sum256([]byte(proof.Note))
+	return !recorded.IsZero() && proof.Digest == hex.EncodeToString(digest[:])
 }
 
 func validReviewPage[T any](items []T, cursor string, hasMore bool, options PageOptions) bool {

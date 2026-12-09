@@ -548,3 +548,95 @@ func TestReviewImportApplyRechecksRepositoryAfterPreview(t *testing.T) {
 		t.Fatal("preview bypassed changed repository binding")
 	}
 }
+
+func TestReviewImportPreviewRejectsOmittedNativeOperationalProof(t *testing.T) {
+	f, input, prior := nativeAdjudicationFixture(t)
+	// The same external ID in the existing imported history is not the
+	// native run's identity; a fresh observation may not substitute it.
+	decideNativeFinding(&input.Findings[0], "accepted")
+	decideNativeFinding(&input.Findings[1], "rejected")
+	note := "Verified retained receipt"
+	digest := sha256.Sum256([]byte(note))
+	input.Findings[0].OperationalProof = &OperationalProof{
+		Digest: hex.EncodeToString(digest[:]), Note: note,
+		ActorID: "test-worker", RecordedAt: "2026-01-01T00:05:00Z",
+	}
+
+	pulls := []PullInput{nativePull(1), nativePull(2)}
+	pulls[0].Runs = []RunInput{nativeRun(input.SourceRunID)}
+	withoutProof := reviewRequest(prior.Revision, pulls)
+	previewFor(t, f, withoutProof) // The omission is legal before proof exists.
+	current, changed, err := applyNativeAdjudication(f, input)
+	if err != nil || !changed {
+		t.Fatal("fixture operational proof was not recorded", err)
+	}
+
+	baseline := historyMigrationDatabaseDigest(t, f)
+	for _, tc := range []struct {
+		name    string
+		queue   []PullInput
+		retired []RetiredPull
+	}{
+		{"same-layout", pulls, nil},
+		{"full-layout", append(append([]PullInput{}, pulls...), nativePull(3)), nil},
+		{"retire-protected-delivery-pull", []PullInput{pulls[1]}, []RetiredPull{{Number: 1, Reason: "superseded"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := reviewRequest(current.Revision, tc.queue)
+			req.Retired = tc.retired
+			response := importHTTP(f, importBase(f)+"/import/preview", f.admin, "", "", importJSON(t, req))
+			requireImportResponse(t, response, http.StatusConflict, "observation_conflict")
+			if !strings.Contains(response.Body.String(), "cannot omit a current native run with retained operational proof") {
+				t.Fatal("preview must reach its omission guard", response.Body.String())
+			}
+			requireImportResponse(t, f.call(http.MethodPost, importBase(f)+"/observations", f.admin, "omit-proof-"+tc.name, req),
+				http.StatusConflict, "observation_conflict")
+			if historyMigrationDatabaseDigest(t, f) != baseline {
+				t.Fatal("preview or refused publication changed retained state")
+			}
+		})
+	}
+}
+
+func TestReviewImportPreviewPreservesReviewOnlyNativeProof(t *testing.T) {
+	f, token, reports := subagentFixture(t)
+	report := subagentInput()
+	report.PullNumber = 99
+	subagentRecord(t, f, token, reports, "review-only-pr", report)
+	pull := nativePull(report.PullNumber)
+	run := nativeUndecidedRun("retained-review-only-native", 1)
+	mustNativePublish(t, f, NativePublication{Pull: pull, Run: &run})
+	input := nativeAdjudicationInput(run)
+	decideNativeFinding(&input.Findings[0], "accepted")
+	note := "Preserve independently verified proof"
+	digest := sha256.Sum256([]byte(note))
+	input.Findings[0].OperationalProof = &OperationalProof{
+		Digest: hex.EncodeToString(digest[:]), Note: note,
+		ActorID: "test-worker", RecordedAt: "2026-01-01T00:05:00Z",
+	}
+	current, changed, err := applyNativeAdjudication(f, input)
+	if err != nil || !changed {
+		t.Fatal("fixture operational proof was not recorded", err)
+	}
+	before := historyMigrationDatabaseDigest(t, f)
+	// A changed layout replaces Delivery, not a pull retained solely for
+	// independent reviews. Its native proof must survive without importing it.
+	req := reviewRequest(current.Revision, []PullInput{nativePull(7), nativePull(8)})
+	preview := previewFor(t, f, req)
+	if historyMigrationDatabaseDigest(t, f) != before {
+		t.Fatal("successful preview changed retained state")
+	}
+	requireImportResponse(t, importHTTP(f, importBase(f)+"/import/apply", f.admin, "", "keep-review-only-proof",
+		importJSON(t, ImportApplyRequest{PreviewSHA256: preview.PreviewSHA256, Observation: req})), http.StatusCreated, "")
+	var queue QueueResponse
+	nativeRead(t, f, "/queue?limit=5", &queue)
+	if len(queue.Items) != 2 || queue.Items[0].Number != 7 || queue.Items[1].Number != 8 {
+		t.Fatalf("ordinary apply did not replace Delivery with pulls 7 and 8: %+v", queue.Items)
+	}
+	var detail RunDetailResponse
+	nativeRead(t, f, "/runs/"+runOpaqueID(f.project, nativeSource, run.SourceRunID), &detail)
+	if detail.PullNumber != report.PullNumber || len(detail.Findings) != 1 ||
+		!reflect.DeepEqual(detail.Findings[0].OperationalProof, input.Findings[0].OperationalProof) {
+		t.Fatal("ordinary apply did not preserve the review-only native proof")
+	}
+}

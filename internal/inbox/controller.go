@@ -71,6 +71,17 @@ var controllerNoticeSendEvidenceSQL = `SELECT count(*),COALESCE(min(CASE
 // a retired recipient was skipped.
 // Scope retains the actual service actor; it does not impersonate a worker.
 func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipientWorkerID, body string) (string, error) {
+	return publishControllerMessage(ctx, tx, scope, key, recipientWorkerID, body, true)
+}
+
+// PublishControllerMessageOnce is for a trusted observation with an immutable
+// event key but mutable presentation. A replay keeps the first message body.
+// Producers whose keys identify immutable content use PublishControllerMessage.
+func PublishControllerMessageOnce(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipientWorkerID, body string) (string, error) {
+	return publishControllerMessage(ctx, tx, scope, key, recipientWorkerID, body, false)
+}
+
+func publishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope, key, recipientWorkerID, body string, matchBody bool) (string, error) {
 	if ctx == nil || tx == nil || !cleanID(scope.ProjectID) || !validReplayActor(scope.PrincipalID) || !core.ValidMessageReplayID(recipientWorkerID) || len(key) < 1 || len(key) > 512 || !utf8.ValidString(key) || strings.TrimSpace(key) != key || strings.TrimSpace(body) == "" || len(body) > MaxBodyBytes || !utf8.ValidString(body) {
 		return "", core.Fail("validation_failed", "Controller notification input is invalid.", 400)
 	}
@@ -102,7 +113,7 @@ func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope,
 		if !storedBody.Valid || !validStoredBody(storedBody.String) || !storedCreatedAt.Valid || !validTime {
 			return "", core.Fail("storage_unavailable", "Stored Controller notification content is unavailable.", http.StatusInternalServerError)
 		}
-		if storedBody.String != body {
+		if matchBody && storedBody.String != body {
 			return "", core.Fail("idempotency_conflict", "The Controller notification key already identifies different immutable content.", 409)
 		}
 		if !validRoot || !seen.Valid || !acknowledged.Valid || !revision.Valid || !validReceiptRevision(origin, false, seen.Bool, acknowledged.Bool, revision.Int64) {

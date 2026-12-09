@@ -36,14 +36,24 @@ func (d *PullDiff) UnmarshalJSON(raw []byte) error {
 }
 
 // PullDisplayMetadata contains provider display facts, never review authority.
+type PullBranches struct {
+	HeadRepositoryID int64  `json:"head_repository_id"`
+	HeadRef          string `json:"head_ref"`
+	DeliveryRef      string `json:"delivery_ref"`
+}
+
 type PullDisplayMetadata struct {
-	Diff             *PullDiff `json:"diff,omitempty"`
-	IsDraft          *bool     `json:"is_draft,omitempty"`
-	MergedAt         string    `json:"merged_at,omitempty"`
-	MergeStateStatus string    `json:"merge_state_status,omitempty"`
+	Diff             *PullDiff     `json:"diff,omitempty"`
+	IsDraft          *bool         `json:"is_draft,omitempty"`
+	MergedAt         string        `json:"merged_at,omitempty"`
+	MergeStateStatus string        `json:"merge_state_status,omitempty"`
+	Branches         *PullBranches `json:"branches,omitempty"`
 }
 
 func (m PullDisplayMetadata) Validate(state string) error {
+	if b := m.Branches; b != nil && (b.HeadRepositoryID < 1 || !validText(b.HeadRef, 255, true) || !validText(b.DeliveryRef, 255, true) || len(mustJSON(m)) > 4096) {
+		return validationError("Pull branch identities are invalid or exceed their retained size.")
+	}
 	if !oneOf(m.MergeStateStatus, "", "BEHIND", "BLOCKED", "CLEAN", "DIRTY", "DRAFT", "HAS_HOOKS", "UNKNOWN", "UNSTABLE") {
 		return validationError("Merge state is unsupported.")
 	}
@@ -68,13 +78,13 @@ func (m PullDisplayMetadata) Validate(state string) error {
 	return nil
 }
 func pullMetadata(p PullInput) PullDisplayMetadata {
-	return PullDisplayMetadata{Diff: p.Diff, IsDraft: p.IsDraft, MergedAt: p.MergedAt, MergeStateStatus: p.MergeStateStatus}
+	return PullDisplayMetadata{Diff: p.Diff, IsDraft: p.IsDraft, MergedAt: p.MergedAt, MergeStateStatus: p.MergeStateStatus, Branches: p.Branches}
 }
 
 // ReadPullMetadata rejects malformed, oversized or noncanonical retained metadata.
 func ReadPullMetadata(raw, state string) (PullDisplayMetadata, error) {
 	var m PullDisplayMetadata
-	if len(raw) > 512 || strictjson.Decode([]byte(raw), &m) != nil || m.Validate(state) != nil || mustJSON(m) != raw {
+	if len(raw) > 4096 || strictjson.Decode([]byte(raw), &m) != nil || m.Validate(state) != nil || mustJSON(m) != raw {
 		return m, historyInconsistent()
 	}
 	return m, nil
@@ -93,11 +103,12 @@ func inheritedPullMetadata(body []any, p PullInput) (string, error) {
 			return "", err
 		}
 	}
+	if len(body) < 5 || body[2] != p.HeadSHA || body[3] != p.BaseRef || body[4] != p.BaseSHA {
+		m.Diff = nil
+		m.MergeStateStatus = ""
+	}
 	if p.Diff != nil {
 		m.Diff = p.Diff
-	}
-	if len(body) < 5 || body[2] != p.HeadSHA || body[3] != p.BaseRef || body[4] != p.BaseSHA {
-		m.MergeStateStatus = ""
 	}
 	if p.MergeStateStatus != "" && (p.MergeStateStatus != "UNKNOWN" || m.MergeStateStatus != "") {
 		m.MergeStateStatus = p.MergeStateStatus
@@ -111,6 +122,9 @@ func inheritedPullMetadata(body []any, p PullInput) (string, error) {
 	if p.State != "merged" {
 		m.MergedAt = ""
 	}
+	if p.Branches != nil {
+		m.Branches = p.Branches
+	}
 	if err := m.Validate(p.State); err != nil {
 		return "", err
 	}
@@ -119,7 +133,16 @@ func inheritedPullMetadata(body []any, p PullInput) (string, error) {
 
 // ValidatePullMetadataHistory includes invisible historical versions, not just the current queue.
 func ValidatePullMetadataHistory(ctx context.Context, q HistoryQuery) error {
-	rows, err := q.QueryContext(ctx, `SELECT state,CASE WHEN length(CAST(metadata_json AS BLOB))<=512 THEN metadata_json ELSE NULL END FROM review_pull_versions`)
+	return validatePullMetadataHistory(ctx, q, 4096)
+}
+
+// ValidateLegacyPullMetadataHistory retains the physical v7-v14 bound for signed images.
+func ValidateLegacyPullMetadataHistory(ctx context.Context, q HistoryQuery) error {
+	return validatePullMetadataHistory(ctx, q, 512)
+}
+
+func validatePullMetadataHistory(ctx context.Context, q HistoryQuery, max int) error {
+	rows, err := q.QueryContext(ctx, `SELECT state,CASE WHEN length(CAST(metadata_json AS BLOB))<=? THEN metadata_json ELSE NULL END FROM review_pull_versions`, max)
 	if err != nil {
 		return err
 	}
