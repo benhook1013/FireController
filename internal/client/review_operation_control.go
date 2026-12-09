@@ -6,15 +6,24 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"time"
 )
 
 // ReviewOperationWait retains the same request while no provider action is running.
 // A retry deadline is the earliest automatic recheck, not a promised start time.
 type ReviewOperationWait struct {
+	SourceRetry       *ReviewSourceRetry          `json:"source_retry,omitempty"`
 	CLIAllowance      *ReviewAllowanceObservation `json:"cli_allowance,omitempty"`
 	BaselineAttemptID string                      `json:"baseline_attempt_id,omitempty"`
 	RetryNotBefore    string                      `json:"retry_not_before,omitempty"`
 	Paused            bool                        `json:"paused"`
+}
+
+type ReviewSourceRetry struct {
+	AttemptID      string `json:"attempt_id"`
+	ObservedAt     string `json:"observed_at"`
+	RetryNotBefore string `json:"retry_not_before"`
+	Sequence       int    `json:"sequence"`
 }
 
 func validReviewOperationWait(w *ReviewOperationWait, channel, state, attempt string) bool {
@@ -23,6 +32,15 @@ func validReviewOperationWait(w *ReviewOperationWait, channel, state, attempt st
 	}
 	if state != "queued" || attempt != "" {
 		return false
+	}
+	if retry := w.SourceRetry; retry != nil {
+		observed, observedErr := time.Parse(time.RFC3339Nano, retry.ObservedAt)
+		due, dueErr := time.Parse(time.RFC3339Nano, retry.RetryNotBefore)
+		if !oneReviewOf(channel, "cli", "hosted") || !validReviewOpaqueID(retry.AttemptID, "review_attempt_") ||
+			!validAllowanceTime(retry.ObservedAt) || !validAllowanceTime(retry.RetryNotBefore) ||
+			observedErr != nil || dueErr != nil || !due.After(observed) || due.Sub(observed) > 24*time.Hour || retry.Sequence < 1 || retry.Sequence > 3 {
+			return false
+		}
 	}
 	if w.CLIAllowance != nil {
 		// These are the original exhausted baseline's facts, not new quota.

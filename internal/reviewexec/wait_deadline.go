@@ -135,7 +135,7 @@ func validateFirstCooldown(ctx context.Context, q EvidenceQuery, o Operation, ba
 		return err
 	}
 	defer rows.Close()
-	var cancelled []string
+	var cancelled, sourceRetries, sourceGates []string
 	var first string
 	var earliest time.Time
 	tied := false
@@ -154,6 +154,14 @@ func validateFirstCooldown(ctx context.Context, q EvidenceQuery, o Operation, ba
 			return waitUnavailable()
 		}
 		if o.Channel == "cli" && retainedReason.String == cliDraftWait {
+			continue
+		}
+		if retainedReason.String == sourceRetryReason {
+			sourceRetries = append(sourceRetries, id)
+			continue
+		}
+		if retainedReason.String == sourceGateReason {
+			sourceGates = append(sourceGates, id)
 			continue
 		}
 		if retainedReason.String != reason {
@@ -176,6 +184,28 @@ func validateFirstCooldown(ctx context.Context, q EvidenceQuery, o Operation, ba
 	for _, id := range cancelled {
 		if err := validateUnqueriedRetryHistory(ctx, q, o, id, baseline); err != nil {
 			return err
+		}
+	}
+	for _, id := range sourceRetries {
+		attempt, err := readAttempt(ctx, q, o.ProjectID, id)
+		if err != nil {
+			return err
+		}
+		if _, source, err := historicalSourceRetryOperation(ctx, q, o, attempt); err != nil {
+			return err
+		} else if !source {
+			return waitUnavailable()
+		}
+	}
+	for _, id := range sourceGates {
+		attempt, err := readAttempt(ctx, q, o.ProjectID, id)
+		if err != nil {
+			return err
+		}
+		if _, unused, err := historicalUnusedPreparationOperation(ctx, q, o, attempt); err != nil {
+			return err
+		} else if !unused {
+			return waitUnavailable()
 		}
 	}
 	if tied || first == "" || first != baseline {

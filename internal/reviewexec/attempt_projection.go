@@ -69,14 +69,20 @@ func publishJournalAttempt(ctx context.Context, tx *sql.Tx, attempt Attempt, met
 	}
 	if operation.AttemptID != attempt.ID {
 		// History may retain an unused preparation that detached before dispatch.
-		original, draft, err := historicalCLIDraftOperation(ctx, tx, operation, attempt)
+		original, unused, err := historicalCLICapacityBusyOperation(ctx, tx, operation, attempt)
+		if err == nil && !unused {
+			original, unused, err = historicalCLIDraftOperation(ctx, tx, operation, attempt)
+		}
+		if err == nil && !unused {
+			original, unused, err = historicalUnusedPreparationOperation(ctx, tx, operation, attempt)
+		}
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) || isWaitUnavailable(err) {
 				return reviews.Receipt{}, publicationConflict()
 			}
 			return reviews.Receipt{}, err
 		}
-		if !draft {
+		if !unused {
 			original, err = historicalCooldownOperation(ctx, tx, operation, attempt)
 			if err != nil {
 				// The helper returns this error only for a missing or mismatched

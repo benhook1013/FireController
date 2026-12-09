@@ -1135,6 +1135,35 @@ func TestGitHubPaginationAcceptsThreeAdjacentPagesOnOriginalCollection(t *testin
 	}
 }
 
+func TestGitHubTrustedReadGateDefersOrdinaryReadLanes(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method == http.MethodGet && r.URL.Path == "/user" {
+			_, _ = w.Write([]byte(`{"id":27,"login":"ordinary-worker","type":"User"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{}}`))
+	}))
+	defer server.Close()
+	g := testGitHub(server, "")
+	refusal := errors.New("retained read deadline")
+	g.readGate = func(context.Context) error { return refusal }
+	if _, err := g.CurrentActor(t.Context()); !errors.Is(err, refusal) {
+		t.Fatalf("ordinary read failed to preserve gate identity: %v", err)
+	}
+	if _, _, _, err := g.pullReviewPage(t.Context(), []byte("{}")); !errors.Is(err, refusal) || calls.Load() != 0 {
+		t.Fatalf("read-only query reached the transport before admission: %v, %d", err, calls.Load())
+	}
+	g.readGate = func(context.Context) error { return nil }
+	if a, err := g.CurrentActor(t.Context()); err != nil || a.Login != "ordinary-worker" {
+		t.Fatalf("ordinary actor lookup did not resume: %+v %v", a, err)
+	}
+	if _, _, code, err := g.pullReviewPage(t.Context(), []byte("{}")); err != nil || code != http.StatusOK || calls.Load() != 2 {
+		t.Fatalf("ordinary GraphQL read did not resume: %d %v %d", code, err, calls.Load())
+	}
+}
+
 func TestGitHubClosedPullKeepsOptionalCanonicalTimeSeparateFromIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

@@ -307,3 +307,24 @@ func TestSourceReadsDoNotCachePartialErrorsAndValidateBeforeReads(t *testing.T) 
 		t.Fatal("errors cached or successes needlessly reread", reader.repositoryCalls, reader.calls)
 	}
 }
+
+func TestPreparationSourceReportsVerifiedReplacementWithoutChangingDispatch(t *testing.T) {
+	for _, channel := range []string{"hosted", "cli"} {
+		t.Run(channel, func(t *testing.T) {
+			f := newCLIDriverFixture(t)
+			o := sourceOperation(f, 2, channel)
+			pull := f.reader.pulls[2]
+			pull.HeadSHA = strings.Repeat("8", 40)
+			f.reader.pulls[2] = pull
+			config := sourceConfiguration("independent", 2)
+			_, _, err := resolvePreparationSource(t.Context(), f.engine, newSourceReads(f.reader), 901, config, o)
+			var changed *reviewexec.IntentSourceChanged
+			if !errors.As(err, &changed) || changed.Source.HeadSHA != pull.HeadSHA || changed.Source.BaseSHA != pull.BaseSHA ||
+				changed.Source.PullNumber != 2 || changed.Source.RepositoryID != 901 || changed.Source.ParentSHA != pull.BaseSHA {
+				t.Fatal(changed, err)
+			}
+			_, _, err = resolveReviewSource(t.Context(), f.engine, newSourceReads(f.reader), 901, config, o)
+			sourceHoldReason(t, err, "target_changed")
+		})
+	}
+}

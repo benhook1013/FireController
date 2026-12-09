@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"path/filepath"
 	"slices"
 
@@ -16,8 +18,11 @@ import (
 // Operator configuration is composed once, before accepting requests. Ordinary
 // installations have no provider drivers or review-workspace directories.
 func buildReviewExecution(store *core.Store, dataDir string, catalog reviewruntime.Catalog, options ...reviewexec.EngineOption) (*reviewexec.Engine, map[string]reviewexec.Driver, error) {
+	groups := make(map[string]string, len(catalog.Capabilities))
 	capabilities := make([]reviewexec.Capability, 0, len(catalog.Capabilities))
 	for _, capability := range catalog.Capabilities {
+		digest := sha256.Sum256([]byte(capability.GitHubCredential()))
+		groups[capability.ID] = hex.EncodeToString(digest[:])
 		capabilities = append(capabilities, reviewexec.Capability{ID: capability.ID, Provider: "coderabbit", Account: capability.Account, Channels: capability.Channels, Fingerprint: capability.Fingerprint})
 	}
 	recoveryStore, err := reviewruntime.NewCLIExhaustionStore(filepath.Join(dataDir, "cli-exhaustion-captures"), dataDir)
@@ -27,7 +32,7 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 	options = append(options, reviewexec.WithCLIExhaustionRecovery(recoveryStore))
 	// Successor PID 1 is not proof about the predecessor's CLI processes.
 	// Retained runner evidence, not the replacement topology, can free capacity.
-	options = append(options, reviewexec.WithNativeProjection())
+	options = append(options, reviewexec.WithNativeProjection(), reviewexec.WithSourceReadGroups(groups))
 	engine, err := reviewexec.New(store, capabilities, options...)
 	if err != nil {
 		return nil, nil, err
@@ -47,7 +52,10 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 		if err != nil {
 			return nil, nil, err
 		}
-		provider, err := reviewprovider.NewGitHub(capability.GitHubCredential())
+		group := groups[capability.ID]
+		provider, err := reviewprovider.NewGitHubWithReadGate(capability.GitHubCredential(), func(ctx context.Context) error {
+			return engine.SourceReadGate(ctx, group)
+		})
 		if err != nil {
 			return nil, nil, err
 		}

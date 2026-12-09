@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
@@ -43,6 +44,11 @@ func ValidateRoundSnapshot(ctx context.Context, q EvidenceQuery) error {
 		}
 		if bad {
 			return roundUnavailable()
+		}
+	}
+	if version >= 6 {
+		if err := validateExternalRoundSettlementEvents(ctx, q); err != nil {
+			return err
 		}
 	}
 	project, channel := "", ""
@@ -85,6 +91,66 @@ func ValidateRoundSnapshot(ctx context.Context, q EvidenceQuery) error {
 		return err
 	}
 	return validateRoundAdoptions(ctx, q)
+}
+
+// External credit and its settlement audit event commit together. Validate
+// the exact member set from that event, never a reconstruction from today's
+// repository. Scan a credited project's event range once, not once per
+// credit. The grouped intermediate has at most one row per credited batch.
+const externalRoundSettlementEventProofSQL = `WITH matched AS MATERIALIZED (
+	SELECT c.batch_id, count(*) AS copies, min(
+		CASE WHEN e.revision=1 AND json_type(e.body,'$')='object'
+		AND (SELECT count(*) FROM json_each(e.body))=3
+		AND json_type(e.body,'$.pull_number')='integer' AND json_extract(e.body,'$.pull_number')=c.pull_number
+		AND json_type(e.body,'$.round_counted')='true'
+		AND json_type(e.body,'$.run_ids')='array'
+		AND json_array_length(e.body,'$.run_ids') BETWEEN 1 AND ?2
+		AND json_array_length(e.body,'$.run_ids')=(
+			SELECT count(*) FROM review_round_external_members m INDEXED BY review_round_external_members_batch
+			WHERE m.batch_id=c.batch_id AND m.project_id=c.project_id)
+		AND json_array_length(e.body,'$.run_ids')=(
+			SELECT count(DISTINCT j.value) FROM json_each(e.body,'$.run_ids') j
+			WHERE j.type='text' AND EXISTS(
+				SELECT 1 FROM review_round_external_members m
+				WHERE m.project_id=c.project_id AND m.run_id=j.value AND m.batch_id=c.batch_id))
+		THEN 1 ELSE 0 END) AS valid
+	FROM (
+		SELECT project_id,resource_id,revision,
+		 CASE WHEN typeof(payload_json)='text' AND octet_length(payload_json)<=?3
+		      THEN CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END
+		      ELSE '{}' END AS body
+		FROM events INDEXED BY events_project_sequence
+		WHERE project_id=?1 AND event_type='reviews.external_hosted_settled'
+	) e CROSS JOIN review_round_external_credits c ON c.batch_id=e.resource_id AND c.project_id=e.project_id
+	GROUP BY c.batch_id
+)
+SELECT EXISTS(
+	SELECT 1 FROM review_round_external_credits c LEFT JOIN matched m ON m.batch_id=c.batch_id
+	WHERE c.project_id=?1 AND (m.batch_id IS NULL OR m.copies<>1 OR m.valid<>1)
+)`
+
+func validateExternalRoundSettlementEvents(ctx context.Context, q EvidenceQuery) error {
+	var after string
+	for {
+		var project string
+		err := q.QueryRowContext(ctx, `SELECT project_id FROM review_round_external_credits
+			WHERE project_id>? ORDER BY project_id LIMIT 1`, after).Scan(&project)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var invalid bool
+		// The stored TEXT byte count can double in a UTF-16 image.
+		if err := q.QueryRowContext(ctx, externalRoundSettlementEventProofSQL, project, maxExternalRoundMembers, 2*core.MaxEventPayloadBytes).Scan(&invalid); err != nil {
+			return err
+		}
+		if invalid {
+			return roundUnavailable()
+		}
+		after = project
+	}
 }
 
 // Physical validation precedes keyset traversal: SQLite TEXT affinity alone

@@ -27,10 +27,10 @@ func TestExecutionConfigurationReadStoredFactsWithoutCapabilityOrMutation(t *tes
 	w := f.request("GET", "/api/v1/projects/"+attemptProject+"/reviews/execution/configuration", f.reader, "", "")
 	var result ExecutionConfiguration
 	var fields map[string]json.RawMessage
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || json.Unmarshal(w.Body.Bytes(), &fields) != nil || len(fields) != 7 {
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || json.Unmarshal(w.Body.Bytes(), &fields) != nil || len(fields) != 8 {
 		t.Fatal("stored configuration wire shape", w.Code, w.Body.String())
 	}
-	if result.ProjectID != attemptProject || result.Revision != 2 || result.CapabilityID != "test-capability" || result.Mode != "independent" || !reflect.DeepEqual(result.Queue, []int64{2, 4}) || !reflect.DeepEqual(result.Channels, []string{"cli", "hosted"}) || !result.Paused {
+	if result.ProjectID != attemptProject || result.Revision != 2 || result.CapabilityID != "test-capability" || result.Mode != "independent" || result.QueueSortMode != "auto" || !reflect.DeepEqual(result.Queue, []int64{2, 4}) || !reflect.DeepEqual(result.Channels, []string{"cli", "hosted"}) || !result.Paused {
 		t.Fatal("stored facts were replaced by runnable/default claims", result)
 	}
 	for _, forbidden := range []string{"expected_revision", "account", "fingerprint", "executable", "credential", "path"} {

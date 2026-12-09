@@ -99,7 +99,7 @@ func TestProjectOwnerSDKManagementAndSelectedWorker(t *testing.T) {
 		t.Fatal(current)
 	}
 	var configured client.ReviewRequestReceipt
-	decodeResult(t, call(t, session, "review_execution_configure", map[string]any{"expected_revision": 1, "capability_id": "sdk-capability", "mode": "independent", "queue": []int{2, 4}, "channels": []string{"cli", "hosted"}, "paused": false, "idempotency_key": "execution"}), &configured)
+	decodeResult(t, call(t, session, "review_execution_configure", map[string]any{"expected_revision": 1, "capability_id": "sdk-capability", "mode": "independent", "queue": []int{2, 4}, "channels": []string{"cli", "hosted"}, "paused": false, "queue_sort_mode": "manual", "idempotency_key": "execution"}), &configured)
 	if configured.Revision != 2 {
 		t.Fatal(configured)
 	}

@@ -75,12 +75,12 @@ func readCLIAllowanceRecord(ctx context.Context, q EvidenceQuery, o Operation, a
 		return record, allowanceUnavailable()
 	}
 	if o.AttemptID != a.ID {
-		var err error
-		var draft bool
-		var historical Operation
-		historical, draft, err = historicalCLIDraftOperation(ctx, q, o, a)
+		historical, unused, err := historicalCLICapacityBusyOperation(ctx, q, o, a)
+		if err == nil && !unused {
+			historical, unused, err = historicalCLIDraftOperation(ctx, q, o, a)
+		}
 		if err == nil {
-			if draft {
+			if unused {
 				o = historical
 			} else {
 				o, err = historicalCLIExhaustionOperation(ctx, q, o, a)

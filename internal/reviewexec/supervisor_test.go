@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -86,6 +87,46 @@ func TestSupervisorPendingSkipsBusyBeforeLimitAndWakesAfterRelease(t *testing.T)
 	if !releasedWork {
 		t.Fatal("released reservation's queued work remained hidden")
 	}
+}
+
+func TestSupervisorPendingCLIQuotaDeadlineLeavesUnknownCandidates(t *testing.T) {
+	f := supervisorFixture(t)
+	f.configure(t, otherAttemptProject, "other-account", 0, false)
+	busy := f.start(t, attemptProject, f.enqueue(t, attemptProject, "occupied-account", "cli", 2, 1))
+	cli := f.enqueue(t, attemptProject, "quota-unexamined-cli", "cli", 4, 1)
+	other := f.enqueue(t, otherAttemptProject, "quota-independent-cli", "cli", 2, 1)
+	hosted := f.enqueue(t, otherAttemptProject, "quota-independent-hosted", "hosted", 4, 1)
+
+	// An expired scan-wide quota budget is no evidence that any account
+	// is blocked. The write-side admission still refuses the busy account.
+	check := func(budget time.Duration, wantBusyCandidate bool) {
+		t.Helper()
+		items, err := f.e.scanPendingWithQuotaBudget(t.Context(), false, 256, 0, nil, budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := map[string]bool{}
+		for _, item := range items {
+			found[item.ID] = true
+		}
+		if found[cli.ID] != wantBusyCandidate || !found[other.ID] || !found[hosted.ID] {
+			t.Fatalf("busy candidate=%t (want %t), other CLI=%t, Hosted=%t", found[cli.ID], wantBusyCandidate, found[other.ID], found[hosted.ID])
+		}
+	}
+	check(0, true)
+	if _, err := f.e.StartAttempt(t.Context(), attemptProject, cli.ID); err == nil {
+		t.Fatal("unknown scan quota bypassed final admission")
+	} else {
+		attemptCode(t, err, "review_busy")
+	}
+	if state := supervisorOperationState(t, f, cli.ID); state != "queued" {
+		t.Fatalf("quota refusal changed CLI operation: %s", state)
+	}
+	check(time.Second, false)
+	if _, err := f.e.Advance(t.Context(), attemptProject, busy.ID, busy.Revision, "cancelled", "synthetic_release", ""); err != nil {
+		t.Fatal(err)
+	}
+	check(time.Second, true)
 }
 
 func TestSupervisorPendingUsesRetainedAccountAndStableTarget(t *testing.T) {
@@ -1529,5 +1570,265 @@ func TestSupervisorCLICooldownDatabaseFailureRemainsFatal(t *testing.T) {
 	attemptCode(t, err, "review_persistence_failed")
 	if supervisorOperationState(t, f, receipt.ID) != "preparing" || attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations`) != 1 || driver.calls.Load() != 0 {
 		t.Fatal("database failure became a hold or lost guarded preparation")
+	}
+}
+
+func TestSupervisorPendingKeepsFreeParallelSlotAndEndReleasesOnlyAccount(t *testing.T) {
+	f, attempts := parallelCLIFixture(t, 2)
+	if err := admitWithAllowance(t, f, attempts[0], attemptProject, 2, 3); err != nil {
+		t.Fatal(err)
+	}
+	queued := f.enqueue(t, attemptProject, "different-target", "cli", 4, 1)
+	check := func(want bool) {
+		t.Helper()
+		got, err := f.e.pending(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want && (len(got) != 1 || got[0].ID != queued.ID) || !want && len(got) != 0 {
+			t.Fatalf("pending selection: want eligible=%v for %s, got %v", want, queued.ID, got)
+		}
+	}
+	// Two live reservations fill the account even before the second process starts.
+	check(false)
+	if err := f.e.RecordCLIProcessExit(t.Context(), attemptProject, attempts[0].ID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	// An ended process leaves its exact target reserved, but does not consume a slot.
+	if attemptCount(t, f.store, `SELECT count(*) FROM review_execution_reservations WHERE attempt_id=? AND execution_ended_at<>''`, attempts[0].ID) != 1 {
+		t.Fatal("process exit did not retain the exact target reservation")
+	}
+	check(true)
+}
+
+func TestPendingPullPauseDoesNotStopIndependentCandidate(t *testing.T) {
+	f := supervisorFixture(t)
+	f.configure(t, otherAttemptProject, "other-account", 0, false)
+	blocked := f.enqueue(t, attemptProject, "pause-pending-pull", "hosted", 2, 1)
+	healthy := f.enqueue(t, otherAttemptProject, "unrelated-pending-pull", "hosted", 2, 1)
+	admissionSQL(t, f, `UPDATE review_operations SET created_at='2020-01-01T00:00:00Z' WHERE id=?`, blocked.ID)
+	zero, pause := int64(0), true
+	if _, err := f.e.ConfigurePullScheduling(t.Context(), f.scope(t, attemptProject, f.admin, true), "pause-candidate", 2, PullSchedulingRequest{ExpectedRevision: &zero, Paused: &pause, Reason: "Pause only this candidate"}); err != nil {
+		t.Fatal(err)
+	}
+	driver := &controlledDriver{prepare: func(_ context.Context, o Operation, _ Configuration, _ Attempt) (Preparation, error) {
+		if o.ID != healthy.ID {
+			t.Errorf("paused candidate reached preparation: %s", o.ID)
+		}
+		return Preparation{}, sourceHold("fixture_stop")
+	}}
+	drivers := map[string]Driver{"test-capability": driver, "other-account": driver}
+	// Pass the retained read-side batch explicitly to exercise a pause after selection.
+	op1, err := readOperation(t.Context(), f.store.DB(), attemptProject, blocked.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op2, err := readOperation(t.Context(), f.store.DB(), otherAttemptProject, healthy.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.processPendingBatch(t.Context(), drivers, func() {}, 0, []Operation{op1, op2}, pendingExhaustion{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readOperationBase(t.Context(), f.store.DB(), attemptProject, blocked.ID)
+	if err != nil || got.State != "queued" || got.Revision != blocked.Revision || got.AttemptID != "" {
+		t.Fatalf("pause consumed the original queued operation: %+v (%v)", got, err)
+	}
+	if driver.prepares.Load() != 1 || driver.calls.Load() != 0 {
+		t.Fatal("independent candidate did not reach its single local preparation")
+	}
+}
+
+func TestMalformedFrontFrameIsProjectLocalButFailedQueryIsNot(t *testing.T) {
+	f := selectionFixtureWithQueue(t, []int64{2, 4})
+	ctx := t.Context()
+	admissionSQL(t, f, `INSERT INTO review_front_frames(project_id,channel,repository_id,configuration_revision,checked_at,source_observed_at,complete,source_reason,prefix_json) VALUES(?, 'hosted', 1, 1, '2026-01-01T00:00:00Z', '', 0, 'source_unavailable', 'not-json')`, attemptProject)
+	_, _, err := readFrontFrame(ctx, f.store.DB(), attemptProject, "hosted")
+	attemptCode(t, err, "storage_unavailable")
+	if !automaticProjectRefused(err) {
+		t.Fatalf("malformed retained data would stop the project scan: %v", err)
+	}
+	admissionSQL(t, f, `ALTER TABLE review_front_frames RENAME TO review_front_frame_fixture_failure`)
+	_, _, err = readFrontFrame(ctx, f.store.DB(), attemptProject, "hosted")
+	if err == nil || automaticProjectRefused(err) {
+		t.Fatalf("shared SQL failure masked as a project-local refusal: %v", err)
+	}
+}
+
+func TestAutomaticWriterDoesNotOverwritePreflightCandidates(t *testing.T) {
+	f := selectionFixtureWithQueue(t, []int64{2, 4})
+	zero, enabled := int64(0), true
+	if _, err := f.e.ConfigureScheduling(t.Context(), selectionScope(t, f, attemptProject, f.writer, "write"), "enable-trace-isolation", SchedulingRequest{ExpectedRevision: &zero, AutomaticHosted: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	trace := &decisionTrace{}
+	ctx := context.WithValue(t.Context(), decisionTraceKey{}, trace)
+	readers := map[string]TargetReader{"test-capability": &refreshTestReader{}}
+	var plan *automaticProjectPlan
+	if err := f.e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		plan, err = f.e.planAutomaticProject(ctx, tx, attemptProject, "hosted", readers)
+		return err
+	}); err != nil || plan == nil || len(trace.candidates) != 2 {
+		t.Fatalf("initial automatic plan invalid: plan=%v trace=%+v err=%v", plan, trace, err)
+	}
+	initial := encoded(SelectionDecision{Candidates: trace.candidates, Reason: trace.reason})
+	revision := int64(1)
+	config := Configuration{ExpectedRevision: &revision, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{42}, Channels: []string{"cli", "hosted"}}
+	if _, err := f.e.Configure(ctx, f.scope(t, attemptProject, f.admin, true), "switch-automatic-plan-queue", config); err != nil {
+		t.Fatal(err)
+	}
+	worked, err := f.e.acceptAutomaticProject(ctx, attemptProject, "hosted", readers, plan)
+	if worked || err != nil {
+		t.Fatalf("writer accepted a changed basis: worked=%v err=%v", worked, err)
+	}
+	if got := encoded(SelectionDecision{Candidates: trace.candidates, Reason: trace.reason}); got != initial {
+		t.Fatalf("preflight evidence was mixed with the writer snapshot: before=%s after=%s", initial, got)
+	}
+}
+
+func TestPendingCLIQuotaBudgetsIsolateSlowAccounts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		scan := t.Context()
+		budget, cancel := context.WithTimeout(scan, pendingCLIQuotaBudget)
+		defer cancel()
+		wait := func(ctx context.Context) (bool, error) {
+			<-ctx.Done()
+			return true, ctx.Err()
+		}
+		start := time.Now()
+		if held, err := pendingCLIQuotaCheck(scan, budget, wait); held || err != nil || time.Since(start) != pendingCLIQuotaPerAccount {
+			t.Fatalf("slow account: held=%t elapsed=%s err=%v", held, time.Since(start), err)
+		}
+		if held, err := pendingCLIQuotaCheck(scan, budget, func(ctx context.Context) (bool, error) {
+			return true, ctx.Err() // A second account can prove a genuine hold.
+		}); !held || err != nil {
+			t.Fatalf("independent hold: held=%t err=%v", held, err)
+		}
+		for range 2 {
+			if held, err := pendingCLIQuotaCheck(scan, budget, wait); held || err != nil {
+				t.Fatalf("expired account: held=%t err=%v", held, err)
+			}
+		}
+		if elapsed := time.Since(start); elapsed != pendingCLIQuotaBudget {
+			t.Fatalf("quota scan budget widened to %s", elapsed)
+		}
+		if held, err := pendingCLIQuotaCheck(scan, budget, func(context.Context) (bool, error) {
+			t.Fatal("account read after scan-wide budget elapsed")
+			return true, nil
+		}); held || err != nil {
+			t.Fatalf("unexamined account: held=%t err=%v", held, err)
+		}
+	})
+}
+
+func TestAutomaticPlanningDoesNotWaitForExistingPlanner(t *testing.T) {
+	f := newAttemptFixture(t)
+	f.e.automaticMu.Lock()
+	defer f.e.automaticMu.Unlock()
+	worked, err := f.e.coordinateAutomaticHosted(t.Context(), nil)
+	if worked || err != nil {
+		t.Fatalf("second selection worker started planning: worked=%v err=%v", worked, err)
+	}
+}
+
+func TestAutomaticHostedLanePreservesAcceptedSelection(t *testing.T) {
+	for _, directFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("direct_first=%t", directFirst), func(t *testing.T) {
+			f := selectionFixtureWithQueue(t, []int64{2, 4})
+			zero, enabled := int64(0), true
+			scope := selectionScope(t, f, attemptProject, f.writer, "write")
+			if _, err := f.e.ConfigureScheduling(t.Context(), scope, "enable-hosted-lane-test", SchedulingRequest{ExpectedRevision: &zero, AutomaticHosted: &enabled}); err != nil {
+				t.Fatal(err)
+			}
+			readers := map[string]TargetReader{"test-capability": &refreshTestReader{}}
+			direct := Request{ExpectedConfigurationRevision: 1, PullNumber: 4, Channel: "hosted", HeadSHA: strings.Repeat("a", 40)}
+			if directFirst {
+				if _, err := f.e.Enqueue(t.Context(), scope, "manual-hosted-first", direct); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var plan *automaticProjectPlan
+			if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+				var err error
+				plan, err = f.e.planAutomaticProject(ctx, tx, attemptProject, "hosted", readers)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if directFirst {
+				if plan != nil {
+					t.Fatal("queued direct request did not occupy the Hosted lane")
+				}
+				return
+			}
+			if plan == nil {
+				t.Fatal("normal automatic planning produced no work")
+			}
+			worked, err := f.e.acceptAutomaticProject(t.Context(), attemptProject, "hosted", readers, plan)
+			if !worked || err != nil {
+				t.Fatalf("automatic selection not accepted: %v %v", worked, err)
+			}
+			_, err = f.e.Enqueue(t.Context(), scope, "manual-hosted-second", direct)
+			attemptCode(t, err, "review_selection_inflight")
+			if n := attemptCount(t, f.store, `SELECT count(*) FROM review_selections WHERE project_id=? AND channel='hosted' AND state='queued'`, attemptProject); n != 1 {
+				t.Fatalf("accepted selection changed, queued %d", n)
+			}
+		})
+	}
+}
+
+func TestAutomaticUnusedPreparationRoundTripsAsHistory(t *testing.T) {
+	for _, tc := range []struct{ channel, state, reason string }{
+		{"hosted", "cancelled", "supervisor_stopping"},
+		{"cli", "held", transientCLISourceHold},
+	} {
+		t.Run(tc.channel, func(t *testing.T) {
+			f := selectionFixtureWithQueue(t, []int64{2, 4})
+			zero, hosted, cli := int64(0), tc.channel == "hosted", tc.channel == "cli"
+			scope := selectionScope(t, f, attemptProject, f.writer, "write")
+			if _, err := f.e.ConfigureScheduling(t.Context(), scope, "enable-historical-retry", SchedulingRequest{ExpectedRevision: &zero, AutomaticHosted: &hosted, AutomaticCLI: &cli}); err != nil {
+				t.Fatal(err)
+			}
+			reader := &refreshTestReader{}
+			readers := map[string]TargetReader{"test-capability": reader}
+			var plan *automaticProjectPlan
+			if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+				var err error
+				plan, err = f.e.planAutomaticProject(ctx, tx, attemptProject, tc.channel, readers)
+				return err
+			}); err != nil || plan == nil {
+				t.Fatalf("automatic preparation not planned: %+v %v", plan, err)
+			}
+			if worked, err := f.e.acceptAutomaticProject(t.Context(), attemptProject, tc.channel, readers, plan); !worked || err != nil {
+				t.Fatalf("automatic intent not accepted: %v %v", worked, err)
+			}
+			selectionNext(t, f, reader)
+			var id string
+			if err := f.store.DB().QueryRowContext(t.Context(), `SELECT operation_id FROM review_selections WHERE project_id=? AND channel=? AND state='selected'`, attemptProject, tc.channel).Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			attempt := f.start(t, attemptProject, Receipt{ID: id})
+			if _, err := f.e.Advance(t.Context(), attemptProject, attempt.ID, attempt.Revision, tc.state, tc.reason, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+				op, err := readOperationBase(ctx, tx, attemptProject, id)
+				if err != nil {
+					return err
+				}
+				return f.e.requeueUnusedPreparation(ctx, tx, op)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := f.store.DB().BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if err = ValidateOperationWaitsSnapshot(t.Context(), tx); err != nil {
+				t.Fatalf("proven unused retry failed historical validation: %v", err)
+			}
+		})
 	}
 }

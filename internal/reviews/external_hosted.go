@@ -322,8 +322,8 @@ func FinalizeExternalHostedRun(ctx context.Context, tx *sql.Tx, scope core.Scope
 	if id == "" {
 		return validationError("External Hosted settlement requires an original capture identity.")
 	}
-	var pull int64
-	err := tx.QueryRowContext(ctx, `SELECT v.pull_number FROM review_workspace w
+	var pull, repository int64
+	err := tx.QueryRowContext(ctx, `SELECT v.pull_number,current.repository_id FROM review_workspace w
  JOIN review_snapshots current ON current.project_id=w.project_id AND current.snapshot_id=w.snapshot_id
  JOIN review_runs v ON v.project_id=w.project_id AND v.snapshot_id=w.snapshot_id
  JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=(
@@ -331,7 +331,7 @@ func FinalizeExternalHostedRun(ctx context.Context, tx *sql.Tx, scope core.Scope
  WHERE w.project_id=? AND v.id=? AND v.source=? AND v.source_run_id=?
  AND v.channel='hosted' AND v.complete=1 AND v.attributable=1 AND v.outcome='completed' AND v.finalized=0
  AND s.repository_id=current.repository_id AND `+externalHostedCaptureProof+` LIMIT 1`,
-		scope.ProjectID, id, externalHostedSource, input.SourceRunID).Scan(&pull)
+		scope.ProjectID, id, externalHostedSource, input.SourceRunID).Scan(&pull, &repository)
 	if errors.Is(err, sql.ErrNoRows) {
 		return notFound("The completed external Hosted run is unavailable for settlement on this PR.")
 	}
@@ -345,29 +345,39 @@ func FinalizeExternalHostedRun(ctx context.Context, tx *sql.Tx, scope core.Scope
 	if err != nil {
 		return err
 	}
-	_, err = ExternalHostedFinalizedRunAccepted(ctx, tx, scope.ProjectID, pull, id)
+	proof, err := ReadExternalHostedFinalizedRunProof(ctx, tx, scope.ProjectID, pull, id)
+	if err == nil && proof.RepositoryID != repository {
+		return historyInconsistent()
+	}
 	return err
 }
 
-// ExternalHostedFinalizedRunAccepted supplies maintenance proof for round
+type ExternalHostedFinalizedRunProof struct {
+	RepositoryID int64
+	Accepted     int64
+}
+
+// ReadExternalHostedFinalizedRunProof supplies maintenance proof for round
 // replay. A run's final version remains immutable even after membership ends.
 // Qualify the latest retained version, not the latest version that qualifies:
 // a contradictory successor must not be hidden by older valid proof.
-func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, project string, pull int64, id string) (int64, error) {
+func ReadExternalHostedFinalizedRunProof(ctx context.Context, q HistoryQuery, project string, pull int64, id string) (ExternalHostedFinalizedRunProof, error) {
 	var sourceID string
-	var accepted, found, revision, reportedFixed int64
-	err := q.QueryRowContext(ctx, `SELECT v.source_run_id,v.accepted,v.found,v.version_revision,v.fixed FROM review_run_versions v
+	var repository, accepted, found, revision, reportedFixed int64
+	err := q.QueryRowContext(ctx, `SELECT s.repository_id,v.source_run_id,v.accepted,v.found,v.version_revision,v.fixed FROM review_run_versions v
  JOIN review_snapshots s ON s.project_id=v.project_id AND s.revision=(
    SELECT min(initial.version_revision) FROM review_run_versions initial WHERE initial.project_id=v.project_id AND initial.id=v.id)
+ JOIN review_snapshots final ON final.project_id=v.project_id AND final.revision=v.version_revision
+  AND final.repository_id=s.repository_id
  WHERE v.project_id=? AND v.id=? AND v.pull_number=? AND v.source=? AND v.channel='hosted'
  AND v.version_revision=(SELECT max(latest.version_revision) FROM review_run_versions latest WHERE latest.project_id=v.project_id AND latest.id=v.id)
  AND v.complete=1 AND v.attributable=1 AND v.outcome='completed' AND v.finalized=1 AND v.routed=0
- AND `+externalHostedCaptureProof+``, project, id, pull, externalHostedSource).Scan(&sourceID, &accepted, &found, &revision, &reportedFixed)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && (ExternalHostedRunID(project, sourceID) != id || accepted < 0 || found < accepted || found > 100 || reportedFixed != accepted) {
-		return 0, historyInconsistent()
+ AND `+externalHostedCaptureProof+``, project, id, pull, externalHostedSource).Scan(&repository, &sourceID, &accepted, &found, &revision, &reportedFixed)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (repository < 1 || ExternalHostedRunID(project, sourceID) != id || accepted < 0 || found < accepted || found > 100 || reportedFixed != accepted) {
+		return ExternalHostedFinalizedRunProof{}, historyInconsistent()
 	}
 	if err != nil {
-		return 0, err
+		return ExternalHostedFinalizedRunProof{}, err
 	}
 	rows, err := q.QueryContext(ctx, `SELECT disposition,fix_sha,proof_note,resolved_at,route_json IS 'null',
  CASE WHEN length(CAST(operational_proof_json AS BLOB))<=16384 THEN operational_proof_json END,
@@ -375,7 +385,7 @@ func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, pro
  disposition='rejected' AND fix_sha='' AND proof_note='' AND resolved_at=''
  FROM review_finding_versions WHERE project_id=? AND run_id=? AND run_version_revision=? LIMIT ?`, project, id, revision, found+1)
 	if err != nil {
-		return 0, err
+		return ExternalHostedFinalizedRunProof{}, err
 	}
 	defer rows.Close()
 	var findings, fixed, rejected int64
@@ -384,16 +394,16 @@ func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, pro
 		var raw sql.NullString
 		var routeAbsent, commitFixed, isRejected bool
 		if err := rows.Scan(&disposition, &sha, &note, &at, &routeAbsent, &raw, &commitFixed, &isRejected); err != nil {
-			return 0, err
+			return ExternalHostedFinalizedRunProof{}, err
 		}
 		if !routeAbsent || !raw.Valid {
-			return 0, historyInconsistent()
+			return ExternalHostedFinalizedRunProof{}, historyInconsistent()
 		}
 		findings++
 		if raw.String != "null" {
 			proof, err := decodeOperationalProof(raw.String, disposition, sha, note, at)
 			if err != nil || proof == nil {
-				return 0, historyInconsistent()
+				return ExternalHostedFinalizedRunProof{}, historyInconsistent()
 			}
 			fixed++
 		} else if commitFixed && strings.TrimSpace(note) != "" && nativeAdjudicationTime(at) {
@@ -403,12 +413,19 @@ func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, pro
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return ExternalHostedFinalizedRunProof{}, err
 	}
 	if findings != found || fixed != accepted || rejected != found-accepted {
-		return 0, historyInconsistent()
+		return ExternalHostedFinalizedRunProof{}, historyInconsistent()
 	}
-	return accepted, nil
+	return ExternalHostedFinalizedRunProof{RepositoryID: repository, Accepted: accepted}, nil
+}
+
+// ExternalHostedFinalizedRunAccepted returns the count only after validating
+// the original and final repository, even for callers not counting a batch.
+func ExternalHostedFinalizedRunAccepted(ctx context.Context, q HistoryQuery, project string, pull int64, id string) (int64, error) {
+	proof, err := ReadExternalHostedFinalizedRunProof(ctx, q, project, pull, id)
+	return proof.Accepted, err
 }
 
 func HostedRequestTimeSchemaSQL() []string {

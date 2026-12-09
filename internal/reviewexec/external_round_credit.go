@@ -230,16 +230,17 @@ func externalRoundMembers(ctx context.Context, q EvidenceQuery, project, batchID
 }
 
 func validateExternalRoundAccepted(ctx context.Context, q EvidenceQuery, project string, pull int64, ids []string, accepted int64) error {
-	var sum int64
+	var repository, sum int64
 	for _, id := range ids {
-		count, err := reviews.ExternalHostedFinalizedRunAccepted(ctx, q, project, pull, id)
+		proof, err := reviews.ReadExternalHostedFinalizedRunProof(ctx, q, project, pull, id)
 		if err != nil {
 			return err
 		}
-		if count < 0 || count > 100-sum {
+		if repository != 0 && repository != proof.RepositoryID || proof.Accepted < 0 || proof.Accepted > 100-sum {
 			return roundUnavailable()
 		}
-		sum += count
+		repository = proof.RepositoryID
+		sum += proof.Accepted
 	}
 	if sum != accepted {
 		return roundUnavailable()

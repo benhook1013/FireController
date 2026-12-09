@@ -90,6 +90,13 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 			return err
 		}
 		now := e.sampleExecutionTime()
+		intentDue, dueErr := intentWaitElapsed(ctx, tx, o, now)
+		if dueErr != nil || !intentDue {
+			return dueErr
+		}
+		if o.Wait != nil && o.Wait.SourceRetry != nil && now.Before(mustWaitTime(o.Wait.SourceRetry.RetryNotBefore)) {
+			return nil
+		}
 		// A retained quota timer is scheduling state, not permission to create
 		// another provider attempt before its recorded retry floor.
 		if o.Wait != nil && (o.Wait.Paused || o.Wait.RetryNotBefore != "" && now.Before(mustWaitTime(o.Wait.RetryNotBefore))) {
@@ -113,6 +120,10 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 		if !compatible {
 			return holdOperation(ctx, tx, o, "configuration_changed", at)
 		}
+		sourceDue, sourceErr := e.sourceCandidateDue(ctx, tx, o, c)
+		if sourceErr != nil || !sourceDue {
+			return sourceErr
+		}
 		capability, ok := e.capabilities[c.CapabilityID]
 		if !ok || e.validateConfiguration(c) != nil {
 			return holdOperation(ctx, tx, o, "capability_unavailable", at)
@@ -135,6 +146,23 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 		}
 		if !allowed {
 			return holdOperation(ctx, tx, o, "authorization_changed", at)
+		}
+		if err := requirePullScheduling(ctx, tx, project, o.PullNumber); err != nil {
+			return err
+		}
+		if err := e.requireAutomaticOperation(ctx, tx, o); err != nil {
+			var refusal *core.Error
+			if errors.As(err, &refusal) && refusal.Code == "automation_authorization_changed" {
+				return holdOperation(ctx, tx, o, refusal.Code, at)
+			}
+			return err
+		}
+		if err := requireExternalHostedSettled(ctx, tx, project, o.PullNumber, o.Channel); err != nil {
+			var refusal *core.Error
+			if errors.As(err, &refusal) && refusal.Code == "external_hosted_pending" {
+				return holdOperation(ctx, tx, o, refusal.Code, at)
+			}
+			return err
 		}
 		_, reason, err := boundPolicy(ctx, tx, o)
 		if err != nil {
@@ -168,8 +196,17 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 			}
 		}
 		var busy int
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_reservations WHERE provider=? AND action_class=? AND ((account=? AND ((action_class='cli' AND execution_ended_at='') OR (action_class='hosted' AND repository_id=?))) OR (repository_id=? AND pull_number=?))`, capability.Provider, o.Channel, capability.Account, repositoryID, repositoryID, o.PullNumber).Scan(&busy); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_reservations WHERE provider=? AND action_class=? AND ((account=? AND action_class='hosted' AND repository_id=?) OR (repository_id=? AND pull_number=?))`, capability.Provider, o.Channel, capability.Account, repositoryID, repositoryID, o.PullNumber).Scan(&busy); err != nil {
 			return err
+		}
+		if busy == 0 && o.Channel == "cli" {
+			free, err := e.cliAccountFree(ctx, tx, capability.Provider, capability.Account)
+			if err != nil {
+				return err
+			}
+			if free <= 0 {
+				busy = 1
+			}
 		}
 		if busy != 0 {
 			return core.Fail("review_busy", "A review reservation is already occupied; no external action was started.", 409)
@@ -246,6 +283,23 @@ func (e *Engine) Admit(ctx context.Context, project, id string, expectedRevision
 		var repositoryID int64
 		if err = tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, project).Scan(&repositoryID); err != nil {
 			return err
+		}
+		if err := requireExternalHostedSettled(ctx, tx, project, o.PullNumber, o.Channel); err != nil {
+			return err
+		}
+		if err := requirePullScheduling(ctx, tx, project, o.PullNumber); err != nil {
+			return err
+		}
+		if err := e.requireAutomaticOperation(ctx, tx, o); err != nil {
+			return err
+		}
+		if err := e.requireHostedContinuationAnchor(ctx, tx, o, anchor); err != nil {
+			return err
+		}
+		if o.Channel == "cli" {
+			if err := e.requireCLIAdmissionCapacity(ctx, tx, o, a); err != nil {
+				return err
+			}
 		}
 		if repositoryID != anchor.RepositoryID {
 			return conflict()
@@ -351,15 +405,16 @@ func (e *Engine) Advance(ctx context.Context, project, id string, expectedRevisi
 func (e *Engine) advanceWithSourceRefusal(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string, facts *SourceRefusal) (Attempt, error) {
 	return e.advanceGuarded(ctx, project, id, expectedRevision, state, reason, externalID, facts, nil)
 }
-
-// advanceGuarded verifies additional settlement authority inside the same
-// transaction, before any attempt, operation, or reservation change.
 func (e *Engine) advanceGuarded(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string, facts *SourceRefusal, guard func(context.Context, *sql.Tx, Attempt, Operation) error) (Attempt, error) {
-	if !identifier.MatchString(reason) || externalID != "" && !identifier.MatchString(externalID) {
+	return e.advanceGuardedWithWrite(ctx, project, id, expectedRevision, state, reason, externalID, facts, guard, e.store.BackgroundWrite)
+}
+
+func (e *Engine) advanceGuardedWithWrite(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string, facts *SourceRefusal, guard func(context.Context, *sql.Tx, Attempt, Operation) error, write func(context.Context, func(context.Context, *sql.Tx) error) error) (Attempt, error) {
+	if !identifier.MatchString(reason) || externalID != "" && !identifier.MatchString(externalID) || reason == sourceGateReason && (guard == nil || state != "held" || externalID != "") {
 		return Attempt{}, invalid()
 	}
 	var result Attempt
-	err := e.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := write(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		a, err := readAttempt(ctx, tx, project, id)
 		if err != nil {
 			return err
@@ -406,7 +461,8 @@ func (e *Engine) advanceGuarded(ctx context.Context, project, id string, expecte
 			return err
 		}
 		operationState, operationAttempt := state, o.AttemptID
-		if o.Channel == "cli" && reason == cliDraftWait && state == "held" && o.State == "preparing" && o.AttemptID == a.ID && a.Anchor == nil && a.Intent == "" && a.ExternalID == "" {
+		retainQueued := o.Channel == "cli" && (reason == cliDraftWait || reason == CLICapacityBusyReason) || reason == "pull_scheduling_paused" || reason == "automation_authorization_changed" || reason == sourceGateReason
+		if retainQueued && state == "held" && o.State == "preparing" && o.AttemptID == a.ID && a.Anchor == nil && a.Intent == "" && a.ExternalID == "" {
 			operationState, operationAttempt = "queued", ""
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE review_operations SET state=?,revision=revision+1,reason=?,attempt_id=?,updated_at=? WHERE id=?`, operationState, reason, operationAttempt, at, a.OperationID); err != nil {

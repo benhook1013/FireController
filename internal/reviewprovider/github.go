@@ -39,6 +39,7 @@ type GitHub struct {
 	token      string
 	baseURL    string
 	httpClient *http.Client
+	readGate   func(context.Context) error
 	cacheMu    sync.Mutex
 	cache      map[string]conditionalEntry
 	cacheBytes int
@@ -64,6 +65,23 @@ func NewGitHub(token string) (*GitHub, error) {
 		},
 	}
 	return &GitHub{token: token, baseURL: githubAPIURL, httpClient: client}, nil
+}
+
+// NewGitHubWithReadGate adds a trusted credential-scoped admission check
+// before every provider read, including pagination and conditional requests.
+func NewGitHubWithReadGate(token string, gate func(context.Context) error) (*GitHub, error) {
+	g, err := NewGitHub(token)
+	if err == nil {
+		g.readGate = gate
+	}
+	return g, err
+}
+
+func (g *GitHub) admitRead(ctx context.Context) error {
+	if g.readGate != nil {
+		return g.readGate(ctx)
+	}
+	return nil
 }
 
 func validToken(token string) bool {
@@ -409,6 +427,11 @@ func (g *GitHub) getPages(ctx context.Context, path string, dst any) error {
 func (g *GitHub) requestBytes(ctx context.Context, method, path string, query url.Values, body []byte) ([]byte, http.Header, int, error) {
 	if ctx == nil || ctx.Err() != nil {
 		return nil, nil, 0, providerTransportError(ctx, nil, false)
+	}
+	if method == http.MethodGet {
+		if err := g.admitRead(ctx); err != nil {
+			return nil, nil, 0, err
+		}
 	}
 	requestURL := strings.TrimRight(g.baseURL, "/") + path + "?" + query.Encode()
 	request, err := http.NewRequestWithContext(ctx, method, requestURL, bytes.NewReader(body))
