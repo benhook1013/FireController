@@ -551,7 +551,10 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 	if wait != nil || timeout > requestTimeout {
 		ownedClient := *c.http
 		ownedClient.Timeout = timeout
-		if wait != nil && timeout > requestTimeout {
+		// The shared transport stops waiting for headers after requestTimeout.
+		// An Actions diagnostic answers only after its provider reads (a big
+		// job log takes several seconds), so it needs its own header deadline.
+		if wait != nil && timeout > requestTimeout || timeout == ActionsDiagnosticBudget {
 			var cache *waitTransportCache
 			if !mutation {
 				cache = c.waitTransports
