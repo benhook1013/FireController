@@ -2,7 +2,7 @@ import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Api, ApiError } from './api';
 import { startMetadataAttempt } from './metadata-recovery';
-import { refreshMetadataView, refreshProjectMetadata, workerOrderKey } from './project-metadata';
+import { refreshMetadataView, refreshProjectMetadata, verifiedWorkerFirstPage, workerOrderKey } from './project-metadata';
 import type { EventWatchCallbacks } from './events';
 import type { LiveStatus, Page, PresentationSnapshot, ProjectMetadataPage, Worker } from './types';
 
@@ -14,6 +14,26 @@ async function flush() { for (let i = 0; i < 100; i++) await Promise.resolve(); 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('project metadata recovery owner', () => {
+  it('retries a cursorless page only against a freshly verified matching order', async () => {
+    const captured = { ...initial.presentation, worker_order: ['worker_one', 'worker_two'] };
+    const replacement = { ...fresh, presentation: { ...fresh.presentation, worker_order: captured.worker_order } };
+    const result: Page<Worker> = { items: [], has_more: false };
+    const conflict = new ApiError('project_presentation_revision_conflict', 'Order moved', 409);
+    const signal = new AbortController().signal;
+    const workers = vi.fn<Api['workers']>().mockRejectedValueOnce(conflict).mockResolvedValueOnce(result);
+    const presentation = vi.fn<Api['presentation']>().mockResolvedValue(replacement);
+    await expect(verifiedWorkerFirstPage({ workers, presentation }, 1, captured, signal)).resolves.toBe(result);
+    expect(workers.mock.calls).toEqual([
+      [{ limit: 1, presentationRevision: 0 }, signal],
+      [{ limit: 1, presentationRevision: 1 }, signal],
+    ]);
+    workers.mockReset().mockRejectedValueOnce(conflict);
+    presentation.mockResolvedValue({ ...replacement, presentation: { ...replacement.presentation, worker_order: ['worker_two', 'worker_one'] } });
+    await expect(verifiedWorkerFirstPage({ workers, presentation }, 1, captured, signal)).rejects.toBe(conflict);
+    expect(workers).toHaveBeenCalledTimes(1);
+  });
+
+
   it('recovers a closed transport only on explicit retry, from a fresh snapshot after refreshing stored queries', async () => {
     vi.stubGlobal('location', { origin: 'https://service.example' });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } });

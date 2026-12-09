@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -317,10 +318,10 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(r.URL.RawQuery) > 16<<10 {
-		core.WriteError(w, core.Fail("validation_failed", "Use only one limit, one cursor and one include_retired query parameter.", 400))
+		core.WriteError(w, core.Fail("validation_failed", "Worker list query is too large.", 400))
 		return
 	}
-	query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "include_retired")
+	query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "include_retired", "presentation_revision")
 	if err != nil {
 		core.WriteError(w, err)
 		return
@@ -340,6 +341,16 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 		legacyFilter += ":include_retired"
 	}
 	cursorIn := query.Get("cursor")
+	expectedRevision, bindPresentation := int64(0), query.Has("presentation_revision")
+	if bindPresentation {
+		raw := query.Get("presentation_revision")
+		revision, parseErr := strconv.ParseInt(raw, 10, 64)
+		if cursorIn != "" || parseErr != nil || revision < 0 || strconv.FormatInt(revision, 10) != raw {
+			core.WriteError(w, core.Fail("validation_failed", "Use a valid presentation revision only for the first worker page.", http.StatusBadRequest))
+			return
+		}
+		expectedRevision = revision
+	}
 	// Validate the cursor signature, scope and filter family before reading
 	// appearance. The configured order still binds the exact display filter.
 	displayFilterBytes := len(presentation.WorkerOrderCursorKind(legacyFilter, "[]")) - len(legacyFilter)
@@ -372,10 +383,14 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 		var order string
 		if !legacy {
 			var readErr error
-			order, readErr = presentation.WorkerOrderJSON(ctx, tx, scope.ProjectID)
+			var revision int64
+			order, revision, readErr = presentation.WorkerOrderSnapshot(ctx, tx, scope.ProjectID)
+			if bindPresentation && readErr == nil && revision != expectedRevision {
+				return core.Fail("project_presentation_revision_conflict", "The worker page presentation changed. Refresh presentation and retry.", http.StatusConflict)
+			}
 			if readErr != nil {
 				var failure *core.Error
-				if query.Get("cursor") != "" || !errors.As(readErr, &failure) || failure.Code != "storage_unavailable" {
+				if bindPresentation || cursorIn != "" || !errors.As(readErr, &failure) || failure.Code != "storage_unavailable" {
 					return readErr
 				}
 				// Appearance corruption must not hide the workers. Start a

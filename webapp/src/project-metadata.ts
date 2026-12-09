@@ -2,7 +2,7 @@ import { isCancelledError } from '@tanstack/react-query';
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import type { Page, Presentation, ProjectMetadataPage, Worker } from './types';
 import { refreshEventQueries } from './queries';
-import { ApiError } from './api';
+import { ApiError, type Api } from './api';
 
 export function isCurrentProjectView(project: string, pathname: string, lifetime: AbortController, current: AbortController | undefined): boolean {
   const path = `/projects/${encodeURIComponent(project)}`;
@@ -13,6 +13,23 @@ export function isCurrentProjectView(project: string, pathname: string, lifetime
 // pre-event reads, refetches active queries and leaves unopened bodies alone.
 export function workerOrderKey(presentation: Presentation | undefined): string {
   return JSON.stringify(presentation?.worker_order ?? []);
+}
+
+function isWorkerPresentationConflict(error: unknown): error is ApiError {
+  return error instanceof ApiError && error.status === 409 && error.code === 'project_presentation_revision_conflict';
+}
+
+export async function verifiedWorkerFirstPage(api: Pick<Api, 'workers' | 'presentation'>, limit: number, presentation: Presentation, signal: AbortSignal): Promise<Page<Worker>> {
+  try {
+    return await api.workers({ limit, presentationRevision: presentation.revision }, signal);
+  } catch (error) {
+    if (!isWorkerPresentationConflict(error) || signal.aborted) throw error;
+    const current = (await api.presentation(signal)).presentation;
+    // One retry can recover unrelated appearance edits and an ABA restore,
+    // but a different order must never be returned into this cache key.
+    if (workerOrderKey(current) !== workerOrderKey(presentation)) throw error;
+    return api.workers({ limit, presentationRevision: current.revision }, signal);
+  }
 }
 
 type WorkerPageRefresh = { orderKey: string; firstPage(signal: AbortSignal): Promise<Page<Worker>> };
@@ -135,12 +152,20 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
       throw new WorkerOrderRefreshMismatch(error);
     }
   }
-  if (replaceWorkers && workers && !signal.aborted) {
-    await client.fetchQuery({
-      queryKey: [...workerPrefix, workers.orderKey, ''],
-      queryFn: ({ signal: querySignal }) => workers.firstPage(AbortSignal.any([signal, querySignal])),
-      staleTime: 0,
-      retry: false,
-    });
+  const firstWorkerKey = workers && [...workerPrefix, workers.orderKey, ''];
+  const retryFirst = firstWorkerKey && items.some(({ event_type }) => event_type === 'project.presentation_changed') &&
+    isWorkerPresentationConflict(client.getQueryState(firstWorkerKey)?.error);
+  if ((replaceWorkers || retryFirst) && workers && firstWorkerKey && !signal.aborted) {
+    try {
+      await client.fetchQuery({
+        queryKey: firstWorkerKey,
+        queryFn: ({ signal: querySignal }) => workers.firstPage(AbortSignal.any([signal, querySignal])),
+        staleTime: 0,
+        retry: false,
+      });
+    } catch (error) {
+      if (isWorkerPresentationConflict(error)) throw new WorkerOrderRefreshMismatch(error);
+      throw error;
+    }
   }
 }

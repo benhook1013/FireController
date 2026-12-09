@@ -35,7 +35,7 @@ export function startMetadataAttempt(source: MetadataSource, initial: Presentati
         if (!(error instanceof WorkerOrderRefreshMismatch) || !current()) throw error;
         const { presentation: replacement } = await source.presentation(signal);
         if (!current()) return visible;
-        if (workerOrderKey(replacement) === workerOrderKey(visible)) throw error.failure;
+        if (workerOrderKey(replacement) === workerOrderKey(visible) && error.failure.code !== 'project_presentation_revision_conflict') throw error.failure;
         // Do not consume the fresh snapshot's watermark. Only advance the
         // original batch once its queries succeed under the replacement order.
         await owner.refresh(page, signal, replacement);

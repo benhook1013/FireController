@@ -65,11 +65,15 @@ func (s *Store) MessageEventCursor(ctx context.Context, tx *sql.Tx, scope Scope,
 
 const assignmentExpiryProbeLimit = 64
 
-const assignmentExpiryAgeSQL = `SELECT sequence>? AND sequence<=? AS in_gap
+const assignmentExpiryAgeBaseSQL = `SELECT sequence>? AND sequence<=? AS in_gap
 	FROM events INDEXED BY ` + eventAssignmentExpiryIndexName + `
 	WHERE project_id=? AND json_extract(payload_json,'$.recipient_worker_id')=?
-		AND julianday(created_at)<julianday(?) AND event_type IN (` + assignmentEventKinds + `)
-	ORDER BY julianday(created_at),sequence`
+		AND julianday(created_at)<julianday(?) AND event_type IN (` + assignmentEventKinds + `)`
+
+const assignmentExpiryAgeOrderSQL = ` ORDER BY julianday(created_at),sequence`
+const assignmentExpiryAgeSQL = assignmentExpiryAgeBaseSQL + assignmentExpiryAgeOrderSQL
+const assignmentExpiryAgeDeltaSQL = assignmentExpiryAgeBaseSQL +
+	` AND julianday(created_at)>=julianday(?)` + assignmentExpiryAgeOrderSQL
 
 const assignmentExpiryProbeSQL = `SELECT coalesce(max(in_gap),0),count(*) FROM (` +
 	assignmentExpiryAgeSQL + ` LIMIT ?)`
@@ -82,16 +86,26 @@ const assignmentExpirySequenceSQL = `SELECT (julianday(created_at)<julianday(?))
 	ORDER BY sequence`
 
 func messageReplayAssignmentExpired(ctx context.Context, tx *sql.Tx, scope Scope, after, through int64, cutoff string) (bool, error) {
+	return messageReplayAssignmentExpiredSince(ctx, tx, scope, after, through, cutoff, "")
+}
+
+func messageReplayAssignmentExpiredSince(ctx context.Context, tx *sql.Tx, scope Scope, after, through int64, cutoff, provedCutoff string) (bool, error) {
 	if after >= through {
 		return false, nil
 	}
 	// Start with a capped age seek. Fresh histories often have no expired rows;
 	// a small candidate set proves expiry without rescanning the replay gap on
 	// each page. The sequence bounds are applied outside the limited age scan.
+	ageQuery, probeQuery := assignmentExpiryAgeSQL, assignmentExpiryProbeSQL
+	ageArgs := []any{after, through, scope.ProjectID, scope.WorkerID, cutoff}
+	if provedCutoff != "" {
+		ageQuery = assignmentExpiryAgeDeltaSQL
+		probeQuery = `SELECT coalesce(max(in_gap),0),count(*) FROM (` + assignmentExpiryAgeDeltaSQL + ` LIMIT ?)`
+		ageArgs = append(ageArgs, provedCutoff)
+	}
 	var expired bool
 	var candidates int
-	if err := tx.QueryRowContext(ctx, assignmentExpiryProbeSQL,
-		after, through, scope.ProjectID, scope.WorkerID, cutoff, assignmentExpiryProbeLimit).
+	if err := tx.QueryRowContext(ctx, probeQuery, append(ageArgs, assignmentExpiryProbeLimit)...).
 		Scan(&expired, &candidates); err != nil {
 		return false, err
 	}
@@ -100,20 +114,20 @@ func messageReplayAssignmentExpired(ctx context.Context, tx *sql.Tx, scope Scope
 	}
 	// A saturated age probe is inconclusive. Race the complete index
 	// traversals locally and in fixed steps, under the same read snapshot.
-	return assignmentExpiryFallback(ctx, tx, scope, after, through, cutoff)
+	return assignmentExpiryFallback(ctx, tx, scope, after, through, cutoff, ageQuery, ageArgs)
 }
 
 // Each index enumerates one complete side of the range intersection. A hit
 // on either is conclusive, as is either side's exhaustion. Alternating fixed
 // steps avoids walking a long fresh suffix or a long already-processed aged
 // prefix when the other side is small. Readers are stepped synchronously.
-func assignmentExpiryFallback(ctx context.Context, tx *sql.Tx, scope Scope, after, through int64, cutoff string) (expired bool, resultErr error) {
+func assignmentExpiryFallback(ctx context.Context, tx *sql.Tx, scope Scope, after, through int64, cutoff, ageQuery string, ageArgs []any) (expired bool, resultErr error) {
 	closeRows := func(rows *sql.Rows) {
 		if err := rows.Close(); err != nil && resultErr == nil {
 			expired, resultErr = false, err
 		}
 	}
-	age, err := tx.QueryContext(ctx, assignmentExpiryAgeSQL, after, through, scope.ProjectID, scope.WorkerID, cutoff)
+	age, err := tx.QueryContext(ctx, ageQuery, ageArgs...)
 	if err != nil {
 		return false, err
 	}
@@ -263,7 +277,7 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			// The inbox snapshot already covers this gap. Probe only
 			// addressed assignment attention here, not the covered inbox.
 			var err error
-			expired, err = messageReplayAssignmentExpired(ctx, tx, scope, position.assignment, position.inbox, cutoff)
+			expired, err = s.readAssignmentGapExpiry(ctx, tx, scope, position.assignment, position.inbox, cutoff)
 			if err != nil {
 				return err
 			}

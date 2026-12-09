@@ -53,6 +53,7 @@ type Store struct {
 	principalWaiters map[string]int
 	workerContact    workerContactState
 	readerPool       readerPoolReport
+	assignmentProofs assignmentExpiryProofCache
 
 	schemaMigrationTimeout time.Duration
 }

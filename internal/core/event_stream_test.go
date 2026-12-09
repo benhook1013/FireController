@@ -739,6 +739,47 @@ func TestAssignmentReplayExpiryGuidesScopedRecovery(t *testing.T) {
 	requireExpiry(recovered, true, "Assignment replay expired; obtain a new scoped snapshot without assignment_after, then reconcile current worker jobs.")
 }
 
+func TestSplitAssignmentFreshnessProofRechecksNewlyAgedRows(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	ctx := t.Context()
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "first-normal-assignment", false)
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "next-normal-assignment", false)
+	if err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		cursor, err = s.MessageEventCursor(ctx, tx, scope, cursor)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	position, err := s.messageReplayPosition(scope, cursor, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano)
+	page, err := s.readMessageEventsAtCutoff(ctx, scope, position, 1, true, func() string { return before })
+	if err != nil || len(page.Items) != 1 || page.Items[0].ResourceID != "first-normal-assignment" || !page.HasMore {
+		t.Fatalf("ordinary first assignment page: %#v %v", page, err)
+	}
+	next, err := s.messageReplayPosition(scope, page.Cursor, true)
+	if err != nil || next.assignment <= position.assignment || next.inbox != position.inbox {
+		t.Fatalf("expected a narrower continuation: %#v %v", next, err)
+	}
+	key := assignmentExpiryProofKey{project: scope.ProjectID, worker: scope.WorkerID, through: next.inbox}
+	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != before {
+		t.Fatalf("expected the existing scoped interval proof: %#v, found=%t", proof, ok)
+	}
+	after := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	followup, err := s.readMessageEventsAtCutoff(ctx, scope, next, 1, true, func() string { return after })
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Status != 409 || failure.Code != "resync_required" ||
+		len(followup.Items) != 0 || followup.Cursor != "" {
+		t.Fatalf("newly aged normal assignment escaped recovery: %#v %v", followup, err)
+	}
+	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != before {
+		t.Fatalf("an expired page must not extend the freshness proof: %#v, found=%t", proof, ok)
+	}
+}
+
 func TestSplitAssignmentReplayPagesCoveredInboxOnce(t *testing.T) {
 	s, scope, cursor := streamFixture(t)
 	ctx := t.Context()

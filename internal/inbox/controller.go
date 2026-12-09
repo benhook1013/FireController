@@ -54,7 +54,8 @@ var controllerNoticeSendEvidenceSQL = `SELECT count(*),COALESCE(min(CASE
   AND json_extract(payload_json,'$.recipient_worker_id') IS ?
   AND json_extract(payload_json,'$.conversation_id') IS ?
  ELSE 0 END ELSE 0 END),0),
- max(CASE WHEN typeof(actor_id)='text' AND octet_length(actor_id)<=256 THEN actor_id END)
+ max(CASE WHEN typeof(actor_id)='text' AND octet_length(actor_id)<=256 THEN actor_id END),
+ max(CASE WHEN typeof(payload_json)='text' AND octet_length(payload_json)<=` + strconv.Itoa(core.MaxEventPayloadBytes) + `*octet_length('a') THEN payload_json END)
  FROM (SELECT actor_id,revision,payload_json FROM events
        WHERE project_id=? AND resource_id=? AND event_type='message.sent' LIMIT 2)`
 
@@ -108,12 +109,12 @@ func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope,
 		// Before reporting success, verify the one committed send for this notice.
 		var total int
 		var valid bool
-		var sendActor sql.NullString
+		var sendActor, sendPayload sql.NullString
 		if err := tx.QueryRowContext(ctx, controllerNoticeSendEvidenceSQL,
-			storedRecipient, conversation, scope.ProjectID, id).Scan(&total, &valid, &sendActor); err != nil {
+			storedRecipient, conversation, scope.ProjectID, id).Scan(&total, &valid, &sendActor, &sendPayload); err != nil {
 			return "", err
 		}
-		if total != 1 || !valid || !sendActor.Valid || !validReplayActor(sendActor.String) {
+		if total != 1 || !valid || !sendActor.Valid || !validReplayActor(sendActor.String) || !sendPayload.Valid || !validMessageSendEvidence(sendPayload.String) {
 			return "", core.Fail("storage_unavailable", "Stored Controller notification delivery is unavailable.", http.StatusInternalServerError)
 		}
 		return id, nil

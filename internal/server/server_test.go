@@ -387,6 +387,23 @@ func TestProjectAndWorkerListsShareExactPaginationContract(t *testing.T) {
 	}
 }
 
+func TestWorkerFirstPageBindsOrdinaryPresentationRevision(t *testing.T) {
+	f := setup(t)
+	project := f.project(t, "owner/one")
+	id := f.worker(t, project, "Alpha")
+	f.worker(t, project, "Beta")
+	path := "/api/v1/projects/" + project + "/workers?limit=1"
+	first := require(t, request(f.handler, "GET", path+"&presentation_revision=0", f.admin, "", "", ""), 200)
+	if first["items"].([]any)[0].(map[string]any)["id"] != id || first["cursor"] == nil {
+		t.Fatal(first)
+	}
+	require(t, request(f.handler, "GET", path+"&cursor="+first["cursor"].(string), f.admin, "", "", ""), 200)
+	refused := require(t, request(f.handler, "GET", path+"&presentation_revision=1", f.admin, "", "", ""), 409)
+	if refused["error"].(map[string]any)["code"] != "project_presentation_revision_conflict" {
+		t.Fatal(refused)
+	}
+}
+
 func TestWorkerListRetainsStableLegacyPagesWhenAppearanceIsUnavailable(t *testing.T) {
 	f := setup(t)
 	project := f.project(t, "owner/one")

@@ -14,6 +14,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
 const (
@@ -301,8 +302,8 @@ var workerCreationEvidenceSQL = `CASE
  AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='` + WorkerCreationCutoverKey + `'
   AND CAST(CAST(value AS INTEGER) AS TEXT)=value AND m.sequence<=CAST(value AS INTEGER))
  THEN NULL
- WHEN wc.sent_sequence>0 THEN CASE WHEN EXISTS(
-  SELECT 1 FROM events e WHERE e.sequence=wc.sent_sequence
+ WHEN wc.sent_sequence>0 THEN (
+  SELECT e.payload_json FROM events e WHERE e.sequence=wc.sent_sequence
    AND e.project_id=m.project_id AND e.resource_id=m.id AND e.event_type='message.sent'
    AND typeof(e.revision)='integer' AND e.revision=1
    AND CASE WHEN typeof(e.payload_json)='text' AND octet_length(e.payload_json)<=` + strconv.Itoa(core.MaxEventPayloadBytes) + `*octet_length('a') THEN
@@ -313,8 +314,18 @@ var workerCreationEvidenceSQL = `CASE
      AND json_type(e.payload_json,'$.conversation_id')='text' AND json_extract(e.payload_json,'$.conversation_id')=m.conversation_id
     END
    END
- ) THEN 1 END
- ELSE 0 END`
+ )
+ ELSE '' END`
+
+// SQLite verifies the indexed row binding and limits the encoded bytes.
+// Before using a proof, Go must agree that the bounded JSON is unambiguous.
+func validMessageSendEvidence(payload string) bool {
+	return len(payload) > 0 && len(payload) <= core.MaxEventPayloadBytes && strictjson.Validate([]byte(payload)) == nil
+}
+
+func validWorkerSendEvidence(payload sql.NullString) bool {
+	return payload.Valid && (payload.String == "" || validMessageSendEvidence(payload.String))
+}
 
 // A Controller notice is the only message and the root of its conversation.
 const controllerRootValidSQL = `CASE WHEN m.origin_kind='controller' THEN m.reply_to_message_id IS NULL AND EXISTS (
@@ -389,7 +400,7 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 		var item inboxItem
 		var body string
 		var projection int
-		var nativeSend sql.NullBool
+		var nativeSend sql.NullString
 		var controllerRootValid bool
 		var revision sql.NullInt64
 		fields := []any{&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &body, &item.CreatedAt, &item.Seen, &item.Acknowledged, &item.OriginKind, &revision, &nativeSend, &controllerRootValid}
@@ -404,7 +415,7 @@ func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope,
 		if direction == outgoingMessages {
 			valid = item.SenderWorkerID == workerID && validStoredRecipientID(item.RecipientWorkerID) && validStoredInbox(item, body, item.RecipientWorkerID)
 		}
-		valid = valid && controllerRootValid && nativeSend.Valid && revision.Valid && validReceiptRevision(item.OriginKind, nativeSend.Bool, item.Seen, item.Acknowledged, revision.Int64)
+		valid = valid && controllerRootValid && validWorkerSendEvidence(nativeSend) && revision.Valid && validReceiptRevision(item.OriginKind, nativeSend.String != "", item.Seen, item.Acknowledged, revision.Int64)
 		if projected {
 			expected := 1
 			if item.Acknowledged {
@@ -582,7 +593,7 @@ func (h *handler) transition(w http.ResponseWriter, r *http.Request, ack bool) {
 			}
 		}
 		var conversationID, recipient, origin string
-		var nativeSend sql.NullBool
+		var nativeSend sql.NullString
 		var validRoot bool
 		if err := tx.QueryRowContext(ctx, "SELECT m.conversation_id,m.recipient_worker_id,m.origin_kind,"+workerCreationEvidenceSQL+","+controllerRootValidSQL+" FROM inbox_messages m LEFT JOIN inbox_worker_creation wc ON wc.message_sequence=m.sequence WHERE m.project_id=? AND m.id=?", scope.ProjectID, id).Scan(&conversationID, &recipient, &origin, &nativeSend, &validRoot); err != nil {
 			return nil, missing(err)
@@ -602,7 +613,7 @@ func (h *handler) transition(w http.ResponseWriter, r *http.Request, ack bool) {
 			return nil, err
 		}
 		revision := storedRevision.Int64
-		if !nativeSend.Valid || !storedRevision.Valid || !validReceiptRevision(origin, nativeSend.Bool, seen, acknowledged, revision) {
+		if !validWorkerSendEvidence(nativeSend) || !storedRevision.Valid || !validReceiptRevision(origin, nativeSend.String != "", seen, acknowledged, revision) {
 			return nil, core.Fail("storage_unavailable", "Stored message receipt is unavailable.", 500)
 		}
 
@@ -777,7 +788,8 @@ func (h *handler) readDelivery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var value messageDelivery
-	var nativeSend, validRoot sql.NullBool
+	var nativeSend sql.NullString
+	var validRoot sql.NullBool
 	var seen, acknowledged sql.NullBool
 	var revision sql.NullInt64
 	err = h.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
@@ -792,7 +804,7 @@ func (h *handler) readDelivery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	value.OriginKind = wireOrigin(value.OriginKind)
-	if !seen.Valid || !acknowledged.Valid || !revision.Valid || !nativeSend.Valid || !validRoot.Valid || !validRoot.Bool || !validReceiptRevision(value.OriginKind, nativeSend.Bool, seen.Bool, acknowledged.Bool, revision.Int64) || !cleanID(value.ID) || !utf8.ValidString(value.ID) || !validMessageOrigin(value.OriginKind, value.SenderWorkerID) || !validStoredRecipientID(value.RecipientWorkerID) {
+	if !seen.Valid || !acknowledged.Valid || !revision.Valid || !validWorkerSendEvidence(nativeSend) || !validRoot.Valid || !validRoot.Bool || !validReceiptRevision(value.OriginKind, nativeSend.String != "", seen.Bool, acknowledged.Bool, revision.Int64) || !cleanID(value.ID) || !utf8.ValidString(value.ID) || !validMessageOrigin(value.OriginKind, value.SenderWorkerID) || !validStoredRecipientID(value.RecipientWorkerID) {
 		core.WriteError(w, core.Fail("storage_unavailable", "Stored message delivery is unavailable.", http.StatusInternalServerError))
 		return
 	}

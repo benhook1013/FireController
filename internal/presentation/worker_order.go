@@ -16,23 +16,30 @@ import (
 // WorkerOrderJSON reads the optional presentation module inside the caller's
 // snapshot. Core-only installations retain the same alphabetical default.
 func WorkerOrderJSON(ctx context.Context, tx *sql.Tx, project string) (string, error) {
+	order, _, err := WorkerOrderSnapshot(ctx, tx, project)
+	return order, err
+}
+
+// WorkerOrderSnapshot also returns the presentation revision from the same
+// read transaction, so cursorless browser pages can bind their cache input.
+func WorkerOrderSnapshot(ctx context.Context, tx *sql.Tx, project string) (string, int64, error) {
 	var installed int
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_presentations')`).Scan(&installed); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if installed == 0 {
-		return "[]", nil
+		return "[]", 0, nil
 	}
 	state, err := readCurrent(ctx, tx, project)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	ids := state.WorkerOrder
 	if ids == nil {
 		ids = []string{}
 	}
 	raw, err := json.Marshal(ids)
-	return string(raw), err
+	return string(raw), state.Revision, err
 }
 
 func validateWorkerOrder(ctx context.Context, tx *sql.Tx, project string, ids []string) error {

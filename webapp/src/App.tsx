@@ -14,7 +14,7 @@ import { refreshEventQueries } from './queries';
 import { clearBrowserSession, loadBrowserSession, saveBrowserSession, terminalBrowserSession, type BrowserSessionBinding } from './browser-session';
 import { applyPresentationRoot } from './presentation';
 import { PresentationContext, usePresentation, useProjectHeading } from './presentation-context';
-import { isCurrentProjectView, refreshMetadataView, workerOrderKey } from './project-metadata';
+import { isCurrentProjectView, refreshMetadataView, verifiedWorkerFirstPage, workerOrderKey } from './project-metadata';
 import { startMetadataAttempt } from './metadata-recovery';
 import type { Presentation } from './types';
 import flameEmber from './flame-ember.svg?no-inline';
@@ -183,7 +183,7 @@ function PrivateApp() {
             signal: live.controller.signal,
             workers: {
               orderKey: workerOrderKey(presentation),
-              firstPage: querySignal => live.api.workers({ limit: pageSize }, signalFor(live, querySignal)),
+              firstPage: querySignal => verifiedWorkerFirstPage(live.api, pageSize, presentation, signalFor(live, querySignal)),
             },
           };
         }, page, signal),
@@ -317,7 +317,11 @@ function WorkerListPage({ compact, orderKey }: { compact: boolean; orderKey: str
   const label = useProjectHeading('workers');
   const { session, key, home, selectWorker } = useWorkspace();
   const paging = usePaging();
-  const query = useQuery({ queryKey: [...key, 'workers', orderKey, paging.cursor], queryFn: ({ signal }) => session.api.workers({ limit: pageSize, ...(paging.cursor ? { cursor: paging.cursor } : {}) }, signalFor(session, signal)), staleTime: Infinity, refetchOnMount: 'always' });
+  const query = useQuery({ queryKey: [...key, 'workers', orderKey, paging.cursor], queryFn: ({ signal }) => paging.cursor
+    ? session.api.workers({ limit: pageSize, cursor: paging.cursor }, signalFor(session, signal))
+    : presentation
+      ? verifiedWorkerFirstPage(session.api, pageSize, presentation, signalFor(session, signal))
+      : session.api.workers({ limit: pageSize, presentationRevision: 0 }, signalFor(session, signal)), staleTime: Infinity, refetchOnMount: 'always' });
   return <section className={compact ? 'worker-panel' : 'panel'}><div className="section-heading"><div><p className="eyebrow">People & agents</p><h2>{compact ? label : presentation?.headings.workers ?? 'Project workers'}</h2></div>{compact && <span className="small-label">Select inbox</span>}</div><ReadState error={query.error} loading={query.isPending} empty={!query.data?.items.length}><ul className="worker-list">{query.data?.items.map(worker => <li key={worker.id}><button type="button" aria-label={`Open ${worker.name} inbox`} aria-pressed={session.worker?.id === worker.id} onClick={() => selectWorker(worker)}><span className="worker-avatar" aria-hidden="true">{worker.name.slice(0, 2).toUpperCase()}</span><span><strong>{worker.name}</strong><small>{worker.id}</small></span><span className="worker-arrow" aria-hidden="true">↗</span></button><Link className="worker-detail-link" to={`${home}/workers/${encodeURIComponent(worker.id)}`} aria-label={`Read ${worker.name} details`}>Worker details</Link></li>)}</ul></ReadState><Pager paging={paging} page={query.data} label="workers" busy={query.isFetching} /></section>;
 }
 function Workers() { const label = useProjectHeading('workers'); return <><div className="page-heading"><p className="eyebrow">Connected project</p><h2>{label}</h2><p>Select a worker to read their inbox and follow new messages.</p></div><WorkerList /></>; }

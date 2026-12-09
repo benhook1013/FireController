@@ -606,8 +606,13 @@ export class Api {
     } finally { budget.close(); }
   }
 
-  async workers(options: PageOptions = {}, signal?: AbortSignal): Promise<Page<Worker>> {
-    const value = await this.finiteGet(withQuery(this.projectRoute('workers'), pageOptions(options)), signal);
+  async workers(options: PageOptions & { presentationRevision?: number } = {}, signal?: AbortSignal): Promise<Page<Worker>> {
+    const query = pageOptions(options);
+    if (options.presentationRevision !== undefined) {
+      if (!Number.isSafeInteger(options.presentationRevision) || options.presentationRevision < 0 || options.cursor !== undefined) throw new ApiError('invalid_request', 'Choose a valid presentation revision for the first worker page.');
+      query.set('presentation_revision', String(options.presentationRevision));
+    }
+    const value = await this.finiteGet(withQuery(this.projectRoute('workers'), query), signal);
     if (!validPage(value, defaultLimit(options)) || !value.items.every((item) => validWorker(item, this.projectId))) throw new ApiError('invalid_response', 'The service returned an invalid worker page.');
     return value as Page<Worker>;
   }
