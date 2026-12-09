@@ -6,11 +6,11 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"reflect"
 	"strconv"
 	"time"
 
-	"fmt"
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/publicsite"
@@ -457,7 +457,7 @@ func ReadFollowing(ctx context.Context, q HistoryQuery, project, worker string, 
 	return v, err
 }
 
-// AutoFollow records actual explicit participation. An existing explicit mute
+// AutoFollow records actual explicit participation and refreshes its time. An existing explicit mute
 // wins permanently until that worker deliberately follows again.
 func AutoFollow(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64) error {
 	if scope.WorkerID == "" {
@@ -469,7 +469,7 @@ func AutoFollow(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64)
 	_, err := tx.ExecContext(ctx, `INSERT INTO review_pr_followers(project_id,pull_number,worker_id,mode,revision,updated_at)
  SELECT ?,?,w.id,'auto',1,? FROM workers w WHERE w.project_id=? AND w.id=?
  AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)
- ON CONFLICT(project_id,pull_number,worker_id) DO NOTHING`, scope.ProjectID, number, time.Now().UTC().Format(time.RFC3339Nano), scope.ProjectID, scope.WorkerID)
+ ON CONFLICT(project_id,pull_number,worker_id) DO UPDATE SET updated_at=excluded.updated_at WHERE mode<>'muted'`, scope.ProjectID, number, time.Now().UTC().Format(time.RFC3339Nano), scope.ProjectID, scope.WorkerID)
 	return err
 }
 
@@ -521,7 +521,12 @@ func ValidateNotificationPreferences(ctx context.Context, q HistoryQuery) error 
 func publishProviderTerminalNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, repositoryID, number int64, state, title string, at time.Time, repository string) error {
 	key := fmt.Sprintf("pr-provider-terminal:%s:%d:%d:%s:%s", scope.ProjectID, repositoryID, number, state, at.Format(time.RFC3339Nano))
 	body := fmt.Sprintf("PR #%d was %s: %s\nhttps://github.com/%s/pull/%d", number, state, title, repository, number)
-	return publishFollowerNotice(ctx, tx, scope, number, key, body, inbox.PublishControllerMessageOnce)
+	worker, err := followerNoticeRecipient(ctx, tx, scope.ProjectID, number, true)
+	if err != nil || worker == "" {
+		return err
+	}
+	_, err = inbox.PublishControllerMessageOnce(ctx, tx, scope, key, worker, body)
+	return err
 }
 
 func publishTerminalNotices(ctx context.Context, tx *sql.Tx, scope core.Scope, snapshot string, number int64, state, title string) error {
@@ -532,54 +537,106 @@ func publishTerminalNotices(ctx context.Context, tx *sql.Tx, scope core.Scope, s
 	}
 	body := fmt.Sprintf("PR #%d was %s: %s\nhttps://github.com/%s/pull/%d", number, state, title, repository, number)
 	key := fmt.Sprintf("pr-terminal:%s:%d:%s", snapshot, number, state)
-	return PublishFollowerNotice(ctx, tx, scope, number, key, body)
+	return publishFollowerNotice(ctx, tx, scope, number, key, body, true)
 }
 
-// PublishFollowerNotice delivers trusted transactional PR notices to actual
-// participants. Explicit mutes and retirement apply to every notice producer;
-// the scope's acting worker never becomes an inferred recipient.
+// PublishFollowerNotice notifies the one owner of a nonterminal review event.
+// Unowned review work can reach the project contact; merge and close never do.
 func PublishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, key, body string) error {
-	return publishFollowerNotice(ctx, tx, scope, number, key, body, inbox.PublishControllerMessage)
+	return publishFollowerNotice(ctx, tx, scope, number, key, body, false)
 }
 
-func publishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, key, body string,
-	publish func(context.Context, *sql.Tx, core.Scope, string, string, string) (string, error),
-) error {
+func publishFollowerNotice(ctx context.Context, tx *sql.Tx, scope core.Scope, number int64, key, body string, terminal bool) error {
 	if number < 1 || number > 2147483647 {
 		return validationError("Select a positive 32-bit PR number.")
 	}
-	project := scope.ProjectID
-	// Keyset pages keep recipient buffers bounded without truncating delivery.
-	after := ""
-	for {
-		rows, err := tx.QueryContext(ctx, `SELECT f.worker_id FROM review_pr_followers f WHERE f.project_id=? AND f.pull_number=? AND f.mode IN ('auto','follow') AND f.worker_id>?
- AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=f.project_id AND r.worker_id=f.worker_id) ORDER BY f.worker_id LIMIT 64`, project, number, after)
-		if err != nil {
-			return err
-		}
-		workers := []string{}
-		for rows.Next() {
-			var worker string
-			if err = rows.Scan(&worker); err != nil {
-				break
-			}
-			workers = append(workers, worker)
-		}
-		if err == nil {
-			err = rows.Err()
-		}
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		for _, worker := range workers {
-			if _, err := publish(ctx, tx, scope, key, worker, body); err != nil {
-				return err
-			}
-			after = worker
-		}
-		if len(workers) < 64 {
-			return nil
+	_, err := inbox.PublishControllerMessageForEvent(ctx, tx, scope, key, body, func() (string, error) {
+		return followerNoticeRecipient(ctx, tx, scope.ProjectID, number, terminal)
+	})
+	return err
+}
+
+func followerNoticeRecipient(ctx context.Context, tx *sql.Tx, project string, number int64, terminal bool) (string, error) {
+	roles, err := noticeRolesInstalled(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	if roles {
+		if worker, err := noticeRoleHolder(ctx, tx, project, "review-queue-owner"); err != nil || worker != "" {
+			return worker, err
 		}
 	}
+	worker, err := latestNoticeFollower(ctx, tx, project, number)
+	if err != nil || worker != "" || terminal || !roles {
+		return worker, err
+	}
+	worker, err = noticeRoleHolder(ctx, tx, project, "contact")
+	if err != nil || worker == "" {
+		return worker, err
+	}
+	preference, err := ReadFollowing(ctx, tx, project, worker, number)
+	if err != nil || preference.Mode == "muted" {
+		return "", err
+	}
+	return worker, nil
+}
+
+// The release stack predates installing project_roles. Recognize the exact
+// canonical v1 ledger when present; never treat a partial or unknown ledger as
+// vacant. Its owning slice can replace this bridge with the native accessor.
+const noticeRoleTableV1 = `CREATE TABLE project_roles (project_id TEXT NOT NULL REFERENCES projects(id),role TEXT NOT NULL CHECK(length(role) BETWEEN 1 AND 63),worker_id TEXT,revision INTEGER NOT NULL CHECK(revision>=1),actor_id TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(project_id,role),FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id))`
+const noticeRoleHistoryV1 = `CREATE TABLE project_role_history (sequence INTEGER PRIMARY KEY AUTOINCREMENT,project_id TEXT NOT NULL REFERENCES projects(id),role TEXT NOT NULL,revision INTEGER NOT NULL CHECK(revision>=1),worker_id TEXT,actor_id TEXT NOT NULL,actor_worker_id TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(project_id,role,revision),FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id))`
+
+func noticeRolesInstalled(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var stamp, roles, history sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT
+ (SELECT CASE WHEN typeof(value)='text' THEN value ELSE '' END FROM metadata WHERE key='schema:project_roles'),
+ (SELECT CASE WHEN type='table' THEN sql ELSE '' END FROM main.sqlite_schema WHERE name='project_roles'),
+ (SELECT CASE WHEN type='table' THEN sql ELSE '' END FROM main.sqlite_schema WHERE name='project_role_history')`).Scan(&stamp, &roles, &history)
+	if err != nil {
+		return false, err
+	}
+	if !stamp.Valid && !roles.Valid && !history.Valid {
+		return false, nil
+	}
+	if stamp.String != "1" || roles.String != noticeRoleTableV1 || history.String != noticeRoleHistoryV1 {
+		return false, core.Fail("schema_invalid", "The project-role ledger is not a recognized v1 layout.", 500)
+	}
+	return true, nil
+}
+
+func noticeRoleHolder(ctx context.Context, tx *sql.Tx, project, role string) (string, error) {
+	var worker string
+	err := tx.QueryRowContext(ctx, `SELECT r.worker_id FROM main.project_roles r
+ JOIN main.workers w ON w.project_id=r.project_id AND w.id=r.worker_id
+ WHERE r.project_id=? AND r.role=?
+ AND NOT EXISTS(SELECT 1 FROM main.worker_retirements x WHERE x.project_id=r.project_id AND x.worker_id=r.worker_id)`, project, role).Scan(&worker)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return worker, err
+}
+
+func latestNoticeFollower(ctx context.Context, tx *sql.Tx, project string, number int64) (string, error) {
+	// SQLite date functions round away sub-millisecond ownership ordering.
+	rows, err := tx.QueryContext(ctx, `SELECT f.worker_id,f.updated_at FROM review_pr_followers f
+ WHERE f.project_id=? AND f.pull_number=? AND f.mode IN ('auto','follow')
+ AND NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=f.project_id AND r.worker_id=f.worker_id)`, project, number)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var worker string
+	var latest time.Time
+	for rows.Next() {
+		var id, stamp string
+		if err := rows.Scan(&id, &stamp); err != nil {
+			return "", err
+		}
+		at, _ := time.Parse(time.RFC3339Nano, stamp) // An invalid legacy time ranks oldest.
+		if worker == "" || at.After(latest) || at.Equal(latest) && id < worker {
+			worker, latest = id, at
+		}
+	}
+	return worker, rows.Err()
 }

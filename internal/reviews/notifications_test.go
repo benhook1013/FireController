@@ -64,80 +64,107 @@ func noticeCount(t *testing.T, f *apiFixture) int {
 	return n
 }
 
-func TestFollowerNoticesShareScopedPagedDeliveryAndImmutableReplay(t *testing.T) {
+func TestFollowerNoticeSelectsOneLiveOwnerAndReplaysImmutably(t *testing.T) {
 	f := noticeFixture(t, "open")
-	// Exceed one recipient page, without including muted, retired or merely
-	// acting workers. The same worker identity in another project stays isolated.
-	for index := range 70 {
-		worker := fmt.Sprintf("paged-%02d", index)
-		if _, err := f.store.DB().Exec(`INSERT INTO workers VALUES(?,?,?)`, f.project, worker, worker); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-			return AutoFollow(ctx, tx, core.Scope{ProjectID: f.project, WorkerID: worker}, 1)
-		}); err != nil {
+	txScope := core.Scope{ProjectID: f.project, PrincipalID: "original-actor", WorkerID: "uninvolved"}
+	update := func(query string, args ...any) {
+		t.Helper()
+		if _, err := f.store.DB().Exec(query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	const explicitFollower = "explicit-local-follower"
-	if _, err := f.store.DB().Exec(`INSERT INTO workers VALUES(?,?,?); INSERT INTO review_pr_followers VALUES(?,1,?,'follow',1,'2026-01-01T00:00:00Z')`, f.project, explicitFollower, explicitFollower, f.project, explicitFollower); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.store.DB().Exec(`INSERT INTO projects VALUES('other-notice-project','Other',702,'owner/other'); INSERT INTO workers VALUES('other-notice-project','participant','Other participant'); INSERT INTO review_pr_followers VALUES('other-notice-project',1,'participant','follow',1,'2026-01-01T00:00:00Z')`); err != nil {
-		t.Fatal(err)
-	}
-	scope := core.Scope{ProjectID: f.project, PrincipalID: "original-actor", WorkerID: "uninvolved"}
-	publishNotice := func(ctx context.Context, tx *sql.Tx, body string) error {
-		return PublishFollowerNotice(ctx, tx, scope, 1, "immutable-ready-evidence", body)
-	}
+	update(`UPDATE review_pr_followers SET updated_at='2026-01-01T00:00:00.000000001Z' WHERE project_id=? AND worker_id='participant'`, f.project)
+	update(`INSERT INTO review_pr_followers VALUES(?,1,'uninvolved','follow',7,'2026-01-01T00:00:00.000000002Z')`, f.project)
 	publish := func(body string) error {
 		return f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-			return publishNotice(ctx, tx, body)
+			return PublishFollowerNotice(ctx, tx, txScope, 1, "immutable-ready-evidence", body)
 		})
 	}
-	if err := publish("Review results ready. Immutable evidence."); err != nil || noticeCount(t, f) != 72 {
-		t.Fatal("paged participant delivery incomplete", noticeCount(t, f), err)
+	const body = "Review results ready."
+	if err := publish(body); err != nil || noticeCount(t, f) != 1 {
+		t.Fatal("expected exactly one new review notice", err)
 	}
-	var explicitNotices int
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM inbox_messages WHERE project_id=? AND recipient_worker_id=?`, f.project, explicitFollower).Scan(&explicitNotices); err != nil || explicitNotices != 1 {
-		t.Fatal("explicit local follower did not receive its notice", explicitNotices, err)
+	var worker string
+	if err := f.store.DB().QueryRow(`SELECT recipient_worker_id FROM inbox_messages`).Scan(&worker); err != nil || worker != "uninvolved" {
+		t.Fatal("lost sub-millisecond ownership ordering", worker, err)
 	}
 	before := historyMigrationDatabaseDigest(t, f)
-	if err := publish("Review results ready. Immutable evidence."); err != nil || historyMigrationDatabaseDigest(t, f) != before {
-		t.Fatal("exact notice replay changed state", err)
+	if err := publish(body); err != nil || historyMigrationDatabaseDigest(t, f) != before {
+		t.Fatal("exact replay changed state", err)
 	}
-	// This follower sorts ahead of every original recipient. A changed-body
-	// replay stages its new message before reaching the first existing one.
-	const newRecipient = "aaa-new-follower"
-	if _, err := f.store.DB().Exec(`INSERT INTO workers VALUES(?,?,?)`, f.project, newRecipient, newRecipient); err != nil {
-		t.Fatal(err)
+	var conflict *core.Error
+	if err := publish("Changed content."); !errors.As(err, &conflict) || conflict.Code != "idempotency_conflict" || historyMigrationDatabaseDigest(t, f) != before {
+		t.Fatal("changed-body replay did not fail unchanged", err)
 	}
 	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		return AutoFollow(ctx, tx, core.Scope{ProjectID: f.project, WorkerID: newRecipient}, 1)
+		return AutoFollow(ctx, tx, core.Scope{ProjectID: f.project, WorkerID: "participant"}, 1)
 	}); err != nil {
 		t.Fatal(err)
 	}
-	before = historyMigrationDatabaseDigest(t, f)
-	const conflictingBody = "Changed content for the same evidence."
-	var staged int
-	var stagedErr error
-	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		err := publishNotice(ctx, tx, conflictingBody)
-		stagedErr = tx.QueryRowContext(ctx, `SELECT count(*) FROM inbox_messages WHERE project_id=? AND recipient_worker_id=? AND body=?`, f.project, newRecipient, conflictingBody).Scan(&staged)
-		return err
-	})
-	var failure *core.Error
-	if !errors.As(err, &failure) || failure.Code != "idempotency_conflict" || stagedErr != nil || staged != 1 {
-		t.Fatal("expected one message staged before the changed-body conflict", staged, stagedErr, err)
+	assertNoticeRecipient(t, f, false, "participant")
+	afterFollow := historyMigrationDatabaseDigest(t, f)
+	if err := publish(body); err != nil || noticeCount(t, f) != 1 || historyMigrationDatabaseDigest(t, f) != afterFollow {
+		t.Fatal("same event after owner change did not preserve the original delivery", err)
 	}
-	if noticeCount(t, f) != 72 || historyMigrationDatabaseDigest(t, f) != before {
-		t.Fatal("changed-body deduplication conflict caused partial delivery")
-	}
-	var excluded int
-	if err := f.store.DB().QueryRow(`SELECT count(*) FROM inbox_messages WHERE project_id<>? OR recipient_worker_id IN ('muted','retired','uninvolved')`, f.project).Scan(&excluded); err != nil || excluded != 0 {
-		t.Fatal("notification crossed recipient or project boundary", excluded, err)
+	if err := publish("Changed content."); !errors.As(err, &conflict) || conflict.Code != "idempotency_conflict" || historyMigrationDatabaseDigest(t, f) != afterFollow {
+		t.Fatal("changed-body replay after owner change did not fail unchanged", err)
 	}
 }
+
+func assertNoticeRecipient(t *testing.T, f *apiFixture, terminal bool, expected string) {
+	t.Helper()
+	var worker string
+	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		worker, err = followerNoticeRecipient(ctx, tx, f.project, 1, terminal)
+		return err
+	})
+	if err != nil || worker != expected {
+		t.Fatalf("terminal=%v: recipient %q, want %q: %v", terminal, worker, expected, err)
+	}
+}
+
+func TestFollowerNoticeRolesAndContactFallback(t *testing.T) {
+	f := noticeFixture(t, "open")
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := f.store.DB().Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertNoticeRecipient(t, f, true, "participant") // Standalone schema.
+	exec(noticeRoleTableV1)
+	exec(noticeRoleHistoryV1)
+	exec(`INSERT INTO metadata(key,value) VALUES('schema:project_roles','1')`)
+	exec(`INSERT INTO project_roles VALUES(?, 'contact', 'uninvolved',1,'test','2026-01-01T00:00:00Z'), (?, 'review-queue-owner', 'muted',1,'test','2026-01-01T00:00:00Z')`, f.project, f.project)
+	assertNoticeRecipient(t, f, true, "muted") // An active explicit project role takes precedence.
+	exec(`UPDATE project_roles SET worker_id='retired' WHERE project_id=? AND role='review-queue-owner'`, f.project)
+	assertNoticeRecipient(t, f, false, "participant")
+	exec(`UPDATE review_pr_followers SET mode='muted' WHERE project_id=? AND worker_id='participant'`, f.project)
+	assertNoticeRecipient(t, f, true, "")
+	assertNoticeRecipient(t, f, false, "uninvolved")
+	exec(`UPDATE project_roles SET worker_id='muted' WHERE project_id=? AND role='contact'`, f.project)
+	assertNoticeRecipient(t, f, false, "")
+}
+
+func TestFollowerNoticeRefusesIncompleteRoleLedger(t *testing.T) {
+	f := noticeFixture(t, "open")
+	if _, err := f.store.DB().Exec(noticeRoleTableV1); err != nil {
+		t.Fatal(err)
+	}
+	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		worker, err := followerNoticeRecipient(ctx, tx, f.project, 1, true)
+		if worker != "" {
+			t.Errorf("invalid ledger selected recipient %q", worker)
+		}
+		return err
+	})
+	var invalid *core.Error
+	if !errors.As(err, &invalid) || invalid.Code != "schema_invalid" {
+		t.Fatal("expected invalid ledger to fail closed", err)
+	}
+}
+
 func noticeState(t *testing.T, f *apiFixture, state string) {
 	t.Helper()
 	p := sourcePull(1, "Selected PR title")
@@ -263,15 +290,22 @@ func TestProviderTerminalNoticeRepairsDisplayCloseAndReplays(t *testing.T) {
 	if got := noticeCount(t, f); got != 1 {
 		t.Fatalf("verified close delivered %d notices, want 1", got)
 	}
+	// Participation can move between reports of the same provider transition.
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		return AutoFollow(ctx, tx, core.Scope{ProjectID: f.project, WorkerID: "uninvolved"}, 1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertNoticeRecipient(t, f, true, "uninvolved")
 	pull.Title = "Updated after closure"
 	verifiedRepo.FullName = "owner/renamed-again"
 	publish("2026-12-01T12:12:00+12:00")
 	if got := noticeCount(t, f); got != 1 {
 		t.Fatalf("equivalent observation delivered %d notices, want 1", got)
 	}
-	var body string
-	if err := f.store.DB().QueryRow(`SELECT body FROM inbox_messages`).Scan(&body); err != nil || body != "PR #1 was closed: Display title\nhttps://github.com/owner/renamed-reviews/pull/1" {
-		t.Fatal("replay changed the original notice or clickthrough", body, err)
+	var recipient, body string
+	if err := f.store.DB().QueryRow(`SELECT recipient_worker_id,body FROM inbox_messages`).Scan(&recipient, &body); err != nil || recipient != "participant" || body != "PR #1 was closed: Display title\nhttps://github.com/owner/renamed-reviews/pull/1" {
+		t.Fatal("replay changed the original recipient, notice, or clickthrough", recipient, body, err)
 	}
 	pull.State = "open"
 	publish("")
@@ -280,6 +314,9 @@ func TestProviderTerminalNoticeRepairsDisplayCloseAndReplays(t *testing.T) {
 	publish("2026-12-01T00:13:00Z")
 	if got := noticeCount(t, f); got != 2 {
 		t.Fatalf("verified reclose delivered %d total notices, want 2", got)
+	}
+	if err := f.store.DB().QueryRow(`SELECT recipient_worker_id FROM inbox_messages ORDER BY sequence DESC LIMIT 1`).Scan(&recipient); err != nil || recipient != "uninvolved" {
+		t.Fatal("new verified closure did not reach the current recipient", recipient, err)
 	}
 }
 

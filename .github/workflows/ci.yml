@@ -224,6 +224,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
+      - name: Prove maximum HTTP transfer within the ordinary write budget
+        run: go test -race=false -v -count=1 -run '^TestReviewTransferMaximumBatchUsesOrdinaryWriteBudget$' ./internal/reviews
       - name: Generate pinned administration predecessor bundle
         run: bash tools/ci/generate-admin-parent-fixture.sh "$RUNNER_TEMP/admin-parent-fixture"
       - name: Verify genuine predecessor inactive restore
