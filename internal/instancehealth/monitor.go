@@ -68,10 +68,12 @@ type Monitor struct {
 	config Config
 	boot   string
 
-	mu           sync.Mutex
-	unknownSince map[string]time.Time
-	memoryHigh   int
-	lastTestPush time.Time
+	mu                   sync.Mutex
+	unknownSince         map[string]time.Time
+	memoryHigh           int
+	lastTestPush         time.Time
+	reviewIdleCursor     reviewIdleCursor
+	reviewIdleOpenOffset int
 }
 
 func New(store *core.Store, config Config) *Monitor {
@@ -187,6 +189,9 @@ func (m *Monitor) Check(ctx context.Context) error {
 		}
 		blocked, err := blockedReviews(ctx, tx, now)
 		if err != nil {
+			return err
+		}
+		if err := m.collectReviewIdle(ctx, tx, now, &blocked); err != nil {
 			return err
 		}
 		all := append([]finding{local, stuck, blocked, {kind: "unclean_restart", ok: true, resolveAfter: uncleanResolveAfter}}, findings...)
@@ -513,7 +518,7 @@ func (m *Monitor) push(ctx context.Context, now time.Time) error {
 	err := m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+`,clear_pushed_at FROM instance_health_issues
  WHERE state='open' AND severity='critical' AND (last_push_at='' OR last_push_at<=?)
- OR state='resolved' AND last_push_at<>'' AND clear_pushed_at='' AND resolved_at>=? LIMIT 20`, stamp(now.Add(-pushRepeatAfter)), stamp(now.Add(-7*24*time.Hour)))
+ OR state='resolved' AND last_push_at<>'' AND clear_pushed_at='' AND resolved_at>=? AND NOT (kind='review_blocked' AND subject LIKE 'owner-idle PR #%') LIMIT 20`, stamp(now.Add(-pushRepeatAfter)), stamp(now.Add(-7*24*time.Hour)))
 		if err != nil {
 			return err
 		}

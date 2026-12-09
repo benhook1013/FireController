@@ -103,7 +103,7 @@ func ValidateNotificationPreferences(ctx context.Context, q HistoryQuery) error 
 	return rows.Err()
 }
 
-func publishTerminalNotices(ctx context.Context, tx *sql.Tx, scope core.Scope, snapshot string, number int64, state, title string) error {
+func publishTerminalNotices(ctx context.Context, tx *sql.Tx, scope core.Scope, snapshot, previous string, number int64, state, title string) error {
 	project := scope.ProjectID
 	var repository string
 	if err := tx.QueryRowContext(ctx, `SELECT repository FROM projects WHERE id=?`, project).Scan(&repository); err != nil {
@@ -111,7 +111,100 @@ func publishTerminalNotices(ctx context.Context, tx *sql.Tx, scope core.Scope, s
 	}
 	body := fmt.Sprintf("PR #%d was %s: %s\nhttps://github.com/%s/pull/%d", number, state, title, repository, number)
 	key := fmt.Sprintf("pr-terminal:%s:%d:%s", snapshot, number, state)
-	return PublishFollowerNotice(ctx, tx, scope, number, key, body, inbox.Attention{PullNumber: number, Kind: inbox.AttentionTerminal})
+	attention := inbox.Attention{PullNumber: number, Kind: inbox.AttentionTerminal}
+	if state != "merged" {
+		return PublishFollowerNotice(ctx, tx, scope, number, key, body, attention)
+	}
+
+	// Keep the existing queue recipient, but resolve the parent and children's
+	// actual PR workers independently of the project role.
+	primary, err := FollowerNoticeRecipient(ctx, tx, project, number, true)
+	if err != nil {
+		return err
+	}
+	children, err := mergedNoticeChildren(ctx, tx, project, previous, snapshot, number)
+	if err != nil {
+		return err
+	}
+	sent := map[string]bool{"": true}
+	send := func(worker string) error {
+		if sent[worker] {
+			return nil
+		}
+		sent[worker] = true
+		_, err := inbox.PublishControllerAttention(ctx, tx, scope, key, worker, body, attention)
+		return err
+	}
+	if err := send(primary); err != nil {
+		return err
+	}
+	for _, pull := range append([]int64{number}, children...) {
+		worker, err := ReviewOwner(ctx, tx, project, pull)
+		if err != nil {
+			return err
+		}
+		if err := send(worker); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// mergedNoticeChildren keeps only observed direct stack edges that survive the
+// whole publication batch. The merged parent is treated as open solely for
+// branch matching; the current display topology never shows it as active.
+func mergedNoticeChildren(ctx context.Context, tx *sql.Tx, project, previous, current string, number int64) ([]int64, error) {
+	before, repository, err := readQueueNodes(ctx, tx, project, previous)
+	if err != nil {
+		return nil, err
+	}
+	var parent PullBranches
+	for i := range before {
+		node := &before[i]
+		if node.number == number && oneOf(node.state, "open", "closed") && node.metadata.Branches != nil {
+			parent = *node.metadata.Branches
+			node.state = "open"
+			break
+		}
+	}
+	if repository < 1 || parent.HeadRepositoryID != repository || parent.HeadRef == "" {
+		return nil, nil
+	}
+	beforeParents := displayParents(before, repository)
+	var candidates []int64
+	for _, node := range before {
+		if beforeParents[node.number] == number {
+			candidates = append(candidates, node.number)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	after, currentRepository, err := readQueueNodes(ctx, tx, project, current)
+	if err != nil {
+		return nil, err
+	}
+	if currentRepository != repository {
+		return nil, nil
+	}
+	for i := range after {
+		node := &after[i]
+		if node.number == number {
+			if node.state != "merged" || node.metadata.Branches == nil || *node.metadata.Branches != parent {
+				return nil, nil
+			}
+			node.state = "open"
+			break
+		}
+	}
+	afterParents := displayParents(after, repository)
+	var children []int64
+	for _, child := range candidates {
+		if afterParents[child] == number {
+			children = append(children, child)
+		}
+	}
+	return children, nil
 }
 
 // publishCINotice tells the PR's owner that required CI finished on a head.

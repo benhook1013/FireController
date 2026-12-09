@@ -498,3 +498,101 @@ func TestBlockedReviewRemindsOwnerThenEscalates(t *testing.T) {
 		t.Fatal("cleared condition left a pending notice", pending(t, f.store, owner))
 	}
 }
+
+func TestReviewIdleMonitorOwnsExistingScheduleAndClears(t *testing.T) {
+	f := setup(t)
+	if w := f.do(http.MethodPut, "/api/v1/projects/"+f.home+"/health/settings", f.admin, "", map[string]any{"operations_home_project_id": f.home, "operators": []string{f.operator}}); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	owner := f.create("/api/v1/projects/"+f.other+"/workers", map[string]any{"name": "Review owner"})
+	head, base := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	scope := core.Scope{ProjectID: f.other, PrincipalID: "service-lifecycle-sync"}
+	publish := func(ci string, draft bool, initialize bool) {
+		t.Helper()
+		if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			var repo int64
+			if err := tx.QueryRowContext(ctx, `SELECT github_repository_id FROM projects WHERE id=?`, f.other).Scan(&repo); err != nil {
+				return err
+			}
+			if initialize {
+				if _, err := reviews.PublishExecutionQueue(ctx, tx, scope, nil, []int64{7, 8}, 0); err != nil {
+					return err
+				}
+				for _, n := range []int64{7, 8} {
+					if err := reviews.AutoFollow(ctx, tx, core.Scope{ProjectID: f.other, WorkerID: owner}, n); err != nil {
+						return err
+					}
+				}
+			}
+			pins, err := reviews.PinSourceMetadata(ctx, tx, f.other, []int64{7, 8})
+			if err != nil {
+				return err
+			}
+			hiddenDraft := true
+			_, err = reviews.PublishSourceStatus(ctx, tx, scope, repo, pins, []reviews.SourceStatus{
+				{Pull: reviews.PullInput{Number: 7, Title: "Review due", State: "open", HeadSHA: head, BaseSHA: base, BaseRef: "main", IsDraft: &draft}, CIState: ci},
+				{Pull: reviews.PullInput{Number: 8, Title: "Draft has no review debt", State: "open", HeadSHA: head, BaseSHA: base, BaseRef: "main", IsDraft: &hiddenDraft}, CIState: "failure"},
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish("failure", false, true)
+	start := time.Now().UTC()
+	now := start
+	m := instancehealth.New(f.store, instancehealth.Config{
+		DataDir: f.dir, Now: func() time.Time { return now }, Report: func(err error) { t.Errorf("monitor: %v", err) },
+		LocalBackup: func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error) {
+			return backuphealth.LocalRecord{}, nil
+		},
+	})
+	step := func(d time.Duration) {
+		t.Helper()
+		now = start.Add(d)
+		if err := m.Check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(worker, text string) int {
+		t.Helper()
+		var n int
+		if err := f.store.DB().QueryRow(`SELECT count(*) FROM inbox_messages WHERE recipient_worker_id=? AND instr(body,?)>0`, worker, text).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	step(59 * time.Minute)
+	if got := count(owner, "PR #7 at aaaaaaaaaaaa still needs attention"); got != 0 {
+		t.Fatalf("reminder before one hour: %d", got)
+	}
+	step(time.Hour + time.Minute)
+	if count(owner, "PR #7 at aaaaaaaaaaaa still needs attention") != 1 || count(owner, "PR #8 at aaaaaaaaaaaa still needs attention") != 0 || count(f.operator, "PR #7 at aaaaaaaaaaaa still needs attention") != 0 {
+		t.Fatal("initial notice must reach only the owner and must skip draft CI")
+	}
+	for _, h := range []int{2, 6, 10, 14, 18, 22} {
+		step(time.Duration(h)*time.Hour + time.Minute)
+	}
+	if got := count(owner, "reminder: still blocked"); got != 6 || count(f.operator, "escalation: blocked for") != 0 {
+		t.Fatalf("owned four-hour schedule or early escalation: %d reminders", got)
+	}
+	step(25*time.Hour + time.Minute)
+	if count(f.operator, "escalation: blocked for") != 1 {
+		t.Fatal("owner episode did not escalate exactly once after 24 hours")
+	}
+	before := count(owner, "PR #7 at aaaaaaaaaaaa still needs attention")
+	publish("success", false, false)
+	step(26 * time.Hour)
+	if count(owner, "PR #7 at aaaaaaaaaaaa still needs attention") != before {
+		t.Fatal("resolved issue must clear without a new reminder")
+	}
+	for _, body := range pending(t, f.store, owner) {
+		if strings.Contains(body, "still needs attention") {
+			t.Fatal("resolved owner reminder is still pending", body)
+		}
+	}
+	var state string
+	if err := f.store.DB().QueryRow(`SELECT state FROM instance_health_issues WHERE kind='review_blocked' AND subject LIKE 'owner-idle PR #7 %'`).Scan(&state); err != nil || state != "resolved" {
+		t.Fatalf("cleared CI episode: state=%q err=%v", state, err)
+	}
+}

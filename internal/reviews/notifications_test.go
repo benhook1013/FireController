@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -153,6 +154,126 @@ func TestTerminalNoticesVerifiedTransitionReplayReopenAndRecipients(t *testing.T
 	if err := f.store.DB().QueryRow(`SELECT sum(seen),sum(acknowledged) FROM inbox_recipient_state`).Scan(&unseen, &unack); err != nil || unseen != 0 || unack != 0 {
 		t.Fatal("producer changed handling state", unseen, unack, err)
 	}
+}
+
+func TestTerminalNoticeMergeWakesOnlyDirectStackWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		name, before, after string
+		ambiguous           bool
+		want                []string
+	}{
+		{name: "merged", before: "open", after: "merged", want: []string{"child-one", "participant", "queue-owner"}},
+		{name: "closed first then merged", before: "closed", after: "merged", want: []string{"child-one", "participant", "queue-owner"}},
+		{name: "ordinary close", before: "open", after: "closed", want: []string{"queue-owner"}},
+		{name: "ambiguous parent still wakes its own worker", before: "open", after: "merged", ambiguous: true, want: []string{"participant", "queue-owner"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := noticeFixture(t, tc.before)
+			for _, worker := range []string{"queue-owner", "child-one", "grandchild", "retargeted", "unrelated"} {
+				if _, err := f.store.DB().Exec(`INSERT INTO workers VALUES(?,?,?)`, f.project, worker, worker); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.store.DB().Exec(`INSERT INTO project_roles VALUES(?,'review-queue-owner','queue-owner',1,'test','2026-01-01T00:00:00Z')`, f.project); err != nil {
+				t.Fatal(err)
+			}
+			branchPull := func(number int64, head, base string) PullInput {
+				p := nativePull(number)
+				p.State, p.BaseRef = "open", base
+				p.Branches = &PullBranches{HeadRepositoryID: 701, HeadRef: head, DeliveryRef: "main"}
+				return p
+			}
+			parent := branchPull(1, "parent", "main")
+			parent.State = tc.before
+			retargeted := branchPull(9, "retargeted", "parent")
+			pulls := []PullInput{
+				parent,
+				branchPull(2, "child-one", "parent"),
+				branchPull(3, "child-two", "parent"),
+				branchPull(4, "child-three", "parent"),
+				branchPull(5, "grandchild", "child-one"),
+				branchPull(6, "unrelated", "main"),
+				branchPull(7, "muted-child", "parent"),
+				branchPull(8, "retired-child", "parent"),
+				retargeted,
+			}
+			if tc.ambiguous {
+				pulls = append(pulls, branchPull(10, "parent", "main"))
+			}
+			f.observe(t, reviewRequest(1, pulls), "stack-for-merge-notice")
+			// Branch identities are provider-only facts and intentionally not on
+			// the import JSON wire. Materialize them through lifecycle publication.
+			var numbers []int64
+			var observed []SourceStatus
+			for _, pull := range pulls {
+				numbers = append(numbers, pull.Number)
+				observed = append(observed, SourceStatus{Pull: sourcePullForMergeNotice(pull)})
+			}
+			stackPins := sourcePins(t, f, numbers...)
+			if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+				_, err := PublishSourceStatus(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "service-lifecycle-sync"}, 701, stackPins, observed)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, follow := range []struct {
+				pull         int64
+				worker, mode string
+			}{
+				{2, "child-one", "auto"}, {3, "child-one", "follow"}, {4, "participant", "follow"},
+				{5, "grandchild", "follow"}, {6, "unrelated", "follow"}, {7, "muted", "muted"},
+				{8, "retired", "follow"}, {9, "retargeted", "follow"},
+			} {
+				if _, err := f.store.DB().Exec(`INSERT INTO review_pr_followers VALUES(?,?,?, ?,1,'2026-01-01T00:00:00Z')`, f.project, follow.pull, follow.worker, follow.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pins := sourcePins(t, f, 1, 9)
+			parent.State, retargeted.BaseRef = tc.after, "main"
+			publish := func() error {
+				return f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+					_, err := PublishSourceStatus(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "service-lifecycle-sync"}, 701, pins,
+						[]SourceStatus{{Pull: sourcePullForMergeNotice(parent)}, {Pull: sourcePullForMergeNotice(retargeted)}})
+					return err
+				})
+			}
+			if err := publish(); err != nil {
+				t.Fatal(err)
+			}
+			if err := publish(); err != nil {
+				t.Fatal("exact replay", err)
+			}
+			rows, err := f.store.DB().Query(`SELECT m.recipient_worker_id,m.body,a.pull_number,a.kind FROM inbox_messages m JOIN inbox_attention a ON a.project_id=m.project_id AND a.message_id=m.id ORDER BY m.recipient_worker_id`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var got []string
+			for rows.Next() {
+				var worker, body string
+				var number int64
+				var kind string
+				if err := rows.Scan(&worker, &body, &number, &kind); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(body, "PR #1 was "+tc.after) || number != 1 || kind != inbox.AttentionTerminal {
+					t.Fatalf("not a terminal notice about the original PR: %q %d %s", body, number, kind)
+				}
+				got = append(got, worker)
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) || noticeCount(t, f) != len(tc.want) {
+				t.Fatalf("recipients = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func sourcePullForMergeNotice(p PullInput) PullInput {
+	p.CIState, p.Mergeability = "", ""
+	return p
 }
 
 func TestTerminalNoticesBaselineAndUnverifiedMetadataStayQuiet(t *testing.T) {

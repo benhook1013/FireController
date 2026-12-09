@@ -31,11 +31,14 @@ A local backup counts as overdue only after interval + attempt timeout + 40 minu
 A row may name a `project_id` and `recipient` worker. That makes it an owned condition: something blocking work that the named worker is expected to fix. It is the one mechanism for "this is still blocking" reminders; a feature that needs one adds a detector finding with an owner rather than its own reminder store.
 
 - Opened: one Controller message to the owner in that project (key `health:<issue>:open`), naming what is blocked and what clears it.
-- Reminders: one hour after opening, then every four hours while it stays open, each saying how long it has been blocked (`health:<issue>:reminder:<n>`, no cap). Each newer notice supersedes the older pending one.
+- Reminders: one hour after opening, then every four hours while it stays open, each saying how long it has been blocked (distinct durable `health:<issue>:reminder:…` keys, no schedule cap). Each newer notice supersedes the older pending one.
 - Escalation: a day after opening, the operators get one health notice (`health:<issue>:escalated`) and the row becomes critical, so it is also pushed. Owner reminders continue.
 - Cleared: when the detector no longer reports it, the row resolves and every pending notice for it is superseded; nothing is sent. A detector that keys the subject on a PR head gets "resets on a new push" for free.
 
 The owner is the PR's one notice recipient ([one owner per notice](review-notifications.md#one-owner-per-notice)). With no owner the row is an ordinary operator issue. A changed owner takes over from the next reminder. Operator issues keep their own schedule below. Owner, project and escalation time are kept off the issue wire shape, so strict clients are unaffected; the detail names the PR.
+
+The PR work-waiting detector uses this same schedule and type (`review_blocked`, subject prefixed `owner-idle PR #`). It opens once a PR's assigned review-notice owner has taken no explicit action for an hour while retained findings need adjudication or a fix, an incoming route needs action, or a verified required check failed on the current head and base. Explicit participation and queue-owner reassignment reset the clock; background polls, open browser tabs, and imported check labels do not count as action. Paused and retired PRs stay quiet; draft PRs are included only for actual pending findings. Closed review lanes do not hide outstanding findings or fixes. A partial read cannot clear an issue by omission; a completed obligation or superseded head clears the old notification silently. The 24-hour escalation uses the ordinary operator notification and configured push, not a separate schedule.
+
 
 ## Notices and pushes
 

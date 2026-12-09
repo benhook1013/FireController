@@ -376,7 +376,7 @@ func remindOwners(ctx context.Context, tx *sql.Tx, ops operators, now time.Time)
 	at := stamp(now)
 	for _, issue := range due {
 		if issue.EscalatedAt == "" && !now.Before(parse(issue.FirstSeenAt).Add(ownerEscalateAfter)) && len(ops.workers) > 0 {
-			if _, err := notify(ctx, tx, ops, issue, "escalated", noticeBody(issue, fmt.Sprintf("escalation: blocked for %s, owner %s told %d times", duration(now.Sub(parse(issue.FirstSeenAt))), issue.Recipient, issue.Reminders+1))); err != nil {
+			if _, err := notify(ctx, tx, ops, issue, "escalated", noticeBody(issue, fmt.Sprintf("escalation: blocked for %s, owner %s already notified", duration(now.Sub(parse(issue.FirstSeenAt))), issue.Recipient))); err != nil {
 				return err
 			}
 			if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET escalated_at=?,severity='critical' WHERE id=?`, at, issue.ID); err != nil {
@@ -404,8 +404,15 @@ func remindOwners(ctx context.Context, tx *sql.Tx, ops operators, now time.Time)
 		if now.Before(parse(last).Add(every)) {
 			continue
 		}
-		n := issue.Reminders + 1
-		if _, err := notifyIssue(ctx, tx, ops, issue, fmt.Sprintf("reminder:%d", n), now); err != nil {
+		// The physical counter is capped for the operator schedule. Owned
+		// reminders continue every four hours; the last delivery timestamp
+		// supplies the durable idempotency boundary after the cap.
+		n := min(issue.Reminders+1, maxReminders)
+		key := fmt.Sprintf("reminder:%d", n)
+		if issue.Reminders == maxReminders {
+			key = "reminder:after:" + last
+		}
+		if _, err := notifyIssue(ctx, tx, ops, issue, key, now); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET reminders=?,last_reminder_at=? WHERE id=?`, n, at, issue.ID); err != nil {

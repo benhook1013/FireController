@@ -262,7 +262,7 @@ func publishSourceMetadata(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 			}
 		}
 		if c.notice {
-			if err := publishTerminalNotices(ctx, tx, scope, id, c.number, c.body[1].(string), c.body[0].(string)); err != nil {
+			if err := publishTerminalNotices(ctx, tx, scope, id, previous, c.number, c.body[1].(string), c.body[0].(string)); err != nil {
 				return SourcePublication{}, err
 			}
 		}
