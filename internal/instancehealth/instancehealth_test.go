@@ -570,8 +570,29 @@ func TestReviewIdleMonitorOwnsExistingScheduleAndClears(t *testing.T) {
 	if count(owner, "PR #7 at aaaaaaaaaaaa still needs attention") != 1 || count(owner, "PR #8 at aaaaaaaaaaaa still needs attention") != 0 || count(f.operator, "PR #7 at aaaaaaaaaaaa still needs attention") != 0 {
 		t.Fatal("initial notice must reach only the owner and must skip draft CI")
 	}
+	// A partial observation keeps the issue open without authorizing a
+	// reminder. Restore the exact metadata and continue the same cadence.
+	var revision int64
+	var metadata string
+	if err := f.store.DB().QueryRow(`SELECT version_revision,metadata_json FROM review_pull_versions
+WHERE project_id=? AND number=7 ORDER BY version_revision DESC LIMIT 1`, f.other).Scan(&revision, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	replaceDraftFact := func(value string) {
+		t.Helper()
+		if _, err := f.store.DB().Exec(`UPDATE review_pull_versions SET metadata_json=? WHERE project_id=? AND number=7 AND version_revision=?`,
+			value, f.other, revision); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replaceDraftFact("{}")
+	step(2*time.Hour + time.Minute)
+	if got := count(owner, "reminder: still blocked"); got != 0 || len(pending(t, f.store, owner)) == 0 {
+		t.Fatalf("unknown facts must keep the current episode silently: %d reminders", got)
+	}
+	replaceDraftFact(metadata)
 	for _, h := range []int{2, 6, 10, 14, 18, 22} {
-		step(time.Duration(h)*time.Hour + time.Minute)
+		step(time.Duration(h)*time.Hour + 2*time.Minute)
 	}
 	if got := count(owner, "reminder: still blocked"); got != 6 || count(f.operator, "escalation: blocked for") != 0 {
 		t.Fatalf("owned four-hour schedule or early escalation: %d reminders", got)

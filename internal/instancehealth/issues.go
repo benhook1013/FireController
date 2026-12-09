@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -180,6 +181,7 @@ func reconcile(ctx context.Context, tx *sql.Tx, now time.Time, findings []findin
 		return err
 	}
 	at := stamp(now)
+	var verifiedIdle []string
 	for _, f := range findings {
 		if !f.ok {
 			continue
@@ -187,6 +189,9 @@ func reconcile(ctx context.Context, tx *sql.Tx, now time.Time, findings []findin
 		present := map[string]bool{}
 		for _, o := range f.problems {
 			present[o.subject] = true
+			if isReviewIdle(o.kind, o.subject) {
+				verifiedIdle = append(verifiedIdle, o.subject)
+			}
 			if err = observe(ctx, tx, ops, now, o); err != nil {
 				return err
 			}
@@ -211,7 +216,7 @@ func reconcile(ctx context.Context, tx *sql.Tx, now time.Time, findings []findin
 			}
 		}
 	}
-	return remind(ctx, tx, ops, now)
+	return remind(ctx, tx, ops, now, verifiedIdle)
 }
 
 func openIssues(ctx context.Context, tx *sql.Tx, kind string) ([]Issue, error) {
@@ -320,8 +325,8 @@ func ownerNoticeBody(issue Issue, key string, now time.Time) string {
 }
 
 // remind sends due first notices, reminders and escalations.
-func remind(ctx context.Context, tx *sql.Tx, ops operators, now time.Time) error {
-	if err := remindOwners(ctx, tx, ops, now); err != nil {
+func remind(ctx context.Context, tx *sql.Tx, ops operators, now time.Time, verifiedIdle []string) error {
+	if err := remindOwners(ctx, tx, ops, now, verifiedIdle); err != nil {
 		return err
 	}
 	if len(ops.workers) == 0 {
@@ -363,9 +368,19 @@ func remind(ctx context.Context, tx *sql.Tx, ops operators, now time.Time) error
 
 // remindOwners runs the owned-condition schedule. A reminder counter only
 // grows while its condition stays open, so each notice key is used once.
-func remindOwners(ctx context.Context, tx *sql.Tx, ops operators, now time.Time) error {
+func remindOwners(ctx context.Context, tx *sql.Tx, ops operators, now time.Time, verifiedIdle []string) error {
+	// A bounded/uncertain monitor pass retains the row silently. Repeated
+	// notices and escalation require affirmative debt and owner proof from
+	// this very reconciliation, not merely an old open row.
+	idleKeys, err := json.Marshal(verifiedIdle)
+	if err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE state='open' AND recipient<>'' AND (notified_at=''
- OR reminders=0 AND max(notified_at,last_reminder_at)<=? OR reminders>0 AND max(notified_at,last_reminder_at)<=? OR escalated_at='' AND first_seen_at<=?) ORDER BY first_seen_at LIMIT 50`, stamp(now.Add(-ownerFirstReminder)), stamp(now.Add(-ownerReminderEvery)), stamp(now.Add(-ownerEscalateAfter)))
+ OR reminders=0 AND max(notified_at,last_reminder_at)<=? OR reminders>0 AND max(notified_at,last_reminder_at)<=? OR ? AND escalated_at='' AND first_seen_at<=?)
+ AND (kind<>'review_blocked' OR subject NOT LIKE 'owner-idle PR #%'
+ OR subject IN (SELECT value FROM json_each(?))) ORDER BY first_seen_at LIMIT 50`,
+		stamp(now.Add(-ownerFirstReminder)), stamp(now.Add(-ownerReminderEvery)), len(ops.workers) > 0, stamp(now.Add(-ownerEscalateAfter)), string(idleKeys))
 	if err != nil {
 		return err
 	}
@@ -376,7 +391,11 @@ func remindOwners(ctx context.Context, tx *sql.Tx, ops operators, now time.Time)
 	at := stamp(now)
 	for _, issue := range due {
 		if issue.EscalatedAt == "" && !now.Before(parse(issue.FirstSeenAt).Add(ownerEscalateAfter)) && len(ops.workers) > 0 {
-			if _, err := notify(ctx, tx, ops, issue, "escalated", noticeBody(issue, fmt.Sprintf("escalation: blocked for %s, owner %s already notified", duration(now.Sub(parse(issue.FirstSeenAt))), issue.Recipient))); err != nil {
+			delivery := "owner notice not confirmed"
+			if issue.NotifiedAt != "" {
+				delivery = "owner already notified"
+			}
+			if _, err := notify(ctx, tx, ops, issue, "escalated", noticeBody(issue, fmt.Sprintf("escalation: blocked for %s, %s (%s)", duration(now.Sub(parse(issue.FirstSeenAt))), delivery, issue.Recipient))); err != nil {
 				return err
 			}
 			if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET escalated_at=?,severity='critical' WHERE id=?`, at, issue.ID); err != nil {

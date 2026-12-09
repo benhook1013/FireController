@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -178,6 +179,7 @@ func (m *Monitor) Check(ctx context.Context) error {
 	if m.config.RestoreProofFile != "" {
 		findings = append(findings, m.restoreProof(now))
 	}
+	var verifiedIdle []string
 	err := m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		local, err := m.local(ctx, tx, now)
 		if err != nil {
@@ -194,6 +196,11 @@ func (m *Monitor) Check(ctx context.Context) error {
 		if err := m.collectReviewIdle(ctx, tx, now, &blocked); err != nil {
 			return err
 		}
+		for _, o := range blocked.problems {
+			if isReviewIdle(o.kind, o.subject) {
+				verifiedIdle = append(verifiedIdle, o.subject)
+			}
+		}
 		all := append([]finding{local, stuck, blocked, {kind: "unclean_restart", ok: true, resolveAfter: uncleanResolveAfter}}, findings...)
 		if err = reconcile(ctx, tx, now, all); err != nil {
 			return err
@@ -207,7 +214,7 @@ func (m *Monitor) Check(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return m.push(ctx, now)
+	return m.push(ctx, now, verifiedIdle)
 }
 
 // backupFinding turns a backuphealth row into a finding. Unknown waits an
@@ -506,7 +513,7 @@ func blockedReviews(ctx context.Context, tx *sql.Tx, now time.Time) (finding, er
 
 // push sends due critical pushes and clear notices. A failed push leaves
 // last_push_at unchanged so the next tick retries.
-func (m *Monitor) push(ctx context.Context, now time.Time) error {
+func (m *Monitor) push(ctx context.Context, now time.Time, verifiedIdle []string) error {
 	if m.config.Pusher == nil {
 		return nil
 	}
@@ -515,10 +522,15 @@ func (m *Monitor) push(ctx context.Context, now time.Time) error {
 		clear bool
 	}
 	var pending []due
-	err := m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	idleKeys, err := json.Marshal(verifiedIdle)
+	if err != nil {
+		return err
+	}
+	err = m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+`,clear_pushed_at FROM instance_health_issues
  WHERE state='open' AND severity='critical' AND (last_push_at='' OR last_push_at<=?)
- OR state='resolved' AND last_push_at<>'' AND clear_pushed_at='' AND resolved_at>=? AND NOT (kind='review_blocked' AND subject LIKE 'owner-idle PR #%') LIMIT 20`, stamp(now.Add(-pushRepeatAfter)), stamp(now.Add(-7*24*time.Hour)))
+ AND (kind<>'review_blocked' OR subject NOT LIKE 'owner-idle PR #%' OR subject IN (SELECT value FROM json_each(?)))
+ OR state='resolved' AND last_push_at<>'' AND clear_pushed_at='' AND resolved_at>=? AND NOT (kind='review_blocked' AND subject LIKE 'owner-idle PR #%') LIMIT 20`, stamp(now.Add(-pushRepeatAfter)), string(idleKeys), stamp(now.Add(-7*24*time.Hour)))
 		if err != nil {
 			return err
 		}
