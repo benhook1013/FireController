@@ -157,7 +157,7 @@ func TestExternalHostedEvidenceThreeBackupRemainsSupported(t *testing.T) {
 	}
 }
 
-func TestUninstalledReviewTimingRemainsAbsentAcrossBackup(t *testing.T) {
+func TestUninstalledReviewTimingAndCacheRemainAbsentAcrossBackup(t *testing.T) {
 	ctx := t.Context()
 	dir := filepath.Join(t.TempDir(), "source")
 	store, err := core.Open(ctx, dir)
@@ -167,11 +167,14 @@ func TestUninstalledReviewTimingRemainsAbsentAcrossBackup(t *testing.T) {
 	defer store.Close()
 	check := func(db *sql.DB) {
 		t.Helper()
-		var timingTable bool
+		var stamp, epoch, timingTable bool
 		err := db.QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_request_times')`).Scan(&timingTable)
-		if err != nil || timingTable {
-			t.Fatal("uninstalled timing domain changed", timingTable, err)
+			EXISTS(SELECT 1 FROM metadata WHERE key=?),
+			EXISTS(SELECT 1 FROM metadata WHERE key='review:queue_window_epoch'),
+			EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_request_times')`,
+			"schema:"+reviews.QueueWindowCacheDomain).Scan(&stamp, &epoch, &timingTable)
+		if err != nil || stamp || epoch || timingTable {
+			t.Fatal("uninstalled domains changed", stamp, epoch, timingTable, err)
 		}
 	}
 	check(store.DB())
@@ -192,4 +195,82 @@ func TestUninstalledReviewTimingRemainsAbsentAcrossBackup(t *testing.T) {
 	}
 	defer db.Close()
 	check(db)
+}
+
+func TestExternalHostedIdentityCanonicalBackupAndInactiveRestore(t *testing.T) {
+	f := externalHostedInventoryFixture(t) // Also retains a readable legacy observer run.
+	ctx := t.Context()
+	tuple := reviews.ExternalHostedIdentityTuple{
+		SourceRunID: "publication:24890636-bda3-4920-9354-902f85a8a198",
+		HeadSHA:     strings.Repeat("c", 40), ProviderAttemptID: "bbce5383-c5a0-4586-8aec-af6d586d2412",
+		ReviewIDs: []int64{1041, 1058},
+	}
+	run := reviews.RunInput{
+		SourceRunID: tuple.SourceRunID, Channel: "hosted", HeadSHA: tuple.HeadSHA,
+		Reviewer: "CodeRabbit", Scope: "Original external source comparison", Outcome: "completed",
+		Complete: true, Attributable: true, StartedAt: "2026-10-20T00:02:00Z", FinishedAt: "2026-10-20T00:03:00Z",
+		Found: 1, Findings: []reviews.Finding{
+			{SourceFindingID: "github-comment-2", Title: "Manual source finding", Detail: "Original provider finding", Severity: "medium"},
+		},
+	}
+	var published reviews.Receipt
+	err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var changed bool
+		var err error
+		published, changed, err = reviews.PublishObservedExternalHosted(ctx, tx, core.Scope{
+			ProjectID: f.project, PrincipalID: "service-hosted-observer",
+		}, 991, 7, []reviews.RunInput{run}, map[string]reviews.ExternalHostedIdentityTuple{tuple.SourceRunID: tuple})
+		if err == nil && !changed {
+			t.Fatal("trusted observer fixture must append")
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const identityTable = "review_external_hosted_identities"
+	before := backupRows(t, f.store.DB())[identityTable]
+	bundle := restoreBundle(t, f)
+	immutable := restoreTree(t, bundle.Path)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "inactive-observer-identity")
+	restored, err := Restore(ctx, bundle.Path, target)
+	if err != nil || restored.State != "inactive" {
+		t.Fatal(restored, err)
+	}
+	db, err := openSnapshot(ctx, filepath.Join(target, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if after := backupRows(t, db)[identityTable]; before == "" || after != before {
+		t.Fatal("restore did not preserve the exact observer identity")
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	id := reviews.ExternalHostedRunID(f.project, tuple.SourceRunID)
+	detail, err := reviews.ExternalHostedSettlementRun(ctx, tx, f.project, 991, 7, id)
+	if err != nil || detail.Run.Finalized || len(detail.Findings) != 1 {
+		t.Fatal("ordinary restored observer review was not readable as pending", detail, err)
+	}
+	got, err := reviews.ReadExternalHostedIdentity(ctx, tx, f.project, 991, 7, detail.Run)
+	if err != nil || !reflect.DeepEqual(got, tuple) {
+		t.Fatal("restored observer custody changed", got, err)
+	}
+	var count int
+	var snapshot string
+	var revision int64
+	if err := tx.QueryRowContext(ctx, `SELECT count(*),min(origin_snapshot_id),min(origin_revision)
+ FROM review_external_hosted_identities WHERE project_id=?`, f.project).Scan(&count, &snapshot, &revision); err != nil ||
+		count != 1 || snapshot != published.ID || revision != published.Revision {
+		t.Fatal("archive changed observer origin or manufactured a legacy witness", count, snapshot, revision, err)
+	}
+	if !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
+		t.Fatal("inspect or restore changed the signed source bundle")
+	}
 }

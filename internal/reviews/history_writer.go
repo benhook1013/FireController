@@ -425,6 +425,11 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 			return err
 		}
 	}
+	if reviewsVersion >= ReviewTopologySchemaVersion {
+		if err := w.stageReviewTopology(ctx, tx, previousRevision, keys); err != nil {
+			return err
+		}
+	}
 	// Delete all touched references before inserting replacements so valid
 	// swaps of queue positions do not collide with the old unique ordering.
 	if !w.pristineTransfer {
@@ -485,6 +490,15 @@ func (w *historySnapshotWrite) applyCurrent(ctx context.Context, tx *sql.Tx, sna
 	}
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return historyInconsistent()
+	}
+	enabled, err := activeQueueProjectionEnabled(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if enabled {
+		if err := stageActiveQueueProjectionFromWriter(ctx, tx, w, snapshot, previousRevision); err != nil {
+			return err
+		}
 	}
 	return w.installCurrentSummaries(ctx, tx, totals)
 }
@@ -633,31 +647,4 @@ func (w *historySnapshotWrite) stageReviewSizeCompletion(ctx context.Context, tx
 		}
 	}
 	return nil
-}
-
-const selectReviewSizeCompletion = `SELECT start_revision,end_revision,completed_count
- FROM review_size_completions WHERE project_id=? AND pull_number=? AND start_revision<=?
- ORDER BY start_revision DESC LIMIT 1`
-
-type reviewSizeCompletion struct {
-	start int64
-	end   sql.NullInt64
-	count int64
-}
-
-// An expired newest start is a gap, not a reason to scan backwards or assume
-// zero. Visible owners, including genuine zero-count owners, require a witness.
-func readReviewSizeCompletion(ctx context.Context, q HistoryQuery, project string, pull, revision int64) (reviewSizeCompletion, error) {
-	var w reviewSizeCompletion
-	err := q.QueryRowContext(ctx, selectReviewSizeCompletion, project, pull, revision).Scan(&w.start, &w.end, &w.count)
-	if err != nil {
-		return reviewSizeCompletion{}, err
-	}
-	if w.start < 1 || w.count < 0 || w.end.Valid && w.end.Int64 <= w.start {
-		return reviewSizeCompletion{}, historyInconsistent()
-	}
-	if w.end.Valid && revision >= w.end.Int64 {
-		return reviewSizeCompletion{}, sql.ErrNoRows
-	}
-	return w, nil
 }

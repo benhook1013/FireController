@@ -53,10 +53,12 @@ func TestChannelRunCountsExactBeyondPreviewAndReusedPullVersion(t *testing.T) {
 	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_pull_versions WHERE project_id=? AND number=1`, f.project).Scan(&versions); err != nil || versions != 1 {
 		t.Fatal("fixture must reuse identical compact pull version", versions, err)
 	}
-	var queue QueueResponse
-	nativeRead(t, f, "/queue", &queue)
-	if len(queue.Items) != 1 || queue.Items[0].RunCounts != current.Pull.RunCounts {
-		t.Fatal("queue surface lost counts", queue)
+	for _, route := range []string{"/queue", "/queue?view=recent"} {
+		var queue QueueResponse
+		nativeRead(t, f, route, &queue)
+		if len(queue.Items) != 1 || queue.Items[0].RunCounts != current.Pull.RunCounts {
+			t.Fatal("queue surface lost counts", route, queue)
+		}
 	}
 	before := historyMigrationDatabaseDigest(t, f)
 	if replay := historyObservationPost(t, f, req, "counts-original"); replay != first || before != historyMigrationDatabaseDigest(t, f) {
@@ -150,7 +152,7 @@ func TestChannelRunCountsSchemaEightMigrationAndRestart(t *testing.T) {
 			if err := EnsureSchema(t.Context(), f.store); err != nil {
 				t.Fatal(err)
 			}
-			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != fmt.Sprint(ReviewSizeCompletionSchemaVersion) {
+			if err := f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != "17" {
 				t.Fatal("successful retry did not reach current schema", version, err)
 			}
 			var p PullResponse
@@ -362,7 +364,7 @@ func TestChannelRunCountsLegacyElevenValidationAndAtomicTwelveUpgrade(t *testing
 	if err := EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.store.DB().QueryRow("SELECT value FROM metadata WHERE key='schema:reviews'").Scan(&version); err != nil || version != fmt.Sprint(ReviewSizeCompletionSchemaVersion) {
+	if err := f.store.DB().QueryRow("SELECT value FROM metadata WHERE key='schema:reviews'").Scan(&version); err != nil || version != "17" {
 		t.Fatal("semantic version not advanced", version, err)
 	}
 	got := assertCurrentSummaryReduction(t, f, 1)

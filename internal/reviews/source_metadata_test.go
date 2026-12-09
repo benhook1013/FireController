@@ -375,3 +375,29 @@ func TestSourceMetadataScopesMalformedClosedDisplayInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestEnrichmentPinDistinguishesDisplayChangesFromComparisonContinuity(t *testing.T) {
+	f := newAPIFixture(t)
+	p := nativePull(1)
+	p.State = "open"
+	f.observe(t, reviewRequest(0, []PullInput{p}), "display-start")
+	initial := sourcePins(t, f, 1)[1]
+	for _, title := range []string{"Updated title", p.Title} {
+		if receipt, err := sourcePublish(f, sourcePins(t, f, 1), sourcePull(1, title)); err != nil || receipt.ID == "" {
+			t.Fatal(receipt, err)
+		}
+	}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		_, continuous, same, err := CheckSourceMetadataPin(ctx, tx, initial)
+		if err != nil || !continuous || !same {
+			t.Fatalf("display refresh lost current comparison: continuous=%v same=%v err=%v", continuous, same, err)
+		}
+		_, continuous, same, err = CheckEnrichmentSourceMetadataPin(ctx, tx, initial)
+		if err != nil || !continuous || same {
+			t.Fatalf("enrichment did not distinguish intervening display revisions: continuous=%v same=%v err=%v", continuous, same, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -231,6 +231,12 @@ func (o *browserOutput) safePhase() string {
 		}
 		switch record.Phase {
 		case "configuration", "launch", "connect", "fixture-update", "live-update", "metadata-failure", "metadata-reconnect", "metadata-live-update", "live-jobs", "live-workers", "live-notes", "live-reviews", "reload", "disconnect", "explicit-actions-connect", "explicit-actions-send", "explicit-actions-settings", "explicit-actions-uncertain":
+			if record.Phase == "live-reviews" {
+				switch record.Checkpoint {
+				case "reviews-navigation", "reviews-unconfigured", "reviews-initial-write", "reviews-initial-open", "reviews-initial-retained", "reviews-update-write", "reviews-updated-open", "reviews-updated-retained", "reviews-hosted-pill", "reviews-retained-marker", "reviews-worker-selection", "reviews-literal-markup", "reviews-path":
+					return "live-reviews/" + record.Checkpoint
+				}
+			}
 			if record.Phase == "metadata-failure" {
 				switch record.Checkpoint {
 				case "metadata-notice", "metadata-initial-counts", "metadata-inbox-ready":
@@ -316,6 +322,24 @@ func TestBrowserOutputSafeActionFailureDiagnostics(t *testing.T) {
 		_, _ = out.Write(raw)
 		if got := out.safePhase(); !strings.HasPrefix(got, phase+"/"+checkpoint+" kind=assertion ") {
 			t.Fatal("known action stage lost", got)
+		}
+	}
+}
+
+func TestBrowserOutputSafeLiveReviewDiagnostics(t *testing.T) {
+	for _, tt := range []struct {
+		phase, checkpoint, want string
+	}{
+		{"live-reviews", "reviews-navigation", "live-reviews/reviews-navigation"},
+		{"live-reviews", "reviews-hosted-pill", "live-reviews/reviews-hosted-pill"},
+		{"live-reviews", "fixture-private-value", "live-reviews"},
+		{"live-notes", "reviews-hosted-pill", "live-notes"},
+	} {
+		raw, _ := json.Marshal(map[string]any{"state": "FAIL", "phase": tt.phase, "checkpoint": tt.checkpoint})
+		out := &browserOutput{}
+		_, _ = out.Write(raw)
+		if got := out.safePhase(); got != tt.want {
+			t.Errorf("safe phase = %q, want %q", got, tt.want)
 		}
 	}
 }

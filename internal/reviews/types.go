@@ -2,6 +2,8 @@
 // administrator-imported review observations.
 package reviews
 
+import "github.com/benhook1013/FireController/internal/reviewsize"
+
 // ObservationRequest replaces the current immutable review observation for a
 // project. ExpectedRevision is a pointer so the required zero initial revision
 // is distinct from an omitted field.
@@ -173,9 +175,10 @@ type RunSummary struct {
 }
 
 type PullSummary struct {
-	Priority         bool  `json:"priority,omitempty"`
-	ParentPullNumber int64 `json:"parent_pull_number,omitempty"`
-	ParentBaseMoved  bool  `json:"parent_base_moved,omitempty"`
+	Priority         bool                   `json:"priority,omitempty"`
+	ParentPullNumber int64                  `json:"parent_pull_number,omitempty"`
+	ParentBaseMoved  bool                   `json:"parent_base_moved,omitempty"`
+	ReviewSize       *reviewsize.Assessment `json:"review_size,omitempty"`
 	mergeStateStatus string
 	MergeStatus      *MergeStatus           `json:"merge_status,omitempty"`
 	Observation      *PullObservationHealth `json:"observation,omitempty"`

@@ -168,16 +168,16 @@ func TestPullMetadataSchema6UpgradePreservesIdentityAndOldFacts(t *testing.T) {
 	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='instance_id'`).Scan(&nextInstance)
 	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='signing_key'`).Scan(&nextSigning)
 	f.store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version)
-	if version != fmt.Sprint(ReviewSizeCompletionSchemaVersion) || instance != nextInstance || signing != nextSigning {
+	if version != fmt.Sprint(ReviewTopologySchemaVersion) || instance != nextInstance || signing != nextSigning {
 		t.Fatal("migration changed identity/version")
 	}
-	for _, table := range []string{"review_nonworker_front_pulls", "review_nonworker_run_front"} {
+	for _, table := range []string{"review_nonworker_front_pulls", "review_nonworker_run_front", "review_external_hosted_identities"} {
 		var count int
 		if err := f.store.DB().QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil || count != 0 {
 			t.Fatalf("migration fabricated facts in %s: %d, %v", table, count, err)
 		}
 	}
-	for _, domain := range []string{CurrentNonworkerFrontDomain} {
+	for _, domain := range []string{CurrentNonworkerFrontDomain, ExternalHostedIdentityDomain} {
 		var installed string
 		if err := f.store.DB().QueryRow("SELECT value FROM metadata WHERE key=?", "schema:"+domain).Scan(&installed); err != nil || installed != "1" {
 			t.Fatalf("expected schema version 1 for %s: %q, %v", domain, installed, err)
@@ -247,7 +247,7 @@ func TestPullMetadataQueueEditAndAdditivePreserve(t *testing.T) {
 // no historical body or operational row may change.
 func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 	t.Helper()
-	names, err := f.store.DB().Query(`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('review_hosted_discovery_state','review_pr_followers','review_activity_current','review_activity_undated','review_size_completions','review_run_order_bases','review_run_order_transitions','review_worker_run_front','review_worker_run_totals','review_delivery_child_candidates') ORDER BY name`)
+	names, err := f.store.DB().Query(`SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('review_hosted_discovery_state','review_pr_followers','review_activity_current','review_activity_undated','review_size_completions','review_topology_claims','review_run_order_bases','review_run_order_transitions','review_worker_run_front','review_worker_run_totals','review_delivery_child_candidates') ORDER BY name`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,6 +287,9 @@ func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 			t.Fatal("migration reinterpreted historical run ordinals", fences, err)
 		}
 	}
+	if err := ValidateQueueWindowCacheEpoch(t.Context(), f.store.DB()); err != nil {
+		t.Fatal("invalid queue window invalidation domain", err)
+	}
 	var reviewVersion int
 	if err := f.store.DB().QueryRow(`SELECT CAST(value AS INTEGER) FROM metadata WHERE key='schema:reviews'`).Scan(&reviewVersion); err != nil {
 		t.Fatal(err)
@@ -295,6 +298,9 @@ func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 		if err := ValidateReviewSizeCompletion(t.Context(), f.store.DB()); err != nil {
 			t.Fatal("migration produced an invalid review size projection", err)
 		}
+	}
+	if err := ReviewTopologyLayout(t.Context(), f.store.DB(), reviewVersion >= ReviewTopologySchemaVersion); err != nil {
+		t.Fatal("migration produced an invalid review topology layout", err)
 	}
 	result := map[string]string{}
 	split := false
@@ -330,11 +336,11 @@ func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 			if err = rows.Scan(targets...); err != nil {
 				t.Fatal(err)
 			}
-			if table == "metadata" && (values[0] == "schema:"+CurrentNonworkerFrontDomain) {
+			if table == "metadata" && (values[0] == "schema:"+CurrentNonworkerFrontDomain || values[0] == "schema:"+ExternalHostedIdentityDomain) {
 				result[values[0].(string)] = mustJSON(values[1])
 				continue
 			}
-			if table == "metadata" && (values[0] == "schema:reviews" || values[0] == "schema:review_notifications" || values[0] == "schema:review_retention_indexes" || values[0] == "schema:review_hosted_request_times" || values[0] == "schema:"+ActivityIndexDomain || values[0] == "schema:"+RunOrderBasisDomain) {
+			if table == "metadata" && (values[0] == "schema:reviews" || values[0] == "schema:review_notifications" || values[0] == "schema:review_retention_indexes" || values[0] == "schema:review_hosted_request_times" || values[0] == "schema:"+ActivityIndexDomain || values[0] == "schema:"+RunOrderBasisDomain || values[0] == "schema:"+QueueWindowCacheDomain || values[0] == queueWindowEpochKey) {
 				continue
 			}
 			var old []any
@@ -364,7 +370,8 @@ func metadataLegacyRows(t *testing.T, f *apiFixture) map[string]string {
 // stamps, tables and all nonempty data remain part of the retained witness.
 func metadataLegacyRowsEqual(before, after map[string]string) bool {
 	for domain, tables := range map[string][]string{
-		CurrentNonworkerFrontDomain: {"review_nonworker_front_pulls", "review_nonworker_run_front"},
+		CurrentNonworkerFrontDomain:  {"review_nonworker_front_pulls", "review_nonworker_run_front"},
+		ExternalHostedIdentityDomain: {"review_external_hosted_identities"},
 	} {
 		key := "schema:" + domain
 		if _, existed := before[key]; existed || after[key] != mustJSON("1") {
@@ -416,25 +423,14 @@ func TestPullMetadataNativePublicationPreservesOptionalFactsAndClearsOnHeadChang
 	}
 }
 
-// The ordinary source writer owns retained branch metadata independently
-// of the later derived queue topology and its fixture helpers.
-func publishPullMetadataFixtureBranches(t *testing.T, f *apiFixture, p PullInput, branches PullBranches) SourcePublication {
-	t.Helper()
-	p.Branches = &branches
-	p.Complete, p.CIState, p.Mergeability, p.MergeStateStatus = false, "", "", ""
-	receipt, err := sourcePublish(f, sourcePins(t, f, p.Number), p)
-	if err != nil || receipt.ID == "" || len(receipt.InvalidPulls) != 0 {
-		t.Fatalf("publish retained branch metadata: %+v, %v", receipt, err)
-	}
-	return receipt
-}
-
 func TestPullMetadataNativeDiffPreservesLongBranchIdentity(t *testing.T) {
 	f := newAPIFixture(t)
 	pull := nativePull(1)
 	historyObservationPost(t, f, reviewRequest(0, []PullInput{pull}), "long-branch-initial")
 	branches := PullBranches{HeadRepositoryID: 701, HeadRef: strings.Repeat("h", 218), DeliveryRef: strings.Repeat("d", 218)}
-	pinned := publishPullMetadataFixtureBranches(t, f, pull, branches)
+	sourcePull := pull
+	sourcePull.Branches = &branches
+	pinned := publishTopologyFacts(t, f, sourcePull)
 	pull.Diff = &PullDiff{Files: 2147483647, Additions: 2147483647, Deletions: 2147483647}
 	attempt := nativeAttempt("long-branch-diff", "prepared")
 	mustNativePublish(t, f, NativePublication{Pull: pull, Attempt: &attempt})
