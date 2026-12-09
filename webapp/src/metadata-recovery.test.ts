@@ -1,7 +1,7 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Api, ApiError } from './api';
-import { refreshVisibleProjectData } from './App';
+import { canRecoverWorkerOrder, refreshVisibleProjectData } from './App';
 import { startMetadataAttempt } from './metadata-recovery';
 import { refreshMetadataView, refreshProjectMetadata, verifiedWorkerFirstPage, WorkerOrderRefreshMismatch, workerOrderKey } from './project-metadata';
 import type { EventWatchCallbacks } from './events';
@@ -94,7 +94,7 @@ describe('project metadata recovery owner', () => {
     }
   });
 
-  it.each(['closed after refresh', 'still live', 'session expired'] as const)(
+  it.each(['closed after refresh', 'reconnecting after refresh', 'same order while reconnecting', 'still live', 'session expired'] as const)(
     'handles a stale continuation using the current project status: %s', async outcome => {
       const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
       const key = ['fc', 'worker_scope', 'instance_one', project.id, ''];
@@ -104,6 +104,7 @@ describe('project metadata recovery owner', () => {
       const expired = new ApiError('unauthorized', 'Session expired', 401);
       const present = vi.fn(async () => {
         if (outcome === 'session expired') throw expired;
+        if (outcome === 'same order while reconnecting') return orderKey;
         return workerOrderKey({ ...initial.presentation, worker_order: ['worker_one'] });
       });
       const reconnect = vi.fn();
@@ -112,16 +113,19 @@ describe('project metadata recovery owner', () => {
       const unsubscribe = new QueryObserver(client, {
         queryKey: page,
         queryFn: async () => {
-          if (outcome !== 'still live') live = 'closed';
+          if (outcome === 'reconnecting after refresh' || outcome === 'same order while reconnecting') live = 'reconnecting';
+          else if (outcome !== 'still live') live = 'closed';
           throw stale;
         },
       }).subscribe(() => {});
       try {
         const refresh = refreshVisibleProjectData(client, key, orderKey, new AbortController().signal,
-          reconnect, async () => live === 'closed' ? present() : undefined);
+          reconnect, async () => canRecoverWorkerOrder(live) ? present() : undefined);
         await expect(refresh).rejects.toBe(outcome === 'session expired' ? expired : stale);
         expect(present).toHaveBeenCalledTimes(outcome === 'still live' ? 0 : 1);
-        expect(reconnect).toHaveBeenCalledTimes(outcome === 'closed after refresh' ? 1 : 0);
+        expect(reconnect).toHaveBeenCalledTimes(
+          outcome === 'closed after refresh' || outcome === 'reconnecting after refresh' ? 1 : 0,
+        );
       } finally {
         unsubscribe(); client.clear();
       }

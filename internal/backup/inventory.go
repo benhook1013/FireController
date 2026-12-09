@@ -625,17 +625,17 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, invalid()
 	}
 	if err := core.ValidateEventAssignmentIndex(ctx, db, versions["event_assignment_index"] > 0); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	assignmentExpiryIndexed := versions["event_assignment_expiry_index"] > 0
 	if assignmentExpiryIndexed && versions["event_assignment_index"] == 0 {
 		return nil, invalid()
 	}
 	if err := core.ValidateEventAssignmentExpiryIndex(ctx, db, assignmentExpiryIndexed); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	if err := core.ValidateEventMessageSendIndex(ctx, db, versions["event_message_send_index"] > 0); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	workerDisplayOrderStamped := versions["worker_display_order"] > 0
 	if version < 6 && workerDisplayOrderStamped {
@@ -765,7 +765,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, invalid()
 		}
 		if err := presentation.ValidateActiveWorkerDisplaySchema(ctx, db); err != nil {
-			return nil, activeWorkerDisplayInventoryError(ctx, err)
+			return nil, validatedSchemaInventoryError(ctx, err)
 		}
 	} else if err := presentation.ValidateActiveWorkerDisplayPredecessor(ctx, db); err != nil {
 		return nil, schemaInventoryError(ctx)
@@ -1033,7 +1033,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	}
 	if versions["project_presentation"] >= 3 {
 		if err = presentation.ValidateActiveWorkerDisplayRows(ctx, db); err != nil {
-			return nil, activeWorkerDisplayInventoryError(ctx, err)
+			return nil, validatedSchemaInventoryError(ctx, err)
 		}
 	}
 	if err := inbox.ValidateNativeWorkerHandlingBoundary(ctx, db, versions["inbox"]); err != nil {
@@ -2006,8 +2006,8 @@ func validateBaseMigrationNamespace(ctx context.Context, db sqlReader, version i
 	return nil
 }
 
-// Only a confirmed mismatch proves that the current projection is invalid.
-func activeWorkerDisplayInventoryError(ctx context.Context, err error) error {
+// Only a confirmed mismatch proves that the validated schema is invalid.
+func validatedSchemaInventoryError(ctx context.Context, err error) error {
 	if contextErr := checkContext(ctx); contextErr != nil {
 		return contextErr
 	}

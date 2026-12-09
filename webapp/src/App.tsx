@@ -158,7 +158,7 @@ function PrivateApp() {
   const metadataAttempt = metadataRetry?.lifetime === projectLifetime ? metadataRetry?.attempt ?? 0 : 0;
   function reconnectProjectUpdates() {
     const live = current.current;
-    if (!live || metadataStatus !== 'closed' || !isCurrentProjectView(live.project.id, route.current.pathname, live.projectController, projectLifetime)) return;
+    if (!live || !canRecoverWorkerOrder(metadataStatus) || !isCurrentProjectView(live.project.id, route.current.pathname, live.projectController, projectLifetime)) return;
     setMetadataStatus('connecting');
     setMetadataRetry(previous => ({ lifetime: live.projectController, attempt: previous?.lifetime === live.projectController ? previous.attempt + 1 : 1 }));
   }
@@ -238,6 +238,10 @@ export function ProjectUpdateNotice({ status, reconnect }: { status: LiveStatus;
   return <p className="notice" role="status">Project updates {status === 'connecting' ? 'connecting' : 'disconnected'}. Displayed project data may be stale. {status === 'closed' && <button type="button" onClick={reconnect}>Reconnect project updates</button>}</p>;
 }
 
+export function canRecoverWorkerOrder(status: LiveStatus): boolean {
+  return status === 'closed' || status === 'reconnecting';
+}
+
 export async function refreshVisibleProjectData(client: QueryClient, key: QueryKey, orderKey: string, signal: AbortSignal, reconnect: () => void, readOrder?: (signal: AbortSignal) => Promise<string | undefined>): Promise<void> {
   let orderConflict = false, possibleStaleContinuation = false;
   try {
@@ -263,7 +267,7 @@ export async function refreshVisibleProjectData(client: QueryClient, key: QueryK
       }
     }
     // Keep successful independent refreshes. The project owner will take a
-    // fresh snapshot only if its stream is closed and its route is still current.
+    // fresh snapshot only if its stream is closed or reconnecting and its route is still current.
     if (orderConflict && !signal.aborted && !terminal(error)) reconnect();
     throw error;
   }
@@ -322,7 +326,7 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
     setRefreshing(true);
     try {
       await refreshVisibleProjectData(queryClient, key, workerOrderKey(presentation), session.controller.signal, () => metadataRef.current.reconnect(),
-        async signal => metadataRef.current.status === 'closed'
+        async signal => canRecoverWorkerOrder(metadataRef.current.status)
           ? workerOrderKey((await session.api.presentation(signal)).presentation)
           : undefined);
     }
