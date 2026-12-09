@@ -33,10 +33,7 @@ func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) 
 			held := holdAutomaticCLISource(t, f, front, reason)
 			stopped := cliWaitRead(t, f, front.ID)
 			heldAt, _ := attemptRecordedTime(stopped.UpdatedAt)
-			delay := transientSourceDelay
-			if cliAllowanceCheckHold(reason) {
-				delay = cliAllowanceRetrySchedule[0]
-			}
+			delay := unusedPreparationRetrySchedule[0]
 			now := heldAt.Add(delay - time.Nanosecond)
 			f.e.schedulingNow = func() time.Time { return now }
 
@@ -93,32 +90,33 @@ func TestAutomaticCLITransientSourceRetryPreservesQueueAndHistory(t *testing.T) 
 				t.Fatal("successor bypassed earlier eligible request", a, err)
 			}
 
-			if cliAllowanceCheckHold(reason) {
-				// A failed quota check keeps retrying on the growing schedule.
+			if reason != legacyCLISourceHold {
+				// A transient hold keeps retrying on the growing schedule.
 				again := holdAutomaticCLISource(t, f, retried, reason)
 				againAt, _ := attemptRecordedTime(cliWaitRead(t, f, front.ID).UpdatedAt)
-				now = againAt.Add(cliAllowanceRetrySchedule[1] - time.Nanosecond)
+				now = againAt.Add(unusedPreparationRetrySchedule[1] - time.Nanosecond)
 				schedulingCLIGenerate(t, f, false)
 				if early := cliWaitRead(t, f, front.ID); early.AttemptID != again.ID || early.State != "held" {
-					t.Fatal("second quota retry ran before its backoff", early)
+					t.Fatal("second retry ran before its backoff", early)
 				}
-				now = againAt.Add(cliAllowanceRetrySchedule[1])
+				now = againAt.Add(unusedPreparationRetrySchedule[1])
 				schedulingCLIGenerate(t, f, true)
 				if second := cliWaitRead(t, f, front.ID); second.State != "queued" {
-					t.Fatal("failed quota check did not retry a second time", second)
+					t.Fatal("transient hold did not retry a second time", second)
 				}
 				if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
 					return ValidateOperationWaitsSnapshot(ctx, tx)
 				}); err != nil {
-					t.Fatal("repeated quota retries failed backup validation", err)
+					t.Fatal("repeated retries failed backup validation", err)
 				}
 				return
 			}
-			heldAgain := holdAutomaticCLISource(t, f, retried, transientCLISourceHold)
-			now = now.Add(2 * transientSourceDelay)
+			// A legacy generic hold needs fresh proof of a recovered read each time.
+			heldAgain := holdAutomaticCLISource(t, f, retried, legacyCLISourceHold)
+			now = now.Add(2 * unusedPreparationRetrySchedule[1])
 			schedulingCLIGenerate(t, f, false)
 			if final := cliWaitRead(t, f, front.ID); final.AttemptID != heldAgain.ID || final.State != "held" {
-				t.Fatal("retry cap did not hold", final)
+				t.Fatal("legacy retry ran without recovered source proof", final)
 			}
 		})
 	}
@@ -142,6 +140,65 @@ func TestAutomaticCLITransientSourceRetryRefusesAttemptWithAllowance(t *testing.
 			}
 			f.e.schedulingNow = func() time.Time { return time.Now().Add(time.Minute) }
 			schedulingCLIGenerate(t, f, false)
+		})
+	}
+}
+
+// A transient GitHub source failure (FireController #135 CLI and nine Hosted
+// lanes on 9 Dec 2026) retries on the shared schedule on both lanes; once it
+// runs out the lane stays held and counts as a stuck review.
+func TestAutomaticTransientSourceRetryBothLanesUntilScheduleEnds(t *testing.T) {
+	for _, channel := range []string{"cli", "hosted"} {
+		t.Run(channel, func(t *testing.T) {
+			enable, generate := schedulingLaneHelpers(channel)
+			f := schedulingFixtureWithQueue(t, []int64{2})
+			enable(t, f, 0, true)
+			generate(t, f, true)
+			selectionNext(t, f, &refreshTestReader{})
+			o := cliWaitRead(t, f, schedulingLatest(t, f).OperationID)
+			if o.Channel != channel {
+				t.Fatal(o)
+			}
+			now := time.Now()
+			f.e.schedulingNow = func() time.Time { return now }
+			faulty := func() bool {
+				var n int
+				if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_operations o WHERE o.id=? AND `+FaultStopSQL("o"), o.ID).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n == 1
+			}
+			for i, delay := range unusedPreparationRetrySchedule {
+				held := holdAutomaticCLISource(t, f, cliWaitRead(t, f, o.ID), transientCLISourceHold)
+				if faulty() {
+					t.Fatal("retrying hold alerted as stuck", i)
+				}
+				heldAt, _ := attemptRecordedTime(cliWaitRead(t, f, o.ID).UpdatedAt)
+				now = heldAt.Add(delay - time.Nanosecond)
+				generate(t, f, false)
+				if early := cliWaitRead(t, f, o.ID); early.AttemptID != held.ID {
+					t.Fatal("retry ran before its backoff", i, early)
+				}
+				now = heldAt.Add(delay)
+				generate(t, f, true)
+				if retried := cliWaitRead(t, f, o.ID); retried.State != "queued" {
+					t.Fatal("transient hold did not retry", i, retried)
+				}
+			}
+			last := holdAutomaticCLISource(t, f, cliWaitRead(t, f, o.ID), transientCLISourceHold)
+			now = now.Add(2 * time.Hour)
+			generate(t, f, false)
+			if final := cliWaitRead(t, f, o.ID); final.AttemptID != last.ID || final.State != "held" {
+				t.Fatal("retries did not stop at the end of the schedule", final)
+			}
+			if !faulty() {
+				t.Fatal("exhausted transient hold did not alert")
+			}
+			if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+				return ValidateOperationWaitsSnapshot(ctx, tx)
+			}); err != nil {
+				t.Fatal("retry history failed backup validation", err)
+			}
 		})
 	}
 }

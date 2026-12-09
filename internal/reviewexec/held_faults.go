@@ -34,10 +34,10 @@ func FaultStopSQL(o string) string {
 	for i, reason := range normalStopReasons {
 		quoted[i] = "'" + reason + "'"
 	}
-	// A failed quota check still on its retry schedule is waiting, not stuck.
-	retrying := o + `.channel='cli' AND ` + o + `.reason IN ('` + cliAllowanceLookupHold + `','` + cliAllowanceTimeoutHold + `') AND (SELECT count(*) FROM review_execution_attempts old
+	// A transient hold still on its retry schedule is waiting, not stuck.
+	retrying := unusedRetrySQL(o, o+".reason") + ` AND (SELECT count(*) FROM review_execution_attempts old
  JOIN review_execution_transitions t ON t.attempt_id=old.id AND t.revision=2 WHERE old.operation_id=` + o + `.id AND old.id<>` + o + `.attempt_id
- AND t.reason IN ('` + cliAllowanceLookupHold + `','` + cliAllowanceTimeoutHold + `'))<` + strconv.Itoa(len(cliAllowanceRetrySchedule))
+ AND ` + unusedRetrySQL(o, "t.reason") + `)<` + strconv.Itoa(len(unusedPreparationRetrySchedule))
 	return `(` + o + `.state IN ('held','failed') AND NOT (` + retrying + `) AND (` + o + `.reason NOT IN (` + strings.Join(quoted, ",") + `)
  OR ` + o + `.reason='` + HostedReplyWaitReason + `' AND EXISTS(SELECT 1 FROM review_hosted_reply_waits w WHERE w.operation_id=` + o + `.id AND w.state IN ('expired','replied') AND w.replacement_operation_id='')))`
 }
