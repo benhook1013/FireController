@@ -1715,7 +1715,6 @@ function CompactRunPill({
         run.complete &&
         run.attributable &&
         run.finalized &&
-        run.accepted === 0 &&
         run.current_accepted === 0 &&
         run.current_pending_fixes === 0
       }

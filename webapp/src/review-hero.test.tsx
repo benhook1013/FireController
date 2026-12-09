@@ -261,7 +261,19 @@ describe('merge-head recent review rounds', () => {
       },
     ];
     expect(markup(false)).toContain('review-pill-zero');
+    const corrected = {
+      ...(archive.items[0] as ReviewRunSummary),
+      accepted: 1,
+      routed: 0,
+      current_routed: 0,
+    };
+    archive.items = [corrected];
+    expect(markup(false)).toContain('<strong>4/0/0</strong>');
+    expect(markup(false)).toContain('review-pill-zero');
     for (const value of [
+      { ...corrected, current_accepted: 1 },
+      { ...corrected, current_pending_fixes: 1 },
+      { ...corrected, current_accepted: undefined },
       { ...(archive.items[0] as ReviewRunSummary), complete: false },
       { ...(archive.items[0] as ReviewRunSummary), attributable: false },
     ]) {
