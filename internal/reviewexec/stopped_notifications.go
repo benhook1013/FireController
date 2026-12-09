@@ -54,6 +54,15 @@ func publishStoppedOperationNotice(ctx context.Context, tx *sql.Tx, operation Op
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections s JOIN review_automatic_selections a ON a.project_id=s.project_id AND a.selection_id=s.id WHERE s.project_id=? AND s.operation_id=?)`, operation.ProjectID, operation.ID).Scan(&automatic); err != nil {
 		return err
 	}
+	// A wait the controller rechecks by itself needs nothing from anyone yet:
+	// a reply-pending hold keeps a durable recheck that files the follow-up
+	// request (adopted from exactly these held operations), and an automatic
+	// lane retries after a cooldown. If the reply wait runs out with no
+	// follow-up, instance health reports it as a fault stop.
+	replyWait := operation.Channel == "hosted" && state == "held" && reason == HostedReplyWaitReason && operation.AttemptID != ""
+	if replyWait || automatic && operation.Channel == "hosted" && state == "held" && (reason == "hosted_chat_cooldown" || reason == "hosted_allowance_cooldown") {
+		return nil
+	}
 	if automatic {
 		routine, err := routineAutomaticStop(ctx, tx, operation.ProjectID, operation.ID, operation.Channel, state, reason)
 		if err != nil {

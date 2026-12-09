@@ -16,6 +16,7 @@ import (
 	"github.com/benhook1013/FireController/internal/backuphealth"
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewexec"
+	"github.com/benhook1013/FireController/internal/reviews"
 )
 
 const (
@@ -44,6 +45,8 @@ const (
 	restoreProofMaxAge  = 8 * 24 * time.Hour
 	keepBoots           = 50
 	reportEscalate      = 24 * time.Hour
+	// A lane decision older than this means the lane stopped scanning.
+	blockedLaneFresh = 30 * time.Minute
 )
 
 // Config selects the facts the monitor reads. Paths are operator files; the
@@ -182,7 +185,11 @@ func (m *Monitor) Check(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		all := append([]finding{local, stuck, {kind: "unclean_restart", ok: true, resolveAfter: uncleanResolveAfter}}, findings...)
+		blocked, err := blockedReviews(ctx, tx, now)
+		if err != nil {
+			return err
+		}
+		all := append([]finding{local, stuck, blocked, {kind: "unclean_restart", ok: true, resolveAfter: uncleanResolveAfter}}, findings...)
 		if err = reconcile(ctx, tx, now, all); err != nil {
 			return err
 		}
@@ -468,6 +475,30 @@ func stuckOperations(ctx context.Context, tx *sql.Tx, now time.Time) (finding, e
 	return f, faults.Err()
 }
 
+// blockedReviews turns review lanes held on an owner-fixed reason into owned
+// conditions for the PR's review owner. The subject names the PR head, so a
+// new push clears the old condition and starts afresh.
+func blockedReviews(ctx context.Context, tx *sql.Tx, now time.Time) (finding, error) {
+	f := finding{kind: "review_blocked", ok: true}
+	pulls, err := reviewexec.BlockedPulls(ctx, tx, now.Add(-blockedLaneFresh))
+	if err != nil {
+		return f, err
+	}
+	for _, p := range pulls {
+		owner, err := reviews.FollowerNoticeRecipient(ctx, tx, p.ProjectID, p.PullNumber, false)
+		if err != nil {
+			return f, err
+		}
+		lanes := strings.Join(p.Lanes, " and ")
+		detail := fmt.Sprintf("%s PR #%d at %s: the %s review lane is held (%s) and cannot review it.", p.ProjectName, p.PullNumber, p.Head[:12], lanes, p.Reason)
+		if p.Reason == "parent_moved" {
+			detail += " The PR head does not contain its parent PR's current head, or GitHub kept an old base commit the controller's same-base repair could not refresh. Restack this PR onto its parent's current head and push (pushes resolve this), or reapply the same base if the head already contains the parent."
+		}
+		f.problems = append(f.problems, observation{kind: "review_blocked", subject: fmt.Sprintf("%s #%d %s %s", p.ProjectID, p.PullNumber, p.Head[:12], p.Reason), severity: "warning", detail: detail, project: p.ProjectID, recipient: owner})
+	}
+	return f, nil
+}
+
 // push sends due critical pushes and clear notices. A failed push leaves
 // last_push_at unchanged so the next tick retries.
 func (m *Monitor) push(ctx context.Context, now time.Time) error {
@@ -490,7 +521,7 @@ func (m *Monitor) push(ctx context.Context, now time.Time) error {
 		for rows.Next() {
 			var i Issue
 			var cleared string
-			if err = rows.Scan(&i.ID, &i.Kind, &i.Subject, &i.Severity, &i.State, &i.FirstSeenAt, &i.LastSeenAt, &i.Occurrences, &i.Detail, &i.ResolvedAt, &i.ResolutionNote, &i.NotifiedAt, &i.Reminders, &i.LastReminderAt, &i.LastPushAt, &cleared); err != nil {
+			if err = rows.Scan(&i.ID, &i.Kind, &i.Subject, &i.Severity, &i.State, &i.FirstSeenAt, &i.LastSeenAt, &i.Occurrences, &i.Detail, &i.ResolvedAt, &i.ResolutionNote, &i.NotifiedAt, &i.Reminders, &i.LastReminderAt, &i.LastPushAt, &i.ProjectID, &i.Recipient, &i.EscalatedAt, &cleared); err != nil {
 				return err
 			}
 			pending = append(pending, due{i, i.State == "resolved"})

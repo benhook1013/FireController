@@ -1,6 +1,6 @@
 # Instance health
 
-Status: implemented. The controller records instance-level problems, tells the operator workers of one operations home project through the Controller inbox and pushes critical problems to a private ntfy topic. Site-down detection stays external (an uptime monitor on `/readyz`), because the service cannot report its own death.
+Status: implemented. The controller records instance-level problems and [owned conditions](#owned-conditions) that block an agent's work, tells the operator workers of one operations home project through the Controller inbox and pushes critical problems to a private ntfy topic. Site-down detection stays external (an uptime monitor on `/readyz`), because the service cannot report its own death.
 
 ## Store
 
@@ -17,6 +17,7 @@ One daemon goroutine checks 30 seconds after start and then every 5 minutes, wit
 | `backup_local`, `backup_offsite:<label>` | failed or overdue; unknown for more than 1 hour | warning, critical after 24 hours open | healthy |
 | `unclean_restart` | a previous boot of this instance without a clean shutdown | warning; critical at 3 or more in 1 hour | 24 hours without a new one |
 | `stuck_review_operation:<operation>` | preparing, posting, active or uncertain with no change, attempt transition or live hosted reply wait for 2 hours (at most 50); or a finished Hosted review on an open PR that could not be read, reported on the next check because it is a controller fault its PR owner cannot fix (at most 50); or a held or failed review that has stayed its PR lane's newest operation for 15 minutes (within 3 days) with a stop that is not a normal wait such as a limit, cooldown, parent or newer push (the list is `normalStopReasons` in `internal/reviewexec/held_faults.go`; unlisted reasons alert) (at most 50) | warning; an unread review becomes critical after 3 hours open | when it moves, is recovered or is released, or a newer review runs |
+| `review_blocked` (subject `<project> #<pr> <head12> <reason>`) | an automatic review lane's latest selection decision (seen in the last 30 minutes) held an open PR for a reason only its owner can fix, and that lane still owes the PR a review (rounds not complete; or, with no rounds set, not yet covered). Today the one reason is `parent_moved`, after the same-base repair in [review source](review-source.md#parentbase-metadata-recovery) failed. An [owned condition](#owned-conditions) for the PR's review owner | warning; critical when escalated | the lane stops holding the PR, stops scanning it, or no longer owes it a review; a new head is a new subject |
 | `disk_low` | data volume below 15% free | warning; critical below 5% | above 15% |
 | `memory_high` | cgroup working set (usage minus inactive file cache) above 85% of `memory.max` for 3 checks | warning | at or below 85% |
 | `wake_failed`, `wake_stuck` (subject `<project>/<worker>`) | reported open by the worker wake helper | warning, critical after 24 hours open | reported resolved |
@@ -24,6 +25,17 @@ One daemon goroutine checks 30 seconds after start and then every 5 minutes, wit
 | `restore_proof` | no result for this instance, or no success for more than 8 days | warning; critical when the last proof failed | a recent success |
 
 A local backup counts as overdue only after interval + attempt timeout + 40 minutes + 5 minutes reporter age: a due backup may wait that long on the shared backup phase lease behind the offsite batch or a deploy.
+
+## Owned conditions
+
+A row may name a `project_id` and `recipient` worker. That makes it an owned condition: something blocking work that the named worker is expected to fix. It is the one mechanism for "this is still blocking" reminders; a feature that needs one adds a detector finding with an owner rather than its own reminder store.
+
+- Opened: one Controller message to the owner in that project (key `health:<issue>:open`), naming what is blocked and what clears it.
+- Reminders: one hour after opening, then every four hours while it stays open, each saying how long it has been blocked (`health:<issue>:reminder:<n>`, no cap). Each newer notice supersedes the older pending one.
+- Escalation: a day after opening, the operators get one health notice (`health:<issue>:escalated`) and the row becomes critical, so it is also pushed. Owner reminders continue.
+- Cleared: when the detector no longer reports it, the row resolves and every pending notice for it is superseded; nothing is sent. A detector that keys the subject on a PR head gets "resets on a new push" for free.
+
+The owner is the PR's one notice recipient ([one owner per notice](review-notifications.md#one-owner-per-notice)). With no owner the row is an ordinary operator issue. A changed owner takes over from the next reminder. Operator issues keep their own schedule below. Owner, project and escalation time are kept off the issue wire shape, so strict clients are unaffected; the detail names the PR.
 
 ## Notices and pushes
 

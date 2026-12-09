@@ -43,13 +43,18 @@ type Issue struct {
 	Reminders      int    `json:"reminders"`
 	LastReminderAt string `json:"last_reminder_at,omitempty"`
 	LastPushAt     string `json:"last_push_at,omitempty"`
+	// An owned condition notifies Recipient in ProjectID first; it reaches
+	// the operators only at EscalatedAt. Kept off the wire for strict clients.
+	ProjectID   string `json:"-"`
+	Recipient   string `json:"-"`
+	EscalatedAt string `json:"-"`
 }
 
-const issueColumns = `id,kind,subject,severity,state,first_seen_at,last_seen_at,occurrences,detail,resolved_at,resolution_note,notified_at,reminders,last_reminder_at,last_push_at`
+const issueColumns = `id,kind,subject,severity,state,first_seen_at,last_seen_at,occurrences,detail,resolved_at,resolution_note,notified_at,reminders,last_reminder_at,last_push_at,project_id,recipient,escalated_at`
 
 func scanIssue(row interface{ Scan(...any) error }) (Issue, error) {
 	var i Issue
-	err := row.Scan(&i.ID, &i.Kind, &i.Subject, &i.Severity, &i.State, &i.FirstSeenAt, &i.LastSeenAt, &i.Occurrences, &i.Detail, &i.ResolvedAt, &i.ResolutionNote, &i.NotifiedAt, &i.Reminders, &i.LastReminderAt, &i.LastPushAt)
+	err := row.Scan(&i.ID, &i.Kind, &i.Subject, &i.Severity, &i.State, &i.FirstSeenAt, &i.LastSeenAt, &i.Occurrences, &i.Detail, &i.ResolvedAt, &i.ResolutionNote, &i.NotifiedAt, &i.Reminders, &i.LastReminderAt, &i.LastPushAt, &i.ProjectID, &i.Recipient, &i.EscalatedAt)
 	return i, err
 }
 
@@ -60,6 +65,9 @@ type observation struct {
 	escalate time.Duration
 	// repeat counts a new discrete occurrence (an unclean start) immediately.
 	repeat bool
+	// project and recipient make this an owned condition: the recipient
+	// worker is told first, and operators only when it escalates.
+	project, recipient string
 }
 
 // finding is one detector's complete result for a kind. Open issues of an
@@ -226,19 +234,22 @@ func openIssues(ctx context.Context, tx *sql.Tx, kind string) ([]Issue, error) {
 func observe(ctx context.Context, tx *sql.Tx, ops operators, now time.Time, o observation) error {
 	at := stamp(now)
 	o.subject, o.detail = short(o.subject, 160), short(o.detail, 400)
+	if o.project == "" || o.recipient == "" {
+		o.project, o.recipient = "", ""
+	}
 	issue, err := scanIssue(tx.QueryRowContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE kind=? AND subject=? AND state='open'`, o.kind, o.subject))
 	if errors.Is(err, sql.ErrNoRows) {
 		id, err := newIssueID()
 		if err != nil {
 			return err
 		}
-		issue = Issue{ID: id, Kind: o.kind, Subject: o.subject, Severity: o.severity, State: "open", FirstSeenAt: at, LastSeenAt: at, Occurrences: 1, Detail: o.detail}
-		if sent, err := notify(ctx, tx, ops, issue, "open", noticeBody(issue, "issue opened")); err != nil {
+		issue = Issue{ID: id, Kind: o.kind, Subject: o.subject, Severity: o.severity, State: "open", FirstSeenAt: at, LastSeenAt: at, Occurrences: 1, Detail: o.detail, ProjectID: o.project, Recipient: o.recipient}
+		if sent, err := notifyIssue(ctx, tx, ops, issue, "open", now); err != nil {
 			return err
 		} else if sent {
 			issue.NotifiedAt = at
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO instance_health_issues(`+issueColumns+`,clear_pushed_at) VALUES(?,?,?,?,?,?,?,?,?,'','',?,0,'','','')`, issue.ID, issue.Kind, issue.Subject, issue.Severity, issue.State, issue.FirstSeenAt, issue.LastSeenAt, issue.Occurrences, issue.Detail, issue.NotifiedAt)
+		_, err = tx.ExecContext(ctx, `INSERT INTO instance_health_issues(`+issueColumns+`,clear_pushed_at) VALUES(?,?,?,?,?,?,?,?,?,'','',?,0,'','',?,?,'','')`, issue.ID, issue.Kind, issue.Subject, issue.Severity, issue.State, issue.FirstSeenAt, issue.LastSeenAt, issue.Occurrences, issue.Detail, issue.NotifiedAt, issue.ProjectID, issue.Recipient)
 		return err
 	}
 	if err != nil {
@@ -248,17 +259,24 @@ func observe(ctx context.Context, tx *sql.Tx, ops operators, now time.Time, o ob
 	if severity == "warning" && o.escalate > 0 && now.Sub(parse(issue.FirstSeenAt)) > o.escalate {
 		severity = "critical"
 	}
-	changed := severity != issue.Severity || o.detail != issue.Detail
+	if issue.EscalatedAt != "" {
+		severity = "critical"
+	}
+	// A changed owner takes over from the next reminder; no extra notice.
+	changed := severity != issue.Severity || o.detail != issue.Detail || o.project != issue.ProjectID || o.recipient != issue.Recipient
 	if !o.repeat && !changed && now.Sub(parse(issue.LastSeenAt)) < seenWriteInterval {
 		return nil
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET severity=?,detail=?,last_seen_at=?,occurrences=occurrences+1 WHERE id=? AND state='open'`, severity, o.detail, at, issue.ID)
+	_, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET severity=?,detail=?,last_seen_at=?,occurrences=occurrences+1,project_id=?,recipient=? WHERE id=? AND state='open'`, severity, o.detail, at, o.project, o.recipient, issue.ID)
 	return err
 }
 
 func resolve(ctx context.Context, tx *sql.Tx, ops operators, issue Issue, at, note string) error {
-	if ops.home != "" {
-		if err := inbox.SupersedeHealthAttention(ctx, tx, ops.home, issue.ID); err != nil {
+	for _, project := range []string{ops.home, issue.ProjectID} {
+		if project == "" {
+			continue
+		}
+		if err := inbox.SupersedeHealthAttention(ctx, tx, project, issue.ID); err != nil {
 			return err
 		}
 	}
@@ -268,27 +286,54 @@ func resolve(ctx context.Context, tx *sql.Tx, ops operators, issue Issue, at, no
 	return err
 }
 
-// remind sends a late first notice once operators exist, then up to three
-// reminders a day apart while an issue stays open.
+// Owned conditions follow one schedule: a notice to the owner when opened, a
+// reminder an hour later, then one every four hours while the condition stays
+// open, and one escalation to the operators a day after it opened. Operator
+// issues (and escalated conditions) keep the daily schedule of at most three
+// reminders. See docs/instance-health.md#owned-conditions.
+const (
+	ownerFirstReminder = time.Hour
+	ownerReminderEvery = 4 * time.Hour
+	ownerEscalateAfter = 24 * time.Hour
+)
+
+// notifyIssue sends an issue's open or reminder notice to whoever it is
+// currently for: its owner, or the operators.
+func notifyIssue(ctx context.Context, tx *sql.Tx, ops operators, issue Issue, key string, now time.Time) (bool, error) {
+	if issue.Recipient == "" {
+		lead := "issue opened"
+		if key != "open" {
+			lead = key
+		}
+		return notify(ctx, tx, ops, issue, key, noticeBody(issue, lead))
+	}
+	id, err := inbox.PublishHealthNotice(ctx, tx, core.Scope{ProjectID: issue.ProjectID, PrincipalID: servicePrincipal}, "health:"+issue.ID+":"+key, issue.Recipient, ownerNoticeBody(issue, key, now), issue.ID, true)
+	return id != "", err
+}
+
+func ownerNoticeBody(issue Issue, key string, now time.Time) string {
+	lead := "FireController: blocked."
+	if key != "open" {
+		lead = fmt.Sprintf("FireController reminder: still blocked after %s.", duration(now.Sub(parse(issue.FirstSeenAt))))
+	}
+	return short(fmt.Sprintf("%s %s This notice repeats an hour after it opens and then every four hours until the condition clears; after a day it is escalated to the instance operators. Condition %s.", lead, issue.Detail, issue.ID), 2000)
+}
+
+// remind sends due first notices, reminders and escalations.
 func remind(ctx context.Context, tx *sql.Tx, ops operators, now time.Time) error {
+	if err := remindOwners(ctx, tx, ops, now); err != nil {
+		return err
+	}
 	if len(ops.workers) == 0 {
 		return nil
 	}
 	cutoff := stamp(now.Add(-reminderInterval))
-	rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE state='open' AND (notified_at='' OR reminders<? AND max(notified_at,last_reminder_at)<=?) LIMIT 50`, maxReminders, cutoff)
+	rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE state='open' AND recipient='' AND (notified_at='' OR reminders<? AND max(notified_at,last_reminder_at)<=?) LIMIT 50`, maxReminders, cutoff)
 	if err != nil {
 		return err
 	}
-	var due []Issue
-	for rows.Next() {
-		issue, err := scanIssue(rows)
-		if err != nil {
-			rows.Close()
-			return err
-		}
-		due = append(due, issue)
-	}
-	if err = rows.Close(); err != nil {
+	due, err := scanIssues(rows)
+	if err != nil {
 		return err
 	}
 	at := stamp(now)
@@ -314,6 +359,73 @@ func remind(ctx context.Context, tx *sql.Tx, ops operators, now time.Time) error
 		}
 	}
 	return nil
+}
+
+// remindOwners runs the owned-condition schedule. A reminder counter only
+// grows while its condition stays open, so each notice key is used once.
+func remindOwners(ctx context.Context, tx *sql.Tx, ops operators, now time.Time) error {
+	rows, err := tx.QueryContext(ctx, `SELECT `+issueColumns+` FROM instance_health_issues WHERE state='open' AND recipient<>'' AND (notified_at=''
+ OR reminders=0 AND max(notified_at,last_reminder_at)<=? OR reminders>0 AND max(notified_at,last_reminder_at)<=? OR escalated_at='' AND first_seen_at<=?) ORDER BY first_seen_at LIMIT 50`, stamp(now.Add(-ownerFirstReminder)), stamp(now.Add(-ownerReminderEvery)), stamp(now.Add(-ownerEscalateAfter)))
+	if err != nil {
+		return err
+	}
+	due, err := scanIssues(rows)
+	if err != nil {
+		return err
+	}
+	at := stamp(now)
+	for _, issue := range due {
+		if issue.EscalatedAt == "" && !now.Before(parse(issue.FirstSeenAt).Add(ownerEscalateAfter)) && len(ops.workers) > 0 {
+			if _, err := notify(ctx, tx, ops, issue, "escalated", noticeBody(issue, fmt.Sprintf("escalation: blocked for %s, owner %s told %d times", duration(now.Sub(parse(issue.FirstSeenAt))), issue.Recipient, issue.Reminders+1))); err != nil {
+				return err
+			}
+			if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET escalated_at=?,severity='critical' WHERE id=?`, at, issue.ID); err != nil {
+				return err
+			}
+		}
+		if issue.NotifiedAt == "" {
+			if sent, err := notifyIssue(ctx, tx, ops, issue, "open", now); err != nil {
+				return err
+			} else if sent {
+				if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET notified_at=? WHERE id=?`, at, issue.ID); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		every := ownerReminderEvery
+		if issue.Reminders == 0 {
+			every = ownerFirstReminder
+		}
+		last := issue.NotifiedAt
+		if issue.LastReminderAt > last {
+			last = issue.LastReminderAt
+		}
+		if now.Before(parse(last).Add(every)) {
+			continue
+		}
+		n := issue.Reminders + 1
+		if _, err := notifyIssue(ctx, tx, ops, issue, fmt.Sprintf("reminder:%d", n), now); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE instance_health_issues SET reminders=?,last_reminder_at=? WHERE id=?`, n, at, issue.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func scanIssues(rows *sql.Rows) ([]Issue, error) {
+	defer rows.Close()
+	var out []Issue
+	for rows.Next() {
+		issue, err := scanIssue(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, issue)
+	}
+	return out, rows.Close()
 }
 
 // pruneResolved drops old resolved rows in one bounded batch.

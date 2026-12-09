@@ -428,6 +428,19 @@ func TestStoppedNoticeTerminalWaitingReasonsAreActionable(t *testing.T) {
 	}
 }
 
+// A Hosted hold whose allowance query got no reply keeps a durable recheck
+// that files the follow-up request itself, so it sends no stop notice; the
+// same reason on CLI (no recheck) still does, as above.
+func TestStoppedNoticeHostedReplyWaitStaysQuiet(t *testing.T) {
+	f, a := completionNoticeStartedFixture(t, "hosted")
+	if _, err := f.e.Advance(t.Context(), a.ProjectID, a.ID, a.Revision, "held", HostedReplyWaitReason, ""); err != nil {
+		t.Fatal(err)
+	}
+	if o := stoppedRead(t, f, a.OperationID); o.State != "held" || completionNoticeCount(t, f) != 0 {
+		t.Fatal("self-rechecking reply wait sent a stop notice", o)
+	}
+}
+
 func TestStoppedNoticeDurableQueuedQuotaRetriesStayQuiet(t *testing.T) {
 	for _, channel := range []string{"cli", "hosted"} {
 		t.Run(channel, func(t *testing.T) {

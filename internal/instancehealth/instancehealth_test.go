@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -388,5 +389,112 @@ func TestFaultStopAlertsOnlyForRealFaults(t *testing.T) {
 	insert("op-retry", 1, "active", "", now.Format(time.RFC3339Nano))
 	if open := check(); len(open) != 0 {
 		t.Fatal("a newer review did not clear the fault", open)
+	}
+}
+
+// A review lane held on parent_moved is an owned condition: the PR's owner
+// is told at once, reminded after an hour and then every four hours with the
+// time blocked, and the operators hear of it only after a day. A new head
+// clears the old condition and opens a fresh one; an idle lane clears it.
+func TestBlockedReviewRemindsOwnerThenEscalates(t *testing.T) {
+	f := setup(t)
+	if w := f.do(http.MethodPut, "/api/v1/projects/"+f.home+"/health/settings", f.admin, "", map[string]any{"operations_home_project_id": f.home, "operators": []string{f.operator}}); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	owner := f.create("/api/v1/projects/"+f.other+"/workers", map[string]any{"name": "Owner"})
+	start := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	now := start
+	if _, err := f.store.DB().Exec(`INSERT INTO review_pr_followers(project_id,pull_number,worker_id,mode,revision,updated_at) VALUES(?,7,?,'auto',1,?)`, f.other, owner, start.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	decide := func(head string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"sequence":0,"phase":"selection","outcome":"held","reason":"parent_moved","candidates":[{"pull_number":7,"head_sha":"%s","outcome":"held","reason":"parent_moved"}],"first_seen_at":"","last_seen_at":"","occurrences":0}`, head)
+		if _, err := f.store.DB().Exec(`INSERT INTO review_selection_decision_history(project_id,channel,phase,fingerprint,body,first_seen_at,last_seen_at,occurrences) VALUES(?,'hosted','selection',?,?,?,?,1)`, f.other, head, body, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := instancehealth.New(f.store, instancehealth.Config{DataDir: f.dir, Now: func() time.Time { return now }, LocalBackup: func(context.Context, *sql.Tx) (backuphealth.LocalRecord, error) {
+		return backuphealth.LocalRecord{}, nil
+	}})
+	step := func(d time.Duration) {
+		t.Helper()
+		now = start.Add(d)
+		if _, err := f.store.DB().Exec(`UPDATE review_selection_decision_history SET last_seen_at=?`, now.Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Check(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func(worker, text string) int {
+		t.Helper()
+		var n int
+		if err := f.store.DB().QueryRow(`SELECT count(*) FROM inbox_messages WHERE recipient_worker_id=? AND instr(body,?)>0`, worker, text).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	headA, headB := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	decide(headA)
+	step(0)
+	if count(owner, "FireController: blocked.") != 1 || count(owner, "PR #7 at aaaaaaaaaaaa") != 1 || count(f.operator, "review_blocked") != 0 {
+		t.Fatal("open notice must reach only the owner", pending(t, f.store, owner), pending(t, f.store, f.operator))
+	}
+	step(30 * time.Minute)
+	if count(owner, "reminder") != 0 {
+		t.Fatal("reminded before an hour")
+	}
+	step(61 * time.Minute)
+	if count(owner, "still blocked after") != 1 {
+		t.Fatal("no one-hour reminder", pending(t, f.store, owner))
+	}
+	step(4 * time.Hour)
+	if count(owner, "reminder") != 1 {
+		t.Fatal("second reminder came early")
+	}
+	step(5*time.Hour + 2*time.Minute)
+	if count(owner, "reminder") != 2 || len(pending(t, f.store, owner)) != 1 {
+		t.Fatal("four-hourly reminder missing or older notices still pending", pending(t, f.store, owner))
+	}
+	step(23 * time.Hour)
+	if count(f.operator, "review_blocked") != 0 {
+		t.Fatal("escalated before a day")
+	}
+	step(24*time.Hour + time.Minute)
+	if count(f.operator, "escalation: blocked for") != 1 {
+		t.Fatal("no escalation to the operators", pending(t, f.store, f.operator))
+	}
+	step(25 * time.Hour)
+	if count(f.operator, "escalation") != 1 {
+		t.Fatal("escalation repeated")
+	}
+	// A new push: the old head's condition clears and the new head opens.
+	decide(headB)
+	step(26 * time.Hour)
+	open := 0
+	for name := range issues(t, f.store) {
+		if strings.HasSuffix(name, "/open") {
+			open++
+			if !strings.Contains(name, "bbbbbbbbbbbb") {
+				t.Fatal("old head still open", name)
+			}
+		}
+	}
+	if open != 1 || count(owner, "PR #7 at bbbbbbbbbbbb") != 1 || len(pending(t, f.store, owner)) != 1 {
+		t.Fatal("new head did not restart the condition", issues(t, f.store), pending(t, f.store, owner))
+	}
+	// The lane stops scanning the PR: its decision goes stale and clears it.
+	now = start.Add(27 * time.Hour)
+	if err := m.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for name := range issues(t, f.store) {
+		if strings.HasSuffix(name, "/open") {
+			t.Fatal("idle lane kept the condition open", name)
+		}
+	}
+	if len(pending(t, f.store, owner)) != 0 {
+		t.Fatal("cleared condition left a pending notice", pending(t, f.store, owner))
 	}
 }
