@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"context"
 	"database/sql"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,16 +14,18 @@ import (
 
 func publishPRDebtStatus(t *testing.T, f *attemptFixture, n int64, head, title, ci string, draft bool) {
 	t.Helper()
+	p := lifecyclePull(n)
+	publishPRDebtPull(t, f, reviews.PullInput{Number: n, Title: title, HeadSHA: head, BaseSHA: p.BaseSHA, BaseRef: p.BaseRef, State: p.State, IsDraft: &draft}, ci)
+}
+
+func publishPRDebtPull(t *testing.T, f *attemptFixture, p reviews.PullInput, ci string) {
+	t.Helper()
 	err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
-		pins, err := reviews.PinSourceMetadata(ctx, tx, attemptProject, []int64{n})
+		pins, err := reviews.PinSourceMetadata(ctx, tx, attemptProject, []int64{p.Number})
 		if err != nil {
 			return err
 		}
-		p := lifecyclePull(n)
-		p.Title, p.HeadSHA, p.IsDraft = title, head, &draft
-		_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: attemptProject, PrincipalID: "service-lifecycle-sync"}, 801, pins, []reviews.SourceStatus{
-			{Pull: reviews.PullInput{Number: n, Title: p.Title, HeadSHA: p.HeadSHA, BaseSHA: p.BaseSHA, BaseRef: p.BaseRef, State: p.State, IsDraft: p.IsDraft}, CIState: ci},
-		})
+		_, err = reviews.PublishSourceStatus(ctx, tx, core.Scope{ProjectID: attemptProject, PrincipalID: "service-lifecycle-sync"}, 801, pins, []reviews.SourceStatus{{Pull: p, CIState: ci}})
 		return err
 	})
 	if err != nil {
@@ -133,9 +136,94 @@ func TestPRActionableDebtKeepsFindingsAndRoutesAcrossComparisonChanges(t *testin
 	if got := readPRDebt(t, f, 4); !got.Draft || !got.CIComplete || !got.CIFailureSince.IsZero() || !got.RoutesComplete || !got.IncomingRouteSince.Equal(wanted) {
 		t.Fatalf("draft lost exact incoming route or included CI: %+v", got)
 	}
+	// On a parked non-draft comparison, the incoming route must still
+	// contribute its original clock while the red CI axis clears.
+	if _, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "stack-debt-route", Configuration{
+		ExpectedRevision: adjudicationRevision(2), CapabilityID: "test-capability",
+		Mode: "stacked", Queue: []int64{2, 4, 6}, Channels: []string{"cli", "hosted"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	draft := false
+	parentHead, childHead := strings.Repeat("c", 40), strings.Repeat("d", 40)
+	publishPRDebtPull(t, f, reviews.PullInput{Number: 2, Title: "Parent pending", State: "open", HeadSHA: parentHead, BaseSHA: strings.Repeat("b", 40), BaseRef: "main",
+		IsDraft: &draft, Branches: &reviews.PullBranches{HeadRepositoryID: 801, HeadRef: "parent", DeliveryRef: "main"}}, "pending")
+	publishPRDebtPull(t, f, reviews.PullInput{Number: 4, Title: "Child with route", State: "open", HeadSHA: childHead, BaseSHA: parentHead, BaseRef: "parent",
+		IsDraft: &draft, Branches: &reviews.PullBranches{HeadRepositoryID: 801, HeadRef: "child", DeliveryRef: "main"}}, "failure")
+	if got := readPRDebt(t, f, 4); got.Draft || !got.CIComplete || !got.CIFailureSince.IsZero() ||
+		!got.RoutesComplete || !got.IncomingRouteSince.Equal(wanted) {
+		t.Fatalf("parked CI must not hide independent review debt: %+v", got)
+	}
 	routeDecision(t, f, route.ID, "debt-route-accept", 1, "accepted")
 	routeFix(t, f, route.ID, "debt-route-fix", 2, "", strings.Repeat("e", 40))
 	if got := readPRDebt(t, f, 4); !got.RoutesComplete || !got.IncomingRouteSince.IsZero() {
 		t.Fatalf("settled route still actionable: %+v", got)
 	}
+}
+
+func TestPRActionableDebtSuppressesOnlyParkedStackCI(t *testing.T) {
+	f := attemptProjectionFixture(t, true)
+	admin := f.scope(t, attemptProject, f.admin, true)
+	queue := []int64{2, 4, 6, 8}
+	if _, err := f.e.Configure(t.Context(), admin, "stack-idle-queue", Configuration{
+		ExpectedRevision: adjudicationRevision(1), CapabilityID: "test-capability",
+		Mode: "stacked", Queue: queue, Channels: []string{"cli"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Explicitly finish ancestor review rounds; these checks isolate required
+	// CI and ancestry rather than relying on the fixture's review defaults.
+	for _, n := range queue {
+		var revision int64
+		if err := f.e.readAdmission(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			r, err := readRoundControl(ctx, tx, attemptProject, n, "cli")
+			revision = r.Revision
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.e.ConfigureRoundControl(t.Context(), admin, "stack-idle-close-"+strconv.FormatInt(n, 10), n, "cli", RoundControlRequest{ExpectedRevision: &revision, Action: "close"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b, c, d, e := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40), strings.Repeat("d", 40), strings.Repeat("e", 40)
+	publish := func(n int64, head, base, headRef, baseRef, ci string) {
+		t.Helper()
+		draft := false
+		publishPRDebtPull(t, f, reviews.PullInput{Number: n, Title: "PR", State: "open", HeadSHA: head, BaseSHA: base, BaseRef: baseRef,
+			IsDraft: &draft, Branches: &reviews.PullBranches{HeadRepositoryID: 801, HeadRef: headRef, DeliveryRef: "main"}}, ci)
+	}
+	assertCI := func(n int64, actionable bool) {
+		t.Helper()
+		got := readPRDebt(t, f, n)
+		if !got.Open || !got.CIComplete || (!got.CIFailureSince.IsZero()) != actionable {
+			t.Fatalf("PR %d actionable CI should be %t: %+v", n, actionable, got)
+		}
+	}
+	publish(2, a, e, "root", "main", "failure")
+	publish(4, b, a, "child", "root", "success")
+	publish(6, c, b, "grandchild", "child", "failure")
+	publish(8, d, e, "unrelated", "main", "failure")
+	assertCI(2, true)  // The head's red CI is genuine.
+	assertCI(6, false) // The direct parent looks ready, but its parent is not.
+	assertCI(8, true)  // Queue order alone never hides independent work.
+
+	publish(2, a, e, "root", "main", "success")
+	assertCI(6, true) // All actual predecessors are now aligned and not blocked.
+	publish(2, d, e, "root", "main", "success")
+	assertCI(6, false) // The exact red comparison is based on a stale ancestor.
+	publish(4, b, d, "child", "root", "success")
+	assertCI(6, true) // Verified alignment restores the still-failing obligation.
+
+	// Review execution can be independent without changing merge ancestry.
+	if _, err := f.e.Configure(t.Context(), admin, "independent-idle-queue", Configuration{
+		ExpectedRevision: adjudicationRevision(2), CapabilityID: "test-capability",
+		Mode: "independent", Queue: queue, Channels: []string{"cli"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	publish(2, d, e, "root", "main", "failure")
+	assertCI(2, true)
+	assertCI(6, false)
+	assertCI(8, true)
 }

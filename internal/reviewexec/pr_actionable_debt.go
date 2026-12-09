@@ -88,6 +88,13 @@ WHERE p.project_id=? AND p.number=? AND NOT EXISTS(SELECT 1 FROM review_current_
 		}
 		if ci == "failure" {
 			d.CIFailureSince = since
+			held, err := prCIFailureStackHeld(ctx, tx, project, number, repository, d, m)
+			if err != nil {
+				return d, err
+			}
+			if held {
+				d.CIComplete, d.CIFailureSince = true, time.Time{}
+			}
 		}
 	}
 	if err := collectPROwnDebt(ctx, tx, project, number, repository, &d); err != nil {
