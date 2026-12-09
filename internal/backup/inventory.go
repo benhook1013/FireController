@@ -235,7 +235,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviews.ExternalHostedIdentityDomain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviews.ExternalHostedIdentityDomain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, jobs.AssignmentProvenanceDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_external_hosted_identities": {reviews.ExternalHostedIdentityDomain, 1, "project_id run_id origin_snapshot_id origin_revision origin_event_sequence repository_id pull_number source_run_id head_sha provider_attempt_id review_ids_json"},
 	"job_summaries":                     {"jobs", 7, "project_id job_id revision job_revision title body actor_id worker_id created_at"},
@@ -243,6 +243,8 @@ var tables = map[string]tableVersion{
 	"job_progress":                      {"jobs", 8, "project_id job_id job_revision summary next blocker evidence_json"},
 	"job_progress_history":              {"jobs", 8, "sequence id project_id job_id job_revision actor_id worker_id summary next blocker evidence_json created_at"},
 	"job_blockers":                      {"jobs", 9, "project_id job_id blocker_job_id"},
+	"job_assignment_cutover":            {jobs.AssignmentProvenanceDomain, 1, "singleton legacy_through_sequence"},
+	"job_assignment_provenance":         {jobs.AssignmentProvenanceDomain, 1, "project_id job_id revision actor_principal_id actor_worker_id previous_worker_id next_worker_id"},
 	"review_active_queue_versions":      {reviews.ActiveQueueProjectionDomain, 1, "project_id id member_count gc_pending"},
 	"review_active_queue_positions":     {reviews.ActiveQueueProjectionDomain, 1, "project_id version_id position number"},
 	"review_active_queue_snapshots":     {reviews.ActiveQueueProjectionDomain, 1, "project_id snapshot_id version_id"},
@@ -1031,7 +1033,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if err = validateJobsOwnedSchema(ctx, db, versions); err != nil {
 		return nil, err
 	}
-	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], versions["inbox"], versions["project_presentation"], versions[reviews.QueueWindowCacheDomain], connectorDefinitions); err != nil {
+	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], versions["inbox"], versions["project_presentation"], versions[reviews.QueueWindowCacheDomain], connectorDefinitions, versions[jobs.AssignmentProvenanceDomain]); err != nil {
 		if contextErr := checkContext(ctx); contextErr != nil {
 			return nil, contextErr
 		}
@@ -1942,7 +1944,7 @@ func validateObservationReferences(ctx context.Context, db sqlReader, refs map[s
 // Historical reviews and native derived domains own exact triggers.
 // Exact text and table binding are required; inspection never executes custom
 // trigger programs, and restore must reject them before rotating credentials.
-func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion, inboxVersion, presentationVersion, queueWindowVersion int, connectorDefinitions []string) error {
+func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion, inboxVersion, presentationVersion, queueWindowVersion int, connectorDefinitions []string, assignmentVersion int) error {
 	expected := map[string]string{}
 	expectedTables := map[string]string{}
 	if reviewVersion >= 2 && reviewVersion <= 3 {
@@ -1960,6 +1962,9 @@ func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparis
 		}
 	}
 	nativeDefinitions := append([]string(nil), connectorDefinitions...)
+	if assignmentVersion == 1 {
+		nativeDefinitions = append(nativeDefinitions, jobs.AssignmentProvenanceSchemaSQL()...)
+	}
 	if comparisonVersion > 0 {
 		nativeDefinitions = append(nativeDefinitions, reviewexec.ComparisonSchemaSQL()...)
 	}
@@ -2045,12 +2050,18 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"job_progress":                      {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
 	"job_progress_history":              {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE")},
 	"job_blockers":                      {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("jobs", "project_id,blocker_job_id", "project_id,id", "CASCADE")},
-	"review_active_queue_versions":      {canonicalFK("projects", "project_id", "id", "NO ACTION")},
-	"review_active_queue_positions":     {canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "CASCADE")},
-	"review_active_queue_snapshots":     {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE"), canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "NO ACTION")},
-	"review_active_queue_nodes":         {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_active_queue_nodes", "project_id,left_id", "project_id,id", "NO ACTION"), canonicalFK("review_active_queue_nodes", "project_id,right_id", "project_id,id", "NO ACTION")},
-	"review_active_queue_roots":         {canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "CASCADE"), canonicalFK("review_active_queue_nodes", "project_id,root_id", "project_id,id", "NO ACTION")},
-	"review_active_queue_node_gc":       {canonicalFK("review_active_queue_nodes", "project_id,node_id", "project_id,id", "NO ACTION")},
+	"job_assignment_provenance": {
+		canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION"),
+		canonicalFK("workers", "project_id,actor_worker_id", "project_id,id", "NO ACTION"),
+		canonicalFK("workers", "project_id,previous_worker_id", "project_id,id", "NO ACTION"),
+		canonicalFK("workers", "project_id,next_worker_id", "project_id,id", "NO ACTION"),
+	},
+	"review_active_queue_versions":  {canonicalFK("projects", "project_id", "id", "NO ACTION")},
+	"review_active_queue_positions": {canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "CASCADE")},
+	"review_active_queue_snapshots": {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE"), canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "NO ACTION")},
+	"review_active_queue_nodes":     {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("review_active_queue_nodes", "project_id,left_id", "project_id,id", "NO ACTION"), canonicalFK("review_active_queue_nodes", "project_id,right_id", "project_id,id", "NO ACTION")},
+	"review_active_queue_roots":     {canonicalFK("review_active_queue_versions", "project_id,version_id", "project_id,id", "CASCADE"), canonicalFK("review_active_queue_nodes", "project_id,root_id", "project_id,id", "NO ACTION")},
+	"review_active_queue_node_gc":   {canonicalFK("review_active_queue_nodes", "project_id,node_id", "project_id,id", "NO ACTION")},
 
 	"review_run_order_bases":           {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"review_run_order_transitions":     {canonicalFK("projects", "project_id", "id", "CASCADE")},

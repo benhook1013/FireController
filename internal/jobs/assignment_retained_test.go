@@ -32,18 +32,35 @@ func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
 	snapshotResponse := a.callWorker(http.MethodGet, root+"/inbox/"+worker128+"/snapshot", token, worker128, "", nil)
 	noteOK(t, snapshotResponse, http.StatusOK)
 	decodeResponse(t, snapshotResponse, &snapshot)
+	refused := a.call(http.MethodPost, root+"/jobs", a.admin, "reject-new-opaque-owner", map[string]any{
+		"title": "Refused selection", "worker_id": worker129,
+	})
+	noteOK(t, refused, http.StatusBadRequest)
+	if !strings.Contains(refused.Body.String(), "Reassign or rename the owner first.") {
+		t.Fatal(refused.Body.String())
+	}
 	var created receipt
 	createResponse := a.call(http.MethodPost, root+"/jobs", a.admin, "create-opaque-recipient", map[string]any{
-		"title": "Retained owner", "worker_id": worker129,
+		"title": "Retained owner",
 	})
 	noteOK(t, createResponse, http.StatusCreated)
 	decodeResponse(t, createResponse, &created)
+	// Seed a predecessor assignment in the retained job and its revision
+	// history; it was not selected through the post-cutover writer.
+	for _, statement := range []string{
+		`UPDATE jobs SET worker_id=? WHERE project_id=? AND id=?`,
+		`UPDATE job_history SET state_json=json_set(state_json,'$.worker_id',?) WHERE project_id=? AND job_id=? AND revision=1`,
+	} {
+		if _, err := a.store.DB().ExecContext(ctx, statement, worker300, project, created.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	type notice struct {
 		kind, worker string
 		revision     int64
 	}
-	want := []notice{{"job.assigned", worker129, 1}}
+	want := []notice{}
 	check := func(owner string, revision int64) {
 		t.Helper()
 		var storedOwner string
@@ -73,11 +90,19 @@ func TestJobAssignmentRetainsExactOpaquePredecessorRecipients(t *testing.T) {
 			t.Fatal("backup inbox validation rejected retained assignment history:", err)
 		}
 	}
-	check(worker129, 1)
+	check(worker300, 1)
 
-	want = append(want, notice{"job.unassigned", worker129, 2}, notice{"job.assigned", worker300, 2})
-	noteOK(t, a.call(http.MethodPatch, root+"/jobs/"+created.ID, a.admin, "transfer-to-older-owner", map[string]any{
-		"expected_revision": 1, "worker_id": worker300,
+	refused = a.call(http.MethodPatch, root+"/jobs/"+created.ID, a.admin, "reject-transfer-to-opaque-owner", map[string]any{
+		"expected_revision": 1, "worker_id": worker129,
+	})
+	noteOK(t, refused, http.StatusBadRequest)
+	if !strings.Contains(refused.Body.String(), "Reassign or rename the owner first.") {
+		t.Fatal(refused.Body.String())
+	}
+	check(worker300, 1)
+
+	noteOK(t, a.call(http.MethodPatch, root+"/jobs/"+created.ID, a.admin, "edit-retained-owner-metadata", map[string]any{
+		"expected_revision": 1, "worker_id": worker300, "title": "Retained owner, updated title",
 	}), http.StatusOK)
 	check(worker300, 2)
 
@@ -134,26 +159,4 @@ func TestCompletedJobTransferRetainsRetiredPredecessorNotice(t *testing.T) {
 	if err := inbox.ValidateSnapshot(t.Context(), a.store.DB(), inbox.WorkerCreationSchemaVersion); err != nil {
 		t.Fatalf("actual retired-owner transfer invalidated the Inbox snapshot: %v", err)
 	}
-}
-func assignmentEvents(t *testing.T, a *testAPI) []core.Event {
-	t.Helper()
-	rows, err := a.store.DB().Query(`SELECT sequence,event_type,resource_id,revision,payload_json FROM events WHERE event_type IN ('job.assigned','job.unassigned') ORDER BY sequence`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var events []core.Event
-	for rows.Next() {
-		var e core.Event
-		var payload string
-		if err := rows.Scan(&e.Sequence, &e.Type, &e.ResourceID, &e.Revision, &payload); err != nil {
-			t.Fatal(err)
-		}
-		e.Payload = json.RawMessage(payload)
-		events = append(events, e)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return events
 }

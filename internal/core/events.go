@@ -13,7 +13,6 @@ import (
 
 const messageFeed = "events:incoming-messages:"
 const inboxResyncEvent = "inbox.resync"
-const assignmentEventKinds = "'job.assigned','job.unassigned'"
 
 func messageReplayCutoff() string {
 	return time.Now().UTC().Add(-7 * 24 * time.Hour).Format(time.RFC3339Nano)
@@ -221,24 +220,39 @@ type EventPage struct {
 	TimedOut bool    `json:"timed_out"`
 }
 
-const (
-	messageEventReplaySelect    = `SELECT sequence,project_id,event_type,resource_id,revision,actor_id,payload_json,created_at FROM events WHERE project_id=? AND sequence>?`
-	messageEventReplayAddressed = ` AND json_extract(payload_json,'$.recipient_worker_id')=?`
-	messageEventReplayPageOrder = " ORDER BY sequence LIMIT ?"
-	messageEventLegacyOrigin    = "json_extract(payload_json,'$.origin_kind') IS NULL"
-)
+const messageReplayPageOrder = " ORDER BY e.sequence LIMIT ?"
 
-func messageEventReplayOrigin(ctx context.Context) string {
-	if !IncludesControllerInbox(ctx) {
-		return " AND " + messageEventLegacyOrigin
-	}
-	return ""
+type messageReplayQuery struct {
+	selection, recipient, origin string
+	recipientArgs                []any
 }
 
-func assignmentGapReplayQuery(ctx context.Context, scope Scope, position messageReplayPosition, rows int) (string, []any) {
-	return messageEventReplaySelect + " AND sequence<=? AND event_type IN (" + assignmentEventKinds + ")" +
-			messageEventReplayAddressed + messageEventReplayOrigin(ctx) + messageEventReplayPageOrder,
-		[]any{scope.ProjectID, position.assignment, position.inbox, scope.WorkerID, rows}
+func messageEventReplayQuery(ctx context.Context, workerID string, boundary AssignmentEventBoundary) messageReplayQuery {
+	columns, join := assignmentEventColumns, ""
+	recipient := `json_extract(e.payload_json,'$.recipient_worker_id')=?`
+	recipientArgs := []any{workerID}
+	if boundary.Installed {
+		columns += assignmentProofColumns
+		join = boundary.proofJoin()
+		// An authoritative recipient must not disappear because a retained
+		// payload differs. Missing post-cutover attribution must still
+		// be surfaced to assignment-aware feeds rather than skipped.
+		recipient = "(" + recipient + " OR " + assignmentProofRecipient + "=? OR (e.event_type IN (" +
+			assignmentEventKinds + ") AND e.sequence>? AND aw.actor_principal_id IS NULL))"
+		recipientArgs = append(recipientArgs, workerID, boundary.LegacyThrough)
+	}
+	selection := "SELECT " + columns + " FROM events e" + join + " WHERE e.project_id=? AND e.sequence>?"
+	origin := ""
+	if !IncludesControllerInbox(ctx) {
+		origin = " AND (e.event_type IN (" + assignmentEventKinds + ") OR json_extract(e.payload_json,'$.origin_kind') IS NULL)"
+	}
+	return messageReplayQuery{selection, recipient, origin, recipientArgs}
+}
+
+func (query messageReplayQuery) assignmentGap(projectID string, position messageReplayPosition, rows int) (string, []any) {
+	args := append([]any{projectID, position.assignment, position.inbox}, query.recipientArgs...)
+	return query.selection + " AND e.sequence<=? AND e.event_type IN (" + assignmentEventKinds + ") AND " +
+		query.recipient + query.origin + messageReplayPageOrder, append(args, rows)
 }
 
 // readMessageEvents rechecks current authorization in the same read transaction
@@ -260,17 +274,40 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 		// Sample once after acquiring the read snapshot. Waiting for admission
 		// must not extend replay eligibility.
 		cutoff := sampleCutoff()
+		var boundary AssignmentEventBoundary
+		var err error
+		split := position.assignment < position.inbox
+		if split && includeAssignments {
+			boundary, err = ReadAssignmentEventBoundary(ctx, tx)
+			if err != nil {
+				return err
+			}
+		}
+		// With attribution installed, assignment visibility is not a
+		// payload-only lookup. Keep the proof-aware behavior below intact.
+		indexedGap := split && !boundary.Installed
 		// after < max(expired sequence) is equivalent to an expired row in
 		// the unseen suffix. Seeking that suffix avoids scanning the complete
 		// retained project history on every ordinary current-cursor wait.
 		var expired bool
+		const legacyOrigin = "json_extract(payload_json,'$.origin_kind') IS NULL"
 		expiryQuery := "SELECT EXISTS(SELECT 1 FROM events WHERE project_id=? AND sequence>? AND julianday(created_at)<julianday(?)"
-		expiryArgs := []any{scope.ProjectID, position.inbox, cutoff}
+		expiryAfter := position.assignment
+		if indexedGap {
+			expiryAfter = position.inbox
+		}
+		expiryArgs := []any{scope.ProjectID, expiryAfter, cutoff}
+		if split && !indexedGap {
+			// A recovery snapshot already covers older inbox entries. Only
+			// unseen assignment attention can expire in the preserved gap.
+			expiryQuery += " AND (sequence>? OR (event_type IN (" + assignmentEventKinds + ") AND json_extract(payload_json,'$.recipient_worker_id')=?))"
+			expiryArgs = append(expiryArgs, position.inbox, scope.WorkerID)
+		}
 		if !IncludesControllerInbox(ctx) {
 			// A controller-only message cannot consume legacy replay lifetime.
-			expiryQuery += " AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR " + messageEventLegacyOrigin + ")"
+			expiryQuery += " AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR " + legacyOrigin + ")"
 		}
-		if position.assignment < position.inbox {
+		if indexedGap {
 			var err error
 			expired, err = s.readSplitInboxSuffixExpiry(ctx, tx, scope.ProjectID, position.inbox, head, cutoff)
 			if err != nil {
@@ -279,10 +316,7 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 		} else if err := tx.QueryRowContext(ctx, expiryQuery+")", expiryArgs...).Scan(&expired); err != nil {
 			return err
 		}
-		if !expired && position.assignment < position.inbox {
-			// The inbox snapshot already covers this gap. Probe only
-			// addressed assignment attention here, not the covered inbox.
-			var err error
+		if !expired && indexedGap {
 			expired, err = s.readAssignmentGapExpiry(ctx, tx, scope, position.assignment, position.inbox, cutoff)
 			if err != nil {
 				return err
@@ -305,10 +339,13 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			return Fail("resync_required", "The event replay window expired; obtain a new scoped snapshot.", 409)
 		}
 		kinds := "'message.sent','message.seen','message.acknowledged','" + inboxResyncEvent + "'"
-		if includeAssignments {
-			kinds += "," + assignmentEventKinds
+		if includeAssignments && !split {
+			boundary, err = ReadAssignmentEventBoundary(ctx, tx)
+			if err != nil {
+				return err
+			}
 		}
-		origin := messageEventReplayOrigin(ctx)
+		query := messageEventReplayQuery(ctx, scope.WorkerID, boundary)
 		hasAssignment := false
 		read := func(query string, args ...any) error {
 			rows, err := tx.QueryContext(ctx, query, args...)
@@ -319,7 +356,12 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			for rows.Next() {
 				var event Event
 				var payload string
-				if err := rows.Scan(&event.Sequence, &event.ProjectID, &event.Type, &event.ResourceID, &event.Revision, &event.ActorID, &payload, &event.CreatedAt); err != nil {
+				var proof assignmentProof
+				targets := assignmentEventTargets(&event, &payload)
+				if boundary.Installed {
+					targets = append(targets, proof.targets()...)
+				}
+				if err := rows.Scan(targets...); err != nil {
 					return err
 				}
 				if event.Type == inboxResyncEvent {
@@ -336,7 +378,11 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 					}
 					return Fail("resync_required", "Pending inbox history was imported; obtain a new scoped snapshot.", 409)
 				}
-				event.Payload, err = messageFeedPayload(event.Type, payload, IncludesControllerInbox(ctx))
+				if isAssignmentEvent(event.Type) && boundary.PostCutover(event.Sequence) {
+					event.Payload, err = proof.project(event, payload)
+				} else {
+					event.Payload, err = messageFeedPayload(event.Type, payload, IncludesControllerInbox(ctx))
+				}
 				if err != nil {
 					return err
 				}
@@ -345,19 +391,22 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			}
 			return rows.Err()
 		}
-		if position.assignment < position.inbox {
-			// Every gap assignment precedes every suffix event. Consume
-			// gap rows first, and skip suffix delivery if they already
-			// supply the full page and probe. Both reads share this
-			// snapshot and the expiry checks above still cover both ranges.
-			gap, args := assignmentGapReplayQuery(ctx, scope, position, limit+1)
+		if split {
+			// The gap precedes every suffix event. Use the same recipient
+			// and attribution predicates in both ranges, and don't fetch
+			// the suffix if the gap already supplies page plus lookahead.
+			gap, args := query.assignmentGap(scope.ProjectID, position, limit+1)
 			if err := read(gap, args...); err != nil {
 				return err
 			}
 		}
 		if remaining := limit + 1 - len(page.Items); remaining > 0 {
-			suffix := messageEventReplaySelect + " AND event_type IN (" + kinds + ")" + messageEventReplayAddressed + origin + messageEventReplayPageOrder
-			if err := read(suffix, scope.ProjectID, position.inbox, scope.WorkerID, remaining); err != nil {
+			if includeAssignments {
+				kinds += "," + assignmentEventKinds
+			}
+			suffix := query.selection + " AND e.event_type IN (" + kinds + ") AND " + query.recipient + query.origin + messageReplayPageOrder
+			args := append([]any{scope.ProjectID, position.inbox}, query.recipientArgs...)
+			if err := read(suffix, append(args, remaining)...); err != nil {
 				return err
 			}
 		}
@@ -389,7 +438,7 @@ func messageFeedPayload(kind, payload string, controller ...bool) (json.RawMessa
 	}
 	if raw, present := retained["origin_kind"]; present {
 		var origin string
-		if len(controller) == 0 || !controller[0] || json.Unmarshal(raw, &origin) != nil || origin != "controller" {
+		if isAssignmentEvent(kind) || len(controller) == 0 || !controller[0] || json.Unmarshal(raw, &origin) != nil || origin != "controller" {
 			return nil, Fail("storage_unavailable", "Stored message origin is unavailable.", 500)
 		}
 	}
@@ -400,7 +449,8 @@ func messageFeedPayload(kind, payload string, controller ...bool) (json.RawMessa
 	if kind == "message.sent" || kind == "message.seen" || kind == "message.acknowledged" {
 		fields = append(fields, "conversation_id")
 	}
-	if kind == "message.sent" || kind == "job.assigned" || kind == "job.unassigned" {
+	// Legacy assignment sender metadata is an unverified audit value.
+	if kind == "message.sent" {
 		fields = append(fields, "sender_worker_id")
 	}
 	public := make(map[string]json.RawMessage, len(fields))

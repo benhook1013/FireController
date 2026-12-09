@@ -168,13 +168,17 @@ func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	// Check canonical JSON before asking SQLite to compare members. The
 	// producer emits bounded, unique-key objects; replay decodes them in Go.
 	// An ambiguous document cannot supply integrity evidence in either view.
-	if err := validateRetainedInboxEventJSON(ctx, q); err != nil {
+	assignmentBoundary, err := core.ReadAssignmentEventBoundary(ctx, q)
+	if err != nil {
+		return invalid(err)
+	}
+	if err := validateRetainedInboxEventJSON(ctx, q, assignmentBoundary); err != nil {
 		return invalid(err)
 	}
 	if err := validateRetainedConversationIDs(ctx, q); err != nil {
 		return invalid(err)
 	}
-	if err := validateRetainedAssignmentHistory(ctx, q); err != nil {
+	if err := validateRetainedAssignmentHistory(ctx, q, assignmentBoundary); err != nil {
 		return invalid(err)
 	}
 	origin := "'worker'"
@@ -398,22 +402,30 @@ func validateRetainedMessages(ctx context.Context, q queryer) error {
 
 var browserInboxID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
-func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
+func validateRetainedAssignmentHistory(ctx context.Context, q queryer, boundary core.AssignmentEventBoundary) error {
+	if err := boundary.ValidatePostCutoverAssignmentEvents(ctx, q); err != nil {
+		return err
+	}
 	var hasAssignments bool
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events WHERE event_type IN ('job.assigned','job.unassigned'))`).Scan(&hasAssignments); err != nil || !hasAssignments {
 		return err
 	}
 	// Compare immutable job revisions, not today's owner. History keys
 	// perform the lookup even when a later worker now owns the job.
-	// A named third-party sender cannot suppress either half of an
-	// owner-to-owner transfer. Owner-initiated and unattributed transfers
-	// may legitimately retain only one notice.
+	// Legacy notices for the same transfer must agree, including omission.
+	// A named third party cannot suppress either half. Owner-initiated
+	// and unattributed transfers may have one notice. For native notices,
+	// the shared witness establishes the exact transfer obligations.
 	var invalid bool
+	legacyThrough := int64(math.MaxInt64)
+	if boundary.Installed {
+		legacyThrough = boundary.LegacyThrough
+	}
 	err := q.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT 1 FROM events e
 		LEFT JOIN job_history cur ON cur.project_id=e.project_id AND cur.job_id=e.resource_id AND cur.revision=e.revision
 		LEFT JOIN job_history prev ON prev.project_id=e.project_id AND prev.job_id=e.resource_id AND prev.revision=e.revision-1
-		WHERE e.event_type IN ('job.assigned','job.unassigned') AND (
+		WHERE e.event_type IN ('job.assigned','job.unassigned') AND e.sequence<=?1 AND (
 			cur.revision IS NULL OR cur.actor_id IS NOT e.actor_id OR (e.revision>1 AND prev.revision IS NULL)
 			OR (json_type(e.payload_json,'$.sender_worker_id') IS NOT NULL AND NOT EXISTS(
 				SELECT 1 FROM workers w WHERE w.project_id=e.project_id
@@ -429,23 +441,26 @@ func validateRetainedAssignmentHistory(ctx context.Context, q queryer) error {
 		GROUP BY project_id,resource_id,revision,event_type HAVING count(*)>1
 	) OR EXISTS (
 		SELECT 1 FROM (
-			SELECT project_id,resource_id,revision,event_type,lag(revision) OVER job_events AS prior_revision,
-				lead(revision) OVER job_events AS next_revision,lag(event_type) OVER job_events AS prior_type,
+			SELECT sequence,project_id,resource_id,revision,event_type,
+				lag(revision) OVER job_events AS prior_revision,
+				lead(revision) OVER job_events AS next_revision,
+				lag(event_type) OVER job_events AS prior_type,
 				json_extract(payload_json,'$.sender_worker_id') AS sender,
 				lag(json_extract(payload_json,'$.sender_worker_id')) OVER job_events AS prior_sender
 			FROM events WHERE event_type IN ('job.assigned','job.unassigned')
 			WINDOW job_events AS (PARTITION BY project_id,resource_id ORDER BY sequence)
 		) AS attention WHERE revision<prior_revision OR
 		    (revision=prior_revision AND (
-				(event_type='job.unassigned' AND prior_type='job.assigned') OR sender IS NOT prior_sender
-			)) OR CASE WHEN sender IS NOT NULL AND prior_revision IS NOT revision AND next_revision IS NOT revision
+				(event_type='job.unassigned' AND prior_type='job.assigned')
+				OR (sequence<=?1 AND event_type='job.assigned' AND prior_type='job.unassigned' AND sender IS NOT prior_sender)
+			)) OR CASE WHEN sequence<=?1 AND sender IS NOT NULL AND prior_revision IS NOT revision AND next_revision IS NOT revision
 				THEN EXISTS(SELECT 1 FROM job_history cur
 				JOIN job_history prev ON prev.project_id=cur.project_id AND prev.job_id=cur.job_id AND prev.revision=cur.revision-1
 				WHERE cur.project_id=attention.project_id AND cur.job_id=attention.resource_id AND cur.revision=attention.revision
 					AND json_extract(prev.state_json,'$.worker_id') NOT IN ('',attention.sender)
 					AND json_extract(cur.state_json,'$.worker_id') NOT IN ('',attention.sender))
 				ELSE 0 END
-	)`).Scan(&invalid)
+	)`, legacyThrough).Scan(&invalid)
 	if err == nil && invalid {
 		err = strictjson.ErrSyntax
 	}
@@ -501,10 +516,10 @@ func validateOutboxProjection(ctx context.Context, q queryer) error {
 // Each retained payload remains within the event producer's byte bound.
 // Read one row at a time, including recipient-less legacy audit records;
 // these need not have replay fields but still require unambiguous JSON.
-func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
+func validateRetainedInboxEventJSON(ctx context.Context, q queryer, boundary core.AssignmentEventBoundary) error {
 	// SQLite BLOB length uses the database encoding. A UTF-16 database can
 	// use twice the bytes of the UTF-8 JSON accepted by the producer.
-	rows, err := q.QueryContext(ctx, `SELECT event_type,typeof(revision)='integer' AND revision>0,typeof(sequence)='integer' AND sequence>0,CASE WHEN octet_length(payload_json)<=?*octet_length('a') THEN payload_json END,
+	rows, err := q.QueryContext(ctx, `SELECT event_type,typeof(revision)='integer' AND revision>0,CASE WHEN typeof(sequence)='integer' AND sequence>0 THEN sequence ELSE 0 END,CASE WHEN octet_length(payload_json)<=?*octet_length('a') THEN payload_json END,
  CASE WHEN octet_length(payload_json)<=?*octet_length('a') AND json_valid(payload_json) THEN json_extract(payload_json,'$.recipient_worker_id') IS NOT NULL ELSE 0 END,
  CASE WHEN length(CAST(actor_id AS BLOB))<=256 THEN actor_id ELSE '' END,
  CASE WHEN length(CAST(resource_id AS BLOB))<=256 THEN resource_id ELSE '' END,
@@ -520,8 +535,9 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 	defer rows.Close()
 	for rows.Next() {
 		var eventType, payload, actor, resource, timestamp string
-		var revisionValid, sequenceValid, replayable, sqliteTimestamp, markerWorkerExists bool
-		if err := rows.Scan(&eventType, &revisionValid, &sequenceValid, &payload, &replayable, &actor, &resource, &timestamp, &sqliteTimestamp, &markerWorkerExists); err != nil {
+		var sequence int64
+		var revisionValid, replayable, sqliteTimestamp, markerWorkerExists bool
+		if err := rows.Scan(&eventType, &revisionValid, &sequence, &payload, &replayable, &actor, &resource, &timestamp, &sqliteTimestamp, &markerWorkerExists); err != nil {
 			return err
 		}
 		if len(payload) > core.MaxEventPayloadBytes {
@@ -563,7 +579,10 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 			}
 			if raw, present := assignment["sender_worker_id"]; present {
 				var sender string
-				if json.Unmarshal(raw, &sender) != nil || !validReplayActor(sender) || sender == recipient {
+				// Native sender attribution is checked against its exact
+				// project-scoped witness in validateRetainedAssignmentHistory.
+				// Unwitnessed legacy sender values keep the old grammar.
+				if json.Unmarshal(raw, &sender) != nil || (!boundary.PostCutover(sequence) && !validReplayActor(sender)) || sender == recipient {
 					return strictjson.ErrSyntax
 				}
 			}
@@ -571,7 +590,7 @@ func validateRetainedInboxEventJSON(ctx context.Context, q queryer) error {
 		if replayable {
 			// Replay expiration uses SQLite's julianday; a valid Go
 			// timestamp alone does not guarantee SQL can expire the event.
-			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || !sequenceValid || !sqliteTimestamp || !validReplayActor(actor) || !validReplayActor(resource) {
+			if _, err := time.Parse(time.RFC3339Nano, timestamp); err != nil || sequence == 0 || !sqliteTimestamp || !validReplayActor(actor) || !validReplayActor(resource) {
 				return strictjson.ErrSyntax
 			}
 		}

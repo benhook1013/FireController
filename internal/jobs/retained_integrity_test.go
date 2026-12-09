@@ -14,7 +14,7 @@ import (
 func TestRetainedJobPreviewValidatesBeforeTruncating(t *testing.T) {
 	a, project, token, _, base := progressFixture(t)
 	p := "/api/v1/projects/" + project
-	paths := []string{p + "/jobs"}
+	paths := []string{p + "/jobs", p + "/delivery?collection=jobs"}
 	// A valid Unicode preview shortens the wire response, not the stored field.
 	summary := strings.Repeat("雪", 120)
 	progressOK(t, a.call("PATCH", base, token, "preview-valid", map[string]any{"expected_revision": 1, "progress": map[string]any{"summary": summary}}), 200)
@@ -30,6 +30,27 @@ func TestRetainedJobPreviewValidatesBeforeTruncating(t *testing.T) {
 	}
 	for _, path := range paths {
 		progressOK(t, a.call("GET", path, token, "", nil), 500)
+	}
+	if _, err := a.store.DB().Exec(`UPDATE job_progress SET summary='',next=?`, strings.Repeat("a", 300)+"\x01"); err != nil {
+		t.Fatal(err)
+	}
+	progressOK(t, a.call("GET", paths[1], token, "", nil), 500)
+}
+
+func TestRetainedJobDeliveryEmptyCursorMatchesOmission(t *testing.T) {
+	a, project, token, _, _ := progressFixture(t)
+	base := "/api/v1/projects/" + project + "/delivery?collection="
+	for collection, other := range map[string]string{"jobs": "worker", "workers": "job"} {
+		omitted := a.call("GET", base+collection, token, "", nil)
+		empty := a.call("GET", base+collection+"&"+other+"_cursor=", token, "", nil)
+		progressOK(t, omitted, 200)
+		progressOK(t, empty, 200)
+		if omitted.Body.String() != empty.Body.String() {
+			t.Fatalf("%s: empty cursor changed selected page", collection)
+		}
+		for _, extra := range []string{"_cursor=not-empty", "_limit=1", "_cursor=&" + other + "_cursor="} {
+			progressOK(t, a.call("GET", base+collection+"&"+other+extra, token, "", nil), 400)
+		}
 	}
 }
 

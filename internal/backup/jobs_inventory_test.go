@@ -107,7 +107,10 @@ func restoreFixtureJobsVersion(ctx context.Context, store *core.Store, version i
 	}
 	return store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		statements := []string{
-			"DELETE FROM metadata WHERE key='schema:job_progress_retention'",
+			"DROP TRIGGER job_assignment_provenance_event",
+			"DROP TABLE job_assignment_provenance",
+			"DROP TABLE job_assignment_cutover",
+			"DELETE FROM metadata WHERE key IN ('schema:job_assignment_provenance','schema:job_progress_retention')",
 			"DROP INDEX job_progress_history_retention",
 			"DROP INDEX jobs_project_worker_status_order",
 		}
@@ -155,6 +158,9 @@ func TestJobsInventoryV7ThroughV10CreateInspectInactiveRestore(t *testing.T) {
 			}
 			if version >= 9 {
 				statements = append(statements, "SELECT * FROM job_blockers")
+			}
+			if version >= 10 {
+				statements = append(statements, "SELECT * FROM job_assignment_cutover", "SELECT * FROM job_assignment_provenance")
 			}
 			want := make([][][]any, 0, len(statements))
 			for _, statement := range statements {
