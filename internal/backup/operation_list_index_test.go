@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/reviewexec"
@@ -104,8 +105,26 @@ func TestDraftProbeIndexBackupRejectsMissingOrChangedSchema(t *testing.T) {
 			if err := reviewexec.EnsureSchema(t.Context(), store); err != nil {
 				t.Fatal(err)
 			}
+			if _, err := validateSchema(t.Context(), store.DB(), false); err != nil {
+				t.Fatal("canonical draft-probe baseline", err)
+			}
+			indexDDL := func() string {
+				t.Helper()
+				var ddl string
+				if err := store.DB().QueryRow(`SELECT COALESCE((SELECT sql FROM sqlite_schema WHERE type='index' AND name='review_operations_draft_probe'),'')`).Scan(&ddl); err != nil {
+					t.Fatal(err)
+				}
+				return ddl
+			}
+			canonical := indexDDL()
+			if canonical == "" {
+				t.Fatal("draft-probe index missing from baseline")
+			}
 			if _, err := store.DB().Exec(mutation); err != nil {
 				t.Fatal(err)
+			}
+			if changed := indexDDL() != canonical; changed != strings.HasPrefix(mutation, "DROP INDEX") {
+				t.Fatal("draft-probe fixture did not apply the intended change")
 			}
 			before := backupRows(t, store.DB())
 			_, err := validateSchema(t.Context(), store.DB(), false)

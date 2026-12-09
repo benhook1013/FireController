@@ -297,6 +297,9 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			expiryAfter = position.inbox
 		}
 		expiryArgs := []any{scope.ProjectID, expiryAfter, cutoff}
+		// Import barriers belong only to their addressed inbox.
+		expiryQuery += " AND (event_type<>? OR json_extract(payload_json,'$.recipient_worker_id')=?)"
+		expiryArgs = append(expiryArgs, inboxResyncEvent, scope.WorkerID)
 		if split && !indexedGap {
 			// A recovery snapshot already covers older inbox entries. Only
 			// unseen assignment attention can expire in the preserved gap.

@@ -1212,18 +1212,6 @@ func TestActivityIndexSignedSnapshotPreservesLegacyAndRejectsDrift(t *testing.T)
 	}
 }
 
-func removeChannelRunCountsForLegacyFixture(t *testing.T, store *core.Store) {
-	t.Helper()
-	if _, err := store.DB().Exec(`DROP INDEX IF EXISTS review_run_versions_external_source; DROP TABLE IF EXISTS review_hosted_discovery_state`); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"hosted_run_count", "cli_run_count", "subagent_run_count", "manual_run_count"} {
-		if _, err := store.DB().Exec(`ALTER TABLE review_current_totals DROP COLUMN ` + name); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
 func removeFindingTextsForLegacyFixture(t *testing.T, store *core.Store) {
 	t.Helper()
 	// The independently versioned activity projection depends on reviews

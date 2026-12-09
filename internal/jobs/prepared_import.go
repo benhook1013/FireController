@@ -55,12 +55,24 @@ func NormalizePreparedJob(item PreparedJob) (PreparedJob, error) {
 	return item, nil
 }
 
+// ValidatePreparedJobDestination applies the same native identity rule at
+// preview and insertion. Resolving a project handle does not rewrite its ID.
+func ValidatePreparedJobDestination(projectID, jobID string) error {
+	if !validPrimaryID(projectID) || !validPrimaryID(jobID) {
+		return preparedJobInvalid()
+	}
+	return nil
+}
+
 // InsertPreparedJob adds one selected snapshot as native revision 1. The caller
 // owns authorization, the transaction, provenance, and rollback on any error.
 // No events, receipts, source revisions, or historical deliveries are created.
 func InsertPreparedJob(ctx context.Context, tx *sql.Tx, projectID, jobID string, item PreparedJob, checkpointIDs []string) error {
-	if ctx == nil || tx == nil || !validPrimaryID(projectID) || !validPrimaryID(jobID) {
+	if ctx == nil || tx == nil {
 		return preparedJobInvalid()
+	}
+	if err := ValidatePreparedJobDestination(projectID, jobID); err != nil {
+		return err
 	}
 	item, err := NormalizePreparedJob(item)
 	if err != nil {
