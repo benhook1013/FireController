@@ -69,6 +69,10 @@ func TestNotesClientPublicPartialCorrectionsHistoryAndReplay(t *testing.T) {
 	if err != nil || len(direct.Items) != 0 {
 		t.Fatal("assignment expanded direct scope", direct, err)
 	}
+	exact, err := c.Notes(t.Context(), client.PageOptions{}, client.NoteFilter{JobID: job.ID, WorkerID: f.sender})
+	if err != nil || len(exact.Items) != 1 || exact.Items[0].ID != original.ID || exact.Items[0].WorkerID != f.recipient {
+		t.Fatal("exact job selection incorrectly narrowed by worker", exact, err)
+	}
 	dismissed, err := c.UpdateNote(t.Context(), "note-dismiss", original.ID, client.UpdateNoteRequest{ExpectedRevision: 1, Status: notePtr("dismissed"), StatusReason: notePtr("  Not needed\nnow  ")})
 	if err != nil || dismissed.Revision != 2 {
 		t.Fatal(dismissed, err)

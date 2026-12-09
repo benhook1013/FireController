@@ -406,6 +406,13 @@ func TestAssignmentEventsWakeActiveStreamAndReplayOnlySelectedSuffix(t *testing.
 	if err != nil || len(selected.Items) != 2 || selected.Items[0].Type != "job.assigned" || selected.Items[1].Type != "job.unassigned" {
 		t.Fatal("durable assignment replay failed", selected, err)
 	}
+	var retained string
+	if err := s.DB().QueryRow("SELECT payload_json FROM events WHERE sequence=?", selected.Items[0].Sequence).Scan(&retained); err != nil ||
+		!strings.Contains(retained, "\"sender_worker_id\":\"dispatcher\"") ||
+		strings.Contains(string(selected.Items[0].Payload), "sender_worker_id") ||
+		strings.Contains(string(selected.Items[1].Payload), "sender_worker_id") {
+		t.Fatalf("legacy sender was inferred for replay or raw audit bytes were changed: %s, %v", selected.Items[0].Payload, err)
+	}
 	legacy, err := s.MessageEvents(t.Context(), scope, cursor, 10, 0)
 	if err != nil || len(legacy.Items) != 0 || legacy.Cursor != selected.Cursor {
 		t.Fatal("default message-only selection changed", legacy, err)
@@ -800,31 +807,43 @@ func TestSplitAssignmentReplayPagesCoveredInboxOnce(t *testing.T) {
 	if err != nil || position.assignment >= position.inbox {
 		t.Fatalf("expected a split replay cursor: %+v (%v)", position, err)
 	}
-	query, args := assignmentGapReplayQuery(ctx, scope, position, 3+1)
-	rows, err := s.DB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	foundRecipientSeek := false
-	for rows.Next() {
-		var id, parent, unused int
-		var plan string
-		if err := rows.Scan(&id, &parent, &unused, &plan); err != nil {
-			rows.Close()
+	if err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+		boundary, err := ReadAssignmentEventBoundary(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if boundary.Installed {
+			t.Fatal("recipient index assertion requires the unattributed replay path")
+		}
+		gap, args := messageEventReplayQuery(ctx, scope.WorkerID, boundary).assignmentGap(scope.ProjectID, position, 3+1)
+		rows, err := tx.QueryContext(ctx, "EXPLAIN QUERY PLAN "+gap, args...)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(plan, "TEMP B-TREE") {
-			rows.Close()
-			t.Fatalf("assignment gap plan sorts before the page bound: %q", plan)
+		foundRecipientSeek := false
+		for rows.Next() {
+			var id, parent, unused int
+			var plan string
+			if err := rows.Scan(&id, &parent, &unused, &plan); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			if strings.Contains(plan, "TEMP B-TREE") {
+				rows.Close()
+				t.Fatalf("assignment gap plan sorts before the page bound: %q", plan)
+			}
+			foundRecipientSeek = foundRecipientSeek || (strings.HasPrefix(plan, "SEARCH e ") &&
+				strings.Contains(plan, "USING INDEX "+EventAssignmentIndexName+" (project_id=? AND <expr>=?"))
 		}
-		foundRecipientSeek = foundRecipientSeek || (strings.HasPrefix(plan, "SEARCH events ") &&
-			strings.Contains(plan, "USING INDEX "+EventAssignmentIndexName+" (project_id=? AND <expr>=?"))
-	}
-	if err := rows.Close(); err != nil {
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := rows.Err(); err != nil || !foundRecipientSeek {
+			t.Fatalf("assignment gap did not seek its recipient index: %v", err)
+		}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
-	}
-	if err := rows.Err(); err != nil || !foundRecipientSeek {
-		t.Fatalf("assignment gap did not seek its recipient index: %v", err)
 	}
 
 	// Both ranges contribute to this page; the remaining suffix

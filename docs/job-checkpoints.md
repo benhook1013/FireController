@@ -1,5 +1,11 @@
 # Job Checkpoints
 
+## Current compatibility
+
+Current clients record progress using the normal job PATCH. The legacy `POST /checkpoints` and `POST /updates` routes are available only to recover an original successful HTTP receipt with its same request body, key, and authorized project/worker binding. A matching receipt returns the original response; a valid request with no retained matching key returns `job_append_retired` (HTTP 410), without writing to an archive. Do not generate a new key to recover an uncertain append.
+
+Everything below describes the original source checkpoint, not an append feature of the current client.
+
 ## Implementation status
 
 The checkpoint API, CLI and MCP tools are implemented in [PR #7](https://github.com/benhook1013/FireController/pull/7). Focused public tests, the full repository checks/build and six actual packaged CLI/MCP groups pass. This page owns their selected contract. Checkpoints do not provide primary-job selection or a complete resume packet.
@@ -18,7 +24,7 @@ Routes are relative to `/api/v1/projects/{project_id}/jobs/{job_id}` and use the
 
 | Endpoint | Request or result |
 | --- | --- |
-| `POST /checkpoints` | Required `expected_job_revision`, `done`, `next`; optional `blocker`, `evidence`. Returns HTTP 201 with `{id, sequence, job_revision, outcome:"created"}`. |
+| `POST /checkpoints` | Exact retained-receipt replay only. Required `expected_job_revision`, `done`, `next`; optional `blocker`, `evidence`. Returns HTTP 201 with `{id, sequence, job_revision, outcome:"created"}`. |
 | `GET /checkpoints/latest` | Returns `{job_id, job_revision, checkpoint}` from one authorized read snapshot. `checkpoint` is explicitly `null` when the job exists without checkpoints; a missing job returns 404. No query fields. |
 | `GET /checkpoints` | Explicit archive page `{items, cursor?, has_more}`; optional `limit` and `cursor`, default 20 and maximum 100. Newest sequence first. |
 

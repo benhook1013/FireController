@@ -60,7 +60,6 @@ func primaryWorker(ctx context.Context, tx *sql.Tx, project, worker string) erro
 	}
 	return err
 }
-
 func activePrimaryWorker(ctx context.Context, tx *sql.Tx, project, worker string) error {
 	err := core.CheckActiveWorker(ctx, tx, project, worker)
 	var failure *core.Error

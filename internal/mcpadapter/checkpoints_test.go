@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/client"
+	"github.com/benhook1013/FireController/internal/jobtest"
 	"github.com/benhook1013/FireController/internal/profile"
 )
 
@@ -24,7 +25,7 @@ func TestCheckpointToolsReceiptsLatestArchiveAndUnknownOutcome(t *testing.T) {
 				rec := httptest.NewRecorder()
 				f.handler.ServeHTTP(rec, r)
 				if rec.Code != 201 {
-					t.Error("checkpoint not committed")
+					t.Error("retained checkpoint replay failed before response damage")
 				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(201)
@@ -44,6 +45,7 @@ func TestCheckpointToolsReceiptsLatestArchiveAndUnknownOutcome(t *testing.T) {
 		t.Fatal("missing checkpoint not explicit null")
 	}
 	request := map[string]any{"job_id": job.ID, "idempotency_key": "checkpoint-once", "expected_job_revision": 1, "done": "  PRIVATE_CHECKPOINT\n", "next": "next\tstep", "evidence": []string{"proof-two", "proof-one"}}
+	jobtest.SeedArchive(t, f.store, token, f.project, f.sender, job.ID, jobtest.LegacyArchive{Key: "checkpoint-once", Done: "  PRIVATE_CHECKPOINT\n", Next: "next\tstep", Evidence: []string{"proof-two", "proof-one"}, Revision: 1})
 	var receipt, replay client.CheckpointReceipt
 	decodeResult(t, call(t, session, "job_checkpoint_append", request), &receipt)
 	decodeResult(t, call(t, session, "job_checkpoint_append", request), &replay)
@@ -60,11 +62,14 @@ func TestCheckpointToolsReceiptsLatestArchiveAndUnknownOutcome(t *testing.T) {
 	}
 	corrupt.Store(true)
 	uncertain := map[string]any{"job_id": job.ID, "idempotency_key": "checkpoint-uncertain", "expected_job_revision": 1, "done": "second", "next": "continue"}
+	jobtest.SeedArchive(t, f.store, token, f.project, f.sender, job.ID, jobtest.LegacyArchive{Key: "checkpoint-uncertain", Done: "second", Next: "continue", Revision: 1})
 	diagnosticResult(t, call(t, session, "job_checkpoint_append", uncertain), "invalid_response", true)
 	decodeResult(t, call(t, session, "job_checkpoint_append", uncertain), &replay)
 	if writes.Load() != 4 || replay.ID == receipt.ID {
 		t.Fatal("automatic retry or lost second receipt")
 	}
+	uncertain["idempotency_key"] = "not-retained"
+	diagnosticResult(t, call(t, session, "job_checkpoint_append", uncertain), "job_append_retired", false)
 	var first, second client.Page[client.Checkpoint]
 	decodeResult(t, call(t, session, "job_checkpoint_history", map[string]any{"job_id": job.ID, "limit": 1}), &first)
 	if len(first.Items) != 1 || !first.HasMore || first.Cursor == "" {

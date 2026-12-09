@@ -130,10 +130,13 @@ func TestNotesToolsSDKAndCLICrossAdapterOriginalKeyRecovery(t *testing.T) {
 	if revision.Body != body || revision.Status != "pending" || revision.RecordedAt != revision.UpdatedAt {
 		t.Fatal("immutable revision")
 	}
+	diagnosticResult(t, call(t, session, "note_create", map[string]any{"idempotency_key": "phase-only", "worker_id": "", "phase": "Later", "body": "Phase-only scope"}), "validation_failed", false)
+	var attachedJob client.JobReceipt
+	decodeResult(t, call(t, session, "jobs_create", map[string]any{"idempotency_key": "attached-job", "title": "Attached work"}), &attachedJob)
 	var phaseNote client.NoteReceipt
-	decodeResult(t, call(t, session, "note_create", map[string]any{"idempotency_key": "phase-only", "worker_id": "", "phase": "Later", "body": "Phase-only scope"}), &phaseNote)
+	decodeResult(t, call(t, session, "note_create", map[string]any{"idempotency_key": "exact-job", "worker_id": "", "job_id": attachedJob.ID, "body": "Exact-job scope"}), &phaseNote)
 	decodeResult(t, call(t, session, "note_read", map[string]any{"note_id": phaseNote.ID}), &current)
-	if current.WorkerID != "" || current.Phase != "Later" {
+	if current.WorkerID != "" || current.JobID != attachedJob.ID || current.Phase != "" {
 		t.Fatal("explicit empty worker defaulted", current)
 	}
 	var effects int

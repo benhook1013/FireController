@@ -64,22 +64,42 @@ type Worker struct {
 	Name      string `json:"name"`
 }
 type JobSummary struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	WorkerID string `json:"worker_id"`
-	Status   string `json:"status"`
-	Revision int64  `json:"revision"`
+	ID                string  `json:"id"`
+	Title             string  `json:"title"`
+	WorkerID          string  `json:"worker_id"`
+	Status            string  `json:"status"`
+	Revision          int64   `json:"revision"`
+	ProgressSummary   *string `json:"progress_summary,omitempty"`
+	Blocker           *string `json:"blocker,omitempty"`
+	ProgressTruncated *bool   `json:"progress_truncated,omitempty"`
+	BlockerTruncated  *bool   `json:"blocker_truncated,omitempty"`
 }
 type Job struct {
-	ID        string `json:"id"`
-	ProjectID string `json:"project_id"`
-	Title     string `json:"title"`
-	Brief     string `json:"brief"`
-	WorkerID  string `json:"worker_id"`
-	Status    string `json:"status"`
-	Revision  int64  `json:"revision"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	ID        string             `json:"id"`
+	ProjectID string             `json:"project_id"`
+	Title     string             `json:"title"`
+	Brief     string             `json:"brief"`
+	WorkerID  string             `json:"worker_id"`
+	Status    string             `json:"status"`
+	Revision  int64              `json:"revision"`
+	CreatedAt string             `json:"created_at"`
+	UpdatedAt string             `json:"updated_at"`
+	Progress  *JobProgress       `json:"progress,omitempty"`
+	Checklist *JobReadChecklist  `json:"checklist,omitempty"`
+	Notes     *Page[NoteSummary] `json:"notes,omitempty"`
+	BlockedBy *[]string          `json:"blocked_by,omitempty"`
+}
+type JobProgress struct {
+	Summary  string   `json:"summary"`
+	Next     string   `json:"next"`
+	Blocker  string   `json:"blocker"`
+	Evidence []string `json:"evidence"`
+}
+type JobReadChecklist struct {
+	Revision  int64           `json:"revision"`
+	Remaining []ChecklistItem `json:"remaining"`
+	Completed int             `json:"completed"`
+	Total     int             `json:"total"`
 }
 type JobHistoryEntry struct {
 	Revision  int64  `json:"revision"`

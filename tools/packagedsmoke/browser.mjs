@@ -22,12 +22,14 @@ try {
   page.setDefaultNavigationTimeout(5000);
   const prefix = '/api/v1/projects/' + config.project;
   const home = '/projects/' + config.project;
-  let fixtureWrites = 0;
+  let fixtureWrites = 0, lastFixtureStatus = 0;
   const write = async (method, path, body, status = 200, sender = config.worker) => {
+    lastFixtureStatus = 0;
     const response = await fetch(config.origin + prefix + path, {
       method, headers: {'Authorization':'Bearer '+admin, 'X-FC-Instance':config.instance, 'X-FC-Worker':sender, 'Idempotency-Key':'packaged-browser-write-' + (fixtureWrites + 1), 'Content-Type':'application/json'},
       body:JSON.stringify(body), signal:AbortSignal.timeout(5000),
     });
+    lastFixtureStatus = response.status;
     need(response.status === status);
     const receipt = await response.json();
     need(receipt.id || receipt.project_id);
@@ -38,7 +40,7 @@ try {
   let explicitActions = false, controlledMessageFailure = false;
   let presentationReads = 0, metadataStreams = 0, inboxStreams = 0, injectedResponses = 0, injectedConsoleErrors = 0;
   let injectedRequest;
-  diagnostics = () => ({ presentation_reads:presentationReads, metadata_streams:metadataStreams, inbox_streams:inboxStreams, injected_metadata_failures:injectedResponses, injected_console_errors:injectedConsoleErrors, errors, external, session_posts:sessionPosts, session_deletes:sessionDeletes, action_writes:actionWrites });
+  diagnostics = () => ({ last_fixture_status:lastFixtureStatus, presentation_reads:presentationReads, metadata_streams:metadataStreams, inbox_streams:inboxStreams, injected_metadata_failures:injectedResponses, injected_console_errors:injectedConsoleErrors, errors, external, session_posts:sessionPosts, session_deletes:sessionDeletes, action_writes:actionWrites });
   page.on('pageerror', () => errors++);
   page.on('console', value => {
     if (value.type() !== 'error') return;
@@ -191,19 +193,32 @@ try {
   // view has rendered its preceding state. No Refresh click or browser reload
   // may be used to observe these changes; the project stream owns delivery.
   phase = 'live-jobs';
+  lastFixtureStatus = 0;
+  checkpoint = 'job-selection';
   const selected = page.getByRole('button', {name:'Open Builder inbox', exact:true});
   const selectedBinding = await page.evaluate(key => sessionStorage.getItem(key), bindingKey);
   need(JSON.parse(selectedBinding).selectedworkerID === config.worker);
+  checkpoint = 'job-nav';
   await page.getByRole('navigation', {name:'Project navigation'}).getByRole('link', {name:'Jobs', exact:true}).click();
+  checkpoint = 'job-list-ready';
   await page.getByLabel('Job status', {exact:true}).waitFor();
+  checkpoint = 'job-create-write';
   const job = await write('POST', '/jobs', {title:'Live job before', brief:'Live brief before', worker_id:config.worker}, 201);
+  checkpoint = 'job-created-list';
   await page.getByRole('link', {name:'Live job before', exact:true}).waitFor();
+  checkpoint = 'job-list-edit-write';
   await write('PATCH', '/jobs/' + job.id, {expected_revision:1, title:'Live job list updated'});
+  checkpoint = 'job-list-rename';
   await page.getByRole('link', {name:'Live job list updated', exact:true}).click();
+  checkpoint = 'job-detail-ready';
   await page.getByText('Live brief before', {exact:true}).waitFor();
+  checkpoint = 'job-detail-edit-write';
   await write('PATCH', '/jobs/' + job.id, {expected_revision:2, title:'Live job detail updated', brief:'Live brief <literal> updated'});
+  checkpoint = 'job-detail-title';
   await page.getByRole('heading', {name:'Live job detail updated', exact:true}).waitFor();
+  checkpoint = 'job-detail-brief';
   await page.getByText('Live brief <literal> updated', {exact:true}).waitFor();
+  checkpoint = 'none';
 
   phase = 'live-workers';
   need(await selected.getAttribute('aria-pressed') === 'true');
