@@ -94,6 +94,40 @@ describe('project metadata recovery owner', () => {
     }
   });
 
+  it.each(['closed after refresh', 'still live', 'session expired'] as const)(
+    'handles a stale continuation using the current project status: %s', async outcome => {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+      const key = ['fc', 'worker_scope', 'instance_one', project.id, ''];
+      const orderKey = workerOrderKey(initial.presentation);
+      const page = [...key, 'workers', orderKey, 'next'];
+      const stale = new ApiError('validation_failed', 'Worker order changed', 400);
+      const expired = new ApiError('unauthorized', 'Session expired', 401);
+      const present = vi.fn(async () => {
+        if (outcome === 'session expired') throw expired;
+        return workerOrderKey({ ...initial.presentation, worker_order: ['worker_one'] });
+      });
+      const reconnect = vi.fn();
+      let live: LiveStatus = 'live';
+      client.setQueryData(page, { items: [], has_more: false });
+      const unsubscribe = new QueryObserver(client, {
+        queryKey: page,
+        queryFn: async () => {
+          if (outcome !== 'still live') live = 'closed';
+          throw stale;
+        },
+      }).subscribe(() => {});
+      try {
+        const refresh = refreshVisibleProjectData(client, key, orderKey, new AbortController().signal,
+          reconnect, async () => live === 'closed' ? present() : undefined);
+        await expect(refresh).rejects.toBe(outcome === 'session expired' ? expired : stale);
+        expect(present).toHaveBeenCalledTimes(outcome === 'still live' ? 0 : 1);
+        expect(reconnect).toHaveBeenCalledTimes(outcome === 'closed after refresh' ? 1 : 0);
+      } finally {
+        unsubscribe(); client.clear();
+      }
+    },
+  );
+
   it('recovers a closed transport only on explicit retry, from a fresh snapshot after refreshing stored queries', async () => {
     vi.stubGlobal('location', { origin: 'https://service.example' });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity, gcTime: Infinity } } });
