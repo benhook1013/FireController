@@ -209,7 +209,7 @@ func pull(store *core.Store) http.HandlerFunc {
 				return err
 			}
 			if displayTiming(r) {
-				return attachRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Pull.RecentRuns)
+				return attachOptionalRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Pull.RecentRuns)
 			}
 			return nil
 		})
@@ -340,7 +340,7 @@ func runs(store *core.Store) http.HandlerFunc {
 				if err := rows.Close(); err != nil {
 					return err
 				}
-				return attachRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Items)
+				return attachOptionalRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Items)
 			}
 			return nil
 		})
@@ -350,6 +350,42 @@ func runs(store *core.Store) http.HandlerFunc {
 		}
 		core.WriteJSON(w, http.StatusOK, response)
 	}
+}
+
+// Keep canonical review rows intact when optional display timing alone runs
+// out of budget. Do not hide a parent deadline or unrelated storage failure.
+func attachOptionalRunDisplay(ctx context.Context, tx *sql.Tx, project, snapshot string, groups ...[]RunSummary) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	budget := 100 * time.Millisecond
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return context.DeadlineExceeded
+		}
+		budget = min(budget, remaining/2)
+	}
+	displayCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	staged := make([][]RunSummary, len(groups))
+	for i := range groups {
+		staged[i] = slices.Clone(groups[i])
+	}
+	err := attachRunDisplay(displayCtx, tx, project, snapshot, staged...)
+	if parentErr := ctx.Err(); parentErr != nil {
+		return parentErr
+	}
+	if errors.Is(displayCtx.Err(), context.DeadlineExceeded) && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for i := range groups {
+		copy(groups[i], staged[i])
+	}
+	return nil
 }
 
 func runDetail(store *core.Store) http.HandlerFunc {

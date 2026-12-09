@@ -675,7 +675,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	if err := core.ValidateEventReviewObservedIndex(ctx, db, versions["event_review_observed_index"] > 0); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, validatedSchemaInventoryError(ctx, err)
 	}
 	workerDisplayOrderStamped := versions["worker_display_order"] > 0
 	if version < 6 && workerDisplayOrderStamped {

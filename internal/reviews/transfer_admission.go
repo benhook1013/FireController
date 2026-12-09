@@ -84,6 +84,10 @@ func admitTransfer(ctx context.Context, transaction *sql.Tx, project string, req
 			return plan, err
 		}
 		for _, pull := range group.Pulls {
+			// The reserved producer may transfer exact retained reports, not enroll PRs on its own.
+			if group.Source == subagentSource && len(pull.Runs) == 0 {
+				return plan, transferNativeConflict()
+			}
 			selected := plan.pulls[pull.Number]
 			if selected == nil {
 				var err error

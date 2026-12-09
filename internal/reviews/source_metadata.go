@@ -354,8 +354,8 @@ func publishSourceMetadataWithTerminal(ctx context.Context, tx *sql.Tx, scope co
 				continue // Metadata can settle without proof of a terminal event.
 			}
 			eligible := old[1] == "open"
-			if !eligible && (old[1] == pull.State || old[1] == "closed" && pull.State == "merged") {
-				// A display-only read may already have advanced the state, or
+			if !eligible && (old[1] == "unknown" || old[1] == pull.State || old[1] == "closed" && pull.State == "merged") {
+				// A display-only read may clear or advance the state, or
 				// the PR may have reopened and merged between polls. Require
 				// tracked open history; imported terminal baselines stay quiet.
 				err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_pull_versions

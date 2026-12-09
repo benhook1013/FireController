@@ -405,5 +405,5 @@ func attachQueueDisplayStarts(ctx context.Context, tx *sql.Tx, project, snapshot
 	for _, pull := range pulls {
 		groups = append(groups, pull.RecentRuns)
 	}
-	return attachRunDisplay(ctx, tx, project, snapshot, groups...)
+	return attachOptionalRunDisplay(ctx, tx, project, snapshot, groups...)
 }

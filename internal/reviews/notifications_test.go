@@ -454,16 +454,21 @@ func TestNotificationPreferenceValidationRejectsCoercedAndOversizedStorage(t *te
 	}
 }
 
-func TestVerifiedMergeAfterClosedObservationNotifiesTrackedPull(t *testing.T) {
+func TestVerifiedMergeAfterDisplayObservationNotifiesTrackedPull(t *testing.T) {
 	for _, tc := range []struct {
-		initial string
-		want    int
-	}{{"open", 1}, {"closed", 0}} {
-		t.Run(tc.initial, func(t *testing.T) {
+		initial, interim string
+		want             int
+	}{
+		{"open", "closed", 1},
+		{"closed", "closed", 0},
+		{"open", "unknown", 1},
+		{"unknown", "unknown", 0},
+	} {
+		t.Run(tc.initial+"-"+tc.interim, func(t *testing.T) {
 			f := noticeFixture(t, tc.initial)
 			pull := sourcePull(1, "Tracked PR")
-			if tc.initial == "open" {
-				pull.State = "closed"
+			if tc.initial != tc.interim {
+				pull.State = tc.interim
 				if _, err := sourcePublish(f, sourcePins(t, f, 1), pull); err != nil {
 					t.Fatal(err)
 				}
