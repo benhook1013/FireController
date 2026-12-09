@@ -53,11 +53,13 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 	if err != nil {
 		cancel()
 		providerErr = err
+		retainedState = e.lifecycleProviderRetryState(ctx, target, retainedState)
 		return nil
 	}
 	if repo.ID != target.repository || !repository.MatchString(repo.FullName) {
 		cancel()
 		providerErr = &reviewprovider.Error{Code: "provider_invalid_response"}
+		retainedState = e.lifecycleProviderRetryState(ctx, target, retainedState)
 		return nil
 	}
 	var pull reviewprovider.Pull
@@ -75,10 +77,12 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 	cancel()
 	if err != nil {
 		providerErr = err
+		retainedState = e.lifecycleProviderRetryState(ctx, target, retainedState)
 		return nil
 	}
 	if !sameTarget(pull, target.repository, target.number) || pull.State != "open" && pull.State != "closed" || pull.Merged && pull.State != "closed" || pull.ChangedFiles < 0 || strings.TrimSpace(pull.Title) == "" {
 		providerErr = &reviewprovider.Error{Code: "provider_invalid_response"}
+		retainedState = e.lifecycleProviderRetryState(ctx, target, retainedState)
 		return nil
 	}
 	plan := SourcePlan{Repository: repo, Pull: pull, ObservedAt: stamp()}
@@ -88,6 +92,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 	// but a skipped PR must never count as a successful lifecycle observation.
 	if !reviews.ValidSourceDisplayMetadata(display) {
 		providerErr = &reviewprovider.Error{Code: "provider_invalid_response"}
+		retainedState = e.lifecycleProviderRetryState(ctx, target, retainedState)
 		return nil
 	}
 	state, head = display.State, pull.HeadSHA
@@ -114,12 +119,14 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 				if err != nil {
 					return err
 				}
+				// A superseding publication owns the cadence even when this
+				// observation cannot publish. Use only the retained state.
 				retainedState = current.state
 				if current != target.comparison {
 					return nil
 				}
-				// Enrichment may update CI while this cheap provider read runs.
-				// Refresh display facts only after proving the original comparison's continuity.
+				// CI/display facts can advance during the cheap read. Refresh
+				// the display baseline only if the original lifecycle still binds.
 				pin, continuous, _, err := reviews.CheckSourceMetadataPin(ctx, tx, target.pins[target.number])
 				if err != nil || !continuous {
 					return err
@@ -139,7 +146,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 	// expensive evidence for exactly that retained comparison.
 	err = e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		bound, err = e.lifecycleEnrichmentCurrent(ctx, tx, &target, lifecycleComparison{head, pull.BaseSHA, pull.BaseRef, state})
+		bound, err = e.lifecycleEnrichmentCurrent(ctx, tx, &target, lifecycleComparison{head, pull.BaseSHA, pull.BaseRef, state}, &retainedState)
 		return err
 	})
 	if err != nil || !bound {
@@ -206,7 +213,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 			if err != nil || !bound {
 				return err
 			}
-			bound, err = e.lifecycleEnrichmentCurrent(ctx, tx, &target, lifecycleComparison{head, pull.BaseSHA, pull.BaseRef, state})
+			bound, err = e.lifecycleEnrichmentCurrent(ctx, tx, &target, lifecycleComparison{head, pull.BaseSHA, pull.BaseRef, state}, &retainedState)
 			if err != nil || !bound {
 				return err
 			}
@@ -232,7 +239,7 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 				}
 				externalDeferred = held
 				if len(runs) > 0 {
-					unsupported, err := publishExternalHostedInputsBounded(ctx, tx, target, runs, appendLimit)
+					unsupported, err := publishExternalHostedInputsBounded(ctx, tx, target, runs, appendLimit, verifiedExternalHostedIdentities(external))
 					if unsupported && providerErr == nil {
 						providerErr = externalHostedUnproven()
 					}
@@ -263,10 +270,36 @@ func (e *Engine) observeLifecycle(ctx context.Context, target lifecycleTarget, s
 	return err
 }
 
-func (e *Engine) lifecycleEnrichmentCurrent(ctx context.Context, tx *sql.Tx, target *lifecycleTarget, comparison lifecycleComparison) (bool, error) {
+// A provider failure before comparison validation does not establish that a
+// terminal claim is still current. Reuse the local retained cadence if proved.
+func (e *Engine) lifecycleProviderRetryState(ctx context.Context, target lifecycleTarget, state string) string {
+	if (state != "closed" && state != "merged") || ctx.Err() != nil {
+		return state
+	}
+	retryState := "open"
+	_ = e.readAdmission(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		bound, err := e.lifecycleBinding(ctx, tx, target)
+		if err != nil || !bound {
+			return err
+		}
+		current, err := readLifecycleComparison(ctx, tx, target.project, target.number)
+		if err == nil {
+			retryState = current.state
+		}
+		return err
+	})
+	return retryState
+}
+
+func (e *Engine) lifecycleEnrichmentCurrent(ctx context.Context, tx *sql.Tx, target *lifecycleTarget, comparison lifecycleComparison, retainedState *string) (bool, error) {
 	current, err := readLifecycleComparison(ctx, tx, target.project, target.number)
-	if err != nil || current != comparison {
+	if err != nil {
 		return false, err
+	}
+	// A superseding publication owns the cadence even if this read cannot publish.
+	*retainedState = current.state
+	if current != comparison {
+		return false, nil
 	}
 	pin, continuous, sameDisplay, err := reviews.CheckEnrichmentSourceMetadataPin(ctx, tx, target.pins[target.number])
 	currentPin := err == nil && continuous && sameDisplay

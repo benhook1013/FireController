@@ -16,6 +16,18 @@ func ValidateSelectionSnapshot(ctx context.Context, q EvidenceQuery) error {
 	if err := validateSelectionPhysical(ctx, q); err != nil {
 		return err
 	}
+	orderColumn, limitColumn, err := operationFlagColumns(ctx, q)
+	if err != nil {
+		return err
+	}
+	invalidChildQuery := `SELECT EXISTS(SELECT 1 FROM review_operations WHERE id=(SELECT operation_id FROM review_selections WHERE id=?) AND (typeof(id)!='text' OR typeof(project_id)!='text' OR typeof(actor_id)!='text' OR typeof(worker_id)!='text' OR typeof(configuration_revision)!='integer' OR typeof(policy_revision)!='integer' OR typeof(pull_number)!='integer' OR typeof(revision)!='integer' OR typeof(capability_fingerprint)!='text' OR typeof(channel)!='text' OR typeof(head_sha)!='text' OR typeof(state)!='text' OR typeof(reason)!='text' OR typeof(attempt_id)!='text' OR typeof(created_at)!='text' OR typeof(updated_at)!='text' OR length(CAST(id AS BLOB))>128 OR length(CAST(project_id AS BLOB))>128 OR length(CAST(actor_id AS BLOB))>128 OR length(CAST(worker_id AS BLOB))>128 OR length(CAST(capability_fingerprint AS BLOB))>64 OR length(CAST(channel AS BLOB))>128 OR length(CAST(head_sha AS BLOB))>40 OR length(CAST(state AS BLOB))>128 OR length(CAST(reason AS BLOB))>128 OR length(CAST(attempt_id AS BLOB))>128 OR length(CAST(created_at AS BLOB))>64 OR length(CAST(updated_at AS BLOB))>64`
+	if orderColumn != "0" {
+		invalidChildQuery += ` OR typeof(allow_out_of_order)!='integer' OR allow_out_of_order!=0`
+	}
+	if limitColumn != "0" {
+		invalidChildQuery += ` OR typeof(override_file_limit)!='integer' OR override_file_limit!=0`
+	}
+	invalidChildQuery += "))"
 	var bad bool
 	// Storage classes and empty keys are checked before scanned string keysets.
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_selections s LEFT JOIN projects p ON p.id=s.project_id LEFT JOIN workers w ON w.project_id=s.project_id AND w.id=s.worker_id WHERE p.id IS NULL OR w.id IS NULL OR NOT EXISTS(SELECT 1 FROM credentials c WHERE c.principal_id=s.actor_id))`).Scan(&bad); err != nil {
@@ -48,7 +60,7 @@ func ValidateSelectionSnapshot(ctx context.Context, q EvidenceQuery) error {
 		}
 		for _, k := range page {
 			var invalidChild bool
-			if err = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_operations WHERE id=(SELECT operation_id FROM review_selections WHERE id=?) AND (typeof(id)!='text' OR typeof(project_id)!='text' OR typeof(actor_id)!='text' OR typeof(worker_id)!='text' OR typeof(configuration_revision)!='integer' OR typeof(policy_revision)!='integer' OR typeof(pull_number)!='integer' OR typeof(revision)!='integer' OR typeof(capability_fingerprint)!='text' OR typeof(channel)!='text' OR typeof(head_sha)!='text' OR typeof(state)!='text' OR typeof(reason)!='text' OR typeof(attempt_id)!='text' OR typeof(created_at)!='text' OR typeof(updated_at)!='text' OR length(CAST(id AS BLOB))>128 OR length(CAST(project_id AS BLOB))>128 OR length(CAST(actor_id AS BLOB))>128 OR length(CAST(worker_id AS BLOB))>128 OR length(CAST(capability_fingerprint AS BLOB))>64 OR length(CAST(channel AS BLOB))>128 OR length(CAST(head_sha AS BLOB))>40 OR length(CAST(state AS BLOB))>128 OR length(CAST(reason AS BLOB))>128 OR length(CAST(attempt_id AS BLOB))>128 OR length(CAST(created_at AS BLOB))>64 OR length(CAST(updated_at AS BLOB))>64))`, k.id).Scan(&invalidChild); err != nil {
+			if err = q.QueryRowContext(ctx, invalidChildQuery, k.id).Scan(&invalidChild); err != nil {
 				return err
 			}
 			if invalidChild {

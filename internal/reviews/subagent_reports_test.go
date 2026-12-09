@@ -286,6 +286,9 @@ func TestSubagentRecordPreservesCompletePRFacts(t *testing.T) {
 // finding table from the split representation.
 func removeFindingTextsForLegacyFixture(t *testing.T, store *core.Store) {
 	t.Helper()
+	if _, err := store.DB().Exec(`DROP TABLE IF EXISTS review_topology_claims`); err != nil {
+		t.Fatal("review topology legacy fixture", err)
+	}
 	if _, err := store.DB().Exec(`DROP TABLE IF EXISTS review_size_completions`); err != nil {
 		t.Fatal("review size legacy fixture", err)
 	}
@@ -354,21 +357,23 @@ func TestSubagentFirstUseRetainedOutsideDeliveryAndLaterEnrollment(t *testing.T)
 			}
 			checkQueue := func() {
 				t.Helper()
-				w := f.call("GET", importBase(f)+"/queue", f.readToken, "", nil)
-				if w.Code != 200 {
-					t.Fatal(w.Code, w.Body.String())
-				}
-				var page struct {
-					Items []struct {
-						Number int64 `json:"number"`
-					} `json:"items"`
-				}
-				if json.Unmarshal(w.Body.Bytes(), &page) != nil {
-					t.Fatal(w.Body.String())
-				}
-				for _, p := range page.Items {
-					if p.Number == 99 {
-						t.Fatal("side PR leaked into Delivery")
+				for _, suffix := range []string{"/queue", "/queue/active", "/queue?view=recent", "/queue?view=merged"} {
+					w := f.call("GET", importBase(f)+suffix, f.readToken, "", nil)
+					if w.Code != 200 {
+						t.Fatal(suffix, w.Code, w.Body.String())
+					}
+					var page struct {
+						Items []struct {
+							Number int64 `json:"number"`
+						} `json:"items"`
+					}
+					if json.Unmarshal(w.Body.Bytes(), &page) != nil {
+						t.Fatal(w.Body.String())
+					}
+					for _, p := range page.Items {
+						if p.Number == 99 {
+							t.Fatal("side PR leaked into Delivery", suffix)
+						}
 					}
 				}
 			}

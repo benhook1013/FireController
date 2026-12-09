@@ -349,6 +349,10 @@ func TestPackagedRunSelectionSmoke(t *testing.T) {
 	assertRunSelectionActivity(t, ctx, data, project, *selected.Operation)
 	assertSelectionNonworkerFront(t, ctx, data, project, 2, 3)
 	assertRunSelectionFrontFrame(t, ctx, data, project)
+	if initial.counts["review_activity_current"] != 0 || beforeRestart.counts["review_activity_current"] != 1 {
+		t.Fatal("selection did not index exactly its one held attempt")
+	}
+
 	if initial.counts["review_front_frames"] != 0 || beforeRestart.counts["review_front_frames"] != 1 {
 		t.Fatal("selection did not retain exactly its one channel source frame")
 	}

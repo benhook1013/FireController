@@ -296,9 +296,9 @@ func TestTransferMatchesRepresentableMetadataAndPreservesTopology(t *testing.T) 
 	f := newAPIFixture(t)
 	p := nativePull(1)
 	p.Diff = &PullDiff{Files: 6, Additions: 14, Deletions: 2}
-	historyObservationPost(t, f, reviewRequest(0, []PullInput{p}), "transfer-visible-metadata")
+	receipt := historyObservationPost(t, f, reviewRequest(0, []PullInput{p}), "transfer-visible-metadata")
 	branches := PullBranches{HeadRepositoryID: 701, HeadRef: "feature", DeliveryRef: "develop"}
-	receipt := publishPullMetadataFixtureBranches(t, f, p, branches)
+	setTopologyBranches(t, f, map[int64]PullBranches{1: branches})
 	plan, err := planTransferPull(t.Context(), f.store.DB(), f.project, receipt.ID, p, 1)
 	if err != nil {
 		t.Fatal("matching transferable display metadata rejected", err)

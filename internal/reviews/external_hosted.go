@@ -24,6 +24,19 @@ var externalHostedIdentity = regexp.MustCompile(`^(?:run|publication):[a-f0-9]{8
 // rechecked enrollment. This creates no attempt, native credit or round state.
 // changed means one additive archive snapshot was published; repeats are inert.
 func PublishExternalHosted(ctx context.Context, tx *sql.Tx, scope core.Scope, repositoryID, number int64, runs []RunInput) (Receipt, bool, error) {
+	return publishExternalHosted(ctx, tx, scope, repositoryID, number, runs, nil)
+}
+
+// PublishObservedExternalHosted publishes each verified observer tuple and its
+// archive row atomically. No external request can supply this private witness.
+func PublishObservedExternalHosted(ctx context.Context, tx *sql.Tx, scope core.Scope, repositoryID, number int64, runs []RunInput, observed map[string]ExternalHostedIdentityTuple) (Receipt, bool, error) {
+	if scope.PrincipalID != externalHostedIdentityActor || observed == nil {
+		return Receipt{}, false, externalHostedIdentityUnproven()
+	}
+	return publishExternalHosted(ctx, tx, scope, repositoryID, number, runs, observed)
+}
+
+func publishExternalHosted(ctx context.Context, tx *sql.Tx, scope core.Scope, repositoryID, number int64, runs []RunInput, observed map[string]ExternalHostedIdentityTuple) (Receipt, bool, error) {
 	if len(runs) > maxPullRuns {
 		return Receipt{}, false, validationError("Select one bounded external hosted batch.")
 	}
@@ -38,9 +51,9 @@ func PublishExternalHosted(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 	if err != nil {
 		return Receipt{}, false, err
 	}
-	var previous, observed string
+	var previous, observedAt string
 	var revision int64
-	if err = tx.QueryRowContext(ctx, `SELECT w.snapshot_id,w.revision,s.observed_at FROM review_workspace w JOIN review_snapshots s ON s.project_id=w.project_id AND s.snapshot_id=w.snapshot_id WHERE w.project_id=?`, scope.ProjectID).Scan(&previous, &revision, &observed); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT w.snapshot_id,w.revision,s.observed_at FROM review_workspace w JOIN review_snapshots s ON s.project_id=w.project_id AND s.snapshot_id=w.snapshot_id WHERE w.project_id=?`, scope.ProjectID).Scan(&previous, &revision, &observedAt); err != nil {
 		return Receipt{}, false, err
 	}
 	current := Receipt{ID: previous, Revision: revision, Outcome: "observed"}
@@ -74,6 +87,12 @@ func PublishExternalHosted(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 	}
 	p = copied[0]
 	for _, run := range p.Runs {
+		if observed != nil {
+			proof, ok := observed[run.SourceRunID]
+			if !ok || !proof.Valid() || proof.SourceRunID != run.SourceRunID || proof.HeadSHA != run.HeadSHA {
+				return Receipt{}, false, validationError("External Hosted publication lacks its exact bounded observer identity.")
+			}
+		}
 		if !externalHostedIdentity.MatchString(run.SourceRunID) || run.Channel != "hosted" || run.HeadSHA == "" || run.FinishedAt == "" || !run.Complete || run.Outcome != "completed" || run.Finalized || run.Accepted != 0 || run.Routed != 0 {
 			return Receipt{}, false, validationError("External hosted results require original provider identity, head and finish without adjudication credit.")
 		}
@@ -138,7 +157,7 @@ func PublishExternalHosted(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 	next := revision + 1
 	recorded := time.Now().UTC().Format(time.RFC3339Nano)
 	digest := sha256.Sum256([]byte(previous + "\x00" + mustJSON(added)))
-	if _, err = tx.ExecContext(ctx, `INSERT INTO review_snapshots(project_id,snapshot_id,revision,repository_id,source,observed_at,recorded_at,payload_sha256) VALUES(?,?,?,?,?,?,?,?)`, scope.ProjectID, id, next, repositoryID, externalHostedSource, observed, recorded, hex.EncodeToString(digest[:])); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO review_snapshots(project_id,snapshot_id,revision,repository_id,source,observed_at,recorded_at,payload_sha256) VALUES(?,?,?,?,?,?,?,?)`, scope.ProjectID, id, next, repositoryID, externalHostedSource, observedAt, recorded, hex.EncodeToString(digest[:])); err != nil {
 		return Receipt{}, false, err
 	}
 	write := newHistorySnapshotWrite(scope.ProjectID, next)
@@ -166,8 +185,16 @@ func PublishExternalHosted(ctx context.Context, tx *sql.Tx, scope core.Scope, re
 			return Receipt{}, false, err
 		}
 	}
-	if err = core.AppendEvent(ctx, tx, scope, "review.observed", id, next, map[string]any{"snapshot_id": id, "source": externalHostedSource, "pull_number": number, "imported_history": true, "native_coverage": false}); err != nil {
+	eventSequence, err := core.AppendEventSequence(ctx, tx, scope, "review.observed", id, next, map[string]any{"snapshot_id": id, "source": externalHostedSource, "pull_number": number, "imported_history": true, "native_coverage": false})
+	if err != nil {
 		return Receipt{}, false, err
+	}
+	if observed != nil {
+		for _, run := range added {
+			if err := writeExternalHostedIdentity(ctx, tx, scope.ProjectID, id, next, eventSequence, repositoryID, number, observed[run.SourceRunID]); err != nil {
+				return Receipt{}, false, err
+			}
+		}
 	}
 	if err = publicsite.Refresh(ctx, tx, scope.ProjectID, PublicSiteReviewFacts); err != nil {
 		return Receipt{}, false, err

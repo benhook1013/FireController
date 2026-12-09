@@ -1,9 +1,12 @@
 package reviews
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/benhook1013/FireController/internal/core"
 	"net/http"
 	"net/url"
 	"strings"
@@ -418,6 +421,34 @@ func TestHistoryViewsDigestIncludesDerivedCompletion(t *testing.T) {
 	}
 }
 
+func TestHistoryViewsDigestIncludesActiveQueueProjection(t *testing.T) {
+	f := historyViewsFixture(t)
+	if err := EnsureActiveQueueProjectionSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	empty := historyViewsDigest(t, f)
+	pull := samplePull(1, "Retained active pull")
+	pull.State = "open"
+	f.observe(t, reviewRequest(0, []PullInput{pull}), "history-digest-active-projection")
+	var count int
+	if err := f.store.DB().QueryRow(`SELECT count(*) FROM review_active_queue_nodes WHERE project_id=?`, f.project).Scan(&count); err != nil || count < 1 {
+		t.Fatal("active projection fixture not populated", count, err)
+	}
+	before := historyViewsDigest(t, f)
+	if before == empty {
+		t.Fatal("populated fixture has empty digest")
+	}
+	if unchanged := historyViewsDigest(t, f); unchanged != before {
+		t.Fatal("repeated read changed the digest")
+	}
+	if _, err := f.store.DB().Exec(`UPDATE review_active_queue_roots SET root_id=NULL WHERE project_id=?`, f.project); err != nil {
+		t.Fatal(err)
+	}
+	if changed := historyViewsDigest(t, f); changed == before {
+		t.Fatal("digest did not detect an active projection row change")
+	}
+}
+
 func TestMergeStatusReflectsGitHubIndependentlyOfRequiredCI(t *testing.T) {
 	for _, ci := range []string{"success", "not_required", "pending", "failure", "unknown"} {
 		for _, conflict := range []string{"mergeable", "conflicting", "unknown"} {
@@ -451,6 +482,93 @@ func TestMergeStatusReflectsGitHubIndependentlyOfRequiredCI(t *testing.T) {
 		if mergeStatus(p) != nil {
 			t.Fatal("terminal PR retained current merge claim")
 		}
+	}
+}
+
+func TestMergeStatusProjectionIsExplicitPinnedAndReadOnly(t *testing.T) {
+	f := newAPIFixture(t)
+	p := nativePull(1)
+	p.State = "open"
+	p.CIState = "unknown"
+	p.Mergeability = "mergeable"
+	p.MergeStateStatus = "CLEAN"
+	old := f.observe(t, reviewRequest(0, []PullInput{p}), "merge-start")["id"].(string)
+	before := historyViewsDigest(t, f)
+	for _, route := range []string{"/queue", "/queue?view=recent", "/pulls/1"} {
+		body := nativeRead(t, f, route, &json.RawMessage{})
+		if bytes.Contains(body, []byte("merge_status")) || bytes.Contains(body, []byte("merge_state_status")) {
+			t.Fatal("default response changed agent contract", route)
+		}
+		separator := "?"
+		if strings.Contains(route, "?") {
+			separator = "&"
+		}
+		var value map[string]any
+		nativeRead(t, f, route+separator+"include_merge_status=true", &value)
+		var pull map[string]any
+		if route == "/pulls/1" {
+			pull = value["pull"].(map[string]any)
+		} else {
+			pull = value["items"].([]any)[0].(map[string]any)
+		}
+		status, ok := pull["merge_status"].(map[string]any)
+		if !ok || status["state"] != "ready" {
+			t.Fatalf("%s omitted or changed merge_status: %v", route, value)
+		}
+	}
+	if before != historyViewsDigest(t, f) {
+		t.Fatal("opt-in merge-status reads changed retained state")
+	}
+	publishMergeState := func(ci, state string) {
+		t.Helper()
+		pins := sourcePins(t, f, 1)
+		err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			_, err := PublishSourceStatus(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: "service-test"}, 701, pins, []SourceStatus{{Pull: sourcePull(1, p.Title), CIState: ci, Mergeability: "mergeable", MergeStateStatus: state}})
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishMergeState("failure", "BLOCKED")
+	before = historyViewsDigest(t, f)
+	var current PullResponse
+	nativeRead(t, f, "/pulls/1?include_merge_status=true", &current)
+	if current.Pull.MergeStatus.State != "blocked" || current.Pull.MergeStatus.Reason != "github_blocked" {
+		t.Fatal(current.Pull.MergeStatus)
+	}
+	var pinned PullResponse
+	nativeRead(t, f, "/pulls/1?snapshot="+old+"&include_merge_status=true", &pinned)
+	if pinned.Pull.MergeStatus.State != "ready" {
+		t.Fatal("historical facts changed", pinned.Pull.MergeStatus)
+	}
+	for _, route := range []string{"/queue?include_merge_status=false", "/queue?include_merge_status=true&include_merge_status=true", "/pulls/1?include_merge_status=1"} {
+		w := f.call(http.MethodGet, "/api/v1/projects/"+f.project+"/reviews"+route, f.readToken, "", nil)
+		if w.Code != http.StatusBadRequest {
+			t.Fatal("invalid projection selector accepted", w.Code)
+		}
+	}
+	if before != historyViewsDigest(t, f) {
+		t.Fatal("pinned, current, or invalid opt-in reads changed retained state")
+	}
+	// A base move cannot carry a formerly clear merge gate to a different comparison.
+	publishMergeState("success", "CLEAN")
+	nativeRead(t, f, "/pulls/1?include_merge_status=true", &current)
+	if current.Pull.HeadSHA != p.HeadSHA || current.Pull.BaseRef != p.BaseRef || current.Pull.BaseSHA != p.BaseSHA ||
+		current.Pull.MergeStatus == nil || current.Pull.MergeStatus.State != "ready" || current.Pull.MergeStatus.Reason != "github_clean" {
+		t.Fatalf("current comparison was not CLEAN before the base move: %+v, merge status %+v", current.Pull, current.Pull.MergeStatus)
+	}
+
+	moved := sourcePull(1, p.Title)
+	moved.BaseSHA = strings.Repeat("c", 40)
+	if _, err := publishStatus(t, f, sourcePins(t, f, 1), moved, "success", "mergeable"); err != nil {
+		t.Fatal(err)
+	}
+	var postMove PullResponse
+	nativeRead(t, f, "/pulls/1?include_merge_status=true", &postMove)
+	if postMove.Pull.HeadSHA != p.HeadSHA || postMove.Pull.BaseRef != p.BaseRef || postMove.Pull.BaseSHA != moved.BaseSHA ||
+		postMove.Pull.MergeStatus == nil || postMove.Pull.MergeStatus.State != "unknown" || postMove.Pull.MergeStatus.Reason != "merge_state_unknown" {
+		t.Fatalf("new comparison retained the previous merge status: %+v, merge status %+v", postMove.Pull, postMove.Pull.MergeStatus)
 	}
 }
 

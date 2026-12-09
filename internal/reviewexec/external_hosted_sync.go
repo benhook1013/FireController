@@ -386,6 +386,24 @@ func externalCapturedIdentity(captures []externalNativeCapture, run reviewprovid
 	return false, false
 }
 
+// verifiedExternalHostedIdentities carries the original observation through
+// batching. The immutable archive publisher binds each tuple to its added run.
+func verifiedExternalHostedIdentities(external []reviewprovider.ExternalHostedRun) map[string]reviews.ExternalHostedIdentityTuple {
+	identities := make(map[string]reviews.ExternalHostedIdentityTuple)
+	for _, run := range external {
+		if !run.Inventory.Complete {
+			continue
+		}
+		identity := reviews.ExternalHostedIdentityTuple{
+			SourceRunID: run.SourceID, HeadSHA: run.HeadSHA, ProviderAttemptID: run.Inventory.Publication.ProviderAttemptID,
+			ReviewIDs: append([]int64{}, run.ReviewIDs...),
+		}
+		slices.Sort(identity.ReviewIDs)
+		identities[identity.SourceRunID] = identity
+	}
+	return identities
+}
+
 // Each candidate is independently bounded/validated. A rejected source does not
 // rollback lifecycle metadata or discard another complete independent group.
 // Savepoints also protect against later validation changes in the publisher.
@@ -393,7 +411,7 @@ func publishExternalHostedInputs(ctx context.Context, tx *sql.Tx, target lifecyc
 	return publishExternalHostedInputsBounded(ctx, tx, target, runs, 100)
 }
 
-func publishExternalHostedInputsBounded(ctx context.Context, tx *sql.Tx, target lifecycleTarget, runs []reviews.RunInput, limit int) (bool, error) {
+func publishExternalHostedInputsBounded(ctx context.Context, tx *sql.Tx, target lifecycleTarget, runs []reviews.RunInput, limit int, observed ...map[string]reviews.ExternalHostedIdentityTuple) (bool, error) {
 	held, appended := false, 0
 	for len(runs) > 0 && appended < limit {
 		batch := externalHostedInputBatch(runs, limit-appended)
@@ -402,7 +420,7 @@ func publishExternalHostedInputsBounded(ctx context.Context, tx *sql.Tx, target 
 			// contract. The publisher checks a larger individual run in full.
 			batch = append(batch, runs[0])
 		}
-		changed, unsupported, err := publishExternalHostedBatch(ctx, tx, target, batch)
+		changed, unsupported, err := publishExternalHostedBatch(ctx, tx, target, batch, observed...)
 		if err != nil {
 			return held, err
 		}
@@ -417,7 +435,7 @@ func publishExternalHostedInputsBounded(ctx context.Context, tx *sql.Tx, target 
 			// Invalid source facts cannot prevent a separate complete group in the same
 			// bounded batch from being retained. Most polls use one additive snapshot.
 			for _, candidate := range batch {
-				changed, _, err := publishExternalHostedBatch(ctx, tx, target, []reviews.RunInput{candidate})
+				changed, _, err := publishExternalHostedBatch(ctx, tx, target, []reviews.RunInput{candidate}, observed...)
 				if err != nil {
 					return held, err
 				}
@@ -459,11 +477,16 @@ func externalHostedInputBatch(runs []reviews.RunInput, limit int) []reviews.RunI
 	return batch
 }
 
-func publishExternalHostedBatch(ctx context.Context, tx *sql.Tx, target lifecycleTarget, runs []reviews.RunInput) (changed, unsupported bool, err error) {
+func publishExternalHostedBatch(ctx context.Context, tx *sql.Tx, target lifecycleTarget, runs []reviews.RunInput, observed ...map[string]reviews.ExternalHostedIdentityTuple) (changed, unsupported bool, err error) {
 	if _, err = tx.ExecContext(ctx, `SAVEPOINT external_hosted_candidate`); err != nil {
 		return false, false, err
 	}
-	_, changed, err = reviews.PublishExternalHosted(ctx, tx, core.Scope{ProjectID: target.project, PrincipalID: "service-hosted-observer"}, target.repository, target.number, runs)
+	scope := core.Scope{ProjectID: target.project, PrincipalID: "service-hosted-observer"}
+	if len(observed) == 1 {
+		_, changed, err = reviews.PublishObservedExternalHosted(ctx, tx, scope, target.repository, target.number, runs, observed[0])
+	} else {
+		_, changed, err = reviews.PublishExternalHosted(ctx, tx, scope, target.repository, target.number, runs)
+	}
 	if err != nil {
 		var failure *core.Error
 		if !errors.As(err, &failure) || (failure.Code != "validation_failed" && failure.Code != "invalid_request" && failure.Code != "capacity_exceeded" && failure.Code != "workspace_capacity" && failure.Code != "observation_conflict") {

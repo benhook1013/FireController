@@ -36,7 +36,7 @@ func historyInventoryFixture(t *testing.T) (*core.Store, string) {
 		t.Fatal(err)
 	}
 	var version string
-	if err = store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != fmt.Sprint(reviews.ReviewSizeCompletionSchemaVersion) {
+	if err = store.DB().QueryRow(`SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != fmt.Sprint(reviews.ReviewTopologySchemaVersion) {
 		t.Fatal("owning startup must install the current review schema", version, err)
 	}
 	return store, dir
@@ -46,7 +46,7 @@ func TestHistoryInventoryV6CanonicalEmptySchemaIsReadOnly(t *testing.T) {
 	store, dir := historyInventoryFixture(t)
 	before := backupRows(t, store.DB())
 	versions, err := validateSchema(t.Context(), store.DB(), false)
-	if err != nil || versions["reviews"] != reviews.ReviewSizeCompletionSchemaVersion {
+	if err != nil || versions["reviews"] != reviews.ReviewTopologySchemaVersion {
 		t.Fatal("canonical history schema refused", versions, err)
 	}
 	// The five/six-column groups are checked independently of exact DDL too.
@@ -98,8 +98,8 @@ func TestHistoryInventoryV6RehashedSchemaViewsAndIndexesRefused(t *testing.T) {
 		{"wrong-run-order-index", `DROP INDEX review_current_run_order_eligible; CREATE INDEX review_current_run_order_eligible ON review_current_run_order(project_id,pull_number,channel,run_order ASC) WHERE outcome='completed' AND finalized=1`},
 		{"wrong-run-order-predicate", `DROP INDEX review_current_run_order_eligible; CREATE INDEX review_current_run_order_eligible ON review_current_run_order(project_id,pull_number,channel,run_order DESC) WHERE outcome='completed'`},
 		{"wrong-version", `UPDATE metadata SET value='3' WHERE key='schema:reviews'`},
-		{"prior-version-stamp-with-widened-shape", `DROP TABLE review_size_completions; UPDATE metadata SET value='14' WHERE key='schema:reviews'`},
-		{"future-version", `UPDATE metadata SET value='17' WHERE key='schema:reviews'`},
+		{"prior-version-stamp-with-widened-shape", `DROP TABLE review_topology_claims; DROP TABLE review_size_completions; UPDATE metadata SET value='14' WHERE key='schema:reviews'`},
+		{"future-version", fmt.Sprintf(`UPDATE metadata SET value='%d' WHERE key='schema:reviews'`, reviews.ReviewTopologySchemaVersion+1)},
 	}
 	for _, test := range []struct{ name, table, old, new string }{
 		{"missing-order-check", "review_current_pulls", "CHECK (position >= 0)", "CHECK (position >= -1)"},
@@ -551,6 +551,27 @@ func TestHistoryInventoryV4ThroughV9RemainSupportedWithoutFutureMetadata(t *test
 			f := historyInventoryRunOrderFixture(t)
 			reconstructReviewVersionElevenForFixture(t, f.store)
 
+			// Current startup installs an empty Hosted identity domain, which
+			// did not exist at these predecessor versions. Remove only the
+			// empty optional layout; a retained identity is never discarded.
+			ctx := t.Context()
+			if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+				var identities int
+				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM review_external_hosted_identities`).Scan(&identities); err != nil {
+					return err
+				}
+				if identities != 0 {
+					return fmt.Errorf("predecessor fixture unexpectedly has %d Hosted identities", identities)
+				}
+				if _, err := tx.ExecContext(ctx, `DROP TABLE review_external_hosted_identities`); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `DELETE FROM metadata WHERE key=?`, "schema:"+reviews.ExternalHostedIdentityDomain)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
 			if _, err := f.store.DB().Exec(`DROP INDEX review_run_versions_external_source; DROP TABLE review_hosted_discovery_state`); err != nil {
 				t.Fatal(err)
 			}
@@ -680,30 +701,184 @@ func historyInventoryCompletionFixture(t *testing.T) *restoreFixture {
 	return f
 }
 
+// Exercise the real owner APIs, including retirement of a still-retained
+// pull, a title-only edit, and a same-ref fork.
+func historyInventoryTopologyFixture(t *testing.T) *restoreFixture {
+	t.Helper()
+	f := historyInventoryAPIFixture(t)
+	prefix := "/api/v1/projects/" + f.project + "/reviews"
+	seed := func(number int64) reviews.PullInput {
+		return reviews.PullInput{Number: number, Title: fmt.Sprintf("Local pull %d", number), State: "open",
+			HeadSHA: strings.Repeat("a", 40), BaseRef: "main", BaseSHA: strings.Repeat("b", 40)}
+	}
+	pulls := []reviews.PullInput{seed(7), seed(14), seed(23), seed(37)}
+	for i := range pulls {
+		pulls[i].CIState, pulls[i].Mergeability = "unknown", "unknown"
+	}
+	revision := int64(0)
+	f.request(t, http.MethodPost, prefix+"/observations", reviews.ObservationRequest{ExpectedRevision: &revision,
+		RepositoryID: 991, Source: "ordinary-topology-history", ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), Queue: pulls})
+	left, unknown, fork, merged := seed(7), seed(14), seed(23), seed(37)
+	left.Branches = &reviews.PullBranches{HeadRepositoryID: 991, HeadRef: "feature", DeliveryRef: "develop"}
+	unknown.State, unknown.Branches = "unknown", left.Branches
+	fork.Branches = &reviews.PullBranches{HeadRepositoryID: 992, HeadRef: "feature", DeliveryRef: "feature"}
+	merged.State, merged.MergedAt = "merged", "2021-01-01T00:00:00Z"
+	merged.Branches = &reviews.PullBranches{HeadRepositoryID: 991, HeadRef: "terminal", DeliveryRef: "develop"}
+	publish := func(want int64, values ...reviews.PullInput) {
+		t.Helper()
+		numbers := make([]int64, 0, len(values))
+		for _, value := range values {
+			numbers = append(numbers, value.Number)
+		}
+		err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+			pins, err := reviews.PinSourceMetadata(ctx, tx, f.project, numbers)
+			if err != nil {
+				return err
+			}
+			observed, err := reviews.PublishSourceMetadata(ctx, tx, core.Scope{ProjectID: f.project, PrincipalID: f.principal}, 991, pins, values)
+			if err == nil && observed.Revision != want {
+				return fmt.Errorf("source observation revision %d, want %d", observed.Revision, want)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(2, left, unknown, fork, merged)
+	left.Title = "Title edit only"
+	publish(3, left)
+	unknown.State = "open"
+	publish(4, unknown)
+	revision = 4
+	retired := f.request(t, http.MethodPost, prefix+"/queue/edits", reviews.QueueEditRequest{ExpectedRevision: &revision,
+		RepositoryID: 991, Source: "ordinary-topology-retirement", Queue: []reviews.QueuePullInput{}, Retired: []reviews.RetiredPull{{Number: 7, Reason: "superseded"}}})
+	if retired["revision"] != float64(5) {
+		t.Fatal("retirement did not advance exactly once", retired)
+	}
+	return f
+}
+
+func TestReviewTopologyBackupKeepsOrdinaryIntervals(t *testing.T) {
+	f := historyInventoryTopologyFixture(t)
+	ctx := t.Context()
+	want := [][]any{
+		{"all_head", int64(991), "feature", int64(2), int64(5), int64(2), int64(21)},
+		{"all_head", int64(991), "feature", int64(5), nil, int64(1), int64(14)},
+		{"all_head", int64(991), "terminal", int64(2), nil, int64(1), int64(37)},
+		{"all_head", int64(992), "feature", int64(2), nil, int64(1), int64(23)},
+		{"delivery", int64(0), "develop", int64(2), int64(5), int64(2), int64(0)},
+		{"delivery", int64(0), "develop", int64(5), nil, int64(1), int64(0)},
+		{"delivery", int64(0), "feature", int64(2), nil, int64(1), int64(0)},
+		{"head", int64(991), "feature", int64(2), int64(4), int64(2), int64(7)},
+		{"head", int64(991), "feature", int64(4), int64(5), int64(2), int64(21)},
+		{"head", int64(991), "feature", int64(5), nil, int64(1), int64(14)},
+		{"head", int64(992), "feature", int64(2), nil, int64(1), int64(23)},
+	}
+	const topologyRows = `SELECT kind,repository_id,ref,start_revision,end_revision,claims,sum_open_pull_numbers
+ FROM review_topology_claims ORDER BY kind,repository_id,ref,start_revision`
+	if got := restoreRows(t, f.store.DB(), topologyRows); !reflect.DeepEqual(got, want) {
+		t.Fatal("ordinary journal did not retain the expected intervals", got)
+	}
+	original := backupRows(t, f.store.DB())
+	bundle := restoreBundle(t, f)
+	immutable := restoreTree(t, bundle.Path)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("ordinary topology backup was refused", err)
+	}
+	destination := filepath.Join(t.TempDir(), "inactive")
+	result, err := Restore(ctx, bundle.Path, destination)
+	if err != nil || result.State != "inactive" {
+		t.Fatal(result, err)
+	}
+	db, err := openSnapshot(ctx, filepath.Join(destination, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var version int
+	if err := db.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='schema:reviews'`).Scan(&version); err != nil || version != reviews.ReviewTopologySchemaVersion {
+		t.Fatal("restore changed the topology schema", version, err)
+	}
+	if got := restoreRows(t, db, topologyRows); !reflect.DeepEqual(got, want) {
+		t.Fatal("restore changed topology intervals", got)
+	}
+	if !reflect.DeepEqual(original, backupRows(t, f.store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
+		t.Fatal("backup operation modified its source")
+	}
+}
+
+func TestReviewTopologyBackupRefusesResealedTerminalBranchClaim(t *testing.T) {
+	f := historyInventoryTopologyFixture(t)
+	bundle := restoreBundle(t, f)
+	mutateBundleSQL(t, bundle.Path, `UPDATE review_topology_claims SET sum_open_pull_numbers=38
+ WHERE kind='all_head' AND ref='terminal'`)
+	// The changed representative obeys every DDL constraint; only independent
+	// replay of the canonical pull/retirement boundaries can disprove it.
+	_, err := Inspect(t.Context(), bundle.Path)
+	backupCode(t, err, "backup_invalid")
+	destination := filepath.Join(t.TempDir(), "must-not-create")
+	_, err = Restore(t.Context(), bundle.Path, destination)
+	backupCode(t, err, "backup_invalid")
+	if _, err := os.Stat(destination); !os.IsNotExist(err) {
+		t.Fatal("invalid branch proof created a restore destination", err)
+	}
+}
+
 // A predecessor without a run-order basis cannot have the current nonworker
 // front installed; backup inspection rejects that combination.
 const removeNonworkerFrontFixtureSQL = `DROP TABLE review_nonworker_run_front;
  DROP TABLE review_nonworker_front_pulls;
  DELETE FROM metadata WHERE key='schema:review_current_nonworker_front';`
 
-// Reconstruct the minimal supported v15 layout without later run ordering.
-const downgradeReviewSizeCompletionToV15FixtureSQL = removeNonworkerFrontFixtureSQL + `DROP TABLE review_run_order_bases; DROP TABLE review_run_order_transitions; DROP TABLE review_worker_run_front; DROP TABLE review_worker_run_totals; DROP TABLE review_delivery_child_candidates;
+// Drop topology and its later derived projections when reconstructing v15.
+const downgradeReviewSizeCompletionToV15FixtureSQL = removeNonworkerFrontFixtureSQL + `DROP TABLE review_topology_claims;
+ DROP TABLE review_run_order_bases; DROP TABLE review_run_order_transitions; DROP TABLE review_worker_run_front; DROP TABLE review_worker_run_totals; DROP TABLE review_delivery_child_candidates;
  DELETE FROM metadata WHERE key='schema:review_run_order_basis';
  UPDATE metadata SET value='15' WHERE key='schema:reviews';`
 
+// Match the supported v16 writer immediately before this slice: it owns the
+// size witness, Run Order and Current Nonworker Front but not the new topology,
+// cache epoch or Hosted identity layout. The completion fixture has no Hosted
+// identity; refuse to drop retained evidence even in this local fixture.
+func prepareReviewSizeCompletionV16Fixture(t *testing.T, store *core.Store) {
+	t.Helper()
+	var hostedIdentities int
+	if err := store.DB().QueryRow(`SELECT count(*) FROM review_external_hosted_identities`).Scan(&hostedIdentities); err != nil || hostedIdentities != 0 {
+		t.Fatal("v16 fixture must not contain retained Hosted identities", hostedIdentities, err)
+	}
+	for _, ddl := range reviews.QueueWindowCacheSchemaSQL() {
+		fields := strings.Fields(ddl)
+		if len(fields) < 3 || fields[0] != "CREATE" || fields[1] != "TRIGGER" {
+			t.Fatal("unexpected cache trigger DDL", ddl)
+		}
+		if _, err := store.DB().Exec("DROP TRIGGER " + fields[2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.DB().Exec(`DROP TABLE review_external_hosted_identities; DROP TABLE review_topology_claims;
+ DELETE FROM metadata WHERE key IN (?,?, 'review:queue_window_epoch');
+ UPDATE metadata SET value='16' WHERE key='schema:reviews';`,
+		"schema:"+reviews.ExternalHostedIdentityDomain, "schema:"+reviews.QueueWindowCacheDomain); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReviewSizeCompletionInventoryVersionsRoundTripWithoutMigration(t *testing.T) {
-	for _, version := range []int{15, reviews.ReviewSizeCompletionSchemaVersion} {
+	for _, version := range []int{15, reviews.ReviewSizeCompletionSchemaVersion, reviews.ReviewTopologySchemaVersion} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			f := historyInventoryCompletionFixture(t)
 			if _, err := f.store.DB().Exec(`INSERT INTO metadata(key,value) VALUES(?,'2')`, core.ReviewHistoryFloorPrefix+f.project); err != nil {
 				t.Fatal(err)
 			}
 			if version == 15 {
-				// Removing the additive v16 table (and its owned indexes)
+				// Removing the additive v16/v17 tables (and their owned indexes)
 				// reconstructs the labelled layout, not a stamp-only downgrade.
 				if _, err := f.store.DB().Exec(downgradeReviewSizeCompletionToV15FixtureSQL + ` DROP TABLE review_size_completions;`); err != nil {
 					t.Fatal(err)
 				}
+			} else if version == reviews.ReviewSizeCompletionSchemaVersion {
+				prepareReviewSizeCompletionV16Fixture(t, f.store)
 			}
 			original := backupRows(t, f.store.DB())
 			bundle := restoreBundle(t, f)
@@ -728,6 +903,17 @@ func TestReviewSizeCompletionInventoryVersionsRoundTripWithoutMigration(t *testi
 			after := backupRows(t, db)
 			if original["review_size_completions"] != after["review_size_completions"] {
 				t.Fatal("restored completion witness changed, including the zero crossing the retention floor")
+			}
+			if version == reviews.ReviewSizeCompletionSchemaVersion {
+				inventory, err := validateSchema(t.Context(), db, true)
+				if err != nil || inventory[reviews.RunOrderBasisDomain] != 1 || inventory[reviews.CurrentNonworkerFrontDomain] != 1 || inventory[reviews.QueueWindowCacheDomain] != 0 || inventory[reviews.ExternalHostedIdentityDomain] != 0 {
+					t.Fatal("restore changed the v16 predecessor domains", inventory, err)
+				}
+				for _, table := range []string{"review_run_order_bases", "review_run_order_transitions", "review_worker_run_front", "review_worker_run_totals", "review_delivery_child_candidates", "review_nonworker_front_pulls", "review_nonworker_run_front"} {
+					if want, ok := original[table]; !ok || after[table] != want {
+						t.Fatal("restore changed a retained v16 ordering table", table)
+					}
+				}
 			}
 			if !reflect.DeepEqual(original, backupRows(t, f.store.DB())) || !reflect.DeepEqual(immutable, restoreTree(t, bundle.Path)) {
 				t.Fatal("backup inspection or restore modified the source")
@@ -810,7 +996,7 @@ func TestHistoryInventoryV6RehashedCurrentRunOrderDamageRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			versions, err := validateSchema(t.Context(), db, false)
-			if err != nil || versions["reviews"] != reviews.ReviewSizeCompletionSchemaVersion {
+			if err != nil || versions["reviews"] != reviews.ReviewTopologySchemaVersion {
 				t.Fatal("logical fixture changed canonical physical layout", versions, err)
 			}
 			fk, err := db.QueryContext(t.Context(), `PRAGMA foreign_key_check`)
@@ -1110,8 +1296,8 @@ func removeOperationalProofForLegacyFixture(t *testing.T, store *core.Store) {
 
 func reconstructReviewVersionElevenForFixture(t *testing.T, store *core.Store) {
 	t.Helper()
-	if _, err := store.DB().Exec("DROP TABLE IF EXISTS review_size_completions"); err != nil {
-		t.Fatal("remove future completion witness from legacy fixture", err)
+	if _, err := store.DB().Exec("DROP TABLE IF EXISTS review_topology_claims; DROP TABLE IF EXISTS review_size_completions"); err != nil {
+		t.Fatal("remove future topology and completion witnesses from legacy fixture", err)
 	}
 	removeOperationalProofForLegacyFixture(t, store)
 	for _, q := range []string{`DROP VIEW review_pulls`, `ALTER TABLE review_pull_versions DROP COLUMN delivery_selected`,
@@ -1139,6 +1325,101 @@ func reconstructReviewVersionElevenForFixture(t *testing.T, store *core.Store) {
 		if _, err := store.DB().Exec("DROP INDEX " + fields[2]); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestSignedReviewBackupRequiresIndexedProjectionRevision(t *testing.T) {
+	f := historyInventoryRunOrderFixture(t)
+	ctx := t.Context()
+	revision := int64(1)
+	f.request(t, http.MethodPost, "/api/v1/projects/"+f.project+"/reviews/observations", reviews.ObservationRequest{
+		ExpectedRevision: &revision, RepositoryID: 991, Source: "projection-signed-v3", ObservedAt: "2026-01-01T00:01:00Z",
+		Queue: []reviews.PullInput{
+			{Number: 7, Title: "Existing pull omitted from active queue", State: "merged", CIState: "unknown", Mergeability: "unknown"},
+			{Number: 8, Title: "Active tree proof", State: "open", CIState: "unknown", Mergeability: "unknown"},
+		},
+	})
+
+	if err := reviews.EnsureActiveQueueProjectionSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("canonical indexed projection refused", err)
+	}
+	if _, err := Restore(ctx, bundle.Path, filepath.Join(t.TempDir(), "verified-v3")); err != nil {
+		t.Fatal("valid V3 projection could not restore", err)
+	}
+	for _, statement := range []string{
+		`DROP INDEX review_active_queue_snapshot_revision`,
+		`UPDATE review_active_queue_snapshots SET snapshot_revision=snapshot_revision+100`,
+		`UPDATE review_active_queue_nodes SET contents=zeroblob(length(contents)) WHERE left_id IS NULL AND right_id IS NULL`,
+		`UPDATE review_active_queue_roots SET root_id=NULL WHERE root_id IS NOT NULL`,
+	} {
+		candidate := restoreBundle(t, f)
+		mutateBundleSQL(t, candidate.Path, statement)
+		if _, err := Inspect(ctx, candidate.Path); err == nil {
+			t.Fatal("accepted noncanonical projection revision", statement)
+		}
+	}
+}
+
+func TestSignedReviewBackupRefusesNonIntegerPendingProjectionPositions(t *testing.T) {
+	f := historyInventoryRunOrderFixture(t)
+	ctx := t.Context()
+	if err := reviews.EnsureActiveQueueProjectionSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate the exact supported predecessor shape, with valid V2 position
+	// rows independently projected from retained historical facts.
+	for _, ddl := range []string{
+		`INSERT OR IGNORE INTO review_active_queue_positions(project_id,version_id,position,number)
+		SELECT a.project_id,a.version_id,p.position,p.number FROM review_active_queue_snapshots a
+		JOIN review_pulls p USING(project_id,snapshot_id)
+		WHERE p.state='open' AND p.delivery_selected=1 AND NOT EXISTS (
+		 SELECT 1 FROM review_retired_pulls r WHERE (r.project_id,r.snapshot_id,r.number)=(p.project_id,p.snapshot_id,p.number))`,
+		`DROP TABLE review_active_queue_node_gc`,
+		`DROP TABLE review_active_queue_roots`,
+		`DELETE FROM review_active_queue_nodes`,
+		`DROP TABLE review_active_queue_nodes`,
+		`UPDATE metadata SET value='2' WHERE key='schema:review_active_queue_projection'`,
+	} {
+		if _, err := f.store.DB().Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	id := strings.Repeat("9", 64)
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO review_active_queue_versions(project_id,id,member_count,gc_pending) VALUES(?,?,2,1)`, f.project, id); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO review_active_queue_positions(project_id,version_id,position,number) VALUES(?,?,0,3)`, f.project, id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	control := restoreBundle(t, f)
+	if _, err := Inspect(ctx, control.Path); err != nil {
+		t.Fatal("legitimate unlinked pending survivor refused", err)
+	}
+	if _, err := Restore(ctx, control.Path, filepath.Join(t.TempDir(), "valid")); err != nil {
+		t.Fatal("legitimate unlinked pending survivor could not restore", err)
+	}
+	for _, column := range []string{"position", "number"} {
+		t.Run(column, func(t *testing.T) {
+			bundle := restoreBundle(t, f)
+			// INTEGER affinity alone doesn't reject a fractional REAL satisfying the CHECK.
+			mutateBundleSQL(t, bundle.Path, "UPDATE review_active_queue_positions SET "+column+"=1.5 WHERE project_id=? AND version_id=?", f.project, id)
+			_, err := Inspect(ctx, bundle.Path)
+			backupCode(t, err, "backup_invalid")
+			dest := filepath.Join(t.TempDir(), "must-not-create")
+			_, err = Restore(ctx, bundle.Path, dest)
+			backupCode(t, err, "backup_invalid")
+			if _, err := os.Stat(dest); !os.IsNotExist(err) {
+				t.Fatal("invalid pending position created a restore destination", err)
+			}
+		})
 	}
 }
 
@@ -1172,6 +1453,12 @@ func TestHistoryInventoryWidePullMetadataSurvivesSignedRestore(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	var claims, claimSum int64
+	if err := f.store.DB().QueryRow(`SELECT claims,sum_open_pull_numbers FROM review_topology_claims
+ WHERE project_id=? AND kind='all_head' AND repository_id=? AND ref=? AND start_revision=2 AND end_revision IS NULL`,
+		f.project, want.Branches.HeadRepositoryID, want.Branches.HeadRef).Scan(&claims, &claimSum); err != nil || claims != 1 || claimSum != pull.Number {
+		t.Fatal("wide source observation did not publish its topology claim", claims, claimSum, err)
+	}
 	before := backupRows(t, f.store.DB())
 	bundle := restoreBundle(t, f)
 	archive := restoreTree(t, bundle.Path)
@@ -1188,7 +1475,7 @@ func TestHistoryInventoryWidePullMetadataSurvivesSignedRestore(t *testing.T) {
 	}
 	defer db.Close()
 	after := backupRows(t, db)
-	for _, table := range []string{"review_pull_versions", "review_pull_memberships", "review_snapshots", "review_current_pulls"} {
+	for _, table := range []string{"review_pull_versions", "review_pull_memberships", "review_snapshots", "review_current_pulls", "review_topology_claims"} {
 		if after[table] != before[table] {
 			t.Fatal("restore changed retained history", table)
 		}
@@ -1389,6 +1676,28 @@ func TestHistoryInventoryRunOrderBasisSignedRoundTrip(t *testing.T) {
 	for _, table := range []string{"review_run_order_bases", "review_run_order_transitions", "review_worker_run_front", "review_worker_run_totals", "review_delivery_child_candidates", "review_run_memberships", "review_nonworker_front_pulls", "review_nonworker_run_front"} {
 		if a, ok := after[table]; !ok || a != before[table] {
 			t.Fatalf("restore changed %s", table)
+		}
+	}
+}
+
+func TestSignedQueueWindowCacheEpochRequiresExactTriggers(t *testing.T) {
+	f := historyInventoryRunOrderFixture(t)
+	ctx := t.Context()
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(ctx, bundle.Path, filepath.Join(t.TempDir(), "window-epoch-restored")); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{
+		`DROP TRIGGER review_pull_versions_window_update`,
+		`INSERT INTO metadata(key,value) VALUES('review:queue_window_epoch','bad-generation')`,
+	} {
+		bundle := restoreBundle(t, f)
+		mutateBundleSQL(t, bundle.Path, invalid)
+		if _, err := Inspect(ctx, bundle.Path); err == nil {
+			t.Fatalf("cache invalidation authority accepted %s", invalid)
 		}
 	}
 }
