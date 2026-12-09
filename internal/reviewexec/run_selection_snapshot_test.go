@@ -69,6 +69,10 @@ func TestSelectionSnapshotRealLinkedChildAndHistoricalAuthority(t *testing.T) {
 	if err != nil || r.State != "selected" || r.OperationID == "" {
 		t.Fatal("selection did not link child", err)
 	}
+	child, err := readOperation(t.Context(), f.store.DB(), attemptProject, r.OperationID)
+	if err != nil || child.AllowOutOfOrder || child.OverrideFileLimit {
+		t.Fatal("ordinary selected child gained a direct-request override", err)
+	}
 	before := restoredSelectionRows(t, f)
 	if err = ValidateSelectionSnapshot(t.Context(), f.store.DB()); err != nil {
 		t.Fatal("genuine graph refused", err)

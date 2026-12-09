@@ -8,6 +8,14 @@ PREFIX = "github.com/benhook1013/FireController/"
 FAMILIES = {"backup": 8, "reviewexec": 12, "reviews": 4, "reviewruntime": 2}
 REST_SHARDS = 2
 REVIEWEXEC_TAIL = "reviewexec-1b"
+# Each of these runs several complete backup validations under the race
+# detector. Keep them out of the saturated backup-5 slice without adding
+# a job or changing the package timeout or shared CI slots.
+BACKUP_TEST_SHARD = {
+    "TestManagedSnapshotsSerialRetentionAndReadOnlyStatus": 0,
+    "TestRoundAdoptionInventoryRoundTrip": 3,
+    "TestSelectionInventoryRealRunRoundTrip": 3,
+}
 
 
 def shards():
@@ -57,7 +65,13 @@ def select_tests(shard, package, inventory):
     # Go's -run expression selects every implementation, so keep that name in
     # one deterministic partition rather than rejecting valid discovery output.
     names = sorted(set(names), key=lambda name: name.encode("utf-8"))
-    partitions = [names[i::FAMILIES[family]] for i in range(FAMILIES[family])]
+    count = FAMILIES[family]
+    partitions = [[] for _ in range(count)]
+    for position, name in enumerate(names):
+        index_for_name = position % count
+        if family == "backup":
+            index_for_name = BACKUP_TEST_SHARD.get(name, index_for_name)
+        partitions[index_for_name].append(name)
     sets = [set(part) for part in partitions]
     if any(not part for part in sets) or set().union(*sets) != set(names) or sum(map(len, sets)) != len(names):
         raise ValueError("incomplete or empty Go test partition")

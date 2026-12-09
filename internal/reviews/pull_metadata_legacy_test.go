@@ -17,6 +17,9 @@ func metadataFixtureReaders(store *core.Store, fallback http.Handler) http.Handl
 	olderAttempts := http.NewServeMux()
 	olderAttempts.HandleFunc("GET /api/v1/projects/{project_id}/reviews/pulls/{number}/attempts", metadataPre8Attempts(store))
 	olderAttempts.Handle("/", fallback)
+	olderTopology := http.NewServeMux()
+	olderTopology.HandleFunc("GET /api/v1/projects/{project_id}/reviews/pulls/{number}", metadataPre17Pull(store))
+	olderTopology.Handle("/", fallback)
 	legacy := http.NewServeMux()
 	legacy.HandleFunc("GET /api/v1/projects/{project_id}/reviews/queue", metadataPre7Queue(store))
 	legacy.HandleFunc("GET /api/v1/projects/{project_id}/reviews/pulls/{number}", metadataPre7Pull(store))
@@ -27,6 +30,8 @@ func metadataFixtureReaders(store *core.Store, fallback http.Handler) http.Handl
 			legacy.ServeHTTP(w, r)
 		} else if version < 8 {
 			olderAttempts.ServeHTTP(w, r)
+		} else if version == 15 || version == 16 {
+			olderTopology.ServeHTTP(w, r)
 		} else {
 			fallback.ServeHTTP(w, r)
 		}
@@ -194,6 +199,109 @@ func metadataPre7Pull(store *core.Store) http.HandlerFunc {
 		if err != nil {
 			core.WriteError(w, err)
 			return
+		}
+		core.WriteJSON(w, http.StatusOK, response)
+	}
+}
+
+// metadataPre17Pull is the pull-detail handler from 7cb4cfc0 (reviews v15).
+// Keep its predecessor topology scan in test fixtures only: current service
+// startup requires the v17 projection before registering the bounded reader.
+func metadataPre17Pull(store *core.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		scope, err := store.Scope(r, "read")
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		query, err := core.QueryKeys(r, "validation_failed", "snapshot", "include_merge_status")
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		if selected, ok := query["include_merge_status"]; ok && (len(selected) != 1 || selected[0] != "true") {
+			core.WriteError(w, validationError("Use include_merge_status=true for the browser merge projection."))
+			return
+		}
+		if len(r.URL.RawQuery) > 4096 {
+			core.WriteError(w, validationError("The query exceeds its bounded size."))
+			return
+		}
+		number, err := parsePullNumber(r.PathValue("number"))
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		response := PullResponse{ProjectID: scope.ProjectID}
+		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+			meta, found, err := selectSnapshot(ctx, tx, scope.ProjectID, query.Get("snapshot"))
+			if err != nil {
+				return err
+			}
+			if !found {
+				return notFound("The review snapshot is unavailable.")
+			}
+			setMetaPull(&response, meta)
+			var complete int
+			var recentJSON, latestJSON, metadataJSON string
+			err = tx.QueryRowContext(ctx, `SELECT number,title,state,head_sha,base_ref,base_sha,ci_state,mergeability,complete,run_count,attempt_count,recent_runs_json,latest_attempts_json,metadata_json FROM review_pulls WHERE project_id=? AND snapshot_id=? AND number=?`, scope.ProjectID, meta.SnapshotID, number).Scan(
+				&response.Pull.Number, &response.Pull.Title, &response.Pull.State, &response.Pull.HeadSHA, &response.Pull.BaseRef, &response.Pull.BaseSHA, &response.Pull.CIState, &response.Pull.Mergeability, &complete, &response.Pull.RunCount, &response.Pull.AttemptCount, &recentJSON, &latestJSON, &metadataJSON)
+			if errors.Is(err, sql.ErrNoRows) {
+				return notFound("The pull request is unavailable in this snapshot.")
+			}
+			if err != nil {
+				return err
+			}
+			m, err := ReadPullMetadata(metadataJSON, response.Pull.State)
+			if err != nil {
+				return err
+			}
+			response.Pull.Diff, response.Pull.IsDraft, response.Pull.MergedAt, response.Pull.mergeStateStatus = m.Diff, m.IsDraft, m.MergedAt, m.MergeStateStatus
+			response.Pull.Complete = complete != 0
+			// A pull aimed directly at its own authoritative delivery
+			// branch cannot have a parent in this snapshot.
+			if m.Branches == nil || m.Branches.DeliveryRef == "" || response.Pull.BaseRef != m.Branches.DeliveryRef {
+				nodes, repository, err := readQueueNodes(ctx, tx, scope.ProjectID, meta.SnapshotID)
+				if err != nil {
+					// The selected pull was validated above. A damaged sibling can
+					// hide a competing parent, so omit topology rather than infer it.
+					// Unrelated SQL and selected-record failures still fail closed.
+					var damage *SourceMetadataError
+					if !errors.As(err, &damage) || damage.ProjectID != scope.ProjectID || damage.PullNumber == number {
+						return err
+					}
+				} else {
+					parents := displayParents(nodes, repository)
+					response.Pull.ParentPullNumber = parents[number]
+					if query.Get("include_merge_status") == "true" {
+						response.Pull.ParentBaseMoved = parentBaseMovedFromParents(nodes, repository, parents)[number]
+					}
+				}
+			}
+
+			if err := fillChannelRunCounts(ctx, tx, scope.ProjectID, meta, &response.Pull); err != nil {
+				return err
+			}
+			if err := strictStoredJSON(recentJSON, &response.Pull.RecentRuns); err != nil {
+				return err
+			}
+			if err := fillRecentRunSources(ctx, tx, scope.ProjectID, meta.SnapshotID, number, response.Pull.RecentRuns); err != nil {
+				return err
+			}
+			if err := strictStoredJSON(latestJSON, &response.Pull.LatestAttempts); err != nil {
+				return err
+			}
+			if displayTiming(r) {
+				return attachRunDisplay(displayTimingContext(ctx, r), tx, scope.ProjectID, meta.SnapshotID, response.Pull.RecentRuns)
+			}
+			return nil
+		})
+		if err != nil {
+			core.WriteError(w, err)
+			return
+		}
+		if query.Get("include_merge_status") == "true" {
+			response.Pull.MergeStatus = mergeStatus(response.Pull)
 		}
 		core.WriteJSON(w, http.StatusOK, response)
 	}
