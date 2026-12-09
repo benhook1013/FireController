@@ -60,6 +60,23 @@ async function connect(client: Api): Promise<void> {
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
+describe('current Jobs list and detail responses', () => {
+  it('reads the native compact preview and the context on the job detail', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const summary = { ...jobSummary, progress_summary: 'Working', blocker: '',
+      progress_truncated: false, blocker_truncated: false };
+    const page = { items: [summary], has_more: false };
+    const detail = { ...job, progress: { summary: 'Working', next: '', blocker: '', evidence: [] },
+      checklist: { revision: 0, remaining: [], completed: 0, total: 0 },
+      notes: { items: [], has_more: false }, blocked_by: [] };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json(page)).mockResolvedValueOnce(json(detail)));
+    expect(await client.jobs()).toEqual(page);
+    expect(await client.job(job.id)).toEqual(detail);
+  });
+});
+
 describe('stored review CI states', () => {
   it.each(['unknown', 'pending', 'success', 'failure', 'not_required'])('accepts %s in queue and pull detail', async ci_state => {
     setupLocation();

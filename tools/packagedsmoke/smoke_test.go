@@ -192,6 +192,34 @@ func TestPackagedSmoke(t *testing.T) {
 	}
 	job := cli(profileFile, "builder", "jobs", "read", created.ID)
 	checkJob(t, job, created.ID, project, worker)
+	var ownAssignments struct {
+		Items []struct {
+			ID                string  `json:"id"`
+			ProgressSummary   *string `json:"progress_summary"`
+			ProgressTruncated *bool   `json:"progress_truncated"`
+		} `json:"items"`
+	}
+	decode(t, cli(profileFile, "builder", "jobs", "assigned"), &ownAssignments)
+	if len(ownAssignments.Items) != 1 || ownAssignments.Items[0].ID != created.ID ||
+		ownAssignments.Items[0].ProgressSummary == nil || *ownAssignments.Items[0].ProgressSummary != "" ||
+		ownAssignments.Items[0].ProgressTruncated == nil || *ownAssignments.Items[0].ProgressTruncated {
+		t.Fatal("actual CLI assigned list lost bounded progress fields")
+	}
+	var history struct {
+		Items []struct {
+			State struct {
+				ID       string `json:"id"`
+				Progress *struct {
+					Evidence []string `json:"evidence"`
+				} `json:"progress"`
+			} `json:"state"`
+		} `json:"items"`
+	}
+	decode(t, cli(profileFile, "builder", "jobs", "history", created.ID), &history)
+	if len(history.Items) != 1 || history.Items[0].State.ID != created.ID ||
+		history.Items[0].State.Progress == nil || history.Items[0].State.Progress.Evidence == nil {
+		t.Fatal("actual CLI history lost stored progress")
+	}
 	var assigned struct {
 		Items []json.RawMessage `json:"items"`
 	}
@@ -473,10 +501,25 @@ func checkJob(t *testing.T, body []byte, id, project, worker string) {
 		WorkerID  string `json:"worker_id"`
 		Brief     string `json:"brief"`
 		Revision  int64  `json:"revision"`
+		Progress  *struct {
+			Evidence []string `json:"evidence"`
+		} `json:"progress"`
+		Checklist *struct {
+			Remaining []json.RawMessage `json:"remaining"`
+		} `json:"checklist"`
+		Notes *struct {
+			Items []json.RawMessage `json:"items"`
+		} `json:"notes"`
+		BlockedBy []string `json:"blocked_by"`
 	}
 	decode(t, body, &job)
 	if job.ID != id || job.ProjectID != project || job.WorkerID != worker || job.Brief != "Synthetic packaged smoke brief" || job.Revision != 1 {
 		t.Fatal("packaged job read lost content, scope or revision")
+	}
+	if job.Progress == nil || job.Progress.Evidence == nil || len(job.Progress.Evidence) != 0 ||
+		job.Checklist == nil || job.Checklist.Remaining == nil || len(job.Checklist.Remaining) != 0 ||
+		job.Notes == nil || job.Notes.Items == nil || len(job.Notes.Items) != 0 || job.BlockedBy == nil || len(job.BlockedBy) != 0 {
+		t.Fatal("packaged job read lost the bounded working context")
 	}
 }
 func binaryHash(t *testing.T, path string) [32]byte {

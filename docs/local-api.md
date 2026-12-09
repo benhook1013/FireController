@@ -124,7 +124,7 @@ The [source refresh contract](review-source.md) owns its explicit POST, operatio
 
 ## Job resume context
 
-[Job resume context](job-context.md) owns `GET /jobs/{job_id}/context`, with an explicit worker binding and optional bounded limit. One authorized snapshot combines the complete current brief/latest checkpoint/checklist, worker focus/pause, selected pending-note/inbox previews and incoming-event watermark. Required content is never truncated; the response states which bodies or additional pages need explicit reads. This deliberate operation does not expand routine job reads or perform provider work.
+[Job resume context](job-context.md) uses `GET /jobs/{job_id}` for the current brief, progress, checklist, and pending job notes. Read the worker inbox and event cursor separately when needed. The retired combined context route is not available.
 
 ## Project management and guarded retirement
 

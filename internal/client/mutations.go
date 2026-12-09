@@ -89,7 +89,9 @@ func (c *Client) EditJob(ctx context.Context, key, id string, request EditJobReq
 	if err := c.mutate(ctx, http.MethodPatch, c.projectPath("jobs", id), key, request, http.StatusOK, &result); err != nil {
 		return JobReceipt{}, err
 	}
-	if result.ID != id || !validID(result.ID) || result.Revision != request.ExpectedRevision+1 || result.Outcome != "updated" {
+	applied := result.Outcome == "updated" && result.Revision == request.ExpectedRevision+1
+	unchanged := result.Outcome == "unchanged" && result.Revision == request.ExpectedRevision
+	if result.ID != id || !validID(result.ID) || !applied && !unchanged {
 		return JobReceipt{}, unknownMutation("invalid_response", "The service returned an invalid job receipt; its outcome is unknown.", http.StatusOK)
 	}
 	return result, nil

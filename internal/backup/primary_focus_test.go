@@ -79,15 +79,7 @@ func TestPrimaryFocusOlderJobSchemaBundlesRemainReadOnly(t *testing.T) {
 	for _, version := range []int{1, 2, 3} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			f := newRestoreFixture(t)
-			statements := `DROP TABLE note_revisions; DROP TABLE notes; DROP TABLE worker_pause_history; DROP TABLE worker_pause_state; DROP TABLE worker_primary_job_history;DROP TABLE worker_primary_jobs;`
-			if version < 3 {
-				statements += `DROP TABLE job_updates;DROP TABLE job_checklists;DROP TABLE job_checklist_history;`
-			}
-			if version < 2 {
-				statements += `DROP TABLE job_checkpoints;`
-			}
-			statements += fmt.Sprintf(`UPDATE metadata SET value='%d' WHERE key='schema:jobs'`, version)
-			if _, err := f.store.DB().Exec(statements); err != nil {
+			if err := restoreFixtureJobsVersion(t.Context(), f.store, version); err != nil {
 				t.Fatal(err)
 			}
 			original := restoreRows(t, f.store.DB(), `SELECT * FROM metadata ORDER BY key`)

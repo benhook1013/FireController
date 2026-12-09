@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/benhook1013/FireController/internal/client"
+	"github.com/benhook1013/FireController/internal/jobtest"
 	"github.com/benhook1013/FireController/internal/profile"
 )
 
@@ -23,7 +24,7 @@ func TestJobProgressToolsRoundTripAndRecoverUncertainWrites(t *testing.T) {
 				recorder := httptest.NewRecorder()
 				f.handler.ServeHTTP(recorder, r)
 				if recorder.Code != http.StatusCreated {
-					t.Error("update did not commit before response damage")
+					t.Error("retained update replay failed before response damage")
 				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusCreated)
@@ -44,6 +45,7 @@ func TestJobProgressToolsRoundTripAndRecoverUncertainWrites(t *testing.T) {
 	}
 	update := map[string]any{"job_id": job.ID, "idempotency_key": "progress-once", "expected_job_revision": 1, "body": "  PRIVATE_UPDATE\n", "evidence": []string{"proof:one", "proof:two"}}
 	corrupt.Store(true)
+	jobtest.SeedArchive(t, f.store, token, f.project, f.sender, job.ID, jobtest.LegacyArchive{Key: "progress-once", Body: "  PRIVATE_UPDATE\n", Evidence: []string{"proof:one", "proof:two"}, Revision: 1})
 	diagnosticResult(t, call(t, session, "job_update_append", update), "invalid_response", true)
 	var receipt, replay client.UpdateReceipt
 	decodeResult(t, call(t, session, "job_update_append", update), &receipt)
@@ -51,6 +53,8 @@ func TestJobProgressToolsRoundTripAndRecoverUncertainWrites(t *testing.T) {
 	if receipt != replay || receipt.JobRevision != 1 || receipt.Sequence < 1 || writes.Load() != 3 {
 		t.Fatal("uncertain update was automatically retried or duplicate replay changed")
 	}
+	update["idempotency_key"] = "not-retained"
+	diagnosticResult(t, call(t, session, "job_update_append", update), "job_append_retired", false)
 	var updates client.Page[client.Update]
 	decodeResult(t, call(t, session, "job_update_history", map[string]any{"job_id": job.ID}), &updates)
 	if len(updates.Items) != 1 || updates.Items[0].Body != "  PRIVATE_UPDATE\n" || updates.Items[0].WorkerID != f.sender || updates.HasMore {

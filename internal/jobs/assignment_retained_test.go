@@ -135,3 +135,25 @@ func TestCompletedJobTransferRetainsRetiredPredecessorNotice(t *testing.T) {
 		t.Fatalf("actual retired-owner transfer invalidated the Inbox snapshot: %v", err)
 	}
 }
+func assignmentEvents(t *testing.T, a *testAPI) []core.Event {
+	t.Helper()
+	rows, err := a.store.DB().Query(`SELECT sequence,event_type,resource_id,revision,payload_json FROM events WHERE event_type IN ('job.assigned','job.unassigned') ORDER BY sequence`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var events []core.Event
+	for rows.Next() {
+		var e core.Event
+		var payload string
+		if err := rows.Scan(&e.Sequence, &e.Type, &e.ResourceID, &e.Revision, &payload); err != nil {
+			t.Fatal(err)
+		}
+		e.Payload = json.RawMessage(payload)
+		events = append(events, e)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
