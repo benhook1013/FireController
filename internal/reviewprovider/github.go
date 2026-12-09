@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,6 +98,9 @@ func validRepositorySelector(repository string) bool {
 	return true
 }
 
+// ValidGitHubRepositoryFullName validates an owner/repository selector.
+func ValidGitHubRepositoryFullName(name string) bool { return validRepositorySelector(name) }
+
 func validPullNumber(number int64) bool { return number > 0 && number <= 2147483647 }
 
 func (g *GitHub) CurrentActor(ctx context.Context) (Author, error) {
@@ -129,6 +133,24 @@ func (g *GitHub) Repository(ctx context.Context, id int64) (Repository, error) {
 func (g *GitHub) Pull(ctx context.Context, repository string, number int64) (Pull, error) {
 	pull, _, err := g.pullWithIdentity(ctx, repository, number)
 	return pull, err
+}
+
+// PullWithTerminalTime keeps terminal notification evidence transient and
+// obtains it from the same verified response as ordinary pull facts.
+func (g *GitHub) PullWithTerminalTime(ctx context.Context, repository string, number int64) (Pull, string, error) {
+	pull, raw, err := g.pullWithIdentity(ctx, repository, number)
+	if err != nil {
+		return Pull{}, "", err
+	}
+	if pull.Merged {
+		return pull, pull.MergedAt, nil
+	}
+	if pull.State == "closed" && githubClosureTimestamp.MatchString(string(raw.ClosedAt)) {
+		if at, err := time.Parse(time.RFC3339Nano, string(raw.ClosedAt)); err == nil && !at.IsZero() {
+			return pull, at.UTC().Format(time.RFC3339Nano), nil
+		}
+	}
+	return pull, "", nil
 }
 
 // Keep the ordinary Pull read/normalization identical while letting a bounded
@@ -806,13 +828,30 @@ type githubPull struct {
 		Ref  string           `json:"ref,required"`
 		Repo githubRepository `json:"repo,required"`
 	} `json:"base,required"`
-	ChangedFiles int64   `json:"changed_files,required"`
-	Additions    *int64  `json:"additions"`
-	Deletions    *int64  `json:"deletions"`
-	Draft        *bool   `json:"draft"`
-	MergedAt     *string `json:"merged_at"`
-	Mergeable    *bool   `json:"mergeable"`
-	MergeState   string  `json:"mergeable_state"`
+	ChangedFiles int64           `json:"changed_files,required"`
+	Additions    *int64          `json:"additions"`
+	Deletions    *int64          `json:"deletions"`
+	Draft        *bool           `json:"draft"`
+	MergedAt     *string         `json:"merged_at"`
+	ClosedAt     githubCloseTime `json:"-"`
+	Mergeable    *bool           `json:"mergeable"`
+	MergeState   string          `json:"mergeable_state"`
+}
+
+// Check optional closure timing on the wire. time.Parse alone accepts some
+// out-of-range UTC offsets.
+var githubClosureTimestamp = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
+
+// githubCloseTime is optional notice evidence, not pull identity.
+type githubCloseTime string
+
+func (t *githubCloseTime) UnmarshalJSON(data []byte) error {
+	*t = ""
+	var value string
+	if len(data) <= 6*64+2 && json.Unmarshal(data, &value) == nil && len(value) <= 64 {
+		*t = githubCloseTime(value)
+	}
+	return nil
 }
 
 type githubIssueComment struct {
@@ -858,7 +897,16 @@ func decodeProviderJSON(data []byte, dst any) error {
 	if err := validateKnownShape(data, reflect.TypeOf(dst)); err != nil {
 		return err
 	}
-	return json.Unmarshal(data, dst)
+	if err := json.Unmarshal(data, dst); err != nil {
+		return err
+	}
+	if pull, ok := dst.(*githubPull); ok {
+		// Strict validation already proved the whole object. Read only the
+		// exact spelling, never a case-insensitive alias, for optional proof.
+		fields, _ := jsonObject(data)
+		return pull.ClosedAt.UnmarshalJSON(fields["closed_at"])
+	}
+	return nil
 }
 
 func validateKnownShape(data []byte, typ reflect.Type) error {

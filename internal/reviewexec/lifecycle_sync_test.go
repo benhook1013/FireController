@@ -2,6 +2,7 @@ package reviewexec
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
 )
@@ -201,6 +203,41 @@ func TestLifecycleSyncPausedNoopHeadCloseMergeAndReopen(t *testing.T) {
 	}
 }
 
+func TestLifecycleEnrichmentPublishesAfterAnotherPullUpdate(t *testing.T) {
+	f, s, _ := lifecycleFixture(t)
+	r := &sourceCITestReader{
+		refreshTestReader: refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) { return lifecyclePull(2), nil }},
+		ci: func(_ context.Context, target reviewprovider.CITarget) (reviewprovider.CIObservation, error) {
+			return sourceCITestObservation(target, "pending"), nil
+		},
+	}
+	ctx := t.Context()
+	target, err := f.e.claimLifecycleLane(ctx, map[string]TargetReader{"test-capability": r}, s, lifecycleEnrichment)
+	if err != nil || target == nil || target.number != 2 {
+		t.Fatalf("enrollment did not select pull 2: %v", err)
+	}
+	if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		pins, err := reviews.PinSourceMetadata(ctx, tx, attemptProject, []int64{4})
+		if err != nil {
+			return err
+		}
+		sibling := sourceDisplayPull(SourcePlan{Pull: lifecyclePull(4)})
+		sibling.Title = "Refreshed sibling title"
+		_, err = reviews.PublishSourceMetadata(ctx, tx, core.Scope{ProjectID: attemptProject, PrincipalID: "service-lifecycle-sync"}, 801, pins, []reviews.PullInput{sibling})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.observeLifecycle(ctx, *target, s); err != nil {
+		t.Fatal(err)
+	}
+	var sibling reviews.PullResponse
+	projectionRead(t, f, "/pulls/4", &sibling)
+	if got := lifecycleRead(t, f); got.CIState != "pending" || r.ciCalls.Load() != 1 || sibling.Pull.Title != "Refreshed sibling title" {
+		t.Fatalf("independent observations did not both publish: pull 2 CI %q, CI calls %d, pull 4 title %q", got.CIState, r.ciCalls.Load(), sibling.Pull.Title)
+	}
+}
+
 func TestLifecycleSyncCIUnknownNotRequiredAndComparisonChanges(t *testing.T) {
 	for _, state := range []string{"satisfied", "failed", "pending", "not_required", "unproven"} {
 		t.Run(state, func(t *testing.T) {
@@ -344,5 +381,44 @@ func TestLifecycleSyncConcurrentConfigurationChangeHoldsFetchedResult(t *testing
 	lifecycleTick(t, f, s, r)
 	if after := lifecycleRead(t, f); after.Title != before.Title {
 		t.Fatal("configuration changed but result published", after.Title)
+	}
+}
+
+func TestLifecycleEnrichmentWakesAfterSameComparisonReopen(t *testing.T) {
+	f, s, clock := lifecycleFixture(t)
+	pull := lifecyclePull(2)
+	r := &sourceCITestReader{refreshTestReader: refreshTestReader{pull: func(context.Context, string, int64) (reviewprovider.Pull, error) {
+		return pull, nil
+	}}}
+	lifecycleTick(t, f, s, r)
+	clock.Add(time.Minute)
+	pull.State = "closed"
+	lifecycleTick(t, f, s, r)
+	if lifecycleRead(t, f).State != "closed" {
+		t.Fatal("close was not observed")
+	}
+	clock.Add(5 * time.Minute)
+	pull.State = "open"
+	ctx := t.Context()
+	readers := map[string]TargetReader{"test-capability": r}
+	observe := func(lane lifecycleLane) {
+		t.Helper()
+		target, err := f.e.claimLifecycleLane(ctx, readers, s, lane)
+		if err != nil || target == nil {
+			t.Fatalf("expected due lane %v, got %v: %v", lane, target != nil, err)
+		}
+		if err := f.e.observeLifecycle(ctx, *target, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous := r.ciCalls.Load()
+	observe(lifecycleEnrichment)
+	if r.ciCalls.Load() != previous || lifecycleRead(t, f).State != "closed" {
+		t.Fatal("enrichment advanced an unpublished reopen")
+	}
+	observe(lifecycleMetadata)
+	observe(lifecycleEnrichment)
+	if r.ciCalls.Load() != previous+1 || lifecycleRead(t, f).State != "open" {
+		t.Fatal("enrichment did not collect due CI for the reopened comparison")
 	}
 }

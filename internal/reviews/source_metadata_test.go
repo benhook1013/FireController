@@ -3,6 +3,7 @@ package reviews
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -160,11 +161,34 @@ func historyTableCounts(t *testing.T, f *apiFixture) map[string]int64 {
 	return out
 }
 
+func TestSourceMetadataRetargetReadback(t *testing.T) {
+	f := newAPIFixture(t)
+	p := nativePull(1)
+	p.State = "open"
+	p.Diff = &PullDiff{1, 2, 3}
+	f.observe(t, reviewRequest(0, []PullInput{p}), "source-start")
+	newBase := sourcePull(1, p.Title)
+	newBase.BaseRef = "release/retarget"
+	newBase.BaseSHA = strings.Repeat("e", 40)
+	if _, err := sourcePublish(f, sourcePins(t, f, 1), newBase); err != nil {
+		t.Fatal(err)
+	}
+	got := metadataRead(t, f, 1, "").Pull
+	if got.HeadSHA != p.HeadSHA || got.BaseRef != newBase.BaseRef || got.BaseSHA != newBase.BaseSHA {
+		t.Fatal("retarget returned the wrong comparison identity", got)
+	}
+	if got.CIState != "unknown" || got.Mergeability != "unknown" || got.Diff != nil {
+		t.Fatal("retarget reused stale comparison facts", got)
+	}
+}
+
 func TestSourceMetadataRetargetAndEventFailureAreSafe(t *testing.T) {
 	f := newAPIFixture(t)
 	p := nativePull(1)
 	p.State = "open"
 	p.Diff = &PullDiff{1, 2, 3}
+	draft := false
+	p.IsDraft = &draft
 	old := f.observe(t, reviewRequest(0, []PullInput{p}), "source-start")["id"].(string)
 	pins := sourcePins(t, f, 1)
 	newBase := sourcePull(1, p.Title)
@@ -187,8 +211,11 @@ func TestSourceMetadataRetargetAndEventFailureAreSafe(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := metadataRead(t, f, 1, "").Pull
-	if got.BaseSHA != newBase.BaseSHA || got.CIState != "unknown" || got.Mergeability != "unknown" || !reflect.DeepEqual(got.Diff, p.Diff) {
-		t.Fatal("retarget reused stale CI/merge facts or lost same-head display metadata", got)
+	if got.BaseSHA != newBase.BaseSHA || got.CIState != "unknown" || got.Mergeability != "unknown" || got.Diff != nil {
+		t.Fatal("retarget reused stale comparison facts", got)
+	}
+	if got.IsDraft == nil || *got.IsDraft != draft {
+		t.Fatal("retarget lost same-head draft metadata", got)
 	}
 }
 
@@ -269,6 +296,81 @@ func TestSourceMetadataInvalidOptionalDoesNotMaskMandatoryFailure(t *testing.T) 
 			}
 			if !reflect.DeepEqual(before, importDatabaseState(t, f)) {
 				t.Fatal("mandatory failure changed retained state")
+			}
+		})
+	}
+}
+
+func TestSourceMetadataPinRefusesBelowCommittedHistoryFloor(t *testing.T) {
+	f := newAPIFixture(t)
+	p := nativePull(1)
+	p.State = "open"
+	f.observe(t, reviewRequest(0, []PullInput{p, nativePull(2)}), "floor-source-start")
+	pins := sourcePins(t, f, 1)
+	peer := nativePull(2)
+	peer.Title = "Unrelated revision"
+	f.observe(t, reviewRequest(1, []PullInput{p, peer}), "floor-peer-change")
+	key := core.ReviewHistoryFloorPrefix + f.project
+	historyPhysicalExec(t, f, "INSERT INTO metadata(key,value) VALUES(?, '02')", key)
+	stale := sourcePull(1, p.Title)
+	stale.State = "closed"
+	before := historyMigrationDatabaseDigest(t, f)
+	fresh := sourcePins(t, f, 1)
+	receipt, err := sourcePublish(f, fresh, stale)
+	var public *core.Error
+	if !errors.As(err, &public) || public.Code != "storage_unavailable" || receipt.ID != "" || historyMigrationDatabaseDigest(t, f) != before {
+		t.Fatal("noncanonical retained floor authorized fresh publication", receipt, err)
+	}
+	historyPhysicalExec(t, f, "UPDATE metadata SET value='2' WHERE key=?", key)
+
+	if r, err := sourcePublish(f, pins, stale); err != nil || r.ID != "" {
+		t.Fatal("retained anchor below floor authorized stale source read", r, err)
+	}
+	if r, err := sourcePublish(f, sourcePins(t, f, 1), stale); err != nil || r.ID == "" {
+		t.Fatal("fresh pin could not bind surviving interval", r, err)
+	}
+}
+
+func TestSourceMetadataScopesMalformedClosedDisplayInterval(t *testing.T) {
+	for _, defect := range []string{"closed display metadata", "shared floor"} {
+		t.Run(defect, func(t *testing.T) {
+			f := newAPIFixture(t)
+			p, peer := nativePull(1), nativePull(2)
+			p.State, peer.State = "open", "open"
+			f.observe(t, reviewRequest(0, []PullInput{p, peer}), "metadata-history-original")
+			pins := sourcePins(t, f, 1, 2)
+			p.Title = "Newer display title"
+			f.observe(t, reviewRequest(1, []PullInput{p, peer}), "metadata-history-new-title")
+			if defect == "closed display metadata" {
+				historyPhysicalExec(t, f, `UPDATE review_pull_versions SET metadata_json='{' WHERE project_id=? AND number=1 AND version_revision=1`, f.project)
+				if pin := sourcePins(t, f, 1)[1]; !pin.Present() || pin.start != 2 {
+					t.Fatal("only the closed interval should be malformed")
+				}
+			} else {
+				historyPhysicalExec(t, f, `INSERT INTO metadata(key,value) VALUES(?, '3')`, core.ReviewHistoryFloorPrefix+f.project)
+			}
+			before := historyMigrationDatabaseDigest(t, f)
+			receipt, err := sourcePublish(f, pins, sourcePull(1, "Stale provider response"))
+			var scoped *SourceMetadataError
+			var public *core.Error
+			if !errors.As(err, &public) || public.Code != "storage_unavailable" || receipt.ID != "" {
+				t.Fatal("inconsistent source history must fail closed", receipt, err)
+			}
+			if after := historyMigrationDatabaseDigest(t, f); after != before {
+				t.Fatal("refused publication changed retained state")
+			}
+			if defect == "shared floor" {
+				if errors.As(err, &scoped) {
+					t.Fatal("shared history must not be downgraded to one PR", err)
+				}
+			} else {
+				if !errors.As(err, &scoped) || scoped.ProjectID != f.project || scoped.PullNumber != 1 {
+					t.Fatal("closed display corruption needs exact PR isolation", err)
+				}
+				peerUpdate, err := sourcePublish(f, pins, sourcePull(2, "Fresh peer title"))
+				if err != nil || peerUpdate.ID == "" || metadataRead(t, f, 2, "").Pull.Title != "Fresh peer title" {
+					t.Fatal("healthy peer cannot publish independently", peerUpdate, err)
+				}
 			}
 		})
 	}

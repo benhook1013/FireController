@@ -443,3 +443,37 @@ func TestReviewTransferRestartReplayAndPinnedQueueContinuation(t *testing.T) {
 		t.Fatal("revoked replay changed state")
 	}
 }
+
+func TestReviewTransferStalePullStateIsAConflict(t *testing.T) {
+	f := newAPIFixture(t)
+	pull := nativePull(1)
+	pull.State = "merged"
+	pull.MergedAt = "2026-10-01T00:01:00Z"
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{pull}), "transfer-retained-merged")
+
+	pull.State = "open"
+	pull.MergedAt = ""
+	isDraft := false
+	pull.IsDraft = &isDraft // Submitted display facts exercise retained metadata validation.
+	req := transferRequest(1, TransferGroup{Source: "historical-producer", Pulls: []PullInput{pull}})
+	before := importDatabaseState(t, f)
+	w := importHTTP(f, importBase(f)+"/transfer/preview", f.admin, "", "", importJSON(t, req))
+	requireImportResponse(t, w, 409, "observation_conflict")
+	if !strings.Contains(w.Body.String(), "prepare the batch with current metadata") || !reflect.DeepEqual(before, importDatabaseState(t, f)) {
+		t.Fatal("stale pull state must explain the conflict without writing")
+	}
+}
+
+func TestReviewTransferExplainsMissingExternalHostedRecord(t *testing.T) {
+	f := newAPIFixture(t)
+	pull := nativePull(1)
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{pull}), "transfer-retained-pull")
+	pull.Runs = []RunInput{externalRun(1)}
+	req := transferRequest(1, TransferGroup{Source: externalHostedSource, Pulls: []PullInput{pull}})
+	before := importDatabaseState(t, f)
+	w := importHTTP(f, importBase(f)+"/transfer/preview", f.admin, "", "", importJSON(t, req))
+	requireImportResponse(t, w, 409, "observation_conflict")
+	if !strings.Contains(w.Body.String(), "matching current observer records") || !reflect.DeepEqual(before, importDatabaseState(t, f)) {
+		t.Fatal("missing observer record must explain the conflict without writing")
+	}
+}

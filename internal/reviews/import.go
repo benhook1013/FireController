@@ -64,11 +64,16 @@ func previewImport(store *core.Store) http.HandlerFunc {
 			return
 		}
 		var response ImportPreview
-		err = store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-			if _, err := admitObservation(ctx, tx, scope.ProjectID, req); err != nil {
+		err = store.ReadForWrite(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+			_, unchanged, stable, err := admitObservationWithRepeat(ctx, tx, scope.ProjectID, req)
+			if err != nil {
 				return err
 			}
-			var err error
+			if !unchanged {
+				if err := guardImportOperationalProofOmission(ctx, tx, scope.ProjectID, req, stable); err != nil {
+					return err
+				}
+			}
 			response, err = importPreview(store.InstanceID(), scope, req, body)
 			return err
 		})
@@ -78,6 +83,80 @@ func previewImport(store *core.Store) http.HandlerFunc {
 		}
 		core.WriteJSON(w, http.StatusOK, response)
 	}
+}
+
+// Match the writer's omitted-run ownership without staging any membership
+// changes. Stable Delivery only closes children of its supplied pulls. For a
+// full layout replacement, omitted report-only pulls keep all their children;
+// omitted Delivery pulls do not keep native-executor children, even when a
+// separately owned report causes the pull itself to be retained.
+func guardImportOperationalProofOmission(ctx context.Context, tx *sql.Tx, project string, req ObservationRequest, stable bool) error {
+	pulls, selected := []int64{}, []string{}
+	for _, pull := range req.Queue {
+		pulls = append(pulls, pull.Number)
+		if req.Source == nativeSource {
+			for _, run := range pull.Runs {
+				selected = append(selected, runOpaqueID(project, req.Source, run.SourceRunID))
+			}
+		}
+	}
+	if stable && len(pulls) == 0 {
+		return nil
+	}
+	basis, err := runOrderBasisInstalled(ctx, tx)
+	if err != nil {
+		return err
+	}
+	var omitted bool
+	if basis {
+		// Seek the transactional non-worker projection by each applicable pull.
+		// Keep current membership and exact retained proof as the authority.
+		err = tx.QueryRowContext(ctx, `WITH wanted(number) AS (
+ SELECT value FROM json_each(?2)
+ UNION SELECT c.number FROM review_current_pulls c
+ JOIN review_pull_memberships pm ON (pm.project_id,pm.number,pm.start_revision)=(c.project_id,c.number,c.start_revision)
+ JOIN review_pull_versions pv ON (pv.project_id,pv.number,pv.version_revision)=(pm.project_id,pm.number,pm.version_revision)
+ WHERE ?3 AND c.project_id=?1 AND pv.delivery_selected=1
+)
+SELECT EXISTS(
+ SELECT 1 FROM wanted w
+ CROSS JOIN review_delivery_child_candidates d INDEXED BY review_delivery_child_candidates_pull
+   ON d.project_id=?1 AND d.pull_number=w.number
+ JOIN review_current_runs c ON (c.project_id,c.id)=(d.project_id,d.id)
+ JOIN review_run_memberships m ON (m.project_id,m.id,m.start_revision)=(c.project_id,c.id,c.start_revision)
+ JOIN review_run_versions v ON (v.project_id,v.id,v.version_revision)=(m.project_id,m.id,m.version_revision)
+ WHERE m.end_revision IS NULL AND v.source=?4
+ AND NOT EXISTS (SELECT 1 FROM json_each(?5) r WHERE r.value=m.id)
+ AND EXISTS (SELECT 1 FROM review_finding_versions f
+  WHERE (f.project_id,f.run_id,f.run_version_revision)=(m.project_id,m.id,m.version_revision)
+  AND f.operational_proof_json<>'null')
+)`, project, mustJSON(pulls), !stable, nativeSource, mustJSON(selected)).Scan(&omitted)
+	} else {
+		scope := `m.pull_number IN (SELECT value FROM json_each(?))`
+		if !stable {
+			scope = "(" + scope + ` OR NOT EXISTS (
+  SELECT 1 FROM review_current_pulls c
+  JOIN review_pull_memberships pm ON (pm.project_id,pm.number,pm.start_revision)=(c.project_id,c.number,c.start_revision)
+  JOIN review_pull_versions pv ON (pv.project_id,pv.number,pv.version_revision)=(pm.project_id,pm.number,pm.version_revision)
+  WHERE (c.project_id,c.number)=(m.project_id,m.pull_number) AND pv.delivery_selected=0
+ ))`
+		}
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM review_run_memberships m
+ JOIN review_run_versions v ON (v.project_id,v.id,v.version_revision)=(m.project_id,m.id,m.version_revision)
+ WHERE m.project_id=? AND m.end_revision IS NULL AND v.source=? AND `+scope+`
+ AND NOT EXISTS (SELECT 1 FROM json_each(?) r WHERE r.value=m.id)
+ AND EXISTS (SELECT 1 FROM review_finding_versions f
+  WHERE (f.project_id,f.run_id,f.run_version_revision)=(m.project_id,m.id,m.version_revision) AND f.operational_proof_json<>'null')
+)`, project, nativeSource, mustJSON(pulls), mustJSON(selected)).Scan(&omitted)
+	}
+	if err != nil {
+		return err
+	}
+	if omitted {
+		return core.Fail("observation_conflict", "An observation cannot omit a current native run with retained operational proof.", http.StatusConflict)
+	}
+	return nil
 }
 
 func applyImport(store *core.Store) http.HandlerFunc {

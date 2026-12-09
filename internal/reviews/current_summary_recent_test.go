@@ -160,3 +160,38 @@ func TestRecentCurrentRunsUsesCurrentOrderingIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestDeliveryTitleRefreshPreservesWorkerAppendOrder(t *testing.T) {
+	f, token, base := subagentFixture(t)
+	newer := subagentInput()
+	newer.StartedAt, newer.FinishedAt = "2026-02-01T01:00:00Z", "2026-02-01T01:02:00Z"
+	first := subagentRecord(t, f, token, base, "refresh-newer-event-first", newer)
+	last := subagentRecord(t, f, token, base, "refresh-older-event-last", subagentInput())
+	check := func(suffix, title string) PullResponse {
+		t.Helper()
+		var pull PullResponse
+		nativeRead(t, f, "/pulls/7"+suffix, &pull)
+		if pull.Pull.Title != title || len(pull.Pull.RecentRuns) != 2 || pull.Pull.RecentRuns[0].ID != last.ID || pull.Pull.RecentRuns[1].ID != first.ID {
+			t.Fatalf("unexpected worker-only PR state: %+v", pull.Pull)
+		}
+		return pull
+	}
+	before := check("", "Independent review target")
+	p := samplePull(7, "Updated Delivery title")
+	p.State, p.Complete, p.HeadSHA = "open", false, strings.Repeat("a", 40)
+	f.observe(t, reviewRequest(before.Revision, []PullInput{p}), "worker-only-delivery-refresh")
+	after := check("", p.Title)
+	check("?snapshot="+before.SnapshotID, "Independent review target")
+	if after.SnapshotID == before.SnapshotID {
+		t.Fatal("fixture did not publish a new snapshot")
+	}
+	var page RunsResponse
+	nativeRead(t, f, "/pulls/7/runs?limit=1", &page)
+	if len(page.Items) != 1 || page.Items[0].ID != last.ID || page.Cursor == "" || !page.HasMore {
+		t.Fatalf("unexpected first archive page: %+v", page)
+	}
+	nativeRead(t, f, "/pulls/7/runs?limit=1&cursor="+page.Cursor, &page)
+	if len(page.Items) != 1 || page.Items[0].ID != first.ID || page.HasMore {
+		t.Fatalf("unexpected archive continuation: %+v", page)
+	}
+}

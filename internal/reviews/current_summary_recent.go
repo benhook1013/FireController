@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/benhook1013/FireController/internal/strictjson"
@@ -105,23 +105,21 @@ func validateCurrentRecentSummary(ctx context.Context, q HistoryQuery, project s
 	if d.Decode(&extra) != io.EOF {
 		return historyInconsistent()
 	}
-	rows, err := q.QueryContext(ctx, currentRecentRunsQuery(0), project, number)
+	var revision int64
+	if err := q.QueryRowContext(ctx, `SELECT coalesce((SELECT revision FROM review_workspace WHERE project_id=?),0)`, project).Scan(&revision); err != nil {
+		return err
+	}
+	basis, err := effectiveRunOrderBasis(ctx, q, project, number, revision)
 	if err != nil {
 		return err
 	}
-	expected := make([]RunSummary, 0, 3)
-	for rows.Next() {
-		run, err := scanOrderedCurrentRun(rows, number)
-		if err != nil {
-			rows.Close()
-			return err
-		}
+	front, err := currentRunFront(ctx, q, project, number, basis, nil)
+	if err != nil {
+		return err
+	}
+	expected := make([]RunSummary, 0, len(front))
+	for _, run := range front {
 		expected = append(expected, run.summary)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
 	}
 	if len(previous) != len(expected) {
 		return historyInconsistent()
@@ -142,28 +140,18 @@ func validateCurrentRecentSummary(ctx context.Context, q HistoryQuery, project s
 // remain unchanged until the caller has finished all prospective reads.
 func (w *historySnapshotWrite) recentCurrentRuns(ctx context.Context, tx HistoryQuery, number int64) ([]RunSummary, error) {
 	changed := []historyCurrentChange{}
-	args := []any{w.project, number}
+	ids := []string{}
 	for _, change := range w.pending {
 		if change.spec.current == historyRunRecord.current {
 			changed = append(changed, change)
-			args = append(args, change.keys[0])
+			ids = append(ids, change.keys[0].(string))
 		}
 	}
-	rows, err := tx.QueryContext(ctx, currentRecentRunsQuery(len(changed)), args...)
+	basis, err := effectiveRunOrderBasis(ctx, tx, w.project, number, w.revision)
 	if err != nil {
 		return nil, err
 	}
-	candidates := []orderedCurrentRun{}
-	for rows.Next() {
-		run, scanErr := scanOrderedCurrentRun(rows, number)
-		if scanErr != nil {
-			rows.Close()
-			return nil, scanErr
-		}
-		candidates = append(candidates, run)
-	}
-	err = rows.Err()
-	rows.Close()
+	candidates, err := currentRunFront(ctx, tx, w.project, number, basis, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -180,7 +168,7 @@ func (w *historySnapshotWrite) recentCurrentRuns(ctx context.Context, tx History
 		}
 		candidates = append(candidates, run)
 	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].order > candidates[j].order })
+	sortCurrentFront(candidates, basis)
 	if len(candidates) > 3 {
 		candidates = candidates[:3]
 	}
@@ -189,4 +177,135 @@ func (w *historySnapshotWrite) recentCurrentRuns(ctx context.Context, tx History
 		result = append(result, run.summary)
 	}
 	return result, nil
+}
+
+func sortCurrentFront(candidates []orderedCurrentRun, basis runOrderBasis) {
+	slices.SortFunc(candidates, func(a, b orderedCurrentRun) int {
+		x := basis.key(a.summary.ID, a.order, a.summary.Source == subagentSource, a.summary.StartedAt, a.summary.FinishedAt)
+		y := basis.key(b.summary.ID, b.order, b.summary.Source == subagentSource, b.summary.StartedAt, b.summary.FinishedAt)
+		if x.newestBefore(y) {
+			return -1
+		}
+		if y.newestBefore(x) {
+			return 1
+		}
+		return 0
+	})
+}
+
+func currentRunFront(ctx context.Context, q HistoryQuery, project string, pull int64, basis runOrderBasis, excluded []string) ([]orderedCurrentRun, error) {
+	args := []any{project, pull}
+	addExcluded := func(input string, args []any, field string) (string, []any) {
+		if len(excluded) > 0 {
+			input += ` AND ` + field + ` NOT IN (` + strings.TrimSuffix(strings.Repeat("?,", len(excluded)), ",") + `)`
+			for _, id := range excluded {
+				args = append(args, id)
+			}
+		}
+		return input, args
+	}
+	read := func(query string, args []any) ([]orderedCurrentRun, error) {
+		rows, err := q.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		result := make([]orderedCurrentRun, 0, 3)
+		for rows.Next() {
+			r, err := scanOrderedCurrentRun(rows, pull)
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, r)
+		}
+		return result, rows.Err()
+	}
+	if basis.revision == 0 {
+		for _, id := range excluded {
+			args = append(args, id)
+		}
+		return read(currentRecentRunsQuery(len(excluded)), args)
+	}
+	base := `SELECT ` + currentRecentRunColumns + `,c.run_order` + currentRecentRunFrom + ` WHERE c.project_id=? AND c.pull_number=?`
+	suffix, suffixArgs := addExcluded(base+` AND c.run_order>?`, append(slices.Clone(args), basis.prefixEndOrder), "c.id")
+	result, err := read(suffix+` ORDER BY c.run_order DESC LIMIT 3`, suffixArgs)
+	if err != nil || len(result) == 3 {
+		return result, err
+	}
+
+	// The suffix query found fewer than three survivors; at most two
+	// unaffected workers can be skipped by the indexed prefix seek.
+	worker, workerArgs := addExcluded(`SELECT id FROM review_worker_run_front WHERE project_id=? AND pull_number=? AND physical_order<=?`,
+		append(slices.Clone(args), basis.prefixEndOrder), "id")
+	worker += ` ORDER BY event_known DESC,event_seconds DESC,event_nanos DESC,physical_order DESC,id DESC LIMIT 3`
+	nonworker, nonworkerArgs := addExcluded(`SELECT c.id,c.run_order,coalesce(nullif(v.finished_at,''),v.started_at) AS raw_time
+ FROM review_delivery_child_candidates d CROSS JOIN review_current_runs c ON (c.project_id,c.id)=(d.project_id,d.id)
+ CROSS JOIN review_run_memberships m ON (m.project_id,m.id,m.start_revision)=(c.project_id,c.id,c.start_revision)
+ CROSS JOIN review_run_versions v ON (v.project_id,v.id,v.version_revision)=(m.project_id,m.id,m.version_revision)
+ WHERE d.project_id=? AND d.pull_number=? AND c.run_order<=?`, append(slices.Clone(args), basis.prefixEndOrder), "c.id")
+	nonworker = `WITH selected AS (` + nonworker + `), normalized AS (SELECT *,` + normalizedTimelineTimeSQL + ` AS timeline_time FROM selected)
+ SELECT id FROM normalized ORDER BY ` + timelineKeySQL + ` DESC,run_order DESC LIMIT 3`
+	ready, err := currentNonworkerFrontReady(ctx, q, project, pull)
+	if err != nil {
+		return nil, err
+	}
+	if ready {
+		for _, part := range []struct {
+			index, table, sourceTest string
+		}{
+			{"review_worker_run_chronological", "review_worker_run_front", "="},
+			{"review_nonworker_run_chronological", "review_nonworker_run_front", "<>"},
+		} {
+			indexed, indexedArgs := addExcluded(`SELECT id,start_revision,physical_order FROM `+part.table+
+				` INDEXED BY `+part.index+` WHERE project_id=? AND pull_number=? AND physical_order<=?`,
+				append(slices.Clone(args), basis.prefixEndOrder), "id")
+			indexed += ` ORDER BY event_known DESC,event_seconds DESC,event_nanos DESC,physical_order DESC,id DESC LIMIT 3`
+			rows, err := q.QueryContext(ctx, indexed, indexedArgs...)
+			if err != nil {
+				return nil, err
+			}
+			var pointers []deliveryWorkerPointer
+			for rows.Next() {
+				var p deliveryWorkerPointer
+				if err := rows.Scan(&p.id, &p.revision, &p.order); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				pointers = append(pointers, p)
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if err := rows.Close(); err != nil {
+				return nil, err
+			}
+			// Hydrate only the exact point winners. A general current-run
+			// filter can choose the pull-order index and visit the whole pull.
+			for _, p := range pointers {
+				row := q.QueryRowContext(ctx, `SELECT `+currentRecentRunColumns+`,c.run_order`+currentRecentRunFrom+
+					` WHERE (c.project_id,c.id,c.pull_number,c.start_revision,c.run_order)=(?,?,?,?,?) AND v.source`+part.sourceTest+`?`,
+					project, p.id, pull, p.revision, p.order, subagentSource)
+				winner, err := scanOrderedCurrentRun(row, pull)
+				if err != nil {
+					return nil, err
+				}
+				result = append(result, winner)
+			}
+		}
+	} else {
+		for _, part := range []struct {
+			query string
+			args  []any
+		}{{worker, workerArgs}, {nonworker, nonworkerArgs}} {
+			query := base + ` AND c.id IN (` + part.query + `)`
+			chunk, err := read(query, append(slices.Clone(args), part.args...))
+			if err != nil {
+				return nil, err
+			}
+			result = append(result, chunk...)
+		}
+	}
+	sortCurrentFront(result, basis)
+	return result[:min(len(result), 3)], nil
 }

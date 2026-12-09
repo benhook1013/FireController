@@ -1,7 +1,6 @@
 package reviews
 
 import (
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -51,7 +50,7 @@ func historyViewsAttempt(index int) (string, string) {
 	return source, external
 }
 func historyViewsPullBody(title string, count int) []any {
-	return []any{title, "merged", strings.Repeat("a", 40), "main", strings.Repeat("b", 40), "unknown", "unknown", true, count, count, "[]", "[]", "{}"}
+	return []any{title, "merged", strings.Repeat("a", 40), "main", strings.Repeat("b", 40), "unknown", "unknown", true, count, count, "[]", "[]", "{}", int64(1)}
 }
 func historyViewsRunBody(source, external string, index int, fixed int) []any {
 	found := 0
@@ -74,7 +73,11 @@ func historyViewsAttemptBody(index int, completed bool) []any {
 }
 func historyViewsFinding(t *testing.T, tx *sql.Tx, project, id string, revision int64, proof string) {
 	t.Helper()
-	_, err := tx.ExecContext(t.Context(), `INSERT INTO review_finding_versions VALUES(?,?,?,123,0,'finding-one','Retained title','Private retained finding body','medium','accepted','Confirmed','Builder','2026-10-01T00:01:00Z',?,?,'2026-10-01T00:01:00Z','null')`, project, id, revision, strings.Repeat("c", 40), proof)
+	_, err := tx.ExecContext(t.Context(), `INSERT INTO review_finding_texts VALUES(?,?,'finding-one',?,'Retained title','Private retained finding body','medium')`, project, id, revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = tx.ExecContext(t.Context(), `INSERT INTO review_finding_versions VALUES(?,?,?,123,0,'finding-one',?,'accepted','Confirmed','Builder','2026-10-01T00:01:00Z',?,?,'2026-10-01T00:01:00Z','null','null')`, project, id, revision, revision, strings.Repeat("c", 40), proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,47 +112,7 @@ func historyViewsSeed(t *testing.T, f *apiFixture, count int) string {
 // No writable handler is used after installing read-only compatibility views.
 func historyViewsDigest(t *testing.T, f *apiFixture) [32]byte {
 	t.Helper()
-	h := sha256.New()
-	tables := []string{"review_snapshots", "review_workspace", "review_finding_versions", "credentials", "grants", "receipts", "events", "metadata"}
-	for _, spec := range []historyRecordSpec{historyPullRecord, historyRunRecord, historyAttemptRecord, historyRetiredRecord} {
-		tables = append(tables, spec.versions, spec.memberships, spec.current)
-	}
-	for _, table := range tables {
-		rows, err := f.store.DB().QueryContext(t.Context(), "SELECT * FROM "+table+" ORDER BY rowid")
-		if err != nil {
-			t.Fatal(err)
-		}
-		columns, err := rows.Columns()
-		if err != nil {
-			rows.Close()
-			t.Fatal(err)
-		}
-		h.Write([]byte(table))
-		for rows.Next() {
-			values, targets := make([]any, len(columns)), make([]any, len(columns))
-			for i := range values {
-				targets[i] = &values[i]
-			}
-			if err := rows.Scan(targets...); err != nil {
-				rows.Close()
-				t.Fatal(err)
-			}
-			encoded, err := json.Marshal(values)
-			if err != nil {
-				rows.Close()
-				t.Fatal(err)
-			}
-			h.Write(encoded)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	var sum [32]byte
-	copy(sum[:], h.Sum(nil))
-	return sum
+	return historyMigrationDatabaseDigest(t, f)
 }
 
 func TestHistoryViewsHTTPArchivesAndPinnedPreflight(t *testing.T) {
@@ -178,7 +141,7 @@ func TestHistoryViewsHTTPArchivesAndPinnedPreflight(t *testing.T) {
 	id, source, external := historyViewsRun(f.project, 0)
 	var oldDetail RunDetailResponse
 	oldDetailBytes := nativeRead(t, f, "/runs/"+id+"?snapshot="+first, &oldDetail)
-	if oldDetail.Source != "writer-fixture" || oldDetail.Run.Source != source || oldDetail.Run.SourceRunID != external || len(oldDetail.Findings) != 1 || oldDetail.Findings[0].ProofNote != "Original proof" {
+	if oldDetail.Source != "writer-fixture" || oldDetail.Run.Source != source || oldDetail.Run.SourceRunID != external || len(oldDetail.Findings) != 1 || oldDetail.Findings[0].Title != "Retained title" || oldDetail.Findings[0].Detail != "Private retained finding body" || oldDetail.Findings[0].Severity != "medium" || oldDetail.Findings[0].ProofNote != "Original proof" {
 		t.Fatal("publisher/producer/detail boundary lost", oldDetail)
 	}
 	if historyViewsDigest(t, f) != beforeReads {
@@ -424,5 +387,152 @@ func TestHistoryViewsHTTPProjectCursorAndReadGuards(t *testing.T) {
 	}
 	if response := f.call(http.MethodGet, base+"/pulls/123/runs?cursor="+url.QueryEscape(runs.Cursor), f.readToken, "", nil); response.Code != 401 {
 		t.Fatal("old signed continuation bypassed revocation", response.Code)
+	}
+}
+
+func TestHistoryViewsDigestIncludesRetainedFindingText(t *testing.T) {
+	f := historyViewsFixture(t)
+	historyViewsSeed(t, f, 1)
+	before := historyViewsDigest(t, f)
+	res, err := f.store.DB().Exec(`UPDATE review_finding_texts SET detail='Changed retained detail' WHERE project_id=?`, f.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if before == historyViewsDigest(t, f) {
+		t.Fatal("digest did not detect a retained detail change")
+	}
+}
+
+func TestHistoryViewsDigestIncludesDerivedCompletion(t *testing.T) {
+	f := historyViewsFixture(t)
+	historyViewsSeed(t, f, 1)
+	before := historyViewsDigest(t, f)
+	if _, err := f.store.DB().Exec(`INSERT INTO review_size_completions(project_id,pull_number,start_revision,completed_count) VALUES(?,9876,1,1)`, f.project); err != nil {
+		t.Fatal(err)
+	}
+	if before == historyViewsDigest(t, f) {
+		t.Fatal("digest did not detect a derived completion change")
+	}
+}
+
+func TestMergeStatusReflectsGitHubIndependentlyOfRequiredCI(t *testing.T) {
+	for _, ci := range []string{"success", "not_required", "pending", "failure", "unknown"} {
+		for _, conflict := range []string{"mergeable", "conflicting", "unknown"} {
+			for _, native := range []struct{ github, state, reason string }{
+				{"CLEAN", "ready", "github_clean"}, {"BLOCKED", "blocked", "github_blocked"},
+				{"BEHIND", "blocked", "github_behind"}, {"DIRTY", "blocked", "github_dirty"},
+				{"DRAFT", "blocked", "github_draft"}, {"UNSTABLE", "pending", "github_unstable"},
+				{"HAS_HOOKS", "pending", "github_has_hooks"}, {"UNKNOWN", "unknown", "merge_state_unknown"},
+				{"", "unknown", "merge_state_unknown"},
+			} {
+				got := mergeStatus(PullSummary{State: "open", CIState: ci, Mergeability: conflict, mergeStateStatus: native.github})
+				if got == nil || got.State != native.state || got.Reason != native.reason {
+					t.Fatalf("CI=%s conflicts=%s GitHub=%s got=%+v want=%s/%s", ci, conflict, native.github, got, native.state, native.reason)
+				}
+			}
+		}
+	}
+	p := PullSummary{State: "open", CIState: "unknown", mergeStateStatus: "CLEAN"}
+	draft := true
+	p.IsDraft = &draft
+	if got := mergeStatus(p); got == nil || got.State != "blocked" || got.Reason != "draft" {
+		t.Fatal(got)
+	}
+	p.IsDraft = nil
+	p.State = "unknown"
+	if got := mergeStatus(p); got == nil || got.State != "unknown" || got.Reason != "pull_state_unknown" {
+		t.Fatal("unknown lifecycle gained eligibility", got)
+	}
+	for _, state := range []string{"merged", "closed"} {
+		p.State = state
+		if mergeStatus(p) != nil {
+			t.Fatal("terminal PR retained current merge claim")
+		}
+	}
+}
+
+func TestCINotRequiredStoredDistinctAndComparisonReset(t *testing.T) {
+	f := newAPIFixture(t)
+	p := nativePull(1)
+	p.State = "open"
+	p.CIState = "not_required"
+	f.observe(t, reviewRequest(0, []PullInput{p}), "not-required-import")
+	initial := metadataRead(t, f, 1, "")
+	if initial.Pull.CIState != "not_required" {
+		t.Fatal("not-required observation lost", initial.Pull.CIState)
+	}
+	metadata := sourcePull(1, p.Title)
+	if _, err := publishStatus(t, f, sourcePins(t, f, 1), metadata, "unknown", "unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if got := metadataRead(t, f, 1, "").Pull; got.CIState != "unknown" {
+		t.Fatal("unknown became not-required", got.CIState)
+	}
+	if pinned := metadataRead(t, f, 1, initial.SnapshotID); pinned.SnapshotID != initial.SnapshotID || pinned.Pull.CIState != "not_required" {
+		t.Fatalf("unknown publication changed pinned CI: snapshot=%s state=%s", pinned.SnapshotID, pinned.Pull.CIState)
+	}
+	if _, err := publishStatus(t, f, sourcePins(t, f, 1), metadata, "not_required", "mergeable"); err != nil {
+		t.Fatal(err)
+	}
+	old := metadataRead(t, f, 1, "")
+	if old.Pull.CIState != "not_required" {
+		t.Fatal("not-required source status lost", old.Pull.CIState)
+	}
+	for _, change := range []func(*PullInput){
+		func(p *PullInput) { p.HeadSHA = strings.Repeat("c", 40) },
+		func(p *PullInput) { p.BaseSHA = strings.Repeat("d", 40) },
+		func(p *PullInput) { p.BaseRef = "develop" },
+	} {
+		if _, err := publishStatus(t, f, sourcePins(t, f, 1), metadata, "not_required", "mergeable"); err != nil {
+			t.Fatal(err)
+		}
+		if got := metadataRead(t, f, 1, "").Pull; got.CIState != "not_required" {
+			t.Fatalf("comparison setup published CI %q, want not_required", got.CIState)
+		}
+		if _, err := publishStatus(t, f, sourcePins(t, f, 1), metadata, "", "unknown"); err != nil {
+			t.Fatal(err)
+		}
+		if got := metadataRead(t, f, 1, "").Pull; got.CIState != "not_required" {
+			t.Fatalf("omitted CI on the same comparison became %q, want not_required", got.CIState)
+		}
+		change(&metadata)
+		if _, err := publishStatus(t, f, sourcePins(t, f, 1), metadata, "", "unknown"); err != nil {
+			t.Fatal(err)
+		}
+		if got := metadataRead(t, f, 1, "").Pull; got.CIState != "unknown" {
+			t.Fatal("comparison movement retained old CI", got.CIState)
+		}
+	}
+}
+
+func TestCINotRequiredQueueAndTransferAdmission(t *testing.T) {
+	for _, state := range []string{"not_required", "unknown", "optional", "NOT_REQUIRED"} {
+		t.Run(state, func(t *testing.T) {
+			want := state == "not_required" || state == "unknown"
+			pull := nativePull(1)
+			pull.CIState = state
+			edit := queueEditRequest(0, []QueuePullInput{{Number: 1, Title: pull.Title, State: pull.State, CIState: state, Mergeability: pull.Mergeability}}, nil)
+			if err := validateQueueEdit(&edit); (err == nil) != want {
+				t.Fatal("queue edit CI enum", err)
+			}
+			if want && edit.Queue[0].CIState != state {
+				t.Fatalf("validated queue CI = %q, want %q", edit.Queue[0].CIState, state)
+			}
+			transfer := transferRequest(0, TransferGroup{Source: "synthetic-ci", Pulls: []PullInput{pull}})
+			body, err := normalizeTransfer(&transfer)
+			if (err == nil) != want {
+				t.Fatal("canonical transfer CI enum", err)
+			}
+			if want {
+				var normalized TransferRequest
+				if err := json.Unmarshal(body, &normalized); err != nil || len(normalized.Groups) != 1 ||
+					len(normalized.Groups[0].Pulls) != 1 || normalized.Groups[0].Pulls[0].CIState != state {
+					t.Fatalf("normalized transfer lost CI %q: %s (%v)", state, body, err)
+				}
+			}
+		})
 	}
 }

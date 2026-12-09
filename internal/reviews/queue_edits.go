@@ -236,7 +236,7 @@ func publishQueueEdit(ctx context.Context, tx *sql.Tx, scope core.Scope, req Que
 	for _, selected := range req.Queue {
 		old, position, err := retainedTransferPullBody(ctx, tx, scope.ProjectID, selected.Number)
 		if errors.Is(err, sql.ErrNoRows) {
-			old = []any{selected.Title, selected.State, selected.HeadSHA, selected.BaseRef, selected.BaseSHA, selected.CIState, selected.Mergeability, int64(0), int64(0), int64(0), "[]", "[]", "{}"}
+			old = []any{selected.Title, selected.State, selected.HeadSHA, selected.BaseRef, selected.BaseSHA, selected.CIState, selected.Mergeability, int64(0), int64(0), int64(0), "[]", "[]", "{}", int64(1)}
 			position = nextPosition
 			nextPosition++
 		} else if err != nil {
@@ -253,6 +253,7 @@ func publishQueueEdit(ctx context.Context, tx *sql.Tx, scope core.Scope, req Que
 			return Receipt{}, metadataErr
 		}
 		old[12] = metadataJSON
+		old[13] = int64(1) // Explicit queue enrollment selects a retained review-only PR.
 		metadata := []any{selected.Title, selected.State, selected.HeadSHA, selected.BaseRef, selected.BaseSHA, selected.CIState, selected.Mergeability}
 		copy(old[:7], metadata)
 		pulls[selected.Number] = selectedPull{old, position}
@@ -282,6 +283,9 @@ func publishQueueEdit(ctx context.Context, tx *sql.Tx, scope core.Scope, req Que
 			if err != nil {
 				return Receipt{}, err
 			}
+			if pull.body[13] != int64(1) { // A retained report-only pull is not enrolled.
+				return Receipt{}, validationError("Order must select currently visible pull requests.")
+			}
 			pulls[number] = pull
 			pullNumbers = append(pullNumbers, number)
 		}
@@ -305,7 +309,10 @@ func publishQueueEdit(ctx context.Context, tx *sql.Tx, scope core.Scope, req Que
 	}
 	for _, selected := range req.Retired {
 		var exists, alreadyRetired bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_current_pulls WHERE project_id=? AND number=?)`, scope.ProjectID, selected.Number).Scan(&exists); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_current_pulls c
+ JOIN review_pull_memberships m ON (m.project_id,m.number,m.start_revision)=(c.project_id,c.number,c.start_revision)
+ JOIN review_pull_versions v ON (v.project_id,v.number,v.version_revision)=(m.project_id,m.number,m.version_revision)
+ WHERE c.project_id=? AND c.number=? AND v.delivery_selected=1)`, scope.ProjectID, selected.Number).Scan(&exists); err != nil {
 			return Receipt{}, err
 		}
 		if !exists {

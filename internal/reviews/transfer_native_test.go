@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
+
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"testing"
 )
 
@@ -60,7 +63,7 @@ func TestTransferNativeRetainedExactBodiesSurviveOmission(t *testing.T) {
 	attempt.TriggerID, attempt.ProviderReviewID = "trigger", "provider-review"
 	first := historyWriterSnapshot(t, tx, f.project, 1)
 	w := newHistorySnapshotWrite(f.project, 1)
-	if err := w.pull(t.Context(), tx, 7, 0, []any{"Owning PR", "open", "head", "main", "base", "unknown", "unknown", false, 0, 0, "[]", "[]", "{}"}); err != nil {
+	if err := w.pull(t.Context(), tx, 7, 0, []any{"Owning PR", "open", "head", "main", "base", "unknown", "unknown", false, 0, 0, "[]", "[]", "{}", int64(1)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.run(t.Context(), tx, nativeSource, 7, 0, run); err != nil {
@@ -136,6 +139,8 @@ func TestTransferNativeRetainedExactBodiesSurviveOmission(t *testing.T) {
 			changed := transferNativeCloneRun(t, run)
 			if field.Name == "Route" {
 				changed.Findings[0].Route.ProofNote += " imported"
+			} else if field.Name == "OperationalProof" {
+				changed.Findings[0].OperationalProof = &OperationalProof{}
 			} else {
 				transferNativeChangeScalar(t, reflect.ValueOf(&changed.Findings[0]).Elem().Field(i))
 			}
@@ -284,5 +289,62 @@ func TestTransferNativeMalformedAuthorityFailsClosed(t *testing.T) {
 				t.Fatal(fmt.Sprintf("malformed %s admitted", fixture.object))
 			}
 		})
+	}
+}
+
+func TestTransferMatchesRepresentableMetadataAndPreservesTopology(t *testing.T) {
+	f := newAPIFixture(t)
+	p := nativePull(1)
+	p.Diff = &PullDiff{Files: 6, Additions: 14, Deletions: 2}
+	historyObservationPost(t, f, reviewRequest(0, []PullInput{p}), "transfer-visible-metadata")
+	branches := PullBranches{HeadRepositoryID: 701, HeadRef: "feature", DeliveryRef: "develop"}
+	receipt := publishPullMetadataFixtureBranches(t, f, p, branches)
+	plan, err := planTransferPull(t.Context(), f.store.DB(), f.project, receipt.ID, p, 1)
+	if err != nil {
+		t.Fatal("matching transferable display metadata rejected", err)
+	}
+	got, err := ReadPullMetadata(plan.body[12].(string), p.State)
+	if err != nil || got.Branches == nil || *got.Branches != branches {
+		t.Fatal("transfer discarded internal topology", got, err)
+	}
+	p.Diff = &PullDiff{Files: 7, Additions: 14, Deletions: 2}
+	_, err = planTransferPull(t.Context(), f.store.DB(), f.project, receipt.ID, p, 1)
+	nativeErrorCode(t, err, "observation_conflict")
+}
+
+func TestTransferPreviewAndApplyRequireProjectManagement(t *testing.T) {
+	f := newAPIFixture(t)
+	req := transferAdmissionBatch(1)
+	// A credential with project write, but not management, must fail both gates.
+	result, err := f.store.DB().Exec(`UPDATE grants SET can_write=1 WHERE project_id=? AND credential_id='review-read-credential'`, f.project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		t.Fatalf("write grant setup matched %d rows, want one: %v", changed, err)
+	}
+	preview := transferPreviewFor(t, f, req)
+	apply := TransferApplyRequest{PreviewSHA256: preview.PreviewSHA256, Batch: req}
+	digest := historyMigrationDatabaseDigest(t, f)
+	requireImportResponse(t, importHTTP(f, importBase(f)+"/transfer/preview", f.readToken, "", "", importJSON(t, req)), 403, "forbidden")
+	requireImportResponse(t, importHTTP(f, importBase(f)+"/transfer/apply", f.readToken, "", "transfer-write-is-not-manage", importJSON(t, apply)), 403, "forbidden")
+	if digest != historyMigrationDatabaseDigest(t, f) {
+		t.Fatal("refused transfer changed retained records")
+	}
+}
+
+func TestReviewDiscoveryKeepsManagementRoutesPrivate(t *testing.T) {
+	f := newAPIFixture(t)
+	mux := apiroutes.New()
+	Register(mux, f.store)
+	routes := mux.Index().Routes
+	const base = "/api/v1/projects/{project_id}/reviews"
+	if !slices.Contains(routes, apiroutes.Route{Method: "GET", Path: base + "/queue"}) {
+		t.Fatal("ordinary queue read disappeared from discovery")
+	}
+	for _, suffix := range []string{"/transfer/preview", "/transfer/apply", "/queue/edits"} {
+		if slices.Contains(routes, apiroutes.Route{Method: "POST", Path: base + suffix}) {
+			t.Fatalf("management route is advertised: %s", suffix)
+		}
 	}
 }

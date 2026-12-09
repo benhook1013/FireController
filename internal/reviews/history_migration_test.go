@@ -37,6 +37,41 @@ func historyMigrationRead(t *testing.T, f *apiFixture, route string) historyMigr
 	body := regexp.MustCompile(`,"run_counts":\{[^}]*\}`).ReplaceAllString(out.Body.String(), "")
 	return historyMigrationWire{out.Code, out.Header().Clone(), body}
 }
+
+// Read run detail only on the complete schema, as production does at startup.
+func historyMigrationCurrentRun(t *testing.T, f *apiFixture, snapshot, id string, pull int64, withFinding bool) (string, historyMigrationWire) {
+	t.Helper()
+	route := "/runs/" + id + "?snapshot=" + snapshot
+	wire := historyMigrationRead(t, f, route)
+	if pull == 0 {
+		if wire.Status != http.StatusNotFound || !strings.Contains(wire.Body, "The review run is unavailable in this snapshot.") {
+			t.Fatalf("omitted run %s: %+v", route, wire)
+		}
+		return route, wire
+	}
+	var detail RunDetailResponse
+	if wire.Status != http.StatusOK {
+		t.Fatalf("retained run %s: %+v", route, wire)
+	}
+	if err := json.Unmarshal([]byte(wire.Body), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.ProjectID != f.project || detail.SnapshotID != snapshot || detail.Run.ID != id ||
+		detail.PullNumber != pull || detail.Run.PullNumber != pull {
+		t.Fatalf("retained run identity or owner changed at %s: %+v", route, detail)
+	}
+	if withFinding {
+		if len(detail.Findings) != 1 || detail.Findings[0].SourceFindingID != "retained-finding" ||
+			detail.Findings[0].Detail != "Immutable body <literal>" || detail.Findings[0].Route == nil ||
+			detail.Findings[0].Route.TargetPullNumber != 8 {
+			t.Fatalf("retained finding changed at %s: %+v", route, detail.Findings)
+		}
+	} else if len(detail.Findings) != 0 {
+		t.Fatalf("unexpected retained findings at %s: %+v", route, detail.Findings)
+	}
+	return route, wire
+}
+
 func historyMigrationExec(t *testing.T, tx *sql.Tx, statement string, args ...any) {
 	t.Helper()
 	if _, err := tx.ExecContext(t.Context(), statement, args...); err != nil {
@@ -238,9 +273,6 @@ func TestHistoryMigrationPreservesRetainedHTTPBytesAndReferences(t *testing.T) {
 		for _, number := range []int{7, 8} {
 			routes = append(routes, fmt.Sprintf("/pulls/%d?snapshot=%s", number, snapshot), fmt.Sprintf("/pulls/%d/runs?snapshot=%s&limit=1", number, snapshot), fmt.Sprintf("/pulls/%d/attempts?snapshot=%s&limit=1", number, snapshot))
 		}
-		for _, id := range []string{idA, idB} {
-			routes = append(routes, "/runs/"+id+"?snapshot="+snapshot)
-		}
 	}
 	expected := map[string]historyMigrationWire{}
 	for _, route := range routes {
@@ -308,6 +340,22 @@ func TestHistoryMigrationPreservesRetainedHTTPBytesAndReferences(t *testing.T) {
 		t.Fatal("schema retry changed data/DDL")
 	}
 	historyMigrationNoTemporaryObjects(t, f)
+	if err := EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	for i, snapshot := range snapshots {
+		pullA, pullB := int64(7), int64(8)
+		if i == 0 {
+			pullB = 7
+		}
+		if i == 1 {
+			pullA = 0
+		}
+		route, wire := historyMigrationCurrentRun(t, f, snapshot, idA, pullA, pullA != 0)
+		expected[route] = wire
+		route, wire = historyMigrationCurrentRun(t, f, snapshot, idB, pullB, false)
+		expected[route] = wire
+	}
 	// Reopen actual retained storage and reapply the complete selected list. No
 	// old mutation handler is called against the migrated read-only views.
 	var sequence int
@@ -327,7 +375,9 @@ func TestHistoryMigrationPreservesRetainedHTTPBytesAndReferences(t *testing.T) {
 	mux := http.NewServeMux()
 	Register(mux, reopened)
 	f.mux = mux
-	historyMigrationApply(t, f)
+	if err := EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
 	for route, want := range expected {
 		if got := historyMigrationRead(t, f, route); !reflect.DeepEqual(got, want) {
 			t.Fatal("restart changed retained wire bytes", route)
@@ -417,7 +467,7 @@ func TestHistoryMigrationStartupRejectsExistingHistoryReferenceCorruption(t *tes
 			f, _, _, _ := historyMigrationLegacyFixture(t)
 			groups := append(reviewSchemaMigrations(), historyMigrationSQL())
 			if version == 5 {
-				groups = append(groups, CurrentSummarySchemaSQL())
+				groups = append(groups, CurrentSummarySchemaSQLV8())
 			}
 			if err := historyMigrationEnsure(t, f, groups); err != nil {
 				t.Fatal(err)
@@ -610,4 +660,116 @@ func TestHistoryMigrationPostBackfillLogicalCheckRollsBack(t *testing.T) {
 		t.Fatal("logical check failure changed v3 schema/data/metadata")
 	}
 	historyMigrationApply(t, f)
+}
+
+func TestFindingTextMigrationGroupsExactVariantsWithoutPerVersionScans(t *testing.T) {
+	groups := reviewMigrationsThroughV15()
+	f := newAPIFixtureWithSchema(t, func(ctx context.Context, store *core.Store) error {
+		return store.EnsureSchema(ctx, "reviews", groups[:13]...)
+	})
+
+	type textVariant struct{ title, detail, severity string }
+	variants := []textVariant{{"Title", "Body", "major"}, {"title", "Body", "major"}, {"Title", "body", "major"}, {"Title", "Body", "minor"}}
+	first := make(map[textVariant]int)
+	var wantRevisions []int
+	tx := historyWriterTx(t, f)
+	for rev := 1; rev <= 48; rev++ {
+		historyMigrationSnapshot(t, tx, f.project, fmt.Sprintf("finding-text-%d", rev), rev)
+		historyMigrationExec(t, tx, `INSERT INTO review_run_versions VALUES(?,'run-one',?,1,'producer','same-external','cli','','','','completed',1,1,'','',1,1,0,1,0,'[]')`, f.project, rev)
+		variant := variants[(rev*3)%len(variants)]
+		if first[variant] == 0 {
+			first[variant] = rev
+		}
+		wantRevisions = append(wantRevisions, first[variant])
+		historyMigrationExec(t, tx, `INSERT INTO review_finding_versions(project_id,run_id,run_version_revision,pull_number,position,source_finding_id,title,detail,severity,disposition,decision_reason,actor,decided_at,fix_sha,proof_note,resolved_at,route_json,operational_proof_json)
+VALUES(?,'run-one',?,1,0,'finding-one',?,?,?,'accepted','','','','','','','null','null')`, f.project, rev, variant.title, variant.detail, variant.severity)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	tx = historyWriterTx(t, f)
+	defer tx.Rollback()
+	for _, statement := range findingTextMigrationSQL() {
+		if strings.HasPrefix(statement, "INSERT INTO review_finding_versions(") {
+			plan, err := tx.QueryContext(t.Context(), "EXPLAIN QUERY PLAN "+statement)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for plan.Next() {
+				var id, parent, unused int
+				var detail string
+				if err := plan.Scan(&id, &parent, &unused, &detail); err != nil {
+					plan.Close()
+					t.Fatal(err)
+				}
+				if strings.Contains(detail, "CORRELATED") {
+					plan.Close()
+					t.Fatal("text migration scans variants for each retained revision:", detail)
+				}
+			}
+			if err := plan.Err(); err != nil {
+				plan.Close()
+				t.Fatal(err)
+			}
+			if err := plan.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		historyMigrationExec(t, tx, statement)
+	}
+	var variantsRetained int
+	if err := tx.QueryRowContext(t.Context(), "SELECT count(*) FROM review_finding_texts").Scan(&variantsRetained); err != nil || variantsRetained != len(variants) {
+		t.Fatal("exact text variant identity changed", variantsRetained, err)
+	}
+	rows, err := tx.QueryContext(t.Context(), `SELECT f.run_version_revision,f.text_revision,t.title,t.detail,t.severity
+FROM review_finding_versions f JOIN review_finding_texts t USING(project_id,run_id,source_finding_id,text_revision)
+ORDER BY f.run_version_revision`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var rev, firstRev int
+		var variant textVariant
+		if err := rows.Scan(&rev, &firstRev, &variant.title, &variant.detail, &variant.severity); err != nil {
+			t.Fatal(err)
+		}
+		if rev != seen+1 || rev > len(wantRevisions) || firstRev != wantRevisions[rev-1] || variant != variants[(rev*3)%len(variants)] {
+			t.Fatalf("historical revision %d has wrong text or initial revision: %d %+v", rev, firstRev, variant)
+		}
+		seen++
+	}
+	if err := rows.Err(); err != nil || seen != len(wantRevisions) {
+		t.Fatal("migration lost finding versions", seen, err)
+	}
+}
+
+func TestFindingSchemaRecognizesVersionTwelveBeforeChangingObjects(t *testing.T) {
+	for _, variant := range []string{"canonical", "changed view", "changed table"} {
+		t.Run(variant, func(t *testing.T) {
+			f := newAPIFixtureWithSchema(t, func(ctx context.Context, store *core.Store) error {
+				return store.EnsureSchema(ctx, "reviews", reviewMigrationsThroughV15()[:12]...)
+			})
+			switch variant {
+			case "changed view":
+				historyPhysicalExec(t, f, "DROP VIEW review_findings")
+				historyPhysicalExec(t, f, strings.TrimSuffix(HistoryReadViewSQLV12()["review_findings"], ";")+" WHERE 0")
+			case "changed table":
+				historyPhysicalExec(t, f, "ALTER TABLE review_finding_versions ADD COLUMN unrelated_extra TEXT NOT NULL DEFAULT ''")
+			}
+			before := historyMigrationDatabaseDigest(t, f)
+			err := EnsureSchema(t.Context(), f.store)
+			if variant == "canonical" {
+				if err != nil {
+					t.Fatal("genuine v12 did not converge:", err)
+				}
+				return
+			}
+			domain, ok := err.(*core.Error)
+			if !ok || domain.Code != "schema_incompatible" || before != historyMigrationDatabaseDigest(t, f) {
+				t.Fatal("unexpected predecessor was not refused without mutation:", err)
+			}
+		})
+	}
 }
