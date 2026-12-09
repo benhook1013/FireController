@@ -92,6 +92,50 @@ describe('project metadata recovery owner', () => {
     expect(streamSignal?.aborted).toBe(true);
   });
 
+  it('refreshes the active worker first page at the fresh revision on same-order reconnect', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const key = ['fc', 'worker_scope', 'instance_one', project.id, 'worker_one'];
+    const order = ['worker_one', 'worker_two'];
+    const old = { ...initial, presentation: { ...initial.presentation, worker_order: order } };
+    const next = { ...fresh, presentation: { ...fresh.presentation, worker_order: order } };
+    const pageKey = [...key, 'workers', workerOrderKey(old.presentation), ''];
+    const oldPage: Page<Worker> = { items: [{ id: 'worker_one', project_id: project.id, name: 'Old name' }], has_more: false };
+    const newPage: Page<Worker> = { items: [{ id: 'worker_one', project_id: project.id, name: 'New name' }], has_more: false };
+    const presentation = vi.fn<Api['presentation']>().mockResolvedValue(next);
+    const workers = vi.fn<Api['workers']>().mockResolvedValue(newPage);
+    const api = { presentation, workers };
+    const oldRead = vi.fn(({ signal }: { signal: AbortSignal }) => verifiedWorkerFirstPage(api, 1, old.presentation, signal));
+    client.setQueryData(pageKey, oldPage);
+    const unsubscribe = new QueryObserver(client, { queryKey: pageKey, queryFn: oldRead }).subscribe(() => {});
+    const appearance = vi.fn(), status = vi.fn(), failure = vi.fn();
+    const source = {
+      ...api,
+      watchProjectMetadata: async (snapshot: PresentationSnapshot, callbacks: EventWatchCallbacks<PresentationSnapshot, ProjectMetadataPage>) => {
+        expect(snapshot.event_cursor).toBe(next.event_cursor);
+        await callbacks.snapshot(snapshot);
+        expect(client.getQueryData(pageKey)).toEqual(newPage);
+        callbacks.status('live');
+      },
+    };
+    const attempt = startMetadataAttempt(source, old, {
+      lifetime: new AbortController().signal, current: () => true, retry: true, appearance, status, failure,
+      refresh: (events, signal, current) => refreshProjectMetadata(client, key, events, signal, {
+        orderKey: workerOrderKey(current),
+        firstPage: querySignal => verifiedWorkerFirstPage(api, 1, current, querySignal),
+      }),
+    });
+    try {
+      await attempt.done;
+      expect(oldRead).not.toHaveBeenCalled();
+      expect(presentation).toHaveBeenCalledOnce();
+      expect(workers.mock.calls.map(([options]) => options)).toEqual([{ limit: 1, presentationRevision: next.presentation.revision }]);
+      expect(client.getQueryData(pageKey)).toEqual(newPage);
+      expect(appearance).toHaveBeenCalledWith(next.presentation);
+      expect(status).toHaveBeenLastCalledWith('live');
+      expect(failure).not.toHaveBeenCalled();
+    } finally { attempt.cancel(); unsubscribe(); client.clear(); }
+  });
+
   it('recovers a reordered worker list without reading its old continuation', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     const key = ['fc', 'worker_scope', 'instance_one', project.id, 'worker_one'];

@@ -132,10 +132,22 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
   // Prefixes within a page can overlap (for example a map rename and job
   // reference change); visit each active query only once for the batch.
   const selected = [...prefixes.values()].filter(prefix => ![...prefixes.values()].some(other => other.length < prefix.length && other.every((part, index) => part === prefix[index])));
+  const firstWorkerKey = workers && [...workerPrefix, workers.orderKey, ''];
+  let refreshFirstWorkerPage = false;
   for (const prefix of selected) {
     if (signal.aborted) return;
     try {
-      await refreshEventQueries(client, prefix, signal);
+      const workerFirst = firstWorkerKey && prefix[key.length] === 'workers' ? firstWorkerKey : undefined;
+      if (workerFirst) {
+        // The mounted observer may still capture the visible old revision
+        // until this refresh completes. Use the fetched snapshot instead.
+        const exact = { queryKey: workerFirst, exact: true };
+        refreshFirstWorkerPage = client.getQueryCache().findAll({ ...exact, type: 'active' }).length > 0;
+        await client.cancelQueries(exact);
+        if (signal.aborted) return;
+        await client.invalidateQueries({ ...exact, refetchType: 'none' });
+      }
+      await refreshEventQueries(client, prefix, signal, workerFirst !== undefined);
     } catch (error) {
       if (!workers || prefix[key.length] !== 'workers' || !isWorkerContinuationError(error)) throw error;
       const failed = client.getQueryCache().findAll({ queryKey: prefix, type: 'active' })
@@ -152,10 +164,11 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
       throw new WorkerOrderRefreshMismatch(error);
     }
   }
-  const firstWorkerKey = workers && [...workerPrefix, workers.orderKey, ''];
   const retryFirst = firstWorkerKey && items.some(({ event_type }) => event_type === 'project.presentation_changed') &&
     isWorkerPresentationConflict(client.getQueryState(firstWorkerKey)?.error);
-  if ((replaceWorkers || retryFirst) && workers && firstWorkerKey && !signal.aborted) {
+  if ((replaceWorkers || retryFirst || refreshFirstWorkerPage) && workers && firstWorkerKey && !signal.aborted) {
+    await client.cancelQueries({ queryKey: firstWorkerKey, exact: true });
+    if (signal.aborted) return;
     try {
       await client.fetchQuery({
         queryKey: firstWorkerKey,
