@@ -50,6 +50,14 @@ func TestRouteRetargetMovesOnlyReceiverRetainsSourceAndResolvesAtCurrentRevision
 	id := retargetRoute(t, f, []int64{2898, 3105}, []string{"target-pr:3105"})
 	source := retainedRetargetSource(t, f, id)
 	original := retargetDetail(t, f, id)
+	if target := m.OriginalRouteTarget(original.Original); target != 3105 {
+		t.Fatalf("assigned original receiver = %d, want 3105", target)
+	}
+	for _, number := range []int64{2898, 3105} {
+		if held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", number); err != nil || !held {
+			t.Fatalf("original source or selected receiver %d was not held: held=%v err=%v", number, held, err)
+		}
+	}
 	path := base + "/" + id + "/retarget"
 	first := f.call("POST", path, f.token, "worker_one", "move-route", retargetInput(1, 3341))
 	receipt := decode[m.RetargetReceipt](t, first, 200)
@@ -63,7 +71,11 @@ func TestRouteRetargetMovesOnlyReceiverRetainsSourceAndResolvesAtCurrentRevision
 	for number, want := range map[int64]int64{2898: 1, 3105: 0, 3341: 1} {
 		facts, err := h.ReadFacts(t.Context(), f.store.DB(), "project_one", number)
 		if err != nil || facts.Open != want {
-			t.Fatal("current admission scope did not follow receiver", number, facts, err)
+			t.Fatal("current readiness scope did not follow receiver", number, facts, err)
+		}
+		held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", number)
+		if err != nil || held != (want > 0) {
+			t.Fatalf("review admission for %d: held=%v err=%v, want held=%v", number, held, err, want > 0)
 		}
 	}
 	if len(f.page("?pull_number=3105").Items) != 0 || !reflect.DeepEqual(f.page("?pull_number=3341").Items[0].AffectedPullNumbers, []int64{2898, 3341}) {
@@ -79,6 +91,12 @@ func TestRouteRetargetMovesOnlyReceiverRetainsSourceAndResolvesAtCurrentRevision
 	backlog := decode[m.RetargetReceipt](t, f.call("POST", path, f.token, "worker_one", "backlog-route", retargetInput(2, 0)), 200)
 	if backlog.Revision != 3 || backlog.TargetPullNumber != 0 || !reflect.DeepEqual(backlog.AffectedPullNumbers, []int64{2898}) {
 		t.Fatal("unassigned route lost source scope", backlog)
+	}
+	if held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", 2898); err != nil || held {
+		t.Fatal("explicit backlog route still blocks source reviews", held, err)
+	}
+	if facts, err := h.ReadFacts(t.Context(), f.store.DB(), "project_one", 2898); err != nil || facts.Open != 1 {
+		t.Fatal("backlog work disappeared from readiness", facts, err)
 	}
 	decode[m.RetargetReceipt](t, f.call("POST", path, f.token, "worker_one", "new-route", retargetInput(3, 3399)), 200)
 	four := int64(4)
@@ -427,6 +445,118 @@ func TestOriginalSchemaMigrationRefusesOwnedFKCorruptionAtomically(t *testing.T)
 				if after := originalSchemaRows(t, f); !reflect.DeepEqual(before, after) {
 					t.Fatal("refused migration changed predecessor rows, schema or version")
 				}
+			}
+		})
+	}
+}
+
+func TestOnlyExplicitUnassignedCarriedRouteReleasesReviewAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		refs []string
+		held bool
+	}{
+		{"explicit", []string{"target-pr:unassigned"}, false},
+		{"positive", []string{"target-pr:4"}, true},
+		{"missing", []string{}, true},
+		{"malformed", []string{"target-pr:00"}, true},
+		{"conflicting", []string{"target-pr:unassigned", "target-pr:4"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := fresh(t)
+			id := retargetRoute(t, f, []int64{2898}, tc.refs)
+			held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", 2898)
+			if err != nil || held != tc.held {
+				t.Fatal(held, err)
+			}
+			facts, err := h.ReadFacts(t.Context(), f.store.DB(), "project_one", 2898)
+			wantUnassigned := int64(0)
+			if tc.name == "explicit" {
+				wantUnassigned = 1
+			}
+			if err != nil || facts.Open != 1 || facts.Unassigned != wantUnassigned {
+				t.Fatal("unresolved provenance or blocker classification lost", facts, err)
+			}
+
+			if tc.name != "explicit" {
+				return
+			}
+			receipt := decode[m.RetargetReceipt](t, f.call("POST", base+"/"+id+"/retarget", f.token, "worker_one", "assign-carried-route", retargetInput(1, 3105)), http.StatusOK)
+			if receipt.Revision != 2 || receipt.TargetPullNumber != 3105 || receipt.Outcome != "retargeted" {
+				t.Fatal("expected the original backlog route to acquire a receiver", receipt)
+			}
+			for _, number := range []int64{2898, 3105} {
+				held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", number)
+				if err != nil || !held {
+					t.Fatalf("assigned route did not hold PR %d: held=%v err=%v", number, held, err)
+				}
+				facts, err := h.ReadFacts(t.Context(), f.store.DB(), "project_one", number)
+				if err != nil || facts.Open != 1 || facts.Unassigned != 0 {
+					t.Fatalf("assigned route readiness for PR %d: %+v, %v", number, facts, err)
+				}
+			}
+		})
+	}
+}
+
+func TestContiguousRetargetHistoryRetainsOpenUnassignedFacts(t *testing.T) {
+	f := fresh(t)
+	id := retargetRoute(t, f, []int64{2898, 3105}, []string{"target-pr:3105"})
+	path := base + "/" + id + "/retarget"
+	for i, target := range []int64{3341, 3399, 0} {
+		revision := int64(i) + 1
+		receipt := decode[m.RetargetReceipt](t, f.call("POST", path, f.token, "worker_one", fmt.Sprintf("retarget-%d", revision), retargetInput(revision, target)), http.StatusOK)
+		if receipt.Revision != revision+1 || receipt.TargetPullNumber != target {
+			t.Fatalf("unexpected retarget receipt at revision %d: %+v", revision+1, receipt)
+		}
+		held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", 2898)
+		if err != nil || held != (target != 0) {
+			t.Fatalf("retarget revision %d: held=%v err=%v", revision+1, held, err)
+		}
+	}
+	facts, err := h.ReadFacts(t.Context(), f.store.DB(), "project_one", 2898)
+	if err != nil || facts.Open != 1 || facts.Unassigned != 1 {
+		t.Fatalf("explicit unassignment lost its open provenance: %+v, %v", facts, err)
+	}
+}
+
+func TestUnassignedCarriedRouteDoesNotReleaseSeparateAssignedRoute(t *testing.T) {
+	for index, name := range []string{"unassigned-first", "assigned-first"} {
+		t.Run(name, func(t *testing.T) {
+			f := fresh(t)
+			b := batch()
+			b.Obligations = []m.Obligation{
+				{
+					SourceKey: "route-a", Kind: "route", OriginalStatus: "open",
+					AffectedPullNumbers: []int64{2898, 3105}, Evidence: []string{"target-pr:3105"},
+					Summary: "First independent route",
+				},
+				{
+					SourceKey: "route-b", Kind: "route", OriginalStatus: "open",
+					AffectedPullNumbers: []int64{2898, 3105}, Evidence: []string{"target-pr:3105"},
+					Summary: "Second independent route",
+				},
+			}
+			f.apply(b, "mixed-route-holds")
+			// ID allocation is random; select which route to unassign using the
+			// same ID ordering as ReadFacts and HasOpen, not insertion order.
+			var ids [2]string
+			for i := range ids {
+				err := f.store.DB().QueryRowContext(t.Context(), `SELECT obligation_id FROM review_adoption_targets WHERE project_id=? AND pull_number=? ORDER BY obligation_id LIMIT 1 OFFSET ?`, "project_one", 2898, i).Scan(&ids[i])
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := base + "/" + ids[index] + "/retarget"
+			decode[m.RetargetReceipt](t, f.call("POST", path, f.token, "worker_one", "unassign-route", retargetInput(1, 0)), http.StatusOK)
+
+			facts, err := h.ReadFacts(t.Context(), f.store.DB(), "project_one", 2898)
+			if err != nil || facts.Open != 2 || facts.Unassigned != 1 {
+				t.Fatalf("mixed route accounting = %+v, err=%v; want two open and one unassigned", facts, err)
+			}
+			held, err := h.HasOpen(t.Context(), f.store.DB(), "project_one", 2898)
+			if err != nil || !held {
+				t.Fatalf("independent assigned route did not retain review hold: held=%v err=%v", held, err)
 			}
 		})
 	}

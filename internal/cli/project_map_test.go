@@ -86,6 +86,18 @@ func TestProjectMapCommandsActualAPIHistoryReferencesAndReplay(t *testing.T) {
 	if json.Unmarshal([]byte(invoke("map", "list", "--kind", "return_point", "--archived", "false")), &page) != nil || len(page.Items) != 1 || page.Items[0].Kind != "return_point" {
 		t.Fatal(page)
 	}
+	sectionFile := mapCLIFile(t, map[string]any{"kind": "section", "title": "Milestones", "position": 7})
+	var section client.ProjectMapReceipt
+	if json.Unmarshal([]byte(invoke("map", "create", "--file", sectionFile, "--key", "map-section")), &section) != nil || section.ID == "" {
+		t.Fatal(section)
+	}
+	if json.Unmarshal([]byte(invoke("map", "list", "--kind", "section")), &page) != nil || len(page.Items) != 1 || page.Items[0].Kind != "section" || page.Items[0].ID != section.ID {
+		t.Fatal(page)
+	}
+	var storedSection client.ProjectMapEntry
+	if json.Unmarshal([]byte(invoke("map", "read", section.ID)), &storedSection) != nil || storedSection.Position != 7 {
+		t.Fatal("section lost position on create", storedSection)
+	}
 	job := mutationSuccess(t, path, "chosen", "jobs", "create", "--title", "Task", "--brief", "BRIEF_UNCHANGED", "--key", "map-job")["id"].(string)
 	var association client.JobWorkstream
 	if json.Unmarshal([]byte(invoke("jobs", "workstream", job)), &association) != nil || association.Revision != 0 || association.WorkstreamID != "" {

@@ -21,6 +21,7 @@ import (
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/presentation"
 	"github.com/benhook1013/FireController/internal/presentationmodel"
+	"github.com/benhook1013/FireController/internal/projectmap"
 	"github.com/benhook1013/FireController/internal/publicsite"
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewruntime"
@@ -932,9 +933,12 @@ func TestWorkerRetirementBackupRefusesObsoleteUniqueV6NameIndex(t *testing.T) {
 	backupCode(t, err, "backup_invalid")
 }
 
-func TestInventoryCurrentInboxAndResealedSchema(t *testing.T) {
+func TestInventoryCurrentInboxMapAndResealedSchema(t *testing.T) {
 	f := newRestoreFixture(t)
 	ctx := t.Context()
+	if err := projectmap.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
 
 	// An ordinary lookup index does not constrain the prepared writer.
 	if _, err := f.store.DB().ExecContext(ctx, `CREATE INDEX fixture_creation_lookup
@@ -946,12 +950,14 @@ func TestInventoryCurrentInboxAndResealedSchema(t *testing.T) {
 	}
 	bundle := restoreBundle(t, f)
 	if _, err := Inspect(ctx, bundle.Path); err != nil {
-		t.Fatal("canonical current Inbox bundle rejected", err)
+		t.Fatal("canonical current Inbox/Map bundle rejected", err)
 	}
 	for _, mutation := range []struct{ name, ddl string }{
 		{"outbox-trigger", `DROP TRIGGER inbox_outbox_receipt_update`},
 		{"inbox-recipient-index", `DROP INDEX inbox_recipient_worker_page`},
 		{"inbox-filter-index", `DROP INDEX inbox_recipient_worker_pending_page`},
+		{"map-membership-shape", `ALTER TABLE project_map_import_membership ADD COLUMN unrelated TEXT`},
+		{"map-source-proof-shape", `ALTER TABLE project_map_import_source_proofs ADD COLUMN unrelated TEXT`},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
 			candidate := restoreBundle(t, f)
@@ -1530,97 +1536,348 @@ func TestInventoryStartupTableChecksAgreeForProjectAdministration(t *testing.T) 
 	}
 }
 
-// triggerInventoryReader cancels the validation at its trigger inventory query.
-type triggerInventoryReader struct {
-	sqlReader
-	cancel context.CancelFunc
-	called bool
-}
-
-func (db *triggerInventoryReader) QueryContext(ctx context.Context, sql string, args ...any) (*sql.Rows, error) {
-	if strings.Contains(sql, "FROM sqlite_schema WHERE type='trigger' LIMIT ") {
-		db.called = true
-		db.cancel()
-		return nil, ctx.Err()
-	}
-	return db.sqlReader.QueryContext(ctx, sql, args...)
-}
-
-func TestInventoryPreservesCancellationDuringTriggerValidation(t *testing.T) {
-	f := newRestoreFixture(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	db := &triggerInventoryReader{sqlReader: f.store.DB(), cancel: cancel}
-	_, err := validateSchema(ctx, db, false)
-	if !db.called {
-		t.Fatal("fixture never reached trigger inventory")
-	}
-	backupCode(t, err, "backup_unavailable")
-}
-
-func TestReceiptBackupRejectsUnexpectedUniqueness(t *testing.T) {
-	f := newRestoreFixture(t)
-	bundle := restoreBundle(t, f)
-	// An ordinary index may speed reads without constraining writes.
-	mutateBundleSQL(t, bundle.Path, "CREATE INDEX receipt_by_operation ON receipts(operation)")
-	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-		t.Fatal("ordinary receipt index was refused", err)
-	}
-	mutateBundleSQL(t, bundle.Path, "CREATE UNIQUE INDEX receipt_legacy_scope ON receipts(principal_id,project_id,operation,target,key)")
-	_, err := Inspect(t.Context(), bundle.Path)
-	backupCode(t, err, "backup_invalid")
-	destination := filepath.Join(t.TempDir(), "inactive")
-	_, err = Restore(t.Context(), bundle.Path, destination)
-	backupCode(t, err, "backup_invalid")
-	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
-		t.Fatal("unsupported receipt layout left a destination", err)
-	}
-}
-
-// A retained base-version snapshot must not be pronounced restorable if one of
-// its unrelated schema objects occupies a name required by a later migration.
-func TestInventoryBaseMigrationNamespace(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		version int
-		schema  string
-	}{
-		{"v5 temporary workers name", 5, "CREATE VIEW WORKERS_V6 AS SELECT id FROM workers"},
-		{"v5 surviving worker index name", 5, "CREATE INDEX WORKERS_PROJECT_NAME ON projects(name)"},
-		{"v4 temporary connector name as index", 4, "CREATE INDEX CONNECTOR_CREDENTIALS_V4 ON projects(name)"},
-		{"v3 connector table name as index", 3, "CREATE INDEX CONNECTOR_CREDENTIALS ON projects(name)"},
-		{"v3 connector table name as view", 3, "CREATE VIEW connector_credentials AS SELECT id FROM projects"},
+func TestProjectMapBackupApprovalRevisionIndexCompatibility(t *testing.T) {
+	t.Run("pre-index v9", func(t *testing.T) {
+		f, _, _ := mapRestoreFixture(t)
+		bundle := restoreBundle(t, f)
+		mutateBundleSQL(t, bundle.Path, `DROP INDEX project_map_approval_source_revision;
+			DROP INDEX project_map_import_item_source_revision;
+			DROP TABLE project_map_import_latest_occurrences; DROP INDEX IF EXISTS project_map_import_membership_source_revision; DROP TABLE project_map_import_initial_captures; DROP TABLE project_map_import_first_captures;
+			UPDATE metadata SET value='9' WHERE key='schema:project_map'`)
+		before := restoreTree(t, bundle.Path)
+		if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+			t.Fatal("inspection rewrote the predecessor snapshot")
+		}
+		dest := filepath.Join(t.TempDir(), "restored")
+		if _, err := Restore(t.Context(), bundle.Path, dest); err != nil {
+			t.Fatal(err)
+		}
+		db, err := openSnapshot(t.Context(), filepath.Join(dest, "firecontroller.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var version string
+		var hasSourceIndex, hasFirstCaptures bool
+		if err := db.QueryRowContext(t.Context(), `SELECT value,
+			EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_approval_source_revision'),
+			EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_import_first_captures')
+			FROM metadata WHERE key='schema:project_map'`).Scan(&version, &hasSourceIndex, &hasFirstCaptures); err != nil || version != "9" || hasSourceIndex || hasFirstCaptures {
+			t.Fatalf("restored predecessor schema=%q source index=%v first captures=%v: %v", version, hasSourceIndex, hasFirstCaptures, err)
+		}
+	})
+	for _, ddl := range []string{
+		`CREATE INDEX project_map_approval_source_revision ON project_map_import_approval_history(project_id,source_revision)`,
+		`CREATE INDEX project_map_approval_source_revision ON project_map_import_approvals(project_id,source_key,source_revision)`,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newRestoreFixture(t)
+		t.Run(ddl, func(t *testing.T) {
+			f, _, _ := mapRestoreFixture(t)
 			bundle := restoreBundle(t, f)
-			// Reconstruct the actual old worker layout without rebuilding
-			// unrelated retained components. Version 3 predates connectors.
-			old := `PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;
-				CREATE TABLE predecessor_workers(project_id TEXT NOT NULL REFERENCES projects(id),id TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(project_id,id),UNIQUE(project_id,name));
-				INSERT INTO predecessor_workers SELECT project_id,id,name FROM workers;
-				DROP TABLE workers; ALTER TABLE predecessor_workers RENAME TO workers; DELETE FROM metadata WHERE key='schema:worker_display_order';`
-			if tc.version <= 4 {
-				old += "DROP TABLE connector_credentials;"
-			}
-			if tc.version == 4 {
-				// Use the versioned connector definitions from the original
-				// writer, including its trigger bodies as stored by SQLite.
-				old += strings.Join(core.ConnectorCredentialV4SchemaSQL(), ";") + ";"
-			}
-			mutateBundleSQL(t, bundle.Path, old+fmt.Sprintf("PRAGMA user_version=%d", tc.version))
-			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-				t.Fatal("canonical predecessor refused", err)
-			}
-			if tc.version == 5 {
-				mutateBundleSQL(t, bundle.Path, core.WorkerSchemaV6SQL()[1])
-				if _, err := Inspect(t.Context(), bundle.Path); err != nil {
-					t.Fatal("canonical workers-owned index will be removed before recreation", err)
-				}
-				mutateBundleSQL(t, bundle.Path, "DROP INDEX workers_project_name")
-			}
-			mutateBundleSQL(t, bundle.Path, tc.schema)
+			mutateBundleSQL(t, bundle.Path, `DROP INDEX project_map_approval_source_revision; `+ddl)
 			_, err := Inspect(t.Context(), bundle.Path)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
+}
+
+func TestProjectMapBackupApprovalEntryRevisionIndexCompatibility(t *testing.T) {
+	ctx := t.Context()
+	ddl := projectmap.ImportApprovalEntryRevisionIndexSchemaSQL()
+	const drop = `DROP INDEX project_map_approval_entry_revision; `
+	checkCopy := func(t *testing.T, path, wantVersion string, wantIndex bool) {
+		t.Helper()
+		db, err := openSnapshot(t.Context(), filepath.Join(path, "firecontroller.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		var version string
+		var hasIndex bool
+		if err := db.QueryRowContext(t.Context(), `SELECT value,
+			EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_approval_entry_revision')
+			FROM metadata WHERE key='schema:project_map'`).Scan(&version, &hasIndex); err != nil || version != wantVersion || hasIndex != wantIndex {
+			t.Fatalf("copy schema=%q has entry-revision index=%v, want %q/%v: %v", version, hasIndex, wantVersion, wantIndex, err)
+		}
+	}
+
+	for _, scenario := range []struct {
+		name, edit, version string
+		wantIndex           bool
+	}{
+		{"current v12", "", "12", true},
+		{"pre-index v9", drop + "DROP INDEX project_map_import_item_source_revision; DROP TABLE project_map_import_latest_occurrences; DROP INDEX IF EXISTS project_map_import_membership_source_revision; DROP TABLE project_map_import_initial_captures; DROP TABLE project_map_import_first_captures; UPDATE metadata SET value='9' WHERE key='schema:project_map';", "9", false},
+		{"v9 equivalent formatting", drop + "DROP INDEX project_map_import_item_source_revision; DROP TABLE project_map_import_latest_occurrences; DROP INDEX IF EXISTS project_map_import_membership_source_revision; DROP TABLE project_map_import_initial_captures; DROP TABLE project_map_import_first_captures; UPDATE metadata SET value='9' WHERE key='schema:project_map';" + strings.Replace(ddl, " ON ", "  \t ON   ", 1), "9", true},
+		{"canonical v8", drop + `DROP INDEX project_map_latest_approval_source_revision;
+			DROP INDEX project_map_approval_source_revision;
+			DROP INDEX project_map_import_item_source_revision;
+			DROP TABLE project_map_import_latest_occurrences; DROP INDEX IF EXISTS project_map_import_membership_source_revision; DROP TABLE project_map_import_initial_captures; DROP TABLE project_map_import_first_captures;
+			DROP TABLE project_map_import_source_proofs;
+			UPDATE metadata SET value='8' WHERE key='schema:project_map'`, "8", false},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			f, _, _ := mapRestoreFixture(t)
+			bundle := restoreBundle(t, f)
+			if scenario.edit != "" {
+				mutateBundleSQL(t, bundle.Path, scenario.edit)
+			}
+			before := restoreTree(t, bundle.Path)
+			if _, err := Inspect(ctx, bundle.Path); err != nil {
+				t.Fatal("compatible approval layout refused", err)
+			}
+			dest := filepath.Join(t.TempDir(), "restored")
+			if _, err := Restore(ctx, bundle.Path, dest); err != nil {
+				t.Fatal("compatible approval layout did not restore", err)
+			}
+			checkCopy(t, dest, scenario.version, scenario.wantIndex)
+			if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+				t.Fatal("inspection or restore rewrote the bundle")
+			}
+			if scenario.version == "8" {
+				// An index on an unrelated table still reserves the name, even
+				// when its owner would not be inspected as Project Map storage.
+				for _, name := range []string{
+					"PROJECT_MAP_APPROVAL_ENTRY_REVISION",
+					"PROJECT_MAP_LATEST_APPROVAL_SOURCE_REVISION",
+					"PROJECT_MAP_APPROVAL_SOURCE_REVISION",
+				} {
+					mutateBundleSQL(t, bundle.Path, `CREATE INDEX `+name+` ON metadata(key)`)
+					_, err := Inspect(ctx, bundle.Path)
+					backupCode(t, err, "backup_invalid")
+					mutateBundleSQL(t, bundle.Path, `DROP INDEX `+name)
+				}
+			}
+		})
+	}
+
+	for _, mutation := range []struct{ name, ddl string }{
+		{"column order", strings.Replace(ddl, "entry_revision,source_revision", "source_revision,entry_revision", 1)},
+		{"wrong owner", `CREATE INDEX project_map_approval_entry_revision ON metadata(key)`},
+		{"partial predicate", ddl + ` WHERE entry_revision > 1`},
+		{"collation", strings.Replace(ddl, "item_key,", "item_key COLLATE NOCASE,", 1)},
+		{"noncanonical name", strings.Replace(ddl, "project_map_approval_entry_revision", "PROJECT_MAP_APPROVAL_ENTRY_REVISION", 1)},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			f, _, _ := mapRestoreFixture(t)
+			bundle := restoreBundle(t, f)
+			mutateBundleSQL(t, bundle.Path, drop+mutation.ddl)
+			_, err := Inspect(ctx, bundle.Path)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
+}
+
+func TestProjectMapBackupRetainsCanonicalLatestApprovalIndex(t *testing.T) {
+	ctx := t.Context()
+	f, _, _ := mapRestoreFixture(t)
+	noWrites := func(db *sql.DB) {
+		t.Helper()
+		var version int
+		var ddl string
+		err := db.QueryRowContext(ctx, `SELECT (SELECT CAST(value AS INTEGER) FROM metadata WHERE key='schema:project_map'),sql
+ FROM sqlite_schema WHERE name='project_map_latest_approval_source_revision' AND type='index' AND tbl_name='project_map_import_approvals'`).Scan(&version, &ddl)
+		if err != nil || version != 12 || !projectmap.SchemaDefinitionsMatch(ddl, projectmap.ImportLatestApprovalSourceRevisionIndexSchemaSQL()) {
+			t.Fatalf("canonical latest-approval index not retained at v12: %d, %v", version, err)
+		}
+	}
+	noWrites(f.store.DB())
+	bundle := restoreBundle(t, f)
+	before := restoreTree(t, bundle.Path)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "restored")
+	if _, err := Restore(ctx, bundle.Path, dest); err != nil {
+		t.Fatal(err)
+	}
+	db, err := openSnapshot(ctx, filepath.Join(dest, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	noWrites(db)
+	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+		t.Fatal("inspection or restore rewrote the v10 bundle")
+	}
+}
+
+func TestProjectMapBackupMatchesStartupDDLCompatibility(t *testing.T) {
+	ctx := t.Context()
+	f, _, _ := mapRestoreFixture(t)
+	proof := strings.Replace(projectmap.ImportSourceProofSchemaSQL(), "project_id TEXT", "project_id   \t TEXT", 1)
+	index := strings.Replace(projectmap.ImportApprovalRevisionIndexSchemaSQL(), " ON ", "  \t ON   ", 1)
+	rebuildProof := func(ddl string) string {
+		return `CREATE TEMP TABLE retained_map_proofs AS SELECT * FROM project_map_import_source_proofs;
+			DROP TABLE project_map_import_source_proofs; ` + ddl + `
+			INSERT INTO project_map_import_source_proofs SELECT * FROM retained_map_proofs;
+			DROP TABLE retained_map_proofs;`
+	}
+	t.Run("supported formatting", func(t *testing.T) {
+		if _, err := f.store.DB().ExecContext(ctx, rebuildProof(proof)+
+			` DROP INDEX project_map_approval_source_revision; `+index); err != nil {
+			t.Fatal(err)
+		}
+		if err := projectmap.EnsureSchema(ctx, f.store); err != nil {
+			t.Fatal("whitespace-only definitions refused at startup", err)
+		}
+		bundle := restoreBundle(t, f)
+		db, err := openSnapshot(ctx, filepath.Join(bundle.Path, "firecontroller.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var bundledProof string
+		err = db.QueryRowContext(ctx, "SELECT sql FROM sqlite_schema WHERE type='table' AND name='project_map_import_source_proofs'").Scan(&bundledProof)
+		closeErr := db.Close()
+		if err != nil || closeErr != nil || !strings.Contains(bundledProof, "project_id   \t TEXT") {
+			t.Fatalf("source-proof formatting was lost before backup inspection: query %v, close %v", err, closeErr)
+		}
+		before := restoreTree(t, bundle.Path)
+		if _, err := Inspect(ctx, bundle.Path); err != nil {
+			t.Fatal("backup refused definitions accepted at startup", err)
+		}
+		if _, err := Restore(ctx, bundle.Path, filepath.Join(t.TempDir(), "restored")); err != nil {
+			t.Fatal("compatible v9 backup did not restore", err)
+		}
+		if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+			t.Fatal("inspection or restore rewrote an immutable bundle")
+		}
+
+	})
+	t.Run("incompatible constraint", func(t *testing.T) {
+		bundle := restoreBundle(t, f)
+		changed := strings.Replace(proof, "CHECK(revision>=1)", "CHECK(revision>=0)", 1)
+		if _, err := f.store.DB().ExecContext(ctx, rebuildProof(changed)); err != nil {
+			t.Fatal(err)
+		}
+		if err := projectmap.EnsureSchema(ctx, f.store); err == nil {
+			t.Fatal("startup accepted a changed source proof constraint")
+		}
+		mutateBundleSQL(t, bundle.Path, rebuildProof(changed))
+		_, err := Inspect(ctx, bundle.Path)
+		backupCode(t, err, "backup_invalid")
+	})
+}
+
+func TestProjectMapBackupFirstCaptureSourceIndexCompatibility(t *testing.T) {
+	const name = "project_map_first_capture_source_revision"
+	const drop = "DROP INDEX " + name + "; "
+	canonical := projectmap.ImportFirstCaptureSourceRevisionIndexSchemaSQL()
+	for _, scenario := range []struct {
+		name, edit        string
+		version           string
+		invalid, hasIndex bool
+	}{
+		{"current v12", "", "12", false, true},
+		{"v12 without v10 derived index", drop, "12", false, false},
+		{"v10 without first-capture index or v11 table", drop + "DROP INDEX project_map_import_item_source_revision; DROP TABLE project_map_import_latest_occurrences; DROP INDEX IF EXISTS project_map_import_membership_source_revision; DROP TABLE project_map_import_initial_captures; UPDATE metadata SET value='10' WHERE key='schema:project_map';", "10", false, false},
+		{"formatting only", drop + strings.Replace(canonical, " ON ", "   \t ON ", 1), "12", false, true},
+		{"wrong owner", drop + "CREATE INDEX " + name + " ON metadata(key)", "12", true, true},
+		{"wrong order", drop + strings.Replace(canonical, "source_key,source_revision", "source_revision,source_key", 1), "12", true, true},
+		{"wrong name casing", drop + strings.Replace(canonical, name, strings.ToUpper(name), 1), "12", true, true},
+		{"name reserved before v10", "DROP INDEX project_map_import_item_source_revision; DROP TABLE project_map_import_latest_occurrences; DROP INDEX IF EXISTS project_map_import_membership_source_revision; DROP TABLE project_map_import_initial_captures; DROP TABLE project_map_import_first_captures; UPDATE metadata SET value='9' WHERE key='schema:project_map'; CREATE INDEX " + strings.ToUpper(name) + " ON metadata(key)", "12", true, true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := mapRestoreFixture(t)
+			bundle := restoreBundle(t, f)
+			if scenario.edit != "" {
+				mutateBundleSQL(t, bundle.Path, scenario.edit)
+			}
+			before := restoreTree(t, bundle.Path)
+			dest := filepath.Join(t.TempDir(), "restored")
+			_, inspectErr := Inspect(ctx, bundle.Path)
+			_, restoreErr := Restore(ctx, bundle.Path, dest)
+			if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+				t.Fatal("inspection or restore rewrote the bundle")
+			}
+			if scenario.invalid {
+				backupCode(t, inspectErr, "backup_invalid")
+				backupCode(t, restoreErr, "backup_invalid")
+				return
+			}
+			if inspectErr != nil || restoreErr != nil {
+				t.Fatalf("compatible v10 index layout refused: inspect=%v restore=%v", inspectErr, restoreErr)
+			}
+			db, err := openSnapshot(ctx, filepath.Join(dest, "firecontroller.sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var version string
+			var indexExists, initialCapturesExist bool
+			if err := db.QueryRowContext(ctx, `SELECT value, EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?),
+				EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_map_import_initial_captures')
+				FROM metadata WHERE key='schema:project_map'`, name).Scan(&version, &indexExists, &initialCapturesExist); err != nil || version != scenario.version || indexExists != scenario.hasIndex || initialCapturesExist != (scenario.version == "12") {
+				t.Fatalf("restore changed schema stamp or index existence: stamp=%q hasIndex=%v initialCaptures=%v err=%v", version, indexExists, initialCapturesExist, err)
+			}
+			if !scenario.hasIndex {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+				active, err := core.Open(ctx, dest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer active.Close()
+				if err := projectmap.EnsureSchema(ctx, active); err != nil {
+					t.Fatal("startup did not activate the restored index-less snapshot", err)
+				}
+				var ddl string
+				err = active.DB().QueryRowContext(ctx, `SELECT sql FROM sqlite_schema WHERE name=? AND tbl_name='project_map_import_first_captures'`, name).Scan(&ddl)
+				if err != nil || !projectmap.SchemaDefinitionsMatch(ddl, canonical) {
+					t.Fatalf("startup failed to install the derived index: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestProjectMapBackupMatchesStartupApprovalTableDDL(t *testing.T) {
+	for _, table := range []struct {
+		name, ddl, indexes string
+	}{
+		{"project_map_import_approvals", projectmap.ImportApprovalSchemaSQL(), projectmap.ImportLatestApprovalSourceRevisionIndexSchemaSQL()},
+		{"project_map_import_approval_history", projectmap.ImportApprovalHistorySchemaSQL(), projectmap.ImportApprovalRevisionIndexSchemaSQL() + "; " + projectmap.ImportApprovalEntryRevisionIndexSchemaSQL()},
+	} {
+		t.Run(table.name, func(t *testing.T) {
+			ctx := t.Context()
+			f, _, _ := mapRestoreFixture(t)
+			rebuild := func(ddl string) string {
+				return "CREATE TEMP TABLE retained_map_approvals AS SELECT * FROM " + table.name + "; DROP TABLE " + table.name + "; " + ddl +
+					" INSERT INTO " + table.name + " SELECT * FROM retained_map_approvals; DROP TABLE retained_map_approvals; " + table.indexes
+			}
+			formatted := strings.Replace(table.ddl, "project_id TEXT", "project_id   \t TEXT", 1)
+			if formatted == table.ddl {
+				t.Fatal("fixture did not alter table formatting")
+			}
+			if _, err := f.store.DB().ExecContext(ctx, rebuild(formatted)); err != nil {
+				t.Fatal(err)
+			}
+			if err := projectmap.EnsureSchema(ctx, f.store); err != nil {
+				t.Fatal("startup rejected equivalent table formatting", err)
+			}
+			bundle := restoreBundle(t, f)
+			if _, err := Inspect(ctx, bundle.Path); err != nil {
+				t.Fatal("backup rejected startup-compatible formatting", err)
+			}
+			if _, err := Restore(ctx, bundle.Path, filepath.Join(t.TempDir(), "restored")); err != nil {
+				t.Fatal("restore rejected startup-compatible formatting", err)
+			}
+
+			changed := strings.Replace(formatted, "CHECK(entry_revision>=1)", "CHECK(entry_revision>=0)", 1)
+			if changed == formatted {
+				t.Fatal("fixture did not alter the constraint")
+			}
+			if _, err := f.store.DB().ExecContext(ctx, rebuild(changed)); err != nil {
+				t.Fatal(err)
+			}
+			if err := projectmap.EnsureSchema(ctx, f.store); err == nil {
+				t.Fatal("startup accepted a changed approval constraint")
+			}
+			mutateBundleSQL(t, bundle.Path, rebuild(changed))
+			_, err := Inspect(ctx, bundle.Path)
 			backupCode(t, err, "backup_invalid")
 		})
 	}
@@ -2122,6 +2379,132 @@ func TestInventoryInboxWorkerCreationPreservesAuthenticatedPredecessorAndImports
 		_, err := Inspect(t.Context(), candidate.Path)
 		backupCode(t, err, "backup_invalid")
 	})
+}
+
+func TestProjectMapBackupAcceptsEquivalentMembershipFormat(t *testing.T) {
+	f := newRestoreFixture(t)
+	ctx := t.Context()
+	if err := projectmap.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	canonical := projectmap.ImportMembershipSchemaSQL()
+	compatible := strings.Replace(canonical, "project_id TEXT", "project_id   TEXT", 1)
+	if compatible == canonical {
+		t.Fatal("fixture did not alter table formatting")
+	}
+	if _, err := f.store.DB().ExecContext(ctx, "DROP TABLE project_map_import_membership; "+compatible); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectmap.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal("startup rejected equivalent membership formatting", err)
+	}
+	bundle := restoreBundle(t, f)
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal("bundle rejected membership formatting accepted at startup", err)
+	}
+	before := restoreTree(t, bundle.Path)
+	if _, err := Restore(ctx, bundle.Path, filepath.Join(t.TempDir(), "restored")); err != nil {
+		t.Fatal("restore rejected equivalent membership", err)
+	}
+	if !reflect.DeepEqual(before, restoreTree(t, bundle.Path)) {
+		t.Fatal("restore modified the signed bundle")
+	}
+}
+
+type triggerInventoryReader struct {
+	sqlReader
+	cancel context.CancelFunc
+	called bool
+}
+
+func (db *triggerInventoryReader) QueryContext(ctx context.Context, sql string, args ...any) (*sql.Rows, error) {
+	if strings.Contains(sql, "FROM sqlite_schema WHERE type='trigger' LIMIT ") {
+		db.called = true
+		db.cancel()
+		return nil, ctx.Err()
+	}
+	return db.sqlReader.QueryContext(ctx, sql, args...)
+}
+
+func TestInventoryPreservesCancellationDuringTriggerValidation(t *testing.T) {
+	f := newRestoreFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db := &triggerInventoryReader{sqlReader: f.store.DB(), cancel: cancel}
+	_, err := validateSchema(ctx, db, false)
+	if !db.called {
+		t.Fatal("fixture never reached trigger inventory")
+	}
+	backupCode(t, err, "backup_unavailable")
+}
+
+func TestReceiptBackupRejectsUnexpectedUniqueness(t *testing.T) {
+	f := newRestoreFixture(t)
+	bundle := restoreBundle(t, f)
+	// An ordinary index may speed reads without constraining writes.
+	mutateBundleSQL(t, bundle.Path, "CREATE INDEX receipt_by_operation ON receipts(operation)")
+	if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+		t.Fatal("ordinary receipt index was refused", err)
+	}
+	mutateBundleSQL(t, bundle.Path, "CREATE UNIQUE INDEX receipt_legacy_scope ON receipts(principal_id,project_id,operation,target,key)")
+	_, err := Inspect(t.Context(), bundle.Path)
+	backupCode(t, err, "backup_invalid")
+	destination := filepath.Join(t.TempDir(), "inactive")
+	_, err = Restore(t.Context(), bundle.Path, destination)
+	backupCode(t, err, "backup_invalid")
+	if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+		t.Fatal("unsupported receipt layout left a destination", err)
+	}
+}
+
+// triggerInventoryReader cancels the validation at its trigger inventory query.
+// A retained base-version snapshot must not be pronounced restorable if one of
+// its unrelated schema objects occupies a name required by a later migration.
+func TestInventoryBaseMigrationNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+		schema  string
+	}{
+		{"v5 temporary workers name", 5, "CREATE VIEW WORKERS_V6 AS SELECT id FROM workers"},
+		{"v5 surviving worker index name", 5, "CREATE INDEX WORKERS_PROJECT_NAME ON projects(name)"},
+		{"v4 temporary connector name as index", 4, "CREATE INDEX CONNECTOR_CREDENTIALS_V4 ON projects(name)"},
+		{"v3 connector table name as index", 3, "CREATE INDEX CONNECTOR_CREDENTIALS ON projects(name)"},
+		{"v3 connector table name as view", 3, "CREATE VIEW connector_credentials AS SELECT id FROM projects"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRestoreFixture(t)
+			bundle := restoreBundle(t, f)
+			// Reconstruct the actual old worker layout without rebuilding
+			// unrelated retained components. Version 3 predates connectors.
+			old := `PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;
+				CREATE TABLE predecessor_workers(project_id TEXT NOT NULL REFERENCES projects(id),id TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(project_id,id),UNIQUE(project_id,name));
+				INSERT INTO predecessor_workers SELECT project_id,id,name FROM workers;
+				DROP TABLE workers; ALTER TABLE predecessor_workers RENAME TO workers; DELETE FROM metadata WHERE key='schema:worker_display_order';`
+			if tc.version <= 4 {
+				old += "DROP TABLE connector_credentials;"
+			}
+			if tc.version == 4 {
+				// Use the versioned connector definitions from the original
+				// writer, including its trigger bodies as stored by SQLite.
+				old += strings.Join(core.ConnectorCredentialV4SchemaSQL(), ";") + ";"
+			}
+			mutateBundleSQL(t, bundle.Path, old+fmt.Sprintf("PRAGMA user_version=%d", tc.version))
+			if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+				t.Fatal("canonical predecessor refused", err)
+			}
+			if tc.version == 5 {
+				mutateBundleSQL(t, bundle.Path, core.WorkerSchemaV6SQL()[1])
+				if _, err := Inspect(t.Context(), bundle.Path); err != nil {
+					t.Fatal("canonical workers-owned index will be removed before recreation", err)
+				}
+				mutateBundleSQL(t, bundle.Path, "DROP INDEX workers_project_name")
+			}
+			mutateBundleSQL(t, bundle.Path, tc.schema)
+			_, err := Inspect(t.Context(), bundle.Path)
+			backupCode(t, err, "backup_invalid")
+		})
+	}
 }
 
 func TestInventoryValidatesWorkerCopyPrerequisitesBeforeV6(t *testing.T) {

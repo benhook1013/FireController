@@ -587,17 +587,19 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 	if result.Code == "worker_retirement_blocked" {
 		if blockers, ok := result.Details.(WorkerRetirementBlockers); ok {
 			var actions []string
-			if blockers.Jobs.Count > 0 {
-				actions = append(actions, "Finish or reassign listed jobs.")
+			if blockers.Jobs.Count > int64(len(blockers.Jobs.IDs)) {
+				actions = append(actions, "Finish/reassign listed jobs; refresh.")
+			} else if blockers.Jobs.Count > 0 {
+				actions = append(actions, "Complete or reassign listed jobs.")
 			}
 			if blockers.Notes.Count > 0 {
 				actions = append(actions, "Stabilize job ownership; refresh; clear listed notes only. If it shifts, stabilize and refresh. See docs/worker-retirement.md.")
 			}
 			if blockers.Messages.Count > 0 {
-				actions = append(actions, "ACK as recipient: inbox_ack(message_id, idempotency_key) or inbox ack ID --key KEY. Managers keep acting worker; select recipient via worker_id or --worker. Notices: HTTP GET /api/v1/projects/{project_id}/messages/{message_id} with X-FC-Inbox-Origin: controller-v1.")
+				actions = append(actions, "ACK as recipient: inbox_ack(message_id, idempotency_key) or inbox ack ID --key KEY. Managers keep acting worker; select via worker_id or --worker. Notice GET /api/v1/projects/{project_id}/messages/{message_id}; X-FC-Inbox-Origin: controller-v1.")
 			}
 			if len(actions) > 0 {
-				actions = append(actions, "Refresh each batch; stop if retired, retry if can_retire.", "Lost access? Ask a manager.")
+				actions = append(actions, "Refresh each batch; stop if retired, retry if can_retire.", "Lost access? Check binding/manager.")
 				result.Action = strings.Join(actions, " ")
 			}
 		}
