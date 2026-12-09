@@ -1,7 +1,7 @@
 import { isCancelledError } from '@tanstack/react-query';
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import type { Page, Presentation, ProjectMetadataPage, Worker } from './types';
-import { refreshEventQueries } from './queries';
+import { refreshEventQueries, type EventQueryFailure } from './queries';
 import { ApiError, type Api } from './api';
 
 export function isCurrentProjectView(project: string, pathname: string, lifetime: AbortController, current: AbortController | undefined): boolean {
@@ -49,6 +49,9 @@ function isWorkerContinuationError(error: unknown): error is ApiError {
   return error instanceof ApiError && error.status === 400 && error.code === 'validation_failed';
 }
 
+function isViewCancellation(error: unknown): boolean {
+  return isCancelledError(error) || (error instanceof ApiError && error.code === 'cancelled');
+}
 
 // An inbox selection can cancel the old query scope without cancelling project
 // metadata. Require the same batch to reach the new scope before advancing.
@@ -56,17 +59,20 @@ export async function refreshMetadataView(client: QueryClient, current: () => Me
   while (!signal.aborted) {
     const view = current();
     try {
-      await refreshProjectMetadata(client, view.key, page, signal, view.workers);
+      await refreshProjectMetadata(client, view.key, page, signal, view.workers, view.signal);
     } catch (error) {
       if (signal.aborted) return;
-      if (!isCancelledError(error) || !view.signal.aborted || current().signal === view.signal) throw error;
+      if (!view.signal.aborted || current().signal === view.signal
+        || !(isViewCancellation(error) || error instanceof WorkerOrderRefreshMismatch)) throw error;
     }
     if (!view.signal.aborted || current().signal === view.signal) return;
   }
 }
 
-export async function refreshProjectMetadata(client: QueryClient, key: QueryKey, page: ProjectMetadataPage | undefined, signal: AbortSignal, workers?: WorkerPageRefresh): Promise<void> {
-  if (signal.aborted) return;
+export async function refreshProjectMetadata(client: QueryClient, key: QueryKey, page: ProjectMetadataPage | undefined, signal: AbortSignal, workers?: WorkerPageRefresh, viewSignal?: AbortSignal): Promise<void> {
+  const viewLifetime = viewSignal ? AbortSignal.any([signal, viewSignal]) : signal;
+  const interrupted = () => viewLifetime.aborted;
+  if (interrupted()) return;
   const workerPrefix = [...key, 'workers'];
   const otherWorkerPages = workers && {
     queryKey: workerPrefix,
@@ -84,7 +90,7 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
     // An inactive order can become active again without a remount on Next.
     // Stale its cached pages, but never request superseded order cursors.
     await client.cancelQueries(otherWorkerPages);
-    if (signal.aborted) return;
+    if (interrupted()) return;
     await client.invalidateQueries({ ...otherWorkerPages, refetchType: 'none' });
   }
   const prefixes = new Map<string, QueryKey>();
@@ -135,7 +141,8 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
   const firstWorkerKey = workers && [...workerPrefix, workers.orderKey, ''];
   let refreshFirstWorkerPage = false;
   for (const prefix of selected) {
-    if (signal.aborted) return;
+    if (interrupted()) return;
+    let failures: EventQueryFailure[] = [];
     try {
       const workerFirst = firstWorkerKey && prefix[key.length] === 'workers' ? firstWorkerKey : undefined;
       if (workerFirst) {
@@ -144,35 +151,38 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
         const exact = { queryKey: workerFirst, exact: true };
         refreshFirstWorkerPage = client.getQueryCache().findAll({ ...exact, type: 'active' }).length > 0;
         await client.cancelQueries(exact);
-        if (signal.aborted) return;
+        if (interrupted()) return;
         await client.invalidateQueries({ ...exact, refetchType: 'none' });
       }
-      await refreshEventQueries(client, prefix, signal, workerFirst !== undefined);
+      await refreshEventQueries(client, prefix, viewLifetime, workerFirst !== undefined, found => { failures = found; });
     } catch (error) {
-      if (!workers || prefix[key.length] !== 'workers' || !isWorkerContinuationError(error)) throw error;
-      const failed = client.getQueryCache().findAll({ queryKey: prefix, type: 'active' })
-        .filter(query => query.state.error !== null);
-      const continuation = (query: (typeof failed)[number]) =>
-        query.queryKey.length === prefix.length + 1 && typeof query.queryKey.at(-1) === 'string' && query.queryKey.at(-1) !== '';
-      if (!failed.some(query => continuation(query) && query.state.error === error)) throw error;
-      const unrelated = failed.find(query => {
-        const failure = query.state.error;
-        return !(continuation(query) && isWorkerContinuationError(failure))
-          && !(failure instanceof ApiError && failure.status === 404 && failure.code === 'not_found');
-      });
-      if (unrelated) throw unrelated.state.error;
-      throw new WorkerOrderRefreshMismatch(error);
+      // Cache entries can disappear when the selected worker changes; only
+      // classify reads that actually failed in this batch, not cached errors.
+      const continuation = ({ queryKey, error }: EventQueryFailure) =>
+        !!workers && prefix[key.length] === 'workers' && queryKey.length === prefix.length + 1
+        && typeof queryKey.at(-1) === 'string' && queryKey.at(-1) !== '' && isWorkerContinuationError(error);
+      const stale = failures.find(continuation);
+      const unrelated = failures.find(failure => !continuation(failure) && !(viewSignal?.aborted && isViewCancellation(failure.error)));
+      if (unrelated) {
+        const selectedFailure = failures.find(failure => failure.error === error);
+        if (selectedFailure && (continuation(selectedFailure) || (viewSignal?.aborted && isViewCancellation(error)))) throw unrelated.error;
+        throw error;
+      }
+      if (stale && isWorkerContinuationError(stale.error)) throw new WorkerOrderRefreshMismatch(stale.error);
+      throw error;
     }
   }
+  const firstState = firstWorkerKey && client.getQueryState(firstWorkerKey);
   const retryFirst = firstWorkerKey && items.some(({ event_type }) => event_type === 'project.presentation_changed') &&
-    isWorkerPresentationConflict(client.getQueryState(firstWorkerKey)?.error);
-  if ((replaceWorkers || retryFirst || refreshFirstWorkerPage) && workers && firstWorkerKey && !signal.aborted) {
+    (isWorkerPresentationConflict(firstState?.error) ||
+      (firstState?.fetchStatus === 'fetching' && client.getQueryCache().find({ queryKey: firstWorkerKey })?.isActive()));
+  if ((replaceWorkers || retryFirst || refreshFirstWorkerPage) && workers && firstWorkerKey && !interrupted()) {
     await client.cancelQueries({ queryKey: firstWorkerKey, exact: true });
-    if (signal.aborted) return;
+    if (interrupted()) return;
     try {
       await client.fetchQuery({
         queryKey: firstWorkerKey,
-        queryFn: ({ signal: querySignal }) => workers.firstPage(AbortSignal.any([signal, querySignal])),
+        queryFn: ({ signal: querySignal }) => workers.firstPage(AbortSignal.any([viewLifetime, querySignal])),
         staleTime: 0,
         retry: false,
       });

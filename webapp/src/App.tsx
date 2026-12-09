@@ -183,7 +183,7 @@ function PrivateApp() {
             signal: live.controller.signal,
             workers: {
               orderKey: workerOrderKey(presentation),
-              firstPage: querySignal => verifiedWorkerFirstPage(live.api, pageSize, presentation, signalFor(live, querySignal)),
+              firstPage: querySignal => verifiedWorkerFirstPage(live.api, pageSize, presentation, querySignal),
             },
           };
         }, page, signal),

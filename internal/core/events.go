@@ -270,7 +270,13 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			// A controller-only message cannot consume legacy replay lifetime.
 			expiryQuery += " AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR " + messageEventLegacyOrigin + ")"
 		}
-		if err := tx.QueryRowContext(ctx, expiryQuery+")", expiryArgs...).Scan(&expired); err != nil {
+		if position.assignment < position.inbox {
+			var err error
+			expired, err = s.readSplitInboxSuffixExpiry(ctx, tx, scope.ProjectID, position.inbox, head, cutoff)
+			if err != nil {
+				return err
+			}
+		} else if err := tx.QueryRowContext(ctx, expiryQuery+")", expiryArgs...).Scan(&expired); err != nil {
 			return err
 		}
 		if !expired && position.assignment < position.inbox {

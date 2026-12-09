@@ -77,3 +77,70 @@ func (s *Store) readAssignmentGapExpiry(ctx context.Context, tx *sql.Tx, scope S
 	}
 	return expired, err
 }
+
+// Split replay can keep the inbox cursor fixed across many assignment pages.
+// Cache only a lower bound on the age of a covered, append-only inbox suffix
+// in this Store, partitioned by the same event profile as normal replay.
+type inboxSuffixExpiryKey struct {
+	project    string
+	after      int64
+	controller bool
+}
+
+type inboxSuffixExpiryProof struct {
+	through int64
+	oldest  sql.NullFloat64
+}
+
+type inboxSuffixExpiryProofCache struct {
+	mu    sync.Mutex
+	items map[inboxSuffixExpiryKey]inboxSuffixExpiryProof
+}
+
+func (s *Store) readSplitInboxSuffixExpiry(ctx context.Context, tx *sql.Tx, project string, after, head int64, cutoff string) (bool, error) {
+	var days sql.NullFloat64
+	if err := tx.QueryRowContext(ctx, "SELECT julianday(?)", cutoff).Scan(&days); err != nil {
+		return false, err
+	}
+	if !days.Valid || after == head {
+		return false, nil
+	}
+	profile := IncludesControllerInbox(ctx)
+	key := inboxSuffixExpiryKey{project: project, after: after, controller: profile}
+	cache := &s.inboxSuffixProofs
+	cache.mu.Lock()
+	proof, found := cache.items[key]
+	cache.mu.Unlock()
+	start := after
+	var earliest sql.NullFloat64
+	if found && proof.through <= head && (!proof.oldest.Valid || days.Float64 <= proof.oldest.Float64) {
+		start, earliest = proof.through, proof.oldest
+	}
+	if start < head {
+		var oldest sql.NullFloat64
+		query := "SELECT min(julianday(created_at)) FROM events WHERE project_id=? AND sequence>? AND sequence<=?"
+		if !profile {
+			query += ` AND (event_type NOT IN ('message.sent','message.seen','message.acknowledged') OR json_extract(payload_json,'$.origin_kind') IS NULL)`
+		}
+		if err := tx.QueryRowContext(ctx, query, project, start, head).Scan(&oldest); err != nil {
+			return false, err
+		}
+		if oldest.Valid && (!earliest.Valid || oldest.Float64 < earliest.Float64) {
+			earliest = oldest
+		}
+	}
+	if earliest.Valid && earliest.Float64 < days.Float64 {
+		return true, nil
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.items == nil {
+		cache.items = make(map[inboxSuffixExpiryKey]inboxSuffixExpiryProof)
+	} else if _, exists := cache.items[key]; !exists && len(cache.items) >= maxAssignmentExpiryProofs {
+		clear(cache.items)
+	}
+	if prior, ok := cache.items[key]; !ok || prior.through <= head {
+		cache.items[key] = inboxSuffixExpiryProof{through: head, oldest: earliest}
+	}
+	return false, nil
+}

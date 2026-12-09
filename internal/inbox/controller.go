@@ -47,6 +47,7 @@ func validMessageOrigin(origin, sender string) bool {
 // Bound stored bytes before JSON parsing in every supported SQLite encoding.
 var controllerNoticeSendEvidenceSQL = `SELECT count(*),COALESCE(min(CASE
  WHEN typeof(payload_json)='text' AND octet_length(payload_json)<=` + strconv.Itoa(core.MaxEventPayloadBytes) + `*octet_length('a')
+ AND typeof(sequence)='integer' AND sequence>0
  AND typeof(revision)='integer' AND revision=1
  AND typeof(created_at)='text' AND octet_length(created_at)<=64
  THEN CASE WHEN julianday(created_at) IS NOT NULL AND json_valid(payload_json)
@@ -58,7 +59,7 @@ var controllerNoticeSendEvidenceSQL = `SELECT count(*),COALESCE(min(CASE
  max(CASE WHEN typeof(actor_id)='text' AND octet_length(actor_id)<=256 THEN actor_id END),
  max(CASE WHEN typeof(payload_json)='text' AND octet_length(payload_json)<=` + strconv.Itoa(core.MaxEventPayloadBytes) + `*octet_length('a') THEN payload_json END),
  max(CASE WHEN typeof(created_at)='text' AND octet_length(created_at)<=64 THEN created_at END)
- FROM (SELECT actor_id,revision,payload_json,created_at FROM events
+ FROM (SELECT sequence,actor_id,revision,payload_json,created_at FROM events
        WHERE project_id=? AND resource_id=? AND event_type='message.sent' LIMIT 2)`
 
 // PublishControllerMessage is for trusted internal producers using the context

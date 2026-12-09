@@ -509,7 +509,17 @@ func TestAssignmentEventsOnlyNotifyOtherAffectedWorkers(t *testing.T) {
 		t.Fatal("self assignment notified the acting worker")
 	}
 	edit(first, "handoff", 2, map[string]any{"worker_id": second})
+	current := a.callWorker("GET", path, token, second, "", nil)
+	noteOK(t, current, 200)
+	beforeReplay := assignmentEvents(t, a)
 	edit(first, "handoff", 2, map[string]any{"worker_id": second}) // exact replay
+	after := a.callWorker("GET", path, token, second, "", nil)
+	noteOK(t, after, 200)
+	afterReplay := assignmentEvents(t, a)
+	if current.Body.String() != after.Body.String() || len(beforeReplay) != 1 ||
+		len(afterReplay) != 1 || beforeReplay[0].Sequence != afterReplay[0].Sequence {
+		t.Fatal("exact handoff replay changed current state or assignment event")
+	}
 	edit(second, "routine", 3, map[string]any{"status": "blocked", "brief": "PRIVATE_PROGRESS"})
 	events := assignmentEvents(t, a)
 	if len(events) != 1 || events[0].Type != "job.assigned" || events[0].Revision != 3 {

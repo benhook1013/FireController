@@ -801,13 +801,30 @@ func TestSplitAssignmentReplayPagesCoveredInboxOnce(t *testing.T) {
 		t.Fatalf("expected a split replay cursor: %+v (%v)", position, err)
 	}
 	query, args := assignmentGapReplayQuery(ctx, scope, position, 3+1)
-	var planID, planParent, planUnused int
-	var planSummary string
-	err = s.DB().QueryRowContext(ctx, "EXPLAIN QUERY PLAN "+query, args...).
-		Scan(&planID, &planParent, &planUnused, &planSummary)
-	if err != nil || !strings.Contains(planSummary, "USING INDEX "+EventAssignmentIndexName+" (project_id=? AND <expr>=?") ||
-		!strings.HasPrefix(planSummary, "SEARCH events ") {
-		t.Fatalf("assignment gap did not seek its recipient index: %q (%v)", planSummary, err)
+	rows, err := s.DB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRecipientSeek := false
+	for rows.Next() {
+		var id, parent, unused int
+		var plan string
+		if err := rows.Scan(&id, &parent, &unused, &plan); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			rows.Close()
+			t.Fatalf("assignment gap plan sorts before the page bound: %q", plan)
+		}
+		foundRecipientSeek = foundRecipientSeek || (strings.HasPrefix(plan, "SEARCH events ") &&
+			strings.Contains(plan, "USING INDEX "+EventAssignmentIndexName+" (project_id=? AND <expr>=?"))
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Err(); err != nil || !foundRecipientSeek {
+		t.Fatalf("assignment gap did not seek its recipient index: %v", err)
 	}
 
 	// Both ranges contribute to this page; the remaining suffix
@@ -908,5 +925,43 @@ func TestAssignmentExpiryProbeUsesAgeSeekAndExactFallback(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSplitInboxSuffixProofHandlesNewEventsAndAging(t *testing.T) {
+	s, scope, _ := streamFixture(t)
+	ctx := t.Context()
+	var after int64
+	if err := s.DB().QueryRowContext(ctx, "SELECT coalesce(max(sequence),0) FROM events WHERE project_id=?", scope.ProjectID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	observe := func(at time.Time) (bool, int64) {
+		t.Helper()
+		var head int64
+		var expired bool
+		if err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(sequence),0) FROM events WHERE project_id=?", scope.ProjectID).Scan(&head); err != nil {
+				return err
+			}
+			var err error
+			expired, err = s.readSplitInboxSuffixExpiry(ctx, tx, scope.ProjectID, after, head, at.Format(time.RFC3339Nano))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return expired, head
+	}
+	commitStreamEvent(t, s, scope, "first-unseen-inbox-event")
+	cutoff := now.Add(-time.Hour)
+	if expired, _ := observe(cutoff); expired {
+		t.Fatal("recent first event expired")
+	}
+	commitStreamEvent(t, s, scope, "second-unseen-inbox-event")
+	if expired, head := observe(cutoff); expired || s.inboxSuffixProofs.items[inboxSuffixExpiryKey{project: scope.ProjectID, after: after}].through != head {
+		t.Fatal("proof did not include the new visible suffix")
+	}
+	if expired, _ := observe(now.Add(time.Hour)); !expired {
+		t.Fatal("an earlier proof must not suppress natural age expiry")
 	}
 }

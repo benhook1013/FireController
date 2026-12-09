@@ -20,6 +20,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/server"
 )
 
@@ -722,6 +723,10 @@ func TestInvalidKeysCannotCreateMessageReceiptsOrTransitions(t *testing.T) {
 
 func TestFirstAssignmentRecoveryPageAcceptsExplicitEmptyCursor(t *testing.T) {
 	f := setup(t)
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	jobs.Register(f.mux, f.store)
 	route := f.path(f.a, "inbox/"+f.recipient+"/snapshot")
 	type recoveryPage struct {
 		EventCursor string `json:"event_cursor"`
@@ -740,6 +745,11 @@ func TestFirstAssignmentRecoveryPageAcceptsExplicitEmptyCursor(t *testing.T) {
 	f.send(f.a, f.clientA, f.sender, f.recipient, "First notice", "", "")
 	prior := read("limit=1").EventCursor
 	f.send(f.a, f.clientA, f.sender, f.recipient, "Second notice", "", "")
+	var job struct {
+		ID string `json:"id"`
+	}
+	decode(t, f.request(http.MethodPost, f.path(f.a, "jobs"), f.clientA, f.sender, "assignment-recovery-job",
+		map[string]string{"title": "Assign ordinary work", "worker_id": f.recipient}), http.StatusCreated, &job)
 	if prior == "" {
 		t.Fatal("initial snapshot did not supply its event cursor")
 	}
@@ -751,6 +761,12 @@ func TestFirstAssignmentRecoveryPageAcceptsExplicitEmptyCursor(t *testing.T) {
 	}
 	if want != got || !got.Inbox.HasMore || got.Inbox.Cursor == "" || got.EventCursor == "" {
 		t.Fatalf("empty page cursor changed assignment recovery: got %+v, want %+v", got, want)
+	}
+	var events core.EventPage
+	replay := f.path(f.a, "message-events") + "?include_assignments=true&cursor=" + url.QueryEscape(got.EventCursor)
+	decode(t, f.request(http.MethodGet, replay, f.clientA, f.recipient, "", nil), http.StatusOK, &events)
+	if job.ID == "" || len(events.Items) != 1 || events.Items[0].Type != "job.assigned" || events.Items[0].ResourceID != job.ID {
+		t.Fatalf("recovery replay must return only the uncovered assignment: %+v", events.Items)
 	}
 	continuation := f.request(http.MethodGet, route+"?"+recover+"&cursor="+url.QueryEscape(got.Inbox.Cursor),
 		f.clientA, f.recipient, "", nil)

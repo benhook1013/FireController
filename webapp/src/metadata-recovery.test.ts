@@ -178,8 +178,8 @@ describe('project metadata recovery owner', () => {
     } finally { attempt.cancel(); unsubscribe(); client.clear(); }
   });
 
-  it.each(['unchanged', 'reordered', 'restored'] as const)('keeps a worker metadata frame live: %s', async change => {
-    const reordered = change === 'reordered';
+  it.each(['unchanged', 'reordered', 'reordered-with-first-conflict', 'restored'] as const)('keeps a worker metadata frame live: %s', async change => {
+    const reordered = change.startsWith('reordered');
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     const key = ['fc', 'worker_scope', 'instance_one', project.id, 'worker_one'];
     const old = { ...initial, presentation: { ...initial.presentation, worker_order: ['worker_one', 'worker_two'] } };
@@ -200,6 +200,14 @@ describe('project metadata recovery owner', () => {
         return replacement;
       },
     }).subscribe(() => {});
+    let unsubscribeFirst = () => {};
+    if (change === 'reordered-with-first-conflict') {
+      const oldFirst = [...key, 'workers', workerOrderKey(old.presentation), ''];
+      const read = async () => { throw new ApiError('project_presentation_revision_conflict', 'Order changed', 409); };
+      client.setQueryData(oldFirst, originalFirst);
+      await expect(client.fetchQuery({ queryKey: oldFirst, queryFn: read, staleTime: 0 })).rejects.toMatchObject({ status: 409 });
+      unsubscribeFirst = new QueryObserver(client, { queryKey: oldFirst, queryFn: read, refetchOnMount: false }).subscribe(() => {});
+    }
     const presentation = vi.fn(async () => { timeline.push('current presentation'); return next; });
     const firstPage = vi.fn(async () => { timeline.push('new first page'); return replacement; });
     const failure = vi.fn(), status = vi.fn(), watermark = vi.fn();
@@ -233,7 +241,7 @@ describe('project metadata recovery owner', () => {
       expect(watermark).toHaveBeenCalledWith('worker_frame');
       expect(status).toHaveBeenLastCalledWith('live');
       expect(failure).not.toHaveBeenCalled();
-    } finally { attempt.cancel(); unsubscribe(); client.clear(); }
+    } finally { attempt.cancel(); unsubscribe(); unsubscribeFirst(); client.clear(); }
   });
 
   it('applies the same frame after two ordinary worker-order revisions change during refresh', async () => {
@@ -274,6 +282,33 @@ describe('project metadata recovery owner', () => {
     } finally { attempt.cancel(); }
   });
 
+  it('replaces a pending first-page read on a same-order presentation frame', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const key = ['fc', 'scope', 'instance_one', project.id, ''];
+    const orderKey = workerOrderKey(initial.presentation);
+    const firstKey = [...key, 'workers', orderKey, ''];
+    const nextKey = [...key, 'workers', orderKey, 'next'];
+    const result: Page<Worker> = { items: [], has_more: false };
+    const oldRead = vi.fn(({ signal }: { signal: AbortSignal }) => new Promise<Page<Worker>>((_, reject) => {
+      signal.addEventListener('abort', () => reject(new ApiError('cancelled', 'Replaced first page')), { once: true });
+    }));
+    const replacement = vi.fn(async () => result);
+    const continuation = vi.fn(async () => result);
+    client.setQueryData(nextKey, result);
+    const first = new QueryObserver(client, { queryKey: firstKey, queryFn: oldRead }).subscribe(() => {});
+    const next = new QueryObserver(client, { queryKey: nextKey, queryFn: continuation }).subscribe(() => {});
+    try {
+      expect(oldRead).toHaveBeenCalledOnce();
+      await refreshProjectMetadata(client, key, {
+        items: [{ event_type: 'project.presentation_changed', resource_id: project.id, revision: 1, event_cursor: 'next' }],
+        event_cursor: 'next', has_more: false,
+      }, new AbortController().signal, { orderKey, firstPage: replacement });
+      expect(client.getQueryData(firstKey)).toEqual(result);
+      expect(replacement).toHaveBeenCalledOnce();
+      expect(continuation).not.toHaveBeenCalled();
+    } finally { first(); next(); client.clear(); }
+  });
+
   it('refreshes an inactive order only when its worker page is visited again', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     const key = ['fc', 'worker_scope', 'instance_one', project.id, 'worker_one'];
@@ -283,6 +318,8 @@ describe('project metadata recovery owner', () => {
     const freshPage: Page<Worker> = { items: [], has_more: false };
     const readA = vi.fn(async () => freshPage);
     client.setQueryData(pageA, oldPage);
+    const unsubscribe = new QueryObserver(client, { queryKey: pageA, queryFn: readA }).subscribe(() => {});
+    unsubscribe();
     await refreshProjectMetadata(client, key, {
       items: [{ event_type: 'workers.retired', resource_id: 'worker_one', revision: 2, event_cursor: 'next' }],
       event_cursor: 'next', has_more: false,
@@ -294,7 +331,51 @@ describe('project metadata recovery owner', () => {
     client.clear();
   });
 
-  it('keeps metadata live when worker selection cancels the replacement order read', async () => {
+  it.each([false, true])('preserves batch failure authority across worker-scope replacement (access failure: %s)', async accessFailure => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const key = ['fc', 'scope', 'instance_one', project.id, 'worker_one'];
+    const nextKey = ['fc', 'next_scope', 'instance_one', project.id, 'worker_two'];
+    const orderKey = workerOrderKey(initial.presentation);
+    const first = [...key, 'workers', orderKey, 'earlier'];
+    const second = [...key, 'workers', orderKey, 'later'];
+    const next = [...nextKey, 'workers', orderKey, 'next'];
+    const page: Page<Worker> = { items: [], has_more: false };
+    let scope = new AbortController();
+    let viewKey = key;
+    const firstPage = vi.fn(async () => page);
+    const access = new ApiError('forbidden', 'Read unavailable', 403);
+    const oldFailure = accessFailure ? access : new ApiError('validation_failed', 'Order changed', 400);
+    const pending = vi.fn(({ signal }: { signal: AbortSignal }) => new Promise<Page<Worker>>((_, reject) => {
+      signal.addEventListener('abort', () => reject(new ApiError('cancelled', 'Selection changed')), { once: true });
+    }));
+    const nextRead = vi.fn(async () => page);
+    for (const k of [first, second, next]) client.setQueryData(k, page);
+    const observers = [
+      new QueryObserver(client, { queryKey: first, queryFn: async () => { throw oldFailure; } }).subscribe(() => {}),
+      new QueryObserver(client, { queryKey: second, queryFn: pending }).subscribe(() => {}),
+      new QueryObserver(client, { queryKey: next, queryFn: nextRead }).subscribe(() => {}),
+    ];
+    const result = refreshMetadataView(client, () => ({ key: viewKey, signal: scope.signal, workers: { orderKey, firstPage } }), {
+      items: [{ event_type: 'workers.created', resource_id: 'worker_three', revision: 1, event_cursor: 'next' }],
+      event_cursor: 'next', has_more: false,
+    }, new AbortController().signal);
+    const completion = accessFailure ? expect(result).rejects.toBe(access) : expect(result).resolves.toBeUndefined();
+    try {
+      await vi.waitFor(() => {
+        expect(client.getQueryState(first)?.error).toBe(oldFailure);
+        expect(pending).toHaveBeenCalledOnce();
+      });
+      scope.abort();
+      void client.cancelQueries({ queryKey: key });
+      client.removeQueries({ queryKey: key });
+      scope = new AbortController();
+      viewKey = nextKey;
+      await completion;
+      expect(nextRead).toHaveBeenCalledTimes(accessFailure ? 0 : 1);
+    } finally { observers.forEach(unsubscribe => unsubscribe()); client.clear(); }
+  });
+
+  it.each([false, true])('keeps metadata live when selection supersedes order replacement (before read: %s)', async beforeRead => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     const key = ['fc', 'worker_scope', 'instance_one', project.id, 'worker_one'];
     const nextKey = ['fc', 'next_worker_scope', 'instance_one', project.id, 'worker_two'];
@@ -319,13 +400,21 @@ describe('project metadata recovery owner', () => {
         callbacks.status('live');
       },
     };
+    let allowCancellation!: () => void;
+    const initialCancellation = new Promise<void>(resolve => { allowCancellation = resolve; });
+    const cancel = client.cancelQueries.bind(client);
+    const cancellation = beforeRead && vi.spyOn(client, 'cancelQueries').mockImplementationOnce(async (...args) => {
+      await cancel(...args);
+      await initialCancellation;
+    });
     const attempt = startMetadataAttempt(source, old, {
       lifetime: new AbortController().signal, current: () => true, retry: true, appearance, status, failure,
       refresh: (events, signal) => refreshMetadataView(client, () => view, events, signal),
     });
     let unsubscribeNew = () => {};
     try {
-      await vi.waitFor(() => expect(oldRead).toHaveBeenCalledOnce());
+      if (cancellation) await vi.waitFor(() => expect(cancellation).toHaveBeenCalled());
+      else await vi.waitFor(() => expect(oldRead).toHaveBeenCalledOnce());
       expect(watermark).not.toHaveBeenCalled();
       scope.abort();
       void client.cancelQueries({ queryKey: key });
@@ -333,14 +422,16 @@ describe('project metadata recovery owner', () => {
       client.setQueryData(newScopeOldPage, page);
       unsubscribeNew = new QueryObserver(client, { queryKey: newScopeOldPage, queryFn: newRead }).subscribe(() => {});
       view = { key: nextKey, signal: new AbortController().signal, workers: { orderKey: newOrder, firstPage: newRead } };
+      allowCancellation();
       await attempt.done;
+      expect(oldRead).toHaveBeenCalledTimes(beforeRead ? 0 : 1);
       expect(newRead).toHaveBeenCalledOnce();
       expect(client.getQueryData([...nextKey, 'workers', newOrder, ''])).toEqual(page);
       expect(appearance).toHaveBeenCalledWith(next.presentation);
       expect(watermark).toHaveBeenCalledWith(next.event_cursor);
       expect(status).toHaveBeenLastCalledWith('live');
       expect(failure).not.toHaveBeenCalled();
-    } finally { attempt.cancel(); unsubscribe(); unsubscribeNew(); client.clear(); }
+    } finally { allowCancellation(); attempt.cancel(); unsubscribe(); unsubscribeNew(); client.clear(); }
   });
 
   it('keeps a failed fresh read closed and retryable without opening a stale watermark', async () => {

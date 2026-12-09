@@ -302,6 +302,9 @@ var workerCreationEvidenceSQL = `CASE
  AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='` + WorkerCreationCutoverKey + `'
   AND CAST(CAST(value AS INTEGER) AS TEXT)=value AND m.sequence<=CAST(value AS INTEGER))
  THEN NULL
+ WHEN m.origin_kind='worker' AND wc.sent_sequence=0
+ AND EXISTS(SELECT 1 FROM events e WHERE e.project_id=m.project_id AND e.resource_id=m.id AND e.event_type='message.sent')
+ THEN NULL
  WHEN wc.sent_sequence>0 THEN (
   SELECT e.payload_json FROM events e WHERE e.sequence=wc.sent_sequence
    AND e.project_id=m.project_id AND e.resource_id=m.id AND e.event_type='message.sent'

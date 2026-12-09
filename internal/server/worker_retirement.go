@@ -177,7 +177,7 @@ func (a *api) retireWorker(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if hasNotes {
-					actions = append(actions, "Refresh the preview first. Clear only listed notes. Leave job notes pending if ownership may change.")
+					actions = append(actions, "Reassign completed jobs without reopening. Refresh; clear only listed notes with stable ownership.")
 				}
 				if hasMessages {
 					actions = append(actions, "Acknowledge listed messages using Idempotency-Key. Read Controller notices with X-FC-Inbox-Origin: controller-v1 and check origin_kind. Recipients acknowledge with {} when selected with X-FC-Worker. If direct selection is unavailable, a project manager sets X-FC-Worker to the acting worker and puts the recipient ID in body field worker_id.")

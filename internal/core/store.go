@@ -42,18 +42,19 @@ func WithSchemaMigrationTimeout(timeout time.Duration) OpenOption {
 }
 
 type Store struct {
-	db               *sql.DB
-	writer           *sql.DB
-	admission        chan struct{}
-	instanceID       string
-	signingKey       []byte
-	eventMu          sync.Mutex
-	eventGroups      map[messageTopic]map[*messageWaiter]struct{}
-	eventCount       int
-	principalWaiters map[string]int
-	workerContact    workerContactState
-	readerPool       readerPoolReport
-	assignmentProofs assignmentExpiryProofCache
+	db                *sql.DB
+	writer            *sql.DB
+	admission         chan struct{}
+	instanceID        string
+	signingKey        []byte
+	eventMu           sync.Mutex
+	eventGroups       map[messageTopic]map[*messageWaiter]struct{}
+	eventCount        int
+	principalWaiters  map[string]int
+	workerContact     workerContactState
+	readerPool        readerPoolReport
+	assignmentProofs  assignmentExpiryProofCache
+	inboxSuffixProofs inboxSuffixExpiryProofCache
 
 	schemaMigrationTimeout time.Duration
 }

@@ -494,7 +494,7 @@ func TestWorkerRetirementNoteBlockersDeduplicateAndKeepScope(t *testing.T) {
 	want := []string{both, direct, jobOnly, directOtherJob}
 	slices.Sort(want)
 	refused := require(t, request(f.handler, "POST", base+"/workers/"+target+"/retire", f.admin, "retire-note-blockers", actor, `{}`), 409)
-	if got := refused["error"].(map[string]any)["message"]; got != "Refresh the preview first. Clear only listed notes. Leave job notes pending if ownership may change. Refresh the retirement preview." {
+	if got := refused["error"].(map[string]any)["message"]; got != "Reassign completed jobs without reopening. Refresh; clear only listed notes with stable ownership. Refresh the retirement preview." {
 		t.Fatalf("note retirement guidance = %q", got)
 	}
 	got := retirementStatus(t, f, base+"/workers/"+target+"/retirement", f.admin).Blockers.Notes
