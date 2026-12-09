@@ -19,6 +19,7 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/benhook1013/FireController/internal/opvars"
 	"github.com/benhook1013/FireController/internal/presentation"
 	"github.com/benhook1013/FireController/internal/projectmap"
 	"github.com/benhook1013/FireController/internal/publicsite"
@@ -26,6 +27,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewruntime"
 	"github.com/benhook1013/FireController/internal/reviews"
 	"github.com/benhook1013/FireController/internal/strictjson"
+	"github.com/benhook1013/FireController/internal/tracking"
 )
 
 const maxCLIExhaustionArtifactBytes int64 = reviewruntime.MaxCLIExhaustionArtifactBytes
@@ -235,9 +237,15 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviews.ExternalHostedIdentityDomain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, jobs.AssignmentProvenanceDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "event_review_observed_index": core.EventReviewObservedIndexSchemaVersion, reviews.ExternalHostedIdentityDomain: 1, opvars.Domain: 1, tracking.Domain: 1, reviews.ActiveQueueProjectionDomain: 3, reviews.ActivityIndexDomain: 1, reviews.RunOrderBasisDomain: 1, reviews.CurrentNonworkerFrontDomain: 1, reviews.QueueWindowCacheDomain: 1, "review_retention_indexes": 1, "review_hosted_request_times": 1, "review_notifications": 1, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 12, "jobs": 10, jobs.ProgressRetentionDomain: 1, jobs.AssignmentProvenanceDomain: 1, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": reviews.ReviewTopologySchemaVersion, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_external_hosted_identities": {reviews.ExternalHostedIdentityDomain, 1, "project_id run_id origin_snapshot_id origin_revision origin_event_sequence repository_id pull_number source_run_id head_sha provider_attempt_id review_ids_json"},
+	"operator_variable_history":         {"operator_variables", 1, "project_id key revision value actor_id created_at"},
+	"tracking_milestones":               {"project_tracking", 1, "project_id key state revision record_json"},
+	"tracking_milestone_history":        {"project_tracking", 1, "project_id milestone_key revision actor_id record_json created_at"},
+	"tracking_items":                    {"project_tracking", 1, "project_id key status milestone_key parent_key position revision record_json"},
+	"tracking_item_history":             {"project_tracking", 1, "project_id item_key revision actor_id record_json created_at"},
+	"tracking_item_links":               {"project_tracking", 1, "project_id item_key target_type target_ref role"},
 	"job_summaries":                     {"jobs", 7, "project_id job_id revision job_revision title body actor_id worker_id created_at"},
 	"job_summary_history":               {"jobs", 7, "project_id job_id revision job_revision title body actor_id worker_id created_at"},
 	"job_progress":                      {"jobs", 8, "project_id job_id job_revision summary next blocker evidence_json"},
@@ -629,9 +637,9 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if version >= 4 {
 		tableLimit++
 	}
-	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN name='grants' COLLATE NOCASE THEN 'grants'
+	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN CASE WHEN name='grants' COLLATE NOCASE THEN 'grants'
   WHEN ? >= 2 AND name='receipts' COLLATE NOCASE THEN 'receipts'
-  WHEN ? < 6 AND name='workers' COLLATE NOCASE THEN 'workers' ELSE name END
+  WHEN ? < 6 AND name='workers' COLLATE NOCASE THEN 'workers' ELSE name END END
  FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT ?`, version, version, tableLimit+1)
 	if err != nil {
 		return nil, schemaInventoryError(ctx)
@@ -1039,7 +1047,14 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 		return nil, err
 	}
-	if err = validateHistoryViews(ctx, db, versions["reviews"]); err != nil {
+	if err = validateRetentionMetadata(ctx, db, versions["reviews"]); err != nil {
+		return nil, err
+	}
+	delivery, err := historyInventoryHasDeliverySelection(ctx, db, versions["reviews"])
+	if err != nil {
+		return nil, err
+	}
+	if err = validateHistoryViewsForLayout(ctx, db, versions["reviews"], delivery); err != nil {
 		return nil, err
 	}
 	hasRetentionIndexes := versions["review_retention_indexes"] > 0
@@ -1055,7 +1070,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 	}
 	if versions["reviews"] >= 4 {
-		if err = validateHistoryPhysicalSchema(ctx, db, versions["reviews"], hasRetentionIndexes); err != nil {
+		if err = validateHistoryPhysicalSchemaForLayout(ctx, db, versions["reviews"], actual["review_hosted_discovery_state"], hasRetentionIndexes, delivery); err != nil {
 			return nil, err
 		}
 	}
@@ -1199,6 +1214,8 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		{reviews.CurrentNonworkerFrontDomain, reviews.CurrentNonworkerFrontSchemaSQL(), []string{"review_nonworker_front_pulls", "review_nonworker_run_front"}},
 		{"review_hosted_request_times", reviews.HostedRequestTimeSchemaSQL(), []string{"review_hosted_request_times"}},
 		{"review_notifications", reviews.NotificationSchemaSQL(), []string{"review_pr_followers"}},
+		{opvars.Domain, opvars.SchemaSQL(), []string{"operator_variable_history"}},
+		{tracking.Domain, tracking.SchemaSQL(), tracking.TableNames()},
 	} {
 		installed := versions[domain.version] > 0
 		if installed || versions["reviews"] >= reviews.ReviewSizeCompletionSchemaVersion {
@@ -1213,6 +1230,9 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 
 	for name, spec := range tables {
 		expected := spec.domain == "" || versions[spec.domain] >= spec.since
+		if name == "review_hosted_discovery_state" && versions["reviews"] == 10 {
+			expected = actual[name]
+		}
 		if spec.domain == "reviews" && versions["reviews"] >= 4 {
 			switch name {
 			case "review_pulls", "review_runs", "review_findings", "review_attempts", "review_retired_pulls":
@@ -1251,7 +1271,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		if name == "review_finding_versions" && versions["reviews"] >= 14 {
 			columns = "project_id run_id run_version_revision pull_number position source_finding_id text_revision disposition decision_reason actor decided_at fix_sha proof_note resolved_at route_json operational_proof_json"
 		}
-		if name == "review_pull_versions" && versions["reviews"] >= 12 {
+		if name == "review_pull_versions" && delivery {
 			columns += " delivery_selected"
 		}
 
@@ -1419,7 +1439,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			}
 		}
 		if name == "review_execution_reservations" && versions[spec.domain] >= 10 {
-			if err = validateReservationScopeSchema(ctx, db); err != nil {
+			if err = validateReservationScopeSchema(ctx, db, versions[spec.domain]); err != nil {
 				return nil, err
 			}
 		}
@@ -1486,6 +1506,17 @@ func ValidateSource(ctx context.Context, dataDir string) error {
 	if err := validateExternalHostedIdentityContent(ctx, tx, versions[reviews.ExternalHostedIdentityDomain]); err != nil {
 		return err
 	}
+	if versions["reviews"] == 10 {
+		var hostedDiscovery bool
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_discovery_state')`).Scan(&hostedDiscovery); err != nil {
+			return schemaInventoryError(ctx)
+		}
+		if hostedDiscovery {
+			if err = reviews.ValidateExternalHostedFrontiers(ctx, tx); err != nil {
+				return schemaInventoryError(ctx)
+			}
+		}
+	}
 	if err = validateReviewOperationalProofSnapshot(ctx, tx, versions["reviews"]); err != nil {
 		return err
 	}
@@ -1543,7 +1574,9 @@ func validateSnapshot(ctx context.Context, dataDir string, m Manifest) error {
 
 // allowInactive is solely for Restore's post-transaction validation after its
 // own exact inactive-marker/new-identity/revocation verification.
-func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, allowInactive bool) error {
+func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, allowInactive bool) (resultErr error) {
+	diagnostics := beginValidationDiagnostics(ctx)
+	defer func() { diagnostics.finish(resultErr) }()
 	db, err := openSnapshot(ctx, filepath.Join(dataDir, "firecontroller.sqlite"))
 	if err != nil {
 		return err
@@ -1554,10 +1587,12 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		return unavailable()
 	}
 	defer tx.Rollback()
+	diagnostics.next(validationSchema)
 	versions, err := validateSchema(ctx, tx, allowInactive)
 	if err != nil {
 		return err
 	}
+	diagnostics.next(validationAdministration)
 	// Published source bundles must leave room to archive their active source.
 	// Live preflight/status/startup keep accepting a valid bounded history.
 	if !allowInactive && versions["recovery_history"] != 0 {
@@ -1575,6 +1610,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	if tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='instance_id'`).Scan(&identity) != nil || identity != m.SourceInstanceID || !instanceID.MatchString(identity) || tx.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='signing_key'`).Scan(&key) != nil || !digest.MatchString(key) || tx.QueryRowContext(ctx, `SELECT coalesce(max(sequence),0) FROM events`).Scan(&sequence) != nil || sequence != m.EventSequence {
 		return invalid()
 	}
+	diagnostics.next(validationIntegrity)
 	integrity, err := tx.QueryContext(ctx, `PRAGMA integrity_check`)
 	if err != nil {
 		return invalid()
@@ -1593,6 +1629,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	if err != nil || n != 1 {
 		return invalid()
 	}
+	diagnostics.next(validationForeignKeys)
 	foreign, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
 	if err != nil {
 		return invalid()
@@ -1603,6 +1640,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	if bad || err != nil {
 		return invalid()
 	}
+	diagnostics.next(validationReviewHistory)
 	for _, check := range []struct {
 		since    int
 		validate func(context.Context, reviews.HistoryQuery) error
@@ -1705,6 +1743,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 		}
 	}
 
+	diagnostics.next(validationProjectsJobs)
 	if err = validateJobsOwnedRows(ctx, tx, versions); err != nil {
 		return err
 	}
@@ -1732,6 +1771,22 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	if versions[opvars.Domain] > 0 {
+		if err = opvars.ValidateSnapshot(ctx, tx); err != nil {
+			if checkContext(ctx) != nil {
+				return unavailable()
+			}
+			return invalid()
+		}
+	}
+	if versions[tracking.Domain] > 0 {
+		if err = tracking.ValidateSnapshot(ctx, tx); err != nil {
+			if checkContext(ctx) != nil {
+				return unavailable()
+			}
+			return invalid()
+		}
+	}
 	if versions["project_presentation"] > 0 {
 		if err = presentation.ValidateSnapshot(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
@@ -1748,6 +1803,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	diagnostics.next(validationExecutionControls)
 	if versions["review_execution"] >= 4 {
 		if err := reviewexec.ValidateAllowanceSnapshot(ctx, tx, versions["review_execution"]); err != nil {
 			if checkContext(ctx) != nil {
@@ -1764,6 +1820,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	diagnostics.next(validationReviewOrder)
 	if versions["review_execution"] >= 7 {
 		if err := validateReviewOrderRows(ctx, tx, versions["review_execution"]); err != nil {
 			if checkContext(ctx) != nil {
@@ -1772,6 +1829,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	diagnostics.next(validationArtifactReferences)
 	refs := map[string]Artifact{}
 	for _, a := range m.Artifacts {
 		refs[a.Path] = a
@@ -1793,6 +1851,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return err
 		}
 	}
+	diagnostics.next(validationComparisonProofs)
 	if versions["review_comparison"] > 0 {
 		if err = reviewexec.ValidateComparisonProofs(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
@@ -1801,6 +1860,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	diagnostics.next(validationAdoptionObligations)
 	if versions["review_adoption_obligations"] > 0 {
 		if err = adoptionholds.ValidateSnapshot(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
@@ -1809,6 +1869,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	diagnostics.next(validationFronts)
 	if versions["review_fronts"] > 0 {
 		if err = reviewexec.ValidateFrontSnapshot(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
@@ -1817,6 +1878,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	diagnostics.next(validationSelection)
 	if versions["review_selection"] > 0 {
 		if err = reviewexec.ValidateSelectionSnapshot(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
@@ -1825,6 +1887,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	diagnostics.next(validationRounds)
 	if versions["review_round_adoption"] > 0 && versions["review_rounds"] < 2 {
 		return invalid()
 	}
@@ -1836,6 +1899,7 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 			return invalid()
 		}
 	}
+	diagnostics.next(validationRoutePolicy)
 	if versions["review_route_policy"] > 0 {
 		if err = reviewexec.ValidateRoutePolicyFacts(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
@@ -2097,6 +2161,11 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"review_current_totals":               {canonicalFK("review_current_pulls", "project_id,pull_number", "project_id,number", "CASCADE")},
 	"review_current_attempt_order":        {canonicalFK("review_current_attempts", "project_id,source,source_attempt_id", "project_id,source,source_attempt_id", "CASCADE")},
 	"review_current_run_order":            {canonicalFK("review_current_runs", "project_id,id", "project_id,id", "CASCADE")},
+	"tracking_milestones":                 {canonicalFK("projects", "project_id", "id", "CASCADE")},
+	"tracking_milestone_history":          {canonicalFK("tracking_milestones", "project_id,milestone_key", "project_id,key", "CASCADE")},
+	"tracking_items":                      {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("tracking_milestones", "project_id,milestone_key", "project_id,key", "NO ACTION"), canonicalFK("tracking_items", "project_id,parent_key", "project_id,key", "NO ACTION")},
+	"tracking_item_history":               {canonicalFK("tracking_items", "project_id,item_key", "project_id,key", "CASCADE")},
+	"tracking_item_links":                 {canonicalFK("tracking_items", "project_id,item_key", "project_id,key", "CASCADE")},
 	"project_publications":                {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"public_project_snapshots":            {canonicalFK("project_publications", "project_id", "project_id", "CASCADE")},
 	"project_presentations":               {canonicalFK("projects", "project_id", "id", "CASCADE")},
@@ -2272,7 +2341,29 @@ func historyDefinitionSQL(definition string) string {
 	return strings.TrimSuffix(strings.TrimSpace(definition), ";")
 }
 
+func historyInventoryHasDeliverySelection(ctx context.Context, db sqlReader, version int) (bool, error) {
+	if version != 11 {
+		return version >= 12, nil
+	}
+	var definition sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE name='review_pull_versions' AND type='table'`).Scan(&definition); err != nil || !definition.Valid {
+		return false, invalid()
+	}
+	switch historyDefinitionSQL(definition.String) {
+	case historyDefinitionSQL(reviews.HistorySchemaSQLV10()[0]):
+		return false, nil
+	case historyDefinitionSQL(reviews.HistorySchemaSQLV12()[0]):
+		return true, nil
+	default:
+		return false, invalid()
+	}
+}
+
 func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) error {
+	return validateHistoryViewsForLayout(ctx, db, reviewVersion, reviewVersion >= 12)
+}
+
+func validateHistoryViewsForLayout(ctx context.Context, db sqlReader, reviewVersion int, delivery bool) error {
 	expected := map[string]string{}
 	if reviewVersion >= 4 {
 		expected = reviews.HistoryReadViewSQLV6()
@@ -2283,7 +2374,7 @@ func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) 
 			expected = reviews.HistoryReadViewSQLV10()
 		}
 	}
-	if reviewVersion >= 12 {
+	if delivery {
 		expected = reviews.HistoryReadViewSQLV12()
 	}
 	if reviewVersion >= 13 {
@@ -2295,14 +2386,17 @@ func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) 
 
 	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='view' LIMIT 6`)
 	if err != nil {
-		return invalid()
+		return classifySchemaInventoryRead(ctx, err)
 	}
 	defer rows.Close()
 	seen := map[string]bool{}
 	for rows.Next() {
 		var name string
 		var definition sql.NullString
-		if rows.Scan(&name, &definition) != nil || !definition.Valid || seen[name] {
+		if err := rows.Scan(&name, &definition); err != nil {
+			return classifySchemaInventoryRead(ctx, err)
+		}
+		if !definition.Valid || seen[name] {
 			return invalid()
 		}
 		want, known := expected[name]
@@ -2311,7 +2405,10 @@ func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) 
 		}
 		seen[name] = true
 	}
-	if rows.Err() != nil || len(seen) != len(expected) {
+	if err := rows.Err(); err != nil {
+		return classifySchemaInventoryRead(ctx, err)
+	}
+	if len(seen) != len(expected) {
 		return invalid()
 	}
 	return nil
@@ -2320,6 +2417,10 @@ func validateHistoryViews(ctx context.Context, db sqlReader, reviewVersion int) 
 type physicalSchemaObject struct{ kind, definition string }
 
 func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version int, hasRetention ...bool) error {
+	return validateHistoryPhysicalSchemaForLayout(ctx, db, version, version >= 11, len(hasRetention) > 0 && hasRetention[0], version >= 12)
+}
+
+func validateHistoryPhysicalSchemaForLayout(ctx context.Context, db sqlReader, version int, hostedDiscovery, retention, delivery bool) error {
 	expected := map[string]physicalSchemaObject{}
 	var names []string
 	definitions := reviews.HistorySchemaSQLV6()
@@ -2329,7 +2430,7 @@ func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version in
 	if version >= 8 {
 		definitions = reviews.HistorySchemaSQLV10()
 	}
-	if version >= 12 {
+	if delivery {
 		definitions = reviews.HistorySchemaSQLV12()
 	}
 	if version >= 13 {
@@ -2355,7 +2456,7 @@ func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version in
 		definitions = append(definitions, reviews.CurrentRunOrderSchemaSQL()...)
 		expectedTables, expectedObjects = 16, 27
 	}
-	if version >= 11 {
+	if hostedDiscovery {
 		definitions = append(definitions, reviews.ExternalHostedSchemaSQL()...)
 		expectedTables, expectedObjects = 17, 29
 	}
@@ -2364,7 +2465,7 @@ func validateHistoryPhysicalSchema(ctx context.Context, db sqlReader, version in
 		expectedTables++
 		expectedObjects++
 	}
-	if len(hasRetention) > 0 && hasRetention[0] {
+	if retention {
 		indexes := reviews.SnapshotReferenceIndexSchemaSQL()
 		definitions = append(definitions, indexes...)
 		expectedObjects += len(indexes)

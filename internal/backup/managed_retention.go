@@ -6,8 +6,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 func manifestHash(m Manifest) (string, error) {
@@ -26,7 +28,21 @@ type ownedBundle struct{ id, destination, instance, hash, state string }
 var errManagedVerificationInterrupted = unavailable()
 var errManagedRemovalNotStarted = unavailable()
 
-func (m *Manager) retain(ctx context.Context) error {
+// Only read-only deadline exhaustion or a boundary after settled deletions may
+// defer maintenance. Corruption, shutdown cancellation and partial unlink stay errors.
+var errManagedRetentionDeferred = errors.New("managed retention deferred")
+
+// The newest registered copy is preserved even when it alone exceeds the
+// budget. This result is emitted only once all eligible pruning has settled.
+var errManagedRetentionSafetyFloor = errors.New("managed retention safety copy exceeds byte budget")
+
+func (m *Manager) retain(ctx context.Context) (result error) {
+	started := time.Now()
+	phase := "admission"
+	keepers, candidates, deleted := 0, 0, 0
+	defer func() {
+		slog.InfoContext(context.WithoutCancel(ctx), "Managed backup retention phase outcome", "phase", phase, "duration_ms", time.Since(started).Milliseconds(), "keepers_verified", keepers, "candidates_verified", candidates, "bundles_deleted", deleted, "failed", result != nil && !errors.Is(result, errManagedRetentionSafetyFloor), "safety_floor_over_budget", errors.Is(result, errManagedRetentionSafetyFloor), "deferred", errors.Is(result, errManagedRetentionDeferred), "deadline_exceeded", errors.Is(ctx.Err(), context.DeadlineExceeded), "cancelled", errors.Is(ctx.Err(), context.Canceled))
+	}()
 	if checkContext(ctx) != nil {
 		return unavailable()
 	}
@@ -40,37 +56,61 @@ func (m *Manager) retain(ctx context.Context) error {
 	}
 	// Without an excess owned copy, retention has nothing to delete and makes
 	// no claim about the present bytes of the protected bundles.
+	phase = "capacity"
+	keep, oversized, err := m.retentionCount(ctx)
+	if err != nil {
+		return err
+	}
 	var candidate int
-	if err := m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1 OFFSET ?)`, m.config.Destination, m.store.InstanceID(), m.config.Keep).Scan(&candidate); err != nil {
+	if err := m.store.DB().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1 OFFSET ?)`, m.config.Destination, m.store.InstanceID(), keep).Scan(&candidate); err != nil {
 		return unavailable()
 	}
 	if candidate == 0 {
+		if oversized {
+			return errManagedRetentionSafetyFloor
+		}
 		return nil
 	}
 	// Verify the retained safety floor once per maintenance pass, before any
 	// older copy can be removed. Ledger ownership alone is not a usable backup.
-	if err := m.verifyKeepers(ctx); err != nil {
+	phase = "keepers"
+	if err := m.verifyKeepersObserved(ctx, keep, func() { keepers++ }); err != nil {
+		if errors.Is(err, errManagedVerificationInterrupted) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return errManagedRetentionDeferred
+		}
 		return err
 	}
 	for {
 		if checkContext(ctx) != nil {
+			if deleted > 0 && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return errManagedRetentionDeferred
+			}
 			return unavailable()
 		}
 		var b ownedBundle
-		err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1 OFFSET ?`, m.config.Destination, m.store.InstanceID(), m.config.Keep).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
+		err := m.store.DB().QueryRowContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT 1 OFFSET ?`, m.config.Destination, m.store.InstanceID(), keep).Scan(&b.id, &b.destination, &b.instance, &b.hash, &b.state)
 		if errors.Is(err, sql.ErrNoRows) {
+			if oversized {
+				return errManagedRetentionSafetyFloor
+			}
 			return nil
 		}
 		if err != nil {
 			return unavailable()
 		}
+		phase = "candidate_verification"
 		manifest, before, err := m.verifyOwnedBundle(ctx, b)
 		if err != nil {
 			if errors.Is(err, errManagedVerificationInterrupted) {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return errManagedRetentionDeferred
+				}
 				return err
 			}
 			return m.cleanupFailed(ctx, b.id)
 		}
+		candidates++
+		phase = "admit_deletion"
 		path := filepath.Join(b.destination, b.id)
 		err = m.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			result, err := tx.ExecContext(ctx, `UPDATE managed_backup_bundles SET state='deleting' WHERE id=? AND destination=? AND source_instance_id=? AND manifest_sha256=? AND state='retained'`, b.id, b.destination, b.instance, b.hash)
@@ -93,17 +133,20 @@ func (m *Manager) retain(ctx context.Context) error {
 		if checkContext(ctx) != nil {
 			return m.retainUntouched(b)
 		}
+		phase = "unlink"
 		if err = m.remove(ctx, path, manifest); err != nil {
 			if errors.Is(err, errManagedRemovalNotStarted) {
 				return m.retainUntouched(b)
 			}
 			return m.cleanupFailed(ctx, b.id)
 		}
+		phase = "sync"
 		if err = syncDirectory(b.destination); err != nil {
 			return m.cleanupFailed(ctx, b.id)
 		}
 		// The filesystem deletion is complete. Cancellation cannot undo it;
 		// settle its ledger fact with an independent, bounded deadline.
+		phase = "settlement"
 		settle, cancelSettle := context.WithTimeout(context.WithoutCancel(ctx), managedSettlementTimeout)
 		err = m.store.BackgroundWrite(settle, func(ctx context.Context, tx *sql.Tx) error {
 			result, e := tx.ExecContext(ctx, `UPDATE managed_backup_bundles SET state='deleted' WHERE id=? AND state='deleting'`, b.id)
@@ -120,10 +163,18 @@ func (m *Manager) retain(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		deleted++
+		phase = "next_candidate"
 	}
 }
 func (m *Manager) verifyKeepers(ctx context.Context) error {
-	rows, err := m.store.DB().QueryContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT ?`, m.config.Destination, m.store.InstanceID(), m.config.Keep)
+	return m.verifyKeepersCount(ctx, m.config.Keep)
+}
+func (m *Manager) verifyKeepersCount(ctx context.Context, keep int) error {
+	return m.verifyKeepersObserved(ctx, keep, nil)
+}
+func (m *Manager) verifyKeepersObserved(ctx context.Context, keep int, verified func()) error {
+	rows, err := m.store.DB().QueryContext(ctx, `SELECT id,destination,source_instance_id,manifest_sha256,state FROM managed_backup_bundles WHERE destination=? AND source_instance_id=? AND state='retained' ORDER BY sequence DESC LIMIT ?`, m.config.Destination, m.store.InstanceID(), keep)
 	if err != nil {
 		return unavailable()
 	}
@@ -141,14 +192,21 @@ func (m *Manager) verifyKeepers(ctx context.Context) error {
 	if err != nil {
 		return unavailable()
 	}
-	for _, b := range keepers {
-		if _, _, err := m.verifyOwnedBundle(ctx, b); err != nil {
+	for i, b := range keepers {
+		if _, _, err := m.verifyOwnedBundleForRetention(ctx, b, i == 0); err != nil {
 			return err
+		}
+		if verified != nil {
+			verified()
 		}
 	}
 	return nil
 }
 func (m *Manager) verifyOwnedBundle(ctx context.Context, b ownedBundle) (Manifest, os.FileInfo, error) {
+	return m.verifyOwnedBundleForRetention(ctx, b, false)
+}
+
+func (m *Manager) verifyOwnedBundleForRetention(ctx context.Context, b ownedBundle, validateRestore bool) (Manifest, os.FileInfo, error) {
 	var zero Manifest
 	if !backupID.MatchString(b.id) || !digest.MatchString(b.hash) || b.destination != m.config.Destination || b.instance != m.store.InstanceID() || b.state != "retained" {
 		return zero, nil, invalid()
@@ -158,7 +216,14 @@ func (m *Manager) verifyOwnedBundle(ctx context.Context, b ownedBundle) (Manifes
 	if err != nil || !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
 		return zero, nil, invalid()
 	}
-	manifest, err := inspectManifest(ctx, path)
+	// Every protected keeper and deletion candidate must match the registered
+	// bytes and layout. Revalidate current restore semantics for the newest
+	// keeper, the safety copy that retention never prunes.
+	inspect := inspectBundleIntegrity
+	if validateRestore {
+		inspect = inspectManifest
+	}
+	manifest, err := inspect(ctx, path)
 	if err != nil {
 		// Inspection cannot unlink. Cancellation can obscure a validation
 		// failure inside hashing; defer that judgment, never deletion checks.

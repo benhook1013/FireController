@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
 // A narrow transport makes failure/uncertain-result behavior independently
@@ -19,8 +21,14 @@ import (
 type transport interface {
 	read(context.Context, string) ([]byte, error)
 	put(context.Context, string, string) error
-	get(context.Context, string, string) error
+	get(context.Context, string, string, ...int64) error
 	remove(context.Context, string) error
+}
+
+// archiveAbsenceProbe is stronger than a missing transport response. Only a
+// successful exact-key metadata read with no match can prove this absence.
+type archiveAbsenceProbe interface {
+	archiveAbsent(context.Context, string) (bool, error)
 }
 
 var notFound = errors.New("offsite object absent")
@@ -59,9 +67,14 @@ func newTransport(c Config, work string) (transport, error) {
 }
 
 func (r *rclone) run(ctx context.Context, args ...string) ([]byte, error) {
+	return r.runCommand(ctx, false, args...)
+}
+
+func (r *rclone) runCommand(ctx context.Context, download bool, args ...string) ([]byte, error) {
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
-	base := []string{"--config", r.c.RcloneConfig, "--ask-password=false", "--retries", "1", "--low-level-retries", "2", "--contimeout", "10s", "--timeout", "30s", "--stats", "0", "--log-level", "ERROR", "--max-transfer", strconv.FormatInt(r.c.MaxBundleBytes, 10), "--cutoff-mode", "HARD"}
+	// rclone SizeSuffix interprets a bare number as KiB. Custody is in bytes.
+	base := []string{"--config", r.c.RcloneConfig, "--ask-password=false", "--retries", "1", "--low-level-retries", "2", "--contimeout", "10s", "--timeout", "30s", "--stats", "0", "--log-level", "ERROR", "--max-transfer", strconv.FormatInt(r.c.MaxBundleBytes, 10) + "B", "--cutoff-mode", "HARD"}
 	cmd := exec.CommandContext(child, r.c.RcloneBinary, append(base, args...)...)
 	cmd.Dir = r.work
 	cmd.WaitDelay = 2 * time.Second
@@ -88,6 +101,11 @@ func (r *rclone) run(ctx context.Context, args ...string) ([]byte, error) {
 		}
 		if ctx.Err() != nil {
 			return nil, failure("offsite_cancelled")
+		}
+		// Only downloads translate rclone's hard transfer-limit exit into
+		// a size error. Uploads keep their existing transport failure contract.
+		if download && errors.As(err, &e) && e.ExitCode() == 8 {
+			return nil, failure("offsite_size_limit")
 		}
 		return nil, failure("offsite_transport_failed")
 	}
@@ -121,6 +139,38 @@ func (r *rclone) exactFileSize(ctx context.Context, name string) (int64, error) 
 	}
 	return matches[0].Size, nil
 }
+func (r *rclone) archiveAbsent(ctx context.Context, name string) (bool, error) {
+	i := strings.LastIndexByte(name, '/')
+	if i <= 0 || name[i+1:] != "archive.tar.gz" {
+		return false, failure("offsite_configuration_invalid")
+	}
+	// Match the exact leaf in its retained backup scope. Do not discard
+	// directory-shaped responses: a matching directory is a conflict, not
+	// affirmative evidence that no archive exists.
+	body, err := r.run(ctx, "lsjson", name[:i], "--max-depth", "1", "--include", "/archive.tar.gz")
+	if err != nil {
+		return false, err
+	}
+	var entries []struct {
+		Name  string
+		Size  *int64
+		IsDir *bool
+	}
+	// rclone emits additional metadata fields that are not identity. Enforce
+	// well-formed unambiguous JSON without requiring a provider-specific set.
+	if strictjson.Validate(body) != nil || json.Unmarshal(body, &entries) != nil || entries == nil {
+		return false, failure("offsite_remote_conflict")
+	}
+	if len(entries) == 0 {
+		return true, nil
+	}
+	if len(entries) != 1 || entries[0].Name != "archive.tar.gz" || entries[0].IsDir == nil ||
+		*entries[0].IsDir || entries[0].Size == nil || *entries[0].Size < 0 {
+		return false, failure("offsite_remote_conflict")
+	}
+	return false, nil
+}
+
 func (r *rclone) read(ctx context.Context, name string) ([]byte, error) {
 	size, err := r.exactFileSize(ctx, name)
 	if err != nil {
@@ -145,11 +195,22 @@ func (r *rclone) put(ctx context.Context, source, name string) error {
 	}
 	return err
 }
-func (r *rclone) get(ctx context.Context, name, destination string) error {
+func (r *rclone) get(ctx context.Context, name, destination string, limits ...int64) error {
+	if len(limits) > 1 {
+		return failure("offsite_configuration_invalid")
+	}
+	if len(limits) == 1 {
+		if limits[0] <= 0 || limits[0] > r.c.MaxBundleBytes {
+			return failure("offsite_size_limit")
+		}
+		copy := *r
+		copy.c.MaxBundleBytes = limits[0]
+		r = &copy
+	}
 	if !filepath.IsAbs(destination) {
 		return failure("offsite_configuration_invalid")
 	}
-	_, err := r.run(ctx, "copyto", name, destination, "--ignore-times")
+	_, err := r.runCommand(ctx, true, "copyto", name, destination, "--ignore-times", "--local-no-preallocate")
 	if err == nil {
 		if chmodErr := os.Chmod(destination, 0600); chmodErr != nil {
 			// S3 can resolve an absent key as a virtual directory: copyto

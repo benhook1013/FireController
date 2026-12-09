@@ -1,0 +1,213 @@
+package offsite
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+type retentionAbsenceFixture struct {
+	*memoryTransport
+	gets, removes, probes []string
+	absent                bool
+	probeErr              error
+	onProbe, onRemove     func()
+}
+
+func (m *retentionAbsenceFixture) get(ctx context.Context, name, dest string, limits ...int64) error {
+	m.gets = append(m.gets, name)
+	return m.memoryTransport.get(ctx, name, dest, limits...)
+}
+func (m *retentionAbsenceFixture) remove(ctx context.Context, name string) error {
+	m.removes = append(m.removes, name)
+	if m.onRemove != nil {
+		m.onRemove()
+	}
+	return m.memoryTransport.remove(ctx, name)
+}
+func (m *retentionAbsenceFixture) archiveAbsent(_ context.Context, name string) (bool, error) {
+	m.probes = append(m.probes, name)
+	if m.onProbe != nil {
+		m.onProbe()
+	}
+	return m.absent, m.probeErr
+}
+
+func TestOffsitePruneHeadroomAllowsOnlyExactArchiveAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name, verdict                                  string
+		absent, dirtyReceipt, saveFails, keeperDamaged bool
+		missingReceipt, cancelProbe                    bool
+		probeErr                                       error
+	}{
+		{name: "clean empty", absent: true},
+		{name: "present", verdict: "offsite_storage_headroom"},
+		{name: "transport notFound", verdict: "offsite_storage_headroom", probeErr: notFound},
+		{name: "ambiguous metadata", verdict: "offsite_remote_conflict", probeErr: failure("offsite_remote_conflict")},
+		{name: "receipt initially absent", verdict: "offsite_storage_headroom", absent: true, missingReceipt: true},
+		{name: "cancel before receipt removal", verdict: "offsite_cancelled", absent: true, cancelProbe: true},
+		{name: "receipt changes after proof", verdict: "offsite_remote_conflict", absent: true, dirtyReceipt: true},
+		{name: "save failure keeps owned ledger", verdict: "offsite_storage_unavailable", absent: true, saveFails: true},
+		{name: "keeper damaged before proof", verdict: "offsite_archive_invalid", absent: true, keeperDamaged: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.c.MaxBundleBytes = 64 << 20
+			old := f.bundle(t)
+			m := memory()
+			if _, err := push(t.Context(), f.c, m); err != nil {
+				t.Fatal(err)
+			}
+			f.bundle(t)
+			m.failDelete = true
+			if _, err := push(t.Context(), f.c, m); err == nil {
+				t.Fatal("expected old owned retry fixture")
+			}
+			m.failDelete = false
+			st := state(t, f.c)
+			if len(st.Owned) != 2 {
+				t.Fatal(st)
+			}
+			s, err := openSession(f.c, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.close()
+			for i, r := range s.state.Owned {
+				if r.ID == old.ID {
+					r.ArchiveBytes = 40 << 20 // Exceeds fake space, but is still within configured receipt custody.
+					s.state.Owned[i] = r
+					body, err := json.Marshal(r)
+					if err != nil {
+						t.Fatal(err)
+					}
+					m.files[s.object(r, "receipt.json")] = body
+					if tc.absent {
+						delete(m.files, s.object(r, "archive.tar.gz"))
+					}
+				}
+			}
+			if err = s.save(); err != nil {
+				t.Fatal(err)
+			}
+			var candidate Receipt
+			for _, r := range s.state.Owned {
+				if r.ID == old.ID {
+					candidate = r
+				}
+			}
+			if candidate.ArchiveBytes != 40<<20 {
+				t.Fatal("no retained candidate")
+			}
+			archive, receipt := s.object(candidate, "archive.tar.gz"), s.object(candidate, "receipt.json")
+			if tc.missingReceipt {
+				delete(m.files, receipt)
+			}
+			keeperArchive := s.object(*s.state.LastSuccess, "archive.tar.gz")
+			if tc.keeperDamaged {
+				m.files[keeperArchive][0] ^= 0xff
+			}
+			tr := &retentionAbsenceFixture{memoryTransport: m, absent: tc.absent, probeErr: tc.probeErr}
+			timed := &batchTimedTransport{transport: tr}
+			s.transport = timed
+			s.batch = &batchPreparation{space: func(string) (uint64, error) { return 24 << 20, nil }}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelProbe {
+				tr.onProbe = cancel
+			}
+			if tc.dirtyReceipt {
+				tr.onProbe = func() { m.files[receipt] = []byte("{}") }
+			}
+			if tc.saveFails {
+				tr.onRemove = func() { s.c.StateDir = filepath.Join(f.c.StateDir, "save-is-unavailable") }
+			}
+			err = s.prune(ctx, false)
+			if tc.verdict != "" {
+				wantCode(t, err, tc.verdict)
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(tr.gets, []string{keeperArchive}) {
+				t.Fatal("unverified keeper or downloaded old archive", tr.gets)
+			}
+			if tc.keeperDamaged || tc.missingReceipt {
+				if len(tr.probes) != 0 {
+					t.Fatal("queried absence before verifying keeper and matching receipt", tr.probes)
+				}
+			} else if !slices.Equal(tr.probes, []string{archive}) || timed.timings[4].calls != 1 {
+				t.Fatal("did not use one exact metadata lookup", tr.probes, timed.timings)
+			}
+			if tc.verdict == "" || tc.saveFails {
+				if !slices.Equal(tr.removes, []string{receipt}) {
+					t.Fatal("removed more than the exact receipt", tr.removes)
+				}
+			} else if len(tr.removes) != 0 {
+				t.Fatal("mutated retained data without clean proof", tr.removes)
+			}
+			want := 2
+			if tc.verdict == "" {
+				want = 1
+			}
+			if len(s.state.Owned) != want || len(state(t, f.c).Owned) != want {
+				t.Fatal("owned custody changed before durable success", s.state.Owned, state(t, f.c).Owned)
+			}
+		})
+	}
+}
+
+func TestOffsiteRcloneArchiveAbsenceRequiresSuccessfulExactListing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix executable fixture")
+	}
+	for _, tc := range []struct {
+		name, body string
+		exit       int
+		absent     bool
+		conflict   bool
+	}{
+		{"clean empty", "[]", 0, true, false},
+		{"present", `[{"Name":"archive.tar.gz","Size":1,"IsDir":false}]`, 0, false, false},
+		{"directory", `[{"Name":"archive.tar.gz","Size":0,"IsDir":true}]`, 0, false, true},
+		{"partial", "[]", 4, false, false},
+		{"null", "null", 0, false, true},
+		{"malformed", "garbage", 0, false, true},
+		{"duplicates", `[{"Name":"archive.tar.gz","Size":1,"Size":2,"IsDir":false}]`, 0, false, true},
+		{"multiple matches", `[{"Name":"archive.tar.gz","Size":1,"IsDir":false},{"Name":"archive.tar.gz","Size":2,"IsDir":false}]`, 0, false, true},
+		{"unrelated", `[{"Name":"other.tar.gz","Size":2,"IsDir":false}]`, 0, false, true},
+		{"missing directory flag", `[{"Name":"archive.tar.gz","Size":1}]`, 0, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "rclone")
+			const verify = `while [ "$#" -gt 0 ] && [ "$1" != lsjson ]; do shift; done
+[ "$#" = 6 ] && [ "$1" = lsjson ] && [ "$2" = 'cloud:fixture/owned/exact' ] && [ "$3" = --max-depth ] && [ "$4" = 1 ] && [ "$5" = --include ] && [ "$6" = /archive.tar.gz ] || exit 9
+`
+			body := "'" + strings.ReplaceAll(tc.body, "'", "'\"'\"'") + "'"
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+verify+fmt.Sprintf("printf '%%s' %s; exit %d\n", body, tc.exit)), 0700); err != nil {
+				t.Fatal(err)
+			}
+			probe := rclone{c: Config{RcloneBinary: bin, MaxBundleBytes: 16 << 20}, work: dir}
+			got, err := probe.archiveAbsent(t.Context(), "cloud:fixture/owned/exact/archive.tar.gz")
+			if got != tc.absent {
+				t.Fatalf("absence=%t, want %t (%v)", got, tc.absent, err)
+			}
+			if tc.conflict {
+				wantCode(t, err, "offsite_remote_conflict")
+			} else if tc.exit != 0 {
+				if !errors.Is(err, notFound) {
+					t.Fatal("transport exit not exercised", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

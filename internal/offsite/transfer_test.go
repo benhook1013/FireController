@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -63,12 +65,16 @@ func (m *memoryTransport) put(ctx context.Context, source, name string) error {
 	}
 	return nil
 }
-func (m *memoryTransport) get(_ context.Context, name, dest string) error {
+func (m *memoryTransport) get(_ context.Context, name, dest string, limits ...int64) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	v, ok := m.files[name]
 	if !ok {
 		return notFound
+	}
+	if len(limits) > 0 && int64(len(v)) > limits[0] {
+		// Model the same hard download cutoff as rclone.
+		return failure("offsite_size_limit")
 	}
 	v = bytes.Clone(v)
 	if m.corruptDownload && len(v) > 0 {
@@ -468,5 +474,111 @@ func TestOffsiteWorkspaceRefusesUnownedDataAndLinks(t *testing.T) {
 				t.Fatal("removed unowned data")
 			}
 		})
+	}
+}
+
+// Exercise the same adapter contract for both a local model and the process
+// wrapper that receives rclone's transfer-limit exit status.
+func TestOffsiteDownloadCutoffReportsSizeLimit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix executable fixture")
+	}
+	m := memory()
+	m.files["remote:fixture/archive.tar.gz"] = []byte("archive")
+	box := t.TempDir()
+	name := "remote:fixture/archive.tar.gz"
+	wantCode(t, m.get(t.Context(), name, filepath.Join(box, "too-small"), 6), "offsite_size_limit")
+	if err := m.get(t.Context(), name, filepath.Join(box, "exact"), 7); err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t)
+	script := `#!/bin/sh
+cap=
+while [ "$#" -gt 0 ]; do
+case "$1" in
+--max-transfer) cap="$2"; shift;;
+copyto)
+  printf 'PRIVATE_PROVIDER_TOKEN_SENTINEL' >&2
+  case "$cap:$2" in
+  6B:remote:fixture/archive.tar.gz) exit 8;;
+  7B:remote:fixture/archive.tar.gz) printf archive > "$3"; exit 0;;
+  5B:remote:fixture/archive.tar.gz) exit 1;;
+  *B:*) exit 8;;
+  esac
+  exit 1;;
+esac
+shift
+done
+exit 1
+`
+	if err := os.WriteFile(f.c.RcloneBinary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.c.RcloneConfig, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := newTransport(f.c, box)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limited := tr.get(t.Context(), name, filepath.Join(box, "provider-cutoff"), 6)
+	wantCode(t, limited, "offsite_size_limit")
+	if strings.Contains(limited.Error(), "PRIVATE_PROVIDER_TOKEN_SENTINEL") {
+		t.Fatal("download reported raw rclone stderr")
+	}
+	if err := tr.get(t.Context(), name, filepath.Join(box, "provider-exact"), 7); err != nil {
+		t.Fatal("exact byte budget refused", err)
+	}
+	generic := tr.get(t.Context(), name, filepath.Join(box, "provider-generic"), 5)
+	wantCode(t, generic, "offsite_transport_failed")
+	upload := tr.put(t.Context(), filepath.Join(box, "exact"), name)
+	wantCode(t, upload, "offsite_transport_failed")
+	if strings.Contains(generic.Error(), "PRIVATE_PROVIDER_TOKEN_SENTINEL") || strings.Contains(upload.Error(), "PRIVATE_PROVIDER_TOKEN_SENTINEL") {
+		t.Fatal("transport failure reported raw rclone stderr")
+	}
+}
+
+func TestOffsiteRealRcloneExactReceiptDownload(t *testing.T) {
+	binary := os.Getenv("FC_TEST_RCLONE")
+	if binary == "" {
+		t.Skip("set FC_TEST_RCLONE to the explicit test rclone executable")
+	}
+	resolved, err := exec.LookPath(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t)
+	f.c.RcloneBinary, err = filepath.Abs(resolved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	if err := os.WriteFile(f.c.RcloneConfig, []byte("[fixture]\ntype = local\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fresh := f.bundle(t)
+	source := filepath.Join(work, "source.tar.gz")
+	receipt, err := pack(t.Context(), fresh.Path, source, f.c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := newTransport(f.c, work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := filepath.Join(work, "receipt-sized-download.tar.gz")
+	if err := tr.get(t.Context(), "fixture:"+filepath.ToSlash(source), destination, receipt.ArchiveBytes); err != nil {
+		t.Fatal(err)
+	}
+	h, n, err := fileHash(t.Context(), destination, receipt.ArchiveBytes)
+	if err != nil || h != receipt.ArchiveSHA256 || n != receipt.ArchiveBytes {
+		t.Fatal("exact-receipt download changed size/hash", err, n)
+	}
+	limited := filepath.Join(work, "over-budget-download.tar.gz")
+	wantCode(t, tr.get(t.Context(), "fixture:"+filepath.ToSlash(source), limited, receipt.ArchiveBytes-1), "offsite_size_limit")
+	if info, err := os.Stat(limited); err == nil && info.Size() >= receipt.ArchiveBytes {
+		t.Fatal("download wrote beyond the admitted byte budget")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
 	}
 }

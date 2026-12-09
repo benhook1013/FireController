@@ -100,9 +100,10 @@ func newRestoreFixture(t *testing.T) *restoreFixture {
 	imported.Queue[1].Title = "New metadata retains old snapshot"
 	f.request(t, "POST", "/api/v1/projects/"+f.project+"/reviews/observations", imported)
 
-	if _, err = seedPreRoundBackupConfiguration(t, f, scope, "restore-config", reviewexec.Configuration{ExpectedRevision: &zero, CapabilityID: "restore-cap", Mode: "independent", Queue: []int64{2}, Channels: []string{"hosted"}}); err != nil {
-		t.Fatal("configure", err)
-	}
+	// This recovery fixture models an installed predecessor, whose enrollment
+	// did not create round rules. Later ordinary Configure calls still exercise
+	// the current enrollment defaults.
+	seedPredecessorExecutionConfiguration(t, f, scope, "restore-config", reviewexec.Configuration{ExpectedRevision: &zero, CapabilityID: "restore-cap", Mode: "independent", Queue: []int64{2}, Channels: []string{"hosted"}})
 	if _, err = e.ConfigurePolicy(ctx, scope, "restore-policy", reviewexec.PolicyConfiguration{ExpectedRevision: &zero, RequiredChannels: []string{"hosted"}, PausedChannels: []string{}, MaxReviewFiles: 0}); err != nil {
 		t.Fatal("policy", err)
 	}
@@ -709,4 +710,13 @@ func seedPreRoundBackupConfiguration(t *testing.T, f *restoreFixture, scope core
 		}
 		return reviewexec.Receipt{ID: f.project, State: "configured", Revision: revision}, nil
 	})
+}
+
+// seedPredecessorExecutionConfiguration lets recovery-oriented test fixtures
+// exercise the retained pre-round journal without enrolling new rules.
+func seedPredecessorExecutionConfiguration(t *testing.T, f *restoreFixture, scope core.Scope, key string, c reviewexec.Configuration) {
+	t.Helper()
+	if _, err := seedPreRoundBackupConfiguration(t, f, scope, key, c); err != nil {
+		t.Fatal("configure predecessor", err)
+	}
 }
