@@ -50,10 +50,11 @@ func TestLifecycleStoredMetadataIsolationAndRecovery(t *testing.T) {
 			if err = f.e.observeLifecycle(t.Context(), *target, s); err != nil {
 				t.Fatal(err)
 			}
-			var got reviews.PullResponse
-			projectionRead(t, f, "/pulls/4", &got)
-			if got.Pull.Title != "independent metadata" {
-				t.Fatal("valid independent metadata did not publish", got.Pull)
+			// The indexed detail read must isolate this unrelated pull.
+			var independent reviews.PullResponse
+			projectionRead(t, f, "/pulls/4", &independent)
+			if independent.Pull.Number != 4 || independent.Pull.Title != "independent metadata" {
+				t.Fatal("valid independent metadata did not publish", independent.Pull)
 			}
 			_, health, err := f.e.ObservationHealth(t.Context(), attemptProject, []reviews.PullSummary{{Number: 2}, {Number: 4}})
 			if err != nil || health[2].Error != "stored_metadata_invalid" || health[2].State != "retrying" {
@@ -74,11 +75,53 @@ func TestLifecycleStoredMetadataIsolationAndRecovery(t *testing.T) {
 			if err = f.e.observeLifecycle(t.Context(), *target, s); err != nil {
 				t.Fatal(err)
 			}
+			var got reviews.PullResponse
+			projectionRead(t, f, "/pulls/4", &got)
+			if got.Pull.Title != "independent metadata" {
+				t.Fatal("repaired topology lost independent metadata", got.Pull)
+			}
 			d := s.due[lifecycleKey{attemptProject, 2}]
 			if d.lastErrorCode != "" || d.enrichmentError != "" {
 				t.Fatal("repaired target retained error", d)
 			}
 		})
+	}
+}
+
+func TestLifecycleOrdinaryObservationPublishesQueueBranchTopology(t *testing.T) {
+	f, schedule, _ := lifecycleFixture(t)
+	configureLifecycleTwoPulls(t, f)
+	r := &refreshTestReader{pull: func(_ context.Context, _ string, n int64) (reviewprovider.Pull, error) {
+		p := lifecyclePull(n)
+		p.HeadRepositoryID = p.RepositoryID
+		p.HeadRef = "feature/parent"
+		if n == 4 {
+			p.HeadRef = "feature/child"
+			p.HeadSHA = strings.Repeat("c", 40)
+			p.BaseRef = "feature/parent"
+			p.BaseSHA = lifecyclePull(2).HeadSHA
+		}
+		return p, nil
+	}}
+	readers := map[string]TargetReader{"test-capability": r}
+	observed := map[int64]bool{}
+	for range 2 {
+		target, err := f.e.claimLifecycleLane(t.Context(), readers, schedule, lifecycleMetadata)
+		if err != nil || target == nil || observed[target.number] {
+			t.Fatal("missing distinct scheduled pull", target, err)
+		}
+		if err = f.e.observeLifecycle(t.Context(), *target, schedule); err != nil {
+			t.Fatal(err)
+		}
+		observed[target.number] = true
+	}
+	if !observed[2] || !observed[4] {
+		t.Fatal("did not observe both stack members", observed)
+	}
+	var child reviews.PullResponse
+	projectionRead(t, f, "/pulls/4", &child)
+	if child.Pull.ParentPullNumber != 2 || child.Pull.ParentBaseMoved {
+		t.Fatal("ordinary source publication did not establish exact stack relationship", child.Pull)
 	}
 }
 

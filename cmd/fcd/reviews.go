@@ -25,6 +25,8 @@ func buildReviewExecution(store *core.Store, dataDir string, catalog reviewrunti
 		return nil, nil, err
 	}
 	options = append(options, reviewexec.WithCLIExhaustionRecovery(recoveryStore))
+	// Successor PID 1 is not proof about the predecessor's CLI processes.
+	// Retained runner evidence, not the replacement topology, can free capacity.
 	options = append(options, reviewexec.WithNativeProjection())
 	engine, err := reviewexec.New(store, capabilities, options...)
 	if err != nil {
@@ -144,4 +146,8 @@ func (d *reviewChannelDriver) Dispatch(ctx context.Context, operation reviewexec
 
 func (d *reviewChannelDriver) StartRecovery(ctx context.Context) (<-chan error, error) {
 	return d.hosted.StartRecovery(ctx)
+}
+
+func (d *reviewChannelDriver) StartCLIRecovery(ctx context.Context) (<-chan error, error) {
+	return d.cli.StartCLIRecovery(ctx)
 }

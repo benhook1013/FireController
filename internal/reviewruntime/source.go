@@ -249,3 +249,13 @@ func publishPreparedAttempt(ctx context.Context, engine *reviewexec.Engine, proj
 func reviewPredecessorHold(number int64, cause string) error {
 	return &core.Error{Code: "review_held", Message: "An ancestor has not completed discovery in the selected channel.", Status: 409, Details: map[string]string{"reason": "predecessor_unfinished", "pull_number": strconv.FormatInt(number, 10), "cause": cause}}
 }
+
+// Only the existing, read-only source-resolution rate refusal can qualify for
+// a retry. Other errors retain their exact type and diagnostics.
+func sourceResolutionError(err error) error {
+	var provider *reviewprovider.Error
+	if errors.As(err, &provider) && provider.Code == "provider_rate_limited" && !provider.OutcomeUnknown {
+		return reviewexec.PreparationFailureAt("source_resolution", err)
+	}
+	return err
+}

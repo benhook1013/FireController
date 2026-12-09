@@ -228,6 +228,22 @@ func TestOperationWaitExpiryCapacityAndTerminalUncertain(t *testing.T) {
 	}
 }
 
+func TestReviewRequestResponseDeadlineIncludesBothWriterPhases(t *testing.T) {
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		wait int
+		want time.Duration
+	}{
+		{0, 7 * time.Second},
+		{2, 9 * time.Second},
+		{900, 907 * time.Second},
+	} {
+		if got := reviewRequestResponseDeadline(now, tc.wait).Sub(now); got != tc.want {
+			t.Errorf("wait=%d response budget = %v, want %v", tc.wait, got, tc.want)
+		}
+	}
+}
+
 func TestOperationHTTPWaitImmediateReplayAndHeaderAdmission(t *testing.T) {
 	f := sourceHTTPFixture(t)
 	path := "/api/v1/projects/" + attemptProject + "/reviews/requests"

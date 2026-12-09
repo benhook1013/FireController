@@ -22,6 +22,7 @@ import (
 	"github.com/benhook1013/FireController/internal/reviewexec"
 	"github.com/benhook1013/FireController/internal/reviewprocess"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
+	"github.com/benhook1013/FireController/internal/reviews"
 	"github.com/benhook1013/FireController/internal/reviewworkspace"
 )
 
@@ -52,6 +53,11 @@ func newCLIEvidenceFixture(t *testing.T) *cliEvidenceFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	// Hosted enqueue/admission consults canonical upstream review history.
+	// Install it before constructing shared CLI/Hosted evidence fixtures.
+	if err := reviews.EnsureSchema(context.Background(), store); err != nil {
+		t.Fatal(err)
+	}
 	if err := reviewexec.EnsureSchema(context.Background(), store); err != nil {
 		t.Fatal(err)
 	}
@@ -780,5 +786,59 @@ func TestRetainCLIDoesNotMaskLedgerConflictOrStorageFailure(t *testing.T) {
 				t.Fatal("nonvalidation failure was masked or changed state", err)
 			}
 		})
+	}
+}
+
+func TestRawCLIRecoverySkipsAbsentButRefusesMalformedCapture(t *testing.T) {
+	captures, err := NewCaptureStore(filepath.Join(t.TempDir(), "captures"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &CLIDriver{captures: captures}
+	a := reviewexec.Attempt{ID: "review_attempt_absent"}
+	if err := d.recoverOneRawCLI(t.Context(), a); err != nil {
+		t.Fatalf("absent capture delayed recovery: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(captures.root, a.ID+".json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.recoverOneRawCLI(t.Context(), a); err == nil {
+		t.Fatal("malformed capture was treated as absent")
+	}
+}
+
+func TestRetainedCLICustodyRemedyAndNormalRecovery(t *testing.T) {
+	f := newCLIEvidenceFixture(t)
+	attempt, workspace := f.startAdmitted(t, 2)
+	ctx := t.Context()
+	record := CaptureRecord{
+		Capture:    makeCompleteCLICapture(t, workspace, mustChangedFiles(t, f.manager, workspace)),
+		StartedAt:  time.Now().UTC().Add(-time.Second),
+		FinishedAt: time.Now().UTC(),
+	}
+	ref, err := f.captures.Save(ctx, attempt.ID, record)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exercise the diagnostic mapping without altering the actual retained artifact.
+	var diagnostic *retainedCLICustodyError
+	if err := retainedCLICustodyFailure(ctx, attempt.ID, captureError("capture_unavailable")); !errors.As(err, &diagnostic) ||
+		diagnostic.attemptID != attempt.ID ||
+		!strings.Contains(err.Error(), "Restore read access or restore the original capture from backup") ||
+		!strings.Contains(err.Error(), "recovery will retry automatically") {
+		t.Fatal("retained custody diagnostic lacks the operator remedy", err)
+	}
+
+	d := &CLIDriver{engine: f.engine, captures: f.captures, manager: f.manager}
+	if err := d.recoverOneRawCLI(ctx, attempt); err != nil {
+		t.Fatal("ordinary capture recovery failed", err)
+	}
+	if n := cliCount(t, f.store, `SELECT count(*) FROM review_execution_evidence WHERE attempt_id=?`, attempt.ID); n != 1 {
+		t.Fatalf("recovery recorded %d evidence rows, want 1", n)
+	}
+	_, recoveredRef, err := f.captures.Read(ctx, attempt.ID)
+	if err != nil || recoveredRef != ref {
+		t.Fatal("normal recovery did not preserve the original capture", err)
 	}
 }

@@ -112,6 +112,9 @@ type Attempt struct {
 }
 
 type Engine struct {
+	restartEndsCLI             bool
+	retainedCLIMu              sync.Mutex
+	retainedCLICursor          map[string]string
 	cliExhaustionRecovery      CLIExhaustionRecoverySource
 	runSourceBudget            time.Duration
 	schedulingNow              func() time.Time
@@ -258,4 +261,10 @@ func actorAllowed(ctx context.Context, tx *sql.Tx, project, actor, worker string
 // concurrent calls by supervisor workers and execution requests.
 func WithExecutionClock(now func() time.Time) EngineOption {
 	return func(e *Engine) { e.schedulingNow = now }
+}
+
+// WithRestartEndsCLIProcesses opts in only when daemon startup proves that
+// every CLI process from the preceding instance has ended.
+func WithRestartEndsCLIProcesses() EngineOption {
+	return func(e *Engine) { e.restartEndsCLI = true }
 }

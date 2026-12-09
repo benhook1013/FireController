@@ -256,7 +256,7 @@ func (e *Engine) scanPendingInLane(ctx context.Context, probeDrafts bool, batchL
 	WHERE o.state='queued'
 	AND NOT EXISTS (SELECT 1 FROM review_operation_waits w WHERE w.operation_id=o.id AND (w.paused=1 OR (w.retry_not_before<>'' AND julianday(w.retry_not_before)>julianday(?))))
 	AND NOT EXISTS (SELECT 1 FROM review_execution_config latest WHERE latest.project_id=o.project_id AND latest.revision=(SELECT MAX(revision) FROM review_execution_config WHERE project_id=o.project_id) AND json_valid(latest.body_json) AND json_extract(latest.body_json,'$.paused')=1)
-	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.account=i.account AND r.action_class=o.channel AND (o.channel='cli' OR r.repository_id=p.github_repository_id))
+	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.account=i.account AND r.action_class=o.channel AND ((o.channel='cli' AND r.execution_ended_at='') OR (o.channel='hosted' AND r.repository_id=p.github_repository_id)))
 	AND NOT EXISTS (SELECT 1 FROM review_execution_reservations r WHERE r.provider=i.provider AND r.repository_id=p.github_repository_id AND r.pull_number=o.pull_number AND r.action_class=o.channel)`
 	type configurationSnapshot struct {
 		configuration Configuration
@@ -536,6 +536,9 @@ func preparationReason(err error) string {
 			return failure.Code
 		}
 		if details, ok := failure.Details.(map[string]string); failure.Code == "review_held" && ok {
+			if sourceRefusalReason(details["reason"]) {
+				return details["reason"]
+			}
 			switch reason := details["reason"]; reason {
 			case "pull_draft", "source_changed":
 				return reason
@@ -543,6 +546,11 @@ func preparationReason(err error) string {
 				return reason
 			}
 		}
+	}
+	var diagnostic *preparationFailure
+	if errors.As(err, &diagnostic) &&
+		diagnostic.stage == "source_resolution" && diagnostic.cause == "provider_rate_limited" {
+		return diagnostic.Error()
 	}
 	return "preparation_failed"
 }
@@ -780,7 +788,8 @@ func (e *Engine) processPendingBatch(ctx context.Context, drivers map[string]Dri
 				state = "cancelled"
 				reason = "supervisor_stopping"
 			}
-			return e.finishPreparation(a, state, reason)
+			_, advanceErr := e.persistAdvance(a, state, reason, "", sourceRefusalFromError(err, state, reason, o.PullNumber))
+			return advanceErr
 		}
 		admitted, err := e.Admit(ctx, o.ProjectID, a.ID, a.Revision, prepared.Anchor, prepared.Intent)
 		if err != nil {
@@ -884,11 +893,15 @@ func persistenceFailure() error {
 // Retry only the same guarded local journal transition, never provider work.
 // Reconcile an ambiguous successful commit before considering another write.
 // A finite failure stops the supervisor visibly with reservations retained.
-func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string) (Attempt, error) {
+func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string, refusal ...*SourceRefusal) (Attempt, error) {
+	var facts *SourceRefusal
+	if len(refusal) > 0 {
+		facts = refusal[0]
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	for attempt := range 3 {
-		next, err := e.Advance(ctx, a.ProjectID, a.ID, a.Revision, state, reason, externalID)
+		next, err := e.advanceWithSourceRefusal(ctx, a.ProjectID, a.ID, a.Revision, state, reason, externalID, facts)
 		if err == nil {
 			return next, nil
 		}
@@ -898,6 +911,13 @@ func (e *Engine) persistAdvance(a Attempt, state, reason, externalID string) (At
 			var recordedReason string
 			if lookupErr == nil {
 				lookupErr = tx.QueryRowContext(ctx, `SELECT reason FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, current.Revision).Scan(&recordedReason)
+			}
+			if lookupErr == nil && facts != nil {
+				var proof string
+				lookupErr = tx.QueryRowContext(ctx, `SELECT source_refusal_json FROM review_execution_transitions WHERE attempt_id=? AND revision=?`, a.ID, current.Revision).Scan(&proof)
+				if lookupErr == nil && proof != sourceRefusalJSON(facts) {
+					lookupErr = conflict()
+				}
 			}
 			_ = tx.Rollback()
 			wantID := externalID

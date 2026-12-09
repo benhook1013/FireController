@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/reviewprovider"
 	"github.com/benhook1013/FireController/internal/reviews"
 	"net/http/httptest"
@@ -836,5 +837,98 @@ func TestRunSelectionEvidenceProofBetweenChoiceAndSettlement(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+type selectionTerminalTestReader struct {
+	*refreshTestReader
+	terminalAt string
+}
+
+func (r *selectionTerminalTestReader) PullWithTerminalTime(ctx context.Context, repo string, number int64) (reviewprovider.Pull, string, error) {
+	pull, err := r.Pull(ctx, repo, number)
+	if number == 2 && pull.State == "closed" {
+		return pull, r.terminalAt, err
+	}
+	return pull, "", err
+}
+
+func TestSelectionVerifiedTerminalMetadataNotifiesOnce(t *testing.T) {
+	const first = "2026-12-01T00:00:00Z"
+	const second = "2026-12-02T00:00:00Z"
+	for _, hasProof := range []bool{true, false} {
+		t.Run(map[bool]string{true: "selection has proof", false: "lifecycle supplies first proof"}[hasProof], func(t *testing.T) {
+			f := attemptProjectionFixture(t, true)
+			previous := int64(1)
+			if _, err := f.e.Configure(t.Context(), f.scope(t, attemptProject, f.admin, true), "terminal-selection-queue", Configuration{
+				ExpectedRevision: &previous, CapabilityID: "test-capability", Mode: "independent", Queue: []int64{2}, Channels: []string{"cli", "hosted"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.EnsureSchema(t.Context(), f.store); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.store.DB().Exec(`INSERT INTO workers(project_id,id,name) VALUES(?,'notice-follower','Follower'),(?,'selection-worker','Selector')`, attemptProject, attemptProject); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+				return reviews.AutoFollow(ctx, tx, core.Scope{ProjectID: attemptProject, WorkerID: "notice-follower"}, 2)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			closed := true
+			reader := &selectionTerminalTestReader{refreshTestReader: &refreshTestReader{
+				pull: func(_ context.Context, _ string, number int64) (reviewprovider.Pull, error) {
+					pull := lifecyclePull(number)
+					if number == 2 && closed {
+						pull.State = "closed"
+					}
+					return pull, nil
+				},
+			}}
+			if hasProof {
+				reader.terminalAt = first
+			}
+			wantNotices := func(want int) {
+				t.Helper()
+				if n := attemptCount(t, f.store, `SELECT count(*) FROM inbox_messages WHERE recipient_worker_id='notice-follower' AND origin_kind='controller'`); n != want {
+					t.Fatalf("terminal notices: got %d want %d", n, want)
+				}
+			}
+			pullNumber := int64(2)
+			selectionEnqueue(t, f, "selection-terminal-proof", "cli", &pullNumber)
+			selectionNext(t, f, reader)
+			if got := lifecycleRead(t, f); got.State != "closed" {
+				t.Fatal("source selection did not publish closure", got.State)
+			}
+			if hasProof {
+				wantNotices(1)
+			} else {
+				wantNotices(0)
+			}
+
+			// Use normal, independent lifecycle metadata polling over the
+			// same event, then a genuine reopen and a different closure.
+			clock := &lifecycleTestClock{now: time.Date(2026, 12, 2, 1, 0, 0, 0, time.UTC)}
+			options, _ := lifecycleOptions([]LifecycleSyncOptions{{Now: clock.Now}})
+			schedule := newLifecycleSchedule(options)
+			reader.terminalAt = first
+			lifecycleTick(t, f, schedule, reader)
+			wantNotices(1)
+			clock.Add(time.Hour)
+			closed = false
+			lifecycleTick(t, f, schedule, reader)
+			if got := lifecycleRead(t, f); got.State != "open" {
+				t.Fatal("lifecycle did not retain reopen", got.State)
+			}
+			wantNotices(1)
+			clock.Add(time.Hour)
+			closed, reader.terminalAt = true, second
+			lifecycleTick(t, f, schedule, reader)
+			if got := lifecycleRead(t, f); got.State != "closed" {
+				t.Fatal("lifecycle did not retain second closure", got.State)
+			}
+			wantNotices(2)
+		})
 	}
 }

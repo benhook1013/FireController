@@ -8,6 +8,7 @@ import (
 	"github.com/benhook1013/FireController/internal/adoptionholds"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 )
@@ -84,6 +85,19 @@ func (e *Engine) configureHTTP(w http.ResponseWriter, r *http.Request) {
 	core.WriteJSON(w, http.StatusCreated, receipt)
 }
 
+// A review request can spend separate store budgets acquiring the writer
+// and committing before the requested result wait starts. Preserve time for
+// the final scoped read and response write; this does not extend those phases.
+func reviewRequestResponseDeadline(now time.Time, waitSeconds int) time.Time {
+	const (
+		writerAdmission = 2 * time.Second
+		writerWork      = 2 * time.Second
+		finalRead       = 2 * time.Second
+		responseWrite   = time.Second
+	)
+	return now.Add(writerAdmission + writerWork + time.Duration(waitSeconds)*time.Second + finalRead + responseWrite)
+}
+
 func (e *Engine) enqueueHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", operationWaitHeader)
 	w.Header().Add("Vary", "Prefer")
@@ -117,7 +131,7 @@ func (e *Engine) enqueueHTTP(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	if err = operationResponseDeadline(w, wait); err != nil {
+	if err = operationResponseDeadlineAt(w, reviewRequestResponseDeadline(time.Now(), wait)); err != nil {
 		core.WriteError(w, err)
 		return
 	}

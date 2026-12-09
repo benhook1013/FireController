@@ -35,6 +35,7 @@ func (e *Engine) notifyOperation(id string) {
 }
 
 var errResultWaitLifetime = errors.New("result wait lifetime ended")
+var errOperationWaitWindow = errors.New("review operation wait window ended")
 
 func (e *Engine) resultWaitContext(ctx context.Context) (context.Context, func()) {
 	waitCtx, cancelWait := context.WithCancelCause(ctx)
@@ -91,18 +92,18 @@ func (e *Engine) WaitOperation(ctx context.Context, scope core.Scope, id string,
 	canceled := func() error {
 		return resultWaitCanceled(waitCtx, "The review result wait was canceled; the retained operation is unchanged.")
 	}
-	read := func() (Operation, error) {
+	read := func(readCtx context.Context) (Operation, error) {
 		if waitCtx.Err() != nil {
 			return Operation{}, canceled()
 		}
-		value, err := e.ReadOperation(waitCtx, scope, id)
+		value, err := e.ReadOperation(readCtx, scope, id)
 		if waitCtx.Err() != nil {
 			return Operation{}, canceled()
 		}
 		return value, err
 	}
 	if waitSeconds == 0 {
-		value, err := read()
+		value, err := read(waitCtx)
 		return value, err == nil && !operationPending(value.State), err
 	}
 	if waitCtx.Err() != nil {
@@ -138,10 +139,25 @@ func (e *Engine) WaitOperation(ctx context.Context, scope core.Scope, id string,
 			delete(e.operationWaiterPrincipals, waiter.principal)
 		}
 	}()
-	timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
-	defer timer.Stop()
+	window, stopWindow := context.WithTimeoutCause(waitCtx, time.Duration(waitSeconds)*time.Second, errOperationWaitWindow)
+	defer stopWindow()
+	// Speculative reads share the polling window. Reserve only one final
+	// authorized read on expiry, using the outer context as before.
 	for {
-		value, err := read()
+		if waitCtx.Err() != nil {
+			return Operation{}, false, canceled()
+		}
+		if errors.Is(context.Cause(window), errOperationWaitWindow) {
+			value, err := read(waitCtx)
+			return value, err == nil && !operationPending(value.State), err
+		}
+		value, err := read(window)
+		if waitCtx.Err() != nil {
+			return Operation{}, false, canceled()
+		}
+		if errors.Is(context.Cause(window), errOperationWaitWindow) {
+			continue
+		}
 		if err != nil {
 			return Operation{}, false, err
 		}
@@ -149,11 +165,7 @@ func (e *Engine) WaitOperation(ctx context.Context, scope core.Scope, id string,
 			return value, true, nil
 		}
 		select {
-		case <-waitCtx.Done():
-			return Operation{}, false, canceled()
-		case <-timer.C:
-			value, err = read()
-			return value, err == nil && !operationPending(value.State), err
+		case <-window.Done():
 		case <-waiter.changed:
 		}
 	}

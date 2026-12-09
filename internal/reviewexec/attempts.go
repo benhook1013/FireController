@@ -168,7 +168,7 @@ func (e *Engine) startAttempt(ctx context.Context, project, id string, draftRead
 			}
 		}
 		var busy int
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_reservations WHERE provider=? AND action_class=? AND ((account=? AND (action_class='cli' OR repository_id=?)) OR (repository_id=? AND pull_number=?))`, capability.Provider, o.Channel, capability.Account, repositoryID, repositoryID, o.PullNumber).Scan(&busy); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM review_execution_reservations WHERE provider=? AND action_class=? AND ((account=? AND ((action_class='cli' AND execution_ended_at='') OR (action_class='hosted' AND repository_id=?))) OR (repository_id=? AND pull_number=?))`, capability.Provider, o.Channel, capability.Account, repositoryID, repositoryID, o.PullNumber).Scan(&busy); err != nil {
 			return err
 		}
 		if busy != 0 {
@@ -329,8 +329,13 @@ func safeText(s string, max int) bool {
 	return true
 }
 
-func (e *Engine) transitionRow(ctx context.Context, tx *sql.Tx, a Attempt, reason, at string) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO review_execution_transitions(attempt_id,revision,state,reason,external_id,created_at) VALUES(?,?,?,?,?,?)`, a.ID, a.Revision, a.State, reason, a.ExternalID, at)
+func (e *Engine) transitionRow(ctx context.Context, tx *sql.Tx, a Attempt, reason, at string, facts ...*SourceRefusal) error {
+	var err error
+	if len(facts) > 0 && facts[0] != nil {
+		_, err = tx.ExecContext(ctx, `INSERT INTO review_execution_transitions(attempt_id,revision,state,reason,external_id,created_at,source_refusal_json) VALUES(?,?,?,?,?,?,?)`, a.ID, a.Revision, a.State, reason, a.ExternalID, at, sourceRefusalJSON(facts[0]))
+	} else {
+		_, err = tx.ExecContext(ctx, `INSERT INTO review_execution_transitions(attempt_id,revision,state,reason,external_id,created_at) VALUES(?,?,?,?,?,?)`, a.ID, a.Revision, a.State, reason, a.ExternalID, at)
+	}
 	if err == nil && e.publishAttempt != nil {
 		return e.publishAttempt(ctx, tx, a)
 	}
@@ -340,6 +345,16 @@ func (e *Engine) transitionRow(ctx context.Context, tx *sql.Tx, a Attempt, reaso
 // Advance records one guarded transition. Uncertain attempts retain both
 // reservations; no retry, lease expiry or restart silently spends another run.
 func (e *Engine) Advance(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string) (Attempt, error) {
+	return e.advanceWithSourceRefusal(ctx, project, id, expectedRevision, state, reason, externalID, nil)
+}
+
+func (e *Engine) advanceWithSourceRefusal(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string, facts *SourceRefusal) (Attempt, error) {
+	return e.advanceGuarded(ctx, project, id, expectedRevision, state, reason, externalID, facts, nil)
+}
+
+// advanceGuarded verifies additional settlement authority inside the same
+// transaction, before any attempt, operation, or reservation change.
+func (e *Engine) advanceGuarded(ctx context.Context, project, id string, expectedRevision int64, state, reason, externalID string, facts *SourceRefusal, guard func(context.Context, *sql.Tx, Attempt, Operation) error) (Attempt, error) {
 	if !identifier.MatchString(reason) || externalID != "" && !identifier.MatchString(externalID) {
 		return Attempt{}, invalid()
 	}
@@ -358,6 +373,22 @@ func (e *Engine) Advance(ctx context.Context, project, id string, expectedRevisi
 		o, err := readOperation(ctx, tx, project, a.OperationID)
 		if err != nil {
 			return err
+		}
+		if !validSourceRefusal(facts, state, reason, o.PullNumber) {
+			return invalid()
+		}
+		if reason == CLICoverageProofUnavailable {
+			if state != "failed" || externalID != "" {
+				return conflict()
+			}
+			if err := requireEndedCLIWithoutCoverage(ctx, tx, a, o); err != nil {
+				return err
+			}
+		}
+		if guard != nil {
+			if err := guard(ctx, tx, a, o); err != nil {
+				return err
+			}
 		}
 		at, err := attemptRecordingStamp(ctx, tx, o, &a, e.sampleAttemptTime())
 		if err != nil {
@@ -386,7 +417,7 @@ func (e *Engine) Advance(ctx context.Context, project, id string, expectedRevisi
 				return err
 			}
 		}
-		if err = e.transitionRow(ctx, tx, a, reason, at); err != nil {
+		if err = e.transitionRow(ctx, tx, a, reason, at, facts); err != nil {
 			return err
 		}
 		if err = core.AppendEvent(ctx, tx, core.Scope{ProjectID: o.ProjectID, PrincipalID: o.ActorID, WorkerID: o.WorkerID}, "review.operation_updated", o.ID, o.Revision+1, struct{}{}); err != nil {
@@ -474,10 +505,13 @@ func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, select
 		if err != nil {
 			return err
 		}
+		now := e.sampleAttemptTime()
 		if len(ids) == 0 {
+			if selected == nil {
+				return e.endRestartedCLIExecutions(ctx, tx, now)
+			}
 			return nil
 		}
-		now := e.sampleAttemptTime()
 		for _, x := range ids {
 			if skipped[x.id] || selected != nil && !selected[x.id] {
 				continue
@@ -570,6 +604,9 @@ func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, select
 			}
 			changed = append(changed, a.OperationID)
 		}
+		if selected == nil {
+			return e.endRestartedCLIExecutions(ctx, tx, now)
+		}
 		return nil
 	})
 	if err == nil {
@@ -582,4 +619,15 @@ func (e *Engine) recoverInterruptedSelected(ctx context.Context, skipped, select
 
 func (e *Engine) holdOperation(ctx context.Context, tx *sql.Tx, o Operation, reason, at string) error {
 	return holdOperation(ctx, tx, o, reason, at)
+}
+
+// endRestartedCLIExecutions records the restart as proof that every uncertain
+// CLI process of a previous instance ended. It frees account capacity only; the
+// PR reservation stays until the result is recovered or restart-settled.
+func (e *Engine) endRestartedCLIExecutions(ctx context.Context, tx *sql.Tx, now time.Time) error {
+	if !e.restartEndsCLI {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE review_execution_reservations SET execution_ended_at=? WHERE action_class='cli' AND execution_ended_at='' AND attempt_id IN (SELECT a.id FROM review_execution_attempts a JOIN review_operations o ON o.attempt_id=a.id AND o.id=a.operation_id WHERE a.state='uncertain' AND o.channel='cli')`, now.UTC().Format(time.RFC3339Nano))
+	return err
 }

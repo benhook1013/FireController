@@ -28,20 +28,28 @@ func sourceDisplayPull(plan SourcePlan) reviews.PullInput {
 	if p.ChangedFiles >= 0 && p.Additions != nil && p.Deletions != nil {
 		pull.Diff = &reviews.PullDiff{Files: p.ChangedFiles, Additions: *p.Additions, Deletions: *p.Deletions}
 	}
+	if p.HeadRef != "" && p.HeadRepositoryID > 0 && plan.Repository.DefaultBranch != "" {
+		pull.Branches = &reviews.PullBranches{HeadRepositoryID: p.HeadRepositoryID, HeadRef: p.HeadRef, DeliveryRef: plan.Repository.DefaultBranch}
+		if !reviews.ValidSourceDisplayMetadata(pull) {
+			pull.Branches = nil
+		}
+	}
 	return pull
 }
 
-func publishSourcePlans(ctx context.Context, tx *sql.Tx, scope core.Scope, repo int64, pins map[int64]reviews.SourceMetadataPin, plans []SourcePlan) error {
+func publishSourcePlans(ctx context.Context, tx *sql.Tx, scope core.Scope, repo int64, pins map[int64]reviews.SourceMetadataPin, plans []SourcePlan, terminalTimes map[int64]string) error {
 	if len(plans) == 0 || len(pins) == 0 {
 		return nil
 	}
-	pulls := make([]reviews.PullInput, 0, len(plans))
+	observations := make([]reviews.SourceStatus, 0, len(plans))
 	for _, plan := range plans {
 		if plan.Repository.ID != repo || !sameTarget(plan.Pull, repo, plan.Pull.Number) {
 			return invalid()
 		}
-		pulls = append(pulls, sourceDisplayPull(plan))
+		observations = append(observations, reviews.SourceStatus{Pull: sourceDisplayPull(plan), VerifiedRepository: plan.Repository})
 	}
-	_, err := reviews.PublishSourceMetadata(ctx, tx, scope, repo, pins, pulls)
+	// Only same-read provider timestamps can notify. Other plans update display
+	// only and remain eligible for later verified lifecycle delivery.
+	_, err := reviews.PublishVerifiedSourceStatuses(ctx, tx, scope, repo, pins, observations, terminalTimes)
 	return err
 }

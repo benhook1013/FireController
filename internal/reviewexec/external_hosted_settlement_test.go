@@ -13,6 +13,12 @@ import (
 )
 
 func TestExternalHostedNoCreditSettlementHTTP(t *testing.T) {
+	t.Run("active review takes priority", func(t *testing.T) { checkExternalHostedNoCreditSettlementHTTP(t, true) })
+	t.Run("pending observer settles existing queued work", func(t *testing.T) { checkExternalHostedNoCreditSettlementHTTP(t, false) })
+}
+
+func checkExternalHostedNoCreditSettlementHTTP(t *testing.T, active bool) {
+	t.Helper()
 	f := attemptProjectionFixture(t, true)
 	// Operate on a synthetic observer result for an old reviewed head,
 	// without trusting or changing the ordinary visible PR head.
@@ -25,7 +31,16 @@ func TestExternalHostedNoCreditSettlementHTTP(t *testing.T) {
 	// Tick only the first enrolled pull; a second pull remains in the
 	// workspace and in the subsequent complete replacement.
 	s := newLifecycleSchedule(options)
-	native := f.start(t, attemptProject, f.enqueue(t, attemptProject, "settlement-native", "hosted", 2, 2))
+	var target, independent Receipt
+	if active {
+		f.start(t, attemptProject, f.enqueue(t, attemptProject, "settlement-native", "hosted", 2, 2))
+	} else {
+		roundGrant(t, f, 2, "hosted", 0, 0, 4, "settlement-hosted-grant")
+		// The queued intents exist before observing external evidence, so
+		// this case verifies settlement can hold existing same-pull work.
+		target = f.enqueue(t, attemptProject, "settlement-hold-target", "hosted", 2, 2)
+		independent = f.enqueue(t, attemptProject, "settlement-leave-peer", "hosted", 4, 2)
+	}
 	older := strings.Repeat("d", 40)
 	snapshot := externalSnapshot(2, older)
 	root := &snapshot.Reviews[0]
@@ -81,16 +96,13 @@ func TestExternalHostedNoCreditSettlementHTTP(t *testing.T) {
 	refuse(encoded(batch), "", "settlement-anonymous", 401, "")
 	refuse(encoded(batch), f.reader, "settlement-reader", 403, "")
 	refuse(encoded(batch), f.other, "settlement-other", 403, "")
-	refuse(encoded(ExternalHostedSettlement{CountRound: &yes, Runs: selected}), f.writer, "settlement-credit", 409, "external_hosted_round_credit_unavailable")
 	refuse(encoded(ExternalHostedSettlement{Runs: selected}), f.writer, "settlement-explicit", 400, "validation_failed")
-	refuse(encoded(batch), f.writer, "settlement-active", 409, "review_busy")
-	if _, err := f.e.Advance(t.Context(), attemptProject, native.ID, native.Revision, "failed", "synthetic-failure", ""); err != nil {
-		t.Fatal(err)
+	if active {
+		refuse(encoded(ExternalHostedSettlement{CountRound: &yes, Runs: selected}), f.writer, "settlement-credit-while-active", 409, "review_busy")
+		refuse(encoded(batch), f.writer, "settlement-active", 409, "review_busy")
+		return
 	}
 
-	roundGrant(t, f, 2, "hosted", 0, 0, 4, "settlement-hosted-grant")
-	target := f.enqueue(t, attemptProject, "settlement-hold-target", "hosted", 2, 2)
-	independent := f.enqueue(t, attemptProject, "settlement-leave-peer", "hosted", 4, 2)
 	var rev int64
 	if err := f.store.DB().QueryRow(`SELECT revision FROM review_workspace WHERE project_id=?`, attemptProject).Scan(&rev); err != nil {
 		t.Fatal(err)
