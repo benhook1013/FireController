@@ -588,16 +588,16 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 		if blockers, ok := result.Details.(WorkerRetirementBlockers); ok {
 			var actions []string
 			if blockers.Jobs.Count > 0 {
-				actions = append(actions, "Complete or reassign listed jobs.")
+				actions = append(actions, "Complete or reassign listed unfinished jobs.")
 			}
 			if blockers.Notes.Count > 0 {
-				actions = append(actions, "Before notes, clear all jobs and refresh. Consume only still-listed notes with stable ownership; else leave pending.")
+				actions = append(actions, "Refresh before notes. Reassign completed jobs without reopening if needed. Clear only still-listed notes with stable ownership.")
 			}
 			if blockers.Messages.Count > 0 {
-				actions = append(actions, "Inspect then ACK with inbox_ack or inbox ack. For notice reads, opt in with X-FC-Inbox-Origin: controller-v1; see docs/worker-retirement.md. If blocked, ask the recipient or a manager.")
+				actions = append(actions, "Inspect; ACK as recipient via inbox_ack(message_id, idempotency_key) or inbox ack ID --key KEY. Project managers keep their worker; select recipient via worker_id or --worker. Notice reads: X-FC-Inbox-Origin: controller-v1.")
 			}
 			if len(actions) > 0 {
-				actions = append(actions, "Refresh each batch. Stop if retired is true. Otherwise, if can_retire is true, retry retirement.", "Lost access? Confirm via another authorized binding or a project manager.")
+				actions = append(actions, "Refresh each batch; stop if retired, retry if can_retire.", "Lost access? Confirm via authorized binding or manager.")
 				result.Action = strings.Join(actions, " ")
 			}
 		}

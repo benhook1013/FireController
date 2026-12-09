@@ -234,7 +234,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 1, "jobs": 6, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 1, "jobs": 6, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_front_frames":              {"review_fronts", 1, "project_id channel repository_id configuration_revision checked_at source_observed_at complete source_reason prefix_json"},
 	"review_operation_waits":           {"review_execution", 9, "operation_id baseline_attempt_id retry_not_before paused"},
@@ -627,6 +627,16 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if err := core.ValidateEventAssignmentIndex(ctx, db, versions["event_assignment_index"] > 0); err != nil {
 		return nil, schemaInventoryError(ctx)
 	}
+	assignmentExpiryIndexed := versions["event_assignment_expiry_index"] > 0
+	if assignmentExpiryIndexed && versions["event_assignment_index"] == 0 {
+		return nil, invalid()
+	}
+	if err := core.ValidateEventAssignmentExpiryIndex(ctx, db, assignmentExpiryIndexed); err != nil {
+		return nil, schemaInventoryError(ctx)
+	}
+	if err := core.ValidateEventMessageSendIndex(ctx, db, versions["event_message_send_index"] > 0); err != nil {
+		return nil, schemaInventoryError(ctx)
+	}
 	workerDisplayOrderStamped := versions["worker_display_order"] > 0
 	if version < 6 && workerDisplayOrderStamped {
 		return nil, invalid()
@@ -640,7 +650,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	var hasInboxCreationCutover bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key=?)`,
 		inbox.WorkerCreationCutoverKey).Scan(&hasInboxCreationCutover); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, inboxSchemaInventoryError(ctx, err, versions["inbox"])
 	}
 	if hasInboxCreationCutover != (versions["inbox"] >= inbox.WorkerCreationSchemaVersion) {
 		return nil, invalid()
@@ -649,10 +659,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	// before inspection, restoration or activation can accept them.
 	if versions["inbox"] == inbox.WorkerCreationSchemaVersion {
 		if err := inbox.ValidateCurrentPhysicalSchema(ctx, db); err != nil {
-			if errors.Is(err, inbox.ErrSnapshotReadUnavailable) {
-				return nil, unavailable()
-			}
-			return nil, schemaInventoryError(ctx)
+			return nil, inboxSchemaInventoryError(ctx, err, versions["inbox"])
 		}
 	}
 	// The retained physical stamp, not a caller's semantic validation
@@ -1030,10 +1037,10 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		}
 	}
 	if err := inbox.ValidateNativeWorkerHandlingBoundary(ctx, db, versions["inbox"]); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, inboxSchemaInventoryError(ctx, err, versions["inbox"])
 	}
 	if err := inbox.ValidateWorkerCreationBoundary(ctx, db, versions["inbox"]); err != nil {
-		return nil, schemaInventoryError(ctx)
+		return nil, inboxSchemaInventoryError(ctx, err, versions["inbox"])
 	}
 	status, err := readRecoveryStatus(ctx, db)
 	if err != nil || status.State == "inactive" && !allowInactive {
@@ -1997,6 +2004,13 @@ func validateBaseMigrationNamespace(ctx context.Context, db sqlReader, version i
 		}
 	}
 	return nil
+}
+
+func inboxSchemaInventoryError(ctx context.Context, err error, version int) error {
+	if version == inbox.WorkerCreationSchemaVersion && inbox.IsSnapshotReadUnavailable(err) {
+		return unavailable()
+	}
+	return schemaInventoryError(ctx)
 }
 
 func schemaInventoryError(ctx context.Context) error {

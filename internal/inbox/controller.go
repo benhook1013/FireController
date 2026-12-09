@@ -43,6 +43,17 @@ func validMessageOrigin(origin, sender string) bool {
 	return origin == "controller" && sender == "" || origin == "" && cleanID(sender) && utf8.ValidString(sender)
 }
 
+const controllerNoticeSendEvidenceSQL = `SELECT count(*),COALESCE(min(CASE WHEN json_valid(payload_json)
+ AND typeof(revision)='integer' AND revision=1
+ THEN json_extract(payload_json,'$.origin_kind') IS 'controller'
+  AND json_extract(payload_json,'$.sender_worker_id') IS ''
+  AND json_extract(payload_json,'$.recipient_worker_id') IS ?
+  AND json_extract(payload_json,'$.conversation_id') IS ?
+ ELSE 0 END),0),
+ max(CASE WHEN typeof(actor_id)='text' AND octet_length(actor_id)<=256 THEN actor_id END)
+ FROM (SELECT actor_id,revision,payload_json FROM events
+       WHERE project_id=? AND resource_id=? AND event_type='message.sent' LIMIT 2)`
+
 // PublishControllerMessage is for trusted internal producers using the context
 // and transaction of their owning Store write callback, so live hints follow
 // commit. On a non-nil error, return it from the owning write callback so
@@ -93,19 +104,12 @@ func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope,
 		// Before reporting success, verify the one committed send for this notice.
 		var total int
 		var valid bool
-		if err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(min(CASE WHEN json_valid(payload_json)
- AND typeof(revision)='integer' AND revision=1 AND actor_id<>''
- THEN json_extract(payload_json,'$.origin_kind') IS 'controller'
-  AND json_extract(payload_json,'$.sender_worker_id') IS ''
-  AND json_extract(payload_json,'$.recipient_worker_id') IS ?
-  AND json_extract(payload_json,'$.conversation_id') IS ?
- ELSE 0 END),0)
- FROM (SELECT actor_id,revision,payload_json FROM events
-       WHERE project_id=? AND resource_id=? AND event_type='message.sent' LIMIT 2)`,
-			storedRecipient, conversation, scope.ProjectID, id).Scan(&total, &valid); err != nil {
+		var sendActor sql.NullString
+		if err := tx.QueryRowContext(ctx, controllerNoticeSendEvidenceSQL,
+			storedRecipient, conversation, scope.ProjectID, id).Scan(&total, &valid, &sendActor); err != nil {
 			return "", err
 		}
-		if total != 1 || !valid {
+		if total != 1 || !valid || !sendActor.Valid || !validReplayActor(sendActor.String) {
 			return "", core.Fail("storage_unavailable", "Stored Controller notification delivery is unavailable.", http.StatusInternalServerError)
 		}
 		return id, nil

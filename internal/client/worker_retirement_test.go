@@ -214,10 +214,20 @@ func TestWorkerRetirementMessageBlockerOffersAckHandoff(t *testing.T) {
 	if !reflect.DeepEqual(failure.Details, preview.Blockers) {
 		t.Fatal("retirement blocker lost its typed details", failure)
 	}
-	for _, guidance := range []string{"inbox_ack (message_id, idempotency_key)", "inbox ack <message-id> --key <key>", "bound recipient", "only a project manager acting as their own worker", "worker_id or --worker", "ask the recipient or a project manager", "Refresh each batch"} {
-		if !strings.Contains(failure.Action, guidance) {
-			t.Fatalf("retirement blocker lost ACK handoff %q: %s", guidance, failure.Action)
+	if len(failure.Action) > 512 {
+		t.Fatalf("retirement ACK handoff exceeded its bound: %d bytes", len(failure.Action))
+	}
+	remaining := failure.Action
+	for _, guidance := range []string{
+		"ACK as recipient", "inbox_ack(message_id, idempotency_key)", "inbox ack ID --key KEY",
+		"Project managers keep their worker", "select recipient via worker_id or --worker",
+		"Notice reads: X-FC-Inbox-Origin: controller-v1", "Refresh each batch",
+	} {
+		_, after, ok := strings.Cut(remaining, guidance)
+		if !ok {
+			t.Fatalf("retirement blocker lost or reordered ACK handoff %q: %s", guidance, failure.Action)
 		}
+		remaining = after
 	}
 }
 

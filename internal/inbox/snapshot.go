@@ -51,7 +51,9 @@ func inboxDefinition(sql string) string {
 // carries no driver diagnostics or snapshot data.
 var ErrSnapshotReadUnavailable = errors.New("Inbox snapshot read could not complete.")
 
-func isInboxSnapshotReadUnavailable(err error) bool {
+// IsSnapshotReadUnavailable recognizes both the sanitized snapshot marker and
+// a driver I/O error from a direct SQLite read.
+func IsSnapshotReadUnavailable(err error) bool {
 	var coded interface{ Code() int }
 	return errors.Is(err, ErrSnapshotReadUnavailable) ||
 		(errors.As(err, &coded) && coded.Code()&0xff == sqlite3.SQLITE_IOERR)
@@ -67,7 +69,7 @@ func (e inboxSchemaReadUnavailable) Unwrap() []error {
 // replacing the normalized storage error to which startup callers already map.
 func normalizeInboxSchemaReadError(err error) error {
 	normalized := core.NormalizeStorageError(err)
-	if isInboxSnapshotReadUnavailable(err) {
+	if IsSnapshotReadUnavailable(err) {
 		return inboxSchemaReadUnavailable{normalized}
 	}
 	return normalized
@@ -77,7 +79,7 @@ func normalizeInboxSchemaReadError(err error) error {
 // migrating old bundles or manufacturing delivery events for imported workers.
 func ValidateSnapshot(ctx context.Context, q queryer, version int) error {
 	invalid := func(cause error) error {
-		if version == WorkerCreationSchemaVersion && isInboxSnapshotReadUnavailable(cause) {
+		if version == WorkerCreationSchemaVersion && IsSnapshotReadUnavailable(cause) {
 			return ErrSnapshotReadUnavailable
 		}
 		return core.Fail("storage_unavailable", "Stored inbox origins or conversation references are unavailable.", 500)

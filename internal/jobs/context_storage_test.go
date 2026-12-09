@@ -3,7 +3,9 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -170,14 +172,14 @@ func TestAssignmentAttentionFitsRetainedOwnerEnvelope(t *testing.T) {
 	}))
 	Register(mux, store)
 	inbox.Register(mux, store)
-	request := func(method, path, worker, key string, body any, want int) receipt {
+	request := func(method, path, bearer, worker, key string, body any, want int) receipt {
 		t.Helper()
 		data, err := json.Marshal(body)
 		if err != nil {
 			t.Fatal(err)
 		}
 		r := httptest.NewRequest(method, path, bytes.NewReader(data))
-		r.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+		r.Header.Set("Authorization", "Bearer "+bearer)
 		r.Header.Set("Idempotency-Key", key)
 		if worker != "" {
 			r.Header.Set("X-FC-Worker", worker)
@@ -193,10 +195,16 @@ func TestAssignmentAttentionFitsRetainedOwnerEnvelope(t *testing.T) {
 		}
 		return result
 	}
-	project := request("POST", "/api/v1/projects", "", "new-project", map[string]any{"name": "Handoff", "repository": "synthetic/context"}, 200).ID
+	admin := strings.TrimSpace(string(token))
+	project := request("POST", "/api/v1/projects", admin, "", "new-project", map[string]any{"name": "Handoff", "repository": "synthetic/context"}, 200).ID
 	path := "/api/v1/projects/" + project
-	dispatcher := request("POST", path+"/workers", "", "new-dispatcher", map[string]any{"name": "Dispatcher"}, 200).ID
-	receiver := request("POST", path+"/workers", "", "new-owner", map[string]any{"name": "Receiver"}, 200).ID
+	dispatcher := request("POST", path+"/workers", admin, "", "new-dispatcher", map[string]any{"name": "Dispatcher"}, 200).ID
+	receiver := request("POST", path+"/workers", admin, "", "new-owner", map[string]any{"name": "Receiver"}, 200).ID
+	dispatcherBearer := core.NewID("fixture")
+	digest := sha256.Sum256([]byte(dispatcherBearer))
+	request("POST", path+"/credentials", admin, "", "grant-dispatcher", map[string]any{
+		"token_sha256": hex.EncodeToString(digest[:]), "permissions": []string{"read", "write"},
+	}, http.StatusOK)
 	owner := strings.Repeat("a", 4045)
 	db := store.DB()
 	// Retained worker records intentionally keep opaque exact IDs. Use the
@@ -204,20 +212,20 @@ func TestAssignmentAttentionFitsRetainedOwnerEnvelope(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO workers(project_id,id,name) VALUES(?,?,'Retained owner')`, project, owner); err != nil {
 		t.Fatal(err)
 	}
-	original := request("POST", path+"/jobs", "", "create-with-retained-owner", map[string]any{"title": "Handoff", "worker_id": owner}, 201)
+	original := request("POST", path+"/jobs", admin, "", "create-with-retained-owner", map[string]any{"title": "Handoff", "worker_id": owner}, 201)
 	if ordinary := assignmentAttentionSender(dispatcher, "", receiver); ordinary != dispatcher {
 		t.Fatalf("ordinary assignment changed representable sender: %q", ordinary)
 	}
 	edit := map[string]any{"expected_revision": original.Revision, "worker_id": receiver}
-	first := request("PATCH", path+"/jobs/"+original.ID, dispatcher, "bound-worker-handoff", edit, 200)
-	if replay := request("PATCH", path+"/jobs/"+original.ID, dispatcher, "bound-worker-handoff", edit, 200); replay != first || first.Revision != original.Revision+1 {
+	first := request("PATCH", path+"/jobs/"+original.ID, dispatcherBearer, dispatcher, "bound-worker-handoff", edit, 200)
+	if replay := request("PATCH", path+"/jobs/"+original.ID, dispatcherBearer, dispatcher, "bound-worker-handoff", edit, 200); replay != first || first.Revision != original.Revision+1 {
 		t.Fatalf("handoff retry changed the durable receipt: %v, %v", first, replay)
 	}
-	authenticatedPrincipal := func(worker string) string {
+	authenticatedPrincipal := func(bearer, worker string) string {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodGet, path+"/jobs/"+first.ID, nil)
 		r.SetPathValue("project_id", project)
-		r.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+		r.Header.Set("Authorization", "Bearer "+bearer)
 		if worker != "" {
 			r.Header.Set("X-FC-Worker", worker)
 		}
@@ -227,8 +235,11 @@ func TestAssignmentAttentionFitsRetainedOwnerEnvelope(t *testing.T) {
 		}
 		return scope.PrincipalID
 	}
-	creationPrincipal := authenticatedPrincipal("")
-	handoffPrincipal := authenticatedPrincipal(dispatcher)
+	creationPrincipal := authenticatedPrincipal(admin, "")
+	handoffPrincipal := authenticatedPrincipal(dispatcherBearer, dispatcher)
+	if creationPrincipal == handoffPrincipal {
+		t.Fatal("fixture did not exercise two authenticated principals")
+	}
 	var prior, next, priorActor, nextActor string
 	if err := db.QueryRowContext(ctx, `SELECT json_extract(p.state_json,'$.worker_id'),json_extract(n.state_json,'$.worker_id'),p.actor_id,n.actor_id
 		FROM job_history p JOIN job_history n USING(project_id,job_id)

@@ -63,9 +63,34 @@ func (s *Store) MessageEventCursor(ctx context.Context, tx *sql.Tx, scope Scope,
 	return s.messageReplayCursor(scope, position), nil
 }
 
+const assignmentExpiryProbeLimit = 64
+
+const assignmentExpiryProbeSQL = `SELECT coalesce(max(sequence>? AND sequence<=?),0),count(*) FROM (
+	SELECT sequence FROM events INDEXED BY ` + eventAssignmentExpiryIndexName + `
+	WHERE project_id=? AND json_extract(payload_json,'$.recipient_worker_id')=?
+		AND julianday(created_at)<julianday(?) AND event_type IN (` + assignmentEventKinds + `)
+	ORDER BY julianday(created_at),sequence LIMIT ?)`
+
 func messageReplayAssignmentExpired(ctx context.Context, tx *sql.Tx, scope Scope, after, through int64, cutoff string) (bool, error) {
+	if after >= through {
+		return false, nil
+	}
+	// Start with a capped age seek. Fresh histories often have no expired rows;
+	// a small candidate set proves expiry without rescanning the replay gap on
+	// each page. The sequence bounds are applied outside the limited age scan.
 	var expired bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events
+	var candidates int
+	if err := tx.QueryRowContext(ctx, assignmentExpiryProbeSQL,
+		after, through, scope.ProjectID, scope.WorkerID, cutoff, assignmentExpiryProbeLimit).
+		Scan(&expired, &candidates); err != nil {
+		return false, err
+	}
+	if expired || candidates < assignmentExpiryProbeLimit {
+		return expired, nil
+	}
+	// A full probe cannot rule out an expired row deeper in the index. Fall
+	// back to the original exact sequence-range query in the same snapshot.
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events INDEXED BY `+EventAssignmentIndexName+`
 		WHERE project_id=? AND sequence>? AND sequence<=?
 			AND julianday(created_at)<julianday(?)
 			AND event_type IN (`+assignmentEventKinds+`)

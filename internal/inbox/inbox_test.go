@@ -720,6 +720,65 @@ func TestInvalidKeysCannotCreateMessageReceiptsOrTransitions(t *testing.T) {
 	}
 }
 
+func TestFirstAssignmentRecoveryPageAcceptsExplicitEmptyCursor(t *testing.T) {
+	f := setup(t)
+	route := f.path(f.a, "inbox/"+f.recipient+"/snapshot")
+	type recoveryPage struct {
+		EventCursor string `json:"event_cursor"`
+		Inbox       struct {
+			Cursor  string `json:"cursor"`
+			HasMore bool   `json:"has_more"`
+		} `json:"inbox"`
+	}
+	read := func(query string) recoveryPage {
+		t.Helper()
+		var page recoveryPage
+		decode(t, f.request(http.MethodGet, route+"?"+query, f.clientA, f.recipient, "", nil), http.StatusOK, &page)
+		return page
+	}
+
+	f.send(f.a, f.clientA, f.sender, f.recipient, "First notice", "", "")
+	prior := read("limit=1").EventCursor
+	f.send(f.a, f.clientA, f.sender, f.recipient, "Second notice", "", "")
+	if prior == "" {
+		t.Fatal("initial snapshot did not supply its event cursor")
+	}
+	recover := "limit=1&assignment_after=" + url.QueryEscape(prior)
+	want, got := read(recover), read(recover+"&cursor=")
+	if want != got || !got.Inbox.HasMore || got.Inbox.Cursor == "" || got.EventCursor == "" {
+		t.Fatalf("empty page cursor changed assignment recovery: got %+v, want %+v", got, want)
+	}
+	continuation := f.request(http.MethodGet, route+"?"+recover+"&cursor="+url.QueryEscape(got.Inbox.Cursor),
+		f.clientA, f.recipient, "", nil)
+	decode(t, continuation, http.StatusBadRequest, nil)
+}
+
+func TestOutboxPreservesRetainedTimestampSpellingAcrossEncodings(t *testing.T) {
+	for _, encoding := range []string{"UTF-8", "UTF-16LE", "UTF-16BE"} {
+		t.Run(encoding, func(t *testing.T) {
+			f := setupInboxEncoding(t, inbox.EnsureSchema, encoding)
+			item := preparedMessage(f)
+			item.CreatedAt = "2026-11-03T01:02:03.123456789012345+01:00"
+			if err := preparedMessageTx(t, f, func(tx *sql.Tx) error {
+				return inbox.InsertPreparedMessage(t.Context(), tx, f.a, "retained-timestamp", "retained-thread", "", item)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var page struct {
+				Items []struct {
+					ID        string `json:"id"`
+					CreatedAt string `json:"created_at"`
+				} `json:"items"`
+			}
+			decode(t, f.request(http.MethodGet, f.path(f.a, "outbox/"+item.SenderWorkerID),
+				f.clientA, item.SenderWorkerID, "", nil), http.StatusOK, &page)
+			if len(page.Items) != 1 || page.Items[0].ID != "retained-timestamp" || page.Items[0].CreatedAt != item.CreatedAt {
+				t.Fatalf("sender page changed an ordinary retained timestamp: %+v", page)
+			}
+		})
+	}
+}
+
 func TestCurrentInboxWireBodyBudgetAcrossEncodings(t *testing.T) {
 	for _, tc := range []struct {
 		encoding            string

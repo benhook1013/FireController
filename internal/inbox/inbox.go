@@ -227,7 +227,7 @@ func (h *handler) snapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	var assignmentAfter []string
 	if encoded, present := query["assignment_after"]; present {
-		if encoded[0] == "" || query.Has("cursor") {
+		if encoded[0] == "" || query.Get("cursor") != "" {
 			core.WriteError(w, core.Fail("validation_failed", "Use assignment_after only on the first page of an assignment recovery snapshot.", http.StatusBadRequest))
 			return
 		}
@@ -296,7 +296,7 @@ func (h *handler) inboxPage(ctx context.Context, db queryer, scope core.Scope, w
 
 // A missing receipt may denote a predecessor worker send, but after the
 // cutover the row distinguishes a native send from an explicit historical import.
-const workerCreationEvidenceSQL = `CASE
+var workerCreationEvidenceSQL = `CASE
  WHEN m.origin_kind='worker' AND wc.sent_sequence IS NULL
  AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='` + WorkerCreationCutoverKey + `'
   AND CAST(CAST(value AS INTEGER) AS TEXT)=value AND m.sequence<=CAST(value AS INTEGER))
@@ -305,6 +305,13 @@ const workerCreationEvidenceSQL = `CASE
   SELECT 1 FROM events e WHERE e.sequence=wc.sent_sequence
    AND e.project_id=m.project_id AND e.resource_id=m.id AND e.event_type='message.sent'
    AND typeof(e.revision)='integer' AND e.revision=1
+   AND CASE WHEN typeof(e.payload_json)='text' AND octet_length(e.payload_json)<=` + strconv.Itoa(core.MaxEventPayloadBytes) + `*octet_length('a') THEN
+    CASE WHEN json_valid(e.payload_json) THEN
+     json_type(e.payload_json,'$.recipient_worker_id')='text' AND json_extract(e.payload_json,'$.recipient_worker_id')=m.recipient_worker_id
+     AND json_type(e.payload_json,'$.sender_worker_id')='text' AND json_extract(e.payload_json,'$.sender_worker_id')=m.sender_worker_id
+     AND json_type(e.payload_json,'$.conversation_id')='text' AND json_extract(e.payload_json,'$.conversation_id')=m.conversation_id
+    END
+   END
  ) THEN 1 END
  ELSE 0 END`
 
@@ -314,13 +321,17 @@ const controllerRootValidSQL = `CASE WHEN m.origin_kind='controller' THEN m.repl
 	AND NOT EXISTS (SELECT 1 FROM inbox_messages x WHERE x.project_id=m.project_id AND x.conversation_id=m.conversation_id AND x.id<>m.id)
 ) ELSE 1 END`
 
+// Retained timestamps have a 64-byte UTF-8 wire bound. SQLite's storage
+// encoding can use up to twice those bytes; validate the original text in Go.
+const storedMessageCreatedAtSQL = `CASE WHEN typeof(m.created_at)='text' AND length(CAST(m.created_at AS BLOB))<=128 THEN m.created_at END`
+
 func messagePageSQL(ctx context.Context, projectID, workerID string, unread, unacknowledged, newest bool, limit int, after int64, direction messageDirection) (string, []any) {
 	workerColumn := "m.recipient_worker_id"
 	if direction == outgoingMessages {
 		workerColumn = "m.sender_worker_id"
 	}
 	projected := unread || unacknowledged
-	query := `SELECT m.sequence,m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,CASE WHEN typeof(m.body)='text' THEN m.body END,m.created_at,s.seen,s.acknowledged,m.origin_kind,CASE WHEN typeof(s.revision)='integer' THEN s.revision END,` + workerCreationEvidenceSQL + "," + controllerRootValidSQL
+	query := `SELECT m.sequence,m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,CASE WHEN typeof(m.body)='text' THEN m.body END,` + storedMessageCreatedAtSQL + `,s.seen,s.acknowledged,m.origin_kind,CASE WHEN typeof(s.revision)='integer' THEN s.revision END,` + workerCreationEvidenceSQL + "," + controllerRootValidSQL
 	if projected {
 		query += ",m.outbox_state"
 	}
@@ -698,7 +709,7 @@ func (h *handler) readMessage(w http.ResponseWriter, r *http.Request) {
 	var body, createdAt sql.NullString
 	var controllerRootValid bool
 	err = h.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
-		err := tx.QueryRowContext(ctx, `SELECT m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,COALESCE(m.reply_to_message_id,''),CASE WHEN typeof(m.body)='text' AND octet_length(m.body)<=?*octet_length('a') THEN m.body END,CASE WHEN typeof(m.created_at)='text' AND length(CAST(m.created_at AS BLOB))<=128 THEN m.created_at END,m.origin_kind,
+		err := tx.QueryRowContext(ctx, `SELECT m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,COALESCE(m.reply_to_message_id,''),CASE WHEN typeof(m.body)='text' AND octet_length(m.body)<=?*octet_length('a') THEN m.body END,`+storedMessageCreatedAtSQL+`,m.origin_kind,
 			`+controllerRootValidSQL+`
 			FROM inbox_messages m WHERE m.project_id=? AND m.id=?`+originSQL(ctx, "m."), MaxBodyBytes, scope.ProjectID, r.PathValue("message_id")).Scan(&value.ID, &value.ConversationID, &value.SenderWorkerID, &value.RecipientWorkerID, &value.ReplyToMessageID, &body, &createdAt, &value.OriginKind, &controllerRootValid)
 		if err != nil {

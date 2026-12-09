@@ -1157,47 +1157,60 @@ func TestAssignmentSelectionAcrossMessageEventTransports(t *testing.T) {
 		assertAssignment(readPage(t, reader))
 		activeStreams[i].Body.Close()
 	}
-	for _, selection := range []string{"", "&include_assignments=false", "&include_assignments=true"} {
-		resp := request("message-events", selection, http.StatusOK)
-		var page core.EventPage
-		if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
-			t.Fatal(err)
+	t.Run("supported selections with and without Controller origin", func(t *testing.T) {
+		for _, controller := range []bool{false, true} {
+			for _, selection := range []string{"", "&include_assignments=false", "&include_assignments=true"} {
+				resp := requestWithOrigin("message-events", selection, controller, http.StatusOK)
+				var page core.EventPage
+				if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if selection == "&include_assignments=true" {
+					assertAssignment(page)
+				} else if len(page.Items) != 0 {
+					t.Fatalf("assignment escaped message-only selection %q (controller origin %t): %+v", selection, controller, page)
+				}
+			}
 		}
-		if selection == "&include_assignments=true" {
-			assertAssignment(page)
-		} else if len(page.Items) != 0 {
-			t.Fatalf("assignment escaped message-only selection %q: %+v", selection, page)
+		type messageOnlyStream struct {
+			response   *http.Response
+			reader     *bufio.Reader
+			selection  string
+			controller bool
 		}
-	}
-	var excluded []*http.Response
-	var excludedReaders []*bufio.Reader
-	for _, selection := range []string{"", "&include_assignments=false"} {
-		stream := request(streamPath, selection, http.StatusOK)
-		streamReader := bufio.NewReader(stream.Body)
-		if page := readPage(t, streamReader); len(page.Items) != 0 {
-			t.Fatalf("message-only stream %q replayed an assignment: %+v", selection, page)
+		var excluded []messageOnlyStream
+		for _, controller := range []bool{false, true} {
+			for _, selection := range []string{"", "&include_assignments=false"} {
+				stream := requestWithOrigin(streamPath, selection, controller, http.StatusOK)
+				streamReader := bufio.NewReader(stream.Body)
+				if page := readPage(t, streamReader); len(page.Items) != 0 {
+					t.Fatalf("message-only stream %q (controller origin %t) replayed an assignment: %+v", selection, controller, page)
+				}
+				excluded = append(excluded, messageOnlyStream{stream, streamReader, selection, controller})
+			}
 		}
-		excluded = append(excluded, stream)
-		excludedReaders = append(excludedReaders, streamReader)
-	}
-	create(recipient, "assignment-after-message-only-readiness")
-	message := sendMessage(t, f, project, sender, recipient, "Included after assignments", "message-only-stream-fixture")
-	for i, streamReader := range excludedReaders {
-		if page := readPage(t, streamReader); len(page.Items) != 1 || page.Items[0].Type != "message.sent" || page.Items[0].ResourceID != message.ID {
-			t.Fatalf("message-only stream %d did not continue past excluded assignments: %+v", i, page)
+		create(recipient, "assignment-after-message-only-readiness")
+		message := sendMessage(t, f, project, sender, recipient, "Included after assignments", "message-only-stream-fixture")
+		for _, stream := range excluded {
+			if page := readPage(t, stream.reader); len(page.Items) != 1 || page.Items[0].Type != "message.sent" || page.Items[0].ResourceID != message.ID {
+				t.Fatalf("message-only stream %q (controller origin %t) did not continue past excluded assignments: %+v", stream.selection, stream.controller, page)
+			}
+			stream.response.Body.Close()
 		}
-		excluded[i].Body.Close()
-	}
-	for _, selection := range []string{"&include_assignments=", "&include_assignments=TRUE", "&include_assignments=1", "&include_assignments=true&include_assignments=false"} {
-		for _, path := range []string{"message-events", streamPath} {
-			request(path, selection, http.StatusBadRequest).Body.Close()
+	})
+	t.Run("selection validation", func(t *testing.T) {
+		for _, selection := range []string{"&include_assignments=", "&include_assignments=TRUE", "&include_assignments=1", "&include_assignments=true&include_assignments=false"} {
+			for _, path := range []string{"message-events", streamPath} {
+				request(path, selection, http.StatusBadRequest).Body.Close()
+			}
 		}
-	}
-	cursor = projectStreamCursor(t, f, project, recipient, eventClientToken)
-	projectFeed := request("project-events/stream", "", http.StatusOK)
-	readProjectStreamPage(t, bufio.NewReader(projectFeed.Body))
-	projectFeed.Body.Close()
-	request("project-events/stream", "&include_assignments=true", http.StatusBadRequest).Body.Close()
+		cursor = projectStreamCursor(t, f, project, recipient, eventClientToken)
+		projectFeed := request("project-events/stream", "", http.StatusOK)
+		readProjectStreamPage(t, bufio.NewReader(projectFeed.Body))
+		projectFeed.Body.Close()
+		request("project-events/stream", "&include_assignments=true", http.StatusBadRequest).Body.Close()
+	})
 }
 
 func TestAssignmentReplayRecoversAcrossInboxImport(t *testing.T) {

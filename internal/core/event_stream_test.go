@@ -797,3 +797,75 @@ func TestSplitAssignmentReplayPagesCoveredInboxOnce(t *testing.T) {
 		cursor = page.Cursor
 	}
 }
+
+func TestAssignmentExpiryProbeUsesAgeSeekAndExactFallback(t *testing.T) {
+	s, scope, _ := streamFixture(t)
+	ctx := t.Context()
+	for i := 0; i <= assignmentExpiryProbeLimit; i++ {
+		commitAssignmentEvent(t, s, scope, scope.WorkerID, fmt.Sprintf("ordinary-assignment-%d", i), false)
+	}
+	var finalCandidate int64
+	if err := s.DB().QueryRowContext(ctx, `SELECT sequence FROM events WHERE project_id=?
+		AND event_type IN (`+assignmentEventKinds+`) AND json_extract(payload_json,'$.recipient_worker_id')=?
+		ORDER BY julianday(created_at) DESC, sequence DESC LIMIT 1`, scope.ProjectID, scope.WorkerID).
+		Scan(&finalCandidate); err != nil {
+		t.Fatal(err)
+	}
+	// Select only the last candidate in age order, independent of wall-clock
+	// ordering while creating the fixture. Move the cutoff, not stored rows.
+	after := finalCandidate - 1
+	agedCutoff := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	if err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, "EXPLAIN QUERY PLAN "+assignmentExpiryProbeSQL,
+			after, finalCandidate, scope.ProjectID, scope.WorkerID, agedCutoff, assignmentExpiryProbeLimit)
+		if err != nil {
+			return err
+		}
+		var found bool
+		for rows.Next() {
+			var id, parent, unused int
+			var plan string
+			if err := rows.Scan(&id, &parent, &unused, &plan); err != nil {
+				rows.Close()
+				return err
+			}
+			if strings.Contains(plan, "TEMP B-TREE") {
+				t.Errorf("expiry probe sorts before the cap: %s", plan)
+			}
+			found = found || strings.Contains(plan, "USING INDEX "+eventAssignmentExpiryIndexName+" (project_id=? AND <expr>=? AND <expr><?)")
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if !found {
+			t.Error("expiry probe did not seek by project, recipient and age")
+		}
+		var expired bool
+		var candidates int
+		if err := tx.QueryRowContext(ctx, assignmentExpiryProbeSQL,
+			after, finalCandidate, scope.ProjectID, scope.WorkerID, agedCutoff, assignmentExpiryProbeLimit).
+			Scan(&expired, &candidates); err != nil {
+			return err
+		}
+		if expired || candidates != assignmentExpiryProbeLimit {
+			t.Errorf("expected inconclusive age probe, got expired=%v candidates=%d", expired, candidates)
+		}
+		for _, check := range []struct {
+			cutoff string
+			want   bool
+		}{{messageReplayCutoff(), false}, {agedCutoff, true}} {
+			expired, err := messageReplayAssignmentExpired(ctx, tx, scope, after, finalCandidate, check.cutoff)
+			if err != nil {
+				return err
+			}
+			if expired != check.want {
+				t.Errorf("expired=%v, want %v at %s", expired, check.want, check.cutoff)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
