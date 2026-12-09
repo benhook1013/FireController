@@ -3,6 +3,7 @@ package reviewruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -67,6 +68,34 @@ func TestPrepareReviewWorkspaceBoundGitCountAndNoProviderOrLedgerWork(t *testing
 	}
 	if _, err = os.Stat(f.log); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("shared materialization ran CLI", err)
+	}
+}
+
+func TestPrepareReviewWorkspaceUsesLogicalFileCeilingForRename(t *testing.T) {
+	f := newCLIDriverFixture(t)
+	current, plan, a := workspacePreparationInputs(t, f)
+	current.Policy.Policy.MaxReviewFiles = 100
+	source := filepath.Join(filepath.Dir(f.storeDir), "fixture-source")
+	gitTestRun(t, source, "switch", "-c", "rename-boundary", f.baseSHA)
+	gitTestRun(t, source, "mv", "reviewed.txt", "renamed.txt")
+	for n := range 99 {
+		path := filepath.Join(source, fmt.Sprintf("added-%03d.txt", n))
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("addition %d\n", n)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitTestRun(t, source, "add", "--all")
+	gitTestRun(t, source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-m", "normal review at rename limit")
+	gitTestRun(t, source, "push", "cache", "rename-boundary")
+	plan.Pull.HeadSHA = gitTestOutput(t, source, "rev-parse", "HEAD")
+	fetch := func(context.Context, int64, string, string, string, string) error { return nil }
+	w, count, err := prepareReviewWorkspace(t.Context(), fetch, f.manager.Verify, f.manager, "synthetic-fixture", current, plan, a.ID)
+	if err != nil || count != 100 {
+		t.Fatalf("logical ceiling: count=%d err=%v", count, err)
+	}
+	paths, err := f.manager.ChangedFiles(t.Context(), w)
+	if err != nil || len(paths) != 101 {
+		t.Fatalf("raw source paths: count=%d err=%v", len(paths), err)
 	}
 }
 

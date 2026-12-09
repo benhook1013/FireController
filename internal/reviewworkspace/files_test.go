@@ -2,11 +2,16 @@ package reviewworkspace_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -21,6 +26,257 @@ func commitChangedFiles(t *testing.T, f *fixture) {
 	git(t, f.git, f.source, "commit", "-m", "synthetic changed paths")
 	f.candidate = git(t, f.git, f.source, "rev-parse", "HEAD")
 	git(t, f.git, f.cache, "fetch", "--no-tags", "--", f.source, "refs/heads/candidate:refs/heads/candidate")
+}
+
+func TestReviewFileCountRenameThresholdAtOneHundredAndCanonicalPatchUnchanged(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		want          int64
+	}{
+		{"exact", "", 100},
+		{"similar_changed_content", "ignored.tmp\n#x\n", 100},
+		{"below_threshold", "unrelated replacement content\n", 101},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			git(t, f.git, f.source, "switch", "candidate")
+			if err := os.Rename(filepath.Join(f.source, ".gitignore"), filepath.Join(f.source, "renamed.ignore")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.content != "" {
+				write(t, filepath.Join(f.source, "renamed.ignore"), tc.content, 0600)
+			}
+			for i := 0; i < 97; i++ {
+				write(t, filepath.Join(f.source, fmt.Sprintf("added-%03d", i)), fmt.Sprintf("new content %d\n", i), 0600)
+			}
+			commitChangedFiles(t, &f)
+			w := prepare(t, f, "rename_budget")
+			raw, err := f.manager.ChangedFiles(t.Context(), w)
+			if err != nil || len(raw) != 101 || !slices.Contains(raw, ".gitignore") || !slices.Contains(raw, "renamed.ignore") {
+				t.Fatal("complete raw old/new paths changed", len(raw), err)
+			}
+			count, err := f.manager.ReviewFileCount(t.Context(), w)
+			if err != nil || count != tc.want {
+				t.Fatal("review budget count changed", count, err)
+			}
+			claims := slices.DeleteFunc(slices.Clone(raw), func(path string) bool { return path == ".gitignore" })
+			covered, err := f.manager.CoversChangedFiles(t.Context(), w, claims)
+			if err != nil || covered != (tc.want == 100) {
+				t.Fatal("rename-aware coverage disagrees with materialized threshold", covered, err)
+			}
+			qualified, err := f.manager.QualifyChangedFileCoverage(t.Context(), w, claims)
+			wantCoverage := reviewworkspace.ChangedFileCoveragePartial
+			if tc.want == 100 {
+				wantCoverage = reviewworkspace.ChangedFileCoverageComplete
+			}
+			if err != nil || qualified != wantCoverage {
+				t.Fatal("rename-aware coverage qualification disagrees with materialized threshold", qualified, err)
+			}
+			if covered, err := f.manager.CoversChangedFiles(t.Context(), w, raw); err != nil || !covered {
+				t.Fatal("complete raw coverage was lost", covered, err)
+			}
+			// Mutable source refs cannot replace the exact admitted comparison.
+			git(t, f.git, f.cache, "update-ref", "refs/heads/main", f.candidate)
+			if again, err := f.manager.ReviewFileCount(t.Context(), w); err != nil || again != count {
+				t.Fatal("mutable refs changed the review count", again, err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			command := exec.CommandContext(ctx, f.git, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "--full-index", "--no-renames", "--diff-algorithm=myers", "--src-prefix=a/", "--dst-prefix=b/", w.MergeBaseSHA, w.CandidateSHA, "--")
+			command.Dir = w.Directory
+			command.Env = []string{"PATH=" + os.Getenv("PATH"), "SystemRoot=" + os.Getenv("SystemRoot"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull}
+			patch, err := command.Output()
+			hash := sha256.Sum256(patch)
+			if err != nil || hex.EncodeToString(hash[:]) != w.PatchSHA256 || f.manager.Verify(t.Context(), w) != nil {
+				t.Fatal("review count changed the canonical no-renames patch")
+			}
+		})
+	}
+}
+
+func TestReviewFileCountSkipsRenamePassForOnePath(t *testing.T) {
+	f := newFixture(t)
+	git(t, f.git, f.source, "switch", "candidate")
+	f.base = f.candidate
+	write(t, filepath.Join(f.source, "source.txt"), "ordinary edit\n", 0600)
+	commitChangedFiles(t, &f)
+	w := prepare(t, f, "one_review_path")
+	marker := filepath.Join(t.TempDir(), "rename-pass")
+	m := reviewCountGit(t, f, "printf invoked > "+reviewCountShellQuote(marker))
+	if count, err := m.ReviewFileCount(t.Context(), w); err != nil || count != 1 {
+		t.Fatal("ordinary one-path comparison count", count, err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("one-path comparison ran an unnecessary rename pass", err)
+	}
+}
+
+func TestReviewRenameCoverageUsesBoundedLimitIndependentOfGitConfig(t *testing.T) {
+	f := newFixture(t)
+	git(t, f.git, f.source, "switch", "candidate")
+	for _, name := range []string{"alpha", "beta"} {
+		write(t, filepath.Join(f.source, name+".txt"), strings.Repeat("ordinary "+name+" content\n", 12), 0600)
+	}
+	commitChangedFiles(t, &f)
+	f.base = f.candidate
+	for _, pair := range [][2]string{{"alpha", "first"}, {"beta", "second"}} {
+		old, next := filepath.Join(f.source, pair[0]+".txt"), filepath.Join(f.source, pair[1]+".txt")
+		if err := os.Rename(old, next); err != nil {
+			t.Fatal(err)
+		}
+		write(t, next, strings.Repeat("ordinary "+pair[0]+" content\n", 12)+"ordinary edit\n", 0600)
+	}
+	commitChangedFiles(t, &f)
+	w := prepare(t, f, "bounded_rename_config")
+	git(t, f.git, w.Directory, "config", "diff.renameLimit", "1")
+	if raw, err := f.manager.ChangedFiles(t.Context(), w); err != nil || len(raw) != 4 {
+		t.Fatal("two ordinary renames should keep four raw paths", raw, err)
+	}
+	if count, err := f.manager.ReviewFileCount(t.Context(), w); err != nil || count != 2 {
+		t.Fatal("workspace config changed the logical rename count", count, err)
+	}
+	if covered, err := f.manager.CoversChangedFiles(t.Context(), w, []string{"first.txt", "second.txt"}); err != nil || !covered {
+		t.Fatal("workspace config changed destination coverage", covered, err)
+	}
+}
+
+func reviewCountShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func reviewCountGit(t *testing.T, f fixture, renamePass string) *reviewworkspace.Manager {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("controlled Git wrapper requires a Unix shell")
+	}
+	wrapper := filepath.Join(t.TempDir(), "count-git")
+	script := "#!/bin/sh\nfor arg do\nif [ \"$arg\" = '--find-renames=50%' ]; then\n" + renamePass + "\nfi\ndone\nexec " + reviewCountShellQuote(f.git) + " \"$@\"\n"
+	write(t, wrapper, script, 0700)
+	m, err := reviewworkspace.New(f.root, wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func TestReviewFileCountValidatesBothSidesBeforeCollapsingExactRename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("source name intentionally invalid on Windows")
+	}
+	f := newFixture(t)
+	git(t, f.git, f.source, "switch", "candidate")
+	write(t, filepath.Join(f.source, "old\nname"), "exact retained content\n", 0600)
+	commitChangedFiles(t, &f)
+	base := f.candidate
+	if err := os.Rename(filepath.Join(f.source, "old\nname"), filepath.Join(f.source, "portable-name")); err != nil {
+		t.Fatal(err)
+	}
+	commitChangedFiles(t, &f)
+	w, err := f.manager.Prepare(t.Context(), 42, "invalid_old_name", f.candidate, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "unexpected-exact-pass")
+	m := reviewCountGit(t, f, "printf entered > "+reviewCountShellQuote(marker)+"\nexit 0")
+	if count, err := m.ReviewFileCount(t.Context(), w); err == nil || count != 0 {
+		t.Fatal("an exact rename hid a nonportable original path")
+	}
+	if covered, err := m.CoversChangedFiles(t.Context(), w, []string{"portable-name"}); err == nil || covered {
+		t.Fatal("rename coverage hid a nonportable original path")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("rename collapsing ran before complete old/new path validation")
+	}
+}
+
+func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(t *testing.T) {
+	f := newFixture(t)
+	for _, tc := range []struct {
+		name, output string
+		mutate       bool
+	}{
+		{"unterminated", "source.txt", false},
+		{"missing_all", "", false},
+		{"empty_path", "\x00", false},
+		{"nonportable", "bad\\name\x00", false},
+		{"foreign", "M\x00not-in-raw-list\x00", false},
+		{"too_many_logical", "source.txt\x00base-only.txt\x00.gitignore\x00", false},
+		{"count_bound", strings.Repeat("source.txt\x00", 10001), false},
+		{"output_bound", strings.Repeat("a", (8<<20)+1), false},
+		{"final_workspace", "M\x00source.txt\x00M\x00base-only.txt\x00", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := prepare(t, f, "count_"+tc.name)
+			output := filepath.Join(t.TempDir(), "paths")
+			write(t, output, tc.output, 0600)
+			script := ""
+			if tc.mutate {
+				script = "printf changed > source.txt\n"
+			}
+			script += "exec /bin/cat " + reviewCountShellQuote(output)
+			m := reviewCountGit(t, f, script)
+			count, err := m.ReviewFileCount(t.Context(), w)
+			if err == nil || count != 0 || strings.Contains(err.Error(), f.root) || tc.output != "" && strings.Contains(err.Error(), tc.output) {
+				t.Fatal("invalid comparison count accepted or disclosed private details")
+			}
+			coverageWorkspace := w
+			if tc.mutate {
+				coverageWorkspace = prepare(t, f, "coverage_"+tc.name)
+			}
+			if covered, err := m.CoversChangedFiles(t.Context(), coverageWorkspace, []string{"source.txt"}); err == nil || covered {
+				t.Fatal("invalid rename scope granted coverage", covered, err)
+			}
+		})
+	}
+}
+
+func TestReviewFileCountEmptyAndCancelledReads(t *testing.T) {
+	f := newFixture(t)
+	w, err := f.manager.Prepare(t.Context(), 42, "empty_count", f.candidate, f.candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := f.manager.ReviewFileCount(t.Context(), w); err != nil || count != 0 {
+		t.Fatal("empty comparison did not return an explicit zero count", count, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if count, err := f.manager.ReviewFileCount(ctx, w); err == nil || count != 0 {
+		t.Fatal("cancelled comparison accepted")
+	}
+	if _, err := f.manager.ReviewFileCount(nil, w); err == nil {
+		t.Fatal("nil context accepted")
+	}
+	var missing *reviewworkspace.Manager
+	if _, err := missing.ReviewFileCount(t.Context(), w); err == nil {
+		t.Fatal("nil manager accepted")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	marker := filepath.Join(t.TempDir(), "entered")
+	m := reviewCountGit(t, f, "printf entered > "+reviewCountShellQuote(marker)+"\nexec /bin/sleep 5")
+	ctx, cancel = context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := m.ReviewFileCount(ctx, w); done <- err }()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	_, entered := os.Stat(marker)
+	cancel()
+	select {
+	case err := <-done:
+		if entered != nil || err == nil || strings.Contains(err.Error(), f.root) {
+			t.Fatal("rename-count pass did not cancel safely")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled rename-count pass did not join")
+	}
 }
 
 func TestChangedFilesExactComparisonSortedAndPinned(t *testing.T) {
@@ -155,5 +411,88 @@ func TestChangedFilesCountBoundReturnsNoPartialList(t *testing.T) {
 	}
 	if err := f.manager.Verify(context.Background(), w); err != nil {
 		t.Fatal("bounded read mutated the workspace")
+	}
+}
+
+func TestCoversChangedFilesStrictClaimsAndCompleteRawFastPath(t *testing.T) {
+	f := newFixture(t)
+	w := prepare(t, f, "coverage_claims")
+	raw, err := f.manager.ChangedFiles(t.Context(), w)
+	if err != nil || len(raw) != 2 {
+		t.Fatal(raw, err)
+	}
+	marker := filepath.Join(t.TempDir(), "unexpected-rename-read")
+	m := reviewCountGit(t, f, "printf entered > "+reviewCountShellQuote(marker)+"\nexit 1")
+	for _, claims := range [][]string{raw, {raw[1], raw[0]}} {
+		if covered, err := m.CoversChangedFiles(t.Context(), w, claims); err != nil || !covered {
+			t.Fatal("full raw coverage added a rename read", covered, err)
+		}
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("full raw set invoked rename detection")
+	}
+	for _, tc := range []struct {
+		claims []string
+		want   reviewworkspace.ChangedFileCoverage
+	}{
+		{claims: raw, want: reviewworkspace.ChangedFileCoverageComplete},
+		{claims: []string{raw[1]}, want: reviewworkspace.ChangedFileCoveragePartial},
+		{claims: []string{raw[0], raw[0]}, want: reviewworkspace.ChangedFileCoverageInvalid},
+		{claims: []string{"foreign.txt", raw[1]}, want: reviewworkspace.ChangedFileCoverageInvalid},
+		{claims: []string{}, want: reviewworkspace.ChangedFileCoverageInvalid},
+	} {
+		if got, err := f.manager.QualifyChangedFileCoverage(t.Context(), w, tc.claims); err != nil || got != tc.want {
+			t.Fatalf("unexpected comparison coverage qualification for %q: got=%d want=%d err=%v", tc.claims, got, tc.want, err)
+		}
+	}
+	for _, claims := range [][]string{nil, {}, {raw[0], raw[0]}, {"foreign.txt", raw[1]}, {"../invalid"}, {raw[0]}, {raw[1]}} {
+		if covered, err := f.manager.CoversChangedFiles(t.Context(), w, claims); err != nil || covered {
+			t.Fatal("unproved coverage accepted", claims, covered, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if covered, err := m.CoversChangedFiles(ctx, w, raw); err == nil || covered {
+		t.Fatal("cancelled coverage accepted")
+	}
+	if status, err := m.QualifyChangedFileCoverage(ctx, w, raw); !reviewworkspace.IsOperationalError(err) || !errors.Is(err, context.Canceled) || status != reviewworkspace.ChangedFileCoverageUnavailable {
+		t.Fatal("cancelled comparison did not report unavailable proof", status, err)
+	}
+	if covered, err := m.CoversChangedFiles(nil, w, raw); err == nil || covered {
+		t.Fatal("nil coverage context accepted")
+	}
+	var absent *reviewworkspace.Manager
+	if covered, err := absent.CoversChangedFiles(t.Context(), w, raw); err == nil || covered {
+		t.Fatal("nil manager accepted")
+	}
+	empty, err := f.manager.Prepare(t.Context(), 42, "empty_coverage", f.candidate, f.candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if covered, err := f.manager.CoversChangedFiles(t.Context(), empty, nil); err != nil || covered {
+		t.Fatal("empty comparison became completed coverage", covered, err)
+	}
+}
+
+func TestChangedFileCoveragePreservesSanitizedLocalReadFailure(t *testing.T) {
+	f := newFixture(t)
+	w := prepare(t, f, "unavailable_read")
+	if runtime.GOOS == "windows" {
+		t.Skip("controlled Git wrapper requires a Unix shell")
+	}
+	wrapper := filepath.Join(t.TempDir(), "failing-git")
+	const diagnostic = "private-fixture-diagnostic"
+	write(t, wrapper, "#!/bin/sh\nraw=false\npaths=false\nfor arg do\ncase \"$arg\" in --no-renames) raw=true;; --name-only) paths=true;; esac\ndone\nif $raw && $paths; then\necho "+diagnostic+" >&2\nexit 73\nfi\nexec "+reviewCountShellQuote(f.git)+" \"$@\"\n", 0700)
+	m, err := reviewworkspace.New(f.root, wrapper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coverage, err := m.QualifyChangedFileCoverage(t.Context(), w, []string{"candidate.txt"})
+	var exit *exec.ExitError
+	if coverage != reviewworkspace.ChangedFileCoverageUnavailable || !reviewworkspace.IsOperationalError(err) || !errors.As(err, &exit) || exit.ExitCode() != 73 {
+		t.Fatalf("underlying operational failure lost: coverage=%d err=%v", coverage, err)
+	}
+	if strings.Contains(err.Error(), diagnostic) || strings.Contains(err.Error(), wrapper) || len(exit.Stderr) != 0 {
+		t.Fatal("private Git command details exposed")
 	}
 }
