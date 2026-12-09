@@ -157,14 +157,20 @@ describe('per-card Scheduling block', () => {
     f.client.clear();
     return html;
   };
-  it('puts Priority | Pause and Hosted | CLI rounds into two split buttons for writers', () => {
+  it('groups priority and pause separately from the three rounds controls for writers', () => {
     const html = block(true, ['hosted', 'cli']);
     expect(html).toContain('<h4 class="review-pull-schedule-title">Scheduling</h4>');
-    expect(html.match(/class="review-split"/gu)).toHaveLength(2);
+    expect(html).toContain('class="review-split review-rounds-split"');
     // Separate buttons stay grouped under their subheadings.
-    expect(html).toMatch(/>Queue<\/p><div class="review-split">[\s\S]*>Rounds<\/p><div class="review-split">/u);
+    expect(html).toMatch(
+      />Queue<\/p><div class="review-split">[\s\S]*>Rounds<\/p><div class="review-split review-rounds-split">/u,
+    );
     expect(html).toContain('>Priority</button>');
     expect(html).toContain('<summary>Resume reviews</summary>');
+    expect(html.indexOf('<summary>Close reviews</summary>')).toBeGreaterThan(-1);
+    expect(html.indexOf('<summary>Close reviews</summary>')).toBeLessThan(
+      html.indexOf('<summary>Hosted rounds</summary>'),
+    );
     expect(html.indexOf('<summary>Hosted rounds</summary>')).toBeLessThan(
       html.indexOf('<summary>CLI rounds</summary>'),
     );
@@ -219,8 +225,10 @@ describe('per-card Scheduling block', () => {
     const hostedOnly = block(true, ['hosted']);
     expect(hostedOnly).toContain('<summary>Hosted rounds</summary>');
     expect(hostedOnly).not.toContain('CLI rounds');
+    expect(hostedOnly).not.toContain('<summary>Close reviews</summary>');
     const readonly = block(false, ['hosted', 'cli']);
     expect(readonly).not.toMatch(/rounds<\/summary>|>Priority</u);
+    expect(readonly).not.toContain('<summary>Close reviews</summary>');
     expect(readonly).toContain('Reviews paused');
   });
 });

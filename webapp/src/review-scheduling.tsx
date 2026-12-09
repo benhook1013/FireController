@@ -86,8 +86,20 @@ function ReviewPullPriorityEditor({ number }: { number: number }) {
   );
 }
 
-function SchedulingDetails({ label, children, onOpen }: { label: string; children: ReactNode; onOpen?(): void }) {
+function SchedulingDetails({
+  label,
+  children,
+  onOpen,
+  viewport = false,
+}: {
+  label: string;
+  children: ReactNode;
+  onOpen?(): void;
+  viewport?: boolean;
+}) {
   const ref = useRef<HTMLDetailsElement>(null);
+  const editorRef = useRef<HTMLDivElement>(null);
+  const place = useRef<() => void>(() => {});
   useEffect(() => {
     const details = ref.current;
     if (!details) return;
@@ -100,21 +112,52 @@ function SchedulingDetails({ label, children, onOpen }: { label: string; childre
         details.querySelector('summary')?.focus();
       }
     };
+    const editor = editorRef.current;
+    const summary = details.querySelector('summary');
+    const position = () => {
+      if (!viewport || !editor || !summary || !details.open || !editor.matches(':popover-open')) return;
+      const anchor = summary.getBoundingClientRect();
+      const width = document.documentElement.clientWidth;
+      const height = document.documentElement.clientHeight;
+      const gap = 6,
+        margin = 8;
+      const below = Math.max(0, height - Math.max(margin, anchor.bottom + gap) - margin);
+      const above = Math.max(0, Math.min(height - margin, anchor.top - gap) - margin);
+      const naturalHeight = editor.scrollHeight + editor.offsetHeight - editor.clientHeight;
+      const flip = naturalHeight > below && above > below;
+      editor.style.maxHeight = `${flip ? above : below}px`;
+      const rect = editor.getBoundingClientRect();
+      editor.style.top = `${flip ? Math.min(height - margin, anchor.top - gap) - rect.height : Math.max(margin, anchor.bottom + gap)}px`;
+      editor.style.left = `${Math.max(margin, Math.min(anchor.left, width - margin - rect.width))}px`;
+    };
+    place.current = position;
+    if (viewport) {
+      window.addEventListener('resize', position);
+      document.addEventListener('scroll', position, true);
+    }
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('keydown', escape);
     return () => {
       document.removeEventListener('pointerdown', outside, true);
       document.removeEventListener('keydown', escape);
+      if (viewport) {
+        window.removeEventListener('resize', position);
+        document.removeEventListener('scroll', position, true);
+      }
+      place.current = () => {};
     };
-  }, []);
+  }, [viewport]);
   return (
     <details
       className="review-scheduling-menu"
       ref={ref}
       onToggle={(event) => {
+        const editor = editorRef.current;
         if (event.currentTarget.open) {
-          const editor = event.currentTarget.querySelector<HTMLElement>('.review-scheduling-editor');
-          if (editor) {
+          if (viewport && editor?.showPopover) {
+            editor.showPopover();
+            place.current();
+          } else if (editor) {
             editor.style.transform = '';
             const bounds = editor.getBoundingClientRect();
             const offset =
@@ -126,11 +169,15 @@ function SchedulingDetails({ label, children, onOpen }: { label: string; childre
             editor.style.transform = `translateX(${offset}px)`;
           }
           onOpen?.();
+        } else if (viewport && editor?.hidePopover) {
+          editor.hidePopover();
         }
       }}
     >
       <summary>{label}</summary>
-      <div className="review-scheduling-editor">{children}</div>
+      <div className="review-scheduling-editor" ref={editorRef} popover={viewport ? 'manual' : undefined}>
+        {children}
+      </div>
     </details>
   );
 }
@@ -640,6 +687,7 @@ export function ReviewRoundsControl({
   return (
     <SchedulingDetails
       label={`${name} rounds`}
+      viewport
       onOpen={() => {
         setEditEpoch((epoch) => epoch + 1);
         action.clearNotice();
@@ -748,9 +796,59 @@ export function ReviewRoundsControl({
   );
 }
 
+/** Use the existing revision-checked close path with an independent retry receipt for each lane. */
+function CloseReviewRounds({ number, progress }: { number: number; progress?: ReviewRoundProgress[] }) {
+  const { session, key } = useWorkspace();
+  const client = useQueryClient();
+  const refresh = () => client.invalidateQueries({ queryKey: [...key, 'reviews'] });
+  const close = (channel: RoundChannel) => (revision: number, actionKey: string, signal: AbortSignal) =>
+    session.api.configureReviewRounds(number, channel, revision, { action: 'close' }, actionKey, signal);
+  const hosted = useBrowserAction<number, ReviewRoundReceipt>(
+    `review-close-both-${number}-hosted`,
+    close('hosted'),
+    refresh,
+  );
+  const cli = useBrowserAction<number, ReviewRoundReceipt>(`review-close-both-${number}-cli`, close('cli'), refresh);
+  const states = [
+    progress?.find((item) => item.channel === 'hosted'),
+    progress?.find((item) => item.channel === 'cli'),
+  ];
+  const actions = [hosted, cli];
+  const retries = actions.some((action) => action.locked);
+  const busy = actions.some((action) => action.busy);
+  const closed = states.every((state, i) => state?.closed || actions[i].done);
+  const unavailable = states.some((state) => state?.revision === undefined);
+  return (
+    <SchedulingDetails label="Close reviews" viewport onOpen={() => actions.forEach((action) => action.clearNotice())}>
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (busy || (!retries && (closed || unavailable))) return;
+          actions.forEach((action, i) => {
+            const state = states[i];
+            if (action.retained) void action.run(action.retained.input);
+            else if (!retries && !action.done && !state?.closed && state?.revision !== undefined)
+              void action.run(state.revision);
+          });
+        }}
+      >
+        <strong>Close reviews for PR #{number}?</strong>
+        <p>No new Hosted or CLI reviews will start. Reviews already running can finish.</p>
+        <button type="submit" disabled={busy || (!retries && (closed || unavailable))}>
+          {busy ? 'Closing…' : retries ? 'Retry exact close' : closed ? 'Reviews closed' : 'Close both lanes'}
+        </button>
+      </form>
+      {Boolean(hosted.error) && <strong>Hosted</strong>}
+      <ActionNotice error={hosted.error} />
+      {Boolean(cli.error) && <strong>CLI</strong>}
+      <ActionNotice error={cli.error} />
+    </SchedulingDetails>
+  );
+}
+
 /**
  * The per-card Scheduling block: Priority and Pause reviews under "Queue",
- * Hosted rounds and CLI rounds under "Rounds", as separate buttons. Read-only viewers see the
+ * Close reviews, Hosted rounds and CLI rounds under "Rounds". Read-only viewers see the
  * pause state only.
  */
 export function ReviewPullScheduleBlock({
@@ -789,7 +887,8 @@ export function ReviewPullScheduleBlock({
         </div>
         {channels.length > 0 && <p className="review-pull-schedule-group">Rounds</p>}
         {channels.length > 0 && (
-          <div className="review-split">
+          <div className={channels.length === 2 ? 'review-split review-rounds-split' : 'review-split'}>
+            {channels.length === 2 && <CloseReviewRounds number={number} progress={progress} />}
             {channels.map((channel) => (
               <ReviewRoundsControl
                 key={channel}
@@ -823,28 +922,5 @@ export function useInCardSchedule() {
       typeof window.matchMedia === 'function' &&
       window.matchMedia(inCardScheduleQuery).matches,
     () => false,
-  );
-}
-
-/** One lane's rounds button, shown at the foot of that lane when cards hold their own controls. */
-export function ReviewLaneRoundsControl({
-  number,
-  channel,
-  progress,
-  runs,
-}: {
-  number: number;
-  channel: RoundChannel;
-  progress?: ReviewRoundProgress;
-  runs?: number;
-}) {
-  const { session } = useWorkspace();
-  if (session.api.browserCapabilities?.allow_writes !== true) return null;
-  return (
-    <div className="review-pull-schedule review-lane-rounds">
-      <div className="review-split">
-        <ReviewRoundsControl number={number} channel={channel} progress={progress} runs={runs} />
-      </div>
-    </div>
   );
 }

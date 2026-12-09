@@ -554,15 +554,10 @@
   gap: 5px;
   max-width: 300px;
 }
-/* At 900px or less the block sits inside the card: Priority | Pause under the pills, rounds at the foot of each lane. */
-.review-queue-content > .review-pull-schedule,
-.review-lane > .review-lane-rounds {
+/* At 900px or less the grouped controls sit inside the card. */
+.review-queue-content > .review-pull-schedule {
   max-width: none;
   margin-top: 8px;
-}
-/* The rounds button sits as far below the run tiles as the tiles sit from each other. */
-.review-lane-body > .review-round-pills + .review-lane-rounds {
-  margin-top: 6px;
 }
 .review-pull-schedule-group {
   margin: 2px 0 0;
@@ -599,6 +594,15 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 5px 4px;
   font-size: 0.74rem;
+}
+.review-rounds-split {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.review-rounds-split > .review-scheduling-menu > summary {
+  height: auto;
+  min-height: 1.6rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .review-split > .review-pull-priority,
 .review-split > .review-pull-scheduling {

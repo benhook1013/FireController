@@ -86,24 +86,25 @@ function render(writes: boolean, lanes: ReviewProgressItem = progress, channels?
 }
 
 describe('Scheduling inside the card at 900px or less', () => {
-  it('puts Priority | Pause under the pills and each rounds button in its own lane', () => {
+  it('groups all round controls inside the card before the lanes', () => {
     const html = render(true);
     expect(html).not.toContain('review-queue-schedule');
     const card = html.indexOf('class="review-queue-content"');
     const facts = html.indexOf('class="review-pull-facts"');
     const block = html.indexOf('aria-label="Scheduling for PR #7"');
     const hostedLane = html.indexOf('aria-label="Hosted CodeRabbit"');
+    const close = html.indexOf('<summary>Close reviews</summary>');
     const hosted = html.indexOf('<summary>Hosted rounds</summary>');
     const cliLane = html.indexOf('aria-label="CLI CodeRabbit"');
     const cli = html.indexOf('<summary>CLI rounds</summary>');
     expect(card).toBeGreaterThan(-1);
-    const order = [card, facts, block, hostedLane, hosted, cliLane, cli];
+    const order = [card, facts, block, close, hosted, cli, hostedLane, cliLane];
+    expect(order.every((index) => index >= 0)).toBe(true);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(html.indexOf('>Priority</button>')).toBeGreaterThan(block);
     expect(html.indexOf('>Priority</button>')).toBeLessThan(hostedLane);
-    expect(html.match(/class="review-pull-schedule review-lane-rounds"/gu)).toHaveLength(2);
-    // A lone Priority | Pause pair needs no subheading.
-    expect(html).not.toMatch(/>(Queue|Rounds)<\/p>/u);
+    expect(html).toContain('>Queue</p>');
+    expect(html).toContain('>Rounds</p>');
   });
   it('leaves out a lane the project has not set up', () => {
     const html = render(true, progress, ['hosted']);
@@ -115,7 +116,7 @@ describe('Scheduling inside the card at 900px or less', () => {
   it('shows read-only viewers no rounds buttons', () => {
     const html = render(false);
     expect(html).not.toMatch(/rounds<\/summary>|>Priority</u);
-    expect(html).not.toContain('review-lane-rounds');
+    expect(html).not.toContain('<summary>Close reviews</summary>');
   });
   it('shows a manually closed lane in the finished tone', () => {
     const closed = { ...progress, channels: progress.channels.map((lane) => ({ ...lane, used: 1, closed: true })) };

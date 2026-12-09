@@ -7,7 +7,6 @@ import { useReloadWindow, validQueueWindow, type QueueWindow } from './reload-wi
 import {
   ReviewSchedulingBar,
   ReviewPullScheduleBlock,
-  ReviewLaneRoundsControl,
   useInCardSchedule,
   useReviewScheduling,
   useReviewPullPause,
@@ -891,13 +890,12 @@ export function ReviewQueueRow({
   const scheduleChannels = (['hosted', 'cli'] as const).filter((channel) => !channels || channels.includes(channel));
   const roundsProgress = progress?.pull_number === pull.number ? progress.channels : undefined;
   // Above 900px the Scheduling block sits in a column left of the card. At
-  // 900px or less it moves inside the card: Priority | Pause under the pills,
-  // and each rounds button at the foot of its own lane.
+  // 900px or less the same grouped controls move inside the card.
   const inCard = useInCardSchedule();
   const schedule = scheduling && pull.state === 'open' && (
     <ReviewPullScheduleBlock
       number={pull.number}
-      channels={inCard ? [] : scheduleChannels}
+      channels={scheduleChannels}
       progress={roundsProgress}
       runCounts={pull.run_counts}
     />
@@ -910,21 +908,6 @@ export function ReviewQueueRow({
       !pull.run_counts?.[channel] &&
       !pull.latest_attempts.some((attempt) => attempt.channel === channel),
   );
-  const laneControls =
-    inCard && schedule
-      ? Object.fromEntries(
-          scheduleChannels.map((channel) => [
-            channel,
-            <ReviewLaneRoundsControl
-              key={channel}
-              number={pull.number}
-              channel={channel}
-              progress={roundsProgress?.find((item) => item.channel === channel)}
-              runs={pull.run_counts?.[channel]}
-            />,
-          ]),
-        )
-      : undefined;
   return (
     <>
       {!inCard && (scheduling || groupTitle) && (
@@ -981,7 +964,6 @@ export function ReviewQueueRow({
           channelTotals={pull.run_counts}
           progress={progress}
           positions={{ hosted: channelPosition('hosted'), cli: channelPosition('cli') }}
-          laneControls={laneControls}
           hiddenChannels={hiddenChannels}
         />
       </ReviewRowDisplay>
