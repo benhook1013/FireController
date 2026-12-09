@@ -173,7 +173,8 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
     }
   }
   const firstState = firstWorkerKey && client.getQueryState(firstWorkerKey);
-  const retryFirst = firstWorkerKey && items.some(({ event_type }) => event_type === 'project.presentation_changed') &&
+  const presentationFrame = items.some(({ event_type }) => event_type === 'project.presentation_changed');
+  const retryFirst = firstWorkerKey && presentationFrame &&
     (isWorkerPresentationConflict(firstState?.error) ||
       (firstState?.fetchStatus === 'fetching' && client.getQueryCache().find({ queryKey: firstWorkerKey })?.isActive()));
   if ((replaceWorkers || retryFirst || refreshFirstWorkerPage) && workers && firstWorkerKey && !interrupted()) {
@@ -187,8 +188,17 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
         retry: false,
       });
     } catch (error) {
+      const exact = { queryKey: firstWorkerKey, exact: true };
+      if (isCancelledError(error) && !interrupted() && !client.getQueryCache().find(exact)?.isActive()) {
+        // The last observer can leave this page without cancelling project metadata.
+        await client.invalidateQueries({ ...exact, refetchType: 'none' });
+        return;
+      }
       if (isWorkerPresentationConflict(error)) throw new WorkerOrderRefreshMismatch(error);
       throw error;
     }
+  } else if (firstWorkerKey && presentationFrame && !interrupted()) {
+    // An order without a prefetched first page must not reuse an old cache entry.
+    await client.invalidateQueries({ queryKey: firstWorkerKey, exact: true, refetchType: 'none' });
   }
 }

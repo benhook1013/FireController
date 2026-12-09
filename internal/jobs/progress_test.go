@@ -475,7 +475,7 @@ func TestProgressRevisionBoundsPreserveStoredMaxAndExactReplay(t *testing.T) {
 
 func assignmentEvents(t *testing.T, a *testAPI) []core.Event {
 	t.Helper()
-	rows, err := a.store.DB().Query(`SELECT event_type,resource_id,revision,payload_json FROM events WHERE event_type IN ('job.assigned','job.unassigned') ORDER BY sequence`)
+	rows, err := a.store.DB().Query(`SELECT sequence,event_type,resource_id,revision,payload_json FROM events WHERE event_type IN ('job.assigned','job.unassigned') ORDER BY sequence`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -484,7 +484,7 @@ func assignmentEvents(t *testing.T, a *testAPI) []core.Event {
 	for rows.Next() {
 		var e core.Event
 		var payload string
-		if err := rows.Scan(&e.Type, &e.ResourceID, &e.Revision, &payload); err != nil {
+		if err := rows.Scan(&e.Sequence, &e.Type, &e.ResourceID, &e.Revision, &payload); err != nil {
 			t.Fatal(err)
 		}
 		e.Payload = json.RawMessage(payload)
