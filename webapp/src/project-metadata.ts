@@ -175,28 +175,42 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
   const firstState = firstWorkerKey && client.getQueryState(firstWorkerKey);
   const presentationFrame = items.some(({ event_type }) => event_type === 'project.presentation_changed');
   const retryFirst = firstWorkerKey && presentationFrame &&
-    (isWorkerPresentationConflict(firstState?.error) ||
-      (firstState?.fetchStatus === 'fetching' && client.getQueryCache().find({ queryKey: firstWorkerKey })?.isActive()));
+    (isWorkerPresentationConflict(firstState?.error) || firstState?.isInvalidated || firstState?.fetchStatus === 'fetching');
   if ((replaceWorkers || retryFirst || refreshFirstWorkerPage) && workers && firstWorkerKey && !interrupted()) {
-    await client.cancelQueries({ queryKey: firstWorkerKey, exact: true });
-    if (interrupted()) return;
-    try {
-      await client.fetchQuery({
-        queryKey: firstWorkerKey,
-        queryFn: ({ signal: querySignal }) => workers.firstPage(AbortSignal.any([viewLifetime, querySignal])),
-        staleTime: 0,
-        retry: false,
-      });
-    } catch (error) {
-      const exact = { queryKey: firstWorkerKey, exact: true };
-      if (isCancelledError(error) && !interrupted() && !client.getQueryCache().find(exact)?.isActive()) {
-        // The last observer can leave this page without cancelling project metadata.
+    const exact = { queryKey: firstWorkerKey, exact: true };
+    const needed = () => !!client.getQueryCache().find(exact)?.isActive() ||
+      !!(replaceWorkers && oldWorkerPages && client.getQueryCache().findAll(oldWorkerPages).length);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await client.cancelQueries(exact);
+      if (interrupted()) return;
+      if (!needed()) {
         await client.invalidateQueries({ ...exact, refetchType: 'none' });
         return;
       }
-      if (isWorkerPresentationConflict(error)) throw new WorkerOrderRefreshMismatch(error);
-      throw error;
+      const verified: { signal?: AbortSignal } = {};
+      try {
+        await client.fetchQuery({
+          queryKey: firstWorkerKey,
+          queryFn: async ({ signal: querySignal }) => {
+            const firstPageSignal = AbortSignal.any([viewLifetime, querySignal]);
+            const result = await workers.firstPage(firstPageSignal);
+            verified.signal = firstPageSignal;
+            return result;
+          },
+          staleTime: 0,
+          retry: false,
+        });
+        // A cancelled query can resolve with reverted cached data.
+        if (verified.signal && !verified.signal.aborted) return;
+      } catch (error) {
+        if (isWorkerPresentationConflict(error)) throw new WorkerOrderRefreshMismatch(error);
+        if (!isCancelledError(error) || interrupted()) throw error;
+      }
     }
+    await client.invalidateQueries({ ...exact, refetchType: 'none' });
+    if (interrupted() || !needed()) return;
+    if (page !== undefined) throw new ApiError('stream_disconnected', 'The worker page refresh was interrupted.');
+    throw new ApiError('cancelled', 'The worker page refresh was interrupted.');
   } else if (firstWorkerKey && presentationFrame && !interrupted()) {
     // An order without a prefetched first page must not reuse an old cache entry.
     await client.invalidateQueries({ queryKey: firstWorkerKey, exact: true, refetchType: 'none' });

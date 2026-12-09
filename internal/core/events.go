@@ -287,6 +287,9 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			if err != nil {
 				return err
 			}
+			if expired && includeAssignments {
+				return assignmentReplayExpired()
+			}
 		}
 		if expired {
 			if includeAssignments {

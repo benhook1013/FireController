@@ -1414,6 +1414,13 @@ func TestAssignmentReplayRecoversAcrossInboxImport(t *testing.T) {
 	if _, err := f.store.DB().ExecContext(ctx, "UPDATE events SET created_at=? WHERE project_id=? AND resource_id='first-gap'", expired, project); err != nil {
 		t.Fatal(err)
 	}
+	// Replay cached a floor before the fixture aged this event directly. Reopen the
+	// same store so the expiry assertion reads the retained timestamps afresh.
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = setupInDir(t, f.dir)
+	registerMessages(t, f)
 	expiredReplay := request(f.handler, http.MethodGet, eventsRoute+"?cursor="+url.QueryEscape(split)+assignment, eventClientToken, "", recipient, "")
 	value := require(t, expiredReplay, http.StatusConflict)
 	if failure, ok := value["error"].(map[string]any); !ok || failure["code"] != "resync_required" {
