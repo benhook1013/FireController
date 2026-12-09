@@ -103,11 +103,16 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
     add('reviews', 'current'); add('reviews', 'policy-assessment');
   }
   for (const { event_type: type, resource_id: id } of items) {
-    if (type.startsWith('map.')) {
+    if (type === 'project.presentation_changed') {
+      add('workers');
+    } else if (type === 'coordination.imported') {
+      // Import emits a single project notification, not one event per retained record.
+      for (const domain of ['jobs', 'job', 'checklist-current', 'checklist-history', 'checkpoint-latest', 'checkpoints', 'job-updates']) add(domain);
+    } else if (type.startsWith('map.')) {
       add('map'); add('map-entry', id); add('map-history', id);
       // An entry rename/archive affects recorded references in current views.
       add('job-workstream');
-    } else if (type === 'job.created' || type === 'job.updated') {
+    } else if (type === 'job.created' || type === 'job.updated' || type === 'job.summary_replaced') {
       add('jobs'); add('job', id);
       // Captured revision labels must be compared with the new job revision.
       add('checklist-current', id); add('checkpoint-latest', id);
@@ -123,7 +128,7 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
       add('job-updates');
     } else if (type === 'job.checklist_replaced') {
       add('checklist-current', id); add('checklist-history', id);
-    } else if (type === 'workers.created' || type === 'workers.retired') {
+    } else if (type === 'workers.created' || type === 'workers.retired' || type === 'workers.renamed') {
       add('workers'); add('worker', id);
     } else if (type === 'worker.pause_changed') {
       add('worker-pause', id); add('worker-pause-history', id);
@@ -139,6 +144,8 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
   // reference change); visit each active query only once for the batch.
   const selected = [...prefixes.values()].filter(prefix => ![...prefixes.values()].some(other => other.length < prefix.length && other.every((part, index) => part === prefix[index])));
   const firstWorkerKey = workers && [...workerPrefix, workers.orderKey, ''];
+  const refreshWorkerContinuations = all || items.some(({ event_type }) =>
+    event_type === 'workers.created' || event_type === 'workers.retired' || event_type === 'workers.renamed');
   let refreshFirstWorkerPage = false;
   for (const prefix of selected) {
     if (interrupted()) return;
@@ -154,7 +161,11 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
         if (interrupted()) return;
         await client.invalidateQueries({ ...exact, refetchType: 'none' });
       }
-      await refreshEventQueries(client, prefix, viewLifetime, workerFirst !== undefined, found => { failures = found; });
+      // A presentation-only refresh replaces the revision-fenced first page.
+      // Its same-order continuation cursors remain pinned and valid.
+      if (!workerFirst || refreshWorkerContinuations) {
+        await refreshEventQueries(client, prefix, viewLifetime, workerFirst !== undefined, found => { failures = found; });
+      }
     } catch (error) {
       // Cache entries can disappear when the selected worker changes; only
       // classify reads that actually failed in this batch, not cached errors.

@@ -292,26 +292,30 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
 		}
 		limit = *budget + 1
 	}
-	var valid bool
+	var valid, invalidPair bool
 	var proof preparedRootedProof
 	var visited int64
 	var witnessed, nearby string
 	// Keep one sample near the verified endpoint as well as the midpoint
 	// and shallow prefix. Deep branches may join a long common suffix
 	// beyond the midpoint. This still retains at most eight witnesses.
-	err := q.QueryRowContext(ctx, `WITH RECURSIVE ancestry(id,sequence,parent,conversation,sender,recipient,depth,valid) AS (
- SELECT id,sequence,reply_to_message_id,conversation_id,sender_worker_id,recipient_worker_id,0,
-  typeof(id)='text' AND typeof(sequence)='integer' AND sequence>0 AND typeof(conversation_id)='text' AND typeof(sender_worker_id)='text' AND typeof(recipient_worker_id)='text' AND (reply_to_message_id IS NULL OR typeof(reply_to_message_id)='text')
- FROM inbox_messages WHERE project_id=? AND id=?
+	err := q.QueryRowContext(ctx, `WITH RECURSIVE ancestry(id,sequence,parent,conversation,depth,valid,pair_valid) AS (
+ SELECT id,sequence,reply_to_message_id,conversation_id,0,
+  typeof(id)='text' AND typeof(sequence)='integer' AND sequence>0 AND typeof(conversation_id)='text' AND typeof(sender_worker_id)='text' AND typeof(recipient_worker_id)='text' AND (reply_to_message_id IS NULL OR typeof(reply_to_message_id)='text'),
+  COALESCE((sender_worker_id=s.sender AND recipient_worker_id=s.recipient) OR (sender_worker_id=s.recipient AND recipient_worker_id=s.sender),0)
+ FROM inbox_messages CROSS JOIN selected_pair s WHERE project_id=? AND id=?
  UNION ALL
- SELECT p.id,p.sequence,p.reply_to_message_id,p.conversation_id,p.sender_worker_id,p.recipient_worker_id,a.depth+1,
-  typeof(p.id)='text' AND typeof(p.sequence)='integer' AND p.sequence>0 AND p.sequence<a.sequence AND typeof(p.conversation_id)='text' AND typeof(p.sender_worker_id)='text' AND typeof(p.recipient_worker_id)='text' AND (p.reply_to_message_id IS NULL OR typeof(p.reply_to_message_id)='text')
- FROM ancestry a JOIN inbox_messages p ON p.project_id=? AND p.id=a.parent WHERE a.parent IS NOT NULL AND a.valid=1
+ SELECT p.id,p.sequence,p.reply_to_message_id,p.conversation_id,a.depth+1,
+  typeof(p.id)='text' AND typeof(p.sequence)='integer' AND p.sequence>0 AND p.sequence<a.sequence AND typeof(p.conversation_id)='text' AND typeof(p.sender_worker_id)='text' AND typeof(p.recipient_worker_id)='text' AND (p.reply_to_message_id IS NULL OR typeof(p.reply_to_message_id)='text'),
+  COALESCE((p.sender_worker_id=s.sender AND p.recipient_worker_id=s.recipient) OR (p.sender_worker_id=s.recipient AND p.recipient_worker_id=s.sender),0)
+ FROM ancestry a JOIN inbox_messages p ON p.project_id=? AND p.id=a.parent CROSS JOIN selected_pair s
+ WHERE a.parent IS NOT NULL AND a.valid=1 AND a.pair_valid=1
   AND NOT EXISTS(SELECT 1 FROM cached c WHERE a.id=c.id AND a.sequence=c.sequence)
  LIMIT ?
  ), cached(id,sequence,rows) AS MATERIALIZED (
  SELECT key,json_extract(value,'$.sequence'),json_extract(value,'$.rows') FROM json_each(?)
- ), walk(last,rooted_rows,visits) AS MATERIALIZED (
+ ), selected_pair(sender,recipient) AS (VALUES (?,?)),
+ walk(last,rooted_rows,visits) AS MATERIALIZED (
  SELECT max(a.depth),COALESCE(max(a.depth+c.rows),count(*)),count(*)
  FROM ancestry a LEFT JOIN cached c ON a.id=c.id AND a.sequence=c.sequence
  )
@@ -320,27 +324,29 @@ func preparedMessageGraph(ctx context.Context, q PreparedMessageSnapshotReader, 
  AND CASE WHEN ? THEN 1 ELSE (SELECT count(*) FROM (SELECT 1 FROM inbox_messages WHERE project_id=? AND conversation_id=? AND reply_to_message_id IS NULL LIMIT 2))=1 END
  AND (EXISTS(SELECT 1 FROM ancestry a JOIN inbox_conversations c ON c.project_id=? AND c.id=? AND c.root_message_id=a.id WHERE a.parent IS NULL)
    OR EXISTS(SELECT 1 FROM ancestry a JOIN cached c ON a.id=c.id AND a.sequence=c.sequence))
- AND NOT EXISTS(SELECT 1 FROM ancestry WHERE valid<>1 OR conversation<>?
+ AND NOT EXISTS(SELECT 1 FROM ancestry WHERE valid<>1 OR pair_valid<>1 OR conversation<>?
    OR length(CAST(id AS BLOB)) NOT BETWEEN 1 AND 256 OR length(id) NOT BETWEEN 1 AND 128 OR instr(id,char(0))<>0
-   OR id NOT GLOB '[A-Za-z0-9]*' OR id GLOB '*[^A-Za-z0-9_-]*'
-   OR NOT ((sender=? AND recipient=?) OR (sender=? AND recipient=?)))
+   OR id NOT GLOB '[A-Za-z0-9]*' OR id GLOB '*[^A-Za-z0-9_-]*')
  AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1
  AND (SELECT count(*) FROM workers WHERE project_id=? AND id=?)=1,
  COALESCE((SELECT MAX(sequence) FROM ancestry WHERE valid=1),0),
  (SELECT json_group_object(id,json_object('sequence',sequence,'rows',rooted_rows-depth)) FROM ancestry CROSS JOIN walk WHERE id IN (SELECT value FROM json_each(?))),
  CASE WHEN ? THEN (SELECT json_group_object(id,json_object('sequence',sequence,'rows',rooted_rows-depth)) FROM ancestry
   CROSS JOIN walk d
-  WHERE depth IN (0,1,2,3,8,max(128,d.last/2),max(0,d.last-max(8,d.last/8)),max(0,d.last-min(128,max(8,d.last/8))))) ELSE '{}' END, rooted_rows, visits FROM walk`,
-		project, reference, project, limit, cached,
+  WHERE depth IN (0,1,2,3,8,max(128,d.last/2),max(0,d.last-max(8,d.last/8)),max(0,d.last-min(128,max(8,d.last/8))))) ELSE '{}' END, rooted_rows, visits, EXISTS(SELECT 1 FROM ancestry WHERE pair_valid=0) FROM walk`,
+		project, reference, project, limit, cached, item.SenderWorkerID, item.RecipientWorkerID,
 		project, conversation, rootProved, project, conversation, project, conversation, conversation,
-		item.SenderWorkerID, item.RecipientWorkerID, item.RecipientWorkerID, item.SenderWorkerID,
-		project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked, cacheFrontier).Scan(&valid, &proof.Sequence, &witnessed, &nearby, &proof.Rows, &visited)
+		project, item.SenderWorkerID, project, item.RecipientWorkerID, tracked, cacheFrontier).Scan(&valid, &proof.Sequence, &witnessed, &nearby, &proof.Rows, &visited, &invalidPair)
 	if err != nil {
 		return preparedRootedProof{}, nil, nil, err
 	}
 	if budget != nil {
 		if visited > *budget {
 			*budget = 0
+			// A mismatched lookahead row already decides this ancestry.
+			if invalidPair {
+				return preparedRootedProof{}, nil, nil, preparedMessageInvalid()
+			}
 			return preparedRootedProof{}, nil, nil, preparedMessageWorkLimit()
 		}
 		*budget -= visited
@@ -527,10 +533,14 @@ const PreparedMessageOriginalSQL = `m.sequence,m.conversation_id,m.sender_worker
 // with the wire limit at compile time.
 var _ [MaxBodyBytes]struct{} = [16384]struct{}{}
 
+// The native send lookup shares the partial event index for each exact project
+// and message. Only an explicit post-cutover eventless import needs this proof.
 const PreparedMessageCurrentCreationSQL = `EXISTS(SELECT 1 FROM metadata WHERE key='` + WorkerCreationCutoverKey + `'
   AND typeof(value)='text' AND CAST(CAST(value AS INTEGER) AS TEXT)=value AND CAST(value AS INTEGER)>=0
-  AND ((m.sequence<=CAST(value AS INTEGER) AND wc.message_sequence IS NULL)
-   OR (m.sequence>CAST(value AS INTEGER) AND typeof(wc.sent_sequence)='integer' AND wc.sent_sequence=0)))`
+  AND CASE WHEN m.sequence<=CAST(value AS INTEGER) THEN wc.message_sequence IS NULL
+   ELSE m.sequence>CAST(value AS INTEGER) AND typeof(wc.sent_sequence)='integer' AND wc.sent_sequence=0
+    AND NOT EXISTS(SELECT 1 FROM events e
+     WHERE e.project_id=m.project_id AND e.resource_id=m.id AND e.event_type='message.sent') END)`
 const PreparedMessageCurrentCreationJoinSQL = " LEFT JOIN inbox_worker_creation wc ON wc.message_sequence=m.sequence"
 
 const PreparedMessageRecipientSQL = `s.worker_id,s.seen,s.acknowledged,s.revision,

@@ -2,13 +2,13 @@
 
 ## Current compatibility
 
-Current clients record progress using the normal job PATCH. The legacy `POST /checkpoints` and `POST /updates` routes are available only to recover an original successful HTTP receipt with its same request body, key, and authorized project/worker binding. A matching receipt returns the original response; a valid request with no retained matching key returns `job_append_retired` (HTTP 410), without writing to an archive. Do not generate a new key to recover an uncertain append.
+Use [current job progress](job-progress.md#current-compatibility) for updates and progress history. Current CLI and MCP clients do not expose the legacy checkpoint adapters. Scoped HTTP reads of the legacy checkpoint archive remain available for historical inspection. The legacy `POST /checkpoints` and `POST /updates` routes are available only to recover an original successful HTTP receipt with its same request body, key, and authorized project/worker binding. A matching receipt returns the original response; a valid request with no retained matching key returns `job_append_retired` (HTTP 410), without writing to an archive. Do not generate a new key to recover an uncertain append.
 
-Everything below describes the original source checkpoint, not an append feature of the current client.
+The archive and proof below describe the original checkpoint format, not a current append feature.
 
 ## Implementation status
 
-The checkpoint API, CLI and MCP tools are implemented in [PR #7](https://github.com/benhook1013/FireController/pull/7). Focused public tests, the full repository checks/build and six actual packaged CLI/MCP groups pass. This page owns their selected contract. Checkpoints do not provide primary-job selection or a complete resume packet.
+The original checkpoint API, CLI and MCP tools were implemented in [PR #7](https://github.com/benhook1013/FireController/pull/7). Focused public tests, the full repository checks/build and six actual packaged CLI/MCP groups pass. This page owns their selected contract. Checkpoints do not provide primary-job selection or a complete resume packet.
 
 ## Record progress without changing the job
 
@@ -36,21 +36,11 @@ Archive cursors bind the instance, principal, project, job and descending sequen
 
 ## Agent interfaces
 
-```sh
-fc jobs checkpoint JOB_ID --key KEY --expect-revision 3 --done "Finished the API change" --next "Run the packaged workflow" --evidence "commit:EXAMPLE"
-fc jobs checkpoint-latest JOB_ID
-fc jobs checkpoints JOB_ID --limit 10
-```
-
-Only `--evidence` is repeatable, up to ten occurrences. Invalid arguments fail before profiles, credentials or network work. Appending returns only its compact receipt. Latest and archive reads explicitly return checkpoint content; neither fetches the full job brief automatically. Read the current job separately when needed. The client bounds latest responses to 128 KiB and explicit archives to 4 MiB, including JSON encoding overhead. These are transport ceilings; accepted checkpoint content has the smaller limits above. A large archive page can exceed the transport ceiling and returns an error rather than truncated records; request a smaller limit. The client does not automatically fetch additional pages.
-
-MCP provides `job_checkpoint_append`, `job_checkpoint_latest` and `job_checkpoint_history` through the same typed client. They use the connection's immutable profile binding. Appending requires `job_id`, `idempotency_key`, `expected_job_revision`, `done` and `next`, with optional `blocker` and an `evidence` array. Latest requires `job_id`; history additionally accepts optional `limit` and `cursor`. The adapter never generates a key, retries automatically or writes a checkpoint as a side effect of another tool.
-
-CLI and MCP retain the shared five-second identity-and-operation budget and normal cancellation/uncertain-write diagnostics. The service retains its two-second transaction bounds. Suggested checkpoint timing belongs in [optional agent workflow guidance](agent-workflow.md), rather than a tool-enforced end-of-work ritual.
+Use `fc jobs read` or MCP `job_read` for current progress. Use `fc jobs progress-history` or MCP `job_progress_history` to request a bounded page of unified progress history. See [current job progress](job-progress.md#current-compatibility) for mutation commands. There is no legacy checkpoint command or tool in these clients.
 
 ## Browser reads
 
-The [read-only browser](browser-guide.md) displays the latest checkpoint beside the explicit job brief. Checkpoint archives load only on request and page newest first. The browser preserves the 128 KiB latest and 4 MiB archive transport limits, validates parsed shape/scope/content and never writes progress or handling state. It retains the existing JSON parser convention; this does not claim raw duplicate-key rejection. Focused parsed-response tests and [actual packaged browser proof](browser-guide.md#checkpoint-browser-proof) pass, including lazy 20+1 paging and escaped evidence.
+The original [read-only browser](browser-guide.md) displayed the latest checkpoint beside the explicit job brief. Checkpoint archives load only on request and page newest first. The browser preserves the 128 KiB latest and 4 MiB archive transport limits, validates parsed shape/scope/content and never writes progress or handling state. It retains the existing JSON parser convention; this does not claim raw duplicate-key rejection. Focused parsed-response tests and [actual packaged browser proof](browser-guide.md#checkpoint-browser-proof) pass, including lazy 20+1 paging and escaped evidence.
 
 ## Proof and limits
 

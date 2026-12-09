@@ -120,7 +120,7 @@ func (c *Client) WaitForMessages(ctx context.Context, cursor string, limit, wait
 		r.Header.Set("Accept", "text/event-stream")
 		r.Header.Set("Authorization", "Bearer "+c.token)
 		r.Header.Set("X-FC-Instance", c.identity.InstanceID)
-		r.Header.Set("X-FC-Worker", c.identity.WorkerID)
+		c.setScopeHeaders(r)
 		response, err := ownedClient.Do(r)
 		if err != nil {
 			if stream.Err() != nil {

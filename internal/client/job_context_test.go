@@ -3,15 +3,12 @@ package client_test
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/benhook1013/FireController/internal/client"
 	"github.com/benhook1013/FireController/internal/inbox"
@@ -32,16 +29,14 @@ func TestJobReadClientOneSnapshotAndExplicitContinuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = c.JobContext(t.Context(), job.ID, 0)
-	checkError(t, err, "not_found")
 	before, start := f.eventCount(t), calls.Load()
 	empty, err := c.Job(t.Context(), job.ID)
-	if err != nil || empty.WorkerID != f.recipient || empty.Progress == nil || empty.Checklist == nil || empty.Checklist.Remaining == nil ||
-		empty.Notes == nil || empty.Notes.Items == nil || len(empty.Notes.Items) != 0 || calls.Load() != start+1 || f.eventCount(t) != before {
+	if err != nil || empty.WorkerID != f.recipient || empty.Progress.Evidence == nil || empty.Checklist.Remaining == nil ||
+		empty.Notes.Items == nil || len(empty.Notes.Items) != 0 || calls.Load() != start+1 || f.eventCount(t) != before {
 		t.Fatal("empty current-job read", empty, err, calls.Load()-start)
 	}
 	brief := strings.Repeat("<", 32<<10)
-	if _, err = c.EditJob(t.Context(), "context-brief", job.ID, client.EditJobRequest{ExpectedRevision: 1, Brief: &brief}); err != nil {
+	if _, err = c.UpdateJob(t.Context(), "context-brief", job.ID, client.UpdateJobRequest{ExpectedRevision: 1, Brief: &brief}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = c.ReplaceJobChecklist(t.Context(), "context-checklist", job.ID, client.ReplaceChecklistRequest{ExpectedJobRevision: 2, Items: []client.ChecklistItem{{ID: "step", Text: "Current checklist"}, {ID: "done", Text: "Finished", Done: true}}}); err != nil {
@@ -58,9 +53,9 @@ func TestJobReadClientOneSnapshotAndExplicitContinuation(t *testing.T) {
 
 	before, start = f.eventCount(t), calls.Load()
 	got, err := c.Job(t.Context(), job.ID)
-	if err != nil || got.Brief != brief || got.Revision != 2 || got.WorkerID != f.recipient || got.Checklist == nil || got.Checklist.Revision != 1 ||
+	if err != nil || got.Brief != brief || got.Revision != 2 || got.WorkerID != f.recipient || got.Checklist.Revision != 1 ||
 		got.Checklist.Completed != 1 || len(got.Checklist.Remaining) != 1 || got.Checklist.Remaining[0].ID != "step" ||
-		got.Notes == nil || len(got.Notes.Items) != 5 || !got.Notes.HasMore || calls.Load() != start+1 || f.eventCount(t) != before {
+		len(got.Notes.Items) != 5 || !got.Notes.HasMore || calls.Load() != start+1 || f.eventCount(t) != before {
 		t.Fatal("current-job read lost exact scope/bounds or fanned out", err, calls.Load()-start)
 	}
 	for _, n := range got.Notes.Items {
@@ -110,7 +105,7 @@ func TestJobReadClientOneSnapshotAndExplicitContinuation(t *testing.T) {
 	}
 }
 
-func TestJobContextClientRetainedInboxTimestamp(t *testing.T) {
+func TestStandaloneInboxRetainsImportedTimestamp(t *testing.T) {
 	const retained = "0001-01-01T00:00:00.0000000001Z"
 	f := newMutationFixture(t)
 	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
@@ -119,198 +114,11 @@ func TestJobContextClientRetainedInboxTimestamp(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var corrupt atomic.Int32
-	var legacy atomic.Pointer[client.JobContextResult]
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasSuffix(r.URL.Path, "/context") {
-			f.handler.ServeHTTP(w, r)
-			return
-		}
-		reply := *legacy.Load()
-		reply.Inbox.Items = append([]client.InboxItem{}, reply.Inbox.Items...)
-		checkpoint := *reply.Checkpoint
-		reply.Checkpoint = &checkpoint
-		switch corrupt.Load() {
-		case 1:
-			reply.Inbox.Items[0].CreatedAt = "0001-01-01T00:00:00.0000000000Z"
-		case 2:
-			reply.Inbox.Items[0].CreatedAt = "not-a-timestamp"
-		case 3:
-			reply.Job.CreatedAt = retained
-		case 4:
-			reply.Checkpoint.CreatedAt = retained
-		}
-		write(w, 200, reply)
-	}))
+	service := httptest.NewServer(f.handler)
 	defer service.Close()
 	c := f.newClient(t, f.admin, f.recipient, service.URL)
 	snapshot, err := c.InboxSnapshot(t.Context(), client.PageOptions{Limit: 1}, client.InboxFilter{Unacknowledged: true})
 	if err != nil || len(snapshot.Inbox.Items) != 1 || snapshot.Inbox.Items[0].CreatedAt != retained {
 		t.Fatal("native standalone inbox lost retained precision", snapshot, err)
-	}
-	old := emptyJobContextResponse()
-	old.ProjectID, old.WorkerID = f.project, f.recipient
-	old.Job.ProjectID, old.Job.WorkerID = f.project, f.sender
-	old.Primary.WorkerID, old.Pause.WorkerID = f.recipient, f.recipient
-	old.Checkpoint = &client.Checkpoint{ID: "archived-checkpoint", ProjectID: f.project, JobID: old.Job.ID, JobRevision: 1, Sequence: 1, ActorID: "legacy-principal", WorkerID: f.sender, Done: "Original", Next: "Continue", Evidence: []string{}, CreatedAt: old.Job.CreatedAt}
-	old.Inbox, old.EventCursor = snapshot.Inbox, snapshot.EventCursor
-	old.Complete, old.Omitted = false, []string{"message_bodies"}
-	legacy.Store(&old)
-	got, err := c.JobContext(t.Context(), old.Job.ID, 1)
-	if err != nil || len(got.Inbox.Items) != 1 || got.Inbox.Items[0].CreatedAt != retained {
-		t.Fatal("legacy client lost retained precision", got, err)
-	}
-	for i, name := range []string{"actual zero inbox", "malformed inbox", "zero job instant", "zero checkpoint instant"} {
-		t.Run(name, func(t *testing.T) {
-			corrupt.Store(int32(i + 1))
-			_, err := c.JobContext(t.Context(), old.Job.ID, 1)
-			checkError(t, err, "invalid_response")
-		})
-	}
-}
-
-func emptyJobContextResponse() client.JobContextResult {
-	return client.JobContextResult{ProjectID: "project-one", WorkerID: "worker-one", Job: client.Job{ID: "job-one", ProjectID: "project-one", Title: "Selected work", Brief: "Untruncated brief", WorkerID: "worker-other", Status: "active", Revision: 1, CreatedAt: "2026-10-16T00:00:00Z", UpdatedAt: "2026-10-15T00:00:00Z"}, Checklist: client.Checklist{JobID: "job-one", JobRevision: 1, Items: []client.ChecklistItem{}}, Primary: client.PrimaryJob{WorkerID: "worker-one"}, Pause: client.WorkerPause{WorkerID: "worker-one"}, Notes: client.Page[client.NoteSummary]{Items: []client.NoteSummary{}}, Inbox: client.Page[client.InboxItem]{Items: []client.InboxItem{}}, EventCursor: "opaque-context-events", Complete: true, Omitted: []string{}}
-}
-func TestJobContextClientStrictRequiredAndNullableFields(t *testing.T) {
-	good := emptyJobContextResponse()
-	raw, _ := json.Marshal(good)
-	c, _ := progressResponseClient(t, string(raw))
-	if _, err := c.JobContext(t.Context(), "job-one", 0); err != nil {
-		t.Fatal("explicit null checkpoint rejected", err)
-	}
-	var full map[string]json.RawMessage
-	json.Unmarshal(raw, &full)
-	for field := range full {
-		for _, null := range []bool{false, true} {
-			if field == "checkpoint" && null {
-				continue
-			}
-			t.Run(field+map[bool]string{true: "/null", false: "/missing"}[null], func(t *testing.T) {
-				var altered map[string]json.RawMessage
-				json.Unmarshal(raw, &altered)
-				if null {
-					altered[field] = json.RawMessage("null")
-				} else {
-					delete(altered, field)
-				}
-				body, _ := json.Marshal(altered)
-				c, _ := progressResponseClient(t, string(body))
-				_, err := c.JobContext(t.Context(), "job-one", 20)
-				checkError(t, err, "invalid_response")
-			})
-		}
-	}
-	for _, change := range []func(*client.JobContextResult){
-		func(v *client.JobContextResult) { v.ProjectID = "foreign" }, func(v *client.JobContextResult) { v.WorkerID = "worker-other" }, func(v *client.JobContextResult) { v.Job.ID = "job-other" }, func(v *client.JobContextResult) { v.Job.CreatedAt = "not-time" }, func(v *client.JobContextResult) { v.Checklist.JobRevision = 2 }, func(v *client.JobContextResult) { v.Primary.WorkerID = "other" }, func(v *client.JobContextResult) { v.Primary.JobID = "job-one" }, func(v *client.JobContextResult) { v.Pause.Paused = true }, func(v *client.JobContextResult) { v.EventCursor = "" }, func(v *client.JobContextResult) { v.Complete = false }, func(v *client.JobContextResult) { v.Omitted = []string{"note_bodies"} }, func(v *client.JobContextResult) { v.Notes.HasMore = true; v.Notes.Cursor = "next" },
-	} {
-		v := emptyJobContextResponse()
-		change(&v)
-		body, _ := json.Marshal(v)
-		c, _ := progressResponseClient(t, string(body))
-		_, err := c.JobContext(t.Context(), "job-one", 20)
-		checkError(t, err, "invalid_response")
-	}
-	checkpoint := client.Checkpoint{ID: "checkpoint-one", ProjectID: "project-one", JobID: "job-one", JobRevision: 1, Sequence: 1, ActorID: "actor-one", Done: "Retained", Next: "Continue", Evidence: []string{}, CreatedAt: "2026-10-16T00:00:00Z"}
-	withCheckpoint := emptyJobContextResponse()
-	withCheckpoint.Checkpoint = &checkpoint
-	valid, _ := json.Marshal(withCheckpoint)
-	c, _ = progressResponseClient(t, string(valid))
-	if _, err := c.JobContext(t.Context(), "job-one", 20); err != nil {
-		t.Fatal("valid checkpoint", err)
-	}
-	for _, mutate := range []func(*client.Checkpoint){func(cp *client.Checkpoint) { cp.JobRevision = 2 }, func(cp *client.Checkpoint) { cp.JobID = "other-job" }, func(cp *client.Checkpoint) { cp.CreatedAt = "0001-01-01T00:00:00Z" }} {
-		altered := checkpoint
-		mutate(&altered)
-		in := emptyJobContextResponse()
-		in.Checkpoint = &altered
-		body, _ := json.Marshal(in)
-		c, _ := progressResponseClient(t, string(body))
-		_, err := c.JobContext(t.Context(), "job-one", 20)
-		checkError(t, err, "invalid_response")
-	}
-	for _, body := range []string{strings.Replace(string(raw), `"complete":true`, `"complete":true,"complete":false`, 1), strings.Replace(string(raw), `"paused":false`, `"paused":null`, 1), strings.Replace(string(raw), `"has_more":false`, `"has_more":null`, 1), strings.Replace(string(raw), `"revision":1`, `"revision":1.0`, 1), strings.Replace(string(raw), `"checkpoint":null`, `"checkpoint":{}`, 1), strings.TrimSuffix(string(raw), "}") + `,"unexpected":true}`} {
-		c, _ := progressResponseClient(t, body)
-		_, err := c.JobContext(t.Context(), "job-one", 20)
-		checkError(t, err, "invalid_response")
-	}
-}
-func TestJobContextClientPendingPreviewDisclosureAndByteBound(t *testing.T) {
-	v := emptyJobContextResponse()
-	v.Notes.Items = []client.NoteSummary{{ID: "note-one", ProjectID: v.ProjectID, WorkerID: v.WorkerID, Kind: "reminder", Status: "pending", Revision: 1, CreatedAt: v.Job.CreatedAt, UpdatedAt: v.Job.CreatedAt, BodyPreview: "short whole preview"}}
-	v.Inbox.Items = []client.InboxItem{{ID: "message-one", ConversationID: "conversation-one", SenderWorkerID: "sender-one", RecipientWorkerID: v.WorkerID, Preview: "short whole preview", Seen: true, CreatedAt: v.Job.CreatedAt}}
-	v.Complete = false
-	v.Omitted = []string{"note_bodies", "message_bodies"}
-	raw, _ := json.Marshal(v)
-	c, _ := progressResponseClient(t, string(raw))
-	if _, err := c.JobContext(t.Context(), "job-one", 1); err != nil {
-		t.Fatal("short previews not disclosed", err)
-	}
-	for _, change := range []func(*client.JobContextResult){func(v *client.JobContextResult) { v.Omitted = []string{"message_bodies", "note_bodies"} }, func(v *client.JobContextResult) { v.Complete = true }, func(v *client.JobContextResult) { v.Notes.Items[0].Status = "consumed" }, func(v *client.JobContextResult) { v.Notes.Items[0].BodyTruncated = true }, func(v *client.JobContextResult) { v.Inbox.Items[0].Acknowledged = true }, func(v *client.JobContextResult) { v.Inbox.Items[0].RecipientWorkerID = "other" }, func(v *client.JobContextResult) { v.Inbox.Items[0].PreviewTruncated = true }} {
-		copy := v
-		copy.Notes.Items = append([]client.NoteSummary{}, v.Notes.Items...)
-		copy.Inbox.Items = append([]client.InboxItem{}, v.Inbox.Items...)
-		change(&copy)
-		body, _ := json.Marshal(copy)
-		c, _ := progressResponseClient(t, string(body))
-		_, err := c.JobContext(t.Context(), "job-one", 1)
-		checkError(t, err, "invalid_response")
-	}
-	for _, body := range []string{
-		strings.Replace(string(raw), `,"body_truncated":false`, "", 1),
-		strings.Replace(string(raw), `"body_truncated":false`, `"body_truncated":null`, 1),
-		strings.Replace(string(raw), `"preview_truncated":false,`, "", 1),
-		strings.Replace(string(raw), `"preview_truncated":false`, `"preview_truncated":null`, 1),
-	} {
-		if body == string(raw) {
-			t.Fatal("negative fixture did not alter the response")
-		}
-		c, _ := progressResponseClient(t, body)
-		_, err := c.JobContext(t.Context(), "job-one", 1)
-		checkError(t, err, "invalid_response")
-	}
-	checklist := emptyJobContextResponse()
-	checklist.Checklist.Revision = 1
-	checklist.Checklist.Items = []client.ChecklistItem{{ID: "step", Text: "Explicit false"}}
-	checked, _ := json.Marshal(checklist)
-	for _, body := range []string{strings.Replace(string(checked), `,"done":false`, "", 1), strings.Replace(string(checked), `"done":false`, `"done":null`, 1)} {
-		c, _ := progressResponseClient(t, body)
-		_, err := c.JobContext(t.Context(), "job-one", 1)
-		checkError(t, err, "invalid_response")
-	}
-	empty, _ := json.Marshal(emptyJobContextResponse())
-	c, _ = progressResponseClient(t, string(empty)+strings.Repeat(" ", (1<<20)-len(empty)))
-	if _, err := c.JobContext(t.Context(), "job-one", 20); err != nil {
-		t.Fatal("legal1MiB", err)
-	}
-	c, _ = progressResponseClient(t, string(empty)+strings.Repeat(" ", (1<<20)+1-len(empty)))
-	_, err := c.JobContext(t.Context(), "job-one", 20)
-	checkError(t, err, "invalid_response")
-}
-func TestJobContextClientLocalValidationAndCancellation(t *testing.T) {
-	for _, v := range []struct {
-		id    string
-		limit int
-	}{{"../job", 20}, {"job-one", -1}, {"job-one", 101}} {
-		_, err := (&client.Client{}).JobContext(t.Context(), v.id, v.limit)
-		checkError(t, err, "validation_failed")
-	}
-	var requests atomic.Int64
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/instance" {
-			handshake(w)
-			return
-		}
-		requests.Add(1)
-		<-r.Context().Done()
-	}))
-	defer service.Close()
-	c := newClient(t, service)
-	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
-	defer cancel()
-	_, err := c.JobContext(ctx, "job-one", 0)
-	var failure *client.Error
-	if !errors.As(err, &failure) || failure.Code != "deadline_exceeded" || failure.OutcomeUnknown || requests.Load() != 1 {
-		t.Fatal("read cancellation/retry", err, requests.Load())
 	}
 }

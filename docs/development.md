@@ -17,7 +17,7 @@ make smoke
 ./bin/fcd --data-dir /private/firecontroller --listen 127.0.0.1:8080
 ```
 
-`make check` validates the workflow with pinned actionlint and the CI selector, type-checks the browser, runs its focused API/SSE tests, verifies Go formatting, runs all Go tests with the race detector using at most two concurrent packages and the existing twenty-minute per-package timeout, runs `go vet`, and checks documentation. `make build` regenerates the embedded browser assets and produces CGO-free `fc`, `fcd` and `fcmcp` binaries. `make smoke` runs the built daemon, CLI and MCP binaries together in a private synthetic fixture, checking bootstrap, exact mutation replay, bounded stream cancellation, same-session reuse and restart. It never rebuilds the binaries; the [packaged smoke guide](../tools/packagedsmoke/README.md) owns its budgets and proof limits. The [MCP guide](mcp.md) describes its local stdio tool interface. CI also cross-compiles Windows amd64 and macOS arm64 and runs the packaged workload on native Windows/macOS runners. CI runs source/browser checks, complementary Go race slices, packaged qualification and native smoke independently. The [CI selector](../tools/ci/README.md) assigns every discovered package and top-level test, example and fuzz seed to its slice without dropping race coverage; subtests stay with their parent. The required `validate` result uses `always()` and requires every family, including both native runners, to succeed. Failed, cancelled and skipped families cannot pass. `GO_TEST_PACKAGES` and `GO_TEST_RUN` permit explicit local slices; their defaults preserve complete `make test` coverage. Build, packaged/browser/offsite smoke commands, runner permissions, cache settings and existing runtime deadlines remain unchanged. The packaged smoke guide records actual native outcomes and remaining limits; cross-compilation alone is not runtime proof. Go's `GO` and `GOFMT` Make variables can select a locally installed toolchain. The browser guide documents committed asset verification and direct Go builds without Node.
+`make check` validates the workflow with pinned actionlint and the CI selector, type-checks the browser, runs its focused API/SSE tests, verifies Go formatting, runs all Go tests with the race detector using at most two concurrent packages and the existing twenty-minute per-package timeout, runs `go vet`, and checks documentation. `make build` regenerates the embedded browser assets and produces CGO-free `fc`, `fcd` and `fcmcp` binaries. `make smoke` runs the built daemon, CLI and MCP binaries together in a private synthetic fixture, checking bootstrap, exact mutation replay, bounded stream cancellation, same-session reuse and restart. It never rebuilds the binaries; the [packaged smoke guide](../tools/packagedsmoke/README.md) owns its budgets and proof limits. The [MCP guide](mcp.md) describes its local stdio tool interface. CI also cross-compiles Windows amd64 and macOS arm64 and runs the packaged workload on native Windows/macOS runners. CI runs source/browser checks, complementary Go race slices, packaged qualification and native smoke independently. The [CI selector](../tools/ci/README.md) assigns every discovered package and top-level test, example and fuzz seed to its slice without dropping race coverage; subtests stay with their parent. The required `validate` result uses `always()` and requires every family, including both native runners, to succeed. Failed, cancelled and skipped families cannot pass. `GO_TEST_PACKAGES` and `GO_TEST_RUN` permit explicit local slices; their defaults preserve complete `make test` coverage. Build, packaged/browser/offsite smoke commands, runner permissions, cache settings and existing runtime deadlines remain unchanged. The packaged smoke guide records actual native outcomes and remaining limits; cross-compilation alone is not runtime proof. Go's `GO` and `GOFMT` Make variables can select a locally installed toolchain. The browser guide documents generated browser assets and the limits of direct Go builds without Node.
 
 CI supersedes older runs for the same PR or push branch and uses twenty shared job slots. The [CI scheduling contract](../tools/ci/scheduling.md) owns the workflow policy, queue limits and rollout verification.
 
@@ -76,7 +76,6 @@ Supply `FC_PROFILE` through the agent host's process environment or select `--pr
 | --- | --- |
 | `fc doctor` | Verified instance/project/worker binding, without credentials or a PR scan. |
 | `fc workers list` | One compact active-worker page in the bound project; `--include-retired` also includes retired workers. |
-| `fc jobs context JOB_ID [--limit N]` | Complete current brief/checkpoint/checklist plus bound-worker focus/pause and pending previews, explicit omissions, continuation cursors and incoming-event watermark. |
 | `fc notes read NOTE_ID` | One full current note. |
 | `fc notes list` | One compact pending page for the bound worker and its currently assigned jobs; explicit scope/filter flags narrow or broaden selection. |
 | `fc notes history NOTE_ID` | One compact immutable-revision page. |
@@ -87,11 +86,9 @@ Supply `FC_PROFILE` through the agent host's process environment or select `--pr
 | `fc jobs primary` | Bound worker’s compact primary-job selection and independent revision. |
 | `fc jobs primary-history` | One explicit bounded page of primary-job changes. |
 | `fc jobs assigned` | One compact page filtered to the bound worker; optional status filter. |
-| `fc jobs read ID` | Explicit full job detail and brief. |
+| `fc jobs read ID` | Current job detail, brief, progress, checklist and pending job notes. See [current job reads](job-context.md) for the separate worker coordination reads. |
 | `fc jobs history ID` | Explicit bounded revision-history page. |
-| `fc jobs checkpoint-latest ID` | Explicit latest checkpoint with current job revision, or an explicit null checkpoint. |
-| `fc jobs checkpoints ID` | Explicit newest-first checkpoint archive page. |
-| `fc jobs updates ID` | Explicit newest-first narrative-update page. |
+| `fc jobs progress-history ID` | One explicit newest-first page of unified progress history. |
 | `fc jobs checklist ID` | Current ordered checklist, its revision and the current job revision. |
 | `fc jobs checklist-history ID` | Explicit newest-first full checklist revision page. |
 | `fc reviews execution` | Stored project execution configuration and revision; no provider check. |
@@ -131,9 +128,7 @@ Quick local mutations use the same private profile and a five-second operation b
 | `fc workers pause --reason TEXT --key KEY --expect-revision N` | Guarded bound-worker coordination pause; reason is explicit, including an empty string. |
 | `fc workers resume --key KEY --expect-revision N` | Explicitly clear the pause and reason without changing jobs or focus. |
 | `fc jobs create --key KEY --title TITLE` | Optional `--brief TEXT`, `--worker ID`, `--status STATUS`; defaults to active. |
-| `fc jobs edit ID --key KEY --expect-revision N` | At least one of `--title`, `--brief`, `--worker`, `--status`; empty brief or worker explicitly clears that field. |
-| `fc jobs checkpoint ID --key KEY --expect-revision N --done TEXT --next TEXT` | Optional `--blocker TEXT`, repeatable `--evidence REF`; append immutable progress without editing the job. |
-| `fc jobs update ID --key KEY --expect-revision N --body TEXT` | Optional repeatable `--evidence REF`; append a narrative update without editing the job or checkpoint. |
+| `fc jobs update ID --key KEY --expect-revision N` | Updates only selected metadata or progress. Progress flags are `--progress`, `--next`, `--blocker` and repeatable `--evidence`; see [job progress](job-progress.md#current-compatibility) for clear semantics. |
 | `fc jobs checklist-set ID --key KEY --expect-revision N --expect-checklist-revision C` | Exactly one of `--items JSON` or `--items-file PATH`; guarded ordered replacement, with unchanged content reported explicitly. |
 | `fc inbox send --key KEY --to WORKER_ID --body TEXT` | Optional `--reply-to MESSAGE_ID`; the bound worker is the sender. |
 | `fc inbox seen MESSAGE_ID --key KEY` | Only the bound actual recipient can change seen state. |
@@ -157,7 +152,9 @@ The combined implementation checkpoint passed `make check build` and reproducibl
 
 The combined 64-file Go/module digest was `a894280351e85316561b1850d18c4a776411be59c99454f288960bc7f76f5bf2`; the 83-file manifest including browser source/config/locks/embedded assets was `f33e653c8bac544fa6dff0052cfd06af825003e5e185d8bab17881c6b64a6a2f`. These identify the tested bytes rather than imply proof for subsequent edits. The earlier detailed [MCP](mcp.md#proof-and-limitations) and [browser](browser-guide.md#proof-and-limits) scenarios and platform/host limitations still apply. Browser testing used the available Chromium 153 headless shell with Playwright 1.64.1; local stdio concurrency does not establish installed-host wakeup behavior.
 
-## Small agent-call calibration
+## Historical agent-call calibration
+
+These measurements used the retired latest-checkpoint client operation, not today's job-detail or progress-history read.
 
 On the checkpoint source identified in [checkpoint proof](job-checkpoints.md#proof-and-limits), thirty actual CLI latest-checkpoint reads had a 4.51 ms median, 7.73 ms observed p95 and 8.13 ms maximum. Thirty sequential reads through one actual MCP stdio connection had a 1.83 ms median, 2.57 ms observed p95 and 2.83 ms maximum. All sixty succeeded; six additional outstanding MCP reads completed in 4.87 ms total. The fixture's SQLite row counts stayed unchanged.
 

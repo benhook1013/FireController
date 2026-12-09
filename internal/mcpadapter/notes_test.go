@@ -130,14 +130,19 @@ func TestNotesToolsSDKAndCLICrossAdapterOriginalKeyRecovery(t *testing.T) {
 	if revision.Body != body || revision.Status != "pending" || revision.RecordedAt != revision.UpdatedAt {
 		t.Fatal("immutable revision")
 	}
-	diagnosticResult(t, call(t, session, "note_create", map[string]any{"idempotency_key": "phase-only", "worker_id": "", "phase": "Later", "body": "Phase-only scope"}), "validation_failed", false)
-	var attachedJob client.JobReceipt
-	decodeResult(t, call(t, session, "jobs_create", map[string]any{"idempotency_key": "attached-job", "title": "Attached work"}), &attachedJob)
+	diagnosticResult(t, call(t, session, "note_create", map[string]any{"idempotency_key": "phase-only", "worker_id": "", "phase": "Later", "body": "Unbound phase"}), "validation_failed", false)
+	stdout.Reset()
+	stderr.Reset()
+	code = cli.RunContext(t.Context(), []string{"--profiles-file", path, "--profile", "chosen", "jobs", "create", "--title", "Job phase", "--brief", "Test assigned scope without a worker", "--key", "job-phase"}, nil, &stdout, &stderr)
+	var job client.JobReceipt
+	if code != cli.ExitSuccess || stderr.Len() != 0 || json.Unmarshal(stdout.Bytes(), &job) != nil || job.ID == "" {
+		t.Fatal("job fixture", code, stderr.String())
+	}
 	var phaseNote client.NoteReceipt
-	decodeResult(t, call(t, session, "note_create", map[string]any{"idempotency_key": "exact-job", "worker_id": "", "job_id": attachedJob.ID, "body": "Exact-job scope"}), &phaseNote)
+	decodeResult(t, call(t, session, "note_create", map[string]any{"idempotency_key": "job-with-phase", "worker_id": "", "job_id": job.ID, "phase": "Later", "body": "Job scope with phase label"}), &phaseNote)
 	decodeResult(t, call(t, session, "note_read", map[string]any{"note_id": phaseNote.ID}), &current)
-	if current.WorkerID != "" || current.JobID != attachedJob.ID || current.Phase != "" {
-		t.Fatal("explicit empty worker defaulted", current)
+	if current.WorkerID != "" || current.JobID != job.ID || current.Phase != "Later" {
+		t.Fatal("explicit empty worker defaulted or lost job scope/phase", current)
 	}
 	var effects int
 	if err = f.store.DB().QueryRow(`SELECT count(*) FROM note_revisions`).Scan(&effects); err != nil || effects != 3 || f.providers.Load() != 1 {

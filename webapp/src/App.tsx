@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } fr
 import type { FormEvent } from 'react';
 import { Link, NavLink, Route, Routes, matchPath, useBlocker, useLocation, useMatch, useNavigate, useParams, useSearchParams } from 'react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Api, ApiError } from './api';
+import { Api, ApiError, withBrowserCookieLock, type BrowserCookieLease } from './api';
 import { WorkspaceContext, useWorkspace, signalFor, usePaging, Pager, ReadState, errorText } from './workspace';
 import type { Session } from './workspace';
 import { PublicSiteRouter } from './public-site';
@@ -11,7 +11,7 @@ import { ProjectSettings } from './project-settings';
 import { ProjectMap, ProjectMapEntryView, ProjectMapRevisionView, JobWorkstreamPanel } from './project-map';
 import { WorkerCoordinationView, NotesView, NoteView, NoteRevisionView, notesPath } from './coordination';
 import { refreshEventQueries } from './queries';
-import { clearBrowserSession, loadBrowserSession, saveBrowserSession, terminalBrowserSession, type BrowserSessionBinding } from './browser-session';
+import { clearBrowserSession, loadBrowserSession, newSessionID, saveBrowserSession, terminalBrowserSession, type BrowserSessionBinding } from './browser-session';
 import { applyPresentationRoot } from './presentation';
 import { PresentationContext, usePresentation, useProjectHeading } from './presentation-context';
 import { isCurrentProjectView, refreshMetadataView, verifiedWorkerFirstPage, workerOrderKey } from './project-metadata';
@@ -47,6 +47,11 @@ function PrivateApp() {
   const [session, setSession] = useState<Session | null>(null);
   const current = useRef<Session | null>(null);
   const pending = useRef<{ api: Api; controller: AbortController; projectId: string; routeKey: string } | null>(null);
+  const switching = useRef<{ controller: AbortController; routeKey: string } | null>(null);
+  const [switchBusy, setSwitchBusy] = useState(false);
+  const disconnecting = useRef(false);
+  const [disconnectBusy, setDisconnectBusy] = useState(false);
+  const [switchNotice, setSwitchNotice] = useState('');
   const saved = useRef<BrowserSessionBinding | null>(null);
   const [resumable, setResumable] = useState<BrowserSessionBinding | null>(null);
   const [reconnect, setReconnect] = useState(0);
@@ -55,10 +60,14 @@ function PrivateApp() {
   const [appearance, setAppearance] = useState<Presentation>();
   const [metadataStatus, setMetadataStatus] = useState<LiveStatus>('connecting');
   const [metadataRetry, setMetadataRetry] = useState<{ lifetime: AbortController; attempt: number }>();
-  const clear = useCallback((message = '') => {
-    const expiring = pending.current?.api ?? current.current?.api;
-    if (expiring) void expiring.endBrowserSession().catch(() => {});
-    else if (saved.current) expireBinding(saved.current);
+  const clear = useCallback((message = '', revoke = true) => {
+    switching.current?.controller.abort();
+    switching.current = null; setSwitchBusy(false); setSwitchNotice('');
+    const expiring = current.current?.api;
+    if (revoke) {
+      if (expiring) void expiring.endBrowserSession().catch(() => {});
+      else if (saved.current) expireBinding(saved.current);
+    }
     clearBrowserSession(); saved.current = null; setResumable(null);
     pending.current?.controller.abort(); pending.current?.api.close(); pending.current = null;
     const old = current.current;
@@ -79,10 +88,15 @@ function PrivateApp() {
     else blocker.reset();
   }, [blocker, clear]);
   useEffect(() => {
+    if (switching.current && location.key !== switching.current.routeKey) {
+      switching.current.controller.abort();
+      switching.current = null; setSwitchBusy(false);
+    }
     if (current.current && routeProject !== current.current.project.id) clear('Connect to open this project.');
     if (pending.current && location.key !== pending.current.routeKey) clear('Connect to open this project.');
   }, [routeProject, location.key, clear]);
   useEffect(() => () => {
+    switching.current?.controller.abort(); switching.current = null;
     pending.current?.controller.abort(); pending.current?.api.close(); pending.current = null;
     const old = current.current; old?.controller.abort(); old?.projectController.abort(); old?.api.close();
     applyPresentationRoot(document.documentElement, document);
@@ -95,7 +109,7 @@ function PrivateApp() {
     saved.current = binding; setResumable(binding);
     if (binding) void connect(binding.projectID, undefined, binding);
   }, [routeProject, reconnect]);
-  async function connect(projectId: string, token?: string, restored?: BrowserSessionBinding, allowWrites = false) {
+  async function connect(projectId: string, token?: string, restored?: BrowserSessionBinding, allowWrites = false, allowProjectSwitching = false) {
     if (!restored) clear();
     let api: Api;
     try { api = restored ? Api.resume(restored.projectID, restored.sessionID, restored.instanceID) : new Api(token ?? '', projectId); } catch (error) { setNotice(errorText(error)); return; }
@@ -107,29 +121,132 @@ function PrivateApp() {
       const project = await api.connect(controller.signal);
       if (!active()) return;
       if (!api.instanceId) throw new ApiError('invalid_response', 'The service identity is unavailable.');
-      let binding = restored;
-      if (!binding) {
-        const started = await api.startBrowserSession(controller.signal, allowWrites);
-        if (!active()) return;
-        binding = { version: 1, projectID: started.project_id, instanceID: started.instance_id, sessionID: started.session_id, expiresAt: started.expires_at, selectedworkerID: '' };
-      }
-      const presentationSnapshot = await api.presentation(controller.signal);
-      if (!active()) return;
-      const worker = binding.selectedworkerID ? await restoredWorker(api, binding.selectedworkerID, controller.signal) : null;
-      if (!active()) return;
-      binding = { ...binding, selectedworkerID: worker?.id ?? '' };
-      if (!saveBrowserSession(binding)) throw new ApiError('browser_storage_unavailable', 'The browser session could not be retained safely.');
-      saved.current = binding; setResumable(binding);
-      const next: Session = { api, project, instanceId: api.instanceId!, nonce: nonce(), controller: new AbortController(), projectController: controller, presentationSnapshot, worker, binding, actions: new BrowserActionMemory() };
-      pending.current = null; current.current = next; setAppearance(presentationSnapshot.presentation); setMetadataStatus('connecting'); setSession(next); setConnecting(false);
-      if (routeProject !== project.id) navigate(`/projects/${encodeURIComponent(project.id)}`);
+      const adopt = async (lease?: BrowserCookieLease) => {
+        let adopted = false;
+        try {
+          if (!active()) return;
+          let binding = restored;
+          if (!binding) {
+            const started = await api.startBrowserSession(controller.signal, allowWrites, allowProjectSwitching, lease);
+            if (!active()) return;
+            binding = { version: 1, projectID: started.project_id, instanceID: started.instance_id, sessionID: started.session_id, expiresAt: started.expires_at, selectedworkerID: '' };
+          }
+          const presentationSnapshot = await api.presentation(controller.signal);
+          if (!active()) return;
+          const worker = binding.selectedworkerID ? await restoredWorker(api, binding.selectedworkerID, controller.signal) : null;
+          if (!active()) return;
+          binding = { ...binding, selectedworkerID: worker?.id ?? '' };
+          if (!saveBrowserSession(binding)) throw new ApiError('browser_storage_unavailable', 'The browser session could not be retained safely.');
+          saved.current = binding; setResumable(binding);
+          const next: Session = { api, project, instanceId: api.instanceId!, nonce: nonce(), controller: new AbortController(), projectController: controller, presentationSnapshot, worker, binding, actions: new BrowserActionMemory() };
+          pending.current = null; current.current = next; setAppearance(presentationSnapshot.presentation); setMetadataStatus('connecting'); setSession(next); setConnecting(false);
+          if (routeProject !== project.id) navigate(`/projects/${encodeURIComponent(project.id)}`);
+          adopted = true;
+        } finally {
+          if (!restored && !adopted) await api.endBrowserSession(undefined, lease).catch(() => {});
+        }
+      };
+      if (restored) await adopt();
+      else await withBrowserCookieLock(controller.signal, adopt);
     } catch (error) {
-      if (!restored) void api.endBrowserSession().catch(() => {});
       api.close();
       if (pending.current === attempt) {
         if (terminal(error)) clear(errorText(error));
         else { pending.current = null; setConnecting(false); setNotice(errorText(error)); }
       }
+    }
+  }
+  async function switchProject(target: string) {
+    const old = current.current;
+    if (!old || pending.current || switching.current || disconnecting.current || old.project.id === target ||
+        !old.api.browserSession?.projects?.some(project => project.id === target)) return;
+    if (old.actions.unresolved || document.visibilityState !== 'visible') {
+      setSwitchNotice('Resolve pending actions before switching projects.');
+      return;
+    }
+    if (document.querySelector('form.browser-action-form') &&
+        !window.confirm('Switch projects? Any unsaved edits in this project will be discarded.')) return;
+    const selector = newSessionID();
+    const controller = new AbortController();
+    const attempt = { controller, routeKey: route.current.key };
+    switching.current = attempt;
+    setSwitchBusy(true); setSwitchNotice('');
+    const active = () => switching.current === attempt && current.current === old &&
+      !controller.signal.aborted && route.current.key === attempt.routeKey;
+    const api = Api.resume(target, selector, old.instanceId);
+    try {
+      await withBrowserCookieLock(controller.signal, async lease => {
+        if (!active()) return;
+        let dispatched = false;
+        let adopted = false;
+        try {
+          try {
+            await old.api.switchBrowserSession(target, selector, controller.signal, lease);
+            dispatched = true;
+          } catch (error) {
+            if (!(error instanceof ApiError && error.outcomeUnknown)) throw error;
+            dispatched = true;
+            if (controller.signal.aborted) throw error;
+          }
+          const project = await api.connect(controller.signal);
+          const presentationSnapshot = await api.presentation(controller.signal);
+          if (!active()) return;
+          const verified = api.browserSession;
+          if (!verified) throw new ApiError('invalid_response', 'The service returned an invalid browser session.');
+          const binding: BrowserSessionBinding = {
+            version: 1, projectID: project.id, instanceID: old.instanceId, sessionID: selector,
+            expiresAt: verified.expires_at, selectedworkerID: '',
+          };
+          if (!saveBrowserSession(binding)) {
+            saveBrowserSession(old.binding);
+            throw new ApiError('browser_storage_unavailable', 'The browser session could not be retained safely.');
+          }
+          const next: Session = {
+            api, project, instanceId: old.instanceId, nonce: nonce(), controller: new AbortController(),
+            projectController: controller, presentationSnapshot, worker: null, binding, actions: new BrowserActionMemory(),
+          };
+          switching.current = null; current.current = next; adopted = true;
+          saved.current = binding; setResumable(binding);
+          old.controller.abort(); old.projectController.abort(); old.api.close();
+          void queryClient.cancelQueries({ queryKey: ['fc', old.nonce] });
+          queryClient.removeQueries({ queryKey: ['fc', old.nonce] });
+          setAppearance(presentationSnapshot.presentation); setMetadataStatus('connecting');
+          setSession(next); setSwitchBusy(false);
+          navigate(`/projects/${encodeURIComponent(project.id)}`, { replace: true });
+          await old.api.endBrowserSession(undefined, lease).catch(() => {});
+        } finally {
+          if (!adopted && dispatched) await api.endBrowserSession(undefined, lease).catch(() => {});
+        }
+      });
+    } catch (error) {
+      if (active()) setSwitchNotice(terminal(error)
+        ? 'The target project is unavailable. Your current project is still open.'
+        : errorText(error));
+    } finally {
+      if (current.current?.api !== api) { controller.abort(); api.close(); }
+      if (switching.current === attempt) { switching.current = null; setSwitchBusy(false); }
+    }
+  }
+  async function disconnectProject() {
+    const live = current.current;
+    if (!live || disconnecting.current || switching.current) return;
+    if (live.actions.unresolved > 0 && !window.confirm(discardActionWarning)) return;
+    disconnecting.current = true;
+    setDisconnectBusy(true);
+    setSwitchNotice('');
+    try {
+      await live.api.endBrowserSession();
+      if (current.current?.api === live.api) {
+        clear('', false);
+        navigate('/');
+      }
+    } catch {
+      if (current.current?.api === live.api) {
+        setSwitchNotice('Sign-out could not be confirmed. Try Disconnect again.');
+      }
+    } finally {
+      disconnecting.current = false;
+      setDisconnectBusy(false);
     }
   }
   function selectWorker(worker: Worker) {
@@ -194,11 +311,16 @@ function PrivateApp() {
   }, [projectLifetime, metadataAttempt, routeProject, queryClient, clear]);
   const connected = session && routeProject === session.project.id;
   const visibleAppearance = connected ? appearance : undefined;
+  const projects = connected ? session.api.browserSession?.projects ?? [] : [];
   useLayoutEffect(() => { applyPresentationRoot(document.documentElement, document, visibleAppearance); }, [visibleAppearance]);
   return <PresentationContext.Provider value={visibleAppearance}>
-    <header className="mast"><div className="mast-inner"><Link className="brand" to={connected ? `/projects/${encodeURIComponent(session.project.id)}` : '/'}><Flame />{visibleAppearance?.brand_name ?? 'FireController'}</Link><span className="mast-label">{visibleAppearance?.tagline ?? 'Project workspace'}</span></div></header>
-    {connected ? <Workspace key={session.nonce} session={session} metadataStatus={metadataStatus} reconnectProjectUpdates={reconnectProjectUpdates} selectWorker={selectWorker} disconnect={() => { if (session.actions.unresolved > 0 && !window.confirm(discardActionWarning)) return; clear(); navigate('/'); }} fail={error => { if (terminal(error)) clear(errorText(error)); }} />
-      : <Connect key={routeProject ?? 'root'} projectId={routeProject ?? ''} busy={connecting} notice={notice} onConnect={(project, token, allowWrites) => void connect(project, token, undefined, allowWrites)} reconnect={resumable ? () => setReconnect(value => value + 1) : undefined} cancel={() => clear('Connection cancelled.')} />}
+    <header className="mast"><div className="mast-inner"><Link className="brand" to={connected ? `/projects/${encodeURIComponent(session.project.id)}` : '/'}><Flame />{visibleAppearance?.brand_name ?? 'FireController'}</Link><span className="mast-label">{visibleAppearance?.tagline ?? 'Project workspace'}</span>
+      {connected && projects.length > 1 && <label>Project <select aria-label="Switch project" value={session.project.id} disabled={switchBusy || disconnectBusy} onChange={event => void switchProject(event.target.value)}>
+        {projects.map(project => <option key={project.id} value={project.id}>{projects.some(other => other.id !== project.id && other.name === project.name) ? `${project.name} · ${project.handle}` : project.name}</option>)}
+      </select></label>}</div></header>
+    {switchNotice && <p className="notice" role="alert">{switchNotice}</p>}
+    {connected ? <div inert={switchBusy || disconnectBusy}><Workspace key={session.nonce} session={session} metadataStatus={metadataStatus} reconnectProjectUpdates={reconnectProjectUpdates} selectWorker={selectWorker} disconnect={() => void disconnectProject()} fail={error => { if (terminal(error)) clear(errorText(error)); }} /></div>
+      : <Connect key={routeProject ?? 'root'} projectId={routeProject ?? ''} busy={connecting} notice={notice} onConnect={(project, token, allowWrites, allowProjectSwitching) => void connect(project, token, undefined, allowWrites, allowProjectSwitching)} reconnect={resumable ? () => setReconnect(value => value + 1) : undefined} cancel={() => clear('Connection cancelled.')} />}
     <footer className="footer"><span className="attribution">Powered by <a href="https://github.com/benhook1013/FireController" target="_blank" rel="noreferrer noopener">FireController</a></span></footer>
   </PresentationContext.Provider>;
 }
@@ -217,18 +339,20 @@ export async function restoredWorker(api: Pick<Api, 'worker'>, workerID: string,
 }
 
 function Flame() { return <img className="flame" src={flameEmber} alt="" aria-hidden="true" />; }
-function Connect({ projectId, busy, notice, onConnect, reconnect, cancel }: { projectId: string; busy: boolean; notice: string; onConnect(project: string, token: string, allowWrites: boolean): void; reconnect?: () => void; cancel(): void }) {
+function Connect({ projectId, busy, notice, onConnect, reconnect, cancel }: { projectId: string; busy: boolean; notice: string; onConnect(project: string, token: string, allowWrites: boolean, allowProjectSwitching: boolean): void; reconnect?: () => void; cancel(): void }) {
   const [project, setProject] = useState(projectId);
   const [token, setToken] = useState('');
   const [allowWrites, setAllowWrites] = useState(false);
-  function submit(event: FormEvent) { event.preventDefault(); const supplied = token; setToken(''); onConnect(project, supplied, allowWrites); }
+  const [allowProjectSwitching, setAllowProjectSwitching] = useState(false);
+  function submit(event: FormEvent) { event.preventDefault(); const supplied = token; setToken(''); onConnect(project, supplied, allowWrites, allowProjectSwitching); }
   return <main className="connect-layout"><section className="connect-intro"><h1>Keep work<br /> moving.</h1><p>A clear view of your workers, jobs and conversations.</p><div className="intro-rule" /><p className="quiet-light">Connect to a project on this service to begin.</p></section>
     <section className="connect-card"><h2>Connect to a project</h2>
       {notice && <div className="notice" role="alert">{notice}</div>}
       {reconnect && !busy && <button type="button" onClick={reconnect}>Reconnect to project</button>}
       <form onSubmit={submit} autoComplete="off"><label htmlFor="project-id">Project ID</label><input id="project-id" name="project-id" value={project} onChange={event => setProject(event.target.value)} required maxLength={128} spellCheck={false} autoCapitalize="none" disabled={busy} />
         <label htmlFor="project-credential">Project credential</label><input id="project-credential" name="project-credential" type="password" value={token} onChange={event => setToken(event.target.value)} required maxLength={4096} autoComplete="off" disabled={busy} />
-        <label className="write-consent"><input type="checkbox" checked={allowWrites} onChange={event => setAllowWrites(event.target.checked)} disabled={busy} /><span>Enable message and appearance changes</span></label><p className="field-note">Stay logged in for up to 24 hours. Disconnect to log out.</p>
+        <label className="write-consent"><input type="checkbox" checked={allowWrites} onChange={event => setAllowWrites(event.target.checked)} disabled={busy} /><span>Enable message and appearance changes</span></label>
+        <label className="write-consent"><input type="checkbox" checked={allowProjectSwitching} onChange={event => setAllowProjectSwitching(event.target.checked)} disabled={busy} /><span>Allow switching to my other authorized projects</span></label><p className="field-note">Stay logged in for up to 24 hours. Disconnect to log out.</p>
         <button className="primary" type="submit" disabled={busy}>{busy ? 'Connecting…' : 'Connect to project'}</button>{busy && <button type="button" onClick={cancel}>Cancel connection</button>}
       </form></section></main>;
 }
@@ -475,17 +599,25 @@ function RunPill({ run, snapshot, head }: { run: ReviewRunSummary; snapshot: str
   return <Link className={`review-round review-outcome-${run.outcome}`} to={reviewLink(home, 'runs', run.id, snapshot)} aria-label={`Open ${run.channel} run ${run.source_run_id}`}><span className="review-channel">{run.channel}</span><strong>{run.found}<small>found</small></strong><span>{run.outcome.replaceAll('_', ' ')}</span><small>{run.accepted} accepted · {run.routed} routed · {run.fixed} fixed</small>{!run.complete && <span className="review-warning">Incomplete record</span>}{!run.finalized && <span className="review-warning">Counts not finalized</span>}{!run.attributable && <span className="review-warning">Attribution unconfirmed</span>}{mismatch && <span className="review-warning">Different observed head</span>}</Link>;
 }
 function PullFacts({ pull }: { pull: ReviewPullSummary }) {
-  return <div className="review-pull-facts"><span className={`badge ${pull.state === 'merged' ? 'neutral' : 'status-active'}`}>{pull.state}{pull.state === 'merged' ? ' · retained history' : ''}</span><span>Observed CI: {pull.ci_state}</span><span>Observed mergeability: {pull.mergeability}</span><span>{pull.run_count} runs · {pull.attempt_count} attempts</span>{!pull.complete && <span className="review-warning">Incomplete PR observation</span>}</div>;
+  return <div className="review-pull-facts"><span className={`badge ${pull.state === 'merged' ? 'review-merged-badge' : 'status-active'}`}>{pull.state}{pull.state === 'merged' ? ' · retained history' : ''}</span><span>Observed CI: {pull.ci_state}</span><span>Observed mergeability: {pull.mergeability}</span><span>{pull.run_count} runs · {pull.attempt_count} attempts</span>{!pull.complete && <span className="review-warning">Incomplete PR observation</span>}</div>;
 }
 function ReviewQueueView() {
   const label = useProjectHeading('reviews');
+  const presentation = usePresentation();
+  const groupsByPull = new Map<number, string>();
+  for (const group of presentation?.review_groups ?? []) {
+    for (const number of group.pull_numbers) groupsByPull.set(number, group.title);
+  }
   const { session, key, home } = useWorkspace();
   const paging = usePaging();
   const [continuationSnapshot, setContinuationSnapshot] = useState('current');
   const query = useQuery({ queryKey: [...key, 'reviews', paging.number === 1 ? 'current' : continuationSnapshot, 'queue', paging.cursor], queryFn: ({ signal }) => session.api.reviewQueue({ limit: pageSize, ...(paging.cursor ? { cursor: paging.cursor } : {}) }, signalFor(session, signal)), staleTime: Infinity });
   const page = query.data;
   const navigation = { ...paging, next: (cursor: string) => { if (page) setContinuationSnapshot(page.snapshot_id); paging.next(cursor); } };
-  return <><div className="page-heading"><p className="eyebrow">Review workspace</p><h2>{label}</h2><p>Stored queue, review rounds and finding evidence.</p></div><ReviewNotice /><ReadState error={query.error} loading={query.isPending} empty={false}>{page && (page.configured ? <><ReviewProvenance value={page} /><section className="panel"><ul className="review-queue">{page.items.map(pull => <li key={pull.number}><div className="review-pull-heading"><span className="review-number">#{pull.number}</span><h3><Link to={reviewLink(home, 'pulls', pull.number, page.snapshot_id)}>{pull.title}</Link></h3></div><PullFacts pull={pull} /><p className="review-head">Observed head: <code>{pull.head_sha || 'Unknown'}</code></p><ReviewRunsView number={pull.number} snapshot={page.snapshot_id} head={pull.head_sha} attempts={pull.latest_attempts} expected={pull.run_count} /><Link className="detail-link" to={reviewLink(home, 'pulls', pull.number, page.snapshot_id)}>Read PR #{pull.number} history →</Link></li>)}</ul>{page.items.length === 0 && <p className="empty">No pull requests in this stored queue.</p>}<Pager paging={navigation} page={page} label="review queue" busy={query.isFetching} /></section></> : <section className="panel empty"><h3>Review workspace unconfigured</h3><p>No review observation has been recorded for this project.</p></section>)}</ReadState></>;
+  return <><div className="page-heading"><p className="eyebrow">Review workspace</p><h2>{label}</h2><p>Stored queue, review rounds and finding evidence.</p></div><ReviewNotice /><ReadState error={query.error} loading={query.isPending} empty={false}>{page && (page.configured ? <><ReviewProvenance value={page} /><section className="panel"><ul className="review-queue">{page.items.map(pull => {
+    const group = groupsByPull.get(pull.number);
+    return <li key={pull.number} className={pull.state === 'merged' ? 'review-merged-row' : undefined}><div className="review-pull-heading"><span className="review-number">#{pull.number}</span><h3><Link to={reviewLink(home, 'pulls', pull.number, page.snapshot_id)}>{pull.title}</Link></h3>{group && <span className="review-group-label">{group}</span>}</div><PullFacts pull={pull} /><p className="review-head">Observed head: <code>{pull.head_sha || 'Unknown'}</code></p><ReviewRunsView number={pull.number} snapshot={page.snapshot_id} head={pull.head_sha} attempts={pull.latest_attempts} expected={pull.run_count} /><Link className="detail-link" to={reviewLink(home, 'pulls', pull.number, page.snapshot_id)}>Read PR #{pull.number} history →</Link></li>;
+  })}</ul>{page.items.length === 0 && <p className="empty">No pull requests in this stored queue.</p>}<Pager paging={navigation} page={page} label="review queue" busy={query.isFetching} /></section></> : <section className="panel empty"><h3>Review workspace unconfigured</h3><p>No review observation has been recorded for this project.</p></section>)}</ReadState></>;
 }
 function ReviewAttempts({ number, snapshot, total }: { number:number; snapshot:string; total:number }) {
   const { session, key } = useWorkspace();
@@ -544,14 +676,15 @@ function FindingView({ finding }: { finding: ReviewFinding }) {
   const { session } = useWorkspace();
   const route = finding.route;
   const commit = route?.fix_sha ?? finding.fix_sha;
-  const proof = route?.proof_note ?? finding.proof_note;
-  const resolved = route?.fixed_at ?? finding.resolved_at;
+  const operational = finding.operational_proof;
+  const proof = route?.proof_note ?? operational?.note ?? finding.proof_note;
+  const resolved = route?.fixed_at ?? operational?.recorded_at ?? finding.resolved_at;
   return <li className="review-finding">
     <div className="review-finding-heading"><span className={`badge review-severity-${finding.severity}`}>{finding.severity}</span><span className="badge neutral">{finding.disposition}</span></div>
     <h3>{finding.title}</h3><p className="full-text">{finding.detail || 'No additional detail recorded.'}</p>
     <div className="review-decision"><h4>Decision</h4><p className="full-text">{finding.decision_reason || 'No decision reason recorded.'}</p><p className="item-meta">{finding.actor || 'Actor unknown'} · {finding.decided_at ? time(finding.decided_at) : 'Decision time unknown'}</p></div>
     {route && <div className="review-decision"><h4>Receiving PR</h4><p>{githubLink(session.project, `pull/${route.target_pull_number}`) ? <a href={githubLink(session.project, `pull/${route.target_pull_number}`)} target="_blank" rel="noopener noreferrer">PR #{route.target_pull_number}</a> : `PR #${route.target_pull_number}`} · {route.disposition} · {route.state}</p><p className="full-text">{route.reason || 'Awaiting receiving decision.'}</p><p className="item-meta">{route.actor || 'No receiving actor recorded'}{route.decided_at ? ` · ${time(route.decided_at)}` : ''}</p>{route.state === 'active' && (route.disposition === 'unadjudicated' || route.disposition === 'accepted' && !route.fix_sha) && <p className="notice">Receiving obligation remains pending.</p>}</div>}
-    <div className="review-proof"><h4>{route ? 'Receiving fix proof' : 'Fix proof'}</h4>{commit ? <p>{githubLink(session.project, `commit/${commit}`) ? <a href={githubLink(session.project, `commit/${commit}`)} target="_blank" rel="noopener noreferrer"><code>{commit}</code> ↗</a> : <code>{commit}</code>}</p> : <p className="muted">{route?.disposition === 'rejected' ? 'Receiving finding rejected; no fix claimed.' : 'No fix commit recorded.'}</p>}<p className="full-text">{proof || 'No proof note recorded.'}</p><p className="item-meta">{resolved ? `Resolved: ${time(resolved)}` : 'Resolution time unknown'}</p></div>
+    <div className="review-proof"><h4>{route ? 'Receiving fix proof' : 'Fix proof'}</h4>{commit ? <p>{githubLink(session.project, `commit/${commit}`) ? <a href={githubLink(session.project, `commit/${commit}`)} target="_blank" rel="noopener noreferrer"><code>{commit}</code> ↗</a> : <code>{commit}</code>}</p> : <p className="muted">{route?.disposition === 'rejected' ? 'Receiving finding rejected; no fix claimed.' : operational ? 'Operational fix recorded.' : 'No fix commit recorded.'}</p>}<p className="full-text">{proof || 'No proof note recorded.'}</p><p className="item-meta">{resolved ? `Resolved: ${time(resolved)}` : 'Resolution time unknown'}{operational && ` · ${operational.actor_id}`}</p></div>
   </li>;
 }
 

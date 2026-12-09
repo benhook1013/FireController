@@ -72,11 +72,11 @@ Statuses are `active`, `parked`, `blocked` and `completed`; creation defaults to
 
 ## Job checkpoints
 
-[Job checkpoints](job-checkpoints.md) add guarded progress records independently of job state. That page owns append/latest/archive endpoints, content limits, current integration status and client commands.
+[Legacy job checkpoints](job-checkpoints.md) retain explicit HTTP archive reads and exact receipt recovery only. Use ordinary job progress for new writes.
 
 ## Job updates and checklist
 
-[Job progress](job-progress.md) owns immutable narrative-update appends and explicit archive reads, plus independently versioned checklist replacement/current/history routes. Both preserve the job brief and revision history and require explicit mutation keys and current revision guards.
+[Job progress](job-progress.md#current-compatibility) documents the guarded job PATCH and explicit unified progress archive. The [checklist](job-progress.md#checklist-replacement-and-history) has an independent revision and explicit current/history reads.
 
 ## Durable messages
 

@@ -18,6 +18,7 @@ All paths below are relative to `/api/v1/projects/{project_id}`. Existing instan
 | `POST /reviews/transfer/preview` | Project management or instance administration; read-only preview of bounded additive original-producer history. |
 | `POST /reviews/transfer/apply` | Project management or instance administration; exact preview-bound additive history apply. |
 | `POST /reviews/queue/edits` | Selected metadata/order edits, retirement and reactivation (project management or instance administration). |
+| `GET /reviews/activity` | Scoped current Hosted/CLI completions, separately classified attempts and undated coverage in an exact bounded time window. |
 | `GET /reviews/queue` | Compact ordered PR summaries, including merged and closed history. |
 | `GET /reviews/pulls/{number}` | One compact PR summary; no lifetime attempt array. |
 | `GET /reviews/pulls/{number}/attempts` | Newest-first original-producer attempt archive with cursor pagination. |
@@ -27,6 +28,8 @@ All paths below are relative to `/api/v1/projects/{project_id}`. Existing instan
 Queue, run and attempt lists default to 20 items and accept `limit` up to 100 and an optional signed `cursor`. Pull and run detail accept an optional `snapshot`; run and attempt lists accept it too. The run list also accepts an optional `channel` of `hosted`, `cli`, `subagent` or `manual`; filtering precedes the page limit and continuation cursors bind the selected channel. Archive cursors retain the selected snapshot. Each configured response identifies its project, revision, snapshot, source, observed time and recorded time. An unconfigured queue has `configured:false`, revision zero, empty metadata and an empty item list. No empty result implies passing coverage.
 
 Cursors bind the principal, project, route, order and retained snapshot. New imports cannot change a continuation page from an older snapshot. Detail links retain that snapshot for consistent drill-down. Access is checked again on every request, including historical reads and exact mutation retries. Unknown, duplicate and malformed query fields are rejected. PR numbers use canonical positive decimal values through 2147483647.
+
+Review activity counts the original finish instant of each eligible current producer record, not its observation or start time. Windows are half-open; UTC-aligned elapsed buckets receive local time labels. Separate project and per-PR finish indexes seek the selected scope and time range before the candidate limit. Scoped undated counters are independent of the requested window. The signed snapshot retains exactly one derived tuple per eligible current record and the two corresponding count scopes for undated records, checked against canonical history; an inactive restore of an older artifact retains its original layout. Startup backfills the index without changing retained history.
 
 ## Project-managed observations
 
@@ -80,11 +83,11 @@ These checks use synthetic observations on Linux/WSL Chromium. They do not estab
 
 ### Selected queue edits
 
-Project-management queue edits maintain selected stored metadata, relative ordering and explicit retirement/reactivation without resubmitting a complete retained workspace. They are a project-management maintenance boundary, not another ordinary worker enrollment step.
+Project-writer queue edits maintain selected stored metadata, relative ordering and explicit retirement/reactivation without resubmitting a complete retained workspace. They are a queue maintenance boundary, not another ordinary worker enrollment step.
 
 Complete observations replace a small workspace and retain their per-request bounds. A large workspace uses additive transfer for selected history and `POST /api/v1/projects/{project_id}/reviews/queue/edits` for selected metadata, retirement and reactivation. Neither operation requires a complete project export or a lifetime PR ceiling.
 
-Queue edits require `manage` permission for the selected project or instance administration, an explicit idempotency key, the current `expected_revision`, the configured `repository_id` and a bounded `source` label for management provenance. The strict JSON document is limited to 256 KiB. Its `queue` and `retired` arrays select at most one hundred entries in total, with unique, disjoint PR numbers. At least one entry is required unless `order` is supplied. Omitted metadata and retirement arrays become empty; explicit null fields, unknown fields and duplicate keys are refused.
+Queue edits require `write` permission for the selected project or instance administration, an explicit idempotency key, the current `expected_revision`, the configured `repository_id` and a bounded `source` label for queue maintenance provenance. The strict JSON document is limited to 256 KiB. Its `queue` and `retired` arrays select at most one hundred entries in total, with unique, disjoint PR numbers. At least one entry is required unless `order` is supplied. Omitted metadata and retirement arrays become empty; explicit null fields, unknown fields and duplicate keys are refused.
 
 Each `queue` entry contains `number`, `title`, `state`, `head_sha`, `base_ref`, `base_sha`, `ci_state` and `mergeability`, with optional `diff`, `is_draft` and `merged_at` under the [PR display metadata contract](#optional-pr-display-metadata). CI permits `unknown`, `pending`, `success`, `failure` and `not_required`. Omitted optional SHA/base strings become empty. Runs, attempts, findings, counts and completeness cannot be supplied. Without an explicit order, an existing PR keeps its position and retained producer histories; changing its head clears completeness. A new or previously absent PR appends with partial coverage. Explicitly selecting a retired PR reactivates it without inventing review evidence.
 
@@ -94,13 +97,13 @@ Each `retired` entry names a currently visible PR and its `superseded` or `defun
 
 Omitted PRs and records remain unchanged. Revision admission, the new snapshot, history references, compact summaries, receipt, event and public projection refresh commit together. A queue edit inherits the prior observation time and does no provider work; it cannot claim freshly collected source facts. Exact original-key replay returns its original receipt after later changes or restart, subject to current authorization. A changed request under the same key conflicts. Successful HTTP 201 returns only the snapshot `id`, new `revision` and `outcome: queue_edited`.
 
-The bound project-management CLI is:
+The bound project CLI is:
 
 ```sh
 fc reviews queue-edit --file /private/queue-edit.json --key retained-action-key
 ```
 
-It validates a bounded regular file before credentials or network access, retains the ordinary five-second budget and never generates a key or retries automatically. A lost or invalid mutation response requires recovery with the original request, key and binding. MCP `review_queue_edit` sends the same native document and explicit `idempotency_key`; the same project-management or instance-administration admission still applies, including on original-key replay. It does not request reviews or change scheduling configuration.
+It validates a bounded regular file before credentials or network access, retains the ordinary five-second budget and never generates a key or retries automatically. A lost or invalid mutation response requires recovery with the original request, key and binding. MCP `review_queue_edit` sends the same native document and explicit `idempotency_key`; the same current project management or instance administration authority applies, including on original-key replay. It does not request reviews or change scheduling configuration.
 
 Focused regressions grow the workspace through actual native publication beyond 200 PRs, apply selected edits without dropping omitted merged history, preserve original cursor/detail and evidence bytes, retain retirement through later native publication, and prove exact original-key replay after intervening edits and database reopen. Optional-metadata, relative-order, rollback and client tests cover the same selected-edit boundary. CLI and SDK MCP tests exercise strict/authenticated native calls and lost-receipt recovery. These source checks do not establish live-provider behavior or installed rollout.
 

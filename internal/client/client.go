@@ -2,8 +2,10 @@ package client
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -40,6 +42,7 @@ type Client struct {
 	http                  *http.Client
 	transport             *http.Transport
 	borrowedTransport     bool
+	sessionID             string
 }
 
 func New(ctx context.Context, binding profile.Binding) (*Client, error) {
@@ -60,15 +63,16 @@ func newClient(ctx context.Context, binding profile.Binding, pool *TransportPool
 		return nil, err
 	}
 	var transport *http.Transport
+	var sessionID string
 	if pool == nil {
-		transport = newTransport()
+		transport, sessionID = newTransport(), newSessionID()
 	} else {
-		transport, err = pool.borrow()
+		transport, sessionID, err = pool.borrow()
 		if err != nil {
 			return nil, err
 		}
 	}
-	c := &Client{identity: identity, base: base, token: token, credentialFile: binding.CredentialFile, transport: transport, borrowedTransport: pool != nil, http: &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	c := &Client{identity: identity, base: base, token: token, credentialFile: binding.CredentialFile, transport: transport, borrowedTransport: pool != nil, sessionID: sessionID, http: &http.Client{Transport: transport, Timeout: requestTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	var instance struct {
 		InstanceID string `json:"instance_id"`
 	}
@@ -97,6 +101,21 @@ func newClient(ctx context.Context, binding profile.Binding, pool *TransportPool
 		return nil, fail("instance_mismatch", "The service instance does not match the selected profile.", "Verify the service and explicitly update the private profile if its identity changed.", 409)
 	}
 	return c, nil
+}
+
+// newSessionID labels a client connection lifetime without identifying or
+// authenticating a worker. Authorization is still evaluated per request.
+func newSessionID() string {
+	var id [16]byte
+	rand.Read(id[:])
+	return hex.EncodeToString(id[:])
+}
+
+func (c *Client) setScopeHeaders(r *http.Request) {
+	r.Header.Set("X-FC-Worker", c.identity.WorkerID)
+	if c.sessionID != "" {
+		r.Header.Set("X-FC-Session", c.sessionID)
+	}
 }
 
 // Only this bootstrap GET may be repeated. The selected operation has not been
@@ -235,14 +254,11 @@ func requestOperation(method string, segments []string) string {
 		return "service mutation"
 	}
 	resource := segments[4:]
-	if len(resource) == 3 && resource[0] == "jobs" && resource[2] == "checkpoints" && method == http.MethodPost {
-		return "checkpoint append"
-	}
 	if len(resource) == 1 && resource[0] == "jobs" {
 		return "job creation"
 	}
 	if len(resource) == 2 && resource[0] == "jobs" && method == http.MethodPatch {
-		return "job edit"
+		return "job update"
 	}
 	if len(resource) == 1 && resource[0] == "messages" {
 		return "message send"
@@ -435,7 +451,7 @@ func (c *Client) requestWithCapabilities(ctx context.Context, method string, seg
 		r.Header.Set("Idempotency-Key", key)
 	}
 	if scoped {
-		r.Header.Set("X-FC-Worker", c.identity.WorkerID)
+		c.setScopeHeaders(r)
 	}
 	if err := ctx.Err(); err != nil {
 		if mutation {

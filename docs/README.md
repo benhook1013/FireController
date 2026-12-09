@@ -43,7 +43,7 @@ The [Hosted source foundation](delivery.md#hosted-source-foundation) records the
 - [Retained review operations](review-operations.md): provider-free discovery, compact status and original Hosted observer diagnostics.
 - [Native review execution](review-execution.md): durable operations, provider adapters, isolated workspaces and the remaining dispatch/cutover boundary.
 - [Source refresh and observed policy](review-source.md): explicit background source reads, retained observations and provider-free policy assessment.
-- [Job checkpoints](job-checkpoints.md): immutable progress records, guarded appends, explicit latest/archive reads and integration status.
+- [Legacy job checkpoints](job-checkpoints.md): historical HTTP reads, retained receipt recovery and proof.
 - [Job progress](job-progress.md): separate narrative updates and guarded checklist state, history and proof requirements.
 - [Worker pause state](worker-pause.md): explicit coordination pause independent of job status, focus and execution.
 - [Worker primary job](worker-focus.md): selected optional resume-focus contract, independent of concurrent jobs and status.

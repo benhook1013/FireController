@@ -29,7 +29,7 @@ func (r *preparedWorkReader) QueryRowContext(ctx context.Context, query string, 
 			r.inspectGraph(r.tx.QueryRowContext(ctx, query, args...))
 		}
 		r.lastGraphCache, _ = args[4].(string)
-		if rootProved, _ := args[7].(bool); !rootProved {
+		if rootProved, _ := args[9].(bool); !rootProved {
 			r.rootChecks++
 		}
 	case strings.HasPrefix(query, "SELECT m.sequence,m.conversation_id,") &&
@@ -233,7 +233,7 @@ type preparedRootPlanReader struct {
 
 func (r *preparedRootPlanReader) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
 	if strings.HasPrefix(q, "WITH RECURSIVE ancestry") {
-		if proved, _ := args[7].(bool); proved {
+		if proved, _ := args[9].(bool); proved {
 			r.t.Fatal("expected cold root proof")
 		}
 		rows, err := r.tx.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q, args...)
@@ -385,8 +385,9 @@ func TestPreparedMessageBatchSpendsOneBudgetAcrossRetainedSelection(t *testing.T
 		// Inspect the actual SQLite result on the same transaction and arguments.
 		// Go clamps the remaining budget to zero on refusal, hiding the row count.
 		var visited int64
+		var invalidPair bool
 		var columns [5]any
-		if err := row.Scan(&columns[0], &columns[1], &columns[2], &columns[3], &columns[4], &visited); err != nil {
+		if err := row.Scan(&columns[0], &columns[1], &columns[2], &columns[3], &columns[4], &visited, &invalidPair); err != nil {
 			t.Fatal(err)
 		}
 		rawVisits = append(rawVisits, visited)
