@@ -1,5 +1,5 @@
-import type { Api } from './api';
-import { WorkerOrderRefreshMismatch, workerOrderKey } from './project-metadata';
+import { ApiError, type Api } from './api';
+import { WorkerOrderRefreshMismatch } from './project-metadata';
 import type { Presentation, PresentationSnapshot, ProjectMetadataPage, LiveStatus } from './types';
 
 type MetadataSource = Pick<Api, 'presentation' | 'watchProjectMetadata'>;
@@ -28,19 +28,28 @@ export function startMetadataAttempt(source: MetadataSource, initial: Presentati
     let firstSnapshot = true;
     let presentation = snapshot.presentation;
     const refresh = async (page: ProjectMetadataPage | undefined, visible: Presentation): Promise<Presentation> => {
-      try {
-        await owner.refresh(page, signal, visible);
-        return visible;
-      } catch (error) {
-        if (!(error instanceof WorkerOrderRefreshMismatch) || !current()) throw error;
-        const { presentation: replacement } = await source.presentation(signal);
-        if (!current()) return visible;
-        if (workerOrderKey(replacement) === workerOrderKey(visible) && error.failure.code !== 'project_presentation_revision_conflict') throw error.failure;
-        // Do not consume the fresh snapshot's watermark. Only advance the
-        // original batch once its queries succeed under the replacement order.
-        await owner.refresh(page, signal, replacement);
-        return replacement;
+      let candidate = visible;
+      for (let retries = 0; current(); retries++) {
+        try {
+          await owner.refresh(page, signal, candidate);
+          return candidate;
+        } catch (error) {
+          if (!(error instanceof WorkerOrderRefreshMismatch) || !current()) throw error;
+          if (retries >= 2) {
+            // The stream can reconnect from its last acknowledged cursor. A
+            // snapshot cannot acknowledge a page it has not delivered.
+            if (page) throw new ApiError('stream_disconnected', 'Worker order kept changing while applying the event page.');
+            throw error.failure;
+          }
+          const { presentation: replacement } = await source.presentation(signal);
+          if (!current()) return candidate;
+          if (replacement.revision <= candidate.revision) throw error.failure;
+          // Refresh the original page under the new revision, not the cursor
+          // of the recovery snapshot, even if the old order is current again.
+          candidate = replacement;
+        }
       }
+      return candidate;
     };
 
     await source.watchProjectMetadata(snapshot, {

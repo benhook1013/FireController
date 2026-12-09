@@ -745,6 +745,10 @@ func TestFirstAssignmentRecoveryPageAcceptsExplicitEmptyCursor(t *testing.T) {
 	}
 	recover := "limit=1&assignment_after=" + url.QueryEscape(prior)
 	want, got := read(recover), read(recover+"&cursor=")
+	latest := read("limit=1")
+	if latest.EventCursor == "" || latest.EventCursor == want.EventCursor || latest.EventCursor == got.EventCursor {
+		t.Fatal("assignment recovery used the fresh snapshot watermark")
+	}
 	if want != got || !got.Inbox.HasMore || got.Inbox.Cursor == "" || got.EventCursor == "" {
 		t.Fatalf("empty page cursor changed assignment recovery: got %+v, want %+v", got, want)
 	}

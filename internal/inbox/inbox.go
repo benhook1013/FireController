@@ -500,20 +500,27 @@ func (h *handler) conversation(w http.ResponseWriter, r *http.Request) {
 		if rootOrigin == "controller" && !core.IncludesControllerInbox(ctx) {
 			return missing(sql.ErrNoRows)
 		}
-		rows, err := tx.QueryContext(ctx, "SELECT sequence,id,conversation_id,COALESCE(sender_worker_id,''),recipient_worker_id,COALESCE(reply_to_message_id,''),body,created_at,origin_kind FROM inbox_messages WHERE project_id=? AND conversation_id=?"+originSQL(ctx, "")+" AND sequence>? ORDER BY sequence ASC LIMIT ?", scope.ProjectID, id, after, limit+1)
+		rows, err := tx.QueryContext(ctx, `SELECT sequence,id,conversation_id,COALESCE(sender_worker_id,''),recipient_worker_id,COALESCE(reply_to_message_id,''),
+		 CASE WHEN origin_kind<>'controller' OR (typeof(body)='text' AND octet_length(body)<=?*octet_length('a')) THEN body END,
+		 created_at,origin_kind FROM inbox_messages WHERE project_id=? AND conversation_id=?`+originSQL(ctx, "")+" AND sequence>? ORDER BY sequence ASC LIMIT ?", MaxBodyBytes, scope.ProjectID, id, after, limit+1)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var item message
-			if err := rows.Scan(&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &item.ReplyToMessageID, &item.Body, &item.CreatedAt, &item.OriginKind); err != nil {
+			var body sql.NullString
+			if err := rows.Scan(&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &item.ReplyToMessageID, &body, &item.CreatedAt, &item.OriginKind); err != nil {
 				return err
 			}
 			item.OriginKind = wireOrigin(item.OriginKind)
 			if !validMessageOrigin(item.OriginKind, item.SenderWorkerID) || item.OriginKind == "controller" && (item.ID != page.RootMessageID || item.ReplyToMessageID != "") {
 				return core.Fail("storage_unavailable", "Stored conversation origin is unavailable.", 500)
 			}
+			if !body.Valid || item.OriginKind == "controller" && !validStoredBody(body.String) {
+				return core.Fail("storage_unavailable", "Stored conversation content is unavailable.", 500)
+			}
+			item.Body = body.String
 			page.Items = append(page.Items, item)
 		}
 		return rows.Err()

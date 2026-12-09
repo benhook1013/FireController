@@ -48,15 +48,17 @@ func validMessageOrigin(origin, sender string) bool {
 var controllerNoticeSendEvidenceSQL = `SELECT count(*),COALESCE(min(CASE
  WHEN typeof(payload_json)='text' AND octet_length(payload_json)<=` + strconv.Itoa(core.MaxEventPayloadBytes) + `*octet_length('a')
  AND typeof(revision)='integer' AND revision=1
- THEN CASE WHEN json_valid(payload_json)
+ AND typeof(created_at)='text' AND octet_length(created_at)<=64
+ THEN CASE WHEN julianday(created_at) IS NOT NULL AND json_valid(payload_json)
  THEN json_extract(payload_json,'$.origin_kind') IS 'controller'
   AND json_extract(payload_json,'$.sender_worker_id') IS ''
   AND json_extract(payload_json,'$.recipient_worker_id') IS ?
   AND json_extract(payload_json,'$.conversation_id') IS ?
  ELSE 0 END ELSE 0 END),0),
  max(CASE WHEN typeof(actor_id)='text' AND octet_length(actor_id)<=256 THEN actor_id END),
- max(CASE WHEN typeof(payload_json)='text' AND octet_length(payload_json)<=` + strconv.Itoa(core.MaxEventPayloadBytes) + `*octet_length('a') THEN payload_json END)
- FROM (SELECT actor_id,revision,payload_json FROM events
+ max(CASE WHEN typeof(payload_json)='text' AND octet_length(payload_json)<=` + strconv.Itoa(core.MaxEventPayloadBytes) + `*octet_length('a') THEN payload_json END),
+ max(CASE WHEN typeof(created_at)='text' AND octet_length(created_at)<=64 THEN created_at END)
+ FROM (SELECT actor_id,revision,payload_json,created_at FROM events
        WHERE project_id=? AND resource_id=? AND event_type='message.sent' LIMIT 2)`
 
 // PublishControllerMessage is for trusted internal producers using the context
@@ -109,12 +111,13 @@ func PublishControllerMessage(ctx context.Context, tx *sql.Tx, scope core.Scope,
 		// Before reporting success, verify the one committed send for this notice.
 		var total int
 		var valid bool
-		var sendActor, sendPayload sql.NullString
+		var sendActor, sendPayload, sendAt sql.NullString
 		if err := tx.QueryRowContext(ctx, controllerNoticeSendEvidenceSQL,
-			storedRecipient, conversation, scope.ProjectID, id).Scan(&total, &valid, &sendActor, &sendPayload); err != nil {
+			storedRecipient, conversation, scope.ProjectID, id).Scan(&total, &valid, &sendActor, &sendPayload, &sendAt); err != nil {
 			return "", err
 		}
-		if total != 1 || !valid || !sendActor.Valid || !validReplayActor(sendActor.String) || !sendPayload.Valid || !validMessageSendEvidence(sendPayload.String) {
+		_, timeErr := time.Parse(time.RFC3339Nano, sendAt.String)
+		if total != 1 || !valid || !sendActor.Valid || !validReplayActor(sendActor.String) || !sendPayload.Valid || !validMessageSendEvidence(sendPayload.String) || !sendAt.Valid || timeErr != nil {
 			return "", core.Fail("storage_unavailable", "Stored Controller notification delivery is unavailable.", http.StatusInternalServerError)
 		}
 		return id, nil

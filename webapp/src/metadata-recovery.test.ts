@@ -2,7 +2,7 @@ import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Api, ApiError } from './api';
 import { startMetadataAttempt } from './metadata-recovery';
-import { refreshMetadataView, refreshProjectMetadata, verifiedWorkerFirstPage, workerOrderKey } from './project-metadata';
+import { refreshMetadataView, refreshProjectMetadata, verifiedWorkerFirstPage, WorkerOrderRefreshMismatch, workerOrderKey } from './project-metadata';
 import type { EventWatchCallbacks } from './events';
 import type { LiveStatus, Page, PresentationSnapshot, ProjectMetadataPage, Worker } from './types';
 
@@ -178,22 +178,25 @@ describe('project metadata recovery owner', () => {
     } finally { attempt.cancel(); unsubscribe(); client.clear(); }
   });
 
-  it.each([true, false])('keeps a worker metadata frame live when its order changes: %s', async reordered => {
+  it.each(['unchanged', 'reordered', 'restored'] as const)('keeps a worker metadata frame live: %s', async change => {
+    const reordered = change === 'reordered';
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
     const key = ['fc', 'worker_scope', 'instance_one', project.id, 'worker_one'];
     const old = { ...initial, presentation: { ...initial.presentation, worker_order: ['worker_one', 'worker_two'] } };
-    const next = { ...fresh, presentation: { ...fresh.presentation, worker_order: ['worker_two', 'worker_one'] } };
+    const next = { ...fresh, presentation: { ...fresh.presentation, worker_order: reordered ? ['worker_two', 'worker_one'] : old.presentation.worker_order } };
     const originalFirst: Page<Worker> = { items: [], has_more: true, cursor: 'next_worker_page' };
     const oldPage = [...key, 'workers', workerOrderKey(old.presentation), originalFirst.cursor];
     const nextPage = [...key, 'workers', workerOrderKey(next.presentation), ''];
     const replacement: Page<Worker> = { items: [{ id: 'worker_two', project_id: project.id, name: 'Worker Two' }], has_more: false };
     const timeline: string[] = [];
     client.setQueryData(oldPage, { items: [], has_more: false });
+    let continuationReads = 0;
     const unsubscribe = new QueryObserver(client, {
       queryKey: oldPage,
       queryFn: async () => {
         timeline.push('old continuation');
-        if (reordered) throw new ApiError('validation_failed', 'The service request failed (validation_failed).', 400);
+        continuationReads++;
+        if (reordered || change === 'restored' && continuationReads === 1) throw new ApiError('validation_failed', 'The service request failed (validation_failed).', 400);
         return replacement;
       },
     }).subscribe(() => {});
@@ -224,11 +227,51 @@ describe('project metadata recovery owner', () => {
       expect(client.getQueryData(reordered ? nextPage : oldPage)).toEqual(replacement);
       expect(timeline).toEqual(reordered
         ? ['old appearance', 'old continuation', 'current presentation', 'new first page', 'new appearance', 'worker frame advanced']
-        : ['old appearance', 'old continuation', 'worker frame advanced']);
+        : change === 'restored'
+          ? ['old appearance', 'old continuation', 'current presentation', 'old continuation', 'new appearance', 'worker frame advanced']
+          : ['old appearance', 'old continuation', 'worker frame advanced']);
       expect(watermark).toHaveBeenCalledWith('worker_frame');
       expect(status).toHaveBeenLastCalledWith('live');
       expect(failure).not.toHaveBeenCalled();
     } finally { attempt.cancel(); unsubscribe(); client.clear(); }
+  });
+
+  it('applies the same frame after two ordinary worker-order revisions change during refresh', async () => {
+    const revisions = [0, 1, 2].map(revision => ({
+      ...initial, presentation: { ...initial.presentation, revision, worker_order: [`worker_${revision}`] },
+    }));
+    const frame: ProjectMetadataPage = {
+      items: [{ event_type: 'workers.created', resource_id: 'worker_new', revision: 1, event_cursor: 'worker_frame' }],
+      event_cursor: 'worker_frame', has_more: false,
+    };
+    const conflict = new WorkerOrderRefreshMismatch(new ApiError('project_presentation_revision_conflict', 'Order moved', 409));
+    const read = vi.fn<Api['presentation']>().mockResolvedValueOnce(revisions[1]).mockResolvedValueOnce(revisions[2]);
+    const timeline: string[] = [];
+    const failure = vi.fn();
+    const attempt = startMetadataAttempt({
+      presentation: read,
+      watchProjectMetadata: async (snapshot, callbacks) => {
+        await callbacks.snapshot(snapshot);
+        await callbacks.events(frame);
+        timeline.push('acknowledged');
+      },
+    }, revisions[0], {
+      lifetime: new AbortController().signal, current: () => true, retry: false,
+      appearance: value => timeline.push(`appearance:${value.revision}`),
+      refresh: async (page, signal, candidate) => {
+        expect(page).toBe(frame);
+        expect(signal.aborted).toBe(false);
+        timeline.push(`refresh:${candidate.revision}`);
+        if (candidate.revision < 2) throw conflict;
+      },
+      status: vi.fn(), failure,
+    });
+    try {
+      await attempt.done;
+      expect(timeline).toEqual(['appearance:0', 'refresh:0', 'refresh:1', 'refresh:2', 'appearance:2', 'acknowledged']);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(failure).not.toHaveBeenCalled();
+    } finally { attempt.cancel(); }
   });
 
   it('refreshes an inactive order only when its worker page is visited again', async () => {
