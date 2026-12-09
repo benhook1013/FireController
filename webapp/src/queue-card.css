@@ -598,7 +598,7 @@
 .review-rounds-split {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
-.review-rounds-split > .review-scheduling-menu > summary {
+.review-pull-schedule .review-rounds-split > .review-scheduling-menu > summary {
   height: auto;
   min-height: 1.6rem;
   white-space: normal;
