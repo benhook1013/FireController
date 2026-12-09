@@ -238,16 +238,25 @@ export function ProjectUpdateNotice({ status, reconnect }: { status: LiveStatus;
   return <p className="notice" role="status">Project updates {status === 'connecting' ? 'connecting' : 'disconnected'}. Displayed project data may be stale. {status === 'closed' && <button type="button" onClick={reconnect}>Reconnect project updates</button>}</p>;
 }
 
-export async function refreshVisibleProjectData(client: QueryClient, key: QueryKey, orderKey: string, signal: AbortSignal, reconnect: () => void): Promise<void> {
-  let orderConflict = false;
+export async function refreshVisibleProjectData(client: QueryClient, key: QueryKey, orderKey: string, signal: AbortSignal, reconnect: () => void, readOrder?: (signal: AbortSignal) => Promise<string>): Promise<void> {
+  let orderConflict = false, possibleStaleContinuation = false;
   try {
     await refreshEventQueries(client, key, signal, false, failures => {
-      orderConflict = failures.some(({ queryKey, error }) =>
-        queryKey.length === key.length + 3 && queryKey[key.length] === 'workers'
-        && queryKey[key.length + 1] === orderKey && queryKey.at(-1) === ''
-        && error instanceof ApiError && error.status === 409 && error.code === 'project_presentation_revision_conflict');
+      for (const { queryKey, error } of failures) {
+        if (queryKey.length !== key.length + 3 || queryKey[key.length] !== 'workers'
+          || queryKey[key.length + 1] !== orderKey || !(error instanceof ApiError)) continue;
+        const cursor = queryKey.at(-1);
+        if (cursor === '' && error.status === 409 && error.code === 'project_presentation_revision_conflict') orderConflict = true;
+        if (typeof cursor === 'string' && cursor !== '' && error.status === 400 && error.code === 'validation_failed') possibleStaleContinuation = true;
+      }
     });
   } catch (error) {
+    // The server uses the same 400 for other validation errors. Only a
+    // verified order change is grounds to replace the visible pager.
+    if (!orderConflict && possibleStaleContinuation && readOrder && !signal.aborted && !terminal(error)) {
+      try { orderConflict = await readOrder(signal) !== orderKey; }
+      catch { /* Preserve the original refresh error if the order cannot be verified. */ }
+    }
     // Keep successful independent refreshes. The project owner will take a
     // fresh snapshot only if its stream is closed and its route is still current.
     if (orderConflict && !signal.aborted && !terminal(error)) reconnect();
@@ -306,7 +315,10 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
   }, [session, key, queryClient, onFailure, attempt]);
   async function refresh() {
     setRefreshing(true);
-    try { await refreshVisibleProjectData(queryClient, key, workerOrderKey(presentation), session.controller.signal, () => reconnectRef.current()); }
+    try {
+      await refreshVisibleProjectData(queryClient, key, workerOrderKey(presentation), session.controller.signal, () => reconnectRef.current(),
+        metadataStatus === 'closed' ? async signal => workerOrderKey((await session.api.presentation(signal)).presentation) : undefined);
+    }
     catch (error) { onFailure(error); }
     finally { if (!session.controller.signal.aborted) setRefreshing(false); }
   }

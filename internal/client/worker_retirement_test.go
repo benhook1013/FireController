@@ -189,6 +189,8 @@ func longRetirementBlockers(fill string) client.WorkerRetirementBlockers {
 
 func TestWorkerRetirementMessageBlockerOffersAckHandoff(t *testing.T) {
 	preview := retirementPreview()
+	preview.Blockers.Jobs = client.WorkerRetirementBlocker{Count: 1, IDs: []string{"job-one"}}
+	preview.Blockers.Notes = client.WorkerRetirementBlocker{Count: 1, IDs: []string{"note-one"}}
 	preview.Blockers.Messages = client.WorkerRetirementBlocker{Count: 1, IDs: []string{"message-one"}}
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/instance" {
@@ -220,8 +222,8 @@ func TestWorkerRetirementMessageBlockerOffersAckHandoff(t *testing.T) {
 	remaining := failure.Action
 	for _, guidance := range []string{
 		"ACK as recipient", "inbox_ack(message_id, idempotency_key)", "inbox ack ID --key KEY",
-		"Project managers keep their worker", "select recipient via worker_id or --worker",
-		"Notice reads: X-FC-Inbox-Origin: controller-v1", "Refresh each batch",
+		"Managers keep acting worker", "select recipient via worker_id or --worker",
+		"HTTP GET /api/v1/projects/{project_id}/messages/{message_id} with X-FC-Inbox-Origin: controller-v1", "Refresh each batch",
 	} {
 		_, after, ok := strings.Cut(remaining, guidance)
 		if !ok {

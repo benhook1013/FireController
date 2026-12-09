@@ -206,6 +206,8 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
             verified.signal = firstPageSignal;
             return result;
           },
+          // Start the bounded read even if the browser reports offline.
+          networkMode: 'always',
           staleTime: 0,
           retry: false,
         });
