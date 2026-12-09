@@ -9,7 +9,7 @@ import type {
 import { runMessageWatch, runEventWatch, type MessageWatchSource, type EventWatchCallbacks } from './events';
 import { validPresentationSnapshot, validPresentation, validMetadataPage, validPresentationConfig, type PresentationConfig } from './presentation';
 import type { PresentationSnapshot, PresentationRevision, ProjectMetadataPage } from './types';
-import { newSessionID, sessionExpiry, sessionIdentity, sessionProjectIdentity, sessionSelector } from './browser-session';
+import { newSessionID, sessionExpiry, sessionIdentity, sessionProjectIdentity, sessionSelector, workerIdentity } from './browser-session';
 
 const maxBytes = 1 << 20;
 const maxItems = 100;
@@ -160,7 +160,7 @@ function validProject(value: unknown): value is Project {
   return record(value) && keys(value, ['id', 'name', 'github_repository_id', 'repository']) && sessionProjectIdentity(value.id) && contentText(value.name, 200) && Number.isSafeInteger(value.github_repository_id) && Number(value.github_repository_id) > 0 && text(value.repository, 300);
 }
 function validWorker(value: unknown, projectId: string, historical = false): value is Worker {
-  return record(value) && keys(value, ['id', 'project_id', 'name'], historical ? ['retired'] : []) && id(value.id) && value.project_id === projectId && displayName(value.name) && (!Object.hasOwn(value, 'retired') || typeof value.retired === 'boolean');
+  return record(value) && keys(value, ['id', 'project_id', 'name'], historical ? ['retired'] : []) && workerIdentity(value.id) && value.project_id === projectId && displayName(value.name) && (!Object.hasOwn(value, 'retired') || typeof value.retired === 'boolean');
 }
 function validSummary(value: unknown): value is JobSummary {
   return record(value) && keys(value, ['id', 'title', 'worker_id', 'status', 'revision']) && id(value.id) && contentText(value.title, 240) && text(value.worker_id, 128, true) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0;
@@ -414,14 +414,14 @@ function validReviewPage(value: unknown, options: PageOptions): value is Record<
   return validPage(value, defaultLimit(options)) && (value.has_more || !value.cursor);
 }
 function validInboxItem(value: unknown, worker: string): value is InboxItem {
-  return record(value) && keys(value, ['id', 'conversation_id', 'sender_worker_id', 'recipient_worker_id', 'preview', 'preview_truncated', 'seen', 'acknowledged', 'created_at']) && id(value.id) && id(value.conversation_id) && id(value.sender_worker_id) && value.recipient_worker_id === worker && contentText(value.preview, 1024, true) && [...value.preview].length <= 160 && typeof value.preview_truncated === 'boolean' && typeof value.seen === 'boolean' && typeof value.acknowledged === 'boolean' && (!value.acknowledged || value.seen) && timestamp(value.created_at);
+  return record(value) && keys(value, ['id', 'conversation_id', 'sender_worker_id', 'recipient_worker_id', 'preview', 'preview_truncated', 'seen', 'acknowledged', 'created_at']) && id(value.id) && id(value.conversation_id) && workerIdentity(value.sender_worker_id) && value.recipient_worker_id === worker && contentText(value.preview, 1024, true) && [...value.preview].length <= 160 && typeof value.preview_truncated === 'boolean' && typeof value.seen === 'boolean' && typeof value.acknowledged === 'boolean' && (!value.acknowledged || value.seen) && timestamp(value.created_at);
 }
 function validMessage(value: unknown, conversation: string): value is Message {
-  return record(value) && keys(value, ['id', 'conversation_id', 'sender_worker_id', 'recipient_worker_id', 'body', 'created_at'], ['reply_to_message_id']) && id(value.id) && value.conversation_id === conversation && id(value.sender_worker_id) && id(value.recipient_worker_id) && (value.reply_to_message_id === undefined || id(value.reply_to_message_id)) && contentText(value.body, 16384) && timestamp(value.created_at);
+  return record(value) && keys(value, ['id', 'conversation_id', 'sender_worker_id', 'recipient_worker_id', 'body', 'created_at'], ['reply_to_message_id']) && id(value.id) && value.conversation_id === conversation && workerIdentity(value.sender_worker_id) && workerIdentity(value.recipient_worker_id) && (value.reply_to_message_id === undefined || id(value.reply_to_message_id)) && contentText(value.body, 16384) && timestamp(value.created_at);
 }
 function validEvent(value: unknown, project: string, worker: string): value is MessageEvent {
   if (!record(value) || !keys(value, ['sequence', 'project_id', 'type', 'resource_id', 'revision', 'actor_id', 'payload', 'created_at']) || !Number.isSafeInteger(value.sequence) || Number(value.sequence) < 1 || value.project_id !== project || !id(value.resource_id) || !Number.isSafeInteger(value.revision) || Number(value.revision) < 1 || !id(value.actor_id) || !timestamp(value.created_at) || !record(value.payload)) return false;
-  if (value.type === 'message.sent') return keys(value.payload, ['conversation_id', 'recipient_worker_id', 'sender_worker_id']) && id(value.payload.conversation_id) && value.payload.recipient_worker_id === worker && id(value.payload.sender_worker_id);
+  if (value.type === 'message.sent') return keys(value.payload, ['conversation_id', 'recipient_worker_id', 'sender_worker_id']) && id(value.payload.conversation_id) && value.payload.recipient_worker_id === worker && workerIdentity(value.payload.sender_worker_id);
   if (value.type === 'message.seen' || value.type === 'message.acknowledged') return keys(value.payload, ['conversation_id', 'recipient_worker_id']) && id(value.payload.conversation_id) && value.payload.recipient_worker_id === worker;
   return false;
 }
@@ -617,41 +617,41 @@ export class Api {
     return value as Page<Worker>;
   }
   async worker(workerId: string, signal?: AbortSignal): Promise<Worker> {
-    if (!id(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
+    if (!workerIdentity(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
     const value = await this.finiteGet(this.projectRoute(`workers/${encodeURIComponent(workerId)}`), signal, undefined, 4096, assessmentJSON);
     if (!validWorker(value, this.projectId, true) || value.id !== workerId) throw new ApiError('invalid_response', 'The service returned an invalid worker.');
     return value;
   }
   async workerPrimary(workerId: string, signal?: AbortSignal): Promise<WorkerPrimary> {
-    if (!id(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
+    if (!workerIdentity(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
     const value = await this.finiteGet(this.projectRoute(`workers/${encodeURIComponent(workerId)}/primary-job`), signal, undefined, 4096, assessmentJSON);
     if (!validWorkerPrimary(value, workerId)) throw new ApiError('invalid_response', 'The service returned invalid worker focus.');
     return value;
   }
   async workerPrimaryHistory(workerId: string, options: PageOptions = {}, signal?: AbortSignal): Promise<Page<WorkerPrimaryHistoryEntry>> {
-    if (!id(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
+    if (!workerIdentity(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
     const value = await this.finiteGet(withQuery(this.projectRoute(`workers/${encodeURIComponent(workerId)}/primary-job/history`), coordinationQuery(options)), signal, undefined, maxBytes, assessmentJSON);
     if (!coordinationPage(value, defaultLimit(options))) throw new ApiError('invalid_response', 'The service returned invalid focus history.');
     let previous = Infinity;
     for (const item of value.items) {
-      if (!record(item) || !keys(item, ['worker_id', 'revision', 'job_id', 'actor_id', 'actor_worker_id', 'reason', 'created_at']) || item.worker_id !== workerId || !positive(item.revision) || item.revision >= previous || !id(item.actor_id) || item.actor_worker_id !== '' && !id(item.actor_worker_id) || !coordinationTime(item.created_at) || (item.reason === 'selected' ? !id(item.job_id) : typeof item.reason !== 'string' || !['cleared', 'job_reassigned'].includes(item.reason) || item.job_id !== '')) throw new ApiError('invalid_response', 'The service returned invalid focus history.');
+      if (!record(item) || !keys(item, ['worker_id', 'revision', 'job_id', 'actor_id', 'actor_worker_id', 'reason', 'created_at']) || item.worker_id !== workerId || !positive(item.revision) || item.revision >= previous || !id(item.actor_id) || item.actor_worker_id !== '' && !workerIdentity(item.actor_worker_id) || !coordinationTime(item.created_at) || (item.reason === 'selected' ? !id(item.job_id) : typeof item.reason !== 'string' || !['cleared', 'job_reassigned'].includes(item.reason) || item.job_id !== '')) throw new ApiError('invalid_response', 'The service returned invalid focus history.');
       previous = item.revision;
     }
     return value as Page<WorkerPrimaryHistoryEntry>;
   }
   async workerPause(workerId: string, signal?: AbortSignal): Promise<WorkerPause> {
-    if (!id(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
+    if (!workerIdentity(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
     const value = await this.finiteGet(this.projectRoute(`workers/${encodeURIComponent(workerId)}/pause`), signal, undefined, 8 << 10, assessmentJSON);
     if (!validWorkerPause(value, workerId)) throw new ApiError('invalid_response', 'The service returned invalid worker pause state.');
     return value;
   }
   async workerPauseHistory(workerId: string, options: PageOptions = {}, signal?: AbortSignal): Promise<Page<WorkerPauseHistoryEntry>> {
-    if (!id(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
+    if (!workerIdentity(workerId)) throw new ApiError('invalid_request', 'The worker identifier is invalid.');
     const value = await this.finiteGet(withQuery(this.projectRoute(`workers/${encodeURIComponent(workerId)}/pause/history`), coordinationQuery(options)), signal, undefined, maxBytes, assessmentJSON);
     if (!coordinationPage(value, defaultLimit(options))) throw new ApiError('invalid_response', 'The service returned invalid pause history.');
     let previous = Infinity;
     for (const item of value.items) {
-      if (!record(item) || !keys(item, ['worker_id', 'revision', 'paused', 'reason', 'actor_id', 'actor_worker_id', 'created_at']) || item.worker_id !== workerId || !positive(item.revision) || item.revision >= previous || !validPauseFields(item) || !id(item.actor_id) || item.actor_worker_id !== '' && !id(item.actor_worker_id) || !coordinationTime(item.created_at)) throw new ApiError('invalid_response', 'The service returned invalid pause history.');
+      if (!record(item) || !keys(item, ['worker_id', 'revision', 'paused', 'reason', 'actor_id', 'actor_worker_id', 'created_at']) || item.worker_id !== workerId || !positive(item.revision) || item.revision >= previous || !validPauseFields(item) || !id(item.actor_id) || item.actor_worker_id !== '' && !workerIdentity(item.actor_worker_id) || !coordinationTime(item.created_at)) throw new ApiError('invalid_response', 'The service returned invalid pause history.');
       previous = item.revision;
     }
     return value as Page<WorkerPauseHistoryEntry>;
@@ -849,7 +849,7 @@ export class Api {
     return value;
   }
   async inbox(worker: string, options: InboxOptions = {}, signal?: AbortSignal): Promise<Page<InboxItem>> {
-    if (!id(worker)) throw new ApiError('invalid_request', 'The inbox worker is invalid.');
+    if (!workerIdentity(worker)) throw new ApiError('invalid_request', 'The inbox worker is invalid.');
     const query = pageOptions(options);
     if (options.unread !== undefined) { if (typeof options.unread !== 'boolean') throw new ApiError('invalid_request', 'The inbox filter is invalid.'); if (options.unread) query.set('unread', 'true'); }
     if (options.unacknowledged !== undefined) { if (typeof options.unacknowledged !== 'boolean') throw new ApiError('invalid_request', 'The inbox filter is invalid.'); if (options.unacknowledged) query.set('unacknowledged', 'true'); }
@@ -864,7 +864,7 @@ export class Api {
     return value as unknown as ConversationPage;
   }
   async snapshot(worker: string, options: InboxOptions = {}, signal?: AbortSignal): Promise<InboxSnapshot> {
-    if (!id(worker)) throw new ApiError('invalid_request', 'The inbox worker is invalid.');
+    if (!workerIdentity(worker)) throw new ApiError('invalid_request', 'The inbox worker is invalid.');
     const query = pageOptions(options);
     if (options.unread !== undefined) { if (typeof options.unread !== 'boolean') throw new ApiError('invalid_request', 'The inbox filter is invalid.'); if (options.unread) query.set('unread', 'true'); }
     if (options.unacknowledged !== undefined) { if (typeof options.unacknowledged !== 'boolean') throw new ApiError('invalid_request', 'The inbox filter is invalid.'); if (options.unacknowledged) query.set('unacknowledged', 'true'); }
@@ -907,7 +907,7 @@ export class Api {
   }
   async watchMessages(worker: string, options: InboxOptions, callbacks: WatchCallbacks, signal: AbortSignal): Promise<void> {
     this.ensureOpen();
-    if (!id(worker)) throw new ApiError('invalid_request', 'The inbox worker is invalid.');
+    if (!workerIdentity(worker)) throw new ApiError('invalid_request', 'The inbox worker is invalid.');
     pageOptions(options);
     if (options.unread !== undefined && typeof options.unread !== 'boolean' || options.unacknowledged !== undefined && typeof options.unacknowledged !== 'boolean') throw new ApiError('invalid_request', 'The inbox filter is invalid.');
     if (signal.aborted || this.session.signal.aborted) return;
@@ -967,7 +967,7 @@ export class Api {
     return value;
   }
   private async openEventStream(feed: string, after: string, limit: number, signal: AbortSignal, worker?: string): Promise<{ response: Response; close: () => void }> {
-    if (worker !== undefined && !id(worker) || !cursor(after) || !Number.isInteger(limit) || limit < 1 || limit > maxItems) throw new ApiError('invalid_request', 'The event stream request is invalid.');
+    if (worker !== undefined && !workerIdentity(worker) || !cursor(after) || !Number.isInteger(limit) || limit < 1 || limit > maxItems) throw new ApiError('invalid_request', 'The event stream request is invalid.');
     if (!this.verifiedInstanceId) throw new ApiError('not_connected', 'Connect to the selected project before watching messages.');
     const controller = new AbortController();
     const abort = () => controller.abort();

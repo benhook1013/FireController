@@ -158,14 +158,23 @@ export async function refreshProjectMetadata(client: QueryClient, key: QueryKey,
     } catch (error) {
       // Cache entries can disappear when the selected worker changes; only
       // classify reads that actually failed in this batch, not cached errors.
-      const continuation = ({ queryKey, error }: EventQueryFailure) =>
+      const workerContinuation = (queryKey: QueryKey) =>
         !!workers && prefix[key.length] === 'workers' && queryKey.length === prefix.length + 1
-        && typeof queryKey.at(-1) === 'string' && queryKey.at(-1) !== '' && isWorkerContinuationError(error);
-      const stale = failures.find(continuation);
-      const unrelated = failures.find(failure => !continuation(failure) && !(viewSignal?.aborted && isViewCancellation(failure.error)));
+        && typeof queryKey.at(-1) === 'string' && queryKey.at(-1) !== '';
+      // Leaving the Workers route can abandon only its continuation while
+      // the sidebar and project watch stay active. An inactive cancellation
+      // does not owe a read; still verify any sidebar page before advancing.
+      const remaining = failures.filter(({ queryKey, error }) =>
+        !(workerContinuation(queryKey) && isViewCancellation(error)
+          && !client.getQueryCache().find({ queryKey, exact: true })?.isActive()));
+      if (failures.length > 0 && remaining.length === 0) continue;
+      const continuation = ({ queryKey, error }: EventQueryFailure) =>
+        workerContinuation(queryKey) && isWorkerContinuationError(error);
+      const stale = remaining.find(continuation);
+      const unrelated = remaining.find(failure => !continuation(failure) && !(viewSignal?.aborted && isViewCancellation(failure.error)));
       if (unrelated) {
         const selectedFailure = failures.find(failure => failure.error === error);
-        if (selectedFailure && (continuation(selectedFailure) || (viewSignal?.aborted && isViewCancellation(error)))) throw unrelated.error;
+        if (selectedFailure && (!remaining.includes(selectedFailure) || continuation(selectedFailure) || (viewSignal?.aborted && isViewCancellation(error)))) throw unrelated.error;
         throw error;
       }
       if (stale && isWorkerContinuationError(stale.error)) throw new WorkerOrderRefreshMismatch(stale.error);
