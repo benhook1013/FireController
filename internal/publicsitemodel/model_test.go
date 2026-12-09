@@ -288,3 +288,64 @@ func TestPublicContentRejectsInvalidEligibleFactsWithoutInventingUnknowns(t *tes
 		t.Fatal("unbounded round history accepted")
 	}
 }
+
+func TestPublicPresentationUsesOnlyPublicAppearanceFields(t *testing.T) {
+	manifest, err := NormalizeManifest(approvedManifest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"name", "brand_name", "tagline", "headings", "theme"}
+	for name, raw := range map[string][]byte{"manifest": mustMarshalPublicAppearanceTest(t, manifest),
+		"content": encodedContent(t, manifest, nil)} {
+		t.Run(name, func(t *testing.T) {
+			var dto struct {
+				Presentation map[string]json.RawMessage `json:"presentation"`
+			}
+			if err := json.Unmarshal(raw, &dto); err != nil {
+				t.Fatal(err)
+			}
+			if len(dto.Presentation) != len(want) {
+				t.Fatalf("public appearance has %d fields; want %d", len(dto.Presentation), len(want))
+			}
+			for _, field := range want {
+				if _, ok := dto.Presentation[field]; !ok {
+					t.Fatalf("missing public appearance field %q", field)
+				}
+			}
+		})
+	}
+}
+
+func TestPublicManifestRejectsPrivatePresentationSettings(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		set   func(*presentationmodel.Config)
+		wire  string
+	}{
+		{"review_groups", func(c *presentationmodel.Config) { c.ReviewGroups = []presentationmodel.ReviewGroup{} }, "[]"},
+		{"worker_order", func(c *presentationmodel.Config) { c.WorkerOrder = []string{} }, "[]"},
+		{"suggested_max_pr_files", func(c *presentationmodel.Config) { c.SuggestedMaxPRFiles = 80 }, "0"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			manifest := approvedManifest()
+			tc.set(&manifest.Presentation)
+			if _, err := NormalizeManifest(manifest); err == nil {
+				t.Fatal("normalization accepted a private presentation setting")
+			}
+
+			wire := fmt.Sprintf(`{"slug":"minimal","presentation":{"name":"Public project",%q:%s}}`, tc.field, tc.wire)
+			if _, err := DecodeManifest([]byte(wire)); err == nil {
+				t.Fatal("wire decoder accepted a private presentation setting")
+			}
+		})
+	}
+}
+
+func mustMarshalPublicAppearanceTest(t *testing.T, manifest Manifest) []byte {
+	t.Helper()
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}

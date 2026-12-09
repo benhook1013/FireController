@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +20,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/server"
 )
 
@@ -36,13 +39,75 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
+	return setupWithInboxSchema(t, inbox.EnsureSchema)
+}
+
+func inboxPredecessorForTest(version int) func(context.Context, *core.Store) error {
+	return func(ctx context.Context, store *core.Store) error {
+		steps := make([][]string, version)
+		steps[version-1] = inbox.SchemaSQL(version)
+		return store.EnsureSchema(ctx, "inbox", steps...)
+	}
+}
+
+func installInboxSevenForTest(ctx context.Context, store *core.Store) error {
+	return inboxPredecessorForTest(7)(ctx, store)
+}
+
+func setupWithInboxSchema(t *testing.T, initialize func(context.Context, *core.Store) error) *fixture {
+	t.Helper()
+	return setupWithInboxEncoding(t, initialize, false)
+}
+
+func setupWithInboxEncoding(t *testing.T, initialize func(context.Context, *core.Store) error, utf16 bool) *fixture {
+	t.Helper()
+	encoding := "UTF-8"
+	if utf16 {
+		encoding = "UTF-16LE"
+	}
+	return setupInboxEncoding(t, initialize, encoding)
+}
+
+func setupInboxEncoding(t *testing.T, initialize func(context.Context, *core.Store) error, encoding string) *fixture {
+	t.Helper()
 	f := &fixture{t: t, directory: filepath.Join(t.TempDir(), "private-state"), clientA: "synthetic-project-alpha-client-token", clientB: "synthetic-project-beta-client-token", readonly: "synthetic-readonly-client-token"}
-	f.open()
 	t.Cleanup(func() {
 		if f.store != nil {
 			_ = f.store.Close()
 		}
 	})
+	if encoding != "UTF-8" {
+		if encoding != "UTF-16LE" && encoding != "UTF-16BE" {
+			t.Fatal("invalid fixture encoding")
+		}
+		if err := os.Mkdir(f.directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(f.directory, "firecontroller.sqlite")
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		uriPath := filepath.ToSlash(path)
+		if !strings.HasPrefix(uriPath, "/") {
+			uriPath = "/" + uriPath
+		}
+		databaseURI := url.URL{Scheme: "file", Path: uriPath}
+		db, err := sql.Open("sqlite", databaseURI.String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.ExecContext(t.Context(), `PRAGMA encoding='`+encoding+`';
+ CREATE TABLE fixture_encoding_pin(value TEXT); DROP TABLE fixture_encoding_pin;`)
+		closeErr := db.Close()
+		if err != nil || closeErr != nil {
+			t.Fatalf("initializing UTF-16 database: %v, closing: %v", err, closeErr)
+		}
+	}
+	f.openWithInboxSchema(initialize)
 	data, err := os.ReadFile(filepath.Join(f.directory, "bootstrap-admin.token"))
 	if err != nil {
 		t.Fatal(err)
@@ -65,12 +130,17 @@ func setup(t *testing.T) *fixture {
 
 func (f *fixture) open() {
 	f.t.Helper()
+	f.openWithInboxSchema(inbox.EnsureSchema)
+}
+
+func (f *fixture) openWithInboxSchema(initialize func(context.Context, *core.Store) error) {
+	f.t.Helper()
 	var err error
 	f.store, err = core.Open(context.Background(), f.directory)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if err = inbox.EnsureSchema(context.Background(), f.store); err != nil {
+	if err = initialize(context.Background(), f.store); err != nil {
 		f.t.Fatal(err)
 	}
 	f.mux = server.New(f.store, server.WithRepositoryResolver(func(_ context.Context, repository string) (server.RepositoryIdentity, error) {
@@ -188,6 +258,53 @@ type page struct {
 	Cursor        string `json:"cursor"`
 	HasMore       bool   `json:"has_more"`
 	RootMessageID string `json:"root_message_id"`
+}
+
+// seedPredecessorSend uses the pre-v9 producer's retained row and event
+// contract against the original layout; the current send handler needs v9.
+func (f *fixture) seedPredecessorSend(body string) receipt {
+	f.t.Helper()
+	ctx := f.t.Context()
+	id, conv := core.NewID("msg"), core.NewID("conv")
+	err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO inbox_conversations(project_id,id,root_message_id) VALUES(?,?,?)", f.a, conv, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,body,created_at) VALUES(?,?,?,?,?,?,?)", f.a, id, conv, f.sender, f.recipient, body, "2026-11-02T00:00:00Z"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO inbox_recipient_state(project_id,message_id,worker_id) VALUES(?,?,?)", f.a, id, f.recipient); err != nil {
+			return err
+		}
+		return core.AppendEvent(ctx, tx, core.Scope{ProjectID: f.a, PrincipalID: "fixture-predecessor"}, "message.sent", id, 1,
+			map[string]string{"conversation_id": conv, "sender_worker_id": f.sender, "recipient_worker_id": f.recipient})
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return receipt{ID: id, ConversationID: conv, Outcome: "sent"}
+}
+
+// seedPredecessorHandling retains the former write shape for a fixture opened
+// at v7. The deployed handlers always run against the migrated inbox schema.
+func (f *fixture) seedPredecessorHandling(prior receipt, ack bool) {
+	f.t.Helper()
+	kind := "message.seen"
+	if ack {
+		kind = "message.acknowledged"
+	}
+	err := f.store.BackgroundWrite(f.t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var revision int64
+		if err := tx.QueryRowContext(ctx, `UPDATE inbox_recipient_state SET seen=1,acknowledged=?,revision=revision+1
+			WHERE project_id=? AND message_id=? AND worker_id=? RETURNING revision`, ack, f.a, prior.ID, f.recipient).Scan(&revision); err != nil {
+			return err
+		}
+		return core.AppendEvent(ctx, tx, core.Scope{ProjectID: f.a, PrincipalID: "fixture-predecessor"}, kind, prior.ID, revision,
+			map[string]string{"conversation_id": prior.ConversationID, "recipient_worker_id": f.recipient})
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func (f *fixture) send(project, token, sender, recipient, body, reply, key string) receipt {
@@ -601,5 +718,193 @@ func TestInvalidKeysCannotCreateMessageReceiptsOrTransitions(t *testing.T) {
 		if _, present := result["cursor"]; present || result["has_more"] != false {
 			t.Fatal("final page must omit the continuation cursor")
 		}
+	}
+}
+
+func TestFirstAssignmentRecoveryPageAcceptsExplicitEmptyCursor(t *testing.T) {
+	f := setup(t)
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	jobs.Register(f.mux, f.store)
+	route := f.path(f.a, "inbox/"+f.recipient+"/snapshot")
+	type recoveryPage struct {
+		EventCursor string `json:"event_cursor"`
+		Inbox       struct {
+			Cursor  string `json:"cursor"`
+			HasMore bool   `json:"has_more"`
+			Items   []struct {
+				ID string `json:"id"`
+			} `json:"items"`
+		} `json:"inbox"`
+	}
+	read := func(query string) recoveryPage {
+		t.Helper()
+		var page recoveryPage
+		decode(t, f.request(http.MethodGet, route+"?"+query, f.clientA, f.recipient, "", nil), http.StatusOK, &page)
+		return page
+	}
+
+	first := f.send(f.a, f.clientA, f.sender, f.recipient, "First notice", "", "")
+	prior := read("limit=1").EventCursor
+	f.send(f.a, f.clientA, f.sender, f.recipient, "Second notice", "", "")
+	var job struct {
+		ID string `json:"id"`
+	}
+	decode(t, f.request(http.MethodPost, f.path(f.a, "jobs"), f.clientA, f.sender, "assignment-recovery-job",
+		map[string]string{"title": "Assign ordinary work", "worker_id": f.recipient}), http.StatusCreated, &job)
+	if prior == "" {
+		t.Fatal("initial snapshot did not supply its event cursor")
+	}
+	recover := "limit=1&assignment_after=" + url.QueryEscape(prior)
+	want, got := read(recover), read(recover+"&cursor=")
+	latest := read("limit=1")
+	if latest.EventCursor == "" || latest.EventCursor == want.EventCursor || latest.EventCursor == got.EventCursor {
+		t.Fatal("assignment recovery used the fresh snapshot watermark")
+	}
+	if want.EventCursor != got.EventCursor || want.Inbox.Cursor != got.Inbox.Cursor ||
+		want.Inbox.HasMore != got.Inbox.HasMore || !got.Inbox.HasMore || got.Inbox.Cursor == "" || got.EventCursor == "" {
+		t.Fatalf("empty page cursor changed assignment recovery: got %+v, want %+v", got, want)
+	}
+	for _, page := range []recoveryPage{want, got} {
+		if len(page.Inbox.Items) != 1 || page.Inbox.Items[0].ID != first.ID {
+			t.Fatalf("assignment recovery did not return the first inbox message: %+v", page.Inbox.Items)
+		}
+	}
+	var events core.EventPage
+	replay := f.path(f.a, "message-events") + "?include_assignments=true&cursor=" + url.QueryEscape(got.EventCursor)
+	decode(t, f.request(http.MethodGet, replay, f.clientA, f.recipient, "", nil), http.StatusOK, &events)
+	if job.ID == "" || len(events.Items) != 1 || events.Items[0].Type != "job.assigned" || events.Items[0].ResourceID != job.ID {
+		t.Fatalf("recovery replay must return only the uncovered assignment: %+v", events.Items)
+	}
+	continuation := f.request(http.MethodGet, route+"?"+recover+"&cursor="+url.QueryEscape(got.Inbox.Cursor),
+		f.clientA, f.recipient, "", nil)
+	decode(t, continuation, http.StatusBadRequest, nil)
+}
+
+func TestOutboxPreservesRetainedTimestampSpellingAcrossEncodings(t *testing.T) {
+	for _, encoding := range []string{"UTF-8", "UTF-16LE", "UTF-16BE"} {
+		t.Run(encoding, func(t *testing.T) {
+			f := setupInboxEncoding(t, inbox.EnsureSchema, encoding)
+			item := preparedMessage(f)
+			item.CreatedAt = "2026-11-03T01:02:03.123456789012345+01:00"
+			if err := preparedMessageTx(t, f, func(tx *sql.Tx) error {
+				return inbox.InsertPreparedMessage(t.Context(), tx, f.a, "retained-timestamp", "retained-thread", "", item)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var page struct {
+				Items []struct {
+					ID        string `json:"id"`
+					CreatedAt string `json:"created_at"`
+				} `json:"items"`
+			}
+			decode(t, f.request(http.MethodGet, f.path(f.a, "outbox/"+item.SenderWorkerID),
+				f.clientA, item.SenderWorkerID, "", nil), http.StatusOK, &page)
+			if len(page.Items) != 1 || page.Items[0].ID != "retained-timestamp" || page.Items[0].CreatedAt != item.CreatedAt {
+				t.Fatalf("sender page changed an ordinary retained timestamp: %+v", page)
+			}
+		})
+	}
+}
+
+func TestCurrentInboxWireBodyBudgetAcrossEncodings(t *testing.T) {
+	for _, tc := range []struct {
+		encoding            string
+		storedBytesPerASCII int
+	}{{"UTF-8", 1}, {"UTF-16LE", 2}, {"UTF-16BE", 2}} {
+		t.Run(tc.encoding, func(t *testing.T) {
+			f := setupInboxEncoding(t, inboxPredecessorForTest(inbox.NativeWorkerHandlingSchemaVersion), tc.encoding)
+			ctx := t.Context()
+			legacy := f.seedPredecessorSend("normal retained root")
+			var priorSequence, fence int64
+			if err := f.store.DB().QueryRowContext(ctx, `SELECT m.sequence,(SELECT max(sequence) FROM events) FROM inbox_messages m WHERE m.project_id=? AND m.id=?`, f.a, legacy.ID).Scan(&priorSequence, &fence); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.store.DB().ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES(?,?)`, inbox.NativeWorkerHandlingCutoverKey, strconv.FormatInt(fence, 10)); err != nil {
+				t.Fatal(err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, f.store.DB(), inbox.NativeWorkerHandlingSchemaVersion); err != nil {
+				t.Fatal("predecessor was not an exact ordinary graph:", err)
+			}
+			if err := f.store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			f.open()
+			body := strings.Repeat("a", inbox.MaxBodyBytes)
+			sent := f.send(f.a, f.clientA, f.recipient, f.sender, body, legacy.ID, "")
+			if sent.ConversationID != legacy.ConversationID {
+				t.Fatal("boundary reply lost retained conversation")
+			}
+			var selected struct {
+				Body string `json:"body"`
+			}
+			decode(t, f.request(http.MethodGet, f.path(f.a, "messages/"+sent.ID), f.clientA, f.sender, "", nil), http.StatusOK, &selected)
+			if selected.Body != body {
+				t.Fatal("selected message changed valid wire body")
+			}
+			var size int
+			var sequence int64
+			if err := f.store.DB().QueryRowContext(ctx, `SELECT octet_length(body),sequence FROM inbox_messages WHERE project_id=? AND id=?`, f.a, sent.ID).Scan(&size, &sequence); err != nil || size != len(body)*tc.storedBytesPerASCII || sequence <= priorSequence {
+				t.Fatalf("wrong exact stored byte size or allocator: %d/%d (%v)", size, sequence, err)
+			}
+			if ack := f.transition(f.a, f.clientA, f.sender, sent.ID, "ack", ""); ack.Outcome != "acknowledged" {
+				t.Fatal("native receipt did not transition after upgrade", ack)
+			}
+			var projection int
+			if err := f.store.DB().QueryRowContext(ctx, `SELECT outbox_state FROM inbox_messages WHERE project_id=? AND id=?`, f.a, sent.ID).Scan(&projection); err != nil || projection != 3 {
+				t.Fatalf("receipt trigger did not maintain its exact acknowledged projection: %d (%v)", projection, err)
+			}
+			const importedID = "prepared-wire-boundary"
+			prepared := preparedMessage(f)
+			prepared.Body = body
+			if err := preparedMessageTx(t, f, func(tx *sql.Tx) error {
+				return inbox.InsertPreparedMessage(ctx, tx, f.a, importedID, "prepared-wire-boundary-thread", "", prepared)
+			}); err != nil {
+				t.Fatal("prepared writer rejected a valid wire-boundary message:", err)
+			}
+			if err := inbox.ValidatePreparedMessageSnapshot(ctx, f.store.DB(), f.a, importedID, "prepared-wire-boundary-thread", "", prepared); err != nil {
+				t.Fatal("prepared validation rejected an unchanged boundary body:", err)
+			}
+			if err := inbox.ValidateCurrentPhysicalSchema(ctx, f.store.DB()); err != nil {
+				t.Fatal("storage rejected its own current physical schema:", err)
+			}
+			if err := inbox.ValidateSnapshot(ctx, f.store.DB(), inbox.WorkerCreationSchemaVersion); err != nil {
+				t.Fatal("backup validator rejected a valid boundary message:", err)
+			}
+			if err := inbox.EnsureSchema(ctx, f.store); err != nil {
+				t.Fatal("current restart rejected valid retained message:", err)
+			}
+		})
+	}
+}
+
+func TestCurrentInboxMultibyteWireBoundaryWithUTF16Storage(t *testing.T) {
+	for _, encoding := range []string{"UTF-16LE", "UTF-16BE"} {
+		t.Run(encoding, func(t *testing.T) {
+			f := setupInboxEncoding(t, inbox.EnsureSchema, encoding)
+			// The encoded body occupies more than the wire limit, but the
+			// decoded UTF-8 bytes are exactly at the supported boundary.
+			body := strings.Repeat("aé", inbox.MaxBodyBytes/3) + "a"
+			if len(body) != inbox.MaxBodyBytes {
+				t.Fatal("fixture is not at the decoded wire boundary")
+			}
+			sent := f.send(f.a, f.clientA, f.sender, f.recipient, body, "", "")
+			var storageBytes int
+			if err := f.store.DB().QueryRowContext(t.Context(), `SELECT octet_length(body)
+				FROM inbox_messages WHERE project_id=? AND id=?`, f.a, sent.ID).Scan(&storageBytes); err != nil || storageBytes != 2*(len(body)/3*2+1) || storageBytes <= inbox.MaxBodyBytes {
+				t.Fatalf("fixture did not exceed the wire limit in storage: %d (%v)", storageBytes, err)
+			}
+			var selected struct {
+				Body string `json:"body"`
+			}
+			decode(t, f.request(http.MethodGet, f.path(f.a, "messages/"+sent.ID), f.clientA, f.recipient, "", nil), http.StatusOK, &selected)
+			if selected.Body != body {
+				t.Fatal("selected read changed the decoded boundary body")
+			}
+			if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), inbox.WorkerCreationSchemaVersion); err != nil {
+				t.Fatal("current snapshot rejected the valid decoded boundary body:", err)
+			}
+		})
 	}
 }

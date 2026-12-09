@@ -7,11 +7,14 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/presentation"
 )
 
 type RepositoryIdentity struct {
@@ -36,11 +39,17 @@ func WithBrowser(handler http.Handler) Option {
 }
 
 func New(store *core.Store, options ...Option) *http.ServeMux {
+	mux := http.NewServeMux()
+	Register(mux, store, options...)
+	return mux
+}
+
+// Register mounts base services on an HTTP mux or discovery recorder.
+func Register(mux apiroutes.Registrar, store *core.Store, options ...Option) {
 	a := &api{store: store}
 	for _, option := range options {
 		option(a)
 	}
-	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		core.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	})
@@ -51,28 +60,28 @@ func New(store *core.Store, options ...Option) *http.ServeMux {
 		}
 		core.WriteJSON(w, 200, map[string]string{"status": "ready"})
 	})
-	mux.HandleFunc("GET /api/v1/instance", func(w http.ResponseWriter, r *http.Request) {
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/instance", func(w http.ResponseWriter, r *http.Request) {
 		if _, err := store.Authenticate(r); err != nil {
 			core.WriteError(w, err)
 			return
 		}
 		core.WriteJSON(w, 200, map[string]string{"instance_id": store.InstanceID()})
 	})
-	mux.HandleFunc("POST /api/v1/projects", a.createProject)
-	mux.HandleFunc("GET /api/v1/projects", a.listProjects)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}", a.project)
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/browser-session", a.createBrowserSession)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/browser-session", a.currentBrowserSession)
-	mux.HandleFunc("DELETE /api/v1/projects/{project_id}/browser-session", a.deleteBrowserSession)
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/workers", a.createWorker)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/workers", a.listWorkers)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}", a.worker)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/message-events", a.messageEvents)
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/credentials", a.grant)
-	mux.HandleFunc("DELETE /api/v1/projects/{project_id}/credentials/{credential_id}", a.revoke)
-	mux.HandleFunc("PUT /api/v1/projects/{project_id}/credentials/{credential_id}", a.replaceGrant)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/retirement", a.workerRetirement)
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/workers/{worker_id}/retire", a.retireWorker)
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects", a.createProject)
+	apiroutes.Private(mux).HandleFunc("GET /api/v1/projects", a.listProjects)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}", a.project)
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/browser-session", a.createBrowserSession)
+	apiroutes.Private(mux).HandleFunc("GET /api/v1/projects/{project_id}/browser-session", a.currentBrowserSession)
+	apiroutes.Private(mux).HandleFunc("DELETE /api/v1/projects/{project_id}/browser-session", a.deleteBrowserSession)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/workers", a.createWorker)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers", a.listWorkers)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}", a.worker)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/message-events", a.messageEvents)
+	apiroutes.Private(mux).HandleFunc("POST /api/v1/projects/{project_id}/credentials", a.grant)
+	apiroutes.Private(mux).HandleFunc("DELETE /api/v1/projects/{project_id}/credentials/{credential_id}", a.revoke)
+	apiroutes.Private(mux).HandleFunc("PUT /api/v1/projects/{project_id}/credentials/{credential_id}", a.replaceGrant)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/workers/{worker_id}/retirement", a.workerRetirement)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/workers/{worker_id}/retire", a.retireWorker)
 	if a.browser != nil {
 		mux.Handle("/", a.browser)
 	} else {
@@ -80,7 +89,6 @@ func New(store *core.Store, options ...Option) *http.ServeMux {
 			core.WriteError(w, core.Fail("not_found", "This API capability is unavailable.", 404))
 		})
 	}
-	return mux
 }
 
 func boundedText(value string, max int) bool {
@@ -310,15 +318,10 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(r.URL.RawQuery) > 16<<10 {
-		core.WriteError(w, core.Fail("validation_failed", "Use only one limit, one cursor and one include_retired query parameter.", 400))
+		core.WriteError(w, core.Fail("validation_failed", "Worker list query is too large.", 400))
 		return
 	}
-	query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "include_retired")
-	if err != nil {
-		core.WriteError(w, err)
-		return
-	}
-	limit, err := core.PageLimit(r)
+	query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "include_retired", "presentation_revision")
 	if err != nil {
 		core.WriteError(w, err)
 		return
@@ -328,31 +331,136 @@ func (a *api) listWorkers(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, core.Fail("validation_failed", "Use include_retired=true to include archived workers.", 400))
 		return
 	}
-	filter := "workers"
+	limit, err := core.PageLimit(r)
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	legacyFilter := "workers"
 	if includeRetired {
-		filter += ":include_retired"
+		legacyFilter += ":include_retired"
 	}
-	after, err := a.store.ParseCursor(scope, filter, query.Get("cursor"))
-	if err != nil {
-		core.WriteError(w, err)
-		return
-	}
-	rows, err := a.store.DB().QueryContext(r.Context(), "SELECT id,project_id,name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE project_id=? AND id>? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) ORDER BY id LIMIT ?", scope.ProjectID, after, includeRetired, limit+1)
-	if err != nil {
-		core.WriteError(w, err)
-		return
-	}
-	defer rows.Close()
-	values := make([]workerValue, 0, limit+1)
-	for rows.Next() {
-		var value workerValue
-		if err = rows.Scan(&value.ID, &value.ProjectID, &value.Name, &value.Retired); err != nil {
-			core.WriteError(w, err)
+	cursorIn := query.Get("cursor")
+	expectedRevision, bindPresentation := int64(0), query.Has("presentation_revision")
+	if bindPresentation {
+		raw := query.Get("presentation_revision")
+		revision, parseErr := strconv.ParseInt(raw, 10, 64)
+		if cursorIn != "" || parseErr != nil || revision < 0 || strconv.FormatInt(revision, 10) != raw {
+			core.WriteError(w, core.Fail("validation_failed", "Use a valid presentation revision only for the first worker page.", http.StatusBadRequest))
 			return
 		}
-		values = append(values, value)
+		expectedRevision = revision
 	}
-	if err = rows.Err(); err != nil {
+	// Validate the cursor signature, scope and filter family before reading
+	// appearance. The configured order still binds the exact display filter.
+	displayFilterBytes := len(presentation.WorkerOrderCursorKind(legacyFilter, "[]")) - len(legacyFilter)
+	cursorFilter, after, err := a.store.ParseExtendedFilterCursor(scope, cursorIn, legacyFilter, displayFilterBytes, func(filter string) bool {
+		return filter == legacyFilter || presentation.IsWorkerOrderCursorKind(legacyFilter, filter)
+	})
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	filter := cursorFilter
+	legacy := cursorFilter == legacyFilter
+	values := make([]workerValue, 0, limit+1)
+	err = a.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		scan := func(statement string, args ...any) error {
+			rows, err := tx.QueryContext(ctx, statement, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var value workerValue
+				if err := rows.Scan(&value.ID, &value.ProjectID, &value.Name, &value.Retired); err != nil {
+					return err
+				}
+				values = append(values, value)
+			}
+			return rows.Err()
+		}
+		var order string
+		if !legacy {
+			var readErr error
+			var revision int64
+			order, revision, readErr = presentation.WorkerOrderSnapshot(ctx, tx, scope.ProjectID)
+			if bindPresentation && readErr == nil && revision != expectedRevision {
+				return core.Fail("project_presentation_revision_conflict", "The worker page presentation changed. Refresh presentation and retry.", http.StatusConflict)
+			}
+			if readErr != nil {
+				var failure *core.Error
+				if bindPresentation || cursorIn != "" || !errors.As(readErr, &failure) || failure.Code != "storage_unavailable" {
+					return readErr
+				}
+				// Appearance corruption must not hide the workers. Start a
+				// stable legacy walk; never change the order of an existing
+				// display cursor or mask a raw storage error.
+				legacy, filter = true, legacyFilter
+			}
+		}
+		var activeDisplay bool
+		if !includeRetired {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_presentation' AND value='3')`).Scan(&activeDisplay); err != nil {
+				return err
+			}
+		}
+		if legacy {
+			if activeDisplay {
+				return scan(`SELECT id,project_id,name,0 FROM active_worker_display WHERE project_id=? AND id>? ORDER BY id LIMIT ?`, scope.ProjectID, after, limit+1)
+			}
+			return scan(`SELECT w.id,w.project_id,w.name,EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id) FROM workers w WHERE w.project_id=? AND w.id>? AND (? OR NOT EXISTS(SELECT 1 FROM worker_retirements r WHERE r.project_id=w.project_id AND r.worker_id=w.id)) ORDER BY w.id LIMIT ?`, scope.ProjectID, after, includeRetired, limit+1)
+		}
+		filter = presentation.WorkerOrderCursorKind(legacyFilter, order)
+		if cursorIn != "" && cursorFilter != filter {
+			return core.CursorMismatch()
+		}
+		var anchorName, alphabeticalAfter string
+		anchorRank := -1
+		if after != "" {
+			err := tx.QueryRowContext(ctx, `SELECT lower(w.name),
+			 COALESCE((SELECT CAST(p.key AS INTEGER) FROM json_each(?) p WHERE p.value=w.id),?)
+			 FROM workers w WHERE w.project_id=? AND w.id=?`, order, presentation.UnconfiguredWorkerRank, scope.ProjectID, after).Scan(&anchorName, &anchorRank)
+			if errors.Is(err, sql.ErrNoRows) {
+				// A missing anchor ends the live walk, as before.
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if anchorRank == presentation.UnconfiguredWorkerRank {
+				alphabeticalAfter = after
+			}
+		}
+		if order != "[]" && anchorRank < presentation.UnconfiguredWorkerRank {
+			if err := scan(presentation.ConfiguredWorkerPageSQL, order, scope.ProjectID, anchorRank, includeRetired, limit+1); err != nil {
+				return err
+			}
+		}
+		scanAlphabetical := func(seek *presentation.WorkerDisplaySeek) error {
+			remaining := limit + 1 - len(values)
+			if remaining == 0 {
+				return nil
+			}
+			if activeDisplay {
+				statement, args := presentation.ActiveAlphabeticalWorkerPageSQL(scope.ProjectID, seek, remaining, order)
+				return scan(statement, args...)
+			}
+			statement, args := presentation.AlphabeticalWorkerPageSQL(scope.ProjectID, includeRetired, seek, remaining, order)
+			return scan(statement, args...)
+		}
+		if alphabeticalAfter == "" {
+			return scanAlphabetical(nil)
+		}
+		// Seek the remaining same-name IDs before scanning later names.
+		// The ranges are disjoint and share the same snapshot and lookahead.
+		if err := scanAlphabetical(&presentation.WorkerDisplaySeek{Name: anchorName, After: alphabeticalAfter}); err != nil {
+			return err
+		}
+		return scanAlphabetical(&presentation.WorkerDisplaySeek{Name: anchorName})
+
+	})
+	if err != nil {
 		core.WriteError(w, err)
 		return
 	}

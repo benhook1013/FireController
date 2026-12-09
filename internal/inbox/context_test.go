@@ -79,3 +79,53 @@ func TestPendingContextRejectsMissingHandlingStateInsteadOfEmptySuccess(t *testi
 		t.Fatal("failed pending context wrote events")
 	}
 }
+
+func TestPendingContextAcceptsRetainedRFC3339WireSpellings(t *testing.T) {
+	f := setupWithInboxSchema(t, inboxPredecessorForTest(7))
+	ids := map[string]string{}
+	for _, spelling := range []string{
+		"2026-11-02T00:00:00Z",
+		"2026-11-02T05:30:00+05:30",
+		"2026-11-02T00:00:00.123456789123Z",
+		"2026-11-02T00:00:00,125Z",
+	} {
+		msg := f.seedPredecessorSend("retained timestamp")
+		if previous, exists := ids[msg.ID]; exists {
+			t.Fatalf("fixture reused message ID %q for %q and %q", msg.ID, previous, spelling)
+		}
+		if _, err := f.store.DB().ExecContext(t.Context(), "UPDATE inbox_messages SET created_at=? WHERE project_id=? AND id=?", spelling, f.a, msg.ID); err != nil {
+			t.Fatal(err)
+		}
+		ids[msg.ID] = spelling
+	}
+	if err := inbox.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	scope := pendingContextScope(t, f)
+	err := f.store.Read(t.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		pending, _, err := inbox.ReadPendingContext(ctx, tx, f.store, scope, 10)
+		if err != nil {
+			return err
+		}
+		if len(pending.Items) != len(ids) {
+			t.Fatalf("retained items missing: %+v", pending)
+		}
+		for _, item := range pending.Items {
+			spelling, ok := ids[item.ID]
+			if !ok {
+				t.Fatalf("unexpected or repeated retained message ID: %q", item.ID)
+			}
+			if item.CreatedAt != spelling || item.SenderWorkerID != f.sender {
+				t.Fatalf("retained timestamp or worker changed: %+v", item)
+			}
+			delete(ids, item.ID)
+		}
+		if len(ids) != 0 {
+			t.Fatalf("missing retained messages: %v", ids)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

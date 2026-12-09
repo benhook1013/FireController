@@ -42,17 +42,19 @@ func WithSchemaMigrationTimeout(timeout time.Duration) OpenOption {
 }
 
 type Store struct {
-	db               *sql.DB
-	writer           *sql.DB
-	admission        chan struct{}
-	instanceID       string
-	signingKey       []byte
-	eventMu          sync.Mutex
-	eventGroups      map[messageTopic]map[*messageWaiter]struct{}
-	eventCount       int
-	principalWaiters map[string]int
-	workerContact    workerContactState
-	readerPool       readerPoolReport
+	db                *sql.DB
+	writer            *sql.DB
+	admission         chan struct{}
+	instanceID        string
+	signingKey        []byte
+	eventMu           sync.Mutex
+	eventGroups       map[messageTopic]map[*messageWaiter]struct{}
+	eventCount        int
+	principalWaiters  map[string]int
+	workerContact     workerContactState
+	readerPool        readerPoolReport
+	assignmentProofs  assignmentExpiryProofCache
+	inboxSuffixProofs inboxSuffixExpiryProofCache
 
 	schemaMigrationTimeout time.Duration
 }
@@ -138,6 +140,18 @@ func Open(ctx context.Context, dataDir string, options ...OpenOption) (*Store, e
 		return nil, err
 	}
 	if err = s.ensureWorkerRetirements(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err = s.ensureWorkerDisplayOrder(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err = s.ensureEventAssignmentIndex(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	if err = s.ensureEventMessageSendIndex(ctx); err != nil {
 		_ = s.Close()
 		return nil, err
 	}

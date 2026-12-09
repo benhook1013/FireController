@@ -681,7 +681,7 @@ func multiConnectorPredecessorWorkers(t *testing.T, s *Store) {
 		"PRAGMA foreign_keys=OFF", "BEGIN EXCLUSIVE",
 		"CREATE TABLE workers_predecessor" + predecessorWorkerColumns,
 		"INSERT INTO workers_predecessor SELECT * FROM workers",
-		"DROP TABLE workers", "PRAGMA legacy_alter_table=ON",
+		"DROP TABLE workers", "DELETE FROM metadata WHERE key='schema:worker_display_order'", "PRAGMA legacy_alter_table=ON",
 		"ALTER TABLE workers_predecessor RENAME TO workers",
 		"PRAGMA legacy_alter_table=OFF", "COMMIT", "PRAGMA foreign_keys=ON",
 	} {
@@ -753,8 +753,8 @@ func TestMultiProjectConnectorV4MigrationPreservesHistoryAndCanonicalSchema(t *t
 		`SELECT * FROM connector_credentials ORDER BY credential_id,project_id`,
 		`SELECT * FROM credentials ORDER BY id`, `SELECT * FROM grants ORDER BY credential_id,project_id`,
 		`SELECT * FROM projects ORDER BY id`, `SELECT * FROM workers ORDER BY project_id,id`,
-		`SELECT * FROM metadata ORDER BY key`, `SELECT * FROM events ORDER BY sequence`, `SELECT * FROM receipts`,
-		`SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'connector_%' AND name NOT IN ('workers','workers_project_name') ORDER BY type,name`,
+		`SELECT * FROM metadata WHERE key<>'schema:worker_display_order' ORDER BY key`, `SELECT * FROM events ORDER BY sequence`, `SELECT * FROM receipts`,
+		`SELECT type,name,sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name NOT LIKE 'connector_%' AND name NOT IN ('workers','workers_project_name','workers_project_display_name') ORDER BY type,name`,
 	}
 	before := make([][][]string, len(queries))
 	for i, query := range queries {

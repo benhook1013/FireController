@@ -96,7 +96,7 @@ func receiptLegacyFixture(t *testing.T) (string, *Store, Scope, Mutation) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`ALTER TABLE receipts RENAME TO receipts_new`, receiptV1DDL, `INSERT INTO receipts SELECT principal_id,project_id,operation,target,key,fingerprint,response_json FROM receipts_new`, `DROP TABLE receipts_new`, `DROP TABLE connector_credentials`, `PRAGMA user_version=1`} {
+	for _, q := range []string{`ALTER TABLE receipts RENAME TO receipts_new`, receiptV1DDL, `INSERT INTO receipts SELECT principal_id,project_id,operation,target,key,fingerprint,response_json FROM receipts_new`, `DROP TABLE receipts_new`, `DROP TABLE connector_credentials`, `DROP INDEX workers_project_display_name`, `DELETE FROM metadata WHERE key='schema:worker_display_order'`, `PRAGMA user_version=1`} {
 		if _, err = tx.ExecContext(t.Context(), q); err != nil {
 			t.Fatal(err)
 		}
@@ -136,7 +136,7 @@ func TestReceiptOriginMigratesV1BytesAndInactiveProvenance(t *testing.T) {
 			if inactive {
 				origin, current = receiptInactiveMetadata(t, old)
 			}
-			queries := []string{`SELECT key,value FROM metadata ORDER BY key`, `SELECT * FROM credentials ORDER BY id`, `SELECT * FROM grants ORDER BY credential_id,project_id`, `SELECT * FROM events ORDER BY sequence`, `SELECT * FROM projects ORDER BY id`, `SELECT * FROM workers ORDER BY project_id,id`, `SELECT * FROM sqlite_sequence ORDER BY name`}
+			queries := []string{`SELECT key,value FROM metadata WHERE key<>'schema:worker_display_order' ORDER BY key`, `SELECT * FROM credentials ORDER BY id`, `SELECT * FROM grants ORDER BY credential_id,project_id`, `SELECT * FROM events ORDER BY sequence`, `SELECT * FROM projects ORDER BY id`, `SELECT * FROM workers ORDER BY project_id,id`, `SELECT * FROM sqlite_sequence ORDER BY name`}
 			unchanged := make([][][]string, len(queries))
 			for i, q := range queries {
 				unchanged[i] = receiptRows(t, old.DB(), q)
@@ -437,6 +437,8 @@ func testReceiptTimestampMigrationAndReplay(t *testing.T, renamed bool) {
 		DROP TABLE timestamped_receipts;
 		` + rename + `
 		DROP TABLE connector_credentials;
+		DROP INDEX workers_project_display_name;
+		DELETE FROM metadata WHERE key='schema:worker_display_order';
 		PRAGMA user_version=2;
 		CREATE INDEX legacy_receipt_lookup ON receipts(key)`); err != nil {
 		t.Fatal(err)
@@ -723,6 +725,8 @@ func TestReceiptSchemaChecksRetainedTriggerDependencies(t *testing.T) {
 			defer db.Close()
 			if _, err := db.DB().ExecContext(ctx, `ALTER TABLE receipts DROP COLUMN created_at;
 				DROP TABLE connector_credentials;
+				DROP INDEX workers_project_display_name;
+				DELETE FROM metadata WHERE key='schema:worker_display_order';
 				PRAGMA user_version=2;
 				CREATE INDEX receipt_lookup ON receipts(key);
 				CREATE TABLE audit(id TEXT);

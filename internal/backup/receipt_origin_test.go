@@ -86,6 +86,7 @@ func receiptOriginSourceWithV2Definition(t *testing.T, version int, v2Definition
 			"CREATE TABLE predecessor_workers" + receiptOriginPredecessorWorkerColumns,
 			"INSERT INTO predecessor_workers(project_id,id,name) SELECT project_id,id,name FROM workers",
 			"DROP TABLE workers",
+			"DELETE FROM metadata WHERE key='schema:worker_display_order'",
 			"PRAGMA legacy_alter_table=ON",
 			"ALTER TABLE predecessor_workers RENAME TO workers",
 			"PRAGMA legacy_alter_table=OFF",

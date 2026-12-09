@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useLayoutEffect } from 'react';
 import type { FormEvent } from 'react';
 import { Link, NavLink, Route, Routes, matchPath, useBlocker, useLocation, useMatch, useNavigate, useParams, useSearchParams } from 'react-router';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { Api, ApiError } from './api';
 import { WorkspaceContext, useWorkspace, signalFor, usePaging, Pager, ReadState, errorText } from './workspace';
 import type { Session } from './workspace';
@@ -14,7 +14,7 @@ import { refreshEventQueries } from './queries';
 import { clearBrowserSession, loadBrowserSession, saveBrowserSession, terminalBrowserSession, type BrowserSessionBinding } from './browser-session';
 import { applyPresentationRoot } from './presentation';
 import { PresentationContext, usePresentation, useProjectHeading } from './presentation-context';
-import { isCurrentProjectView, refreshProjectMetadata } from './project-metadata';
+import { isCurrentProjectView, refreshMetadataView, verifiedWorkerFirstPage, workerOrderKey } from './project-metadata';
 import { startMetadataAttempt } from './metadata-recovery';
 import type { Presentation } from './types';
 import flameEmber from './flame-ember.svg?no-inline';
@@ -158,7 +158,7 @@ function PrivateApp() {
   const metadataAttempt = metadataRetry?.lifetime === projectLifetime ? metadataRetry?.attempt ?? 0 : 0;
   function reconnectProjectUpdates() {
     const live = current.current;
-    if (!live || metadataStatus !== 'closed' || !isCurrentProjectView(live.project.id, route.current.pathname, live.projectController, projectLifetime)) return;
+    if (!live || !canRecoverWorkerOrder(metadataStatus) || !isCurrentProjectView(live.project.id, route.current.pathname, live.projectController, projectLifetime)) return;
     setMetadataStatus('connecting');
     setMetadataRetry(previous => ({ lifetime: live.projectController, attempt: previous?.lifetime === live.projectController ? previous.attempt + 1 : 1 }));
   }
@@ -173,10 +173,20 @@ function PrivateApp() {
     if (!session || !projectLifetime || routeProject !== session.project.id) return;
     const api = session.api;
     const valid = () => isCurrentProjectView(session.project.id, route.current.pathname, projectLifetime, current.current?.projectController);
-    const queryKey = () => { const live = current.current!; return ['fc', live.nonce, live.instanceId, live.project.id, live.worker?.id ?? '']; };
     const attempt = startMetadataAttempt(api, session.presentationSnapshot, {
       lifetime: projectLifetime.signal, current: valid, retry: metadataAttempt > 0,
-      refresh: (page, signal) => refreshProjectMetadata(queryClient, queryKey(), page, signal),
+      refresh: (page, signal, presentation) =>
+        refreshMetadataView(queryClient, () => {
+          const live = current.current!;
+          return {
+            key: ['fc', live.nonce, live.instanceId, live.project.id, live.worker?.id ?? ''],
+            signal: live.controller.signal,
+            workers: {
+              orderKey: workerOrderKey(presentation),
+              firstPage: querySignal => verifiedWorkerFirstPage(live.api, pageSize, presentation, querySignal),
+            },
+          };
+        }, page, signal),
       appearance: setAppearance, status: setMetadataStatus,
       failure: error => { if (terminal(error)) clear(errorText(error)); },
     });
@@ -228,6 +238,41 @@ export function ProjectUpdateNotice({ status, reconnect }: { status: LiveStatus;
   return <p className="notice" role="status">Project updates {status === 'connecting' ? 'connecting' : 'disconnected'}. Displayed project data may be stale. {status === 'closed' && <button type="button" onClick={reconnect}>Reconnect project updates</button>}</p>;
 }
 
+export function canRecoverWorkerOrder(status: LiveStatus): boolean {
+  return status === 'closed' || status === 'reconnecting';
+}
+
+export async function refreshVisibleProjectData(client: QueryClient, key: QueryKey, orderKey: string, signal: AbortSignal, reconnect: () => void, readOrder?: (signal: AbortSignal) => Promise<string | undefined>): Promise<void> {
+  let orderConflict = false, possibleStaleContinuation = false;
+  try {
+    await refreshEventQueries(client, key, signal, false, failures => {
+      for (const { queryKey, error } of failures) {
+        if (queryKey.length !== key.length + 3 || queryKey[key.length] !== 'workers'
+          || queryKey[key.length + 1] !== orderKey || !(error instanceof ApiError)) continue;
+        const cursor = queryKey.at(-1);
+        if (cursor === '' && error.status === 409 && error.code === 'project_presentation_revision_conflict') orderConflict = true;
+        if (typeof cursor === 'string' && cursor !== '' && error.status === 400 && error.code === 'validation_failed') possibleStaleContinuation = true;
+      }
+    });
+  } catch (error) {
+    // The server uses the same 400 for other validation errors. Only a
+    // verified order change is grounds to replace the visible pager.
+    if (!orderConflict && possibleStaleContinuation && readOrder && !signal.aborted && !terminal(error)) {
+      try {
+        const currentOrder = await readOrder(signal);
+        orderConflict = currentOrder !== undefined && currentOrder !== orderKey;
+      } catch (orderError) {
+        if (!signal.aborted && terminal(orderError)) throw orderError;
+        // Preserve the original refresh error if the order cannot be verified.
+      }
+    }
+    // Keep successful independent refreshes. The project owner will take a
+    // fresh snapshot only if its stream is closed or reconnecting and its route is still current.
+    if (orderConflict && !signal.aborted && !terminal(error)) reconnect();
+    throw error;
+  }
+}
+
 function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWorker, disconnect, fail }: { session: Session; metadataStatus: LiveStatus; reconnectProjectUpdates(): void; selectWorker(worker: Worker): void; disconnect(): void; fail(error: unknown): void }) {
   const presentation = usePresentation();
   const jobsHeading = useProjectHeading('jobs'), workersHeading = useProjectHeading('workers'), inboxHeading = useProjectHeading('inbox'), reviewsHeading = useProjectHeading('reviews'), mapHeading = useProjectHeading('map');
@@ -244,7 +289,9 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
   const [unresolved, setUnresolved] = useState(session.actions.unresolved);
   useEffect(() => session.actions.subscribe(() => setUnresolved(session.actions.unresolved)), [session.actions]);
   const failRef = useRef(fail);
+  const metadataRef = useRef({ status: metadataStatus, reconnect: reconnectProjectUpdates });
   useEffect(() => { failRef.current = fail; }, [fail]);
+  useLayoutEffect(() => { metadataRef.current = { status: metadataStatus, reconnect: reconnectProjectUpdates }; }, [metadataStatus, reconnectProjectUpdates]);
   const onFailure = useCallback((error: unknown) => failRef.current(error), []);
   useEffect(() => {
     if (!session.worker) return;
@@ -277,7 +324,12 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
   }, [session, key, queryClient, onFailure, attempt]);
   async function refresh() {
     setRefreshing(true);
-    try { await refreshEventQueries(queryClient, key, session.controller.signal); }
+    try {
+      await refreshVisibleProjectData(queryClient, key, workerOrderKey(presentation), session.controller.signal, () => metadataRef.current.reconnect(),
+        async signal => canRecoverWorkerOrder(metadataRef.current.status)
+          ? workerOrderKey((await session.api.presentation(signal)).presentation)
+          : undefined);
+    }
     catch (error) { onFailure(error); }
     finally { if (!session.controller.signal.aborted) setRefreshing(false); }
   }
@@ -296,10 +348,22 @@ function Workspace({ session, metadataStatus, reconnectProjectUpdates, selectWor
 
 function WorkerList({ compact = false }: { compact?: boolean }) {
   const presentation = usePresentation();
+  const orderKey = workerOrderKey(presentation);
+  // The server issues cursors for a specific configured order. Remount only
+  // this pager when that order changes, not on unrelated appearance edits.
+  return <WorkerListPage key={orderKey} compact={compact} orderKey={orderKey} />;
+}
+
+function WorkerListPage({ compact, orderKey }: { compact: boolean; orderKey: string }) {
+  const presentation = usePresentation();
   const label = useProjectHeading('workers');
   const { session, key, home, selectWorker } = useWorkspace();
   const paging = usePaging();
-  const query = useQuery({ queryKey: [...key, 'workers', paging.cursor], queryFn: ({ signal }) => session.api.workers({ limit: pageSize, ...(paging.cursor ? { cursor: paging.cursor } : {}) }, signalFor(session, signal)), staleTime: Infinity });
+  const query = useQuery({ queryKey: [...key, 'workers', orderKey, paging.cursor], queryFn: ({ signal }) => paging.cursor
+    ? session.api.workers({ limit: pageSize, cursor: paging.cursor }, signalFor(session, signal))
+    : presentation
+      ? verifiedWorkerFirstPage(session.api, pageSize, presentation, signalFor(session, signal))
+      : session.api.workers({ limit: pageSize, presentationRevision: 0 }, signalFor(session, signal)), staleTime: Infinity, refetchOnMount: paging.cursor ? 'always' : true });
   return <section className={compact ? 'worker-panel' : 'panel'}><div className="section-heading"><div><p className="eyebrow">People & agents</p><h2>{compact ? label : presentation?.headings.workers ?? 'Project workers'}</h2></div>{compact && <span className="small-label">Select inbox</span>}</div><ReadState error={query.error} loading={query.isPending} empty={!query.data?.items.length}><ul className="worker-list">{query.data?.items.map(worker => <li key={worker.id}><button type="button" aria-label={`Open ${worker.name} inbox`} aria-pressed={session.worker?.id === worker.id} onClick={() => selectWorker(worker)}><span className="worker-avatar" aria-hidden="true">{worker.name.slice(0, 2).toUpperCase()}</span><span><strong>{worker.name}</strong><small>{worker.id}</small></span><span className="worker-arrow" aria-hidden="true">↗</span></button><Link className="worker-detail-link" to={`${home}/workers/${encodeURIComponent(worker.id)}`} aria-label={`Read ${worker.name} details`}>Worker details</Link></li>)}</ul></ReadState><Pager paging={paging} page={query.data} label="workers" busy={query.isFetching} /></section>;
 }
 function Workers() { const label = useProjectHeading('workers'); return <><div className="page-heading"><p className="eyebrow">Connected project</p><h2>{label}</h2><p>Select a worker to read their inbox and follow new messages.</p></div><WorkerList /></>; }

@@ -16,6 +16,7 @@ import (
 
 	"github.com/benhook1013/FireController/internal/adoptionholds"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 	"github.com/benhook1013/FireController/internal/jobs"
 	"github.com/benhook1013/FireController/internal/presentation"
 	"github.com/benhook1013/FireController/internal/projectmap"
@@ -233,7 +234,7 @@ type tableVersion struct {
 
 // Fixed application schema bounds are intentionally independent of migration
 // execution. Inspection never opens a Store or installs/rewrites a schema.
-var supportedDomains = map[string]int{"project_handles": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 1, "project_map": 1, "jobs": 6, "inbox": 1, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
+var supportedDomains = map[string]int{"event_assignment_index": core.EventAssignmentIndexSchemaVersion, "event_assignment_expiry_index": core.EventAssignmentExpiryIndexSchemaVersion, "event_message_send_index": core.EventMessageSendIndexSchemaVersion, "project_handles": 1, "worker_display_order": 1, "review_fronts": 1, "project_management": 1, "worker_retirements": 1, "review_selection": 1, "review_adoption_obligations": 2, "review_round_adoption": 1, "review_rounds": 5, "review_comparison": 2, "review_route_policy": 1, "public_site": 1, "project_presentation": 3, "project_map": 1, "jobs": 6, "inbox": inbox.WorkerCreationSchemaVersion, "reviews": 11, "review_policy": 1, "review_execution": 10, "review_execution_indexes": 4, "review_evidence": 4, "review_adjudication": 2, "review_source_refresh": 3, "review_checkpoint_publication": 1, "managed_backups": 1, "managed_backup_publications": 1, "recovery_history": 1}
 var tables = map[string]tableVersion{
 	"review_front_frames":              {"review_fronts", 1, "project_id channel repository_id configuration_revision checked_at source_observed_at complete source_reason prefix_json"},
 	"review_operation_waits":           {"review_execution", 9, "operation_id baseline_attempt_id retry_not_before paused"},
@@ -261,6 +262,7 @@ var tables = map[string]tableVersion{
 	"managed_backup_publication_holds": {"managed_backup_publications", 1, "bundle_id destination source_instance_id manifest_sha256 summary_json"},
 	"project_presentations":            {"project_presentation", 1, "project_id revision state_json"},
 	"project_presentation_history":     {"project_presentation", 1, "project_id revision actor_id state_json created_at"},
+	"active_worker_display":            {"project_presentation", 3, "project_id id name"},
 	"project_map_entries":              {"project_map", 1, "project_id id kind title state archived revision state_json"},
 	"project_map_entry_history":        {"project_map", 1, "project_id entry_id revision actor_id state_json created_at"},
 	"job_workstreams":                  {"project_map", 1, "project_id job_id revision workstream_id workstream_title"},
@@ -282,7 +284,8 @@ var tables = map[string]tableVersion{
 	"metadata":                   {"", 1, "key value"}, "projects": {"", 1, "id name github_repository_id repository"}, "workers": {"", 1, "project_id id name"}, "credentials": {"", 1, "id principal_id token_sha256 is_admin revoked"}, "grants": {"", 1, "credential_id project_id can_read can_write"}, "receipts": {"", 1, "principal_id project_id operation target key fingerprint response_json"}, "events": {"", 1, "sequence project_id event_type resource_id revision actor_id payload_json created_at"},
 	"jobs": {"jobs", 1, "project_id id title brief worker_id status revision created_at updated_at"}, "job_history": {"jobs", 1, "project_id job_id revision actor_id state_json created_at"}, "job_checkpoints": {"jobs", 2, "sequence id project_id job_id job_revision actor_id worker_id done next blocker evidence_json created_at"},
 	"inbox_conversations": {"inbox", 1, "project_id id root_message_id"}, "inbox_messages": {"inbox", 1, "sequence project_id id conversation_id sender_worker_id recipient_worker_id reply_to_message_id body created_at"}, "inbox_recipient_state": {"inbox", 1, "project_id message_id worker_id seen acknowledged revision"},
-	"review_snapshots": {"reviews", 1, "project_id snapshot_id revision repository_id source observed_at recorded_at payload_sha256"}, "review_workspace": {"reviews", 1, "project_id revision snapshot_id"}, "review_pulls": {"reviews", 1, "project_id snapshot_id position number title state head_sha base_ref base_sha ci_state mergeability complete run_count attempt_count recent_runs_json latest_attempts_json"}, "review_runs": {"reviews", 1, "project_id snapshot_id pull_number run_order id source source_run_id channel head_sha reviewer scope outcome attributable complete started_at finished_at found accepted routed finalized fixed coverage_limits_json"}, "review_findings": {"reviews", 1, "project_id snapshot_id pull_number run_id position source_finding_id title detail severity disposition decision_reason actor decided_at fix_sha proof_note resolved_at"}, "review_attempts": {"reviews", 1, "project_id snapshot_id pull_number position source source_attempt_id channel head_sha state started_at finished_at duration_seconds source_run_id trigger_id provider_review_id"}, "review_retired_pulls": {"reviews", 1, "project_id snapshot_id position number reason"},
+	"inbox_worker_creation": {"inbox", inbox.WorkerCreationSchemaVersion, "message_sequence sent_sequence"},
+	"review_snapshots":      {"reviews", 1, "project_id snapshot_id revision repository_id source observed_at recorded_at payload_sha256"}, "review_workspace": {"reviews", 1, "project_id revision snapshot_id"}, "review_pulls": {"reviews", 1, "project_id snapshot_id position number title state head_sha base_ref base_sha ci_state mergeability complete run_count attempt_count recent_runs_json latest_attempts_json"}, "review_runs": {"reviews", 1, "project_id snapshot_id pull_number run_order id source source_run_id channel head_sha reviewer scope outcome attributable complete started_at finished_at found accepted routed finalized fixed coverage_limits_json"}, "review_findings": {"reviews", 1, "project_id snapshot_id pull_number run_id position source_finding_id title detail severity disposition decision_reason actor decided_at fix_sha proof_note resolved_at"}, "review_attempts": {"reviews", 1, "project_id snapshot_id pull_number position source source_attempt_id channel head_sha state started_at finished_at duration_seconds source_run_id trigger_id provider_review_id"}, "review_retired_pulls": {"reviews", 1, "project_id snapshot_id position number reason"},
 	"review_policy_config":    {"review_policy", 1, "project_id revision body_json actor_id created_at"},
 	"review_execution_config": {"review_execution", 1, "project_id revision body_json"}, "review_operations": {"review_execution", 1, "id project_id actor_id worker_id configuration_revision pull_number channel head_sha state revision reason attempt_id created_at updated_at"}, "review_execution_attempts": {"review_execution", 1, "id operation_id project_id provider account state revision anchor_json intent external_id"}, "review_execution_reservations": {"review_execution", 1, "provider repository_id pull_number action_class account attempt_id"}, "review_execution_transitions": {"review_execution", 1, "attempt_id revision state reason external_id created_at"}, "review_cli_preflight": {"review_execution", 4, "attempt_id project_id body_json"}, "review_hosted_preflight": {"review_execution", 6, "attempt_id project_id body_json"}, "review_hosted_allowance_queries": {"review_execution", 6, "id project_id attempt_id operation_id capability_fingerprint revision body_json"},
 	"review_execution_evidence": {"review_evidence", 1, "id project_id attempt_id operation_id body_json fingerprint"}, "review_hosted_observations": {"review_evidence", 3, "id project_id attempt_id operation_id position capture_sha256 capture_bytes body_json"},
@@ -402,6 +405,18 @@ func projectMapColumn(table, column, kind string, notnull, pk int, defaultValue 
 func presentationColumn(table, column, kind string, notnull, pk int, defaultValue any) bool {
 	if defaultValue != nil {
 		return false
+	}
+	if table == "active_worker_display" {
+		switch column {
+		case "project_id":
+			return kind == "TEXT" && notnull == 1 && pk == 1
+		case "id":
+			return kind == "TEXT" && notnull == 1 && pk == 2
+		case "name":
+			return kind == "TEXT" && notnull == 1 && pk == 0
+		default:
+			return false
+		}
 	}
 	expectedKind, expectedPK := "TEXT", 0
 	switch column {
@@ -609,6 +624,51 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 	if err != nil {
 		return nil, invalid()
 	}
+	if err := core.ValidateEventAssignmentIndex(ctx, db, versions["event_assignment_index"] > 0); err != nil {
+		return nil, validatedSchemaInventoryError(ctx, err)
+	}
+	assignmentExpiryIndexed := versions["event_assignment_expiry_index"] > 0
+	if assignmentExpiryIndexed && versions["event_assignment_index"] == 0 {
+		return nil, invalid()
+	}
+	if err := core.ValidateEventAssignmentExpiryIndex(ctx, db, assignmentExpiryIndexed); err != nil {
+		return nil, validatedSchemaInventoryError(ctx, err)
+	}
+	if err := core.ValidateEventMessageSendIndex(ctx, db, versions["event_message_send_index"] > 0); err != nil {
+		return nil, validatedSchemaInventoryError(ctx, err)
+	}
+	workerDisplayOrderStamped := versions["worker_display_order"] > 0
+	if version < 6 && workerDisplayOrderStamped {
+		return nil, invalid()
+	}
+	// Core installs this reserved index after the base migration. Refuse
+	// namespace collisions in older snapshots before restoring them too.
+	// Current Presentation requires the index even before Core stamps adoption.
+	if err := core.ValidateWorkerDisplayOrderIndex(ctx, db, workerDisplayOrderStamped || versions["project_presentation"] >= 3); err != nil {
+		return nil, schemaInventoryError(ctx)
+	}
+	var hasInboxCreationCutover bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata WHERE key=?)`,
+		inbox.WorkerCreationCutoverKey).Scan(&hasInboxCreationCutover); err != nil {
+		return nil, inboxSchemaInventoryError(ctx, err, versions["inbox"])
+	}
+	if hasInboxCreationCutover != (versions["inbox"] >= inbox.WorkerCreationSchemaVersion) {
+		return nil, invalid()
+	}
+	// Current snapshots must satisfy the current physical Inbox contract
+	// before inspection, restoration or activation can accept them.
+	if versions["inbox"] == inbox.WorkerCreationSchemaVersion {
+		if err := inbox.ValidateCurrentPhysicalSchema(ctx, db); err != nil {
+			return nil, inboxSchemaInventoryError(ctx, err, versions["inbox"])
+		}
+	}
+	// The retained physical stamp, not a caller's semantic validation
+	// version, determines whether creation's namespace must still be free.
+	if versions["inbox"] < inbox.WorkerCreationSchemaVersion {
+		if err := inbox.ValidateWorkerCreationPredecessor(ctx, db); err != nil {
+			return nil, schemaInventoryError(ctx)
+		}
+	}
 	if versions["project_handles"] > 0 {
 		if valid, err := core.ProjectHandleTableValid(ctx, db); err != nil || !valid {
 			return nil, schemaInventoryError(ctx)
@@ -658,7 +718,7 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		// This table has just been checked against the exact versioned DDL.
 		delete(actual, name)
 	}
-	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], connectorDefinitions); err != nil {
+	if err = validateTriggers(ctx, db, versions["reviews"], versions["review_comparison"], versions["review_route_policy"], versions["review_adoption_obligations"], versions["inbox"], versions["project_presentation"], connectorDefinitions); err != nil {
 		if contextErr := checkContext(ctx); contextErr != nil {
 			return nil, contextErr
 		}
@@ -699,6 +759,16 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE lower(name)='worker_retirements')`).Scan(&occupied); err != nil || occupied {
 			return nil, schemaInventoryError(ctx)
 		}
+	}
+	if versions["project_presentation"] >= 3 {
+		if versions["worker_retirements"] < 1 {
+			return nil, invalid()
+		}
+		if err := presentation.ValidateActiveWorkerDisplaySchema(ctx, db); err != nil {
+			return nil, validatedSchemaInventoryError(ctx, err)
+		}
+	} else if err := presentation.ValidateActiveWorkerDisplayPredecessor(ctx, db); err != nil {
+		return nil, schemaInventoryError(ctx)
 	}
 	if versions["review_execution_indexes"] < 4 {
 		var count int
@@ -762,6 +832,12 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			continue
 		}
 		columns := spec.columns
+		if name == "inbox_messages" && versions["inbox"] >= 2 {
+			columns += " origin_kind"
+			if versions["inbox"] >= 4 {
+				columns += " outbox_state"
+			}
+		}
 		if name == "grants" && versions["project_management"] > 0 {
 			columns += " can_manage"
 		}
@@ -955,6 +1031,17 @@ func validateSchema(ctx context.Context, db sqlReader, allowInactive bool) (map[
 			return nil, schemaInventoryError(ctx)
 		}
 	}
+	if versions["project_presentation"] >= 3 {
+		if err = presentation.ValidateActiveWorkerDisplayRows(ctx, db); err != nil {
+			return nil, validatedSchemaInventoryError(ctx, err)
+		}
+	}
+	if err := inbox.ValidateNativeWorkerHandlingBoundary(ctx, db, versions["inbox"]); err != nil {
+		return nil, inboxSchemaInventoryError(ctx, err, versions["inbox"])
+	}
+	if err := inbox.ValidateWorkerCreationBoundary(ctx, db, versions["inbox"]); err != nil {
+		return nil, inboxSchemaInventoryError(ctx, err, versions["inbox"])
+	}
 	status, err := readRecoveryStatus(ctx, db)
 	if err != nil || status.State == "inactive" && !allowInactive {
 		return nil, invalid()
@@ -1083,6 +1170,14 @@ func validateSnapshotContent(ctx context.Context, dataDir string, m Manifest, al
 	if versions["jobs"] >= 6 {
 		if err = jobs.ValidateNotesSnapshot(ctx, tx); err != nil {
 			if checkContext(ctx) != nil {
+				return unavailable()
+			}
+			return invalid()
+		}
+	}
+	if versions["inbox"] > 0 {
+		if err := inbox.ValidateSnapshot(ctx, tx, versions["inbox"]); err != nil {
+			if checkContext(ctx) != nil || errors.Is(err, inbox.ErrSnapshotReadUnavailable) {
 				return unavailable()
 			}
 			return invalid()
@@ -1305,10 +1400,10 @@ func validateObservationReferences(ctx context.Context, db sqlReader, refs map[s
 	return nil
 }
 
-// Historical reviews and the two native derived domains own exact triggers.
+// Historical reviews and native derived domains own exact triggers.
 // Exact text and table binding are required; inspection never executes custom
 // trigger programs, and restore must reject them before rotating credentials.
-func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion int, connectorDefinitions []string) error {
+func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparisonVersion, routePolicyVersion, adoptionVersion, inboxVersion, presentationVersion int, connectorDefinitions []string) error {
 	expected := map[string]string{}
 	expectedTables := map[string]string{}
 	if reviewVersion >= 2 && reviewVersion <= 3 {
@@ -1337,6 +1432,9 @@ func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparis
 	} else if adoptionVersion > 1 {
 		nativeDefinitions = append(nativeDefinitions, adoptionholds.SchemaSQL()...)
 	}
+	if presentationVersion >= 3 {
+		nativeDefinitions = append(nativeDefinitions, presentation.ActiveWorkerDisplaySchemaSQL()...)
+	}
 	for _, statement := range nativeDefinitions {
 		fields := strings.Fields(statement)
 		if len(fields) < 4 || fields[1] != "TRIGGER" {
@@ -1348,6 +1446,12 @@ func validateTriggers(ctx context.Context, db sqlReader, reviewVersion, comparis
 				expectedTables[fields[2]] = fields[i+1]
 				break
 			}
+		}
+	}
+	if inboxVersion >= 4 {
+		for name, definition := range inbox.OutboxProjectionTriggerSQL() {
+			expected[name] = historyDefinitionSQL(definition)
+			expectedTables[name] = "inbox_recipient_state"
 		}
 	}
 	rows, err := db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(name AS BLOB))<=128 THEN name ELSE NULL END,tbl_name,CASE WHEN length(CAST(sql AS BLOB))<=16384 THEN sql ELSE NULL END FROM sqlite_schema WHERE type='trigger' LIMIT `+strconv.Itoa(len(expected)+1))
@@ -1417,10 +1521,12 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"public_project_snapshots":      {canonicalFK("project_publications", "project_id", "project_id", "CASCADE")},
 	"project_presentations":         {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"project_presentation_history":  {canonicalFK("project_presentations", "project_id", "project_id", "CASCADE")},
+	"active_worker_display":         {canonicalFK("workers", "project_id,id", "project_id,id", "CASCADE")},
 	"project_map_entries":           {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"project_map_entry_history":     {canonicalFK("project_map_entries", "project_id,entry_id", "project_id,id", "CASCADE")},
-	"job_workstreams":               {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
-	"job_workstream_history":        {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
+
+	"job_workstreams":        {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
+	"job_workstream_history": {canonicalFK("jobs", "project_id,job_id", "project_id,id", "CASCADE"), canonicalFK("project_map_entries", "project_id,workstream_id", "project_id,id", "NO ACTION")},
 
 	"notes":                             {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
 	"note_revisions":                    {canonicalFK("notes", "project_id,note_id", "project_id,id", "CASCADE"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION"), canonicalFK("jobs", "project_id,job_id", "project_id,id", "NO ACTION")},
@@ -1443,6 +1549,7 @@ var canonicalForeignKeys = map[string][]foreignKey{
 	"inbox_conversations":               {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("inbox_messages", "project_id,root_message_id", "project_id,id", "NO ACTION")},
 	"inbox_messages":                    {canonicalFK("projects", "project_id", "id", "NO ACTION"), canonicalFK("inbox_conversations", "project_id,conversation_id", "project_id,id", "NO ACTION"), canonicalFK("workers", "project_id,sender_worker_id", "project_id,id", "NO ACTION"), canonicalFK("workers", "project_id,recipient_worker_id", "project_id,id", "NO ACTION"), canonicalFK("inbox_messages", "project_id,reply_to_message_id", "project_id,id", "NO ACTION")},
 	"inbox_recipient_state":             {canonicalFK("inbox_messages", "project_id,message_id", "project_id,id", "NO ACTION"), canonicalFK("workers", "project_id,worker_id", "project_id,id", "NO ACTION")},
+	"inbox_worker_creation":             {canonicalFK("inbox_messages", "message_sequence", "sequence", "NO ACTION")},
 	"review_snapshots":                  {canonicalFK("projects", "project_id", "id", "CASCADE")},
 	"review_workspace":                  {canonicalFK("projects", "project_id", "id", "CASCADE"), canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "NO ACTION")},
 	"review_pulls":                      {canonicalFK("review_snapshots", "project_id,snapshot_id", "project_id,snapshot_id", "CASCADE")},
@@ -1897,6 +2004,25 @@ func validateBaseMigrationNamespace(ctx context.Context, db sqlReader, version i
 		}
 	}
 	return nil
+}
+
+// Only a confirmed mismatch proves that the validated schema is invalid.
+func validatedSchemaInventoryError(ctx context.Context, err error) error {
+	if contextErr := checkContext(ctx); contextErr != nil {
+		return contextErr
+	}
+	var failure *core.Error
+	if errors.As(err, &failure) && failure.Code == "schema_invalid" {
+		return invalid()
+	}
+	return unavailable()
+}
+
+func inboxSchemaInventoryError(ctx context.Context, err error, version int) error {
+	if version == inbox.WorkerCreationSchemaVersion && inbox.IsSnapshotReadUnavailable(err) {
+		return unavailable()
+	}
+	return schemaInventoryError(ctx)
 }
 
 func schemaInventoryError(ctx context.Context) error {

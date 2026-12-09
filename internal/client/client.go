@@ -584,6 +584,24 @@ func (c *Client) serviceError(data []byte, status int) (*Error, bool) {
 	result := fail(value.Error.Code, "The service refused this scoped request.", "Check the selected instance, project, worker and current access.", status)
 	result.RequestID = value.RequestID
 	result.Details = c.safeDetails(value.Error.Details, result.Code)
+	if result.Code == "worker_retirement_blocked" {
+		if blockers, ok := result.Details.(WorkerRetirementBlockers); ok {
+			var actions []string
+			if blockers.Jobs.Count > 0 {
+				actions = append(actions, "Finish or reassign listed jobs.")
+			}
+			if blockers.Notes.Count > 0 {
+				actions = append(actions, "Stabilize job ownership; refresh; clear listed notes only. If it shifts, stabilize and refresh. See docs/worker-retirement.md.")
+			}
+			if blockers.Messages.Count > 0 {
+				actions = append(actions, "ACK as recipient: inbox_ack(message_id, idempotency_key) or inbox ack ID --key KEY. Managers keep acting worker; select recipient via worker_id or --worker. Notices: HTTP GET /api/v1/projects/{project_id}/messages/{message_id} with X-FC-Inbox-Origin: controller-v1.")
+			}
+			if len(actions) > 0 {
+				actions = append(actions, "Refresh each batch; stop if retired, retry if can_retire.", "Lost access? Ask a manager.")
+				result.Action = strings.Join(actions, " ")
+			}
+		}
+	}
 	if result.Code == "overloaded" || result.Code == "storage_unavailable" {
 		if details, ok := result.Details.(map[string]any); ok {
 			switch details["reason"] {

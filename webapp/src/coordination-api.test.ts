@@ -40,6 +40,22 @@ describe('explicit coordination API reads', () => {
     f.api.close();
   });
 
+  it('reads a worker with a leading underscore in the Workers page and bound coordination reads', async () => {
+    const f = fixture(); await f.api.connect();
+    const id = '_legacy_worker';
+    const identity = { id, project_id: project.id, name: 'Builder' };
+    f.set(page([identity])); expect((await f.api.workers()).items).toEqual([identity]);
+    f.set(identity); expect(await f.api.worker(id)).toEqual(identity);
+    f.set({ worker_id: id, revision: 0, job_id: '' }); expect((await f.api.workerPrimary(id)).worker_id).toBe(id);
+    f.set({ worker_id: id, revision: 0, paused: false, reason: '' }); expect((await f.api.workerPause(id)).worker_id).toBe(id);
+    f.set({ inbox: page([]), event_cursor: 'cursor_start' });
+    expect((await f.api.snapshot(id)).event_cursor).toBe('cursor_start');
+    const selected = f.calls.at(-1)!;
+    expect(selected.url.pathname).toBe(`/api/v1/projects/${project.id}/inbox/${id}/snapshot`);
+    expect(new Headers(selected.init?.headers).get('x-fc-worker')).toBe(id);
+    f.api.close();
+  });
+
   it('rejects foreign, missing, null, unsafe and contradictory current worker facts', async () => {
     const f = fixture(); await f.api.connect();
     for (const value of [{ worker_id: 'foreign', revision: 0, job_id: '' }, { worker_id: worker, revision: 0, job_id: 'job_one' }, { worker_id: worker, revision: null, job_id: '' }, { worker_id: worker, revision: Number.MAX_SAFE_INTEGER + 1, job_id: '' }, { worker_id: worker, revision: 1 }, { worker_id: worker, revision: 1, job_id: '', extra: 1 }]) { f.set(value); await expect(f.api.workerPrimary(worker)).rejects.toMatchObject({ code: 'invalid_response' }); }

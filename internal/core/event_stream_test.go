@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -96,6 +97,29 @@ func TestStreamRegistersBeforeDeliveryAndCallbacksHoldNoTransaction(t *testing.T
 	}, func() error { t.Error("early heartbeat"); return nil })
 	if !errors.Is(err, context.Canceled) || len(pages) != 2 || streamSlots(s) != 0 {
 		t.Fatalf("stream cancellation/release: %v pages=%d slots=%d", err, len(pages), streamSlots(s))
+	}
+}
+
+func TestMessageReplaySamplesCutoffInsideTheReadSnapshot(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	commitStreamEvent(t, s, scope, "before-snapshot")
+	position, err := s.messageReplayPosition(scope, cursor, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	samples := 0
+	page, err := s.readMessageEventsAtCutoff(t.Context(), scope, position, 10, false, func() string {
+		samples++
+		commitStreamEvent(t, s, scope, "after-snapshot")
+		return messageReplayCutoff()
+	})
+	if err != nil || samples != 1 || len(page.Items) != 1 || page.Items[0].ResourceID != "before-snapshot" || page.HasMore {
+		t.Fatalf("cutoff sampling did not preserve the first replay snapshot: samples=%d page=%+v err=%v", samples, page, err)
+	}
+	next, err := s.MessageEvents(t.Context(), scope, page.Cursor, 10, 0)
+	if err != nil || len(next.Items) != 1 || next.Items[0].ResourceID != "after-snapshot" || next.HasMore {
+		t.Fatalf("next replay did not deliver the newer message: page=%+v err=%v", next, err)
 	}
 }
 
@@ -633,5 +657,325 @@ func TestScopeWithLifetimeBoundsContactAdmissionWithoutEndingStream(t *testing.T
 	}
 	if view := presenceRead(t, s, reader, presenceID(1)); view.Complete || !view.Items[0].Attached {
 		t.Fatalf("a successful retry should retain the earlier coverage gap: %+v", view)
+	}
+}
+
+func TestSplitRecoveryCursorExplainsMissingAssignmentSelection(t *testing.T) {
+	s, scope, _ := streamFixture(t)
+	commitStreamEvent(t, s, scope, "first")
+	commitStreamEvent(t, s, scope, "second")
+	valid := s.messageReplayCursor(scope, messageReplayPosition{inbox: 2, assignment: 1})
+	malformed := s.Cursor(scope, messageFeed+scope.WorkerID, "v2:2:2")
+	badPosition := "The event cursor position is invalid for this feed."
+	recoveryHint := "Retry with the same event cursor and include_assignments=true to continue assignment recovery."
+	for _, tt := range []struct{ cursor, message string }{
+		{valid, recoveryHint},
+		{malformed, badPosition},
+	} {
+		assertError := func(err error) {
+			t.Helper()
+			var e *Error
+			if !errors.As(err, &e) || e.Status != 400 || e.Code != "validation_failed" || e.Message != tt.message {
+				t.Fatalf("unexpected selection error: %v", err)
+			}
+		}
+		_, err := s.MessageEvents(t.Context(), scope, tt.cursor, 1, 0)
+		assertError(err)
+		assertError(s.StreamMessageEvents(t.Context(), scope, tt.cursor, 1, func(EventPage) error {
+			t.Fatal("invalid selection must not deliver a stream page")
+			return nil
+		}, func() error { return nil }, false))
+	}
+	if _, err := s.MessageEvents(t.Context(), scope, valid, 1, 0, true); err != nil {
+		t.Fatalf("same validated cursor did not resume after opt-in: %v", err)
+	}
+}
+
+func TestAssignmentReplayExpiryGuidesScopedRecovery(t *testing.T) {
+	s, scope, initial := streamFixture(t)
+	ctx := t.Context()
+	snapshot := func(after ...string) string {
+		t.Helper()
+		var cursor string
+		err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			cursor, err = s.MessageEventCursor(ctx, tx, scope, after...)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cursor
+	}
+	requireExpiry := func(cursor string, assignments bool, want string) {
+		t.Helper()
+		position, err := s.messageReplayPosition(scope, cursor, assignments)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Move the read clock past the replay lifetime without rewriting any
+		// event or changing the authorization of the fixture.
+		cutoff := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+		page, err := s.readMessageEventsAtCutoff(ctx, scope, position, 10, assignments, func() string { return cutoff })
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != "resync_required" || failure.Message != want || page.Cursor != "" {
+			t.Fatalf("unexpected scoped recovery reply: %#v, %v", page, err)
+		}
+	}
+
+	commitStreamEvent(t, s, scope, "already-snapshotted")
+	split := snapshot(initial)
+	messageOnly := snapshot()
+	commitStreamEvent(t, s, scope, "unseen-inbox")
+	requireExpiry(messageOnly, false, "The event replay window expired; obtain a new scoped snapshot.")
+	requireExpiry(split, true, "The inbox replay window expired. On the first scoped inbox snapshot page, set assignment_after to the last processed assignment-aware event cursor. Resume from that page’s event_cursor with include_assignments=true.")
+
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "unseen-assignment", false)
+	recovered := snapshot(split)
+	page, err := s.MessageEvents(ctx, scope, recovered, 10, 0, true)
+	if err != nil || len(page.Items) != 1 || page.Items[0].ResourceID != "unseen-assignment" {
+		t.Fatalf("inbox recovery lost assignment attention: %#v, %v", page, err)
+	}
+	requireExpiry(recovered, true, "Assignment replay expired; obtain a new scoped snapshot without assignment_after, then reconcile current worker jobs.")
+}
+
+func TestSplitAssignmentFreshnessProofRechecksNewlyAgedRows(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	ctx := t.Context()
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "first-normal-assignment", false)
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "next-normal-assignment", false)
+	if err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		cursor, err = s.MessageEventCursor(ctx, tx, scope, cursor)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	position, err := s.messageReplayPosition(scope, cursor, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano)
+	page, err := s.readMessageEventsAtCutoff(ctx, scope, position, 1, true, func() string { return before })
+	if err != nil || len(page.Items) != 1 || page.Items[0].ResourceID != "first-normal-assignment" || !page.HasMore {
+		t.Fatalf("ordinary first assignment page: %#v %v", page, err)
+	}
+	next, err := s.messageReplayPosition(scope, page.Cursor, true)
+	if err != nil || next.assignment <= position.assignment || next.inbox != position.inbox {
+		t.Fatalf("expected a narrower continuation: %#v %v", next, err)
+	}
+	key := assignmentExpiryProofKey{project: scope.ProjectID, worker: scope.WorkerID, through: next.inbox}
+	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != before {
+		t.Fatalf("expected the existing scoped interval proof: %#v, found=%t", proof, ok)
+	}
+	// Exercise the inclusive proof boundary, retaining the cursor to retry
+	// the same page after the cutoff advances.
+	var boundary string
+	if err := s.DB().QueryRowContext(ctx, "SELECT created_at FROM events WHERE project_id=? AND resource_id=?",
+		scope.ProjectID, "next-normal-assignment").Scan(&boundary); err != nil {
+		t.Fatal(err)
+	}
+	atBoundary, err := s.readMessageEventsAtCutoff(ctx, scope, next, 1, true, func() string { return boundary })
+	if err != nil || len(atBoundary.Items) != 1 || atBoundary.Items[0].ResourceID != "next-normal-assignment" {
+		t.Fatalf("assignment was not replayable at the inclusive proof boundary: %#v %v", atBoundary, err)
+	}
+	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != boundary {
+		t.Fatalf("expected proof at the inclusive boundary: %#v, found=%t", proof, ok)
+	}
+	after := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	followup, err := s.readMessageEventsAtCutoff(ctx, scope, next, 1, true, func() string { return after })
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Status != 409 || failure.Code != "resync_required" ||
+		len(followup.Items) != 0 || followup.Cursor != "" {
+		t.Fatalf("newly aged normal assignment escaped recovery: %#v %v", followup, err)
+	}
+	if proof, ok := s.assignmentProofs.find(key, next.assignment); !ok || proof.cutoff != boundary {
+		t.Fatalf("an expired page must not extend the freshness proof: %#v, found=%t", proof, ok)
+	}
+}
+
+func TestSplitAssignmentReplayPagesCoveredInboxOnce(t *testing.T) {
+	s, scope, cursor := streamFixture(t)
+	ctx := t.Context()
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "gap-first", false)
+	commitStreamEvent(t, s, scope, "covered-message")
+	commitAssignmentEvent(t, s, scope, "another-worker", "other-assignment", false)
+	commitAssignmentChange(t, s, scope, "job.unassigned", scope.WorkerID, "gap-last", false)
+	if err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		cursor, err = s.MessageEventCursor(ctx, tx, scope, cursor)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	commitStreamEvent(t, s, scope, "later-message")
+	commitAssignmentEvent(t, s, scope, scope.WorkerID, "later-assignment", false)
+	position, err := s.messageReplayPosition(scope, cursor, true)
+	if err != nil || position.assignment >= position.inbox {
+		t.Fatalf("expected a split replay cursor: %+v (%v)", position, err)
+	}
+	query, args := assignmentGapReplayQuery(ctx, scope, position, 3+1)
+	rows, err := s.DB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRecipientSeek := false
+	for rows.Next() {
+		var id, parent, unused int
+		var plan string
+		if err := rows.Scan(&id, &parent, &unused, &plan); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			rows.Close()
+			t.Fatalf("assignment gap plan sorts before the page bound: %q", plan)
+		}
+		foundRecipientSeek = foundRecipientSeek || (strings.HasPrefix(plan, "SEARCH events ") &&
+			strings.Contains(plan, "USING INDEX "+EventAssignmentIndexName+" (project_id=? AND <expr>=?"))
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Err(); err != nil || !foundRecipientSeek {
+		t.Fatalf("assignment gap did not seek its recipient index: %v", err)
+	}
+
+	// Both ranges contribute to this page; the remaining suffix
+	// assignment is the single lookahead row.
+	combined, err := s.MessageEvents(ctx, scope, cursor, 3, 0, true)
+	if err != nil || len(combined.Items) != 3 || !combined.HasMore {
+		t.Fatalf("combined gap and suffix page: %+v (%v)", combined, err)
+	}
+	for i, id := range []string{"gap-first", "gap-last", "later-message"} {
+		if combined.Items[i].ResourceID != id {
+			t.Fatalf("combined row %d: want %q, got %q", i, id, combined.Items[i].ResourceID)
+		}
+	}
+	last, err := s.MessageEvents(ctx, scope, combined.Cursor, 3, 0, true)
+	if err != nil || len(last.Items) != 1 || last.HasMore || last.Items[0].ResourceID != "later-assignment" {
+		t.Fatalf("continuation after combined page: %+v (%v)", last, err)
+	}
+
+	want := []string{"gap-first", "gap-last", "later-message", "later-assignment"}
+	for i, id := range want {
+		page, err := s.MessageEvents(ctx, scope, cursor, 1, 0, true)
+		if err != nil || len(page.Items) != 1 || page.Items[0].ResourceID != id || page.HasMore != (i+1 < len(want)) {
+			t.Fatalf("page %d: want %q, got %+v (%v)", i, id, page, err)
+		}
+		if page.Cursor == cursor {
+			t.Fatalf("page %d did not advance", i)
+		}
+		cursor = page.Cursor
+	}
+}
+
+func TestAssignmentExpiryProbeUsesAgeSeekAndExactFallback(t *testing.T) {
+	s, scope, _ := streamFixture(t)
+	ctx := t.Context()
+	for i := 0; i <= assignmentExpiryProbeLimit; i++ {
+		commitAssignmentEvent(t, s, scope, scope.WorkerID, fmt.Sprintf("ordinary-assignment-%d", i), false)
+	}
+	var finalCandidate int64
+	if err := s.DB().QueryRowContext(ctx, `SELECT sequence FROM events WHERE project_id=?
+		AND event_type IN (`+assignmentEventKinds+`) AND json_extract(payload_json,'$.recipient_worker_id')=?
+		ORDER BY julianday(created_at) DESC, sequence DESC LIMIT 1`, scope.ProjectID, scope.WorkerID).
+		Scan(&finalCandidate); err != nil {
+		t.Fatal(err)
+	}
+	// Select only the last candidate in age order, independent of wall-clock
+	// ordering while creating the fixture. Move the cutoff, not stored rows.
+	after := finalCandidate - 1
+	agedCutoff := time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano)
+	if err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, "EXPLAIN QUERY PLAN "+assignmentExpiryProbeSQL,
+			after, finalCandidate, scope.ProjectID, scope.WorkerID, agedCutoff, assignmentExpiryProbeLimit)
+		if err != nil {
+			return err
+		}
+		var found bool
+		for rows.Next() {
+			var id, parent, unused int
+			var plan string
+			if err := rows.Scan(&id, &parent, &unused, &plan); err != nil {
+				rows.Close()
+				return err
+			}
+			if strings.Contains(plan, "TEMP B-TREE") {
+				t.Errorf("expiry probe sorts before the cap: %s", plan)
+			}
+			found = found || strings.Contains(plan, "USING INDEX "+eventAssignmentExpiryIndexName+" (project_id=? AND <expr>=? AND <expr><?)")
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if !found {
+			t.Error("expiry probe did not seek by project, recipient and age")
+		}
+		var expired bool
+		var candidates int
+		if err := tx.QueryRowContext(ctx, assignmentExpiryProbeSQL,
+			after, finalCandidate, scope.ProjectID, scope.WorkerID, agedCutoff, assignmentExpiryProbeLimit).
+			Scan(&expired, &candidates); err != nil {
+			return err
+		}
+		if expired || candidates != assignmentExpiryProbeLimit {
+			t.Errorf("expected inconclusive age probe, got expired=%v candidates=%d", expired, candidates)
+		}
+		for _, check := range []struct {
+			cutoff string
+			want   bool
+		}{{messageReplayCutoff(), false}, {agedCutoff, true}} {
+			expired, err := messageReplayAssignmentExpired(ctx, tx, scope, after, finalCandidate, check.cutoff)
+			if err != nil {
+				return err
+			}
+			if expired != check.want {
+				t.Errorf("expired=%v, want %v at %s", expired, check.want, check.cutoff)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSplitInboxSuffixProofHandlesNewEventsAndAging(t *testing.T) {
+	s, scope, _ := streamFixture(t)
+	ctx := t.Context()
+	var after int64
+	if err := s.DB().QueryRowContext(ctx, "SELECT coalesce(max(sequence),0) FROM events WHERE project_id=?", scope.ProjectID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	observe := func(at time.Time) (bool, int64) {
+		t.Helper()
+		var head int64
+		var expired bool
+		if err := s.Read(ctx, scope, func(ctx context.Context, tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(sequence),0) FROM events WHERE project_id=?", scope.ProjectID).Scan(&head); err != nil {
+				return err
+			}
+			var err error
+			expired, err = s.readSplitInboxSuffixExpiry(ctx, tx, scope.ProjectID, after, head, at.Format(time.RFC3339Nano))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return expired, head
+	}
+	commitStreamEvent(t, s, scope, "first-unseen-inbox-event")
+	cutoff := now.Add(-time.Hour)
+	if expired, _ := observe(cutoff); expired {
+		t.Fatal("recent first event expired")
+	}
+	commitStreamEvent(t, s, scope, "second-unseen-inbox-event")
+	if expired, head := observe(cutoff); expired || s.inboxSuffixProofs.items[inboxSuffixExpiryKey{project: scope.ProjectID, after: after}].through != head {
+		t.Fatal("proof did not include the new visible suffix")
+	}
+	if expired, _ := observe(now.Add(time.Hour)); !expired {
+		t.Fatal("an earlier proof must not suppress natural age expiry")
 	}
 }

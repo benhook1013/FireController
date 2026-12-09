@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 )
 
 type activationFixture struct {
@@ -334,6 +335,36 @@ func TestActivationRefusalsDoNotMutateRestore(t *testing.T) {
 			before := activationRows(t, f.dir)
 			result, err := Activate(ctx, f.dir, in)
 			restoreCode(t, err, want)
+			if result != (ActivationSummary{}) || !reflect.DeepEqual(before, activationRows(t, f.dir)) {
+				t.Fatal("refused activation changed local records")
+			}
+		})
+	}
+}
+
+func TestActivationRefusesInvalidInboxWorkerCreationBoundary(t *testing.T) {
+	for _, cutoff := range []string{"not-a-number", "00", "-1", "9223372036854775807"} {
+		t.Run(cutoff, func(t *testing.T) {
+			f := activationTestFixture(t)
+			activationExec(t, f.dir, `UPDATE metadata SET value=? WHERE key=?`, cutoff, inbox.WorkerCreationCutoverKey)
+			before := activationRows(t, f.dir)
+			result, err := Activate(t.Context(), f.dir, f.request)
+			restoreCode(t, err, "backup_invalid")
+			if result != (ActivationSummary{}) || !reflect.DeepEqual(before, activationRows(t, f.dir)) {
+				t.Fatal("refused activation changed local records")
+			}
+		})
+	}
+}
+
+func TestActivationRefusesInvalidInboxNativeHandlingBoundary(t *testing.T) {
+	for _, cutoff := range []string{"not-a-number", "00", "-1", "9223372036854775807"} {
+		t.Run(cutoff, func(t *testing.T) {
+			f := activationTestFixture(t)
+			activationExec(t, f.dir, `UPDATE metadata SET value=? WHERE key=?`, cutoff, inbox.NativeWorkerHandlingCutoverKey)
+			before := activationRows(t, f.dir)
+			result, err := Activate(t.Context(), f.dir, f.request)
+			restoreCode(t, err, "backup_invalid")
 			if result != (ActivationSummary{}) || !reflect.DeepEqual(before, activationRows(t, f.dir)) {
 				t.Fatal("refused activation changed local records")
 			}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
 )
 
 type ActivationRequest struct{ ExpectedInstanceID, FencedPredecessorID, AdminTokenFile string }
@@ -231,7 +232,8 @@ func Activate(ctx context.Context, dataDir string, in ActivationRequest) (Activa
 		db.Close()
 		return zero, unavailable()
 	}
-	if _, err = validateSchema(ctx, tx, true); err == nil {
+	versions, err := validateSchema(ctx, tx, true)
+	if err == nil {
 		err = activationIntegrity(ctx, tx)
 	}
 	var status RecoveryStatus
@@ -240,6 +242,17 @@ func Activate(ctx context.Context, dataDir string, in ActivationRequest) (Activa
 	}
 	if err == nil {
 		err = checkActivationRequest(ctx, tx, status, in, hash)
+	}
+	// A current Inbox can be schema-valid while its retained notice/event
+	// evidence disagrees. Check the same read-only preflight snapshot before
+	// opening the activation store; ordinary and already-active paths are unchanged.
+	if err == nil && status.State == "inactive" && versions["inbox"] == inbox.WorkerCreationSchemaVersion {
+		if snapshotErr := inbox.ValidateSnapshot(ctx, tx, versions["inbox"]); snapshotErr != nil {
+			err = invalid()
+			if checkContext(ctx) != nil || errors.Is(snapshotErr, inbox.ErrSnapshotReadUnavailable) {
+				err = unavailable()
+			}
+		}
 	}
 	tx.Rollback()
 	db.Close()

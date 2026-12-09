@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +21,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/jobs"
+	"github.com/benhook1013/FireController/internal/presentation"
+	"github.com/benhook1013/FireController/internal/publicsite"
 	"github.com/benhook1013/FireController/internal/server"
 )
 
@@ -328,7 +335,9 @@ func TestProjectAndWorkerListsShareExactPaginationContract(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := slices.Clone(tc.ids)
-			slices.Sort(want)
+			if tc.name == "projects" {
+				slices.Sort(want)
+			}
 			cursor := ""
 			for page := range 2 {
 				path := tc.path + "?limit=1"
@@ -375,6 +384,56 @@ func TestProjectAndWorkerListsShareExactPaginationContract(t *testing.T) {
 	}
 	if f.calls.Load() != calls || count(t, f.store, "events") != events || count(t, f.store, "receipts") != receipts {
 		t.Fatal("list/pagination/query failures invoked provider or changed durable state")
+	}
+}
+
+func TestWorkerFirstPageBindsOrdinaryPresentationRevision(t *testing.T) {
+	f := setup(t)
+	project := f.project(t, "owner/one")
+	id := f.worker(t, project, "Alpha")
+	f.worker(t, project, "Beta")
+	path := "/api/v1/projects/" + project + "/workers?limit=1"
+	first := require(t, request(f.handler, "GET", path+"&presentation_revision=0", f.admin, "", "", ""), 200)
+	if first["items"].([]any)[0].(map[string]any)["id"] != id || first["cursor"] == nil {
+		t.Fatal(first)
+	}
+	require(t, request(f.handler, "GET", path+"&cursor="+first["cursor"].(string), f.admin, "", "", ""), 200)
+	refused := require(t, request(f.handler, "GET", path+"&presentation_revision=1", f.admin, "", "", ""), 409)
+	if refused["error"].(map[string]any)["code"] != "project_presentation_revision_conflict" {
+		t.Fatal(refused)
+	}
+}
+
+func TestWorkerListRetainsStableLegacyPagesWhenAppearanceIsUnavailable(t *testing.T) {
+	f := setup(t)
+	project := f.project(t, "owner/one")
+	ids := []string{f.worker(t, project, "one"), f.worker(t, project, "two")}
+	slices.Sort(ids)
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE workers SET name=CASE WHEN id=? THEN 'Zulu' ELSE 'Alpha' END WHERE project_id=?`, ids[0], project); err != nil {
+		t.Fatal(err)
+	}
+	if err := presentation.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/v1/projects/" + project + "/workers?limit=1"
+	display := require(t, request(f.handler, "GET", path, f.admin, "", "", ""), 200)
+	if item := display["items"].([]any)[0].(map[string]any); item["id"] != ids[1] {
+		t.Fatalf("fixture did not put display order opposite to legacy order: %v", display)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `INSERT INTO project_presentations(project_id,revision,state_json) VALUES(?,1,?)`, project, strings.Repeat(" ", 256<<10)); err != nil {
+		t.Fatal(err)
+	}
+	require(t, request(f.handler, "GET", path+"&cursor="+display["cursor"].(string), f.admin, "", "", ""), 503)
+	page := require(t, request(f.handler, "GET", path, f.admin, "", "", ""), 200)
+	if item := page["items"].([]any)[0].(map[string]any); item["id"] != ids[0] {
+		t.Fatalf("fallback did not start in legacy order: %v", page)
+	}
+	if _, err := f.store.DB().ExecContext(t.Context(), `DELETE FROM project_presentations WHERE project_id=?`, project); err != nil {
+		t.Fatal(err)
+	}
+	page = require(t, request(f.handler, "GET", path+"&cursor="+page["cursor"].(string), f.admin, "", "", ""), 200)
+	if item := page["items"].([]any)[0].(map[string]any); item["id"] != ids[1] || page["has_more"] != false {
+		t.Fatalf("display recovery changed the established fallback walk: %v", page)
 	}
 }
 
@@ -889,4 +948,737 @@ func TestProjectLocalConnectorRevocationPreservesAnotherProject(t *testing.T) {
 	require(t, projectRequest("GET", a, workerA, "", ""), 401)
 	require(t, projectRequest("GET", b, workerB, "", ""), 200)
 	require(t, projectRequest("POST", b, workerB, "retained-project-write", `{"name":"Still authorized"}`), 200)
+}
+
+func TestControllerOriginProjectionAcrossMessageEventTransports(t *testing.T) {
+	f, project, _, recipient, managerWorker := messageSetup(t)
+	cursor := snapshotRequest(t, f, project, recipient)
+	mux := http.NewServeMux()
+	mux.Handle("/", f.handler)
+	server.RegisterMessageStream(mux, f.store, t.Context())
+	s := httptest.NewServer(mux)
+	t.Cleanup(s.Close)
+	base := s.URL + "/api/v1/projects/" + project + "/message-events"
+
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	request := func(stream, controller bool) *http.Response {
+		t.Helper()
+		path := base
+		if stream {
+			path += "/stream"
+		}
+		r, err := http.NewRequestWithContext(ctx, http.MethodGet, path+"?cursor="+url.QueryEscape(cursor), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Authorization", "Bearer "+eventClientToken)
+		r.Header.Set("X-FC-Worker", recipient)
+		if controller {
+			r.Header.Set(core.InboxOriginHeader, "controller-v1")
+		}
+		response, err := s.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { response.Body.Close() })
+		if response.StatusCode != http.StatusOK || response.Header.Get("Vary") != core.InboxOriginHeader {
+			t.Fatalf("message event response: %d, vary %q", response.StatusCode, response.Header.Get("Vary"))
+		}
+		return response
+	}
+
+	active := request(true, true)
+	defer active.Body.Close()
+	reader := bufio.NewReader(active.Body)
+	if ready := readPage(t, reader); len(ready.Items) != 0 {
+		t.Fatalf("new stream delivered history: %+v", ready)
+	}
+
+	const privateBody = "synthetic private controller notice"
+	var notice string
+	err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		notice, err = inbox.PublishControllerMessage(ctx, tx, core.Scope{ProjectID: project, PrincipalID: "service-test"}, "test-stream-controller-notice", recipient, privateBody)
+		return err
+	})
+	if err != nil || notice == "" {
+		t.Fatal("publish test notice", err)
+	}
+	assertControllerPage := func(page core.EventPage) {
+		t.Helper()
+		if len(page.Items) != 1 || page.Items[0].ResourceID != notice || page.Items[0].Type != "message.sent" {
+			t.Fatalf("controller-origin notice missing: %+v", page)
+		}
+		var payload map[string]any
+		err := json.Unmarshal(page.Items[0].Payload, &payload)
+		if err != nil || payload["origin_kind"] != "controller" || strings.Contains(string(page.Items[0].Payload), privateBody) {
+			t.Fatalf("unexpected origin projection: %s (%v)", page.Items[0].Payload, err)
+		}
+	}
+	sent := readPage(t, reader)
+	assertControllerPage(sent)
+
+	defaultStream := request(true, false)
+	if page := readPage(t, bufio.NewReader(defaultStream.Body)); len(page.Items) != 0 {
+		t.Fatalf("default stream included controller notice: %+v", page)
+	}
+	defaultStream.Body.Close()
+
+	for _, controller := range []bool{false, true} {
+		response := request(false, controller)
+		var page core.EventPage
+		err := json.NewDecoder(response.Body).Decode(&page)
+		response.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if controller {
+			assertControllerPage(page)
+		} else if len(page.Items) != 0 {
+			t.Fatalf("default replay included controller notice: %+v", page)
+		}
+	}
+	// Manager acknowledgement naturally persists actor attribution, unlike the
+	// send event's inbox body. Both deliveries must still project it away.
+	cursor = sent.Cursor
+	const manager = "controller-event-manager"
+	projectManagerGrant(t, f, project, manager)
+	ackPath := "/api/v1/projects/" + project + "/messages/" + notice + "/ack"
+	retirementJSON(t, f, http.MethodPost, ackPath, manager, managerWorker, map[string]string{"worker_id": recipient}, http.StatusOK)
+	var storedActor string
+	if err := f.store.DB().QueryRowContext(ctx, `SELECT json_extract(payload_json,'$.actor_worker_id') FROM events WHERE project_id=? AND resource_id=? AND event_type='message.acknowledged'`, project, notice).Scan(&storedActor); err != nil || storedActor != managerWorker {
+		t.Fatalf("ordinary acknowledgement did not retain acting worker: got %q, err %v", storedActor, err)
+	}
+	assertAcknowledged := func(page core.EventPage) {
+		t.Helper()
+		if len(page.Items) != 1 || page.Items[0].Type != "message.acknowledged" || page.Items[0].ResourceID != notice {
+			t.Fatalf("expected Controller acknowledgement: %+v", page)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(page.Items[0].Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasActor := payload["actor_worker_id"]; hasActor || payload["origin_kind"] != "controller" {
+			t.Fatalf("acknowledgement projection did not redact actor attribution: %s", page.Items[0].Payload)
+		}
+	}
+	assertAcknowledged(readPage(t, reader))
+	replayed := request(false, true)
+	defer replayed.Body.Close()
+	var page core.EventPage
+	if err := json.NewDecoder(replayed.Body).Decode(&page); err != nil {
+		t.Fatal(err)
+	}
+	assertAcknowledged(page)
+
+	defaultReplay := request(false, false)
+	defer defaultReplay.Body.Close()
+	var defaultPage core.EventPage
+	if err := json.NewDecoder(defaultReplay.Body).Decode(&defaultPage); err != nil {
+		t.Fatal(err)
+	}
+	if len(defaultPage.Items) != 0 {
+		t.Fatalf("default replay included Controller acknowledgement: %+v", defaultPage)
+	}
+}
+
+func TestAssignmentSelectionAcrossMessageEventTransports(t *testing.T) {
+	f, project, sender, recipient, dispatcher := messageSetup(t)
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	cursor := snapshotRequest(t, f, project, recipient)
+	mux := http.NewServeMux()
+	mux.Handle("/", f.handler)
+	server.RegisterMessageStream(mux, f.store, t.Context())
+	server.RegisterProjectStream(mux, f.store, t.Context())
+	jobs.Register(mux, f.store)
+	s := httptest.NewServer(mux)
+	t.Cleanup(s.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+
+	requestWithOrigin := func(path, selection string, controller bool, wantStatus int) *http.Response {
+		t.Helper()
+		r, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL+"/api/v1/projects/"+project+"/"+path+"?cursor="+url.QueryEscape(cursor)+selection, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Authorization", "Bearer "+eventClientToken)
+		r.Header.Set("X-FC-Worker", recipient)
+		if controller {
+			r.Header.Set(core.InboxOriginHeader, "controller-v1")
+		}
+		resp, err := s.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("%s%s: status %d, want %d", path, selection, resp.StatusCode, wantStatus)
+		}
+		return resp
+	}
+
+	request := func(path, selection string, wantStatus int) *http.Response {
+		t.Helper()
+		return requestWithOrigin(path, selection, true, wantStatus)
+	}
+
+	const streamPath = "message-events/stream"
+	var activeStreams []*http.Response
+	var activeReaders []*bufio.Reader
+	for _, controller := range []bool{false, true} {
+		active := requestWithOrigin(streamPath, "&include_assignments=true", controller, http.StatusOK)
+		reader := bufio.NewReader(active.Body)
+		// The ready page is emitted only after the stream subscribes. Neither
+		// stream can satisfy this check by replaying a precommitted assignment.
+		if page := readPage(t, reader); len(page.Items) != 0 {
+			t.Fatalf("unexpected readiness page (controller origin %t): %+v", controller, page)
+		}
+		activeStreams = append(activeStreams, active)
+		activeReaders = append(activeReaders, reader)
+	}
+
+	create := func(worker, key string) string {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"title": "Fixture assignment", "worker_id": worker})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/projects/"+project+"/jobs", strings.NewReader(string(body)))
+		r.Header.Set("Authorization", "Bearer "+eventClientToken)
+		r.Header.Set("X-FC-Worker", dispatcher)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", key)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		value := require(t, w, http.StatusCreated)
+		id, ok := value["id"].(string)
+		if !ok || id == "" {
+			t.Fatal("assignment receipt lacks a job ID")
+		}
+		return id
+	}
+	create(sender, "assignment-for-other-worker")
+	jobID := create(recipient, "assignment-for-selected-worker")
+
+	assertAssignment := func(page core.EventPage) {
+		t.Helper()
+		if len(page.Items) != 1 || page.Items[0].Type != "job.assigned" || page.Items[0].ResourceID != jobID {
+			t.Fatalf("expected only selected worker's assignment: %+v", page)
+		}
+	}
+	for i, reader := range activeReaders {
+		assertAssignment(readPage(t, reader))
+		activeStreams[i].Body.Close()
+	}
+	t.Run("supported selections with and without Controller origin", func(t *testing.T) {
+		for _, controller := range []bool{false, true} {
+			for _, selection := range []string{"", "&include_assignments=false", "&include_assignments=true"} {
+				resp := requestWithOrigin("message-events", selection, controller, http.StatusOK)
+				var page core.EventPage
+				if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				if selection == "&include_assignments=true" {
+					assertAssignment(page)
+				} else if len(page.Items) != 0 {
+					t.Fatalf("assignment escaped message-only selection %q (controller origin %t): %+v", selection, controller, page)
+				}
+			}
+		}
+		type messageOnlyStream struct {
+			response   *http.Response
+			reader     *bufio.Reader
+			selection  string
+			controller bool
+		}
+		var excluded []messageOnlyStream
+		for _, controller := range []bool{false, true} {
+			for _, selection := range []string{"", "&include_assignments=false"} {
+				stream := requestWithOrigin(streamPath, selection, controller, http.StatusOK)
+				streamReader := bufio.NewReader(stream.Body)
+				if page := readPage(t, streamReader); len(page.Items) != 0 {
+					t.Fatalf("message-only stream %q (controller origin %t) replayed an assignment: %+v", selection, controller, page)
+				}
+				excluded = append(excluded, messageOnlyStream{stream, streamReader, selection, controller})
+			}
+		}
+		create(recipient, "assignment-after-message-only-readiness")
+		message := sendMessage(t, f, project, sender, recipient, "Included after assignments", "message-only-stream-fixture")
+		for _, stream := range excluded {
+			if page := readPage(t, stream.reader); len(page.Items) != 1 || page.Items[0].Type != "message.sent" || page.Items[0].ResourceID != message.ID {
+				t.Fatalf("message-only stream %q (controller origin %t) did not continue past excluded assignments: %+v", stream.selection, stream.controller, page)
+			}
+			stream.response.Body.Close()
+		}
+	})
+	t.Run("selection validation", func(t *testing.T) {
+		for _, selection := range []string{"&include_assignments=", "&include_assignments=TRUE", "&include_assignments=1", "&include_assignments=true&include_assignments=false"} {
+			for _, path := range []string{"message-events", streamPath} {
+				request(path, selection, http.StatusBadRequest).Body.Close()
+			}
+		}
+		cursor = projectStreamCursor(t, f, project, recipient, eventClientToken)
+		projectFeed := request("project-events/stream", "", http.StatusOK)
+		readProjectStreamPage(t, bufio.NewReader(projectFeed.Body))
+		projectFeed.Body.Close()
+		request("project-events/stream", "&include_assignments=true", http.StatusBadRequest).Body.Close()
+	})
+}
+
+func TestAssignmentReplayRecoversAcrossInboxImport(t *testing.T) {
+	f, project, sender, recipient, _ := messageSetup(t)
+	original := snapshotRequest(t, f, project, recipient)
+	root := "/api/v1/projects/" + project
+	snapshotRoute := root + "/inbox/" + recipient + "/snapshot"
+	eventsRoute := root + "/message-events"
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	scope := core.Scope{ProjectID: project, PrincipalID: "service-test"}
+	append := func(kind, id, worker string, revision int64) {
+		t.Helper()
+		if err := f.store.BackgroundWrite(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			if kind == "inbox.resync" {
+				return core.AppendInboxResync(ctx, tx, scope, worker, revision)
+			}
+			return core.AppendEvent(ctx, tx, scope, kind, id, revision, map[string]string{
+				"recipient_worker_id": worker,
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finite := func(cursor, options string, status int) core.EventPage {
+		t.Helper()
+		w := request(f.handler, http.MethodGet, eventsRoute+"?cursor="+url.QueryEscape(cursor)+options, eventClientToken, "", recipient, "")
+		require(t, w, status)
+		var page core.EventPage
+		if status == http.StatusOK {
+			if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return page
+	}
+	check := func(page core.EventPage, id, kind string, more bool) {
+		t.Helper()
+		if len(page.Items) != 1 || page.Items[0].ResourceID != id || page.Items[0].Type != kind ||
+			page.HasMore != more || page.Cursor == "" {
+			t.Fatalf("unexpected %s page: %+v", id, page)
+		}
+	}
+	var preSnapshotMessage string
+	recovery := func(cursor string) string {
+		t.Helper()
+		w := request(f.handler, http.MethodGet, snapshotRoute+"?assignment_after="+url.QueryEscape(cursor), eventClientToken, "", recipient, "")
+		value := require(t, w, http.StatusOK)
+		if preSnapshotMessage != "" {
+			var snapshot struct {
+				Inbox struct{ Items []struct{ ID string } }
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &snapshot); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, item := range snapshot.Inbox.Items {
+				found = found || item.ID == preSnapshotMessage
+			}
+			if !found {
+				t.Fatal("assignment recovery dropped the pre-snapshot inbox message")
+			}
+		}
+		if got, _ := value["event_cursor"].(string); got != "" {
+			return got
+		}
+		t.Fatal("recovery snapshot omitted its event cursor")
+		return ""
+	}
+
+	append("job.assigned", "prefix", recipient, 1)
+	append("inbox.resync", "", recipient, 1)
+	append("job.unassigned", "first-gap", recipient, 2)
+	append("job.assigned", "second-gap", recipient, 3)
+	append("job.assigned", "different-worker", sender, 1)
+	olderMessage := sendMessage(t, f, project, sender, recipient, "Included by the next snapshot page", "recovery-older-message").ID
+	preSnapshotMessage = sendMessage(t, f, project, sender, recipient, "Included by snapshot, not replay", "recovery-old-message").ID
+	const assignment = "&include_assignments=true"
+	prefix := finite(original, assignment, http.StatusOK)
+	check(prefix, "prefix", "job.assigned", true)
+	barrier := request(f.handler, http.MethodGet, eventsRoute+"?cursor="+url.QueryEscape(prefix.Cursor)+assignment, eventClientToken, "", recipient, "")
+	barrierValue := require(t, barrier, http.StatusConflict)
+	if failure, ok := barrierValue["error"].(map[string]any); !ok || failure["code"] != "resync_required" {
+		t.Fatalf("import barrier lost recovery signal: %+v", barrierValue)
+	}
+	split := recovery(prefix.Cursor)
+	// Recovery retains inbox pagination. A previous inbox item omitted
+	// by limit=1 is still reachable on the next snapshot page, not replay.
+	type inboxPage struct {
+		Inbox struct {
+			Items   []struct{ ID string }
+			Cursor  string
+			HasMore bool `json:"has_more"`
+		}
+		EventCursor string `json:"event_cursor"`
+	}
+	readRecoveryPage := func(query, wantID string) inboxPage {
+		t.Helper()
+		w := request(f.handler, http.MethodGet, snapshotRoute+"?newest=true&limit=1&"+query, eventClientToken, "", recipient, "")
+		require(t, w, http.StatusOK)
+		var page inboxPage
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || len(page.Inbox.Items) != 1 || page.Inbox.Items[0].ID != wantID {
+			t.Fatalf("unexpected recovery inbox page: %+v (%v)", page, err)
+		}
+		return page
+	}
+	firstPage := readRecoveryPage("assignment_after="+url.QueryEscape(prefix.Cursor), preSnapshotMessage)
+	if !firstPage.Inbox.HasMore || firstPage.Inbox.Cursor == "" || firstPage.EventCursor != split {
+		t.Fatalf("recovery lost the split replay position or inbox continuation: %+v", firstPage)
+	}
+	readRecoveryPage("cursor="+url.QueryEscape(firstPage.Inbox.Cursor), olderMessage)
+	legacy := snapshotRequest(t, f, project, recipient)
+	if legacy == split {
+		t.Fatal("opt-in recovery lost the old assignment position")
+	}
+	if page := finite(legacy, assignment, http.StatusOK); len(page.Items) != 0 || page.Cursor != legacy {
+		t.Fatalf("legacy snapshot unexpectedly replayed old attention: %+v", page)
+	}
+	finite(split, "", http.StatusBadRequest)
+	finite(split, "&include_assignments=false", http.StatusBadRequest)
+	require(t, request(f.handler, http.MethodGet, snapshotRoute+"?assignment_after=", eventClientToken, "", recipient, ""), http.StatusBadRequest)
+	require(t, request(f.handler, http.MethodGet, snapshotRoute+"?assignment_after=bad", eventClientToken, "", recipient, ""), http.StatusBadRequest)
+	require(t, request(f.handler, http.MethodGet, root+"/inbox/"+sender+"/snapshot?assignment_after="+url.QueryEscape(split), eventClientToken, "", sender, ""), http.StatusBadRequest)
+
+	append("job.assigned", "after-snapshot", recipient, 4)
+	message := sendMessage(t, f, project, sender, recipient, "Recorded after the recovery snapshot", "recovery-new-message")
+	expired := time.Now().UTC().Add(-8 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if _, err := f.store.DB().ExecContext(ctx, "UPDATE events SET created_at=? WHERE project_id=? AND event_type='message.sent' AND resource_id=?", expired, project, preSnapshotMessage); err != nil {
+		t.Fatal(err)
+	}
+	first := finite(split, assignment+"&limit=1", http.StatusOK)
+	check(first, "first-gap", "job.unassigned", true)
+	second := finite(first.Cursor, assignment+"&limit=1", http.StatusOK)
+	check(second, "second-gap", "job.assigned", true)
+	third := finite(second.Cursor, assignment+"&limit=1&wait_ms=100", http.StatusOK)
+	check(third, "after-snapshot", "job.assigned", true)
+	last := finite(third.Cursor, assignment+"&limit=1", http.StatusOK)
+	check(last, message.ID, "message.sent", false)
+	if page := finite(last.Cursor, "", http.StatusOK); len(page.Items) != 0 || page.Cursor != last.Cursor {
+		t.Fatalf("converged cursor did not return to ordinary mode: %+v", page)
+	}
+
+	h := streamServer(t, f, t.Context())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.URL+eventsRoute+"/stream?cursor="+url.QueryEscape(first.Cursor)+assignment+"&limit=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+eventClientToken)
+	req.Header.Set("X-FC-Worker", recipient)
+	resp, err := h.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		t.Fatalf("split cursor stream status %d", resp.StatusCode)
+	}
+	reader := bufio.NewReader(resp.Body)
+	check(readPage(t, reader), "second-gap", "job.assigned", true)
+	check(readPage(t, reader), "after-snapshot", "job.assigned", true)
+	check(readPage(t, reader), message.ID, "message.sent", false)
+	resp.Body.Close()
+
+	append("inbox.resync", "", recipient, 2)
+	append("job.unassigned", "second-import-gap", recipient, 5)
+	// Replay the old split before requesting a recovery snapshot. It must
+	// deliver only entries before the second import marker, then signal it.
+	beforeImport := finite(first.Cursor, assignment+"&limit=1", http.StatusOK)
+	check(beforeImport, "second-gap", "job.assigned", true)
+	beforeImport = finite(beforeImport.Cursor, assignment+"&limit=1", http.StatusOK)
+	check(beforeImport, "after-snapshot", "job.assigned", true)
+	beforeImport = finite(beforeImport.Cursor, assignment+"&limit=1", http.StatusOK)
+	check(beforeImport, message.ID, "message.sent", true)
+	secondBarrier := request(f.handler, http.MethodGet, eventsRoute+"?cursor="+url.QueryEscape(beforeImport.Cursor)+assignment, eventClientToken, "", recipient, "")
+	if failure, ok := require(t, secondBarrier, http.StatusConflict)["error"].(map[string]any); !ok || failure["code"] != "resync_required" {
+		t.Fatalf("second import did not request recovery: %+v", failure)
+	}
+	again := recovery(first.Cursor)
+	again1 := finite(again, assignment+"&limit=1", http.StatusOK)
+	check(again1, "second-gap", "job.assigned", true)
+	again2 := finite(again1.Cursor, assignment+"&limit=1", http.StatusOK)
+	check(again2, "after-snapshot", "job.assigned", true)
+	check(finite(again2.Cursor, assignment+"&limit=1", http.StatusOK), "second-import-gap", "job.unassigned", false)
+	if _, err := f.store.DB().ExecContext(ctx, "UPDATE events SET created_at=? WHERE project_id=? AND resource_id='first-gap'", expired, project); err != nil {
+		t.Fatal(err)
+	}
+	// Replay cached a floor before the fixture aged this event directly. Reopen the
+	// same store so the expiry assertion reads the retained timestamps afresh.
+	if err := f.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = setupInDir(t, f.dir)
+	registerMessages(t, f)
+	expiredReplay := request(f.handler, http.MethodGet, eventsRoute+"?cursor="+url.QueryEscape(split)+assignment, eventClientToken, "", recipient, "")
+	value := require(t, expiredReplay, http.StatusConflict)
+	if failure, ok := value["error"].(map[string]any); !ok || failure["code"] != "resync_required" {
+		t.Fatalf("split cursor expiry lost recovery signal: %+v", value)
+	}
+	expiredSnapshot := request(f.handler, http.MethodGet, snapshotRoute+"?assignment_after="+url.QueryEscape(split), eventClientToken, "", recipient, "")
+	recoveryFailure := require(t, expiredSnapshot, http.StatusConflict)
+	if failure, ok := recoveryFailure["error"].(map[string]any); !ok || failure["code"] != "resync_required" {
+		t.Fatalf("expired snapshot recovery lost resync signal: %+v", recoveryFailure)
+	}
+	if _, hasCursor := recoveryFailure["event_cursor"]; hasCursor {
+		t.Fatalf("expired snapshot recovery returned a cursor: %+v", recoveryFailure)
+	}
+	fresh := snapshotRequest(t, f, project, recipient)
+	if page := finite(fresh, assignment, http.StatusOK); len(page.Items) != 0 || page.Cursor != fresh {
+		t.Fatalf("fresh recovery reused the expired assignment position: %+v", page)
+	}
+	if err := jobs.EnsureSchema(ctx, f.store); err != nil {
+		t.Fatal(err)
+	}
+	jobRoutes := http.NewServeMux()
+	jobs.Register(jobRoutes, f.store)
+	listURL := root + "/jobs?worker_id=" + url.QueryEscape(recipient)
+	require(t, request(jobRoutes, http.MethodGet, listURL, eventClientToken, "", recipient, ""), http.StatusOK)
+	created := require(t, request(jobRoutes, http.MethodPost, root+"/jobs", f.admin, "fresh-recovery-job", "", `{"title":"Assignment after reconciliation","worker_id":"`+recipient+`"}`), http.StatusCreated)
+	id, ok := created["id"].(string)
+	if !ok || id == "" {
+		t.Fatalf("missing new job ID: %+v", created)
+	}
+	check(finite(fresh, assignment, http.StatusOK), id, "job.assigned", false)
+}
+
+func TestAssignmentRecoveryKeepsFirstSnapshotCursorAndReconcilesNativeJobs(t *testing.T) {
+	f, project, sender, recipient, _ := messageSetup(t)
+	root := "/api/v1/projects/" + project
+	snapshotRoute := root + "/inbox/" + recipient + "/snapshot"
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	jobRoutes := http.NewServeMux()
+	jobs.Register(jobRoutes, f.store)
+	createJob := func(key, owner string) string {
+		t.Helper()
+		body, err := json.Marshal(map[string]string{"title": key, "worker_id": owner})
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := require(t, request(jobRoutes, http.MethodPost, root+"/jobs", f.admin, key, "", string(body)), http.StatusCreated)
+		id, _ := value["id"].(string)
+		if id == "" {
+			t.Fatalf("job creation did not return an ID: %+v", value)
+		}
+		return id
+	}
+	type inboxPage struct {
+		Inbox struct {
+			Items   []struct{ ID string }
+			Cursor  string
+			HasMore bool `json:"has_more"`
+		}
+		EventCursor string `json:"event_cursor"`
+	}
+	readPage := func(query string) inboxPage {
+		t.Helper()
+		w := request(f.handler, http.MethodGet, snapshotRoute+"?newest=true&limit=1&"+query, eventClientToken, "", recipient, "")
+		require(t, w, http.StatusOK)
+		var page inboxPage
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || page.EventCursor == "" {
+			t.Fatalf("snapshot page omitted its replay position: %+v (%v)", page, err)
+		}
+		return page
+	}
+	replay := func(cursor string) []core.Event {
+		t.Helper()
+		path := root + "/message-events?include_assignments=true&cursor=" + url.QueryEscape(cursor)
+		w := request(f.handler, http.MethodGet, path, eventClientToken, "", recipient, "")
+		require(t, w, http.StatusOK)
+		var page core.EventPage
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || page.HasMore {
+			t.Fatalf("expected a complete replay page: %+v (%v)", page, err)
+		}
+		return page.Items
+	}
+
+	prior := snapshotRequest(t, f, project, recipient)
+	older := core.NewID("msg")
+	imported := inbox.PreparedMessage{
+		SourceKey: "first-page-older", SenderWorkerID: sender, RecipientWorkerID: recipient,
+		Body: "Older imported message", CreatedAt: "2024-02-02T15:05:06Z",
+	}
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		if err := inbox.InsertPreparedMessage(ctx, tx, project, older, core.NewID("conv"), "", imported); err != nil {
+			return err
+		}
+		return core.AppendInboxResync(ctx, tx, core.Scope{ProjectID: project, PrincipalID: "service-test"}, recipient, 1)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eventRoute := root + "/message-events?cursor=" + url.QueryEscape(prior)
+	blocked := request(f.handler, http.MethodGet, eventRoute+"&include_assignments=true", eventClientToken, "", recipient, "")
+	require(t, blocked, http.StatusConflict)
+	if !strings.Contains(blocked.Body.String(), "assignment_after") || !strings.Contains(blocked.Body.String(), "include_assignments=true") {
+		t.Fatal("import barrier did not explain assignment-preserving recovery")
+	}
+	messageOnly := request(f.handler, http.MethodGet, eventRoute, eventClientToken, "", recipient, "")
+	require(t, messageOnly, http.StatusConflict)
+	if strings.Contains(messageOnly.Body.String(), "assignment_after") {
+		t.Fatal("message-only import barrier changed recovery guidance")
+	}
+	existingJob := createJob("assignment-before-recovery", recipient)
+	newer := sendMessage(t, f, project, sender, recipient, "Newest at snapshot", "first-page-newer")
+	first := readPage("assignment_after=" + url.QueryEscape(prior))
+	if len(first.Inbox.Items) != 1 || first.Inbox.Items[0].ID != newer.ID || !first.Inbox.HasMore || first.Inbox.Cursor == "" {
+		t.Fatalf("first snapshot did not capture the newest message: %+v", first)
+	}
+
+	between := sendMessage(t, f, project, sender, recipient, "Arrived between pages", "between-pages")
+	continuation := readPage("cursor=" + url.QueryEscape(first.Inbox.Cursor))
+	if len(continuation.Inbox.Items) != 1 || continuation.Inbox.Items[0].ID != older || continuation.EventCursor == first.EventCursor {
+		t.Fatalf("continuation must page older items with a separate replay position: %+v", continuation)
+	}
+	if got := replay(first.EventCursor); len(got) != 2 || got[0].Type != "job.assigned" || got[0].ResourceID != existingJob ||
+		got[1].Type != "message.sent" || got[1].ResourceID != between.ID {
+		t.Fatalf("first snapshot cursor did not preserve the pending assignment and inter-page message: %+v", got)
+	}
+	if got := replay(continuation.EventCursor); len(got) != 0 {
+		t.Fatalf("continuation cursor replayed events already covered by its own snapshot: %+v", got)
+	}
+
+	// An unrelated job in the same project must not appear in reconciliation.
+	createJob("other-worker-before-reconciliation", sender)
+	// A fresh snapshot has no prior assignment position. Reconcile existing
+	// ownership from the native jobs read, then replay only later changes.
+	fresh := snapshotRequest(t, f, project, recipient)
+	listURL := root + "/jobs?worker_id=" + url.QueryEscape(recipient)
+	w := request(jobRoutes, http.MethodGet, listURL, eventClientToken, "", recipient, "")
+	require(t, w, http.StatusOK)
+	var listed struct{ Items []struct{ ID string } }
+	if err := json.Unmarshal(w.Body.Bytes(), &listed); err != nil || len(listed.Items) != 1 || listed.Items[0].ID != existingJob {
+		t.Fatalf("reconciliation did not return native job %s: %+v (%v)", existingJob, listed, err)
+	}
+	laterJob := createJob("assignment-after-reconciliation", recipient)
+	if got := replay(fresh); laterJob == existingJob || len(got) != 1 || got[0].Type != "job.assigned" || got[0].ResourceID != laterJob {
+		t.Fatalf("fresh replay did not deliver only the later native assignment: %+v", got)
+	}
+}
+
+func TestRecordedPublicationManagementRoutesAreNotAdvertised(t *testing.T) {
+	f := setup(t)
+	routes := apiroutes.New()
+	publicsite.New(f.store, nil).Register(routes, t.Context())
+
+	const base = "/api/v1/projects/{project_id}/publication"
+	advertised := routes.Index().Routes
+	for _, management := range []apiroutes.Route{
+		{Method: http.MethodGet, Path: base},
+		{Method: http.MethodPost, Path: base + "/preview"},
+		{Method: http.MethodPut, Path: base},
+		{Method: http.MethodPost, Path: base + "/unpublish"},
+	} {
+		if slices.Contains(advertised, management) {
+			t.Errorf("publication management route was advertised: %v", management)
+		}
+	}
+}
+
+func TestRecordedPublicationRoutesRetainAnonymousReadAndStream(t *testing.T) {
+	f := setup(t)
+	project := f.project(t, "owner/one")
+	worker := f.worker(t, project, "publisher")
+	if err := publicsite.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	routes := apiroutes.New()
+	publicsite.New(f.store, nil).Register(routes, t.Context())
+	if want := (apiroutes.Route{Method: http.MethodGet, Path: "/api/v1/public/projects/{slug}/events"}); !slices.Contains(routes.Index().Routes, want) {
+		t.Fatalf("missing advertised public event stream %v", want)
+	}
+	base := "/api/v1/projects/" + project + "/publication"
+	content := `"expected_revision":0,"enabled":true,"manifest":{"slug":"test-public","presentation":{"name":"Public test"},"description":"Approved"}`
+	preview := require(t, request(routes, "POST", base+"/preview", f.admin, "", worker, "{"+content+"}"), http.StatusOK)
+	require(t, request(routes, "PUT", base, f.admin, "publish-anonymous-fixture", worker, "{"+content+`,"preview_sha256":"`+preview["preview_sha256"].(string)+`"}`), http.StatusOK)
+
+	publicPath := "/api/v1/public/projects/test-public"
+	snapshot := require(t, request(routes, "GET", publicPath, "", "", "", ""), http.StatusOK)
+	httpServer := httptest.NewServer(routes)
+	defer httpServer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpServer.URL+publicPath+"/events?cursor="+url.QueryEscape(snapshot["cursor"].(string)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := httpServer.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("anonymous recorded stream returned status %d and type %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	if line, err := bufio.NewReader(resp.Body).ReadString('\n'); err != nil || line != ": ready\n" {
+		t.Fatalf("expected native SSE readiness, got %q: %v", line, err)
+	}
+}
+
+func TestRecordedMessageStreamUsesSelectedControllerSnapshotAndSkipsAssignments(t *testing.T) {
+	f, project, _, recipient, _ := messageSetup(t)
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	routes := apiroutes.New()
+	inbox.Register(routes, f.store)
+	server.RegisterMessageStream(routes, f.store, t.Context())
+	if want := (apiroutes.Route{Method: http.MethodGet, Path: "/api/v1/projects/{project_id}/message-events/stream"}); !slices.Contains(routes.Index().Routes, want) {
+		t.Fatalf("missing advertised message event stream %v", want)
+	}
+	base := "/api/v1/projects/" + project
+	snapshotReq := httptest.NewRequest(http.MethodGet, base+"/inbox/"+recipient+"/snapshot", nil)
+	snapshotReq.Header.Set("Authorization", "Bearer "+eventClientToken)
+	snapshotReq.Header.Set("X-FC-Worker", recipient)
+	snapshotReq.Header.Set(core.InboxOriginHeader, "controller-v1")
+	snapshot := httptest.NewRecorder()
+	routes.ServeHTTP(snapshot, snapshotReq)
+	cursor := require(t, snapshot, http.StatusOK)["event_cursor"].(string)
+	jobRoutes := http.NewServeMux()
+	jobs.Register(jobRoutes, f.store)
+	require(t, request(jobRoutes, http.MethodPost, base+"/jobs", f.admin, "stream-filtered-job", "", `{"title":"Filtered assignment","worker_id":"`+recipient+`"}`), http.StatusCreated)
+	var notice string
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		notice, err = inbox.PublishControllerMessage(ctx, tx, core.Scope{ProjectID: project, PrincipalID: "controller-fixture"}, "selected-stream-proof", recipient, "Controlled notice after assignment")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(routes)
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.URL+base+"/message-events/stream?limit=1&include_assignments=false&cursor="+url.QueryEscape(cursor), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+eventClientToken)
+	req.Header.Set("X-FC-Worker", recipient)
+	req.Header.Set(core.InboxOriginHeader, "controller-v1")
+	res, err := s.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("selected stream returned %d", res.StatusCode)
+	}
+	page := readPage(t, bufio.NewReader(res.Body))
+	if len(page.Items) != 1 || page.Items[0].Type != "message.sent" || page.Items[0].ResourceID != notice ||
+		!strings.Contains(string(page.Items[0].Payload), `"origin_kind":"controller"`) || page.Cursor == cursor {
+		t.Fatalf("selected stream lost the Controller notice or emitted a filtered assignment: %+v", page)
+	}
 }

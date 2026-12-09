@@ -3,6 +3,8 @@ package jobs_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -468,5 +470,276 @@ func TestProgressRevisionBoundsPreserveStoredMaxAndExactReplay(t *testing.T) {
 	progressOK(t, replay, 200)
 	if replay.Body.String() != original.Body.String() || !reflect.DeepEqual(before, progressState(t, a)) {
 		t.Fatal("overflow/read/exactreplay changed retained state")
+	}
+}
+
+func assignmentEvents(t *testing.T, a *testAPI) []core.Event {
+	t.Helper()
+	rows, err := a.store.DB().Query(`SELECT sequence,event_type,resource_id,revision,payload_json FROM events WHERE event_type IN ('job.assigned','job.unassigned') ORDER BY sequence`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var events []core.Event
+	for rows.Next() {
+		var e core.Event
+		var payload string
+		if err := rows.Scan(&e.Sequence, &e.Type, &e.ResourceID, &e.Revision, &payload); err != nil {
+			t.Fatal(err)
+		}
+		e.Payload = json.RawMessage(payload)
+		events = append(events, e)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return events
+}
+
+func TestAssignmentEventsOnlyNotifyOtherAffectedWorkers(t *testing.T) {
+	a, project, token, first, path := progressFixture(t)
+	second, acting := a.createWorker(project, "second"), a.createWorker(project, "dispatcher")
+	edit := func(actor, key string, revision int, fields map[string]any) {
+		t.Helper()
+		fields["expected_revision"] = revision
+		noteOK(t, a.callWorker("PATCH", path, token, actor, key, fields), 200)
+	}
+	edit(first, "self-assign", 1, map[string]any{"worker_id": first})
+	if len(assignmentEvents(t, a)) != 0 {
+		t.Fatal("self assignment notified the acting worker")
+	}
+	edit(first, "handoff", 2, map[string]any{"worker_id": second})
+	current := a.callWorker("GET", path, token, second, "", nil)
+	noteOK(t, current, 200)
+	beforeReplay := assignmentEvents(t, a)
+	edit(first, "handoff", 2, map[string]any{"worker_id": second}) // exact replay
+	after := a.callWorker("GET", path, token, second, "", nil)
+	noteOK(t, after, 200)
+	afterReplay := assignmentEvents(t, a)
+	if current.Body.String() != after.Body.String() || len(beforeReplay) != 1 ||
+		len(afterReplay) != 1 || beforeReplay[0].Sequence != afterReplay[0].Sequence {
+		t.Fatal("exact handoff replay changed current state or assignment event")
+	}
+	edit(second, "routine", 3, map[string]any{"status": "blocked", "brief": "PRIVATE_PROGRESS"})
+	events := assignmentEvents(t, a)
+	if len(events) != 1 || events[0].Type != "job.assigned" || events[0].Revision != 3 {
+		t.Fatal("handoff, replay or routine edits produced wrong attention events", events)
+	}
+	edit(acting, "transfer-both", 4, map[string]any{"worker_id": first})
+	// An administrator without a bound acting worker has no sender metadata.
+	noteOK(t, a.call("PATCH", path, a.admin, "admin-unassign", map[string]any{"expected_revision": 5, "worker_id": ""}), 200)
+	events = assignmentEvents(t, a)
+	wantKinds := []string{"job.assigned", "job.unassigned", "job.assigned", "job.unassigned"}
+	wantRecipients := []string{second, second, first, first}
+	wantSenders := []string{first, acting, acting, ""}
+	if len(events) != len(wantKinds) {
+		t.Fatal("ownership changes lost affected workers", events)
+	}
+	for i, event := range events {
+		var payload map[string]string
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		wantKeys := 2
+		if wantSenders[i] == "" {
+			wantKeys = 1
+		}
+		if event.Type != wantKinds[i] || event.ResourceID != strings.TrimPrefix(path, "/api/v1/projects/"+project+"/jobs/") || payload["recipient_worker_id"] != wantRecipients[i] || payload["sender_worker_id"] != wantSenders[i] || len(payload) != wantKeys {
+			t.Fatal("assignment payload has wrong ownership or private fields", event, payload)
+		}
+	}
+	create := map[string]any{"title": "PRIVATE_TITLE", "brief": "PRIVATE_BRIEF", "worker_id": second}
+	created := a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-assigned", create)
+	noteOK(t, created, 201)
+	var receipt struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &receipt); err != nil || receipt.ID == "" {
+		t.Fatalf("creation receipt lacked job identity: %v", err)
+	}
+	noteOK(t, a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-assigned", create), 201)
+	create["worker_id"] = first
+	noteOK(t, a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, first, "create-self", create), 201)
+	events = assignmentEvents(t, a)
+	if len(events) != 5 || events[4].Type != "job.assigned" || events[4].Revision != 1 || strings.Contains(string(events[4].Payload), "PRIVATE") {
+		t.Fatal("job creation attention was missing, duplicated or leaked text", events)
+	}
+	var createdPayload map[string]string
+	if err := json.Unmarshal(events[4].Payload, &createdPayload); err != nil ||
+		events[4].ResourceID != receipt.ID || len(createdPayload) != 2 || createdPayload["recipient_worker_id"] != second || createdPayload["sender_worker_id"] != first {
+		t.Fatalf("creation event did not notify the assigned worker for the new job: %+v %v", events[4], err)
+	}
+
+	edit(second, "claim-open-job", 6, map[string]any{"worker_id": second})
+	beforeTakeover := len(assignmentEvents(t, a))
+	edit(first, "take-over", 7, map[string]any{"worker_id": first})
+	takeover := assignmentEvents(t, a)[beforeTakeover:]
+	if len(takeover) != 1 || takeover[0].Type != "job.unassigned" || takeover[0].Revision != 8 ||
+		takeover[0].ResourceID != strings.TrimPrefix(path, "/api/v1/projects/"+project+"/jobs/") {
+		t.Fatalf("takeover must notify only the former owner: %+v", takeover)
+	}
+	var takeoverPayload map[string]string
+	if err := json.Unmarshal(takeover[0].Payload, &takeoverPayload); err != nil ||
+		len(takeoverPayload) != 2 || takeoverPayload["recipient_worker_id"] != second || takeoverPayload["sender_worker_id"] != first {
+		t.Fatalf("takeover event has incorrect ownership: %+v %v", takeover[0], err)
+	}
+
+}
+
+func TestAssignmentEventFailureRollsBackJobHistoryAndReceipt(t *testing.T) {
+	a, project, token, worker, path := progressFixture(t)
+	other := a.createWorker(project, "dispatcher")
+	if _, err := a.store.DB().Exec(`CREATE TRIGGER fail_assignment BEFORE INSERT ON events WHEN NEW.event_type='job.assigned' BEGIN SELECT RAISE(ABORT,'synthetic assignment failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	assertUnassigned := func() {
+		t.Helper()
+		var stored string
+		if err := a.store.DB().QueryRow(`SELECT coalesce(worker_id,'') FROM jobs WHERE project_id=? AND id=?`, project, strings.TrimPrefix(path, "/api/v1/projects/"+project+"/jobs/")).Scan(&stored); err != nil || stored != "" {
+			t.Fatal("assignment failure changed ownership", stored, err)
+		}
+	}
+	before := progressState(t, a)
+	assign := map[string]any{"expected_revision": 1, "worker_id": worker}
+	create := map[string]any{"title": "Atomic", "worker_id": worker}
+	failed := a.callWorker("PATCH", path, token, other, "atomic-assign", assign)
+	if failed.Code != 500 {
+		t.Fatal("assignment insertion did not fail the edit", failed.Code)
+	}
+	assertUnassigned()
+	for table, count := range before {
+		if progressState(t, a)[table] != count {
+			t.Fatal("assignment failure committed partial state", table)
+		}
+	}
+	failed = a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, other, "atomic-create", create)
+	if failed.Code != 500 || len(assignmentEvents(t, a)) != 0 {
+		t.Fatal("failed job create committed attention", failed.Code)
+	}
+	for table, count := range before {
+		if progressState(t, a)[table] != count {
+			t.Fatal("job-create attention failure committed partial state", table)
+		}
+	}
+	if _, err := a.store.DB().Exec(`DROP TRIGGER fail_assignment`); err != nil {
+		t.Fatal(err)
+	}
+	noteOK(t, a.callWorker("PATCH", path, token, other, "atomic-assign", assign), 200)
+	noteOK(t, a.callWorker("POST", "/api/v1/projects/"+project+"/jobs", token, other, "atomic-create", create), 201)
+	events := assignmentEvents(t, a)
+	if len(events) != 2 || events[0].Revision != 2 || events[1].Revision != 1 || events[0].ResourceID == events[1].ResourceID {
+		t.Fatal("same-key retries did not reach both assignment event inserts", events)
+	}
+}
+
+func TestNativeJobAssignmentReplayReachesBothRecipients(t *testing.T) {
+	a, project, token, first, jobPath := progressFixture(t)
+	second := a.createWorker(project, "second recipient")
+	eventsPath := "/api/v1/projects/" + project + "/message-events"
+	cursor := func(worker string) string {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, eventsPath, nil).WithContext(t.Context())
+		r.SetPathValue("project_id", project)
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("X-FC-Worker", worker)
+		scope, err := a.store.Scope(r, "read")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var value string
+		if err := a.store.Read(t.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+			var err error
+			value, err = a.store.MessageEventCursor(ctx, tx, scope)
+			return err
+		}); err != nil || value == "" {
+			t.Fatalf("could not read recipient event cursor: %v", err)
+		}
+		return value
+	}
+	wantEvent := func(worker, before, kind string, revision int64) {
+		t.Helper()
+		w := a.callWorker(http.MethodGet, eventsPath+"?include_assignments=true&cursor="+url.QueryEscape(before), token, worker, "", nil)
+		noteOK(t, w, http.StatusOK)
+		var page core.EventPage
+		decodeResponse(t, w, &page)
+		jobID := strings.TrimPrefix(jobPath, "/api/v1/projects/"+project+"/jobs/")
+		if len(page.Items) != 1 || page.Items[0].Type != kind || page.Items[0].ResourceID != jobID || page.Items[0].Revision != revision {
+			t.Fatalf("expected one %s at revision %d for recipient: %+v", kind, revision, page)
+		}
+		var payload map[string]string
+		if err := json.Unmarshal(page.Items[0].Payload, &payload); err != nil || payload["recipient_worker_id"] != worker || len(payload) != 1 {
+			t.Fatalf("unbound admin assignment introduced wrong recipient or sender: %v, %v", payload, err)
+		}
+	}
+	before := cursor(first)
+	noteOK(t, a.call(http.MethodPatch, jobPath, a.admin, "initial-admin-assignment", map[string]any{"expected_revision": 1, "worker_id": first}), http.StatusOK)
+	wantEvent(first, before, "job.assigned", 2)
+	prior, next := cursor(first), cursor(second)
+	noteOK(t, a.call(http.MethodPatch, jobPath, a.admin, "admin-transfer", map[string]any{"expected_revision": 2, "worker_id": second}), http.StatusOK)
+	wantEvent(first, prior, "job.unassigned", 3)
+	wantEvent(second, next, "job.assigned", 3)
+	before = cursor(second)
+	third := a.createWorker(project, "third recipient")
+	thirdBefore := cursor(third)
+	noteOK(t, a.call(http.MethodPatch, jobPath, a.admin, "admin-third-assignment", map[string]any{"expected_revision": 3, "worker_id": third}), http.StatusOK)
+	wantEvent(second, before, "job.unassigned", 4)
+	wantEvent(third, thirdBefore, "job.assigned", 4)
+
+	var late core.EventPage
+	w := a.callWorker(http.MethodGet, eventsPath+"?include_assignments=true&cursor="+url.QueryEscape(next), token, second, "", nil)
+	noteOK(t, w, http.StatusOK)
+	decodeResponse(t, w, &late)
+	if len(late.Items) != 2 || late.Items[0].Type != "job.assigned" || late.Items[0].Revision != 3 ||
+		late.Items[1].Type != "job.unassigned" || late.Items[1].Revision != 4 ||
+		late.Items[0].ResourceID != late.Items[1].ResourceID {
+		t.Fatalf("late replay did not retain both transitions in order: %+v", late.Items)
+	}
+}
+
+func TestSecondAssignmentEventFailureRollsBackTransfer(t *testing.T) {
+	a, project, token, first, path := progressFixture(t)
+	second := a.createWorker(project, "second recipient")
+	initial := map[string]any{"expected_revision": 1, "worker_id": first}
+	noteOK(t, a.call(http.MethodPatch, path, a.admin, "seed-assignment-for-transfer", initial), http.StatusOK)
+	id := strings.TrimPrefix(path, "/api/v1/projects/"+project+"/jobs/")
+	focusPath := primaryPath(project, first)
+	noteOK(t, a.callWorker(http.MethodPut, focusPath, token, first, "focus-before-transfer", primaryRequest(0, id)), http.StatusOK)
+	wantFocus := primaryValue{WorkerID: first, Revision: 1, JobID: id}
+	if got := primaryRead(t, a, focusPath, token); got != wantFocus {
+		t.Fatalf("transfer did not start with the job selected as primary: %+v", got)
+	}
+	if _, err := a.store.DB().Exec(`CREATE TRIGGER fail_transfer_assignment BEFORE INSERT ON events WHEN NEW.event_type='job.assigned' BEGIN SELECT RAISE(ABORT,'synthetic second-event failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	before := primaryCounts(t, a)
+	transfer := map[string]any{"expected_revision": 2, "worker_id": second}
+	failure := a.call(http.MethodPatch, path, a.admin, "transfer-after-failure", transfer)
+	if failure.Code != http.StatusInternalServerError {
+		t.Fatalf("second event failure did not fail transfer: %d", failure.Code)
+	}
+	var owner string
+	var revision int
+	if err := a.store.DB().QueryRow(`SELECT worker_id,revision FROM jobs WHERE project_id=? AND id=?`, project, id).Scan(&owner, &revision); err != nil || owner != first || revision != 2 {
+		t.Fatalf("failed transfer changed job: %q at %d: %v", owner, revision, err)
+	}
+	if got := primaryRead(t, a, focusPath, token); got != wantFocus {
+		t.Fatalf("failed transfer changed primary job or revision: %+v", got)
+	}
+	after := primaryCounts(t, a)
+	for table, count := range before {
+		if after[table] != count {
+			t.Fatalf("failed transfer left partial writes in %s", table)
+		}
+	}
+	if _, err := a.store.DB().Exec(`DROP TRIGGER fail_transfer_assignment`); err != nil {
+		t.Fatal(err)
+	}
+	noteOK(t, a.call(http.MethodPatch, path, a.admin, "transfer-after-failure", transfer), http.StatusOK)
+	if got := primaryRead(t, a, focusPath, token); got != (primaryValue{WorkerID: first, Revision: 2}) {
+		t.Fatalf("same-key transfer retry did not clear and advance the primary job exactly once: %+v", got)
+	}
+	events := assignmentEvents(t, a)
+	if len(events) != 3 || events[1].Revision != 3 || events[1].Type != "job.unassigned" || events[2].Revision != 3 || events[2].Type != "job.assigned" {
+		t.Fatalf("same-key transfer retry did not publish exactly one event pair: %+v", events)
 	}
 }

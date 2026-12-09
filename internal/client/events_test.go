@@ -136,3 +136,33 @@ func TestInboxSnapshotClientRejectsMalformedPageAndCursor(t *testing.T) {
 		server.Close()
 	}
 }
+
+func TestMessageEventClientKeepsFirstSnapshotCursorAcrossInboxContinuation(t *testing.T) {
+	f := newMutationFixture(t)
+	service := httptest.NewServer(f.handler)
+	defer service.Close()
+	c := f.newClient(t, f.admin, f.recipient, service.URL)
+	send := func(body string) string {
+		t.Helper()
+		return f.call(t, http.MethodPost, "/api/v1/projects/"+f.project+"/messages", f.admin, f.sender,
+			map[string]string{"recipient_worker_id": f.recipient, "body": body})["id"].(string)
+	}
+	one, two := send("first"), send("second")
+	first, err := c.InboxSnapshot(t.Context(), client.PageOptions{Limit: 1}, client.InboxFilter{})
+	if err != nil || len(first.Inbox.Items) != 1 || first.Inbox.Items[0].ID != one || !first.Inbox.HasMore || first.Inbox.Cursor == "" {
+		t.Fatalf("first snapshot=%+v err=%v", first, err)
+	}
+	arrival := send("arrived during pagination")
+	older, err := c.InboxSnapshot(t.Context(), client.PageOptions{Limit: 1, Cursor: first.Inbox.Cursor}, client.InboxFilter{})
+	if err != nil || len(older.Inbox.Items) != 1 || older.Inbox.Items[0].ID != two || older.EventCursor == first.EventCursor {
+		t.Fatalf("continuation=%+v err=%v", older, err)
+	}
+	replay, err := c.MessageEvents(t.Context(), first.EventCursor, 1, 0)
+	if err != nil || len(replay.Items) != 1 || replay.Items[0].ResourceID != arrival {
+		t.Fatalf("replay from first snapshot=%+v err=%v, want %s", replay, err, arrival)
+	}
+	later, err := c.MessageEvents(t.Context(), older.EventCursor, 1, 0)
+	if err != nil || len(later.Items) != 0 {
+		t.Fatalf("later watermark should start after the arrival, got %+v err=%v", later, err)
+	}
+}

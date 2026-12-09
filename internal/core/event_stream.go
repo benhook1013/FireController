@@ -19,9 +19,12 @@ func (s *Store) streamMessageEvents(ctx context.Context, scope Scope, cursor str
 		return Fail("validation_failed", "Use a selected worker, snapshot cursor, limit 1-100 and stream callbacks.", 400)
 	}
 	assignments := len(includeAssignments) > 0 && includeAssignments[0]
-	return s.streamEvents(ctx, scope, cursor, messageFeed+scope.WorkerID,
+	return streamWithPosition(s, ctx, scope, cursor,
 		messageNotificationTopic(scope, assignments, IncludesControllerInbox(ctx)),
-		func(after int64) (streamEventPage, error) {
+		func(cursor string) (messageReplayPosition, error) {
+			return s.messageReplayPosition(scope, cursor, assignments)
+		},
+		func(after messageReplayPosition) (streamEventPage, error) {
 			page, err := s.readMessageEvents(ctx, scope, after, limit, assignments)
 			return streamEventPage{page.Cursor, page.HasMore, len(page.Items), func() error { return deliver(page) }}, err
 		}, heartbeat, heartbeatInterval)
@@ -40,7 +43,13 @@ type streamEventPage struct {
 const streamContactTrackerTimeout = 10 * time.Millisecond
 
 func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed string, topic messageTopic, read func(int64) (streamEventPage, error), heartbeat func() error, heartbeatInterval time.Duration) error {
-	after, err := s.eventPosition(scope, feed, cursor)
+	return streamWithPosition(s, ctx, scope, cursor, topic,
+		func(cursor string) (int64, error) { return s.eventPosition(scope, feed, cursor) },
+		read, heartbeat, heartbeatInterval)
+}
+
+func streamWithPosition[P any](s *Store, ctx context.Context, scope Scope, cursor string, topic messageTopic, position func(string) (P, error), read func(P) (streamEventPage, error), heartbeat func() error, heartbeatInterval time.Duration) error {
+	after, err := position(cursor)
 	if err != nil {
 		return err
 	}
@@ -95,7 +104,7 @@ func (s *Store) streamEvents(ctx context.Context, scope Scope, cursor, feed stri
 			// Advance only after delivery. The client still owns its processed
 			// cursor and may reconnect with an older one for at-least-once replay.
 			cursor = page.cursor
-			after, err = s.eventPosition(scope, feed, cursor)
+			after, err = position(cursor)
 			if err != nil {
 				return err
 			}

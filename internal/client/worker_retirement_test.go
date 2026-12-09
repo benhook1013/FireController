@@ -187,6 +187,52 @@ func longRetirementBlockers(fill string) client.WorkerRetirementBlockers {
 	return client.WorkerRetirementBlockers{Jobs: groups[0], Notes: groups[1], Messages: groups[2]}
 }
 
+func TestWorkerRetirementMessageBlockerOffersAckHandoff(t *testing.T) {
+	preview := retirementPreview()
+	preview.Blockers.Jobs = client.WorkerRetirementBlocker{Count: 1, IDs: []string{"job-one"}}
+	preview.Blockers.Notes = client.WorkerRetirementBlocker{Count: 1, IDs: []string{"note-one"}}
+	preview.Blockers.Messages = client.WorkerRetirementBlocker{Count: 1, IDs: []string{"message-one"}}
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/instance" {
+			handshake(w)
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/projects/project-one/workers/worker-target/retire" {
+			t.Error("unexpected retirement request")
+		}
+		write(w, http.StatusConflict, map[string]any{
+			"error": map[string]any{
+				"code": "worker_retirement_blocked", "message": "Clear blockers first.", "details": preview.Blockers,
+			},
+			"request_id": "request-blocked",
+		})
+	}))
+	defer service.Close()
+
+	c := newClient(t, service)
+	_, err := c.RetireWorker(t.Context(), "blocked-retirement", preview.WorkerID)
+	checkError(t, err, "worker_retirement_blocked")
+	failure := err.(*client.Error)
+	if !reflect.DeepEqual(failure.Details, preview.Blockers) {
+		t.Fatal("retirement blocker lost its typed details", failure)
+	}
+	if len(failure.Action) > 512 {
+		t.Fatalf("retirement ACK handoff exceeded its bound: %d bytes", len(failure.Action))
+	}
+	remaining := failure.Action
+	for _, guidance := range []string{
+		"ACK as recipient", "inbox_ack(message_id, idempotency_key)", "inbox ack ID --key KEY",
+		"Managers keep acting worker", "select recipient via worker_id or --worker",
+		"HTTP GET /api/v1/projects/{project_id}/messages/{message_id} with X-FC-Inbox-Origin: controller-v1", "Refresh each batch",
+	} {
+		_, after, ok := strings.Cut(remaining, guidance)
+		if !ok {
+			t.Fatalf("retirement blocker lost or reordered ACK handoff %q: %s", guidance, failure.Action)
+		}
+		remaining = after
+	}
+}
+
 func TestWorkerRetirementLongBlockersRemainDefinitive(t *testing.T) {
 	for _, fill := range []string{"a", "<", "\"", "é"} {
 		t.Run(fmt.Sprintf("fill-%x", fill), func(t *testing.T) {

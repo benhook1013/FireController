@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
@@ -165,7 +166,26 @@ func (a *api) retireWorker(w http.ResponseWriter, r *http.Request) {
 		outcome := "unchanged"
 		if !status.Retired {
 			if !status.CanRetire {
-				return nil, &core.Error{Code: "worker_retirement_blocked", Message: "Finish, reassign or consume the listed jobs and notes, and explicitly acknowledge incoming messages before retiring this worker.", Status: 409, Details: status.Blockers}
+				var actions []string
+				hasNotes := status.Blockers.Notes.Count > 0
+				hasMessages := status.Blockers.Messages.Count > 0
+				if status.Blockers.Jobs.Count > 0 {
+					if hasNotes {
+						actions = append(actions, "Complete or reassign listed jobs.")
+					} else {
+						actions = append(actions, "Complete or reassign the listed jobs, then refresh the retirement preview.")
+					}
+				}
+				if hasNotes {
+					actions = append(actions, "Inspect notes; reassign linked completed jobs if needed. Refresh; clear only listed, stable-owner notes.")
+				}
+				if hasMessages {
+					actions = append(actions, "Acknowledge listed messages using Idempotency-Key. Read Controller notices with X-FC-Inbox-Origin: controller-v1 and check origin_kind. Recipients acknowledge with {} when selected with X-FC-Worker. If direct selection is unavailable, a project manager sets X-FC-Worker to the acting worker and puts the recipient ID in body field worker_id.")
+				}
+				if hasNotes || hasMessages || status.Blockers.Jobs.Count == 0 {
+					actions = append(actions, "Refresh the retirement preview.")
+				}
+				return nil, &core.Error{Code: "worker_retirement_blocked", Message: strings.Join(actions, " "), Status: 409, Details: status.Blockers}
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO worker_retirements(project_id,worker_id,retired_at,actor_id) VALUES(?,?,?,?)`, scope.ProjectID, id, time.Now().UTC().Format(time.RFC3339Nano), scope.PrincipalID); err != nil {
 				return nil, err

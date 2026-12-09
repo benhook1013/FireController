@@ -250,9 +250,53 @@ func checkAdministrationVersions(ctx context.Context, conn *sql.Conn, _ int) err
 	return nil
 }
 
+const (
+	presentationV3RetireTriggerName   = "active_worker_display_retire"
+	presentationV3UnretireTriggerName = "active_worker_display_unretire"
+	presentationV3CreateTriggerName   = "active_worker_display_create"
+	presentationV3RenameTriggerName   = "active_worker_display_rename"
+	// These definitions belong to the v3 active-worker projection shared by
+	// its package migration and the core startup physical checks.
+	ProjectPresentationV3CreateTriggerSQL = `CREATE TRIGGER ` + presentationV3CreateTriggerName + ` AFTER INSERT ON workers
+ WHEN NOT EXISTS(SELECT 1 FROM worker_retirements WHERE project_id=NEW.project_id AND worker_id=NEW.id)
+ BEGIN INSERT INTO active_worker_display(project_id,id,name) VALUES(NEW.project_id,NEW.id,NEW.name); END`
+	ProjectPresentationV3RenameTriggerSQL = `CREATE TRIGGER ` + presentationV3RenameTriggerName + ` AFTER UPDATE OF name ON workers
+ BEGIN UPDATE active_worker_display SET name=NEW.name WHERE project_id=OLD.project_id AND id=OLD.id; END`
+	// ProjectPresentationV3RetireTriggerSQL is shared with the SQLite migration
+	// which owns the trigger; core also checks it before opening retained data.
+	ProjectPresentationV3RetireTriggerSQL = `CREATE TRIGGER ` + presentationV3RetireTriggerName + ` AFTER INSERT ON worker_retirements
+ BEGIN DELETE FROM active_worker_display WHERE project_id=NEW.project_id AND id=NEW.worker_id; END`
+	// ProjectPresentationV3UnretireTriggerSQL is the companion delete trigger.
+	ProjectPresentationV3UnretireTriggerSQL = `CREATE TRIGGER ` + presentationV3UnretireTriggerName + ` AFTER DELETE ON worker_retirements
+ BEGIN INSERT INTO active_worker_display(project_id,id,name)
+  SELECT project_id,id,name FROM workers WHERE project_id=OLD.project_id AND id=OLD.worker_id; END`
+)
+
 // WorkerRetirementTableValid is the shared startup and backup physical layout test.
 func WorkerRetirementTableValid(ctx context.Context, q projectHandleReader) (bool, error) {
-	return exactTableWithoutSideEffects(ctx, q, "worker_retirements", workerRetirementsV1Table)
+	valid, err := exactTableWithoutExplicitIndexes(ctx, q, "worker_retirements", workerRetirementsV1Table)
+	if err != nil || !valid {
+		return valid, err
+	}
+	return presentationV3WorkerTriggersValid(ctx, q, "worker_retirements",
+		presentationV3RetireTriggerName, ProjectPresentationV3RetireTriggerSQL,
+		presentationV3UnretireTriggerName, ProjectPresentationV3UnretireTriggerSQL)
+}
+
+// Version 3 installs a known trigger pair on each owner table together with
+// the marker. No earlier supported layout permits table-owned triggers.
+func presentationV3WorkerTriggersValid(ctx context.Context, q workerSchemaReader, table, firstName, firstSQL, secondName, secondSQL string) (bool, error) {
+	var valid bool
+	err := q.QueryRowContext(ctx, `WITH owner_triggers AS (
+		SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 3
+	)
+	SELECT CASE WHEN EXISTS(SELECT 1 FROM metadata WHERE key='schema:project_presentation' AND value='3')
+	THEN (SELECT count(*)=2 FROM owner_triggers)
+		AND EXISTS(SELECT 1 FROM owner_triggers WHERE name=? AND sql=?)
+		AND EXISTS(SELECT 1 FROM owner_triggers WHERE name=? AND sql=?)
+	ELSE NOT EXISTS(SELECT 1 FROM owner_triggers) END`,
+		table, firstName, firstSQL, secondName, secondSQL).Scan(&valid)
+	return valid, err
 }
 
 func exactTableWithoutSideEffects(ctx context.Context, q projectHandleReader, name, definition string) (bool, error) {

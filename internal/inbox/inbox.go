@@ -12,7 +12,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/benhook1013/FireController/internal/apiroutes"
 	"github.com/benhook1013/FireController/internal/core"
+	"github.com/benhook1013/FireController/internal/strictjson"
 )
 
 const (
@@ -20,56 +22,18 @@ const (
 	PreviewRunes = 160
 )
 
-// EnsureSchema is called during exclusive startup, before accepting requests.
-func EnsureSchema(ctx context.Context, store *core.Store) error {
-	return store.EnsureSchema(ctx, "inbox", []string{`
-CREATE TABLE IF NOT EXISTS inbox_conversations (
- project_id TEXT NOT NULL REFERENCES projects(id),
- id TEXT NOT NULL,
- root_message_id TEXT NOT NULL,
- PRIMARY KEY(project_id,id),
- FOREIGN KEY(project_id,root_message_id) REFERENCES inbox_messages(project_id,id) DEFERRABLE INITIALLY DEFERRED
-);`, `
-CREATE TABLE IF NOT EXISTS inbox_messages (
- sequence INTEGER PRIMARY KEY AUTOINCREMENT,
- project_id TEXT NOT NULL REFERENCES projects(id),
- id TEXT NOT NULL,
- conversation_id TEXT NOT NULL,
- sender_worker_id TEXT NOT NULL,
- recipient_worker_id TEXT NOT NULL,
- reply_to_message_id TEXT,
- body TEXT NOT NULL CHECK(length(CAST(body AS BLOB)) BETWEEN 1 AND 16384),
- created_at TEXT NOT NULL,
- UNIQUE(project_id,id),
- FOREIGN KEY(project_id,conversation_id) REFERENCES inbox_conversations(project_id,id),
- FOREIGN KEY(project_id,sender_worker_id) REFERENCES workers(project_id,id),
- FOREIGN KEY(project_id,recipient_worker_id) REFERENCES workers(project_id,id),
- FOREIGN KEY(project_id,reply_to_message_id) REFERENCES inbox_messages(project_id,id)
-);`, `
-CREATE TABLE IF NOT EXISTS inbox_recipient_state (
- project_id TEXT NOT NULL,
- message_id TEXT NOT NULL,
- worker_id TEXT NOT NULL,
- seen INTEGER NOT NULL DEFAULT 0 CHECK(seen IN (0,1)),
- acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0,1) AND acknowledged <= seen),
- revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
- PRIMARY KEY(project_id,message_id,worker_id),
- FOREIGN KEY(project_id,message_id) REFERENCES inbox_messages(project_id,id),
- FOREIGN KEY(project_id,worker_id) REFERENCES workers(project_id,id)
-);`,
-		`CREATE INDEX IF NOT EXISTS inbox_recipient_page ON inbox_messages(project_id,recipient_worker_id,sequence)`,
-		`CREATE INDEX IF NOT EXISTS inbox_conversation_page ON inbox_messages(project_id,conversation_id,sequence)`})
-}
-
 // Register adds the messages API to the shared authenticated application mux.
-func Register(mux *http.ServeMux, store *core.Store) {
+func Register(mux apiroutes.Registrar, store *core.Store) {
 	h := &handler{store: store}
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/messages", h.send)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/inbox/{worker_id}", h.list)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/inbox/{worker_id}/snapshot", h.snapshot)
-	mux.HandleFunc("GET /api/v1/projects/{project_id}/conversations/{conversation_id}", h.conversation)
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/messages/{message_id}/seen", h.seen)
-	mux.HandleFunc("POST /api/v1/projects/{project_id}/messages/{message_id}/ack", h.ack)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages", h.send)
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/messages/{message_id}", originRead(h.readMessage))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/messages/{message_id}/delivery", originRead(h.readDelivery))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/inbox/{worker_id}", originRead(h.list))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/outbox/{worker_id}", originRead(h.listOutbox))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/inbox/{worker_id}/snapshot", originRead(h.snapshot))
+	apiroutes.Client(mux).HandleFunc("GET /api/v1/projects/{project_id}/conversations/{conversation_id}", originRead(h.conversation))
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages/{message_id}/seen", h.seen)
+	apiroutes.Client(mux).HandleFunc("POST /api/v1/projects/{project_id}/messages/{message_id}/ack", h.ack)
 }
 
 type handler struct{ store *core.Store }
@@ -124,8 +88,12 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 		id := core.NewID("msg")
 		conversationID := core.NewID("conv")
 		if request.ReplyToMessageID != "" {
-			if err := tx.QueryRowContext(ctx, "SELECT conversation_id FROM inbox_messages WHERE project_id=? AND id=?", scope.ProjectID, request.ReplyToMessageID).Scan(&conversationID); err != nil {
+			var origin string
+			if err := tx.QueryRowContext(ctx, "SELECT conversation_id,origin_kind FROM inbox_messages WHERE project_id=? AND id=?", scope.ProjectID, request.ReplyToMessageID).Scan(&conversationID, &origin); err != nil {
 				return nil, missing(err)
+			}
+			if origin == "controller" {
+				return nil, core.Fail("controller_message_one_way", "Controller notifications cannot receive replies; use normal project coordination for follow-up.", 409)
 			}
 		} else {
 			if _, err := tx.ExecContext(ctx, "INSERT INTO inbox_conversations(project_id,id,root_message_id) VALUES(?,?,?)", scope.ProjectID, conversationID, id); err != nil {
@@ -136,13 +104,21 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 		if request.ReplyToMessageID != "" {
 			reply = request.ReplyToMessageID
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at) VALUES(?,?,?,?,?,?,?,?)", scope.ProjectID, id, conversationID, scope.WorkerID, request.RecipientWorkerID, reply, request.Body, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		var messageSequence int64
+		if err := tx.QueryRowContext(ctx, "INSERT INTO inbox_messages(project_id,id,conversation_id,sender_worker_id,recipient_worker_id,reply_to_message_id,body,created_at) VALUES(?,?,?,?,?,?,?,?) RETURNING sequence", scope.ProjectID, id, conversationID, scope.WorkerID, request.RecipientWorkerID, reply, request.Body, time.Now().UTC().Format(time.RFC3339Nano)).Scan(&messageSequence); err != nil {
 			return nil, err
 		}
 		if _, err := tx.ExecContext(ctx, "INSERT INTO inbox_recipient_state(project_id,message_id,worker_id) VALUES(?,?,?)", scope.ProjectID, id, request.RecipientWorkerID); err != nil {
 			return nil, err
 		}
-		if err := core.AppendEvent(ctx, tx, scope, "message.sent", id, 1, map[string]string{"conversation_id": conversationID, "sender_worker_id": scope.WorkerID, "recipient_worker_id": request.RecipientWorkerID}); err != nil {
+		sentSequence, err := core.AppendEventSequence(ctx, tx, scope, "message.sent", id, 1, map[string]string{"conversation_id": conversationID, "sender_worker_id": scope.WorkerID, "recipient_worker_id": request.RecipientWorkerID})
+		if err != nil {
+			return nil, err
+		}
+		if sentSequence < 1 {
+			return nil, workerCreationInvalid()
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO inbox_worker_creation(message_sequence,sent_sequence) VALUES(?,?)", messageSequence, sentSequence); err != nil {
 			return nil, err
 		}
 		return receipt{ID: id, ConversationID: conversationID, Outcome: "sent"}, nil
@@ -155,6 +131,7 @@ func (h *handler) send(w http.ResponseWriter, r *http.Request) {
 }
 
 type inboxItem struct {
+	OriginKind        string `json:"origin_kind,omitempty"`
 	ID                string `json:"id"`
 	ConversationID    string `json:"conversation_id"`
 	SenderWorkerID    string `json:"sender_worker_id"`
@@ -174,12 +151,16 @@ type inboxPage struct {
 }
 
 func (h *handler) list(w http.ResponseWriter, r *http.Request) {
+	h.listMessages(w, r, incomingMessages)
+}
+
+func (h *handler) listMessages(w http.ResponseWriter, r *http.Request, direction messageDirection) {
 	scope, err := h.store.Scope(r, "read")
 	if err != nil {
 		core.WriteError(w, err)
 		return
 	}
-	if _, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "unread", "unacknowledged"); err != nil {
+	if _, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "unread", "unacknowledged", "newest"); err != nil {
 		core.WriteError(w, err)
 		return
 	}
@@ -194,18 +175,29 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	workerID := r.PathValue("worker_id")
-	var exists int
-	if err := h.store.DB().QueryRowContext(r.Context(), "SELECT 1 FROM workers WHERE project_id=? AND id=?", scope.ProjectID, workerID).Scan(&exists); err != nil {
-		core.WriteError(w, missing(err))
+	newest, err := boolFilter(r, "newest")
+	if err != nil {
+		core.WriteError(w, err)
 		return
 	}
-	filter := inboxFilter(workerID, unread, unacknowledged)
+	filter := originFilter(r.Context(), inboxOrderFilter(workerID, unread, unacknowledged, newest))
+	if direction == outgoingMessages {
+		filter = "outbox:" + strings.TrimPrefix(filter, "inbox:")
+	}
 	limit, after, err := h.page(r, scope, filter)
 	if err != nil {
 		core.WriteError(w, err)
 		return
 	}
-	page, err := h.inboxPage(r.Context(), h.store.DB(), scope, workerID, unread, unacknowledged, filter, limit, after)
+	var page inboxPage
+	err = h.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		if err := checkInboxWorker(ctx, tx, scope.ProjectID, workerID); err != nil {
+			return err
+		}
+		var err error
+		page, err = h.messagePage(ctx, tx, scope, workerID, unread, unacknowledged, newest, filter, limit, after, direction)
+		return err
+	})
 	if err != nil {
 		core.WriteError(w, err)
 		return
@@ -229,9 +221,18 @@ func (h *handler) snapshot(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, core.Fail("forbidden", "Select this inbox recipient with X-FC-Worker.", http.StatusForbidden))
 		return
 	}
-	if _, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "unread", "unacknowledged"); err != nil {
+	query, err := core.QueryKeys(r, "validation_failed", "limit", "cursor", "unread", "unacknowledged", "newest", "assignment_after")
+	if err != nil {
 		core.WriteError(w, err)
 		return
+	}
+	var assignmentAfter []string
+	if encoded, present := query["assignment_after"]; present {
+		if encoded[0] == "" || query.Get("cursor") != "" {
+			core.WriteError(w, core.Fail("validation_failed", "Use assignment_after only on the first page of an assignment recovery snapshot.", http.StatusBadRequest))
+			return
+		}
+		assignmentAfter = encoded
 	}
 	unread, err := boolFilter(r, "unread")
 	if err != nil {
@@ -243,7 +244,12 @@ func (h *handler) snapshot(w http.ResponseWriter, r *http.Request) {
 		core.WriteError(w, err)
 		return
 	}
-	filter := inboxFilter(workerID, unread, unacknowledged)
+	newest, err := boolFilter(r, "newest")
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	filter := originFilter(r.Context(), inboxOrderFilter(workerID, unread, unacknowledged, newest))
 	limit, after, err := h.page(r, scope, filter)
 	if err != nil {
 		core.WriteError(w, err)
@@ -254,11 +260,11 @@ func (h *handler) snapshot(w http.ResponseWriter, r *http.Request) {
 		if err := checkInboxWorker(ctx, tx, scope.ProjectID, workerID); err != nil {
 			return err
 		}
-		page, err := h.inboxPage(ctx, tx, scope, workerID, unread, unacknowledged, filter, limit, after)
+		page, err := h.inboxPage(ctx, tx, scope, workerID, unread, unacknowledged, newest, filter, limit, after)
 		if err != nil {
 			return err
 		}
-		cursor, err := h.store.MessageEventCursor(ctx, tx, scope)
+		cursor, err := h.store.MessageEventCursor(ctx, tx, scope, assignmentAfter...)
 		if err != nil {
 			return err
 		}
@@ -285,16 +291,109 @@ func checkInboxWorker(ctx context.Context, db queryer, projectID, workerID strin
 	return nil
 }
 
-func (h *handler) inboxPage(ctx context.Context, db queryer, scope core.Scope, workerID string, unread, unacknowledged bool, filter string, limit int, after int64) (inboxPage, error) {
-	query := `SELECT m.sequence,m.id,m.conversation_id,m.sender_worker_id,m.recipient_worker_id,m.body,m.created_at,s.seen,s.acknowledged FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id WHERE m.project_id=? AND m.recipient_worker_id=? AND m.sequence>?`
-	if unread {
-		query += " AND COALESCE(s.seen,0)=0"
+func (h *handler) inboxPage(ctx context.Context, db queryer, scope core.Scope, workerID string, unread, unacknowledged, newest bool, filter string, limit int, after int64) (inboxPage, error) {
+	return h.messagePage(ctx, db, scope, workerID, unread, unacknowledged, newest, filter, limit, after, incomingMessages)
+}
+
+// A missing receipt may denote a predecessor worker send, but after the
+// cutover the row distinguishes a native send from an explicit historical import.
+var workerCreationEvidenceSQL = `CASE
+ WHEN m.origin_kind='worker' AND wc.sent_sequence IS NULL
+ AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='` + WorkerCreationCutoverKey + `'
+  AND CAST(CAST(value AS INTEGER) AS TEXT)=value AND m.sequence<=CAST(value AS INTEGER))
+ THEN NULL
+ WHEN m.origin_kind='worker' AND wc.sent_sequence=0
+ AND EXISTS(SELECT 1 FROM events e WHERE e.project_id=m.project_id AND e.resource_id=m.id AND e.event_type='message.sent')
+ THEN NULL
+ WHEN wc.sent_sequence>0 THEN (
+  SELECT e.payload_json FROM events e WHERE e.sequence=wc.sent_sequence
+   AND e.project_id=m.project_id AND e.resource_id=m.id AND e.event_type='message.sent'
+   AND typeof(e.revision)='integer' AND e.revision=1
+   AND CASE WHEN typeof(e.payload_json)='text' AND octet_length(e.payload_json)<=` + strconv.Itoa(core.MaxEventPayloadBytes) + `*octet_length('a') THEN
+    CASE WHEN json_valid(e.payload_json) THEN
+     json_type(e.payload_json,'$.origin_kind') IS NULL
+     AND json_type(e.payload_json,'$.recipient_worker_id')='text' AND json_extract(e.payload_json,'$.recipient_worker_id')=m.recipient_worker_id
+     AND json_type(e.payload_json,'$.sender_worker_id')='text' AND json_extract(e.payload_json,'$.sender_worker_id')=m.sender_worker_id
+     AND json_type(e.payload_json,'$.conversation_id')='text' AND json_extract(e.payload_json,'$.conversation_id')=m.conversation_id
+    END
+   END
+ )
+ ELSE '' END`
+
+// SQLite verifies the indexed row binding and limits the encoded bytes.
+// Before using a proof, Go must agree that the bounded JSON is unambiguous.
+func validMessageSendEvidence(payload string) bool {
+	return len(payload) > 0 && len(payload) <= core.MaxEventPayloadBytes && strictjson.Validate([]byte(payload)) == nil
+}
+
+func validWorkerSendEvidence(payload sql.NullString) bool {
+	return payload.Valid && (payload.String == "" || validMessageSendEvidence(payload.String))
+}
+
+// A Controller notice is the only message and the root of its conversation.
+const controllerRootValidSQL = `CASE WHEN m.origin_kind='controller' THEN m.reply_to_message_id IS NULL AND EXISTS (
+	SELECT 1 FROM inbox_conversations c WHERE c.project_id=m.project_id AND c.id=m.conversation_id AND c.root_message_id=m.id
+	AND NOT EXISTS (SELECT 1 FROM inbox_messages x WHERE x.project_id=m.project_id AND x.conversation_id=m.conversation_id AND x.id<>m.id)
+) ELSE 1 END`
+
+// Retained timestamps have a 64-byte UTF-8 wire bound. SQLite's storage
+// encoding can use up to twice those bytes; validate the original text in Go.
+const storedMessageCreatedAtSQL = `CASE WHEN typeof(m.created_at)='text' AND length(CAST(m.created_at AS BLOB))<=128 THEN m.created_at END`
+
+func messagePageSQL(ctx context.Context, projectID, workerID string, unread, unacknowledged, newest bool, limit int, after int64, direction messageDirection) (string, []any) {
+	workerColumn := "m.recipient_worker_id"
+	if direction == outgoingMessages {
+		workerColumn = "m.sender_worker_id"
 	}
-	if unacknowledged {
-		query += " AND COALESCE(s.acknowledged,0)=0"
+	projected := unread || unacknowledged
+	query := `SELECT m.sequence,m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,CASE WHEN typeof(m.body)='text' THEN m.body END,` + storedMessageCreatedAtSQL + `,s.seen,s.acknowledged,m.origin_kind,CASE WHEN typeof(s.revision)='integer' THEN s.revision END,` + workerCreationEvidenceSQL + "," + controllerRootValidSQL
+	if projected {
+		query += ",m.outbox_state"
 	}
-	query += " ORDER BY m.sequence ASC LIMIT ?"
-	rows, err := db.QueryContext(ctx, query, scope.ProjectID, workerID, after, limit+1)
+	query += ` FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id LEFT JOIN inbox_worker_creation wc ON wc.message_sequence=m.sequence WHERE m.project_id=? AND ` + workerColumn + `=?`
+	args := []any{projectID, workerID}
+	if direction == outgoingMessages && projected {
+		// Sender-scoped pages cannot include Controller-origin messages.
+		if unread {
+			query += " AND " + outboxUnreadWhere
+		} else {
+			query += " AND " + outboxUnacknowledgedWhere
+		}
+	} else {
+		if projected {
+			// Keep projection 0 selectable: the join below refuses missing
+			// receipt state instead of making those messages disappear.
+			if unread {
+				query += " AND " + recipientUnreadWhere
+			} else {
+				query += " AND " + recipientPendingWhere
+			}
+		}
+		if !core.IncludesControllerInbox(ctx) {
+			query += " AND " + recipientWorkerOnlyWhere
+		}
+	}
+	if after > 0 {
+		if newest {
+			query += " AND m.sequence<?"
+		} else {
+			query += " AND m.sequence>?"
+		}
+		args = append(args, after)
+	}
+	if newest {
+		query += " ORDER BY m.sequence DESC LIMIT ?"
+	} else {
+		query += " ORDER BY m.sequence ASC LIMIT ?"
+	}
+	args = append(args, limit+1)
+	return query, args
+}
+
+func (h *handler) messagePage(ctx context.Context, db queryer, scope core.Scope, workerID string, unread, unacknowledged, newest bool, filter string, limit int, after int64, direction messageDirection) (inboxPage, error) {
+	projected := unread || unacknowledged
+	query, args := messagePageSQL(ctx, scope.ProjectID, workerID, unread, unacknowledged, newest, limit, after, direction)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return inboxPage{}, err
 	}
@@ -303,11 +402,34 @@ func (h *handler) inboxPage(ctx context.Context, db queryer, scope core.Scope, w
 	for rows.Next() {
 		var item inboxItem
 		var body string
-		if err := rows.Scan(&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &body, &item.CreatedAt, &item.Seen, &item.Acknowledged); err != nil {
-			return inboxPage{}, core.Fail("storage_unavailable", "Stored incoming messages are unavailable.", 500)
+		var projection int
+		var nativeSend sql.NullString
+		var controllerRootValid bool
+		var revision sql.NullInt64
+		fields := []any{&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &body, &item.CreatedAt, &item.Seen, &item.Acknowledged, &item.OriginKind, &revision, &nativeSend, &controllerRootValid}
+		if projected {
+			fields = append(fields, &projection)
 		}
-		if !validStoredInbox(item, body, workerID) {
-			return inboxPage{}, core.Fail("storage_unavailable", "Stored incoming messages are unavailable.", 500)
+		if err := rows.Scan(fields...); err != nil {
+			return inboxPage{}, storedMessagesUnavailable(direction)
+		}
+		item.OriginKind = wireOrigin(item.OriginKind)
+		valid := validStoredInbox(item, body, workerID)
+		if direction == outgoingMessages {
+			valid = item.SenderWorkerID == workerID && validStoredRecipientID(item.RecipientWorkerID) && validStoredInbox(item, body, item.RecipientWorkerID)
+		}
+		valid = valid && controllerRootValid && validWorkerSendEvidence(nativeSend) && revision.Valid && validReceiptRevision(item.OriginKind, nativeSend.String != "", item.Seen, item.Acknowledged, revision.Int64)
+		if projected {
+			expected := 1
+			if item.Acknowledged {
+				expected = 3
+			} else if item.Seen {
+				expected = 2
+			}
+			valid = valid && projection == expected
+		}
+		if !valid {
+			return inboxPage{}, storedMessagesUnavailable(direction)
 		}
 		item.Preview, item.PreviewTruncated = preview(body)
 		page.Items = append(page.Items, item)
@@ -324,6 +446,7 @@ func (h *handler) inboxPage(ctx context.Context, db queryer, scope core.Scope, w
 }
 
 type message struct {
+	OriginKind        string `json:"origin_kind,omitempty"`
 	ID                string `json:"id"`
 	ConversationID    string `json:"conversation_id"`
 	SenderWorkerID    string `json:"sender_worker_id"`
@@ -353,32 +476,58 @@ func (h *handler) conversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("conversation_id")
-	filter := "conversation:" + id
+	filter := originFilter(r.Context(), "conversation:"+id)
 	limit, after, err := h.page(r, scope, filter)
 	if err != nil {
 		core.WriteError(w, err)
 		return
 	}
 	page := conversationPage{ConversationID: id, Items: make([]message, 0, limit)}
-	if err := h.store.DB().QueryRowContext(r.Context(), "SELECT root_message_id FROM inbox_conversations WHERE project_id=? AND id=?", scope.ProjectID, id).Scan(&page.RootMessageID); err != nil {
-		core.WriteError(w, missing(err))
-		return
-	}
-	rows, err := h.store.DB().QueryContext(r.Context(), "SELECT sequence,id,conversation_id,sender_worker_id,recipient_worker_id,COALESCE(reply_to_message_id,''),body,created_at FROM inbox_messages WHERE project_id=? AND conversation_id=? AND sequence>? ORDER BY sequence ASC LIMIT ?", scope.ProjectID, id, after, limit+1)
-	if err != nil {
-		core.WriteError(w, err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var item message
-		if err := rows.Scan(&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &item.ReplyToMessageID, &item.Body, &item.CreatedAt); err != nil {
-			core.WriteError(w, err)
-			return
+	if err := h.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		var invalidRoot bool
+		var rootOrigin string
+		// A missing or misplaced root is inconsistent storage, not a missing
+		// conversation. Apply origin visibility only after checking the root.
+		if err := tx.QueryRowContext(ctx, `SELECT c.root_message_id, COALESCE(m.origin_kind,''),
+		m.id IS NULL OR m.origin_kind IS NULL OR m.origin_kind NOT IN ('worker','controller')
+		OR (m.origin_kind='worker' AND m.sender_worker_id IS NULL)
+		OR (m.origin_kind='controller' AND (m.sender_worker_id IS NOT NULL OR EXISTS (
+		    SELECT 1 FROM inbox_messages x WHERE x.project_id=c.project_id AND x.conversation_id=c.id AND x.id<>m.id)))
+		FROM inbox_conversations c LEFT JOIN inbox_messages m ON m.project_id=c.project_id AND m.id=c.root_message_id AND m.conversation_id=c.id AND m.reply_to_message_id IS NULL
+		WHERE c.project_id=? AND c.id=?`, scope.ProjectID, id).Scan(&page.RootMessageID, &rootOrigin, &invalidRoot); err != nil {
+			return missing(err)
 		}
-		page.Items = append(page.Items, item)
-	}
-	if err := rows.Err(); err != nil {
+		if invalidRoot {
+			return core.Fail("storage_unavailable", "Stored conversation origin is unavailable.", 500)
+		}
+		if rootOrigin == "controller" && !core.IncludesControllerInbox(ctx) {
+			return missing(sql.ErrNoRows)
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT sequence,id,conversation_id,COALESCE(sender_worker_id,''),recipient_worker_id,COALESCE(reply_to_message_id,''),
+		 CASE WHEN origin_kind<>'controller' OR (typeof(body)='text' AND octet_length(body)<=?*octet_length('a')) THEN body END,
+		 created_at,origin_kind FROM inbox_messages WHERE project_id=? AND conversation_id=?`+originSQL(ctx, "")+" AND sequence>? ORDER BY sequence ASC LIMIT ?", MaxBodyBytes, scope.ProjectID, id, after, limit+1)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item message
+			var body sql.NullString
+			if err := rows.Scan(&item.sequence, &item.ID, &item.ConversationID, &item.SenderWorkerID, &item.RecipientWorkerID, &item.ReplyToMessageID, &body, &item.CreatedAt, &item.OriginKind); err != nil {
+				return err
+			}
+			item.OriginKind = wireOrigin(item.OriginKind)
+			if !validMessageOrigin(item.OriginKind, item.SenderWorkerID) || item.OriginKind == "controller" && (item.ID != page.RootMessageID || item.ReplyToMessageID != "") {
+				return core.Fail("storage_unavailable", "Stored conversation origin is unavailable.", 500)
+			}
+			if !body.Valid || item.OriginKind == "controller" && !validStoredBody(body.String) {
+				return core.Fail("storage_unavailable", "Stored conversation content is unavailable.", 500)
+			}
+			item.Body = body.String
+			page.Items = append(page.Items, item)
+		}
+		return rows.Err()
+	}); err != nil {
 		core.WriteError(w, err)
 		return
 	}
@@ -453,18 +602,31 @@ func (h *handler) transition(w http.ResponseWriter, r *http.Request, ack bool) {
 				return nil, err
 			}
 		}
-		var conversationID, recipient string
-		if err := tx.QueryRowContext(ctx, "SELECT conversation_id,recipient_worker_id FROM inbox_messages WHERE project_id=? AND id=?", scope.ProjectID, id).Scan(&conversationID, &recipient); err != nil {
+		var conversationID, recipient, origin string
+		var nativeSend sql.NullString
+		var validRoot bool
+		if err := tx.QueryRowContext(ctx, "SELECT m.conversation_id,m.recipient_worker_id,m.origin_kind,"+workerCreationEvidenceSQL+","+controllerRootValidSQL+" FROM inbox_messages m LEFT JOIN inbox_worker_creation wc ON wc.message_sequence=m.sequence WHERE m.project_id=? AND m.id=?", scope.ProjectID, id).Scan(&conversationID, &recipient, &origin, &nativeSend, &validRoot); err != nil {
 			return nil, missing(err)
 		}
 		if recipient != recipientWorker {
 			return nil, core.Fail("forbidden", "Only the message recipient can change receipt state.", http.StatusForbidden)
 		}
+		if !validRoot {
+			return nil, core.Fail("storage_unavailable", "Stored message receipt is unavailable.", 500)
+		}
 		var seen, acknowledged bool
-		var revision int64
-		if err := tx.QueryRowContext(ctx, "SELECT seen,acknowledged,revision FROM inbox_recipient_state WHERE project_id=? AND message_id=? AND worker_id=?", scope.ProjectID, id, recipientWorker).Scan(&seen, &acknowledged, &revision); err != nil {
+		var storedRevision sql.NullInt64
+		if err := tx.QueryRowContext(ctx, "SELECT seen,acknowledged,CASE WHEN typeof(revision)='integer' THEN revision END FROM inbox_recipient_state WHERE project_id=? AND message_id=? AND worker_id=?", scope.ProjectID, id, recipientWorker).Scan(&seen, &acknowledged, &storedRevision); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, core.Fail("storage_unavailable", "Stored message receipt is unavailable.", 500)
+			}
 			return nil, err
 		}
+		revision := storedRevision.Int64
+		if !validWorkerSendEvidence(nativeSend) || !storedRevision.Valid || !validReceiptRevision(origin, nativeSend.String != "", seen, acknowledged, revision) {
+			return nil, core.Fail("storage_unavailable", "Stored message receipt is unavailable.", 500)
+		}
+
 		if (ack && acknowledged) || (!ack && seen) {
 			return receipt{ID: id, ConversationID: conversationID, Outcome: "unchanged"}, nil
 		}
@@ -473,6 +635,9 @@ func (h *handler) transition(w http.ResponseWriter, r *http.Request, ack bool) {
 			return nil, err
 		}
 		payload := map[string]string{"conversation_id": conversationID, "recipient_worker_id": recipientWorker}
+		if origin == "controller" {
+			payload["origin_kind"] = "controller"
+		}
 		if onBehalf {
 			payload["actor_worker_id"] = scope.WorkerID
 		}
@@ -511,6 +676,10 @@ func cleanID(value string) bool {
 	return value != "" && value == strings.TrimSpace(value) && len(value) <= 256
 }
 
+func validStoredRecipientID(value string) bool {
+	return cleanID(value) && utf8.ValidString(value)
+}
+
 func mutationKey(r *http.Request) (string, error) {
 	return core.IdempotencyKey(r, "validation_failed")
 }
@@ -544,4 +713,120 @@ func boolFilter(r *http.Request, key string) (bool, error) {
 		}
 	}
 	return false, core.Fail("validation_failed", "Inbox filters must be true or false.", http.StatusBadRequest)
+}
+
+// readMessage reads one immutable body without loading a conversation or changing
+// recipient receipt state. Project read authority matches conversation reads.
+func (h *handler) readMessage(w http.ResponseWriter, r *http.Request) {
+	scope, err := h.store.Scope(r, "read")
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	if _, err := core.QueryKeys(r, "validation_failed"); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	var value message
+	var body, createdAt sql.NullString
+	var controllerRootValid bool
+	err = h.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT m.id,m.conversation_id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,COALESCE(m.reply_to_message_id,''),CASE WHEN typeof(m.body)='text' AND octet_length(m.body)<=?*octet_length('a') THEN m.body END,`+storedMessageCreatedAtSQL+`,m.origin_kind,
+			`+controllerRootValidSQL+`
+			FROM inbox_messages m WHERE m.project_id=? AND m.id=?`+originSQL(ctx, "m."), MaxBodyBytes, scope.ProjectID, r.PathValue("message_id")).Scan(&value.ID, &value.ConversationID, &value.SenderWorkerID, &value.RecipientWorkerID, &value.ReplyToMessageID, &body, &createdAt, &value.OriginKind, &controllerRootValid)
+		if err != nil {
+			return selectedMessageReadError(err)
+		}
+		return nil
+	})
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	if !controllerRootValid || !cleanID(value.ConversationID) || !utf8.ValidString(value.ConversationID) {
+		core.WriteError(w, core.Fail("storage_unavailable", "Stored message conversation is unavailable.", http.StatusInternalServerError))
+		return
+	}
+	value.OriginKind = wireOrigin(value.OriginKind)
+	if !validMessageOrigin(value.OriginKind, value.SenderWorkerID) {
+		core.WriteError(w, core.Fail("storage_unavailable", "Stored message origin is unavailable.", 500))
+		return
+	}
+	if !validStoredRecipientID(value.RecipientWorkerID) {
+		core.WriteError(w, core.Fail("storage_unavailable", "Stored message recipient is unavailable.", http.StatusInternalServerError))
+		return
+	}
+	if !body.Valid || !validStoredBody(body.String) {
+		core.WriteError(w, core.Fail("storage_unavailable", "Stored message body is unavailable.", http.StatusInternalServerError))
+		return
+	}
+	if _, valid := preparedMessageTime(createdAt.String); !createdAt.Valid || !valid {
+		core.WriteError(w, core.Fail("storage_unavailable", "Stored message timestamp is unavailable.", http.StatusInternalServerError))
+		return
+	}
+	value.Body, value.CreatedAt = body.String, createdAt.String
+	core.WriteJSON(w, http.StatusOK, value)
+}
+
+type messageDelivery struct {
+	OriginKind        string `json:"origin_kind,omitempty"`
+	ID                string `json:"id"`
+	SenderWorkerID    string `json:"sender_worker_id"`
+	RecipientWorkerID string `json:"recipient_worker_id"`
+	Seen              bool   `json:"seen"`
+	Acknowledged      bool   `json:"acknowledged"`
+}
+
+func validReceiptRevision(origin string, nativeSend, seen, acknowledged bool, revision int64) bool {
+	if (origin == "controller" || nativeSend) && seen && revision == 1 {
+		return false
+	}
+	return revision >= 1 && revision <= 3 && (seen || revision == 1) &&
+		(!acknowledged || seen) && (acknowledged || revision <= 2)
+}
+
+// Delivery is an explicit project read, independent of the reading worker. A
+// missing receipt is inconsistent storage, never evidence of an unread message.
+func (h *handler) readDelivery(w http.ResponseWriter, r *http.Request) {
+	scope, err := h.store.Scope(r, "read")
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	if _, err := core.QueryKeys(r, "validation_failed"); err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	var value messageDelivery
+	var nativeSend sql.NullString
+	var validRoot sql.NullBool
+	var seen, acknowledged sql.NullBool
+	var revision sql.NullInt64
+	err = h.store.Read(r.Context(), scope, func(ctx context.Context, tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `SELECT m.id,COALESCE(m.sender_worker_id,''),m.recipient_worker_id,s.seen,s.acknowledged,CASE WHEN typeof(s.revision)='integer' THEN s.revision END,m.origin_kind,`+workerCreationEvidenceSQL+","+controllerRootValidSQL+` FROM inbox_messages m LEFT JOIN inbox_recipient_state s ON s.project_id=m.project_id AND s.message_id=m.id AND s.worker_id=m.recipient_worker_id LEFT JOIN inbox_worker_creation wc ON wc.message_sequence=m.sequence WHERE m.project_id=? AND m.id=?`+originSQL(ctx, "m."), scope.ProjectID, r.PathValue("message_id")).Scan(&value.ID, &value.SenderWorkerID, &value.RecipientWorkerID, &seen, &acknowledged, &revision, &value.OriginKind, &nativeSend, &validRoot)
+		if err != nil {
+			return selectedMessageReadError(err)
+		}
+		return nil
+	})
+	if err != nil {
+		core.WriteError(w, err)
+		return
+	}
+	value.OriginKind = wireOrigin(value.OriginKind)
+	if !seen.Valid || !acknowledged.Valid || !revision.Valid || !validWorkerSendEvidence(nativeSend) || !validRoot.Valid || !validRoot.Bool || !validReceiptRevision(value.OriginKind, nativeSend.String != "", seen.Bool, acknowledged.Bool, revision.Int64) || !cleanID(value.ID) || !utf8.ValidString(value.ID) || !validMessageOrigin(value.OriginKind, value.SenderWorkerID) || !validStoredRecipientID(value.RecipientWorkerID) {
+		core.WriteError(w, core.Fail("storage_unavailable", "Stored message delivery is unavailable.", http.StatusInternalServerError))
+		return
+	}
+	value.Seen, value.Acknowledged = seen.Bool, acknowledged.Bool
+	core.WriteJSON(w, http.StatusOK, value)
+}
+
+// Keep selected body and delivery reads consistent without turning an ordinary
+// missing resource into a storage failure.
+func selectedMessageReadError(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return missing(err)
+	}
+	return core.NormalizeStorageError(err)
 }

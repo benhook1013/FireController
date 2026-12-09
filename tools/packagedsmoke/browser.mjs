@@ -177,7 +177,12 @@ try {
   need(await page.evaluate(key => sessionStorage.getItem(key), bindingKey) === binding);
   await expect(page.getByRole('button', {name:'Open Builder inbox', exact:true})).toHaveAttribute('aria-pressed', 'true');
   phase = 'metadata-live-update';
-  const liveReceipt = await write('PUT', '/presentation', {expected_revision:1, presentation:{name:title, brand_name:'Smoke live <literal>', theme}});
+  const extendedAppearance = {
+    worker_order: [config.worker, config.other_worker],
+    review_groups: [{title:'Foundation', pull_numbers:[42]}],
+    suggested_max_pr_files: 83,
+  };
+  const liveReceipt = await write('PUT', '/presentation', {expected_revision:1, presentation:{name:title, brand_name:'Smoke live <literal>', theme, ...extendedAppearance}});
   need(liveReceipt.revision === 2 && liveReceipt.outcome === 'updated');
   await expect.poll(async () => (await appearance()).brand, {timeout:5000}).toBe('Smoke live <literal>');
   need(metadataStreams === 2 && presentationReads === 3 && inboxStreams === 1 && sessionPosts === 1);
@@ -234,7 +239,7 @@ try {
   await page.getByText('Live note detail <literal> updated', {exact:true}).waitFor();
 
   phase = 'live-reviews';
-  await page.getByRole('navigation', {name:'Project navigation'}).getByRole('link', {name:'Reviews', exact:true}).click();
+  await page.getByRole('navigation', {name:'Project navigation'}).getByRole('link', {name:'Review queue', exact:true}).and(page.locator('a[href$="/reviews"]')).click();
   await page.getByRole('heading', {name:'Review workspace unconfigured', exact:true}).waitFor();
   const pull = (number, state, title) => ({number, title, state, head_sha:'a'.repeat(40), base_ref:'main', base_sha:'b'.repeat(40), ci_state:'unknown', mergeability:'unknown', complete:true, runs:[], attempts:[]});
   const merged = pull(31, 'merged', 'Retained merged smoke PR');
@@ -333,11 +338,27 @@ try {
   phase = 'explicit-actions-settings';
   await page.getByRole('navigation',{name:'Project navigation'}).getByRole('link',{name:'Settings',exact:true}).click();
   await page.getByLabel('Project name',{exact:true}).fill('Browser configured project');
-  await page.getByLabel('Brand name',{exact:true}).fill('Browser configured brand');
+  await page.getByLabel('Brand name',{exact:true}).fill('Browser configured <brand>');
   const settingsSaved = page.waitForResponse(r=>r.request().method()==='PUT' && new URL(r.url()).pathname===prefix+'/presentation');
   await page.getByRole('button',{name:'Save appearance',exact:true}).click();
   need((await settingsSaved).status()===200);
-  await expect.poll(async()=>(await appearance()).brand).toBe('Browser configured brand');
+  await page.getByRole('heading',{name:'Browser configured project',exact:true}).waitFor();
+  await expect.poll(async () => (await appearance()).brand, {timeout:5000}).toBe('Browser configured <brand>');
+  checkpoint = 'settings-extended-fields';
+  const readSaved = await fetch(config.origin + prefix + '/presentation', {
+    headers: {'Authorization':'Bearer '+admin, 'X-FC-Instance':config.instance},
+    signal:AbortSignal.timeout(5000),
+  });
+  need(readSaved.status === 200);
+  const {presentation:saved} = await readSaved.json();
+  need(saved.name === 'Browser configured project' && saved.brand_name === 'Browser configured <brand>');
+  const expectedTheme = Object.entries(theme);
+  need(saved.theme && Object.keys(saved.theme).length === expectedTheme.length
+    && expectedTheme.every(([key, value]) => Object.hasOwn(saved.theme, key) && saved.theme[key] === value));
+  need(JSON.stringify(saved.worker_order) === JSON.stringify(extendedAppearance.worker_order));
+  need(saved.review_groups?.length === 1 && saved.review_groups[0].title === extendedAppearance.review_groups[0].title
+    && JSON.stringify(saved.review_groups[0].pull_numbers) === JSON.stringify(extendedAppearance.review_groups[0].pull_numbers));
+  need(saved.suggested_max_pr_files === extendedAppearance.suggested_max_pr_files);
   checkpoint = 'settings-reload';
   await page.reload();
   await page.getByRole('heading',{name:'Browser configured project',exact:true}).waitFor();

@@ -12,10 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/benhook1013/FireController/internal/core"
 	"github.com/benhook1013/FireController/internal/inbox"
+	"github.com/benhook1013/FireController/internal/jobs"
 )
 
 const eventClientToken = "synthetic-message-events-client-token"
@@ -307,6 +309,91 @@ func TestMessageEventsWaitCatchesCommitAndReplayHasNoSecondEffect(t *testing.T) 
 		}
 	case <-time.After(time.Second):
 		t.Fatal("replay wait did not expire")
+	}
+}
+
+func TestAssignmentCommitWakesBoundedMessageEventsWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, project, _, recipient, dispatcher := messageSetup(t)
+		if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+			t.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("/", f.handler)
+		jobs.Register(mux, f.store)
+		cursor := snapshotRequest(t, f, project, recipient)
+		base := "/api/v1/projects/" + project
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		defer cancelWait()
+		results := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			path := base + "/message-events?include_assignments=true&wait_ms=4000&cursor=" + url.QueryEscape(cursor)
+			r := httptest.NewRequestWithContext(waitCtx, http.MethodGet, path, nil)
+			r.Header.Set("Authorization", "Bearer "+eventClientToken)
+			r.Header.Set("X-FC-Worker", recipient)
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			results <- w
+		}()
+		// The only durable block for this in-memory request is the wait
+		// after subscription and its empty authorized read. The fake clock
+		// does not advance while this goroutine remains runnable.
+		synctest.Wait()
+		select {
+		case w := <-results:
+			t.Fatalf("wait returned before the assignment: %d %s", w.Code, w.Body.String())
+		default:
+		}
+		body, err := json.Marshal(map[string]string{"title": "Fixture assignment", "worker_id": recipient})
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := require(t, request(mux, http.MethodPost, base+"/jobs", eventClientToken, "wake-on-assignment", dispatcher, string(body)), http.StatusCreated)
+		synctest.Wait()
+		select {
+		case w := <-results:
+			require(t, w, http.StatusOK)
+			var page core.EventPage
+			if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || page.TimedOut || len(page.Items) != 1 ||
+				page.Items[0].Type != "job.assigned" || page.Items[0].ResourceID != job["id"] {
+				t.Fatalf("wait did not return the committed assignment: %+v (%v)", page, err)
+			}
+		default:
+			t.Fatal("committed assignment did not wake the subscribed wait before its timer")
+		}
+	})
+}
+
+func TestAssignmentRetainedWorkerIDSurvivesReplayAndSnapshotValidation(t *testing.T) {
+	f, project, _, _, dispatcher := messageSetup(t)
+	if err := jobs.EnsureSchema(t.Context(), f.store); err != nil {
+		t.Fatal(err)
+	}
+	const legacy = "_legacy-recipient"
+	if _, err := f.store.DB().ExecContext(t.Context(), "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", project, legacy, "Legacy recipient"); err != nil {
+		t.Fatal(err)
+	}
+	cursor := snapshotRequest(t, f, project, legacy)
+	mux := http.NewServeMux()
+	mux.Handle("/", f.handler)
+	jobs.Register(mux, f.store)
+	base := "/api/v1/projects/" + project
+	job := require(t, request(mux, http.MethodPost, base+"/jobs", eventClientToken, "legacy-assignment", dispatcher,
+		`{"title":"Legacy assignment","worker_id":"`+legacy+`"}`), http.StatusCreated)
+	path := base + "/message-events?include_assignments=true&cursor=" + url.QueryEscape(cursor)
+	w := request(mux, http.MethodGet, path, eventClientToken, "", legacy, "")
+	require(t, w, http.StatusOK)
+	var page core.EventPage
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || len(page.Items) != 1 || page.Items[0].Type != "job.assigned" ||
+		page.Items[0].ResourceID != job["id"] {
+		t.Fatalf("retained recipient lost its assignment: %+v (%v)", page, err)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(page.Items[0].Payload, &payload); err != nil || payload["recipient_worker_id"] != legacy {
+		t.Fatalf("changed retained recipient identity: %+v (%v)", payload, err)
+	}
+	if err := inbox.ValidateSnapshot(t.Context(), f.store.DB(), inbox.WorkerCreationSchemaVersion); err != nil {
+		t.Fatalf("assignment made the retained Inbox snapshot invalid: %v", err)
 	}
 }
 
