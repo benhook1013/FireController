@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 
 	"github.com/benhook1013/FireController/internal/core"
 )
@@ -11,8 +12,62 @@ import (
 // EnsureSchema creates the fixed reviews read-model schema during startup.
 // Request handlers never perform DDL or compatibility migrations.
 func EnsureSchema(ctx context.Context, store *core.Store) error {
-	migrations := append(reviewSchemaMigrations(), historyMigrationSQL(), CurrentSummarySchemaSQLV8(), CurrentRunOrderSchemaSQL(), pullMetadataMigrationSQL(), attemptReasonMigrationSQL(), channelRunCountsMigrationSQL(), completedChannelRunCountsMigrationSQL(), ExternalHostedSchemaSQL())
-	return store.EnsureSchemaWithBackfill(ctx, "reviews", migrations, ensureCurrentReviewIndexes)
+	migrations := append(reviewMigrationsThroughV15(), ReviewSizeCompletionSchemaSQL())
+	var priorVersion int
+	if err := store.EnsureSchemaWithCompatibility(ctx, "reviews", migrations, func(ctx context.Context, conn *sql.Conn, version int) error {
+		priorVersion = version
+		if err := reconcileReviewSchemaLineage(ctx, conn, version); err != nil {
+			return err
+		}
+		if version == ReviewSizeCompletionSchemaVersion {
+			// This predecessor already owns its retained witness. Prove it from
+			// canonical history before startup accepts this version;
+			// rebuilding malformed data here would conceal a damaged predecessor.
+			if err := ValidateHistoryReferences(ctx, conn); err != nil {
+				return err
+			}
+			return ValidateReviewSizeCompletion(ctx, conn)
+		}
+		return nil
+	}, func(ctx context.Context, conn *sql.Conn) error {
+		if err := ensureCurrentReviewIndexes(ctx, conn); err != nil {
+			return err
+		}
+		if priorVersion < ReviewSizeCompletionSchemaVersion {
+			return backfillReviewSizeCompletion(ctx, conn)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := store.EnsureSchemaWithCompatibility(ctx, ActivityIndexDomain, [][]string{ActivityIndexSchemaSQL()}, checkActivityIndex, backfillActivityIndex); err != nil {
+		return err
+	}
+	if err := store.EnsureSchemaWithCompatibility(ctx, RunOrderBasisDomain, [][]string{RunOrderBasisSchemaSQL()},
+		func(ctx context.Context, conn *sql.Conn, version int) error {
+			if version > 0 {
+				return ValidateRunOrderBasis(ctx, conn)
+			}
+			return nil
+		},
+		func(ctx context.Context, conn *sql.Conn) error { return backfillRunOrderBasis(ctx, conn) }); err != nil {
+		return err
+	}
+	if err := store.EnsureSchemaWithCompatibility(ctx, CurrentNonworkerFrontDomain, [][]string{CurrentNonworkerFrontSchemaSQL()},
+		checkCurrentNonworkerFront, nil); err != nil {
+		return err
+	}
+	if err := store.EnsureSchema(ctx, "review_retention_indexes", SnapshotReferenceIndexSchemaSQL()); err != nil {
+		return err
+	}
+	if err := store.EnsureSchema(ctx, "review_hosted_request_times", HostedRequestTimeSchemaSQL()); err != nil {
+		return err
+	}
+	return EnsureNotificationSchema(ctx, store)
+}
+
+func reviewMigrationsThroughV15() [][]string {
+	return append(reviewSchemaMigrations(), historyMigrationSQL(), CurrentSummarySchemaSQLV8(), CurrentRunOrderSchemaSQL(), pullMetadataMigrationSQL(), attemptReasonMigrationSQL(), channelRunCountsMigrationSQL(), ExternalHostedSchemaSQL(), deliverySelectionMigrationSQL(), completedChannelRunCountsMigrationSQL(), operationalProofMigrationSQL(), findingTextMigrationSQL(), widenPullMetadataMigrationSQL())
 }
 
 // ensureCurrentReviewIndexes runs after pending DDL, in the same exclusive
@@ -203,4 +258,330 @@ func reviewSchemaMigrations() [][]string {
 	}, {
 		`ALTER TABLE review_findings ADD COLUMN route_json TEXT NOT NULL DEFAULT 'null'`,
 	}}
+}
+
+func reviewSchemaDefinition(body string) string {
+	return strings.TrimSuffix(strings.TrimSpace(body), ";")
+}
+
+// Versions 10 and 11 were assigned independently by the released main/review
+// slices and the integrated development lineage. Recognize their exact physical
+// prerequisites before interpreting pending version numbers. Never rewind the
+// stamp or rewrite retained review bodies; ordinary migrations converge at 13 and continue from there.
+func reconcileReviewSchemaLineage(ctx context.Context, conn *sql.Conn, version int) error {
+	if err := ReviewSizeCompletionLayout(ctx, conn, version >= ReviewSizeCompletionSchemaVersion); err != nil {
+		return err
+	}
+	if version < 10 {
+		return nil
+	}
+	incompatible := func() error {
+		return core.Fail("schema_incompatible", "The retained reviews schema does not match a supported migration lineage; no migration was applied.", 500)
+	}
+	definition := func(name, kind string) (string, error) {
+		var actualKind, body string
+		err := conn.QueryRowContext(ctx, `SELECT type,sql FROM sqlite_schema WHERE name=?`, name).Scan(&actualKind, &body)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if actualKind != kind {
+			return "", incompatible()
+		}
+		return reviewSchemaDefinition(body), nil
+	}
+	pull, err := definition("review_pull_versions", "table")
+	if err != nil {
+		return err
+	}
+	view, err := definition("review_pulls", "view")
+	if err != nil {
+		return err
+	}
+	oldPull := pull == reviewSchemaDefinition(HistorySchemaSQLV10()[0]) && view == reviewSchemaDefinition(HistoryReadViewSQLV10()["review_pulls"])
+	selectedView := view == reviewSchemaDefinition(HistoryReadViewSQL()["review_pulls"])
+	selectedPull := pull == reviewSchemaDefinition(HistorySchemaSQLV14()[0]) && selectedView
+	widenedPull := pull == reviewSchemaDefinition(HistorySchemaSQL()[0]) && selectedView
+	if !oldPull && !selectedPull && !widenedPull {
+		return incompatible()
+	}
+	table, err := definition("review_hosted_discovery_state", "table")
+	if err != nil {
+		return err
+	}
+	index, err := definition("review_run_versions_external_source", "index")
+	if err != nil {
+		return err
+	}
+	frontier := table == reviewSchemaDefinition(ExternalHostedSchemaSQL()[0]) && index == reviewSchemaDefinition(ExternalHostedSchemaSQL()[1])
+	absentFrontier := table == "" && index == ""
+	if !frontier && !absentFrontier {
+		return incompatible()
+	}
+	var repair []string
+	switch version {
+	case 10:
+		if !oldPull {
+			return incompatible()
+		}
+		if absentFrontier {
+			repair = ExternalHostedSchemaSQL()
+		} // main v10: completed counters, no discovery.
+	case 11:
+		if !frontier || widenedPull {
+			return incompatible()
+		}
+		if oldPull {
+			repair = deliverySelectionMigrationSQL()
+		} // review slice v11: discovery, no Delivery.
+	case 12, 13, 14, 15, ReviewSizeCompletionSchemaVersion:
+		if !frontier || (version >= 15 && !widenedPull) || (version < 15 && !selectedPull) {
+			return incompatible()
+		}
+		type schemaObject struct{ name, kind, expected string }
+		var required []schemaObject
+		switch version {
+		case 12, 13:
+			// The next migration reads or replaces the installed finding objects.
+			// Classify the exact predecessor before changing its table or view.
+			findingTables := HistorySchemaSQLV12()
+			findingView := HistoryReadViewSQLV12()["review_findings"]
+			if version == 13 {
+				findingTables = HistorySchemaSQLV13()
+				findingView = HistoryReadViewSQLV13()["review_findings"]
+			}
+			for _, table := range findingTables {
+				if strings.HasPrefix(table, "CREATE TABLE review_finding_versions ") {
+					required = append(required, schemaObject{"review_finding_versions", "table", table})
+					break
+				}
+			}
+			required = append(required, schemaObject{"review_findings", "view", findingView})
+		case 14, 15, ReviewSizeCompletionSchemaVersion:
+			required = append(required,
+				schemaObject{"review_finding_texts", "table", findingTextTableSQL},
+				schemaObject{"review_finding_versions", "table", findingVersionTableSQL},
+				schemaObject{"review_findings", "view", HistoryReadViewSQL()["review_findings"]},
+			)
+		}
+		if version >= 13 {
+			required = append(required, schemaObject{"review_runs", "view", HistoryReadViewSQL()["review_runs"]})
+		}
+		for _, object := range required {
+			actual, err := definition(object.name, object.kind)
+			if err != nil {
+				return err
+			}
+			if actual != reviewSchemaDefinition(object.expected) {
+				return incompatible()
+			}
+		}
+	default:
+		return incompatible()
+	}
+	for _, statement := range repair {
+		if _, err := conn.ExecContext(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Review identity/history is independent of deliberate Delivery enrollment.
+// Existing catalog entries remain selected; first-use worker reports create an
+// unselected identity. Selection travels with immutable PR versions.
+func deliverySelectionMigrationSQL() []string {
+	return []string{
+		`ALTER TABLE review_pull_versions ADD COLUMN delivery_selected INTEGER NOT NULL DEFAULT 1 CHECK (delivery_selected IN (0,1))`,
+		`DROP VIEW review_pulls`, HistoryReadViewSQL()["review_pulls"],
+	}
+}
+
+// SnapshotReferenceIndexSchemaSQL returns the canonical retention index DDL
+// for startup and backup validation. Both key columns let retention and
+// SQLite check a snapshot reference without scanning project history.
+// The workspace has at most one row per project and already uses its primary key.
+func SnapshotReferenceIndexSchemaSQL() []string {
+	return []string{
+		`CREATE INDEX review_pull_versions_snapshot ON review_pull_versions(project_id,version_revision)`,
+		`CREATE INDEX review_run_versions_snapshot ON review_run_versions(project_id,version_revision)`,
+		`CREATE INDEX review_attempt_versions_snapshot ON review_attempt_versions(project_id,version_revision)`,
+		`CREATE INDEX review_retired_versions_snapshot ON review_retired_versions(project_id,version_revision)`,
+		`CREATE INDEX review_pull_memberships_snapshot_start ON review_pull_memberships(project_id,start_revision)`,
+		`CREATE INDEX review_run_memberships_snapshot_start ON review_run_memberships(project_id,start_revision)`,
+		`CREATE INDEX review_attempt_memberships_snapshot_start ON review_attempt_memberships(project_id,start_revision)`,
+		`CREATE INDEX review_retired_memberships_snapshot_start ON review_retired_memberships(project_id,start_revision)`,
+		`CREATE INDEX review_pull_memberships_snapshot_end ON review_pull_memberships(project_id,end_revision)`,
+		`CREATE INDEX review_run_memberships_snapshot_end ON review_run_memberships(project_id,end_revision)`,
+		`CREATE INDEX review_attempt_memberships_snapshot_end ON review_attempt_memberships(project_id,end_revision)`,
+		`CREATE INDEX review_retired_memberships_snapshot_end ON review_retired_memberships(project_id,end_revision)`,
+	}
+}
+
+// Collect compact authority edges in bounded keyset pages. The temporary
+// grouping lives in SQLite, not an archive-sized Go map; a huge single pull
+// still never widens an input page or a batch of count publications.
+const reviewSizeBackfillPage = 128
+
+func backfillReviewSizeCompletion(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE fcd_review_size_edges (
+ project_id TEXT NOT NULL,pull INTEGER NOT NULL,revision INTEGER NOT NULL,owners INTEGER NOT NULL,runs INTEGER NOT NULL,
+ PRIMARY KEY(project_id,pull,revision)
+) WITHOUT ROWID`); err != nil {
+		return err
+	}
+	for _, runs := range []bool{false, true} {
+		if err := stageReviewSizeBackfillEdges(ctx, conn, runs); err != nil {
+			return err
+		}
+	}
+	if err := consumeReviewSizeBackfillEdges(ctx, conn); err != nil {
+		return err
+	}
+	_, err := conn.ExecContext(ctx, `DROP TABLE temp.fcd_review_size_edges`)
+	return err
+}
+
+func stageReviewSizeBackfillEdges(ctx context.Context, conn *sql.Conn, runs bool) error {
+	table, id, pull, join, eligible := "review_pull_memberships", "number", "m.number", "", "1"
+	if runs {
+		table, id, pull = "review_run_memberships", "id", "m.pull_number"
+		join = " LEFT JOIN review_run_versions v ON (v.project_id,v.id,v.version_revision,v.pull_number)=(m.project_id,m.id,m.version_revision,m.pull_number)"
+		eligible = "v.outcome='completed' AND v.complete=1 AND v.attributable=1"
+	}
+	order := "project_id," + id + ",start_revision"
+	query := `SELECT m.project_id,m.` + id + "," + pull + `,m.start_revision,m.end_revision,
+ COALESCE((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='` + core.ReviewHistoryFloorPrefix + `'||m.project_id),1),` + eligible +
+		" FROM (SELECT * FROM " + table + " %s ORDER BY " + order + " LIMIT ?) m" + join +
+		" ORDER BY m.project_id,m." + id + ",m.start_revision"
+	type member struct {
+		project            string
+		key                any
+		pull, start, floor int64
+		end                sql.NullInt64
+		eligible           sql.NullBool
+	}
+	var tail member
+	advance := `INSERT INTO temp.fcd_review_size_edges VALUES(?,?,?,?,?)
+ ON CONFLICT(project_id,pull,revision) DO UPDATE SET owners=owners+excluded.owners,runs=runs+excluded.runs`
+	for {
+		where := ""
+		args := []any{reviewSizeBackfillPage}
+		if tail.key != nil {
+			where = "WHERE (" + order + ")>(?,?,?)"
+			args = []any{tail.project, tail.key, tail.start, reviewSizeBackfillPage}
+		}
+		rows, err := conn.QueryContext(ctx, strings.Replace(query, "%s", where, 1), args...)
+		if err != nil {
+			return err
+		}
+		page := make([]member, 0, reviewSizeBackfillPage)
+		for rows.Next() {
+			var m member
+			if err := rows.Scan(&m.project, &m.key, &m.pull, &m.start, &m.end, &m.floor, &m.eligible); err != nil {
+				rows.Close()
+				return err
+			}
+			page = append(page, m)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		for _, m := range page {
+			tail = m
+			if !m.eligible.Valid {
+				return historyInconsistent()
+			}
+			if !m.eligible.Bool || m.end.Valid && m.end.Int64 <= m.floor {
+				continue
+			}
+			var ownerDelta, runDelta int64
+			if runs {
+				runDelta = 1
+			} else {
+				ownerDelta = 1
+			}
+			if _, err := conn.ExecContext(ctx, advance, m.project, m.pull, max(m.start, m.floor), ownerDelta, runDelta); err != nil {
+				return err
+			}
+			if m.end.Valid {
+				if _, err := conn.ExecContext(ctx, advance, m.project, m.pull, m.end.Int64, -ownerDelta, -runDelta); err != nil {
+					return err
+				}
+			}
+		}
+		if len(page) < reviewSizeBackfillPage {
+			return nil
+		}
+	}
+}
+
+func consumeReviewSizeBackfillEdges(ctx context.Context, conn *sql.Conn) error {
+	type boundary struct {
+		project                      string
+		pull, revision, owners, runs int64
+	}
+	var tail, state boundary
+	var start int64
+	emit := func(end any) error {
+		_, err := conn.ExecContext(ctx, `INSERT INTO review_size_completions VALUES(?,?,?,?,?)`, state.project, state.pull, start, end, state.runs)
+		return err
+	}
+	for {
+		rows, err := conn.QueryContext(ctx, `SELECT project_id,pull,revision,owners,runs FROM temp.fcd_review_size_edges
+ WHERE (project_id,pull,revision)>(?,?,?) ORDER BY project_id,pull,revision LIMIT ?`,
+			tail.project, tail.pull, tail.revision, reviewSizeBackfillPage)
+		if err != nil {
+			return err
+		}
+		page := make([]boundary, 0, reviewSizeBackfillPage)
+		for rows.Next() {
+			var b boundary
+			if err := rows.Scan(&b.project, &b.pull, &b.revision, &b.owners, &b.runs); err != nil {
+				rows.Close()
+				return err
+			}
+			page = append(page, b)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		for _, b := range page {
+			tail = b
+			if state.project != b.project || state.pull != b.pull {
+				if state.owners == 1 {
+					if err := emit(nil); err != nil {
+						return err
+					}
+				}
+				state, start = boundary{project: b.project, pull: b.pull}, 0
+			}
+			owners, runs := state.owners+b.owners, state.runs+b.runs
+			if owners < 0 || owners > 1 || runs < 0 || owners == 0 && runs != 0 {
+				return historyInconsistent()
+			}
+			if b.owners == 0 && b.runs == 0 {
+				continue // A body/version change without a count or visibility change.
+			}
+			if state.owners == 1 {
+				if err := emit(b.revision); err != nil {
+					return err
+				}
+			}
+			state.owners, state.runs, start = owners, runs, b.revision
+		}
+		if len(page) < reviewSizeBackfillPage {
+			break
+		}
+	}
+	if state.owners == 1 {
+		return emit(nil)
+	}
+	return nil
 }

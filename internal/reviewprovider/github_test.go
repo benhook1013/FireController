@@ -1134,3 +1134,25 @@ func TestGitHubPaginationAcceptsThreeAdjacentPagesOnOriginalCollection(t *testin
 		}
 	}
 }
+
+func TestGitHubClosedPullKeepsOptionalCanonicalTimeSeparateFromIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra string
+		want  string
+	}{
+		{"omitted", "", ""},
+		{"offset", `,"closed_at":"2026-10-01T14:30:11+05:30"`, "2026-10-01T09:00:11Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(`{"title":"Closed ordinarily","number":2,"state":"closed","merged":false,"head":{"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":null},"base":{"sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","ref":"main","repo":{"id":1418705294,"full_name":"benhook1013/FireController","default_branch":"main"}},"changed_files":4` + tc.extra + "}"))
+			}))
+			defer server.Close()
+			pull, at, err := testGitHub(server, "local-fixture-token").PullWithTerminalTime(t.Context(), "benhook1013/FireController", 2)
+			if err != nil || at != tc.want || pull.Number != 2 || pull.State != "closed" {
+				t.Fatalf("ordinary closed pull = %#v, %q, %v", pull, at, err)
+			}
+		})
+	}
+}

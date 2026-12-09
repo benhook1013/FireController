@@ -15,21 +15,22 @@ type ObservationRequest struct {
 }
 
 type PullInput struct {
-	MergeStateStatus string     `json:"merge_state_status,omitempty"`
-	Diff             *PullDiff  `json:"diff,omitempty"`
-	IsDraft          *bool      `json:"is_draft,omitempty"`
-	MergedAt         string     `json:"merged_at,omitempty"`
-	Number           int64      `json:"number"`
-	Title            string     `json:"title"`
-	State            string     `json:"state"`
-	HeadSHA          string     `json:"head_sha"`
-	BaseRef          string     `json:"base_ref"`
-	BaseSHA          string     `json:"base_sha"`
-	CIState          string     `json:"ci_state"`
-	Mergeability     string     `json:"mergeability"`
-	Complete         bool       `json:"complete"`
-	Runs             []RunInput `json:"runs"`
-	Attempts         []Attempt  `json:"attempts"`
+	Branches         *PullBranches `json:"-"`
+	MergeStateStatus string        `json:"merge_state_status,omitempty"`
+	Diff             *PullDiff     `json:"diff,omitempty"`
+	IsDraft          *bool         `json:"is_draft,omitempty"`
+	MergedAt         string        `json:"merged_at,omitempty"`
+	Number           int64         `json:"number"`
+	Title            string        `json:"title"`
+	State            string        `json:"state"`
+	HeadSHA          string        `json:"head_sha"`
+	BaseRef          string        `json:"base_ref"`
+	BaseSHA          string        `json:"base_sha"`
+	CIState          string        `json:"ci_state"`
+	Mergeability     string        `json:"mergeability"`
+	Complete         bool          `json:"complete"`
+	Runs             []RunInput    `json:"runs"`
+	Attempts         []Attempt     `json:"attempts"`
 }
 
 type RetiredPull struct {
@@ -87,18 +88,19 @@ type FindingRoute struct {
 }
 
 type Finding struct {
-	Route           *FindingRoute `json:"route,omitempty"`
-	SourceFindingID string        `json:"source_finding_id"`
-	Title           string        `json:"title"`
-	Detail          string        `json:"detail"`
-	Severity        string        `json:"severity"`
-	Disposition     string        `json:"disposition"`
-	DecisionReason  string        `json:"decision_reason"`
-	Actor           string        `json:"actor"`
-	DecidedAt       string        `json:"decided_at"`
-	FixSHA          string        `json:"fix_sha"`
-	ProofNote       string        `json:"proof_note"`
-	ResolvedAt      string        `json:"resolved_at"`
+	OperationalProof *OperationalProof `json:"operational_proof,omitempty"`
+	Route            *FindingRoute     `json:"route,omitempty"`
+	SourceFindingID  string            `json:"source_finding_id"`
+	Title            string            `json:"title"`
+	Detail           string            `json:"detail"`
+	Severity         string            `json:"severity"`
+	Disposition      string            `json:"disposition"`
+	DecisionReason   string            `json:"decision_reason"`
+	Actor            string            `json:"actor"`
+	DecidedAt        string            `json:"decided_at"`
+	FixSHA           string            `json:"fix_sha"`
+	ProofNote        string            `json:"proof_note"`
+	ResolvedAt       string            `json:"resolved_at"`
 }
 
 type Receipt struct {
@@ -121,6 +123,21 @@ type AttemptSummary struct {
 	Reason           string `json:"reason,omitempty"`
 }
 
+// AcceptedSeverity is a read-only breakdown of the authoritative accepted scalar.
+// Complete means the accepted severity buckets reconcile to the accepted scalar
+// and the complete finding inventory is retained. Native CLI runs with a partial
+// failed, cancelled, or rate-limited result are an exception when they have
+// recorded findings or were finalized: the breakdown covers retained accepted
+// findings only. Zero buckets with Complete false do not assert observed zeros.
+type AcceptedSeverity struct {
+	Critical int64 `json:"critical"`
+	Major    int64 `json:"major"`
+	Minor    int64 `json:"minor"`
+	Trivial  int64 `json:"trivial"`
+	Unknown  int64 `json:"unknown"`
+	Complete bool  `json:"complete"`
+}
+
 // FindingView preserves the original finding and adds presentation-only evidence.
 type FindingView struct {
 	Finding
@@ -128,61 +145,79 @@ type FindingView struct {
 }
 
 type RunSummary struct {
-	Source         string   `json:"source"`
-	ID             string   `json:"id"`
-	PullNumber     int64    `json:"pull_number"`
-	SourceRunID    string   `json:"source_run_id"`
-	Channel        string   `json:"channel"`
-	HeadSHA        string   `json:"head_sha"`
-	Reviewer       string   `json:"reviewer"`
-	Scope          string   `json:"scope"`
-	Outcome        string   `json:"outcome"`
-	Attributable   bool     `json:"attributable"`
-	Complete       bool     `json:"complete"`
-	StartedAt      string   `json:"started_at"`
-	FinishedAt     string   `json:"finished_at"`
-	Found          int64    `json:"found"`
-	Accepted       int64    `json:"accepted"`
-	Routed         int64    `json:"routed"`
-	Finalized      bool     `json:"finalized"`
-	Fixed          int64    `json:"fixed"`
-	CoverageLimits []string `json:"coverage_limits"`
+	CurrentAccepted     *int64            `json:"current_accepted,omitempty"`
+	CurrentPendingFixes *int64            `json:"current_pending_fixes,omitempty"`
+	DisplayStartAt      string            `json:"display_start_at,omitempty"`
+	DisplayRequestAt    string            `json:"display_request_at,omitempty"`
+	RetainedUndecided   *int64            `json:"retained_undecided,omitempty"`
+	AcceptedSeverity    *AcceptedSeverity `json:"accepted_severity,omitempty"`
+	Source              string            `json:"source"`
+	ID                  string            `json:"id"`
+	PullNumber          int64             `json:"pull_number"`
+	SourceRunID         string            `json:"source_run_id"`
+	Channel             string            `json:"channel"`
+	HeadSHA             string            `json:"head_sha"`
+	Reviewer            string            `json:"reviewer"`
+	Scope               string            `json:"scope"`
+	Outcome             string            `json:"outcome"`
+	Attributable        bool              `json:"attributable"`
+	Complete            bool              `json:"complete"`
+	StartedAt           string            `json:"started_at"`
+	FinishedAt          string            `json:"finished_at"`
+	Found               int64             `json:"found"`
+	Accepted            int64             `json:"accepted"`
+	Routed              int64             `json:"routed"`
+	Finalized           bool              `json:"finalized"`
+	Fixed               int64             `json:"fixed"`
+	CoverageLimits      []string          `json:"coverage_limits"`
 }
 
 type PullSummary struct {
-	Observation      *PullObservationHealth `json:"observation,omitempty"`
+	Priority         bool  `json:"priority,omitempty"`
+	ParentPullNumber int64 `json:"parent_pull_number,omitempty"`
+	ParentBaseMoved  bool  `json:"parent_base_moved,omitempty"`
 	mergeStateStatus string
-	Diff             *PullDiff        `json:"diff,omitempty"`
-	IsDraft          *bool            `json:"is_draft,omitempty"`
-	MergedAt         string           `json:"merged_at,omitempty"`
-	Number           int64            `json:"number"`
-	Title            string           `json:"title"`
-	State            string           `json:"state"`
-	HeadSHA          string           `json:"head_sha"`
-	BaseRef          string           `json:"base_ref"`
-	BaseSHA          string           `json:"base_sha"`
-	CIState          string           `json:"ci_state"`
-	Mergeability     string           `json:"mergeability"`
-	Complete         bool             `json:"complete"`
-	RunCount         int64            `json:"run_count"`
-	RunCounts        ChannelRunCounts `json:"run_counts"`
-	AttemptCount     int64            `json:"attempt_count"`
-	RecentRuns       []RunSummary     `json:"recent_runs"`
-	LatestAttempts   []AttemptSummary `json:"latest_attempts"`
+	MergeStatus      *MergeStatus           `json:"merge_status,omitempty"`
+	Observation      *PullObservationHealth `json:"observation,omitempty"`
+	// QueuePosition is set only on queue window views. Plain recent views
+	// use the saved zero-based position; topology-aware recent views use
+	// the zero-based projected display order. Merged history uses the
+	// projected history position, counting down as rows are returned.
+	QueuePosition  *int             `json:"queue_position,omitempty"`
+	Diff           *PullDiff        `json:"diff,omitempty"`
+	IsDraft        *bool            `json:"is_draft,omitempty"`
+	MergedAt       string           `json:"merged_at,omitempty"`
+	Number         int64            `json:"number"`
+	Title          string           `json:"title"`
+	State          string           `json:"state"`
+	HeadSHA        string           `json:"head_sha"`
+	BaseRef        string           `json:"base_ref"`
+	BaseSHA        string           `json:"base_sha"`
+	CIState        string           `json:"ci_state"`
+	Mergeability   string           `json:"mergeability"`
+	Complete       bool             `json:"complete"`
+	RunCount       int64            `json:"run_count"`
+	RunCounts      ChannelRunCounts `json:"run_counts"`
+	AttemptCount   int64            `json:"attempt_count"`
+	RecentRuns     []RunSummary     `json:"recent_runs"`
+	LatestAttempts []AttemptSummary `json:"latest_attempts"`
 }
 
 type QueueResponse struct {
-	Observer   *ObserverHealth `json:"observer,omitempty"`
-	ProjectID  string          `json:"project_id"`
-	Configured bool            `json:"configured"`
-	Revision   int64           `json:"revision"`
-	SnapshotID string          `json:"snapshot_id"`
-	Source     string          `json:"source"`
-	ObservedAt string          `json:"observed_at"`
-	RecordedAt string          `json:"recorded_at"`
-	Items      []PullSummary   `json:"items"`
-	Cursor     string          `json:"cursor,omitempty"`
-	HasMore    bool            `json:"has_more"`
+	Observer *ObserverHealth `json:"observer,omitempty"`
+	// HeadPosition is set only on selected views whose first nonmerged/nonclosed
+	// entry is known open. Unknown predecessors cannot establish an open head.
+	HeadPosition *int          `json:"head_position,omitempty"`
+	ProjectID    string        `json:"project_id"`
+	Configured   bool          `json:"configured"`
+	Revision     int64         `json:"revision"`
+	SnapshotID   string        `json:"snapshot_id"`
+	Source       string        `json:"source"`
+	ObservedAt   string        `json:"observed_at"`
+	RecordedAt   string        `json:"recorded_at"`
+	Items        []PullSummary `json:"items"`
+	Cursor       string        `json:"cursor,omitempty"`
+	HasMore      bool          `json:"has_more"`
 }
 
 type PullResponse struct {

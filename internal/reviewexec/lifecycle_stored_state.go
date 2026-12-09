@@ -64,7 +64,7 @@ func (s *lifecycleSchedule) holdStoredState(project string, number int64, lane l
 		due.enrichmentNext, due.enrichmentError = now.Add(s.options.OpenInterval), code
 		// Consume only the comparison that selected this failed claim. A later
 		// metadata update must still wake enrichment independently of the hold.
-		due.enrichmentHead, due.enrichmentBaseSHA, due.enrichmentBaseRef = wake.head, wake.baseSHA, wake.baseRef
+		due.enrichmentHead, due.enrichmentBaseSHA, due.enrichmentBaseRef, due.enrichmentState = wake.head, wake.baseSHA, wake.baseRef, wake.state
 	}
 	s.due[key] = due
 }

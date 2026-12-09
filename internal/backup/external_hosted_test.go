@@ -41,6 +41,16 @@ func externalHostedInventoryFixture(t *testing.T) *restoreFixture {
 }
 func TestExternalHostedCanonicalBackupAndInactiveRestore(t *testing.T) {
 	f := externalHostedInventoryFixture(t)
+	const source = "run:00000000-0000-0000-0000-000000000001"
+	const requestedAt, completedAt = "2026-10-20T00:00:30Z", "2026-10-20T00:01:00Z"
+	var timedRunID string
+	if err := f.store.BackgroundWrite(t.Context(), func(ctx context.Context, tx *sql.Tx) error {
+		var err error
+		timedRunID, err = reviews.RecordExternalHostedRequestTime(ctx, tx, f.project, 991, 7, strings.Repeat("c", 40), source, requestedAt, completedAt)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	before := backupRows(t, f.store.DB())
 	bundle := restoreBundle(t, f)
 	immutable := restoreTree(t, bundle.Path)
@@ -67,9 +77,14 @@ func TestExternalHostedCanonicalBackupAndInactiveRestore(t *testing.T) {
 	if err = db.QueryRow(`SELECT count(*) FROM review_hosted_discovery_state`).Scan(&count); err != nil || count != 1 {
 		t.Fatal(count, err)
 	}
+	var restoredPull int64
+	var restoredTime string
+	if err = db.QueryRow(`SELECT pull_number,requested_at FROM review_hosted_request_times WHERE project_id=? AND run_id=?`, f.project, timedRunID).Scan(&restoredPull, &restoredTime); err != nil || restoredPull != 7 || restoredTime != requestedAt {
+		t.Fatal("restore changed Hosted timing", restoredPull, restoredTime, err)
+	}
 	var detail, head string
 	var finalized, hosted int
-	if err = db.QueryRow(`SELECT detail FROM review_finding_versions WHERE source_finding_id='github-comment-1'`).Scan(&detail); err != nil || detail != "Literal retained provider detail" {
+	if err = db.QueryRow(`SELECT t.detail FROM review_finding_versions f JOIN review_finding_texts t USING(project_id,run_id,source_finding_id,text_revision) WHERE f.source_finding_id='github-comment-1'`).Scan(&detail); err != nil || detail != "Literal retained provider detail" {
 		t.Fatal(detail, err)
 	}
 	if err = db.QueryRow(`SELECT head_sha,finalized FROM review_run_versions WHERE source='github-hosted-observer'`).Scan(&head, &finalized); err != nil || head != strings.Repeat("c", 40) || finalized != 0 {
@@ -140,4 +155,41 @@ func TestExternalHostedEvidenceThreeBackupRemainsSupported(t *testing.T) {
 	if !reflect.DeepEqual(before, backupRows(t, f.store.DB())) {
 		t.Fatal("old evidence proof rewrote source")
 	}
+}
+
+func TestUninstalledReviewTimingRemainsAbsentAcrossBackup(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "source")
+	store, err := core.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	check := func(db *sql.DB) {
+		t.Helper()
+		var timingTable bool
+		err := db.QueryRowContext(ctx, `SELECT
+			EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='review_hosted_request_times')`).Scan(&timingTable)
+		if err != nil || timingTable {
+			t.Fatal("uninstalled timing domain changed", timingTable, err)
+		}
+	}
+	check(store.DB())
+	bundle, err := Create(ctx, store, dir, filepath.Join(t.TempDir(), "bundles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Inspect(ctx, bundle.Path); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "inactive")
+	if result, err := Restore(ctx, bundle.Path, dest); err != nil || result.State != "inactive" {
+		t.Fatal(result, err)
+	}
+	db, err := openSnapshot(ctx, filepath.Join(dest, "firecontroller.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	check(db)
 }

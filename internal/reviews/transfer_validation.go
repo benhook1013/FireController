@@ -10,6 +10,10 @@ import (
 )
 
 func normalizeTransfer(req *TransferRequest) ([]byte, error) {
+	return normalizeTransferPayload(req, true)
+}
+
+func normalizeTransferPayload(req *TransferRequest, enforceWireBudget bool) ([]byte, error) {
 	if req.Version != 1 || req.ExpectedRevision == nil || *req.ExpectedRevision < 0 || req.RepositoryID <= 0 || !validText(req.Publisher, 128, true) {
 		return nil, validationError("Provide transfer version one, an expected revision, repository identity and bounded publisher label.")
 	}
@@ -34,7 +38,7 @@ func normalizeTransfer(req *TransferRequest) ([]byte, error) {
 		if len(group.Pulls) == 0 {
 			return nil, validationError("Transfer groups require at least one selected pull.")
 		}
-		if err := validateObservationContent(group.Pulls, nil, false); err != nil {
+		if err := validateObservationRecords(group.Pulls, nil, false, group.Source == externalHostedSource); err != nil {
 			return nil, err
 		}
 		appearances += len(group.Pulls)
@@ -60,8 +64,11 @@ func normalizeTransfer(req *TransferRequest) ([]byte, error) {
 		}
 	}
 	body, err := json.Marshal(req)
-	if err != nil || len(body) > maxObservationBytes {
+	if err != nil || enforceWireBudget && len(body) > maxObservationBytes {
 		return nil, validationError("The normalized transfer exceeds 256 KiB.")
+	}
+	if !enforceWireBudget {
+		return body, nil
 	}
 	wrapped, err := json.Marshal(TransferApplyRequest{PreviewSHA256: strings.Repeat("0", 64), Batch: *req})
 	if err != nil || len(wrapped) > maxObservationBytes {

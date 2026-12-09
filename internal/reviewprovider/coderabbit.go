@@ -41,9 +41,27 @@ const (
 	cliReviewedFilesMax = 10000
 )
 
+// MaxFindingTitleBytes bounds provider titles retained from artifacts and
+// carried observations. The live parser uses the evidence ledger's lower limit.
+const MaxFindingTitleBytes = 4 << 10
+
+const cliLiveFindingTitleBytes = 500
+
 // ParseCLIReview parses bounded structured JSONL without running commands or
 // consulting configuration, the filesystem, credentials or provider state.
 func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedReview, error) {
+	return parseCLIReview(capture, exitCode, expected, true, cliLiveFindingTitleBytes)
+}
+
+// ParseCLIReviewArtifact checks the retained artifact's structure and, for a
+// completed review, binds it to the expected comparison ref. Failed captures
+// are diagnostic only. Unlike ParseCLIReview, it has no independent workspace
+// path; its reported working directory is shape-checked, not bound.
+func ParseCLIReviewArtifact(capture []byte, exitCode int, comparisonRef string) (ParsedReview, error) {
+	return parseCLIReview(capture, exitCode, CLIContext{BaseBranch: comparisonRef}, false, MaxFindingTitleBytes)
+}
+
+func parseCLIReview(capture []byte, exitCode int, expected CLIContext, bindWorkspace bool, titleLimit int) (ParsedReview, error) {
 	result := ParsedReview{Outcome: "uncertain", Findings: []ParsedFinding{}, ReviewedFiles: []string{}}
 	if exitCode != 0 {
 		result.Outcome = "failed"
@@ -122,7 +140,9 @@ func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedRe
 			if contexts > 1 || terminals != 0 || findingsBeforeContext {
 				return invalid()
 			}
-			contextValid = cliProse(expected.BaseBranch, cliLineMax, true) && cliProse(expected.WorkingDirectory, cliLineMax, true) && text["reviewType"] == "committed" && text["currentBranch"] == "HEAD" && text["baseBranch"] == expected.BaseBranch && text["workingDirectory"] == expected.WorkingDirectory
+			contextValid = cliProse(expected.BaseBranch, cliLineMax, true) &&
+				cliWorkspaceMatches(text["workingDirectory"], expected.WorkingDirectory, bindWorkspace) &&
+				text["reviewType"] == "committed" && text["currentBranch"] == "HEAD" && text["baseBranch"] == expected.BaseBranch
 		case "finding":
 			if terminals != 0 || len(result.Findings) == cliFindingMax {
 				return invalid()
@@ -130,7 +150,7 @@ func ParseCLIReview(capture []byte, exitCode int, expected CLIContext) (ParsedRe
 			if contexts == 0 {
 				findingsBeforeContext = true
 			}
-			if _, exists := fields["comment"]; !exists || !cliProse(text["title"], 500, true) || !cliProse(text["comment"], 16<<10, false) || !cliProse(text["severity"], cliLineMax, false) || !cliPortablePath(text["fileName"], true) || numbers["endLine"] != 0 && numbers["startLine"] > numbers["endLine"] {
+			if _, exists := fields["comment"]; !exists || !cliProse(text["title"], titleLimit, true) || !cliProse(text["comment"], 16<<10, false) || !cliProse(text["severity"], cliLineMax, false) || !cliPortablePath(text["fileName"], true) || numbers["endLine"] != 0 && numbers["startLine"] > numbers["endLine"] {
 				return invalid()
 			}
 			result.Findings = append(result.Findings, ParsedFinding{Title: text["title"], Detail: text["comment"], Severity: cliSeverity(text["severity"]), Path: text["fileName"], StartLine: numbers["startLine"], EndLine: numbers["endLine"]})
@@ -209,6 +229,15 @@ func cliTerminalState(value string) string {
 		return "uncertain"
 	}
 	return ""
+}
+
+// The live workspace is chosen by the operator and matched exactly; its
+// path is never projected as prose. Unbound captures still need a shape check.
+func cliWorkspaceMatches(reported, expected string, bound bool) bool {
+	if !bound {
+		return cliProse(reported, cliLineMax, true)
+	}
+	return reported != "" && len(reported) <= cliLineMax && utf8.ValidString(reported) && reported == expected
 }
 
 func cliProse(value string, max int, required bool) bool {

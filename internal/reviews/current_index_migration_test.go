@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -19,6 +18,11 @@ func currentIndexV10Fixture(t *testing.T) *apiFixture {
 	t.Helper()
 	f, _, _, _ := historyMigrationLegacyFixture(t)
 	if err := f.store.EnsureSchemaWithBackfill(t.Context(), "reviews", currentIndexV10Migrations(), backfillCurrentReviewIndexes); err != nil {
+		t.Fatal(err)
+	}
+	// Notification setup is independent of this retained reviews migration.
+	// Install it before digesting legacy rows so the before/after boundary is exact.
+	if err := EnsureNotificationSchema(t.Context(), f.store); err != nil {
 		t.Fatal(err)
 	}
 	return f
@@ -57,7 +61,7 @@ func TestCurrentIndexMigrationReusesValidV10Caches(t *testing.T) {
 	if err := EnsureSchema(t.Context(), f.store); err != nil {
 		t.Fatal("valid current indexes were rebuilt", err)
 	}
-	if after := metadataLegacyRows(t, f); !reflect.DeepEqual(after, before) {
+	if after := metadataLegacyRows(t, f); !metadataLegacyRowsEqual(before, after) {
 		t.Fatal("schema-only migration changed retained rows")
 	}
 	var definition string
@@ -111,7 +115,7 @@ func TestCurrentIndexMigrationRepairsOnlyDerivedDamage(t *testing.T) {
 				t.Fatal("derived damage was not repaired", err)
 			}
 			currentIndexAssertValid(t, f)
-			if after := metadataLegacyRows(t, f); !reflect.DeepEqual(after, before) {
+			if after := metadataLegacyRows(t, f); !metadataLegacyRowsEqual(before, after) {
 				t.Fatal("derived repair changed retained authority or failed to restore the caches")
 			}
 		})
