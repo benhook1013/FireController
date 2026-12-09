@@ -581,3 +581,60 @@ func TestParentMismatchRefreshUsesOnlyFreshExactPair(t *testing.T) {
 		})
 	}
 }
+
+type resyncingSourceReader struct {
+	*sourceReader
+	contains bool
+	fixes    bool
+	writes   int
+}
+
+func (r *resyncingSourceReader) ContainsCommit(ctx context.Context, repository, ancestor, head string) (bool, error) {
+	return r.contains, r.record(ctx, "compare:"+ancestor[:1]+"..."+head[:1])
+}
+
+func (r *resyncingSourceReader) ResyncPullBase(ctx context.Context, repository string, number int64, baseRef, head, parentHead string) (reviewprovider.Pull, bool, error) {
+	r.writes++
+	if err := r.record(ctx, fmt.Sprintf("resync:#%d:%s", number, baseRef)); err != nil {
+		return reviewprovider.Pull{}, false, err
+	}
+	pull := r.pulls[number]
+	if r.fixes {
+		pull.BaseSHA = parentHead
+		r.pulls[number] = pull
+	}
+	return pull, true, nil
+}
+
+// A stale GitHub base commit is repaired by reapplying the same base branch,
+// but only when the child already contains its parent's head; otherwise the
+// hold stands with no write.
+func TestParentMismatchRefreshResyncsOnlyContainedStaleBase(t *testing.T) {
+	for name, c := range map[string]struct {
+		contains, fixes, verified bool
+		writes                    int
+	}{
+		"stale base repaired":     {true, true, true, 1},
+		"write leaves it stale":   {true, false, false, 1},
+		"child lacks parent head": {false, true, false, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, _, _ := sourceFixture()
+			sourceBaseBranch(raw, 9, 1)
+			parent := reviewprovider.Pull{Number: 1, RepositoryID: 701, State: "open", HeadSHA: strings.Repeat("c", 40), BaseSHA: strings.Repeat("d", 40), HeadRef: "branch-1", BaseRef: "main", ChangedFiles: 1}
+			raw.pulls[1] = parent
+			reader := &resyncingSourceReader{sourceReader: raw, contains: c.contains, fixes: c.fixes}
+			old := reviewexec.SourcePlan{Repository: raw.repository, Pull: raw.pulls[9], ParentPullNumber: 1, ParentSHA: parent.HeadSHA}
+			fresh, verified, err := reviewexec.ReadParentMismatchRefresh(t.Context(), reader, old)
+			if err != nil || verified != c.verified || reader.writes != c.writes {
+				t.Fatalf("verified=%v err=%v writes=%d calls=%v", verified, err, reader.writes, raw.calls)
+			}
+			if c.verified && fresh.Pull.BaseSHA != parent.HeadSHA {
+				t.Fatalf("repaired base not adopted: %+v", fresh.Pull)
+			}
+			if !c.verified && fresh.Pull.BaseSHA != old.Pull.BaseSHA {
+				t.Fatalf("unrepaired plan changed: %+v", fresh.Pull)
+			}
+		})
+	}
+}

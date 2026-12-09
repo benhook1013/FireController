@@ -3,6 +3,7 @@ package reviewexec
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strconv"
 	"time"
@@ -22,6 +23,14 @@ type TargetReader interface {
 // same repository. Queue position never supplies repository dependency identity.
 type ParentReader interface {
 	ParentPull(context.Context, string, string) (reviewprovider.Pull, error)
+}
+
+// PullBaseResyncer repairs GitHub's stale PR base commit. It is used only when
+// the child already contains its parent's current head, so reapplying the
+// same base branch changes PR metadata, never commits or the review target.
+type PullBaseResyncer interface {
+	ContainsCommit(ctx context.Context, repository, ancestor, head string) (bool, error)
+	ResyncPullBase(ctx context.Context, repository string, number int64, baseRef, head, parentHead string) (reviewprovider.Pull, bool, error)
 }
 
 // ParentMismatchRefresher opts an observational phase into one bounded refresh.
@@ -62,10 +71,47 @@ func ReadParentMismatchRefresh(ctx context.Context, reader TargetReader, old Sou
 		if child.BaseSHA != old.Pull.BaseSHA {
 			return old, false, sourceHold("source_changed")
 		}
-		return old, false, nil
+		repaired, ok, err := resyncStalePullBase(ctx, reader, old.Repository.FullName, child, parent)
+		if err != nil || !ok {
+			return old, false, err
+		}
+		child, observed = repaired, stamp()
 	}
 	old.Pull, old.ObservedAt = child, observed
 	return old, true, nil
+}
+
+// resyncStalePullBase reapplies the child's own base branch when its head
+// already contains the parent's head, so only GitHub's recorded base commit
+// is stale. A failed or unproven repair leaves the original hold in place.
+func resyncStalePullBase(ctx context.Context, reader TargetReader, repository string, child, parent reviewprovider.Pull) (reviewprovider.Pull, bool, error) {
+	resyncer, ok := reader.(PullBaseResyncer)
+	if !ok {
+		return child, false, nil
+	}
+	contains, err := resyncer.ContainsCommit(ctx, repository, parent.HeadSHA, child.HeadSHA)
+	if err != nil || !contains {
+		// Real misalignment needs the owner's restack; a failed read is
+		// treated the same and the hold stands.
+		return child, false, nil
+	}
+	fresh, written, err := resyncer.ResyncPullBase(ctx, repository, child.Number, child.BaseRef, child.HeadSHA, parent.HeadSHA)
+	if err != nil {
+		slog.WarnContext(ctx, "stale PR base not resynced", "repository", repository, "pull_number", child.Number, "reason", lifecycleErrorCode(err))
+		return child, false, nil
+	}
+	if !written {
+		return child, false, nil
+	}
+	slog.InfoContext(ctx, "stale PR base resynced", "repository", repository, "pull_number", child.Number, "base_ref", child.BaseRef, "base_sha", fresh.BaseSHA, "parent_sha", parent.HeadSHA)
+	if !sameTarget(fresh, child.RepositoryID, child.Number) || fresh.State != "open" || fresh.Merged || fresh.HeadSHA != child.HeadSHA ||
+		fresh.BaseRef != child.BaseRef || fresh.BaseSHA != parent.HeadSHA || fresh.ChangedFiles < 1 || fresh.IsDraft != nil && *fresh.IsDraft {
+		return child, false, nil
+	}
+	if ctx.Err() != nil {
+		return child, false, sourceHold("observation_incomplete")
+	}
+	return fresh, true, nil
 }
 
 type SourcePlan struct {
