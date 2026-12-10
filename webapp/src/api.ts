@@ -167,7 +167,7 @@ function validWorker(value: unknown, projectId: string, historical = false): val
 function jobOwner(value: unknown): value is string {
   const maxAssignmentEventBytes = 4096;
   if (value === '' || workerIdentity(value)) return true;
-  if (!text(value, maxAssignmentEventBytes) || /[\uD800-\uDFFF]/u.test(value)) return false;
+  if (!contentText(value, maxAssignmentEventBytes)) return false;
   const encoded = JSON.stringify({ recipient_worker_id: value }).replace(/[<>&\u2028\u2029]/gu,
     char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0'));
   return new TextEncoder().encode(encoded).byteLength <= maxAssignmentEventBytes;
@@ -294,7 +294,7 @@ function validChecklistItems(value: unknown): value is ChecklistItem[] {
   return true;
 }
 function validChecklistHistoryEntry(value: unknown): value is ChecklistHistoryEntry {
-  return record(value) && keys(value, ['revision', 'job_revision', 'actor_id', 'worker_id', 'items', 'created_at']) && positive(value.revision) && positive(value.job_revision) && id(value.actor_id) && (value.worker_id === '' || id(value.worker_id)) && validChecklistItems(value.items) && assessmentTime(value.created_at);
+  return record(value) && keys(value, ['revision', 'job_revision', 'actor_id', 'worker_id', 'items', 'created_at']) && positive(value.revision) && positive(value.job_revision) && id(value.actor_id) && jobOwner(value.worker_id) && validChecklistItems(value.items) && assessmentTime(value.created_at);
 }
 function mapText(value: unknown, max: number, prose = false): value is string {
   return contentText(value, max, true) && !(prose ? /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u : /\p{Cc}/u).test(value);

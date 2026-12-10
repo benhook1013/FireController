@@ -65,7 +65,7 @@ Startup validates configuration without opening the credential or contacting the
 | `jobs_list` | Optional worker_id/status/limit/cursor; one compact job page. |
 | `jobs_assigned` | Optional status/limit/cursor; one compact page assigned to the bound worker. |
 | `job_read` | Required job_id; current job detail, brief, progress, remaining checklist and one bounded page of pending job-note previews. |
-| `job_history` | Required job_id and optional limit/cursor; explicit full-state history page. |
+| `job_history` | Required job_id and optional limit/cursor; explicit page of retained job revisions; historical blocker IDs are not recorded. |
 | `job_checkpoint_latest` | Required job_id; explicit latest checkpoint and current job revision, including null when none exists. |
 | `job_checkpoint_history` | Required job_id and optional limit/cursor; explicit newest-first checkpoint archive. |
 | `job_primary_read` | No fields; bound worker’s optional primary job and independent focus revision. |

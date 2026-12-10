@@ -6,7 +6,7 @@ const project = { id: 'project_one', name: 'Progress project', github_repository
 const instant = '2026-10-15T12:00:00Z';
 const update: JobUpdate = { id: 'update_one', project_id: project.id, job_id: 'job_one', job_revision: 2, sequence: 8, actor_id: 'principal_one', worker_id: '', body: '  exact <script>literal</script>\n🔥', evidence: ['second reference', 'first reference'], created_at: instant };
 const checklist: JobChecklist = { job_id: 'job_one', job_revision: 2, revision: 3, items: [{ id: '_first', text: '  exact task\n', done: false }, { id: 'Done-2', text: '<img src=x>', done: true }] };
-const entry: ChecklistHistoryEntry = { revision: 3, job_revision: 2, actor_id: 'principal_one', worker_id: '', items: checklist.items, created_at: instant };
+const entry: ChecklistHistoryEntry = { revision: 3, job_revision: 2, actor_id: 'principal_one', worker_id: 'worker:retained', items: checklist.items, created_at: instant };
 
 function json(value: unknown): Response { return new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } }); }
 async function api(): Promise<Api> {

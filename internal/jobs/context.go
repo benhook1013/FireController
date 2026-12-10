@@ -34,8 +34,14 @@ func validRetainedJobOwner(value string) bool {
 	return err == nil && len(encoded) <= core.MaxEventPayloadBytes
 }
 
+// The callers bind this field to the authenticated or joined stored project.
+// Its JSON form must be valid UTF-8, but it is not a route selector.
+func validStoredJobProjectID(value string) bool {
+	return value != "" && utf8.ValidString(value)
+}
+
 func validContextJob(value job) bool {
-	return validPrimaryID(value.ID) && validPrimaryID(value.ProjectID) && validRetainedJobOwner(value.WorkerID) && value.Revision > 0 && value.Title == strings.TrimSpace(value.Title) && utf8.ValidString(value.Title) && utf8.ValidString(value.Brief) && validateContent(value.Title, value.Brief, value.Status) == nil && contextTime(value.CreatedAt) && contextTime(value.UpdatedAt)
+	return validPrimaryID(value.ID) && validStoredJobProjectID(value.ProjectID) && validRetainedJobOwner(value.WorkerID) && value.Revision > 0 && value.Title == strings.TrimSpace(value.Title) && utf8.ValidString(value.Title) && utf8.ValidString(value.Brief) && validateContent(value.Title, value.Brief, value.Status) == nil && contextTime(value.CreatedAt) && contextTime(value.UpdatedAt)
 }
 func validContextCheckpoint(value fullCheckpoint, current job) bool {
 	return value.ProjectID == current.ProjectID && value.JobID == current.ID && validPrimaryID(value.ID) && validPrimaryID(value.ActorID) && (value.WorkerID == "" || validPrimaryID(value.WorkerID)) && value.Sequence > 0 && value.JobRevision <= current.Revision && contextTime(value.CreatedAt) && value.Evidence != nil && validateCheckpoint(checkpointRequest{ExpectedJobRevision: value.JobRevision, Done: value.Done, Next: value.Next, Blocker: &value.Blocker, Evidence: value.Evidence}) == nil

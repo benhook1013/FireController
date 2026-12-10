@@ -115,8 +115,10 @@ func validRetainedSummary(title, body string) bool {
 
 // SQL bounds each field before scanning so resealed oversized SQLite values
 // never allocate unbounded Go strings. Allow for UTF-16 storage while keeping
-// decoded limits in Go. Stream indexed history, one job at a time.
-const boundedSummaryColumns = `CASE WHEN typeof(project_id)='text' AND octet_length(project_id)<=128*octet_length('a') THEN project_id END,
+// decoded limits in Go. Use the authoritative project's row identity for
+// grouping without scanning its opaque text; a missing project fails Scan.
+// Stream indexed history, one job at a time.
+const boundedSummaryColumns = `(SELECT p._rowid_ FROM projects p WHERE p.id=s.project_id),
  CASE WHEN typeof(job_id)='text' AND octet_length(job_id)<=128*octet_length('a') THEN job_id END,
  CASE WHEN typeof(revision)='integer' THEN revision END,
  CASE WHEN typeof(job_revision)='integer' THEN job_revision END,
@@ -127,8 +129,8 @@ const boundedSummaryColumns = `CASE WHEN typeof(project_id)='text' AND octet_len
  CASE WHEN typeof(created_at)='text' AND octet_length(created_at)<=64*octet_length('a') THEN created_at END`
 
 type retainedSummary struct {
-	project, job                        string
-	revision, jobRevision               int64
+	project, revision, jobRevision      int64
+	job                                 string
 	title, body, actor, worker, created string
 }
 
@@ -146,14 +148,14 @@ func validateJobSummaryRows(ctx context.Context, db sqlReader) error {
 		return invalid()
 	}
 	for _, table := range []string{"job_summaries", "job_summary_history"} {
-		rows, err := db.QueryContext(ctx, `SELECT `+boundedSummaryColumns+` FROM `+table+` ORDER BY project_id,job_id,revision`)
+		rows, err := db.QueryContext(ctx, `SELECT `+boundedSummaryColumns+` FROM `+table+` s ORDER BY s.project_id,s.job_id,s.revision`)
 		if err != nil {
 			return invalid()
 		}
 		var previous retainedSummary
 		for rows.Next() {
 			var row retainedSummary
-			if rows.Scan(&row.project, &row.job, &row.revision, &row.jobRevision, &row.title, &row.body, &row.actor, &row.worker, &row.created) != nil || !summaryIdentity(row.project) || !summaryIdentity(row.job) || row.revision < 1 || row.jobRevision < 1 || !validRetainedSummary(row.title, row.body) || !summaryIdentity(row.actor) || !jobs.ValidSummaryWorkerID(row.worker) {
+			if rows.Scan(&row.project, &row.job, &row.revision, &row.jobRevision, &row.title, &row.body, &row.actor, &row.worker, &row.created) != nil || !summaryIdentity(row.job) || row.revision < 1 || row.jobRevision < 1 || !validRetainedSummary(row.title, row.body) || !summaryIdentity(row.actor) || !jobs.ValidSummaryWorkerID(row.worker) {
 				rows.Close()
 				return invalid()
 			}

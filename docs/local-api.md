@@ -66,7 +66,7 @@ Routes below are relative to `/api/v1/projects/{project_id}`.
 | `GET /jobs` | Compact page; optional `worker_id` and `status` filters. |
 | `GET /jobs/{job_id}` | Explicit full detail, including brief. |
 | `PATCH /jobs/{job_id}` | Required `expected_revision` plus selected `title`, `brief`, `worker_id`, `status`, `blocked_by` or `progress`; compact receipt. |
-| `GET /jobs/{job_id}/history` | Explicit bounded revision history with retained full job state. |
+| `GET /jobs/{job_id}/history` | Explicit bounded revision history with retained job fields and progress where recorded; blocker IDs are current-only. |
 
 Statuses are `active`, `parked`, `blocked` and `completed`; creation defaults to `active`. Title is bounded to 240 bytes and brief to 32 KiB. Assignments reference workers in the selected project. Creation starts revision 1. A guarded edit atomically changes the job, appends history/event metadata and stores its receipt; a losing revision race writes none of them. An empty worker ID clears an assignment on edit.
 
@@ -84,7 +84,7 @@ A changed progress value advances the job revision and records history atomicall
 
 ## Job updates and checklist
 
-[Job progress](job-progress.md) documents retained narrative-update receipt replay and explicit archive reads, plus independently versioned checklist replacement/current/history routes. Both preserve the job brief and revision history and require explicit mutation keys and current revision guards.
+[Job progress](job-progress.md) documents retained narrative-update receipt replay and explicit archive reads, plus independently versioned checklist replacement/current/history routes. Neither operation changes the job brief or its revision history. Both mutations require an explicit idempotency key. For retained append replay, reuse the original request, including its original job revision; checklist replacement requires the current job and checklist revisions.
 
 ## Durable messages
 

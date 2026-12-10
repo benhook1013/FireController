@@ -304,7 +304,7 @@ func (c *Client) JobChecklistHistory(ctx context.Context, jobID string, options 
 	}
 	previous := int64(0)
 	for _, entry := range page.Items {
-		if entry.Revision < 1 || entry.JobRevision < 1 || !validID(entry.ActorID) || entry.WorkerID != "" && !validID(entry.WorkerID) ||
+		if entry.Revision < 1 || entry.JobRevision < 1 || !validID(entry.ActorID) || !validJobOwner(entry.WorkerID) ||
 			!validChecklistItems(entry.Items) || !validJobProgressTime(entry.CreatedAt) || previous != 0 && entry.Revision >= previous {
 			return Page[ChecklistHistoryEntry]{}, invalidResponse()
 		}
