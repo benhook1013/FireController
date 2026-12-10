@@ -42,7 +42,7 @@ func ValidateHistorySnapshot(ctx context.Context, q historySnapshotReader) error
 		progressJoin = " LEFT JOIN job_progress p ON p.project_id=j.project_id AND p.job_id=j.id"
 	}
 	rows, err := q.QueryContext(ctx, `SELECT h.project_id,h.job_id,h.revision,h.actor_id,
-        CASE WHEN typeof(state_json)='text' AND length(CAST(state_json AS BLOB))<=? THEN state_json END,
+        CASE WHEN typeof(state_json)='text' AND octet_length(state_json)<=?*octet_length('a') THEN state_json END,
         h.created_at,j.title,j.brief,COALESCE(j.worker_id,''),j.status,j.created_at,j.updated_at`+progressFields+`
         FROM job_history h LEFT JOIN jobs j ON j.project_id=h.project_id AND j.id=h.job_id AND j.revision=h.revision`+progressJoin+`
         ORDER BY h.project_id,h.job_id,h.revision`, maxJobContext)
@@ -115,7 +115,7 @@ func validateRetainedProgressOverlap(ctx context.Context, q historySnapshotReade
 	// Scan the progress archive once and probe job history by its composite
 	// primary key; this also works on backups before the progress retention index.
 	rows, err := q.QueryContext(ctx, `SELECT
-		CASE WHEN typeof(h.state_json)='text' AND length(CAST(h.state_json AS BLOB))<=? THEN h.state_json END,
+		CASE WHEN typeof(h.state_json)='text' AND octet_length(h.state_json)<=?*octet_length('a') THEN h.state_json END,
 		CASE WHEN typeof(p.summary)='text' AND octet_length(p.summary)<=8192*octet_length('a') THEN p.summary END,
 		CASE WHEN typeof(p.next)='text' AND octet_length(p.next)<=8192*octet_length('a') THEN p.next END,
 		CASE WHEN typeof(p.blocker)='text' AND octet_length(p.blocker)<=4096*octet_length('a') THEN p.blocker END,
@@ -137,7 +137,7 @@ func validateRetainedProgressOverlap(ctx context.Context, q historySnapshotReade
 		var snapshot struct {
 			Progress *progress `json:"progress"`
 		}
-		if !state.Valid || json.Unmarshal([]byte(state.String), &snapshot) != nil {
+		if !state.Valid || len(state.String) > maxJobContext || json.Unmarshal([]byte(state.String), &snapshot) != nil {
 			return jobHistoryUnavailable()
 		}
 		if snapshot.Progress == nil {

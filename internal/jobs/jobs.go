@@ -616,7 +616,7 @@ func jobHistory(store *core.Store) http.HandlerFunc {
 			}
 		}
 		// Refuse damaged oversized stored text without materializing it in Go.
-		query := `SELECT revision,actor_id,CASE WHEN typeof(state_json)='text' AND length(CAST(state_json AS BLOB))<=? THEN state_json END,created_at FROM job_history WHERE project_id=? AND job_id=? AND revision>? ORDER BY revision LIMIT ?`
+		query := `SELECT revision,actor_id,CASE WHEN typeof(state_json)='text' AND octet_length(state_json)<=?*octet_length('a') THEN state_json END,created_at FROM job_history WHERE project_id=? AND job_id=? AND revision>? ORDER BY revision LIMIT ?`
 		rows, err := store.DB().QueryContext(r.Context(), query, maxJobContext, scope.ProjectID, jobID, afterRevision, limit+1)
 		if err != nil {
 			core.WriteError(w, err)
