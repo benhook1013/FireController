@@ -143,15 +143,12 @@ function ReviewNotice({ history = false }: { history?: boolean }) {
           <dd>Checked and ready; this channel starts its review the next time it plans.</dd>
         </div>
         <div>
-          <dt>Queued 1st</dt>
-          <dd>First in queue order. Its branch and parent PR are confirmed on GitHub when the lane is free.</dd>
+          <dt>1st in CLI queue / 1st in Hosted queue</dt>
+          <dd>Position of a queued request. A provider retry may delay it without changing that position.</dd>
         </div>
         <div>
-          <dt>Waiting #N</dt>
-          <dd>
-            An earlier PR, #N, is ready and takes this channel’s next review first. A PR that is not ready itself shows
-            its own status instead.
-          </dd>
+          <dt>Waiting for #N</dt>
+          <dd>The next review waits for that PR. If the current review still needs decisions, those come first.</dd>
         </div>
         <div>
           <dt>Last stop</dt>
@@ -2263,6 +2260,51 @@ function ReviewLane({
         .filter(Boolean)
         .join(' ')
     : undefined;
+  const channelName = channel === 'cli' ? 'CLI' : channel === 'hosted' ? 'Hosted' : undefined;
+  const waitIsProviderRetry =
+    channel === 'hosted' &&
+    !!waiting?.retry_not_before &&
+    !waiting.paused &&
+    waiting.queue_ahead_pull_number === undefined;
+  // Queue position and a provider's retry clock are independent facts.
+  const queued = (badge?.text === 'Queued' && !progress?.source_retry) || waitIsProviderRetry;
+  const waitingLabel = (pull: number) => `Waiting for #${pull}${channelName ? ` ${channelName}` : ''}`;
+  const queueLabel = (queue: ReviewQueueDetails | undefined) => {
+    const ahead = queue?.ahead_count ?? (queue && !queue.more ? (queue.ahead?.length ?? 0) : undefined);
+    return ahead !== undefined && channelName ? `${ordinal(ahead + 1)} in ${channelName} queue` : 'Queued';
+  };
+  const blockedBy = waitingOnHosted
+    ? hostedHold.pull_number
+    : waitingForParent
+      ? parentPullNumber
+      : (waiting?.queue_ahead_pull_number ?? waitingOn ?? positionHint?.waitingOn);
+  const undecided =
+    currentResult && reviewRunPillStatus(currentResult) === 'Needs adjudication'
+      ? currentResult.retained_undecided
+      : undefined;
+  const adjudicationCount = progress?.pending_adjudication ?? 0;
+  const ownAdjudication =
+    !!progress &&
+    !historical &&
+    !paused &&
+    !activeAttempt &&
+    !attemptPill &&
+    ((undecided ?? 0) > 0 || adjudicationCount > 0 || progress?.retained_adjudication_pending)
+      ? (undecided ?? 0) > 0 && adjudicationCount <= 1
+        ? `${undecided} ${undecided === 1 ? 'finding' : 'findings'} to adjudicate`
+        : adjudicationCount > 0
+          ? `${adjudicationCount} ${adjudicationCount === 1 ? 'review' : 'reviews'} to adjudicate`
+          : 'Needs adjudication'
+      : undefined;
+  const currentObligation = !!ownAdjudication || (fixesDue ?? 0) > 0;
+  const nextStatus =
+    blockedBy && ownAdjudication && !roundStop
+      ? `Next review waits for #${blockedBy}${channelName && !waitingForParent ? ` ${channelName}` : ''}`
+      : undefined;
+  const providerRetry =
+    waitIsProviderRetry && waiting ? (
+      <ReviewOperationWaitBadge wait={waiting} channel={channel} queue={progress?.queue} />
+    ) : undefined;
   const currentStatus = (paused || (!providerPill && (waiting || badge || waitingOnHosted))) && (
     <span className="review-lane-current-state" aria-label={`${channel} current review state`}>
       {paused && (
@@ -2270,9 +2312,12 @@ function ReviewLane({
           <span>{pauseReason || 'New reviews are paused for this PR.'} Issued reviews keep collecting.</span>
         </ReviewLaneDetailsBadge>
       )}
-      {waiting && <ReviewOperationWaitBadge wait={waiting} channel={channel} queue={progress?.queue} />}
+      {waitIsProviderRetry && !badge && <span>{queueLabel(progress?.queue)}</span>}
+      {waiting && !waitIsProviderRetry && (
+        <ReviewOperationWaitBadge wait={waiting} channel={channel} queue={progress?.queue} />
+      )}
       {waitingOnHosted ? (
-        <ReviewLaneDetailsBadge channel={channel} text={laneLabelText('', { waitingOn: hostedHold.pull_number })}>
+        <ReviewLaneDetailsBadge channel={channel} text={waitingLabel(hostedHold.pull_number)}>
           <span>
             {hostedHold.attempt.reason === 'hosted_finished_inventory_unproven'
               ? `CodeRabbit finished #${hostedHold.pull_number}, but its results could not be verified. That attempt still holds the Hosted lane.`
@@ -2283,7 +2328,7 @@ function ReviewLane({
         badge && (
           <span data-lane-label-tone={label?.tone}>
             {queueDetails ? (
-              <ReviewLaneDetailsBadge channel={channel} text={laneLabelText(badge.text, { queue: progress?.queue })}>
+              <ReviewLaneDetailsBadge channel={channel} text={queueLabel(progress?.queue)}>
                 <span>{queueDetails}</span>
               </ReviewLaneDetailsBadge>
             ) : (
@@ -2294,13 +2339,17 @@ function ReviewLane({
                   ...notScheduled,
                   text:
                     notScheduled?.text ??
-                    laneLabelText(badge.text, {
-                      waitingOn,
-                      queue: progress?.queue,
-                      parent: parentPullNumber,
-                      githubRetryAt: progress?.source_retry?.retry_not_before,
-                      routed: incomingRoutes,
-                    }),
+                    (waitingOn
+                      ? waitingLabel(waitingOn)
+                      : queued && badge.text === 'Queued'
+                        ? queueLabel(progress?.queue)
+                        : laneLabelText(badge.text, {
+                            waitingOn,
+                            queue: progress?.queue,
+                            parent: parentPullNumber,
+                            githubRetryAt: progress?.source_retry?.retry_not_before,
+                            routed: incomingRoutes,
+                          })),
                 }}
                 submittedAt={badge.text === 'Import incomplete' ? submittedAt : undefined}
               />
@@ -2331,11 +2380,24 @@ function ReviewLane({
     >
       <ReviewProgressView
         value={progress}
-        queued={badge?.text === 'Queued' || checking}
+        queued={queued || checking}
         status={currentStatus || undefined}
-        tone={fixesDue ? 'waiting' : laneTone}
+        tone={currentObligation ? 'waiting' : laneTone}
         history={lastStopDetail}
         fixesDue={fixesDue}
+        adjudication={ownAdjudication}
+        nextStatus={
+          nextStatus || providerRetry || (ownAdjudication && queued && !roundStop) ? (
+            <span className="review-lane-current-state">
+              {nextStatus ? (
+                <span>{nextStatus}</span>
+              ) : (
+                ownAdjudication && queued && !roundStop && <span>{queueLabel(progress?.queue)}</span>
+              )}
+              {providerRetry}
+            </span>
+          ) : undefined
+        }
       />
       {/* One body row, so the tiles of lanes side by side start on the same line. */}
       <div className="review-lane-body">

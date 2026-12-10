@@ -91,7 +91,7 @@ export function useReviewProgress(pulls: readonly ReviewProgressPull[]) {
 }
 export type ReviewLaneTone = 'ok' | 'working' | 'waiting' | 'blocked' | 'muted';
 
-function laneSummary(value: ReviewRoundProgress, queued: boolean, showingFixes: boolean) {
+function laneSummary(value: ReviewRoundProgress, queued: boolean, showingFixes: boolean, showingAdjudication: boolean) {
   const stopReason = roundProgressStopReason(value);
   const allowance = roundProgressAllowance(value);
   const lead = showingFixes
@@ -111,12 +111,13 @@ function laneSummary(value: ReviewRoundProgress, queued: boolean, showingFixes: 
       detail: `${value.dry} reviews in a row with no accepted findings. This can end reviews once the minimum is met.`,
     });
   if (value.pending_execution !== undefined && value.pending_adjudication !== undefined) {
-    if (!value.wait && value.pending_execution > 0)
+    if (!queued && !value.wait && value.pending_execution > 0)
       rest.push({
-        text: `${value.pending_execution} ${queued ? `review request${value.pending_execution === 1 ? '' : 's'} pending` : 'awaiting review result'}`,
+        text: `${value.pending_execution} awaiting review result`,
       });
-    if (value.pending_adjudication > 0) rest.push({ text: `${value.pending_adjudication} awaiting adjudication` });
-  } else if (!value.wait && value.pending > 0) rest.push({ text: `${value.pending} review pending` });
+    if (!showingAdjudication && value.pending_adjudication > 0)
+      rest.push({ text: `${value.pending_adjudication} awaiting adjudication` });
+  } else if (!queued && !value.wait && value.pending > 0) rest.push({ text: `${value.pending} review pending` });
   // A met limit reads as done; a manual close is idle.
   return { stopped: !!stopReason && roundProgressStop(value) !== 'closed', lead, leadDetail, rest };
 }
@@ -133,6 +134,8 @@ export function ReviewProgressView({
   tone,
   history,
   fixesDue,
+  adjudication,
+  nextStatus,
 }: {
   value?: ReviewRoundProgress;
   queued?: boolean;
@@ -140,16 +143,20 @@ export function ReviewProgressView({
   tone?: ReviewLaneTone;
   history?: string;
   fixesDue?: number;
+  adjudication?: string;
+  nextStatus?: ReactNode;
 }) {
   const showingFixes = fixesDue !== undefined && fixesDue > 0;
-  const currentStatus = showingFixes ? (
+  const currentStatus = adjudication ? (
+    <span>{adjudication}</span>
+  ) : showingFixes ? (
     <span>
       {fixesDue} {fixesDue === 1 ? 'fix' : 'fixes'} due
     </span>
   ) : (
     status
   );
-  const summary = value?.configured ? laneSummary(value, queued, showingFixes) : undefined;
+  const summary = value?.configured ? laneSummary(value, queued, showingFixes, !!adjudication) : undefined;
   if (!summary && !currentStatus) return null;
   const channel = value?.channel ?? 'lane';
   const line2 = summary
@@ -173,6 +180,7 @@ export function ReviewProgressView({
             </ReviewLaneDetailsBadge>
           ))}
       </span>
+      {nextStatus && <span className="review-lane-state-summary review-lane-next-status">{nextStatus}</span>}
       {line2.length > 0 &&
         (details.length > 0 ? (
           <span className="review-lane-state-summary">

@@ -360,7 +360,7 @@ describe('truthful stored review presentation', () => {
       expect(out).not.toContain('incoming routed finding');
   });
 
-  it('keeps result obligations out of the lane heading while preserving scheduler holds', () => {
+  it('promotes returned reviews that need decisions without losing scheduler holds', () => {
     const v = fronts();
     v.channels = [{ ...v.channels[0], state: 'held', reason: 'review_fixes_pending' }];
     const row = pull(2);
@@ -391,7 +391,7 @@ describe('truthful stored review presentation', () => {
     };
     const adjudicating = markup(<ReviewQueueRow pull={row} snapshot="snapshot" fronts={v} progress={progress} />);
     expect(adjudicating).not.toContain('>Needs adjudication</span>');
-    expect(adjudicating).toContain('1 awaiting adjudication');
+    expect(adjudicating).toContain('1 review to adjudicate');
     expect(adjudicating).not.toContain('>Fixes pending</span>');
     const unclassified = markup(
       <ReviewQueueRow
@@ -433,7 +433,7 @@ describe('truthful stored review presentation', () => {
     const html = markup(<ReviewQueueRow pull={pull(3)} snapshot="snapshot" fronts={v} progress={progress} />);
     expect(html).not.toContain('>Findings pending</span>');
     expect(html).toContain('>1 incoming routed finding</a>');
-    expect(html).toContain('1 awaiting adjudication');
+    expect(html).toContain('1 review to adjudicate');
     expect(html).not.toContain('>Needs adjudication</span>');
     expect(html.match(/>Review queue<\/span>/gu)).toHaveLength(1);
     expect(html).not.toContain('>Queued</span>');
@@ -455,8 +455,8 @@ describe('truthful stored review presentation', () => {
     expect(requested).toContain('aria-label="hosted current review state"');
     // #2 is held, so this PR is not waiting on it: the CLI lane shows its own
     // results awaiting adjudication, not "Waiting #2".
-    expect(requested).not.toContain('Waiting · #2');
-    expect(requested).toContain('1 awaiting adjudication');
+    expect(requested).not.toContain('Waiting for #2 Hosted');
+    expect(requested).toContain('1 review to adjudicate');
     for (const incoming of [0, undefined]) {
       expect(
         markup(
@@ -919,8 +919,8 @@ describe('truthful stored review presentation', () => {
     expect(rows[1]).not.toContain('>Review front</span>');
     expect(rows[2].match(/>Review queue<\/span>/gu)).toHaveLength(1);
     // A lane owing reviews behind the front names the PR it waits on.
-    expect(rows[2]).toContain('>Waiting · #2</span>');
-    expect(rows[2]).toMatch(/review-lane-state-waiting[^>]*>(?:(?!review-lane-state ).)*Waiting · #2/su);
+    expect(rows[2]).toContain('>Waiting for #2 Hosted</span>');
+    expect(rows[2]).toMatch(/review-lane-state-waiting[^>]*>(?:(?!review-lane-state ).)*Waiting for #2 Hosted/su);
     const atFront = markup(<ReviewQueueRow pull={pull(2)} snapshot="snapshot" fronts={fronts()} />);
     expect(atFront).toContain('review-pull-facts"><span class="badge review-position-front"');
     // A live row waits for its own round progress: closure may still override the order.

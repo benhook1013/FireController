@@ -96,7 +96,9 @@ describe('current round progress', () => {
     const queued = { ...current, pending_execution: 1, pending_adjudication: 0, queue };
     expect(validRoundProgress(queued, 'hosted')).toBe(true);
     expect(reviewQueueDescription(queue)).toBe('Holding a slot: #6. Ahead in queue: #8, #2.');
-    expect(renderToStaticMarkup(<ReviewProgressView value={queued} queued />)).toContain('1 review request pending');
+    expect(renderToStaticMarkup(<ReviewProgressView value={queued} queued status="3rd in Hosted queue" />)).not.toMatch(
+      /review request pending|awaiting review result/u,
+    );
     for (const invalid of [
       {},
       { ahead: [1, 1] },

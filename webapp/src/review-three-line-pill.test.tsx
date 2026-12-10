@@ -389,7 +389,7 @@ describe('complete persisted current-state mapping in both review lanes', () => 
             expect(html).toMatch(/Closed manually|Rounds used up|Clean streak met/u);
           } else if (label === 'Needs adjudication' || label === 'Fixes pending') {
             expect(current).toBeUndefined();
-            if (label === 'Needs adjudication') expect(html).toContain('1 awaiting adjudication');
+            if (label === 'Needs adjudication') expect(html).toContain('1 review to adjudicate');
           } else {
             expect(current).toBeDefined();
             expect(html).toContain('review-lane-current-state');
@@ -512,11 +512,11 @@ describe('terminal channel state stays in lane progress', () => {
   it('preserves actionable pending adjudication despite closed rounds', () => {
     const html = markup([completed], [], { ...progress, closed: true, pending: 1, pending_adjudication: 1 });
     expect(html).not.toContain('aria-label="cli current review state"');
-    expect(html).toContain('1 awaiting adjudication');
+    expect(html).toContain('1 review to adjudicate');
   });
 });
 
-it('keeps additional pending adjudications in the round summary', () => {
+it('shows multiple reviews to adjudicate without implying a finding count', () => {
   const run = { ...completed, finalized: false };
   const html = markup([run], [{ ...attempt, state: 'completed', finished_at: run.finished_at }], {
     ...progress,
@@ -525,7 +525,7 @@ it('keeps additional pending adjudications in the round summary', () => {
   });
   expect(html).not.toContain('aria-label="cli current review state"');
   expect(html).toContain('<span class="review-pill-status">Adjudicating</span>');
-  expect(html).toContain('2 awaiting adjudication');
+  expect(html).toContain('2 reviews to adjudicate');
 });
 
 describe('lane state never displaces actual review history', () => {
@@ -855,7 +855,7 @@ it('shows an older Hosted capacity holder and identifies it from another waiting
   expect(blocked).toContain('0 runs');
   expect(blocked).not.toContain('>Running</span>');
   const waiting = markup([], [], current, undefined, { pull_number: 87, attempt: holder });
-  expect(waiting).toContain('Waiting · #87');
+  expect(waiting).toContain('Waiting for #87 Hosted');
   // Every "Waiting #N" path uses the one waiting colour.
   expect(waiting).toContain('review-lane-state-waiting');
   expect(waiting).toContain('CodeRabbit finished #87, but its results could not be verified.');
@@ -978,4 +978,38 @@ it('dates the incomplete-import label from the exact request after the Hosted sl
   expect(
     markup([], [released], { ...current, submission_evidence: { ...submission, trigger_id: '43' } }),
   ).not.toContain('<time');
+});
+
+describe('queue position, provider retry, and current decisions are independent', () => {
+  it('shows a verified Hosted position plus its retry clock without a redundant request count', () => {
+    const wait = { paused: false, retry_not_before: new Date(Date.now() + 3 * 60_000 - 100).toISOString() };
+    const hosted = { ...progress, channel: 'hosted' as const, pending: 1, pending_execution: 1, wait };
+    const third = markup([], [], { ...hosted, queue: { ahead_count: 2 } });
+    expect(third).toMatch(/3rd in Hosted queue[\s\S]*Rate limit/u);
+    expect(third).toContain('retry in 3m');
+    expect(third).not.toMatch(/review request pending|awaiting review result/u);
+    const unknown = markup([], [], { ...hosted, queue: { ahead: [138], more: true } });
+    expect(unknown).toContain('>Queued</span>');
+    expect(unknown).not.toContain('in Hosted queue');
+  });
+
+  it('distinguishes a CLI queue position from a PR blocking the next review', () => {
+    const first = markup([], [], { ...progress, pending: 1, pending_execution: 1, queue: { ahead_count: 0 } });
+    expect(first).toContain('1st in CLI queue');
+    expect(first).not.toMatch(/review request pending|awaiting review result/u);
+    expect(markup([], [], progress, { text: 'Dependency hold', waitingOn: 138 })).toContain('Waiting for #138 CLI');
+  });
+
+  it('puts the exact current findings ahead of a block on a later review', () => {
+    const run = { ...completed, finalized: false, found: 26, retained_undecided: 26 };
+    const adjudicating = { ...progress, pending: 1, pending_adjudication: 1 };
+    const position = { text: 'Dependency hold', waitingOn: 138 };
+    const result = markup([run], [], adjudicating, position);
+    expect(result).toMatch(/26 findings to adjudicate[\s\S]*Next review waits for #138 CLI/u);
+    expect(result).not.toContain('1 awaiting adjudication');
+    const old = markup([{ ...run, head_sha: 'b'.repeat(40) }], [], adjudicating, position);
+    expect(old).toContain('1 review to adjudicate');
+    expect(old).not.toContain('26 findings to adjudicate');
+    expect(markup([run], [], { ...adjudicating, closed: true }, position)).not.toContain('Next review waits for');
+  });
 });

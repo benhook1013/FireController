@@ -575,7 +575,7 @@ it('shows closed native rounds instead of historical Held while preserving unfin
   expect(render(undefined)).not.toContain('>Check attempt<');
   expect(render({ ...closed, closed: false })).toContain('Last stop: Hosted allowance cooldown.');
   expect(render({ ...closed, pending: 1, pending_execution: 0, pending_adjudication: 1 })).toContain(
-    '1 awaiting adjudication',
+    '1 review to adjudicate',
   );
   expect(render({ ...closed, pending: 1 })).not.toContain('>Closed<');
   expect(render(closed, { ...attempt, state: 'active', finished_at: '' })).toMatch(
