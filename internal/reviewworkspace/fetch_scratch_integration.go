@@ -177,9 +177,6 @@ func scratchFetchPackStems(ctx context.Context, root *os.Root) ([]string, error)
 			break
 		}
 	}
-	if len(kinds) == 0 {
-		return nil, errVerification
-	}
 	stems := make([]string, 0, len(kinds))
 	for stem, kind := range kinds {
 		if kind != 3 {

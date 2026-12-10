@@ -378,3 +378,35 @@ func cleanFetchScratchFixture(t *testing.T, quarantine string, remove func(strin
 	}
 	return cleanFetchScratchDirs(t.Context(), quarantine, dirs, remove)
 }
+
+func TestFetchScratchMakesOneSlotBeforeProvisioning(t *testing.T) {
+	dirs := []string{"fetch-first", "fetch-unavailable", "fetch-third", "fetch-fourth"}
+	tries := 0
+	remaining, err := freeFetchScratchSlot(t.Context(), t.TempDir(), dirs, func(path string) error {
+		tries++
+		if filepath.Base(path) != dirs[0] {
+			t.Fatal("pre-fetch cleanup continued after opening a slot")
+		}
+		return nil
+	})
+	if err != nil || tries != 1 || !slices.Equal(remaining, dirs[1:]) {
+		t.Fatalf("slot reopening: remaining=%v tries=%d err=%v", remaining, tries, err)
+	}
+}
+
+func TestFetchLinkProbeRecoversReservedDestination(t *testing.T) {
+	source, destination := t.TempDir(), t.TempDir()
+	reserved := filepath.Join(destination, ".firecontroller-link-probe")
+	if err := os.Mkdir(reserved, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reserved, "probe"), []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := qualifyFetchLinks(source, destination); err != nil {
+		t.Fatal("interrupted probe did not recover", err)
+	}
+	if _, err := os.Lstat(reserved); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reserved probe still present: %v", err)
+	}
+}

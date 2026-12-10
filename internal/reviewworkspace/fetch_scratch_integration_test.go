@@ -17,7 +17,7 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 	if err != nil {
 		t.Skip("Git unavailable for local synthetic graph fixture")
 	}
-	for _, mode := range []string{"closed", "missing-reachable", "loose-only"} {
+	for _, mode := range []string{"closed", "missing-reachable", "loose-only", "frozen-only"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
@@ -64,6 +64,9 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 			}
 			base := makeCommit("frozen base contents\n", "")
 			candidate := makeCommit("new candidate contents\n", base)
+			if mode == "frozen-only" {
+				candidate = base
+			}
 			frozenObjects := filepath.Join(stable, "objects")
 			stablePack := filepath.Join(frozenObjects, "pack")
 			oldDigest := local(base+"\n", "--git-dir="+source, "-c", "pack.writeReverseIndex=false", "pack-objects", "--revs", filepath.Join(stablePack, "pack"))
@@ -108,6 +111,9 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 			var attemptedSealed, sawStableCheck, updated bool
 			run := func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error) {
 				if len(args) > 1 && args[1] == "fetch" {
+					if mode == "frozen-only" {
+						return "", scratchFetchCompleted, nil
+					}
 					if mode == "closed" {
 						// Exercise stock Git's entire packed local fetch, then its
 						// verified no-replacement publication on this filesystem.
@@ -174,6 +180,10 @@ func TestVerifiedFetchScratchPublishesOnlyExactSealedClosure(t *testing.T) {
 			if mode == "closed" {
 				if err != nil || !updated || len(stableNames()) != 4 {
 					t.Fatalf("verified pair was not promoted: updated=%t stable=%v err=%v", updated, stableNames(), err)
+				}
+			} else if mode == "frozen-only" {
+				if err != nil || !updated || !reflect.DeepEqual(stableNames(), stableBefore) {
+					t.Fatalf("verified frozen closure did not succeed unchanged: updated=%t stable=%v err=%v", updated, stableNames(), err)
 				}
 			} else {
 				if err == nil || updated || sawStableCheck || !reflect.DeepEqual(stableNames(), stableBefore) {

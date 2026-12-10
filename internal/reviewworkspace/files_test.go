@@ -201,8 +201,8 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 		{"nonportable", "bad\\name\x00", false},
 		{"foreign", "M\x00not-in-raw-list\x00", false},
 		{"too_many_logical", "source.txt\x00base-only.txt\x00.gitignore\x00", false},
-		{"count_bound", strings.Repeat("source.txt\x00", 10001), false},
-		{"output_bound", strings.Repeat("a", (8<<20)+1), false},
+		{"count_bound", "M\x00source.txt\x00" + strings.Repeat("M\x00base-only.txt\x00", 10000), false},
+		{"output_bound", strings.Repeat("a", (8<<20)+6), false},
 		{"final_workspace", "M\x00source.txt\x00M\x00base-only.txt\x00", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -214,10 +214,16 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 				script = "printf changed > source.txt\n"
 			}
 			script += "exec /bin/cat " + reviewCountShellQuote(output)
+			if tc.name == "output_bound" {
+				script = "/bin/cat " + reviewCountShellQuote(output) + "\nexit 73"
+			}
 			m := reviewCountGit(t, f, script)
 			count, err := m.ReviewFileCount(t.Context(), w)
 			if err == nil || count != 0 || strings.Contains(err.Error(), f.root) || tc.output != "" && strings.Contains(err.Error(), tc.output) {
 				t.Fatal("invalid comparison count accepted or disclosed private details")
+			}
+			if tc.name == "output_bound" && err.Error() != "review workspace verification failed" {
+				t.Fatal("runner reached the wrapper exit instead of refusing oversized output")
 			}
 			coverageWorkspace := w
 			if tc.mutate {

@@ -112,11 +112,17 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 			})
 		}
 		if len(dirs) >= maxQuarantinedFetches {
-			// A full quarantine must make space before a new writer starts.
-			if err := cleanRetained(); err != nil {
+			// Free only the slot provisioning needs. Retrying the rest now
+			// could exhaust the operation budget after space is available.
+			var err error
+			dirs, err = freeFetchScratchSlot(operationCtx, quarantine, dirs, func(path string) error {
+				return removeFetchScratch(operationCtx, path)
+			})
+			if err != nil {
 				return err
 			}
-		} else if len(dirs) != 0 {
+		}
+		if len(dirs) != 0 {
 			// Existing residue does not compete with a new fetch for its
 			// deadline when a slot is available. Use only time left over
 			// after provisioning, still inside the same ownership lease.
@@ -171,11 +177,16 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 func waitFetchScratch(ctx context.Context, quarantine string) (*fetchScratchLease, error) {
 	retry := time.NewTicker(25 * time.Millisecond)
 	defer retry.Stop()
+	var busy error
 	for {
 		lease, err := lockFetchScratch(ctx, quarantine)
 		if !errors.Is(err, errFetchScratchLeaseBusy) {
+			if busy != nil && err != nil && ctx.Err() != nil {
+				return lease, errors.Join(busy, err)
+			}
 			return lease, err
 		}
+		busy = err
 		select {
 		case <-ctx.Done():
 			return nil, errors.Join(err, ctx.Err())
@@ -224,6 +235,21 @@ func fetchScratchDirs(quarantine string) ([]string, error) {
 		return nil, errConfiguration
 	}
 	return dirs, nil
+}
+
+func freeFetchScratchSlot(ctx context.Context, quarantine string, dirs []string, remove func(string) error) ([]string, error) {
+	for i, dir := range dirs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := remove(filepath.Join(quarantine, dir)); err == nil {
+			return append(dirs[:i:i], dirs[i+1:]...), ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("%w: all %d fetch scratch quarantine slots are occupied", errMaterialize, maxQuarantinedFetches)
 }
 
 func cleanFetchScratchDirs(ctx context.Context, quarantine string, dirs []string, remove func(string) error) error {
@@ -554,10 +580,15 @@ func qualifyFetchLinks(sourceDir, destinationDir string) error {
 		_ = os.Remove(name)
 		return errConfiguration
 	}
-	// The destination gets its own private namespace, so a failed link never
-	// grants ownership of another file at the same destination.
-	destination, err := os.MkdirTemp(destinationDir, ".link-probe-")
-	if err != nil {
+	// This exact private destination name is reserved for the probe under
+	// the owning fetch lease. Recover it after an interrupted invocation;
+	// never sweep directory prefixes or remove unknown contents.
+	destination := filepath.Join(destinationDir, ".firecontroller-link-probe")
+	if err := recoverFetchLinkProbe(destination); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if err := os.Mkdir(destination, 0o700); err != nil {
 		_ = os.Remove(name)
 		return errConfiguration
 	}
@@ -570,6 +601,47 @@ func qualifyFetchLinks(sourceDir, destinationDir string) error {
 	destErr := os.Remove(destination)
 	sourceErr := os.Remove(name)
 	if errors.Join(linkErr, unlinkErr, destErr, sourceErr) != nil {
+		return errConfiguration
+	}
+	return nil
+}
+
+func recoverFetchLinkProbe(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || privateDirectory(path, false) != nil {
+		return errConfiguration
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return errConfiguration
+	}
+	if opened, err := root.Stat("."); err != nil || !os.SameFile(info, opened) {
+		_ = root.Close()
+		return errConfiguration
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		_ = root.Close()
+		return errConfiguration
+	}
+	entries, readErr := dir.ReadDir(2)
+	if err := dir.Close(); err != nil || readErr != nil && !errors.Is(readErr, io.EOF) ||
+		len(entries) > 1 || len(entries) == 1 && (entries[0].Name() != "probe" || !entries[0].Type().IsRegular()) {
+		_ = root.Close()
+		return errConfiguration
+	}
+	if len(entries) == 1 {
+		if err := root.Remove("probe"); err != nil {
+			_ = root.Close()
+			return errConfiguration
+		}
+	}
+	now, statErr := os.Lstat(path)
+	closeErr := root.Close()
+	if statErr != nil || closeErr != nil || !os.SameFile(info, now) || os.Remove(path) != nil {
 		return errConfiguration
 	}
 	return nil
