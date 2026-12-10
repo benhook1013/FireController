@@ -40,6 +40,10 @@ func TestValidateHistorySnapshotChecksExactRetainedProgressPair(t *testing.T) {
 	progressOK(t, a.call("PATCH", base, token, "archive-second", map[string]any{"expected_revision": 3, "progress": map[string]any{"summary": "Second update"}}), 200)
 	progressOK(t, a.call("PATCH", base, token, "archive-metadata-again", map[string]any{"expected_revision": 4, "title": "Last title"}), 200)
 	check(true)
+	exec(`UPDATE job_history SET state_json=json_set(state_json,'$.created_at','2024-01-01T00:00:00Z') WHERE revision=2`)
+	check(false)
+	exec(`UPDATE job_history SET state_json=json_set(state_json,'$.created_at',(SELECT created_at FROM jobs)) WHERE revision=2`)
+	check(true)
 	// The latest metadata edit has no matching archive revision but was
 	// written after known native progress. It may not omit that field.
 	var latestState string
