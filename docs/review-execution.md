@@ -129,7 +129,7 @@ The service obtains source through the verified project repository and creates i
 
 The private version-1 operator catalog optionally stores up to 32 `cli_authentication_profiles`. Each profile has an `id`, provider `account`, `organization`, and `authentication_environment`. It describes one explicitly established server-side login context. The map must include an absolute `HOME` or `USERPROFILE`; its other permitted keys remain `APPDATA`, `LOCALAPPDATA`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_CACHE_HOME`. Values are directory paths, never tokens, shell expressions, or arbitrary environment overrides. The entire catalog retains its 64 KiB bound and owner-private regular-file requirement.
 
-A CLI capability selects a profile with `cli_authentication_profile` instead of inline `authentication_environment`. Its account and organization must exactly match the named profile. Missing references, simultaneous inline/reference configuration, null or empty references, duplicate profile IDs, unknown fields and hosted-only references are rejected. Multiple capabilities may reference the same profile, with independent in-memory environment copies. Different configured accounts cannot use overlapping authentication paths in named profiles or loaded capabilities. This is a lexical path check; the operator must also verify that symlinks, mounts and provider credential storage do not alias different account contexts.
+A CLI capability selects an ordered list of named credentials with `cli_profiles`. The list can reference all 32 catalog profiles and every selected login must have a distinct account in the capability’s organization. Existing single-login capabilities still accept `cli_authentication_profile` or inline `authentication_environment`. Supply only one of these three forms. A CLI-only capability with a list can omit `account`. A capability with Hosted enabled still specifies its Hosted account. Missing references, null or empty lists or references, duplicate profile IDs, unknown fields and hosted-only CLI references are rejected. Multiple capabilities may reference the same profile, with independent in-memory environment copies. Different configured accounts cannot use overlapping authentication paths in named profiles or loaded capabilities. This is a lexical path check; the operator must also verify that symlinks, mounts and provider credential storage do not alias different account contexts.
 
 ```json
 {
@@ -142,17 +142,24 @@ A CLI capability selects a profile with `cli_authentication_profile` instead of 
       "authentication_environment": {
         "HOME": "/accounts/developer-one"
       }
+    },
+    {
+      "id": "developer-two",
+      "account": "developer-two",
+      "organization": "example-team",
+      "authentication_environment": {
+        "HOME": "/accounts/developer-two"
+      }
     }
   ],
   "capabilities": [
     {
       "id": "team-cli",
-      "account": "developer-one",
       "organization": "example-team",
       "channels": ["cli"],
       "git_executable": "/usr/bin/git",
       "cli_executable": "/opt/coderabbit/coderabbit",
-      "cli_authentication_profile": "developer-one"
+      "cli_profiles": ["developer-one", "developer-two"]
     }
   ]
 }
@@ -167,12 +174,12 @@ For onboarding, establish a separate private home under the service's numeric ow
 ### Add a second CLI reviewer
 
 1. With the second developer’s consent, establish their own private login home in the service runtime using the same login procedure above. Verify the login and included allowance for the actual repository with `coderabbit auth status --agent` and `coderabbit usage --agent`. Under seat-based plans CodeRabbit attributes both browser login and agentic-key reviews to the assigned user’s allowance. Two keys for the same user do not add another allowance. SSO and workspace billing can differ. Check [CodeRabbit’s billing and organization rules](https://docs.coderabbit.ai/cli#organization-selection) for the actual accounts.
-2. Add one named `cli_authentication_profiles` entry for the second developer, for example `{"id":"developer-two","account":"developer-two","organization":"example-team","authentication_environment":{"HOME":"/accounts/developer-two"}}`. Add `"cli_additional_profiles": ["developer-two"]` to the existing capability. Keep the existing capability ID and primary login. The ordered list accepts up to three additional distinct accounts in the capability’s organization. Use the same configured account identity wherever a login is reused so its capacity is counted once.
+2. Add a named login under the catalog’s `cli_authentication_profiles` and append its ID to the capability’s `cli_profiles` list. For a first conversion, register the old login with its existing private home and include its ID in the same list. Keep the capability ID and, for a capability with Hosted enabled, its existing Hosted account. An agent with authorized operator access can prepare the private configuration and stage the rollout. The account owner completes the provider sign-in. Use the same account identity wherever a login is reused so its capacity is counted once.
 3. Deploy the matching service and recovery helpers with the catalog update. Every project already using that capability can use the extra login. For a project that needs its own account set, use a separately authorized capability. Verify the selected account against the operation and attempt IDs in the daemon’s CLI process-start log before relying on the new allowance.
 
-FireController checks the primary and then the additional logins in list order for available capacity. A busy or proven exhausted login can be skipped. Each preparation records its own account, obtains a fresh included-allowance check, and preserves the original PR, lane and comparison guards. An unused attempt that proves zero allowance can yield to another account on the same operation. If all are cooling, quota is rechecked at the earliest eligible account time. Distinct accounts do not raise project review-round limits, bypass CodeRabbit limits, enable billed continuation, or allow overlapping attempts on the same repository, PR and channel.
+FireController checks the enabled logins in list order for available capacity. A busy or proven exhausted login can be skipped. Each preparation records its own account, obtains a fresh included-allowance check, and preserves the original PR, lane and comparison guards. An unused attempt that proves zero allowance can yield to another account on the same operation. If all are cooling, quota is rechecked at the earliest eligible account time. Distinct accounts do not raise project review-round limits, bypass CodeRabbit limits, enable billed continuation, or allow overlapping attempts on the same repository, PR and channel.
 
-New CLI operations with additional logins bind the ordered set and its authentication fingerprints. Existing single-account operations and Hosted operations keep their original binding. Changing a pooled binding holds queued work under that old binding and can defer recovery of unfinished attempts, so settle those attempts before removing or changing a login. Persisted retries can include preparations under different accounts. Use matching backup and restore helpers for those records. To roll back to a build predating pooled review records, use the pre-activation snapshot.
+New CLI operations bind the ordered list and its authentication fingerprints. Existing single-account operations can continue under the original binding while that login remains in the list. Hosted uses its existing account independently of the list order. Keep the old matching home registered when converting an existing combined capability to preserve its prior Hosted fingerprint. Changing a pooled binding holds queued work under that old binding and can defer recovery of unfinished attempts, so settle those attempts before removing or changing a login. Persisted retries can include preparations under different accounts. Use matching backup and restore helpers for those records. To roll back to a build predating pooled review records, use the pre-activation snapshot.
 
 ### Account scheduling and source guards
 

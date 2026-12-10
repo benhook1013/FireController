@@ -25,7 +25,7 @@ type Capability struct {
 	ID, Provider, Account string
 	Channels              []string
 	Fingerprint           string
-	CLIAlternates         []CLIAccount
+	CLIAccounts           []CLIAccount
 	cliPoolFingerprint    string
 }
 
@@ -295,7 +295,7 @@ func (e *Engine) MatchesCapability(expected Capability) bool {
 	if current.Fingerprint == normalized.Fingerprint {
 		return true
 	}
-	return slices.Equal(normalized.Channels, []string{"cli"}) && slices.Contains(current.CLIAlternates, CLIAccount{expected.Account, expected.Fingerprint})
+	return slices.Equal(normalized.Channels, []string{"cli"}) && slices.Contains(current.CLIAccounts, CLIAccount{expected.Account, expected.Fingerprint})
 }
 
 func normalizedCapability(c Capability) (Capability, error) {
@@ -321,13 +321,13 @@ func normalizedCapability(c Capability) (Capability, error) {
 	}{c.ID, c.Provider, c.Account, c.Channels, c.Fingerprint}
 	digest := sha256.Sum256([]byte(encoded(canonical)))
 	c.Fingerprint = hex.EncodeToString(digest[:])
-	if len(c.CLIAlternates) > 0 {
-		if !slices.Contains(c.Channels, "cli") || len(c.CLIAlternates) > 3 {
+	if len(c.CLIAccounts) > 0 {
+		if !slices.Contains(c.Channels, "cli") || len(c.CLIAccounts) > 32 {
 			return Capability{}, invalid()
 		}
-		c.CLIAlternates = slices.Clone(c.CLIAlternates)
-		seen := map[string]bool{c.Account: true}
-		for _, login := range c.CLIAlternates {
+		c.CLIAccounts = slices.Clone(c.CLIAccounts)
+		seen := make(map[string]bool, len(c.CLIAccounts))
+		for _, login := range c.CLIAccounts {
 			if !identifier.MatchString(login.Account) || !hash.MatchString(login.Fingerprint) || seen[login.Account] {
 				return Capability{}, invalid()
 			}
@@ -336,7 +336,7 @@ func normalizedCapability(c Capability) (Capability, error) {
 		pool := sha256.Sum256([]byte(encoded(struct {
 			Primary string
 			Members []CLIAccount
-		}{c.Fingerprint, c.CLIAlternates})))
+		}{c.Fingerprint, c.CLIAccounts})))
 		c.cliPoolFingerprint = hex.EncodeToString(pool[:])
 	}
 	return c, nil

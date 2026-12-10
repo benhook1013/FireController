@@ -2,6 +2,7 @@ package reviewexec
 
 import (
 	"context"
+	"slices"
 	"time"
 )
 
@@ -13,40 +14,43 @@ func (c Capability) operationFingerprint(channel string) string {
 }
 
 func (c Capability) matchesOperation(channel, fingerprint string) bool {
-	return fingerprint != "" && (fingerprint == c.Fingerprint || channel == "cli" && fingerprint == c.cliPoolFingerprint)
+	return c.usesCLIPool(channel, fingerprint) || fingerprint != "" && fingerprint == c.Fingerprint &&
+		(channel != "cli" || c.legacyCLIAvailable())
 }
 
 func (c Capability) usesCLIPool(channel, fingerprint string) bool {
 	return channel == "cli" && c.cliPoolFingerprint != "" && fingerprint == c.cliPoolFingerprint
 }
 
+func (c Capability) legacyCLIAvailable() bool {
+	return len(c.CLIAccounts) == 0 || slices.ContainsFunc(c.CLIAccounts, func(login CLIAccount) bool {
+		return login.Account == c.Account
+	})
+}
+
 func (c Capability) matchesAttempt(o Operation, a Attempt) bool {
 	if !c.matchesOperation(o.Channel, o.CapabilityFingerprint) || a.Provider != c.Provider {
 		return false
 	}
-	if a.Account == c.Account {
-		return true
-	}
 	if c.usesCLIPool(o.Channel, o.CapabilityFingerprint) {
-		for _, login := range c.CLIAlternates {
-			if a.Account == login.Account {
-				return true
-			}
-		}
+		return slices.ContainsFunc(c.CLIAccounts, func(login CLIAccount) bool {
+			return login.Account == a.Account
+		})
 	}
-	return false
+	return a.Account == c.Account
 }
 
 // CLI account order is operator policy. Check only as many accounts as needed
 // to find a free one; the selected driver's fresh allowance remains mandatory.
 func (c Capability) cliAccounts(pooled bool) []Capability {
-	result := []Capability{c}
-	if pooled {
-		for _, login := range c.CLIAlternates {
-			alternate := c
-			alternate.Account = login.Account
-			result = append(result, alternate)
-		}
+	if !pooled {
+		return []Capability{c}
+	}
+	result := make([]Capability, 0, len(c.CLIAccounts))
+	for _, login := range c.CLIAccounts {
+		account := c
+		account.Account = login.Account
+		result = append(result, account)
 	}
 	return result
 }
@@ -77,11 +81,18 @@ func (e *Engine) availableCLIAccount(ctx context.Context, q EvidenceQuery, capab
 
 // These bindings select local recovery only. The persisted operation still
 // owns its original source, attempt, and reservation.
+// A removed legacy login can still settle its original local evidence. This
+// path never dispatches or grants provider access.
+func (c Capability) matchesCLIRecovery(o Operation, a Attempt) bool {
+	return o.Channel == "cli" && (c.matchesAttempt(o, a) ||
+		o.CapabilityFingerprint == c.Fingerprint && a.Provider == c.Provider && a.Account == c.Account)
+}
+
 const cliRecoveryAccounts = `a.provider=? AND ((a.account=? AND o.capability_fingerprint=?) OR (o.capability_fingerprint=? AND a.account IN (SELECT value FROM json_each(?))))`
 
 func (c Capability) cliRecoveryArguments() []any {
-	accounts := []string{c.Account}
-	for _, login := range c.CLIAlternates {
+	accounts := make([]string, 0, len(c.CLIAccounts))
+	for _, login := range c.CLIAccounts {
 		accounts = append(accounts, login.Account)
 	}
 	return []any{c.Provider, c.Account, c.Fingerprint, c.cliPoolFingerprint, encoded(accounts)}

@@ -76,7 +76,7 @@ type OperatorCapability struct {
 	// project themselves. It is operator policy, not provider identity, so it
 	// is outside the fingerprint and changing it never holds queued work.
 	ManagerSelectable bool                 `json:"-"`
-	CLIAlternates     []OperatorCapability `json:"-"`
+	CLIAccounts       []OperatorCapability `json:"-"`
 	githubCredential  string
 }
 
@@ -111,7 +111,7 @@ type capabilityFile struct {
 	CLIAllowanceTimeoutSeconds *int              `json:"cli_allowance_timeout_seconds,omitempty"`
 	AuthenticationEnvironment  map[string]string `json:"authentication_environment"`
 	CLIAuthenticationProfile   string            `json:"cli_authentication_profile,omitempty"`
-	CLIAdditionalProfiles      []string          `json:"cli_additional_profiles,omitempty"`
+	CLIProfiles                []string          `json:"cli_profiles,omitempty"`
 	Hosted                     *HostedSettings   `json:"hosted,omitempty"`
 	ManagerSelectable          bool              `json:"manager_selectable,omitempty"`
 }
@@ -151,12 +151,9 @@ func LoadCatalog(path string) (Catalog, error) {
 	result := Catalog{Version: 1, Capabilities: make([]OperatorCapability, 0, len(file.Capabilities))}
 	ids := make(map[string]bool, len(file.Capabilities))
 	for _, input := range file.Capabilities {
-		if input.CLIAuthenticationProfile != "" {
-			profile, ok := profiles[input.CLIAuthenticationProfile]
-			if !ok || !slices.Contains(input.Channels, "cli") || input.Account != profile.Account || input.Organization != profile.Organization {
-				return Catalog{}, configurationError()
-			}
-			input.AuthenticationEnvironment = profile.AuthenticationEnvironment
+		cliProfiles, err := selectCLIProfiles(&input, profiles)
+		if err != nil {
+			return Catalog{}, err
 		}
 		capability, err := loadCapability(input, filepath.Dir(absolute))
 		if err != nil || ids[capability.ID] {
@@ -172,32 +169,77 @@ func LoadCatalog(path string) (Catalog, error) {
 				return Catalog{}, configurationError()
 			}
 		}
-		if len(input.CLIAdditionalProfiles) > 3 || len(input.CLIAdditionalProfiles) > 0 && !slices.Contains(capability.Channels, "cli") {
-			return Catalog{}, configurationError()
-		}
-		seenAccounts := map[string]bool{capability.Account: true}
-		for _, id := range input.CLIAdditionalProfiles {
-			profile, ok := profiles[id]
-			if !ok || profile.Organization != capability.Organization || seenAccounts[profile.Account] {
-				return Catalog{}, configurationError()
-			}
-			seenAccounts[profile.Account] = true
-			alternate := capability
-			alternate.Account = profile.Account
-			alternate.AuthenticationEnvironment = maps.Clone(profile.AuthenticationEnvironment)
-			alternate.Channels = []string{"cli"}
-			alternate.Hosted = nil
-			alternate.CLIAlternates = nil
-			alternate.Fingerprint, err = capabilityFingerprint(alternate)
+		for _, profile := range cliProfiles {
+			login := capability
+			login.Account = profile.Account
+			login.AuthenticationEnvironment = maps.Clone(profile.AuthenticationEnvironment)
+			login.Channels = []string{"cli"}
+			login.Hosted = nil
+			login.CLIAccounts = nil
+			login.Fingerprint, err = capabilityFingerprint(login)
 			if err != nil {
 				return Catalog{}, configurationError()
 			}
-			capability.CLIAlternates = append(capability.CLIAlternates, alternate)
+			capability.CLIAccounts = append(capability.CLIAccounts, login)
 		}
 		ids[capability.ID] = true
 		result.Capabilities = append(result.Capabilities, capability)
 	}
 	return result, nil
+}
+
+// selectCLIProfiles resolves one ordered list for CLI dispatch. If a legacy
+// account remains in that list, keep its old base fingerprint and requests.
+func selectCLIProfiles(input *capabilityFile, profiles map[string]cliAuthenticationProfileFile) ([]cliAuthenticationProfileFile, error) {
+	if input.CLIAuthenticationProfile != "" {
+		profile, ok := profiles[input.CLIAuthenticationProfile]
+		if !ok || !slices.Contains(input.Channels, "cli") || input.Account != profile.Account || input.Organization != profile.Organization {
+			return nil, configurationError()
+		}
+		input.AuthenticationEnvironment = profile.AuthenticationEnvironment
+		return nil, nil
+	}
+	if len(input.CLIProfiles) == 0 {
+		return nil, nil
+	}
+	if !slices.Contains(input.Channels, "cli") || len(input.CLIProfiles) > len(profiles) {
+		return nil, configurationError()
+	}
+	selected := make([]cliAuthenticationProfileFile, 0, len(input.CLIProfiles))
+	seen := make(map[string]bool, len(input.CLIProfiles))
+	for _, id := range input.CLIProfiles {
+		profile, ok := profiles[id]
+		if !ok || profile.Organization != input.Organization || seen[profile.Account] {
+			return nil, configurationError()
+		}
+		seen[profile.Account] = true
+		selected = append(selected, profile)
+	}
+	if input.Account == "" {
+		if slices.Contains(input.Channels, "hosted") {
+			return nil, configurationError()
+		}
+		input.Account = selected[0].Account
+	}
+	for _, profile := range selected {
+		if profile.Account == input.Account {
+			input.AuthenticationEnvironment = profile.AuthenticationEnvironment
+			return selected, nil
+		}
+	}
+
+	// A combined capability can keep the Hosted/legacy base identity even
+	// when that account is no longer selectable for CLI. A matching named
+	// profile may remain in the catalog without being in the CLI list.
+	for _, profile := range profiles {
+		if profile.Account == input.Account && profile.Organization == input.Organization {
+			if input.AuthenticationEnvironment != nil {
+				return nil, configurationError()
+			}
+			input.AuthenticationEnvironment = profile.AuthenticationEnvironment
+		}
+	}
+	return selected, nil
 }
 
 func validateCapabilityShapes(data []byte, capabilities []capabilityFile) error {
@@ -214,12 +256,12 @@ func validateCapabilityShapes(data []byte, capabilities []capabilityFile) error 
 		if json.Unmarshal(raw, &fields) != nil || fields == nil {
 			return errors.New("shape")
 		}
-		for _, name := range []string{"id", "account", "organization", "channels", "git_executable"} {
+		for _, name := range []string{"id", "organization", "channels", "git_executable"} {
 			if !nonNull(fields, name) {
 				return errors.New("shape")
 			}
 		}
-		for _, name := range []string{"github_credential_file", "cli_executable", "authentication_environment", "cli_authentication_profile", "cli_additional_profiles", "hosted", "cli_allowance_timeout_seconds", "manager_selectable"} {
+		for _, name := range []string{"account", "github_credential_file", "cli_executable", "authentication_environment", "cli_authentication_profile", "cli_profiles", "hosted", "cli_allowance_timeout_seconds", "manager_selectable"} {
 			if value, ok := fields[name]; ok && isNull(value) {
 				return errors.New("shape")
 			}
@@ -231,9 +273,11 @@ func validateCapabilityShapes(data []byte, capabilities []capabilityFile) error 
 				return errors.New("shape")
 			}
 		}
-		if rawAlternates, ok := fields["cli_additional_profiles"]; ok {
+		if rawProfiles, ok := fields["cli_profiles"]; ok {
 			var ids []string
-			if json.Unmarshal(rawAlternates, &ids) != nil || len(ids) == 0 {
+			_, inline := fields["authentication_environment"]
+			_, legacy := fields["cli_authentication_profile"]
+			if inline || legacy || json.Unmarshal(rawProfiles, &ids) != nil || len(ids) == 0 {
 				return errors.New("shape")
 			}
 			for _, id := range ids {
