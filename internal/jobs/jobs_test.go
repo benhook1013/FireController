@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -257,10 +258,29 @@ type jobValue struct {
 
 func setupAPI(t *testing.T) *testAPI {
 	t.Helper()
+	return setupAPIWithEncoding(t, "")
+}
+
+func setupAPIWithEncoding(t *testing.T, encoding string) *testAPI {
+	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
 		t.Fatal(err)
+	}
+	if encoding != "" {
+		path := filepath.Join(dir, "firecontroller.sqlite")
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, initErr := db.ExecContext(ctx, "PRAGMA encoding='"+encoding+"'; CREATE TABLE fixture_encoding(x); DROP TABLE fixture_encoding")
+		if err := db.Close(); initErr != nil || err != nil {
+			t.Fatal(initErr, err)
+		}
+		if err := os.Chmod(path, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	store, err := core.Open(ctx, dir)
 	if err != nil {
