@@ -78,6 +78,21 @@ func TestChecklistItemPreservesPlanAndIgnoresUnrelatedJobRevision(t *testing.T) 
 	if reopened.Revision != 3 || reopened.JobRevision != current.JobRevision || !reflect.DeepEqual(items, reopened.Items) {
 		t.Fatal("reopening did not change only the requested item", reopened)
 	}
+	archive := a.call("GET", base+"/checklist/history?limit=2", token, "", nil)
+	progressOK(t, archive, 200)
+	var history struct {
+		Items []progressChecklist `json:"items"`
+	}
+	decodeResponse(t, archive, &history)
+	if len(history.Items) != 2 {
+		t.Fatalf("expected completion and reopen history, got %#v", history.Items)
+	}
+	for i, want := range []progressChecklist{reopened, current} {
+		got := history.Items[i]
+		if got.Revision != want.Revision || got.JobRevision != want.JobRevision || !reflect.DeepEqual(got.Items, want.Items) {
+			t.Fatalf("archived checklist revision %d = %#v, want %#v", want.Revision, got, want)
+		}
+	}
 	if err := progressSnapshot(t, a); err != nil {
 		t.Fatal(err)
 	}
