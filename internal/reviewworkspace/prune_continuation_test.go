@@ -356,3 +356,22 @@ func TestPruneContinuationBudgetsIndependentDestinationCollisions(t *testing.T) 
 		}
 	}
 }
+
+func TestPruneRootRequiresTheConfiguredDirectoryIdentity(t *testing.T) {
+	owned := t.TempDir()
+	expected, err := os.Stat(owned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range []string{owned, t.TempDir()} {
+		root, err := os.OpenRoot(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = root.Close() })
+		err = verifyPruneRootIdentity(root, expected)
+		if candidate == owned && err != nil || candidate != owned && !errors.Is(err, errVerification) {
+			t.Fatalf("unexpected result for owned=%v: %v", candidate == owned, err)
+		}
+	}
+}

@@ -74,7 +74,13 @@ func (m *Manager) ReviewFileCount(ctx context.Context, w Workspace) (int64, erro
 		return int64(len(raw)), nil
 	}
 	logical, err := m.reviewPaths(ctx, w, raw)
-	return int64(len(logical)), err
+	if err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, &operationalError{err}
+	}
+	return int64(len(logical)), nil
 }
 
 // CoversChangedFiles checks complete raw coverage, allowing only the old side

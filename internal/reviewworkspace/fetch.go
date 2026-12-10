@@ -134,6 +134,12 @@ func (m *Manager) Fetch(ctx context.Context, repositoryID int64, canonicalReposi
 		// invocation retries deletion, never using it as a Git alternate.
 		startedScratch := false
 		defer func() {
+			// A verified fetch must return before scratch cleanup can use
+			// the caller's remaining workspace preparation budget. Retained
+			// residue stays under the same lease and foreground slot limit.
+			if verified {
+				return
+			}
 			if operationCtx.Err() == nil {
 				_ = removeFetchScratch(operationCtx, root)
 			} else if !startedScratch {

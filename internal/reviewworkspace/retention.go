@@ -16,10 +16,10 @@ import (
 // a second persistence model. os.Root confines even nested symlinks to this root.
 // Shared Git caches and durable provider captures are outside this directory.
 func (m *Manager) Prune(ctx context.Context, disposable func(context.Context, string) (bool, error)) (int, error) {
-	if ctx == nil || disposable == nil || m == nil || m.layout() != nil {
+	if ctx == nil || disposable == nil || m == nil {
 		return 0, errConfiguration
 	}
-	root, err := os.OpenRoot(filepath.Join(m.root, "workspaces"))
+	root, err := m.openOwnedPruneRoot()
 	if err != nil {
 		return 0, err
 	}
@@ -90,12 +90,30 @@ func (c *pruneCursor) close() {
 	c.identity = nil
 }
 
-func (m *Manager) pruneWithCursor(ctx context.Context, c *pruneCursor, disposable func(context.Context, string) (bool, error)) (int, error) {
-	if m.layout() != nil {
-		c.close()
-		return 0, errConfiguration
+func (m *Manager) openOwnedPruneRoot() (*os.Root, error) {
+	if m.layout() != nil || m.checkoutRootIdentity == nil {
+		return nil, errConfiguration
 	}
 	root, err := os.OpenRoot(filepath.Join(m.root, "workspaces"))
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyPruneRootIdentity(root, m.checkoutRootIdentity); err != nil {
+		return nil, errors.Join(err, root.Close())
+	}
+	return root, nil
+}
+
+func verifyPruneRootIdentity(root *os.Root, expected os.FileInfo) error {
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(expected, opened) {
+		return errors.Join(errVerification, err)
+	}
+	return nil
+}
+
+func (m *Manager) pruneWithCursor(ctx context.Context, c *pruneCursor, disposable func(context.Context, string) (bool, error)) (int, error) {
+	root, err := m.openOwnedPruneRoot()
 	if err != nil {
 		c.close()
 		return 0, err

@@ -713,11 +713,24 @@ func outcomeUnknown(err error) bool {
 	return errors.As(err, &typed) && typed.OutcomeUnknown
 }
 
-func ownedDescendantRunning(pid int) bool {
+func ownedDescendantRunning(pid int) (bool, error) {
 	// A zombie has exited; only its system parent can reap it. Do not mistake
 	// a defunct adopted worker for execution that survived cancellation.
 	output, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
-	return err == nil && strings.TrimSpace(string(output)) != "" && !strings.HasPrefix(strings.TrimSpace(string(output)), "Z")
+	state := strings.TrimSpace(string(output))
+	if err != nil {
+		var exit *exec.ExitError
+		// ps uses exit 1 without a diagnostic when the selected process is
+		// absent. An executable failure or diagnostic is not exit evidence.
+		if errors.As(err, &exit) && exit.ExitCode() == 1 && state == "" && len(exit.Stderr) == 0 {
+			return false, nil
+		}
+		return false, fmt.Errorf("observe owned descendant %d: %w", pid, err)
+	}
+	if state == "" {
+		return false, fmt.Errorf("observe owned descendant %d: missing process state", pid)
+	}
+	return !strings.HasPrefix(state, "Z"), nil
 }
 
 func readOwnedDescendantPID(t *testing.T, path string) int {
@@ -728,7 +741,10 @@ func readOwnedDescendantPID(t *testing.T, path string) int {
 		pid, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
 		if err == nil && parseErr == nil && pid > 1 && pid != os.Getpid() {
 			t.Cleanup(func() {
-				if ownedDescendantRunning(pid) {
+				running, err := ownedDescendantRunning(pid)
+				if err != nil {
+					t.Error(err)
+				} else if running {
 					// Safety cleanup on failure only, never the success condition.
 					if process, err := os.FindProcess(pid); err == nil {
 						_ = process.Kill()
@@ -748,7 +764,11 @@ func assertOwnedDescendantExited(t *testing.T, pid int) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if !ownedDescendantRunning(pid) {
+		running, err := ownedDescendantRunning(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !running {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -838,7 +858,11 @@ fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), body))
 				t.Fatalf("descendant fixture did not reach the deadline: %v", ctx.Err())
 			}
 			assertOwnedDescendantExited(t, pid)
-			if !ownedDescendantRunning(unrelated.Process.Pid) {
+			running, err := ownedDescendantRunning(unrelated.Process.Pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !running {
 				t.Fatal("review cleanup killed an unrelated sibling process")
 			}
 			if _, err := r.Review(t.Context(), f.workspace); !errorCode(err, "permit_required") {

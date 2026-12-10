@@ -241,12 +241,29 @@ func TestReviewFileCountRejectsMalformedOrForeignOutputAndFinalWorkspaceChanges(
 			if tc.name == "output_bound" && err.Error() != "review workspace verification failed" {
 				t.Fatal("runner reached the wrapper exit instead of refusing oversized output")
 			}
+			assertFinalVerification := func(w reviewworkspace.Workspace, err error) {
+				t.Helper()
+				if err.Error() != "review workspace verification failed" {
+					t.Fatalf("workspace change did not reach final verification: %v", err)
+				}
+				data, readErr := os.ReadFile(filepath.Join(w.Directory, "source.txt"))
+				if readErr != nil || string(data) != "changed" {
+					t.Fatalf("workspace fixture mutation did not succeed: %v", readErr)
+				}
+			}
+			if tc.mutate {
+				assertFinalVerification(w, err)
+			}
 			coverageWorkspace := w
 			if tc.mutate {
 				coverageWorkspace = prepare(t, f, "coverage_"+tc.name)
 			}
-			if covered, err := m.CoversChangedFiles(t.Context(), coverageWorkspace, []string{"source.txt"}); err == nil || covered || strings.Contains(err.Error(), privatePath) {
+			covered, coverageErr := m.CoversChangedFiles(t.Context(), coverageWorkspace, []string{"source.txt"})
+			if coverageErr == nil || covered || strings.Contains(coverageErr.Error(), privatePath) {
 				t.Fatal("invalid rename scope granted coverage or disclosed private details")
+			}
+			if tc.mutate {
+				assertFinalVerification(coverageWorkspace, coverageErr)
 			}
 		})
 	}

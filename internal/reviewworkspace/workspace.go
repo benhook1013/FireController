@@ -44,11 +44,12 @@ func (e *operationalError) Unwrap() error { return e.cause }
 
 // Manager owns its private workspace layout and a resolved operator Git executable.
 type Manager struct {
-	pruning   atomic.Bool
-	root      string
-	git       string
-	env       []string
-	fetchGate chan struct{}
+	pruning              atomic.Bool
+	root                 string
+	git                  string
+	env                  []string
+	fetchGate            chan struct{}
+	checkoutRootIdentity os.FileInfo
 }
 
 // Workspace identifies the exact source and comparison prepared for an attempt.
@@ -79,10 +80,12 @@ func New(root, gitExecutable string) (*Manager, error) {
 	if err != nil || !validFetchAlternatePath(absolute) || privateDirectory(absolute, true) != nil {
 		return nil, errConfiguration
 	}
-	for _, child := range []string{"repositories", "workspaces"} {
-		if privateDirectory(filepath.Join(absolute, child), true) != nil {
-			return nil, errConfiguration
-		}
+	if privateDirectory(filepath.Join(absolute, "repositories"), true) != nil {
+		return nil, errConfiguration
+	}
+	checkoutIdentity, err := privateDirectoryIdentity(filepath.Join(absolute, "workspaces"), true)
+	if err != nil {
+		return nil, errConfiguration
 	}
 	env := []string{}
 	for _, key := range []string{"PATH", "SystemRoot", "TMP", "TEMP", "TMPDIR"} {
@@ -92,7 +95,7 @@ func New(root, gitExecutable string) (*Manager, error) {
 	}
 	env = append(env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
 		"GIT_TERMINAL_PROMPT=0", "GIT_PAGER=cat", "GIT_OPTIONAL_LOCKS=0", "LANG=C.UTF-8")
-	return &Manager{root: absolute, git: resolved, env: env, fetchGate: make(chan struct{}, 1)}, nil
+	return &Manager{root: absolute, git: resolved, env: env, fetchGate: make(chan struct{}, 1), checkoutRootIdentity: checkoutIdentity}, nil
 }
 
 // CachePath computes the server-owned cache name without touching the filesystem.
@@ -328,15 +331,21 @@ func (m *Manager) layout() error {
 }
 
 func privateDirectory(path string, create bool) error {
+	_, err := privateDirectoryIdentity(path, create)
+	return err
+}
+
+// Return the identity from the same check that admits the directory.
+func privateDirectoryIdentity(path string, create bool) (os.FileInfo, error) {
 	// Operator-selected ancestors can be shared, but none may redirect the owned
 	// layout through a symlink. Permissions are checked on the owned directory.
 	for parent := filepath.Dir(path); ; parent = filepath.Dir(parent) {
 		info, err := os.Lstat(parent)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return &operationalError{err}
+			return nil, &operationalError{err}
 		}
 		if err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
-			return errConfiguration
+			return nil, errConfiguration
 		}
 		if filepath.Dir(parent) == parent {
 			break
@@ -348,22 +357,22 @@ func privateDirectory(path string, create bool) error {
 		if parent != path {
 			if _, err := os.Lstat(parent); errors.Is(err, os.ErrNotExist) {
 				if privateDirectory(parent, true) != nil {
-					return errConfiguration
+					return nil, errConfiguration
 				}
 			}
 		}
 		if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			return errConfiguration
+			return nil, errConfiguration
 		}
 		info, err = os.Lstat(path)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return &operationalError{err}
+		return nil, &operationalError{err}
 	}
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return errConfiguration
+		return nil, errConfiguration
 	}
-	return nil
+	return info, nil
 }
 
 func validJournalAttemptID(value string) bool {

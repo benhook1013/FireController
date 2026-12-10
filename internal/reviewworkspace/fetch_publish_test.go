@@ -1,6 +1,7 @@
 package reviewworkspace
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -384,6 +385,20 @@ func TestExistingExactStockPackCanGainIndexAtRetainedLimit(t *testing.T) {
 	entries, err := os.ReadDir(stable)
 	if err != nil || len(entries) != undiscoverablePackLimit+1 {
 		t.Fatalf("repair did not add only the exact index: %v %v", entries, err)
+	}
+	expectedIndex, err := os.ReadFile(exactIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repairedIndex := filepath.Base(exactIndex)
+	actualIndex, err := os.ReadFile(filepath.Join(stable, repairedIndex))
+	if err != nil || !bytes.Equal(actualIndex, expectedIndex) {
+		t.Fatalf("repair did not publish the matching index: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".idx") && entry.Name() != repairedIndex {
+			t.Fatalf("repair indexed an unrelated retained pack: %s", entry.Name())
+		}
 	}
 	if err := checkUndiscoverablePackBudget(ctx, stable); err != nil {
 		t.Fatalf("repair did not free one retained slot: %v", err)
