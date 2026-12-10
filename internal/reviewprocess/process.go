@@ -107,6 +107,7 @@ type usageQuery struct {
 type usagePermit struct {
 	workspace workspaceKey
 	issued    time.Time
+	claimed   bool // guarded by Runner.mu; the permit remains quota-fenceable
 }
 
 type workspaceKey struct {
@@ -386,16 +387,7 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 		return Capture{}, processError("source_changed", false)
 	}
 	key := keyFor(workspace)
-	r.mu.Lock()
-	permit := r.permits[key]
-	if !freshReviewPermit(permit, key, r.now()) {
-		if permit != nil {
-			delete(r.permits, key)
-			delete(r.usageGeneration, key)
-		}
-		permit = nil
-	}
-	r.mu.Unlock()
+	permit := r.claimReviewPermit(key)
 	if permit == nil {
 		return Capture{}, processError("permit_required", false)
 	}
@@ -436,6 +428,27 @@ func (r *Runner) ReviewWithStart(ctx context.Context, workspace reviewworkspace.
 		return result.capture, processError("process_failed", result.capture.Started)
 	}
 	return result.capture, nil
+}
+
+// Only the caller that claims this exact permit can enter preparation and
+// retire it on failure. Keep it in the map so refresh and exhaustion still
+// invalidate it before launch.
+func (r *Runner) claimReviewPermit(key workspaceKey) *usagePermit {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	permit := r.permits[key]
+	if !freshReviewPermit(permit, key, r.now()) {
+		if permit != nil {
+			delete(r.permits, key)
+			delete(r.usageGeneration, key)
+		}
+		return nil
+	}
+	if permit.claimed {
+		return nil
+	}
+	permit.claimed = true
+	return permit
 }
 
 func freshReviewPermit(permit *usagePermit, key workspaceKey, now time.Time) bool {

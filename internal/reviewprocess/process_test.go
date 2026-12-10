@@ -514,6 +514,33 @@ func TestUsagePermitExpiresAndInvalidConstructorFieldsAreRejected(t *testing.T) 
 	}
 }
 
+func TestReviewCannotRetireAnotherAttemptPreparingToStart(t *testing.T) {
+	f := newProcessFixture(t)
+	r := f.runner(t, "exit 0")
+	key := keyFor(f.workspace)
+	permit := &usagePermit{workspace: key, issued: r.now()}
+	r.permits[key] = permit
+	owner := r.claimReviewPermit(key)
+	if owner != permit {
+		t.Fatal("first attempt did not claim the permit")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if capture, err := r.Review(ctx, f.workspace); !errorCode(err, "permit_required") || capture.Started {
+		t.Fatalf("competing attempt entered preparation: %+v %v", capture, err)
+	}
+	cancel()
+	starts := 0
+	verify := func(context.Context) error { return nil }
+	launch := func() error { starts++; return nil }
+	if err := r.startWithReviewPermit(t.Context(), key, owner, verify, launch); err != nil {
+		t.Fatal("competing attempt revoked owner's admission", err)
+	}
+	if err := r.startWithReviewPermit(t.Context(), key, owner, verify, launch); !errorCode(err, "permit_required") || starts != 1 {
+		t.Fatalf("claimed permit did not remain one-use: starts=%d err=%v", starts, err)
+	}
+}
+
 func TestConcurrentReviewsConsumePermitExactlyOnce(t *testing.T) {
 	f := newProcessFixture(t)
 	count := filepath.Join(f.dir, "review.count")
