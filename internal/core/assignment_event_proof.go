@@ -99,7 +99,7 @@ func (b AssignmentEventBoundary) proofJoin() string {
  LEFT JOIN job_history ajp ON aw.project_id=ajp.project_id AND aw.job_id=ajp.job_id AND aw.revision-1=ajp.revision`
 }
 
-var assignmentProofColumns = `,aw.actor_principal_id,aw.actor_worker_id,aw.previous_worker_id,aw.next_worker_id,
+var assignmentProofColumns = `,aw.actor_principal_id,aw.actor_worker_id,aw.previous_worker_id,aw.next_worker_id,aw.sender_omitted,
  ajc.revision IS NOT NULL,ajc.actor_id,
  CASE WHEN typeof(ajc.state_json)='text' AND octet_length(ajc.state_json)<=` + retainedJobHistoryFixedSQL + `*octet_length('a')+6*octet_length(ajc.project_id) THEN ajc.state_json END,
  ajp.revision IS NOT NULL,
@@ -110,12 +110,13 @@ const assignmentProofRecipient = `CASE e.event_type WHEN 'job.assigned' THEN aw.
 
 type assignmentProof struct {
 	principal, worker, previous, next         sql.NullString
+	senderOmitted                             sql.NullBool
 	currentPresent, previousPresent           bool
 	currentActor, currentState, previousState sql.NullString
 }
 
 func (p *assignmentProof) targets() []any {
-	return []any{&p.principal, &p.worker, &p.previous, &p.next, &p.currentPresent, &p.currentActor, &p.currentState, &p.previousPresent, &p.previousState}
+	return []any{&p.principal, &p.worker, &p.previous, &p.next, &p.senderOmitted, &p.currentPresent, &p.currentActor, &p.currentState, &p.previousPresent, &p.previousState}
 }
 
 // ValidateAssignmentWorkerAttribution applies the retained local worker ID
@@ -159,6 +160,24 @@ type assignmentDelivery struct {
 	Sender    string `json:"sender_worker_id,omitempty"`
 }
 
+// AssignmentNoticeSender returns the optional raw sender for the whole
+// transition. A handoff never has one notice with a sender and one without.
+func AssignmentNoticeSender(actor string, recipients ...string) string {
+	if actor == "" {
+		return ""
+	}
+	for _, recipient := range recipients {
+		if recipient == "" || recipient == actor {
+			continue
+		}
+		body, err := json.Marshal(assignmentDelivery{Recipient: recipient, Sender: actor})
+		if err != nil || len(body) > MaxEventPayloadBytes {
+			return ""
+		}
+	}
+	return actor
+}
+
 func (p assignmentProof) project(e Event, raw string) (json.RawMessage, error) {
 	if !p.principal.Valid || !validAssignmentIdentity(e.ActorID) || p.principal.String != e.ActorID ||
 		e.Revision < 1 || (e.Revision == 1 && p.previous.Valid) || p.previous == p.next {
@@ -189,25 +208,29 @@ func (p assignmentProof) project(e Event, raw string) (json.RawMessage, error) {
 		p.previousPresent && !matchesAssignmentHistory(p.previousState, e, e.Revision-1, p.previous.String) {
 		return nil, assignmentEventUnavailable()
 	}
+	sender := AssignmentNoticeSender(p.worker.String, p.previous.String, p.next.String)
+	if !p.senderOmitted.Valid || p.senderOmitted.Bool != (p.worker.Valid && sender == "") {
+		return nil, assignmentEventUnavailable()
+	}
 	var retained struct {
 		Recipient string          `json:"recipient_worker_id"`
 		Sender    json.RawMessage `json:"sender_worker_id"`
 	}
 	if len(raw) > MaxEventPayloadBytes || strictjson.Decode([]byte(raw), &retained) != nil ||
-		retained.Recipient != recipient.String || (retained.Sender != nil) != p.worker.Valid {
+		retained.Recipient != recipient.String || (retained.Sender != nil) != (sender != "") {
 		return nil, assignmentEventUnavailable()
 	}
-	if p.worker.Valid {
-		var sender string
-		if json.Unmarshal(retained.Sender, &sender) != nil || sender != p.worker.String {
+	if sender != "" {
+		var storedSender string
+		if json.Unmarshal(retained.Sender, &storedSender) != nil || storedSender != sender {
 			return nil, assignmentEventUnavailable()
 		}
 	}
 	// A retained opaque identity remains authoritative in the witness and
 	// raw audit event, but need not be a safe public sender locator.
 	delivery := assignmentDelivery{Recipient: recipient.String}
-	if p.worker.Valid && validAssignmentIdentity(p.worker.String) {
-		delivery.Sender = p.worker.String
+	if validAssignmentIdentity(sender) {
+		delivery.Sender = sender
 	}
 	return json.Marshal(delivery)
 }
