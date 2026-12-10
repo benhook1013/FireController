@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 )
 
 type scratchFetchRunner func(ctx context.Context, directory, token string, args ...string) (string, scratchFetchCompletion, error)
@@ -213,7 +212,7 @@ func copyScratchFetchPack(ctx context.Context, root *os.Root, path, target strin
 	}
 	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		if errors.Is(err, syscall.ENOSPC) {
+		if fetchDiskFull(err) {
 			return 0, errFetchSealDiskFull
 		}
 		return 0, errMaterialize
@@ -226,7 +225,7 @@ func copyScratchFetchPack(ctx context.Context, root *os.Root, path, target strin
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if errors.Is(copyErr, syscall.ENOSPC) || errors.Is(closeErr, syscall.ENOSPC) {
+	if fetchDiskFull(copyErr) || fetchDiskFull(closeErr) {
 		return 0, errFetchSealDiskFull
 	}
 	if copyErr != nil || !errors.Is(tailErr, io.EOF) || closeErr != nil || n != stat.Size() {

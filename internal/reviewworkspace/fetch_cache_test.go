@@ -312,6 +312,20 @@ func TestQuietClosureDetectsMissingReachableBlobAndFetchFailsClosed(t *testing.T
 	if got := fetchFixtureGit(t, f.source, "--git-dir="+f.cache, "rev-parse", f.candidate+"^{commit}"); got != f.candidate {
 		t.Fatal("fixture lost commit rather than blob")
 	}
+	// Both commits and trees are still valid. The exact closure helper
+	// must propagate the object traversal error after those checks succeed.
+	for _, pin := range []string{f.candidate, f.base} {
+		if got := fetchFixtureGit(t, f.source, "--git-dir="+f.cache, "cat-file", "-t", pin+"^{tree}"); got != "tree" {
+			t.Fatal("fixture lost a tree rather than a blob")
+		}
+	}
+	walked := false
+	if err := checkFetchObjectClosure(func(args ...string) (string, error) {
+		walked = walked || args[1] == "rev-list"
+		return f.manager.fetchOutput(t.Context(), f.cache, "", args...)
+	}, f.cache, f.candidate, f.base); !walked || !errors.Is(err, errMaterialize) {
+		t.Fatalf("exact closure did not reject missing reachability after resolving both pins: %t %v", walked, err)
+	}
 	if f.manager.completeFetchObjects(context.Background(), f.cache, "--git-dir="+f.cache, f.candidate, f.base) {
 		t.Fatal("quiet traversal missed absent blob")
 	}

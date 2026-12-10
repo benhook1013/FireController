@@ -281,6 +281,26 @@ func TestUndiscoverablePackBudgetPreservesRetainedNames(t *testing.T) {
 		!strings.Contains(err.Error(), "repository has 4 retained unindexed pack files") {
 		t.Fatalf("retained unindexed pack ceiling not enforced: %v", err)
 	}
+	// Exercise the actual publisher as well as its standalone count.
+	// The incoming fixture pair needs a distinct, as-yet-absent name.
+	stem := filepath.Join(filepath.Dir(f.pack), "pack-"+strings.Repeat("f", 40))
+	pack, index := stem+".pack", stem+".idx"
+	writeSealedPackFixture(t, pack, fixturePackBytes)
+	writeSealedPackFixture(t, index, fixtureIndexBytes)
+	verifyCalls, linkCalls := 0, 0
+	err := publishSealedPackWithLink(t.Context(), f.dest, pack, index, 1<<20, func(_ context.Context, gotPack, gotIndex string) error {
+		verifyCalls++
+		if gotPack != pack || gotIndex != index {
+			t.Fatal("publisher did not verify the incoming pair")
+		}
+		return nil
+	}, func(string, string) error {
+		linkCalls++
+		return nil
+	})
+	if !errors.Is(err, errRetainedUnindexedPackLimit) || verifyCalls != 1 || linkCalls != 0 {
+		t.Fatalf("fresh publication crossed retained-pack ceiling: verify=%d link=%d err=%v", verifyCalls, linkCalls, err)
+	}
 	entries, err := os.ReadDir(f.dest)
 	if err != nil || len(entries) != undiscoverablePackLimit {
 		t.Fatalf("older retained names were changed: %v %v", entries, err)
