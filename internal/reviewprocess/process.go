@@ -628,6 +628,20 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 	if json.Unmarshal(root["billingPeriod"], &billing) != nil || billing == nil || hasAliases(billing, "state", "reason", "usageBillingStatus") {
 		return zero, processError("usage_unavailable", false)
 	}
+	// The envelope already matches the configured owner. Legacy reports
+	// omit scope; if supplied, the supported user scope must corroborate
+	// that owner rather than refer to another account. Apply the same rule
+	// to complete and partial reports, before considering even a lookup retry.
+	if hasAliases(billing, "scope") {
+		return zero, processError("usage_unavailable", false)
+	}
+	if _, scoped := billing["scope"]; scoped {
+		var scope, user string
+		if decodeExact(billing, "scope", &scope) != nil || scope != "user" ||
+			hasAliases(billing, "user") || decodeExact(billing, "user", &user) != nil || user != expectedOrganization {
+			return zero, processError("usage_unavailable", false)
+		}
+	}
 	if event.Status == "unavailable" || event.Status == "partial" {
 		var quota map[string]json.RawMessage
 		// An explicit billing lookup failure can be reported without quota facts.
@@ -643,20 +657,6 @@ func parseUsage(data []byte, expectedRepository, expectedOrganization string) (U
 	var billingState, billingStatus string
 	if decodeExact(billing, "state", &billingState) != nil || decodeExact(billing, "usageBillingStatus", &billingStatus) != nil || billingState != "available" || billingStatus != "inactive" {
 		return zero, processError("usage_unavailable", false)
-	}
-	// The envelope already matches the configured owner. Legacy reports
-	// omit scope; if supplied, the supported user scope must corroborate
-	// that owner rather than refer to another account. Apply the same rule
-	// to complete and partial reports; the separate credits lookup is unused.
-	if hasAliases(billing, "scope") {
-		return zero, processError("usage_unavailable", false)
-	}
-	if _, scoped := billing["scope"]; scoped {
-		var scope, user string
-		if decodeExact(billing, "scope", &scope) != nil || scope != "user" ||
-			hasAliases(billing, "user") || decodeExact(billing, "user", &user) != nil || user != expectedOrganization {
-			return zero, processError("usage_unavailable", false)
-		}
 	}
 	var raw json.RawMessage
 	if raw = root["includedReviews"]; len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {

@@ -281,6 +281,9 @@ func TestUsageParserBindsExplicitBillingScopeToOwner(t *testing.T) {
 func TestUsageRetriesOnlyReportedProviderLookupFailure(t *testing.T) {
 	const unavailable = `{"type":"status","phase":"usage","status":"unavailable","organization":"owner","includedReviews":{"state":"unavailable","reason":"lookup_failed","remaining":null},"billingPeriod":{"state":"unavailable","reason":"lookup_failed","usageBillingStatus":null}}`
 	valid := usageJSON("owner/repo", "owner", 1, 3, 0, 3600000)
+	partial := strings.Replace(unavailable, `"status":"unavailable"`, `"status":"partial"`, 1)
+	matchingScope := strings.Replace(partial, `"usageBillingStatus":null`, `"usageBillingStatus":null,"scope":"user","user":"owner"`, 1)
+	wrongScope := strings.Replace(matchingScope, `"user":"owner"`, `"user":"other"`, 1)
 	for _, test := range []struct {
 		name, first, second string
 		code, calls         int
@@ -289,6 +292,8 @@ func TestUsageRetriesOnlyReportedProviderLookupFailure(t *testing.T) {
 		{"recovered", unavailable, valid, 1, 2, ""},
 		{"verified exhaustion after retry", unavailable, usageJSON("owner/repo", "owner", 0, 3, 1000, 3600000), 1, 2, "rate_limited"},
 		{"persistent", unavailable, unavailable, 0, 2, FailureStageLookupFailed},
+		{"matching personal billing scope", matchingScope, valid, 0, 2, ""},
+		{"wrong billing scope", wrongScope, valid, 0, 1, FailureStageResponseUnproven},
 		{"wrong organization", strings.ReplaceAll(unavailable, `"owner"`, `"other"`), valid, 0, 1, FailureStageResponseUnproven},
 		{"other provider refusal", strings.ReplaceAll(unavailable, "lookup_failed", "forbidden"), valid, 0, 1, FailureStageResponseUnproven},
 		{"valid payload with failed command", valid, valid, 1, 1, FailureStageCommandFailed},
@@ -794,6 +799,9 @@ fi`, usageJSON("owner/repo", "owner", 1, 1, 1, 1), body))
 				}
 			} else if !outcomeUnknown(result.err) {
 				t.Fatal("interrupted review was falsely completed", result.err)
+			}
+			if mode == "timeout" && !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("descendant fixture did not reach the deadline: %v", ctx.Err())
 			}
 			assertOwnedDescendantExited(t, pid)
 			if !ownedDescendantRunning(unrelated.Process.Pid) {
