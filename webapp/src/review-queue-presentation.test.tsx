@@ -1646,27 +1646,42 @@ describe('retained CI explanation', () => {
     expect(markup(<ReviewPullFacts pull={value} />)).toContain('>CI unverified · main</span>');
   });
 
-  it.each([
-    'ci_merge_base_mismatch',
-    'ci_merge_pending',
-    'ci_merge_identity_unproven',
-    'ci_candidate_changed',
-    'ci_target_changed',
-  ])('shows Checking CI for a known moving or pending comparison (%s)', (ci_error) => {
-    for (const ci_state of ['unknown', 'pending', 'success'] as const) {
-      const value: ReviewPullSummary = {
-        ...pull(7),
-        ci_state,
-        merge_status: { state: 'ready', reason: 'github_clean' },
-        observation: { state: 'current', ci_checked_at: '2026-10-28T12:12:35Z', ci_error },
-      };
-      const html = markup(<ReviewPullFacts pull={value} />);
-      expect(html).toContain('>Checking CI</span>');
-      expect(html).not.toContain('>CI pending');
-      expect(html).not.toContain('>CI unverified');
-      expect(html).toContain('Merge: Ready');
-      expect(value.ci_state).toBe(ci_state);
-    }
+  it.each(['ci_merge_pending', 'ci_merge_identity_unproven', 'ci_candidate_changed', 'ci_target_changed'])(
+    'shows Checking CI for a known moving or pending comparison (%s)',
+    (ci_error) => {
+      for (const ci_state of ['unknown', 'pending', 'success'] as const) {
+        const value: ReviewPullSummary = {
+          ...pull(7),
+          ci_state,
+          merge_status: { state: 'ready', reason: 'github_clean' },
+          observation: { state: 'current', ci_checked_at: '2026-10-28T12:12:35Z', ci_error },
+        };
+        const html = markup(<ReviewPullFacts pull={value} />);
+        expect(html).toContain('>Checking CI</span>');
+        expect(html).not.toContain('>CI pending');
+        expect(html).not.toContain('>CI unverified');
+        expect(html).toContain('Merge: Ready');
+        expect(value.ci_state).toBe(ci_state);
+      }
+    },
+  );
+
+  it('does not show a previous success as proof of a later unresolved CI rerun', () => {
+    const value: ReviewPullSummary = {
+      ...pull(7),
+      ci_state: 'success',
+      merge_status: { state: 'ready', reason: 'github_clean' },
+      observation: {
+        state: 'current',
+        ci_checked_at: '2026-10-28T12:12:35Z',
+        ci_error: 'ci_later_rerun_unproven',
+      },
+    };
+    const html = markup(<ReviewPullFacts pull={value} />);
+    expect(html).toContain('>CI rerun not verified</span>');
+    expect(html).toContain('The previous pass does not prove that attempt passed.');
+    expect(html).toContain('Merge: Ready');
+    expect(html).not.toContain('>Success</span>');
   });
 
   it.each([
@@ -1816,9 +1831,9 @@ describe('retained CI explanation', () => {
       observation: { state: 'current', ci_checked_at: '2026-10-28T12:12:35Z', ci_error: 'ci_merge_base_mismatch' },
     };
     const html = markup(<ReviewPullFacts pull={value} />);
-    expect(html).toContain('>Checking CI</span>');
+    expect(html).toContain('>CI for previous base</span>');
     expect(html).toContain('Merge: Ready');
-    expect(html).toContain('GitHub is still testing an older base.');
+    expect(html).toContain('The visible run does not cover this PR on its current base.');
     expect(html).not.toContain('Ci merge base mismatch');
     expect(value.ci_state).toBe('unknown');
   });

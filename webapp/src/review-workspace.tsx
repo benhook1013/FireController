@@ -514,6 +514,21 @@ export function reviewCIDisplay(pull: ReviewPullSummary) {
     if (previous) return previous;
   }
   const reason = observation?.ci_error ?? '';
+  if (pull.state === 'open' && !pull.parent_base_moved && reason === 'ci_merge_base_mismatch') {
+    return {
+      state: 'unknown',
+      label: 'CI for previous base',
+      detail: 'The visible run does not cover this PR on its current base. Fresh CI needs the updated comparison.',
+    };
+  }
+  if (pull.state === 'open' && reason === 'ci_later_rerun_unproven') {
+    return {
+      state: 'unknown',
+      label: 'CI rerun not verified',
+      detail:
+        'GitHub reported a newer attempt for this comparison. The previous pass does not prove that attempt passed.',
+    };
+  }
   if (pull.state === 'open' && Object.hasOwn(movingCIReasons, reason)) {
     return { state: 'unknown', label: 'Checking CI', detail: movingCIReasons[reason] };
   }
