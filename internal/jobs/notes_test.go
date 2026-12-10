@@ -761,6 +761,35 @@ func checkOpaqueProjectNotePreview(t *testing.T, encoding, retainedSuffix string
 	if wantPreview == 0 {
 		return
 	}
+	if len(project) > 2048 && wantPreview == 5 {
+		for i, summary := range []string{"Progress one", "Progress two"} {
+			progressOK(t, a.call("PATCH", path, a.admin, fmt.Sprintf("opaque-progress-%d", i), map[string]any{
+				"expected_revision": i + 1, "progress": map[string]any{"summary": summary},
+			}), 200)
+		}
+		cursor := ""
+		for _, want := range []struct {
+			summary string
+			more    bool
+		}{{"Progress two", true}, {"Progress one", false}} {
+			r := a.call("GET", path+"/progress/history?limit=1&cursor="+url.QueryEscape(cursor), a.admin, "", nil)
+			progressOK(t, r, 200)
+			var page struct {
+				Items []struct {
+					ProjectID string          `json:"project_id"`
+					Progress  workingProgress `json:"progress"`
+				} `json:"items"`
+				Cursor  string `json:"cursor"`
+				HasMore bool   `json:"has_more"`
+			}
+			decodeResponse(t, r, &page)
+			if len(page.Items) != 1 || page.Items[0].ProjectID != project || page.Items[0].Progress.Summary != want.summary ||
+				page.HasMore != want.more || (page.Cursor != "") != want.more || len(page.Cursor) > 4096 {
+				t.Fatal("long-project progress history did not advance with a bounded cursor")
+			}
+			cursor = page.Cursor
+		}
+	}
 	body := strings.Repeat("n", 16<<10)
 	created := make(map[string]bool)
 	for i := range 6 {
