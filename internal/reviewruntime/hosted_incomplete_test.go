@@ -2,6 +2,8 @@ package reviewruntime
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,5 +152,34 @@ func TestRecoverHostedPublicationGraceNeedsFreshFinishedACK(t *testing.T) {
 	got, err = recoverRuntime(t, f, captures, a, reader)
 	if err != nil || got.State != "failed" || got.Reason != reviewexec.HostedFinishedIncompleteReason || recoveryRuntimeCount(t, f, "review_execution_evidence") != 0 || recoveryRuntimeCount(t, f, "review_execution_reservations") != 0 {
 		t.Fatal("fresh stop proof restarted elapsed publication grace", got, err)
+	}
+}
+
+func TestRecoverHostedCheckOnlyPublicationReleasesWithoutCreditOrRepost(t *testing.T) {
+	f, captures, a, reader, original := agedIncompleteRuntimeSource(t)
+	trigger := reader.record.Snapshot.IssueComments[0]
+	reader.record.Snapshot.IssueComments = []reviewprovider.IssueComment{trigger}
+	review := original.Reviews[0]
+	at := trigger.CreatedAt.Add(time.Minute)
+	review.SubmittedAt = at
+	marker := strings.Index(review.Body, "<!-- coderabbit-review-publication ")
+	if marker < 0 {
+		t.Fatal("missing test publication marker")
+	}
+	review.Body = fmt.Sprintf("<!-- coderabbit-ai-generated:v1 -->\n\n---\n\n**Failed pre-merge checks (1)**\n\n- Description check\n\n- **Run ID**: %c12345678-1234-1234-1234-123456789abc%c\nReviewing files that changed from the base of the PR and between %s and %s.\n**Included review availability:** This review used your included allowance. Your plan provides up to 1 included review per hour; 0 remain after this review.\n%s",
+		96, 96, a.Anchor.MergeBaseSHA, a.Anchor.CandidateSHA, review.Body[marker:])
+	reader.record.Snapshot.Reviews = []reviewprovider.HostedReview{review}
+	reader.record.Snapshot.ReviewComments = []reviewprovider.ReviewComment{}
+	got, err := recoverRuntime(t, f, captures, a, reader)
+	if err != nil || got.State != "failed" || got.Reason != reviewexec.HostedFinishedIncompleteReason || got.EvidenceID != "" ||
+		recoveryRuntimeCount(t, f, "review_execution_evidence") != 0 ||
+		recoveryRuntimeCount(t, f, "review_round_completions") != 0 ||
+		recoveryRuntimeCount(t, f, "review_execution_reservations") != 0 {
+		t.Fatal("check-only outcome did not release the original attempt without review credit", got, err)
+	}
+	calls := len(reader.calls)
+	replayed, err := recoverRuntime(t, f, captures, a, reader)
+	if err != nil || replayed.State != "failed" || replayed.EvidenceID != "" || len(reader.calls) != calls {
+		t.Fatal("terminal observation repeated provider work", replayed, err)
 	}
 }

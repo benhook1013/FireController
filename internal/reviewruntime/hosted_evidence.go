@@ -102,6 +102,7 @@ func deriveHostedEvidence(ctx context.Context, captures *HostedCaptureStore, eng
 		}
 	}
 	if !inventory.Complete || inventory.Publication.State != "attributed" {
+		result.commandFinished = result.commandFinished || reviewprovider.HostedCheckOnlyFinished(inventory.Publication, anchor.CandidateSHA, anchor.ParentSHA, anchor.MergeBaseSHA)
 		if inventory.Publication.State == "rate_limited" || inventory.Publication.State == "failed" {
 			result.rejectionState = inventory.Publication.State
 		}

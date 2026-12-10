@@ -35,9 +35,10 @@ type HostedPublication struct {
 	FinishedAt        time.Time
 	StandingZero      *HostedStandingZero
 	SubmittedReview   *HostedSubmittedReview
-	// CommandFinished is a strictly attributed terminal reply. It carries no inventory or coverage.
-	CommandFinished bool `json:"-"`
-	markedZero      bool
+	// CommandFinished is strictly attributed finish evidence with no inventory or coverage.
+	CommandFinished   bool `json:"-"`
+	preMergeCheckOnly bool
+	markedZero        bool
 	// Warnings name redundant facts (counts, lists) that disagreed with the
 	// roots bound to the review by ID. The roots still count; the card shows these.
 	Warnings []string `json:"-"`
@@ -476,6 +477,11 @@ func resolveHostedPublication(snapshot HostedPublicationSnapshot, intent HostedT
 			completeInventory = result.markedZero
 		}
 		if !completeInventory {
+			if completePreMergeCheckOnly(snapshot, result, providerAuthor, closing) {
+				result.preMergeCheckOnly = true
+				result.State, result.Reason = "uncertain", "hosted_finished_inventory_unproven"
+				return result, nil
+			}
 			if total == 1 && len(result.EligibleReviews) == 1 && publicationCountAbsent(result) &&
 				snapshot.ReviewComments != nil && hostedReportedProcessingFailure(batches[1].Body) &&
 				result.CommandFinished {
