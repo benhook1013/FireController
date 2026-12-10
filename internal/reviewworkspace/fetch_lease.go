@@ -47,13 +47,16 @@ func lockFetchScratch(ctx context.Context, quarantine string) (*fetchScratchLeas
 		return nil, errConfiguration
 	}
 	if err := tryFetchScratchLease(f); err != nil {
+		var failure error = errMaterialize
 		if errors.Is(err, errFetchScratchLeaseBusy) {
-			return nil, fmt.Errorf("%w: %w", errMaterialize, errFetchScratchLeaseBusy)
+			failure = fmt.Errorf("%w: %w", errMaterialize, errFetchScratchLeaseBusy)
+		} else if errors.Is(err, errConfiguration) {
+			failure = errConfiguration
 		}
-		if errors.Is(err, errConfiguration) {
-			return nil, errConfiguration
+		if stopped := ctx.Err(); stopped != nil {
+			failure = errors.Join(failure, stopped)
 		}
-		return nil, errMaterialize
+		return nil, failure
 	}
 	lease := &fetchScratchLease{f}
 	keep = true

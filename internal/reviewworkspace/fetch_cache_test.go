@@ -213,6 +213,39 @@ func TestFetchLeavesRetainedResidueToLeaseProtectedMaintenance(t *testing.T) {
 	}
 }
 
+// expiresAfterLeaseAdmission gives the open/try-lock path a deterministic
+// deadline boundary without sleeping or depending on filesystem latency.
+type expiresAfterLeaseAdmission struct {
+	context.Context
+	admitted bool
+}
+
+func (c *expiresAfterLeaseAdmission) Err() error {
+	if c.admitted {
+		return context.DeadlineExceeded
+	}
+	c.admitted = true
+	return nil
+}
+
+func TestBusyFetchScratchLeasePreservesDeadlineClassification(t *testing.T) {
+	f := realFetch(t, false, false)
+	quarantine := filepath.Join(f.manager.root, "fetch-scratch")
+	if err := os.MkdirAll(quarantine, 0700); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := lockFetchScratch(t.Context(), quarantine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	ctx := &expiresAfterLeaseAdmission{Context: t.Context()}
+	if lease, err := lockFetchScratch(ctx, quarantine); lease != nil ||
+		!errors.Is(err, errMaterialize) || !errors.Is(err, errFetchScratchLeaseBusy) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lease did not retain both deadline and contention: %v, %v", lease, err)
+	}
+}
+
 func TestFetchCachedClosureRetriesAfterSharedLeaseRelease(t *testing.T) {
 	f := realFetch(t, true, true)
 	quarantine := filepath.Join(f.manager.root, "fetch-scratch")
