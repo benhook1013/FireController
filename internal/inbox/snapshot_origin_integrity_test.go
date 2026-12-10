@@ -1620,6 +1620,10 @@ func TestInboxSnapshotRequiresPostCutoverAssignmentWitness(t *testing.T) {
 	if err := inbox.ValidateSnapshot(t.Context(), db, 7); err != nil {
 		t.Fatal("independent transition proof with its surviving exact history was refused:", err)
 	}
+	var unchanged string
+	if err := db.QueryRow(`SELECT payload_json FROM events WHERE sequence=?`, seq).Scan(&unchanged); err != nil || unchanged != raw {
+		t.Fatalf("snapshot inspection rewrote retained audit bytes: %v", err)
+	}
 	if _, err := db.Exec(`DELETE FROM job_assignment_provenance WHERE project_id=? AND job_id=? AND revision=3`, f.a, job.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -1640,10 +1644,6 @@ func TestInboxSnapshotRequiresPostCutoverAssignmentWitness(t *testing.T) {
 	}
 	if _, err := db.Exec(`UPDATE events SET payload_json=? WHERE sequence=?`, raw, seq); err != nil {
 		t.Fatal(err)
-	}
-	var unchanged string
-	if err := db.QueryRow(`SELECT payload_json FROM events WHERE sequence=?`, seq).Scan(&unchanged); err != nil || unchanged != raw {
-		t.Fatalf("snapshot inspection rewrote retained audit bytes: %v", err)
 	}
 	if _, err := db.Exec(`DROP TRIGGER job_assignment_provenance_event;
  DROP TABLE job_assignment_provenance; DROP TABLE job_assignment_cutover;
