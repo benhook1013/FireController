@@ -61,6 +61,31 @@ async function connect(client: Api): Promise<void> {
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('current Jobs list and detail responses', () => {
+  it('keeps retained note offsets and the server cursor order in job detail', async () => {
+    setupLocation();
+    const client = api();
+    await connect(client);
+    const note = { id: 'note_offset', job_id: job.id, project_id: job.project_id, revision: 1, worker_id: '', phase: '', kind: 'source',
+      status: 'pending', created_at: '2026-10-15T14:00:00+02:00', updated_at: '2026-10-15T14:00:00+02:00', body_preview: 'Archived note', body_truncated: false };
+    const other = { ...note, id: 'note_z', created_at: '2026-10-15T13:00:00Z', updated_at: '2026-10-15T13:00:00Z' };
+    const detail = { ...job, progress: { summary: '', next: '', blocker: '', evidence: [] },
+      checklist: { revision: 0, remaining: [], completed: 0, total: 0 }, blocked_by: [] };
+    const page = { items: [note, other], cursor: 'signed_note_cursor', has_more: true };
+    const continuation = { items: [{ ...other, id: 'note_following', created_at: '2026-10-15T12:30:00Z' }], has_more: false };
+    const fetched = vi.fn().mockResolvedValueOnce(json(job)).mockResolvedValueOnce(json({ ...detail, notes: page }))
+      .mockResolvedValueOnce(json(continuation))
+      .mockResolvedValueOnce(json({ ...detail, notes: { ...page, items: [other, note] } }))
+      .mockResolvedValueOnce(json({ ...detail, notes: { ...page, items: [{ ...note, created_at: '2026-02-30T14:00:00+02:00' }] } }));
+    vi.stubGlobal('fetch', fetched);
+
+    await expect(client.job(job.id)).resolves.toEqual(job);
+    await expect(client.job(job.id)).resolves.toEqual({ ...detail, notes: page });
+    await expect(client.notes({ job_id: job.id, cursor: page.cursor })).resolves.toEqual(continuation);
+    expect(String(fetched.mock.calls[2][0])).toContain('cursor=signed_note_cursor');
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+    await expect(client.job(job.id)).rejects.toMatchObject({ code: 'invalid_response' });
+  });
+
   it('reads the native compact preview and the context on the job detail', async () => {
     setupLocation();
     const client = api();
