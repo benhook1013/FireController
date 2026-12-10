@@ -200,6 +200,40 @@ func TestAssignmentEventsOnlyNotifyOtherAffectedWorkers(t *testing.T) {
 	}
 }
 
+func TestAssignmentProofPreservesOpaqueRetainedOwnersAndActors(t *testing.T) {
+	a, project, token, _, path := progressFixture(t)
+	ctx := t.Context()
+	const owner = "previous "
+	const actor = "worker\tlegacy"
+	for id, name := range map[string]string{owner: "Retained owner", actor: "Retained dispatcher"} {
+		if _, err := a.store.DB().ExecContext(ctx, "INSERT INTO workers(project_id,id,name) VALUES(?,?,?)", project, id, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed a trusted predecessor job under its retained owner, then hand it off
+	// through the ordinary authenticated route.
+	id := path[strings.LastIndex(path, "/")+1:]
+	if _, err := a.store.DB().ExecContext(ctx, `UPDATE jobs SET worker_id=? WHERE project_id=? AND id=?;
+	 UPDATE job_history SET state_json=json_set(state_json,'$.worker_id',?) WHERE project_id=? AND job_id=? AND revision=1`,
+		owner, project, id, owner, project, id); err != nil {
+		t.Fatal(err)
+	}
+	recipient := a.createWorker(project, "Successor")
+	noteOK(t, a.callWorker("PATCH", path, token, actor, "opaque-transfer", map[string]any{"expected_revision": 1, "worker_id": recipient}), 200)
+	boundary, err := core.ReadAssignmentEventBoundary(ctx, a.store.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := boundary.ValidatePostCutoverAssignmentEvents(ctx, a.store.DB()); err != nil {
+		t.Fatal("snapshot proof refused an ordinary retained transfer:", err)
+	}
+	events := assignmentEvents(t, a)
+	if len(events) != 2 || !strings.Contains(string(events[0].Payload), "previous ") ||
+		!strings.Contains(string(events[1].Payload), `worker\tlegacy`) {
+		t.Fatal("durable transfer lost exact old-owner or actor identity", events)
+	}
+}
+
 func TestAssignmentEventFailureRollsBackJobHistoryAndReceipt(t *testing.T) {
 	a, project, token, worker, path := progressFixture(t)
 	other := a.createWorker(project, "dispatcher")

@@ -125,7 +125,12 @@ func delivery(store *core.Store) http.HandlerFunc {
 			core.WriteError(w, err)
 			return
 		}
-		jobAfterRaw, err := store.ParseCursor(scope, "delivery-open-jobs:status-id:v1", query.Get("job_cursor"))
+		cursorScope := boundedJobsCursorScope(scope)
+		jobToken := query.Get("job_cursor")
+		jobAfterRaw, err := store.ParseCursor(cursorScope, "delivery-open-jobs:status-id:v1", jobToken)
+		if err != nil && cursorScope.ProjectID != scope.ProjectID {
+			jobAfterRaw, err = store.ParseCursor(scope, "delivery-open-jobs:status-id:v1", jobToken)
+		}
 		if err != nil {
 			core.WriteError(w, err)
 			return
@@ -193,7 +198,11 @@ func readDeliveryWorkers(ctx context.Context, tx *sql.Tx, project, cursor string
 	// authorized read snapshot. A v1 cursor did not bind the order and
 	// cannot safely continue a v2 display walk.
 	cursorKind := presentation.WorkerOrderCursorKind("delivery-workers", order)
-	after, err := store.ParseDeliveryWorkerCursor(scope, cursorKind, cursor)
+	cursorScope := boundedJobsCursorScope(scope)
+	after, err := store.ParseDeliveryWorkerCursor(cursorScope, cursorKind, cursor)
+	if err != nil && cursorScope.ProjectID != scope.ProjectID {
+		after, err = store.ParseDeliveryWorkerCursor(scope, cursorKind, cursor)
+	}
 	if err != nil || !validRetainedJobOwner(after) {
 		return core.Fail("invalid_cursor", "Start a fresh delivery worker page, or use its current cursor.", http.StatusBadRequest)
 	}
@@ -228,7 +237,7 @@ func readDeliveryWorkers(ctx context.Context, tx *sql.Tx, project, cursor string
 		return err
 	}
 	if page.HasMore {
-		page.Cursor = store.Cursor(scope, cursorKind, page.Items[len(page.Items)-1].ID)
+		page.Cursor = store.Cursor(cursorScope, cursorKind, page.Items[len(page.Items)-1].ID)
 	}
 	return nil
 }
@@ -334,7 +343,7 @@ func readDeliveryJobs(ctx context.Context, tx *sql.Tx, project, afterStatus, aft
 	}
 	if page.HasMore && lastID != "" {
 		position, _ := json.Marshal([]string{lastStatus, lastID})
-		page.Cursor = store.Cursor(scope, "delivery-open-jobs:status-id:v1", string(position))
+		page.Cursor = store.Cursor(boundedJobsCursorScope(scope), "delivery-open-jobs:status-id:v1", string(position))
 	}
 	return nil
 }

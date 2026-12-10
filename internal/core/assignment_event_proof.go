@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/benhook1013/FireController/internal/strictjson"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const assignmentEventKinds = "'job.assigned','job.unassigned'"
@@ -21,6 +23,22 @@ type assignmentEventProofReader interface {
 
 func isAssignmentEvent(kind string) bool {
 	return kind == "job.assigned" || kind == "job.unassigned"
+}
+
+// RetainedJobHistoryFixedBytes is the fixed part of the retained Jobs-state
+// envelope; the authoritative project ID contributes a separate JSON allowance.
+const RetainedJobHistoryFixedBytes = 1 << 20
+
+var retainedJobHistoryFixedSQL = strconv.Itoa(RetainedJobHistoryFixedBytes)
+
+func assignmentBoundaryReadError(err error, invalid error) error {
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) && coded.Code()&0xff == sqlite3.SQLITE_IOERR {
+		// Read-path owners normalize this or distinguish physical unavailability
+		// from a malformed boundary at backup inventory.
+		return err
+	}
+	return invalid
 }
 
 func assignmentEventUnavailable() error {
@@ -48,7 +66,7 @@ func ReadAssignmentEventBoundary(ctx context.Context, q assignmentEventProofRead
  'job_assignment_cutover_update','job_assignment_cutover_delete',
  'job_assignment_provenance_update','job_assignment_provenance_event'))`).Scan(&stamp, &objects)
 	if err != nil {
-		return AssignmentEventBoundary{}, NormalizeStorageError(err)
+		return AssignmentEventBoundary{}, assignmentBoundaryReadError(err, NormalizeStorageError(err))
 	}
 	if !stamp.Valid && objects == 0 {
 		return AssignmentEventBoundary{}, nil
@@ -61,7 +79,7 @@ func ReadAssignmentEventBoundary(ctx context.Context, q assignmentEventProofRead
  WHERE singleton=1 AND typeof(legacy_through_sequence)='integer' AND legacy_through_sequence>=0
  AND legacy_through_sequence<=COALESCE((SELECT seq FROM sqlite_sequence WHERE name='events'
   AND typeof(seq)='integer' AND seq>=0),0)`).Scan(&out.LegacyThrough); err != nil {
-		return AssignmentEventBoundary{}, assignmentEventUnavailable()
+		return AssignmentEventBoundary{}, assignmentBoundaryReadError(err, assignmentEventUnavailable())
 	}
 	return out, nil
 }
@@ -81,11 +99,11 @@ func (b AssignmentEventBoundary) proofJoin() string {
  LEFT JOIN job_history ajp ON aw.project_id=ajp.project_id AND aw.job_id=ajp.job_id AND aw.revision-1=ajp.revision`
 }
 
-const assignmentProofColumns = `,aw.actor_principal_id,aw.actor_worker_id,aw.previous_worker_id,aw.next_worker_id,
+var assignmentProofColumns = `,aw.actor_principal_id,aw.actor_worker_id,aw.previous_worker_id,aw.next_worker_id,
  ajc.revision IS NOT NULL,ajc.actor_id,
- CASE WHEN typeof(ajc.state_json)='text' AND length(CAST(ajc.state_json AS BLOB))<=1048576 THEN ajc.state_json END,
+ CASE WHEN typeof(ajc.state_json)='text' AND octet_length(ajc.state_json)<=` + retainedJobHistoryFixedSQL + `*octet_length('a')+6*octet_length(ajc.project_id) THEN ajc.state_json END,
  ajp.revision IS NOT NULL,
- CASE WHEN typeof(ajp.state_json)='text' AND length(CAST(ajp.state_json AS BLOB))<=1048576 THEN ajp.state_json END`
+ CASE WHEN typeof(ajp.state_json)='text' AND octet_length(ajp.state_json)<=` + retainedJobHistoryFixedSQL + `*octet_length('a')+6*octet_length(ajp.project_id) THEN ajp.state_json END`
 
 const assignmentProofRecipient = `CASE e.event_type WHEN 'job.assigned' THEN aw.next_worker_id
  WHEN 'job.unassigned' THEN aw.previous_worker_id END`
@@ -104,7 +122,7 @@ func (p *assignmentProof) targets() []any {
 // contract. Membership and attribution still require the admitted scope and
 // its exact project-scoped witness. This is not a public locator grammar.
 func ValidateAssignmentWorkerAttribution(id string) error {
-	return ValidateWorkerPresenceIDs([]string{id})
+	return validateWorkerPresenceIDs([]string{id}, 128, true)
 }
 
 func validAssignmentIdentity(s string) bool {
@@ -129,7 +147,9 @@ func matchesAssignmentHistory(state sql.NullString, e Event, revision int64, own
 		Revision int64   `json:"revision"`
 		Worker   *string `json:"worker_id"`
 	}
-	return state.Valid && strictjson.Validate([]byte(state.String)) == nil &&
+	extra := len(state.String) - RetainedJobHistoryFixedBytes
+	fits := extra <= 0 || (extra-1)/6 < len(e.ProjectID)
+	return state.Valid && fits && strictjson.Validate([]byte(state.String)) == nil &&
 		json.Unmarshal([]byte(state.String), &old) == nil && old.Worker != nil &&
 		old.Project == e.ProjectID && old.Job == e.ResourceID && old.Revision == revision && *old.Worker == owner
 }
@@ -148,11 +168,16 @@ func (p assignmentProof) project(e Event, raw string) (json.RawMessage, error) {
 		return nil, assignmentEventUnavailable()
 	}
 	for _, subject := range []sql.NullString{p.previous, p.next} {
-		// Opaque retained ownership shares the event writer envelope;
-		// it is not a sender identity or browser locator.
-		if subject.Valid && (subject.String == "" || len(subject.String) > MaxEventPayloadBytes ||
-			!utf8.ValidString(subject.String) || subject.String != strings.TrimSpace(subject.String)) {
-			return nil, assignmentEventUnavailable()
+		// A retained owner is opaque, but its exact JSON still needs to fit
+		// the assignment notice envelope without an optional sender.
+		if subject.Valid {
+			if subject.String == "" || len(subject.String) > MaxEventPayloadBytes || !utf8.ValidString(subject.String) {
+				return nil, assignmentEventUnavailable()
+			}
+			payload, err := json.Marshal(assignmentDelivery{Recipient: subject.String})
+			if err != nil || len(payload) > MaxEventPayloadBytes {
+				return nil, assignmentEventUnavailable()
+			}
 		}
 	}
 	recipient := p.next

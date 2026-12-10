@@ -9,7 +9,7 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
-const maxJobContext = 1 << 20
+const maxJobContext = core.RetainedJobHistoryFixedBytes
 
 func contextUnavailable() error {
 	return core.Fail("storage_unavailable", "Stored job context is unavailable.", 500)

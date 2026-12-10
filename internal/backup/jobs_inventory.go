@@ -277,7 +277,7 @@ func validateJobsOwnedRows(ctx context.Context, tx *sql.Tx, versions map[string]
 			err = boundary.ValidatePostCutoverAssignmentEvents(ctx, tx)
 		}
 		if err != nil {
-			return schemaInventoryError(ctx)
+			return jobsInventoryReadError(ctx, err)
 		}
 	}
 	return nil

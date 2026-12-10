@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -361,7 +362,23 @@ func TestJobsInventoryUTF16PreservesWideProjectHistory(t *testing.T) {
 			// Use a scoped bearer and the resolved handle, as a normal caller does.
 			f.worker = ""
 			jobsPath := "/api/v1/projects/" + handle + "/jobs"
-			created := f.request(t, "POST", jobsPath, map[string]any{"title": "Wide history"})
+			workersPath := "/api/v1/projects/" + handle + "/workers"
+			peer := f.request(t, "POST", workersPath, map[string]any{"name": "Retained owner"})["id"].(string)
+			f.request(t, "POST", workersPath, map[string]any{"name": "Next worker"})
+			f.request(t, "POST", jobsPath, map[string]any{"title": "Other open job"})
+			created := f.request(t, "POST", jobsPath, map[string]any{"title": "Wide history", "worker_id": peer})
+			delivery := "/api/v1/projects/" + handle + "/delivery"
+			for _, singular := range []string{"job", "worker"} {
+				collection := singular + "s"
+				firstPath := delivery + "?collection=" + collection + "&" + singular + "_limit=1"
+				first := f.request(t, "GET", firstPath, nil)[collection].(map[string]any)
+				token := first["cursor"].(string)
+				next := f.request(t, "GET", firstPath+"&"+singular+"_cursor="+url.QueryEscape(token), nil)[collection].(map[string]any)
+				if len(token) > 4096 || len(next["items"].([]any)) != 1 ||
+					first["items"].([]any)[0].(map[string]any)["id"] == next["items"].([]any)[0].(map[string]any)["id"] {
+					t.Fatal("delivery cursor did not bound and resume after the wide project")
+				}
+			}
 			jobID := created["id"].(string)
 			path := jobsPath + "/" + jobID
 			f.request(t, "PATCH", path, map[string]any{"expected_revision": 1, "progress": map[string]any{"summary": "Native progress"}})
