@@ -4,4 +4,6 @@ Resume an existing job with the latest `GET /api/v1/projects/{project_id}/jobs/{
 
 The previous combined `/context` read is no longer available. Current progress replaces the old latest-checkpoint slot for ordinary resume. The [checkpoint archive](job-checkpoints.md) continues to provide explicit historical reads. Check the bound worker's [inbox](message-events.md), primary job and pause separately when relevant. The job read does not include an inbox snapshot, an event cursor, or worker-wide coordination, and separate read results do not share one atomic snapshot. Use the inbox snapshot and event tools for that boundary.
 
+When upgrading from legacy checkpoints and narrative updates, current progress keeps the newer narrative and its evidence. If those fields and the retained checkpoint's next step and blocker cannot fit together, current progress omits the older next step and blocker. Read the latest checkpoint explicitly to recover them; the original checkpoint is unchanged.
+
 These reads do not acknowledge messages, consume notes, change the selected job or contact a provider.
