@@ -543,6 +543,23 @@ func TestNativeJobAssignmentReplayReachesBothRecipients(t *testing.T) {
 		late.Items[0].ResourceID != late.Items[1].ResourceID {
 		t.Fatalf("late replay did not retain both transitions in order: %+v", late.Items)
 	}
+
+	// Simulate incomplete retained state only in this disposable fixture.
+	// A good prefix must not skip or be hidden by a later incomplete record.
+	if _, err := a.store.DB().ExecContext(t.Context(), `DELETE FROM job_assignment_provenance
+		WHERE project_id=? AND job_id=? AND revision=4`, project, late.Items[1].ResourceID); err != nil {
+		t.Fatal(err)
+	}
+	one := eventsPath + "?include_assignments=true&limit=1&cursor="
+	w = a.callWorker(http.MethodGet, one+url.QueryEscape(next), token, second, "", nil)
+	noteOK(t, w, http.StatusOK)
+	var firstPage core.EventPage
+	decodeResponse(t, w, &firstPage)
+	if len(firstPage.Items) != 1 || firstPage.Items[0].Sequence != late.Items[0].Sequence || !firstPage.HasMore || firstPage.Cursor == "" {
+		t.Fatalf("valid assignment prefix lost its continuation: %+v", firstPage)
+	}
+	w = a.callWorker(http.MethodGet, one+url.QueryEscape(firstPage.Cursor), token, second, "", nil)
+	noteError(t, w, http.StatusInternalServerError, "storage_unavailable")
 }
 
 func TestNativeJobAssignmentRecoveryPreservesWitnessedTransfers(t *testing.T) {

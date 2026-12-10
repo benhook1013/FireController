@@ -342,6 +342,12 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			}
 			defer rows.Close()
 			for rows.Next() {
+				if len(page.Items) == limit {
+					// Lookahead proves more rows exist without decoding or
+					// advancing the cursor past any unreturned event.
+					page.HasMore = true
+					break
+				}
 				var event Event
 				var payload string
 				var proof assignmentProof
@@ -353,8 +359,8 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 					return err
 				}
 				if event.Type == inboxResyncEvent {
-					if len(page.Items) == limit || hasAssignment {
-						// A probe or an assignment-bearing prefix must be delivered
+					if hasAssignment {
+						// An assignment-bearing prefix must be delivered
 						// before the import barrier. The replacement inbox snapshot
 						// can recover inbox items, but it contains no assignments.
 						page.HasMore = true
@@ -388,7 +394,8 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 				return err
 			}
 		}
-		if remaining := limit + 1 - len(page.Items); remaining > 0 {
+		if !page.HasMore {
+			remaining := limit + 1 - len(page.Items)
 			if includeAssignments {
 				kinds += "," + assignmentEventKinds
 			}
@@ -397,10 +404,6 @@ func (s *Store) readMessageEventsAtCutoff(ctx context.Context, scope Scope, posi
 			if err := read(suffix, append(args, remaining)...); err != nil {
 				return err
 			}
-		}
-		page.HasMore = page.HasMore || len(page.Items) > limit
-		if len(page.Items) > limit {
-			page.Items = page.Items[:limit]
 		}
 		next := messageReplayPosition{inbox: head, assignment: head}
 		if page.HasMore {
