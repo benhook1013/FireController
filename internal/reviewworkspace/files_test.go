@@ -254,6 +254,14 @@ func TestReviewFileCountEmptyAndCancelledReads(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		return
 	}
+	// The empty comparison above skips rename detection. Use two changed
+	// paths so cancellation is exercised inside the actual Git rename pass.
+	git(t, f.git, f.source, "switch", "candidate")
+	f.base = f.candidate
+	write(t, filepath.Join(f.source, "rename-source.txt"), "new path\n", 0600)
+	write(t, filepath.Join(f.source, "source.txt"), "ordinary edit\n", 0600)
+	commitChangedFiles(t, &f)
+	w = prepare(t, f, "cancel_rename_count")
 	marker := filepath.Join(t.TempDir(), "entered")
 	m := reviewCountGit(t, f, "printf entered > "+reviewCountShellQuote(marker)+"\nexec /bin/sleep 5")
 	ctx, cancel = context.WithTimeout(t.Context(), 3*time.Second)
