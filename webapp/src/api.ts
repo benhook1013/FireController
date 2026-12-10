@@ -176,6 +176,10 @@ const compactPreviewKeys = ['progress_summary', 'blocker', 'progress_truncated',
 function validSummary(value: unknown): value is JobSummary {
   return record(value) && keys(value, ['id', 'title', 'worker_id', 'status', 'revision'], compactPreviewKeys) && (!compactPreviewKeys.some(key => Object.hasOwn(value, key)) || checkpointText(value.progress_summary, 240, false) && checkpointText(value.blocker, 240, false) && typeof value.progress_truncated === 'boolean' && typeof value.blocker_truncated === 'boolean') && id(value.id) && contentText(value.title, 240) && jobOwner(value.worker_id) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0;
 }
+// Blocker IDs describe retained rows, not browser navigation selectors.
+function retainedBlockerID(value: unknown): value is string {
+  return contentText(value, 128) && value !== '.' && value !== '..' && !/[\/\\%?#\p{White_Space}\p{Cc}]/u.test(value);
+}
 const jobContextKeys = ['progress', 'checklist', 'notes', 'blocked_by'];
 function validJobContext(value: Record<string, unknown>, projectId: string): boolean {
   if (!jobContextKeys.some(key => Object.hasOwn(value, key))) return true;
@@ -191,7 +195,7 @@ function validJobContext(value: Record<string, unknown>, projectId: string): boo
     validChecklistItems(checklist.remaining) && checklist.remaining.every(item => !item.done) &&
     Number(checklist.completed) + checklist.remaining.length === Number(checklist.total) &&
     typeof value.id === 'string' && validNotePage(notes, 5, projectId, {job_id: value.id}) &&
-    Array.isArray(blockers) && blockers.length <= 20 && blockers.every(id) && new Set(blockers).size === blockers.length;
+    Array.isArray(blockers) && blockers.length <= 20 && blockers.every(retainedBlockerID) && new Set(blockers).size === blockers.length;
 }
 function validJob(value: unknown, projectId: string): value is Job {
   return record(value) && keys(value, ['id', 'project_id', 'title', 'brief', 'worker_id', 'status', 'revision', 'created_at', 'updated_at'], jobContextKeys) && validJobContext(value, projectId) && value.project_id === projectId && id(value.id) && contentText(value.title, 240) && contentText(value.brief, 32768, true) && jobOwner(value.worker_id) && typeof value.status === 'string' && jobStatuses.has(value.status) && Number.isSafeInteger(value.revision) && Number(value.revision) > 0 && timestamp(value.created_at) && timestamp(value.updated_at);
