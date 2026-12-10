@@ -3,7 +3,6 @@ package reviewruntime
 import (
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -43,46 +42,51 @@ func makeReplyCheckDue(t *testing.T, f *hostedDriverFixture, op string) {
 	}
 }
 
-func TestHostedReplyWaitRechecksWithoutRepostAndFilesOneReplacement(t *testing.T) {
+// A late reply never files anything: only the delayed re-ask does, once.
+// Reading replies after the hold looped one query per hold on FireController
+// #155 and #136 (10 Dec 2026).
+func TestHostedReplyWaitIgnoresLateReplyAndReasksOnceAtDeadline(t *testing.T) {
 	f := newHostedDriverFixture(t)
 	op := holdReplyPending(t, f)
 	queries, histories := f.provider.queries, f.provider.histories
 
-	// Adoption starts the wait; the first check is not due yet.
+	// Adoption starts the wait; its only check is at the deadline.
 	f.hosted.checkReplyWaits(t.Context())
 	if state, checks, _, _ := replyWaitRow(t, f, op.ID); state != "waiting" || checks != 0 || f.provider.histories != histories {
 		t.Fatal("wait not adopted or checked early", state, checks)
 	}
 
-	// A fresh request for the same head attaches to the wait instead of posting.
+	// A fresh request for the same head is held behind the wait.
 	_, err := f.engine.Enqueue(t.Context(), f.scope(t, f.writer, false), "second-request", reviewexec.Request{ExpectedConfigurationRevision: 1, PullNumber: 2, Channel: "hosted", HeadSHA: f.headSHA})
 	var refusal *core.Error
 	if !errors.As(err, &refusal) || refusal.Code != "hosted_allowance_reply_waiting" || refusal.Details.(map[string]string)["operation_id"] != op.ID {
 		t.Fatal("new request was not held behind the reply wait", err)
 	}
 
-	// Still no reply: one read, backoff, no post.
-	makeReplyCheckDue(t, f, op.ID)
-	f.hosted.checkReplyWaits(t.Context())
-	if state, checks, _, _ := replyWaitRow(t, f, op.ID); state != "waiting" || checks != 1 || f.provider.queries != queries {
-		t.Fatal("no-reply check changed state or reposted", state, checks)
-	}
-
-	// CodeRabbit answers late: one replacement request, still no new post.
+	// CodeRabbit answers late. A check before the deadline reads no
+	// comments, files nothing and keeps the deadline.
 	f.provider.delay = 0
 	makeReplyCheckDue(t, f, op.ID)
 	f.hosted.checkReplyWaits(t.Context())
+	if state, checks, replacement, _ := replyWaitRow(t, f, op.ID); state != "waiting" || checks != 1 || replacement != "" || f.provider.histories != histories || f.provider.queries != queries {
+		t.Fatal("late reply was read or acted on", state, checks, replacement)
+	}
+
+	// The deadline files exactly one ordinary re-ask, without posting itself.
+	if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE review_hosted_reply_waits SET deadline_at=?,next_check_at=? WHERE operation_id=?`, time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano), time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano), op.ID); err != nil {
+		t.Fatal(err)
+	}
+	f.hosted.checkReplyWaits(t.Context())
 	state, _, replacement, outcome := replyWaitRow(t, f, op.ID)
-	if state != "replied" || replacement == "" || outcome != "" || f.provider.queries != queries || f.provider.reviews != 0 {
-		t.Fatal("late reply did not file exactly one replacement", state, replacement, outcome)
+	if state != "expired" || outcome != "no_reply_reasked" || replacement == "" || f.provider.queries != queries || f.provider.reviews != 0 {
+		t.Fatal("deadline did not file exactly one re-ask", state, outcome, replacement)
 	}
 	queued, err := f.engine.ReadOperation(t.Context(), f.scope(t, f.writer, false), replacement)
 	if err != nil || queued.State != "queued" || queued.HeadSHA != f.headSHA || queued.Channel != "hosted" {
-		t.Fatal("replacement is not an ordinary queued request", queued, err)
+		t.Fatal("re-ask is not an ordinary queued request", queued, err)
 	}
 
-	// A duplicate pass (restart, duplicate reply) files nothing more.
-	makeReplyCheckDue(t, f, op.ID)
+	// A duplicate pass (restart) files nothing more.
 	f.hosted.checkReplyWaits(t.Context())
 	var count int
 	if err := f.store.DB().QueryRowContext(t.Context(), `SELECT count(*) FROM review_operations WHERE pull_number=2 AND channel='hosted'`).Scan(&count); err != nil || count != 2 {
@@ -104,25 +108,10 @@ func TestHostedReplyWaitEndsOnHeadChangeDeadlineAndAbandon(t *testing.T) {
 			t.Fatal("head change did not supersede", state, outcome)
 		}
 	})
-	t.Run("deadline", func(t *testing.T) {
+	t.Run("reask_held_again", func(t *testing.T) {
 		f := newHostedDriverFixture(t)
 		op := holdReplyPending(t, f)
-		f.hosted.checkReplyWaits(t.Context())
-		if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE review_hosted_reply_waits SET deadline_at=? WHERE operation_id=?`, time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano), op.ID); err != nil {
-			t.Fatal(err)
-		}
-		makeReplyCheckDue(t, f, op.ID)
-		f.hosted.checkReplyWaits(t.Context())
-		// The first unanswered wait re-asks once with a fresh request.
-		if state, _, replacement, outcome := replyWaitRow(t, f, op.ID); state != "expired" || outcome != "no_reply_reasked" || replacement == "" {
-			t.Fatal("deadline did not expire the wait with one re-ask", state, outcome, replacement)
-		}
-	})
-	t.Run("deadline_after_reask", func(t *testing.T) {
-		f := newHostedDriverFixture(t)
-		op := holdReplyPending(t, f)
-		f.hosted.checkReplyWaits(t.Context())
-		// This wait is itself the re-ask of an earlier unanswered one.
+		// This hold is itself the re-ask of an earlier unanswered one.
 		conn, err := f.store.DB().Conn(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -131,20 +120,17 @@ func TestHostedReplyWaitEndsOnHeadChangeDeadlineAndAbandon(t *testing.T) {
 		if _, err := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=OFF`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := conn.ExecContext(t.Context(), `INSERT INTO review_hosted_reply_waits(operation_id,project_id,attempt_id,pull_number,head_sha,capability_fingerprint,generation,state,checks,next_check_at,deadline_at,outcome,replacement_operation_id,updated_at) SELECT 'review_operation_earlier',project_id,attempt_id,pull_number,head_sha,capability_fingerprint,0,'expired',0,next_check_at,deadline_at,'no_reply_reasked',operation_id,updated_at FROM review_hosted_reply_waits WHERE operation_id=?`, op.ID); err != nil {
+		if _, err := conn.ExecContext(t.Context(), `INSERT INTO review_hosted_reply_waits(operation_id,project_id,attempt_id,pull_number,head_sha,capability_fingerprint,generation,state,checks,next_check_at,deadline_at,outcome,replacement_operation_id,updated_at) SELECT 'review_operation_earlier',project_id,attempt_id,pull_number,head_sha,capability_fingerprint,0,'expired',0,updated_at,updated_at,'no_reply_reasked',id,updated_at FROM review_operations WHERE id=?`, op.ID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := conn.ExecContext(t.Context(), `PRAGMA foreign_keys=ON`); err != nil {
 			t.Fatal(err)
 		}
 		conn.Close()
-		if _, err := f.store.DB().ExecContext(t.Context(), `UPDATE review_hosted_reply_waits SET deadline_at=? WHERE operation_id=?`, time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano), op.ID); err != nil {
-			t.Fatal(err)
-		}
-		makeReplyCheckDue(t, f, op.ID)
+		queries := f.provider.queries
 		f.hosted.checkReplyWaits(t.Context())
-		if state, _, replacement, outcome := replyWaitRow(t, f, op.ID); state != "expired" || outcome != "no_reply" || replacement != "" {
-			t.Fatal("second unanswered wait re-asked again instead of alerting", state, outcome, replacement)
+		if state, _, replacement, outcome := replyWaitRow(t, f, op.ID); state != "expired" || outcome != "no_reply" || replacement != "" || f.provider.queries != queries {
+			t.Fatal("unanswered re-ask filed again instead of alerting", state, outcome, replacement)
 		}
 	})
 	t.Run("abandon", func(t *testing.T) {
@@ -179,38 +165,5 @@ func TestHostedReplyWaitHoldsRequestBeforePeriodicAdoption(t *testing.T) {
 	var refusal *core.Error
 	if !errors.As(err, &refusal) || refusal.Code != "hosted_allowance_reply_waiting" || refusal.Details.(map[string]string)["operation_id"] != op.ID {
 		t.Fatal("request before adoption was not held behind the reply wait", err)
-	}
-}
-
-// A late reply that states a cooldown defers the replacement until it ends
-// instead of posting another query at once (FireController #154, 8 Dec 2026).
-func TestHostedReplyWaitHonoursStatedCooldown(t *testing.T) {
-	f := newHostedDriverFixture(t)
-	op := holdReplyPending(t, f)
-	queries := f.provider.queries
-	f.hosted.checkReplyWaits(t.Context())
-	f.provider.reply = "<!-- coderabbit-ai-generated:v1 -->\n\n<!-- This is an auto-generated reply by CodeRabbit -->\n@someone I'll check your CodeRabbit review quota.\n\nYour [plan](https://docs.coderabbit.ai/management/plans) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). More reviews will be available in 11 minutes."
-	f.provider.delay = 0
-	makeReplyCheckDue(t, f, op.ID)
-	f.hosted.checkReplyWaits(t.Context())
-	state, checks, replacement, _ := replyWaitRow(t, f, op.ID)
-	if state != "waiting" || replacement != "" || checks != 1 || f.provider.queries != queries {
-		t.Fatal("stated cooldown did not defer the replacement", state, checks, replacement)
-	}
-	var next string
-	if err := f.store.DB().QueryRowContext(t.Context(), `SELECT next_check_at FROM review_hosted_reply_waits WHERE operation_id=?`, op.ID).Scan(&next); err != nil {
-		t.Fatal(err)
-	}
-	if at, _ := time.Parse(time.RFC3339Nano, next); at.Before(time.Now().Add(11 * time.Minute)) {
-		t.Fatal("next check before the stated cooldown", next)
-	}
-	// Once the stated wait has passed, exactly one replacement is filed
-	// (simulated by a reply whose wait is already over).
-	makeReplyCheckDue(t, f, op.ID)
-	reply := &f.provider.comments[len(f.provider.comments)-1]
-	reply.Body = strings.Replace(reply.Body, "More reviews will be available in 11 minutes.", "Reviews are available now.", 1)
-	f.hosted.checkReplyWaits(t.Context())
-	if state, _, replacement, _ := replyWaitRow(t, f, op.ID); state != "replied" || replacement == "" {
-		t.Fatal("replacement not filed after the cooldown", state, replacement)
 	}
 }

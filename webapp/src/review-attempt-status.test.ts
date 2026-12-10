@@ -121,12 +121,12 @@ describe('attempt activity is separate from a PR review verdict', () => {
       deadline_at: new Date(Date.now() + 3600000).toISOString(),
     };
     expect(reviewAttemptStatus(pending, { ...hostedProgress, reply_wait: replyWait })).toMatchObject({
-      text: 'Waiting for CodeRabbit · recheck in 5m',
+      text: 'No reply from CodeRabbit · re-ask in 5m',
     });
     const retained = { text: 'Not scheduled', checkedAt: '2026-11-01T00:00:21Z' };
     const waiting = { ...hostedProgress, reply_wait: replyWait };
     expect(reviewAttemptStatus(pending, waiting, retained, false, pending.head_sha)?.text).toMatch(
-      /^Waiting for CodeRabbit/u,
+      /^No reply from CodeRabbit/u,
     );
     expect(reviewAttemptStatus(pending, waiting, retained, false, 'b'.repeat(40))?.text).toBe('Not scheduled');
     expect(

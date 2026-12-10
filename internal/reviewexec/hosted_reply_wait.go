@@ -9,30 +9,26 @@ import (
 	"github.com/benhook1013/FireController/internal/core"
 )
 
-// A Hosted allowance query that received no reply during preparation keeps a
-// bounded, durable recheck of that same posted query. The recheck reads GitHub
-// only; it never posts. When CodeRabbit is seen replying again, the wait files
-// one fresh request for the same head under the original requester, and that
-// request runs normal preflight with a fresh allowance query and every
-// admission check. An old reply is a signal that CodeRabbit is answering again,
-// never review permission.
+// A Hosted allowance query that got no reply during preparation's bounded
+// poll gets one delayed re-ask. Preparation is the only place a CodeRabbit
+// reply is read and used: replies do not name the query they answer, so a
+// reply seen after the hold cannot be used. The wait used one anyway, to file a replacement that
+// posted another query, whose own reply arrived after its hold too. That
+// looped one query per hold until the chain cap (FireController #155 and #136,
+// 10 Dec 2026). The wait now reads only the pull request (head and state) and,
+// when its delay ends, files one fresh request with normal preflight. If that
+// re-ask is also held without a reply, nothing more is filed and the lane
+// alerts as a stuck review.
 const (
-	HostedReplyWaitReason      = "hosted_allowance_reply_pending"
-	hostedReplyWaitWindow      = 2 * time.Hour
-	hostedReplyWaitGenerations = 3
-	// CodeRabbit does not answer a query it dropped, so a silent query is
-	// re-asked once after hostedReplyFirstWait; the re-ask waits longer, then
-	// the lane alerts as a stuck review (Ben, 8 Dec 2026).
+	HostedReplyWaitReason = "hosted_allowance_reply_pending"
+	// hostedReplyWaitWindow bounds which holds are adopted at all.
+	hostedReplyWaitWindow = 2 * time.Hour
+	// hostedReplyFirstWait is the delay before the one re-ask (Ben, 8 Dec 2026).
 	hostedReplyFirstWait = 10 * time.Minute
-	hostedReplyReaskWait = 30 * time.Minute
 	// hostedReplyReasked marks an unanswered wait that filed its one re-ask.
 	hostedReplyReasked   = "no_reply_reasked"
 	hostedReplyWaitBatch = 16
 )
-
-// Backoff between rechecks of one waiting query. The last step repeats until
-// the window ends. Each check is one pull read and one comment-history read.
-var hostedReplyWaitSchedule = []time.Duration{2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 20 * time.Minute, 30 * time.Minute}
 
 // HostedReplyWait is the read projection of one waiting query. It grants nothing.
 type HostedReplyWait struct {
@@ -74,21 +70,10 @@ func replyWaitTime(value string) time.Time {
 	return at
 }
 
-func nextReplyCheck(checks int64, now, deadline time.Time) time.Time {
-	step := hostedReplyWaitSchedule[len(hostedReplyWaitSchedule)-1]
-	if checks < int64(len(hostedReplyWaitSchedule)) {
-		step = hostedReplyWaitSchedule[checks]
-	}
-	next := now.Add(step)
-	if next.After(deadline) {
-		next = deadline
-	}
-	return next
-}
-
 // adoptHostedReplyWaits starts a wait for each recent reply-pending hold. Older
-// holds stay terminal history. A newer Hosted request for the same PR, or the
-// generation cap of a replacement chain, records the wait as already ended.
+// holds stay terminal history. A newer Hosted request for the same PR records
+// the wait as superseded; a hold that is itself the re-ask ends at once with
+// no replacement, so the lane alerts.
 func (e *Engine) adoptHostedReplyWaits(ctx context.Context, tx *sql.Tx, now time.Time) error {
 	cutoff := now.Add(-hostedReplyWaitWindow).UTC().Format(time.RFC3339)
 	rows, err := tx.QueryContext(ctx, `SELECT o.id,o.project_id,o.attempt_id,o.pull_number,o.head_sha,o.capability_fingerprint,o.updated_at,o.created_at FROM review_operations o
@@ -120,14 +105,9 @@ func (e *Engine) adoptHostedReplyWaits(ctx context.Context, tx *sql.Tx, now time
 		}
 		generation := int64(0)
 		var parent int64
-		var parentOutcome string
-		window := hostedReplyFirstWait
-		err := tx.QueryRowContext(ctx, `SELECT generation,outcome FROM review_hosted_reply_waits WHERE replacement_operation_id=?`, c.id).Scan(&parent, &parentOutcome)
+		err := tx.QueryRowContext(ctx, `SELECT generation FROM review_hosted_reply_waits WHERE replacement_operation_id=?`, c.id).Scan(&parent)
 		if err == nil {
 			generation = parent + 1
-			if parentOutcome == hostedReplyReasked {
-				window = hostedReplyReaskWait
-			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
@@ -138,13 +118,13 @@ func (e *Engine) adoptHostedReplyWaits(ctx context.Context, tx *sql.Tx, now time
 		state, outcome := "waiting", ""
 		if newer {
 			state, outcome = "superseded", "newer_request"
-		} else if generation >= hostedReplyWaitGenerations {
-			state, outcome = "expired", "generation_limit"
+		} else if generation > 0 {
+			state, outcome = "expired", "no_reply"
 		}
-		deadline := held.Add(window)
-		next := nextReplyCheck(0, held, deadline)
+		// One check at the deadline: it confirms head and state, then re-asks.
+		deadline := held.Add(hostedReplyFirstWait)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO review_hosted_reply_waits(operation_id,project_id,attempt_id,pull_number,head_sha,capability_fingerprint,generation,state,checks,next_check_at,deadline_at,outcome,updated_at) VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?)`,
-			c.id, c.project, c.attempt, c.pull, c.head, c.fingerprint, generation, state, next.UTC().Format(time.RFC3339Nano), deadline.UTC().Format(time.RFC3339Nano), outcome, now.UTC().Format(time.RFC3339Nano)); err != nil {
+			c.id, c.project, c.attempt, c.pull, c.head, c.fingerprint, generation, state, deadline.UTC().Format(time.RFC3339Nano), deadline.UTC().Format(time.RFC3339Nano), outcome, now.UTC().Format(time.RFC3339Nano)); err != nil {
 			return err
 		}
 	}
@@ -228,22 +208,18 @@ func endHostedReplyWait(ctx context.Context, tx *sql.Tx, operationID, state, out
 	return err
 }
 
-// HostedReplyObservation is what one recheck saw on GitHub.
+// HostedReplyObservation is what one check saw on GitHub. Replies are never
+// read here; preparation's poll is the only reply reader.
 type HostedReplyObservation struct {
 	// CurrentHeadSHA is the pull request's head at the time of the check.
 	CurrentHeadSHA string
 	// Open reports whether the pull request is still open.
 	Open bool
-	// Replied reports that CodeRabbit posted after the waiting query.
-	Replied bool
-	// RetryNotBefore is the latest wait a reply stated (cooldown or chat
-	// limit). The replacement request is not filed before it.
-	RetryNotBefore time.Time
 }
 
-// RecordHostedReplyCheck applies one recheck result. The guarded state change
-// and the replacement request share one transaction, so a duplicate check,
-// a duplicate reply or a restart can file at most one replacement.
+// RecordHostedReplyCheck applies one check. At the deadline the wait files its
+// one re-ask; the guarded state change and the replacement request share one
+// transaction, so a duplicate check or a restart files at most one.
 func (e *Engine) RecordHostedReplyCheck(ctx context.Context, check HostedReplyCheck, seen HostedReplyObservation) (HostedReplyWait, error) {
 	var result HostedReplyWait
 	filed := false
@@ -267,58 +243,21 @@ func (e *Engine) RecordHostedReplyCheck(ctx context.Context, check HostedReplyCh
 		case seen.CurrentHeadSHA != check.HeadSHA:
 			result.State, result.Outcome = "superseded", "head_changed"
 			return endHostedReplyWait(ctx, tx, check.OperationID, result.State, result.Outcome, "", now)
-		case !seen.Replied:
-			end := replyWaitTime(deadline)
-			if !now.Before(end) {
-				result.State, result.Outcome = "expired", "no_reply"
-				if err := endHostedReplyWait(ctx, tx, check.OperationID, result.State, result.Outcome, "", now); err != nil {
-					return err
-				}
-				// Re-ask once: a silent CodeRabbit gets one fresh query. If
-				// that one also expires unanswered, no replacement is filed
-				// and the lane alerts as a stuck review (FaultStopSQL).
-				var reasked bool
-				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM review_hosted_reply_waits WHERE replacement_operation_id=? AND outcome=?)`, check.OperationID, hostedReplyReasked).Scan(&reasked); err != nil || reasked {
-					return err
-				}
-				replacement, outcome, err := e.fileHostedReplyReplacement(ctx, tx, check)
-				if err != nil {
-					return err
-				}
-				if replacement != "" {
-					outcome = hostedReplyReasked
-				}
-				result.ReplacementOperationID, result.Outcome = replacement, outcome
-				filed = replacement != ""
-				_, err = tx.ExecContext(ctx, `UPDATE review_hosted_reply_waits SET replacement_operation_id=?,outcome=? WHERE operation_id=?`, replacement, outcome, check.OperationID)
-				return err
-			}
-			next := nextReplyCheck(checks+1, now, end)
-			result.Checks, result.NextCheckAt = checks+1, next.Format(time.RFC3339Nano)
-			_, err := tx.ExecContext(ctx, `UPDATE review_hosted_reply_waits SET checks=?,next_check_at=?,updated_at=? WHERE operation_id=? AND state='waiting' AND checks=?`, checks+1, result.NextCheckAt, now.Format(time.RFC3339Nano), check.OperationID, checks)
+		case now.Before(replyWaitTime(deadline)):
+			result.Checks, result.NextCheckAt = checks+1, deadline
+			_, err := tx.ExecContext(ctx, `UPDATE review_hosted_reply_waits SET checks=?,next_check_at=?,updated_at=? WHERE operation_id=? AND state='waiting' AND checks=?`, checks+1, deadline, now.Format(time.RFC3339Nano), check.OperationID, checks)
 			return err
 		}
-		// A reply that states a wait ("more reviews in 11 minutes") defers the
-		// replacement until then; filing at once only posted another query.
-		if seen.RetryNotBefore.After(now) {
-			next := seen.RetryNotBefore.UTC().Format(time.RFC3339Nano)
-			end := deadline
-			if seen.RetryNotBefore.After(replyWaitTime(deadline)) {
-				end = seen.RetryNotBefore.Add(time.Minute).UTC().Format(time.RFC3339Nano)
-			}
-			result.Checks, result.NextCheckAt, result.DeadlineAt = checks+1, next, end
-			_, err := tx.ExecContext(ctx, `UPDATE review_hosted_reply_waits SET checks=?,next_check_at=?,deadline_at=?,updated_at=? WHERE operation_id=? AND state='waiting' AND checks=?`, checks+1, next, end, now.Format(time.RFC3339Nano), check.OperationID, checks)
+		result.State = "expired"
+		if err := endHostedReplyWait(ctx, tx, check.OperationID, result.State, "no_reply", "", now); err != nil {
 			return err
 		}
-		// End the wait first so the request guard below does not refuse its
-		// own replacement.
-		if err := endHostedReplyWait(ctx, tx, check.OperationID, "replied", "", "", now); err != nil {
-			return err
-		}
-		result.State = "replied"
 		replacement, outcome, err := e.fileHostedReplyReplacement(ctx, tx, check)
 		if err != nil {
 			return err
+		}
+		if replacement != "" {
+			outcome = hostedReplyReasked
 		}
 		result.ReplacementOperationID, result.Outcome = replacement, outcome
 		filed = replacement != ""
@@ -422,7 +361,7 @@ func requireNoHostedReplyWait(ctx context.Context, tx *sql.Tx, project string, p
 	if waitHead != head {
 		return endHostedReplyWait(ctx, tx, operation, "superseded", "head_changed", "", time.Now().UTC())
 	}
-	return &core.Error{Code: "hosted_allowance_reply_waiting", Message: "This PR's earlier CodeRabbit allowance query is still waiting for a reply. FireController rechecks it automatically and files the review when CodeRabbit answers; no new query is posted.", Status: 409,
+	return &core.Error{Code: "hosted_allowance_reply_waiting", Message: "This PR's earlier CodeRabbit allowance query got no reply. FireController re-asks once automatically at next_check_at; no new query is posted before then.", Status: 409,
 		Details: map[string]string{"operation_id": operation, "next_check_at": next, "deadline_at": deadline}}
 }
 

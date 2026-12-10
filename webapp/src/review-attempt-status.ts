@@ -83,14 +83,14 @@ function replyWaitStatus(
   if (wait.state === 'waiting') {
     const minutes = Math.ceil((Date.parse(wait.next_check_at ?? '') - now) / 60000);
     const when = !(minutes > 0)
-      ? 'recheck due'
+      ? 're-ask due'
       : minutes >= 60
-        ? `recheck in ${Math.floor(minutes / 60)}h ${minutes % 60}m`
-        : `recheck in ${minutes}m`;
+        ? `re-ask in ${Math.floor(minutes / 60)}h ${minutes % 60}m`
+        : `re-ask in ${minutes}m`;
     return {
-      text: `Waiting for CodeRabbit · ${when}`,
+      text: `No reply from CodeRabbit · ${when}`,
       description:
-        'CodeRabbit has not answered the rate-limit check yet. FireController rechecks the same comment without posting again and requests the review when CodeRabbit answers. No review has started.',
+        'CodeRabbit did not answer the rate-limit check in time. FireController asks once more when the timer ends. No review has started.',
     };
   }
   if (wait.state === 'expired' && wait.outcome === 'generation_limit')
@@ -105,7 +105,7 @@ function replyWaitStatus(
       text: 'CodeRabbit didn’t reply',
       kind: 'attention',
       description:
-        'FireController stopped waiting without seeing a reply. The review did not start. Check CodeRabbit before requesting again.',
+        'CodeRabbit did not answer the rate-limit check or its one re-ask. The review did not start. Check CodeRabbit before requesting again.',
     };
   if (wait.state === 'replied' && !wait.replacement_operation_id)
     return {
